@@ -41,6 +41,7 @@ from litellm.llms.gemini.files.utils import gemini_file_id
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_V1_URI_PREFIX
 from litellm.proxy._types import ProxyException
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.repositories.chunked_in import count_in
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import (
@@ -2157,17 +2158,15 @@ async def batch_cost_already_charged(
 ) -> bool:
     if prisma_client is None:
         return False
-    cost_row_ids: Final = sorted(
-        {f"{charged_id}{BATCH_COST_REQUEST_ID_SUFFIX}" for charged_id in itertools.chain((batch_id,), other_batch_ids)}
+    cost_row_ids: Final = (
+        f"{charged_id}{BATCH_COST_REQUEST_ID_SUFFIX}" for charged_id in itertools.chain((batch_id,), other_batch_ids)
     )
     try:
-        charged_rows: Final = await SpendLogsRepository(prisma_client).table.count(
-            where={
-                "request_id": {"in": cost_row_ids},
-                "call_type": CallTypes.aretrieve_batch.value,
-                "status": "success",
-                "spend": {"gt": 0},
-            }
+        charged_rows: Final = await count_in(
+            SpendLogsRepository(prisma_client).table,
+            "request_id",
+            cost_row_ids,
+            where={"call_type": CallTypes.aretrieve_batch.value, "status": "success", "spend": {"gt": 0}},
         )
     except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
         verbose_proxy_logger.warning(

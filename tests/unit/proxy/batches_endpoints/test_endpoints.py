@@ -3628,12 +3628,21 @@ def _field_matches(value: object, condition: object) -> bool:
     return value == condition
 
 
+def _row_matches(row: SimpleNamespace, where: Mapping[str, object]) -> bool:
+    return all(
+        all(_row_matches(row, clause) for clause in condition)
+        if key == "AND" and isinstance(condition, tuple | list)
+        else _field_matches(getattr(row, key), condition)
+        for key, condition in where.items()
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _RowsTable:
     rows: tuple[SimpleNamespace, ...]
 
     def _matches(self, where: Mapping[str, object]) -> tuple[SimpleNamespace, ...]:
-        return tuple(row for row in self.rows if all(_field_matches(getattr(row, k), v) for k, v in where.items()))
+        return tuple(row for row in self.rows if _row_matches(row, where))
 
     async def find_first(self, *, where: Mapping[str, object]) -> SimpleNamespace | None:
         return next(iter(self._matches(where)), None)
