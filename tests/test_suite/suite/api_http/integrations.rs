@@ -1637,3 +1637,34 @@ async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() 
 
 mod finops_exports;
 mod team_callbacks;
+
+#[tokio::test]
+async fn an_integration_list_limit_of_zero_or_above_its_cap_is_refused_not_clamped() {
+    bounded(async {
+        let site = Site::open("itg_api_limit_cap").await;
+        let id = site.create_org(ORG_A, &site.a, "limits").await;
+        for (uri, cap) in [
+            ("/admin/v1/integrations".to_owned(), 200),
+            ("/admin/v1/exports".to_owned(), 200),
+            (path(id, "/dlq"), 500),
+        ] {
+            for limit in [0, cap + 1] {
+                let (status, body) = site.get(ORG_A, &format!("{uri}?limit={limit}")).await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{uri} limit={limit}"
+                );
+                assert_eq!(error_code(&body), "invalid_limit", "{uri} limit={limit}");
+            }
+            let (status, body) = site.get(ORG_A, &format!("{uri}?limit={cap}")).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{uri}: the cap itself is valid: {body}"
+            );
+        }
+        site.close().await;
+    })
+    .await;
+}

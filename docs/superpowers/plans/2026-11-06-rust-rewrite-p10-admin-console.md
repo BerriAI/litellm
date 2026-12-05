@@ -1639,7 +1639,7 @@
   - `p10_closure::every_write_route_writes_one_audit_row`（由 `samples/*.toml` 驱动，对 OpenAPI 全部写路由各发一次样例请求）。
   - `p10_closure::secret_canary_never_appears_in_any_response_audit_log_or_request_log`（Review Focus 6 的遍历）。
   - `p10_closure::every_admin_route_requires_authentication_except_the_public_list`、`p10_closure::every_admin_route_uses_admin_caller`（静态读取 `crates/api-http/src/admin` 源码，除 P6 公共面外无自建凭证提取）。
-  - `p10_closure::every_list_route_clamps_limit_and_uses_opaque_cursors`。
+  - `p10_closure::every_list_route_refuses_a_limit_outside_its_range_and_uses_opaque_cursors`（2026-12-05 回写：上限外的 `limit` 拒绝，不再截到上限）。
   - `p10_closure::money_comes_only_from_spend_tables`（静态）。
   - `p10_closure::console_pages_matrix_is_complete`（`pages.json` 的 52 个页面各有 vitest 文件、e2e spec 文件，功能键与测试名一一对应，页面名集合等于设计 A.3.11）。
   - `p10_closure::single_api_authenticator_still_holds`（P6 R-9 扫描覆盖 `crates/api-http/src/admin`）。
