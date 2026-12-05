@@ -62,6 +62,9 @@ def _uses_native_vertex_output(
 _TERMINAL_BATCH_STATUSES: Final = _COMPLETED_BATCH_STATUSES | frozenset({"failed", "cancelled", "expired"})
 
 
+BATCH_COST_REQUEST_ID_SUFFIX: Final = "_batch_cost"
+
+
 def batch_cost_is_final(batch: Batch) -> bool:
     """Whether this retrieve of the batch is the one to account its cost from.
 

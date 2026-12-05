@@ -14,6 +14,7 @@ from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.batches.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX
 from litellm.constants import (
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     CLI_SESSION_KEY_PREFIX,
@@ -300,7 +301,6 @@ def _get_spend_logs_metadata(
     return clean_metadata
 
 
-BATCH_COST_REQUEST_ID_SUFFIX: Final = "_batch_cost"
 BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX: Final = "_background_cost"
 
 

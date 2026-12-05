@@ -21,12 +21,11 @@ from urllib.parse import unquote, urlparse
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
-from litellm.batches.batch_utils import batch_cost_is_final
+from litellm.batches.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX, batch_cost_is_final
 from litellm.constants import MAX_FILE_LIST_LIMIT
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_V1_URI_PREFIX
 from litellm.proxy._types import ProxyException
-from litellm.proxy.spend_tracking.spend_tracking_utils import BATCH_COST_REQUEST_ID_SUFFIX
 from litellm.repositories.chunked_in import count_in
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.repositories.table_repositories import (
