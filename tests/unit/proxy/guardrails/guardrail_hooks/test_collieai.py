@@ -284,7 +284,7 @@ def test_missing_package_fails_at_config_load_with_install_hint() -> None:
 
 
 @pytest.mark.asyncio
-async def test_creating_a_guardrail_the_package_refuses_answers_400_and_removes_the_row(mocker) -> None:
+async def test_creating_a_guardrail_the_package_refuses_answers_400_and_aborts_the_write(mocker, monkeypatch) -> None:
     from unittest.mock import AsyncMock
 
     litellm_params: Final = {
@@ -296,9 +296,12 @@ async def test_creating_a_guardrail_the_package_refuses_answers_400_and_removes_
     row: Final = {"guardrail_name": "collieai-refused", "litellm_params": litellm_params, "guardrail_info": {}}
     registry: Final = mocker.Mock(add_guardrail_to_db=AsyncMock(return_value={**row, "guardrail_id": "refused"}))
     mocker.patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", registry)
-    mocker.patch("litellm.proxy.proxy_server.prisma_client", mocker.Mock())
+    monkeypatch.setenv("LITELLM_SALT_KEY", "collieai-test-salt")
+    prisma: Final = mocker.Mock()
+    prisma.tx.return_value = mocker.MagicMock()
+    prisma.tx.return_value.__aenter__.return_value.execute_raw = AsyncMock(return_value=1)
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", prisma)
     mocker.patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", InMemoryGuardrailHandler())
-    delete_row: Final = mocker.patch("litellm.proxy.guardrails.guardrail_endpoints._delete_guardrail_row", AsyncMock())
 
     with pytest.raises(HTTPException) as refused:
         await create_guardrail(
@@ -307,7 +310,7 @@ async def test_creating_a_guardrail_the_package_refuses_answers_400_and_removes_
         )
 
     assert refused.value.status_code == 400
-    delete_row.assert_awaited_once()
+    assert prisma.tx.return_value.__aexit__.await_args.args[1] is refused.value
     assert litellm.callbacks == []
 
 

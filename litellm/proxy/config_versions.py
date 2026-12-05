@@ -1,10 +1,11 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Final, Literal, LiteralString, Protocol, TypeAlias
+from typing import Final, Literal, Protocol, TypeAlias
 
 from fastapi import HTTPException
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import LiteralString
 
 from litellm.constants import LITELLM_PROXY_ADMIN_NAME
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps

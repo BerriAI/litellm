@@ -1,4 +1,6 @@
-CREATE TABLE "LiteLLM_ConfigVersion" (
+SET LOCAL lock_timeout = '10s';
+
+CREATE TABLE IF NOT EXISTS "LiteLLM_ConfigVersion" (
     "entity_type" TEXT NOT NULL,
     "entity_id" TEXT NOT NULL,
     "version" INTEGER NOT NULL,
