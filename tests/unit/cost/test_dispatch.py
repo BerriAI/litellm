@@ -15750,3 +15750,152 @@ def test_cache_hit_and_header_stated_cost_still_win_over_the_realtime_route(_tok
     )
 
     assert (from_header, from_cache) == (pytest.approx(stated), 0.0)
+
+
+class _ProviderSpecificResponse(BaseModel):
+    model: str = "gpt-4o"
+    usage: object = None
+
+
+class _ProviderSpecificUsage(BaseModel):
+    prompt_tokens: int
+    completion_tokens: int
+
+
+_PARSED_PROMPT_TOKENS: Final = 170
+_PARSED_COMPLETION_TOKENS: Final = 20
+_PARSED_CACHE_READ_TOKENS: Final = 40
+_PARSED_CACHE_WRITE_TOKENS: Final = 30
+_PARSED_USAGE_RATES: Final[Mapping[str, float]] = MappingProxyType(
+    {
+        "input_cost_per_token": 5e-6,
+        "output_cost_per_token": 7e-6,
+        "cache_read_input_token_cost": 1e-6,
+        "cache_creation_input_token_cost": 9e-6,
+    }
+)
+
+
+def _parsed_usage_cost(usage: object) -> float:
+    return completion_cost(
+        completion_response=_ProviderSpecificResponse(usage=usage),
+        model="gpt-4o",
+        custom_llm_provider="openai",
+        call_type=CallTypes.acompletion.value,
+        requested_model_info_override=dict(_PARSED_USAGE_RATES),
+    )
+
+
+def _expected_parsed_usage_cost(cache_read_tokens: int, cache_write_tokens: int) -> float:
+    uncached: Final = _PARSED_PROMPT_TOKENS - cache_read_tokens - cache_write_tokens
+    return (
+        uncached * _PARSED_USAGE_RATES["input_cost_per_token"]
+        + cache_read_tokens * _PARSED_USAGE_RATES["cache_read_input_token_cost"]
+        + cache_write_tokens * _PARSED_USAGE_RATES["cache_creation_input_token_cost"]
+        + _PARSED_COMPLETION_TOKENS * _PARSED_USAGE_RATES["output_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("usage", "cache_read_tokens", "cache_write_tokens"),
+    [
+        pytest.param(
+            {"prompt_tokens": _PARSED_PROMPT_TOKENS, "completion_tokens": _PARSED_COMPLETION_TOKENS},
+            0,
+            0,
+            id="chat-usage-without-cache",
+        ),
+        pytest.param(
+            {
+                "prompt_tokens": _PARSED_PROMPT_TOKENS,
+                "completion_tokens": _PARSED_COMPLETION_TOKENS,
+                "cache_creation_input_tokens": _PARSED_CACHE_WRITE_TOKENS,
+                "prompt_tokens_details": {"cached_tokens": _PARSED_CACHE_READ_TOKENS},
+            },
+            _PARSED_CACHE_READ_TOKENS,
+            _PARSED_CACHE_WRITE_TOKENS,
+            id="chat-usage-with-cached-tokens-in-prompt-details",
+        ),
+        pytest.param(
+            {
+                "prompt_tokens": _PARSED_PROMPT_TOKENS,
+                "completion_tokens": _PARSED_COMPLETION_TOKENS,
+                "cache_read_input_tokens": _PARSED_CACHE_READ_TOKENS,
+                "prompt_tokens_details": {},
+            },
+            _PARSED_CACHE_READ_TOKENS,
+            0,
+            id="chat-usage-with-top-level-cache-read-and-empty-prompt-details",
+        ),
+        pytest.param(
+            {
+                "input_tokens": _PARSED_PROMPT_TOKENS - _PARSED_CACHE_READ_TOKENS - _PARSED_CACHE_WRITE_TOKENS,
+                "output_tokens": _PARSED_COMPLETION_TOKENS,
+                "cache_creation_input_tokens": _PARSED_CACHE_WRITE_TOKENS,
+                "cache_read_input_tokens": _PARSED_CACHE_READ_TOKENS,
+            },
+            _PARSED_CACHE_READ_TOKENS,
+            _PARSED_CACHE_WRITE_TOKENS,
+            id="anthropic-usage",
+        ),
+        pytest.param(
+            {
+                "input_tokens": _PARSED_PROMPT_TOKENS,
+                "output_tokens": _PARSED_COMPLETION_TOKENS,
+                "total_tokens": _PARSED_PROMPT_TOKENS + _PARSED_COMPLETION_TOKENS,
+                "input_tokens_details": {"cached_tokens": _PARSED_CACHE_READ_TOKENS},
+            },
+            _PARSED_CACHE_READ_TOKENS,
+            0,
+            id="responses-api-usage",
+        ),
+        pytest.param(
+            {
+                "total_input_tokens": _PARSED_PROMPT_TOKENS,
+                "total_output_tokens": _PARSED_COMPLETION_TOKENS,
+                "total_tokens": _PARSED_PROMPT_TOKENS + _PARSED_COMPLETION_TOKENS,
+                "total_cached_tokens": _PARSED_CACHE_READ_TOKENS,
+            },
+            _PARSED_CACHE_READ_TOKENS,
+            0,
+            id="interactions-usage",
+        ),
+        pytest.param(
+            DecisionsUsage(
+                input_tokens=_PARSED_PROMPT_TOKENS,
+                output_tokens=_PARSED_COMPLETION_TOKENS,
+                cached_tokens=_PARSED_CACHE_READ_TOKENS,
+            ),
+            _PARSED_CACHE_READ_TOKENS,
+            0,
+            id="decisions-usage",
+        ),
+    ],
+)
+def test_a_provider_specific_response_bills_the_tokens_parsed_from_each_usage_shape(
+    usage: object, cache_read_tokens: int, cache_write_tokens: int
+) -> None:
+    assert _parsed_usage_cost(usage) == pytest.approx(
+        _expected_parsed_usage_cost(cache_read_tokens, cache_write_tokens), rel=1e-9
+    )
+
+
+def test_pricing_replaces_an_unknown_usage_model_on_the_response_with_usage() -> None:
+    response: Final = _ProviderSpecificResponse(
+        usage=_ProviderSpecificUsage(prompt_tokens=_PARSED_PROMPT_TOKENS, completion_tokens=_PARSED_COMPLETION_TOKENS)
+    )
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model="gpt-4o",
+        custom_llm_provider="openai",
+        call_type=CallTypes.acompletion.value,
+        requested_model_info_override=dict(_PARSED_USAGE_RATES),
+    )
+
+    assert isinstance(response.usage, Usage)
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (
+        _PARSED_PROMPT_TOKENS,
+        _PARSED_COMPLETION_TOKENS,
+    )
+    assert cost == pytest.approx(_expected_parsed_usage_cost(0, 0), rel=1e-9)
