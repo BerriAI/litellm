@@ -2,7 +2,7 @@
 
 import React from "react";
 import type { ParseKeys, TFunction } from "i18next";
-import { FormProvider, useFormContext, useWatch, type UseFormReturn } from "react-hook-form";
+import { FormProvider, useFormContext, useWatch, type DefaultValues, type UseFormReturn } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { ssoProviderLogoMap, ssoProviderDisplayNames } from "../constants";
@@ -250,7 +250,7 @@ export const pickMountedSSOValues = (values: SSOSettingsFormValues, variant: SSO
   );
 
 export const buildSSOSettingsPatch = (
-  seeded: SSOSettingsFormValues,
+  seeded: DefaultValues<SSOSettingsFormValues>,
   submitted: SSOSettingsFormValues,
   variant: SSOFormVariant,
   toPayload: (values: SSOSettingsFormValues) => Record<string, unknown>,
