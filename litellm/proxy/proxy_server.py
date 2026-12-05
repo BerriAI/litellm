@@ -5600,6 +5600,10 @@ class _ConfigWithBaseline(dict[str, object]):
         self._baseline = MappingProxyType({key: copy.deepcopy(value) for key, value in config.items()})
 
 
+def _local_guardrail_classes(config: object) -> tuple[str, ...]:
+    return config.custom_guardrail_classes if isinstance(config, _ConfigWithBaseline) else ()
+
+
 _EMPTY_SETTINGS_MAPPING: Final[Mapping[str, SettingsJsonValue]] = MappingProxyType({})
 _SETTINGS_MAPPING: Final = TypeAdapter(dict[str, SettingsJsonValue])
 _SETTINGS_LIST: Final = TypeAdapter(list[SettingsJsonValue])
@@ -5967,7 +5971,7 @@ class ProxyConfig:
         except Exception as e:
             raise Exception(f"Error loading yaml file {file_path}: {e}")
 
-    async def _get_config_from_file(self, config_file_path: str | None = None) -> dict:
+    async def _get_config_from_file(self, config_file_path: str | None = None) -> dict[str, object]:
         """
         Given a config file path, load the config from the file.
         Args:
@@ -6557,7 +6561,7 @@ class ProxyConfig:
             config = await self._get_config_from_file(config_file_path=config_file_path)
 
         custom_guardrail_classes: Final = (
-            _GUARDRAIL_CLASS_LIST.validate_python((as_str_mapping(config) or {}).get("custom_guardrail_classes", ()))
+            _GUARDRAIL_CLASS_LIST.validate_python(config.get("custom_guardrail_classes", ()))
             if bucket_name is None
             else ()
         )
@@ -7581,9 +7585,7 @@ class ProxyConfig:
 
         from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
 
-        IN_MEMORY_GUARDRAIL_HANDLER.register_mounted_classes(
-            config.custom_guardrail_classes if isinstance(config, _ConfigWithBaseline) else (), config_file_path
-        )
+        IN_MEMORY_GUARDRAIL_HANDLER.register_mounted_classes(_local_guardrail_classes(config), config_file_path)
 
         # Guardrail settings
         guardrails_v2: list[dict] | None = None
