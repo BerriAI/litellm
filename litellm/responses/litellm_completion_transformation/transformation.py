@@ -2270,8 +2270,10 @@ class LiteLLMCompletionResponsesConfig:
         record where each block sat between the turn's server tool steps and
         text, and Claude rejects a latest assistant message whose thinking
         blocks sit side by side when it wrote them apart. A message carrying
-        Claude's own server tool calls (a tool search) keeps every block, since
-        the Anthropic prompt factory puts each one back ahead of its tool step.
+        Claude's own server tool calls (a tool search) keeps every block when it
+        has at most one more block than tool steps, since the Anthropic prompt
+        factory puts each one back ahead of its tool step and any extra ones
+        side by side before the text.
 
         If the reasoning item is not followed by an assistant message (e.g. a
         stateless chain replays ``reasoning`` + ``user``), the standalone
@@ -2309,8 +2311,10 @@ class LiteLLMCompletionResponsesConfig:
                 return msg.get("tool_calls")
             return getattr(msg, "tool_calls", None)
 
-        def _places_blocks_between_server_tool_steps(msg: object) -> bool:
-            return isinstance(_content(msg), (str, type(None))) and any(
+        def _server_tool_steps(msg: object) -> int:
+            if not isinstance(_content(msg), (str, type(None))):
+                return 0
+            return sum(
                 str(message_field(tool_call, "id") or "").startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX)
                 for tool_call in parts_of(_tool_calls(msg))
             )
@@ -2327,7 +2331,8 @@ class LiteLLMCompletionResponsesConfig:
             pending_texts: Final = tuple(text for text, _ in pending_items if text)
             pending_blocks: Final = tuple(chain.from_iterable(blocks or () for _, blocks in pending_items))
             own_blocks: Final = _thinking_blocks(msg) or ()
-            keeps_every_block: Final = _places_blocks_between_server_tool_steps(msg)
+            blocks: Final = pending_blocks + own_blocks
+            keeps_every_block: Final = len(blocks) <= _server_tool_steps(msg) + 1
             if pending_texts:
                 existing_text: Final = _reasoning_text(msg)
                 combined: Final = "\n".join(pending_texts + ((existing_text,) if existing_text else ()))
@@ -2336,7 +2341,6 @@ class LiteLLMCompletionResponsesConfig:
                 else:
                     setattr(msg, "reasoning_content", combined)  # noqa: B010  # attribute name is fixed, not dynamic
             if pending_blocks or (len(own_blocks) > 1 and not keeps_every_block):
-                blocks: Final = pending_blocks + own_blocks
                 replayed: Final = list(blocks if keeps_every_block else blocks[-1:])
                 if isinstance(msg, dict):
                     cast(dict[str, object], msg)["thinking_blocks"] = replayed  # cast-ok: mutable reasoning carrier
