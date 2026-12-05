@@ -2004,6 +2004,7 @@ async def test_google_count_tokens_keeps_the_thought_signature_for_a_gemini_prov
         pytest.param("agent", id="model_group"),
         pytest.param("fast", id="plain_alias_of_the_group"),
         pytest.param("quiet", id="hidden_alias_of_the_group"),
+        pytest.param("wild", id="alias_of_a_wildcard_route"),
     ],
 )
 async def test_google_count_tokens_keeps_the_thought_signature_while_the_gemini_deployment_is_cooling_down(
@@ -2015,17 +2016,27 @@ async def test_google_count_tokens_keeps_the_thought_signature_while_the_gemini_
                 "model_name": "agent",
                 "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"},
                 "model_info": {"id": "gemini-agent"},
-            }
+            },
+            {
+                "model_name": "gemini/*",
+                "litellm_params": {"model": "gemini/*"},
+                "model_info": {"id": "gemini-wildcard"},
+            },
         ],
-        model_group_alias={"fast": "agent", "quiet": {"model": "agent", "hidden": True}},
+        model_group_alias={
+            "fast": "agent",
+            "quiet": {"model": "agent", "hidden": True},
+            "wild": "gemini/gemini-3.1-pro-preview",
+        },
     )
     monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
-    router.cooldown_cache.add_deployment_to_cooldown(
-        model_id="gemini-agent",
-        original_exception=Exception("rate limited"),
-        exception_status=429,
-        cooldown_time=60,
-    )
+    for model_id in ("gemini-agent", "gemini-wildcard"):
+        router.cooldown_cache.add_deployment_to_cooldown(
+            model_id=model_id,
+            original_exception=Exception("rate limited"),
+            exception_status=429,
+            cooldown_time=60,
+        )
 
     signed, unsigned = await _google_counts_with_and_without_a_thought_signature(requested_model)
 

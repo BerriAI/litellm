@@ -14698,11 +14698,8 @@ class _TokenCountDeployment(TypedDict, total=False):
 _TOKEN_COUNT_DEPLOYMENT: Final = TypeAdapter(_TokenCountDeployment)
 
 
-def _model_group_deployment(router: Router | None, model_group: str) -> Mapping[str, object] | None:
-    group: Final = (
-        () if router is None else router.get_all_deployments(model_name=router.routable_model_group(model_group))
-    )
-    return group[0] if group else None
+def _first_routable_deployment(router: Router | None, model: str) -> Mapping[str, object] | None:
+    return next(iter(() if router is None else router.get_routable_deployments(model)), None)
 
 
 def _messages_count_bridges(deployment: _TokenCountDeployment, request_model: str) -> bool:
@@ -14937,7 +14934,7 @@ async def count_request_tokens(
         litellm_model_name if isinstance(litellm_model_name, str) and litellm_model_name else request.model
     )
     deployment_view: Final = _TOKEN_COUNT_DEPLOYMENT.validate_python(
-        deployment or _model_group_deployment(llm_router, request.model) or {}
+        deployment or _first_routable_deployment(llm_router, request.model) or {}
     )
     settings: Final = await asyncify(resolve_token_count_settings)(
         configured=deployment_view.get("model_info", {}),
