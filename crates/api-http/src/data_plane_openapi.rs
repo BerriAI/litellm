@@ -233,7 +233,7 @@ const FAMILIES: &[Family] = &[
     },
     Family {
         tag: "batches",
-        prefixes: &["/v1/batches", "/batches"],
+        prefixes: &["/v1/batches", "/batches", "/{provider}/v1/batches"],
         operations: &[
             ("POST", ""),
             ("GET", ""),
