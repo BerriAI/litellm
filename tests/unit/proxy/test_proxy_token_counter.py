@@ -85,6 +85,7 @@ from litellm.proxy.proxy_server import (
 )
 from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted
 from litellm.types.llms.anthropic import AnthropicMessagesRequest
+from litellm.types.router import DeploymentTypedDict
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.types.utils import SelectTokenizerResponse, TokenCountMessagesFormat, TokenCountResponse
 
@@ -2173,6 +2174,49 @@ async def test_google_count_tokens_drops_the_thought_signature_when_routing_pick
     signed, unsigned = await _google_counts_with_and_without_a_thought_signature("agent")
 
     assert signed == unsigned
+
+
+class _RouterEditedDuringTheCountLookup(Router):
+    def __init__(self, model_list: list[dict[str, object]], edit_error: Exception) -> None:
+        super().__init__(model_list=model_list)
+        self._edit_error = edit_error
+
+    def get_routable_deployments(self, model: str) -> tuple[DeploymentTypedDict, ...]:
+        raise self._edit_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "edit_error",
+    [
+        pytest.param(IndexError("list index out of range"), id="deployment_removed"),
+        pytest.param(KeyError("agent"), id="group_removed"),
+    ],
+)
+async def test_google_count_tokens_counts_the_history_as_sent_when_the_router_changes_during_the_lookup(
+    monkeypatch: pytest.MonkeyPatch, edit_error: Exception
+):
+    router: Final = _RouterEditedDuringTheCountLookup(
+        [
+            {
+                "model_name": "agent",
+                "litellm_params": {"model": "openai/gpt-5.6"},
+                "model_info": {"id": "openai-agent"},
+            }
+        ],
+        edit_error,
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    router.cooldown_cache.add_deployment_to_cooldown(
+        model_id="openai-agent",
+        original_exception=Exception("rate limited"),
+        exception_status=429,
+        cooldown_time=60,
+    )
+
+    signed, unsigned = await _google_counts_with_and_without_a_thought_signature("agent")
+
+    assert signed > unsigned
 
 
 @pytest.mark.asyncio

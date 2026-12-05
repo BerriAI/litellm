@@ -14707,9 +14707,13 @@ def _model_group_deployment(router: Router | None, model_group: str) -> Mapping[
 def _team_less_routable_deployments(router: Router | None, model: str) -> tuple[_TokenCountDeployment, ...]:
     if router is None:
         return ()
+    try:
+        routable: Final = router.get_routable_deployments(model)
+    except (IndexError, KeyError):  # the event loop can edit the router's indices while this worker thread reads them
+        return ()
     return tuple(
         deployment
-        for deployment in _TOKEN_COUNT_DEPLOYMENTS.validate_python(router.get_routable_deployments(model))
+        for deployment in _TOKEN_COUNT_DEPLOYMENTS.validate_python(routable)
         if deployment.get("model_info", {}).get("team_id") is None
     )
 
