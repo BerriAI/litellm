@@ -405,6 +405,13 @@ _BASETEN_THINKING_ROW: Final = {"token_count_thinking_framing": 24, "token_count
             ((12, 12, 12, 12), (50, 50, 50, 50)),
             False,
         ),
+        ({"token_count_thinking_framing": 30}, {"token_count_framing": 23}, ((23, 23, 23, 23), (30, 30, 30, 30)), False),
+        (
+            {"token_count_thinking_on_by_default": False},
+            {"token_count_framing": 23, "token_count_thinking_framing": 23, "token_count_thinking_on_by_default": True},
+            ((0, 0, 0, 0), (23, 23, 23, 23)),
+            False,
+        ),
     ],
 )
 def test_a_deployment_thinking_key_takes_the_rest_from_the_cost_map_and_an_older_key_alone_replaces_it(

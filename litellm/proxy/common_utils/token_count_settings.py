@@ -170,11 +170,22 @@ def _thinks_by_default(configured: Mapping[str, object], default: Mapping[str, o
     return _lax_bool(default.get(_THINKS_BY_DEFAULT_KEY)) is True if from_deployment is None else from_deployment
 
 
-def _deployment_first(
-    configured: Mapping[str, object], default: Mapping[str, object], key: str, *deployment_fallbacks: str
-) -> int | None:
-    from_deployment: Final = _first_framing(configured, (key, *deployment_fallbacks))
+def _deployment_first(configured: Mapping[str, object], default: Mapping[str, object], key: str) -> int | None:
+    from_deployment: Final = _framing(configured.get(key))
     return _framing(default.get(key)) if from_deployment is None else from_deployment
+
+
+def _cost_map_non_thinking(default: Mapping[str, object]) -> int | None:
+    return (
+        _framing(default.get("token_count_non_thinking_framing"))
+        if _first_framing(default, _THINKING_FRAMING_KEYS) is not None
+        else _framing(default.get("token_count_framing"))
+    )
+
+
+def _non_thinking(configured: Mapping[str, object], default: Mapping[str, object]) -> int | None:
+    from_deployment: Final = _first_framing(configured, ("token_count_non_thinking_framing", "token_count_framing"))
+    return _cost_map_non_thinking(default) if from_deployment is None else from_deployment
 
 
 def _sets_thinking(configured: Mapping[str, object]) -> bool:
@@ -185,9 +196,7 @@ def _sets_thinking(configured: Mapping[str, object]) -> bool:
 
 
 def _thinking_key_by_key(configured: Mapping[str, object], default: Mapping[str, object]) -> ThinkingFraming | None:
-    not_thinking: Final = _deployment_first(
-        configured, default, "token_count_non_thinking_framing", "token_count_framing"
-    )
+    not_thinking: Final = _non_thinking(configured, default)
     thinking: Final = _deployment_first(configured, default, "token_count_thinking_framing")
     if thinking is None and not_thinking is None:
         return None
