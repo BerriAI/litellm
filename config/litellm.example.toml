@@ -666,9 +666,6 @@ retrieval_timeout = "10m"
 # spec_dirs = ["/etc/litellm/provider-specs"]
 
 [oauth]
-# Renew, on the elected leader once a minute, the access tokens of provider OAuth credentials
-# (device flow). Only the leader ever uses a refresh token.
-# refresh = true
 # Where a GitHub token is exchanged for a Copilot token (GitHub.com when unset). It must be
 # api.github.com's Copilot token endpoint: startup refuses any other host, since personal
 # connections send users' tokens there.

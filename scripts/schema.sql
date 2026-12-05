@@ -196,13 +196,13 @@ CREATE TABLE credentials (
   ciphertext bytea NOT NULL, wrapped_dek bytea NOT NULL, kek_id text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
-  -- P5 Task 16：refresh token 轮换中途失败或 invalid_grant 之后失败关闭，直到重新授权
-  reauth_required boolean NOT NULL DEFAULT false,
   -- P10 Task 14：个人 OAuth 连接（§8.11.1 me/provider-connections）：每个用户各自走一遍 device flow，令牌存 user_provider_connections
   -- [用户裁定 2026-12-04：ruling 28] chatgpt 与 github_copilot 只走个人连接，调用只用调用者本人的令牌，不回退到他人或平台令牌
   per_user_oauth boolean NOT NULL DEFAULT false,
   CHECK (owner_user_id IS NULL OR owner_org IS NOT NULL),
   CHECK (NOT per_user_oauth OR (credential_kind = 'oauth_device' AND owner_user_id IS NULL AND allowed_provider IN ('github_copilot', 'chatgpt'))),
+  -- [用户裁定 2026-12-05：ruling 47] 部署级 oauth_device（平台保存 refresh token 并定时刷新）已移除，oauth_device 只作个人连接的模板
+  CHECK (credential_kind <> 'oauth_device' OR per_user_oauth),
   CHECK (credential_kind <> 'workload_identity' OR owner_org IS NULL)
 );
 CREATE UNIQUE INDEX credentials_owner_name ON credentials (owner_org, name) NULLS NOT DISTINCT;

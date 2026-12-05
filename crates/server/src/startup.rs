@@ -52,10 +52,10 @@ use litellm_app::integrations::{
     ContentRecorder, PayloadStore, PolicyEventControls, SnapshotPolicies,
 };
 use litellm_app::jobs::{
-    ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, DynJob,
-    IdempotencyCleanup, JobScheduler, KeyLifecycle, MODEL_INFO_PERIOD, ModelDiscovery,
-    ModelInfoCache, ModelInfoRefresh, OauthRefreshJob, PartitionMaintenance, PlatformRetention,
-    PlatformRetentionDays, PriceBackfill, ProbeServices, PtuAccrual, partitions_ahead,
+    ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, IdempotencyCleanup,
+    JobScheduler, KeyLifecycle, MODEL_INFO_PERIOD, ModelDiscovery, ModelInfoCache,
+    ModelInfoRefresh, PartitionMaintenance, PlatformRetention, PlatformRetentionDays,
+    PriceBackfill, ProbeServices, PtuAccrual, partitions_ahead,
 };
 use litellm_app::license::{GateCounters, LicenseHandle, RuntimeGate};
 use litellm_app::mcp::semantic_filter::{
@@ -88,7 +88,7 @@ use litellm_app::router::smart::adaptive::{AdaptiveAccumulator, AdaptiveFlusher,
 use litellm_app::router::smart::embeddings_job::RouterEmbeddingsJob;
 use litellm_app::sandbox::HarnessReaper;
 use litellm_app::secrets::kek::KekRewrapJob;
-use litellm_app::secrets::{CredentialService, OauthTokenVault, PlaintextCache, TeamSealer};
+use litellm_app::secrets::{CredentialService, PlaintextCache, TeamSealer};
 use litellm_app::session_summary::SessionSummaries;
 use litellm_app::uploads::BodyLimits;
 use litellm_app::{OsRandom, SystemClock, UlidGen};
@@ -101,13 +101,9 @@ use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_cache_memory::MemoryCache;
 use litellm_infra_catalog::embedded::{self, EMBEDDED_BETA_HEADERS, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
-use litellm_infra_cloud_auth::device_flow::{
-    COPILOT_TOKEN_URL, CopilotTokenExchange, OauthTokenExchange,
-};
-use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::k8s::K8sObserver;
 use litellm_infra_http::ws::HttpSocketDialer;
-use litellm_infra_http::{Egress, HttpClients, SystemResolver};
+use litellm_infra_http::{HttpClients, SystemResolver};
 use litellm_infra_integrations_finops::spend_export::SpendExportEncoders;
 use litellm_infra_postgres::adaptive::PgAdaptiveStore;
 use litellm_infra_postgres::admin_models::PgModelAdminRepo;
@@ -118,7 +114,7 @@ use litellm_infra_postgres::autorouter_baseline::PgAutorouterBaselineStore;
 use litellm_infra_postgres::beta_headers::PgBetaHeaderRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
-use litellm_infra_postgres::credentials::{PgCredentialRepo, PgOauthCredentialRepo};
+use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::durability::{self, Durability, DurabilityStatus};
 use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::error::PoolError;
@@ -165,7 +161,7 @@ use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_openai::OpenAiDeps;
 use litellm_infra_redis::{
     KeySpace, RedisClient, RedisEmbeddingIndex, RedisEventWake, RedisHealthStore, RedisLimiter,
-    RedisMode, RedisOauthTokens, RedisSessionSummaries, RedisStatus,
+    RedisMode, RedisSessionSummaries, RedisStatus,
 };
 use litellm_infra_redis::{RedisBudgetWindow, RedisPersonalTokens, RedisPriorityQueue};
 use litellm_infra_secrets::provenance::KeyRingSealer;
@@ -963,8 +959,6 @@ async fn start(
             health: Arc::clone(&health_store) as Arc<dyn HealthStore>,
             instance,
             ops: p8_core.ops(),
-            redis: redis.clone(),
-            keys: keys.clone(),
         },
     )?;
     for job in identity.jobs(&pools)? {
@@ -1802,8 +1796,6 @@ struct UpstreamJobs<'a> {
     health: Arc<dyn HealthStore>,
     instance: InstanceId,
     ops: Arc<dyn OpsAlertWriter>,
-    redis: RedisClient,
-    keys: KeySpace,
 }
 
 fn tokenizers(cfg: &BootstrapConfig) -> Result<Tokenizers, StartupError> {
@@ -3022,12 +3014,7 @@ fn scheduler(
         health,
         instance,
         ops: _,
-        redis,
-        keys,
     } = upstream;
-    if cfg.oauth.refresh {
-        jobs.register(oauth_refresh_job(boot, pools, &redis, &keys, keyring)?);
-    }
     jobs.register(Box::new(ProviderSpecReview {
         attestations: PgSpecAttestationRepo::new(pools),
         billing: billing.clone(),
@@ -3086,47 +3073,6 @@ fn billing_loops(
         stop.clone(),
     ));
     Some(guard)
-}
-
-/// The provider OAuth token refresh: leader-elected, the only user of refresh tokens.
-fn oauth_refresh_job(
-    boot: &Bootstrap,
-    pools: &PgPools,
-    redis: &RedisClient,
-    keys: &KeySpace,
-    keyring: Arc<KeyRing>,
-) -> Result<Box<dyn DynJob>, StartupError> {
-    let cfg = &boot.loaded.config;
-    let egress = TokenEgress::new(
-        boot.http.clone(),
-        cfg.http.global_url_policy(),
-        Egress::Direct,
-    );
-    let copilot_url = match &cfg.oauth.copilot_token_url {
-        Some(url) => url.clone(),
-        None => {
-            COPILOT_TOKEN_URL
-                .parse()
-                .map_err(fail(SCHEDULER, Exit::Config, "config_invalid"))?
-        }
-    };
-    let copilot = CopilotTokenExchange::new(egress.clone(), copilot_url).map_err(fail(
-        SCHEDULER,
-        Exit::Config,
-        "config_invalid",
-    ))?;
-    let vault = OauthTokenVault::new(
-        RedisOauthTokens::new(redis.clone(), keys.clone()),
-        Arc::clone(&keyring),
-    );
-    Ok(Box::new(OauthRefreshJob::new(
-        PgOauthCredentialRepo::new(pools),
-        OauthTokenExchange::new(egress, copilot),
-        vault,
-        keyring,
-        PgKekStore::new(pools),
-        SystemClock,
-    )))
 }
 
 /// The re-read of `providers.spec_dirs` and the attestations (a local loop of every instance, so

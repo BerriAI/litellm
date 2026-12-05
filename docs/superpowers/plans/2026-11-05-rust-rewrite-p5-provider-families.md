@@ -506,6 +506,8 @@
 
 ### Task 16: 凭证提供者三：`oauth_device`、令牌存放与"provider OAuth 令牌刷新"任务（§7.3.5，§8.16，两个提交 a、b，各自评审）
 
+**状态补记 [用户裁定 2026-12-05：ruling 47]**：部署级 `oauth_device` 路径（提交 b 的令牌存放与 `oauth_refresh` 作业）已移除，见设计 §7.3.5 同日回写与对照表对应行；device flow 只服务 ruling 28 的个人连接。
+
 **Files:**
 - Create: `crates/infra-cloud-auth/src/device_flow.rs`、`crates/app/src/jobs/oauth_refresh.rs`
 - Modify: `crates/app/src/jobs/mod.rs`（注册）、`crates/app/src/router/candidates.rs`（`owner_user_id` 候选过滤，代码核对：现无该过滤）、`config/litellm.example.toml`（`[oauth]`）、`crates/server/src/{config.rs, startup.rs}`（在 P4 Task 27 之后、Task 6 之后串行）
@@ -1300,6 +1302,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | §7.4.6 运行时追加 spec | `spec_dirs`、last-good、`unverified`、`attested` | 1、12，OD-8 |
 | §8.16 provider OAuth 令牌刷新 | 按令牌过期时间 | 16 |
 | §7.3.5 `workload_identity` 接入调用路径（final lanes 2026-12-05，审计 P5 14） | `server::providers::WorkloadIdentitySource` 注册于 `TokenSources`，凭证 provider 与 deployment provider 一致才服务，组织凭证或组织 deployment 失败关闭；`CloudIdentities::workload_identity` 共享身份与令牌缓存；用例 `infra_cloud_auth::workload_identity::*`（本地 CONNECT 代理到固定端点主机） | 14（收尾） |
+| §7.3.5、§8.16 部署级 `oauth_device` 移除（[用户裁定 2026-12-05：ruling 47]，审计 P5 16） | 删除 `OauthTokenVault`、`OauthRefreshJob`（`oauth_refresh`、`[oauth] refresh`）、`RedisOauthTokens`、`PgOauthCredentialRepo` 与端口；DDL 删 `reauth_required`、加 `CHECK (credential_kind <> 'oauth_device' OR per_user_oauth)`；`OauthDevicePayload` 去掉 `refresh_token`；个人连接（ruling 28）不变 | 16（移除） |
 | §8.16 上游模型信息刷新 | `remote_model_info`，300 秒，每实例；`check_extra_endpoints`（§7.3.3） | 11 |
 | §8.9 每实例循环最近成功时间（`LoopMetrics`，`litellm_background_loop_last_success_timestamp_seconds`）| `LoopName::ModelInfoRefresh` 先接入，E-P5T16-5 | 16 |
 | §7.3.5 令牌存放与 `owner_user_id` 候选过滤 | access token 在 Redis（DEK 加密，键含 `version`），调用路径只读，`credential_owner_allows` 四处共用，E-P5T16-1 至 E-P5T16-4 | 16 |
