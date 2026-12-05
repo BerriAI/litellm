@@ -118,6 +118,7 @@ from litellm.types.utils import (
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
 
+    from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.proxy.utils import InternalUsageCache as _InternalUsageCache
     from litellm.router import Router
     from litellm.rust_bridge._rust import (
@@ -844,7 +845,15 @@ class RequestRateLimiterStash:
     socket_agent_windows: tuple[RateLimitDescriptor, ...] = ()
     socket_turn_owner: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     native_state: "ParallelRequestLimiterState | None" = None
+    mcp_rpm_admission: tuple["Logging", tuple[RateLimitStatus, ...]] | None = None
     native_capacity_state: "ModelCapacityState | None" = None
+
+    def take_mcp_rpm_admission(self, logger: object) -> tuple[RateLimitStatus, ...]:
+        admission: Final = self.mcp_rpm_admission
+        if admission is None or admission[0] is not logger:
+            return ()
+        self.mcp_rpm_admission = None
+        return admission[1]
 
     def native_capacity(self, create: Callable[[], "ModelCapacityState"]) -> "ModelCapacityState":
         if self.native_capacity_state is None:

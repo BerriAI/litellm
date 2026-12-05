@@ -30,6 +30,7 @@ from litellm.integrations.custom_logger_v2.rust import (
     register_abort_error,
     verdict,
 )
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.litellm_core_utils.total_deadline import total_timeout_held
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
@@ -430,8 +431,10 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             and self.bridge.holds_parallel_slot(shared)
         ):
             stash.parallel_slot_reused_at = current_time(limiter)
+        mcp_logger: Final = data.get("litellm_logging_obj") if call_type == CallTypes.call_mcp_tool.value else None
         common: Final = {
             "call_id": _call_id(data),
+            "admitted_mcp_rpm": stash.take_mcp_rpm_admission(mcp_logger) if mcp_logger is not None else (),
             # A nested call without an id keeps the outer request's identity, which the native holds already.
             "identity": request_identity(data) or (None if shared is not None else uuid.uuid4().hex),
             "nested": shared is not None,
@@ -459,7 +462,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         stash.call_type = call_type
         stash.native_state = state
         try:
-            return await self._hosted(
+            outcome: Final = await self._hosted(
                 reads,
                 view,
                 ctx,
@@ -476,6 +479,23 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             self._stash_descriptors(stash, state, ceiling)
             stash.socket_turn_owner = _socket_turn_owner(_member(view, Field.limiter_request.value))
             mirror_rate_limit_response(self.bridge, state)
+        # The MCP envelope and its dispatch share a server-created logger. Independent calls may share a call ID.
+        if (
+            shared is None
+            and isinstance(mcp_logger, Logging)
+            and _call_id(data) is not None
+            and not isinstance(outcome, Abort)
+            and stash.rate_limit_response is not None
+        ):
+            stash.mcp_rpm_admission = (
+                mcp_logger,
+                tuple(
+                    status
+                    for status in stash.rate_limit_response["statuses"]
+                    if status["rate_limit_type"] == "requests"
+                ),
+            )
+        return outcome
 
     async def _hosted(
         self,
