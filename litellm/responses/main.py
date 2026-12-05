@@ -95,7 +95,13 @@ from litellm.responses.mcp.round_billing import (
     summed_cost_breakdown,
 )
 from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
-from litellm.responses.utils import ResponsesAPIRequestUtils, answered_by_the_chat_bridge
+from litellm.responses.utils import (
+    RefusedReasoningFields,
+    ResponsesAPIRequestUtils,
+    answered_by_the_chat_bridge,
+    native_reasoning,
+    raise_refused_reasoning_fields,
+)
 from litellm.types.integrations.custom_logger import CHAT_COMPLETION_AGENTIC_SURFACE
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -892,6 +898,38 @@ def _resolve_responses_api_provider_config(
     if provider_config is not None or not _deployment_passes_through_responses(model_info):
         return provider_config
     return OpenAILikeResponsesConfig()
+
+
+def _with_reasoning_the_backend_accepts(
+    params: ResponsesAPIOptionalRequestParams,
+    *,
+    model: str,
+    custom_llm_provider: str,
+    request_kwargs: Mapping[str, object],
+    api_base: str | None,
+    deployment_model_info: object,
+) -> ResponsesAPIOptionalRequestParams:
+    requested: Final = as_str_mapping(params["reasoning"]) if "reasoning" in params else None
+    if requested is None:
+        return params
+    model_info: Final = as_str_mapping(deployment_model_info)
+    checked: Final = native_reasoning(
+        requested,
+        model=model,
+        base_model=str_param(request_kwargs, "base_model") or str_param(model_info or {}, "base_model"),
+        custom_llm_provider=custom_llm_provider,
+        api_base=api_base,
+        deployment_model_info=model_info,
+        drop_params=drops_unsupported_params(request_kwargs.get("drop_params")),
+    )
+    if isinstance(checked, RefusedReasoningFields):
+        raise_refused_reasoning_fields(checked, model, custom_llm_provider, param="reasoning")
+    if checked is requested:
+        return params
+    without_reasoning: Final = {key: value for key, value in params.items() if key != "reasoning"}
+    return cast(  # cast-ok: the caller's own params, reasoning narrowed to a subset of its keys
+        ResponsesAPIOptionalRequestParams, {**without_reasoning, "reasoning": checked} if checked else without_reasoning
+    )
 
 
 _PROVIDERS_ADDRESSING_STORED_RESPONSES_BY_MODEL: Final = frozenset({litellm.LlmProviders.BEDROCK_MANTLE.value})
@@ -1971,10 +2009,21 @@ def responses(
                 or normalize_drop_params(request_kwargs.get("drop_params")) is True,
             ).value,
         )
+        requested_optional_params: Final = ResponsesAPIRequestUtils.get_requested_response_api_optional_param(
+            {k: v for k, v in {**local_vars, "reasoning": deployment_reasoning}.items() if k != "reasoning_effort"}
+        )
         response_api_optional_params: Final[ResponsesAPIOptionalRequestParams] = (
-            ResponsesAPIRequestUtils.get_requested_response_api_optional_param(
-                {k: v for k, v in {**local_vars, "reasoning": deployment_reasoning}.items() if k != "reasoning_effort"}
+            _with_reasoning_the_backend_accepts(
+                requested_optional_params,
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                request_kwargs=request_kwargs,
+                api_base=litellm_params.api_base,
+                deployment_model_info=deployment_model_info,
             )
+            if custom_llm_provider is not None
+            and not _bridges_to_chat_completions(responses_api_provider_config, use_chat_completions_api)
+            else requested_optional_params
         )
 
         _file_search_dispatch: Final = _responses_try_dispatch_emulated_file_search(

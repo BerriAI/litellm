@@ -4494,6 +4494,163 @@ def test_responses_bridge_forwards_a_null_reasoning_field_instead_of_rejecting_i
     assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low", "mode": None}
 
 
+@pytest.mark.parametrize(
+    ("backend", "ignored"),
+    [
+        ("perplexity", {"mode": "pro"}),
+        ("perplexity", {"context": "every_turn"}),
+        ("xai", {"mode": "standard", "context": "all_turns"}),
+        ("fireworks_ai", {"context": "all_turns"}),
+        ("github_copilot", {"mode": "pro"}),
+    ],
+)
+def test_native_responses_rejects_reasoning_fields_the_backend_ignores_without_drop_params(
+    backend: str,
+    ignored: dict[str, str],
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge(backend)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=rf"reasoning\.{next(reversed(ignored))}") as raised:
+        litellm.responses(model=model, input="hello", reasoning={"effort": "low", **ignored}, **kwargs)
+
+    assert raised.value.status_code == 400
+    assert route.called is False
+
+
+@pytest.mark.parametrize(
+    ("backend", "reasoning", "expected_reasoning"),
+    [
+        (
+            "perplexity",
+            {"effort": "low", "mode": "pro", "context": "all_turns"},
+            {"effort": "low", "context": "all_turns"},
+        ),
+        (
+            "perplexity",
+            {"effort": "low", "mode": "standard", "context": "every_turn"},
+            {"effort": "low", "mode": "standard"},
+        ),
+        ("xai", {"effort": "low", "mode": "pro", "context": "all_turns"}, {"effort": "low"}),
+        (
+            "fireworks_ai",
+            {"effort": "low", "mode": "standard", "context": "all_turns"},
+            {"effort": "low", "mode": "standard"},
+        ),
+        (
+            "github_copilot",
+            {"effort": "low", "mode": "pro", "context": "all_turns"},
+            {"effort": "low", "context": "all_turns"},
+        ),
+        ("azure", {"effort": "low", "mode": "pro", "context": "all_turns"}, {"effort": "low", "context": "all_turns"}),
+        (
+            "openrouter",
+            {"effort": "low", "mode": "pro", "max_tokens": 64, "exclude": True},
+            {"effort": "low", "max_tokens": 64, "exclude": True},
+        ),
+    ],
+)
+def test_native_responses_drops_only_the_reasoning_fields_the_backend_refuses_under_drop_params(
+    backend: str,
+    reasoning: dict[str, object],
+    expected_reasoning: dict[str, object],
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge(backend)
+
+    litellm.responses(
+        model=model, input="hello", reasoning={**reasoning, "summary": "auto"}, drop_params=True, **kwargs
+    )
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == {**expected_reasoning, "summary": "auto"}
+
+
+@pytest.mark.parametrize("backend", ["perplexity", "xai"])
+def test_native_responses_omits_reasoning_when_drop_params_leaves_nothing_to_send(
+    backend: str,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge(backend)
+
+    litellm.responses(model=model, input="hello", reasoning={"mode": "pro"}, drop_params=True, **kwargs)
+
+    assert "reasoning" not in json.loads(route.calls[0].request.content)
+
+
+@pytest.mark.parametrize(
+    ("backend", "reasoning"),
+    [
+        ("azure", {"effort": "low", "mode": "pro", "context": "all_turns"}),
+        ("openrouter", {"effort": "low", "mode": "pro", "max_tokens": 64}),
+        ("perplexity", {"effort": "low", "mode": "standard", "context": "all_turns"}),
+        ("github_copilot", {"effort": "low", "mode": "standard", "context": "all_turns"}),
+    ],
+)
+def test_native_responses_forwards_reasoning_unchanged_when_the_backend_answers_for_it_or_accepts_it(
+    backend: str,
+    reasoning: dict[str, object],
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge(backend)
+
+    litellm.responses(model=model, input="hello", reasoning=reasoning, **kwargs)
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == reasoning
+
+
+def test_native_responses_sends_the_rest_when_additional_drop_params_removes_the_refused_field(
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.responses(
+        model=model,
+        input="hello",
+        reasoning={"effort": "low", "mode": "pro"},
+        additional_drop_params=["reasoning.mode"],
+        **kwargs,
+    )
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low"}
+
+
+@pytest.mark.parametrize("extra_body_key", ["reasoning", "reasoning_effort"])
+def test_chat_extra_body_reasoning_is_rejected_when_the_backend_ignores_a_field_without_drop_params(
+    extra_body_key: str,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"\.mode") as raised:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hello"}],
+            extra_body={extra_body_key: {"effort": "low", "mode": "pro"}},
+            **kwargs,
+        )
+
+    assert raised.value.status_code == 400
+    assert route.called is False
+
+
+@pytest.mark.parametrize("extra_body_key", ["reasoning", "reasoning_effort"])
+def test_chat_extra_body_reasoning_drops_the_field_the_backend_ignores_under_drop_params(
+    extra_body_key: str,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        extra_body={extra_body_key: {"effort": "low", "mode": "pro", "context": "all_turns"}},
+        drop_params=True,
+        **kwargs,
+    )
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low", "context": "all_turns"}
+
+
 def test_chatgpt_bridge_keeps_a_reasoning_mode_its_catalog_row_declares_under_drop_params(
     non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
 ):
