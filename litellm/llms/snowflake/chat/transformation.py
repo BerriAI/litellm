@@ -31,7 +31,12 @@ from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamParser
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import normalize_cache_control_in_anthropic_payload
-from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallChunk, ChatCompletionToolMessage
+from litellm.types.llms.openai import (
+    AllMessageValues,
+    ChatCompletionToolCallChunk,
+    ChatCompletionToolMessage,
+    ChatCompletionUsageBlock,
+)
 from litellm.types.utils import (
     Choices,
     GenericStreamingChunk,
@@ -250,6 +255,8 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         ]
         if is_snowflake_claude_model(model):
             params.append("thinking")
+        else:
+            params.append("stream_options")
         return params
 
     def get_complete_url(
@@ -674,6 +681,26 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         )
 
 
+def _openai_chunk_usage(chunk: Mapping[str, object]) -> ChatCompletionUsageBlock | None:
+    usage: Final = as_str_mapping(chunk.get("usage"))
+    if usage is None:
+        return None
+    prompt_tokens: Final = usage.get("prompt_tokens")
+    completion_tokens: Final = usage.get("completion_tokens")
+    if not isinstance(prompt_tokens, int) or not isinstance(completion_tokens, int):
+        return None
+    total_tokens: Final = usage.get("total_tokens")
+    prompt_details: Final = as_str_mapping(usage.get("prompt_tokens_details"))
+    completion_details: Final = as_str_mapping(usage.get("completion_tokens_details"))
+    return ChatCompletionUsageBlock(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens if isinstance(total_tokens, int) else prompt_tokens + completion_tokens,
+        prompt_tokens_details=None if prompt_details is None else dict(prompt_details),
+        completion_tokens_details=None if completion_details is None else dict(completion_details),
+    )
+
+
 class SnowflakeStreamingHandler(BaseModelResponseIterator):
     """
     Parse streaming events from both Snowflake endpoints.
@@ -700,17 +727,17 @@ class SnowflakeStreamingHandler(BaseModelResponseIterator):
 
     def chunk_parser(self, chunk: dict[str, object]) -> GenericStreamingChunk | ModelResponseStream:
         if "choices" in chunk:
-            return self._parse_openai_chunk(chunk)
+            return self._parse_openai_chunk(chunk, _openai_chunk_usage(chunk))
         return self._anthropic_parser.chunk_parser(chunk)
 
-    def _parse_openai_chunk(self, chunk: dict) -> GenericStreamingChunk:
+    def _parse_openai_chunk(self, chunk: dict, usage: ChatCompletionUsageBlock | None) -> GenericStreamingChunk:
         choices: Final = chunk.get("choices", [])
         if not choices:
             return GenericStreamingChunk(
                 text="",
                 is_finished=False,
                 finish_reason="",
-                usage=None,
+                usage=usage,
                 index=0,
                 tool_use=None,
             )
@@ -739,7 +766,7 @@ class SnowflakeStreamingHandler(BaseModelResponseIterator):
             text=text,
             is_finished=finish_reason != "",
             finish_reason=finish_reason,
-            usage=None,
+            usage=usage,
             index=choice.get("index", 0),
             tool_use=tool_use,
         )
