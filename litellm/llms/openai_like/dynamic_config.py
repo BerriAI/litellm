@@ -3,11 +3,14 @@ Dynamic configuration class generator for JSON-based providers.
 """
 
 import json
+import re
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Coroutine, Mapping, Sequence
+from collections.abc import Collection, Coroutine, Iterator, Mapping, Sequence
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, overload
 
+import httpx
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
@@ -24,17 +27,26 @@ from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.openai_like.chat.transformation import OpenAILikeChatConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, ResponsesAPIOptionalRequestParams
+from litellm.types.utils import ModelResponse
 
 from .json_loader import AcceptedValue, SimpleProviderConfig
 
 if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
     from litellm.llms.openai_like.responses.transformation import OpenAILikeResponsesConfig
     from litellm.types.llms.openai import ChatCompletionToolParam
 
 _PAID_SEARCH_TOOLS: Final = frozenset({"web_search", "web_search_image", "image_search"})
+_LIST_VALUED_PARAMS: Final = frozenset({"modalities"})
+_WEB_SEARCH_TOOL: Final = MappingProxyType({"type": "web_search"})
+_SEARCH_FUNCTION_NAMES: Final = frozenset({"search", "web_search"})
 _PAYLOAD_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_ITEMS_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 _TOOL_USAGE_ADAPTER: Final[TypeAdapter[Mapping[str, int]]] = TypeAdapter(Mapping[str, int])
 _PARAM_NAMES_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
+_RESPONSE_REWRITING_FLAGS: Final = ("web_search_sources_as_annotations", "web_search_requests_from_tool_usage")
+_DECODED_BODY_STALE_HEADERS: Final = frozenset({"content-encoding", "content-length"})
 
 
 def web_search_requests_from_tool_usage(payload: object) -> int | None:
@@ -81,6 +93,86 @@ def _with_declared_reasoning_effort(
     return MappingProxyType({**params, "reasoning_effort": accepted})
 
 
+def _as_items(value: object) -> tuple[object, ...] | None:
+    try:
+        return _ITEMS_ADAPTER.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _is_accepted(param: str, value: object, accepted: tuple[AcceptedValue, ...]) -> bool:
+    if param not in _LIST_VALUED_PARAMS:
+        return value in accepted
+    items: Final = _as_items(value)
+    return items is not None and all(item in accepted for item in items)
+
+
+def _function_name(value: object) -> str | None:
+    holder: Final = _as_mapping(value)
+    function: Final = _as_mapping(holder.get("function")) if holder is not None else None
+    name: Final = function.get("name") if function is not None else None
+    return name if isinstance(name, str) else None
+
+
+def _with_web_search_options_as_tool(
+    params: Mapping[str, object], *, provider_slug: str, model: str, drop_params: bool
+) -> Mapping[str, object]:
+    if "web_search_options" not in params:
+        return params
+    tools: Final = _as_items(params.get("tools")) or ()
+    tool_choice: Final = params.get("tool_choice")
+    forced_function: Final = _function_name(tool_choice)
+    forces_search: Final = forced_function == "web_search" or (tool_choice == "required" and not tools)
+    function_names: Final = frozenset(_function_name(tool) for tool in tools)
+    conflicts: Final = not function_names.isdisjoint(_SEARCH_FUNCTION_NAMES) or (
+        not forces_search and (tool_choice == "required" or forced_function is not None)
+    )
+    rest: Final = {param: value for param, value in params.items() if param != "web_search_options"}
+    if conflicts and drop_params:
+        return MappingProxyType(rest)
+    if conflicts:
+        raise litellm.UnsupportedParamsError(
+            message=f"{provider_slug} cannot combine web_search_options with a forced tool_choice or a function named "
+            "search or web_search. To drop web_search_options from the call, set `litellm.drop_params = True`",
+            llm_provider=provider_slug,
+            model=model,
+        )
+    kept: Final = {param: value for param, value in rest.items() if not (forces_search and param == "tool_choice")}
+    return MappingProxyType({**kept, "tools": [*tools, dict(_WEB_SEARCH_TOOL)]})
+
+
+def _source_citations(content: str, source: object) -> Iterator[tuple[int, int, str, str]]:
+    fields: Final = _as_mapping(source) or {}
+    source_id: Final = fields.get("id")
+    url: Final = fields.get("url")
+    title: Final = fields.get("title")
+    if not isinstance(source_id, (int, str)) or not isinstance(url, str):
+        return
+    marker: Final = re.compile(rf"\[{re.escape(str(source_id))}\](?:\({re.escape(url)}\))?")
+    for match in marker.finditer(content):
+        yield match.start(), match.end(), url, title if isinstance(title, str) else ""
+
+
+def _with_source_annotations(choice: object) -> object:
+    fields: Final = _as_mapping(choice)
+    message: Final = _as_mapping(fields.get("message")) if fields is not None else None
+    if fields is None or message is None:
+        return choice
+    search: Final = _as_mapping(message.get("web_search"))
+    sources: Final = _as_items(search.get("sources")) if search is not None else None
+    content: Final = message.get("content")
+    if sources is None or not isinstance(content, str):
+        return choice
+    citations: Final = sorted(chain.from_iterable(_source_citations(content, source) for source in sources))
+    if not citations:
+        return choice
+    annotations: Final = [
+        {"type": "url_citation", "url_citation": {"start_index": start, "end_index": end, "url": url, "title": title}}
+        for start, end, url, title in citations
+    ]
+    return {**fields, "message": {**message, "annotations": annotations}}
+
+
 def _values_outside_accepted(
     params: Mapping[str, object], accepted_values: Mapping[str, tuple[AcceptedValue, ...]]
 ) -> Mapping[str, object]:
@@ -88,7 +180,7 @@ def _values_outside_accepted(
         {
             param: value
             for param, value in params.items()
-            if param in accepted_values and value not in accepted_values[param]
+            if param in accepted_values and not _is_accepted(param, value, accepted_values[param])
         }
     )
 
@@ -97,10 +189,14 @@ def _describe(params: Mapping[str, object]) -> str:
     return ", ".join(f"{param}={json.dumps(value)}" for param, value in params.items())
 
 
+def _describe_values(param: str, values: tuple[AcceptedValue, ...]) -> str:
+    if param in _LIST_VALUED_PARAMS:
+        return json.dumps(list(values))
+    return " or ".join(json.dumps(value) for value in values)
+
+
 def _describe_accepted(accepted_values: Mapping[str, tuple[AcceptedValue, ...]]) -> str:
-    return ", ".join(
-        f"{param}={' or '.join(json.dumps(value) for value in values)}" for param, values in accepted_values.items()
-    )
+    return ", ".join(f"{param}={_describe_values(param, values)}" for param, values in accepted_values.items())
 
 
 def _as_mapping(value: object) -> Mapping[str, object] | None:
@@ -202,6 +298,28 @@ class MapsAllowedResponsesParams(ABC):
         return params
 
 
+def _with_json_body(response: httpx.Response, body: Mapping[str, object]) -> httpx.Response:
+    return httpx.Response(
+        status_code=response.status_code,
+        headers=[
+            (name, value)
+            for name, value in response.headers.multi_items()
+            if name.lower() not in _DECODED_BODY_STALE_HEADERS
+        ],
+        json=body,
+        request=response.request,
+    )
+
+
+def _with_model_api_path(api_base: str, api_path: str | None) -> str:
+    if api_path is None:
+        return api_base
+    base: Final = api_base.rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base.removesuffix("/chat/completions")
+    return ensure_api_route(api_base, api_path)
+
+
 def create_config_class(provider: SimpleProviderConfig):
     """Generate config class dynamically from JSON configuration"""
 
@@ -295,7 +413,7 @@ def create_config_class(provider: SimpleProviderConfig):
                 or provider.default_base_url(model)
             )
             resolved_key: Final = api_key or provider.api_key_from(get_secret_str)
-            return resolved_base, resolved_key
+            return _with_model_api_path(resolved_base, provider.api_path_for(model)), resolved_key
 
         def get_complete_url(
             self,
@@ -307,7 +425,10 @@ def create_config_class(provider: SimpleProviderConfig):
             stream: bool | None = None,
         ) -> str:
             """Build complete URL for the API endpoint"""
-            return ensure_api_route(api_base or provider.default_base_url(model), "chat/completions")
+            base: Final = api_base or _with_model_api_path(
+                provider.default_base_url(model), provider.api_path_for(model)
+            )
+            return ensure_api_route(base, "chat/completions")
 
         def get_supported_openai_params(self, model: str) -> list[str]:
             """Get supported OpenAI params, excluding tool-related params for models
@@ -389,8 +510,19 @@ def create_config_class(provider: SimpleProviderConfig):
                 allowed_openai_params=allowed_openai_params,
             )
 
+            mapped_params: Final = (
+                _with_web_search_options_as_tool(
+                    accepted_params,
+                    provider_slug=provider.slug,
+                    model=model,
+                    drop_params=drop_params or litellm.drop_params is True,
+                )
+                if provider.special_handling_for(model).get("web_search_options_as_tool")
+                else accepted_params
+            )
+
             # Apply supported params
-            for param, value in accepted_params.items():
+            for param, value in mapped_params.items():
                 # Check parameter mappings first
                 if param in provider.param_mappings:
                     optional_params[provider.param_mappings[param]] = value
@@ -426,18 +558,62 @@ def create_config_class(provider: SimpleProviderConfig):
         ) -> dict[str, object]:  # mutable-ok: BaseConfig signature
             """
             Carry the provider's usage.tool_usage search count as usage.server_tool_use.web_search_requests,
-            the field the built-in tool cost path bills per call.
+            the field the built-in tool cost path bills per call, and turn each web search source cited in the
+            answer into a url_citation annotation.
             """
             repaired: Final = _PAYLOAD_ADAPTER.validate_python(
                 super().transform_parsed_response_dict(parsed_response)  # pyright: ignore[reportUnknownMemberType]  # base_class is picked at runtime
             )
+            choices: Final = _as_items(repaired.get("choices"))
+            annotated: Final = (
+                {**repaired, "choices": [_with_source_annotations(choice) for choice in choices]}
+                if choices is not None and provider.special_handling.get("web_search_sources_as_annotations")
+                else repaired
+            )
             if not provider.special_handling.get("web_search_requests_from_tool_usage"):
-                return {**repaired}
-            web_search_requests: Final = web_search_requests_from_tool_usage(repaired)
+                return {**annotated}
+            web_search_requests: Final = web_search_requests_from_tool_usage(annotated)
             if web_search_requests is None:
-                return {**repaired}
-            usage: Final = _PAYLOAD_ADAPTER.validate_python(repaired["usage"])
-            return {**repaired, "usage": {**usage, "server_tool_use": {"web_search_requests": web_search_requests}}}
+                return {**annotated}
+            usage: Final = _PAYLOAD_ADAPTER.validate_python(annotated["usage"])
+            return {**annotated, "usage": {**usage, "server_tool_use": {"web_search_requests": web_search_requests}}}
+
+        def _with_parsed_response_rewrites(self, raw_response: httpx.Response) -> httpx.Response:
+            if not any(provider.special_handling.get(flag) for flag in _RESPONSE_REWRITING_FLAGS):
+                return raw_response
+            try:
+                parsed: Final = _PAYLOAD_ADAPTER.validate_python(raw_response.json())
+            except ValueError:
+                return raw_response
+            return _with_json_body(raw_response, self.transform_parsed_response_dict(dict(parsed)))
+
+        def transform_response(
+            self,
+            model: str,
+            raw_response: httpx.Response,
+            model_response: ModelResponse,
+            logging_obj: "LiteLLMLoggingObj",
+            request_data: dict[str, object],  # mutable-ok: BaseConfig signature
+            messages: list[AllMessageValues],  # mutable-ok: BaseConfig signature
+            optional_params: dict[str, object],  # mutable-ok: BaseConfig signature
+            litellm_params: dict[str, object],  # mutable-ok: BaseConfig signature
+            encoding: "Tokenizer | None",
+            api_key: str | None = None,
+            json_mode: bool | None = None,
+        ) -> ModelResponse:
+            return super().transform_response(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # base_class is picked at runtime
+                model=model,
+                raw_response=self._with_parsed_response_rewrites(raw_response),
+                model_response=model_response,
+                logging_obj=logging_obj,
+                request_data=request_data,
+                messages=messages,
+                optional_params=optional_params,
+                litellm_params=litellm_params,
+                encoding=encoding,
+                api_key=api_key,
+                json_mode=json_mode,
+            )
 
         @property
         def custom_llm_provider(self) -> str | None:
