@@ -1069,10 +1069,21 @@ def _cache_hit(value: object) -> bool | None:
     return None if value is None else value is True
 
 
+def _utc_call_start(start_time: object) -> datetime.datetime | None:
+    return start_time.astimezone(datetime.timezone.utc) if isinstance(start_time, datetime.datetime) else None
+
+
 def billed_at_call_start(start_time: object) -> AbstractContextManager[None]:
-    return call_started_at(
-        start_time.astimezone(datetime.timezone.utc) if isinstance(start_time, datetime.datetime) else None
-    )
+    return call_started_at(_utc_call_start(start_time))
+
+
+def with_priced_start(breakdown: CostBreakdown | None, priced_start_time: object, cost: float) -> CostBreakdown | None:
+    start: Final = _utc_call_start(priced_start_time)
+    if start is None or (breakdown is not None and "priced_start" in breakdown):
+        return breakdown
+    if not breakdown and cost == 0:
+        return breakdown
+    return (breakdown or CostBreakdown()) | CostBreakdown(priced_start=start.isoformat())
 
 
 _SESSION_CALL_TYPES: Final = frozenset((CallTypes.arealtime.value, CallTypes.aresponses_websocket.value))
@@ -9530,17 +9541,23 @@ def get_standard_logging_object_payload(
         ):
             model_name = response_model_name
 
-        request_cost_breakdown: Final = (
-            finalized_cost.logging_breakdown()
-            if finalized_cost is not None
-            else cost_breakdown_with_guardrail(
-                (
-                    _cached_cost_breakdown(uncached_price.cost_breakdown, logging_obj.failed_attempts_billed_on_success)
-                    if uncached_price is not None
-                    else logging_obj.cost_breakdown
-                ),
-                guardrail_cost,
-            )
+        request_cost_breakdown: Final = with_priced_start(
+            (
+                finalized_cost.logging_breakdown()
+                if finalized_cost is not None
+                else cost_breakdown_with_guardrail(
+                    (
+                        _cached_cost_breakdown(
+                            uncached_price.cost_breakdown, logging_obj.failed_attempts_billed_on_success
+                        )
+                        if uncached_price is not None
+                        else logging_obj.cost_breakdown
+                    ),
+                    guardrail_cost,
+                )
+            ),
+            logging_obj.priced_start_time,
+            response_cost,
         )
         captured_baseline: Final = logging_obj.baseline_observation
         autorouter_savings: Final = (

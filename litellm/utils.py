@@ -29,6 +29,7 @@ import textwrap
 import threading
 import time
 import traceback
+import zoneinfo
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -40,7 +41,6 @@ from io import StringIO
 from os.path import abspath, dirname, join
 from pathlib import PurePath
 from types import MappingProxyType
-from zoneinfo import available_timezones
 
 import dotenv
 import httpx
@@ -4761,17 +4761,26 @@ def _off_peak_hours_shape(hours: object) -> Literal["single", "multiple"]:
     return "single" if isinstance(hours, str) else "multiple"
 
 
+_UNICODE_WHITE_SPACE: Final = (
+    "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+
+
 def _reads_as_weekday(day: int | str) -> bool:
-    return 1 <= day <= 7 if isinstance(day, int) else day.strip().lower() in _OFF_PEAK_DAY_NAMES
+    return 1 <= day <= 7 if isinstance(day, int) else day.strip(_UNICODE_WHITE_SPACE).lower() in _OFF_PEAK_DAY_NAMES
 
 
 @lru_cache(maxsize=1)
 def _timezone_names() -> frozenset[str]:
-    return frozenset(name.lower() for name in available_timezones())
+    posixrules: Final = (
+        ("posixrules",) if any(os.path.isfile(os.path.join(root, "posixrules")) for root in zoneinfo.TZPATH) else ()
+    )
+    return frozenset(name.lower() for name in (*zoneinfo.available_timezones(), *posixrules))
 
 
 def _reads_as_timezone(name: str) -> bool:
-    zone: Final = name.strip()
+    zone: Final = name.strip(_UNICODE_WHITE_SPACE)
     return not zone or (zone.isascii() and zone.lower() in _timezone_names())
 
 

@@ -391,6 +391,7 @@ class PassThroughEndpointLogging:
         cache_hit: bool,
         kwargs: Mapping[str, object],
     ) -> None:
+        logging_obj.set_priced_start(None)
         _ = self._agents_turn_biller.schedule(
             turn_start,
             DeferredAgentsRow(

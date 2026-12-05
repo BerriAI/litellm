@@ -31,7 +31,7 @@ import respx
 from jsonschema import Draft7Validator, validate
 
 import litellm
-from litellm._internal_context import is_internal_call
+from litellm._internal_context import is_internal_call, pinned_billing_time
 from litellm._logging import (
     CorrelationContextFilter,
     JsonFormatter,
@@ -9505,6 +9505,75 @@ def test_register_model_warns_about_an_off_peak_block_it_cannot_read(
         re.findall(r"pricing ignores them: (.*?)\.(?: An unknown|$)", warning) == [named_field] for warning in warnings
     )
     assert all(("unknown priced_at" in warning) == (named_field == "priced_at") for warning in warnings)
+
+
+_SATURDAY_IN_UTC_FRIDAY_IN_NEW_YORK: Final = datetime(2026, 12, 5, 2, 0, tzinfo=timezone.utc)
+_PEAK_INPUT_RATE: Final = 1e-06
+_OFF_PEAK_INPUT_RATE: Final = 1e-07
+
+
+@pytest.mark.parametrize(
+    ("weekday_timezone", "weekday", "rate_when_pricing_ignores_it"),
+    (
+        ("America/New_York\x1c", "sat", _OFF_PEAK_INPUT_RATE),
+        ("\x1fAmerica/New_York", "sat", _OFF_PEAK_INPUT_RATE),
+        ("America/New_York\u3000", "sat", _OFF_PEAK_INPUT_RATE),
+        ("posixrules", "sat", _OFF_PEAK_INPUT_RATE),
+        (None, "sat\x1f", _PEAK_INPUT_RATE),
+        (None, "\x1csat", _PEAK_INPUT_RATE),
+        (None, "sat\u3000", _PEAK_INPUT_RATE),
+    ),
+    ids=(
+        "timezone_ending_in_a_file_separator",
+        "timezone_starting_with_a_unit_separator",
+        "timezone_ending_in_an_ideographic_space",
+        "posixrules",
+        "weekday_ending_in_a_unit_separator",
+        "weekday_starting_with_a_file_separator",
+        "weekday_ending_in_an_ideographic_space",
+    ),
+)
+def test_register_model_warns_about_an_off_peak_weekday_or_timezone_exactly_when_pricing_ignores_it(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    weekday_timezone: str | None,
+    weekday: str,
+    rate_when_pricing_ignores_it: float,
+) -> None:
+    key: Final = "off-peak-weekday-agreement-test"
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            litellm.register_model(
+                {
+                    key: {
+                        "litellm_provider": "openai",
+                        "mode": "chat",
+                        "input_cost_per_token": _PEAK_INPUT_RATE,
+                        "output_cost_per_token": 2e-06,
+                        "cache_read_input_token_cost": 1e-08,
+                        "off_peak_pricing": {
+                            "windows": [{"hours_utc": "00:00-00:00", "weekdays": [weekday]}],
+                            "input_cost_per_token": _OFF_PEAK_INPUT_RATE,
+                            **({} if weekday_timezone is None else {"weekday_timezone": weekday_timezone}),
+                        },
+                    }
+                },
+                persist_across_reloads=False,
+            )
+        with pinned_billing_time(_SATURDAY_IN_UTC_FRIDAY_IN_NEW_YORK):
+            cost: Final = litellm.completion_cost(
+                completion_response=ModelResponse(
+                    model=key, usage=Usage(prompt_tokens=1000, completion_tokens=0, total_tokens=1000)
+                ),
+                model=key,
+                custom_llm_provider="openai",
+            )
+    finally:
+        publish(litellm.model_cost)
+
+    warned: Final = any("off_peak_pricing" in record.getMessage() for record in caplog.records)
+    assert warned is (cost == pytest.approx(1000 * rate_when_pricing_ignores_it))
 
 
 @pytest.mark.parametrize(
