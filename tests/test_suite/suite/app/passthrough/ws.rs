@@ -77,6 +77,9 @@ struct WsState {
     ready: AtomicUsize,
     closed: AtomicBool,
     live: Mutex<Option<mpsc::UnboundedSender<Command>>>,
+    /// The senders of the earlier connections: a later connection takes `live` without closing
+    /// them, so each stays open until its peer closes it.
+    earlier: Mutex<Vec<mpsc::UnboundedSender<Command>>>,
     redirect: Mutex<Option<String>>,
 }
 
@@ -137,7 +140,18 @@ async fn serve_one(state: Arc<WsState>, stream: TcpStream) {
         return;
     };
     let (commands, mut inbox) = mpsc::unbounded_channel();
-    *state.live.lock().unwrap_or_else(PoisonError::into_inner) = Some(commands);
+    let replaced = state
+        .live
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .replace(commands);
+    if let Some(replaced) = replaced {
+        state
+            .earlier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(replaced);
+    }
     state.ready.fetch_add(1, Ordering::SeqCst);
     loop {
         tokio::select! {

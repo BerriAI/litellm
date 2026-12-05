@@ -251,7 +251,7 @@ async fn lifecycle_events(pool: &PgPool, key: ApiKeyId, event: &str) -> i64 {
 
 /// Key use cases over their own pools (`admin` connections), optionally with sessions that give
 /// up a lock wait after 300 ms.
-async fn own_pools(fx: &Fx, admin: u32, lock_timeout: bool) -> PgPools {
+pub(super) async fn own_pools(fx: &Fx, admin: u32, lock_timeout: bool) -> PgPools {
     let url = fx.h.db.url();
     let sep = if url.contains('?') { '&' } else { '?' };
     let url = if lock_timeout {

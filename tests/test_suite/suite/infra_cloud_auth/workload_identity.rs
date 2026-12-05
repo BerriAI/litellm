@@ -201,7 +201,7 @@ impl FederationEndpoint {
 }
 
 fn identity_file(name: &str) -> std::path::PathBuf {
-    let dir = std::path::absolute("dist/test_workload_identity_federation").unwrap();
+    let dir = litellm_test_suite::workspace_root().join("dist/test_workload_identity_federation");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(name);
     std::fs::write(&path, format!("{JWT}\n")).unwrap();
