@@ -1176,7 +1176,6 @@ def test_post_call_generic_guardrail_inputs_unchanged(gateway: Gateway, tmp_path
                 "request_headers": {
                     "accept": "*/*",
                     "accept-encoding": "<accept-encoding>",
-                    "connection": "keep-alive",
                     "content-length": "<length>",
                     "content-type": "application/json",
                     "host": "<host>",

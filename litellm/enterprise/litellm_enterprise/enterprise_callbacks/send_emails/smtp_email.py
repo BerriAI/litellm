@@ -46,3 +46,16 @@ class SMTPEmailLogger(BaseEmailLogger):
                 )
             )
         return
+
+    async def send_email_and_confirm(
+        self,
+        from_email: str,
+        to_email: List[str],
+        subject: str,
+        html_body: str,
+    ) -> None:
+        from litellm.proxy.utils import send_email as send_smtp_email
+
+        for receiver_email in to_email:
+            if not await send_smtp_email(receiver_email=receiver_email, subject=subject, html=html_body):
+                raise ValueError("The SMTP server did not accept the email, see the proxy logs")

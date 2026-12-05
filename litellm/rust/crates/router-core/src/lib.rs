@@ -86,6 +86,7 @@
 //! - [`reach`]: the groups a name can be served by and the host steps each one asks for.
 //! - [`eligibility`]: the endpoints a deployment refuses to serve.
 //! - [`precall`]: the `enable_pre_call_checks` filter.
+//! - [`pre_call_checks`]: the `optional_pre_call_checks` the config has the core run itself.
 //! - [`model_info`]: model info merged from the cost map, asked of the host at query time.
 //! - [`host`]: the `RouterHost` and `RegistryHost` boundaries.
 
@@ -106,6 +107,7 @@ pub mod lookup;
 pub mod mock;
 pub mod model_info;
 pub mod outcome;
+pub mod pre_call_checks;
 pub mod precall;
 pub mod prerouting;
 pub mod ptu;
@@ -133,20 +135,26 @@ use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
 pub use crate::{
-    cache::{HealthState, InMemoryRouterCache, Outcomes, RouterCache, UsageCounts, UsageWindow},
+    cache::{
+        HealthState, InMemoryRouterCache, LimitCounter, LimitKind, Outcomes, RouterCache,
+        UsageCounts, UsageWindow,
+    },
     call::RouterResponse,
     config::{Op, RouterConfig, RouterDynamicConfig},
-    error::{AttemptError, ConfigError, Error, FailureKind, RaisedAt},
+    error::{AttemptError, ConfigError, Error, FailureKind, RaisedAt, RaisedBy, Refused},
     health::{Clock, Health, Outcome, SystemClock},
     host::{
-        Attempt, AttemptFailure, Blocked, BuildAsk, BuildPath, Built, CallError, CallbackFiltered,
-        Provided, Raised, RegistryHost, RetryCause, RouterEvent, RouterHost, RouterRequest,
-        RoutingContext, SecretAt, SecretRef, SelectStage, Served,
+        Attempt, AttemptFailure, Blocked, BuildPath, Built, CallError, CallbackFiltered,
+        DeploymentBuildCall, Provided, Raised, RegistryHost, RetryCause, RouterEvent, RouterHost,
+        RouterRequest, RoutingContext, SecretAt, SecretRef, SelectStage, Served,
     },
     outcome::{OutcomeCallbacks, OutcomeWrite},
     prerouting::{PreRoute, PreRouted},
     reach::{HostStep, Reached},
-    registry::{ChangeSet, Deployment, DeploymentSpec, Registry, RegistryVersion},
+    registry::{
+        ChangeSet, Deployment, DeploymentSpec, Registry, RegistryVersion, ServedModel,
+        parse_model_name,
+    },
     select::{Randomness, SeededRandomness, ThreadRandomness},
     settings::Settings,
 };
@@ -169,7 +177,7 @@ impl RouterStateSnapshot {
         request: &RouterRequest,
         name: &str,
     ) -> Result<(), Error> {
-        if strategy::request_override(request.routing_strategy.as_deref()).is_some() {
+        if strategy::request_override(request.routing_strategy.as_ref()).is_some() {
             return Ok(());
         }
         match self.registry.missing_member_group(name) {
@@ -207,13 +215,13 @@ impl<'a, H: RouterHost> Call<'a, H> {
         }
     }
 
-    pub(crate) fn health(&self) -> Health<&'a H::Cache> {
+    pub(crate) fn health(&self) -> Health<'a, H::Cache> {
         Health::new(self.host.cache(), self.core.clock.clone())
     }
 
     /// The error a failed attempt stands for, naming the slot its host error is kept in with the
     /// deployment the attempt ran on.
-    pub(crate) fn failed(
+    pub(crate) fn record_attempt_failure(
         &self,
         failure: AttemptFailure<H::Failure>,
         deployment_id: Option<&str>,
@@ -225,7 +233,7 @@ impl<'a, H: RouterHost> Call<'a, H> {
                 own,
                 Error::Attempt {
                     failure: facts,
-                    raised_at: Some(slot),
+                    raised_by: RaisedBy::Host(slot),
                 },
             ),
             AttemptFailure::Refused(own) => (own, Error::Refused(slot)),
@@ -238,10 +246,13 @@ impl<'a, H: RouterHost> Call<'a, H> {
     }
 
     /// The error the call ends on, with the host error behind it when an attempt raised it.
-    pub(crate) fn ended(&self, error: Error) -> Box<CallError<H::Failure>> {
+    pub(crate) fn take_call_error(&self, error: Error) -> Box<CallError<H::Failure>> {
         let slot = match &error {
-            Error::Attempt { raised_at, .. } => *raised_at,
-            Error::Refused(slot) => Some(*slot),
+            Error::Attempt {
+                raised_by: RaisedBy::Host(slot),
+                ..
+            }
+            | Error::Refused(slot) => Some(*slot),
             _ => None,
         };
         let raised =
@@ -296,6 +307,82 @@ pub struct SuccessReport {
     pub usage_model: Option<String>,
     /// See [`FailureReport::callbacks`].
     pub callbacks: OutcomeCallbacks,
+}
+
+impl Core {
+    /// A failure reported against `id`: counted, then cooled down by the rules. Returns the
+    /// cooldown applied, if any.
+    pub(crate) async fn reported_failure<C: RouterCache>(
+        &self,
+        snapshot: &RouterStateSnapshot,
+        cache: &C,
+        id: &str,
+        failure: &AttemptError,
+        report: &FailureReport,
+    ) -> Result<Option<std::time::Duration>, Error> {
+        let health = Health::new(cache, self.clock.clone());
+        if !report.uncounted && !failure.outside_deployment {
+            health.count_failure(id).await?;
+        }
+        let Some(deployment) = snapshot.registry.deployment(id) else {
+            return Ok(None);
+        };
+        if report.counts_request {
+            health
+                .count_failed_request(&deployment, report.usage_model.as_deref())
+                .await?;
+        }
+        if failure.outside_deployment {
+            return Ok(None);
+        }
+        // An empty status is no cooldown (`_is_cooldown_required`), unless the deployment's
+        // own policy names the error.
+        if report.count_only
+            && crate::health::deployment_allowed_fails(
+                deployment.model_info.allowed_fails_policy.as_ref(),
+                failure,
+            )
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let cooldown = if report.deployment_cooldown {
+            report
+                .cooldown_time
+                .filter(|seconds| *seconds >= 0.0)
+                .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
+                .or(failure.retry_after)
+                .unwrap_or(snapshot.settings.cooldown_time)
+        } else {
+            snapshot.settings.cooldown_time
+        };
+        let has_fallback_group = snapshot
+            .settings
+            .dynamic
+            .fallback_targets(&[report
+                .requested_group
+                .as_deref()
+                .unwrap_or(&deployment.model_name)])
+            .is_some();
+        let shape = GroupShape::of_failure(report.batch_api, has_fallback_group, |batch_call| {
+            snapshot
+                .registry
+                .group(&deployment.model_name)
+                .is_some_and(|group| deployment.peers_in(&group, batch_call) == 1)
+                && !report.requested_group.as_deref().is_some_and(|group| {
+                    routing_group_has_alternatives(
+                        &snapshot.registry,
+                        group,
+                        &deployment,
+                        batch_call,
+                    )
+                })
+                && !team_model_has_alternatives(&snapshot.registry, &deployment, batch_call)
+        });
+        health
+            .cool_down_after(&snapshot.settings, &deployment, shape, failure, cooldown)
+            .await
+    }
 }
 
 /// Builds a [`Router`], with test seams.
@@ -385,7 +472,7 @@ impl Router {
         let call = Call::new(&self.core, host);
         call.call(op, Arc::new(request))
             .await
-            .map_err(|error| call.ended(error))
+            .map_err(|error| call.take_call_error(error))
     }
 
     /// Resolve, filter and pick a deployment without calling it.
@@ -418,7 +505,7 @@ impl Router {
         };
         snapshot.missing_routing_group(request, &name)?;
         let candidates = call
-            .candidates(&snapshot, op, request, &name, &SelectInputs::default())
+            .select_candidates(&snapshot, op, request, &name, &SelectInputs::default())
             .await?;
         // An empty candidate list names what the request could route to before the cooldown filter.
         if candidates.healthy.is_empty() && !candidates.kind.is_single() {
@@ -438,7 +525,7 @@ impl Router {
         self.live()?;
         let snapshot = self.core.snapshot.load_full();
         let candidates = Call::new(&self.core, host)
-            .candidates(
+            .select_candidates(
                 &snapshot,
                 op,
                 request,
@@ -462,7 +549,7 @@ impl Router {
     }
 
     /// The routing state `cache` holds, read and written by this router's clock.
-    pub fn health<'a, C: RouterCache>(&self, cache: &'a C) -> Health<&'a C> {
+    pub fn health<'a, C: RouterCache>(&self, cache: &'a C) -> Health<'a, C> {
         Health::new(cache, self.core.clock.clone())
     }
 
@@ -524,6 +611,18 @@ impl Router {
         let Some(deployment) = snapshot.registry.deployment(id) else {
             return Ok(None);
         };
+        self.core
+            .config
+            .pre_call_checks
+            .settle(
+                cache,
+                pre_call_checks::Settled::LoggedUsage {
+                    deployment: &deployment,
+                    total_tokens: total_tokens as u64,
+                },
+                self.core.clock.now(),
+            )
+            .await;
         let health = self.health(cache);
         health.count_success(id).await?;
         if !report
@@ -571,80 +670,14 @@ impl Router {
             .callbacks
             .record(
                 OutcomeWrite::Failure,
-                self.reported_failure(cache, id, failure, &report),
+                self.core.reported_failure(
+                    &self.core.snapshot.load_full(),
+                    cache,
+                    id,
+                    failure,
+                    &report,
+                ),
             )
-            .await
-    }
-
-    async fn reported_failure<C: RouterCache>(
-        &self,
-        cache: &C,
-        id: &str,
-        failure: &AttemptError,
-        report: &FailureReport,
-    ) -> Result<Option<std::time::Duration>, Error> {
-        let health = self.health(cache);
-        if !report.uncounted && !failure.outside_deployment {
-            health.count_failure(id).await?;
-        }
-        let snapshot = self.core.snapshot.load_full();
-        let Some(deployment) = snapshot.registry.deployment(id) else {
-            return Ok(None);
-        };
-        if report.counts_request {
-            health
-                .count_failed_request(&deployment, report.usage_model.as_deref())
-                .await?;
-        }
-        if failure.outside_deployment {
-            return Ok(None);
-        }
-        // An empty status is no cooldown (`_is_cooldown_required`), unless the deployment's
-        // own policy names the error.
-        if report.count_only
-            && crate::health::deployment_allowed_fails(
-                deployment.model_info.allowed_fails_policy.as_ref(),
-                failure,
-            )
-            .is_none()
-        {
-            return Ok(None);
-        }
-        let cooldown = if report.deployment_cooldown {
-            report
-                .cooldown_time
-                .filter(|seconds| *seconds >= 0.0)
-                .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
-                .or(failure.retry_after)
-                .unwrap_or(snapshot.settings.cooldown_time)
-        } else {
-            snapshot.settings.cooldown_time
-        };
-        let has_fallback_group = snapshot
-            .settings
-            .dynamic
-            .fallback_targets(&[report
-                .requested_group
-                .as_deref()
-                .unwrap_or(&deployment.model_name)])
-            .is_some();
-        let shape = GroupShape::of_failure(report.batch_api, has_fallback_group, |batch_call| {
-            snapshot
-                .registry
-                .group(&deployment.model_name)
-                .is_some_and(|group| deployment.peers_in(&group, batch_call) == 1)
-                && !report.requested_group.as_deref().is_some_and(|group| {
-                    routing_group_has_alternatives(
-                        &snapshot.registry,
-                        group,
-                        &deployment,
-                        batch_call,
-                    )
-                })
-                && !team_model_has_alternatives(&snapshot.registry, &deployment, batch_call)
-        });
-        health
-            .cool_down_after(&snapshot.settings, &deployment, shape, failure, cooldown)
             .await
     }
 
@@ -746,7 +779,7 @@ impl Router {
         let replace = install == build::Install::Replace;
         let base = self.core.snapshot.load_full().registry.clone();
         let mut working = if replace {
-            base.emptied()
+            base.to_empty()
         } else {
             Registry::clone(&base)
         };

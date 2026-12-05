@@ -40,8 +40,7 @@ def test_response_api_handler_merges_metadata_and_service_tier_without_error():
             model="test",
             input="hi",
             responses_api_request={},
-            metadata={"trace": "abc"},
-            service_tier="auto",
+            request_kwargs={"metadata": {"trace": "abc"}, "service_tier": "auto"},
         )
         assert mock_completion.call_count == 1
         assert mock_completion.call_args.kwargs["metadata"] == {"trace": "abc"}
@@ -78,7 +77,7 @@ async def test_async_response_api_handler_merges_trace_id_without_error():
                 litellm_completion_request={"model": "test"},
                 request_input="hi",
                 responses_api_request={"previous_response_id": "123"},
-                litellm_trace_id="original-trace",
+                request_kwargs={"litellm_trace_id": "original-trace"},
             )
 
             assert mock_acompletion.call_count == 1
@@ -1664,7 +1663,7 @@ async def test_previous_response_id_keeps_the_tools_an_earlier_codex_tool_search
         [("tool_use", "toolu_standup")],
         [("tool_result", "toolu_standup"), ("text", None)],
     ]
-    assert prisma_client.db.queries == 1
+    assert prisma_client.db.queries == 2
 
 
 _WEATHER_TOOL: Final = {

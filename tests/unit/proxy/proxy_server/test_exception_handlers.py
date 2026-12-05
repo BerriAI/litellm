@@ -142,10 +142,15 @@ async def test_failed_endpoint_releases_request_body_without_cyclic_gc(
 
 
 def _make_request(parent_otel_span=None, path="/chat/completions", headers=()):
-    return Request({
-        "type": "http", "method": "POST", "path": path, "headers": list(headers),
-        "state": {"parent_otel_span": parent_otel_span},
-    })
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "headers": list(headers),
+            "state": {"parent_otel_span": parent_otel_span},
+        }
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -345,9 +350,7 @@ async def test_openai_exception_handler_maps_messages_failures_to_anthropic_erro
 async def test_openai_exception_handler_keeps_the_status_of_a_budget_failure_on_messages() -> None:
     exc: Final = ProxyException(message="Budget exceeded", type="budget_exceeded", param=None, code=422)
 
-    response: Final = await openai_exception_handler(
-        request=_make_request(path="/v1/messages/count_tokens"), exc=exc
-    )
+    response: Final = await openai_exception_handler(request=_make_request(path="/v1/messages/count_tokens"), exc=exc)
     body: Final = json.loads(response.body)
 
     assert response.status_code == 422
@@ -748,20 +751,150 @@ def _raised_from(outer: Exception, cause: Exception) -> Exception:
         return chained
 
 
+async def _raised_by_prisma_http(error: Exception) -> Exception:
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise error
+
+    from prisma._async_http import HTTP as PrismaHTTP
+
+    engine_http: Final = PrismaHTTP(transport=httpx.MockTransport(fail))
+    try:
+        await engine_http.request("POST", "http://query-engine/")
+    except Exception as raised:
+        return raised
+    finally:
+        await engine_http.close()
+    raise AssertionError("the prisma http client swallowed the transport error")
+
+
+async def _timed_out_waiting_on_prisma_http() -> Exception:
+    sent: Final = asyncio.Event()
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        sent.set()
+        await asyncio.Event().wait()
+        return httpx.Response(200)
+
+    from prisma._async_http import HTTP as PrismaHTTP
+
+    engine_http: Final = PrismaHTTP(transport=httpx.MockTransport(hang))
+    query: Final = asyncio.ensure_future(engine_http.request("POST", "http://query-engine/"))
+    await sent.wait()
+    query.cancel()
+    try:
+        try:
+            await query
+        except asyncio.CancelledError as cancelled:
+            raise asyncio.TimeoutError from cancelled
+    except asyncio.TimeoutError as raised:
+        return raised
+    finally:
+        await engine_http.close()
+    raise AssertionError("the hung prisma request was not cancelled")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "exc",
+    "transport_error",
     [
         httpx.ConnectError("All connection attempts failed"),
-        _raised_from(RuntimeError("user read failed"), httpx.ConnectError("All connection attempts failed")),
+        httpx.ReadTimeout("timed out"),
+        ConnectionResetError("Connection reset by peer"),
     ],
-    ids=["raw_connect_error", "connect_error_as_cause"],
+    ids=lambda error: type(error).__name__,
 )
-async def test_otel_unhandled_exception_handler_answers_a_db_outage_with_503_no_db_connection(exc):
+@pytest.mark.parametrize("wrapped", [False, True], ids=["raw", "as_cause"])
+async def test_otel_unhandled_exception_handler_answers_a_db_outage_with_503_no_db_connection(
+    transport_error: Exception, wrapped: bool
+):
+    outage: Final = await _raised_by_prisma_http(transport_error)
+    exc: Final = _raised_from(RuntimeError("user read failed"), outage) if wrapped else outage
+
     response = await otel_unhandled_exception_handler(request=_make_request(path="/v2/team/list"), exc=exc)
 
     assert response.status_code == 503
     assert json.loads(response.body) == _DB_OUTAGE_503_BODY
+
+
+@pytest.mark.asyncio
+async def test_otel_unhandled_exception_handler_answers_a_timed_out_db_call_with_503_no_db_connection():
+    exc: Final = await _timed_out_waiting_on_prisma_http()
+
+    response = await otel_unhandled_exception_handler(request=_make_request(path="/v2/team/list"), exc=exc)
+
+    assert response.status_code == 503
+    assert json.loads(response.body) == _DB_OUTAGE_503_BODY
+
+
+@pytest.mark.asyncio
+async def test_otel_unhandled_exception_handler_answers_a_stalled_db_lookup_with_503_no_db_connection():
+    from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
+
+    response = await otel_unhandled_exception_handler(
+        request=_make_request(path="/v2/team/list"), exc=DBLookupDeadlineExceeded("team", 5.0)
+    )
+
+    assert response.status_code == 503
+    assert json.loads(response.body) == _DB_OUTAGE_503_BODY
+
+
+async def _raised_by_provider_http(error: Exception) -> Exception:
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise error
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail)) as provider_http:
+        try:
+            await provider_http.post("http://guardrail-host/check")
+        except Exception as raised:
+            return raised
+    raise AssertionError("the http client swallowed the transport error")
+
+
+def _raised_by_the_filesystem(path: str) -> Exception:
+    try:
+        open(path, "rb").close()
+    except OSError as raised:
+        return raised
+    raise AssertionError(f"{path} exists")
+
+
+async def _timed_out_outside_the_database() -> Exception:
+    try:
+        await asyncio.wait_for(asyncio.Event().wait(), timeout=0)
+    except asyncio.TimeoutError as raised:
+        return raised
+    raise AssertionError("the wait did not time out")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True], ids=["raw", "as_cause"])
+@pytest.mark.parametrize(
+    "failure",
+    ["missing_file", "permission", "builtin_timeout", "asyncio_timeout", "connect_error", "read_timeout", "reset"],
+)
+async def test_otel_unhandled_exception_handler_answers_a_failure_outside_the_database_with_500(
+    failure: str, wrapped: bool, tmp_path
+):
+    if failure == "missing_file":
+        raised = _raised_by_the_filesystem(str(tmp_path / "missing-logo.png"))
+    elif failure == "permission":
+        raised = PermissionError(13, "Permission denied")
+    elif failure == "builtin_timeout":
+        raised = TimeoutError("guardrail timed out")
+    elif failure == "asyncio_timeout":
+        raised = await _timed_out_outside_the_database()
+    elif failure == "connect_error":
+        raised = await _raised_by_provider_http(httpx.ConnectError("All connection attempts failed"))
+    elif failure == "read_timeout":
+        raised = await _raised_by_provider_http(httpx.ReadTimeout("timed out"))
+    else:
+        raised = await _raised_by_provider_http(ConnectionResetError("Connection reset by peer"))
+    exc: Final = _raised_from(RuntimeError("callback failed"), raised) if wrapped else raised
+
+    response = await otel_unhandled_exception_handler(request=_make_request(path="/upload/logo"), exc=exc)
+
+    assert response.status_code == 500
+    assert json.loads(response.body) == {"error": {"message": "Internal server error", "type": "internal_server_error"}}
 
 
 @pytest.mark.asyncio
@@ -801,21 +934,31 @@ async def test_otel_unhandled_exception_handler_reraises_http_exception_invalid(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("media_type", ["application/json", "application/x-protobuf"])
 @pytest.mark.parametrize("root_path", ["", "/tenant-a"])
-@pytest.mark.parametrize("error", [
-    ProxyException("database credentials: secret", "auth_error", None, 401),
-    HTTPException(403, "database credentials: secret"),
-])
+@pytest.mark.parametrize(
+    "error",
+    [
+        ProxyException("database credentials: secret", "auth_error", None, 401),
+        HTTPException(403, "database credentials: secret"),
+    ],
+)
 async def test_otlp_auth_errors_hide_internal_details(
-    media_type: str, root_path: str, error: ProxyException | HTTPException,
+    media_type: str,
+    root_path: str,
+    error: ProxyException | HTTPException,
 ) -> None:
     from google.rpc.status_pb2 import Status
 
     from litellm.proxy.proxy_server import otlp_http_exception_handler
 
-    request: Final = Request({
-        "type": "http", "method": "POST", "path": root_path + "/v1/traces", "root_path": root_path,
-        "headers": [(b"content-type", media_type.encode())],
-    })
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": root_path + "/v1/traces",
+            "root_path": root_path,
+            "headers": [(b"content-type", media_type.encode())],
+        }
+    )
     response: Final = (
         await openai_exception_handler(request, error)
         if isinstance(error, ProxyException)
