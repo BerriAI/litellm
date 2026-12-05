@@ -286,7 +286,7 @@ pub(super) async fn provider_call(
         auth_services,
         ValidatedEnvironment {
             headers: finalized.headers,
-            auth: validated.auth,
+            auth: validated.auth.signed_for_aws_host(&url),
         },
         &process_env,
     )
@@ -1684,6 +1684,12 @@ mod tests {
         "https://aws-external-anthropic.us-west-2.api.aws",
         "/v1/messages",
         "aws-external-anthropic"
+    )]
+    #[case::invoke(
+        "bedrock/invoke/anthropic.claude-test",
+        "https://bedrock-runtime.us-west-2.amazonaws.com",
+        "/model/anthropic.claude-test/invoke",
+        "bedrock"
     )]
     #[tokio::test]
     async fn explicit_endpoint_region_is_used_by_the_signer(
