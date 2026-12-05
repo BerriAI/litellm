@@ -3,6 +3,7 @@ import { uiSpendLogsCall } from "@/components/networking";
 import i18n from "@/i18n/i18n";
 import {
   CLIENT_REQUEST_LIMIT,
+  clientUsageFromGroups,
   clientUsageFromLogs,
   emptyClientUsage,
   type ClientUsageResult,
@@ -19,6 +20,7 @@ interface ClientUsageOptions {
 }
 
 const utcSecond = (time: number) => new Date(time).toISOString().slice(0, 19).replace("T", " ");
+const utcTimestamp = (time: number) => new Date(time).toISOString().slice(0, -1).replace("T", " ");
 
 export function useClientUsage({ accessToken, startTime, endTime, userId, teamId = null, client }: ClientUsageOptions) {
   const start = startTime?.getTime() ?? Number.NaN;
@@ -43,23 +45,37 @@ export function useClientUsage({ accessToken, startTime, endTime, userId, teamId
     if (!userId && !teamId) return;
     let cancelled = false;
     const scope = { userId, teamId, client, startTime: new Date(start), endTime: new Date(end) };
-    const request = {
-      accessToken,
-      start_date: utcSecond(Math.floor(start / 1000) * 1000),
-      end_date: utcSecond(Math.ceil(end / 1000) * 1000),
-      page: 1,
-      page_size: CLIENT_REQUEST_LIMIT,
-      params: {
-        ...(userId ? { user_id: userId } : {}),
-        ...(teamId ? { team_id: teamId } : {}),
-        sort_by: "startTime",
-        sort_order: "desc" as const,
-        group_by_session: false,
-      },
-    };
+    const userFilter = userId ? { user_id: userId } : {};
+    const request = teamId
+      ? {
+          accessToken,
+          start_date: utcTimestamp(start),
+          end_date: utcTimestamp(end),
+          params: {
+            ...userFilter,
+            team_id: teamId,
+            client_usage: client,
+            client_usage_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          },
+        }
+      : {
+          accessToken,
+          start_date: utcSecond(Math.floor(start / 1000) * 1000),
+          end_date: utcSecond(Math.ceil(end / 1000) * 1000),
+          page: 1,
+          page_size: CLIENT_REQUEST_LIMIT,
+          params: {
+            ...userFilter,
+            sort_by: "startTime",
+            sort_order: "desc" as const,
+            group_by_session: false,
+          },
+        };
     uiSpendLogsCall(request)
       .then((response: unknown) => {
-        if (!cancelled) setSettled({ key, result: clientUsageFromLogs(response, scope) });
+        if (!cancelled) {
+          setSettled({ key, result: teamId ? clientUsageFromGroups(response) : clientUsageFromLogs(response, scope) });
+        }
       })
       .catch((error: unknown) => {
         if (!cancelled) {

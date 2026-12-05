@@ -88,6 +88,25 @@ const personLog = {
   request_tags: [desktopTag],
   metadata: {},
 };
+const usageGroup = (logs: readonly (typeof personLog)[]) => ({
+  date: "2026-10-22",
+  model: personLog.model,
+  model_group: personLog.model,
+  provider: "",
+  spend: logs.reduce((total, log) => total + log.spend, 0),
+  guardrail_spend: 0,
+  total_tokens: logs.length * personLog.total_tokens,
+  prompt_tokens: logs.length * personLog.prompt_tokens,
+  completion_tokens: logs.length * personLog.completion_tokens,
+  api_requests: logs.length,
+  successful_requests: logs.length,
+  failed_requests: 0,
+  cache_read_input_tokens: 0,
+  cache_creation_input_tokens: 0,
+  cache_available: false,
+  total_response_time_ms: 0,
+  timed_requests: 0,
+});
 const person: UserInfo = {
   user_id: "person-1",
   user_email: "person@example.com",
@@ -314,6 +333,7 @@ describe("ClientUsagePanel", () => {
     const mayaLog = { ...johnLog, request_id: "request-2", user: "person-2", spend: 7 };
     vi.mocked(uiSpendLogsCall).mockImplementation(async (request) => {
       const logs = [johnLog, mayaLog].filter((log) => !request.params?.user_id || log.user === request.params.user_id);
+      if (request.params?.client_usage) return [usageGroup(logs)];
       return { data: logs, total: logs.length, page: 1, total_pages: 1, total_is_capped: false };
     });
     function TeamPanel() {
@@ -373,6 +393,45 @@ describe("ClientUsagePanel", () => {
     expect(userListCall).not.toHaveBeenCalled();
     expect(dailyActivityExportCall).not.toHaveBeenCalled();
   });
+
+  it.each([null, "person-1"])(
+    "should show complete client spend above 1,000 requests for member %s",
+    async (userId) => {
+      const logs = Array.from({ length: 1001 }, (_, index) => ({
+        ...personLog,
+        request_id: `claude-code-${index}`,
+        team_id: "engineering",
+        request_tags: [],
+        metadata: { user_agent: "claude-cli/2.1.263 (external, cli)" },
+      }));
+      vi.mocked(uiSpendLogsCall).mockImplementation(async ({ params, page = 1, page_size = 50 }) =>
+        params?.client_usage === UsageClient.ClaudeCode &&
+        params.team_id === "engineering" &&
+        params.user_id === (userId ?? undefined)
+          ? [usageGroup(logs)]
+          : {
+              data: logs.slice((page - 1) * page_size, page * page_size),
+              total: logs.length,
+              page,
+              total_pages: Math.ceil(logs.length / page_size),
+              total_is_capped: false,
+            },
+      );
+      renderWithProviders(
+        <ClientUsagePanel
+          {...defaultProps}
+          agent={null}
+          client={UsageClient.ClaudeCode}
+          teamId="engineering"
+          userId={userId}
+          canChooseUser={false}
+        />,
+      );
+
+      const panel = screen.getByRole("dialog", { name: "Claude Code" });
+      await waitFor(() => expect(panel).toHaveTextContent(/Spend\s*\$3,003\.00/));
+    },
+  );
 
   it.each([
     [null, "Choose an administered team before viewing another member's usage"],

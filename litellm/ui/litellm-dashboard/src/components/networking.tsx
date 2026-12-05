@@ -1925,6 +1925,8 @@ export const userFilterUICall = async (accessToken: string, params: URLSearchPar
 interface UiSpendLogsParams {
   api_key?: string;
   team_id?: string;
+  client_usage?: "claude-code" | "claude-desktop";
+  client_usage_timezone?: string;
   request_id?: string;
   session_id?: string;
   user_id?: string;
