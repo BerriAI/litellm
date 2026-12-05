@@ -3030,6 +3030,17 @@
             "tenant_id": {
               "title": "Tenant Id",
               "type": "string"
+            },
+            "workload_principal_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Workload Principal Id"
             }
           },
           "required": [
@@ -4733,6 +4744,18 @@
               },
               "title": "Required Scopes",
               "type": "array"
+            },
+            "workload_principal_id": {
+              "anyOf": [
+                {
+                  "pattern": "^wlp\\S+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Workload Principal Id"
             }
           },
           "required": [
@@ -6307,6 +6330,36 @@
             }
           ],
           "summary": "Get Agent Identity Providers",
+          "tags": [
+            "agents"
+          ]
+        }
+      },
+      "/v1/agents/identity/providers/okta": {
+        "get": {
+          "operationId": "get_okta_agent_identity_providers_v1_agents_identity_providers_okta_get",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "title": "Response Get Okta Agent Identity Providers V1 Agents Identity Providers Okta Get",
+                    "type": "array"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Get Okta Agent Identity Providers",
           "tags": [
             "agents"
           ]
@@ -39968,6 +40021,11 @@
               ],
               "title": "Extra Headers"
             },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
             "instructions": {
               "anyOf": [
                 {
@@ -41807,6 +41865,11 @@
               "title": "Extra Headers",
               "type": "array"
             },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
             "has_user_credential": {
               "anyOf": [
                 {
@@ -42862,6 +42925,11 @@
                 }
               ],
               "title": "Extra Headers"
+            },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
             },
             "instructions": {
               "anyOf": [
@@ -45065,6 +45133,11 @@
               "title": "Extra Headers",
               "type": "array"
             },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
             "has_user_credential": {
               "anyOf": [
                 {
@@ -46965,6 +47038,11 @@
               ],
               "title": "Extra Headers"
             },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
             "instructions": {
               "anyOf": [
                 {
@@ -47529,6 +47607,11 @@
                 }
               ],
               "title": "Extra Headers"
+            },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
             },
             "instructions": {
               "anyOf": [
@@ -50493,6 +50576,11 @@
                 }
               ],
               "title": "Extra Headers"
+            },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
             },
             "instructions": {
               "anyOf": [

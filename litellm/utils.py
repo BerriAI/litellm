@@ -2877,7 +2877,10 @@ def client(original_function):
             kwargs["litellm_logging_obj"] = logging_obj
             ## LOAD CREDENTIALS
             kwargs.update(await acredential_updates(kwargs, call_type))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is the untyped request dict
-            from litellm.llms.github_copilot.per_user_auth import aattach_github_copilot_user_session
+            from litellm.llms.github_copilot.per_user_auth import (
+                aattach_github_copilot_user_session,
+                github_copilot_shared_login_api_base,
+            )
 
             await aattach_github_copilot_user_session(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
             logging_obj.llm_caching_handler = _llm_caching_handler
@@ -2940,7 +2943,8 @@ def client(original_function):
                 else kwargs
             )
             try:
-                result = await original_function(*args, **call_kwargs)
+                async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+                    result = await original_function(*args, **call_kwargs)
             except Exception as deployment_error:
                 _deployment_call_end_time = datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
                 try:
@@ -3111,6 +3115,17 @@ def client(original_function):
                     raise e
 
             retry_call_type: Final = _get_call_type_from_public_name(original_function.__name__)
+
+            async def retried_function(
+                *retry_args: object,
+                **retry_kwargs: object,  # kwargs-ok: forwards the retried call unchanged
+            ) -> object:
+                from litellm.llms.github_copilot.per_user_auth import github_copilot_shared_login_api_base as pinned
+
+                retry_model: Final = retry_kwargs.get("model", retry_args[0] if retry_args else None)
+                async with pinned(retry_kwargs, retry_model, retry_call_type):
+                    return await original_function(*retry_args, **retry_kwargs)  # pyright: ignore[reportUnknownVariableType]  # original_function is the untyped wrapped callable
+
             num_retries, kwargs = _get_wrapper_num_retries(kwargs=kwargs, exception=e)
             if retry_call_type == CallTypes.acompletion.value:
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict")
@@ -3127,7 +3142,7 @@ def client(original_function):
                     try:
                         litellm.num_retries = None  # set retries to None to prevent infinite loops
                         kwargs["num_retries"] = num_retries
-                        kwargs["original_function"] = original_function
+                        kwargs["original_function"] = retried_function
                         if isinstance(e, openai.RateLimitError):  # rate limiting specific error
                             kwargs["retry_strategy"] = "exponential_backoff_retry"
                         elif isinstance(e, openai.APIError):  # generic api error
@@ -3148,7 +3163,7 @@ def client(original_function):
                         args[0] = subscript(context_window_fallback_dict, model)
                     else:
                         kwargs["model"] = subscript(context_window_fallback_dict, model)
-                    result = await original_function(*args, **kwargs)
+                    result = await retried_function(*args, **kwargs)  # pyright: ignore[reportUnknownArgumentType]  # args is the untyped request tuple
                     return result
             elif retry_call_type == CallTypes.aresponses.value:
                 is_aresponses_litellm_router_call: Final = _is_litellm_router_call(kwargs)
@@ -3164,7 +3179,7 @@ def client(original_function):
                     try:
                         litellm.num_retries = None  # set retries to None to prevent infinite loops
                         kwargs["num_retries"] = num_retries
-                        kwargs["original_function"] = original_function
+                        kwargs["original_function"] = retried_function
                         if isinstance(e, openai.RateLimitError):  # rate limiting specific error
                             kwargs["retry_strategy"] = "exponential_backoff_retry"
                         elif isinstance(e, openai.APIError):  # generic api error
@@ -12070,6 +12085,10 @@ class ProviderConfigManager:
             )
 
             return VolcEngineImageGenerationConfig()
+        elif LlmProviders.CLOUDFLARE == provider:
+            from litellm.llms.cloudflare.image_generation import CloudflareImageGenerationConfig
+
+            return CloudflareImageGenerationConfig()
         return None
 
     @staticmethod
@@ -12374,6 +12393,7 @@ class ProviderConfigManager:
         from litellm.llms.perplexity.search.transformation import PerplexitySearchConfig
         from litellm.llms.searchapi.search.transformation import SearchAPIConfig
         from litellm.llms.searxng.search.transformation import SearXNGSearchConfig
+        from litellm.llms.seltz.search.transformation import SeltzSearchConfig
         from litellm.llms.serper.search.transformation import SerperSearchConfig
         from litellm.llms.tavily.search.transformation import TavilySearchConfig
         from litellm.llms.tinyfish.search.transformation import TinyfishSearchConfig
@@ -12396,6 +12416,7 @@ class ProviderConfigManager:
             SearchProviders.DUCKDUCKGO: DuckDuckGoSearchConfig,
             SearchProviders.SEARCHAPI: SearchAPIConfig,
             SearchProviders.SERPER: SerperSearchConfig,
+            SearchProviders.SELTZ: SeltzSearchConfig,
             SearchProviders.YOU_COM: YouComSearchConfig,
             SearchProviders.APISERPENT: APISerpentSearchConfig,
             SearchProviders.TINYFISH: TinyfishSearchConfig,
