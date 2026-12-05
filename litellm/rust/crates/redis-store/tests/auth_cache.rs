@@ -558,6 +558,68 @@ async fn a_write_back_value_json_refuses_fails_after_memory_and_before_redis() {
 }
 
 #[rstest]
+#[case::evicted(None)]
+#[case::reloaded(Some(Value::Bool(true)))]
+#[tokio::test]
+async fn a_late_redis_reply_respects_a_local_privacy_eviction(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+    #[case] replacement: Option<Value>,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let writer = store(Some(connect(&deployment)));
+    let peer = Arc::new(store(Some(connect(&deployment))));
+    let owner = AuthObject::LensUserPrivacy("owner".into());
+    let other = AuthObject::LensUserPrivacy("other".into());
+    writer
+        .set_many(
+            None,
+            vec![
+                (owner.clone(), Value::Bool(false)),
+                (other.clone(), Value::Bool(true)),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
+    let first = peer
+        .get_many_cached_bools(
+            RedisSend::PreCall(&request),
+            &[owner.clone(), other.clone()],
+            LONG_DEADLINE,
+        )
+        .unwrap()
+        .unwrap();
+    request.flush_pre().await;
+    peer.delete_local(&owner.key()).unwrap();
+    writer
+        .set(None, &owner, Value::Bool(true), None)
+        .await
+        .unwrap();
+    if replacement.is_some() {
+        let newer = peer
+            .get_many_cached_bools(RedisSend::Now, std::slice::from_ref(&owner), LONG_DEADLINE)
+            .unwrap()
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(newer, vec![Some(Value::Bool(true))]);
+    }
+
+    assert_eq!(
+        first.await.unwrap(),
+        vec![replacement.clone(), Some(Value::Bool(true))]
+    );
+    assert_eq!(peer.get_local(&owner).unwrap(), replacement);
+    assert_eq!(peer.get_local(&other).unwrap(), Some(Value::Bool(true)));
+    assert_eq!(
+        peer.get(None, &owner).await.unwrap(),
+        Some(Value::Bool(true))
+    );
+}
+
+#[rstest]
 #[tokio::test]
 async fn pre_call_writes_and_reads_ride_one_pipeline_with_the_cooldown_read(
     #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,

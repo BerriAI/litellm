@@ -480,10 +480,22 @@ impl PyAuthCache {
 
     /// One `MGET` of keys the caller found missing in memory, on the batch `send` picks; `None`
     /// without Redis.
-    fn get_many(&self, keys: Vec<PyAuthObject>, send: &RustSend) -> Option<RustPending> {
+    #[pyo3(signature = (keys, send, *, bool_ttl_seconds = None))]
+    fn get_many(
+        &self,
+        keys: Vec<PyAuthObject>,
+        send: &RustSend,
+        bool_ttl_seconds: Option<f64>,
+    ) -> PyResult<Option<RustPending>> {
         let keys: Vec<AuthObject> = keys.into_iter().map(|key| key.0).collect();
-        let read = self.0.get_many(send.send(), &keys)?;
-        Some(pending("async_batch_get_cache", kind_error, read, values))
+        let read = match ttl(bool_ttl_seconds)? {
+            Some(ttl) => self
+                .0
+                .get_many_cached_bools(send.send(), &keys, ttl)
+                .map_err(kind_error)?,
+            None => self.0.get_many(send.send(), &keys),
+        };
+        Ok(read.map(|read| pending("async_batch_get_cache", kind_error, read, values)))
     }
 
     fn increment_if_present<'py>(

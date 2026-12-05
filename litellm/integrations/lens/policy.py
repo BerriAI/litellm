@@ -138,15 +138,17 @@ async def lens_owner_restrictions(owners: frozenset[str]) -> Mapping[str, bool]:
 
     deadline: Final = asyncio.get_running_loop().time() + PROXY_DB_LOOKUP_DEADLINE_SECONDS
     shared: Final[Mapping[AuthObject, object] | None] = (
-        await _before_privacy_deadline(user_api_key_cache.store.read_missing(tuple(pending.values())), deadline)
+        await _before_privacy_deadline(
+            user_api_key_cache.store.read_missing(
+                tuple(pending.values()), bool_ttl=get_management_object_ttl(user_api_key_cache)
+            ),
+            deadline,
+        )
         if user_api_key_cache.has_redis
         else {}
     )
     found: Final[Mapping[AuthObject, object]] = shared or {}
     cached: Final = {owner: decision for owner, key in pending.items() if isinstance(decision := found.get(key), bool)}
-    ttl: Final = get_management_object_ttl(user_api_key_cache)
-    for owner, blocked in cached.items():
-        user_api_key_cache.set_local(pending[owner], blocked, ttl)
     known: Final = local | cached
     missing: Final = {owner: keys[owner] for owner in owners - known.keys()}
     if not missing:

@@ -27,6 +27,8 @@ use crate::{
     request::ready,
 };
 
+type BatchRead = Pending<Vec<Option<Value>>>;
+
 /// `RedisCache.async_increment_if_present`, byte for byte, sent as `EVAL` like it.
 const INCREMENT_IF_PRESENT: &str = "if redis.call('EXISTS', KEYS[1]) == 0 then return false end return redis.call('INCRBYFLOAT', KEYS[1], ARGV[1])";
 
@@ -474,11 +476,7 @@ impl AuthCache {
     /// `RedisCache.async_batch_get_cache` for keys the caller found missing in memory, one `MGET` on
     /// the batch `send` picks, noting the keys Redis lacks as the request's misses. `None` without
     /// Redis. Any failed read or undecodable value fails the whole read, as a failed `MGET` does.
-    pub fn get_many(
-        &self,
-        send: Send<'_>,
-        objects: &[AuthObject],
-    ) -> Option<Pending<Vec<Option<Value>>>> {
+    pub fn get_many(&self, send: Send<'_>, objects: &[AuthObject]) -> Option<BatchRead> {
         let client = self.redis.client()?;
         let keys: Vec<String> = objects.iter().map(AuthObject::key).collect();
         let misses = send.misses(client);
@@ -497,6 +495,56 @@ impl AuthCache {
             }
             raw.into_iter().map(|raw| Ok(types::decode(raw)?)).collect()
         }))
+    }
+
+    /// A local slot identifies each in-flight read. An eviction removes the slot, so a later
+    /// Redis reply cannot put a stale decision back into this worker's memory.
+    pub fn get_many_cached_bools(
+        self: &Arc<Self>,
+        send: Send<'_>,
+        objects: &[AuthObject],
+        ttl: Duration,
+    ) -> Result<Option<BatchRead>, Error> {
+        if !self.has_redis() {
+            return Ok(None);
+        }
+        let slots = objects
+            .iter()
+            .map(|object| {
+                let key = object.key();
+                let slot = self
+                    .partition(object)
+                    .memory()
+                    .update(&key, Some(ttl), |held| {
+                        Ok(held.unwrap_or_else(|| Value::None.into()))
+                    })?;
+                Ok::<_, Error>((object.clone(), key, slot))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some(read) = self.get_many(send, objects) else {
+            return Ok(None);
+        };
+        let store = self.clone();
+        Ok(Some(Box::pin(async move {
+            slots
+                .into_iter()
+                .zip(read.await?)
+                .map(|((object, key, slot), reply)| {
+                    let Some(Value::Bool(flag)) = reply else {
+                        return Ok(None);
+                    };
+                    let current = store.partition(&object).memory().replace_if_present(
+                        &key,
+                        Value::Bool(flag).into(),
+                        ttl,
+                        |held| held.is_pending_read(&slot),
+                    )?;
+                    Ok(current
+                        .map(LocalValue::into_value)
+                        .filter(|value| matches!(value, Value::Bool(_))))
+                })
+                .collect()
+        })))
     }
 
     /// `RedisCache.async_increment_if_present`: `INCRBYFLOAT` only an entry Redis still holds.

@@ -171,16 +171,35 @@ class FakeAuthCache:
         for key in keys:
             self.redis.pop(key, None)
 
-    def get_many(self, keys: Sequence[AuthObject], send: object) -> DeclaredOp:
+    def get_many(
+        self, keys: Sequence[AuthObject], send: object, *, bool_ttl_seconds: float | None = None
+    ) -> DeclaredOp:
         on_request: Final = _on_request(send)
         wire: Final = tuple(key.key for key in keys)
         self._declare(send, f"declare auth_cache {','.join(wire)}")
 
-        def answer() -> list[object]:
+        slots: Final = (
+            {key: self.memory.setdefault(key.key, (None, bool_ttl_seconds)) for key in keys}
+            if bool_ttl_seconds is not None
+            else {}
+        )
+
+        def promote(key: AuthObject) -> object:
+            hit: Final = self.redis.get(key.key)
+            if not isinstance(hit, bool):
+                return None
+            if self.memory.get(key.key) is slots[key] and slots[key][0] is None:
+                self.set_local(key, hit, bool_ttl_seconds)
+            current: Final = self.get_local(key)
+            return current if isinstance(current, bool) else None
+
+        def answer() -> Sequence[object]:
             if on_request and self.fail is not None:
                 raise self.fail
             if not on_request:
                 self._round_trip("MGET", wire)
+            if bool_ttl_seconds is not None:
+                return [promote(key) for key in keys]
             return [self.redis.get(key) for key in wire]
 
         return DeclaredOp(send, answer)
