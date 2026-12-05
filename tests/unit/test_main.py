@@ -4105,6 +4105,27 @@ def test_additional_drop_params_leave_an_extra_body_reasoning_object_as_sent(
     }
 
 
+@pytest.mark.parametrize("additional_drop_params", [["extra_body"], ["extra_body.reasoningSummary"]])
+def test_a_top_level_summary_alias_dropped_with_extra_body_does_not_bridge(
+    additional_drop_params: list[str],
+    openai_chat_route: respx.Route,
+    openai_responses_route: respx.Route,
+):
+    litellm.completion(
+        model="openai/gpt-5.4",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort="low",
+        reasoningSummary="auto",
+        additional_drop_params=additional_drop_params,
+        api_key="fake-key",
+    )
+
+    assert openai_responses_route.called is False
+    request_body: Final = json.loads(openai_chat_route.calls[0].request.content)
+    assert request_body["reasoning_effort"] == "low"
+    assert "reasoningSummary" not in request_body
+
+
 def test_openai_chat_keeps_a_string_extra_body_reasoning_effort_over_an_extra_body_reasoning_object(
     openai_chat_route: respx.Route,
 ):

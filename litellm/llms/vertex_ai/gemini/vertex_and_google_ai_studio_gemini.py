@@ -2479,7 +2479,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         )
         supports_sampling_params: Final = self.supports_sampling_params(model)
         typed_request_params: Final = _REQUEST_PARAMS.validate_python(request_params)
-        drops_logprobs: Final = self._drops_logprobs(
+        drops_logprobs: Final = not {"logprobs", "top_logprobs"}.isdisjoint(request_params) and self._drops_logprobs(
             model,
             drop_params,
             allowed_openai_params,
