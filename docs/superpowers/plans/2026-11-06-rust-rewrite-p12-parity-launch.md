@@ -1,5 +1,7 @@
 # P12 对等验收、性能与上线门禁 Implementation Plan
 
+> **收尾勾选（2026-12-05，docs-closeout）**：按审计 `audit-final-2026-12-05.md` §F 判为 DONE 的任务，其步骤复选框已全部勾选；PARTIAL、NOT DONE、WAIVED、BLOCKED 的任务保持未勾选。勾选只表示代码与本机用例已交付，live 验收欠账不由勾选表示，见 `docs/superpowers/live-acceptance-register.md`。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 把设计 §13 的五道切换前门禁变成可由 Rust `xtask` 机器核对的流程：附录 A 与 §11 发布矩阵的 parity 台账、`release` 与 `record` 严格模式、adr_007 的 G1 至 G9 正式压测与 G3 定稿、adr_010 的离线回放门禁、§13.1 的灾备与回滚演练、切换 runbook 与值守手册。凡需要用户环境或凭证的验收，工具与文档先交付，运行结果以 skip 登记和"未通过"状态如实阻塞切换。
@@ -172,11 +174,11 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
   - `parity::rows::Inventory { pub rows: Vec<Row>, pub a2_domain_counts: Vec<(u8, usize)>, pub baseline_commit: String }`。
   - `parity::rows::extract_a1_a2(design: &str) -> Result<Inventory, XtaskError>`。
 
-- [ ] **Step 1: 写失败测试**（读真实设计文件 `docs/superpowers/specs/2026-10-31-rust-rewrite-design.md`，断言对设计**结构**而非写死的数字，设计被各阶段回写后仍成立）：`parity::a1_rows_equal_the_table_rows_and_family_counts_equal_the_design_statement`（A.1 表行数等于"215 个 provider 逐行列出"一句里的数，各家族计数等于"家族统计"一句里的数）、`parity::a1_non_provider_entries_are_not_counted_as_providers`、`parity::a2_domains_are_the_headings_that_state_a_count_and_do_not_say_not_counted`（域标题须含"（N 条"且不含"不计入总数"，因此"源码中定义但未接入 app 的路由（30 条，不计入总数…）"与"运行时注册路由（不计入总数）"不是域）、`parity::a2_each_domain_row_count_equals_its_heading_count_and_the_sum_equals_the_a2_preamble`（总和等于 A.2 导语"共 N 条已接入 app 的路由"的 N）、`parity::a2_row_ids_are_unique`、`parity::a2_first_domain_is_chat_and_last_is_health_and_numbers_follow_heading_order`、`parity::a2_enterprise_rows_equal_the_preamble_statement`、`parity::a2_trailing_sections_are_excluded_from_the_domain_rows`、`parity::status_parse_takes_the_leading_word_and_the_reason_in_parentheses`、`parity::baseline_commit_is_the_one_the_design_names`（序言与 §13 所写的对等基线提交）。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite xtask::parity`，期望因 `xtask::parity` 不存在而编译失败。
-- [ ] **Step 3: 实现** `extract_a1_a2`。逐行扫描 Markdown，`### A.1` 到 `### A.2` 之间取表格行（第一格去反引号为 provider，倒数第一格为状态，倒数第二格为"凭证就绪"）。`### A.2` 下 `#### ` 标题含"（N 条"且不含"不计入总数"者为能力域，按出现序给 `NN`。行 id 按 D2。
-- [ ] **Step 4: 运行确认通过**，同一过滤。
-- [ ] **Step 5: 提交** `feat(xtask): extract appendix a1 and a2 rows for the parity gate`。
+- [x] **Step 1: 写失败测试**（读真实设计文件 `docs/superpowers/specs/2026-10-31-rust-rewrite-design.md`，断言对设计**结构**而非写死的数字，设计被各阶段回写后仍成立）：`parity::a1_rows_equal_the_table_rows_and_family_counts_equal_the_design_statement`（A.1 表行数等于"215 个 provider 逐行列出"一句里的数，各家族计数等于"家族统计"一句里的数）、`parity::a1_non_provider_entries_are_not_counted_as_providers`、`parity::a2_domains_are_the_headings_that_state_a_count_and_do_not_say_not_counted`（域标题须含"（N 条"且不含"不计入总数"，因此"源码中定义但未接入 app 的路由（30 条，不计入总数…）"与"运行时注册路由（不计入总数）"不是域）、`parity::a2_each_domain_row_count_equals_its_heading_count_and_the_sum_equals_the_a2_preamble`（总和等于 A.2 导语"共 N 条已接入 app 的路由"的 N）、`parity::a2_row_ids_are_unique`、`parity::a2_first_domain_is_chat_and_last_is_health_and_numbers_follow_heading_order`、`parity::a2_enterprise_rows_equal_the_preamble_statement`、`parity::a2_trailing_sections_are_excluded_from_the_domain_rows`、`parity::status_parse_takes_the_leading_word_and_the_reason_in_parentheses`、`parity::baseline_commit_is_the_one_the_design_names`（序言与 §13 所写的对等基线提交）。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite xtask::parity`，期望因 `xtask::parity` 不存在而编译失败。
+- [x] **Step 3: 实现** `extract_a1_a2`。逐行扫描 Markdown，`### A.1` 到 `### A.2` 之间取表格行（第一格去反引号为 provider，倒数第一格为状态，倒数第二格为"凭证就绪"）。`### A.2` 下 `#### ` 标题含"（N 条"且不含"不计入总数"者为能力域，按出现序给 `NN`。行 id 按 D2。
+- [x] **Step 4: 运行确认通过**，同一过滤。
+- [x] **Step 5: 提交** `feat(xtask): extract appendix a1 and a2 rows for the parity gate`。
 
 ### Task 2a: 设计回写，把附录 A.3 与 A.4.1 的清单改成带 key 列与状态列的表（控制方裁定方案 B）
 
@@ -187,10 +189,10 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces（供 Task 2、5）：附录 A.3 与 A.4.1 的每个清单都是一张 Markdown 表，**第一列是节内唯一的 key**，含 `状态` 列（取值同 A.1 序言），`不适用` 行带理由格，每节开头有一句"共 N 项"。现状（起草时核对）：A.3.1 是 4 列名称网格，A.3.2、A.3.4、A.3.8、A.3.9、A.3.12 是逗号分隔散文或表外清单，A.3.3 有两张表（首列同名、状态表首列是合并名），A.3.3.1 表头是 `编号`，A.3.6 表头是 `类别|项`，A.3.10 有两张表（22 行任务表无状态、状态表只有 5 行），A.3.11 的列是 `处理`，A.3.13.x 的列是 `阶段`，A.4.1 无状态列。
 
-- [ ] **Step 1: 先记录现状**：对每个小节记下当前形态与项数（任务报告里列表），A.3.2 以设计所述 64 个 guardrail 名、A.3.8 以设计所述 27 个告警类型加 `ops_*` 项为准，核对时以设计正文为准，不靠记忆。
-- [ ] **Step 2: 写失败测试**：`parity::every_a3_section_is_a_table_with_a_unique_key_column_and_a_status_column`、`parity::every_a3_section_states_its_item_count_and_the_table_has_that_many_rows`、`parity::a4_1_rows_have_a_status`、`parity::no_a3_section_is_prose_or_a_grid`。运行确认失败（过滤 `xtask::parity`）。
-- [ ] **Step 3: 改设计**：把每个清单改成表。A.3.3 合并两张表为 `旧 hook | 旧行为 | 新归属 | 新行为 / 差异 | 状态`，A.3.10 合并为一张 22 行表（带 `状态` 与 `依据`），A.3.6 改成 `项 | 类别 | 状态`，A.3.1 网格改成每名一行，其余按此。状态按设计 §13 规则填：设计里各阶段已回写的状态原样保留，其余按所属阶段计划的进度填 `未开始` 或 `实现中`，**不得新增 `已验收`**。`不适用` 只能保留设计已决定的，并带理由与 `[设计方决定…]` 标记，设计没有决定过的不得自行标 `不适用`。
-- [ ] **Step 4: 运行确认通过并提交** `docs(design): turn the appendix a3 and a4.1 lists into keyed status tables`。
+- [x] **Step 1: 先记录现状**：对每个小节记下当前形态与项数（任务报告里列表），A.3.2 以设计所述 64 个 guardrail 名、A.3.8 以设计所述 27 个告警类型加 `ops_*` 项为准，核对时以设计正文为准，不靠记忆。
+- [x] **Step 2: 写失败测试**：`parity::every_a3_section_is_a_table_with_a_unique_key_column_and_a_status_column`、`parity::every_a3_section_states_its_item_count_and_the_table_has_that_many_rows`、`parity::a4_1_rows_have_a_status`、`parity::no_a3_section_is_prose_or_a_grid`。运行确认失败（过滤 `xtask::parity`）。
+- [x] **Step 3: 改设计**：把每个清单改成表。A.3.3 合并两张表为 `旧 hook | 旧行为 | 新归属 | 新行为 / 差异 | 状态`，A.3.10 合并为一张 22 行表（带 `状态` 与 `依据`），A.3.6 改成 `项 | 类别 | 状态`，A.3.1 网格改成每名一行，其余按此。状态按设计 §13 规则填：设计里各阶段已回写的状态原样保留，其余按所属阶段计划的进度填 `未开始` 或 `实现中`，**不得新增 `已验收`**。`不适用` 只能保留设计已决定的，并带理由与 `[设计方决定…]` 标记，设计没有决定过的不得自行标 `不适用`。
+- [x] **Step 4: 运行确认通过并提交** `docs(design): turn the appendix a3 and a4.1 lists into keyed status tables`。
 
 ### Task 2: A.3、A.4、A.4.1 与 §11 场景表行抽取器
 
@@ -202,11 +204,11 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - Consumes: Task 1 的 `Row`、`RowId`、`RowStatus`，Task 2a 的表形态。
 - Produces: `rows::extract_a3_a4(design: &str) -> Result<Vec<Row>, XtaskError>`（`A3.<节号>:`、`A4:`、`A41:`，状态一律来自表的 `状态` 列）；`rows::extract_s11(design: &str) -> Result<Vec<Row>, XtaskError>`（§11"集成与故障注入"表，`S11:` 前缀，该表没有状态列，状态由台账 evidence 是否存在推出，故 `Row.status` 为 `NotStarted`，由 Task 5 的 R3 处理）。
 
-- [ ] **Step 1: 写失败测试**：`parity::a3_section_row_counts_equal_the_counts_each_section_states`（A.3.1 的 56 个可注册名、A.3.2、A.3.4、A.3.5、A.3.8、A.3.10 等以各节自述的"共 N 项"为准，不写死数字）、`parity::a3_3_1_cases_carry_status_from_the_design`、`parity::a4_and_a4_1_rows_are_extracted_with_their_status_cells`、`parity::s11_table_rows_are_extracted_and_ids_are_unique`、`parity::every_extracted_id_has_a_known_prefix`、`parity::a3_row_ids_are_unique_across_sections`。
-- [ ] **Step 2: 运行确认失败**，过滤 `xtask::parity`。
-- [ ] **Step 3: 实现** 两个函数。表头识别以 Task 2a 约定的 key 列与 `状态` 列为准，遇到不符合约定的表报错而不是跳过。`[ENT]` 后缀保留在 id 外、记 `enterprise`。
-- [ ] **Step 4: 运行确认通过**。
-- [ ] **Step 5: 提交** `feat(xtask): extract appendix a3, a4 and the section 11 matrix rows`。
+- [x] **Step 1: 写失败测试**：`parity::a3_section_row_counts_equal_the_counts_each_section_states`（A.3.1 的 56 个可注册名、A.3.2、A.3.4、A.3.5、A.3.8、A.3.10 等以各节自述的"共 N 项"为准，不写死数字）、`parity::a3_3_1_cases_carry_status_from_the_design`、`parity::a4_and_a4_1_rows_are_extracted_with_their_status_cells`、`parity::s11_table_rows_are_extracted_and_ids_are_unique`、`parity::every_extracted_id_has_a_known_prefix`、`parity::a3_row_ids_are_unique_across_sections`。
+- [x] **Step 2: 运行确认失败**，过滤 `xtask::parity`。
+- [x] **Step 3: 实现** 两个函数。表头识别以 Task 2a 约定的 key 列与 `状态` 列为准，遇到不符合约定的表报错而不是跳过。`[ENT]` 后缀保留在 id 外、记 `enterprise`。
+- [x] **Step 4: 运行确认通过**。
+- [x] **Step 5: 提交** `feat(xtask): extract appendix a3, a4 and the section 11 matrix rows`。
 
 ### Task 3: 台账 schema 与加载器
 
@@ -223,11 +225,11 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
   - `ledger::Ledger { pub meta_baseline: String, pub evidence: Vec<Evidence> }`，`Ledger::load(path: &Path) -> Result<Ledger, XtaskError>`；`load_waivers`、`load_approvers` 同形。
   - `Ledger::expand(&self, inventory_ids: &BTreeSet<String>) -> Result<BTreeMap<String, Vec<&Evidence>>, XtaskError>`（展开 `A2-gNN:*` 选择器，未知行 id 与无 reviewer 的选择器报错）。
 
-- [ ] **Step 1: 写失败测试**：`parity::ledger_rejects_unknown_row_ids`、`parity::selector_without_reviewer_is_rejected`、`parity::selector_expands_to_every_row_of_the_domain`、`parity::bench_evidence_requires_an_artifact_and_replay_evidence_requires_tests`、`parity::duplicate_evidence_ids_are_rejected`、`parity::waiver_with_equal_proposer_and_approver_is_rejected`。夹具是测试自建的小 TOML 与真实抽取的 id 集合。
-- [ ] **Step 2: 运行确认失败**。
-- [ ] **Step 3: 实现** 上述类型与 `load`（`serde` 加 `toml`，`deny_unknown_fields`）。TOML 形态：`[meta] baseline = "a713ed6bab"`、`[[evidence]]`。
-- [ ] **Step 4: 运行确认通过**。
-- [ ] **Step 5: 提交** `feat(xtask): add the parity ledger schema and loader`。
+- [x] **Step 1: 写失败测试**：`parity::ledger_rejects_unknown_row_ids`、`parity::selector_without_reviewer_is_rejected`、`parity::selector_expands_to_every_row_of_the_domain`、`parity::bench_evidence_requires_an_artifact_and_replay_evidence_requires_tests`、`parity::duplicate_evidence_ids_are_rejected`、`parity::waiver_with_equal_proposer_and_approver_is_rejected`。夹具是测试自建的小 TOML 与真实抽取的 id 集合。
+- [x] **Step 2: 运行确认失败**。
+- [x] **Step 3: 实现** 上述类型与 `load`（`serde` 加 `toml`，`deny_unknown_fields`）。TOML 形态：`[meta] baseline = "a713ed6bab"`、`[[evidence]]`。
+- [x] **Step 4: 运行确认通过**。
+- [x] **Step 5: 提交** `feat(xtask): add the parity ledger schema and loader`。
 
 ### Task 4: libtest 与 skipped.tsv 解析
 
@@ -242,11 +244,11 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
   - `results::parse_list(text: &str) -> BTreeSet<String>`（取 `<id>: test` 行）、`results::parse_run(text: &str) -> Result<BTreeMap<String, TestOutcome>, XtaskError>`（取 `test <id> ... ok|FAILED|ignored` 行）、`results::parse_skipped(tsv: &str) -> Result<Vec<SkipRow>, XtaskError>`、`results::load(list: &Path, run: &Path, skipped: Option<&Path>) -> Result<Run, XtaskError>`（`skipped` 缺失表示本次运行没有 skip 行，由 release-gate 先删除旧文件保证，D5）。
   - 信息行白名单：`running N tests`、`test result: …`、`failures:` 块与其下的失败输出，以及 libtest 对慢用例输出的 `test <id> has been running for over 60 seconds`。live、drill 与 k6 用例必然触发后者，它是信息行，**不是**未识别的 test 行，不影响该用例随后出现的 `... ok`。
 
-- [ ] **Step 1: 生成夹具**：对一个小过滤（如 `harness::`）真实运行 `cargo test --profile release-fast --test test_suite harness:: -- --list` 与不带 `--list` 的运行，输出存入 `fixtures/xtask/`，`SOURCE.md` 记录命令、日期、`git rev-parse HEAD`。
-- [ ] **Step 2: 写失败测试**：`parity::list_parser_reads_every_harness_test_id`、`parity::run_parser_maps_ok_failed_and_ignored`（FAILED 行以单行内联文本验证解析器，它不冒充任何运行结果）、`parity::slow_test_notice_lines_are_informational_and_the_final_ok_still_counts`（`test x has been running for over 60 seconds` 后接 `test x ... ok`，结果为 `Ok`）、`parity::a_truly_unrecognised_test_line_is_an_error`、`parity::skipped_parser_splits_test_and_reason_on_the_first_tab`、`parity::ignored_and_filtered_out_tests_are_not_passes`（被 filtered out 的 id 不在 `outcomes` 中）。
-- [ ] **Step 3: 运行确认失败**。
-- [ ] **Step 4: 实现** 四个解析函数与 `load`。
-- [ ] **Step 5: 运行确认通过并提交** `feat(xtask): parse libtest list, run output and skipped.tsv`。
+- [x] **Step 1: 生成夹具**：对一个小过滤（如 `harness::`）真实运行 `cargo test --profile release-fast --test test_suite harness:: -- --list` 与不带 `--list` 的运行，输出存入 `fixtures/xtask/`，`SOURCE.md` 记录命令、日期、`git rev-parse HEAD`。
+- [x] **Step 2: 写失败测试**：`parity::list_parser_reads_every_harness_test_id`、`parity::run_parser_maps_ok_failed_and_ignored`（FAILED 行以单行内联文本验证解析器，它不冒充任何运行结果）、`parity::slow_test_notice_lines_are_informational_and_the_final_ok_still_counts`（`test x has been running for over 60 seconds` 后接 `test x ... ok`，结果为 `Ok`）、`parity::a_truly_unrecognised_test_line_is_an_error`、`parity::skipped_parser_splits_test_and_reason_on_the_first_tab`、`parity::ignored_and_filtered_out_tests_are_not_passes`（被 filtered out 的 id 不在 `outcomes` 中）。
+- [x] **Step 3: 运行确认失败**。
+- [x] **Step 4: 实现** 四个解析函数与 `load`。
+- [x] **Step 5: 运行确认通过并提交** `feat(xtask): parse libtest list, run output and skipped.tsv`。
 
 ### Task 5: parity 门禁评估、源码 tip 与 `xtask parity`
 
@@ -268,11 +270,11 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 
 规则：R1 每个设计行有状态（Task 2a 之后恒成立，作为哨兵）。R2 `rc` 下 `未开始`、`实现中`、`待核实` 只列入 `open`，`blocking = false`，`cutover` 下 `blocking = true`。R3 `已验收` 行至少一条 evidence，每个 test id 必须在某次**有效**运行（`tip_valid`）的 `listed` 中且 `outcomes` 为 `Ok`、不在该运行的 `skipped` 中，`Bench`、`Drill`、`Rehearsal` 的产物须存在且其源码 tip 有效（D10）。R4 `不适用` 行：读设计的理由格（A.1、A.2 为状态格括号内文本，A.3、A.4、A.4.1 为 `依据` 或 `理由` 列），为空或只含占位字面量（`附理由`、`理由`、`待补`、`TBD`、`无`、`同上`、`n/a`、`-`）则 `R4ReasonMissing` 或 `R4ReasonPlaceholder`，括号内非空不等于有理由。**凡 `不适用` 行，无论设计状态由谁写**，须满足二者之一：`waivers.toml` 有该行的记录（`approver != proposer`，`approver` 在 `approvers.toml` 内，作者校验见 Task 6），或状态格带 `[设计方决定` 或 `[用户决定` 标记，否则 `R4NoWaiver`。R5 evidence 引用的行必须存在。R6 evidence 的 `fresh` 要求引用的运行 `started_at` 距 `as_of` 不超过 72 小时或 7 天（D12）。R7 A.1 行 `已验收` 要求"凭证就绪"为是，且（P5 交付后）`provider_ledger.toml` 对应行为 `implemented`。R9 计数核对：行集合与设计序言所述计数一致（A.1 的 215 类数字取自设计原文而不是本计划），基线提交与设计一致。R10 `enterprise = true` 的 `已验收` 行，其 evidence 中至少一条 `license_gate = true`（设计 §2.1 第 4 项：企业能力按授权开放，须含授权开关用例）。R11 `cutover` 下 A.1 与 A.2 行不得经选择器取得 evidence。
 
-- [ ] **Step 1: 写失败测试**：`parity::accepted_row_without_evidence_fails`、`parity::accepted_row_with_unlisted_test_id_fails`、`parity::accepted_row_whose_test_is_missing_from_the_list_fails`、`parity::accepted_row_whose_test_is_in_skipped_fails_even_when_outcome_is_ok`、`parity::not_applicable_with_an_empty_or_placeholder_reason_fails`（`不适用（附理由）` 必须失败）、`parity::not_applicable_without_waiver_or_design_marker_fails_even_from_not_started`、`parity::not_applicable_with_a_valid_waiver_passes`、`parity::rc_reports_open_rows_without_failing`、`parity::cutover_fails_on_open_rows`、`parity::run_evidence_is_stale_at_73_hours_and_valid_at_71`、`parity::run_with_an_invalid_source_tip_is_not_evidence`、`parity::artifact_tip_is_valid_when_only_artifact_paths_changed_since`、`parity::artifact_tip_is_invalid_when_a_crate_file_changed`（真实临时 git 仓库，位于 `dist/test_suite/`）、`parity::a1_accepted_row_with_credentials_not_ready_fails`、`parity::enterprise_row_without_a_license_gate_evidence_fails`、`parity::selector_for_an_a2_row_is_refused_in_cutover`、`parity::s11_rows_need_evidence_like_any_other_row`、`parity::report_lists_coarse_selector_rows`、`parity::empty_ledger_on_the_real_design_reports_every_non_accepted_row_open`（真实设计文件，期望 `cutover` 退出码为 1）。
-- [ ] **Step 2: 运行确认失败**。
-- [ ] **Step 3: 实现** `source_tip`、`artifact_only_diff`（经 `git` 命令，沿用 `xtask::repo` 的调用方式）、`evaluate` 与 CLI。报告以 JSON 写 `--out`，同时向 stdout 打印 `rule row detail` 行。
-- [ ] **Step 4: 运行确认通过**。
-- [ ] **Step 5: 提交** `feat(xtask): add xtask parity with rc and cutover profiles and the source tip rule`。
+- [x] **Step 1: 写失败测试**：`parity::accepted_row_without_evidence_fails`、`parity::accepted_row_with_unlisted_test_id_fails`、`parity::accepted_row_whose_test_is_missing_from_the_list_fails`、`parity::accepted_row_whose_test_is_in_skipped_fails_even_when_outcome_is_ok`、`parity::not_applicable_with_an_empty_or_placeholder_reason_fails`（`不适用（附理由）` 必须失败）、`parity::not_applicable_without_waiver_or_design_marker_fails_even_from_not_started`、`parity::not_applicable_with_a_valid_waiver_passes`、`parity::rc_reports_open_rows_without_failing`、`parity::cutover_fails_on_open_rows`、`parity::run_evidence_is_stale_at_73_hours_and_valid_at_71`、`parity::run_with_an_invalid_source_tip_is_not_evidence`、`parity::artifact_tip_is_valid_when_only_artifact_paths_changed_since`、`parity::artifact_tip_is_invalid_when_a_crate_file_changed`（真实临时 git 仓库，位于 `dist/test_suite/`）、`parity::a1_accepted_row_with_credentials_not_ready_fails`、`parity::enterprise_row_without_a_license_gate_evidence_fails`、`parity::selector_for_an_a2_row_is_refused_in_cutover`、`parity::s11_rows_need_evidence_like_any_other_row`、`parity::report_lists_coarse_selector_rows`、`parity::empty_ledger_on_the_real_design_reports_every_non_accepted_row_open`（真实设计文件，期望 `cutover` 退出码为 1）。
+- [x] **Step 2: 运行确认失败**。
+- [x] **Step 3: 实现** `source_tip`、`artifact_only_diff`（经 `git` 命令，沿用 `xtask::repo` 的调用方式）、`evaluate` 与 CLI。报告以 JSON 写 `--out`，同时向 stdout 打印 `rule row detail` 行。
+- [x] **Step 4: 运行确认通过**。
+- [x] **Step 5: 提交** `feat(xtask): add xtask parity with rc and cutover profiles and the source tip rule`。
 
 ### Task 6: 棘轮、waiver 作者校验与 cutover 基线
 
@@ -287,11 +289,11 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 
 规则：（a）相对基线，任何在基线中为 `已验收` 的行，若 evidence 的 test id 集合缩小、或被移出设计，`R8Ratchet`，不接受 waiver 以外的理由，`waivers.toml` 同受棘轮约束，不能删除条目。（b）**cutover 不接受调用者给的 `--against`**：必须传 `--rc-report`，基线取该报告记录的 `head_at_report` 处的台账与设计行，且 `head_at_report` 必须是当前 `HEAD` 的祖先，否则失败。`rc` 档可选 `--against <rev>`。这样 `--against HEAD` 无法使棘轮失效。（c）waiver 校验：`approver` 在 `approvers.toml` 内，且 `introducing_author` 不等于 `proposer`。`不适用` 的转换由 Task 5 的 R4 统一约束，不在棘轮里重复判定。
 
-- [ ] **Step 1: 写失败测试**（在 `dist/test_suite/` 下用真实 `git init` 的临时仓库提交两版台账）：`parity::shrunk_evidence_against_the_rc_head_fails`、`parity::cutover_requires_an_rc_report`、`parity::cutover_has_no_against_argument_and_uses_the_rc_report_head`、`parity::rc_report_head_that_is_not_an_ancestor_of_head_fails`、`parity::against_head_in_rc_is_a_noop_and_never_accepted_in_cutover`、`parity::waiver_introduced_by_its_proposer_is_rejected`、`parity::approver_outside_the_approvers_list_is_rejected`、`parity::removed_waiver_entry_fails`、`parity::added_evidence_never_fails_the_ratchet`。
-- [ ] **Step 2: 运行确认失败**。
-- [ ] **Step 3: 实现**，把 R8 与 waiver 校验接入 `gate::evaluate`。
-- [ ] **Step 4: 运行确认通过**。
-- [ ] **Step 5: 提交** `feat(xtask): add the parity ratchet and waiver author checks`。
+- [x] **Step 1: 写失败测试**（在 `dist/test_suite/` 下用真实 `git init` 的临时仓库提交两版台账）：`parity::shrunk_evidence_against_the_rc_head_fails`、`parity::cutover_requires_an_rc_report`、`parity::cutover_has_no_against_argument_and_uses_the_rc_report_head`、`parity::rc_report_head_that_is_not_an_ancestor_of_head_fails`、`parity::against_head_in_rc_is_a_noop_and_never_accepted_in_cutover`、`parity::waiver_introduced_by_its_proposer_is_rejected`、`parity::approver_outside_the_approvers_list_is_rejected`、`parity::removed_waiver_entry_fails`、`parity::added_evidence_never_fails_the_ratchet`。
+- [x] **Step 2: 运行确认失败**。
+- [x] **Step 3: 实现**，把 R8 与 waiver 校验接入 `gate::evaluate`。
+- [x] **Step 4: 运行确认通过**。
+- [x] **Step 5: 提交** `feat(xtask): add the parity ratchet and waiver author checks`。
 
 ### Task 7: `live::skip_opportunistic` 与测试源码守卫
 
@@ -306,11 +308,11 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
   - `strict_scan::Violation { pub path: PathBuf, pub line: usize, pub rule: ScanRule }`，`ScanRule { IgnoreAttribute, DirectEnvRead, DirectSkipFileWrite, LiveTestWithoutGate }`，`strict_scan::scan(root: &Path) -> Result<Vec<Violation>, XtaskError>`。规则：`tests/test_suite` 与 `xtask` 的 `.rs` 中出现 `#[ignore` 即违规。**任何** `env::var(` 或 `env::var_os(` 调用（不看参数，因此常量间接引用 `PG_ADMIN_VAR` 也被捕获）只允许出现在允许清单内：`tests/test_suite/src/{live.rs, env.rs, sdk.rs}`、`tests/test_suite/bin/bench_hot_account.rs`（约 688 行直接读 `PG_ADMIN_VAR`）、`xtask/src/db.rs`（约 175 行读 `PG_ADMIN_VAR`），其余命中由实现者逐处改为 `live::require` 或加入清单并注明理由，清单以常量形式在 `strict_scan.rs` 内给出。字面量 `skipped.tsv` 只允许出现在 `live.rs`（经 `evaluate` 与 `skip_log()` 写入是合法路径，直接打开该文件写入是违规）。名称含 `_live` 或位于名为 `live` 的模块中的测试函数，函数体内必须出现 `live::`（否则 `LiveTestWithoutGate`）。
   - **残余风险（如实记录）**：suite 里有 67 处 `return;`，无法逐个判定它是否是 live 缺依赖时的提前返回，本扫描不覆盖不带 `_live` 命名、也不在 `live` 模块里的提前返回。补偿：release 运行语义（缺依赖在 `live::*` 处失败）、`LiveTestWithoutGate`、评审时对 `return;` 的审查。
 
-- [ ] **Step 1: 写失败测试**：`strict_scan::ignore_attribute_is_rejected`、`strict_scan::env_reads_through_a_constant_are_rejected_outside_the_allowlist`、`strict_scan::allowlisted_files_may_read_the_env`、`strict_scan::skipped_tsv_literal_outside_live_is_rejected`、`strict_scan::a_live_test_without_a_live_call_is_rejected`、`strict_scan::the_real_repository_has_zero_violations`、`harness::skip_opportunistic_writes_the_fixed_reason_in_every_mode`、`harness::record_mode_fails_like_release`（既有用例只覆盖 `Local` 与 `Release`，补 `Record`：缺依赖返回 `SupportError::MissingLiveDependency`）。
-- [ ] **Step 2: 运行确认失败**。
-- [ ] **Step 3: 实现** `skip_opportunistic` 与 `scan`（逐行文本扫描，不解析 Rust 语法，行内注释中的命中同样违规以防藏匿）。
-- [ ] **Step 4: 运行确认通过**。
-- [ ] **Step 5: 提交** `feat(xtask): add strict scan guards and the opportunistic skip helper`。
+- [x] **Step 1: 写失败测试**：`strict_scan::ignore_attribute_is_rejected`、`strict_scan::env_reads_through_a_constant_are_rejected_outside_the_allowlist`、`strict_scan::allowlisted_files_may_read_the_env`、`strict_scan::skipped_tsv_literal_outside_live_is_rejected`、`strict_scan::a_live_test_without_a_live_call_is_rejected`、`strict_scan::the_real_repository_has_zero_violations`、`harness::skip_opportunistic_writes_the_fixed_reason_in_every_mode`、`harness::record_mode_fails_like_release`（既有用例只覆盖 `Local` 与 `Release`，补 `Record`：缺依赖返回 `SupportError::MissingLiveDependency`）。
+- [x] **Step 2: 运行确认失败**。
+- [x] **Step 3: 实现** `skip_opportunistic` 与 `scan`（逐行文本扫描，不解析 Rust 语法，行内注释中的命中同样违规以防藏匿）。
+- [x] **Step 4: 运行确认通过**。
+- [x] **Step 5: 提交** `feat(xtask): add strict scan guards and the opportunistic skip helper`。
 
 ### Task 8: `xtask release-gate` 编排与严格运行
 
@@ -332,11 +334,11 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **实现期回写（release-gates，协调者裁定 2026-12-03）**：（a）DrillRecords 阶段读取 `docs/release/drills/<yyyy-mm-dd>.toml`（字段 `source_tip`、`environment`、`date`、`[[drills]] { case, artifact }`，文件名等于 `date`，`artifact` 须是仓库内已提交的文件，未知键拒绝，格式见 `docs/release/drills/README.md`）；`source_tip` 对 HEAD 无效（D10）的记录不覆盖任何用例；`docs/parity/required_drills.toml` 列出须被有效记录覆盖的用例（需一次性环境的三个演练：PG 故障切换、Redis 集群切换、Redis 全损）。缺覆盖在 `cutover` 下阻断、在 `rc` 下只报告；记录格式错误或 artifact 缺失在两档都失败。（b）Parity 与 LiveDebts 阶段把进行中的运行作为证据，起始时间与源码 tip 由门禁自己提供（`report.json` 要到 Report 阶段才写，之前读取它是缺陷）。（c）`xtask live-debts --list` 打印欠账清单。
 
 
-- [ ] **Step 1: 写失败测试**：`release::extra_libtest_arguments_are_refused`、`release::two_test_invocations_are_refused`（`plan` 的结果只有一个 `StrictRun`）、`release::skipped_rows_other_than_the_opportunistic_reason_fail`、`release::an_ok_run_with_a_skipped_row_for_the_same_test_still_fails_parity`、`release::stale_skipped_file_is_removed_before_the_run`、`release::replay_scan_runs_in_every_profile`、`release::stages_run_in_the_documented_order`、`release::mode_variable_is_forced_to_release_for_children`、`release::cutover_precondition_fails_when_python_is_on_path`（测试在 `dist/test_suite/` 建一个含名为 `python3` 的可执行文件的目录并置于 `PATH`）、`release::rc_profile_does_not_require_python_free_path`。
-- [ ] **Step 2: 运行确认失败**。
-- [ ] **Step 3: 实现** `plan`、`check_test_args`、`check_skipped`、`path_has_python` 与命令执行（`std::process::Command`，不经 shell）。
-- [ ] **Step 4: 运行确认通过**。
-- [ ] **Step 5: 提交** `feat(xtask): add the release gate orchestrator with a single strict test run`。
+- [x] **Step 1: 写失败测试**：`release::extra_libtest_arguments_are_refused`、`release::two_test_invocations_are_refused`（`plan` 的结果只有一个 `StrictRun`）、`release::skipped_rows_other_than_the_opportunistic_reason_fail`、`release::an_ok_run_with_a_skipped_row_for_the_same_test_still_fails_parity`、`release::stale_skipped_file_is_removed_before_the_run`、`release::replay_scan_runs_in_every_profile`、`release::stages_run_in_the_documented_order`、`release::mode_variable_is_forced_to_release_for_children`、`release::cutover_precondition_fails_when_python_is_on_path`（测试在 `dist/test_suite/` 建一个含名为 `python3` 的可执行文件的目录并置于 `PATH`）、`release::rc_profile_does_not_require_python_free_path`。
+- [x] **Step 2: 运行确认失败**。
+- [x] **Step 3: 实现** `plan`、`check_test_args`、`check_skipped`、`path_has_python` 与命令执行（`std::process::Command`，不经 shell）。
+- [x] **Step 4: 运行确认通过**。
+- [x] **Step 5: 提交** `feat(xtask): add the release gate orchestrator with a single strict test run`。
 
 ### Task 9: 发布报告
 
@@ -347,11 +349,11 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces: `release::Report { pub source_tip: String, pub head: String, pub profile: Profile, pub image_digests: Vec<String>, pub config_sha256: Vec<(String, String)>, pub sdk_locks: Vec<(String, String)>, pub catalog_sha256: String, pub stages: Vec<StageResult>, pub totals: Totals, pub skipped: Vec<SkipRow>, pub waivers: Vec<String>, pub n_min: Option<u64>, pub replay_samples: Option<u64>, pub open_rows: Vec<String> }`，`release::write_report(report: &Report, dir: &Path) -> Result<(), XtaskError>`（写 `report.json` 与 `report.md`）。字段对应设计 §11 的"tip SHA、镜像摘要、配置版本、SDK 锁定版本、模型目录版本与每项实际执行结果"。SDK 锁定版本取自 `tests/test_suite/sdk/package-lock.json` 的包名与版本，目录版本取 `crates/infra-catalog/data/model_prices_and_context_window.json`（`xtask/src/main.rs` 的 `CATALOG_TARGET`）的 sha256，xtask 不依赖 test-suite。`rc` 档的报告是 Task 6 `RcReport` 的来源，故含 `source_tip` 与 `head`，并提交到 `docs/release/rc/<date>/report.json`。
 
-- [ ] **Step 1: 写失败测试**：`release::artifacts_with_an_invalid_source_tip_are_refused`（产物所记源码 tip 与 `HEAD` 之间的 diff 触及源码路径即拒绝，只触及 D10 产物路径则接受）、`release::dirty_tree_is_refused_in_cutover_profile`、`release::report_carries_every_field_the_design_names`、`release::sdk_lock_versions_come_from_the_lock_file`、`release::report_never_contains_a_database_url_or_secret_pattern`（对输出文本跑 `xtask::replay::scan_bytes`）、`release::rc_report_round_trips_into_the_ratchet_rc_report`。
-- [ ] **Step 2: 运行确认失败**。
-- [ ] **Step 3: 实现** `Report` 与 `write_report`，报告 Markdown 末尾列出 waiver 的 `approver`。
-- [ ] **Step 4: 运行确认通过**。
-- [ ] **Step 5: 提交** `feat(xtask): add the release report`。
+- [x] **Step 1: 写失败测试**：`release::artifacts_with_an_invalid_source_tip_are_refused`（产物所记源码 tip 与 `HEAD` 之间的 diff 触及源码路径即拒绝，只触及 D10 产物路径则接受）、`release::dirty_tree_is_refused_in_cutover_profile`、`release::report_carries_every_field_the_design_names`、`release::sdk_lock_versions_come_from_the_lock_file`、`release::report_never_contains_a_database_url_or_secret_pattern`（对输出文本跑 `xtask::replay::scan_bytes`）、`release::rc_report_round_trips_into_the_ratchet_rc_report`。
+- [x] **Step 2: 运行确认失败**。
+- [x] **Step 3: 实现** `Report` 与 `write_report`，报告 Markdown 末尾列出 waiver 的 `approver`。
+- [x] **Step 4: 运行确认通过**。
+- [x] **Step 5: 提交** `feat(xtask): add the release report`。
 
 ### Task 10: 覆盖率门禁
 
@@ -392,11 +394,11 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces: `gates::calibration::{Primitive, Calibration, ENVELOPE, Attestation}` 与原先完全相同的 `serde` 形态（`R`、`r`、`p`、`C`，`deny_unknown_fields`），`Calibration::{load, within_envelope, h_adm_ms, h_set_ms, theta_max_rps}`、`Attestation::load`，全部 `pub`。这是纯迁移，行为与报告字段不变。
 
-- [ ] **Step 1: 写失败测试**：`gates::calibration_round_trips_the_bench_smoke_file`（用 `bench.rs` 的 `ENVELOPE` 文本）、`gates::theta_max_at_the_envelope_is_200_rps`、`gates::incomplete_attestation_is_rejected`。
-- [ ] **Step 2: 运行确认失败**，过滤 `xtask::gates`。
-- [ ] **Step 3: 实现** 迁移，`bench_hot_account.rs` 改为 `use xtask::gates::calibration::{...}`，不留重复定义。
-- [ ] **Step 4: 回归**：`cargo test --profile release-fast --test test_suite bench::`，期望 `hot_account_driver_smoke` 与 `incomplete_attestation_is_rejected` 仍通过（报告里 `theta_max_rps` 仍为 200）。
-- [ ] **Step 5: 提交** `refactor(xtask): share the adr_007 calibration and attestation types with the drivers`。
+- [x] **Step 1: 写失败测试**：`gates::calibration_round_trips_the_bench_smoke_file`（用 `bench.rs` 的 `ENVELOPE` 文本）、`gates::theta_max_at_the_envelope_is_200_rps`、`gates::incomplete_attestation_is_rejected`。
+- [x] **Step 2: 运行确认失败**，过滤 `xtask::gates`。
+- [x] **Step 3: 实现** 迁移，`bench_hot_account.rs` 改为 `use xtask::gates::calibration::{...}`，不留重复定义。
+- [x] **Step 4: 回归**：`cargo test --profile release-fast --test test_suite bench::`，期望 `hot_account_driver_smoke` 与 `incomplete_attestation_is_rejected` 仍通过（报告里 `theta_max_rps` 仍为 200）。
+- [x] **Step 5: 提交** `refactor(xtask): share the adr_007 calibration and attestation types with the drivers`。
 
 ### Task 13: G1 至 G9 的门槛公式
 
@@ -407,9 +409,9 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces: `ceilings::Quantile { P50, P99 }`；`ceilings::Shape { CallNonStream, CallStream, AsyncJobCreate, ResourceCreate, BackgroundCreate, PollOrResourceGet }`；`g1_ceiling_ms(shape, q, c: &Calibration) -> f64`（`P_q` 为 1.0 与 5.0 ms）；`g2_ceiling_ms(q, c) -> f64`（`P'_q` 为 0.8 与 4.0）；`g3_bounds_ms(shape, c) -> (f64, f64)`（`Ceil_call,50 + 2·(H_adm+H_set)` 与 `Ceil_call,99 + 8·(H_adm+H_set)`，**H 一律取 p50**，仅 `CallNonStream` 与 `CallStream`）；`g4_ceiling_ms(q, c) -> f64`（`10p + C + T_q`，`T` 为 0.3 与 1.0）；`g5_model_per_minute(c) -> f64`（`60·64/(L_poll + 2p + C)`，`L_poll` 为 100 ms，只作对照）；常量 `G5_MIN_PER_INSTANCE_MINUTE = 12_000`、`G6A_P50_MS = 50.0`、`G6A_P99_MS = 150.0`、`G6B_MIN_EVENTS_PER_S = 40_000`、`G6C_P50_MS = 250.0`、`G6C_P99_MS = 1_000.0`、`G7_MAX_RSS_BYTES = 150_000_000`、`G8_MAX_STARTUP_S = 2.0`、`G9_MAX_AGE_S = 600`。
 
-- [ ] **Step 1: 写失败测试**（期望值是 adr_007 §6 在 envelope 处的核对值）：`gates::g1_ceilings_at_the_envelope_match_adr_007`（非流式 11.8/36.2，流式 11.55/35.4，AsyncJob 创建 11.0/33.8，Resource 创建 6.7/21.4，后台创建 5.75/19.0，轮询与 GET 1.95/8.0）、`gates::g2_ceiling_at_the_envelope_is_7_45_and_23_2`、`gates::g3_bounds_at_the_envelope_are_21_8_and_76_2_for_non_stream`、`gates::g3_q99_bound_uses_h_at_p50`（把 `p99` 的 `p` 与 `C` 调大、`p50` 不变，Q99 上限的 H 项不变）、`gates::g4_ceiling_at_the_envelope_is_5_8_and_17_0`、`gates::g5_model_is_about_37_500_per_minute_at_the_envelope`、`gates::faster_environment_tightens_every_ceiling`。
-- [ ] **Step 2: 运行确认失败，实现，运行确认通过**。
-- [ ] **Step 3: 提交** `feat(xtask): add the adr_007 gate formulas`。
+- [x] **Step 1: 写失败测试**（期望值是 adr_007 §6 在 envelope 处的核对值）：`gates::g1_ceilings_at_the_envelope_match_adr_007`（非流式 11.8/36.2，流式 11.55/35.4，AsyncJob 创建 11.0/33.8，Resource 创建 6.7/21.4，后台创建 5.75/19.0，轮询与 GET 1.95/8.0）、`gates::g2_ceiling_at_the_envelope_is_7_45_and_23_2`、`gates::g3_bounds_at_the_envelope_are_21_8_and_76_2_for_non_stream`、`gates::g3_q99_bound_uses_h_at_p50`（把 `p99` 的 `p` 与 `C` 调大、`p50` 不变，Q99 上限的 H 项不变）、`gates::g4_ceiling_at_the_envelope_is_5_8_and_17_0`、`gates::g5_model_is_about_37_500_per_minute_at_the_envelope`、`gates::faster_environment_tightens_every_ceiling`。
+- [x] **Step 2: 运行确认失败，实现，运行确认通过**。
+- [x] **Step 3: 提交** `feat(xtask): add the adr_007 gate formulas`。
 
 ### Task 14: 合成租户数据集与 `bench_seed`
 
@@ -421,9 +423,9 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces: `bench_dataset::{Dataset, build(seed: u64) -> Dataset, seed_tenants(pool: &PgPool, data: &Dataset) -> Result<(), SupportError>}`（形态沿用 `bench_hot_account.rs` 现有定义，1000 组织、每组织 5 团队、每团队 4 key，共 20,000 key）。`bench_seed --db-url <url> --keys-out <dir>`：目标库名必须匹配 `litellm_bench_[a-z0-9_]+`（复用 `xtask::bench_outbox::check_target(url, TargetPolicy::BenchDatabase)`（真实枚举为 `BenchDatabase` 与 `OwnedTestCase`）），库必须是空库，写入数据集并把热点组织 key 与按 Zipf s = 1.0 加权的背景 key 清单写到 `--keys-out`（给 k6 的 `HOT_API_KEYS`、`BACKGROUND_API_KEYS`）。
 
-- [ ] **Step 1: 写失败测试**：`bench::seeder_refuses_a_database_that_already_has_organizations`、`bench::seeder_refuses_non_bench_database_names`（`litellm_rust_test`、`litellm_rust_*`、生产样式名）、`bench::background_key_list_is_zipf_weighted_with_s_1`（最热组织 key 数与第 k 名之比近似 k）、`bench::report_never_contains_a_database_url`、`bench::hot_account_driver_smoke`（回归锁，迁移后仍通过）。
-- [ ] **Step 2: 运行确认失败，实现迁移与 `bench_seed`，运行确认通过**（过滤 `bench::`）。
-- [ ] **Step 3: 提交** `refactor(test-suite): share the adr_007 tenant dataset and add the bench seeder`。
+- [x] **Step 1: 写失败测试**：`bench::seeder_refuses_a_database_that_already_has_organizations`、`bench::seeder_refuses_non_bench_database_names`（`litellm_rust_test`、`litellm_rust_*`、生产样式名）、`bench::background_key_list_is_zipf_weighted_with_s_1`（最热组织 key 数与第 k 名之比近似 k）、`bench::report_never_contains_a_database_url`、`bench::hot_account_driver_smoke`（回归锁，迁移后仍通过）。
+- [x] **Step 2: 运行确认失败，实现迁移与 `bench_seed`，运行确认通过**（过滤 `bench::`）。
+- [x] **Step 3: 提交** `refactor(test-suite): share the adr_007 tenant dataset and add the bench seeder`。
 
 ### Task 15: 目的地 mock 与 realtime mock 的覆盖核对
 
@@ -431,10 +433,10 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - Modify: `xtask/src/bench_upstream.rs`（仅当缺口存在）
 - Test: `tests/test_suite/suite/bench_g3.rs`
 
-- [ ] **Step 1: 核对** adr_007 §4 要求的 mock 行为：非流式 50 ms 加 128 输出 token（已有）、流式 30 ms 首事件加 31 个 5 ms 间隔（已有）、后台 Responses 32 事件每 10 ms、文件上传 20 ms、batch submit 50 ms、batch poll 100 ms 保持 `in_progress`、realtime 每回合 `response.create` 后 2 s 返回 `response.done` 带 usage、webhook 目的地 5 ms 返回 200。逐项对照 `bench_upstream::serve` 的实际行为，缺口写成清单。
-- [ ] **Step 2: 对每个缺口写失败测试**（沿用 `bench_g3::bench_upstream_matches_adr_007_shape` 的风格，每个行为一个 `bench_g3::bench_upstream_<behavior>` 用例），确认失败。
-- [ ] **Step 3: 实现缺口**，保持 mock 只用于基准、永不作为功能测试的 provider（P3 P-17），`serve` 的签名不变。
-- [ ] **Step 4: 运行确认通过并提交** `feat(xtask): complete the adr_007 mock upstream behaviors`。若 Step 1 核对无缺口则本任务只提交一条核对记录到任务报告，不产生提交。
+- [x] **Step 1: 核对** adr_007 §4 要求的 mock 行为：非流式 50 ms 加 128 输出 token（已有）、流式 30 ms 首事件加 31 个 5 ms 间隔（已有）、后台 Responses 32 事件每 10 ms、文件上传 20 ms、batch submit 50 ms、batch poll 100 ms 保持 `in_progress`、realtime 每回合 `response.create` 后 2 s 返回 `response.done` 带 usage、webhook 目的地 5 ms 返回 200。逐项对照 `bench_upstream::serve` 的实际行为，缺口写成清单。
+- [x] **Step 2: 对每个缺口写失败测试**（沿用 `bench_g3::bench_upstream_matches_adr_007_shape` 的风格，每个行为一个 `bench_g3::bench_upstream_<behavior>` 用例），确认失败。
+- [x] **Step 3: 实现缺口**，保持 mock 只用于基准、永不作为功能测试的 provider（P3 P-17），`serve` 的签名不变。
+- [x] **Step 4: 运行确认通过并提交** `feat(xtask): complete the adr_007 mock upstream behaviors`。若 Step 1 核对无缺口则本任务只提交一条核对记录到任务报告，不产生提交。
 
 ### Task 16: G1 混合场景 k6 脚本与按形态的分位数
 
@@ -447,10 +449,10 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - Produces: `k6_quantiles::compute_shapes(raw: impl BufRead) -> Result<ShapeQuantiles, XtaskError>`；`ShapeQuantiles { pub per_shape: BTreeMap<String, SeriesQuantiles> }`，键为 `call_nonstream`、`call_stream`、`bg_create`、`bg_poll`、`resource_get`、`resource_create`、`asyncjob_create`。过滤口径沿用 adr_035：只取 `scenario=sample`，预热丢弃，失败与超时按 `FAILURE_MS` 的无穷大计入，nearest-rank。
 - `mixed.js` 场景：全部 `constant-arrival-rate`，每网关实例 1,000 req/s，占比 38 / 42 / 4 / 4 / 8.5 / 3 / 0.5（adr_007 §4），计费请求 5% 打热点组织、95% 按 Zipf 分给其余 999 个组织，另有每实例 200 个 realtime WebSocket 会话（20% 在热点组织，每回合 `response.done` 后思考 3 s）。120 s 预热加 600 s 采样。环境变量 `RATE_FACTOR`（默认 1.0，缩放全部到达率，adr_007 G5 的"混合场景 50% 速率"取 0.5），以及沿用 `GATEWAY_URL`、`DIRECT_URL`、`HOT_API_KEYS`、`BACKGROUND_API_KEYS`、`GATEWAY_INSTANCES`、`SUMMARY_OUT`。
 
-- [ ] **Step 1: 写失败测试**：`bench_g3::k6_shape_quantiles_keep_only_the_sampling_window`、`bench_g3::k6_shape_quantiles_count_failures_as_infinite`、`bench_g3::k6_shape_quantiles_refuse_a_run_without_sample_points`（风格与既有 `k6_quantiles_*` 用例一致，输入由 `k6_point` 辅助构造）。
-- [ ] **Step 2: 运行确认失败，实现 `compute_shapes`，运行确认通过**。
-- [ ] **Step 3: 写 `mixed.js`**，并在 `k6 inspect xtask/bench/mixed.js` 下检查脚本可解析（k6 缺失时记录跳过原因，按 `live::require` 登记，不得静默）。
-- [ ] **Step 4: 提交** `feat(xtask): add the adr_007 mixed scenario script and per-shape quantiles`。
+- [x] **Step 1: 写失败测试**：`bench_g3::k6_shape_quantiles_keep_only_the_sampling_window`、`bench_g3::k6_shape_quantiles_count_failures_as_infinite`、`bench_g3::k6_shape_quantiles_refuse_a_run_without_sample_points`（风格与既有 `k6_quantiles_*` 用例一致，输入由 `k6_point` 辅助构造）。
+- [x] **Step 2: 运行确认失败，实现 `compute_shapes`，运行确认通过**。
+- [x] **Step 3: 写 `mixed.js`**，并在 `k6 inspect xtask/bench/mixed.js` 下检查脚本可解析（k6 缺失时记录跳过原因，按 `live::require` 登记，不得静默）。
+- [x] **Step 4: 提交** `feat(xtask): add the adr_007 mixed scenario script and per-shape quantiles`。
 
 ### Task 17: §10 条件项的单独计量
 
@@ -460,9 +462,9 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 
 设计 §10 末句要求"每个条件项都必须在压测中单独计量"，adr_007 §1 同样说"不属于这些门槛但各自单独测量"。条件项清单（取自设计 §10 的各形态表，仅"条件"类）。Call 形态：认证回源、EndUser 策略、Responses 历史展开、托管资源引用解析、多模态取图、限流补偿、冷却探测权、精确输入计数、前置附属 dispatch 与上游调用、rebound、L2 精确缓存、长流租约续约、post guardrail、每次 retry 与 fallback、embeddings 与 RAG fan-out。background Responses：取消、流式续传 GET。Session：认证回源、每回合转写 guardrail。AsyncJob：batch 创建读取 `batch_input_bounds`、取消请求。Resource：需要 provider 视图的 GET。**"10 请求日志入队"在设计 §10 表中是必选且非关键路径，不是条件项，不进本表**，其丢弃计数与队列行为由 P10 的请求日志用例与基线指标 `litellm_request_log_dropped_total` 覆盖。
 
-- [ ] **Step 1: 写 `conditional.js`**：每个条件项一个独立的 k6 场景，名称 `cond_<item>`，各自 `constant-arrival-rate`，输出 `conditional.json`，只含分位数与错误率，不带门槛判定。
-- [ ] **Step 2: 在 `docs/bench/p12-gates-template.md`（Task 22 创建）追加"条件项"表**，每项一行：往返预算（取自 §10 表）、测得 p50 与 p99、错误率。未实现的条件路径（依赖 P9 至 P11 的项）在表里写"所属阶段未交付"，不空着。
-- [ ] **Step 3: 提交** `feat(xtask): add the single-measurement scenarios for the section 10 conditional rows`。
+- [x] **Step 1: 写 `conditional.js`**：每个条件项一个独立的 k6 场景，名称 `cond_<item>`，各自 `constant-arrival-rate`，输出 `conditional.json`，只含分位数与错误率，不带门槛判定。
+- [x] **Step 2: 在 `docs/bench/p12-gates-template.md`（Task 22 创建）追加"条件项"表**，每项一行：往返预算（取自 §10 表）、测得 p50 与 p99、错误率。未实现的条件路径（依赖 P9 至 P11 的项）在表里写"所属阶段未交付"，不空着。
+- [x] **Step 3: 提交** `feat(xtask): add the single-measurement scenarios for the section 10 conditional rows`。
 
 ### Task 18: span 分位数（G4、G6a、G6c）
 
@@ -474,10 +476,10 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces: `span_quantiles::compute(spans: impl BufRead, span_name: &str) -> Result<SpanQuantiles, XtaskError>`，`SpanQuantiles { pub count: u64, pub p50_ms: f64, pub p99_ms: f64 }`，输入为 OTel Collector file exporter 的 JSON Lines，按 span 名过滤，持续时间取 `endTimeUnixNano - startTimeUnixNano`，nearest-rank，**不用 Prometheus 直方图**（adr_007 §5）。CLI：`xtask span-quantiles --file <jsonl> --span billing.session_turn_txn|outbox.sequencer_batch`。
 
-- [ ] **Step 1: 核对** P4 与 P8 落地的 span 名与属性：`billing.session_turn_txn`、`outbox.sequencer_batch`（P8 D31）。不存在的在任务报告里登记给所属阶段，并让 CLI 对未知 span 名报错而不是返回零。
-- [ ] **Step 2: 写失败测试**：`gates::span_quantiles_use_nearest_rank_over_raw_durations`、`gates::span_quantiles_fail_on_an_absent_span_name`、`gates::span_quantiles_ignore_other_spans`。输入文件按 OTel file exporter 的真实 JSONL 形态写成最小样例，文件头注明字段取自 OTLP 规范、不冒充真实运行。
-- [ ] **Step 3: 运行确认失败，实现，运行确认通过**。
-- [ ] **Step 4: 提交** `feat(xtask): add the span quantile tool for g4 and g6`。
+- [x] **Step 1: 核对** P4 与 P8 落地的 span 名与属性：`billing.session_turn_txn`、`outbox.sequencer_batch`（P8 D31）。不存在的在任务报告里登记给所属阶段，并让 CLI 对未知 span 名报错而不是返回零。
+- [x] **Step 2: 写失败测试**：`gates::span_quantiles_use_nearest_rank_over_raw_durations`、`gates::span_quantiles_fail_on_an_absent_span_name`、`gates::span_quantiles_ignore_other_spans`。输入文件按 OTel file exporter 的真实 JSONL 形态写成最小样例，文件头注明字段取自 OTLP 规范、不冒充真实运行。
+- [x] **Step 3: 运行确认失败，实现，运行确认通过**。
+- [x] **Step 4: 提交** `feat(xtask): add the span quantile tool for g4 and g6`。
 
 ### Task 19: G5、G6c 与 G9 的 SQL 检查驱动
 
@@ -489,10 +491,10 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces: `bench_sql_checks seed-async-jobs --db-url <url> --count 100000`（按 adr_007 G5 在所有组织间均分，目标库规则同 Task 14）、`bench_sql_checks async-minute-buckets --db-url <url> --from <ts> --to <ts>`（输出每分钟被领取且推进事务已提交的作业数，取窗口内最小值，与 `G5_MIN_PER_INSTANCE_MINUTE` 比较由 Task 21 做）、`bench_sql_checks backlog --db-url <url>`（输出 `uncertain` 数与"非终态且 `created_at` 早于 `clock_timestamp() - interval '10 minutes'`"的数，非终态指 `state IN ('reserved','dispatched','async_pending')`）。输出为 TOML。另有 `bench_sql_checks outbox-lag --db-url <url> --from <ts> --to <ts>`（adr_007 G6c：每个事件的滞后 = `event_log` 的排序时间减 `event_outbox.created_at`，两者都用主库的 `clock_timestamp()` 写入，输出 p50 与 p99，nearest-rank。`event_log` 的排序时间列名以 P8 Task 1 落地为准，第一步核对，缺失则回报控制方）。所有子命令带 `--policy bench|owned-test-case`（默认 `bench`，映射 `xtask::bench_outbox::TargetPolicy::{BenchDatabase, OwnedTestCase}`），`owned-test-case` 供 Task 33 在本机 `litellm_rust_*` 用例库上运行，`bench` 会拒绝这类库。
 
-- [ ] **Step 1: 核对** P4 落地的 `async_jobs` 表与领取推进的列名（codegraph 核对，本任务起草时该表尚不存在于 `scripts/schema.sql`）。缺失则任务阻塞并回报控制方。
-- [ ] **Step 2: 写失败测试**（真实 PG）：`bench::backlog_check_counts_uncertain_and_old_non_terminal_rows`（造 3 个 reserved 其中 1 个超 10 分钟、2 个 uncertain，期望 `uncertain = 2`、`old_non_terminal = 1`）、`bench::seed_async_jobs_refuses_non_bench_databases`、`bench::owned_test_case_policy_accepts_a_case_database_and_refuses_the_maintenance_database`、`bench::outbox_lag_reports_nearest_rank_percentiles_over_real_rows`、`bench::minute_buckets_report_the_smallest_bucket`。
-- [ ] **Step 3: 运行确认失败，实现，运行确认通过**（需 `cargo build -p litellm-test-suite --bins` 一次）。
-- [ ] **Step 4: 提交** `feat(test-suite): add the g5 and g9 sql check driver`。
+- [x] **Step 1: 核对** P4 落地的 `async_jobs` 表与领取推进的列名（codegraph 核对，本任务起草时该表尚不存在于 `scripts/schema.sql`）。缺失则任务阻塞并回报控制方。
+- [x] **Step 2: 写失败测试**（真实 PG）：`bench::backlog_check_counts_uncertain_and_old_non_terminal_rows`（造 3 个 reserved 其中 1 个超 10 分钟、2 个 uncertain，期望 `uncertain = 2`、`old_non_terminal = 1`）、`bench::seed_async_jobs_refuses_non_bench_databases`、`bench::owned_test_case_policy_accepts_a_case_database_and_refuses_the_maintenance_database`、`bench::outbox_lag_reports_nearest_rank_percentiles_over_real_rows`、`bench::minute_buckets_report_the_smallest_bucket`。
+- [x] **Step 3: 运行确认失败，实现，运行确认通过**（需 `cargo build -p litellm-test-suite --bins` 一次）。
+- [x] **Step 4: 提交** `feat(test-suite): add the g5 and g9 sql check driver`。
 
 **执行期裁定（2026-12-02，控制方采纳推荐项）**：（1）`outbox-lag` 不是 `bench_sql_checks` 的子命令。`event_outbox` 行在排序后被删除，`event_log` 只有 `sequenced_at`，两表之间没有可读的入口时间，故按 adr_042 的决定在注入侧采集：注入器记录每批的入口时间，结束后按 `event_id` 读取 `event_log.sequenced_at` 计算 nearest-rank 分位数。该采集由 adr_042 登记的欠账承担（`bench_sequencer` 的并发注入参数，复用 `bench_outbox` 的批次计划与 `insert_batch`），不属于本任务，Task 21 的 G6c 输入取自它的输出。（2）`async-minute-buckets` 是设计缺口：adr_007 G5 要求"被领取且推进事务已提交"的每分钟作业数，而 `scripts/schema.sql` 的 `async_jobs`（第 1358 至 1375 行）没有逐次推进的时间列（`poll_generation` 只计数，`next_poll_at` 被覆盖），设计 §8.18.6 也没有定义这样的列。不加列，记为设计缺口，待设计方裁定（在 `async_jobs` 记录推进时间，或由 G5 驱动在应用侧计数）后再实现。**[用户裁定 2026-12-04：已裁定，见本任务末尾的 `state_changed_at` 段，此缺口关闭]**（3）`seed-async-jobs` 经 `PgBillingRepo::accept_async` 逐个作业落库：KEK 来自 `--bench-config`，团队 DEK 经 `PgTeamDekRepo` 与 `KeyRing`，提供者引用用 `job_aad` 封存，没有原始 SQL 捷径。
 
@@ -512,9 +514,9 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces: `host_probe::rss_samples(pid: u32, settle: Duration, window: Duration, every: Duration) -> Result<RssReport, XtaskError>`（读 `/proc/<pid>/status` 的 `VmRSS`，非 Linux 报错，adr_007 G7：稳定 60 s 后每秒采样 300 s，取最大值）；`host_probe::startup_runs(bin: &Path, args: &[String], ready_url: &str, runs: u32) -> Result<StartupReport, XtaskError>`（adr_007 G8：`exec` 前记录时刻，每 10 ms 轮询 `/health/ready`，到首个 200 的时间，20 次冷启动取最大值）。CLI：`xtask rss-sampler --pid <n>`、`xtask startup-probe --bin <path> --config <file> --ready-url <url> --runs 20`。
 
-- [ ] **Step 1: 写失败测试**：`gates::rss_sampler_reads_vmrss_of_a_real_child_process`（Linux 下起一个真实子进程，其他平台按 `live::require` 记 skip，不得静默）、`gates::rss_sampler_refuses_a_missing_pid`、`gates::startup_probe_times_a_real_http_server_to_first_200`（用 `fake_ollama` 之外的最小真实回环 HTTP 服务，报告含最大值）。
-- [ ] **Step 2: 运行确认失败，实现，运行确认通过**。
-- [ ] **Step 3: 提交** `feat(xtask): add the g7 rss sampler and the g8 startup probe`。
+- [x] **Step 1: 写失败测试**：`gates::rss_sampler_reads_vmrss_of_a_real_child_process`（Linux 下起一个真实子进程，其他平台按 `live::require` 记 skip，不得静默）、`gates::rss_sampler_refuses_a_missing_pid`、`gates::startup_probe_times_a_real_http_server_to_first_200`（用 `fake_ollama` 之外的最小真实回环 HTTP 服务，报告含最大值）。
+- [x] **Step 2: 运行确认失败，实现，运行确认通过**。
+- [x] **Step 3: 提交** `feat(xtask): add the g7 rss sampler and the g8 startup probe`。
 
 ### Task 21: `xtask bench-verdict`
 
@@ -527,9 +529,9 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - Consumes: Task 12、13、16、18、19、20 的输出，既有 `ttfb-probe` 报告与 `bench_hot_account` 的 `report.toml`。G6 的三项数据来源各自明确：G6a 取 P8 `bench_sequencer`（`--prefill 1000000` 无其他负载）输出的每批 `outbox.sequencer_batch` span 耗时样本，G6b 取同一次运行输出的总吞吐（5 分钟排空，不低于 `G6B_MIN_EVENTS_PER_S`），G6c 取混合场景下 `bench_sql_checks outbox-lag` 的 p50 与 p99。`bench_sequencer` 的输出格式第一步用 Read 核对 P8 Task 10 落地后的实际形态，再决定解析方式。
 - Produces: `verdict::Environment { Conforming, NonConforming }`；`verdict::GateResult { pub gate: String, pub environment: Environment, pub runs: Vec<RunResult>, pub conclusion: Conclusion }`，`Conclusion { Pass, Fail, NoVerdict }`；`verdict::evaluate(inputs: &VerdictInputs) -> Verdict`；输出 `verdict.toml`（含 `source_tip`（D10）、`k6_version`、校准前后值与实际使用值、归属 `attestation`）。CLI：`xtask bench-verdict --dir docs/bench/results/<date> --out <file>`。规则：校准值超出 `ENVELOPE` 或 attestation 不完整则整次 `NonConforming`，结论 `NoVerdict`，**不得事后宣布无效**（环境合规后才算数）；每个门禁三次全新状态运行必须全部通过；失败或超时计为无穷延迟，错误率须不高于 0.01%，任何 `dropped_iterations` 使该次失败；G3 另报告 `Θ_hot` 与效率，效率小于 0.7 的失败标"先修实现"，大于等于 0.7 的失败标"触发 §15 分片评审，停止"，两种都不是通过。
 
-- [ ] **Step 1: 写失败测试**：`gates::outside_envelope_yields_no_verdict`、`gates::one_failing_run_of_three_fails_the_gate`、`gates::dropped_iterations_fail_the_run`、`gates::g3_failure_with_efficiency_below_0_7_says_fix_the_implementation`、`gates::g3_failure_with_efficiency_at_or_above_0_7_says_sharding_review`、`gates::g6_requires_all_three_of_a_b_c`、`gates::verdict_records_tip_sha_and_tool_versions`。
-- [ ] **Step 2: 运行确认失败，实现，运行确认通过**。
-- [ ] **Step 3: 提交** `feat(xtask): add the adr_007 benchmark verdict tool`。
+- [x] **Step 1: 写失败测试**：`gates::outside_envelope_yields_no_verdict`、`gates::one_failing_run_of_three_fails_the_gate`、`gates::dropped_iterations_fail_the_run`、`gates::g3_failure_with_efficiency_below_0_7_says_fix_the_implementation`、`gates::g3_failure_with_efficiency_at_or_above_0_7_says_sharding_review`、`gates::g6_requires_all_three_of_a_b_c`、`gates::verdict_records_tip_sha_and_tool_versions`。
+- [x] **Step 2: 运行确认失败，实现，运行确认通过**。
+- [x] **Step 3: 提交** `feat(xtask): add the adr_007 benchmark verdict tool`。
 
 ### Task 22: 结果目录、模板与回归对比
 
@@ -541,9 +543,9 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces: 结果布局 `docs/bench/results/<yyyy-mm-dd>/{verdict.toml, attestation.toml, calibration/, raw/}`（原始样本随结果保存，adr_007 §5）。`compare::diff(base: &Verdict, head: &Verdict) -> Vec<Delta>`，`Delta { pub gate: String, pub metric: String, pub base: f64, pub head: f64, pub margin_shrink: f64 }`。CLI：`xtask bench-compare --base <verdict.toml> --head <verdict.toml> [--warn-margin-shrink 0.2]`，对比只提示，门禁以 Task 21 为准，`--warn-margin-shrink` 的 0.2 是本计划取值，不是设计数值。模板按 `docs/bench/2026-p3-g3-k6.md` 的结构扩展到 G1 至 G9，含环境记录、校准表、上限表、三次运行表、条件项表、结论。
 
-- [ ] **Step 1: 写失败测试**：`gates::compare_reports_margin_shrink_per_metric`、`gates::compare_never_changes_a_gate_conclusion`、`gates::compare_refuses_verdicts_from_different_environments`（环境记录不同的两次不可比）。
-- [ ] **Step 2: 运行确认失败，实现，运行确认通过**，写模板。
-- [ ] **Step 3: 提交** `feat(xtask): add the benchmark result layout, template and comparison`。
+- [x] **Step 1: 写失败测试**：`gates::compare_reports_margin_shrink_per_metric`、`gates::compare_never_changes_a_gate_conclusion`、`gates::compare_refuses_verdicts_from_different_environments`（环境记录不同的两次不可比）。
+- [x] **Step 2: 运行确认失败，实现，运行确认通过**，写模板。
+- [x] **Step 3: 提交** `feat(xtask): add the benchmark result layout, template and comparison`。
 
 ### Task 23: [运行] P2 的 G3 吞吐正式测量
 
@@ -585,9 +587,9 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces: `manifest::Manifest { pub batch_id: String, pub provider: String, pub window_start: jiff::Timestamp, pub window_end: jiff::Timestamp, pub gateway_tip_sha: String, pub price_version: String, pub credential_label: String, pub recorder: String, pub reviewer: String, pub discount_factor: f64, pub reconciliation: Option<Reconciliation>, pub waivers: Vec<WaiverRecord> }`，位置 `tests/test_suite/fixtures/replay/<provider>/batches/<batch_id>/manifest.toml`（`adr_036`），`manifest::load(path) -> Result<Manifest, XtaskError>`。`o2::usage_within(sum_gw: f64, provider_total: f64, granularity: f64, lines: u64) -> bool`（`|Σu_gw − U_prov| ≤ g × n_lines`）、`o2::estimated_usage_within(sum_est: f64, provider_total: f64) -> bool`（5%）、`o2::cost_within(d: f64, sum_gw: f64, c_bill: f64, lines: u64, quantum: f64, estimated_cost_sum: f64) -> bool`（`|d·Σc_gw − C_bill| ≤ n·q/2 + 0.001·C_bill`，估算样本加 `0.05 × Σc_est`，`C_bill < 5.00` USD 时返回 `NotReconcilable` 而不是布尔，故返回类型为 `O2Outcome { Within, Outside, NotReconcilable }`）。
 
-- [ ] **Step 1: 写失败测试**：`replay_gate::manifest_loads_the_adr_036_location_and_rejects_unknown_fields`、`replay_gate::usage_tolerance_is_zero_for_whole_token_exports`、`replay_gate::estimated_usage_tolerance_is_five_percent`、`replay_gate::cost_below_five_usd_is_not_reconcilable`、`replay_gate::discount_factor_scales_the_gateway_sum`。
-- [ ] **Step 2: 运行确认失败，实现，运行确认通过**。
-- [ ] **Step 3: 提交** `feat(xtask): add the replay batch manifest and the adr_010 o2 formulas`。
+- [x] **Step 1: 写失败测试**：`replay_gate::manifest_loads_the_adr_036_location_and_rejects_unknown_fields`、`replay_gate::usage_tolerance_is_zero_for_whole_token_exports`、`replay_gate::estimated_usage_tolerance_is_five_percent`、`replay_gate::cost_below_five_usd_is_not_reconcilable`、`replay_gate::discount_factor_scales_the_gateway_sum`。
+- [x] **Step 2: 运行确认失败，实现，运行确认通过**。
+- [x] **Step 3: 提交** `feat(xtask): add the replay batch manifest and the adr_010 o2 formulas`。
 
 ### Task 26: `xtask replay-gate`
 
@@ -599,9 +601,9 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - Consumes: Task 1 的 A.1 行（`不适用` 行 id 作 waiver 锚点），Task 25，`tests/test_suite/dist/test_suite/replay_results.json`（Task 27 产出）。
 - Produces: `replay_gate::n_min(design: &str, a1: &[Row], catalog: &Path, crates: &Path, fixtures: &Path) -> Result<NMin, XtaskError>`（`NMin.floor() -> Option<u64>`，输入无来源时为 `None`，见下方 E-P12-N1）（adr_010 §2 公式：各 cell 最少样本、meter 覆盖、tier 覆盖、流截断、必需错误类、网关错误行、桥接行、路由模式之和，由 A.1 与固定目录快照算出）；`replay_gate::check(&CheckInputs) -> Vec<ReplayFinding>`（`ReplayRule` 是回放门禁自己的规则枚举，不复用 `ParityRule`；`CheckInputs` 含 manifests、results、as_of、a1、design、n_min、rehearsal_source_tip、root）。CLI：`xtask replay-gate --fixtures <dir> --results <json> --as-of <ts> --root <repo> --rehearsal <file> [--record-run <dir>]`。检查项：每个 cell 的最少样本与全部通过（来自 `replay_results.json`）、窗口结束距 `as_of` 不超过 90 天、`recorder != reviewer`、waiver 的锚点存在（锚点为 A.1 `不适用` 行或设计章节条目）、`approver != proposer`、`sample` 数不小于 `N_min`、无未匹配的出站请求与未使用的录制 exchange（F2）、预发演练所记源码 tip 有效（D10，调用 `repo::artifact_only_diff`）。
 
-- [ ] **Step 1: 写失败测试**：`replay_gate::batch_older_than_90_days_fails`（89 天通过）、`replay_gate::recorder_equal_to_reviewer_fails`、`replay_gate::waiver_anchored_to_a_non_not_applicable_row_fails`、`replay_gate::actual_sample_count_below_n_min_fails`、`replay_gate::unmatched_outbound_request_fails`、`replay_gate::rehearsal_with_an_invalid_source_tip_fails`、`replay_gate::empty_fixtures_directory_reports_every_cell_missing`（当前仓库没有任何录制，期望全部 cell 缺失）。
-- [ ] **Step 2: 运行确认失败，实现，运行确认通过**。
-- [ ] **Step 3: 提交** `feat(xtask): add xtask replay-gate`。
+- [x] **Step 1: 写失败测试**：`replay_gate::batch_older_than_90_days_fails`（89 天通过）、`replay_gate::recorder_equal_to_reviewer_fails`、`replay_gate::waiver_anchored_to_a_non_not_applicable_row_fails`、`replay_gate::actual_sample_count_below_n_min_fails`、`replay_gate::unmatched_outbound_request_fails`、`replay_gate::rehearsal_with_an_invalid_source_tip_fails`、`replay_gate::empty_fixtures_directory_reports_every_cell_missing`（当前仓库没有任何录制，期望全部 cell 缺失）。
+- [x] **Step 2: 运行确认失败，实现，运行确认通过**。
+- [x] **Step 3: 提交** `feat(xtask): add xtask replay-gate`。
 
 **实现期回写（P12，E-P12-N1 至 E-P12-N4，控制方裁定 2026-12-01，**[设计方决定]**）**：
 - **E-P12-N1（`n_min` 的四个输入的来源）**：(a) cell 的 `non_stream`、`stream` 模式取设计 §8.18.3 表 A 的 `流式` 列（chat、msg、resp、tc、gc、int、img、imgedit、stt、tts 有流式，emb、imgvar、rerank、ocr、search、mod、ct 无），provider spec 的 `[protocols.<协议>] stream = false` 可关闭该 provider 的流式（`crates/infra-providers-*/specs/*.toml`）；(b) meter 取 pinned 目录里该 provider 与该族对应 `mode`（chat 族取 `chat`，resp 取 `responses` 与 `chat`，tc 取 `completion` 与 `chat`，其余见 `FAMILIES`）的全部有正价的价格字段，tier、batches、flex、priority、balanced 变体并为同一 meter，ct 不计费记 0，目录里没有该 provider 与 mode 的条目时该 cell 的 meter 无来源，`NMin.unresolved` 逐 cell 列出，地板为未定义，`replay-gate` 失败关闭；(c) `context_window` 错误类只对表 A 计量单位为 tokens 的族（chat、msg、resp、tc、emb、mod、gc、int）计；(d) 网关错误行取设计 §6.5 映射表的行数减去 `IdempotencyMismatch`（管理 API 幂等键，§8.11）与 `Upstream`（非网关产生）。
@@ -620,10 +622,10 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - Consumes: `litellm_test_suite::replay::{Sample, ReplayUpstream, Observed, compare}`、`fixture_path`。
 - Produces: 用例 `e2e::replay_all::every_sample_replays_against_its_expectation`：枚举 `fixtures/replay/**` 下全部样本目录，逐个启动网关（配置夹具由样本自带，`Clock` 与 `IdGen` 固定，deployment 的 `Endpoint::Url` 指向 `ReplayUpstream` 回环地址，adr_010 §4），比较 F1 至 F10，写 `dist/test_suite/replay_results.json`（每个样本一条 `{id, cell, pass, mismatches}`）。任何样本失败则用例整体失败并在失败信息中列出全部失败样本，不做重试（adr_010 §6）。目录为空时该用例通过并在 JSON 中写空集（空集由 `replay-gate` 判为全部 cell 缺失，而不是由本用例）。
 
-- [ ] **Step 1: 核对** P3 Task 34 至 44 与 P5 已落地的逐 provider 回放用例（`e2e::recorded::<provider>::*` 与 `e2e::p5_<batch>_*`），避免与它们重复：本用例是全量门禁驱动，按 provider 的专项用例保留作定位用途。
-- [ ] **Step 2: 写失败测试**：`e2e::replay_all::a_single_mismatching_sample_fails_the_whole_run_and_is_named`（临时构造的样本目录放 `dist/test_suite/`，样本字节用本仓真实录制过的最小样例，没有则该用例以 `live::require` 记 skip，不伪造 provider 响应）、`e2e::replay_all::results_json_has_one_entry_per_sample`。
-- [ ] **Step 3: 运行确认失败，实现，运行确认通过**。
-- [ ] **Step 4: 提交** `test(e2e): add the generic replay driver for gate 4`。
+- [x] **Step 1: 核对** P3 Task 34 至 44 与 P5 已落地的逐 provider 回放用例（`e2e::recorded::<provider>::*` 与 `e2e::p5_<batch>_*`），避免与它们重复：本用例是全量门禁驱动，按 provider 的专项用例保留作定位用途。
+- [x] **Step 2: 写失败测试**：`e2e::replay_all::a_single_mismatching_sample_fails_the_whole_run_and_is_named`（临时构造的样本目录放 `dist/test_suite/`，样本字节用本仓真实录制过的最小样例，没有则该用例以 `live::require` 记 skip，不伪造 provider 响应）、`e2e::replay_all::results_json_has_one_entry_per_sample`。
+- [x] **Step 3: 运行确认失败，实现，运行确认通过**。
+- [x] **Step 4: 提交** `test(e2e): add the generic replay driver for gate 4`。
 
 ### Task 28: 有状态族预发演练记录与流程
 
@@ -663,10 +665,10 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces: `drill::check_target(url: &Url, attestation: &Path, confirm: &str) -> Result<String, XtaskError>`（目标库名须匹配 `litellm_drill_[a-z0-9_]+`，须有 attestation 文件声明该目标是一次性环境，须传入与库名完全相同的确认串，沿用 `bench_outbox::check_target` 的拒绝风格，错误信息不含 URL）；`drill::rto_from_timeline(rows: &[TimelineRow]) -> Option<Duration>`（从第一次 `/health/ready` 非 200 或第一个金融请求失败，到连续 N 次 ready 且金融请求成功）；`drill_probe timeline --gateway <url> --interval 100ms --out <tsv>`（同时轮询 `/health/ready` 与一个计费 canary 请求，写时间线）；`drill_probe ledger-check --db-url <url> --acked <tsv>`（检查 RPO：每个客户端已确认的计费请求在账本都有 operation 与结算或 uncertain 行，无重复结算，`reserved` 总额与非终态 operation 的占用一致，恢复后无非预期 `uncertain`）。
 
-- [ ] **Step 1: 写失败测试**：`drill::drill_refuses_every_target_outside_its_policy`（`litellm_rust_test`、`litellm_rust_<tag>_dev`、`litellm_bench_x`、无 attestation、确认串不符、生产样式库名，每种断言拒绝且未发生连接）、`drill::rto_is_measured_from_first_failure_to_stable_recovery`、`drill::rto_is_none_when_the_gateway_never_failed`、`drill::ledger_check_flags_an_acked_request_without_a_ledger_row`（真实 PG，造一个已确认但无行的请求）、`drill::ledger_check_flags_a_double_settlement`。
-- [ ] **Step 2: 运行确认失败，实现，运行确认通过**。
-- [ ] **Step 3: 在 `dr-drills.md` 写**通用约定：每个演练的前置（U4）、attestation 样式、停止条件、证据文件（时间线 TSV、`ledger-check` 输出、`/health/backlog` 前后快照）。
-- [ ] **Step 4: 提交** `feat(test-suite): add the drill target policy and the drill probe`。
+- [x] **Step 1: 写失败测试**：`drill::drill_refuses_every_target_outside_its_policy`（`litellm_rust_test`、`litellm_rust_<tag>_dev`、`litellm_bench_x`、无 attestation、确认串不符、生产样式库名，每种断言拒绝且未发生连接）、`drill::rto_is_measured_from_first_failure_to_stable_recovery`、`drill::rto_is_none_when_the_gateway_never_failed`、`drill::ledger_check_flags_an_acked_request_without_a_ledger_row`（真实 PG，造一个已确认但无行的请求）、`drill::ledger_check_flags_a_double_settlement`。
+- [x] **Step 2: 运行确认失败，实现，运行确认通过**。
+- [x] **Step 3: 在 `dr-drills.md` 写**通用约定：每个演练的前置（U4）、attestation 样式、停止条件、证据文件（时间线 TSV、`ledger-check` 输出、`/health/backlog` 前后快照）。
+- [x] **Step 4: 提交** `feat(test-suite): add the drill target policy and the drill probe`。
 
 ### Task 31: PG 故障切换演练
 
@@ -706,9 +708,9 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - Consumes: `ServerProcess`（`litellm_test_suite::server`，既有）、`/health/drain`（需 `[server] drain_token`）、`/health/backlog`、`shutdown_grace`（默认 30 s，P3 E-T26-3 记最坏关停耗时约 `2 x shutdown_grace + 5 s`）。
 - Produces: 用例 `e2e::drills::rolling_restart_drains_each_connection_class`：两个 `ServerProcess` 共享同一 PG 与 Redis，逐个 SIGTERM 并重启，期间负载持续。断言设计 §13"长连接与发布"：普通流在 `shutdown_grace` 内完成，realtime 与 Responses WebSocket 断开并按 §8.18.5.4 结算，MCP 会话以 `Last-Event-ID` 在另一实例续传，background Responses 在 `shutdown_grace` 内继续、到期未完成的主动取消上游并按 `PartialEvidence` 结算、状态 `failed`（`gateway_shutdown`），异步作业由其他实例继续轮询。结束后 `bench_sql_checks backlog --policy owned-test-case` 的 `uncertain` 为 0（G9）。该用例用本机进程即可运行，不依赖 U4，realtime 与 MCP 部分依赖 P4、P7 已落地的客户端夹具（codegraph 核对名字，缺失的子项登记给所属阶段）。
 
-- [ ] **Step 1: 写测试与文档一节**，`#[serial_test::serial(pg_heavy)]`。
-- [ ] **Step 2: 构建 `litellm-server` 一次并运行**，过滤 `e2e::drills::rolling`，期望通过。
-- [ ] **Step 3: 提交** `test(e2e): add the rolling restart and drain drill`。
+- [x] **Step 1: 写测试与文档一节**，`#[serial_test::serial(pg_heavy)]`。
+- [x] **Step 2: 构建 `litellm-server` 一次并运行**，过滤 `e2e::drills::rolling`，期望通过。
+- [x] **Step 3: 提交** `test(e2e): add the rolling restart and drain drill`。
 
 ### Task 34: Rust 内回滚演练（版本、能力开关、配置）
 
@@ -719,10 +721,10 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - Consumes: `ServerProcess`、`litellm-server check-config`、`schema_meta` 启动校验。新增 live 变量 `LITELLM_TEST_PREVIOUS_SERVER_BIN`（上一个 Rust 版本的 `litellm-server` 二进制路径，缺失按 `live::require`，`release` 下失败）。
 - Produces: 设计 §11 表"Rust 系统内回滚演练"一行的三个用例：`e2e::drills::binary_swap_within_one_schema_version_keeps_the_ledger_consistent`（新版本跑负载并停止，旧版本在同一库启动，`schema_meta` hash 相同则两者都能 ready、账本一致、未决 operation 由恢复任务接管；hash 不同则旧版本按设计拒绝启动，断言退出码 2 而不是静默运行）、`e2e::drills::disabling_one_capability_affects_only_that_capability`、`e2e::drills::config_rollback_converges_the_snapshot`（审计记录与版本可回退到上一个已知良好版本，所有实例经通知或定期校验收敛）。
 
-- [ ] **Step 1: 核对** 引导配置中真实存在的能力开关键（`crates/server/src/config.rs`、`config/litellm.example.toml`）。设计 §13 要求新 provider 家族、新端点族、智能路由、guardrail 等"可单独关闭"，对核对中发现没有开关的能力，在任务报告登记给所属阶段，不在 P12 发明开关，该能力在用例里标"开关缺失"并使 §11 该行保持"实现中"。
-- [ ] **Step 2: 写测试与文档一节**，缺 `LITELLM_TEST_PREVIOUS_SERVER_BIN` 时 skip 记录。
-- [ ] **Step 3: 运行**（构建一次 server，本机可用上一个提交的构建作旧二进制），过滤 `e2e::drills::binary_swap`、`e2e::drills::disabling`、`e2e::drills::config_rollback`。
-- [ ] **Step 4: 提交** `test(e2e): add the rust-internal rollback drills`。
+- [x] **Step 1: 核对** 引导配置中真实存在的能力开关键（`crates/server/src/config.rs`、`config/litellm.example.toml`）。设计 §13 要求新 provider 家族、新端点族、智能路由、guardrail 等"可单独关闭"，对核对中发现没有开关的能力，在任务报告登记给所属阶段，不在 P12 发明开关，该能力在用例里标"开关缺失"并使 §11 该行保持"实现中"。
+- [x] **Step 2: 写测试与文档一节**，缺 `LITELLM_TEST_PREVIOUS_SERVER_BIN` 时 skip 记录。
+- [x] **Step 3: 运行**（构建一次 server，本机可用上一个提交的构建作旧二进制），过滤 `e2e::drills::binary_swap`、`e2e::drills::disabling`、`e2e::drills::config_rollback`。
+- [x] **Step 4: 提交** `test(e2e): add the rust-internal rollback drills`。
 
 ### Task 35: 备份恢复演练（含 PITR 的 runbook 部分）
 
@@ -732,9 +734,9 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces: 用例 `e2e::drills::dump_restore_into_a_fresh_database_preserves_the_ledger`（`pg_dump -F c` 与 `pg_restore` 到一个 `litellm_drill_*` 新库，账本、预算账户、rollup 总额逐项一致，`schema_meta` 校验通过，不含 DEK 的明文）、`e2e::drills::kek_loss_without_backup_is_the_documented_outcome`（设计 §13.1 KEK 一行：凭证需重新录入、Responses 视为过期、账本不受影响）。PITR 的 runbook 部分（保留原时间线与 WAL、隔离副本提取责任记录、恢复门禁核对）只写文档；程序化部分（维护开关与导入）由 Task 36 的验收用例覆盖，实现归 P2 与 P10。
 
-- [ ] **Step 1: 写测试与文档一节**，备份命令沿用仓库已有约定（`pg_dump -U postgres -d trading_system` 样式不适用，本项目库名由 U4 提供），演练只对一次性库执行。
-- [ ] **Step 2: 本地运行**确认通过或 skip 记录，过滤 `e2e::drills::dump_restore`、`e2e::drills::kek_loss`。
-- [ ] **Step 3: 提交** `test(e2e): add the backup restore and kek loss drills`。
+- [x] **Step 1: 写测试与文档一节**，备份命令沿用仓库已有约定（`pg_dump -U postgres -d trading_system` 样式不适用，本项目库名由 U4 提供），演练只对一次性库执行。
+- [x] **Step 2: 本地运行**确认通过或 skip 记录，过滤 `e2e::drills::dump_restore`、`e2e::drills::kek_loss`。
+- [x] **Step 3: 提交** `test(e2e): add the backup restore and kek loss drills`。
 
 ### Task 36: 维护开关与恢复门禁的验收用例（OD-4 方案 B，实现归 P2 与 P10）
 
@@ -745,10 +747,10 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - Consumes（由 P2 与 P10 交付，控制方同步到 P10 计划，P12 不实现）：引导配置 `billing.maintenance = true`，数据面实例据此拒绝新计费调用与恢复重放，`/health/ready` 暴露该状态。管理 CLI 子命令按原 `operation_id` 与 `event_id` 幂等导入责任记录，权限 `billing_admin`，子命令名与参数以 P10 落地为准，第一步用 codegraph 核对。解除维护即去掉开关重新部署并写审计行。
 - Produces: 设计 §11 表 PITR 行与 §13.1 恢复门禁的验收用例：`e2e::drills::maintenance_switch_rejects_billed_calls_and_recovery_replay_and_ready_reports_it`、`e2e::drills::idempotent_import_by_operation_id_and_event_id_does_not_double_count`（重复导入不双计，证据不足保持阻断）、`e2e::drills::import_requires_billing_admin`、`e2e::drills::lifting_maintenance_writes_an_audit_row`、`e2e::drills::restore_never_resurrects_revoked_keys_or_deleted_resources`（恢复点之后的 key 吊销、权限收窄与资源删除在恢复后仍然有效）。
 
-- [ ] **Step 1: 核对** P2 与 P10 是否已交付上述开关与 CLI。未交付则本任务阻塞并回报控制方，用例不得先于实现提交。
-- [ ] **Step 2: 写失败测试，运行确认失败**（过滤 `e2e::drills::maintenance`、`e2e::drills::idempotent_import`、`e2e::drills::import_requires`、`e2e::drills::lifting`、`e2e::drills::restore_never`，构建 server 一次）。
-- [ ] **Step 3: 在 `dr-drills.md` 写 PITR 一节**：保留原时间线与 WAL、隔离副本提取责任记录、按恢复门禁核对后解除维护模式的步骤与证据。
-- [ ] **Step 4: 运行确认通过并提交** `test(e2e): add the maintenance switch and restore gate acceptance cases`。
+- [x] **Step 1: 核对** P2 与 P10 是否已交付上述开关与 CLI。未交付则本任务阻塞并回报控制方，用例不得先于实现提交。
+- [x] **Step 2: 写失败测试，运行确认失败**（过滤 `e2e::drills::maintenance`、`e2e::drills::idempotent_import`、`e2e::drills::import_requires`、`e2e::drills::lifting`、`e2e::drills::restore_never`，构建 server 一次）。
+- [x] **Step 3: 在 `dr-drills.md` 写 PITR 一节**：保留原时间线与 WAL、隔离副本提取责任记录、按恢复门禁核对后解除维护模式的步骤与证据。
+- [x] **Step 4: 运行确认通过并提交** `test(e2e): add the maintenance switch and restore gate acceptance cases`。
 
 ## Part E：切换 runbook、检查清单与值守
 
@@ -762,9 +764,9 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - Consumes: `app::jobs::{Job, DynJob, JobScheduler}`、`ports::jobs::JobName`，以及 P1 至 P10 各阶段在启动装配中注册的任务集合。注册表访问器的真实名字以 P8 Task 66、67（`job_metrics_cover_every_registered_job` 遍历的那个）落地为准，第一步用 codegraph 核对。
 - Produces: 用例 `app::jobs_p12::every_a3_10_job_is_registered_or_documented_not_applicable`（读 Task 2 抽取的 A.3.10 22 行，每行的"新映射"要么是启动装配里已注册的 `JobName`，要么在设计里记为不适用且带理由，缺一失败）、`app::jobs_p12::no_registered_job_is_missing_from_the_roadmap_ownership_list`（路线图"后台任务归属"一节列出的任务名都在注册表中，反之亦然）。
 
-- [ ] **Step 1: 核对访问器，写失败测试，运行确认失败**（过滤 `app::jobs_p12`）。
-- [ ] **Step 2: 实现测试**（只读注册表与设计抽取结果，不改生产代码），运行确认通过。无注册表访问器时登记给 P8，不新增生产 API 只为本测试。
-- [ ] **Step 3: 提交** `test(app): check the 22 background jobs of appendix a3.10 one by one`。
+- [x] **Step 1: 核对访问器，写失败测试，运行确认失败**（过滤 `app::jobs_p12`）。
+- [x] **Step 2: 实现测试**（只读注册表与设计抽取结果，不改生产代码），运行确认通过。无注册表访问器时登记给 P8，不新增生产 API 只为本测试。
+- [x] **Step 3: 提交** `test(app): check the 22 background jobs of appendix a3.10 one by one`。
 
 ### Task 38: 观测与告警基线
 
@@ -775,10 +777,10 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces: `alert_baseline.toml` 的每个 `[[rule]]` 含 `name`、`category`（设计 §8.9 的六类：请求、计费、配置传播、后台任务、outbox 与目的地、授权与 MCP）、`metric`、`threshold_normal`、`threshold_on_call`（OD-8 的值守值）、`window`、`severity`。用例 `release::baseline::every_baseline_metric_is_exposed_by_a_running_server`（起 `ServerProcess`，抓取 P8 的 `/metrics` 端口，断言每个 `metric` 名出现在暴露文本中，只比名字不比数值）、`release::baseline::every_section_8_9_category_has_at_least_one_rule`、`release::baseline::on_call_thresholds_are_never_looser_than_normal`。基线覆盖设计 §8.9 列出的类：未决 operation 数与最老年龄、恢复任务滞后、outbox 与 `event_log` 积压与各目的地游标延迟、`price_missing`、准入与结算事务时延与锁等待、异步作业轮询吞吐、配置快照版本与年龄与 NOTIFY 延迟与 LISTEN 重连、后台任务最近成功时间与失败次数、请求失败率与上游时延与 TTFT、请求日志丢弃计数（`litellm_request_log_dropped_total`）。
 
-- [ ] **Step 1: 核对** P8 暴露的真实指标名（本计划只引用设计与 P3 已落地的名字，如 `litellm_requests_total`、`litellm_request_failures_total`、`litellm_request_duration_seconds`、`litellm_gateway_overhead_seconds`）。未实现的指标登记给 P8。
-- [ ] **Step 2: 写失败测试，运行确认失败**（过滤 `release::baseline`，构建 server 一次）。
-- [ ] **Step 3: 写基线文件与说明文档**（人读文档写明每条规则的第一响应动作指向 Task 40）。
-- [ ] **Step 4: 运行确认通过并提交** `feat(release): add the alert baseline and the check that every metric is exposed`。
+- [x] **Step 1: 核对** P8 暴露的真实指标名（本计划只引用设计与 P3 已落地的名字，如 `litellm_requests_total`、`litellm_request_failures_total`、`litellm_request_duration_seconds`、`litellm_gateway_overhead_seconds`）。未实现的指标登记给 P8。
+- [x] **Step 2: 写失败测试，运行确认失败**（过滤 `release::baseline`，构建 server 一次）。
+- [x] **Step 3: 写基线文件与说明文档**（人读文档写明每条规则的第一响应动作指向 Task 40）。
+- [x] **Step 4: 运行确认通过并提交** `feat(release): add the alert baseline and the check that every metric is exposed`。
 
 ### Task 39: 切换 runbook 与上线检查清单
 
@@ -792,19 +794,19 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - 权限与审计（Review Focus 6）：每个特权步骤写明执行角色（`platform_admin`、`billing_admin`、运维）与审计验证命令，master key 只作 break-glass，切换后轮换并记审计。runbook 里每条命令都以真实路径为准（`/health/live`、`/health/ready`、`/health/backlog`、`/health/drain`、`GET /admin/v1/billing-operations?state=uncertain`、`POST /admin/v1/billing-operations/{id}/resolve`）。
 - `release::Cutover { pub gates_green: bool, pub no_open_rows: bool, pub artifacts_valid: bool, pub replay_fresh: bool, pub bench_conforming: bool, pub drills_recorded: bool, pub live_debts_cleared: bool, pub python_free_path: bool, pub version_ga: bool, pub cleanup_attested: bool }`，由 `release-gate --profile cutover` 计算，go-live 清单里这些项直接引用其输出。
 
-- [ ] **Step 1: 写失败测试**：`release::cutover_profile_fails_while_any_row_is_open`、`release::cutover_profile_fails_without_a_cleanup_attestation`、`e2e::drills::rehearsal_privileged_steps_leave_audit_rows`（预发或本机 `ServerProcess` 上执行 runbook 中的特权步骤序列：建组织、签发 key、`resolve` 一个 uncertain，断言每步在 `audit_log` 有行，`audit_log` 表见 `scripts/schema.sql`）。
-- [ ] **Step 2: 运行确认失败，实现 `Cutover` 与用例，运行确认通过**。
-- [ ] **Step 3: 写两份文档**，文风遵循仓库约定（不用破折号、少用分号与冒号），每个步骤一个可核对的动作与预期结果。
-- [ ] **Step 4: 提交** `docs(release): add the cutover runbook and the go-live checklist`。
+- [x] **Step 1: 写失败测试**：`release::cutover_profile_fails_while_any_row_is_open`、`release::cutover_profile_fails_without_a_cleanup_attestation`、`e2e::drills::rehearsal_privileged_steps_leave_audit_rows`（预发或本机 `ServerProcess` 上执行 runbook 中的特权步骤序列：建组织、签发 key、`resolve` 一个 uncertain，断言每步在 `audit_log` 有行，`audit_log` 表见 `scripts/schema.sql`）。
+- [x] **Step 2: 运行确认失败，实现 `Cutover` 与用例，运行确认通过**。
+- [x] **Step 3: 写两份文档**，文风遵循仓库约定（不用破折号、少用分号与冒号），每个步骤一个可核对的动作与预期结果。
+- [x] **Step 4: 提交** `docs(release): add the cutover runbook and the go-live checklist`。
 
 ### Task 40: 值守手册
 
 **Files:**
 - Create: `docs/release/oncall-handbook.md`
 
-- [ ] **Step 1: 写手册**，按告警类别（Task 38 基线与 P8 的 27 种告警类型，类型名以 P8 `AlertType` 落地为准）给出：现象、第一响应动作、升级条件、要查的真实端点与指标。必须覆盖：uncertain 人工核对（`billing_admin` 经 `resolve`，写 `billing_resolutions`，预算按核对金额释放）、单组织大量 uncertain 只停该组织在该 deployment 的准入、leader 切换与 outbox 堆积、PG 故障切换与 `lease_ttl`、Redis 全丢后的预期后果、KEK 轮换前置（所有实例已加载新 KEK）、能力开关关闭步骤、配置回退步骤、`/health/drain` 的使用。每条动作带验证命令。
-- [ ] **Step 2: 核对** 手册里出现的每个端点、配置键与指标名都在代码或设计中存在（逐个 codegraph 或 Read 确认，不凭记忆），不存在的删除而不是保留。
-- [ ] **Step 3: 提交** `docs(release): add the on-call handbook`。
+- [x] **Step 1: 写手册**，按告警类别（Task 38 基线与 P8 的 27 种告警类型，类型名以 P8 `AlertType` 落地为准）给出：现象、第一响应动作、升级条件、要查的真实端点与指标。必须覆盖：uncertain 人工核对（`billing_admin` 经 `resolve`，写 `billing_resolutions`，预算按核对金额释放）、单组织大量 uncertain 只停该组织在该 deployment 的准入、leader 切换与 outbox 堆积、PG 故障切换与 `lease_ttl`、Redis 全丢后的预期后果、KEK 轮换前置（所有实例已加载新 KEK）、能力开关关闭步骤、配置回退步骤、`/health/drain` 的使用。每条动作带验证命令。
+- [x] **Step 2: 核对** 手册里出现的每个端点、配置键与指标名都在代码或设计中存在（逐个 codegraph 或 Read 确认，不凭记忆），不存在的删除而不是保留。
+- [x] **Step 3: 提交** `docs(release): add the on-call handbook`。
 
 ### Task 41: 切换后清理核对
 

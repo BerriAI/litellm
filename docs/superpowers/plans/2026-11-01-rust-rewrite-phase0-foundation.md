@@ -1,5 +1,7 @@
 # P0 清理、骨架与领域基础 Implementation Plan
 
+> **收尾勾选（2026-12-05，docs-closeout）**：按审计 `audit-final-2026-12-05.md` §F 判为 DONE 的任务，其步骤复选框已全部勾选；PARTIAL、NOT DONE、WAIVED、BLOCKED 的任务保持未勾选。勾选只表示代码与本机用例已交付，live 验收欠账不由勾选表示，见 `docs/superpowers/live-acceptance-register.md`。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 在 `feature/rust-rewrite` 上删除旧实现，建立 Rust workspace、唯一测试入口、零 Python 与依赖白名单门禁，移植 util，并以 100% 覆盖实现 domain 的全部纯规则（限额、周期、限流、状态机、结算依据、用量归一化、计价、cooldown、授权、领域错误）。
@@ -107,12 +109,12 @@
 
 保留 `.githooks/commit-msg` 的依据：它是纯 POSIX shell，已强制 `<type>(<scope>): <subject>` 格式，不调用 Python；基线 `a713ed6bab` 的 `.githooks/` 中没有 §5.1 提到的价格同步 hook（核实命令见 Step 1），目录快照同步改为 P1 的 `xtask catalog-sync`。
 
-- [ ] **Step 1: 记录清理前事实**
+- [x] **Step 1: 记录清理前事实**
 
 Run: `git ls-files .githooks && git grep -n "python" -- .githooks; git ls-files | wc -l`
 Expected: 只列出 `.githooks/commit-msg`；`git grep` 无输出；文件总数约 15106。
 
-- [ ] **Step 2: 移动目录快照并删除其余内容**
+- [x] **Step 2: 移动目录快照并删除其余内容**
 
 ```bash
 mkdir -p crates/infra-catalog/data
@@ -131,12 +133,12 @@ done
 
 `git status --porcelain --ignored` 中仍存在、但不属于上面目录的条目，记录在提交正文中并保留，交由用户决定。
 
-- [ ] **Step 3: 验证工作树**
+- [x] **Step 3: 验证工作树**
 
 Run: `git ls-files | sed 's#/.*##' | sort -u` 和 `git ls-files | grep -c -E '\.(py|ipynb)$|pyproject\.toml|requirements.*\.txt|poetry\.lock|Pipfile|tox\.ini|\.python-version|uv\.lock'`
 Expected: 顶层只有 `.githooks`、`LICENSE`、`crates`、`docs`；第二条输出 `0`。
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git commit -m "chore(repo): remove python implementation for rust rewrite" -m "Phase 0 cleanup per design section 5.1. Keep LICENSE, docs/superpowers, docs/adrs and the pure-shell commit-msg hook. Move model_prices_and_context_window.json to crates/infra-catalog/data; drop provider_endpoints_support.json." -m "Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>"
@@ -239,7 +241,7 @@ overflow-checks = false
 
 `.gitignore`：`/target/`、`/dist/`、`.DS_Store`、`.env`。`rust-toolchain.toml`：`channel = "1.98.0"`、`profile = "minimal"`、`components = ["rustfmt", "clippy"]`。每个新 crate 的 `Cargo.toml` 用 `version.workspace = true` 等继承并写 `[lints] workspace = true`；`src/lib.rs` 首两行 `#![deny(warnings)]`、`#![forbid(unsafe_code)]`。
 
-- [ ] **Step 1: 写失败测试 `suite/workspace.rs`**
+- [x] **Step 1: 写失败测试 `suite/workspace.rs`**
 
 ```rust
 #[test]
@@ -270,21 +272,21 @@ fn only_one_test_target_exists() {
 }
 ```
 
-- [ ] **Step 2: 运行，确认失败**
+- [x] **Step 2: 运行，确认失败**
 
 Run: `cargo test --profile release-fast --test test_suite workspace::`
 Expected: FAIL（首次：`Cargo.toml` 尚不存在时 cargo 报 "could not find Cargo.toml"；骨架就绪后测试编译通过即转绿）。
 
-- [ ] **Step 3: 按上文内容创建全部骨架文件**
+- [x] **Step 3: 按上文内容创建全部骨架文件**
 
 `xtask/src/main.rs` 此时只解析子命令名并对未知子命令返回退出码 2（Task 3、4 填充）；`crates/util/src/lib.rs`、`crates/domain/src/lib.rs` 只有 crate 级属性与模块文档注释。
 
-- [ ] **Step 4: 运行，确认通过**
+- [x] **Step 4: 运行，确认通过**
 
 Run: `cargo test --profile release-fast --test test_suite workspace::`
 Expected: 3 passed。
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add Cargo.toml rust-toolchain.toml clippy.toml .gitignore crates/util crates/domain xtask tests/test_suite
@@ -323,7 +325,7 @@ git commit -m "build(workspace): add rust workspace skeleton and single test ent
 
 `.githooks/pre-commit`（POSIX sh，可执行）：`exec cargo run --quiet --profile release-fast -p xtask -- zero-python --staged`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```rust
 use std::path::Path;
@@ -383,21 +385,21 @@ fn repository_has_no_python() {
 }
 ```
 
-- [ ] **Step 2: 运行，确认失败**
+- [x] **Step 2: 运行，确认失败**
 
 Run: `cargo test --profile release-fast --test test_suite xtask::zero_python`
 Expected: FAIL，编译错误 `unresolved import xtask::zero_python`。
 
-- [ ] **Step 3: 实现 `repo.rs`、`zero_python.rs`、`main.rs` 的 `zero-python` 子命令与 `.githooks/pre-commit`**
+- [x] **Step 3: 实现 `repo.rs`、`zero_python.rs`、`main.rs` 的 `zero-python` 子命令与 `.githooks/pre-commit`**
 
 `scan` 对每个文件先 `classify_path`，再对脚本类文件读内容调用 `scan_content`；文件不可读按 `XtaskError::Io` 返回，不跳过。
 
-- [ ] **Step 4: 运行，确认通过；再验证 hook 实际可执行**
+- [x] **Step 4: 运行，确认通过；再验证 hook 实际可执行**
 
 Run: `cargo test --profile release-fast --test test_suite xtask::zero_python` → Expected: 全部 passed。
 Run: `chmod +x .githooks/pre-commit && git config core.hooksPath .githooks && .githooks/pre-commit; echo $?` → Expected: 输出 `0`。
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add xtask .githooks/pre-commit tests/test_suite/suite
@@ -431,7 +433,7 @@ git commit -m "feat(xtask): add zero-python repository scan and pre-commit hook"
 - 任何生产 crate（除 test-support、test-suite、tool 外）依赖 test-support、test-suite 或 tool → `Forbidden`。
 - 自依赖 → `SelfDependency`；任何环 → `Cycle`（DFS，`path` 从字典序最小节点开始并以该节点结束）；无法分类的 workspace 成员 → `UnknownWorkspaceCrate`。
 
-- [ ] **Step 1: 写失败测试（图来自 §11"crate 依赖检查的允许图与禁止图"一行与 §5.2 文字）**
+- [x] **Step 1: 写失败测试（图来自 §11"crate 依赖检查的允许图与禁止图"一行与 §5.2 文字）**
 
 ```rust
 use xtask::deps::{check, CrateGraph, Violation};
@@ -511,19 +513,19 @@ fn real_workspace_has_no_violations() {
 }
 ```
 
-- [ ] **Step 2: 运行，确认失败**
+- [x] **Step 2: 运行，确认失败**
 
 Run: `cargo test --profile release-fast --test test_suite xtask::deps`
 Expected: FAIL，`unresolved import xtask::deps`。
 
-- [ ] **Step 3: 实现 `deps.rs` 与 `deps` 子命令**
+- [x] **Step 3: 实现 `deps.rs` 与 `deps` 子命令**
 
-- [ ] **Step 4: 运行，确认通过**
+- [x] **Step 4: 运行，确认通过**
 
 Run: `cargo test --profile release-fast --test test_suite xtask::deps`
 Expected: 10 passed。
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add xtask tests/test_suite/suite/xtask
@@ -542,11 +544,11 @@ git commit -m "feat(xtask): enforce crate dependency whitelist from cargo metada
 **Interfaces:**
 - Produces（签名与来源一致）：`litellm_util::error::Report<'a>`（`Report::new(&dyn Error) `，`Display` 逐层渲染且每层只出现一次）、`litellm_util::error::find<'a, T: Error + 'static>(error: &'a (dyn Error + 'static)) -> Option<&'a T>`、`litellm_util::error::Source`（`Arc<dyn Error + Send + Sync>`，`Source::new`、`From<Box<dyn Error + Send + Sync>>`、`Deref`、按指针相等的 `PartialEq`/`Eq`、`Clone`）
 
-- [ ] **Step 1: 迁移测试**：把来源 `:60-132` 的 `Outer`/`Leaf` 测试类型与 4 组用例（`report_renders_every_layer_once` 的 4 个 case、`find_reaches_the_typed_cause_anywhere_in_the_chain` 的 4 个 case、`find_answers_none_when_the_chain_has_no_such_cause`、`a_clone_shares_its_cause`）原样写入 `suite/util/error.rs`，导入改为 `litellm_util::error::{find, Report, Source}`。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite util::error` → FAIL（`unresolved import litellm_util::error`）。
-- [ ] **Step 3: 移植 `error.rs`**（逐行移植，无行为变化）。
-- [ ] **Step 4: 运行确认通过**：同上命令 → 全部 passed。
-- [ ] **Step 5: Commit**：`feat(util): port error report chain from official error crate`（正文注明来源路径；Co-Authored-By 行）。
+- [x] **Step 1: 迁移测试**：把来源 `:60-132` 的 `Outer`/`Leaf` 测试类型与 4 组用例（`report_renders_every_layer_once` 的 4 个 case、`find_reaches_the_typed_cause_anywhere_in_the_chain` 的 4 个 case、`find_answers_none_when_the_chain_has_no_such_cause`、`a_clone_shares_its_cause`）原样写入 `suite/util/error.rs`，导入改为 `litellm_util::error::{find, Report, Source}`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite util::error` → FAIL（`unresolved import litellm_util::error`）。
+- [x] **Step 3: 移植 `error.rs`**（逐行移植，无行为变化）。
+- [x] **Step 4: 运行确认通过**：同上命令 → 全部 passed。
+- [x] **Step 5: Commit**：`feat(util): port error report chain from official error crate`（正文注明来源路径；Co-Authored-By 行）。
 
 ---
 
@@ -568,7 +570,7 @@ git commit -m "feat(xtask): enforce crate dependency whitelist from cargo metada
 
 与来源的差异：`try_redact_internal` 删除对 `"Traceback (most recent call last):"` 的截断（Python 回溯格式，属于 §2.3 反目标中的 Python 兼容语义）；`DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH = 16` 改为 `pub const`（测试需要）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```rust
 use litellm_util::secret::SecretValue;
@@ -616,10 +618,10 @@ fn internal_details_are_redacted_without_python_traceback_handling() {
 }
 ```
 
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite util::`（以模块前缀过滤，同时覆盖 secret 与 redaction）→ FAIL（unresolved import）。
-- [ ] **Step 3: 移植两文件**（按上面的差异说明）。
-- [ ] **Step 4: 运行确认通过**：`cargo test --profile release-fast --test test_suite util::` → 全部 passed。
-- [ ] **Step 5: Commit**：`feat(util): port secret value and secret redactor`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite util::`（以模块前缀过滤，同时覆盖 secret 与 redaction）→ FAIL（unresolved import）。
+- [x] **Step 3: 移植两文件**（按上面的差异说明）。
+- [x] **Step 4: 运行确认通过**：`cargo test --profile release-fast --test test_suite util::` → 全部 passed。
+- [x] **Step 5: Commit**：`feat(util): port secret value and secret redactor`。
 
 ---
 
@@ -635,11 +637,11 @@ fn internal_details_are_redacted_without_python_traceback_handling() {
 
 移植要求：来源中的切片索引改为 `get(..)` + 返回 `EventStreamError::Truncated`/`InvalidLength`，满足 `indexing_slicing` 禁令；不改变解码结果。来源测试中的 proptest 往返用例（`sse.rs`、`aws_event_stream.rs` 中以 `Strategy` 生成事件的用例）一并迁移：它们检验编解码不变量（解码(编码(x)) = x），输入是协议允许的任意值而不是业务数据。
 
-- [ ] **Step 1: 迁移测试**：把三个来源测试文件全部用例迁入对应 `suite/util/framer_*.rs`，导入改为 `litellm_util::framer::...`，`support/mod.rs` 的辅助函数并入各文件顶部。用例清单以来源为准，至少包括：SSE 的 `lines_the_spec_ignores_do_not_change_the_event`（7 个 case）、`dispatch_follows_the_data_buffer`（7 个 case）、`eof_between_events_ends_the_stream_cleanly`、未终止事件丢弃用例；AWS 的 `a_corrupt_crc_is_malformed`、`a_length_outside_the_frame_bounds_fails_before_buffering`（0、15、16 MiB+1、u32::MAX）、`eof_inside_a_frame_is_truncation`、`a_frame_at_exactly_the_maximum_length_decodes`、`a_frame_one_byte_over_the_maximum_length_is_rejected_by_its_prelude`、`an_empty_body_yields_nothing`、`a_complete_frame_precedes_a_truncated_following_frame`、`a_body_error_after_a_complete_frame_preserves_its_cause`；chaining 的 `a_truncated_envelope_after_an_sse_event_keeps_the_event_and_its_cause`。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite util::framer` → FAIL（unresolved import）。
-- [ ] **Step 3: 移植 framer 源文件**（按移植要求）。
-- [ ] **Step 4: 运行确认通过**：同上 → 全部 passed，用例数与来源一致。
-- [ ] **Step 5: Commit**：`feat(util): port sse and aws event-stream framers`。
+- [x] **Step 1: 迁移测试**：把三个来源测试文件全部用例迁入对应 `suite/util/framer_*.rs`，导入改为 `litellm_util::framer::...`，`support/mod.rs` 的辅助函数并入各文件顶部。用例清单以来源为准，至少包括：SSE 的 `lines_the_spec_ignores_do_not_change_the_event`（7 个 case）、`dispatch_follows_the_data_buffer`（7 个 case）、`eof_between_events_ends_the_stream_cleanly`、未终止事件丢弃用例；AWS 的 `a_corrupt_crc_is_malformed`、`a_length_outside_the_frame_bounds_fails_before_buffering`（0、15、16 MiB+1、u32::MAX）、`eof_inside_a_frame_is_truncation`、`a_frame_at_exactly_the_maximum_length_decodes`、`a_frame_one_byte_over_the_maximum_length_is_rejected_by_its_prelude`、`an_empty_body_yields_nothing`、`a_complete_frame_precedes_a_truncated_following_frame`、`a_body_error_after_a_complete_frame_preserves_its_cause`；chaining 的 `a_truncated_envelope_after_an_sse_event_keeps_the_event_and_its_cause`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite util::framer` → FAIL（unresolved import）。
+- [x] **Step 3: 移植 framer 源文件**（按移植要求）。
+- [x] **Step 4: 运行确认通过**：同上 → 全部 passed，用例数与来源一致。
+- [x] **Step 5: Commit**：`feat(util): port sse and aws event-stream framers`。
 
 ---
 
@@ -665,7 +667,7 @@ fn internal_details_are_redacted_without_python_traceback_handling() {
   - `resource::ResourceRef { ModelGroup(ModelGroupId), McpServer(McpServerId), McpTool(McpToolId), SearchTool(SearchToolId), VectorStore(VectorStoreId), Guardrail(GuardrailId), Agent(AgentId), Passthrough(PassthroughEndpointId), Container(ContainerId), SandboxProfile(SandboxProfileId) }`，`kind(&self) -> ResourceKind`
   - `resource::TargetRef { ModelGroup(ModelGroupId), SearchTool(SearchToolId), VectorStore(VectorStoreId), Passthrough(PassthroughEndpointId) }`（§8.18.1 `CallEndpoint::target`）
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```rust
 use std::str::FromStr;
@@ -711,10 +713,10 @@ fn request_id_parsing_rejects_wrong_prefix_and_bad_ulid() {
 }
 ```
 
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::`（此时 domain 只有 money 与 ids 两组测试）→ FAIL（unresolved import）。
-- [ ] **Step 3: 实现三个模块**（实体 id 用一个 `macro_rules! define_ulid_id` 生成）。
-- [ ] **Step 4: 运行确认通过**：同上 → passed。
-- [ ] **Step 5: Commit**：`feat(domain): add money, request ids and resource references`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::`（此时 domain 只有 money 与 ids 两组测试）→ FAIL（unresolved import）。
+- [x] **Step 3: 实现三个模块**（实体 id 用一个 `macro_rules! define_ulid_id` 生成）。
+- [x] **Step 4: 运行确认通过**：同上 → passed。
+- [x] **Step 5: Commit**：`feat(domain): add money, request ids and resource references`。
 
 ---
 
@@ -748,7 +750,7 @@ fn request_id_parsing_rejects_wrong_prefix_and_bad_ulid() {
 - `check_reservation`：`hard_limit = None` → `Admit`；`hard_limit = 0` → 恒 `Exceeded { available: 0 }`（§6.1"禁止调用"，与上界大小无关）；否则当 `settled + reserved + upper_bound ≤ hard_limit + adjustments` 时 `Admit`，否则 `Exceeded { available: hard_limit + adjustments − settled − reserved }`（§8.2 与 §9 `budget_accounts` 的可用额度公式合并）。
 - `crossed_thresholds`：阈值点 = `soft_limit`、`0.85 × E`、`0.95 × E`、`1.00 × E`，其中 `E = hard_limit + adjustments`；"越过"定义为 `settled_before < t ≤ settled_after`；按 SoftLimit、Pct85、Pct95、Pct100 顺序返回；无 hard_limit 时只判 SoftLimit（§8.2、§8.22.2"首次越过 soft limit、85%、95%、100%"）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```rust
 use jiff::Timestamp;
@@ -813,10 +815,10 @@ fn soft_alert_thresholds_fire_once_per_crossing() {
 }
 ```
 
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::limits` → FAIL（unresolved import）。
-- [ ] **Step 3: 实现**：周期用 `at.to_zoned(jiff::tz::TimeZone::UTC).date()`；Week 起点 `date.iso_week_date()` 的同周周一；id 中周年取 ISO 年。
-- [ ] **Step 4: 运行确认通过**：同上 → passed。
-- [ ] **Step 5: Commit**：`feat(domain): add limit policy validation, utc budget periods and budget checks`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::limits` → FAIL（unresolved import）。
+- [x] **Step 3: 实现**：周期用 `at.to_zoned(jiff::tz::TimeZone::UTC).date()`；Week 起点 `date.iso_week_date()` 的同周周一；id 中周年取 ISO 年。
+- [x] **Step 4: 运行确认通过**：同上 → passed。
+- [x] **Step 5: Commit**：`feat(domain): add limit policy validation, utc budget periods and budget checks`。
 
 ---
 
@@ -872,7 +874,7 @@ reserved_tokens(basis, ccr, input, max_output, n):
 
 全部中间运算用 `u128`/`checked_*`，溢出按"拒绝"处理（`Rejected{None}`），不 panic。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```rust
 use litellm_domain::ratelimit::*;
@@ -939,10 +941,10 @@ fn settlement_adjusts_reservation_window_or_only_adds_positive_diff() {
 }
 ```
 
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::ratelimit` → FAIL。
-- [ ] **Step 3: 按上面的算法实现。**
-- [ ] **Step 4: 运行确认通过**：同上 → passed。
-- [ ] **Step 5: Commit**：`feat(domain): add sliding window rate limit algorithm and settlement rules`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::ratelimit` → FAIL。
+- [x] **Step 3: 按上面的算法实现。**
+- [x] **Step 4: 运行确认通过**：同上 → passed。
+- [x] **Step 5: Commit**：`feat(domain): add sliding window rate limit algorithm and settlement rules`。
 
 ---
 
@@ -983,7 +985,7 @@ fn settlement_adjusts_reservation_window_or_only_adds_positive_diff() {
 
 依据：§6.6 ApiKey 行与 `ApiKey.block_reasons` 行（"blocked 当且仅当集合非空；禁用 User 只加 owner_disabled；恢复只移除它；blocked 到期 → expired"）、§6.1 轮换与领取、§6.6 请求行（缓存命中在第 5b 步完成而不 dispatch，§4.2）。`fold`：`Ok(o)` 原样返回；`Err(_)` 在 `FailOpen` 下为 `Continue`，在 `FailClosed` 下为 `Reject { status: 503, message: format!("plugin {plugin_id} unavailable") }`（§6.6 `PluginOutcome` 行；503 与 §8.20.4 fail_closed 的状态码一致）。
 
-- [ ] **Step 1: 写失败测试（完整迁移表穷举）**
+- [x] **Step 1: 写失败测试（完整迁移表穷举）**
 
 ```rust
 use litellm_domain::state::api_key::{transition, ApiKeyEvent as E, ApiKeyState as S, BlockReason as R, BlockReasons};
@@ -1050,10 +1052,10 @@ fn plugin_faults_fold_by_failure_mode() {
 
 `request_state_table_is_exhaustive` 与 Deployment 管理态测试按同一"状态 × 事件穷举 + 期望表"模式写出（期望表即上文迁移表的对应行）。
 
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::state_key` → FAIL。
-- [ ] **Step 3: 实现四个模块。**
-- [ ] **Step 4: 运行确认通过**：同上 → passed。
-- [ ] **Step 5: Commit**：`feat(domain): add api key, request, deployment and plugin state machines`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::state_key` → FAIL。
+- [x] **Step 3: 实现四个模块。**
+- [x] **Step 4: 运行确认通过**：同上 → passed。
+- [x] **Step 5: Commit**：`feat(domain): add api key, request, deployment and plugin state machines`。
 
 ---
 
@@ -1085,7 +1087,7 @@ E ∈ {Valid, Expiring} 且 over_limit_since = s：t ≥ s + 30d → Lapsed，�
 否则 E
 ```
 
-- [ ] **Step 1: 写失败测试**：每个对象一个"状态 × 事件穷举 + 期望表"测试（模式同 Task 11），另加：
+- [x] **Step 1: 写失败测试**：每个对象一个"状态 × 事件穷举 + 期望表"测试（模式同 Task 11），另加：
 
 ```rust
 use litellm_domain::state::license::*;
@@ -1127,10 +1129,10 @@ fn binding_retry_limit_is_24_attempts_or_7_days() {
 }
 ```
 
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::state_lifecycle` → FAIL。
-- [ ] **Step 3: 实现六个模块。**
-- [ ] **Step 4: 运行确认通过**：同上 → passed。
-- [ ] **Step 5: Commit**：`feat(domain): add session, async job, managed resource, response, mcp session and license state machines`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::state_lifecycle` → FAIL。
+- [x] **Step 3: 实现六个模块。**
+- [x] **Step 4: 运行确认通过**：同上 → passed。
+- [x] **Step 5: Commit**：`feat(domain): add session, async job, managed resource, response, mcp session and license state machines`。
 
 ---
 
@@ -1186,7 +1188,7 @@ fencing：`from = None` → `None`；`SubmitEvidence` → `EvidenceOnly`；`from
 
 `classify`：CompletedWithUsage → Authoritative；CompletedEstimated → ContractEstimated；ErrorBeforeCommit{true} → ProvenZero；ErrorBeforeCommit{false} → Unknown（契约未声明不计费时不能证明为零）；NotInvoked → ProvenZero；Partial{_} → PartialEvidence；NoEvidence → Unknown。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```rust
 use litellm_domain::billing::*;
@@ -1250,10 +1252,10 @@ fn metered_only_and_origin_rules() {
 
 `billing_transition_table_is_exhaustive` 的期望函数逐行写出上表（与 Task 11 的穷举模式相同），是本任务的主测试。
 
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::billing` → FAIL。
-- [ ] **Step 3: 实现四个模块。**
-- [ ] **Step 4: 运行确认通过**：同上 → passed。
-- [ ] **Step 5: Commit**：`feat(domain): add billing operation transitions and settlement basis matrix`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::billing` → FAIL。
+- [x] **Step 3: 实现四个模块。**
+- [x] **Step 4: 运行确认通过**：同上 → passed。
+- [x] **Step 5: Commit**：`feat(domain): add billing operation transitions and settlement basis matrix`。
 
 ---
 
@@ -1306,7 +1308,7 @@ Fixtures（每个文件形如 `{"_source": "<REF 相对路径>:<行号>", "usage
 
 （共 12 个文件；这些是官方 cost parity golden 用例：provider 线格式 usage，期望金额由 Python 实现验证。仓库中没有入库的 live 录制，live 录制在 P3/P5 的录制里程碑后追加到同一测试。）
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```rust
 use litellm_domain::usage::{Usage, ServiceTier};
@@ -1370,10 +1372,10 @@ fn inconsistent_reports_are_errors() {
 }
 ```
 
-- [ ] **Step 2: 写入 12 个 fixture 并运行确认失败**：`cargo test --profile release-fast --test test_suite domain::usage` → FAIL（unresolved import）。
-- [ ] **Step 3: 实现三个模块。**
-- [ ] **Step 4: 运行确认通过**：同上 → passed。
-- [ ] **Step 5: Commit**：`feat(domain): add usage model and provider usage normalization tables`（正文列出 fixture 来源）。
+- [x] **Step 2: 写入 12 个 fixture 并运行确认失败**：`cargo test --profile release-fast --test test_suite domain::usage` → FAIL（unresolved import）。
+- [x] **Step 3: 实现三个模块。**
+- [x] **Step 4: 运行确认通过**：同上 → passed。
+- [x] **Step 5: Commit**：`feat(domain): add usage model and provider usage normalization tables`（正文列出 fixture 来源）。
 
 ---
 
@@ -1395,7 +1397,7 @@ fn inconsistent_reports_are_errors() {
 
 降级规则移植 `REF/litellm-rust/crates/model-catalog/src/lower.rs`（`tier_prices` 把 `tiered_pricing` 降为分档费率、`search_context_prices` 降为 `Meter::WebSearch`、`billing()` 推出 `Billing`（含 `litellm_provider == "xai"` → `BandEdge::Inclusive`，对等 Python `_uses_inclusive_token_thresholds`）、uplift 降为 `Adjustments`、`off_peak` 降为 `OffPeak`），读取源从 `EntryWire` 改为 `serde_json::Map`；§6.4 表中来源未覆盖的字段（`file_search_cost_per_1k_calls`、`file_search_cost_per_gb_per_day`、`vector_store_cost_per_gb_per_day`、`computer_use_*_cost_per_1k_tokens`、`input/output_dbu_cost_per_token`、`search_free_requests`）按 §6.4 表新增。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```rust
 use litellm_domain::cost::key::PriceKey;
@@ -1452,10 +1454,10 @@ fn claude_haiku_4_5_lowers_to_catalog_rates() {
 
 （`claude_haiku_4_5_lowers_to_catalog_rates` 用到 Task 16 的 `Prices::rate`；本任务先实现 `rate` 的最简精确查找（`(tier, band)` 精确命中），Task 16 补全回退顺序。）
 
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::cost_lower` → FAIL。
-- [ ] **Step 3: 移植 meter、price 数据类型、schedule 数据类型、key、lower。**
-- [ ] **Step 4: 运行确认通过**：同上 → passed。
-- [ ] **Step 5: Commit**：`feat(domain): port price meters, catalog keys and entry lowering with decimal prices`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::cost_lower` → FAIL。
+- [x] **Step 3: 移植 meter、price 数据类型、schedule 数据类型、key、lower。**
+- [x] **Step 4: 运行确认通过**：同上 → passed。
+- [x] **Step 5: Commit**：`feat(domain): port price meters, catalog keys and entry lowering with decimal prices`。
 
 ---
 
@@ -1476,7 +1478,7 @@ fn claude_haiku_4_5_lowers_to_catalog_rates() {
   - `Prices::off_peak_rate(&self, meter: &Meter, at: jiff::Timestamp) -> Option<UnitPrice>`（在 off-peak 窗口内且 `OffPeakRates` 有该计量价时返回）
   - **Phase 0 终审裁定（取代上面三个公开函数）**：唯一公开的取价入口为 `Prices::billed_rate(&self, meter: &Meter, channel: Channel, tier: RateTier, band: Band, at: jiff::Timestamp) -> Option<ChannelRate>`，内部依次处理 off-peak、tier/band 回退、计量回退与渠道回退；`rate`、`rate_for_channel`、`off_peak_rate` 不再公开（已删除），对应测试经 `billed_rate`/`apply` 断言（SSOT：避免后续阶段调用到跳过 off-peak 或渠道的旧入口）
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```rust
 #[test]
@@ -1510,10 +1512,10 @@ fn weekday_timezone_entry_lowers_and_evaluates() {
 }
 ```
 
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::cost_rate` → FAIL。
-- [ ] **Step 3: 实现 band/rate 回退与 schedule。**
-- [ ] **Step 4: 运行确认通过**：同上 → passed。
-- [ ] **Step 5: Commit**：`feat(domain): port prompt bands, rate fallback and off-peak schedule`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::cost_rate` → FAIL。
+- [x] **Step 3: 实现 band/rate 回退与 schedule。**
+- [x] **Step 4: 运行确认通过**：同上 → passed。
+- [x] **Step 5: Commit**：`feat(domain): port prompt bands, rate fallback and off-peak schedule`。
 
 ---
 
@@ -1570,7 +1572,7 @@ fn weekday_timezone_entry_lowers_and_evaluates() {
 
 核算（便于 Review）：haiku cache_read = 640×1E-6 + 12288×1E-7 + 380×5E-6 = 0.00064 + 0.0012288 + 0.0019；5m = 512×1E-6 + 9216×1.25E-6 + 350×5E-6；1h = 512×1E-6 + 2048×1.25E-6 + 7168×2E-6 + 350×5E-6；deepseek-flash 峰时 = 640×3E-7 + 1200×6E-9 + 412×1.2E-6，谷时 = 640×1.5E-7 + 1200×3E-9 + 412×6E-7。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```rust
 #[test]
@@ -1614,10 +1616,10 @@ fn tiered_pricing_uses_prompt_band() {
 
 （`ctx`、`dec` 为测试文件内的小辅助函数。）
 
-- [ ] **Step 2: 写 fixture 并运行确认失败**：`cargo test --profile release-fast --test test_suite domain::cost_apply` → FAIL。
-- [ ] **Step 3: 实现 `apply.rs`、`version.rs`。**
-- [ ] **Step 4: 运行确认通过**：同上 → passed。
-- [ ] **Step 5: Commit**：`feat(domain): add decimal cost application and price version`（正文写明官方 cost crate 无 calculate，计价行为对等 Python generic_cost_per_token 并以 golden 金额验证）。
+- [x] **Step 2: 写 fixture 并运行确认失败**：`cargo test --profile release-fast --test test_suite domain::cost_apply` → FAIL。
+- [x] **Step 3: 实现 `apply.rs`、`version.rs`。**
+- [x] **Step 4: 运行确认通过**：同上 → passed。
+- [x] **Step 5: Commit**：`feat(domain): add decimal cost application and price version`（正文写明官方 cost crate 无 calculate，计价行为对等 Python generic_cost_per_token 并以 golden 金额验证）。
 
 ---
 
@@ -1661,7 +1663,7 @@ fn tiered_pricing_uses_prompt_band() {
 - Healthy–Trip→CoolingDown{now+cd}；CoolingDown–Trip→CoolingDown{max(until, now+cd)}；CoolingDown–ProbeGranted{now}（now ≥ until）→Probing，now < until → Err；Probing–ProbeSucceeded→Healthy；Probing–ProbeFailed→CoolingDown{now+cd}；Probing–ProbeExpired→CoolingDown{now+cd}（探测结果丢失，对应探测键 TTL；实现期裁定）；其余 Err。所有 `now+cd` 用 `saturating_add`：溢出即冷却到最大时刻（fail closed，实现期裁定，不得因溢出返回 Err 而保持 Healthy）。
 - `admission`：Healthy → Admit；CoolingDown 且 now < until → Reject{until}；CoolingDown 且 now ≥ until 且 probe_right → Probe；否则 Reject{max(until, now)}；Probing → Reject{now}（"未取得探测权者视为仍在冷却"）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```rust
 use litellm_domain::router::cooldown::*;
@@ -1724,10 +1726,10 @@ fn breaker_admits_one_probe_after_cooldown() {
 }
 ```
 
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::router` → FAIL。
-- [ ] **Step 3: 实现两个模块。**
-- [ ] **Step 4: 运行确认通过**：同上 → passed。
-- [ ] **Step 5: Commit**：`feat(domain): add cooldown trigger rules and deployment health breaker`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::router` → FAIL。
+- [x] **Step 3: 实现两个模块。**
+- [x] **Step 4: 运行确认通过**：同上 → passed。
+- [x] **Step 5: Commit**：`feat(domain): add cooldown trigger rules and deployment health breaker`。
 
 ---
 
@@ -1766,7 +1768,7 @@ P0 基础权限表（§6.2 角色表的直接展开；§8.11 各资源表的完�
   - Viewer(t)：`target.team == Some(t)` 时 Teams、Memberships、Keys、Spend、Limits 的 Read。
   - BillingAdmin：`ResolveBilling`、`Read(BillingOperations)`、`Read(Spend)`（全局）。
 
-- [ ] **Step 1: 写失败测试**：表驱动 `#[rstest]`，每个 case 给出 `(subject, action, target, expected)`，至少覆盖：platform_viewer 读任意 → Allow、写 → Deny、读正文 → Deny；org_admin 写本组织 team → Allow、写他组织 → Deny、写全局 model group → Deny、写本组织私有 credential → Allow；team_admin 写本 team key → Allow、写 team 本身 → Deny；project_admin 写本 project limits → Allow；member 写自己的 key → Allow、写他人 key → Deny、读自己 spend → Allow；viewer 写 → Deny；billing_admin `ResolveBilling` → Allow、写 Teams → Deny；只有 `inference` scope 的 key（owner 为 platform_admin）读管理资源 → `Deny(MissingKeyScope(AdminRead))`；`admin:read` key（owner org_admin）读本组织 team → Allow、写 → `Deny(MissingKeyScope(AdminWrite))`；`key:claim_self` key claim 自己 → Allow、claim 他人 → `Deny(ClaimNotSelf)`、读任意 → Deny；Session 调用 `Inference` → `Deny(NotPermitted)`。另加：
+- [x] **Step 1: 写失败测试**：表驱动 `#[rstest]`，每个 case 给出 `(subject, action, target, expected)`，至少覆盖：platform_viewer 读任意 → Allow、写 → Deny、读正文 → Deny；org_admin 写本组织 team → Allow、写他组织 → Deny、写全局 model group → Deny、写本组织私有 credential → Allow；team_admin 写本 team key → Allow、写 team 本身 → Deny；project_admin 写本 project limits → Allow；member 写自己的 key → Allow、写他人 key → Deny、读自己 spend → Allow；viewer 写 → Deny；billing_admin `ResolveBilling` → Allow、写 Teams → Deny；只有 `inference` scope 的 key（owner 为 platform_admin）读管理资源 → `Deny(MissingKeyScope(AdminRead))`；`admin:read` key（owner org_admin）读本组织 team → Allow、写 → `Deny(MissingKeyScope(AdminWrite))`；`key:claim_self` key claim 自己 → Allow、claim 他人 → `Deny(ClaimNotSelf)`、读任意 → Deny；Session 调用 `Inference` → `Deny(NotPermitted)`。另加：
 
 ```rust
 #[test]
@@ -1777,10 +1779,10 @@ fn rate_limited_error_carries_whole_second_retry_after() {
 }
 ```
 
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::authz` → FAIL。
-- [ ] **Step 3: 实现 `authz.rs`、`error.rs`。**
-- [ ] **Step 4: 运行确认通过**：同上 → passed。
-- [ ] **Step 5: Commit**：`feat(domain): add basic rbac decision function and domain errors`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::authz` → FAIL。
+- [x] **Step 3: 实现 `authz.rs`、`error.rs`。**
+- [x] **Step 4: 运行确认通过**：同上 → passed。
+- [x] **Step 5: Commit**：`feat(domain): add basic rbac decision function and domain errors`。
 
 ---
 
@@ -1792,9 +1794,9 @@ fn rate_limited_error_carries_whole_second_retry_after() {
 
 **Interfaces:** 无代码接口。每篇 ADR 按 `docs/adrs/AGENTS.md` 的格式：标题 `# ADR NNN: …`、`Status: Accepted`、Context、Decision、Alternatives Considered、Consequences；内容取自设计文档相应章节（ADR-003 ← §6.1/§8.2；ADR-009 ← §5.1；ADR-021 ← §6.4；ADR-023 ← §8.7.1；ADR-028 ← §1、§2.4、§13），每篇在 Context 中注明"设计 §14 ADR-0xx"与本计划的实现位置（模块路径）。`AGENTS.md` 只改第一段：把"for the Python SDK and proxy"改为"for the Rust gateway"，删除指向已删除的 `litellm-rust/docs/adrs/` 的链接，保留编号与流程规则原文（§2.4"文档不再提供 Python 用法"）。`adr_001` 不改（§6.4 引用其信息保留原则）。
 
-- [ ] **Step 1: 写入五篇 ADR 与 AGENTS.md 修改。**
-- [ ] **Step 2: 验证**：Run `ls docs/adrs && cargo run --quiet --profile release-fast -p xtask -- zero-python` → Expected：列出 adr_001–adr_006 与 AGENTS.md；扫描退出码 0（xtask 已在 Task 3 编译，此处为增量运行，不计入编译预算）。
-- [ ] **Step 3: Commit**：`docs(adr): record phase 0 architecture decisions`。
+- [x] **Step 1: 写入五篇 ADR 与 AGENTS.md 修改。**
+- [x] **Step 2: 验证**：Run `ls docs/adrs && cargo run --quiet --profile release-fast -p xtask -- zero-python` → Expected：列出 adr_001–adr_006 与 AGENTS.md；扫描退出码 0（xtask 已在 Task 3 编译，此处为增量运行，不计入编译预算）。
+- [x] **Step 3: Commit**：`docs(adr): record phase 0 architecture decisions`。
 
 ---
 
@@ -1804,32 +1806,32 @@ fn rate_limited_error_carries_whole_second_retry_after() {
 
 **Interfaces:** 无。
 
-- [ ] **Step 1: 格式与静态检查**
+- [x] **Step 1: 格式与静态检查**
 
 Run: `cargo fmt --all -- --check && cargo clippy --profile release-fast --workspace --all-targets -- -D warnings`
 Expected: 无输出、退出码 0。若有报错：一次读完全部报错，统一修复后再运行一次（编译纪律）。
 
-- [ ] **Step 2: 全量构建**
+- [x] **Step 2: 全量构建**
 
 Run: `cargo build --profile release-fast --all-features`
 Expected: `Finished` 且无 warning。
 
-- [ ] **Step 3: 全量测试（唯一入口）**
+- [x] **Step 3: 全量测试（唯一入口）**
 
 Run: `cargo test --profile release-fast --test test_suite`
 Expected: 全部 passed，0 failed，0 ignored。
 
-- [ ] **Step 4: domain 覆盖率（§11 要求 100%）**
+- [x] **Step 4: domain 覆盖率（§11 要求 100%）**
 
 Run: `cargo llvm-cov --profile release-fast -p litellm-test-suite --test test_suite --summary-only`，再以 `cargo llvm-cov report --profile release-fast --summary-only` 过滤 `crates/domain/src` 各文件（测试目标在 `litellm-test-suite` 包内，`--package litellm-domain` 无此目标；实现期更正，与 PF20 一致）
 Expected: `litellm-domain` 行覆盖率 100%，退出码 0。未覆盖的行：补测试（属于本阶段某任务的规则）或删除无用代码，不得为覆盖率加注释豁免。
 
-- [ ] **Step 5: 门禁命令**
+- [x] **Step 5: 门禁命令**
 
 Run: `cargo run --quiet --profile release-fast -p xtask -- zero-python && cargo run --quiet --profile release-fast -p xtask -- deps`
 Expected: 两条退出码均为 0。
 
-- [ ] **Step 6: Commit（仅当 Step 1–5 引起修改时）**
+- [x] **Step 6: Commit（仅当 Step 1–5 引起修改时）**
 
 ```bash
 git commit -am "chore(phase0): fix findings from phase 0 gate run" -m "Describe each fix and why the gate flagged it; state the number of full builds run in this task." -m "Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>"
