@@ -235,6 +235,29 @@ class TestEncryptedReasoningRoundTrip:
         ]
         assert len(messages[0]["tool_calls"]) == 1
 
+    def test_tool_call_turn_with_several_blocks_replays_only_the_newest(self):
+        blocks = [
+            {"type": "thinking", "thinking": "", "signature": "sig-before-call-1"},
+            {"type": "thinking", "thinking": "", "signature": "sig-before-call-2"},
+        ]
+        messages = _transform_input(
+            [
+                {"role": "user", "content": "What is the weather in Lisbon?"},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "get_weather",
+                    "arguments": '{"city": "Lisbon"}',
+                },
+                {"type": "function_call_output", "call_id": "call_1", "output": "22 C, sunny"},
+            ]
+        )
+        assistants = [message for message in messages if message["role"] == "assistant"]
+        assert len(assistants) == 1
+        assert assistants[0]["thinking_blocks"] == [blocks[-1]]
+        assert len(assistants[0]["tool_calls"]) == 1
+
     def test_merge_keeps_only_the_newest_block(self):
         """Blocks from separate turns would otherwise sit side by side on one message."""
         messages = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
@@ -254,13 +277,12 @@ class TestEncryptedReasoningRoundTrip:
         assert len(messages) == 1
         assert [block["thinking"] for block in messages[0]["thinking_blocks"]] == ["newer"]
 
+    @pytest.mark.parametrize("block_count", [2, 3])
     @pytest.mark.parametrize("answer_first", [True, False], ids=["answer_before_searches", "searches_before_answer"])
-    def test_web_search_turn_replays_only_its_last_thinking_block(self, answer_first):
+    def test_web_search_turn_replays_only_its_last_thinking_block(self, answer_first, block_count):
         """Claude rejects a follow-up whose replay puts blocks it wrote apart side by side."""
         blocks = [
-            {"type": "thinking", "thinking": "", "signature": "sig-before-search-1"},
-            {"type": "thinking", "thinking": "", "signature": "sig-before-search-2"},
-            {"type": "thinking", "thinking": "", "signature": "sig-before-answer"},
+            {"type": "thinking", "thinking": "", "signature": f"sig-{position}"} for position in range(block_count)
         ]
         answer = {
             "type": "message",
