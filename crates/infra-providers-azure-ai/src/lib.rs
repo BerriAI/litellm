@@ -16,6 +16,7 @@ use http::header::AUTHORIZATION;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::decisions::ir::IrResponse;
+use litellm_domain::passthrough::provider::valid_azure_deployment;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::Usage;
 use litellm_infra_cloud_auth::CloudAuthError;
@@ -262,13 +263,6 @@ pub fn claude_base(d: &DeploymentView<'_>) -> Url {
     url
 }
 
-fn valid_deployment_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
 /// The resource root without the `/models` or `/anthropic` route and without a query.
 pub fn resource_base(d: &DeploymentView<'_>) -> Url {
     let mut url = d.base_url.clone();
@@ -323,7 +317,7 @@ pub fn responses_base(d: &DeploymentView<'_>) -> Url {
 /// The base URL of gpt-image calls: below the deployment, `{resource}/openai/deployments/{model}`.
 pub fn images_base(d: &DeploymentView<'_>) -> Result<Url, UpstreamError> {
     let model = upstream_model_of(d.row, d.captured_model);
-    if !valid_deployment_name(&model) {
+    if !valid_azure_deployment(&model) {
         tracing::error!(deployment = %d.row.id, "azure_ai_deployment_name_invalid");
         return Err(refused(UpstreamErrorClass::Server));
     }
