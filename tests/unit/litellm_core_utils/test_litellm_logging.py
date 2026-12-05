@@ -2732,6 +2732,116 @@ class TestRetrieveBatchCostPassesModelIdentity:
         assert captured, "handle_completed_batch was never called"
         assert captured["vertex_location"] == "us-central1"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("location", "host", "regional"),
+        [
+            ("us-central1", "https://us-central1-aiplatform.googleapis.com", True),
+            ("global", "https://aiplatform.googleapis.com", False),
+        ],
+    )
+    async def test_a_finished_vertex_batch_retrieved_without_a_model_is_billed_in_the_region_it_was_read_from(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+        location: str,
+        host: str,
+        regional: bool,
+    ) -> None:
+        from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map
+
+        batch_model: Final = {
+            "litellm_provider": "vertex_ai-language-models",
+            "mode": "chat",
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 4e-06,
+            "input_cost_per_token_batches": 5e-07,
+            "output_cost_per_token_batches": 2e-06,
+            "regional_endpoint_uplift_multiplier": 1.5,
+        }
+        monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+        monkeypatch.setattr(
+            litellm,
+            "model_cost",
+            {**get_model_cost_map(url=""), "vertex_ai/fake-regional-batch-model": batch_model},
+        )
+        monkeypatch.setattr(litellm, "vertex_location", None)
+        monkeypatch.setenv("VERTEXAI_PROJECT", "mock-project")
+        monkeypatch.setenv("VERTEXAI_LOCATION", location)
+        monkeypatch.setenv("GCS_BUCKET_NAME", "qa-bucket")
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        monkeypatch.setattr(
+            "google.auth.default",
+            lambda *args, **kwargs: (MagicMock(token="mock-token", valid=True, expiry=None), "mock-project"),
+        )
+        recorder: Final = _BatchSpendRecorder()
+        monkeypatch.setattr(litellm, "callbacks", [])
+        monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+        respx_mock.get(
+            f"{host}/v1/projects/mock-project/locations/{location}/batchPredictionJobs/4813534165486010368"
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "name": f"projects/mock-project/locations/{location}/batchPredictionJobs/4813534165486010368",
+                    "model": "publishers/google/models/fake-regional-batch-model",
+                    "inputConfig": {
+                        "gcsSource": {
+                            "uris": ["gs://qa-bucket/litellm-vertex-files/in.jsonl"]
+                        },
+                        "instancesFormat": "jsonl",
+                    },
+                    "outputInfo": {"gcsOutputDirectory": "gs://qa-bucket/litellm-vertex-files/prediction-model-1"},
+                    "state": "JOB_STATE_SUCCEEDED",
+                    "createTime": "2026-12-05T01:16:13.000Z",
+                },
+            )
+        )
+        respx_mock.get(
+            "https://storage.googleapis.com/storage/v1/b/qa-bucket/o"
+            "/litellm-vertex-files%2Fprediction-model-1%2Fpredictions.jsonl",
+            params={"alt": "media"},
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                content=json.dumps(
+                    {
+                        "request": {"contents": [{"role": "user", "parts": [{"text": "Say hello in one word."}]}]},
+                        "response": {
+                            "candidates": [{"content": {"role": "model", "parts": [{"text": "Hello"}]}}],
+                            "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 1, "totalTokenCount": 8},
+                            "modelVersion": "fake-regional-batch-model",
+                        },
+                    }
+                ).encode(),
+            )
+        )
+
+        await litellm.aretrieve_batch(batch_id="4813534165486010368", custom_llm_provider="vertex_ai")
+
+        logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        uplift: Final = batch_model["regional_endpoint_uplift_multiplier"] if regional else 1.0
+        expected_cost: Final = (
+            7 * batch_model["input_cost_per_token_batches"] + 1 * batch_model["output_cost_per_token_batches"]
+        ) * uplift
+        assert logged["response_cost"] == pytest.approx(expected_cost)
+        assert cast(StandardLoggingPayload, logged["standard_logging_object"])["total_tokens"] == 8
+
+
+class _BatchSpendRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: asyncio.Queue[Mapping[str, object]] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
+        self.logged.put_nowait(kwargs)
+
 
 class TestRetrieveBatchPricesOnlyFinalBatches:
     """Regression (LIT-7048): retrieving a provider-id batch priced it on every poll.
