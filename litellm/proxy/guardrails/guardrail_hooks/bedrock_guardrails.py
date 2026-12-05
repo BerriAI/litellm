@@ -80,6 +80,7 @@ from litellm.proxy.guardrails.anthropic_sse import (
     anthropic_sse_error_frames,
     assemble_anthropic_sse_stream,
     is_raw_sse_stream,
+    is_sse_error_stream,
     model_response_text,
 )
 from litellm.proxy.mcp_server.utils import MAX_STRUCTURED_CONTENT_SCAN_DEPTH
@@ -3243,7 +3244,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         # /v1/messages arrives as SSE frames, which stream_chunk_builder cannot assemble
         raw_sse: Final = is_raw_sse_stream(all_chunks)
         assembled_model_response: ModelResponse | TextCompletionResponse | None = (
-            assemble_anthropic_sse_stream(all_chunks, restore_identity=True)
+            assemble_anthropic_sse_stream(all_chunks, restore_identity=True, through_upstream_error=True)
             if raw_sse
             else stream_chunk_builder(chunks=all_chunks)
         )
@@ -3347,7 +3348,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                 anthropic_sse_error_frames(
                     f"{self.guardrail_name}: streamed response could not be assembled for scanning, blocking it"
                 )
-                if raw_sse
+                if raw_sse and not is_sse_error_stream(all_chunks)
                 else all_chunks
             ):
                 yield unassembled_chunk

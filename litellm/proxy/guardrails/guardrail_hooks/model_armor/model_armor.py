@@ -29,6 +29,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
 )
+from litellm.llms.anthropic.messages.stream_assembly import anthropic_sse_error_events
 from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -42,6 +43,7 @@ from litellm.proxy.guardrails.anthropic_sse import (
     anthropic_sse_chunks_as_scanned,
     anthropic_sse_chunks_from_response,
     anthropic_sse_error_frames,
+    anthropic_sse_frames_as_read,
     anthropic_sse_reads_alike,
     assemble_anthropic_sse_stream,
     is_anthropic_sse_stream,
@@ -1242,13 +1244,18 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
         A ``/v1/messages`` stream some client reads differently from assembly cannot be scanned in full,
         since that client could read text the scan never saw. Failing open still scans what it can.
+        A stream an upstream error ended reaches the client as only what assembly read before the
+        failure, then that error, so that is the stream every client has to read alike.
         """
         if surface is _StreamSurface.ANTHROPIC_MESSAGES:
+            frames_the_client_gets: Final = (
+                anthropic_sse_frames_as_read(all_chunks) if anthropic_sse_error_events(all_chunks) else all_chunks
+            )
             scans_every_text: Final = anthropic_sse_reads_alike(
-                all_chunks
-            ) and anthropic_sse_assembles_every_tool_input(all_chunks)
+                frames_the_client_gets
+            ) and anthropic_sse_assembles_every_tool_input(frames_the_client_gets)
             return (
-                assemble_anthropic_sse_stream(all_chunks, restore_identity=True)
+                assemble_anthropic_sse_stream(all_chunks, restore_identity=True, through_upstream_error=True)
                 if scans_every_text or not self.optional_params.get("fail_on_error", True)
                 else None
             )

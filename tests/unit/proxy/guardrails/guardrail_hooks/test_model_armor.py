@@ -4661,6 +4661,68 @@ async def test_streaming_hook_refuses_a_content_stream_that_ends_with_an_error_f
     assert b"could not be assembled for scanning" in body
 
 
+_UPSTREAM_OVERLOAD: Final = (
+    b'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n'
+)
+_ANTHROPIC_SSE_CUT_BY_AN_UPSTREAM_ERROR: Final = (*_ANTHROPIC_SSE_CHUNKS[:3], _UPSTREAM_OVERLOAD)
+_ANTHROPIC_SSE_CUT_IN_A_WEB_SEARCH_CALL: Final = (
+    *_ANTHROPIC_SSE_CHUNKS[:4],
+    b'event: content_block_start\ndata: {"type":"content_block_start","index":1,'
+    b'"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}}\n\n',
+    b'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,'
+    b'"delta":{"type":"input_json_delta","partial_json":"{\\"query\\": \\"card 4111"}}\n\n',
+    _UPSTREAM_OVERLOAD,
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chunks",
+    [_ANTHROPIC_SSE_CUT_BY_AN_UPSTREAM_ERROR, _ANTHROPIC_SSE_CUT_IN_A_WEB_SEARCH_CALL],
+    ids=["cut-in-text", "cut-in-a-web-search-call"],
+)
+async def test_streaming_hook_scans_a_stream_an_upstream_error_cut_and_passes_the_error_on(chunks):
+    guardrail = _surface_guardrail()
+    post = _armor_post_mock(_MODEL_ARMOR_CLEAN)
+
+    with patch.object(guardrail.async_handler, "post", post):
+        delivered = await _drain_surface_hook(guardrail, chunks)
+
+    post.assert_called_once()
+    assert "my card is 4111-1111-1111-1111" in post.call_args.kwargs["json"]["modelResponseData"]["text"]
+    body = b"".join(delivered)
+    assert b"my card is 4111-1111-1111-1111" in body
+    assert body.endswith(_UPSTREAM_OVERLOAD)
+    assert b"server_tool_use" not in body
+    assert b"message_stop" not in body
+    assert b"could not be assembled" not in body
+
+
+@pytest.mark.asyncio
+async def test_streaming_hook_still_blocks_a_flagged_stream_an_upstream_error_cut():
+    guardrail = _surface_guardrail()
+
+    with patch.object(guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_BLOCK)):
+        delivered = await _drain_surface_hook(guardrail, _ANTHROPIC_SSE_CUT_BY_AN_UPSTREAM_ERROR)
+
+    body = b"".join(delivered)
+    assert b"Streaming response blocked by Model Armor" in body
+    assert b"4111-1111-1111-1111" not in body
+
+
+@pytest.mark.asyncio
+async def test_streaming_masking_masks_a_stream_an_upstream_error_cut_and_passes_the_error_on():
+    guardrail = _surface_guardrail(mask_response_content=True)
+
+    with patch.object(guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_SANITIZED)):
+        delivered = await _drain_surface_hook(guardrail, _ANTHROPIC_SSE_CUT_BY_AN_UPSTREAM_ERROR)
+
+    body = b"".join(delivered)
+    assert b"my card is [REDACTED]" in body
+    assert b"4111-1111-1111-1111" not in body
+    assert body.endswith(_UPSTREAM_OVERLOAD)
+
+
 @pytest.mark.parametrize(
     "chunks, expected, case",
     [
