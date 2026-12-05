@@ -613,7 +613,7 @@ pub(crate) fn media_bound(
         MediaBody::Rerank(request) if rerank::serves(&model) => {
             rerank::usage(rerank::billed_queries(request))
         }
-        MediaBody::ImageGeneration(_) if images::serves(&model) => {
+        MediaBody::ImageGeneration(_) | MediaBody::ImageEdit(_) if images::serves(&model) => {
             let inputs = bound_inputs(body);
             let unit = image_service_unit(prices, &inputs)?;
             let mut usage = Usage {
