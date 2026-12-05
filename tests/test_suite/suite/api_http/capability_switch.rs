@@ -219,6 +219,11 @@ const NOT_FAMILIES: &[(&str, &str)] = &[
     ),
     ("compliance", "no switch ruled (register open item)"),
     (
+        "provider-passthrough",
+        "the passthrough family, refused by `passthrough::intercept` through `is_off`: the \
+         provider prefix is not a family segment",
+    ),
+    (
         "ui-plugins",
         "browser plugin surface of the console: no switch ruled (register open item)",
     ),

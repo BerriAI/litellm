@@ -848,7 +848,8 @@ impl Clock for Now {
     }
 }
 
-/// Each of the 27 designed alert types reaches a webhook channel of a database without a license.
+/// Each designed alert type that is not an `ops_*` one reaches a webhook channel of a database
+/// without a license: the 27 legacy types and `key_rotated` ([用户裁定 2026-12-05：ruling 61]).
 pub(crate) async fn every_designed_alert_type_reaches_a_webhook_without_a_license() {
     let db = Db::open("alert_no_license").await;
     let channel = ChannelId::new(Ulid::new());
@@ -874,7 +875,8 @@ pub(crate) async fn every_designed_alert_type_reaches_a_webhook_without_a_licens
         .into_iter()
         .filter(|alert_type| !alert_type.is_ops())
         .collect();
-    assert_eq!(designed.len(), 27);
+    assert_eq!(designed.len(), 28);
+    assert!(designed.contains(&AlertType::KeyRotated));
     for alert_type in &designed {
         let outcome = sender.send(channel, &message(*alert_type)).await.unwrap();
         assert_eq!(outcome, DELIVERED, "{alert_type:?}");

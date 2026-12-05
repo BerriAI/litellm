@@ -73,11 +73,15 @@ async fn licensed(case: &str) -> AdminRig {
     rig
 }
 
+/// The audit rows other than the master key's own `master_key.break_glass` row, which every
+/// authentication with the master key writes (the MCP route's and the route a tool call reaches).
 async fn audit_rows(rig: &AdminRig) -> i64 {
-    sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM audit_log"#)
-        .fetch_one(&rig.base.pool)
-        .await
-        .unwrap()
+    sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log WHERE action <> 'master_key.break_glass'"#
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap()
 }
 
 fn tool_names(listed: &Value) -> Vec<String> {
@@ -281,12 +285,15 @@ async fn read_only_and_allowed_tools_narrow_the_catalog_and_refuse_the_rest() {
     })
     .unwrap();
     let (_, listed) = master(&read_only, &rpc("tools/list", json!({}))).await;
-    let names = tool_names(&listed);
-    assert!(!names.is_empty());
-    assert!(
-        names.iter().all(|name| name.starts_with("get_")),
-        "{names:?}"
-    );
+    // A tool is named by its operation's `operationId`, so the method is read from the
+    // description, which ends with `(METHOD /path)`.
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert!(!tools.is_empty());
+    for tool in tools {
+        let description = tool["description"].as_str().unwrap();
+        assert!(description.contains("(GET /admin/"), "{tool}");
+    }
+    assert!(!tool_names(&listed).contains(&CREATE_ORG.to_owned()));
     let before = audit_rows(&rig).await;
     let (_, refused) = master(
         &read_only,

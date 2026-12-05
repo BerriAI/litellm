@@ -1,6 +1,8 @@
 # The hosted admin MCP server (design §8.17.4, ruling 53): the master key lists the tools. The
 # server holds no state and writes no audit row of its own; a tool call that writes is audited by
-# the route it reaches (`http_identity::admin_mcp`). The runner grants the `admin_mcp` feature.
+# the route it reaches (`http_identity::admin_mcp`). The one row is the master key's own
+# `master_key.break_glass` row, written by every master key authentication. The runner grants the
+# `admin_mcp` feature.
 
 [[step]]
 method = "POST"
@@ -9,4 +11,5 @@ caller = "master"
 headers = { host = "gateway.test", accept = "application/json, text/event-stream" }
 body = { jsonrpc = "2.0", id = 1, method = "tools/list", params = {} }
 status = 200
-audit_rows = 0
+audit_rows = 1
+audit = { action = "master_key.break_glass", actor_id = "master_key" }

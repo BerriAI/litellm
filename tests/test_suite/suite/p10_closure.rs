@@ -554,7 +554,11 @@ async fn every_list_route_refuses_a_limit_outside_its_range_and_uses_opaque_curs
     // extra row back and gives a cursor only when there is a next page.
     let source = read("crates/api-http/src/admin/extract.rs");
     assert!(source.contains("const MAX_LIMIT: usize = 200;"));
-    assert!(source.contains("limit.min(MAX_LIMIT)"));
+    assert!(source.contains("(1..=MAX_LIMIT).contains(&limit)"));
+    assert!(
+        !source.contains("limit.min(MAX_LIMIT)"),
+        "a limit is refused, never clamped"
+    );
 }
 
 /// Sources whose SQL reads money; none may add up `cost_display`.
