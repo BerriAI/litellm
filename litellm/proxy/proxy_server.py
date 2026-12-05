@@ -14696,13 +14696,18 @@ class _TokenCountDeployment(TypedDict, total=False):
 
 
 _TOKEN_COUNT_DEPLOYMENT: Final = TypeAdapter(_TokenCountDeployment)
+_TOKEN_COUNT_DEPLOYMENTS: Final = TypeAdapter(tuple[_TokenCountDeployment, ...])
 
 
 def _first_routable_deployment(router: Router | None, model: str) -> Mapping[str, object] | None:
     if router is None:
         return None
-    routable: Final = router.get_routable_deployments(model)
-    return next(iter(routable or router.get_all_deployments(model_name=router.routable_model_group(model))), None)
+    team_less: Final = tuple(
+        deployment
+        for deployment in _TOKEN_COUNT_DEPLOYMENTS.validate_python(router.get_routable_deployments(model))
+        if deployment.get("model_info", {}).get("team_id") is None
+    )
+    return next(iter(team_less or router.get_all_deployments(model_name=router.routable_model_group(model))), None)
 
 
 def _messages_count_bridges(deployment: _TokenCountDeployment, request_model: str) -> bool:

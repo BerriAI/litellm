@@ -2044,8 +2044,12 @@ async def test_google_count_tokens_keeps_the_thought_signature_while_the_gemini_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "requested_model",
+    [pytest.param("agent", id="model_group"), pytest.param("fast", id="alias_of_the_group")],
+)
 async def test_google_count_tokens_keeps_the_thought_signature_for_a_gemini_deployment_reserved_for_ptu_teams(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, requested_model: str
 ):
     monkeypatch.setattr(
         litellm.proxy.proxy_server,
@@ -2063,31 +2067,42 @@ async def test_google_count_tokens_keeps_the_thought_signature_for_a_gemini_depl
                         "ptu_shares": {"team-a": 1},
                     },
                 }
-            ]
+            ],
+            model_group_alias={"fast": "agent"},
         ),
     )
 
-    signed, unsigned = await _google_counts_with_and_without_a_thought_signature("agent")
+    signed, unsigned = await _google_counts_with_and_without_a_thought_signature(requested_model)
 
     assert signed > unsigned
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "gemini_model_info",
+    [
+        pytest.param(
+            {
+                "id": "gemini-agent",
+                "ptu_count": 1,
+                "cost_per_ptu_per_hour": 1.0,
+                "ptu_effective_from": "2026-01-01T00:00:00Z",
+                "ptu_shares": {"team-a": 1},
+            },
+            id="ptu_shares",
+        ),
+        pytest.param({"id": "gemini-agent", "team_id": "team-a"}, id="team_owned"),
+    ],
+)
 async def test_google_count_tokens_drops_the_thought_signature_when_routing_skips_the_reserved_gemini_deployment(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, gemini_model_info: dict[str, object]
 ):
     router: Final = Router(
         model_list=[
             {
                 "model_name": "agent",
                 "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"},
-                "model_info": {
-                    "id": "gemini-agent",
-                    "ptu_count": 1,
-                    "cost_per_ptu_per_hour": 1.0,
-                    "ptu_effective_from": "2026-01-01T00:00:00Z",
-                    "ptu_shares": {"team-a": 1},
-                },
+                "model_info": gemini_model_info,
             },
             {
                 "model_name": "agent",
