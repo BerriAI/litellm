@@ -24,6 +24,14 @@ def has_together_registry_pricing(model: str, cost_map: Mapping[str, object]) ->
     return any(_has_input_rate(cost_map.get(key)) for key in (model, f"together_ai/{stripped}"))
 
 
+def is_priced_by_together_size_category(
+    model: str, custom_llm_provider: str | None, cost_map: Mapping[str, object]
+) -> bool:
+    return (
+        "togethercomputer" in model or "together_ai" in model or custom_llm_provider == "together_ai"
+    ) and not has_together_registry_pricing(model, cost_map)
+
+
 def _has_input_rate(entry: object) -> bool:
     return isinstance(entry, Mapping) and ("input_cost_per_token" in entry or "input_cost_per_character" in entry)
 

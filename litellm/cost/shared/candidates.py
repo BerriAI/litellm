@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import accumulate, islice
 from typing import TYPE_CHECKING, Final
 
@@ -108,9 +108,12 @@ class Candidate:
     model: str
     custom_llm_provider: str | None
     region_name: str | None
+    name: str
+    listed_pricing_provider: str | None = None
+    from_ai21_catalog: bool = False
 
 
-def _response_carries_hidden_params(completion_response: object) -> bool:
+def response_carries_usage(completion_response: object) -> bool:
     return completion_response is not None and (
         isinstance(completion_response, (BaseModel, dict))
         or (isinstance(completion_response, HttpxBinaryResponseContent) and completion_response.usage is not None)
@@ -119,13 +122,13 @@ def _response_carries_hidden_params(completion_response: object) -> bool:
 
 def resolved_candidate(model: str, custom_llm_provider: str | None, region_name: str | None) -> Candidate:
     if custom_llm_provider is not None:
-        return Candidate(model, custom_llm_provider, region_name)
+        return Candidate(model, custom_llm_provider, region_name, model)
     try:
         stripped_model, inferred_provider, _, _ = litellm.get_llm_provider(model=model)
     except Exception as e:
         verbose_logger.debug("completion_cost() - Error inferring custom_llm_provider - %s", e)
-        return Candidate(model, None, region_name)
-    return Candidate(stripped_model, inferred_provider, region_name)
+        return Candidate(model, None, region_name, model)
+    return Candidate(stripped_model, inferred_provider, region_name, model)
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,7 +139,7 @@ class _Attempt:
 
 
 def _price_from(
-    names: tuple[str | None, ...],
+    names: tuple[tuple[str | None, str | None], ...],
     tried_before_ai21: int,
     carried_provider: str | None,
     region_name: str | None,
@@ -145,12 +148,23 @@ def _price_from(
     litellm_logging_obj: LitellmLoggingObject | None,
     price: Callable[[Candidate], float],
 ) -> float:
-    def next_attempt(previous: _Attempt, name: str | None) -> _Attempt:
+    def next_attempt(previous: _Attempt, listed: tuple[int, tuple[str | None, str | None]]) -> _Attempt:
+        index, (name, listed_pricing_provider) = listed
         custom_llm_provider: Final = provider_for(previous.provider)
-        candidate: Final = None if name is None else resolved_candidate(name, custom_llm_provider, region_name)
+        candidate: Final = (
+            None
+            if name is None
+            else replace(
+                resolved_candidate(name, custom_llm_provider, region_name),
+                listed_pricing_provider=listed_pricing_provider,
+                from_ai21_catalog=index >= tried_before_ai21,
+            )
+        )
         return _Attempt(name, candidate, custom_llm_provider if candidate is None else candidate.custom_llm_provider)
 
-    attempts: Final = islice(accumulate(names, next_attempt, initial=_Attempt(None, None, carried_provider)), 1, None)
+    attempts: Final = islice(
+        accumulate(enumerate(names), next_attempt, initial=_Attempt(None, None, carried_provider)), 1, None
+    )
     for index, attempt in enumerate(attempts):
         try:
             if attempt.candidate is None:
@@ -179,9 +193,7 @@ def price_first_candidate(
     from one candidate's name is kept for the candidates after it unless the hidden params name one.
     """
     hidden_params: Final[object] = (
-        getattr(completion_response, "_hidden_params", None)
-        if _response_carries_hidden_params(completion_response)
-        else None
+        getattr(completion_response, "_hidden_params", None) if response_carries_usage(completion_response) else None
     )
     hidden: Final = (
         None
@@ -199,13 +211,8 @@ def price_first_candidate(
         return hidden_provider if hidden_provider is None or isinstance(hidden_provider, str) else carried
 
     names: Final = (
-        *(name for name, _ in candidates.names),
-        *(
-            name
-            for name, _ in ai21_catalog_candidates(
-                candidates.names, candidates.request_pricing_provider, completion_response
-            )
-        ),
+        *candidates.names,
+        *ai21_catalog_candidates(candidates.names, candidates.request_pricing_provider, completion_response),
     )
     return _price_from(
         names,

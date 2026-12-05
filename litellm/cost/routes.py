@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, TypeAlias
 
@@ -12,7 +12,13 @@ from litellm.cost.shared.constants import (
     SEARCH_CALL_TYPES,
     VIDEO_CALL_TYPES,
 )
-from litellm.types.utils import ImageResponse, LiteLLMRealtimeStreamLoggingObject, ModelInfo
+from litellm.types.utils import (
+    CostPerToken,
+    ImageResponse,
+    LiteLLMRealtimeStreamLoggingObject,
+    ModelInfo,
+    StandardBuiltInToolsParams,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
@@ -38,6 +44,13 @@ class CostRequest:
     quality: str | None = None
     n: int | None = None
     requested_model_info_override: ModelInfo | None = None
+    prompt: str = ""
+    messages: Sequence[object] = ()
+    completion: str | list[str] | None = ""
+    total_time: float | None = 0.0
+    custom_cost_per_token: CostPerToken | None = None
+    custom_cost_per_second: float | None = None
+    standard_built_in_tools_params: StandardBuiltInToolsParams | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,17 +84,17 @@ class RealtimeRoute:
 
 
 @dataclass(frozen=True, slots=True)
-class UnroutedCall:
-    """A call type that has no route of its own yet and is still priced by the shared body of `completion_cost`"""
+class TokenRoute:
+    pass
 
 
-CostRoute: TypeAlias = A2ARoute | McpRoute | SearchRoute | ImageRoute | VideoRoute | RealtimeRoute | UnroutedCall
+CostRoute: TypeAlias = A2ARoute | McpRoute | SearchRoute | ImageRoute | VideoRoute | RealtimeRoute | TokenRoute
 
 _A2A_ROUTE: Final = A2ARoute()
 _MCP_ROUTE: Final = McpRoute()
 _SEARCH_ROUTE: Final = SearchRoute()
 _VIDEO_ROUTE: Final = VideoRoute()
-_UNROUTED_CALL: Final = UnroutedCall()
+_TOKEN_ROUTE: Final = TokenRoute()
 
 
 def cost_route(request: CostRequest) -> CostRoute:
@@ -101,4 +114,4 @@ def cost_route(request: CostRequest) -> CostRoute:
         request.completion_response, LiteLLMRealtimeStreamLoggingObject
     ):
         return RealtimeRoute(request.completion_response)
-    return _UNROUTED_CALL
+    return _TOKEN_ROUTE

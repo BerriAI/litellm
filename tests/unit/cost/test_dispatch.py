@@ -15901,3 +15901,196 @@ def test_pricing_replaces_an_unknown_usage_model_on_the_response_with_usage() ->
         _PARSED_COMPLETION_TOKENS,
     )
     assert cost == pytest.approx(_expected_parsed_usage_cost(0, 0), rel=1e-9)
+
+
+_TOKEN_ROUTE_INPUT_RATE: Final = 4e-06
+_TOKEN_ROUTE_OUTPUT_RATE: Final = 8e-06
+_TOKEN_ROUTE_USAGE: Final = Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120)
+
+
+def _token_priced_row(provider: str) -> dict[str, object]:
+    return {
+        "litellm_provider": provider,
+        "mode": "chat",
+        "input_cost_per_token": _TOKEN_ROUTE_INPUT_RATE,
+        "output_cost_per_token": _TOKEN_ROUTE_OUTPUT_RATE,
+    }
+
+
+def _token_route_response(model: str) -> ModelResponse:
+    return ModelResponse(model=model, choices=[], usage=_TOKEN_ROUTE_USAGE)
+
+
+def test_a_decisions_response_without_usage_is_refused_even_when_the_caller_set_prices() -> None:
+    response: Final = DecisionsResponse(model="gpt-4o", answers={})
+
+    with pytest.raises(ValueError, match="provider did not report usage"):
+        completion_cost(
+            completion_response=response,
+            model="gpt-4o",
+            custom_cost_per_token={"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06},
+        )
+
+
+def test_a_call_is_priced_from_the_pricing_providers_row_over_the_routing_providers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {"azure/token-route-model": _token_priced_row("azure")})
+
+    cost: Final = completion_cost(
+        model="token-route-model",
+        custom_llm_provider="ai21",
+        pricing_provider="azure",
+        prompt="a prompt priced by its tokens",
+        completion="",
+    )
+
+    assert cost == pytest.approx(
+        litellm.token_counter(model="token-route-model", text="a prompt priced by its tokens")
+        * _TOKEN_ROUTE_INPUT_RATE
+    )
+    assert cost > 0
+
+
+def test_completion_text_without_a_response_is_billed_at_the_output_rate(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {"token-route-model": _token_priced_row("openai")})
+    completion: Final = "the words the model wrote back"
+
+    cost: Final = completion_cost(model="token-route-model", custom_llm_provider="openai", completion=completion)
+
+    assert cost == pytest.approx(
+        litellm.token_counter(model="token-route-model", text=completion) * _TOKEN_ROUTE_OUTPUT_RATE
+    )
+    assert cost > 0
+
+
+def test_a_rerank_response_without_billed_units_is_billed_as_one_search_unit() -> None:
+    cost: Final = completion_cost(
+        completion_response=RerankResponse(id="rerank", results=[{"index": 0, "relevance_score": 0.9}], meta={}),
+        model="token-route-rerank-model",
+        custom_llm_provider="cohere",
+        call_type=CallTypes.arerank.value,
+        custom_cost_per_token={"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06},
+    )
+
+    assert cost == pytest.approx(2e-06)
+
+
+def test_an_azure_model_router_priced_by_the_caller_is_billed_its_router_fee_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", _model_router_cost_map({}))
+
+    cost: Final = completion_cost(
+        completion_response=_token_route_response("gpt-4o"),
+        model="azure_ai/model-router",
+        custom_llm_provider="azure_ai",
+        custom_pricing=True,
+    )
+
+    assert cost == pytest.approx(_TOKEN_ROUTE_USAGE.prompt_tokens * _ROUTER_FEE_PER_INPUT_TOKEN)
+
+
+def test_an_azure_call_requested_through_a_model_router_adds_the_router_fee(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {**_model_router_cost_map({}), "azure/token-route-model": _token_priced_row("azure")},
+    )
+    logging_obj: Final = Logging(
+        model="azure_ai/model-router",
+        messages=[],
+        stream=False,
+        call_type=CallTypes.acompletion.value,
+        start_time=datetime.datetime.now(),
+        litellm_call_id="token-route-router-fee",
+        function_id="f",
+    )
+    token_cost: Final = (
+        _TOKEN_ROUTE_USAGE.prompt_tokens * _TOKEN_ROUTE_INPUT_RATE
+        + _TOKEN_ROUTE_USAGE.completion_tokens * _TOKEN_ROUTE_OUTPUT_RATE
+    )
+
+    direct_cost: Final = completion_cost(
+        completion_response=_token_route_response("token-route-model"),
+        model="azure/token-route-model",
+        custom_llm_provider="azure",
+    )
+    routed_cost: Final = completion_cost(
+        completion_response=_token_route_response("token-route-model"),
+        model="azure/token-route-model",
+        custom_llm_provider="azure",
+        litellm_logging_obj=logging_obj,
+    )
+
+    assert direct_cost == pytest.approx(token_cost)
+    assert routed_cost == pytest.approx(token_cost + _TOKEN_ROUTE_USAGE.prompt_tokens * _ROUTER_FEE_PER_INPUT_TOKEN)
+
+
+def test_a_replicate_model_without_a_price_is_billed_by_its_run_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {})
+
+    one_second: Final = completion_cost(
+        completion_response=_token_route_response("replicate/token-route-model"),
+        model="replicate/token-route-model",
+        total_time=1000.0,
+    )
+    three_seconds: Final = completion_cost(
+        completion_response=_token_route_response("replicate/token-route-model"),
+        model="replicate/token-route-model",
+        total_time=3000.0,
+    )
+
+    assert one_second > 0
+    assert three_seconds == pytest.approx(3 * one_second)
+
+
+def test_a_replicate_model_with_a_price_is_billed_by_its_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {"openai/token-route-replicate-model": _token_priced_row("openai")})
+
+    cost: Final = completion_cost(
+        completion_response=_token_route_response("token-route-replicate-model"),
+        model="token-route-replicate-model",
+        custom_llm_provider="openai",
+        total_time=3000.0,
+    )
+
+    assert cost == pytest.approx(
+        _TOKEN_ROUTE_USAGE.prompt_tokens * _TOKEN_ROUTE_INPUT_RATE
+        + _TOKEN_ROUTE_USAGE.completion_tokens * _TOKEN_ROUTE_OUTPUT_RATE
+    )
+
+
+def test_a_vertex_model_priced_per_character_bills_each_character_of_the_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output_cost_per_character: Final = 3e-06
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            "vertex_ai/token-route-bison": {
+                **_token_priced_row("vertex_ai"),
+                "input_cost_per_character": 1e-06,
+                "output_cost_per_character": output_cost_per_character,
+            }
+        },
+    )
+
+    def reply_cost(reply: str) -> float:
+        return completion_cost(
+            completion_response=ModelResponse(
+                model="token-route-bison",
+                choices=[Choices(message=Message(role="assistant", content=reply))],
+                usage=_TOKEN_ROUTE_USAGE,
+            ),
+            model="token-route-bison",
+            custom_llm_provider="vertex_ai",
+            messages=[{"role": "user", "content": "a question"}],
+        )
+
+    assert reply_cost("abcdefghijklmnopqrst") - reply_cost("abcdefghij") == pytest.approx(
+        10 * output_cost_per_character
+    )
