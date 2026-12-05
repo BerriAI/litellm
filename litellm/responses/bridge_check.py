@@ -203,6 +203,23 @@ class _OpenAIReasoningJudge:
             )
         )
 
+    def chat_refuses(self, requested: Mapping[str, object], additional_drop_params: object) -> bool:
+        from litellm.responses.utils import RefusedReasoningFields, chat_reasoning_effort
+
+        return isinstance(
+            chat_reasoning_effort(
+                requested=requested,
+                model=self.model,
+                base_model=self.base_model,
+                custom_llm_provider="openai",
+                api_base=self.api_base,
+                deployment_model_info=self.deployment_model_info,
+                drop_params=False,
+                additional_drop_params=additional_drop_params,
+            ),
+            RefusedReasoningFields,
+        )
+
     def declared_values(self) -> ReasoningFieldValues:
         from litellm.responses.utils import declared_reasoning_field_values
 
@@ -413,12 +430,36 @@ def _openai_needs_responses_for_reasoning(
         return False
     judge: Final = _OpenAIReasoningJudge(model, base_model, api_base, deployment_model_info)
     accepted: Final = judge.accepted(requested, additional_drop_params)
-    if accepted is None:
+    if accepted is None or (not drop_params and judge.chat_refuses(requested, additional_drop_params)):
         return False
     allowed_by_field: Final = judge.declared_values()
     return any(
         _only_responses_carries(accepted.get(field), allowed_by_field.get(field), drop_params=drop_params)
         for field in _RESPONSES_ONLY_REASONING_FIELDS
+    )
+
+
+def _chat_param_the_bridge_drops(chat_params: Mapping[str, object]) -> str | None:
+    n: Final = chat_params.get("n")
+    if isinstance(n, int) and n > 1:
+        return "n"
+    if chat_params.get("seed") is not None:
+        return "seed"
+    return next((key for key in ("logprobs", "functions", "function_call") if chat_params.get(key)), None)
+
+
+def _raise_if_the_reasoning_bridge_drops_a_chat_param(
+    chat_params: Mapping[str, object] | None, *, model: str, drop_params: bool
+) -> None:
+    param: Final = None if drop_params or chat_params is None else _chat_param_the_bridge_drops(chat_params)
+    if param is None:
+        return
+    raise litellm.UnsupportedParamsError(
+        message=f"openai/{model} goes to the Responses API to send reasoning_effort's mode or context, and the "
+        f"Responses API has no `{param}` field. To drop it, set `litellm.drop_params=True`, pass "
+        "`drop_params=True`, or for proxy: `litellm_settings: drop_params: true`.",
+        model=model,
+        llm_provider="openai",
     )
 
 
@@ -471,6 +512,7 @@ def responses_api_bridge_check(
     base_model: str | None = None,
     drop_params: bool = False,
     additional_drop_params: object = None,
+    chat_params: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, object], str]:
     model_info: dict[str, object] = {}
 
@@ -609,6 +651,7 @@ def responses_api_bridge_check(
         drop_params=drop_params,
         additional_drop_params=additional_drop_params,
     ):
+        _raise_if_the_reasoning_bridge_drops_a_chat_param(chat_params, model=model, drop_params=drop_params)
         model_info["mode"] = "responses"
 
     return model_info, model

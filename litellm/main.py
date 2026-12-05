@@ -6827,6 +6827,7 @@ def completion(
                 base_model=deployment_base_model,
                 drop_params=drop_unsupported_reasoning,
                 additional_drop_params=routing_kwargs.get("additional_drop_params"),
+                chat_params=optional_params,
             )
             if (
                 responses_api_model_info.get("mode") == "responses"
