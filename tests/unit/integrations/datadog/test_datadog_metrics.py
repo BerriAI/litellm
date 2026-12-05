@@ -3,7 +3,7 @@ import gzip
 import json
 import time
 import zlib
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import pytest
@@ -207,6 +207,38 @@ async def test_extract_tags_omits_hostname_when_unset(clean_env, monkeypatch: py
 
     monkeypatch.setenv("HOSTNAME", "pod-abc")
     assert "HOSTNAME:pod-abc" in logger._extract_tags(log=StandardLoggingPayload(model="gpt-4o"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+async def test_total_latency_covers_overhead_measured_from_proxy_receive_time(clean_env, metadata_key):
+    """Overhead is measured from proxy receive time, so total latency has to start there too."""
+    logger = DatadogMetricsLogger(batch_size=100, start_periodic_flush=False)
+
+    now = datetime(2025, 1, 15, 12)
+    received_at = (now - timedelta(milliseconds=500)).astimezone(timezone.utc)
+    overhead_ms = 305.0
+
+    payload = StandardLoggingPayload(
+        custom_llm_provider="openai",
+        model="gpt-4o",
+        hidden_params={"litellm_overhead_time_ms": overhead_ms},
+    )
+    kwargs = {
+        "start_time": now - timedelta(milliseconds=200),
+        "api_call_start_time": now - timedelta(milliseconds=195),
+        "end_time": now,
+        "litellm_params": {metadata_key: {"litellm_received_at": received_at}},
+    }
+
+    logger._add_metrics_from_log(log=payload, kwargs=kwargs, status_code="200")
+
+    ((_, samples),) = next(s["points"] for s in logger.log_queue if s["metric"] == "litellm_proxy.request.total_latency")
+    assert samples == pytest.approx([0.5])
+    values = {s["metric"]: s["points"][0]["value"] for s in logger.log_queue if s["type"] == 3}
+    assert values["litellm.request.total_latency"] == pytest.approx(0.5)
+    assert values["litellm.overhead.latency"] == pytest.approx(overhead_ms / 1000)
+    assert values["litellm.request.total_latency"] >= values["litellm.overhead.latency"]
 
 
 @pytest.mark.asyncio

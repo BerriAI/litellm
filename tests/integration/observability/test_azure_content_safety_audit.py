@@ -15,6 +15,8 @@ from integration._support.process import OwnedProxy, owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import JsonValue
 
+pytestmark: Final = pytest.mark.shares_worker_state
+
 _ATTACK_MARKER: Final = "synthetic-attack-marker"
 _MODERATION_MARKER: Final = "synthetic-moderation-marker"
 
@@ -538,7 +540,7 @@ def test_openai_sdk_responses_calls_are_scanned_and_billed(
 @pytest.mark.parametrize(
     ("bad_input", "expected_status", "max_provider_calls"),
     [
-        pytest.param(123, 500, 0, id="int-input"),
+        pytest.param(123, 400, 0, id="int-input"),
         pytest.param({"a": 1}, 200, 1, id="dict-input"),
         pytest.param("", 200, 1, id="empty-string-input"),
     ],

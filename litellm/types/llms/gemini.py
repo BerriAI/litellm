@@ -1,5 +1,6 @@
+from collections.abc import Mapping
 from enum import Enum
-from typing import Any, Literal
+from typing import Final, Literal
 
 from typing_extensions import Required, TypedDict
 
@@ -10,6 +11,8 @@ from .vertex_ai import (
     Tools,
     UsageMetadata,
 )
+
+GEMINI_SEARCH_TOOL_ID_PREFIX: Final = "gsearch_"
 
 
 class GeminiFilesState(Enum):
@@ -80,6 +83,14 @@ class BidiGenerateContentServerMessage(TypedDict, total=False):
     """Output only. The setup complete message."""
 
 
+class BidiGenerateContentActivityStart(TypedDict):
+    pass
+
+
+class BidiGenerateContentActivityEnd(TypedDict):
+    pass
+
+
 class BidiGenerateContentRealtimeInput(TypedDict, total=False):
     text: str
     """The text to be sent to the model."""
@@ -93,11 +104,11 @@ class BidiGenerateContentRealtimeInput(TypedDict, total=False):
     audioStreamEnd: bool
     """Output only. If true, indicates that the audio stream has ended."""
 
-    activityStart: bool
-    """Output only. If true, indicates that the activity has started."""
+    activityStart: BidiGenerateContentActivityStart
+    """Marks the start of user activity when automatic activity detection is disabled."""
 
-    activityEnd: bool
-    """Output only. If true, indicates that the activity has ended."""
+    activityEnd: BidiGenerateContentActivityEnd
+    """Marks the end of user activity when automatic activity detection is disabled."""
 
 
 StartOfSpeechSensitivityEnum = Literal[
@@ -154,88 +165,12 @@ class BidiGenerateContentSetup(TypedDict, total=False):
 from litellm.types.llms.base import LiteLLMBaseModel
 
 
-class GeminiImageGenerationInstance(TypedDict):
-    """Instance data for Gemini image generation request"""
-
-    prompt: str
-
-
-class GeminiImageGenerationParameters(LiteLLMBaseModel):
-    """Parameters for Gemini image generation request"""
-
-    sampleCount: int | None = None
-    """Number of images to generate (maps to OpenAI 'n' parameter)"""
-
-    aspectRatio: str | None = None
-    """Aspect ratio for generated images (e.g., '1:1', '16:9', '9:16', '4:3', '3:4')"""
-
-    imageSize: str | None = None
-    """Image size for generated images (e.g., '1K', '2K')"""
-
-    personGeneration: str | None = None
-    """Controls person generation in images"""
-
-    # Additional parameters that might be passed through
-    background: str | None = None
-    """Background specification"""
-
-    input_fidelity: str | None = None
-    """Input fidelity specification"""
-
-    moderation: str | None = None
-    """Moderation settings"""
-
-    output_compression: str | None = None
-    """Output compression settings"""
-
-    output_format: str | None = None
-    """Output format specification"""
-
-    quality: str | None = None
-    """Quality settings"""
-
-    response_format: str | None = None
-    """Response format specification"""
-
-    style: str | None = None
-    """Style specification"""
-
-    user: str | None = None
-    """User specification"""
-
-
-class GeminiImageGenerationRequest(LiteLLMBaseModel):
-    """Complete request body for Gemini image generation"""
-
-    instances: list[GeminiImageGenerationInstance]
-    parameters: GeminiImageGenerationParameters
-
-
-class GeminiGeneratedImage(TypedDict):
-    """Individual generated image data from Gemini response"""
-
-    bytesBase64Encoded: str
-    """Base64 encoded image data"""
-
-
-class GeminiImageGenerationPrediction(TypedDict):
-    """Prediction object containing generated images"""
-
-    generatedImages: list[GeminiGeneratedImage]
-
-
-class GeminiImageGenerationResponse(TypedDict):
-    """Complete response body from Gemini image generation API"""
-
-    predictions: list[GeminiImageGenerationPrediction]
-
-
 # Video Generation Types
 class GeminiVideoGenerationInstance(TypedDict, total=False):
     """Instance data for Gemini video generation request"""
 
     prompt: Required[str]
-    image: dict[str, Any]
+    image: Mapping[str, object]
 
 
 class GeminiVideoGenerationParameters(LiteLLMBaseModel):
@@ -263,7 +198,7 @@ class GeminiVideoGenerationParameters(LiteLLMBaseModel):
     negativePrompt: str | None = None
     """Text describing what not to include in the video."""
 
-    lastFrame: Any | None = None
+    lastFrame: object | None = None
     """
     The final image for interpolation video to transition.
     Should be used with the 'image' parameter.
@@ -275,7 +210,7 @@ class GeminiVideoGenerationParameters(LiteLLMBaseModel):
     Only supported in Veo 3.1 (list of VideoGenerationReferenceImage objects).
     """
 
-    video: Any | None = None
+    video: object | None = None
     """
     Video to be used for video extension (Video object).
     Only supported in Veo 3.1 & Veo 3 Fast.
@@ -354,5 +289,5 @@ class GeminiLongRunningOperationResponse(LiteLLMBaseModel):
     response: GeminiOperationResponse | None = None
     """Response object when operation is complete"""
 
-    error: dict[str, Any] | None = None
+    error: dict[str, object] | None = None
     """Error details if operation failed"""
