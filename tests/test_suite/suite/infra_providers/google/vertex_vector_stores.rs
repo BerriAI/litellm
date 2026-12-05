@@ -1,7 +1,7 @@
-//! Vertex AI vector stores (ruling 44): the RAG Engine corpus create and `:retrieveContexts`
-//! search of the reference `litellm/llms/vertex_ai/vector_stores/rag_api/transformation.py`
-//! (every attach is refused unsent: the ingest of `litellm/llms/vertex_ai/rag_engine/ingestion.py`
-//! has no metered unit in the gateway), and the Vertex AI Search (Discovery Engine)
+//! Vertex AI vector stores (ruling 44): the RAG Engine corpus create, `:retrieveContexts`
+//! search and `ragFiles:import` attach of the references
+//! `litellm/llms/vertex_ai/vector_stores/rag_api/transformation.py` and
+//! `litellm/llms/vertex_ai/rag_engine/ingestion.py`, and the Vertex AI Search (Discovery Engine)
 //! `:search` of `litellm/llms/vertex_ai/vector_stores/search_api/transformation.py`. Doc examples
 //! (https://cloud.google.com/vertex-ai/generative-ai/docs/rag-engine/rag-api-v1,
 //! https://cloud.google.com/generative-ai-app-builder/docs/reference/rest/v1/projects.locations.collections.dataStores.servingConfigs/search),
@@ -9,7 +9,8 @@
 //! `docs/superpowers/live-acceptance-register.md`.
 
 use litellm_infra_providers_google::vertex_vector_stores::{
-    corpus_of, is_plain_id, search_api_results, search_url,
+    DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE, chunking, corpus_of, is_plain_id,
+    search_api_results, search_url,
 };
 use litellm_ports::provider::{DeleteOutcome, ProviderResourceRef, VectorStoresProvider};
 use litellm_protocol::vector_stores;
@@ -17,11 +18,12 @@ use litellm_protocol::vector_stores;
 use super::*;
 
 const CORPUS: &str = "456";
+const BUCKET: &str = "litellm-bucket";
 const FILE: &str = "litellm/files/01abc";
 const LOCATIONS: &str = "/v1/projects/proj-1/locations/us-central1";
 
 fn rag(base: &str) -> Target {
-    Target::vertex(base, GEMINI_MODEL, &[])
+    Target::vertex(base, GEMINI_MODEL, &[("gcs_bucket", BUCKET)])
 }
 
 fn search_api(base: &str, params: &[(&str, &str)]) -> Target {
@@ -46,11 +48,11 @@ fn attach(fields: Value) -> vector_stores::CreateFileRequest {
     serde_json::from_value(body).unwrap()
 }
 
-/// A `:retrieveContexts` answer: one context with every field, one with the text and source
-/// only. Doc example.
+/// A `:retrieveContexts` answer: one context from a gateway file, one from elsewhere. Doc
+/// example.
 fn retrieved() -> Value {
     json!({"contexts": {"contexts": [
-        {"text": "Refunds within 30 days.", "sourceUri": "gs://docs-bucket/policy.pdf",
+        {"text": "Refunds within 30 days.", "sourceUri": format!("gs://{BUCKET}/{FILE}"),
          "sourceDisplayName": "policy.pdf", "score": 0.8, "pageSpan": {"firstPage": 1, "lastPage": 2}},
         {"text": "Other.", "sourceUri": "gs://other-bucket/a.pdf"}
     ]}})
@@ -135,7 +137,7 @@ async fn a_rag_engine_create_that_asks_for_an_ingest_or_answers_no_corpus_fails(
 }
 
 #[tokio::test]
-async fn a_rag_engine_search_retrieves_contexts_of_the_corpus_with_their_source_in_the_attributes() {
+async fn a_rag_engine_search_retrieves_contexts_of_the_corpus_and_names_gateway_files() {
     let upstream = Upstream::start(Reply::json(200, &retrieved())).await;
     let target = rag(&upstream.base());
     let (view, span, creds) = (target.view(), tracing::Span::none(), bearer());
@@ -160,8 +162,8 @@ async fn a_rag_engine_search_retrieves_contexts_of_the_corpus_with_their_source_
     assert_eq!(
         serde_json::to_value(&response.data).unwrap(),
         json!([
-            {"file_id": null, "filename": "policy.pdf", "score": 0.8,
-             "attributes": {"sourceUri": "gs://docs-bucket/policy.pdf", "sourceDisplayName": "policy.pdf",
+            {"file_id": FILE, "filename": "policy.pdf", "score": 0.8,
+             "attributes": {"sourceUri": format!("gs://{BUCKET}/{FILE}"), "sourceDisplayName": "policy.pdf",
                             "pageSpan": {"firstPage": 1, "lastPage": 2}},
              "content": [{"type": "text", "text": "Refunds within 30 days."}]},
             {"file_id": null, "filename": "Unknown Document",
@@ -247,20 +249,50 @@ async fn a_search_refuses_filters_extra_fields_caps_and_a_foreign_host_before_se
 }
 
 #[tokio::test]
-async fn any_attach_to_a_rag_store_is_refused_unsent_because_its_ingest_has_no_metered_unit() {
-    let upstream = Upstream::start(Reply::json(200, &json!({"name": "op"}))).await;
-    let target = Target::vertex(
-        &upstream.base(),
-        GEMINI_MODEL,
-        &[("gcs_bucket", "litellm-bucket")],
+async fn attaching_a_gateway_file_imports_its_object_from_the_configured_bucket() {
+    let operation = json!({"name": "projects/123/locations/us-central1/operations/9"});
+    let upstream = Upstream::start(Reply::json(200, &operation)).await;
+    let target = rag(&upstream.base());
+    let (view, span, creds) = (target.view(), tracing::Span::none(), bearer());
+    let request = attach(json!({"chunking_strategy": {"type": "static",
+        "static": {"max_chunk_size_tokens": 800, "chunk_overlap_tokens": 400}}}));
+    let created = VertexAdapter::new(deps())
+        .create_file_on(&ProviderResourceRef::new(CORPUS), call(request, &view, &creds, &span))
+        .await
+        .unwrap();
+    assert_eq!(created.reference.expose(), FILE);
+    assert_eq!(created.view.status.as_deref(), Some("in_progress"));
+    let seen = upstream.only_request();
+    assert_eq!(seen.path, format!("{LOCATIONS}/ragCorpora/456/ragFiles:import"));
+    assert_eq!(
+        seen.body,
+        json!({"import_rag_files_config": {
+            "gcs_source": {"uris": [format!("gs://{BUCKET}/{FILE}")]},
+            "rag_file_transformation_config": {"rag_file_chunking_config": {
+                "fixed_length_chunking": {"chunk_size": 800, "chunk_overlap": 400}}}
+        }})
     );
+}
+
+#[tokio::test]
+async fn an_attach_refuses_a_client_address_attributes_and_unexpressible_chunking_before_sending() {
+    let upstream = Upstream::start(Reply::json(200, &json!({"name": "op"}))).await;
+    let target = rag(&upstream.base());
     let (view, span, creds) = (target.view(), tracing::Span::none(), bearer());
     let adapter = VertexAdapter::new(deps());
     let store = ProviderResourceRef::new(CORPUS);
     for fields in [
-        json!({}),
-        json!({"chunking_strategy": {"type": "auto"}}),
         json!({"file_id": "gs://attacker-bucket/secret.pdf"}),
+        json!({"file_id": "litellm/batches/x"}),
+        json!({"file_id": "litellm/files/../x"}),
+        json!({"attributes": {"lang": "en"}}),
+        json!({"chunking_strategy": {"type": "auto", "extra": 1}}),
+        json!({"chunking_strategy": {"type": "static",
+            "static": {"max_chunk_size_tokens": 800, "chunk_overlap_tokens": 401}}}),
+        json!({"chunking_strategy": {"type": "static",
+            "static": {"max_chunk_size_tokens": 99, "chunk_overlap_tokens": 0}}}),
+        json!({"chunking_strategy": {"chunk_size": 1000}}),
+        json!({"priority": "high"}),
     ] {
         let error = adapter
             .create_file_on(&store, call(attach(fields.clone()), &view, &creds, &span))
@@ -272,12 +304,72 @@ async fn any_attach_to_a_rag_store_is_refused_unsent_because_its_ingest_has_no_m
             "{fields}"
         );
     }
-    let file = ProviderResourceRef::new(FILE);
-    assert!(adapter.get_file_on(&view, &creds, &store, &file).await.is_err());
-    assert!(adapter.delete_file_on(&view, &creds, &store, &file).await.is_err());
+    let unbucketed = Target::vertex(&upstream.base(), GEMINI_MODEL, &[]);
+    let view = unbucketed.view();
+    let error = adapter
+        .create_file_on(&store, call(attach(json!({})), &view, &creds, &span))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, false),
+        "the bucket is the deployment's configuration only"
+    );
     assert_eq!(upstream.requests(), 0);
 }
 
+#[tokio::test]
+async fn an_attached_file_reports_its_rag_file_status_and_deleting_it_deletes_that_rag_file() {
+    let files_path = format!("{LOCATIONS}/ragCorpora/456/ragFiles");
+    let listing = json!({"ragFiles": [
+        {"name": "projects/123/locations/us-central1/ragCorpora/456/ragFiles/111",
+         "gcsSource": {"uris": ["gs://litellm-bucket/litellm/files/other"]},
+         "fileStatus": {"state": "ACTIVE"}},
+        {"name": "projects/123/locations/us-central1/ragCorpora/456/ragFiles/777",
+         "gcsSource": {"uris": [format!("gs://{BUCKET}/{FILE}")]},
+         "fileStatus": {"state": "ERROR", "errorStatus": "unsupported file type"}}
+    ]});
+    let routes = vec![
+        Route {
+            method: "GET",
+            path: files_path.clone(),
+            query: Some("pageSize=100"),
+            reply: Reply::json(200, &listing),
+        },
+        Route {
+            method: "DELETE",
+            path: format!("{files_path}/777"),
+            query: None,
+            reply: Reply::json(200, &json!({"name": "op"})),
+        },
+    ];
+    let upstream = Upstream::routed(routes).await;
+    let target = rag(&upstream.base());
+    let (view, creds) = (target.view(), bearer());
+    let adapter = VertexAdapter::new(deps());
+    let (store, file) = (ProviderResourceRef::new(CORPUS), ProviderResourceRef::new(FILE));
+    let got = adapter.get_file_on(&view, &creds, &store, &file).await.unwrap();
+    assert_eq!(got.status.as_deref(), Some("failed"));
+    assert_eq!(
+        serde_json::to_value(&got).unwrap()["last_error"],
+        json!({"code": "server_error", "message": "unsupported file type"})
+    );
+    assert_eq!(
+        adapter.delete_file_on(&view, &creds, &store, &file).await.unwrap(),
+        DeleteOutcome::Deleted
+    );
+    let missing = ProviderResourceRef::new("litellm/files/gone");
+    let error = adapter
+        .get_file_on(&view, &creds, &store, &missing)
+        .await
+        .unwrap_err();
+    assert_eq!((error.class, error.status), (UpstreamErrorClass::NotFound, Some(404)));
+    assert_eq!(
+        adapter.delete_file_on(&view, &creds, &store, &missing).await.unwrap(),
+        DeleteOutcome::AlreadyGone
+    );
+    assert_eq!(upstream.requests(), 5, "two lookups, one delete, two lookups");
+}
 
 #[tokio::test]
 async fn deleting_a_rag_store_forces_the_corpus_delete_and_a_missing_one_is_already_gone() {
@@ -442,7 +534,7 @@ async fn a_search_api_store_takes_no_files_and_deleting_it_only_unregisters() {
 }
 
 #[test]
-fn corpus_names_and_ids_follow_their_grammar() {
+fn corpus_names_ids_and_chunking_follow_their_grammar() {
     let named = |name: &str| corpus_of(json!({"name": name}).to_string().as_bytes());
     assert_eq!(named("projects/p/locations/l/ragCorpora/42").unwrap(), "42");
     assert_eq!(named("projects/p/locations/l/ragCorpora/42/operations/7").unwrap(), "42");
@@ -457,6 +549,17 @@ fn corpus_names_and_ids_follow_their_grammar() {
     }
     assert!(is_plain_id("ds-1_a") && !is_plain_id("..") && !is_plain_id("a/b") && !is_plain_id(""));
     assert!(!is_plain_id(&"a".repeat(129)));
+    let defaults = (DEFAULT_CHUNK_SIZE, DEFAULT_CHUNK_OVERLAP);
+    assert_eq!(chunking(None).unwrap(), defaults);
+    assert_eq!(chunking(Some(&json!({"type": "auto"}))).unwrap(), defaults);
+    let static_of = |size: u64, overlap: u64| {
+        json!({"type": "static", "static": {"max_chunk_size_tokens": size, "chunk_overlap_tokens": overlap}})
+    };
+    assert_eq!(chunking(Some(&static_of(4096, 2048))).unwrap(), (4096, 2048));
+    assert_eq!(chunking(Some(&static_of(100, 0))).unwrap(), (100, 0));
+    for refused in [static_of(4097, 0), static_of(100, 51), json!({"type": "other"}), json!("auto")] {
+        assert!(chunking(Some(&refused)).is_err(), "{refused}");
+    }
 }
 
 #[test]
