@@ -7829,8 +7829,7 @@ _MAX_AGGREGATED_RANGE_DAYS: Final = 400
 
 
 def aggregated_date_range_error(start_date: str | None, end_date: str | None) -> str | None:
-    """The aggregated endpoint has no pagination to bound its work, so malformed
-    dates and ranges wider than the UI ever requests are rejected before querying."""
+    """Reject malformed dates and bound the range used to calculate aggregate totals."""
     date_range: Final = parse_canonical_date_range(start_date, end_date)
     if isinstance(date_range, InvalidDateRange):
         return date_range.reason

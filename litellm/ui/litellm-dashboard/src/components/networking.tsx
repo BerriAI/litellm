@@ -155,6 +155,7 @@ import type {
   ExportType,
   ModelTopKeysResponse,
 } from "./UsagePage/dailyActivityApi";
+import { fetchDailyActivityPages } from "./UsagePage/dailyActivityApi";
 import { resolveApiBase } from "@/lib/http/resolveApiBase";
 import {
   registerAuthHeaderNameGetter,
@@ -1416,14 +1417,19 @@ const dailyActivityQuery = (
 export const dailyActivityAggregatedCall = (
   entity: DailyActivityEntity,
   req: DailyActivityRequest,
-): Promise<DailyActivityAggregatedResponse> =>
-  apiClient.get<DailyActivityAggregatedResponse>(`/${entity}/daily/activity/aggregated`, {
-    accessToken: req.accessToken,
-    query: dailyActivityQuery(entity, req, {
-      api_key_limit: req.apiKeyLimit,
-      include_entity_breakdown: req.includeEntityBreakdown,
-    }),
-  });
+): Promise<DailyActivityAggregatedResponse> => {
+  const fetchPage = (page?: number) =>
+    apiClient.get<DailyActivityAggregatedResponse>(`/${entity}/daily/activity/aggregated`, {
+      accessToken: req.accessToken,
+      signal: req.signal,
+      query: dailyActivityQuery(entity, req, {
+        page,
+        api_key_limit: req.apiKeyLimit,
+        include_entity_breakdown: req.includeEntityBreakdown,
+      }),
+    });
+  return req.apiKey == null ? fetchDailyActivityPages(fetchPage) : fetchPage();
+};
 
 export const subscriptionUsageCall = (
   accessToken: string,

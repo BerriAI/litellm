@@ -282,6 +282,13 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
             int, Query(ge=1, le=constants.USAGE_TOP_API_KEYS_MAX)
         ] = constants.USAGE_TOP_API_KEYS_DEFAULT,
         include_entity_breakdown: Annotated[bool, Query(description="Include per-entity usage and key counts.")] = True,
+        page: Annotated[
+            int | None, Query(ge=1, description="Newest-first date page. Omit to return the entire range.")
+        ] = None,
+        page_size: Annotated[
+            int,
+            Query(ge=1, le=constants.USAGE_AGGREGATE_PAGE_MAX_DAYS, description="Number of calendar days per page."),
+        ] = constants.USAGE_AGGREGATE_PAGE_DAYS,
     ) -> SpendAnalyticsPaginatedResponse:
         try:
             resolved: ResolvedScope = await _resolved_scope(
@@ -298,6 +305,8 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
                 include_entity_breakdown=resolver.include_entity_breakdown and include_entity_breakdown,
                 include_guardrail_breakdown=resolver.include_guardrail_breakdown,
                 api_key_limit=api_key_limit,
+                page=page,
+                page_size=page_size,
             )
             if resolver.entity != "team":
                 return activity
@@ -321,8 +330,8 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
 
     if resolver.entity == "user":
         aggregated.__doc__ = (
-            "Aggregated analytics for a user's daily activity without pagination.\n"
-            "Returns the same response shape as the paginated endpoint with page metadata set to single-page.\n\n"
+            "Aggregated analytics for a user's daily activity. Pass page to paginate by calendar day.\n"
+            "Totals and top API key ranking cover the whole date range.\n\n"
             "Reads daily spend records that only ever accumulate and are never affected by budget\n"
             "resets. Their total can legitimately exceed the `spend` field returned by\n"
             "`/v2/user/info`, which is a running budget counter that every budget reset sets back\n"
@@ -330,10 +339,8 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
         )
     elif resolver.entity == "team":
         aggregated.__doc__ = (
-            "Aggregated daily activity for teams without pagination, including per-team breakdown.\n\n"
-            "One SQL GROUPING SETS pass returns every day in the range regardless of row\n"
-            "volume, so callers never reassemble pages. Same response shape as the\n"
-            "paginated endpoint with page metadata pinned to a single page.\n\n"
+            "Aggregated daily activity for teams, including per-team breakdown.\n\n"
+            "Pass page to paginate by calendar day. Totals and top API key ranking cover the whole date range.\n\n"
             "Args:\n"
             "    team_ids (Optional[str]): Comma-separated list of team IDs to filter by. If not provided, "
             "returns data for all teams.\n"
@@ -345,7 +352,7 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
             "    timezone (Optional[int]): Timezone offset in minutes from UTC, matching JavaScript's "
             "Date.getTimezoneOffset() convention.\n"
             "Returns:\n"
-            "    SpendAnalyticsPaginatedResponse: Response containing all daily activity data for the range."
+            "    SpendAnalyticsPaginatedResponse: Daily activity for the requested page or date range."
         )
 
 
