@@ -29,6 +29,8 @@ from litellm.types.utils import (
 
 RUNTIME_HOST: Final = "bedrock-runtime.us-east-1.amazonaws.com"
 MANTLE_HOST: Final = "bedrock-mantle.us-east-1.api.aws"
+PRIVATE_RUNTIME_HOST: Final = "vpce-0a1b2c3d.bedrock-runtime.us-east-1.vpce.amazonaws.com"
+PRIVATE_MANTLE_HOST: Final = "vpce-0a1b2c3d.bedrock-mantle.us-east-1.vpce.amazonaws.com"
 UNSUPPORTED: Final = {"message": "The provided model doesn't support counting tokens."}
 DEPLOYMENT: Final = {
     "litellm_params": {
@@ -49,7 +51,7 @@ class _Bedrock:
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests = (*self.requests, request)
-        status_code, body = self.runtime if request.url.host == RUNTIME_HOST else self.mantle
+        status_code, body = self.mantle if request.url.path.endswith("/messages/count_tokens") else self.runtime
         return httpx.Response(status_code, json=dict(body), request=request)
 
     def posted_hosts(self) -> tuple[str, ...]:
@@ -1923,6 +1925,65 @@ async def test_qualified_counting_model_uses_its_endpoint_without_a_failed_probe
     assert bedrock.posted_hosts() == (host,)
     if host == MANTLE_HOST:
         assert _JSON_BODY.validate_json(bedrock.requests[0].content)["model"] == "anthropic.claude-opus-5-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint_param", ("api_base", "aws_bedrock_runtime_endpoint"))
+async def test_mantle_route_counts_on_the_mantle_endpoint_its_deployment_sets(endpoint_param: str) -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 193}), mantle=(200, {"input_tokens": 271}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use="mantle/anthropic.claude-opus-5-5",
+        messages=MESSAGES,
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **DEPLOYMENT["litellm_params"],
+                "model": "bedrock/mantle/anthropic.claude-opus-5-5",
+                endpoint_param: f"https://{PRIVATE_MANTLE_HOST}",
+            }
+        },
+        request_model="served-model",
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 271, "bedrock_mantle_api")
+    assert tuple(str(request.url) for request in bedrock.requests) == (
+        f"https://{PRIVATE_MANTLE_HOST}/anthropic/v1/messages/count_tokens",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_model", "model_to_use", "expected_hosts"),
+    (
+        ("bedrock/us.anthropic.claude-opus-5-5", "us.anthropic.claude-opus-5-5", (PRIVATE_RUNTIME_HOST, MANTLE_HOST)),
+        ("bedrock/us.anthropic.claude-opus-5-5", "bedrock_mantle/anthropic.claude-opus-5-5", (MANTLE_HOST,)),
+    ),
+    ids=("runtime-retry", "mantle-count-model"),
+)
+async def test_runtime_deployments_private_endpoint_never_receives_its_mantle_count(
+    deployment_model: str, model_to_use: str, expected_hosts: tuple[str, ...]
+) -> None:
+    bedrock: Final = _Bedrock(runtime=(400, UNSUPPORTED), mantle=(200, {"input_tokens": 271}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=model_to_use,
+        messages=MESSAGES,
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **DEPLOYMENT["litellm_params"],
+                "model": deployment_model,
+                "api_base": f"https://{PRIVATE_RUNTIME_HOST}",
+            }
+        },
+        request_model="served-model",
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens) == (False, 271)
+    assert bedrock.posted_hosts() == expected_hosts
 
 
 @pytest.mark.asyncio

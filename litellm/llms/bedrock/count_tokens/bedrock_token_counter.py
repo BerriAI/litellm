@@ -57,6 +57,7 @@ if TYPE_CHECKING:
 RUNTIME_TOKENIZER_TYPE: Final = "bedrock_api"
 MANTLE_TOKENIZER_TYPE: Final = "bedrock_mantle_api"
 _RUNTIME_FALLBACK_STATUSES: Final = frozenset({400, 404})
+_DEPLOYMENT_ENDPOINT_PARAMS: Final = frozenset({"api_base", "aws_bedrock_runtime_endpoint"})
 _MODEL_INFO: Final = TypeAdapter(dict[str, object])
 _NO_OPTIONS: Final[Mapping[str, JsonValue]] = MappingProxyType({})
 _COUNTED_MESSAGES: Final = TypeAdapter(list[dict[str, JsonValue]])
@@ -180,6 +181,12 @@ def _request_data(
     }
 
 
+def _without_deployment_endpoint(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType(
+        {name: value for name, value in litellm_params.items() if name not in _DEPLOYMENT_ENDPOINT_PARAMS}
+    )
+
+
 def _invoke_model_message(message: Mapping[str, object]) -> Mapping[str, object]:
     content: Final = message.get("content")
     return (
@@ -231,13 +238,13 @@ class BedrockTokenCounter(BaseTokenCounter):
         handler: BedrockCountTokensHandler | BedrockMantleCountTokensHandler,
         tokenizer_type: str,
         request_data: Mapping[str, object],
-        litellm_params: dict[str, object],
+        litellm_params: Mapping[str, object],
         resolved_model: str,
     ) -> CountTokensOutcome:
         try:
             result: Final = await handler.handle_count_tokens_request(
                 request_data=dict(request_data),
-                litellm_params=litellm_params,
+                litellm_params=dict(litellm_params),
                 resolved_model=resolved_model,
                 client=self._client,
             )
@@ -279,11 +286,15 @@ class BedrockTokenCounter(BaseTokenCounter):
             return None
         rendered_messages: Final = without_unrendered_blocks(messages)
 
-        use_mantle: Final = model_to_use.startswith("bedrock_mantle/") or is_bedrock_mantle_route(model_to_use)
+        counts_deployment_mantle_route: Final = is_bedrock_mantle_route(model_to_use)
+        use_mantle: Final = model_to_use.startswith("bedrock_mantle/") or counts_deployment_mantle_route
         counted_model: Final = model_to_use.removeprefix("bedrock_mantle/")
         resolved_model: Final = get_bedrock_base_model(counted_model)
         primary_tokenizer: Final = MANTLE_TOKENIZER_TYPE if use_mantle else RUNTIME_TOKENIZER_TYPE
         litellm_params: Final = dict(deployment_litellm_params(deployment))
+        mantle_params: Final = (
+            litellm_params if counts_deployment_mantle_route else _without_deployment_endpoint(litellm_params)
+        )
         claude: Final = is_mantle_claude_model(resolved_model)
         deployment_config: Final = _deployment_chat_config(litellm_params) if claude else None
         chat_config: Final = deployment_config if isinstance(deployment_config, AnthropicConfig) else None
@@ -356,7 +367,7 @@ class BedrockTokenCounter(BaseTokenCounter):
 
         primary: Final = (
             await self._count_with(
-                self._mantle_handler, primary_tokenizer, mantle_request, litellm_params, resolved_model
+                self._mantle_handler, primary_tokenizer, mantle_request, mantle_params, resolved_model
             )
             if use_mantle
             else await self._count_with(
@@ -367,7 +378,7 @@ class BedrockTokenCounter(BaseTokenCounter):
             _mantle_retry_outcome(
                 primary,
                 await self._count_with(
-                    self._mantle_handler, MANTLE_TOKENIZER_TYPE, mantle_request, litellm_params, resolved_model
+                    self._mantle_handler, MANTLE_TOKENIZER_TYPE, mantle_request, mantle_params, resolved_model
                 ),
                 carried_edits=bool(native_context_management),
             )

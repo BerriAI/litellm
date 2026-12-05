@@ -4,6 +4,7 @@ Tests for litellm.acount_tokens() public API.
 
 import asyncio
 import json
+from typing import Final
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -228,29 +229,37 @@ def test_acount_tokens_counts_mistral_on_the_mistral_count_endpoint(httpx_transp
     }
 
 
-@pytest.mark.parametrize("api_base", ("https://bedrock-mantle.us-east-1.api.aws", None))
+@pytest.mark.parametrize(
+    ("api_base", "count_url"),
+    (
+        (
+            "https://vpce-0a1b2c3d.bedrock-mantle.us-east-1.vpce.amazonaws.com",
+            "https://vpce-0a1b2c3d.bedrock-mantle.us-east-1.vpce.amazonaws.com/anthropic/v1/messages/count_tokens",
+        ),
+        (None, "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens"),
+    ),
+    ids=("private-api-base", "no-api-base"),
+)
 def test_acount_tokens_counts_a_bedrock_mantle_route_model_on_mantle_in_one_request(
-    httpx_transport_clients, monkeypatch, api_base
-):
+    httpx_transport_clients: None, monkeypatch: pytest.MonkeyPatch, api_base: str | None, count_url: str
+) -> None:
     for name in ("AWS_BEARER_TOKEN_BEDROCK", "BEDROCK_MANTLE_API_BASE", "AWS_BEDROCK_RUNTIME_ENDPOINT", "AWS_PROFILE"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIATESTACCESSKEY")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
-    monkeypatch.setenv("AWS_SESSION_TOKEN", "test-session-token")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "<AWS_ACCESS_KEY_ID>")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "<AWS_SECRET_ACCESS_KEY>")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "<AWS_SESSION_TOKEN>")
     monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
     with respx.mock(assert_all_called=True) as router:
-        route = router.post("https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens").mock(
-            return_value=httpx.Response(200, json={"input_tokens": 20})
-        )
-        result = asyncio.run(
+        route: Final = router.post(count_url).mock(return_value=httpx.Response(200, json={"input_tokens": 20}))
+        result: Final = asyncio.run(
             litellm.acount_tokens(
                 model="bedrock/mantle/anthropic.claude-opus-5-5",
                 messages=[{"role": "user", "content": "Hello, how many tokens is this?"}],
                 api_base=api_base,
             )
         )
-        sent_urls = [str(call.request.url) for call in router.calls]
+        sent_urls: Final = [str(call.request.url) for call in router.calls]
 
     assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 20, "bedrock_mantle_api")
-    assert sent_urls == ["https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens"]
+    assert sent_urls == [count_url]
     assert json.loads(route.calls.last.request.content)["model"] == "anthropic.claude-opus-5-5"
