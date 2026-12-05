@@ -211,9 +211,9 @@ def request_summarizes_thinking(data: Mapping[str, object] | str, model: str) ->
         return None
     if body is None:
         return None
-    converse_summary: Final = "claude" in model and requests_summarized_thinking(
-        body.get("additionalModelRequestFields")
-    )
+    converse_summary: Final = BedrockModelInfo.get_base_model(model).startswith(
+        "anthropic"
+    ) and requests_summarized_thinking(body.get("additionalModelRequestFields"))
     return requests_summarized_thinking(body) or converse_summary or None
 
 

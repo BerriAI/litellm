@@ -2587,6 +2587,21 @@ _CONVERSE_THINKING_MESSAGE: Final = {
 }
 
 
+async def _async_reasoning_labels(sync_stream: object, model: str) -> list[bool | None]:
+    assert isinstance(sync_stream, CustomStreamWrapper)
+    async_stream: Final = CustomStreamWrapper(
+        completion_stream=sync_stream.completion_stream,
+        model=model,
+        custom_llm_provider="bedrock",
+        logging_obj=sync_stream.logging_obj,
+    )
+    return [
+        chunk.choices[0].delta.reasoning_is_summary
+        async for chunk in async_stream
+        if getattr(chunk.choices[0].delta, "reasoning_content", None)
+    ]
+
+
 @pytest.mark.parametrize(
     ("model", "request_params", "is_summary"),
     [
@@ -2605,8 +2620,9 @@ _CONVERSE_THINKING_MESSAGE: Final = {
         pytest.param("bedrock/converse/deepseek.v3-v1:0", {"reasoning_effort": "low"}, None, id="deepseek"),
     ],
 )
+@pytest.mark.parametrize("fake_stream", [False, True], ids=["native-stream", "fake-stream"])
 def test_converse_labels_only_claude_reasoning_as_a_summary_streamed_and_whole(
-    model: str, request_params: Mapping[str, object], is_summary: bool | None
+    model: str, request_params: Mapping[str, object], is_summary: bool | None, fake_stream: bool
 ) -> None:
     def completion(stream: bool) -> object:
         response: Final = MagicMock()
@@ -2624,6 +2640,7 @@ def test_converse_labels_only_claude_reasoning_as_a_summary_streamed_and_whole(
             messages=[{"role": "user", "content": "hi"}],
             max_tokens=4096,
             stream=stream,
+            fake_stream=stream and fake_stream,
             client=client,
             aws_access_key_id="fake",
             aws_secret_access_key="fake",
@@ -2642,3 +2659,5 @@ def test_converse_labels_only_claude_reasoning_as_a_summary_streamed_and_whole(
     assert whole.choices[0].message.reasoning_content == "Weigh both"
     assert whole.choices[0].message.reasoning_is_summary is is_summary
     assert streamed_labels == [is_summary]
+    if fake_stream:
+        assert asyncio.run(_async_reasoning_labels(completion(stream=True), model)) == [is_summary]

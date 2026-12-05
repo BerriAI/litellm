@@ -51,6 +51,7 @@ def _streaming_delta(message: Message) -> Delta:
             if thinking_blocks is None
             else [_indexed_thinking_block(block, index) for index, block in enumerate(thinking_blocks)]
         ),
+        reasoning_is_summary=message.reasoning_is_summary,
     )
 
 

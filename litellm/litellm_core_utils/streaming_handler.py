@@ -604,6 +604,12 @@ def _with_agent_context(callback: Callable[_CallbackArgs, _CallbackResult]) -> C
     return run
 
 
+def _with_reasoning_labels_of(source: ModelResponseStream, rebuilt: ModelResponseStream) -> ModelResponseStream:
+    for labelled, choice in zip(source.choices, rebuilt.choices):
+        choice.delta.reasoning_is_summary = labelled.delta.reasoning_is_summary
+    return rebuilt
+
+
 class CustomStreamWrapper:
     _earlier_rounds_spend: "BilledRoundsSpend | None" = None
     _drains_upstream_on_disconnect: bool = False
@@ -2857,8 +2863,9 @@ class CustomStreamWrapper:
                         response_hidden_params_for_model = cast(  # cast-ok: preserve dynamic mapping behavior
                             Mapping[str, object], getattr(response, HIDDEN_PARAMS_ATTR)
                         )
-                        response = self.model_response_creator(
-                            chunk=obj_dict, hidden_params=response_hidden_params_for_model
+                        response = _with_reasoning_labels_of(
+                            response,
+                            self.model_response_creator(chunk=obj_dict, hidden_params=response_hidden_params_for_model),
                         )
                         ## check if empty
                         is_empty = is_model_response_stream_empty(model_response=cast(ModelResponseStream, response))
@@ -3355,7 +3362,9 @@ class CustomStreamWrapper:
                 Mapping[str, object], getattr(chunk, HIDDEN_PARAMS_ATTR)
             ),
         )
-        return None if is_model_response_stream_empty(model_response=usage_free_chunk) else usage_free_chunk
+        if is_model_response_stream_empty(model_response=usage_free_chunk):
+            return None
+        return _with_reasoning_labels_of(chunk, usage_free_chunk)
 
     def _returned_sync_stream_chunk(self, chunk: ModelResponseStream) -> ModelResponseStream | None:
         if getattr(chunk, "usage", None) is None or (not self.send_stream_usage and chunk.choices):
