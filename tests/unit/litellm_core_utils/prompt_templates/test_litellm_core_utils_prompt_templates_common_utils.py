@@ -811,7 +811,7 @@ def test_reference_only_tool_result_names_each_loaded_tool():
         ),
     ]
 
-    result = tool_reference_parts_as_text_in_tool_messages(messages)
+    result: Final = tool_reference_parts_as_text_in_tool_messages(messages)
 
     assert result[1] == {
         "role": "tool",
@@ -830,7 +830,7 @@ def test_nameless_tool_references_leave_an_empty_tool_result():
         _tool_msg([{"type": "tool_reference", "tool_name": ""}, {"type": "tool_reference"}]),
     ]
 
-    result = tool_reference_parts_as_text_in_tool_messages(messages)
+    result: Final = tool_reference_parts_as_text_in_tool_messages(messages)
 
     assert result[1] == {"role": "tool", "tool_call_id": "call_1", "content": ""}
 
@@ -927,7 +927,7 @@ def test_tool_reference_rewrite_leaves_non_tool_messages_alone():
         _tool_msg([{"type": "tool_reference", "tool_name": "WebFetch"}]),
     ]
 
-    result = tool_reference_parts_as_text_in_tool_messages(messages)
+    result: Final = tool_reference_parts_as_text_in_tool_messages(messages)
 
     assert result[0] == user_message
     assert result[2]["content"] == "Loaded tool WebFetch."
