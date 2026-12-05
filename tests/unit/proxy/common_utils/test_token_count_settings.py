@@ -321,7 +321,7 @@ def test_an_operator_framing_replaces_the_cost_map_thinking_totals(
         ({"token_count_thinking_on_by_default": False}, {"token_count_thinking_on_by_default": True}, False),
         ({"token_count_thinking_on_by_default": True}, {}, True),
         ({"token_count_thinking_on_by_default": "yes"}, {"token_count_thinking_on_by_default": True}, True),
-        ({}, {"token_count_thinking_on_by_default": "yes"}, False),
+        ({}, {"token_count_thinking_on_by_default": "yes"}, True),
         ({}, {"thinking_on_by_default": True}, False),
     ],
 )
@@ -336,6 +336,89 @@ def test_whether_the_model_thinks_by_default_comes_from_the_deployment_before_th
         ).thinks_by_default
         is expected
     )
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        ("false", False),
+        ("true", True),
+        (0, False),
+        (1, True),
+        ("maybe", True),
+        (2, True),
+        (None, True),
+    ],
+)
+def test_whether_the_model_thinks_by_default_reads_the_deployment_value_like_a_lax_bool(
+    configured: object, expected: bool
+) -> None:
+    assert (
+        resolve_token_count_settings(
+            configured={"token_count_thinking_on_by_default": configured},
+            default={"token_count_thinking_framing": 23, "token_count_thinking_on_by_default": True},
+            deployment_region=_in_us_west_2,
+        ).thinks_by_default
+        is expected
+    )
+
+
+_BASETEN_THINKING_ROW: Final = {"token_count_thinking_framing": 24, "token_count_thinking_on_by_default": True}
+
+
+@pytest.mark.parametrize(
+    ("configured", "default", "expected", "thinks_by_default"),
+    [
+        (
+            {"token_count_non_thinking_framing": 10},
+            _THINKING_COST_MAP,
+            ((10, 10, 10, 10), (23, 23, 23, 23)),
+            True,
+        ),
+        ({"token_count_non_thinking_framing": 5}, {}, ((5, 5, 5, 5), (5, 5, 5, 5)), False),
+        (
+            {"token_count_thinking_framing": 30},
+            {"token_count_non_thinking_framing": 7, "token_count_thinking_framing": 47},
+            ((7, 7, 7, 7), (30, 30, 30, 30)),
+            False,
+        ),
+        ({"token_count_thinking_on_by_default": False}, _BASETEN_THINKING_ROW, ((0, 0, 0, 0), (24, 24, 24, 24)), False),
+        ({"token_count_thinking_on_by_default": True}, {}, ((0, 0, 0, 0), (0, 0, 0, 0)), False),
+        (
+            {"token_count_thinking_framing": 30, "token_count_tool_framing": 50},
+            _BASETEN_THINKING_ROW,
+            ((0, 50, 0, 50), (30, 80, 30, 80)),
+            True,
+        ),
+        ({"token_count_tool_framing": 50}, _BASETEN_THINKING_ROW, ((0, 50, 0, 50), (0, 50, 0, 50)), False),
+        ({"token_count_responses_framing": 40}, _BASETEN_THINKING_ROW, ((0, 0, 40, 40), (0, 0, 40, 40)), False),
+        ({"token_count_thinking_framing": "30"}, _BASETEN_THINKING_ROW, ((0, 0, 0, 0), (24, 24, 24, 24)), True),
+    ],
+)
+def test_a_deployment_thinking_key_takes_the_rest_from_the_cost_map_and_an_older_key_alone_replaces_it(
+    configured: dict[str, object],
+    default: dict[str, object],
+    expected: tuple[tuple[int, int, int, int], tuple[int, int, int, int]],
+    thinks_by_default: bool,
+) -> None:
+    settings: Final = resolve_token_count_settings(
+        configured=configured, default=default, deployment_region=_in_us_west_2
+    )
+    assert (_hidden_prompts(settings), _hidden_prompts(settings, thinking=True)) == expected
+    assert settings.thinks_by_default is thinks_by_default
+
+
+def test_a_thinking_total_below_the_non_thinking_one_never_takes_the_hidden_prompt_below_zero() -> None:
+    settings: Final = resolve_token_count_settings(
+        configured={
+            "token_count_thinking_framing": 5,
+            "token_count_non_thinking_framing": 20,
+            "token_count_tool_framing": 2,
+        },
+        default={},
+        deployment_region=_in_us_west_2,
+    )
+    assert (_hidden_prompts(settings), _hidden_prompts(settings, thinking=True)) == ((20, 2, 20, 2), (5, 0, 5, 0))
 
 
 def test_no_setting_anywhere_means_the_model_counts_itself_without_framing() -> None:

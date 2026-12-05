@@ -1,12 +1,14 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypeAliasType, TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm.exceptions import UnsupportedParamsError
+from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level, requested_thinking
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.llms.fireworks_ai.chat.transformation import FireworksAIConfig
@@ -64,8 +66,16 @@ class CountedDeployment:
     thinks_by_default: bool
 
 
+def _well_formed(name: str, value: object) -> bool:
+    match name:
+        case "reasoning_effort":
+            return reasoning_effort_level(value) is not None
+        case _:
+            return as_str_mapping(value) is not None
+
+
 def _last_set(layers: tuple[Mapping[str, object], ...], name: str) -> object:
-    return next((layer[name] for layer in reversed(layers) if layer.get(name) is not None), None)
+    return next((layer[name] for layer in reversed(layers) if _well_formed(name, layer.get(name))), None)
 
 
 def thinking_switches(*layers: Mapping[str, object]) -> Mapping[str, object]:
@@ -97,8 +107,8 @@ def _sent_chat_params(switches: Mapping[str, object], deployment: CountedDeploym
             _litellm_reasoning_drop_logger=DeferredReasoningDropWarnings(logger=verbose_proxy_logger),
             **special_params,
         )
-    except UnsupportedParamsError:
-        return switches
+    except (BadRequestError, TypeError):
+        return MappingProxyType({})
     return (
         FireworksAIConfig().map_extra_body_params(optional_params=sent, model=deployment.model)
         if deployment.custom_llm_provider == LlmProviders.FIREWORKS_AI.value
@@ -106,25 +116,32 @@ def _sent_chat_params(switches: Mapping[str, object], deployment: CountedDeploym
     )
 
 
+def _anthropic_request(options: Mapping[str, JsonValue], model: str) -> AnthropicMessagesRequest | None:
+    try:
+        return _ANTHROPIC_REQUEST.validate_python({**options, "model": model, "messages": []})
+    except ValidationError:
+        return None
+
+
+def _messages_request(options: Mapping[str, JsonValue], model: str) -> AnthropicMessagesRequest:
+    well_formed: Final = {
+        name: options[name]
+        for name in _ANTHROPIC_THINKING_OPTIONS
+        if name in options and _anthropic_request({name: options[name]}, model) is not None
+    }
+    return _ANTHROPIC_REQUEST.validate_python({**well_formed, "model": model, "messages": []})
+
+
 def _messages_switches(request: MessagesCount, deployment: CountedDeployment) -> Mapping[str, object]:
     switches: Final = thinking_switches(deployment.params, request.params)
     deployment_effort: Final = switches.get("reasoning_effort")
-    try:
-        translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
-            _ANTHROPIC_REQUEST.validate_python(
-                {
-                    **{name: request.options[name] for name in _ANTHROPIC_THINKING_OPTIONS if name in request.options},
-                    "model": deployment.model,
-                    "messages": [],
-                }
-            ),
-            custom_llm_provider=deployment.custom_llm_provider,
-            deployment_model_info=deployment.model_info,
-            translate_bare_output_effort=deployment_effort is None,
-            default_effort=reasoning_effort_level(deployment_effort),
-        )
-    except (ValidationError, UnsupportedParamsError):
-        return switches
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        _messages_request(request.options, deployment.model),
+        custom_llm_provider=deployment.custom_llm_provider,
+        deployment_model_info=deployment.model_info,
+        translate_bare_output_effort=deployment_effort is None,
+        default_effort=reasoning_effort_level(deployment_effort),
+    )
     sent: Final = _SENT_PARAMS.validate_python(translated)
     return {**switches, **{name: sent[name] for name in _CHAT_REASONING_PARAMS if sent.get(name) is not None}}
 

@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Final, Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm.anthropic_interface.exceptions.exception_mapping_utils import AnthropicExceptionMapping
@@ -17,8 +17,15 @@ REGION_DENIED_STATUSES: Final = frozenset({401, 403})
 TOKENIZER_LOAD_WAIT_SECONDS: Final = 5.0
 TOKENIZER_LOAD_REUSE_SECONDS: Final = 60.0
 TOKENIZER_LOAD_MAX_RUNNING: Final = 4
+_FRAMING_KEYS: Final = (
+    "token_count_framing",
+    "token_count_tool_framing",
+    "token_count_responses_framing",
+    "token_count_responses_tool_framing",
+)
 _THINKING_FRAMING_KEYS: Final = ("token_count_thinking_framing", "token_count_non_thinking_framing")
 _THINKS_BY_DEFAULT_KEY: Final = "token_count_thinking_on_by_default"
+_LAX_BOOL: Final = TypeAdapter(bool)
 
 
 class _UpstreamErrorDetail(BaseModel):
@@ -72,7 +79,7 @@ class TokenCountSettings:
 
     @property
     def frames_counts(self) -> bool:
-        return self.thinking is not None or any(
+        return any(
             framing is not None
             for framing in (self.framing, self.tool_framing, self.responses_framing, self.responses_tool_framing)
         )
@@ -92,7 +99,7 @@ class TokenCountSettings:
         if self.thinking is None:
             return (narrower if narrower is not None else self.framing) or 0
         thinking_tokens: Final = self.thinking.thinking - self.thinking.not_thinking if thinking else 0
-        return (narrower if narrower is not None else self.thinking.not_thinking) + thinking_tokens
+        return max(0, (narrower if narrower is not None else self.thinking.not_thinking) + thinking_tokens)
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,29 +158,52 @@ def _configured_framing(configured: Mapping[str, object], default: Mapping[str, 
     return _first_framing(configured if operator_sets_one else default, keys)
 
 
-def _thinks_by_default(configured: object, default: object) -> bool:
-    return configured if isinstance(configured, bool) else default is True
+def _lax_bool(value: object) -> bool | None:
+    try:
+        return _LAX_BOOL.validate_python(value)
+    except ValidationError:
+        return None
 
 
-def _thinking_source(configured: Mapping[str, object], default: Mapping[str, object]) -> Mapping[str, object]:
-    operator_sets_one: Final = _first_framing(configured, (*_THINKING_FRAMING_KEYS, "token_count_framing")) is not None
-    return configured if operator_sets_one else default
+def _thinks_by_default(configured: Mapping[str, object], default: Mapping[str, object]) -> bool:
+    from_deployment: Final = _lax_bool(configured.get(_THINKS_BY_DEFAULT_KEY))
+    return _lax_bool(default.get(_THINKS_BY_DEFAULT_KEY)) is True if from_deployment is None else from_deployment
+
+
+def _deployment_first(configured: Mapping[str, object], default: Mapping[str, object], key: str) -> int | None:
+    from_deployment: Final = _framing(configured.get(key))
+    return _framing(default.get(key)) if from_deployment is None else from_deployment
+
+
+def _sets_thinking(configured: Mapping[str, object]) -> bool:
+    return (
+        _first_framing(configured, _THINKING_FRAMING_KEYS) is not None
+        or _lax_bool(configured.get(_THINKS_BY_DEFAULT_KEY)) is not None
+    )
+
+
+def _thinking_key_by_key(configured: Mapping[str, object], default: Mapping[str, object]) -> ThinkingFraming | None:
+    not_thinking: Final = _deployment_first(configured, default, "token_count_non_thinking_framing")
+    thinking: Final = _deployment_first(configured, default, "token_count_thinking_framing")
+    if thinking is None and not_thinking is None:
+        return None
+    resolved_not_thinking: Final = not_thinking or 0
+    return ThinkingFraming(
+        thinking=resolved_not_thinking if thinking is None else thinking,
+        not_thinking=resolved_not_thinking,
+        thinks_by_default=_thinks_by_default(configured, default),
+    )
 
 
 def _thinking_framing(configured: Mapping[str, object], default: Mapping[str, object]) -> ThinkingFraming | None:
-    source: Final = _thinking_source(configured, default)
-    thinking: Final = _framing(source.get("token_count_thinking_framing"))
-    return (
-        None
-        if thinking is None
-        else ThinkingFraming(
-            thinking=thinking,
-            not_thinking=_framing(source.get("token_count_non_thinking_framing")) or 0,
-            thinks_by_default=_thinks_by_default(
-                configured.get(_THINKS_BY_DEFAULT_KEY), default.get(_THINKS_BY_DEFAULT_KEY)
-            ),
-        )
-    )
+    if _sets_thinking(configured):
+        return _thinking_key_by_key(configured, default)
+    if (
+        _first_framing(configured, _FRAMING_KEYS) is not None
+        or _framing(default.get("token_count_thinking_framing")) is None
+    ):
+        return None
+    return _thinking_key_by_key(MappingProxyType({}), default)
 
 
 def _non_blank(value: object) -> str | None:
