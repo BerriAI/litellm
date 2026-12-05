@@ -1127,6 +1127,7 @@ class LiteLLM_Proxy_MCP_Handler:
                                 if litellm_logging_obj
                                 else {"mcp_tool_name": tool_name}
                             ),
+                            "mcp_tool_call_metadata": standard_logging_mcp_tool_call,
                             "metadata": logging_metadata,
                         },
                         user_api_key_dict=typed_user_api_key_auth,

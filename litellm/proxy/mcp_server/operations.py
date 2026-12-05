@@ -2403,6 +2403,7 @@ async def _execute_mcp_tool(
         server_name=server_name,
         session_id=_mcp_session_id_from_headers(raw_headers),
     )
+    post_guardrail_data: Final = {**kwargs, "mcp_tool_call_metadata": standard_logging_mcp_tool_call}
     litellm_logging_obj: Final[LiteLLMLoggingObj | None] = kwargs.get("litellm_logging_obj", None)
     if litellm_logging_obj:
         litellm_logging_obj.model_call_details["mcp_tool_call_metadata"] = standard_logging_mcp_tool_call
@@ -2577,7 +2578,7 @@ async def _execute_mcp_tool(
                 logging_obj=litellm_logging_obj,
                 original_auth=user_api_key_auth,
                 guardrail_auth=effective_guardrail_auth,
-                request_data=kwargs,
+                request_data=post_guardrail_data,
             ),
             wire_compat=wire_compat,
             input_responses=input_responses,
@@ -2592,7 +2593,7 @@ async def _execute_mcp_tool(
                 logging_obj=litellm_logging_obj,
                 original_auth=user_api_key_auth,
                 guardrail_auth=effective_guardrail_auth,
-                request_data=kwargs,
+                request_data=post_guardrail_data,
                 start_time=start_time,
             )
         )
@@ -2687,7 +2688,7 @@ async def _execute_mcp_tool(
         litellm_logging_obj=litellm_logging_obj,
         original_auth=user_api_key_auth,
         guardrail_auth=effective_guardrail_auth,
-        request_data=kwargs,
+        request_data=post_guardrail_data,
     )
 
 
