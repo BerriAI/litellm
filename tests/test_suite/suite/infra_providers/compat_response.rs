@@ -898,11 +898,13 @@ fn classify(id: &str, status: u16, body: &Value) -> Option<UpstreamErrorClass> {
     )
 }
 
-const PART_D_QUIRKS: [&str; 15] = [
+const PART_D_QUIRKS: [&str; 17] = [
     "bigmodel",
+    "chatgpt",
     "deepinfra",
     "docker_model_runner",
     "friendliai",
+    "github_copilot",
     "heroku",
     "hosted_vllm",
     "modelscope",
@@ -996,11 +998,13 @@ fn builtin_specs_pin_every_provider_spec() {
     let quirked = [
         "azure",
         "bigmodel",
+        "chatgpt",
         "deepinfra",
         "docker_model_runner",
         "deepseek",
         "fireworks_ai",
         "friendliai",
+        "github_copilot",
         "groq",
         "heroku",
         "hosted_vllm",
