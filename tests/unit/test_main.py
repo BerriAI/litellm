@@ -4614,6 +4614,50 @@ def test_native_responses_sends_the_rest_when_additional_drop_params_removes_the
     assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low"}
 
 
+@pytest.mark.parametrize(
+    ("additional_drop_params", "expected_reasoning"),
+    [(["reasoning.mode"], {"effort": "low"}), (["reasoning"], None)],
+    ids=["field", "object"],
+)
+@pytest.mark.parametrize("surface", ["responses-extra-body", "chat-top-level", "chat-extra-body"])
+def test_additional_drop_params_remove_a_reasoning_field_before_it_is_judged_wherever_reasoning_is_sent(
+    surface: str,
+    additional_drop_params: list[str],
+    expected_reasoning: dict[str, str] | None,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+    reasoning: Final = {"effort": "low", "mode": "pro"}
+
+    match surface:
+        case "responses-extra-body":
+            litellm.responses(
+                model=model,
+                input="hello",
+                extra_body={"reasoning": reasoning},
+                additional_drop_params=additional_drop_params,
+                **kwargs,
+            )
+        case "chat-top-level":
+            litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "hello"}],
+                reasoning=reasoning,
+                additional_drop_params=additional_drop_params,
+                **kwargs,
+            )
+        case _:
+            litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "hello"}],
+                extra_body={"reasoning": reasoning},
+                additional_drop_params=additional_drop_params,
+                **kwargs,
+            )
+
+    assert json.loads(route.calls[0].request.content).get("reasoning") == expected_reasoning
+
+
 def test_native_responses_extra_body_reasoning_is_rejected_when_the_backend_ignores_a_field_without_drop_params(
     non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
 ):
@@ -4810,6 +4854,35 @@ def test_azure_bridge_sends_only_effort_and_summary_to_an_unknown_gpt_series_dep
     )
 
     assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low", **summary}
+
+
+@pytest.mark.parametrize("model", ["azure/responses/custom-gpt-6x", "azure/responses/gpt-6-42-sol"])
+@pytest.mark.parametrize("surface", ["responses", "responses-extra-body", "chat-reasoning"])
+def test_native_responses_forward_reasoning_as_sent_to_an_azure_deployment_matching_no_known_model_under_drop_params(
+    model: str,
+    surface: str,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    _, kwargs, route = non_openai_responses_bridge("azure")
+    reasoning: Final = {"effort": "low", "mode": "pro", "context": "all_turns"}
+
+    match surface:
+        case "responses":
+            litellm.responses(model=model, input="hello", reasoning=reasoning, drop_params=True, **kwargs)
+        case "responses-extra-body":
+            litellm.responses(
+                model=model, input="hello", extra_body={"reasoning": reasoning}, drop_params=True, **kwargs
+            )
+        case _:
+            litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "hello"}],
+                reasoning=reasoning,
+                drop_params=True,
+                **kwargs,
+            )
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == reasoning
 
 
 @pytest.mark.parametrize("endpoint", ["chat", "responses"])

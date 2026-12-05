@@ -1719,7 +1719,7 @@ def _openai_catalog_model(model: str, base_model: str | None, names_wrap_models:
     return next((family for family in families if family is not None), None)
 
 
-def _default_reasoning_field_values(
+def _known_reasoning_field_values(
     model: str, base_model: str | None, responses_config: BaseResponsesAPIConfig | None
 ) -> ReasoningFieldValues | None:
     declared: Final = None if responses_config is None else responses_config.reasoning_field_values()
@@ -1727,20 +1727,16 @@ def _default_reasoning_field_values(
         return declared
     names_wrap_models: Final = responses_config is not None and responses_config.deployment_names_wrap_openai_models()
     catalog_model: Final = _openai_catalog_model(model, base_model, names_wrap_models)
-    if catalog_model is not None:
-        return _openai_reasoning_field_values(catalog_model)
-    return None if responses_config is None else responses_config.unresolved_model_reasoning_field_values(model)
+    return None if catalog_model is None else _openai_reasoning_field_values(catalog_model)
 
 
-def _reasoning_field_values(
-    model: str,
-    base_model: str | None,
-    custom_llm_provider: str,
-    responses_config: BaseResponsesAPIConfig | None,
-    deployment_model_info: Mapping[str, object] | None,
+def _guessed_reasoning_field_values(
+    model: str, base_model: str | None, responses_config: BaseResponsesAPIConfig | None
 ) -> ReasoningFieldValues | None:
-    defaults: Final = _default_reasoning_field_values(model, base_model, responses_config)
-    return _with_declared_reasoning_values(defaults, model, custom_llm_provider, deployment_model_info)
+    known: Final = _known_reasoning_field_values(model, base_model, responses_config)
+    if known is not None or responses_config is None:
+        return known
+    return responses_config.unresolved_model_reasoning_field_values(model)
 
 
 def _accepts_reasoning_field(key: str, value: object, values_by_field: ReasoningFieldValues) -> bool:
@@ -1791,19 +1787,14 @@ class _ReasoningVerdict:
 def _judge_reasoning(
     sent: Mapping[str, object],
     *,
+    defaults: ReasoningFieldValues | None,
     model: str,
-    base_model: str | None,
     custom_llm_provider: str,
-    api_base: str | None,
+    responses_config: BaseResponsesAPIConfig | None,
     deployment_model_info: Mapping[str, object] | None,
 ) -> _ReasoningVerdict:
-    from litellm.utils import ProviderConfigManager
-
-    responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(
-        custom_llm_provider, model, api_base
-    )
-    values_by_field: Final = _reasoning_field_values(
-        model, base_model, custom_llm_provider, responses_config, deployment_model_info
+    values_by_field: Final = _with_declared_reasoning_values(
+        defaults, model, custom_llm_provider, deployment_model_info
     )
     accepted: Final = sent if values_by_field is None else _accepted_reasoning(sent, values_by_field)
     return _ReasoningVerdict(
@@ -1817,22 +1808,35 @@ def _judge_reasoning(
     )
 
 
+def without_dropped_reasoning_fields(fields: Mapping[str, object], dropped: frozenset[str]) -> Mapping[str, object]:
+    requested: Final = as_str_mapping(fields.get("reasoning"))
+    if requested is None:
+        return fields
+    rest: Final = {key: value for key, value in fields.items() if key != "reasoning"}
+    if "reasoning" in dropped:
+        return rest
+    kept: Final = {key: value for key, value in requested.items() if f"reasoning.{key}" not in dropped}
+    if len(kept) == len(requested):
+        return fields
+    return {**rest, "reasoning": kept} if kept else rest
+
+
 def native_reasoning(
     requested: Mapping[str, object],
     *,
     model: str,
     base_model: str | None,
     custom_llm_provider: str,
-    api_base: str | None,
+    responses_config: BaseResponsesAPIConfig | None,
     deployment_model_info: Mapping[str, object] | None,
     drop_params: bool,
 ) -> Mapping[str, object] | RefusedReasoningFields:
     verdict: Final = _judge_reasoning(
         requested,
+        defaults=_known_reasoning_field_values(model, base_model, responses_config),
         model=model,
-        base_model=base_model,
         custom_llm_provider=custom_llm_provider,
-        api_base=api_base,
+        responses_config=responses_config,
         deployment_model_info=deployment_model_info,
     )
     if not verdict.refused:
@@ -1867,12 +1871,17 @@ def bridge_reasoning(
         )
         or {}
     )
+    from litellm.utils import ProviderConfigManager
+
+    responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(
+        custom_llm_provider, model, api_base
+    )
     verdict: Final = _judge_reasoning(
         sent,
+        defaults=_guessed_reasoning_field_values(model, base_model, responses_config),
         model=model,
-        base_model=base_model,
         custom_llm_provider=custom_llm_provider,
-        api_base=api_base,
+        responses_config=responses_config,
         deployment_model_info=deployment_model_info,
     )
     backend_stays_silent: Final = collapses_to_effort or verdict.backend_stays_silent

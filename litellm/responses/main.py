@@ -102,6 +102,7 @@ from litellm.responses.utils import (
     answered_by_the_chat_bridge,
     native_reasoning,
     raise_refused_reasoning_fields,
+    without_dropped_reasoning_fields,
 )
 from litellm.types.integrations.custom_logger import CHAT_COMPLETION_AGENTIC_SURFACE
 from litellm.types.llms.openai import (
@@ -908,26 +909,28 @@ def _with_reasoning_the_backend_accepts(
     custom_llm_provider: str,
     request_kwargs: Mapping[str, object],
     api_base: str | None,
+    responses_config: BaseResponsesAPIConfig | None,
     deployment_model_info: object,
 ) -> Mapping[str, object]:
-    requested: Final = as_str_mapping(fields.get("reasoning"))
+    sent: Final = without_dropped_reasoning_fields(fields, _explicitly_dropped_fields(request_kwargs))
+    requested: Final = as_str_mapping(sent.get("reasoning"))
     if requested is None or is_openai_compatible_backend(custom_llm_provider, api_base):
-        return fields
+        return sent
     model_info: Final = as_str_mapping(deployment_model_info)
     checked: Final = native_reasoning(
         requested,
         model=model,
         base_model=str_param(request_kwargs, "base_model") or str_param(model_info or {}, "base_model"),
         custom_llm_provider=custom_llm_provider,
-        api_base=api_base,
+        responses_config=responses_config,
         deployment_model_info=model_info,
         drop_params=drops_unsupported_params(request_kwargs.get("drop_params")),
     )
     if isinstance(checked, RefusedReasoningFields):
         raise_refused_reasoning_fields(checked, model, custom_llm_provider, param="reasoning")
     if checked is requested:
-        return fields
-    without_reasoning: Final = {key: value for key, value in fields.items() if key != "reasoning"}
+        return sent
+    without_reasoning: Final = {key: value for key, value in sent.items() if key != "reasoning"}
     return {**without_reasoning, "reasoning": checked} if checked else without_reasoning
 
 
@@ -2020,6 +2023,7 @@ def responses(
                     custom_llm_provider=custom_llm_provider,
                     request_kwargs=request_kwargs,
                     api_base=litellm_params.api_base,
+                    responses_config=responses_api_provider_config,
                     deployment_model_info=deployment_model_info,
                 ),
             )
@@ -2169,6 +2173,7 @@ def responses(
                     custom_llm_provider=custom_llm_provider,
                     request_kwargs=request_kwargs,
                     api_base=litellm_params.api_base,
+                    responses_config=responses_api_provider_config,
                     deployment_model_info=deployment_model_info,
                 )
             ),
