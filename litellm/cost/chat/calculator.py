@@ -22,7 +22,6 @@ from litellm.cost.shared.candidates import (
 )
 from litellm.cost.shared.constants import (
     CALL_TYPES_WITH_DEDICATED_PRICING,
-    SPEECH_CALL_TYPES,
     TRANSCRIPTION_CALL_TYPES,
 )
 from litellm.cost.shared.model_resolution import (
@@ -50,10 +49,8 @@ from litellm.cost.shared.response_usage import (
 )
 from litellm.cost.shared.rust_pricing import rust_priced_cost
 from litellm.cost.shared.tool_call_cost_tracking import StandardBuiltInToolCostTracking
-from litellm.cost.speech.calculator import speech_billed_characters
 from litellm.cost.transcription.calculator import transcription_duration_for_cost
 from litellm.litellm_core_utils.core_helpers import billed_usage_cost
-from litellm.types.llms.openai import HttpxBinaryResponseContent
 from litellm.types.rerank import RerankBilledUnits
 from litellm.types.utils import CallTypes, LiteLLMRealtimeStreamLoggingObject, ModelInfo, Usage
 from litellm.utils import token_counter
@@ -242,17 +239,7 @@ def token_billed_units(request: CostRequest, counts: ResponseTokenCounts, candid
         completion_tokens=counts.completion_tokens,
         cache_creation_input_tokens=counts.cache_creation_input_tokens,
         cache_read_input_tokens=counts.cache_read_input_tokens,
-        prompt_characters=(
-            speech_billed_characters(
-                request.completion_response
-                if isinstance(request.completion_response, HttpxBinaryResponseContent)
-                else None,
-                request.prompt,
-                candidate.custom_llm_provider,
-            )
-            if request.call_type in SPEECH_CALL_TYPES
-            else None
-        ),
+        prompt_characters=None,
         audio_transcription_file_duration=(
             transcription_duration_for_cost(request.completion_response)
             if request.call_type in TRANSCRIPTION_CALL_TYPES

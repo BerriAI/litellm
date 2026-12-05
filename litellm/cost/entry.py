@@ -20,6 +20,7 @@ from litellm.cost.routes import (
     RealtimeRoute,
     RerankRoute,
     SearchRoute,
+    SpeechRoute,
     TokenRoute,
     VideoRoute,
     cost_route,
@@ -37,6 +38,7 @@ from litellm.cost.shared.response_usage import (
     get_usage_object,
     infer_call_type,
 )
+from litellm.cost.speech.route import speech_call_cost
 from litellm.cost.video.calculator import video_cost
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.llms.base_llm.search.transformation import SearchResponse
@@ -231,6 +233,8 @@ def completion_cost(
             return realtime_cost(request, realtime_response)
         case RerankRoute():
             return rerank_call_cost(request)
+        case SpeechRoute():
+            return speech_call_cost(request)
         case TokenRoute():
             return token_cost(request)
         case _ as unreachable:

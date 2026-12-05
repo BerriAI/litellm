@@ -16133,3 +16133,75 @@ def test_a_vertex_model_priced_per_character_bills_each_character_of_the_reply(
     assert reply_cost("abcdefghijklmnopqrst") - reply_cost("abcdefghij") == pytest.approx(
         10 * output_cost_per_character
     )
+
+
+_SPEECH_ROUTE_CHARACTER_RATE: Final = 2e-05
+_SPEECH_ROUTE_TEXT: Final = "Line one to speak.\nLine two follows.\n\tLine three ends it."
+
+
+@pytest.fixture
+def _priced_speech_route_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "speech-route-model",
+        {
+            "input_cost_per_character": _SPEECH_ROUTE_CHARACTER_RATE,
+            "litellm_provider": "openai",
+            "mode": "audio_speech",
+        },
+    )
+
+
+def _speech_route_response() -> HttpxBinaryResponseContent:
+    return HttpxBinaryResponseContent(httpx.Response(200, content=b"ID3....", headers={"content-type": "audio/mpeg"}))
+
+
+def test_a_speech_call_bills_the_characters_the_provider_reported_over_the_prompt_length(
+    _priced_speech_route_model: None,
+) -> None:
+    billed_characters: Final = 7
+    response: Final = _speech_route_response()
+    response.hidden_params = {"billed_characters": billed_characters}
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model="speech-route-model",
+        custom_llm_provider="openai",
+        call_type=CallTypes.aspeech.value,
+        prompt=_SPEECH_ROUTE_TEXT,
+    )
+
+    assert billed_characters < len(_SPEECH_ROUTE_TEXT)
+    assert cost == pytest.approx(billed_characters * _SPEECH_ROUTE_CHARACTER_RATE)
+
+
+def test_a_speech_call_counts_characters_by_the_provider_its_model_name_carries(
+    _priced_speech_route_model: None,
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=_speech_route_response(),
+        model="openai/speech-route-model",
+        call_type=CallTypes.aspeech.value,
+        prompt=_SPEECH_ROUTE_TEXT,
+    )
+
+    assert len(_SPEECH_ROUTE_TEXT) > litellm.utils.count_characters(text=_SPEECH_ROUTE_TEXT)
+    assert cost == pytest.approx(len(_SPEECH_ROUTE_TEXT) * _SPEECH_ROUTE_CHARACTER_RATE)
+
+
+def test_a_speech_call_bills_the_cost_the_provider_reported_over_the_character_price(
+    _priced_speech_route_model: None,
+) -> None:
+    reported_cost: Final = 0.0123
+    response: Final = _speech_route_response()
+    response.usage = Usage(prompt_tokens=10, completion_tokens=20, total_tokens=30, cost=reported_cost)
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model="speech-route-model",
+        custom_llm_provider="openai",
+        call_type=CallTypes.aspeech.value,
+        prompt=_SPEECH_ROUTE_TEXT,
+    )
+
+    assert cost == pytest.approx(reported_cost)
