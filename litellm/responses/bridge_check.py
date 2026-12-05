@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from typing import Final, cast  # noqa: TID251  # moved unchanged from litellm/main.py
 from urllib.parse import urlsplit
 
+from pydantic import TypeAdapter
+
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
@@ -439,25 +441,60 @@ def _openai_needs_responses_for_reasoning(
     )
 
 
-def _chat_param_the_bridge_drops(chat_params: Mapping[str, object]) -> str | None:
-    n: Final = chat_params.get("n")
-    if isinstance(n, int) and n > 1:
-        return "n"
-    if chat_params.get("seed") is not None:
-        return "seed"
-    return next((key for key in ("logprobs", "functions", "function_call") if chat_params.get(key)), None)
+_TRANSPORT_PARAMS: Final = frozenset({"extra_headers", "max_retries"})
+_RESPONSES_USER_MAX_LENGTH: Final = 64
+_SUPPORTED_CHAT_PARAMS: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
 
 
-def _raise_if_the_reasoning_bridge_drops_a_chat_param(
+def _sends_a_value(key: str, value: object) -> bool:
+    if key == "n":
+        return isinstance(value, int) and value > 1
+    return value is not None and value is not False and value not in ([], {})
+
+
+def _below_the_responses_token_floor(value: object) -> bool:
+    from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
+
+    return isinstance(value, int) and 0 < value < OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
+
+
+def _what_the_reasoning_bridge_cannot_send(chat_params: Mapping[str, object], model: str) -> str | None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        responses_bridge_carries_chat_param,
+    )
+
+    uncarried: Final = frozenset(
+        key
+        for key in _SUPPORTED_CHAT_PARAMS.validate_python(
+            get_supported_openai_params(model=model, custom_llm_provider="openai") or ()
+        )
+        if key not in _TRANSPORT_PARAMS and not responses_bridge_carries_chat_param(key)
+    )
+    dropped: Final = next(
+        (key for key, value in chat_params.items() if key in uncarried and _sends_a_value(key, value)), None
+    )
+    if dropped is not None:
+        return f"LiteLLM can't send `{dropped}` there"
+    if any(_below_the_responses_token_floor(chat_params.get(key)) for key in ("max_tokens", "max_completion_tokens")):
+        return "the Responses API needs `max_tokens` of at least 16"
+    user: Final = chat_params.get("user")
+    if isinstance(user, str) and len(user) > _RESPONSES_USER_MAX_LENGTH:
+        return f"the Responses API takes a `user` of at most {_RESPONSES_USER_MAX_LENGTH} characters"
+    return None
+
+
+def _raise_if_the_reasoning_bridge_cannot_send_a_chat_param(
     chat_params: Mapping[str, object] | None, *, model: str, drop_params: bool
 ) -> None:
-    param: Final = None if drop_params or chat_params is None else _chat_param_the_bridge_drops(chat_params)
-    if param is None:
+    reason: Final = (
+        None if drop_params or chat_params is None else _what_the_reasoning_bridge_cannot_send(chat_params, model)
+    )
+    if reason is None:
         return
     raise litellm.UnsupportedParamsError(
-        message=f"openai/{model} goes to the Responses API to send reasoning_effort's mode or context, and the "
-        f"Responses API has no `{param}` field. To drop it, set `litellm.drop_params=True`, pass "
-        "`drop_params=True`, or for proxy: `litellm_settings: drop_params: true`.",
+        message=f"openai/{model} goes to the Responses API to send reasoning_effort's mode or context, and "
+        f"{reason}. To drop or adjust it, set `litellm.drop_params=True`, pass `drop_params=True`, or for proxy: "
+        "`litellm_settings: drop_params: true`.",
         model=model,
         llm_provider="openai",
     )
@@ -513,6 +550,7 @@ def responses_api_bridge_check(
     drop_params: bool = False,
     additional_drop_params: object = None,
     chat_params: Mapping[str, object] | None = None,
+    reached_api_base: str | None = None,
 ) -> tuple[dict[str, object], str]:
     model_info: dict[str, object] = {}
 
@@ -646,12 +684,12 @@ def responses_api_bridge_check(
         custom_llm_provider=custom_llm_provider,
         model=model,
         base_model=base_model,
-        api_base=api_base,
+        api_base=reached_api_base or api_base,
         deployment_model_info=deployment_model_info,
         drop_params=drop_params,
         additional_drop_params=additional_drop_params,
     ):
-        _raise_if_the_reasoning_bridge_drops_a_chat_param(chat_params, model=model, drop_params=drop_params)
+        _raise_if_the_reasoning_bridge_cannot_send_a_chat_param(chat_params, model=model, drop_params=drop_params)
         model_info["mode"] = "responses"
 
     return model_info, model
