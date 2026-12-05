@@ -5796,9 +5796,12 @@ class ProxyBaseLLMRequestProcessing:
             read_timing_from_logging_obj=False,
         )
         callback_headers: Final = await self._failure_response_headers_from_hook(user_api_key_dict, proxy_logging_obj)
-        safe_headers: Final = under_caller_headers(
-            _relayed_failure_headers(failure),
-            _safe_proxy_set_headers({**custom_headers, **callback_headers}),
+        relayed_headers: Final = _relayed_failure_headers(failure)
+        proxy_set_headers: Final = _safe_proxy_set_headers({**custom_headers, **callback_headers})
+        safe_headers: Final = (
+            {**relayed_headers, **proxy_set_headers}
+            if isinstance(failure, ProxyException)
+            else under_caller_headers(relayed_headers, proxy_set_headers)
         )
 
         self._apply_router_cooldown_retry_after(safe_headers, failure)
