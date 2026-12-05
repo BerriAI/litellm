@@ -1445,25 +1445,33 @@ def test_amazon_ergo_converse_sends_reasoning_effort_block(model: str, effort: s
     assert additional_request_params == {"reasoning": {"effort": effort}}
 
 
-@pytest.mark.parametrize("effort", ["none", "minimal"])
+@pytest.mark.parametrize(
+    ("reasoning", "effort"),
+    [
+        pytest.param({"reasoning_effort": "none"}, "none", id="effort none"),
+        pytest.param({"reasoning_effort": "minimal"}, "minimal", id="effort minimal"),
+        pytest.param({"thinking": {"type": "disabled"}}, "none", id="thinking disabled"),
+        pytest.param({"thinking": {"type": "enabled", "budget_tokens": 512}}, "minimal", id="budget under 1024"),
+    ],
+)
 def test_amazon_ergo_converse_refuses_or_drops_effort_levels_it_rejects(
-    effort: str, local_model_cost_map: None
+    reasoning: dict[str, object], effort: str, local_model_cost_map: None
 ) -> None:
     """Ergo always reasons: ``reasoning.effort`` ``none`` or ``minimal`` is a Bedrock 400, so litellm refuses the
-    level, or drops it under drop_params, instead of sending it."""
+    level, or drops it under drop_params, instead of sending it, and disabled thinking asks for the same ``none``."""
     config: Final = AmazonConverseConfig()
     model: Final = "global.amazon.ergo-1.0"
 
     with pytest.raises(litellm.utils.UnsupportedParamsError, match=effort):
         config.map_openai_params(
-            non_default_params={"reasoning_effort": effort},
+            non_default_params=dict(reasoning),
             optional_params={},
             model=model,
             drop_params=False,
         )
 
     optional_params: Final = config.map_openai_params(
-        non_default_params={"reasoning_effort": effort},
+        non_default_params=dict(reasoning),
         optional_params={},
         model=model,
         drop_params=True,
@@ -1582,14 +1590,11 @@ def test_amazon_ergo_converse_sends_anthropic_reasoning_as_its_effort(
     assert request["additionalModelRequestFields"] == {"reasoning": {"effort": effort}}
 
 
-@pytest.mark.parametrize("thinking", [{"type": "disabled"}, {"type": "adaptive"}])
-def test_amazon_ergo_converse_leaves_the_effort_to_aws_when_thinking_names_no_level(
-    thinking: dict[str, str], local_model_cost_map: None
-) -> None:
+def test_amazon_ergo_converse_leaves_the_effort_to_aws_for_adaptive_thinking(local_model_cost_map: None) -> None:
     config: Final = AmazonConverseConfig()
     model: Final = "us.amazon.ergo-1.0"
     optional_params: Final = config.map_openai_params(
-        non_default_params={"thinking": thinking, "max_tokens": 2048},
+        non_default_params={"thinking": {"type": "adaptive"}, "max_tokens": 2048},
         optional_params={},
         model=model,
         drop_params=False,

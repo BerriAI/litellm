@@ -466,6 +466,8 @@ def _invalid_system_part(part: object, model: str | None) -> BadRequestError:
 
 def _effort_from_thinking_budget(thinking: object) -> str | None:
     fields: Final = as_str_mapping(thinking)
+    if fields is not None and fields.get("type") == "disabled":
+        return "none"
     budget: Final = None if fields is None or fields.get("type") != "enabled" else fields.get("budget_tokens", 0)
     if isinstance(budget, (int, float)) and not isinstance(budget, bool):
         return reasoning_effort_from_thinking_budget(budget)
