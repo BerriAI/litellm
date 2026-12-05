@@ -178,6 +178,7 @@ _DB_FAULTED_DESCRIPTION: Final = (
 )
 
 PROXY_API_AUDIENCE: Final[SessionAudience] = "proxy_api"
+MOYAI_RESOURCE_SCOPE: Final = "moyai.resources"
 HOSTED_CLIENT_ROUTES: Final = ("llm_api_routes",)
 HOSTED_CREDENTIAL_TTL_SECONDS: Final = 600
 """What a proxy-API credential delivered to a hosted callback may call, and for how long: it lives on
@@ -449,6 +450,7 @@ class _GatewayAuthCode(_ServerScopedSealedModel):
     exp: int
     audience: SessionAudience | None = None
     team_id: str | None = None
+    moyai_resources: Literal[True] | None = None
 
 
 def is_gateway_dcr_client_id(client_id: str | None) -> bool:
@@ -811,6 +813,7 @@ async def native_client_authorize(
     session_user_id: str | None,
     lookup_consent_teams: LookupConsentTeams,
     lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
+    scope: str | None = None,
 ) -> Response:
     """The authorize verb for a native client that named the proxy API itself as its
     RFC 8707 ``resource``: the same client, redirect, PKCE, and sign-in checks as the
@@ -825,14 +828,22 @@ async def native_client_authorize(
     )
     if rejected is not None:
         return rejected
-    if not is_loopback_redirect_host(urlparse(redirect_uri)) and _origin_only(redirect_uri) != _origin_only(
-        await lookup_hosted_redirect_origin() or ""
-    ):
-        return _oauth_error(
-            400,
-            "invalid_request",
-            "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected",
+    resource_access: Final = MOYAI_RESOURCE_SCOPE in (scope or "").split()
+    if resource_access and scope != MOYAI_RESOURCE_SCOPE:
+        return _oauth_error(400, "invalid_scope", "unsupported scopes for a Moyai grant")
+    if resource_access or not is_loopback_redirect_host(urlparse(redirect_uri)):
+        connected: Final = (await lookup_hosted_redirect_origin() or "").rstrip("/")
+        matches: Final = (
+            redirect_uri == f"{connected}/auth/litellm/callback"
+            if resource_access
+            else _origin_only(redirect_uri) == _origin_only(connected)
         )
+        if not connected or not matches:
+            return _oauth_error(
+                400,
+                "invalid_request",
+                "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected",
+            )
     base_url: Final = get_request_base_url(request)
     if session_user_id is None:
         return _login_redirect(base_url, request)
@@ -848,6 +859,7 @@ async def native_client_authorize(
         code_challenge=code_challenge or "",
         resource_server_ids=None,
         audience=PROXY_API_AUDIENCE,
+        requested_scopes=(MOYAI_RESOURCE_SCOPE,) if resource_access else (),
     )
     page: Final = render_native_client_consent_page(
         client_origin=_origin_only(redirect_uri),
@@ -855,6 +867,7 @@ async def native_client_authorize(
         teams=tuple((team.team_id, team.team_alias or team.team_id) for team in teams),
         flow_handle=handle,
         complete_url=f"{base_url}/authorize/complete",
+        moyai_resources=resource_access,
     )
     response: Final = HTMLResponse(page, headers=_CONSENT_PAGE_HEADERS)
     _set_flow_cookie(response, request, handle, flow)
@@ -888,6 +901,7 @@ class NativeClientAuthContract(TypedDict):
     token_endpoint_auth_methods_supported: ReadOnly[tuple[str, ...]]
     revocation_endpoint_auth_methods_supported: ReadOnly[tuple[str, ...]]
     dpop_signing_alg_values_supported: ReadOnly[tuple[str, ...]]
+    scopes_supported: ReadOnly[tuple[str, ...]]
 
 
 def native_client_auth_contract(
@@ -900,6 +914,7 @@ def native_client_auth_contract(
     base_url: Final = get_request_base_url(request)
     contract: Final[NativeClientAuthContract] = {
         "contract_version": NATIVE_CLIENT_AUTH_CONTRACT_VERSION,
+        "scopes_supported": (MOYAI_RESOURCE_SCOPE,),
         "issuer": base_url,
         "authorization_endpoint": f"{base_url}/authorize",
         "token_endpoint": f"{base_url}/token",
@@ -1386,6 +1401,9 @@ def _approved_flow_response(flow: _ConnectFlow, delivery: str | None, team_id: s
             resource_server_ids=flow.resource_server_ids,
             audience=flow.audience,
             team_id=(team_id or None) if flow.audience == PROXY_API_AUDIENCE else None,
+            moyai_resources=True
+            if flow.audience == PROXY_API_AUDIENCE and MOYAI_RESOURCE_SCOPE in flow.requested_scopes
+            else None,
         ),
     )
     callback_url: Final = _append_query_params(flow.redirect_uri, (("code", code), *_state_param(flow.state)))
@@ -1799,7 +1817,9 @@ class _ProxyCredentialIssuer:
             self._mint_proxy_credential(
                 principal.user_id,
                 principal.team_id,
-                allowed_routes=HOSTED_CLIENT_ROUTES,
+                allowed_routes=(*HOSTED_CLIENT_ROUTES, "moyai_skill_routes")
+                if principal.moyai_resources
+                else HOSTED_CLIENT_ROUTES,
                 expires_in=HOSTED_CREDENTIAL_TTL_SECONDS,
                 dpop_jkt=principal.dpop_jkt,
             )
@@ -1814,7 +1834,13 @@ class _ProxyCredentialIssuer:
         )
         if refusal is not None:
             return refusal
-        return proxy_credential_response(minted, principal, self._signing, family=family)
+        return proxy_credential_response(
+            minted,
+            principal,
+            self._signing,
+            family=family,
+            scope=MOYAI_RESOURCE_SCOPE if principal.moyai_resources else None,
+        )
 
 
 class _GrantIssuer:
@@ -1984,7 +2010,9 @@ async def _authorization_code_grant(
         return _oauth_error(400, "invalid_target", "resource does not match the scope this code was issued for")
     if not _pkce_verifier_matches(code_verifier, parsed.code_challenge):
         return _oauth_error(400, "invalid_grant", "PKCE verification failed")
-    hosted: Final = parsed.audience is not None and not is_loopback_redirect_host(urlparse(parsed.redirect_uri))
+    hosted: Final = parsed.moyai_resources or (
+        parsed.audience is not None and not is_loopback_redirect_host(urlparse(parsed.redirect_uri))
+    )
     proof: Final = await issue.token_endpoint_proof() if hosted else None
     if isinstance(proof, Response):
         return proof
@@ -1998,6 +2026,7 @@ async def _authorization_code_grant(
             audience=parsed.audience,
             team_id=parsed.team_id,
             dpop_jkt=None if proof is None else proof.jkt,
+            moyai_resources=parsed.moyai_resources,
         ),
         claim_key=f"{_USED_CODE_CACHE_PREFIX}{parsed.jti}",
         claim_ttl_seconds=parsed.exp - int(now.timestamp()) + _CLAIM_TTL_BUFFER_SECONDS,

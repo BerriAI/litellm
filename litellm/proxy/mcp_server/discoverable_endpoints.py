@@ -2484,6 +2484,7 @@ async def authorize(
                 session_user_id=await _session_cookie_user_id(request),
                 lookup_consent_teams=lookup_consent_teams,
                 lookup_hosted_redirect_origin=_connected_moyai_url,
+                scope=scope,
             )
         return aggregate_authorize(
             request=request,

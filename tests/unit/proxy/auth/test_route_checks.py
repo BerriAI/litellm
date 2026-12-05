@@ -5417,3 +5417,27 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
         )
     except HTTPException as exc:
         pytest.fail(f"History visibility could not run: {exc.detail}")
+
+
+@pytest.mark.parametrize("role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
+@pytest.mark.parametrize(
+    "method,path,allowed",
+    [
+        ("GET", "/skill-hub/skills", True),
+        ("GET", "/skill-hub/skills/example", True),
+        ("GET", "/skill-hub/skills/example/archive", True),
+        ("POST", "/skill-hub/skills/upload", True),
+        ("DELETE", "/skill-hub/skills/example", False),
+        ("POST", "/skill-hub/skills/example/publish", False),
+        ("GET", "/skill-hub/skills/example/downloads", False),
+        ("GET", "/skill-hub/submissions", False),
+    ],
+)
+def test_moyai_resource_consent_limits_skill_methods_and_paths(role, method, path, allowed):
+    token = UserAPIKeyAuth(user_role=role, allowed_routes=["llm_api_routes", "moyai_skill_routes"])
+    request = Request({"type": "http", "method": method, "path": path, "headers": []})
+    if allowed:
+        assert RouteChecks.assert_key_allowed_routes_grant(path, token, request)
+    else:
+        with pytest.raises(HTTPException):
+            RouteChecks.assert_key_allowed_routes_grant(path, token, request)

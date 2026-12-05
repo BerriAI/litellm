@@ -12,18 +12,26 @@ def render_native_client_consent_page(
     teams: Sequence[tuple[str, str]],
     flow_handle: str,
     complete_url: str,
+    moyai_resources: bool = False,
 ) -> str:
     """The consent page a native client's sign-in lands on: who is signed in, which
     loopback client asked, which team the credential is attributed to, and an explicit
     Approve or Deny that POSTs back to ``complete_url``. Every value is client- or
     user-influenced and HTML-escaped; the flow handle travels only in the form body."""
+    title = "Authorize Moyai access" if moyai_resources else "Authorize CLI access"
+    client = "Moyai" if moyai_resources else "A command-line client"
+    access = (
+        "Moyai can use your team's models, call permitted MCP tools, read accessible skills, upload skills under your Gateway role, and send messages to permitted agents. Sign out of Moyai to end this grant."
+        if moyai_resources
+        else f"Approving issues it a personal credential that expires within {CLI_JWT_EXPIRATION_HOURS} hours. <code>lite logout</code> stops it from being renewed."
+    )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="referrer" content="no-referrer">
-<title>Authorize CLI access - LiteLLM</title>
+<title>{title} - LiteLLM</title>
 <style>
 body {{
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
@@ -57,9 +65,9 @@ button {{ flex: 1; padding: 10px; border-radius: 6px; font-size: 15px; cursor: p
 </head>
 <body>
 <div class="container">
-<h1>Authorize CLI access</h1>
-<p>A command-line client at <code>{escape(client_origin)}</code> wants to call LiteLLM as <strong>{escape(user_id)}</strong>.</p>
-<p>Approving issues it a personal credential that expires within {CLI_JWT_EXPIRATION_HOURS} hours. <code>lite logout</code> stops it from being renewed. Only approve if you started this sign-in yourself.</p>
+<h1>{title}</h1>
+<p>{client} at <code>{escape(client_origin)}</code> wants to call LiteLLM as <strong>{escape(user_id)}</strong>.</p>
+<p>{access} Only approve if you started this sign-in yourself.</p>
 <form method="post" action="{escape(complete_url)}">
 <input type="hidden" name="flow" value="{escape(flow_handle)}">
 {team_select_field(teams)}

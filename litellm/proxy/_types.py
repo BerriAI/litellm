@@ -468,6 +468,13 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/traces/{trace_id}/spans/{span_id}/error",
     )
 
+    moyai_skill_routes = (
+        "/skill-hub/skills/upload",
+        "/skill-hub/skills",
+        "/skill-hub/skills/{name}",
+        "/skill-hub/skills/{name}/archive",
+    )
+
     skill_hub_routes = (
         "/skill-hub/skills",
         "/skill-hub/skills/upload",

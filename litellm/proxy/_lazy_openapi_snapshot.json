@@ -2910,6 +2910,29 @@
           "title": "AgentConfig",
           "type": "object"
         },
+        "AgentDirectoryEntry": {
+          "properties": {
+            "agent_id": {
+              "title": "Agent Id",
+              "type": "string"
+            },
+            "agent_name": {
+              "title": "Agent Name",
+              "type": "string"
+            },
+            "description": {
+              "title": "Description",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent_id",
+            "agent_name",
+            "description"
+          ],
+          "title": "AgentDirectoryEntry",
+          "type": "object"
+        },
         "AgentExtension": {
           "description": "A declaration of a protocol extension supported by an Agent.",
           "properties": {
@@ -6144,6 +6167,36 @@
             }
           ],
           "summary": "Get Agent Daily Activity Export",
+          "tags": [
+            "agents"
+          ]
+        }
+      },
+      "/agents": {
+        "get": {
+          "operationId": "agent_directory_agents_get",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "items": {
+                      "$ref": "#/components/schemas/AgentDirectoryEntry"
+                    },
+                    "title": "Response Agent Directory Agents Get",
+                    "type": "array"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Agent Directory",
           "tags": [
             "agents"
           ]

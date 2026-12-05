@@ -5,10 +5,13 @@ the browser flow is accepted on every proxy route with user and team attribution
 from __future__ import annotations
 
 from collections.abc import Sequence
+from types import MappingProxyType
 from typing import Final
 
+from fastapi import HTTPException
+
 from litellm.constants import CLI_JWT_EXPIRATION_HOURS
-from litellm.proxy._types import LiteLLM_UserTable
+from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken, effective_user_role
 from litellm.proxy.management_endpoints.ui_sso import (
     CliSsoTeamDetail,
@@ -102,6 +105,63 @@ async def mint_proxy_credential(
         user_id=user.user_id,
         team_id=team_id,
         user_role=role,
+    )
+
+
+async def hosted_resource_caller(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    from litellm.proxy.auth.auth_checks import get_object_permission, get_team_object
+    from litellm.proxy.management.teams.authz import is_team_member
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+    if not caller.user_id or prisma_client is None:
+        raise HTTPException(503, "Gateway identity is unavailable")
+    user: Final = await load_active_user_by_id(caller.user_id, source="database")
+    if isinstance(user, str):
+        raise HTTPException(503 if user in {"unavailable", "unresolvable"} else 401, "Gateway identity is unavailable")
+    if caller.team_id is None and user.teams:
+        teams: Final = await _team_details(user.teams)
+        if teams is None:
+            raise HTTPException(503, "Gateway teams are unavailable")
+        if any(team.team_id is not None for team in teams):
+            raise HTTPException(403, "Sign in again to select a current team")
+    if caller.team_id is not None and caller.team_id not in user.teams:
+        raise HTTPException(403, "Sign in again to select a current team")
+    team: Final = (
+        await get_team_object(
+            team_id=caller.team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            check_db_only=True,
+        )
+        if caller.team_id
+        else None
+    )
+    if team is not None and (team.blocked or not is_team_member(caller, team)):
+        raise HTTPException(403, "The selected team is unavailable")
+    own: Final = (
+        await get_object_permission(
+            object_permission_id=user.object_permission_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            check_db_only=True,
+        )
+        if user.object_permission_id
+        else user.object_permission
+    )
+    if user.object_permission_id and own is None:
+        raise HTTPException(403, "User permissions are unavailable")
+    return caller.model_copy(
+        update=MappingProxyType(
+            {
+                "user_role": effective_user_role(user.user_role),
+                "object_permission_id": user.object_permission_id,
+                "object_permission": own,
+                "team_object_permission": team.object_permission if team else None,
+                "team_object_permission_id": team.object_permission_id if team else None,
+                "org_id": team.organization_id if team else user.organization_id,
+                "requires_fresh_policy": True,
+            }
+        )
     )
 
 

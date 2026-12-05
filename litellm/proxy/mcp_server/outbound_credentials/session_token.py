@@ -127,6 +127,7 @@ class SessionPrincipal(LiteLLMBaseModel):
     audience: SessionAudience | None = None
     team_id: str | None = None
     dpop_jkt: str | None = None
+    moyai_resources: Literal[True] | None = None
 
     @field_validator("resource_server_ids")
     @classmethod
@@ -322,6 +323,7 @@ class _SessionClaims(LiteLLMBaseModel):
     audience: SessionAudience | None = None
     team_id: str | None = None
     dpop_jkt: str | None = None
+    moyai_resources: Literal[True] | None = None
     family: str | None = Field(default=None, min_length=1)
 
 
@@ -440,6 +442,7 @@ def _mint(
         audience=principal.audience,
         team_id=principal.team_id,
         dpop_jkt=principal.dpop_jkt,
+        moyai_resources=principal.moyai_resources,
         family=family,
     )
     token: Final = prefix + _sign_claims(claims, keys)
@@ -506,6 +509,7 @@ def _open(
             audience=claims.audience,
             team_id=claims.team_id,
             dpop_jkt=claims.dpop_jkt,
+            moyai_resources=claims.moyai_resources,
         ),
         jti=claims.jti,
         family=claims.family or claims.jti,
