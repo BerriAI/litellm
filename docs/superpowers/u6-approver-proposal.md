@@ -12,41 +12,41 @@ The rows of section 1 are flipped from 待核实 to 不适用 in the design appe
 
 | Row | Proposal | One-line reason | User approval |
 |---|---|---|---|
-| `A1:pydantic_ai_agents` | 不适用 (waiver) | no adapter or bridge exists for this provider; a Pydantic AI agent that speaks A2A registers as an ordinary A2A agent (POST /v1/agents, served by POST /a2a/{agent_id}/message/send), so no provider row is needed | pending |
-| `A2-g27:POST /management/v1/teams/{team_id}/members/bulk_delete` | 不适用 (waiver) | one DELETE per membership; the bulk form of members is the addition only (design 8.11.2) | pending |
-| `A2-g27:POST /management/v1/teams/{team_id}/members/bulk_update` | 不适用 (waiver) | one PATCH per membership; the bulk form of members is the addition only (design 8.11.2) | pending |
-| `A2-g27:POST /management/v1/users/bulk_delete` | 不适用 (waiver) | one DELETE per user; the bulk forms of users are creation and update (design 8.11.2) | pending |
-| `A2-g27:GET /team/metadata_schema` | 不适用 (waiver) | a team has typed fields, not free-form metadata, so there is no schema to describe (design 8.11.2) | pending |
-| `A2-g27:POST /team/permissions_bulk_update` | 不适用 (waiver) | the permissions of a plain member are a read-only static set per role (OD-19) | pending |
-| `A2-g27:POST /team/permissions_update` | 不适用 (waiver) | the permissions of a plain member are a read-only static set per role (OD-19) | pending |
-| `A2-g27:POST /team/{team_id}/member/{user_id}/reset_budget` | 不适用 (waiver) | budget periods are calendar-aligned in UTC (design 8.2), there is no manual period reset; a credit goes through budget-adjustments | pending |
-| `A2-g28:DELETE /access_group/{access_group}/budget` | 不适用 (waiver) | an access group holds no limit; limits live on the grantee and in limit-policy templates (design 8.11.2) | pending |
-| `A2-g28:GET /access_group/{access_group}/budget` | 不适用 (waiver) | an access group holds no limit; limits live on the grantee and in limit-policy templates (design 8.11.2) | pending |
-| `A2-g28:PUT /access_group/{access_group}/budget` | 不适用 (waiver) | an access group holds no limit; limits live on the grantee and in limit-policy templates (design 8.11.2) | pending |
-| `A2-g28:POST /credentials/migrate-encryption` | 不适用 (waiver) | KEK rotation is system/kek (design 8.13), not a per-request migration | pending |
-| `A2-g28:GET /credentials/migrate-encryption/check` | 不适用 (waiver) | KEK rotation is system/kek (design 8.13), not a per-request migration | pending |
-| `A2-g29:DELETE /schedule/model_cost_map_reload` | 不适用 (waiver) | the refresh interval is bootstrap configuration [catalog], not a runtime schedule (P1) | pending |
-| `A2-g29:POST /schedule/model_cost_map_reload` | 不适用 (waiver) | the refresh interval is bootstrap configuration [catalog], not a runtime schedule (P1) | pending |
-| `A2-g29:GET /schedule/model_cost_map_reload/status` | 不适用 (waiver) | the refresh interval is bootstrap configuration [catalog]; job runs are read from job-runs | pending |
-| `A2-g33:POST /global/spend/refresh` | 不适用 (waiver) | rollups are refreshed inside the settlement transaction | pending |
-| `A2-g33:POST /global/spend/reset` | 不适用 (waiver) | the ledger is immutable (design 8.7) | pending |
-| `A2-g34:GET /budget/settings` | 不适用 (waiver) | the fields of a budget are the LimitPolicy type of the OpenAPI document, there is no separate field listing | pending |
-| `A2-g38:GET /cache/settings` | 不适用 (waiver) | replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9) | pending |
-| `A2-g38:POST /cache/settings` | 不适用 (waiver) | replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9) | pending |
-| `A2-g38:POST /cache/settings/test` | 不适用 (waiver) | replaced by bootstrap configuration, connection test via POST /admin/v1/system/dependencies:test (design 8.11.9) | pending |
-| `A2-g38:GET /coordination_redis/settings` | 不适用 (waiver) | replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9) | pending |
-| `A2-g38:POST /coordination_redis/settings` | 不适用 (waiver) | replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9) | pending |
-| `A2-g38:POST /coordination_redis/settings/test` | 不适用 (waiver) | replaced by bootstrap configuration, connection test via POST /admin/v1/system/dependencies:test (design 8.11.9) | pending |
-| `A2-g42:POST /config/field/delete` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | pending |
-| `A2-g42:GET /config/field/info` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | pending |
-| `A2-g42:POST /config/field/update` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | pending |
-| `A2-g42:GET /config/list` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | pending |
-| `A2-g42:POST /config/update` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | pending |
-| `A2-g42:GET /config/yaml` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | pending |
-| `A2-g42:DELETE /config_overrides/cyberark` | 不适用 (waiver) | replaced by bootstrap configuration (design 8.11.9) | pending |
-| `A2-g42:POST /config_overrides/cyberark` | 不适用 (waiver) | replaced by bootstrap configuration (design 8.11.9) | pending |
-| `A2-g42:DELETE /config_overrides/hashicorp_vault` | 不适用 (waiver) | replaced by bootstrap configuration (design 8.11.9) | pending |
-| `A2-g42:POST /config_overrides/hashicorp_vault` | 不适用 (waiver) | infrastructure connection, read-only status only (design 8.11.9) | pending |
+| `A1:pydantic_ai_agents` | 不适用 (waiver) | no adapter or bridge exists for this provider; a Pydantic AI agent that speaks A2A registers as an ordinary A2A agent (POST /v1/agents, served by POST /a2a/{agent_id}/message/send), so no provider row is needed | approved |
+| `A2-g27:POST /management/v1/teams/{team_id}/members/bulk_delete` | 不适用 (waiver) | one DELETE per membership; the bulk form of members is the addition only (design 8.11.2) | approved |
+| `A2-g27:POST /management/v1/teams/{team_id}/members/bulk_update` | 不适用 (waiver) | one PATCH per membership; the bulk form of members is the addition only (design 8.11.2) | approved |
+| `A2-g27:POST /management/v1/users/bulk_delete` | 不适用 (waiver) | one DELETE per user; the bulk forms of users are creation and update (design 8.11.2) | approved |
+| `A2-g27:GET /team/metadata_schema` | 不适用 (waiver) | a team has typed fields, not free-form metadata, so there is no schema to describe (design 8.11.2) | approved |
+| `A2-g27:POST /team/permissions_bulk_update` | 不适用 (waiver) | the permissions of a plain member are a read-only static set per role (OD-19) | approved |
+| `A2-g27:POST /team/permissions_update` | 不适用 (waiver) | the permissions of a plain member are a read-only static set per role (OD-19) | approved |
+| `A2-g27:POST /team/{team_id}/member/{user_id}/reset_budget` | 不适用 (waiver) | budget periods are calendar-aligned in UTC (design 8.2), there is no manual period reset; a credit goes through budget-adjustments | approved |
+| `A2-g28:DELETE /access_group/{access_group}/budget` | 不适用 (waiver) | an access group holds no limit; limits live on the grantee and in limit-policy templates (design 8.11.2) | approved |
+| `A2-g28:GET /access_group/{access_group}/budget` | 不适用 (waiver) | an access group holds no limit; limits live on the grantee and in limit-policy templates (design 8.11.2) | approved |
+| `A2-g28:PUT /access_group/{access_group}/budget` | 不适用 (waiver) | an access group holds no limit; limits live on the grantee and in limit-policy templates (design 8.11.2) | approved |
+| `A2-g28:POST /credentials/migrate-encryption` | 不适用 (waiver) | KEK rotation is system/kek (design 8.13), not a per-request migration | approved |
+| `A2-g28:GET /credentials/migrate-encryption/check` | 不适用 (waiver) | KEK rotation is system/kek (design 8.13), not a per-request migration | approved |
+| `A2-g29:DELETE /schedule/model_cost_map_reload` | 不适用 (waiver) | the refresh interval is bootstrap configuration [catalog], not a runtime schedule (P1) | approved |
+| `A2-g29:POST /schedule/model_cost_map_reload` | 不适用 (waiver) | the refresh interval is bootstrap configuration [catalog], not a runtime schedule (P1) | approved |
+| `A2-g29:GET /schedule/model_cost_map_reload/status` | 不适用 (waiver) | the refresh interval is bootstrap configuration [catalog]; job runs are read from job-runs | approved |
+| `A2-g33:POST /global/spend/refresh` | 不适用 (waiver) | rollups are refreshed inside the settlement transaction | approved |
+| `A2-g33:POST /global/spend/reset` | 不适用 (waiver) | the ledger is immutable (design 8.7) | approved |
+| `A2-g34:GET /budget/settings` | 不适用 (waiver) | the fields of a budget are the LimitPolicy type of the OpenAPI document, there is no separate field listing | approved |
+| `A2-g38:GET /cache/settings` | 不适用 (waiver) | replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9) | approved |
+| `A2-g38:POST /cache/settings` | 不适用 (waiver) | replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9) | approved |
+| `A2-g38:POST /cache/settings/test` | 不适用 (waiver) | replaced by bootstrap configuration, connection test via POST /admin/v1/system/dependencies:test (design 8.11.9) | approved |
+| `A2-g38:GET /coordination_redis/settings` | 不适用 (waiver) | replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9) | approved |
+| `A2-g38:POST /coordination_redis/settings` | 不适用 (waiver) | replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9) | approved |
+| `A2-g38:POST /coordination_redis/settings/test` | 不适用 (waiver) | replaced by bootstrap configuration, connection test via POST /admin/v1/system/dependencies:test (design 8.11.9) | approved |
+| `A2-g42:POST /config/field/delete` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | approved |
+| `A2-g42:GET /config/field/info` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | approved |
+| `A2-g42:POST /config/field/update` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | approved |
+| `A2-g42:GET /config/list` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | approved |
+| `A2-g42:POST /config/update` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | approved |
+| `A2-g42:GET /config/yaml` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | approved |
+| `A2-g42:DELETE /config_overrides/cyberark` | 不适用 (waiver) | replaced by bootstrap configuration (design 8.11.9) | approved |
+| `A2-g42:POST /config_overrides/cyberark` | 不适用 (waiver) | replaced by bootstrap configuration (design 8.11.9) | approved |
+| `A2-g42:DELETE /config_overrides/hashicorp_vault` | 不适用 (waiver) | replaced by bootstrap configuration (design 8.11.9) | approved |
+| `A2-g42:POST /config_overrides/hashicorp_vault` | 不适用 (waiver) | infrastructure connection, read-only status only (design 8.11.9) | approved |
 
 The A2 reasons are the dispositions of the parity fixtures under `tests/test_suite/fixtures/admin/parity/` (each route is `not_applicable` there, `api_http`/`http_identity` admin parity tests check every fixture row is a row of appendix A.2); none of the routes is served by `crates/api-http/src` (the cache module states that `cache/settings` and `coordination_redis/settings` have no write route, `crates/api-http/src/admin/cache.rs:3`). Two g42 rows are new since `989c3bd317`: `POST /config/field/delete` and `POST /config/field/update` (design appendix A.2, "2026-12-05 收尾核对"). `A1:pydantic_ai_agents` stays the one A.1 row in 待核实 (design A.1 row, ledger `tests/test_suite/fixtures/provider_ledger.toml` `pydantic_ai_agents` is `n/a`, deferred to P9); the A2A registry it was deferred to is accepted (appendix A.2 A2A / Agents rows `POST /v1/agents` and `POST [/v1]/a2a/{agent_id}/message/send`). The public catalog still lists a "Pydantic AI" agent type (`crates/app/data/public/agent_create_fields.json:193`, served verbatim by `crates/app/src/admin/public_catalog.rs:31`); its form is the plain A2A form (`use_a2a_form_fields`), recorded here as a note, not a blocker.
 
@@ -56,22 +56,22 @@ Each row says 不适用 in the design appendix but carries no marker and no waiv
 
 | Row | Proposal | One-line reason | User approval |
 |---|---|---|---|
-| `A2-g01:POST /queue/chat/completions` | 不适用 (waiver) | P3, D15: replaced by /v1/chat/completions with litellm.priority; queueing is in P9 (design 8.24.8) | pending |
-| `A2-g40:GET /liteadmin/slack/connect/{token}` | 不适用 (waiver) | not ported: external Slack admin-agent bridge (design 8.17.4 table B) | pending |
-| `A2-g40:POST /liteadmin/slack/connect/{token}` | 不适用 (waiver) | not ported: external Slack admin-agent bridge (design 8.17.4 table B) | pending |
-| `A2-g48:MOUNT /_next` | 不适用 (waiver) | Next.js build output prefix; the console is a Vite build under /ui/assets | pending |
-| `A2-g48:MOUNT /litellm-asset-prefix/_next` | 不适用 (waiver) | Next.js build output prefix; the console is a Vite build under /ui/assets | pending |
-| `A3.5:custom` | 不适用 (waiver) | the legacy user Python secret manager class: the gateway runs no user Python (design 2.4), ADR-031 replaces user code with webhook and CEL, and secret reads are on the startup critical path, so no webhook secret backend is offered | pending |
-| `A3.10:4` | 不适用 (waiver) | reset_budget: a new calendar period creates a new budget_accounts row (the deterministic id of D4 includes period_start), so no reset job exists; a credit goes through budget-adjustments (design 8.11.3) | pending |
-| `A3.10:15` | 不适用 (waiver) | update_spend: the settlement transaction writes spend_events, spend_rollups and budget_accounts synchronously (design 8.7, D22), so there is no spend buffer queue | pending |
-| `A3.10:16` | 不适用 (waiver) | update_daily_tag_spend: the tag rollup is written in the settlement transaction (scope_type = tag, scope_id is a TagId, D22) | pending |
-| `A4:Python SDK（import litellm）` | 不适用 (waiver) | zero Python (design 2.4); an in-process SDK would create a second routing and billing path (design 2.2, 2.3) | pending |
-| `A4:lite autoroute start/stop（本机临时 proxy）` | 不适用 (waiver) | the server depends on PG and Redis (design 4.1) and cannot run as a dependency-free temporary process; the capability is served by gateway-side smart routing | pending |
-| `A4:litellm-core 打包` | 不适用 (waiver) | a Python package; zero Python, no Python package is published (design 2.2) | pending |
-| `A4:litellm-proxy-extras（Prisma 迁移 SQL 包）` | 不适用 (waiver) | no migration mechanism (design 9), the schema is a single SSOT compiled into the binary; no Python package is published; a fresh launch has no history (design 13) | pending |
-| `A4:Helm migrations-job` | 不适用 (waiver) | same reason as litellm-proxy-extras: no migration mechanism (design 9), the schema is a single SSOT compiled into the binary and applied by the db-init first-install job | pending |
-| `A4:liteadmin（[ENT]）` | 不适用 (waiver) | the capability is covered by the console; enterprise code must not be referenced (design 2.4) | pending |
-| `A4:CloudFormation 部署栈（[ENT]）` | 不适用 (waiver) | AWS deployment is covered by the Terraform module (deploy/terraform/aws); enterprise content is not copied | pending |
+| `A2-g01:POST /queue/chat/completions` | 不适用 (waiver) | P3, D15: replaced by /v1/chat/completions with litellm.priority; queueing is in P9 (design 8.24.8) | approved |
+| `A2-g40:GET /liteadmin/slack/connect/{token}` | 不适用 (waiver) | not ported: external Slack admin-agent bridge (design 8.17.4 table B) | approved |
+| `A2-g40:POST /liteadmin/slack/connect/{token}` | 不适用 (waiver) | not ported: external Slack admin-agent bridge (design 8.17.4 table B) | approved |
+| `A2-g48:MOUNT /_next` | 不适用 (waiver) | Next.js build output prefix; the console is a Vite build under /ui/assets | approved |
+| `A2-g48:MOUNT /litellm-asset-prefix/_next` | 不适用 (waiver) | Next.js build output prefix; the console is a Vite build under /ui/assets | approved |
+| `A3.5:custom` | 不适用 (waiver) | the legacy user Python secret manager class: the gateway runs no user Python (design 2.4), ADR-031 replaces user code with webhook and CEL, and secret reads are on the startup critical path, so no webhook secret backend is offered | approved |
+| `A3.10:4` | 不适用 (waiver) | reset_budget: a new calendar period creates a new budget_accounts row (the deterministic id of D4 includes period_start), so no reset job exists; a credit goes through budget-adjustments (design 8.11.3) | approved |
+| `A3.10:15` | 不适用 (waiver) | update_spend: the settlement transaction writes spend_events, spend_rollups and budget_accounts synchronously (design 8.7, D22), so there is no spend buffer queue | approved |
+| `A3.10:16` | 不适用 (waiver) | update_daily_tag_spend: the tag rollup is written in the settlement transaction (scope_type = tag, scope_id is a TagId, D22) | approved |
+| `A4:Python SDK（import litellm）` | 不适用 (waiver) | zero Python (design 2.4); an in-process SDK would create a second routing and billing path (design 2.2, 2.3) | approved |
+| `A4:lite autoroute start/stop（本机临时 proxy）` | 不适用 (waiver) | the server depends on PG and Redis (design 4.1) and cannot run as a dependency-free temporary process; the capability is served by gateway-side smart routing | approved |
+| `A4:litellm-core 打包` | 不适用 (waiver) | a Python package; zero Python, no Python package is published (design 2.2) | approved |
+| `A4:litellm-proxy-extras（Prisma 迁移 SQL 包）` | 不适用 (waiver) | no migration mechanism (design 9), the schema is a single SSOT compiled into the binary; no Python package is published; a fresh launch has no history (design 13) | approved |
+| `A4:Helm migrations-job` | 不适用 (waiver) | same reason as litellm-proxy-extras: no migration mechanism (design 9), the schema is a single SSOT compiled into the binary and applied by the db-init first-install job | approved |
+| `A4:liteadmin（[ENT]）` | 不适用 (waiver) | the capability is covered by the console; enterprise code must not be referenced (design 2.4) | approved |
+| `A4:CloudFormation 部署栈（[ENT]）` | 不适用 (waiver) | AWS deployment is covered by the Terraform module (deploy/terraform/aws); enterprise content is not copied | approved |
 
 The two g48 rows are new since `989c3bd317` (P10 Task 35 marked them 不适用 without a marker). The A3.10 reasons are the 依据 column of the A.3.10 table (rows 4, 15, 16), and the A4 reasons are the 理由 column of the A.4 table; the `Helm migrations-job` 理由 cell says 同上, which refers to the `litellm-proxy-extras` row above it.
 
