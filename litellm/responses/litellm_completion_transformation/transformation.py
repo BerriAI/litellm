@@ -401,7 +401,7 @@ def _non_slice_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
 
 def _nested_or_beside(fields: Mapping[str, object], item: Mapping[str, object], key: str) -> object:
     nested: Final = fields.get(key)
-    return item.get(key) if nested is None else nested
+    return item.get(key) if nested is None or nested == {} else nested
 
 
 def _validate_responses_media_keeping_slices(

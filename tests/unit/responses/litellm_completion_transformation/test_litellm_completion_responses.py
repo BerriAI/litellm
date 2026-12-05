@@ -9551,6 +9551,31 @@ def test_responses_bridge_input_file_slices_beside_the_file_data_win_over_the_ne
     assert (file["audio_metadata"], file["video_metadata"]) == ({"start_offset": "10s"}, {"start_offset": "2s"})
 
 
+@pytest.mark.parametrize("key", ("video_metadata", "audio_metadata"))
+def test_responses_bridge_input_image_empty_nested_slice_keeps_the_slice_beside_it(key: str) -> None:
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="gemini-4-argon",
+        input=cast(
+            ResponseInputParam,
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_image",
+                            "image_url": {"url": "data:video/mp4;base64,dmlkZW8=", key: {}},
+                            key: {"start_offset": "35s"},
+                        }
+                    ],
+                }
+            ],
+        ),
+        responses_api_request={},
+        custom_llm_provider="gemini",
+    )
+    assert request["messages"][0]["content"][0]["image_url"][key] == {"start_offset": "35s"}
+
+
 @pytest.mark.parametrize(
     ("function", "expected"),
     (
