@@ -170,6 +170,7 @@ pub async fn authorize_jwt<H: AuthHost>(
     request: &Request<'_>,
     settings: &Settings,
     provisioning: Option<Provisioning>,
+    audience_override: Option<&[String]>,
 ) -> Result<JwtIdentity<H::Rows>, Error> {
     let token = request.token_or_empty();
     let policy = settings.policy();
@@ -180,6 +181,7 @@ pub async fn authorize_jwt<H: AuthHost>(
         &settings.jwt,
         &policy,
         provisioning,
+        audience_override,
     )
     .await
 }
