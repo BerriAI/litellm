@@ -203,9 +203,10 @@ impl MessagesDialect for VertexAiMessagesConfig {
         Ok((strip_cache_control_scope(request), headers))
     }
 
-    /// Vertex addresses the model in the URL and rejects it in the body.
+    /// Vertex addresses the model in the URL and rejects it in the body. It misses its prompt
+    /// cache on follow-up turns when the changing `messages` comes before `system` and `tools`.
     fn wire_body(&self, body: Value) -> Value {
-        without_model(body)
+        with_messages_last(without_model(body))
     }
 }
 
@@ -447,7 +448,16 @@ fn with_vertex_anthropic_version(
 
 fn without_model(mut body: Value) -> Value {
     if let Value::Object(fields) = &mut body {
-        fields.remove("model");
+        fields.shift_remove("model");
+    }
+    body
+}
+
+fn with_messages_last(mut body: Value) -> Value {
+    if let Value::Object(fields) = &mut body
+        && let Some(messages) = fields.shift_remove("messages")
+    {
+        fields.insert("messages".to_string(), messages);
     }
     body
 }
@@ -1114,6 +1124,53 @@ mod tests {
         let wire = VERTEX_AI_MESSAGES_CONFIG.wire_body(body);
         assert_eq!(wire.get("model"), None);
         assert_eq!(wire["anthropic_version"], json!("vertex-2023-10-16"));
+    }
+
+    #[rstest]
+    fn the_wire_sends_system_and_tools_before_messages() {
+        let request: MessagesRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5@20250929",
+            "max_tokens": 16,
+            "system": [{"type": "text", "text": "Be terse.", "cache_control": {"type": "ephemeral"}}],
+            "tools": [{"name": "lookup", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let wire = VERTEX_AI_MESSAGES_CONFIG.wire_body(
+            serde_json::to_value(
+                VERTEX_AI_MESSAGES_CONFIG
+                    .request_body(
+                        VERTEX_AI_MESSAGES_CONFIG
+                            .transform_anthropic_messages_request(
+                                request,
+                                &MessagesTransformContext::default(),
+                            )
+                            .unwrap(),
+                        &Vec::new(),
+                        VERTEX_URL,
+                        false,
+                    )
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        let keys: Vec<&str> = wire
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "max_tokens",
+                "system",
+                "tools",
+                "anthropic_version",
+                "messages"
+            ]
+        );
+        assert_eq!(wire["messages"], json!([{"role": "user", "content": "hi"}]));
     }
 
     #[rstest]
