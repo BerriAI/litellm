@@ -5985,7 +5985,11 @@ class ProxyBaseLLMRequestProcessing:
             # only sees GeneratorExit on GC) cannot own the refund.
             client_disconnected = not stream_completed
             await close_guarded_stream(guarded_stream)
-            if not delivered_chunk and not withheld_provider_output(response):
+            if (
+                not delivered_chunk
+                and not withheld_provider_output(response)
+                and not (timing_sink is not None and timing_sink.stream_success_refused)
+            ):
                 from litellm.proxy.spend_tracking.budget_reservation import (
                     release_budget_reservation_on_cancel,
                 )

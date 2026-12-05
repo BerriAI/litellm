@@ -434,6 +434,7 @@ def _expires_slots(rows: Sequence[object] | None) -> Iterator[_ExpiresSlot]:
 
 
 _ROOTED_STREAM_LOGGING_TASKS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: strong refs keep tasks alive
+_DETACHED_FAILURE_REPORTS: Final[set[asyncio.Future[HTTPException | None]]] = set()  # mutable-ok: strong refs
 _MAX_BACKGROUND_SERVED_OUTPUT_REBUILDS: Final = 64
 _VIEW_SETUP_POLL_INTERVAL_SECONDS: Final = 5.0
 _VIEW_SETUP_DEADLINE_SECONDS: Final = 15 * 60.0
@@ -5977,7 +5978,7 @@ class ProxyLogging:
         request_data: Mapping[str, object],
         error: Exception,
         read_tap: "_ReadBytesTap[object]",
-        fail_request: Callable[[], Awaitable[object]],
+        fail_request: Callable[[], Awaitable[HTTPException | None]],
     ) -> bool:
         """Drop the success log of a /v1/messages byte stream that ends in an error ``post_call_failure_hook`` logs
         as a failure, parked or still to come at teardown, and bill the stream on the failure row instead: the
@@ -6008,12 +6009,8 @@ class ProxyLogging:
         except asyncio.CancelledError:
             if not logging_obj.claim_stream_failure_report():
                 raise
-            from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-
-            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
-                async_coroutine=ProxyLogging._finish_detached_failure_report(
-                    asyncio.ensure_future(ProxyLogging._fail_refused_stream_after_disconnect(billing, fail_request))
-                )
+            ProxyLogging._detach_failure_report(
+                asyncio.ensure_future(ProxyLogging._fail_refused_stream_after_disconnect(billing, fail_request))
             )
             raise
         return True
@@ -6043,10 +6040,15 @@ class ProxyLogging:
 
     @staticmethod
     async def _fail_refused_stream_after_disconnect(
-        billing: "asyncio.Future[None]", fail_request: Callable[[], Awaitable[object]]
-    ) -> None:
+        billing: "asyncio.Future[None]", fail_request: Callable[[], Awaitable[HTTPException | None]]
+    ) -> HTTPException | None:
         await asyncio.wait((billing,))
-        await fail_request()
+        billing_error: Final = None if billing.cancelled() else billing.exception()
+        if billing_error is not None:
+            verbose_proxy_logger.warning(
+                "Billing a refused /v1/messages stream failed: %s(%s)", type(billing_error).__name__, billing_error
+            )
+        return await fail_request()
 
     @staticmethod
     async def shield_refused_stream_failure_report(
@@ -6060,15 +6062,21 @@ class ProxyLogging:
         try:
             return await asyncio.shield(reported)
         except asyncio.CancelledError:
-            from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-
-            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
-                async_coroutine=ProxyLogging._finish_detached_failure_report(reported)
-            )
+            ProxyLogging._detach_failure_report(reported)
             raise
 
     @staticmethod
-    async def _finish_detached_failure_report(reported: "asyncio.Task[object]") -> None:
+    def _detach_failure_report(reported: "asyncio.Future[HTTPException | None]") -> None:
+        from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+        _DETACHED_FAILURE_REPORTS.add(reported)
+        reported.add_done_callback(_DETACHED_FAILURE_REPORTS.discard)
+        GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
+            async_coroutine=ProxyLogging._finish_detached_failure_report(reported)
+        )
+
+    @staticmethod
+    async def _finish_detached_failure_report(reported: "asyncio.Future[HTTPException | None]") -> None:
         await asyncio.wait((reported,))
         reported.result()
 
