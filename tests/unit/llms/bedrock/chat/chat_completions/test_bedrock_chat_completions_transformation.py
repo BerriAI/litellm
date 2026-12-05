@@ -946,8 +946,8 @@ def test_supported_params_leave_out_what_each_family_refuses(local_cost_map, mod
     ],
 )
 def test_sampling_params_follow_the_cost_map_row(
-    local_cost_map, fake_aws_env, model, row_supports_sampling, sampling_kept
-):
+    local_cost_map: None, fake_aws_env: None, model: str, row_supports_sampling: bool, sampling_kept: bool
+) -> None:
     row: Final = {
         "litellm_provider": "bedrock_converse",
         "mode": "chat",
@@ -1004,7 +1004,9 @@ def test_refused_params_are_dropped_or_refused_before_reaching_aws(local_cost_ma
         ("us.amazon.ergo-1.0", "low"),
     ],
 )
-def test_effort_levels_aws_takes_reach_it_on_chat_completions(local_cost_map, fake_aws_env, model_id, reasoning_effort):
+def test_effort_levels_aws_takes_reach_it_on_chat_completions(
+    local_cost_map: None, fake_aws_env: None, model_id: str, reasoning_effort: str
+) -> None:
     """AWS's native endpoint takes GPT 5.4's and 5.5's ``minimal`` and GPT 6 Sol's ``none`` (checked live on
     2026-12-05), so those levels are sent as is, even without drop_params."""
     requests, client = _recording_client(json=_chat_completion_json("ok", model_id))
@@ -1019,8 +1021,8 @@ def test_effort_levels_aws_takes_reach_it_on_chat_completions(local_cost_map, fa
 
 @pytest.mark.parametrize("row_takes_minimal_natively", [True, False])
 def test_chat_completions_minimal_follows_the_route_flag_on_the_row(
-    local_cost_map, fake_aws_env, row_takes_minimal_natively
-):
+    local_cost_map: None, fake_aws_env: None, row_takes_minimal_natively: bool
+) -> None:
     """A row that turns ``minimal`` off for Converse lets it through on the native route only when it sets
     ``supports_bedrock_chat_completions_minimal_reasoning_effort``, whatever the model is called."""
     model_id: Final = "us.example.reasoner-2"
@@ -1047,7 +1049,9 @@ def test_chat_completions_minimal_follows_the_route_flag_on_the_row(
     assert sent.get("reasoning_effort") == ("minimal" if row_takes_minimal_natively else None)
 
 
-def test_amazon_ergo_sends_its_fixed_sampling_values_on_chat_completions(local_cost_map, fake_aws_env):
+def test_amazon_ergo_sends_its_fixed_sampling_values_on_chat_completions(
+    local_cost_map: None, fake_aws_env: None
+) -> None:
     """AWS's native endpoint takes Ergo's ``temperature`` only at 1 and ``top_p`` only at 0.99, so those values go
     through while any other is refused before sending."""
     requests, client = _recording_client(json=_chat_completion_json("ok", "us.amazon.ergo-1.0"))
