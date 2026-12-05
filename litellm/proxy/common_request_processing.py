@@ -5844,9 +5844,10 @@ class ProxyBaseLLMRequestProcessing:
                     and user_api_key_dict is not None
                 ):
                     await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(user_api_key_dict)
+                stream_refused: Final = logging_obj is not None and logging_obj.stream_success_refused
                 if (
                     release_reservation_if_unbilled
-                    and not success_event_owns_slot_release
+                    and not (success_event_owns_slot_release or stream_refused)
                     and user_api_key_dict is not None
                 ):
                     await release_budget_reservation_on_cancel(user_api_key_dict.budget_reservation)
