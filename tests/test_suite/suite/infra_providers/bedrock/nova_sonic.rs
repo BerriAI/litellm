@@ -5,12 +5,16 @@
 //! from AWS; live acceptance is debt in the register). The session's usage is the delta of Nova's
 //! cumulative `usageEvent` totals, reported on `response.done`.
 
+use std::net::IpAddr;
 use std::num::NonZeroU32;
 
 use futures_util::SinkExt;
 use futures_util::future::BoxFuture;
-use litellm_infra_providers_aws::{BidiEvents, BidiTarget, BidiTransport};
+use litellm_infra_http::PolicyLookup;
+use litellm_infra_providers_aws::{BidiEvents, BidiTarget, BidiTransport, SdkBidiTransport};
+use litellm_ports::provider::AwsSessionKeys;
 use litellm_ports::session::{ClientFrameBytes, RealtimeProvider, SessionOpen, UpstreamEvent};
+use litellm_test_suite::http_fixture::StaticResolver;
 use tokio::sync::{mpsc, oneshot};
 
 use super::p5_aws_services::{Rejecting, organization};
@@ -24,6 +28,7 @@ struct Opened {
     endpoint: String,
     model: String,
     access_key_id: String,
+    lookup: PolicyLookup,
 }
 
 struct Scripted {
@@ -66,6 +71,7 @@ impl BidiTransport for Scripted {
             endpoint: target.endpoint.to_string(),
             model: target.model,
             access_key_id: target.keys.access_key_id,
+            lookup: target.lookup,
         });
         *self.input.lock().unwrap() = Some(input);
         let (script, released) = self.script.lock().unwrap().take().unwrap();
@@ -659,4 +665,93 @@ async fn nova_response_create_while_a_response_is_pending_is_refused_without_mor
     }
     assert!(scripted.sent().is_empty(), "nothing more went upstream");
     drop(release);
+}
+
+/// The stream's client resolves names under the deployment's URL policy: the gateway-wide policy
+/// for a gateway deployment (loopback allowed in these tests) and public addresses only for an
+/// organization's, whatever the gateway-wide policy allows.
+#[tokio::test]
+async fn nova_stream_resolves_under_the_deployment_url_policy() {
+    for (org, loopback_allowed) in [(false, true), (true, false)] {
+        let (scripted, release) = Scripted::new(Vec::new());
+        let mut target = Target::new(RUNTIME, SONIC, &[("region", "us-east-1")]);
+        if org {
+            organization(&mut target);
+        }
+        target.adapter = adapter().with_bidi(scripted.clone());
+        let view = target.view();
+        let credentials = sigv4();
+        let _session = target
+            .adapter
+            .connect(&view, &credentials, open(None))
+            .await
+            .unwrap();
+        let lookup = scripted.opened.lock().unwrap().take().unwrap().lookup;
+        assert_eq!(
+            lookup.resolve("127.0.0.1").await.is_ok(),
+            loopback_allowed,
+            "org {org}"
+        );
+        assert!(lookup.resolve("10.0.0.1").await.is_err(), "org {org}");
+        drop(release);
+    }
+}
+
+/// The SDK's HTTP client dials only addresses its policy lookup allows: an endpoint whose name
+/// resolves to an address the policy refuses fails before any connection, and the same name is
+/// dialed once the policy allows the address (the control that the client resolves through the
+/// lookup and nothing else: the name has no answer outside it).
+#[tokio::test]
+async fn sdk_stream_dials_only_addresses_the_url_policy_allows() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let host = "bedrock-runtime.us-east-1.amazonaws.com";
+    let loopback_ip: IpAddr = "127.0.0.1".parse().unwrap();
+    let resolver = StaticResolver::new(&[(host, &[loopback_ip])]);
+    let http = HttpClients::with_resolver(HttpConfig::default(), Arc::new(resolver)).unwrap();
+    let target = |policy: UrlPolicy| BidiTarget {
+        endpoint: Url::parse(&format!("https://{host}:{port}")).unwrap(),
+        region: "us-east-1".to_owned(),
+        model: SONIC.to_owned(),
+        keys: AwsSessionKeys {
+            access_key_id: ACCESS_KEY.to_owned(),
+            secret_access_key: SecretValue::new(SECRET_KEY),
+            session_token: None,
+            expires_at: None,
+        },
+        lookup: http.policy_lookup(policy),
+    };
+
+    let (_input_tx, input) = mpsc::channel(1);
+    let Err(error) = SdkBidiTransport
+        .open(target(UrlPolicy::public_only()), input)
+        .await
+    else {
+        panic!("a refused address is never dialed");
+    };
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Connection, false)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), listener.accept())
+            .await
+            .is_err(),
+        "nothing was dialed"
+    );
+
+    // The listener speaks no TLS: it accepts and hangs up, so the handshake and the open fail.
+    let dialed = tokio::spawn(async move { listener.accept().await.map(drop) });
+    let (_input_tx, input) = mpsc::channel(1);
+    let opened = tokio::time::timeout(
+        Duration::from_secs(10),
+        SdkBidiTransport.open(target(loopback()), input),
+    )
+    .await
+    .expect("the open ends once the listener hangs up");
+    assert!(opened.is_err(), "the listener is not Bedrock");
+    dialed
+        .await
+        .unwrap()
+        .expect("the allowed address was dialed");
 }

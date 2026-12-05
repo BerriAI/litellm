@@ -22,6 +22,7 @@ use futures_util::stream::{self, StreamExt};
 use futures_util::{Sink, sink};
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::policy::UnsupportedPolicy;
+use litellm_infra_http::UrlPolicy;
 use litellm_ports::clock::IdGen;
 use litellm_ports::provider::{
     DeploymentView, ResolvedCredentials, UpstreamError, upstream_model_of,
@@ -924,8 +925,21 @@ fn client_sink(
 }
 
 impl BedrockAdapter {
+    /// The URL policy of the deployment's stream, as for its other egress: the gateway-wide
+    /// policy, or public addresses only for an organization's deployment, whose host-name target
+    /// is refused where the gateway's egress is the proxy only (`HttpClients::org_egress`).
+    fn bidi_policy(&self, d: &DeploymentView<'_>) -> Option<UrlPolicy> {
+        if d.row.owner_org.is_none() {
+            return Some(self.deps.global_policy.clone());
+        }
+        self.deps.http.org_egress(d.base_url).ok()?;
+        Some(UrlPolicy::public_only())
+    }
+
     /// The checked target of a session: a Nova Sonic model, an endpoint the deployment may reach
-    /// and the gateway's own SigV4 keys. Nothing else signs a bidirectional stream.
+    /// and the gateway's own SigV4 keys. Nothing else signs a bidirectional stream. The endpoint
+    /// passes the deployment's URL policy here (an IP literal is never resolved, so this is its
+    /// only check) and every address its name resolves to passes it again at connect.
     async fn bidi_target(
         &self,
         d: &DeploymentView<'_>,
@@ -935,12 +949,13 @@ impl BedrockAdapter {
         if !serves(model) {
             return Err(refused(UpstreamErrorClass::BadRequest));
         }
-        let global_ok =
-            d.row.owner_org.is_some() || self.deps.global_policy.check_url(d.base_url).is_ok();
-        if !endpoint_allowed(d, Host::BedrockRuntime) || !global_ok {
+        let policy = self.bidi_policy(d).filter(|policy| {
+            endpoint_allowed(d, Host::BedrockRuntime) && policy.check_url(d.base_url).is_ok()
+        });
+        let Some(policy) = policy else {
             tracing::error!(deployment = %d.row.id, "bedrock_realtime_endpoint_refused");
             return Err(refused(UpstreamErrorClass::BadRequest));
-        }
+        };
         let ResolvedCredentials::AwsSigV4(signer) = c else {
             tracing::error!(deployment = %d.row.id, "bedrock_realtime_needs_sigv4_credentials");
             return Err(refused(UpstreamErrorClass::Auth));
@@ -958,6 +973,7 @@ impl BedrockAdapter {
             region,
             model: model.to_owned(),
             keys,
+            lookup: self.deps.http.policy_lookup(policy),
         })
     }
 

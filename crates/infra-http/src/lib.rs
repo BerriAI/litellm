@@ -31,6 +31,6 @@ pub use client::{
 pub use documents::HttpDocumentFetcher;
 pub use error::{HttpError, PolicyViolation};
 pub use policy::UrlPolicy;
-pub use resolver::{Lookup, NameResolver, SystemResolver};
+pub use resolver::{Lookup, NameResolver, PolicyLookup, ResolveError, SystemResolver};
 pub use txt::TxtResolver;
 pub use upload::{UploadBody, UploadSource};
