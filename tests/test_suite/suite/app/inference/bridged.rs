@@ -842,3 +842,81 @@ async fn responses_stream_through_a_messages_deployment_keeps_the_events_and_the
     })
     .await;
 }
+
+async fn completions(
+    rig: &Rig,
+    body: Value,
+) -> Result<CallResponse<CompletionsEndpoint>, AppError> {
+    rig.pipeline::<CompletionsEndpoint>()
+        .run(rig.inbound(body, &[]))
+        .await
+}
+
+#[tokio::test]
+async fn completions_stream_through_a_messages_deployment_is_chunked_and_settles_the_reported_usage()
+ {
+    bounded(async {
+        let rig = open_on("bridged_completions_messages", STUB_MESSAGES, PRICED_MODEL).await;
+        let usage = reported();
+        rig.stub_messages
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(messages_answer("hello", &usage));
+        let body = json!({"model": GROUP, "prompt": "hi", "max_tokens": 64, "stream": true});
+        let response = completions(&rig, body).await.unwrap();
+        let frames = all_frames(stream_of(response.body)).await;
+        let text: String = payloads(&frames)
+            .iter()
+            .filter_map(|chunk| chunk["choices"][0]["text"].as_str())
+            .collect();
+        assert_eq!(text, "hello", "{frames:?}");
+        assert!(
+            frames.iter().any(|frame| frame.contains("[DONE]")),
+            "{frames:?}"
+        );
+        let sent = only_sent(&rig.stub_messages.seen);
+        assert_eq!(sent["max_tokens"], 64, "{sent}");
+        assert_eq!(sent["messages"][0]["role"], "user", "{sent}");
+        settled_operations(&rig, 1).await;
+        assert_ledger_usage(&rig, &usage);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_array_prompt_through_a_responses_deployment_makes_one_call_per_prompt() {
+    bounded(async {
+        let rig = open_on(
+            "bridged_completions_responses",
+            STUB_RESPONSES,
+            PRICED_MODEL,
+        )
+        .await;
+        let body = json!({"model": GROUP, "prompt": ["a", "b"], "max_tokens": 64});
+        let response = completions(&rig, body).await.unwrap();
+        let body = complete_json(response.body);
+        assert_eq!(body["object"], "text_completion", "{body}");
+        let choices = body["choices"].as_array().cloned().unwrap_or_default();
+        let answered: Vec<(Value, Value)> = choices
+            .iter()
+            .map(|choice| (choice["index"].clone(), choice["text"].clone()))
+            .collect();
+        assert_eq!(
+            answered,
+            [(json!(0), json!("hello")), (json!(1), json!("hello"))],
+            "{body}"
+        );
+        let sent = rig.stub_responses.requests();
+        assert_eq!(sent.len(), 2, "one responses call per prompt");
+        assert_eq!(sent[0].max_output_tokens, Some(64));
+        assert_eq!(
+            written(&rig).len(),
+            3,
+            "the root that calls nothing and one operation per part settle"
+        );
+        rig.close().await;
+    })
+    .await;
+}
