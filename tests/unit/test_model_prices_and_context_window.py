@@ -62,6 +62,10 @@ def test_provider_model_info_resolves_in_its_published_mode(
         ("fireworks_ai/accounts/fireworks/models/rune", "decisions", ("/v1/systemone",)),
         ("gemini/gemini-4-live", "realtime", ("/v1/realtime",)),
         ("gemini/gemini-4-live-translate", "realtime", ("/v1/realtime",)),
+        ("cysuo/deepseek-v4.1-flash", "chat", ("/v1/chat/completions", "/v1/responses", "/v1/messages")),
+        ("cysuo/deepseek-v4.1-flash-1017", "chat", ("/v1/chat/completions", "/v1/responses", "/v1/messages")),
+        ("cysuo/ernie-5.1", "chat", ("/v1/chat/completions", "/v1/messages")),
+        ("cysuo/glm-5.1", "chat", ("/v1/chat/completions", "/v1/responses", "/v1/messages")),
     ),
 )
 def test_registry_models_resolve_on_their_published_endpoints(
@@ -84,6 +88,20 @@ def test_gemini_live_translate_bills_only_audio_tokens(local_model_cost_map: Non
     assert litellm.cost_per_token(model=model, usage_object=usage) == pytest.approx(
         (10 * row["input_cost_per_audio_token"], 12 * row["output_cost_per_audio_token"])
     )
+
+
+@pytest.mark.parametrize("model", ("cysuo/deepseek-v4.1-flash-1017", "cysuo/ernie-5.1"))
+def test_cysuo_estimates_cost_from_its_catalog_rates(local_model_cost_map: None, prices: CostMap, model: str) -> None:
+    input_tokens: Final = 19
+    output_tokens: Final = 11
+    input_rate: Final = prices[model]["input_cost_per_token"]
+    output_rate: Final = prices[model]["output_cost_per_token"]
+    assert isinstance(input_rate, (int, float))
+    assert isinstance(output_rate, (int, float))
+
+    costs: Final = litellm.cost_per_token(model=model, prompt_tokens=input_tokens, completion_tokens=output_tokens)
+
+    assert costs == pytest.approx((input_tokens * input_rate, output_tokens * output_rate))
 
 
 @pytest.mark.parametrize(
