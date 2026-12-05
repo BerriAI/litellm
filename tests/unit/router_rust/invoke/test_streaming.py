@@ -105,6 +105,7 @@ async def test_messages_text_deltas_reach_the_client_as_they_arrive_while_a_retr
         core.retire()
 
     assert b"".join(chunk for chunk, _ in relayed) == b"".join(frames)
+    assert relayed[0] == (frames[0], 1), relayed
     sent_when_delta_relayed: Final = {
         delta: next(sent for chunk, sent in relayed if delta in chunk) for delta in deltas
     }

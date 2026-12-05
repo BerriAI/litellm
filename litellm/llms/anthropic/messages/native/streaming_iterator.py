@@ -84,8 +84,8 @@ async def _next_relay_item(
     return _PUMP_EXITED
 
 
-def sse_event_name(line: bytes) -> bytes | None:
-    return line[len(b"event:") :].removeprefix(b" ") if line.startswith(b"event:") else None
+def sse_event_name(line: bytes | bytearray) -> bytes | None:
+    return bytes(line[len(b"event:") :].removeprefix(b" ")) if line.startswith(b"event:") else None
 
 
 def is_message_stop_chunk(chunk: object) -> bool:
