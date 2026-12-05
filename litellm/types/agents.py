@@ -305,6 +305,14 @@ class AgentCaller(LiteLLMBaseModel):
 # Request/Response models for CRUD endpoints
 
 
+class AgentDirectoryEntry(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    agent_id: str
+    agent_name: str
+    description: str
+
+
 class AgentKeySummary(LiteLLMBaseModel):
     token: str
     key_alias: str | None = None

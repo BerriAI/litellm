@@ -2484,6 +2484,7 @@ async def authorize(
                 session_user_id=await _session_cookie_user_id(request),
                 lookup_consent_teams=lookup_consent_teams,
                 lookup_hosted_redirect_origin=_connected_moyai_url,
+                scope=scope,
             )
         return aggregate_authorize(
             request=request,
@@ -2596,6 +2597,7 @@ async def token_endpoint(
             assertion=assertion,
             client_secret=client_secret,
             redeem_assertion=redeem_id_jag_assertion,
+            scope=scope,
         )
 
     lookup_name: Final = mcp_server_name or presented_client_id

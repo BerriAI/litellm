@@ -17,6 +17,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.hosted_grant import HostedGrant
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
@@ -165,7 +166,11 @@ class RouteChecks:
         """
         Raises Exception if Virtual Key is not allowed to call the route
         """
-        if route in LiteLLMRoutes.own_spend_log_routes.value and not RouteChecks.password_reset_required(valid_token):
+        if (
+            route in LiteLLMRoutes.own_spend_log_routes.value
+            and HostedGrant.from_credential(valid_token) is None
+            and not RouteChecks.password_reset_required(valid_token)
+        ):
             return True
         return RouteChecks.assert_key_allowed_routes_grant(route=route, valid_token=valid_token, request=request)
 
@@ -193,6 +198,11 @@ class RouteChecks:
         if not isinstance(valid_token.allowed_routes, list):
             return True
         if len(valid_token.allowed_routes) == 0:
+            return True
+
+        hosted: Final = HostedGrant.from_credential(valid_token)
+        if hosted is not None:
+            hosted.require_operation(RouteChecks.get_request_method(request), route)
             return True
 
         denied_auth_enforced_pass_through_route = False

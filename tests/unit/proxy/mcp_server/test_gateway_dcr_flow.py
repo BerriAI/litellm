@@ -29,7 +29,6 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     CONNECT_FLOW_COOKIE_PREFIX,
     GATEWAY_AUTH_CODE_PREFIX,
     GATEWAY_AUTH_CODE_TTL_SECONDS,
-    HOSTED_CLIENT_ROUTES,
     HOSTED_CREDENTIAL_TTL_SECONDS,
     JWT_BEARER_GRANT_TYPE,
     MANUAL_DELIVERY_AUTH_CODE_TTL_SECONDS,
@@ -2008,15 +2007,20 @@ def _token_request(key=MOYAI_KEY, **claims):
     return _request("/token", method="POST", headers=[(b"dpop", proof.encode())])
 
 
-async def _moyai_code(cache):
+async def _moyai_code(cache, scope=None, origin="https://moyai.example"):
     """A hosted Moyai client, its approved authorization code, and the rest of its token request."""
-    callback = "https://moyai.example/auth/litellm/callback"
+    callback = origin + "/auth/litellm/callback"
     client_id = (await _register([callback]))["client_id"]
     consent = await _native_authorize(
-        client_id, redirect_uri=callback, lookup_hosted_redirect_origin=_connected("https://moyai.example/")
+        client_id,
+        redirect_uri=callback,
+        lookup_hosted_redirect_origin=_connected(origin + "/"),
+        scope=scope,
     )
     assert consent.status_code == 200
-    assert "https://moyai.example" in consent.body.decode()
+    assert origin in consent.body.decode()
+    assert "Authorize Moyai access" in consent.body.decode()
+    assert ("MCP tools" in consent.body.decode()) == bool(scope)
     approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
     assert approved.status_code == 303
     assert approved.headers["location"].startswith(f"{callback}?code=")
@@ -2047,13 +2051,15 @@ async def test_a_store_that_cannot_record_a_proof_answers_unavailable_and_leaves
 
 
 @pytest.mark.asyncio
-async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credential_for_inference_routes():
+@pytest.mark.parametrize("scope", [None, "moyai.resources"])
+@pytest.mark.parametrize("origin", ["https://moyai.example", "http://127.0.0.1:4291"])
+async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credential_for_inference_routes(scope, origin):
     """The Moyai deployment an admin connected signs a user in through the same consent flow as
     ``lite login``. Its credential lives on Moyai's server, so it is minted for the inference routes
     only, for ten minutes, and bound to the key Moyai proves at the token endpoint. A refresh keeps the
     team, the limits and the key, and neither grant is answered without a proof from that key."""
     cache, minter = DualCache(), _Minter()
-    client_id, code, grant = await _moyai_code(cache)
+    client_id, code, grant = await _moyai_code(cache, scope, origin)
     grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
 
     unproven = await _redeem(code, client_id, request=_token_request(None), **grant)
@@ -2063,21 +2069,27 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
     payload = json.loads(redeemed.body)
     assert (payload["token_type"], payload["user_id"], payload["team_id"]) == ("DPoP", "u1", "team-b")
     assert payload["user_role"] == "proxy_admin"
+    assert payload.get("scope") == scope
 
     renewal = {**grant, "grant_type": "refresh_token", "refresh_token": payload["refresh_token"]}
     for stranger in (None, ec.generate_private_key(ec.SECP256R1())):
         refused = await _redeem(None, client_id, request=_token_request(stranger), **renewal)
         assert (refused.status_code, json.loads(refused.body)["error"]) == (400, "invalid_dpop_proof")
+    changed_scope = "unknown.scope" if scope else "moyai.resources"
+    changed = await _redeem(None, client_id, request=_token_request(), scope=changed_scope, **renewal)
+    assert (changed.status_code, json.loads(changed.body)["error"]) == (400, "invalid_scope")
     proven = _token_request()
-    refreshed = await _redeem(None, client_id, request=proven, **renewal)
+    refreshed = await _redeem(None, client_id, request=proven, scope=scope, **renewal)
     assert refreshed.status_code == 200
+    assert json.loads(refreshed.body).get("scope") == scope
     assert json.loads(refreshed.body)["token_type"] == "DPoP"
     replayed = await _redeem(
         None, client_id, request=proven, **{**renewal, "refresh_token": json.loads(refreshed.body)["refresh_token"]}
     )
     assert (replayed.status_code, json.loads(replayed.body)["error"]) == (400, "invalid_dpop_proof")
     assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
-    assert minter.allowed_routes == [HOSTED_CLIENT_ROUTES, HOSTED_CLIENT_ROUTES]
+    routes = (scope or "hosted_model_routes",)
+    assert minter.allowed_routes == [routes, routes]
     assert minter.server_held == [(HOSTED_CREDENTIAL_TTL_SECONDS, MOYAI_JKT)] * 2
 
 
@@ -2639,6 +2651,7 @@ def test_native_client_auth_contract_points_every_endpoint_at_this_proxy():
         "token_endpoint_auth_methods_supported": ["none"],
         "revocation_endpoint_auth_methods_supported": ["none"],
         "dpop_signing_alg_values_supported": ["ES256"],
+        "scopes_supported": ["moyai.resources"],
     }
 
 
@@ -4050,3 +4063,27 @@ async def test_the_register_endpoint_logs_a_rejected_registration(caplog: pytest
     assert _oauth_error_log_lines(caplog) == [
         f"MCP OAuth error response: 400 invalid_redirect_uri: {rejected['error_description']}"
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("callback", ["http://localhost:4291/callback", "https://moyai.example/another-app"])
+async def test_delegated_resource_scope_requires_the_configured_moyai_callback(callback):
+    client_id = (await _register([callback]))["client_id"]
+    result = await _native_authorize(
+        client_id,
+        redirect_uri=callback,
+        scope="moyai.resources",
+        lookup_hosted_redirect_origin=_connected("https://moyai.example"),
+    )
+    assert result.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["unrecognized", "moyai.resources unrecognized"])
+async def test_hosted_consent_refuses_unrecognized_scopes(scope):
+    callback = "https://moyai.example/auth/litellm/callback"
+    client_id = (await _register([callback]))["client_id"]
+    response = await _native_authorize(
+        client_id, redirect_uri=callback, scope=scope, lookup_hosted_redirect_origin=_connected("https://moyai.example")
+    )
+    assert (response.status_code, json.loads(response.body)["error"]) == (400, "invalid_scope")
