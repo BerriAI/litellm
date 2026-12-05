@@ -64,6 +64,9 @@ class UserTable:
         self.first_lookups.append(where)
         return next((r for r in self.rows if _matches(r, where)), None)
 
+    async def find_many(self, where: Mapping[str, object] | None = None) -> list[LiteLLM_UserTable]:
+        return [r for r in self.rows if _matches(r, where or {})]
+
     async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_UserTable | None:
         row: Final = await self.find_unique(where)
         if row is None:
