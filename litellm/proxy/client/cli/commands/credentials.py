@@ -15,8 +15,8 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items, 
 from litellm.models.credentials import UserConnectionPollResponse, UserConnectionPollStatus
 
 from ...credentials import CredentialsManagementClient
-from ...exceptions import UnauthorizedError
 from ._cli_context import cli_context_values
+from .auto_sign_in import SignInOnUnauthorizedGroup
 
 _SLOW_DOWN_STEP_SECONDS: Final = 5
 _CONNECT_FAILURES: Final[MappingProxyType[UserConnectionPollStatus, str]] = MappingProxyType(
@@ -49,7 +49,7 @@ def _print_json(data: object) -> None:
     rich.print_json(data=data)
 
 
-@click.group()
+@click.group(cls=SignInOnUnauthorizedGroup)
 def credentials():
     """Manage credentials for the LiteLLM proxy server"""
 
@@ -249,10 +249,6 @@ def connect(ctx: click.Context, credential_name: str) -> None:
     client: Final = CredentialsManagementClient(context["base_url"], context["api_key"])
     try:
         result: Final = connect_user_credential(client, credential_name, SYSTEM_CLOCK)
-    except UnauthorizedError as e:
-        if isinstance(e.orig_exception, requests.exceptions.HTTPError) and e.orig_exception.response is not None:
-            _report_http_error(e.orig_exception.response)
-        raise click.Abort()
     except requests.exceptions.HTTPError as e:
         _report_http_error(e.response)
         raise click.Abort()

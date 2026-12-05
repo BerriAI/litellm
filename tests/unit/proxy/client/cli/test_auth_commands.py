@@ -733,7 +733,9 @@ class TestWhoamiCommand:
 
             assert result.exit_code == 0
             assert "Not authenticated" in result.output
-            assert "Run 'lite login'" in result.output
+            assert "lite opens your browser to sign in and waits up to 5 minutes" in result.output
+            assert "run 'lite login --pkce'" in result.output
+            assert "or 'lite login' where no browser can open" in result.output
 
     @pytest.mark.parametrize(
         ("proxy_status", "expected_last_line_start"),
@@ -1393,7 +1395,7 @@ class TestKeychainBackedCommands:
         whoami_result = self.runner.invoke(whoami, obj=obj)
         print_result = self.runner.invoke(print_token, obj=obj)
 
-        assert whoami_result.output == "Not authenticated. Run 'lite login' to authenticate.\n"
+        assert whoami_result.output.startswith("Not authenticated. ")
         assert print_result.exit_code == 1
         assert print_result.output == "Not authenticated. Run 'lite login --pkce'.\n"
 
