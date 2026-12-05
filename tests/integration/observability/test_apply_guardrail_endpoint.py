@@ -311,3 +311,41 @@ async def apply_guardrail(inputs, request_data, input_type):
             },
             {"texts": [_METADATA_TEXT], "metadata": {}, "input_type": "request"},
         )
+
+
+def test_registered_python_class_loads_when_created_via_api(gateway: Gateway, tmp_path: Path) -> None:
+    config_path: Final = tmp_path / "config.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "model_list": [],
+                "general_settings": {"master_key": "os.environ/LITELLM_MASTER_KEY", "store_model_in_db": True},
+                "custom_guardrail_classes": ["order_mask.OrderMask"],
+            }
+        )
+    )
+    marker: Final = tmp_path / "imported"
+    (tmp_path / "order_mask.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).touch()\n"
+        "from litellm.integrations.custom_guardrail import CustomGuardrail\n"
+        "class OrderMask(CustomGuardrail):\n"
+        "    def __init__(self, mask_value, **kwargs):\n"
+        "        super().__init__(**kwargs)\n"
+        "        self.mask_value = mask_value\n"
+        "    async def apply_guardrail(self, inputs, **kwargs):\n"
+        "        return {**inputs, 'texts': [t.replace(self.mask_value, '[MASKED]') for t in inputs['texts']]}\n"
+    )
+    with owned_proxy(gateway, tmp_path, {}, config=config_path) as candidate, ExitStack() as cleanups:
+        assert not marker.exists()
+        name: Final = _create_guardrail(
+            candidate,
+            cleanups,
+            f"order-mask-{uuid.uuid4().hex}",
+            {"guardrail": "order_mask.OrderMask", "mode": "pre_call", "mask_value": "DEMO-123"},
+        )
+        response: Final = candidate.request(
+            "POST", "/guardrails/apply_guardrail", {"guardrail_name": name, "text": "Order DEMO-123 is ready"}
+        )
+        assert response.status_code == 200, response.text
+        assert _ApplyResponse.model_validate_json(response.content).response_text == "Order [MASKED] is ready"

@@ -20,7 +20,7 @@ from litellm._uuid import uuid
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, GUARDRAIL_ROTATION_ATTEMPTS
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, keyword_arguments, subscript
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, keyword_arguments, subscript
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_scan_only_tool_results_for_guardrail,
@@ -48,7 +48,7 @@ from litellm.proxy.guardrails.guardrail_hooks.presidio import (  # noqa: F401  #
 from litellm.proxy.guardrails.guardrail_hooks.tool_permission import (
     ToolPermissionGuardrail,
 )
-from litellm.proxy.types_utils.utils import get_instance_fn
+from litellm.proxy.types_utils.utils import get_instance_fn, load_local_module
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import GuardrailsRepository
@@ -842,6 +842,7 @@ class InMemoryGuardrailHandler:
     """
 
     def __init__(self):
+        self._mounted_classes: Mapping[str, str] = MappingProxyType({})
         self.IN_MEMORY_GUARDRAILS: dict[str, Guardrail] = {}
         """
         Guardrail id to Guardrail object mapping
@@ -860,6 +861,17 @@ class InMemoryGuardrailHandler:
         the DB on each polling tick; "config" entries are owned by proxy_config.yaml
         and never deleted by reconciliation.
         """
+
+    def register_mounted_classes(self, classes: tuple[str, ...], config_file_path: str) -> None:
+        for name in classes:
+            if "." not in name or not all(part.isidentifier() for part in name.split(".")):
+                raise ValueError(
+                    f"Invalid custom_guardrail_classes entry {name!r}, expected a dotted Python class name"
+                )
+        directory: Final = os.path.dirname(os.path.abspath(config_file_path)) if classes else ""
+        self._mounted_classes = MappingProxyType(
+            {name: os.path.join(directory, *name.split(".")[:-1]) + ".py" for name in classes}
+        )
 
     def _stable_guardrail_id(self, guardrail_name: str) -> str:
         seeds: Final = chain((guardrail_name,), (f"{guardrail_name}:{occurrence}" for occurrence in count(1)))
@@ -920,6 +932,7 @@ class InMemoryGuardrailHandler:
             raise ValueError("guardrail_type is required")
 
         created_callbacks: Final = self._create_callbacks(
+            source=source,
             guardrail=guardrail,
             guardrail_type=guardrail_type,
             litellm_params=litellm_params,
@@ -961,6 +974,7 @@ class InMemoryGuardrailHandler:
         litellm_params: LitellmParams,
         config_file_path: str | None,
         llm_router: Optional["Router"],
+        source: Literal["db", "config"],
     ) -> GuardrailCallbacks:
         initializer: Final[Callable[..., CustomGuardrail | Sequence[CustomGuardrail] | None] | None] = (
             guardrail_initializer_registry.get(guardrail_type)
@@ -973,6 +987,20 @@ class InMemoryGuardrailHandler:
                 return _as_callback_tuple(initializer(litellm_params, guardrail, llm_router))
             return _as_callback_tuple(initializer(litellm_params, guardrail))
         if isinstance(guardrail_type, str) and "." in guardrail_type:
+            if source == "db":
+                module_path: Final = self._mounted_classes.get(guardrail_type)
+                if module_path is None:
+                    raise ValueError(f"Register {guardrail_type!r} in config.yaml under custom_guardrail_classes")
+                module_name, _, attribute = guardrail_type.rpartition(".")
+                try:
+                    module: Final = load_local_module(module_name, module_path)
+                    cls: Final = attribute_or_none(module, attribute)
+                    if not isinstance(cls, type) or not issubclass(cls, CustomGuardrail):
+                        raise TypeError("Expected a CustomGuardrail subclass")
+                    callback: Final = self._instantiate_custom_guardrail(guardrail, cls, litellm_params)
+                except Exception as exc:
+                    raise ValueError(f"Unable to initialize registered guardrail class {guardrail_type!r}") from exc
+                return _as_callback_tuple(callback)
             return _as_callback_tuple(
                 self.initialize_custom_guardrail(
                     guardrail=guardrail,
@@ -1042,10 +1070,16 @@ class InMemoryGuardrailHandler:
         if path_error is not None:
             raise path_error
 
+        return self._instantiate_custom_guardrail(guardrail, _guardrail_class, litellm_params)
+
+    @staticmethod
+    def _instantiate_custom_guardrail(
+        guardrail: Guardrail, guardrail_class: Callable[..., CustomGuardrail], litellm_params: LitellmParams
+    ) -> CustomGuardrail:
         mode: Final = litellm_params.mode
         if mode is None:
             raise ValueError(
-                f"mode is required for guardrail {guardrail_type} please set mode to one of the following: {', '.join(GuardrailEventHooks)}"
+                f"mode is required for guardrail {litellm_params.guardrail} please set mode to one of the following: {', '.join(GuardrailEventHooks)}"
             )
 
         default_on: Final = litellm_params.default_on
@@ -1059,7 +1093,7 @@ class InMemoryGuardrailHandler:
             {key: value for key, value in extra_params_items if key not in excluded_extra_param_keys}
         )
 
-        _guardrail_callback: Final = _guardrail_class(
+        _guardrail_callback: Final = guardrail_class(
             guardrail_name=guardrail["guardrail_name"],
             event_hook=mode,
             default_on=default_on,

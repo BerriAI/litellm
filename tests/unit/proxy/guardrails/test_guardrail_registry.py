@@ -1,7 +1,8 @@
 import json
 from collections.abc import Iterable, Iterator
+from pathlib import Path
 from typing import ClassVar, Final
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import ValidationError
@@ -2161,3 +2162,38 @@ class TestToolDescriptionScanNeedsARequestScan:
         finally:
             for cb_list, snapshot in zip(lists, snapshots):
                 cb_list[:] = snapshot
+
+
+@pytest.mark.parametrize(
+    ("registered", "requested", "error"),
+    [
+        (("mounted.Safe",), "mounted.Other", "Register"),
+        (("mounted.Other",), "mounted.Other", "Unable to initialize"),
+        (("missing.Safe",), "missing.Safe", "Unable to initialize"),
+    ],
+)
+def test_db_guardrail_rejects_unregistered_or_unloadable_class(
+    tmp_path: Path, registered: tuple[str, ...], requested: str, error: str
+) -> None:
+    handler: Final = InMemoryGuardrailHandler()
+    marker: Final = tmp_path / "constructed"
+    (tmp_path / "mounted.py").write_text(
+        "from pathlib import Path\n"
+        "class Other:\n"
+        "    def __init__(self, **kwargs):\n"
+        f"        Path({str(marker)!r}).touch()\n"
+    )
+    handler.register_mounted_classes(registered, str(tmp_path / "config.yaml"))
+    guardrail: Final = Guardrail(
+        guardrail_name="order-mask",
+        litellm_params=LitellmParams(guardrail=requested, mode=GuardrailEventHooks.pre_call),
+    )
+    with pytest.raises(ValueError, match=error):
+        handler.initialize_guardrail(guardrail, source="db")
+    assert not marker.exists()
+
+
+def test_mounted_class_registration_accepts_only_dotted_python_names(tmp_path: Path) -> None:
+    handler: Final = InMemoryGuardrailHandler()
+    with pytest.raises(ValueError, match="dotted Python class name"):
+        handler.register_mounted_classes(("mounted/handlers.Mask",), str(tmp_path / "config.yaml"))
