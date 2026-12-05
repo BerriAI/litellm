@@ -1,7 +1,12 @@
 import time
+from collections.abc import Collection
 from typing import Final
 
 from litellm.constants import DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND
+
+
+def is_priced_by_replicate_run_time(model: str, replicate_models: Collection[str], cost_map: Collection[str]) -> bool:
+    return (model in replicate_models or "replicate" in model) and model not in cost_map
 
 
 def get_replicate_completion_pricing(completion_response: dict, total_time: float = 0.0):

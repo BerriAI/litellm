@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import accumulate, islice
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Generic, TypeVar
 
 from pydantic import BaseModel
 
@@ -103,14 +103,20 @@ def model_name_candidates(
     )
 
 
+_Counted = TypeVar("_Counted")
+
+
 @dataclass(frozen=True, slots=True)
 class Candidate:
     model: str
     custom_llm_provider: str | None
     region_name: str | None
+    name: str
+    listed_pricing_provider: str | None = None
+    from_ai21_catalog: bool = False
 
 
-def _response_carries_hidden_params(completion_response: object) -> bool:
+def response_carries_usage(completion_response: object) -> bool:
     return completion_response is not None and (
         isinstance(completion_response, (BaseModel, dict))
         or (isinstance(completion_response, HttpxBinaryResponseContent) and completion_response.usage is not None)
@@ -119,46 +125,71 @@ def _response_carries_hidden_params(completion_response: object) -> bool:
 
 def resolved_candidate(model: str, custom_llm_provider: str | None, region_name: str | None) -> Candidate:
     if custom_llm_provider is not None:
-        return Candidate(model, custom_llm_provider, region_name)
+        return Candidate(model, custom_llm_provider, region_name, model)
     try:
         stripped_model, inferred_provider, _, _ = litellm.get_llm_provider(model=model)
     except Exception as e:
         verbose_logger.debug("completion_cost() - Error inferring custom_llm_provider - %s", e)
-        return Candidate(model, None, region_name)
-    return Candidate(stripped_model, inferred_provider, region_name)
+        return Candidate(model, None, region_name, model)
+    return Candidate(stripped_model, inferred_provider, region_name, model)
 
 
 @dataclass(frozen=True, slots=True)
-class _Attempt:
+class _Attempt(Generic[_Counted]):
     name: str | None
-    candidate: Candidate | None
     provider: str | None
+    counted_candidate: tuple[Candidate, _Counted] | None
 
 
 def _price_from(
-    names: tuple[str | None, ...],
+    names: tuple[tuple[str | None, str | None], ...],
     tried_before_ai21: int,
     carried_provider: str | None,
     region_name: str | None,
     provider_for: Callable[[str | None], str | None],
     completion_response: object,
     litellm_logging_obj: LitellmLoggingObject | None,
-    price: Callable[[Candidate], float],
+    count: Callable[[str], _Counted],
+    price: Callable[[Candidate, _Counted], float],
 ) -> float:
-    def next_attempt(previous: _Attempt, name: str | None) -> _Attempt:
-        custom_llm_provider: Final = provider_for(previous.provider)
-        candidate: Final = None if name is None else resolved_candidate(name, custom_llm_provider, region_name)
-        return _Attempt(name, candidate, custom_llm_provider if candidate is None else candidate.custom_llm_provider)
+    def is_last_attempt(index: int, provider: str | None) -> bool:
+        return index == len(names) - 1 or (index == tried_before_ai21 - 1 and provider != "ai21_chat")
 
-    attempts: Final = islice(accumulate(names, next_attempt, initial=_Attempt(None, None, carried_provider)), 1, None)
+    def next_attempt(
+        previous: _Attempt[_Counted], listed: tuple[int, tuple[str | None, str | None]]
+    ) -> _Attempt[_Counted]:
+        index, (name, listed_pricing_provider) = listed
+        custom_llm_provider: Final = provider_for(previous.provider)
+        if name is None:
+            return _Attempt(name, custom_llm_provider, None)
+        try:
+            counted: Final = count(name)
+        except Exception as e:
+            verbose_logger.debug("completion_cost() - Error calculating cost for model=%s - %s", name, e)
+            if is_last_attempt(index, custom_llm_provider):
+                raise
+            return _Attempt(name, custom_llm_provider, None)
+        candidate: Final = replace(
+            resolved_candidate(name, custom_llm_provider, region_name),
+            listed_pricing_provider=listed_pricing_provider,
+            from_ai21_catalog=index >= tried_before_ai21,
+        )
+        return _Attempt(name, candidate.custom_llm_provider, (candidate, counted))
+
+    attempts: Final = islice(
+        accumulate(enumerate(names), next_attempt, initial=_Attempt(None, carried_provider, None)),
+        1,
+        None,
+    )
     for index, attempt in enumerate(attempts):
         try:
-            if attempt.candidate is None:
+            if attempt.name is None:
                 raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
-            return price(attempt.candidate)
+            if attempt.counted_candidate is not None:
+                return price(*attempt.counted_candidate)
         except Exception as e:
             verbose_logger.debug("completion_cost() - Error calculating cost for model=%s - %s", attempt.name, e)
-            if index == len(names) - 1 or (index == tried_before_ai21 - 1 and attempt.provider != "ai21_chat"):
+            if is_last_attempt(index, attempt.provider):
                 raise
     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
 
@@ -173,15 +204,39 @@ def price_first_candidate(
     litellm_logging_obj: LitellmLoggingObject | None,
     price: Callable[[Candidate], float],
 ) -> float:
-    """Price the first candidate model name that `price` does not raise for.
+    return price_first_counted_candidate(
+        candidates,
+        completion_response=completion_response,
+        custom_llm_provider=custom_llm_provider,
+        pricing_provider=pricing_provider,
+        region_name=region_name,
+        litellm_logging_obj=litellm_logging_obj,
+        count=lambda _name: None,
+        price=lambda candidate, _counted: price(candidate),
+    )
+
+
+def price_first_counted_candidate(
+    candidates: ModelNameCandidates,
+    *,
+    completion_response: object,
+    custom_llm_provider: str | None,
+    pricing_provider: str | None,
+    region_name: str | None,
+    litellm_logging_obj: LitellmLoggingObject | None,
+    count: Callable[[str], _Counted],
+    price: Callable[[Candidate, _Counted], float],
+) -> float:
+    """Price the first candidate model name that neither `count` nor `price` raises for.
+
+    `count` reads a candidate's raw name before its provider is inferred, so a name it raises for leaves the
+    carried provider as it was.
 
     The provider and region the response carries in its hidden params win over the caller's. A provider inferred
     from one candidate's name is kept for the candidates after it unless the hidden params name one.
     """
     hidden_params: Final[object] = (
-        getattr(completion_response, "_hidden_params", None)
-        if _response_carries_hidden_params(completion_response)
-        else None
+        getattr(completion_response, "_hidden_params", None) if response_carries_usage(completion_response) else None
     )
     hidden: Final = (
         None
@@ -199,13 +254,8 @@ def price_first_candidate(
         return hidden_provider if hidden_provider is None or isinstance(hidden_provider, str) else carried
 
     names: Final = (
-        *(name for name, _ in candidates.names),
-        *(
-            name
-            for name, _ in ai21_catalog_candidates(
-                candidates.names, candidates.request_pricing_provider, completion_response
-            )
-        ),
+        *candidates.names,
+        *ai21_catalog_candidates(candidates.names, candidates.request_pricing_provider, completion_response),
     )
     return _price_from(
         names,
@@ -215,5 +265,6 @@ def price_first_candidate(
         provider_for,
         completion_response,
         litellm_logging_obj,
+        count,
         price,
     )
