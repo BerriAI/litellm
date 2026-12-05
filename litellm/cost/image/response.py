@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
+from pydantic import BaseModel
+
 from litellm.cost.image.calculator import (
     ImageGenerationCostCalculator,
     ImageGenerationCostRequest,
@@ -116,7 +118,9 @@ def image_cost(request: CostRequest, response: ImageResponse) -> float:
         optional_params=request.optional_params,
         litellm_logging_obj=request.litellm_logging_obj,
     )
-    with_known_usage_object(response, response.usage)
+    usage: Final[object] = response.usage
+    if isinstance(usage, BaseModel):
+        with_known_usage_object(response, usage)
     return price_first_candidate(
         candidates,
         completion_response=response,

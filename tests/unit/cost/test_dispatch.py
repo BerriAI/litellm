@@ -15382,3 +15382,17 @@ def test_xai_image_edit_bills_the_flat_price_while_generation_bills_the_resoluti
     )
 
     assert cost == pytest.approx(prices[expected_price_key])
+
+
+def test_image_call_prices_a_response_whose_usage_was_set_to_a_plain_dict(_per_image_priced_model: str) -> None:
+    response: Final = _image_response(images=2)
+    setattr(response, "usage", {"input_tokens": 5, "output_tokens": 7, "total_tokens": 12})
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model=_per_image_priced_model,
+        custom_llm_provider="openai",
+        call_type="image_generation",
+    )
+
+    assert cost == pytest.approx(2 * _PER_IMAGE_PRICE)
