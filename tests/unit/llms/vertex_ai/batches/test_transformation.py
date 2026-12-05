@@ -170,90 +170,40 @@ _MISSING_FILE: Final = "Failed to read gs://bucket/in-2.jsonl: object not found"
 
 
 @pytest.mark.parametrize(
-    "response,expected_status,expected_errors",
+    "error,expected_errors",
     [
-        pytest.param(
-            {
-                "name": "x/y/1",
-                "state": "JOB_STATE_FAILED",
-                "createTime": _CREATE_TIME,
-                "error": {"code": 3, "message": _IMPORT_FAILURE},
-            },
-            "failed",
-            (("3", _IMPORT_FAILURE),),
-            id="failed-job-error",
-        ),
-        pytest.param(
-            {
-                "name": "x/y/2",
-                "state": "JOB_STATE_FAILED",
-                "createTime": _CREATE_TIME,
-                "error": {"code": 3, "message": _IMPORT_FAILURE},
-                "partialFailures": [{"code": 5, "message": _MISSING_FILE}],
-            },
-            "failed",
-            (("3", _IMPORT_FAILURE), ("5", _MISSING_FILE)),
-            id="job-error-then-partial-failures",
-        ),
-        pytest.param(
-            {
-                "name": "x/y/3",
-                "state": "JOB_STATE_PARTIALLY_SUCCEEDED",
-                "createTime": _CREATE_TIME,
-                "partialFailures": [{"code": 5, "message": _MISSING_FILE}],
-            },
-            "completed",
-            (("5", _MISSING_FILE),),
-            id="partially-succeeded-partial-failures",
-        ),
-        pytest.param(
-            {
-                "name": "x/y/6",
-                "state": "JOB_STATE_PARTIALLY_SUCCEEDED",
-                "createTime": _CREATE_TIME,
-                "partialFailures": [{}, {"code": 5, "message": _MISSING_FILE}],
-            },
-            "completed",
-            (("5", _MISSING_FILE),),
-            id="empty-partial-failure-skipped",
-        ),
-        pytest.param(
-            {
-                "name": "x/y/4",
-                "state": "JOB_STATE_CANCELLED",
-                "createTime": _CREATE_TIME,
-                "error": {"message": "Job was cancelled."},
-            },
-            "cancelled",
-            ((None, "Job was cancelled."),),
-            id="error-without-code",
-        ),
+        pytest.param({"code": 3, "message": _IMPORT_FAILURE}, (("3", _IMPORT_FAILURE),), id="failed-job-error"),
+        pytest.param({"message": _IMPORT_FAILURE}, ((None, _IMPORT_FAILURE),), id="error-without-code"),
     ],
 )
-def test_transform_vertex_response_surfaces_vertex_errors(
-    response: VertexBatchPredictionResponse,
-    expected_status: str,
-    expected_errors: tuple[tuple[str | None, str | None], ...],
+def test_transform_vertex_response_surfaces_failed_job_error(
+    error: Mapping[str, object], expected_errors: tuple[tuple[str | None, str | None], ...]
 ) -> None:
+    response: Final = {"name": "x/y/1", "state": "JOB_STATE_FAILED", "createTime": _CREATE_TIME, "error": error}
+
     batch: Final = T.transform_vertex_ai_batch_response_to_openai_batch_response(response)
 
-    assert batch.status == expected_status
+    assert batch.status == "failed"
     assert batch.errors is not None
     assert batch.errors.object == "list"
-    assert tuple((error.code, error.message) for error in batch.errors.data or ()) == expected_errors
+    assert tuple((e.code, e.message) for e in batch.errors.data or ()) == expected_errors
 
 
 @pytest.mark.parametrize(
-    "vertex_errors",
+    "state,vertex_error",
     [
-        pytest.param({}, id="no-error-fields"),
-        pytest.param({"error": {}}, id="empty-error"),
-        pytest.param({"partialFailures": []}, id="no-partial-failures"),
-        pytest.param({"error": {}, "partialFailures": [{}]}, id="only-empty-statuses"),
+        pytest.param("JOB_STATE_FAILED", None, id="failed-without-error"),
+        pytest.param("JOB_STATE_FAILED", {}, id="failed-with-empty-error"),
+        pytest.param("JOB_STATE_CANCELLED", {"code": 1, "message": "CANCELED"}, id="cancelled"),
+        pytest.param("JOB_STATE_PARTIALLY_SUCCEEDED", {"code": 5, "message": _MISSING_FILE}, id="partially-succeeded"),
+        pytest.param("JOB_STATE_EXPIRED", {"code": 4, "message": "Job expired."}, id="expired"),
     ],
 )
-def test_transform_vertex_response_errors_none_without_vertex_error(vertex_errors: Mapping[str, object]) -> None:
-    response: Final = {"name": "x/y/5", "state": "JOB_STATE_SUCCEEDED", "createTime": _CREATE_TIME, **vertex_errors}
+def test_transform_vertex_response_errors_none_unless_failed_with_error(
+    state: str, vertex_error: Mapping[str, object] | None
+) -> None:
+    error_field: Final = {} if vertex_error is None else {"error": vertex_error}
+    response: Final = {"name": "x/y/5", "state": state, "createTime": _CREATE_TIME, **error_field}
 
     assert T.transform_vertex_ai_batch_response_to_openai_batch_response(response).errors is None
 

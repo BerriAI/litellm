@@ -782,7 +782,6 @@ class VertexBatchPredictionResponse(TypedDict, total=False):
     updateTime: str
     modelVersionId: str
     error: ReadOnly[VertexRpcStatus]
-    partialFailures: ReadOnly[Sequence[VertexRpcStatus]]
 
 
 class VertexVideoImage(TypedDict, total=False):

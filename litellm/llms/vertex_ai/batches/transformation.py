@@ -267,12 +267,10 @@ class VertexAIBatchTransformation:
 
     @classmethod
     def _get_errors_from_vertex_ai_batch_response(cls, response: VertexBatchPredictionResponse) -> Errors | None:
-        statuses: Final = tuple(
-            status for status in (response.get("error"), *(response.get("partialFailures") or ())) if status
-        )
-        if not statuses:
+        error: Final = response.get("error")
+        if not error or cls._get_batch_job_status_from_vertex_ai_batch_response(response) != "failed":
             return None
-        return Errors(object="list", data=[_batch_error_from_vertex_status(status) for status in statuses])
+        return Errors(object="list", data=[_batch_error_from_vertex_status(error)])
 
     @classmethod
     def transform_vertex_ai_batch_list_response_to_openai_list_response(
