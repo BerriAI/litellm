@@ -198,11 +198,16 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
 
         provider: Final = self.get_bedrock_invoke_provider(model)
 
-        prompt, chat_history = self.convert_messages_to_prompt(
-            model=prompt_model,
-            messages=messages,
-            provider=provider,
-            custom_prompt_dict=custom_prompt_dict,
+        has_custom_prompt: Final = prompt_model in custom_prompt_dict
+        prompt, chat_history = (
+            ("", None)
+            if provider == "mistral" and litellm.AmazonMistralConfig.sends_messages(model, messages, has_custom_prompt)
+            else self.convert_messages_to_prompt(
+                model=prompt_model,
+                messages=messages,
+                provider=provider,
+                custom_prompt_dict=custom_prompt_dict,
+            )
         )
         inference_params: Final = {
             k: v
@@ -257,7 +262,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
                 model=model,
                 messages=messages,
                 prompt=prompt,
-                has_custom_prompt=prompt_model in custom_prompt_dict,
+                has_custom_prompt=has_custom_prompt,
             )
             request_data = {**mistral_input, **inference_params}
         elif provider == "amazon":  # amazon titan
