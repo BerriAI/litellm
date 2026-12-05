@@ -36,7 +36,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from collections.abc import Callable, Mapping
 from typing import Any, Dict, Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -49,7 +49,10 @@ from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFil
 import litellm
 import litellm.proxy.batches_endpoints.endpoints as endpoints
 import litellm.proxy.proxy_server as proxy_server
-from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
+from litellm.constants import (
+    BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY,
+    UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
+)
 from litellm.proxy.spend_tracking.spend_tracking_utils import BATCH_COST_REQUEST_ID_SUFFIX
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -87,6 +90,12 @@ CREDS: Dict[str, Dict[str, str]] = {
         "api_key": "sk-vllm",
         "api_base": "http://vllm.test/v1",
         "model": "hosted_vllm/qwen",
+    },
+    "bedrock-batch": {
+        "custom_llm_provider": "bedrock",
+        "model": "bedrock/us.amazon.nova-lite-v1:0",
+        "s3_bucket_name": "model-bucket",
+        "s3_output_bucket_name": "model-bucket",
     },
 }
 
@@ -3311,18 +3320,41 @@ async def test_retrieve__unmanaged_batch_defers_cost_only_to_a_poller_that_bills
     assert metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is left_to_the_poller
 
 
+_WHERE_OPERATORS: Final[Mapping[str, Callable[[object, object], bool]]] = MappingProxyType(
+    {
+        "in": lambda value, operand: value in operand,
+        "not": lambda value, operand: value != operand,
+        "gt": lambda value, operand: value > operand,
+    }
+)
+
+
+def _field_matches(value: object, condition: object) -> bool:
+    if isinstance(condition, Mapping):
+        return all(_WHERE_OPERATORS[operator](value, operand) for operator, operand in condition.items())
+    return value == condition
+
+
 @dataclass(frozen=True, slots=True)
 class _RowsTable:
     rows: tuple[SimpleNamespace, ...]
 
-    def _first_match(self, where: Mapping[str, object]) -> SimpleNamespace | None:
-        return next((row for row in self.rows if all(getattr(row, k) == v for k, v in where.items())), None)
+    def _matches(self, where: Mapping[str, object]) -> tuple[SimpleNamespace, ...]:
+        return tuple(row for row in self.rows if all(_field_matches(getattr(row, k), v) for k, v in where.items()))
 
     async def find_first(self, *, where: Mapping[str, object]) -> SimpleNamespace | None:
-        return self._first_match(where)
+        return next(iter(self._matches(where)), None)
 
-    async def find_unique(self, *, where: Mapping[str, object]) -> SimpleNamespace | None:
-        return self._first_match(where)
+    async def count(self, *, where: Mapping[str, object]) -> int:
+        return len(self._matches(where))
+
+
+class _UnreadableTable:
+    async def find_first(self, *, where: Mapping[str, object]) -> object:
+        raise RuntimeError("database unavailable")
+
+    async def count(self, *, where: Mapping[str, object]) -> int:
+        raise RuntimeError("database unavailable")
 
 
 def _batch_accounting_db(
@@ -3331,6 +3363,13 @@ def _batch_accounting_db(
     prisma_client: Final = MagicMock()
     prisma_client.db.litellm_managedobjecttable = _RowsTable(managed_batches)
     prisma_client.db.litellm_spendlogs = _RowsTable(spend_rows)
+    return prisma_client
+
+
+def _unreadable_batch_accounting_db() -> MagicMock:
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_managedobjecttable = _UnreadableTable()
+    prisma_client.db.litellm_spendlogs = _UnreadableTable()
     return prisma_client
 
 
@@ -3343,32 +3382,23 @@ def _batch_cost_row(
 
 
 _BEDROCK_JOB_ARN: Final = "arn:aws:bedrock:us-west-2:123456789012:model-invocation-job/k8o4a2zxq9tb"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("unified_object_id", "billed_under_its_litellm_id"),
-    ((_unified_batch_id("bedrock-claude", _BEDROCK_JOB_ARN), True), (_BEDROCK_JOB_ARN, None)),
-    ids=("created_through_the_proxy", "created_outside_the_proxy"),
+_BEDROCK_JOB_MODEL_ENCODED_ID: Final = encode_file_id_with_model(_BEDROCK_JOB_ARN, "bedrock-batch", id_type="batch")
+_BEDROCK_JOB_UNIFIED_ID: Final = _unified_batch_id("bedrock-batch", _BEDROCK_JOB_ARN)
+_BEDROCK_BATCH_DEPLOYMENTS: Final = (
+    {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+    {
+        "model_name": "bedrock-batch",
+        "litellm_params": {"model": "us.amazon.nova-lite-v1:0", "custom_llm_provider": "bedrock"},
+    },
 )
-async def test_retrieve__raw_id_read_of_a_proxy_created_batch_leaves_its_cost_to_its_litellm_id(
-    retrieve_harness: RetrieveHarness, unified_object_id: str, billed_under_its_litellm_id: bool | None
-):
-    retrieve_harness.litellm_aretrieve.return_value = make_batch(
-        id=_BEDROCK_JOB_ARN, status="completed", output_file_id="s3://bucket/out"
-    )
-    stored_batch: Final = SimpleNamespace(
-        unified_object_id=unified_object_id, model_object_id=_BEDROCK_JOB_ARN, file_purpose="batch"
-    )
-    with (
-        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
-        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
-        patch.object(proxy_server, "prisma_client", _batch_accounting_db(managed_batches=(stored_batch,))),
-    ):
-        await call_retrieve(retrieve_harness, _BEDROCK_JOB_ARN, provider="bedrock")
 
-    metadata: Final = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
-    assert metadata.get("batch_ignore_default_logging") is billed_under_its_litellm_id
+
+def _managed_bedrock_job(unified_object_id: str = _BEDROCK_JOB_UNIFIED_ID) -> SimpleNamespace:
+    return SimpleNamespace(unified_object_id=unified_object_id, model_object_id=_BEDROCK_JOB_ARN, file_purpose="batch")
+
+
+def _batch_read_accounting(metadata: Mapping[str, object]) -> tuple[object, object]:
+    return metadata.get(BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY), metadata.get("batch_ignore_default_logging")
 
 
 def _provider_call_metadata(harness: RetrieveHarness) -> Mapping[str, object]:
@@ -3381,31 +3411,83 @@ def _router_call_metadata(harness: RetrieveHarness) -> Mapping[str, object]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("batch_id", "provider", "forwarded_metadata"),
+    ("managed_batch", "poller_active", "accounting"),
     (
-        (_BEDROCK_JOB_ARN, "bedrock", _provider_call_metadata),
-        (AZURE_BATCH_ID, None, _provider_call_metadata),
-        (_unified_batch_id(), None, _router_call_metadata),
+        (_managed_bedrock_job(), True, (True, None)),
+        (_managed_bedrock_job(), False, (None, None)),
+        (_managed_bedrock_job(unified_object_id=_BEDROCK_JOB_ARN), True, (None, None)),
     ),
-    ids=("raw_id", "model_encoded_id", "unified_id"),
+    ids=("proxy_created_while_the_poller_bills_it", "proxy_created_without_a_poller", "created_outside_the_proxy"),
+)
+async def test_retrieve__raw_id_read_of_a_proxy_created_batch_is_free_only_while_the_poller_bills_it(
+    retrieve_harness: RetrieveHarness,
+    managed_batch: SimpleNamespace,
+    poller_active: bool,
+    accounting: tuple[object, object],
+):
+    retrieve_harness.litellm_aretrieve.return_value = make_batch(
+        id=_BEDROCK_JOB_ARN, status="completed", output_file_id="s3://bucket/out"
+    )
+    with (
+        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=poller_active)),
+        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(proxy_server, "prisma_client", _batch_accounting_db(managed_batches=(managed_batch,))),
+    ):
+        await call_retrieve(retrieve_harness, _BEDROCK_JOB_ARN, provider="bedrock")
+
+    assert _batch_read_accounting(_provider_call_metadata(retrieve_harness)) == accounting
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("charged_id", "read_id", "provider", "managed_batches", "forwarded_metadata"),
+    (
+        (_BEDROCK_JOB_ARN, _BEDROCK_JOB_ARN, "bedrock", (), _provider_call_metadata),
+        (_BEDROCK_JOB_MODEL_ENCODED_ID, _BEDROCK_JOB_MODEL_ENCODED_ID, None, (), _provider_call_metadata),
+        (_BEDROCK_JOB_UNIFIED_ID, _BEDROCK_JOB_UNIFIED_ID, None, (), _router_call_metadata),
+        (_BEDROCK_JOB_MODEL_ENCODED_ID, _BEDROCK_JOB_ARN, "bedrock", (), _provider_call_metadata),
+        (_BEDROCK_JOB_MODEL_ENCODED_ID, _BEDROCK_JOB_ARN, None, (), _provider_call_metadata),
+        (_BEDROCK_JOB_ARN, _BEDROCK_JOB_MODEL_ENCODED_ID, None, (), _provider_call_metadata),
+        (_BEDROCK_JOB_ARN, _BEDROCK_JOB_UNIFIED_ID, None, (_managed_bedrock_job(),), _router_call_metadata),
+        (_BEDROCK_JOB_UNIFIED_ID, _BEDROCK_JOB_ARN, "bedrock", (_managed_bedrock_job(),), _provider_call_metadata),
+    ),
+    ids=(
+        "raw_id",
+        "model_encoded_id",
+        "unified_id",
+        "model_encoded_then_raw",
+        "model_encoded_then_raw_without_a_provider",
+        "raw_then_model_encoded",
+        "raw_then_unified",
+        "unified_then_raw",
+    ),
 )
 @pytest.mark.parametrize(("spend", "already_charged"), ((0.42, True), (0.0, None)), ids=("charged", "zero_dollar"))
-async def test_retrieve__a_batch_its_cost_row_already_charged_is_not_priced_or_reported_again(
+async def test_retrieve__a_batch_charged_under_any_of_its_ids_is_logged_at_no_cost(
     retrieve_harness: RetrieveHarness,
-    batch_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    charged_id: str,
+    read_id: str,
     provider: str | None,
+    managed_batches: tuple[SimpleNamespace, ...],
     forwarded_metadata: Callable[[RetrieveHarness], Mapping[str, object]],
     spend: float,
     already_charged: bool | None,
 ):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-fallback")
+    retrieve_harness.router.get_model_list.return_value = list(_BEDROCK_BATCH_DEPLOYMENTS)
     with (
         patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
         patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
-        patch.object(proxy_server, "prisma_client", _batch_accounting_db(spend_rows=(_batch_cost_row(batch_id, spend),))),
+        patch.object(
+            proxy_server,
+            "prisma_client",
+            _batch_accounting_db(managed_batches=managed_batches, spend_rows=(_batch_cost_row(charged_id, spend),)),
+        ),
     ):
-        await call_retrieve(retrieve_harness, batch_id, provider=provider)
+        await call_retrieve(retrieve_harness, read_id, provider=provider)
 
-    assert forwarded_metadata(retrieve_harness).get("batch_ignore_default_logging") is already_charged
+    assert _batch_read_accounting(forwarded_metadata(retrieve_harness)) == (already_charged, None)
 
 
 @pytest.mark.asyncio
@@ -3415,12 +3497,19 @@ async def test_retrieve__a_batch_its_cost_row_already_charged_is_not_priced_or_r
         _batch_cost_row("k8o4a2zxq9tb", 0.42),
         _batch_cost_row(_BEDROCK_JOB_ARN, 0.42, status="failure"),
         _batch_cost_row(_BEDROCK_JOB_ARN, 0.42, call_type=CallTypes.acompletion.value),
+        _batch_cost_row(encode_file_id_with_model(_BEDROCK_JOB_ARN, "gpt-4o", id_type="batch"), 0.42),
     ),
-    ids=("another_id_of_the_same_job", "failed_read", "request_that_reused_the_id"),
+    ids=(
+        "another_id_of_the_same_job",
+        "failed_read",
+        "request_that_reused_the_id",
+        "model_encoded_id_of_another_provider",
+    ),
 )
-async def test_retrieve__prices_a_batch_unless_its_own_batch_cost_row_charged_it(
+async def test_retrieve__prices_a_batch_unless_one_of_its_batch_cost_rows_charged_it(
     retrieve_harness: RetrieveHarness, spend_row: SimpleNamespace
 ):
+    retrieve_harness.router.get_model_list.return_value = list(_BEDROCK_BATCH_DEPLOYMENTS)
     with (
         patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
         patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
@@ -3428,7 +3517,34 @@ async def test_retrieve__prices_a_batch_unless_its_own_batch_cost_row_charged_it
     ):
         await call_retrieve(retrieve_harness, _BEDROCK_JOB_ARN, provider="bedrock")
 
-    assert _provider_call_metadata(retrieve_harness).get("batch_ignore_default_logging") is None
+    assert _batch_read_accounting(_provider_call_metadata(retrieve_harness)) == (None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("read_id", "provider", "forwarded_metadata"),
+    (
+        (_BEDROCK_JOB_ARN, "bedrock", _provider_call_metadata),
+        (_BEDROCK_JOB_MODEL_ENCODED_ID, None, _provider_call_metadata),
+        (_BEDROCK_JOB_UNIFIED_ID, None, _router_call_metadata),
+    ),
+    ids=("raw_id", "model_encoded_id", "unified_id"),
+)
+async def test_retrieve__prices_a_batch_when_it_cannot_read_who_already_charged_it(
+    retrieve_harness: RetrieveHarness,
+    read_id: str,
+    provider: str | None,
+    forwarded_metadata: Callable[[RetrieveHarness], Mapping[str, object]],
+):
+    retrieve_harness.router.get_model_list.return_value = list(_BEDROCK_BATCH_DEPLOYMENTS)
+    with (
+        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
+        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(proxy_server, "prisma_client", _unreadable_batch_accounting_db()),
+    ):
+        await call_retrieve(retrieve_harness, read_id, provider=provider)
+
+    assert _batch_read_accounting(forwarded_metadata(retrieve_harness)) == (None, None)
 
 
 def _key_restricted_to(*models: str) -> UserAPIKeyAuth:

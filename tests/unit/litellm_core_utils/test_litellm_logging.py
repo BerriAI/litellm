@@ -17,7 +17,7 @@ from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from datetime import datetime as datetime_standard_logging, datetime as datetime_unit_test, datetime as dt_object
 from importlib.machinery import ModuleSpec
 from types import MappingProxyType, ModuleType
-from typing import Final, Literal
+from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -34,6 +34,7 @@ from litellm._logging import session_id_var, trace_id_var, verbose_logger
 from litellm._service_logger import ServiceLogging
 from litellm.caching.caching import DualCache
 from litellm.constants import (
+    BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
     LOGGING_WORKER_MAX_TIME_PER_COROUTINE,
     REDACTED_BY_LITELLM,
@@ -1456,44 +1457,58 @@ class TestRetrieveBatchCostPassesModelIdentity:
         assert captured["vertex_location"] == "us-central1"
 
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("priced_models", "recorded_model"),
-        (
-            (["bedrock/us.anthropic.claude-sonnet-4-6"], "bedrock/us.anthropic.claude-sonnet-4-6"),
-            (["claude-sonnet-4-6", "claude-sonnet-4-6"], "claude-sonnet-4-6"),
-            (["claude-sonnet-4-6", "claude-haiku-4-5"], ""),
-        ),
-        ids=("job_model", "one_line_model", "several_line_models"),
-    )
-    async def test_records_the_one_model_that_priced_a_batch_read_without_a_model(
-        self, monkeypatch: pytest.MonkeyPatch, priced_models: list[str], recorded_model: str
-    ) -> None:
-        from litellm.batches.batch_utils import BatchCostUsageResult
-        from litellm.litellm_core_utils import litellm_logging as logging_module
-        from litellm.types.utils import LiteLLMBatch, Usage
+    @staticmethod
+    def _bedrock_job_output(*line_models: str) -> HttpxBinaryResponseContent:
+        lines: Final = (
+            {
+                "modelInput": {"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]},
+                "modelOutput": {
+                    "model": line_model,
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "usage": {
+                        "input_tokens": 19,
+                        "output_tokens": 5,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                    },
+                },
+                "recordId": "r",
+            }
+            for line_model in line_models
+        )
+        return HttpxBinaryResponseContent(
+            httpx.Response(status_code=200, content="\n".join(json.dumps(line) for line in lines).encode())
+        )
 
-        async def fake_handle_completed_batch(**kwargs: object) -> BatchCostUsageResult:
-            return BatchCostUsageResult(
-                cost=1.25,
-                usage=Usage(prompt_tokens=1800, completion_tokens=1000, total_tokens=2800),
-                models=priced_models,
-                successful_requests=len(priced_models),
-                failed_requests=0,
-            )
+    @staticmethod
+    async def _read_completed_bedrock_job(
+        monkeypatch: pytest.MonkeyPatch,
+        output: HttpxBinaryResponseContent,
+        job_metadata: Mapping[str, str],
+        litellm_metadata: Mapping[str, object],
+        success_callback: CustomLogger | None = None,
+    ) -> tuple[LitellmLogging, AsyncMock]:
+        from litellm.files import main as files_main
+        from litellm.types.utils import LiteLLMBatch
 
-        monkeypatch.setattr(logging_module, "handle_completed_batch", fake_handle_completed_batch)
+        read_output_file: Final = AsyncMock(return_value=output)
+        monkeypatch.setattr(files_main, "afile_content", read_output_file)
         obj: Final = LitellmLogging(
             model="",
             messages=[],
             stream=False,
             call_type="aretrieve_batch",
-            start_time=time.time(),
+            start_time=dt_object(2026, 1, 1, 0, 0, 0),
             litellm_call_id="batch-call-raw-id",
             function_id="f",
+            dynamic_async_success_callbacks=None if success_callback is None else [success_callback],
         )
         obj.custom_llm_provider = "bedrock"
-        obj.litellm_params = {}
+        obj.litellm_params = {"litellm_metadata": dict(litellm_metadata)}
 
         await obj._async_success_handler_body(
             result=LiteLLMBatch(
@@ -1505,12 +1520,77 @@ class TestRetrieveBatchCostPassesModelIdentity:
                 object="batch",
                 status="completed",
                 output_file_id="s3://bucket/output.jsonl.out",
+                metadata=dict(job_metadata),
             ),
-            start_time=datetime.datetime.now(),
-            end_time=datetime.datetime.now(),
+            start_time=dt_object(2026, 1, 1, 0, 0, 1),
+            end_time=dt_object(2026, 1, 1, 0, 0, 2),
+        )
+        return obj, read_output_file
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("line_models", "job_metadata", "recorded_model"),
+        (
+            (
+                ("claude-sonnet-4-6", "claude-haiku-4-5"),
+                {"modelId": "us.anthropic.claude-sonnet-4-6"},
+                "bedrock/us.anthropic.claude-sonnet-4-6",
+            ),
+            (("claude-sonnet-4-6", "claude-sonnet-4-6"), {}, "claude-sonnet-4-6"),
+            (("claude-sonnet-4-6", "claude-haiku-4-5"), {}, ""),
+        ),
+        ids=("job_model", "one_line_model", "several_line_models"),
+    )
+    async def test_records_the_one_model_that_priced_a_batch_read_without_a_model(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        line_models: tuple[str, ...],
+        job_metadata: Mapping[str, str],
+        recorded_model: str,
+    ) -> None:
+        obj, _ = await self._read_completed_bedrock_job(
+            monkeypatch, self._bedrock_job_output(*line_models), job_metadata, {}
         )
 
         assert obj.model_call_details["standard_logging_object"]["model"] == recorded_model
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("litellm_metadata", "charged_on_this_read"),
+        (({BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY: True}, False), ({}, True)),
+        ids=("charged_on_an_earlier_read", "first_read"),
+    )
+    async def test_a_batch_charged_on_an_earlier_read_still_reaches_callbacks_at_no_cost(
+        self, monkeypatch: pytest.MonkeyPatch, litellm_metadata: Mapping[str, object], charged_on_this_read: bool
+    ) -> None:
+        class _SuccessRecorder(CustomLogger):
+            def __init__(self) -> None:
+                super().__init__()
+                self.response_costs: tuple[float, ...] = ()
+
+            async def async_log_success_event(
+                self,
+                kwargs: Mapping[str, object],
+                response_obj: object,
+                start_time: datetime.datetime,
+                end_time: datetime.datetime,
+            ) -> None:
+                payload: Final = cast(StandardLoggingPayload, kwargs["standard_logging_object"])
+                self.response_costs = (*self.response_costs, payload["response_cost"])
+
+        recorder: Final = _SuccessRecorder()
+
+        _, read_output_file = await self._read_completed_bedrock_job(
+            monkeypatch,
+            self._bedrock_job_output("claude-sonnet-4-6"),
+            {"modelId": "us.anthropic.claude-sonnet-4-6"},
+            litellm_metadata,
+            recorder,
+        )
+
+        assert len(recorder.response_costs) == 1
+        assert (recorder.response_costs[0] > 0) is charged_on_this_read
+        assert read_output_file.await_count == int(charged_on_this_read)
 
 
 class TestRetrieveBatchPricesOnlyFinalBatches:

@@ -4,7 +4,6 @@ import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, Literal, cast
 
-from botocore.utils import ArnParser
 from httpx import Headers, Response
 from pydantic import BaseModel, ConfigDict, Field, Json, TypeAdapter, ValidationError
 
@@ -159,6 +158,8 @@ def openai_endpoint_for_bedrock_job_model(
 
 
 def bedrock_batch_job_cost_model(batch_metadata: Mapping[str, object] | None) -> str | None:
+    from botocore.utils import ArnParser
+
     if batch_metadata is None:
         return None
     job_model: Final = batch_metadata.get("model_arn") or batch_metadata.get("modelId")
