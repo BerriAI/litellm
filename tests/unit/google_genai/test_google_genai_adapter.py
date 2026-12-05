@@ -16,7 +16,7 @@ from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, Goo
 from litellm.google_genai.main import agenerate_content
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.llms.vertex_ai.gemini.transformation import gemini_convert_messages_with_history
-from litellm.types.llms.openai import AllMessageValues
+from litellm.types.llms.openai import AllMessageValues, ChatCompletionAssistantToolCall
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageToolCall,
@@ -1844,6 +1844,10 @@ def _assistant_tool_call_ids(messages: Sequence[AllMessageValues]) -> tuple[tupl
     )
 
 
+def _upstream_tool_calls(messages: Sequence[AllMessageValues]) -> tuple[ChatCompletionAssistantToolCall, ...]:
+    return tuple(chain.from_iterable(msg.get("tool_calls") or () for msg in messages if msg["role"] == "assistant"))
+
+
 def _tool_response_ids(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
     return tuple(msg["tool_call_id"] for msg in messages if msg["role"] == "tool")
 
@@ -2253,7 +2257,7 @@ def test_native_client_ids_over_64_chars_are_shortened_upstream_and_still_pair()
         },
     ]
     messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
-    calls: Final = [call for msg in messages if msg["role"] == "assistant" for call in msg["tool_calls"]]
+    calls: Final = _upstream_tool_calls(messages)
     call_city_by_id: Final = {call["id"]: json.loads(call["function"]["arguments"])["city"] for call in calls}
     tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
     assert len(call_city_by_id) == 2
@@ -2262,6 +2266,32 @@ def test_native_client_ids_over_64_chars_are_shortened_upstream_and_still_pair()
         ("Rome", '{"city": "Rome"}'),
         ("Paris", '{"city": "Paris"}'),
     ]
+
+
+def test_client_ids_reach_upstream_unchanged_up_to_64_chars_and_are_shortened_to_64_past_it() -> None:
+    at_limit: Final = "call_" + "a" * 59
+    past_limit: Final = "call_" + "b" * 60
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": at_limit, "name": "lookup", "args": {"city": "Paris"}}},
+                {"functionCall": {"id": past_limit, "name": "lookup", "args": {"city": "Rome"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": at_limit, "name": "lookup", "response": {"city": "Paris"}}},
+                {"functionResponse": {"id": past_limit, "name": "lookup", "response": {"city": "Rome"}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    upstream_ids: Final = tuple(call["id"] for call in _upstream_tool_calls(messages))
+    assert upstream_ids[0] == at_limit
+    assert upstream_ids[1] != past_limit and len(upstream_ids[1]) == 64
+    assert _tool_response_ids(messages) == upstream_ids
 
 
 def test_thought_signed_client_ids_keep_their_signature_when_shortened_or_numbered() -> None:
@@ -2287,7 +2317,7 @@ def test_thought_signed_client_ids_keep_their_signature_when_shortened_or_number
         },
     ]
     messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
-    calls: Final = [call for msg in messages if msg["role"] == "assistant" for call in msg["tool_calls"]]
+    calls: Final = _upstream_tool_calls(messages)
     call_city_by_id: Final = {call["id"]: json.loads(call["function"]["arguments"])["city"] for call in calls}
     upstream_parts: Final = [call_id.partition(THOUGHT_SIGNATURE_SEPARATOR) for call_id in call_city_by_id]
     tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
@@ -2323,7 +2353,7 @@ def test_client_ids_differing_only_in_thought_signature_stay_unique_once_signatu
         },
     ]
     messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
-    calls: Final = [call for msg in messages if msg["role"] == "assistant" for call in msg["tool_calls"]]
+    calls: Final = _upstream_tool_calls(messages)
     city_by_unsigned_id: Final = {
         call["id"].partition(THOUGHT_SIGNATURE_SEPARATOR)[0]: json.loads(call["function"]["arguments"])["city"]
         for call in calls

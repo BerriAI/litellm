@@ -51,6 +51,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     install_model_cost_map,
 )
 from litellm.litellm_core_utils.tokenizer import HuggingFace
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.llms.anthropic.count_tokens import handler as anthropic_count_tokens_handler
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.llms.anthropic.messages.responses_adapters.transformation import LiteLLMAnthropicToResponsesAPIAdapter
@@ -3121,6 +3122,61 @@ async def test_utils_token_counter_counts_a_contents_only_body_like_the_google_c
 
     assert from_utils.count_source == "local_estimate"
     assert from_utils.total_tokens == from_google.total_tokens > 0
+
+
+def _weather_tool_loop(call_id: str) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "parts": [{"text": "Weather in Paris?"}]},
+        {
+            "role": "model",
+            "parts": [{"functionCall": {"id": call_id, "name": "get_weather", "args": {"city": "Paris"}}}],
+        },
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {"id": call_id, "name": "get_weather", "response": {"forecast": "Sun"}}}],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_google_count_tokens_sends_openai_the_call_id_without_its_gemini_thought_signature(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "gpt",
+                    "litellm_params": {
+                        "model": "openai/gpt-5.5",
+                        "api_key": "sk-count",
+                        "api_base": "https://count.test/v1",
+                    },
+                }
+            ]
+        ),
+    )
+    sent_call_ids: Final[list[object]] = []  # mutable-ok: collects what the mock peer receives
+
+    def count_peer(request: httpx.Request) -> httpx.Response:
+        sent_call_ids.extend(item.get("call_id") for item in json.loads(request.content)["input"] if "call_id" in item)
+        return httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 9}, request=request)
+
+    signed_id: Final = f"call_get_weather{THOUGHT_SIGNATURE_SEPARATOR}{'CiQBjz1rX' * 30}"
+    with patch.object(
+        openai_count_tokens_http,
+        "get_async_httpx_client",
+        return_value=AsyncHTTPHandler(transport=httpx.MockTransport(count_peer)),
+    ):
+        result: Final = await count_request_tokens(
+            request=_google_count_tokens_request("gpt", {"contents": _weather_tool_loop(signed_id)}),
+            call_endpoint=True,
+        )
+
+    assert (result.error, result.total_tokens) == (False, 9)
+    assert sent_call_ids == ["call_get_weather", "call_get_weather"]
 
 
 _WEATHER_CONTENTS: Final = ({"role": "user", "parts": [{"text": "What is the weather in Paris?"}]},)
