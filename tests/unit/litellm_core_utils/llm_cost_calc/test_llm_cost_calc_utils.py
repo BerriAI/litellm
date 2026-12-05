@@ -901,6 +901,77 @@ def test_get_token_base_cost_off_peak_wins_over_threshold():
     assert peak[1] == 4e-6
 
 
+_BANDED_OFF_PEAK_ROW: Final = cast(
+    ModelInfo,
+    {
+        "input_cost_per_token": 1e-6,
+        "output_cost_per_token": 2e-6,
+        "output_cost_per_reasoning_token": 4e-6,
+        "cache_read_input_token_cost": 1e-7,
+        "cache_read_input_token_cost_above_200k_tokens": 3e-7,
+        "off_peak_pricing": {
+            "hours_utc": "16:30-00:30",
+            "input_cost_per_token": 5e-7,
+            "input_cost_per_token_above_200k_tokens_priority": 9e-6,
+            "cache_read_input_token_cost": 5e-8,
+            "cache_read_input_token_cost_above_200k_tokens": 1.5e-7,
+            "cache_read_input_token_cost_above_400000_tokens": 2.5e-7,
+            "output_cost_per_reasoning_token_above_200k_tokens": 3e-6,
+        },
+    },
+)
+_OFF_PEAK_HOUR: Final = datetime(2026, 1, 1, 18, 0, tzinfo=timezone.utc)
+_PEAK_HOUR: Final = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    ("moment", "custom_llm_provider", "prompt_tokens", "cache_read_rate", "reasoning_rate", "input_rate"),
+    (
+        (_OFF_PEAK_HOUR, "openai", 150_000, 5e-8, 4e-6, 5e-7),
+        (_OFF_PEAK_HOUR, "openai", 200_000, 5e-8, 4e-6, 5e-7),
+        (_OFF_PEAK_HOUR, "xai", 200_000, 1.5e-7, 3e-6, 5e-7),
+        (_OFF_PEAK_HOUR, "openai", 250_000, 1.5e-7, 3e-6, 5e-7),
+        (_OFF_PEAK_HOUR, "openai", 450_000, 2.5e-7, 3e-6, 5e-7),
+        (_PEAK_HOUR, "openai", 250_000, 3e-7, 4e-6, 1e-6),
+    ),
+    ids=(
+        "below every band",
+        "at a band edge",
+        "at a band edge on an inclusive provider",
+        "past one band",
+        "past the highest band",
+        "peak past a top-level band",
+    ),
+)
+def test_an_off_peak_block_bills_the_highest_prompt_band_it_crosses(
+    moment: datetime,
+    custom_llm_provider: str,
+    prompt_tokens: int,
+    cache_read_rate: float,
+    reasoning_rate: float,
+    input_rate: float,
+) -> None:
+    cached: Final = 100_000
+    usage: Final = Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=100,
+        total_tokens=prompt_tokens + 100,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=cached),
+        completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=40, text_tokens=60),
+    )
+
+    prompt_cost, completion_cost = generic_cost_per_token(
+        model="banded-off-peak",
+        usage=usage,
+        custom_llm_provider=custom_llm_provider,
+        model_info=_BANDED_OFF_PEAK_ROW,
+        current_time=moment,
+    )
+
+    assert prompt_cost == pytest.approx((prompt_tokens - cached) * input_rate + cached * cache_read_rate)
+    assert completion_cost == pytest.approx(60 * 2e-6 + 40 * reasoning_rate)
+
+
 def test_get_model_info_propagates_off_peak_fields():
     model_name = "test-off-peak-model"
     off_peak_pricing = {

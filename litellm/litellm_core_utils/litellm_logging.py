@@ -13,7 +13,7 @@ import sys
 import time
 import traceback
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime as dt_object
 from functools import lru_cache
@@ -24,7 +24,7 @@ from httpx import Response
 from pydantic import AllowInfNan, BaseModel, JsonValue, NonNegativeFloat, TypeAdapter, ValidationError
 
 import litellm
-from litellm._internal_context import post_response_phase
+from litellm._internal_context import call_started_at, current_call_start, post_response_phase
 from litellm._logging import (
     is_debugging_on,
     redact_string,
@@ -621,6 +621,15 @@ def _is_async_success_callback(callback: str | Callable[..., object] | CustomLog
     return coroutine_checker.is_async_callable(callback) or callback in ("dynamodb", "s3")
 
 
+def billed_at_call_start(start_time: object) -> AbstractContextManager[None]:
+    return call_started_at(
+        start_time.astimezone(datetime.timezone.utc) if isinstance(start_time, datetime.datetime) else None
+    )
+
+
+_SESSION_CALL_TYPES: Final = frozenset((CallTypes.arealtime.value, CallTypes.aresponses_websocket.value))
+
+
 class Logging(LiteLLMLoggingBaseClass):
     global \
         supabaseClient, \
@@ -671,6 +680,9 @@ class Logging(LiteLLMLoggingBaseClass):
     @_llm_caching_handler.setter
     def _llm_caching_handler(self, value: LLMCachingHandler | None) -> None:
         self.llm_caching_handler = value
+
+    def set_priced_start(self, start_time: datetime.datetime | None) -> None:
+        self.priced_start_time = None if self.bills_at_finish else start_time
 
     @property
     def _on_detached_stream_failure(self) -> Callable[[Exception], Awaitable[None]] | None:
@@ -727,6 +739,8 @@ class Logging(LiteLLMLoggingBaseClass):
         self.stream = stream
         self.start_time = start_time  # log the call start time
         self.call_type = call_type
+        self.bills_at_finish: Final = call_type in _SESSION_CALL_TYPES
+        self.priced_start_time: datetime.datetime | None = None if self.bills_at_finish else start_time
         self.relays_llm_passthrough: Final = call_type in (
             CallTypes.llm_passthrough_route.value,
             CallTypes.allm_passthrough_route.value,
@@ -880,6 +894,7 @@ class Logging(LiteLLMLoggingBaseClass):
         new_call: Final = copy.copy(self)
         new_call.litellm_call_id = litellm_call_id
         new_call.start_time = start_time
+        new_call.priced_start_time = start_time
         new_call.litellm_params = litellm_params
         new_call.model_call_details = {
             **self.model_call_details,
@@ -2024,12 +2039,14 @@ class Logging(LiteLLMLoggingBaseClass):
         """
 
         self.billed_token_rates = billed_token_rates
+        priced_start: Final = current_call_start()
         self.cost_breakdown = CostBreakdown(
             total_cost=total_cost,
             tool_usage_cost=cost_for_built_in_tools_cost_usd_dollar,
             service_tier=service_tier,
             data_residency=data_residency,
             vertex_location=vertex_location,
+            priced_start=None if priced_start is None else priced_start.isoformat(),
         )
         if input_cost is not None:
             self.cost_breakdown["input_cost"] = input_cost
@@ -2186,15 +2203,16 @@ class Logging(LiteLLMLoggingBaseClass):
 
         try:
             reported_cost: Final = self._provider_reported_cost
-            response_cost: Final = (
-                reported_cost
-                if isinstance(reported_cost, float)
-                and math.isfinite(reported_cost)
-                and reported_cost >= 0
-                and not custom_pricing
-                and base_model is None
-                else litellm.response_cost_calculator(**response_cost_calculator_kwargs)
-            )
+            with billed_at_call_start(self.priced_start_time):
+                response_cost: Final = (
+                    reported_cost
+                    if isinstance(reported_cost, float)
+                    and math.isfinite(reported_cost)
+                    and reported_cost >= 0
+                    and not custom_pricing
+                    and base_model is None
+                    else litellm.response_cost_calculator(**response_cost_calculator_kwargs)
+                )
 
             verbose_logger.debug("response_cost: %s", response_cost)
             additional_response_cost: Final[object] = self.model_call_details.get("additional_response_cost")

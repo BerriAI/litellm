@@ -44,7 +44,19 @@ from httpx import Proxy
 from httpx._utils import get_environment_proxies
 from openai.lib import _parsing, _pydantic  # pyright: ignore[reportPrivateUsage]  # OpenAI parser module is private
 from openai.types.chat.completion_create_params import ResponseFormat
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    JsonValue,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+    with_config,
+)
 
 import litellm
 import litellm.litellm_core_utils
@@ -262,6 +274,7 @@ from litellm.types.utils import (
     ModelInfoBase,
     ModelResponse,
     ModelResponseStream,
+    OffPeakPricing,
     ProviderField,
     ProviderSpecificModelInfo,
     RawRequestTypedDict,
@@ -306,7 +319,7 @@ except (ImportError, AttributeError, TypeError):
 claude_json_str = json.dumps(json_data)
 import importlib.metadata
 from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast, runtime_checkable
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol, TypeVar, cast, runtime_checkable
 
 from typing_extensions import assert_never
 
@@ -1882,6 +1895,10 @@ def client(original_function):
                 logging_obj, kwargs = function_setup(
                     call_type, rules_obj, start_time, *args, is_async_call=False, **kwargs
                 )
+            else:
+                logging_obj.set_priced_start(  # pyright: ignore[reportUnknownMemberType]  # alias is unknown in a cycle
+                    start_time
+                )
 
             # Type assertion: logging_obj is guaranteed to be non-None after function_setup
             assert logging_obj is not None, "logging_obj should not be None after function_setup"
@@ -2158,6 +2175,10 @@ def client(original_function):
         try:
             if logging_obj is None:
                 logging_obj, kwargs = function_setup(call_type, rules_obj, start_time, *args, **kwargs)
+            else:
+                logging_obj.set_priced_start(  # pyright: ignore[reportUnknownMemberType]  # alias is unknown in a cycle
+                    start_time
+                )
 
             # Type assertion: logging_obj is guaranteed to be non-None after function_setup
             assert logging_obj is not None, "logging_obj should not be None after function_setup"
@@ -3716,6 +3737,55 @@ def _registration_attempt(
     return write if final_attempt or litellm.model_cost is source else None
 
 
+_OFF_PEAK_PRICING: Final = TypeAdapter(OffPeakPricing)
+_OFF_PEAK_FIELDS: Final = OffPeakPricing.__required_keys__ | OffPeakPricing.__optional_keys__
+_OFF_PEAK_RATES: Final = "|".join(sorted(name for name in _OFF_PEAK_FIELDS if "cost" in name and "_above_" not in name))
+_OFF_PEAK_BANDS: Final = TypeAdapter(
+    dict[
+        Annotated[str, StringConstraints(pattern=rf"^({_OFF_PEAK_RATES})_above_\d+k?_tokens$")],
+        StrictInt | StrictFloat | Annotated[StrictStr, AfterValidator(float)],
+    ]
+)
+_REGISTRATION_ROWS: Final = TypeAdapter(Mapping[str, Mapping[str, object]])
+
+
+def _off_peak_problem(registration: Mapping[str, object]) -> ValidationError | None:
+    block: Final = registration.get("off_peak_pricing")
+    if block is None:
+        return None
+    try:
+        parsed: Final = _OFF_PEAK_PRICING.validate_python(block)
+        _OFF_PEAK_BANDS.validate_python({key: value for key, value in parsed.items() if key not in _OFF_PEAK_FIELDS})
+    except ValidationError as problem:
+        return problem
+    return None
+
+
+def _off_peak_field_name(loc: tuple[int | str, ...]) -> str:
+    if not loc:
+        return "off_peak_pricing"
+    if loc[0] not in _OFF_PEAK_FIELDS:
+        return str(loc[0])
+    return ".".join(str(part) for part in loc)
+
+
+def _warn_unreadable_off_peak_pricing(
+    entries: Mapping[str, Mapping[str, object]], warning_display_name: str | None
+) -> None:
+    for key, registration in entries.items():
+        if (problem := _off_peak_problem(registration)) is not None:
+            verbose_logger.warning(
+                "register_model: model=%s has off_peak_pricing fields LiteLLM cannot read, and pricing ignores them: %s.%s",
+                warning_display_name or key,
+                ", ".join(dict.fromkeys(_off_peak_field_name(error["loc"]) for error in problem.errors())),
+                (
+                    " An unknown priced_at prices the call at its completion time."
+                    if any("priced_at" in error["loc"] for error in problem.errors())
+                    else ""
+                ),
+            )
+
+
 def _register_on_current_map(
     key: str, value: Mapping[str, object], custom_llm_provider: str | None, warning_display_name: str | None
 ) -> _RegistrationWrite:
@@ -3880,6 +3950,7 @@ def register_model(
                 _RATE_TABLE.validate_python(_registered_value),
             )
 
+    _warn_unreadable_off_peak_pricing(_REGISTRATION_ROWS.validate_python(loaded_model_cost), warning_display_name)
     for key, value in loaded_model_cost.items():
         write = _register_on_current_map(str(key), value, custom_llm_provider, warning_display_name)
 
@@ -7139,7 +7210,7 @@ def _build_model_info(
     provider_info: Final = get_provider_info(model=model, custom_llm_provider=custom_llm_provider)
     if provider_info:
         for key, value in provider_info.items():
-            if value is not None:
+            if value is not None and _model_info.get(key) is None:
                 _model_info[key] = value
 
     # if verbose_logger.isEnabledFor(logging.DEBUG):

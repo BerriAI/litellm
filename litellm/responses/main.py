@@ -404,12 +404,14 @@ async def aresponses_api_with_mcp(
             )
 
             if tool_results:
-                chains_on_first_round: Final = not LiteLLM_Proxy_MCP_Handler.is_persistence_disabled(
-                    call_params
-                ) and provider_stores_the_conversation(
-                    model,
-                    custom_llm_provider,
-                    {**_REQUEST_KWARGS.validate_python(kwargs), "previous_response_id": previous_response_id},
+                request_kwargs: Final[Mapping[str, object]] = {
+                    **_REQUEST_KWARGS.validate_python(kwargs),
+                    "previous_response_id": previous_response_id,
+                }
+                chains_on_first_round: Final = (
+                    not LiteLLM_Proxy_MCP_Handler.is_persistence_disabled(call_params)
+                    and provider_stores_the_conversation(model, custom_llm_provider, request_kwargs)
+                    and _provider_keeps_responses(model, custom_llm_provider, request_kwargs)
                 )
 
                 follow_up_input: Final = LiteLLM_Proxy_MCP_Handler.create_follow_up_input(
@@ -784,6 +786,18 @@ def provider_stores_the_conversation(model: str, custom_llm_provider: str | None
         kwargs.get("model_info"),
         api_base,
     )
+
+
+def _provider_keeps_responses(model: str, custom_llm_provider: str | None, kwargs: Mapping[str, object]) -> bool:
+    api_base: Final = _api_base_kwarg(kwargs)
+    provider: Final = custom_llm_provider or litellm.get_llm_provider(model=model, api_base=api_base)[1]
+    provider_config: Final = _resolve_responses_api_provider_config(
+        _dispatched_model_name(_normalize_openai_chat_completions_responses_model(model)[0], provider, api_base),
+        provider,
+        kwargs.get("model_info"),
+        api_base,
+    )
+    return provider_config is None or provider_config.stores_responses()
 
 
 def _is_a_client_input_item(

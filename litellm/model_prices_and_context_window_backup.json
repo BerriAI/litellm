@@ -25199,6 +25199,99 @@
             "notes": "Nimble Search API pay-as-you-go list price: $5 per 1,000 searches, up to 100 results per search. Volume plans price differently."
         }
     },
+    "nodecode/nodecode-cyber-v1": {
+        "cache_read_input_token_cost": 9e-09,
+        "cache_read_input_token_cost_above_262144_tokens": 3.6e-08,
+        "input_cost_per_token": 3.3e-07,
+        "litellm_provider": "nodecode",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 4.5e-09,
+            "cache_read_input_token_cost_above_262144_tokens": 1.8e-08,
+            "input_cost_per_token": 1.65e-07,
+            "output_cost_per_token": 6.6e-07,
+            "priced_at": "request_start",
+            "weekday_timezone": "Europe/Amsterdam",
+            "windows": [
+                {
+                    "hours_utc": "00:00-00:00",
+                    "weekdays": [
+                        6,
+                        7
+                    ]
+                }
+            ]
+        },
+        "output_cost_per_token": 1.32e-06,
+        "reasoning_effort_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "source": "https://nodecode.ai/docs/pricing",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_adaptive_thinking": true,
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_output_config": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "supports_xhigh_reasoning_effort": true
+    },
+    "nodecode/nodecode-decide-v1": {
+        "cache_read_input_token_cost": 4e-08,
+        "input_cost_per_token": 4e-08,
+        "litellm_provider": "nodecode",
+        "max_input_tokens": 32768,
+        "max_output_tokens": 8192,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 2e-08,
+            "input_cost_per_token": 2e-08,
+            "output_cost_per_token": 0.0,
+            "priced_at": "request_start",
+            "weekday_timezone": "Europe/Amsterdam",
+            "windows": [
+                {
+                    "hours_utc": "00:00-00:00",
+                    "weekdays": [
+                        6,
+                        7
+                    ]
+                }
+            ]
+        },
+        "output_cost_per_token": 0.0,
+        "source": "https://nodecode.ai/docs/pricing",
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": false,
+        "supports_prompt_caching": false,
+        "supports_reasoning": false,
+        "supports_response_schema": false,
+        "supports_tool_choice": false,
+        "supports_vision": false
+    },
     "gnani/prisma-v2.5": {
         "litellm_provider": "gnani",
         "mode": "audio_transcription",

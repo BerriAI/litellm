@@ -46,6 +46,7 @@ from pydantic import (
     ValidationError,
     field_serializer,
     field_validator,
+    with_config,
 )
 from pydantic.main import IncEx
 from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
@@ -285,6 +286,7 @@ class OffPeakWindow(TypedDict, total=False):
     weekdays: ReadOnly[Sequence[int | str]]
 
 
+@with_config(ConfigDict(extra="allow"))
 class OffPeakPricing(TypedDict, total=False):
     """Time-windowed off-peak rates for providers that discount by time of day (e.g. DeepSeek).
 
@@ -298,10 +300,12 @@ class OffPeakPricing(TypedDict, total=False):
     hours_utc: ReadOnly[str | Sequence[str]]
     windows: ReadOnly[Sequence[OffPeakWindow]]
     weekday_timezone: ReadOnly[str]
+    priced_at: ReadOnly[Literal["completion", "request_start"]]
     input_cost_per_token: ReadOnly[float]
     output_cost_per_token: ReadOnly[float]
     output_cost_per_reasoning_token: ReadOnly[float]
     cache_read_input_token_cost: ReadOnly[float]
+    cache_read_input_token_cost_above_262144_tokens: ReadOnly[float]
     cache_creation_input_token_cost: ReadOnly[float]
 
 
@@ -340,6 +344,7 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     cache_read_input_token_cost_above_200k_tokens: float | None
     cache_read_input_token_cost_above_100k_tokens: ReadOnly[float | None]
     cache_read_input_token_cost_above_200k_tokens_priority: float | None
+    cache_read_input_token_cost_above_262144_tokens: ReadOnly[float | None]
     cache_read_input_token_cost_above_272k_tokens: float | None
     cache_read_input_token_cost_above_272k_tokens_priority: float | None
     cache_read_input_token_cost_above_272k_tokens_flex: float | None
@@ -3683,8 +3688,9 @@ class CostBreakdown(TypedDict, total=False):
     """
     Detailed cost breakdown for a request.
 
-    ``service_tier``, ``data_residency``, and ``vertex_location`` record the pricing
-    basis the cost was computed on, not what the caller asked for. A consumer that has
+    ``service_tier``, ``data_residency``, ``vertex_location``, and ``priced_start`` (the
+    call start an off-peak window priced at request start was read at, ISO 8601 in UTC)
+    record the pricing basis the cost was computed on, not what the caller asked for. A consumer that has
     to price a counterfactual against this request (what another model would have
     charged for it) needs the same basis to compare like with like, and re-deriving it
     from the request is not possible after the fact: the tier the biller used comes
@@ -3694,6 +3700,7 @@ class CostBreakdown(TypedDict, total=False):
     service_tier: str | None
     data_residency: str | None
     vertex_location: ReadOnly[str | None]
+    priced_start: ReadOnly[str | None]
     input_cost: float  # Cost of raw (non-cached) input tokens only
     cache_read_cost: float  # Cost of cache-read tokens (discounted rate)
     cache_creation_cost: float  # Cost of cache-write tokens (premium rate)
@@ -4014,6 +4021,7 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
     cache_read_input_token_cost_ultrafast: float | None = None
     cache_read_input_token_cost_above_100k_tokens: float | None = None
     cache_read_input_token_cost_above_200k_tokens: float | None = None
+    cache_read_input_token_cost_above_262144_tokens: float | None = None
     cache_read_input_token_cost_above_200k_tokens_priority: float | None = None
     cache_read_input_token_cost_above_272k_tokens_priority: float | None = None
     cache_read_input_token_cost_above_272k_tokens_flex: float | None = None
@@ -4479,6 +4487,7 @@ class LlmProviders(str, Enum):
     COGNITION = "cognition"
     CORALBRICKS = "coralbricks"
     CORTECS = "cortecs"
+    NODECODE = "nodecode"
     SCX_AI = "scx-ai"
     PRISM = "prism"
     INFERENCEAPIS = "inferenceapis"

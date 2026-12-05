@@ -29,7 +29,7 @@ from openai._legacy_response import HttpxBinaryResponseContent
 from pydantic import BaseModel
 
 import litellm
-from litellm._internal_context import in_post_response_phase
+from litellm._internal_context import in_post_response_phase, pinned_billing_time
 from litellm._logging import session_id_var, trace_id_var, verbose_logger
 from litellm._service_logger import ServiceLogging
 from litellm.caching.caching import DualCache
@@ -12731,3 +12731,268 @@ async def test_an_image_served_after_a_billed_failure_sums_the_tokens_of_both_at
     logged: Final = logging_obj.model_call_details["standard_logging_object"]
     assert (combined.prompt_tokens, combined.completion_tokens, combined.total_tokens) == (1009, 514, 1523)
     assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (1009, 514, 1523)
+
+
+_OFF_PEAK_OPENS: Final = datetime.datetime(2026, 12, 2, 23, 0, tzinfo=datetime.timezone.utc)
+_PEAK_COST: Final = 100 * 0.01 + 10 * 0.02
+_OFF_PEAK_COST: Final = 100 * 0.001 + 10 * 0.002
+_ENTERS_THE_WINDOW: Final = (_OFF_PEAK_OPENS - datetime.timedelta(seconds=1), _OFF_PEAK_OPENS)
+_LEAVES_THE_WINDOW: Final = (
+    _OFF_PEAK_OPENS + datetime.timedelta(minutes=30),
+    _OFF_PEAK_OPENS + datetime.timedelta(minutes=90),
+)
+
+
+@pytest.mark.parametrize(
+    ("clock", "call", "expected_cost"),
+    (
+        ({}, _ENTERS_THE_WINDOW, _OFF_PEAK_COST),
+        ({}, _LEAVES_THE_WINDOW, _PEAK_COST),
+        ({"priced_at": "completion"}, _ENTERS_THE_WINDOW, _OFF_PEAK_COST),
+        ({"priced_at": "request_start"}, _ENTERS_THE_WINDOW, _PEAK_COST),
+        ({"priced_at": "request_start"}, _LEAVES_THE_WINDOW, _OFF_PEAK_COST),
+    ),
+    ids=(
+        "default clock, finished in the window",
+        "default clock, finished after the window",
+        "completion clock, finished in the window",
+        "start clock, finished in the window",
+        "start clock, finished after the window",
+    ),
+)
+def test_response_cost_uses_the_price_in_force_on_the_row_clock(
+    monkeypatch: pytest.MonkeyPatch,
+    clock: dict[str, str],
+    call: tuple[datetime.datetime, datetime.datetime],
+    expected_cost: float,
+) -> None:
+    model: Final = "off-peak-clock-test"
+    started, finished = call
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_token": 0.01,
+            "output_cost_per_token": 0.02,
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "off_peak_pricing": {
+                "hours_utc": "23:00-00:00",
+                "input_cost_per_token": 0.001,
+                "output_cost_per_token": 0.002,
+                **clock,
+            },
+        },
+    )
+    logger: Final = LitellmLogging(
+        model=model,
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=started.astimezone().replace(tzinfo=None),
+        litellm_call_id="off-peak-clock",
+        function_id="off-peak-clock",
+    )
+    logger.update_environment_variables(model=model, optional_params={}, custom_llm_provider="openai", litellm_params={})
+    response: Final = litellm.ModelResponse(
+        model=model, usage=litellm.Usage(prompt_tokens=100, completion_tokens=10, total_tokens=110)
+    )
+
+    with pinned_billing_time(finished):
+        cost: Final = logger.response_cost_calculator(response)
+
+    assert cost == pytest.approx(expected_cost)
+
+
+@pytest.mark.parametrize("call_type", ("_arealtime", "_aresponses_websocket"))
+def test_a_websocket_session_prices_at_its_finish_even_when_its_row_asks_for_the_start(
+    monkeypatch: pytest.MonkeyPatch, call_type: str
+) -> None:
+    started, finished = _ENTERS_THE_WINDOW
+    model: Final = "off-peak-session-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_token": 0.01,
+            "output_cost_per_token": 0.02,
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "off_peak_pricing": {
+                "hours_utc": "23:00-00:00",
+                "priced_at": "request_start",
+                "input_cost_per_token": 0.001,
+                "output_cost_per_token": 0.002,
+            },
+        },
+    )
+    logger: Final = LitellmLogging(
+        model=model,
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=started.astimezone().replace(tzinfo=None),
+        litellm_call_id="off-peak-session",
+        function_id="off-peak-session",
+    )
+    logger.update_environment_variables(
+        model=model, optional_params={}, custom_llm_provider="openai", litellm_params={}
+    )
+    response: Final = litellm.ModelResponse(
+        model=model, usage=litellm.Usage(prompt_tokens=100, completion_tokens=10, total_tokens=110)
+    )
+
+    with pinned_billing_time(finished):
+        cost: Final = logger.response_cost_calculator(response)
+
+    assert cost == pytest.approx(_OFF_PEAK_COST)
+
+
+def test_a_responses_websocket_turn_prices_at_its_own_start_not_the_connection_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    turn_started, turn_finished = _LEAVES_THE_WINDOW
+    model: Final = "off-peak-websocket-turn-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_token": 0.01,
+            "output_cost_per_token": 0.02,
+            "litellm_provider": "openai",
+            "mode": "responses",
+            "off_peak_pricing": {
+                "hours_utc": "23:00-00:00",
+                "priced_at": "request_start",
+                "input_cost_per_token": 0.001,
+                "output_cost_per_token": 0.002,
+            },
+        },
+    )
+    connection: Final = LitellmLogging(
+        model=model,
+        messages=[],
+        stream=False,
+        call_type="_aresponses_websocket",
+        start_time=(_OFF_PEAK_OPENS - datetime.timedelta(hours=2)).astimezone().replace(tzinfo=None),
+        litellm_call_id="off-peak-websocket-connection",
+        function_id="off-peak-websocket-connection",
+    )
+    connection.update_environment_variables(
+        model=model, optional_params={}, custom_llm_provider="openai", litellm_params={}
+    )
+    turn: Final = connection.copy_for_new_call(
+        litellm_call_id="off-peak-websocket-turn", start_time=turn_started.astimezone().replace(tzinfo=None)
+    )
+    response: Final = litellm.ModelResponse(
+        model=model, usage=litellm.Usage(prompt_tokens=100, completion_tokens=10, total_tokens=110)
+    )
+
+    with pinned_billing_time(turn_finished):
+        cost: Final = turn.response_cost_calculator(response)
+
+    assert cost == pytest.approx(_OFF_PEAK_COST)
+
+
+@pytest.mark.asyncio
+async def test_a_logger_reused_by_a_later_attempt_prices_the_call_at_that_attempt_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now: Final = datetime.datetime.now(datetime.timezone.utc)
+    model: Final = "off-peak-attempt-start-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_token": 0.01,
+            "output_cost_per_token": 0.02,
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "off_peak_pricing": {
+                "hours_utc": f"{now - datetime.timedelta(hours=1):%H:%M}-{now + datetime.timedelta(hours=1):%H:%M}",
+                "priced_at": "request_start",
+                "input_cost_per_token": 0.001,
+                "output_cost_per_token": 0.002,
+            },
+        },
+    )
+    logger: Final = LitellmLogging(
+        model=model,
+        messages=[],
+        stream=False,
+        call_type="acompletion",
+        start_time=(now - datetime.timedelta(hours=3)).astimezone().replace(tzinfo=None),
+        litellm_call_id="off-peak-attempt-start",
+        function_id="off-peak-attempt-start",
+    )
+
+    response: Final = await litellm.acompletion(
+        model=model,
+        custom_llm_provider="openai",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="hello",
+        litellm_logging_obj=logger,
+    )
+
+    usage: Final = response.usage
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        usage.prompt_tokens * 0.001 + usage.completion_tokens * 0.002
+    )
+
+
+def test_savings_on_a_retried_call_row_read_the_window_at_the_attempt_its_spend_priced_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.spend_tracking.savings import prompt_caching_savings_for_request
+
+    attempt_started, finished = _LEAVES_THE_WINDOW
+    model: Final = "off-peak-retried-savings-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_token": 0.01,
+            "output_cost_per_token": 0.02,
+            "cache_read_input_token_cost": 0.001,
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "off_peak_pricing": {
+                "hours_utc": "23:00-00:00",
+                "priced_at": "request_start",
+                "input_cost_per_token": 0.002,
+                "output_cost_per_token": 0.004,
+                "cache_read_input_token_cost": 0.0002,
+            },
+        },
+    )
+    logger: Final = LitellmLogging(
+        model=model,
+        messages=[],
+        stream=True,
+        call_type="acompletion",
+        start_time=(_OFF_PEAK_OPENS - datetime.timedelta(hours=1)).astimezone().replace(tzinfo=None),
+        litellm_call_id="off-peak-retried-savings",
+        function_id="off-peak-retried-savings",
+    )
+    logger.update_environment_variables(model=model, optional_params={}, custom_llm_provider="openai", litellm_params={})
+    logger.set_priced_start(attempt_started.astimezone().replace(tzinfo=None))
+    usage: Final = litellm.Usage(
+        prompt_tokens=100,
+        completion_tokens=10,
+        total_tokens=110,
+        prompt_tokens_details={"text_tokens": 40, "cached_tokens": 60, "cache_creation_tokens": 0},
+    )
+
+    with pinned_billing_time(finished):
+        cost: Final = logger.response_cost_calculator(litellm.ModelResponse(model=model, usage=usage))
+    saved: Final = prompt_caching_savings_for_request(
+        model=model,
+        custom_llm_provider="openai",
+        usage_object=usage.model_dump(),
+        cost_breakdown=logger.cost_breakdown,
+        billed_at=finished,
+        started_at=logger.start_time,
+    )
+
+    assert cost == pytest.approx(40 * 0.002 + 60 * 0.0002 + 10 * 0.004)
+    assert saved == pytest.approx(60 * (0.002 - 0.0002))

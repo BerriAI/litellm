@@ -11,6 +11,7 @@ from pydantic import TypeAdapter
 from litellm.constants import AZURE_SPEECH_CUSTOM_LLM_PROVIDER
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, proxy_request_headers
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import billed_at_call_start
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     PassthroughStandardLoggingPayload,
@@ -525,19 +526,24 @@ class PassThroughEndpointLogging:
             )
             return
         else:
-            normalized_llm_passthrough_logging_payload: Final = self.normalize_llm_passthrough_logging_payload(
-                httpx_response=httpx_response,
-                response_body=response_body,
-                request_body=request_body,
-                logging_obj=logging_obj,
-                url_route=url_route,
-                result=result,
-                start_time=start_time,
-                end_time=end_time,
-                cache_hit=cache_hit,
-                custom_llm_provider=custom_llm_provider,
-                **kwargs,
+            priced_start: Final = (
+                None if isinstance(response_body, list) and self.is_websocket_session_route(url_route) else start_time
             )
+            logging_obj.set_priced_start(priced_start)
+            with billed_at_call_start(priced_start):
+                normalized_llm_passthrough_logging_payload: Final = self.normalize_llm_passthrough_logging_payload(
+                    httpx_response=httpx_response,
+                    response_body=response_body,
+                    request_body=request_body,
+                    logging_obj=logging_obj,
+                    url_route=url_route,
+                    result=result,
+                    start_time=start_time,
+                    end_time=end_time,
+                    cache_hit=cache_hit,
+                    custom_llm_provider=custom_llm_provider,
+                    **kwargs,
+                )
             standard_logging_response_object = normalized_llm_passthrough_logging_payload[
                 "standard_logging_response_object"
             ]
@@ -653,6 +659,11 @@ class PassThroughEndpointLogging:
             if route in url_route:
                 return True
         return False
+
+    def is_websocket_session_route(self, url_route: str) -> bool:
+        return self.is_vertex_ai_live_route(
+            url_route
+        ) or DeepgramListenPassthroughLoggingHandler.is_deepgram_listen_route(url_route)
 
     def is_cursor_route(self, url_route: str, custom_llm_provider: str | None = None):
         """Check if the URL route is a Cursor Cloud Agents API route."""

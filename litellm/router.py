@@ -11288,6 +11288,7 @@ class Router:
             model_info=Router._deployment_model_cost_payload(deployment),
             model=deployment.litellm_params.model,
             custom_llm_provider=deployment.litellm_params.custom_llm_provider,
+            deployment_name=deployment.model_info.team_public_model_name or deployment.model_name,
         )
 
     @staticmethod
@@ -11297,6 +11298,7 @@ class Router:
         model_info: dict,  # mutable-ok: cost-map entry
         model: str,
         custom_llm_provider: str | None,
+        deployment_name: str,
     ) -> None:
         """Write a deployment's metadata into ``litellm.model_cost``.
 
@@ -11319,7 +11321,7 @@ class Router:
             litellm.register_model(
                 model_cost={model_id: model_info},
                 persist_across_reloads=False,
-                warning_display_name=model,
+                warning_display_name=f"{deployment_name} ({model})",
                 custom_llm_provider=custom_llm_provider,
             )
 
@@ -11388,6 +11390,7 @@ class Router:
                 model_info=Router._deployment_model_cost_payload(deployment),
                 model=deployment.litellm_params.model,
                 custom_llm_provider=deployment.litellm_params.custom_llm_provider,
+                deployment_name=deployment.model_info.team_public_model_name or deployment.model_name,
             )
         self._invalidate_model_group_info_cache()
 

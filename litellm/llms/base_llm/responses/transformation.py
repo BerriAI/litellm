@@ -70,6 +70,9 @@ class BaseResponsesAPIConfig(ABC):
     def starts_background_runs(self, model: str, api_base: str | None) -> bool:
         return False
 
+    def stores_responses(self) -> bool:
+        return True
+
     def sign_request(
         self,
         headers: dict,

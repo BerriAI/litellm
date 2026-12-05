@@ -136,6 +136,8 @@ def cost_per_token(
         else None
     )
     standard_rates: Final = _flat_rates(model_info) if tier is None else _tier_rates(model_info, tier)
-    rates: Final = apply_off_peak_pricing(model_info, current_time, standard_rates)
+    rates: Final = apply_off_peak_pricing(
+        model_info, current_time, standard_rates, prompt_tokens=breakdown.total_input_tokens
+    )
 
     return _bill(breakdown, rates)

@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing_extensions import ReadOnly
 
 import litellm
-from litellm._internal_context import current_billing_time
+from litellm._internal_context import current_billing_time, current_call_start
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.llm_cost_calc.tiered_pricing import (
     select_tier_for_input,
@@ -503,12 +503,25 @@ def _as_window_strings(value: object) -> tuple[str, ...]:
     return ()
 
 
+def _prices_at_request_start(off_peak: Mapping[str, object] | None) -> bool:
+    return isinstance(off_peak, Mapping) and off_peak.get("priced_at") == "request_start"
+
+
+def _off_peak_clock(off_peak: Mapping[str, object] | None) -> datetime:
+    started: Final = current_call_start()
+    return started if started is not None and _prices_at_request_start(off_peak) else current_billing_time()
+
+
+def _off_peak_moment(model_info: ModelInfo, current_time: datetime | None) -> datetime:
+    return current_time if current_time is not None else _off_peak_clock(model_info.get("off_peak_pricing"))
+
+
 def _is_off_peak(off_peak: Mapping[str, object], current_time: datetime | None = None) -> bool:
     """Return True when current_time (UTC, defaulting to now) is off-peak under the block's
     rules: the flat hours_utc windows, which apply every day, or any entry in windows, whose
     hours apply only on its weekdays.
     """
-    reference: Final = current_time if current_time is not None else current_billing_time()
+    reference: Final = current_time if current_time is not None else _off_peak_clock(off_peak)
     reference_utc: Final = (
         reference.astimezone(timezone.utc) if reference.tzinfo is not None else reference.replace(tzinfo=timezone.utc)
     )
@@ -558,9 +571,35 @@ def _parse_off_peak_rate(value: object) -> float | None:
     return None
 
 
-def _off_peak_rate(off_peak: Mapping[str, object], key: str, standard_rate: float) -> float:
-    parsed: Final = _parse_off_peak_rate(off_peak.get(key))
-    return standard_rate if parsed is None else parsed
+def _off_peak_band_threshold(name: str, key: str) -> int | None:
+    match: Final = re.fullmatch(rf"{re.escape(key)}_above_(\d+)(k?)_tokens", name)
+    return None if match is None else int(match[1]) * (1000 if match[2] else 1)
+
+
+def _off_peak_block_rate(
+    off_peak: Mapping[str, object], key: str, prompt_tokens: int, threshold_is_inclusive: bool
+) -> float | None:
+    bands: Final = tuple(
+        (_off_peak_band_threshold(name, key), _parse_off_peak_rate(value)) for name, value in off_peak.items()
+    )
+    highest_crossed: Final = max(
+        (
+            (threshold, rate)
+            for threshold, rate in bands
+            if threshold is not None
+            and rate is not None
+            and _prompt_exceeds_threshold(prompt_tokens, threshold, threshold_is_inclusive)
+        ),
+        default=None,
+    )
+    return _parse_off_peak_rate(off_peak.get(key)) if highest_crossed is None else highest_crossed[1]
+
+
+def _off_peak_rate(
+    off_peak: Mapping[str, object], key: str, standard_rate: float, prompt_tokens: int, threshold_is_inclusive: bool
+) -> float:
+    rate: Final = _off_peak_block_rate(off_peak, key, prompt_tokens, threshold_is_inclusive)
+    return standard_rate if rate is None else rate
 
 
 def _open_off_peak_block(model_info: ModelInfo, current_time: datetime | None) -> Mapping[str, object] | None:
@@ -570,12 +609,20 @@ def _open_off_peak_block(model_info: ModelInfo, current_time: datetime | None) -
     return off_peak
 
 
-def apply_off_peak_pricing(model_info: ModelInfo, current_time: datetime | None, rates: TokenRates) -> TokenRates:
+def apply_off_peak_pricing(
+    model_info: ModelInfo,
+    current_time: datetime | None,
+    rates: TokenRates,
+    *,
+    prompt_tokens: int = 0,
+    threshold_is_inclusive: bool = False,
+) -> TokenRates:
     """Swap in off-peak per-token rates when the current UTC time is inside one of the model's
     off_peak_pricing rules, the every-day hours_utc windows or a day-of-week-qualified entry in
     windows. An off-peak rate replaces the rate that would otherwise apply rather than
-    discounting it, so a model that also has tiered or above-threshold pricing bills the flat
-    off-peak rate for the whole request while the window is open. Any rate left unset in
+    discounting it, so a model that also has tiered or above-threshold pricing bills the
+    block's own rate for the highest prompt-token threshold the request crosses, else the flat
+    off-peak rate, for the whole request while the window is open. Any rate left unset in
     off_peak_pricing falls back to the standard rate, so a block without
     output_cost_per_reasoning_token keeps the model's own reasoning rate, or its off-peak output
     rate when reasoning has no dedicated rate at all.
@@ -583,12 +630,26 @@ def apply_off_peak_pricing(model_info: ModelInfo, current_time: datetime | None,
     off_peak: Final = _open_off_peak_block(model_info, current_time)
     if off_peak is None:
         return rates
-    off_peak_reasoning_rate: Final = _parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
+    off_peak_reasoning_rate: Final = _off_peak_block_rate(
+        off_peak, "output_cost_per_reasoning_token", prompt_tokens, threshold_is_inclusive
+    )
     return TokenRates(
-        input_rate=_off_peak_rate(off_peak, "input_cost_per_token", rates.input_rate),
-        output_rate=_off_peak_rate(off_peak, "output_cost_per_token", rates.output_rate),
-        cache_read_rate=_off_peak_rate(off_peak, "cache_read_input_token_cost", rates.cache_read_rate),
-        cache_creation_rate=_off_peak_rate(off_peak, "cache_creation_input_token_cost", rates.cache_creation_rate),
+        input_rate=_off_peak_rate(
+            off_peak, "input_cost_per_token", rates.input_rate, prompt_tokens, threshold_is_inclusive
+        ),
+        output_rate=_off_peak_rate(
+            off_peak, "output_cost_per_token", rates.output_rate, prompt_tokens, threshold_is_inclusive
+        ),
+        cache_read_rate=_off_peak_rate(
+            off_peak, "cache_read_input_token_cost", rates.cache_read_rate, prompt_tokens, threshold_is_inclusive
+        ),
+        cache_creation_rate=_off_peak_rate(
+            off_peak,
+            "cache_creation_input_token_cost",
+            rates.cache_creation_rate,
+            prompt_tokens,
+            threshold_is_inclusive,
+        ),
         reasoning_rate=rates.reasoning_rate if off_peak_reasoning_rate is None else off_peak_reasoning_rate,
     )
 
@@ -597,6 +658,8 @@ def _apply_off_peak_to_base_costs(
     model_info: ModelInfo,
     current_time: datetime | None,
     base_costs: tuple[float, float, float, float | None, float],
+    prompt_tokens: int,
+    threshold_is_inclusive: bool,
 ) -> tuple[float, float, float, float, float]:
     """Apply off-peak rates to an already-resolved set of base costs, whichever pricing path
     produced them. off_peak_pricing has no field for the one-hour cache-creation rate, so a
@@ -614,6 +677,8 @@ def _apply_off_peak_to_base_costs(
             cache_creation_rate=cache_creation,
             reasoning_rate=None,
         ),
+        prompt_tokens=prompt_tokens,
+        threshold_is_inclusive=threshold_is_inclusive,
     )
     return (
         rates.input_rate,
@@ -652,7 +717,9 @@ def _get_token_base_cost(
     """
     tiered_base_costs: Final = _get_tiered_base_costs(model_info=model_info, usage=usage)
     if tiered_base_costs is not None:
-        return _apply_off_peak_to_base_costs(model_info, current_time, tiered_base_costs)
+        return _apply_off_peak_to_base_costs(
+            model_info, current_time, tiered_base_costs, usage.prompt_tokens, threshold_is_inclusive
+        )
 
     # Get service tier aware cost keys
     input_cost_key: Final = get_service_tier_cost_key("input_cost_per_token", service_tier)
@@ -779,6 +846,8 @@ def _get_token_base_cost(
         _open_off_peak_block(model_info, current_time) or MappingProxyType({}),
         "input_cost_per_token",
         prompt_base_cost,
+        usage.prompt_tokens,
+        threshold_is_inclusive,
     )
     resolved_cache_read_cost: Final = input_rate_for_missing_cache_rates if cache_read_cost is None else cache_read_cost
     resolved_cache_creation_cost: Final = (
@@ -795,6 +864,8 @@ def _get_token_base_cost(
             cache_creation_cost_above_1hr,
             resolved_cache_read_cost,
         ),
+        usage.prompt_tokens,
+        threshold_is_inclusive,
     )
 
 
@@ -1372,10 +1443,15 @@ def _resolve_billed_reasoning_rate(
     service_tier: str | None,
     completion_base_cost: float,
     current_time: datetime | None,
+    threshold_is_inclusive: bool,
 ) -> float:
     off_peak: Final = _open_off_peak_block(model_info, current_time)
     off_peak_reasoning_rate: Final = (
-        None if off_peak is None else _parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
+        None
+        if off_peak is None
+        else _off_peak_block_rate(
+            off_peak, "output_cost_per_reasoning_token", usage.prompt_tokens, threshold_is_inclusive
+        )
     )
     if off_peak_reasoning_rate is not None:
         return off_peak_reasoning_rate
@@ -1483,7 +1559,7 @@ def generic_cost_per_token(
             usage.prompt_tokens - cache_hit - audio_tokens - cache_creation - image_tokens - video_tokens, 0
         )
 
-    billing_time: Final = current_time if current_time is not None else current_billing_time()
+    billing_time: Final = _off_peak_moment(resolved_model_info, current_time)
     (
         prompt_base_cost,
         completion_base_cost,
@@ -1561,6 +1637,7 @@ def generic_cost_per_token(
             service_tier=service_tier,
             completion_base_cost=completion_base_cost,
             current_time=billing_time,
+            threshold_is_inclusive=_uses_inclusive_token_thresholds(custom_llm_provider),
         )
 
     ## IMAGE COST
@@ -1683,7 +1760,7 @@ def _cost_map_billed_rates(
     vertex_location: str | None,
     current_time: datetime | None,
 ) -> BilledTokenRates:
-    billing_time: Final = current_time if current_time is not None else current_billing_time()
+    billing_time: Final = _off_peak_moment(model_info, current_time)
     (
         prompt_base_cost,
         completion_base_cost,
@@ -1703,6 +1780,7 @@ def _cost_map_billed_rates(
         service_tier=service_tier,
         completion_base_cost=completion_base_cost,
         current_time=billing_time,
+        threshold_is_inclusive=_uses_inclusive_token_thresholds(custom_llm_provider),
     )
     audio_cache_read_rate: Final = get_cost_per_unit(
         model_info,
@@ -1834,20 +1912,25 @@ def calculate_prompt_caching_savings(
     data_residency: str | None = None,
     vertex_location: str | None = None,
     billed_at: datetime | None = None,
+    started_at: datetime | None = None,
 ) -> float:
     """Read discount minus write premium, using the biller's rate and TTL resolution.
 
     Missing reads and unpublished (missing/zero) writes claim no saving or premium;
     explicit zero reads remain free. An unpublished 1h price uses the ordinary write rate.
-    ``billed_at`` is the request's completion time, so off-peak windows resolve as the
-    biller saw them rather than at the later spend write.
+    ``billed_at`` is the request's completion time and ``started_at`` its start time, so
+    off-peak windows resolve as the biller saw them rather than at the later spend write.
     """
     model_info_with_cache_read_default: Final = apply_provider_cache_read_default(model_info, custom_llm_provider)
     prompt_base_cost, _, cache_creation_cost, cache_creation_cost_above_1hr, cache_read_cost = _get_token_base_cost(
         model_info=model_info_with_cache_read_default,
         usage=usage,
         service_tier=service_tier,
-        current_time=billed_at,
+        current_time=(
+            started_at
+            if started_at is not None and _prices_at_request_start(model_info.get("off_peak_pricing"))
+            else billed_at
+        ),
         threshold_is_inclusive=_uses_inclusive_token_thresholds(custom_llm_provider),
     )
     write_rate: Final = cache_creation_cost or prompt_base_cost
