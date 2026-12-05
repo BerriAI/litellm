@@ -938,3 +938,24 @@ async fn a_public_archive_is_cut_off_with_an_error_past_its_recorded_size() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_skill_search_top_k_of_zero_or_above_one_hundred_is_refused_not_clamped() {
+    bounded(async {
+        let env = env("skill_search_top_k").await;
+        set_model(&env).await;
+        for top in [0, 101] {
+            assert_eq!(
+                env.svc.search(&env.owner, "translate", top).await,
+                Err(SkillError::TopKOutOfRange),
+                "top_k {top}"
+            );
+        }
+        assert!(
+            env.svc.search(&env.owner, "translate", 100).await.is_ok(),
+            "the cap is served"
+        );
+        env.rig.close().await;
+    })
+    .await;
+}

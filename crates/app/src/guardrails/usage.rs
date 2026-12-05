@@ -93,7 +93,7 @@ impl<S: GuardrailUsageRepo> GuardrailUsage<S> {
         after: Option<&ResultLogCursor>,
         limit: Option<u32>,
     ) -> Result<Page<ResultLogRow, ResultLogCursor>, GuardrailAdminError> {
-        let limit = page_limit(limit);
+        let limit = page_limit(limit)?;
         let items = self
             .store
             .results(&self.reach(actor)?, filter, window, after, limit)

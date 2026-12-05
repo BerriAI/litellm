@@ -48,7 +48,7 @@ use super::executed_batch::{ExecutedBatchRunner, ExecutedCreate, recorded_counts
 use crate::auth::{AuthError, Principal};
 use crate::catalog::lookup;
 use crate::config::SnapshotHandle;
-use crate::error::AppError;
+use crate::error::{AppError, bounded_count};
 use crate::resources::files::{base_url, gateway_fault, view_of};
 use crate::resources::{ManagedResourceService, ResourceRefSet, store_error};
 use crate::router::group_deployments;
@@ -687,7 +687,7 @@ impl BatchesService {
         after: Option<&str>,
         limit: Option<u32>,
     ) -> Result<batches::BatchPage, AppError> {
-        let limit = limit.unwrap_or(20).clamp(1, LIST_MAX);
+        let limit = bounded_count(limit, 20, LIST_MAX, "limit")?;
         let rows = self
             .resources
             .list(

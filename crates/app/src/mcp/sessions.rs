@@ -42,6 +42,8 @@ pub enum SessionAdminError {
     PrefixTooShort,
     #[error("the selector names more than one session")]
     Ambiguous,
+    #[error("`limit` must be a number from 1 to {PAGE}")]
+    LimitOutOfRange,
     #[error("the session store is unavailable")]
     Unavailable,
 }
@@ -199,7 +201,10 @@ impl<S: McpSessionStore + 'static, R: UserRoles + 'static, A: AuditSink + 'stati
         if !permitted(actor, read, org, None, OwnerReach::OrgOnly) {
             return Err(SessionAdminError::Forbidden);
         }
-        let page = self.store.list_by_org(org, cursor, limit.min(PAGE)).await?;
+        if !(1..=PAGE).contains(&limit) {
+            return Err(SessionAdminError::LimitOutOfRange);
+        }
+        let page = self.store.list_by_org(org, cursor, limit).await?;
         let reach = self
             .reaches(org, page.items.iter().filter_map(|session| session.user))
             .await?;

@@ -357,6 +357,14 @@ rows = [
   ["org_admin", "own_org", "RouterProfiles", "test", "allow"],
   ["org_admin", "other_org", "RouterProfiles", "test", "deny"],
   ["platform_admin", "other_org", "RouterProfiles", "test", "allow"],
+  # external log replay (design 8.19.5, ruling 53): the import_billing rule, platform_admin only
+  ["platform_admin", "platform", "ingest_external_logs", "-", "allow"],
+  ["platform_viewer", "platform", "ingest_external_logs", "-", "deny"],
+  ["billing_admin", "platform", "ingest_external_logs", "-", "deny"],
+  ["org_admin", "own_org", "ingest_external_logs", "-", "deny"],
+  ["team_admin", "own_team", "ingest_external_logs", "-", "deny"],
+  ["member", "own_object", "ingest_external_logs", "-", "deny"],
+  ["viewer", "own_team", "ingest_external_logs", "-", "deny"],
 ]
 
 # Public data-plane routes: no principal, so no role/scope cell above applies (user ruling

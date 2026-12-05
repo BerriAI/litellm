@@ -840,3 +840,24 @@ async fn fine_tune_epochs_are_priced_at_the_most_the_provider_may_run_for_every_
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_fine_tuning_list_limit_of_zero_or_above_one_hundred_is_a_bad_request_not_clamped() {
+    bounded(async {
+        let t = tune_world("ft_list_limit", true).await;
+        let owner = t.w.owner().await;
+        for limit in [0, 101] {
+            let refused = t.service.list(&owner, None, Some(limit)).await.unwrap_err();
+            assert!(
+                matches!(refused, AppError::InvalidRequest { .. }),
+                "limit {limit}: {refused:?}"
+            );
+        }
+        assert!(
+            t.service.list(&owner, None, Some(100)).await.is_ok(),
+            "the cap is served"
+        );
+        t.w.close().await;
+    })
+    .await;
+}

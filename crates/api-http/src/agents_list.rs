@@ -112,7 +112,7 @@ fn listed_json(listed: &Listed) -> Value {
 
 fn failure(error: &AgentError) -> Response {
     match error {
-        AgentError::SearchNotConfigured => bad(&error.to_string()),
+        AgentError::SearchNotConfigured | AgentError::TopKOutOfRange => bad(&error.to_string()),
         AgentError::Budget(failure) => {
             fail(&AppError::Admission(failure.clone()), ErrorProtocol::OpenAi)
         }

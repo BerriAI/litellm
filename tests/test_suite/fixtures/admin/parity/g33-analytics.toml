@@ -24,4 +24,8 @@ rows = [
   ["GET", "/tag/daily/activity/aggregated/keys", "route", "GET /admin/v1/analytics/tags"],
   ["GET", "/tag/daily/activity/aggregated/model_top_keys", "route", "GET /admin/v1/analytics/tags"],
   ["GET", "/tag/daily/activity/aggregated/search", "route", "GET /admin/v1/analytics/tags"],
+  ["GET", "/model/metrics", "route", "GET /admin/v1/analytics/deployments"],
+  ["GET", "/model/metrics/exceptions", "route", "GET /admin/v1/analytics/deployments"],
+  ["GET", "/model/metrics/slow_responses", "route", "GET /admin/v1/analytics/deployments"],
+  ["GET", "/model/streaming_metrics", "route", "GET /admin/v1/analytics/deployments"],
 ]

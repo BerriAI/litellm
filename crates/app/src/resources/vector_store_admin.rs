@@ -128,7 +128,11 @@ impl VectorStoreAdmin {
         after: Option<&str>,
         limit: u32,
     ) -> Result<VectorStoreAdminPage, AdminFailure> {
-        let limit = limit.clamp(1, MAX_PAGE);
+        if !(1..=MAX_PAGE).contains(&limit) {
+            return Err(AdminFailure::InvalidRequest {
+                reason: format!("`limit` must be a number from 1 to {MAX_PAGE}"),
+            });
+        }
         let after =
             after
                 .map(ManagedId::parse)

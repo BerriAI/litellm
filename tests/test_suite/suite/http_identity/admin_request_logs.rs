@@ -1,16 +1,34 @@
 //! `/admin/v1/request-logs`, `/admin/v1/sessions/{id}/request-logs` and `/admin/v1/analytics/*`
 //! (plan P10 Tasks 30 and 31; design §8.26.5) over the real authentication chain and PostgreSQL.
 
+use std::collections::BTreeMap;
+
 use http::{Method, StatusCode};
-use litellm_domain::authz::Role;
-use litellm_domain::ids::{OrgId, TeamId, UserId};
+use litellm_app::UlidGen;
+use litellm_app::admin::billing_import::{BillingImport, ImportItemStatus, ImportedOperation};
+use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::cost::apply::{PricingContext, apply};
+use litellm_domain::cost::bound::UpperBound;
+use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+use litellm_domain::ids::{
+    ApiKeyId, CatalogVersionId, DeploymentId, EndUserId, EventId, ModelGroupId, OperationId, OrgId,
+    RequestId, TeamId, UserId,
+};
+use litellm_domain::money::Money;
+use litellm_domain::usage::Usage;
+use litellm_domain::usage::detail::UsageDetail;
+use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
+use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::ids::{from_uuid, to_uuid};
-use litellm_ports::tenancy::{NewMembership, NewOrg, NewTeam};
+use litellm_ports::tenancy::{Actor, NewMembership, NewOrg, NewTeam};
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
 use super::admin_identity::{AdminRig, Browser, code};
 use super::{PASSWORD, body_json, header};
+use crate::app::admin::billing_import::ensure_current_partition;
+use crate::infra_postgres::billing::{activate_embedded_catalog, gpt4o};
 
 fn window() -> String {
     let now = jiff::Timestamp::now();
@@ -1615,4 +1633,1005 @@ async fn leaky_keys_are_weighted_by_the_sample_weight_like_prompt_caching() {
     assert_eq!(keys[0]["key_id"], sampled_leaker.to_string());
     assert_eq!(keys[0]["cache_write_tokens"], 45, "4 x 10 + 1 x 5");
     assert_eq!(keys[0]["requests"], 5, "the weights, not the row count");
+}
+
+fn today() -> jiff::civil::Date {
+    jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date()
+}
+
+/// A second organization with one team, for the rows a scoped caller must not see.
+async fn other_tenant(rig: &AdminRig) -> (OrgId, TeamId) {
+    let base = &rig.base;
+    let org = base
+        .tenancy
+        .create_org(
+            &base.root,
+            NewOrg {
+                name: "other".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let team = base
+        .tenancy
+        .create_team(
+            &base.root,
+            NewTeam {
+                org,
+                name: "t".into(),
+                limit_policy: None,
+                allowed_models: None,
+            },
+        )
+        .await
+        .unwrap();
+    (org, team)
+}
+
+/// An active key named `name` in `team`, owned by `owner`; its prefix is the last eight
+/// characters of its id.
+async fn key_row(rig: &AdminRig, org: OrgId, team: TeamId, owner: UserId, name: &str) -> Ulid {
+    let key = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, state, owner_user_id, name,
+                               key_hash, key_prefix, issued_at)
+         VALUES ($1, $1, $2, $3, 'active', $4, $5, sha256(convert_to($1::uuid::text, 'UTF8')), $6, now())",
+        to_uuid(key),
+        to_uuid(org.ulid()),
+        to_uuid(team.ulid()),
+        to_uuid(owner.ulid()),
+        name,
+        &key.to_string()[18..]
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    key
+}
+
+/// One day of a rollup scope's spend on a model group.
+async fn spend_row(rig: &AdminRig, scope_type: &str, scope_id: String, group: Ulid, cost: i64) {
+    sqlx::query!(
+        r#"INSERT INTO spend_rollups (scope_type, scope_id, period_type, period_start, resource_kind, resource_id, provider,
+                                      cost, input_tokens, output_tokens, requests)
+           VALUES ($1, $2, 'day', current_date, 'model_group', $3, 'openai', $4, 10, 20, 2)"#,
+        scope_type,
+        scope_id,
+        to_uuid(group),
+        rust_decimal::Decimal::new(cost, 0)
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+}
+
+fn field_of(page: &Value, field: &str) -> Vec<String> {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i[field].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn key_breakdown_ranks_visible_keys_by_ledger_spend_and_narrows_by_owner_group_and_search() {
+    let rig = AdminRig::new("rl_http_key_breakdown").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let (other, other_team) = other_tenant(&rig).await;
+    let ann = base.user_with_password("ann@example.test", PASSWORD).await;
+    let bob = base.user_with_password("bob@example.test", PASSWORD).await;
+    let alpha = key_row(&rig, base.org, base.team, ann, "alpha").await;
+    let beta = key_row(&rig, base.org, base.team, bob, "beta").await;
+    let foreign = key_row(&rig, other, other_team, ann, "alpha-foreign").await;
+    let (g1, g2) = (Ulid::new(), Ulid::new());
+    spend_row(&rig, "key", alpha.to_string(), g1, 7).await;
+    spend_row(&rig, "key", alpha.to_string(), g2, 1).await;
+    spend_row(&rig, "key", beta.to_string(), g1, 3).await;
+    spend_row(&rig, "key", foreign.to_string(), g1, 9).await;
+    // A request log row carries a display cost that must never reach the report.
+    seed(&rig, plain(base.org, base.team, Some(ann))).await;
+    let day = today();
+    let uri = |extra: &str| format!("/admin/v1/analytics/keys?from={day}&to={day}{extra}");
+    let admin = rig.admin_browser().await;
+    let all = body_json(admin.get(&uri("")).send(&rig.app).await).await;
+    assert_eq!(
+        field_of(&all, "key_id"),
+        vec![foreign.to_string(), alpha.to_string(), beta.to_string()],
+        "keys rank by the spend of their key rollups, highest first"
+    );
+    assert_eq!(all["total"], 3);
+    assert_eq!(all["items"][1]["spend"], "8");
+    assert_eq!(all["items"][1]["name"], "alpha");
+    assert_eq!(all["items"][1]["requests"], 4);
+    let team = body_json(
+        admin
+            .get(&uri(&format!("&team_id={}", base.team)))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert_eq!(
+        field_of(&team, "key_id"),
+        vec![alpha.to_string(), beta.to_string()]
+    );
+    let owned = body_json(
+        admin
+            .get(&uri(&format!("&user_id={bob}")))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert_eq!(field_of(&owned, "key_id"), vec![beta.to_string()]);
+    let on_group = body_json(
+        admin
+            .get(&uri(&format!("&model_group_id={g2}")))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert_eq!(field_of(&on_group, "key_id"), vec![alpha.to_string()]);
+    assert_eq!(on_group["items"][0]["spend"], "1", "only the group's spend");
+    let searched = body_json(admin.get(&uri("&search=ALPHA")).send(&rig.app).await).await;
+    assert_eq!(
+        field_of(&searched, "key_id"),
+        vec![foreign.to_string(), alpha.to_string()],
+        "the search matches part of the name, case-insensitively"
+    );
+    let wildcard = body_json(admin.get(&uri("&search=%25")).send(&rig.app).await).await;
+    assert!(
+        field_of(&wildcard, "key_id").is_empty(),
+        "a wildcard in the search matches itself only"
+    );
+    let second = body_json(admin.get(&uri("&limit=1&offset=1")).send(&rig.app).await).await;
+    assert_eq!(field_of(&second, "key_id"), vec![alpha.to_string()]);
+    assert_eq!(second["total"], 3);
+    let past_end = body_json(admin.get(&uri("&offset=5")).send(&rig.app).await).await;
+    assert!(field_of(&past_end, "key_id").is_empty());
+    assert_eq!(
+        past_end["total"], 3,
+        "the total does not depend on the page"
+    );
+
+    let (_, org_admin) = member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
+    let (_, team_admin) = member_of(
+        &rig,
+        "ta@example.test",
+        Role::TeamAdmin,
+        base.org,
+        Some(base.team),
+    )
+    .await;
+    let (_, member) = member_of(
+        &rig,
+        "m@example.test",
+        Role::Member,
+        base.org,
+        Some(base.team),
+    )
+    .await;
+    for (caller, who) in [(&org_admin, "org admin"), (&team_admin, "team admin")] {
+        let own = body_json(caller.get(&uri("")).send(&rig.app).await).await;
+        assert_eq!(
+            field_of(&own, "key_id"),
+            vec![alpha.to_string(), beta.to_string()],
+            "a {who} sees the keys of its own scope only"
+        );
+        let foreign_team = body_json(
+            caller
+                .get(&uri(&format!("&team_id={other_team}")))
+                .send(&rig.app)
+                .await,
+        )
+        .await;
+        assert!(
+            field_of(&foreign_team, "key_id").is_empty(),
+            "naming another organization's team never widens what a {who} sees"
+        );
+        assert_eq!(foreign_team["total"], 0);
+    }
+    assert_eq!(
+        member.get(&uri("")).send(&rig.app).await.status(),
+        StatusCode::FORBIDDEN,
+        "a member has no analytics"
+    );
+    for (extra, status) in [
+        ("&limit=201", StatusCode::UNPROCESSABLE_ENTITY),
+        ("&limit=0", StatusCode::UNPROCESSABLE_ENTITY),
+        ("&offset=10001", StatusCode::UNPROCESSABLE_ENTITY),
+        ("&search=%20", StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            &format!("&search={}", "a".repeat(65)),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            &format!("&org_id={}&team_id={}", base.org, base.team),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            admin.get(&uri(extra)).send(&rig.app).await.status(),
+            status,
+            "{extra}"
+        );
+    }
+    let wide = admin
+        .get(&format!(
+            "/admin/v1/analytics/keys?from={}&to={day}",
+            day.checked_sub(jiff::Span::new().days(400)).unwrap()
+        ))
+        .send(&rig.app)
+        .await;
+    assert_eq!(wide.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+async fn membership_of(rig: &AdminRig, user: UserId) -> String {
+    let id = sqlx::query_scalar!(
+        "SELECT id FROM memberships WHERE user_id = $1",
+        to_uuid(user.ulid())
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap();
+    from_uuid(id).to_string()
+}
+
+#[tokio::test]
+async fn user_breakdown_sums_the_membership_rollups_of_the_visible_memberships() {
+    let rig = AdminRig::new("rl_http_user_breakdown").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let (other, other_team) = other_tenant(&rig).await;
+    let (ann, _) = member_of(
+        &rig,
+        "ann@example.test",
+        Role::Member,
+        base.org,
+        Some(base.team),
+    )
+    .await;
+    let (zed, _) = member_of(
+        &rig,
+        "zed@example.test",
+        Role::Member,
+        other,
+        Some(other_team),
+    )
+    .await;
+    let group = Ulid::new();
+    spend_row(&rig, "membership", membership_of(&rig, ann).await, group, 4).await;
+    spend_row(&rig, "membership", membership_of(&rig, zed).await, group, 9).await;
+    let day = today();
+    let uri = |extra: &str| format!("/admin/v1/analytics/users?from={day}&to={day}{extra}");
+    let admin = rig.admin_browser().await;
+    let all = body_json(admin.get(&uri("")).send(&rig.app).await).await;
+    assert_eq!(
+        field_of(&all, "user_id"),
+        vec![zed.to_string(), ann.to_string()]
+    );
+    assert_eq!(all["items"][1]["spend"], "4");
+    assert_eq!(all["total"], 2);
+    let one_org = body_json(
+        admin
+            .get(&uri(&format!("&org_id={}", base.org)))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert_eq!(field_of(&one_org, "user_id"), vec![ann.to_string()]);
+    let (_, org_admin) = member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
+    let (_, team_admin) = member_of(
+        &rig,
+        "ta@example.test",
+        Role::TeamAdmin,
+        base.org,
+        Some(base.team),
+    )
+    .await;
+    for caller in [&org_admin, &team_admin] {
+        assert_eq!(
+            field_of(
+                &body_json(caller.get(&uri("")).send(&rig.app).await).await,
+                "user_id"
+            ),
+            vec![ann.to_string()]
+        );
+        let foreign = body_json(
+            caller
+                .get(&uri(&format!("&team_id={other_team}")))
+                .send(&rig.app)
+                .await,
+        )
+        .await;
+        assert!(field_of(&foreign, "user_id").is_empty());
+    }
+    assert_eq!(
+        admin.get(&uri("&limit=500")).send(&rig.app).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a limit above the cap is refused, not cut"
+    );
+}
+
+#[tokio::test]
+async fn requesters_list_the_users_and_end_users_of_the_visible_request_rollups() {
+    let rig = AdminRig::new("rl_http_requesters").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let (other, other_team) = other_tenant(&rig).await;
+    let ann = base.user_with_password("ann@example.test", PASSWORD).await;
+    let zed = base.user_with_password("zed@example.test", PASSWORD).await;
+    let acme = Ulid::new();
+    let globex = Ulid::new();
+    for (id, org, external) in [(acme, base.org, "acme-1"), (globex, other, "globex-1")] {
+        sqlx::query!(
+            "INSERT INTO end_users (id, org_id, external_id) VALUES ($1, $2, $3)",
+            to_uuid(id),
+            to_uuid(org.ulid()),
+            external
+        )
+        .execute(&base.pool)
+        .await
+        .unwrap();
+    }
+    for (org, team, user, end_user, requests) in [
+        (base.org, base.team, ann, acme, 3_i64),
+        (other, other_team, zed, globex, 5),
+    ] {
+        sqlx::query!(
+            r#"INSERT INTO request_rollups (day, org_id, team_id, user_id, end_user_id, route_family, http_status,
+                                            cache_hit, client_kind, requests, errors)
+               VALUES (current_date, $1, $2, $3, $4, 'chat', 200, false, 'curl', $5, 0)"#,
+            to_uuid(org.ulid()),
+            to_uuid(team.ulid()),
+            to_uuid(user.ulid()),
+            to_uuid(end_user),
+            requests
+        )
+        .execute(&base.pool)
+        .await
+        .unwrap();
+    }
+    let day = today();
+    let uri = |extra: &str| format!("/admin/v1/analytics/requesters?from={day}&to={day}{extra}");
+    let admin = rig.admin_browser().await;
+    let users = body_json(admin.get(&uri("&kind=user")).send(&rig.app).await).await;
+    assert_eq!(
+        field_of(&users, "id"),
+        vec![zed.to_string(), ann.to_string()],
+        "most requests first"
+    );
+    assert_eq!(users["items"][1]["label"], "ann@example.test");
+    let searched = body_json(
+        admin
+            .get(&uri("&kind=user&search=ANN@"))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert_eq!(field_of(&searched, "id"), vec![ann.to_string()]);
+    let end_users = body_json(
+        admin
+            .get(&uri("&kind=end_user&search=acme"))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert_eq!(field_of(&end_users, "label"), vec!["acme-1".to_owned()]);
+    assert_eq!(end_users["items"][0]["requests"], 3);
+    let (_, org_admin) = member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
+    assert_eq!(
+        field_of(
+            &body_json(org_admin.get(&uri("&kind=end_user")).send(&rig.app).await).await,
+            "label"
+        ),
+        vec!["acme-1".to_owned()],
+        "an organization admin sees the end users of its organization only"
+    );
+    assert_eq!(
+        admin.get(&uri("&kind=key")).send(&rig.app).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn deployment_report_reads_the_group_rollups_and_counts_slow_requests_from_the_detail_rows() {
+    let rig = AdminRig::new("rl_http_deployments").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let (other, other_team) = other_tenant(&rig).await;
+    let (group, d1, d2) = (Ulid::new(), Ulid::new(), Ulid::new());
+    for (org, team, deployment, status, cache_hit, requests, errors) in [
+        (base.org, base.team, d1, 200_i16, false, 3_i64, 0_i64),
+        (base.org, base.team, d1, 500, false, 1, 1),
+        (base.org, base.team, d1, 200, true, 50, 0),
+        (other, other_team, d2, 200, false, 7, 0),
+    ] {
+        sqlx::query!(
+            r#"INSERT INTO request_rollups (day, org_id, team_id, served_group_id, deployment_id, provider, route_family,
+                                            http_status, cache_hit, client_kind, requests, errors, duration_ms_sum,
+                                            ttft_ms_sum, ttft_count, output_tokens)
+               VALUES (current_date, $1, $2, $3, $4, 'openai', 'chat', $5, $6, 'curl', $7, $8, $7 * 100, $7 * 10, $7, $7 * 20)"#,
+            to_uuid(org.ulid()),
+            to_uuid(team.ulid()),
+            to_uuid(group),
+            to_uuid(deployment),
+            status,
+            cache_hit,
+            requests,
+            errors
+        )
+        .execute(&base.pool)
+        .await
+        .unwrap();
+    }
+    for duration in [5_000_i32, 100] {
+        sqlx::query!(
+            r#"INSERT INTO request_logs (request_id, started_at, duration_ms, surface, route_family, outcome, http_status,
+                                         org_id, team_id, served_group_id, deployment_id, cache_hit)
+               VALUES ($1, now(), $2, 'inference', 'chat', 'success', 200, $3, $4, $5, $6, false)"#,
+            format!("req_{}", Ulid::new()),
+            duration,
+            to_uuid(base.org.ulid()),
+            to_uuid(base.team.ulid()),
+            to_uuid(group),
+            to_uuid(d1)
+        )
+        .execute(&base.pool)
+        .await
+        .unwrap();
+    }
+    let day = today();
+    let uri = |extra: &str| {
+        format!("/admin/v1/analytics/deployments?from={day}&to={day}&model_group_id={group}{extra}")
+    };
+    let admin = rig.admin_browser().await;
+    let report = body_json(admin.get(&uri("&slow_ms=1000")).send(&rig.app).await).await;
+    let mine = find(&report["daily"], "deployment_id", &d1.to_string());
+    assert_eq!(
+        (
+            mine["requests"].as_i64(),
+            mine["errors"].as_i64(),
+            mine["duration_ms_sum"].as_i64(),
+            mine["output_tokens"].as_i64()
+        ),
+        (Some(4), Some(1), Some(400), Some(80)),
+        "cache hits stay out of the latency rows"
+    );
+    assert_eq!(report["daily"]["items"].as_array().unwrap().len(), 2);
+    let failed = &report["errors_by_status"]["items"][0];
+    assert_eq!(
+        (failed["http_status"].as_i64(), failed["errors"].as_i64()),
+        (Some(500), Some(1))
+    );
+    let slow = &report["slow"]["items"][0];
+    assert_eq!(
+        (slow["requests"].as_i64(), slow["slow"].as_i64()),
+        (Some(2), Some(1))
+    );
+    let (_, org_admin) = member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
+    let scoped = body_json(org_admin.get(&uri("")).send(&rig.app).await).await;
+    assert_eq!(
+        scoped["daily"]["items"].as_array().unwrap().len(),
+        1,
+        "an organization admin sees its organization's deployments only"
+    );
+    assert!(scoped["slow"]["items"].as_array().unwrap().is_empty());
+    let month_ago = day.checked_sub(jiff::Span::new().days(40)).unwrap();
+    for (path, status) in [
+        (uri("&slow_ms=0"), StatusCode::UNPROCESSABLE_ENTITY),
+        (uri("&slow_ms=3600001"), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            format!(
+                "/admin/v1/analytics/deployments?from={month_ago}&to={day}&model_group_id={group}&slow_ms=1000"
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            format!("/admin/v1/analytics/deployments?from={day}&to={day}"),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            admin.get(&path).send(&rig.app).await.status(),
+            status,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        admin
+            .get(&format!(
+                "/admin/v1/analytics/deployments?from={month_ago}&to={day}&model_group_id={group}"
+            ))
+            .send(&rig.app)
+            .await
+            .status(),
+        StatusCode::OK,
+        "without the slow count the window is the rollups' 366 days"
+    );
+}
+
+/// A platform administrator, the one role that imports ledger records.
+fn ledger_importer() -> Actor {
+    let user = UserId::new(Ulid::new());
+    Actor {
+        subject: Subject {
+            caller: Caller::Session { user },
+            grants: vec![RoleGrant {
+                role: Role::PlatformAdmin,
+                scope: RoleScope::Platform,
+            }],
+        },
+        audit_id: user.to_string(),
+    }
+}
+
+/// Who an imported ledger record bills and how.
+struct Use {
+    org: OrgId,
+    team: TeamId,
+    key: Ulid,
+    owner: UserId,
+    end_user: Option<Ulid>,
+    group: ModelGroupId,
+    origin: &'static str,
+    charge: &'static str,
+    usage: Usage,
+}
+
+/// A settled `gpt-4o` operation at `at`, priced by the domain against the real catalog entry
+/// under `price`.
+fn ledger_record(price: PriceVersion, at: jiff::Timestamp, u: Use) -> ImportedOperation {
+    let entry = gpt4o();
+    let cost = apply(
+        &entry.lowered.prices,
+        &entry.lowered.adjustments,
+        &u.usage,
+        &PricingContext {
+            at,
+            explicit_cache: false,
+            price_version: price,
+        },
+    )
+    .unwrap();
+    assert!(cost.is_complete());
+    let bound = Money::new(Decimal::new(100, 2));
+    ImportedOperation {
+        operation_id: OperationId::new(Ulid::new()),
+        event_id: EventId::new(Ulid::new()),
+        request_id: RequestId::from_ulid(Ulid::new()),
+        attempt_index: 0,
+        part_index: 0,
+        slot: 0,
+        role: "primary".to_owned(),
+        attached_role: None,
+        parent_operation_id: None,
+        origin: u.origin.to_owned(),
+        charge_policy: u.charge.to_owned(),
+        settlement_contract: "metered".to_owned(),
+        settlement_basis: Some("authoritative".to_owned()),
+        status: "settled".to_owned(),
+        org: u.org,
+        team: u.team,
+        project: None,
+        key: Some(ApiKeyId::new(u.key)),
+        user: Some(u.owner),
+        end_user: u.end_user.map(EndUserId::new),
+        membership: None,
+        tags: Vec::new(),
+        extra_scopes: Vec::new(),
+        resource_kind: "model_group".to_owned(),
+        resource_id: u.group.ulid(),
+        deployment: None,
+        provider: Some("openai".to_owned()),
+        price_version: price,
+        upper_bound: bound,
+        bound_units: UpperBound {
+            amount: bound,
+            units: BTreeMap::new(),
+            price_version: price,
+        },
+        period_anchor: at,
+        event_at: at,
+        terminal_at: at.checked_add(jiff::SignedDuration::from_secs(1)).unwrap(),
+        amount: cost.total,
+        detail: UsageDetail::Llm {
+            requested_group: u.group,
+            served_group: u.group,
+            deployment: DeploymentId::new(Ulid::new()),
+            provider: "openai".to_owned(),
+            captured_model: None,
+            usage: u.usage,
+            cache_hit: false,
+        },
+        cost,
+        evidence: None,
+    }
+}
+
+/// Writes `batch` through the ledger import, the path that writes a settled operation's
+/// `spend_events` row and its rollups in one transaction by the settlement's rules.
+async fn import_ledger(rig: &AdminRig, batch: &[ImportedOperation]) {
+    ensure_current_partition(&rig.base.pool).await;
+    let import = BillingImport::new(
+        PgBillingRepo::new(
+            &rig.base.pools,
+            BillingConfig {
+                lease_ttl: std::time::Duration::from_secs(600),
+                accrual_lookback_days: 7,
+            },
+            std::sync::Arc::new(UlidGen),
+        ),
+        PgIdempotencyRepo::new(&rig.base.pools),
+        UlidGen,
+        true,
+        batch.len(),
+    );
+    let results = import.import(&ledger_importer(), batch).await.unwrap();
+    assert!(
+        results
+            .iter()
+            .all(|r| r.status == ImportItemStatus::Imported),
+        "{results:?}"
+    );
+}
+
+fn tokens(input: u64, cache_read: u64, output: u64) -> Usage {
+    Usage {
+        input_uncached: input,
+        cache_read,
+        output_text: output,
+        ..Usage::default()
+    }
+}
+
+/// `(spend, requests, prompt, completion, cache read, cache write)` summed over the items of a
+/// key breakdown.
+fn breakdown_sums(page: &Value) -> (Decimal, i64, i64, i64, i64, i64) {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .fold((Decimal::ZERO, 0, 0, 0, 0, 0), |acc, i| {
+            (
+                acc.0 + i["spend"].as_str().unwrap().parse::<Decimal>().unwrap(),
+                acc.1 + i["requests"].as_i64().unwrap(),
+                acc.2 + i["prompt_tokens"].as_i64().unwrap(),
+                acc.3 + i["completion_tokens"].as_i64().unwrap(),
+                acc.4 + i["cache_read_tokens"].as_i64().unwrap(),
+                acc.5 + i["cache_write_tokens"].as_i64().unwrap(),
+            )
+        })
+}
+
+/// The same sums over the rows of the unsplit `/admin/v1/spend` read, only the rows of `group`
+/// when one is given (the read names a resource by its UUID text).
+fn spend_sums(page: &Value, group: Option<ModelGroupId>) -> (Decimal, i64, i64, i64, i64, i64) {
+    let group = group.map(|g| to_uuid(g.ulid()).to_string());
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| group.as_deref().is_none_or(|g| r["resource_id"] == g))
+        .fold((Decimal::ZERO, 0, 0, 0, 0, 0), |acc, r| {
+            (
+                acc.0 + r["cost"].as_str().unwrap().parse::<Decimal>().unwrap(),
+                acc.1 + r["requests"].as_i64().unwrap(),
+                acc.2 + r["input_tokens"].as_i64().unwrap(),
+                acc.3 + r["output_tokens"].as_i64().unwrap(),
+                acc.4 + r["cache_read_tokens"].as_i64().unwrap(),
+                acc.5 + r["cache_write_tokens"].as_i64().unwrap(),
+            )
+        })
+}
+
+#[tokio::test]
+async fn end_user_key_breakdown_sums_to_the_unsplit_end_user_spend_of_the_same_window() {
+    let rig = AdminRig::new("rl_http_end_user_keys").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let catalog = activate_embedded_catalog(&base._db).await;
+    let price = PriceVersion {
+        catalog: CatalogVersionId::new(from_uuid(catalog)),
+        overrides: OverridesRevision(0),
+    };
+    let ann = base.user_with_password("ann@example.test", PASSWORD).await;
+    let bob = base.user_with_password("bob@example.test", PASSWORD).await;
+    let alpha = key_row(&rig, base.org, base.team, ann, "alpha").await;
+    let beta = key_row(&rig, base.org, base.team, bob, "beta").await;
+    let acme = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO end_users (id, org_id, external_id) VALUES ($1, $2, 'acme-1')",
+        to_uuid(acme),
+        to_uuid(base.org.ulid())
+    )
+    .execute(&base.pool)
+    .await
+    .unwrap();
+    let (g1, g2) = (
+        ModelGroupId::new(Ulid::new()),
+        ModelGroupId::new(Ulid::new()),
+    );
+    let at = jiff::Timestamp::now();
+    let day = at.to_zoned(jiff::tz::TimeZone::UTC).date();
+    let next = day.tomorrow().unwrap();
+    let use_of = |key, owner, end_user, group, origin, charge, usage| Use {
+        org: base.org,
+        team: base.team,
+        key,
+        owner,
+        end_user,
+        group,
+        origin,
+        charge,
+        usage,
+    };
+    import_ledger(
+        &rig,
+        &[
+            ledger_record(
+                price,
+                at,
+                use_of(
+                    alpha,
+                    ann,
+                    Some(acme),
+                    g1,
+                    "user",
+                    "billable",
+                    tokens(1000, 200, 100),
+                ),
+            ),
+            // Not user-originated: its money and tokens count, its request does not.
+            ledger_record(
+                price,
+                at,
+                use_of(
+                    alpha,
+                    ann,
+                    Some(acme),
+                    g2,
+                    "judge",
+                    "billable",
+                    tokens(500, 0, 50),
+                ),
+            ),
+            ledger_record(
+                price,
+                at,
+                use_of(
+                    beta,
+                    bob,
+                    Some(acme),
+                    g1,
+                    "user",
+                    "billable",
+                    tokens(300, 0, 30),
+                ),
+            ),
+            // Metered only: its request and tokens count, its money is not spend.
+            ledger_record(
+                price,
+                at,
+                use_of(
+                    beta,
+                    bob,
+                    Some(acme),
+                    g1,
+                    "user",
+                    "metered_only",
+                    tokens(50, 0, 5),
+                ),
+            ),
+            // No end user: never part of the end user's breakdown.
+            ledger_record(
+                price,
+                at,
+                use_of(alpha, ann, None, g1, "user", "billable", tokens(700, 0, 70)),
+            ),
+        ],
+    )
+    .await;
+    let admin = rig.admin_browser().await;
+    let keys = |extra: String| {
+        format!("/admin/v1/analytics/keys?from={day}&to={day}&end_user_id={acme}{extra}")
+    };
+    let unsplit = body_json(
+        admin
+            .get(&format!(
+                "/admin/v1/spend?scope_type=end_user&scope_id={acme}&from={day}&to={next}&limit=100"
+            ))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert!(
+        !unsplit["items"].as_array().unwrap().is_empty(),
+        "{unsplit}"
+    );
+
+    let all = body_json(admin.get(&keys(String::new())).send(&rig.app).await).await;
+    assert_eq!(
+        field_of(&all, "key_id"),
+        vec![alpha.to_string(), beta.to_string()],
+        "the keys that served the end user, by its spend, highest first"
+    );
+    assert_eq!(all["total"], 2);
+    assert_eq!(
+        breakdown_sums(&all),
+        spend_sums(&unsplit, None),
+        "the key breakdown adds up to the end user's spend"
+    );
+    assert_eq!(
+        all["items"][0]["requests"], 1,
+        "a judge call is not a request"
+    );
+    assert_eq!(all["items"][1]["requests"], 2);
+    assert_eq!(
+        all["items"][0]["prompt_tokens"], 1500,
+        "the key's call without the end user is not counted"
+    );
+
+    for group in [g1, g2] {
+        let on_group = body_json(
+            admin
+                .get(&keys(format!("&model_group_id={group}")))
+                .send(&rig.app)
+                .await,
+        )
+        .await;
+        assert_eq!(
+            breakdown_sums(&on_group),
+            spend_sums(&unsplit, Some(group)),
+            "the top keys of model group {group} add up to the end user's spend on it"
+        );
+    }
+    let only_g2 = body_json(
+        admin
+            .get(&keys(format!("&model_group_id={g2}")))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert_eq!(field_of(&only_g2, "key_id"), vec![alpha.to_string()]);
+
+    let searched = body_json(
+        admin
+            .get(&keys("&search=BET".to_owned()))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert_eq!(field_of(&searched, "key_id"), vec![beta.to_string()]);
+    assert_eq!(
+        searched["items"][0], all["items"][1],
+        "a search narrows the keys, not their sums"
+    );
+
+    assert_eq!(
+        admin
+            .get(&keys(format!("&org_id={}", base.org)))
+            .send(&rig.app)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST,
+        "an end user is one owner among the others"
+    );
+}
+
+#[tokio::test]
+async fn another_organizations_end_user_never_appears_in_a_key_breakdown() {
+    let rig = AdminRig::new("rl_http_end_user_keys_scope").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let catalog = activate_embedded_catalog(&base._db).await;
+    let price = PriceVersion {
+        catalog: CatalogVersionId::new(from_uuid(catalog)),
+        overrides: OverridesRevision(0),
+    };
+    let (other, other_team) = other_tenant(&rig).await;
+    let ann = base.user_with_password("ann@example.test", PASSWORD).await;
+    let zed = base.user_with_password("zed@example.test", PASSWORD).await;
+    let mine = key_row(&rig, base.org, base.team, ann, "mine").await;
+    let theirs = key_row(&rig, other, other_team, zed, "theirs").await;
+    let (acme, globex) = (Ulid::new(), Ulid::new());
+    for (id, org, external) in [(acme, base.org, "acme-1"), (globex, other, "globex-1")] {
+        sqlx::query!(
+            "INSERT INTO end_users (id, org_id, external_id) VALUES ($1, $2, $3)",
+            to_uuid(id),
+            to_uuid(org.ulid()),
+            external
+        )
+        .execute(&base.pool)
+        .await
+        .unwrap();
+    }
+    let group = ModelGroupId::new(Ulid::new());
+    let at = jiff::Timestamp::now();
+    let day = at.to_zoned(jiff::tz::TimeZone::UTC).date();
+    import_ledger(
+        &rig,
+        &[
+            ledger_record(
+                price,
+                at,
+                Use {
+                    org: base.org,
+                    team: base.team,
+                    key: mine,
+                    owner: ann,
+                    end_user: Some(acme),
+                    group,
+                    origin: "user",
+                    charge: "billable",
+                    usage: tokens(100, 0, 10),
+                },
+            ),
+            ledger_record(
+                price,
+                at,
+                Use {
+                    org: other,
+                    team: other_team,
+                    key: theirs,
+                    owner: zed,
+                    end_user: Some(globex),
+                    group,
+                    origin: "user",
+                    charge: "billable",
+                    usage: tokens(900, 0, 90),
+                },
+            ),
+        ],
+    )
+    .await;
+    let keys = |end_user: Ulid, extra: &str| {
+        format!("/admin/v1/analytics/keys?from={day}&to={day}&end_user_id={end_user}{extra}")
+    };
+    let admin = rig.admin_browser().await;
+    let platform = body_json(admin.get(&keys(globex, "")).send(&rig.app).await).await;
+    assert_eq!(
+        field_of(&platform, "key_id"),
+        vec![theirs.to_string()],
+        "the platform administrator sees every organization's end users"
+    );
+
+    let (_, org_admin) = member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
+    let (_, team_admin) = member_of(
+        &rig,
+        "ta@example.test",
+        Role::TeamAdmin,
+        base.org,
+        Some(base.team),
+    )
+    .await;
+    for (caller, who) in [(&org_admin, "org admin"), (&team_admin, "team admin")] {
+        let own = body_json(caller.get(&keys(acme, "")).send(&rig.app).await).await;
+        assert_eq!(
+            field_of(&own, "key_id"),
+            vec![mine.to_string()],
+            "a {who} sees its own organization's end user"
+        );
+        for extra in [
+            String::new(),
+            format!("&model_group_id={group}"),
+            "&search=theirs".to_owned(),
+        ] {
+            let foreign = body_json(caller.get(&keys(globex, &extra)).send(&rig.app).await).await;
+            assert!(
+                field_of(&foreign, "key_id").is_empty(),
+                "another organization's end user never reaches a {who} ({extra})"
+            );
+            assert_eq!(foreign["total"], 0, "not even as a count");
+        }
+    }
+    let (_, foreign_admin) = member_of(&rig, "fa@example.test", Role::OrgAdmin, other, None).await;
+    let theirs_view = body_json(foreign_admin.get(&keys(acme, "")).send(&rig.app).await).await;
+    assert!(
+        field_of(&theirs_view, "key_id").is_empty(),
+        "and the other organization never sees this one's end user"
+    );
+    assert_eq!(theirs_view["total"], 0);
 }

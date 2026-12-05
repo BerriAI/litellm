@@ -344,8 +344,14 @@ pub(super) fn visibility(actor: &Actor) -> Visibility {
         })
 }
 
-pub fn page_limit(requested: Option<u32>) -> u32 {
-    requested.unwrap_or(PAGE_DEFAULT).clamp(1, PAGE_MAX)
+/// The page size of a list: `PAGE_DEFAULT` when none is given, a size outside 1 to `PAGE_MAX`
+/// refused (never clamped).
+pub fn page_limit(requested: Option<u32>) -> Result<u32, GuardrailAdminError> {
+    match requested {
+        None => Ok(PAGE_DEFAULT),
+        Some(limit) if (1..=PAGE_MAX).contains(&limit) => Ok(limit),
+        Some(_) => Err(invalid("limit", "limit")),
+    }
 }
 
 pub(super) fn valid_name(name: &str) -> Result<String, GuardrailAdminError> {
@@ -422,7 +428,7 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
         after: Option<GuardrailId>,
         limit: Option<u32>,
     ) -> Result<Page<GuardrailConfigRow, GuardrailId>, GuardrailAdminError> {
-        let limit = page_limit(limit);
+        let limit = page_limit(limit)?;
         let rows = self
             .store
             .page(&visibility(actor), after, limit)

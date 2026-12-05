@@ -27,8 +27,9 @@ pub struct ObservabilitySettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseCheckSettings {
+    /// Whether the console may ask for the latest release. The documents it reads are the
+    /// bootstrap `[public_catalog]` URLs, never a stored value (design §8.23.17).
     pub enabled: bool,
-    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,22 +73,6 @@ impl ObservabilitySettings {
                     reason: "must be an https URL containing {trace_id}",
                 })
             }
-            _ => Ok(()),
-        }
-    }
-}
-
-impl ReleaseCheckSettings {
-    pub fn validate(&self) -> Result<(), SettingsError> {
-        match (&self.url, self.enabled) {
-            (Some(url), _) if !https(url) => Err(SettingsError {
-                path: "url",
-                reason: "must be an https URL",
-            }),
-            (None, true) => Err(SettingsError {
-                path: "url",
-                reason: "is required when the check is enabled",
-            }),
             _ => Ok(()),
         }
     }

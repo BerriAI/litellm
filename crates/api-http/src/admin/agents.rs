@@ -108,6 +108,7 @@ impl From<AgentError> for AdminError {
                 "discover_failed",
                 "no agent card could be fetched",
             ),
+            AgentError::TopKOutOfRange => AdminError::bad_request(&error.to_string()),
             AgentError::SearchNotConfigured
             | AgentError::SearchUnavailable
             | AgentError::Budget(_)

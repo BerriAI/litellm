@@ -2182,3 +2182,28 @@ async fn a_stale_kek_while_sealing_agent_secrets_is_kek_rotating_and_stores_noth
     })
     .await;
 }
+
+#[tokio::test]
+async fn an_agent_search_top_k_of_zero_or_above_one_hundred_is_refused_before_any_embedding() {
+    bounded(async {
+        let env = env("agent_search_top_k").await;
+        let caller = principal(&env).await;
+        for top_k in [0, 101] {
+            let query = ListQuery {
+                health_check: false,
+                search: Some(SearchQuery {
+                    text: "translate".to_owned(),
+                    top_k,
+                }),
+            };
+            assert_eq!(
+                env.svc.listing(&caller, query).await,
+                Err(AgentError::TopKOutOfRange),
+                "top_k {top_k}"
+            );
+        }
+        assert!(env.asked.calls().is_empty(), "nothing was embedded");
+        env.rig.close().await;
+    })
+    .await;
+}
