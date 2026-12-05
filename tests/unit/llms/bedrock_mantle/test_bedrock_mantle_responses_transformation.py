@@ -596,6 +596,15 @@ class TestBedrockMantleSamplingParams:
 
         assert (dropped, kept) == ({"stream": True}, {"temperature": 1})
 
+    def test_listed_daybreak_row_keeps_temperature_at_an_explicit_effort_none(self, local_cost_map: None) -> None:
+        request: Final[ResponsesAPIOptionalRequestParams] = {"temperature": 0.2, "reasoning": {"effort": "none"}}
+
+        mapped: Final = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params=request, model="openai.gpt-daybreak-blue-5.6-sol", drop_params=False
+        )
+
+        assert mapped == {"temperature": 0.2, "reasoning": {"effort": "none"}}
+
     @pytest.mark.parametrize(
         "row_key",
         ["bedrock_mantle/openai.sampling-test-model", "bedrock_mantle/us-east-2/openai.sampling-test-model"],

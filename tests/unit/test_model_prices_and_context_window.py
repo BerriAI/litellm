@@ -282,6 +282,25 @@ def test_bedrock_mantle_rows_agree_on_supports_sampling_params_with_their_bedroc
     assert disagreeing == ()
 
 
+def test_bedrock_daybreak_rows_allow_effort_none_like_the_openai_model_they_are_built_on(
+    prices: Mapping[str, Mapping[str, object]],
+) -> None:
+    """Daybreak Blue is the same-named GPT model with extra safeguards, so its Bedrock and Mantle rows accept
+    reasoning effort none exactly when that GPT model's OpenAI row does"""
+    daybreak: Final = tuple(
+        (key, f"gpt-{key.split('gpt-daybreak-blue-')[1]}")
+        for key, row in prices.items()
+        if "gpt-daybreak-blue-" in key and row.get("litellm_provider") in ("bedrock_converse", "bedrock_mantle")
+    )
+    disagreeing: Final = tuple(
+        key
+        for key, base in daybreak
+        if prices[key].get("supports_none_reasoning_effort") != prices[base].get("supports_none_reasoning_effort")
+    )
+    assert daybreak
+    assert disagreeing == ()
+
+
 OPENAI_REASONING_FAMILY_MARKERS = ("codex", "deep-research", "chat-latest")
 
 
