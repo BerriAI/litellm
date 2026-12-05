@@ -1,6 +1,10 @@
 # Local trial stack. PostgreSQL runs as a single node with postgres.durability = "single_node_dev",
 # so it does not give the synchronous durability guarantee of the design (adr_013). Do not use it
 # for anything you cannot lose.
+#
+# Every image is named here with an exact tag; nothing is read from the environment. The gateway
+# image is litellm-server:0.1.0, the workspace version built from deploy/docker/Dockerfile. To run
+# another build, name it in an override file: docker compose -f compose.yaml -f override.yaml up.
 
 name: litellm
 
@@ -22,7 +26,7 @@ x-gateway-secrets: &gateway-secrets
 
 services:
   postgres:
-    image: ${POSTGRES_IMAGE:-postgres:16}
+    image: postgres:16.6
     restart: unless-stopped
     environment:
       POSTGRES_USER: litellm
@@ -39,7 +43,7 @@ services:
       retries: 10
 
   redis:
-    image: ${REDIS_IMAGE:-redis:7}
+    image: redis:7.4.1
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -49,7 +53,7 @@ services:
 
   db-init:
     <<: *hardened
-    image: ${LITELLM_IMAGE:?set LITELLM_IMAGE to a digest-pinned litellm-server image}
+    image: litellm-server:0.1.0
     command: ["db", "init", "--config", "/etc/litellm/litellm.toml"]
     restart: "no"
     secrets: *gateway-secrets
@@ -62,7 +66,7 @@ services:
 
   server:
     <<: *hardened
-    image: ${LITELLM_IMAGE:?set LITELLM_IMAGE to a digest-pinned litellm-server image}
+    image: litellm-server:0.1.0
     command: ["--config", "/etc/litellm/litellm.toml"]
     restart: unless-stopped
     stop_grace_period: 150s
@@ -87,7 +91,7 @@ services:
   otel-collector:
     profiles:
       - observability
-    image: ${OTEL_COLLECTOR_IMAGE:-otel/opentelemetry-collector:0.114.0}
+    image: otel/opentelemetry-collector:0.114.0
     restart: unless-stopped
     command: ["--config=/etc/otelcol/config.yaml"]
     configs:

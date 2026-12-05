@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,10 @@ const COMPOSE: &str = "deploy/compose/compose.yaml";
 const COMPOSE_README: &str = "deploy/compose/README.md";
 const RETIRED_ENV_EXAMPLE: &str = "deploy/compose/.env.example";
 const SECRETS_MOUNT: &str = "/run/secrets/";
+/// The gateway image the stack names: the workspace version (Cargo.toml, Helm `appVersion`).
+const GATEWAY_IMAGE: &str = "litellm-server:0.1.0";
+/// The override the live case writes next to its copy of the stack to run the locally built image.
+const OVERRIDE: &str = "override.yaml";
 const GATEWAY_SERVICES: [&str; 2] = ["server", "db-init"];
 /// Each bootstrap key that carries a secret and the Docker secret it must read.
 const GATEWAY_SECRET_KEYS: [(&str, &str); 5] = [
@@ -266,38 +270,24 @@ fn secret_files_are_generated_by_the_operator_and_never_checked_in() {
     }
 }
 
-fn default_image(image: &str) -> Option<String> {
-    let Some(inner) = image
-        .strip_prefix("${")
-        .and_then(|rest| rest.strip_suffix('}'))
-    else {
-        return Some(image.to_owned());
-    };
-    inner
-        .split_once(":-")
-        .map(|(_, default)| default.to_owned())
-}
-
 #[test]
-fn images_are_not_latest() {
+fn images_are_named_directly_and_pinned_to_exact_tags() {
     let services = services();
     for (name, service) in services.as_mapping().unwrap() {
         let name = name.as_str().expect("service names are strings");
         let image = at(service, "image")
             .as_str()
             .expect("every service has an image");
-        let Some(resolved) = default_image(image) else {
-            assert!(image.contains(":?"), "{name}: unresolvable image `{image}`");
-            continue;
-        };
-        let last = resolved.rsplit('/').next().unwrap();
-        let pinned = resolved.contains("@sha256:");
+        let last = image.rsplit('/').next().unwrap();
+        let pinned = image.contains("@sha256:");
         let tag = last.split_once(':').map(|(_, tag)| tag);
         assert!(
-            pinned || tag.is_some_and(|tag| tag != "latest"),
-            "{name}: `{resolved}` is neither a digest nor a fixed tag"
+            pinned || tag.is_some_and(|tag| tag != "latest" && tag.contains('.')),
+            "{name}: `{image}` is neither a digest nor an exact tag"
         );
     }
+    assert_eq!(at(&services, "server.image").as_str(), Some(GATEWAY_IMAGE));
+    assert_eq!(at(&services, "db-init.image").as_str(), Some(GATEWAY_IMAGE));
 }
 
 #[test]
@@ -330,18 +320,51 @@ fn bootstrap_config_in_compose_passes_check_config() {
 /// fixed `./secrets` path of the compose file resolves without touching the repository.
 struct ComposeProject {
     dir: PathBuf,
-    env_file: PathBuf,
+}
+
+/// `docker compose` over the copied stack and the generated override: configuration comes only
+/// from those two files, never from an env file.
+fn compose_command(dir: &Path) -> Command {
+    let mut command = Command::new("docker");
+    command
+        .args(["compose", "-f"])
+        .arg(dir.join("compose.yaml"))
+        .arg("-f")
+        .arg(dir.join(OVERRIDE))
+        .arg("--project-directory")
+        .arg(dir)
+        .args(["-p", "litellm_rust_test"]);
+    command
+}
+
+#[test]
+fn live_compose_command_reads_only_the_compose_and_override_files() {
+    let dir = Path::new("/dist/test_suite/deploy_compose_live");
+    let command = compose_command(dir);
+    let args: Vec<&std::ffi::OsStr> = command.get_args().collect();
+    assert!(
+        !args.iter().any(|arg| arg
+            .to_str()
+            .is_some_and(|arg| arg.starts_with("--env-file"))),
+        "{args:?}"
+    );
+    let files: Vec<&std::ffi::OsStr> = args
+        .windows(2)
+        .filter(|pair| pair[0] == "-f")
+        .map(|pair| pair[1])
+        .collect();
+    assert_eq!(
+        files,
+        [
+            dir.join("compose.yaml").as_os_str(),
+            dir.join(OVERRIDE).as_os_str()
+        ]
+    );
 }
 
 impl ComposeProject {
     fn docker(&self, args: &[&str]) -> std::process::Output {
-        Command::new("docker")
-            .args(["compose", "-f"])
-            .arg(self.dir.join("compose.yaml"))
-            .arg("--project-directory")
-            .arg(&self.dir)
-            .args(["-p", "litellm_rust_test", "--env-file"])
-            .arg(&self.env_file)
+        compose_command(&self.dir)
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -413,13 +436,15 @@ fn real_compose_up_serves_ready() {
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o444))
             .unwrap();
     }
-    let env_file = dir.join("compose.env");
+    let image = &vars["LITELLM_TEST_SERVER_IMAGE"];
     std::fs::write(
-        &env_file,
-        format!("LITELLM_IMAGE={}\n", vars["LITELLM_TEST_SERVER_IMAGE"]),
+        dir.join(OVERRIDE),
+        format!(
+            "services:\n  db-init:\n    image: \"{image}\"\n  server:\n    image: \"{image}\"\n"
+        ),
     )
     .unwrap();
-    let project = ComposeProject { dir, env_file };
+    let project = ComposeProject { dir };
     let rendered = project.docker(&["config"]);
     assert!(rendered.status.success(), "compose config failed");
     let rendered = String::from_utf8_lossy(&rendered.stdout);
