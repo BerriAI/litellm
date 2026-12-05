@@ -237,7 +237,7 @@ pub fn admission_batch(
             deployment: None,
             provider: Some("openai".to_owned()),
             captured_model: None,
-            server: None,
+            parent_resource: None,
             contract: SettlementContract::Metered,
             charge: ChargePolicy::Billable,
             bound: UpperBound {

@@ -139,6 +139,7 @@ pub fn settle_item_for_end(
         evidence: priced_under_adjustment(None, pricing, basis != SettlementBasis::ProvenZero),
         meta: EventMeta::default(),
         free_quota: None,
+        settle_at_reservation: None,
     })
 }
 
@@ -168,6 +169,7 @@ pub fn settle_item_for_job(
         evidence: priced_under_adjustment(evidence, pricing, basis != SettlementBasis::ProvenZero),
         meta: EventMeta::default(),
         free_quota: None,
+        settle_at_reservation: None,
     })
 }
 
@@ -198,6 +200,7 @@ pub fn settle_item_cache_hit(
         evidence: None,
         meta: EventMeta::default(),
         free_quota: None,
+        settle_at_reservation: None,
     })
 }
 
@@ -228,6 +231,7 @@ pub fn settle_item_mock(
         evidence: None,
         meta: EventMeta::default(),
         free_quota: None,
+        settle_at_reservation: None,
     })
 }
 
@@ -269,6 +273,7 @@ pub fn settle_item_partial_usage(
         evidence: priced_under_adjustment(Some(evidence), pricing, true),
         meta: EventMeta::default(),
         free_quota: None,
+        settle_at_reservation: None,
     })
 }
 

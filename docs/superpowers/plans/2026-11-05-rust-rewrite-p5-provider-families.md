@@ -673,6 +673,8 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 **状态（batch 与 files 已实现，用户裁定 2026-11-12，E-P5T21-6，已回写设计 §7.4.2，live 登记 §44；vs 未实现，E-P5T21-5 ⑤）**：与计划偏差：S3 客户端在 `s3.rs`（不是 `files.rs` 内部），`vector_stores.rs` 未创建，`bedrock_vector_store_names_are_validated_before_use` 未写；`AwsAuth::sign_with` 在服务名为 `s3` 时改用单次编码、不规范化路径、签名 `x-amz-content-sha256`；S3 与批量控制面只接受 `AwsSigV4` 凭证（bearer key 与无凭证以 Auth 失败关闭）；输入行带 1 小时缓存点的批次被拒绝（译后行的缓存写入 TTL 无法逐行保留，结算只按 5 分钟读取，不猜）；测试在 `bedrock/p5_s4b.rs`，含与独立 SigV4 实现的签名对照（单次编码、含 `:` 与 `+` 的 key、带查询的列表请求）。
 
+**状态补充（用户裁定 2026-12-04，裁定 25，E-P5T21-7）**：部署参数改名 `s3_bucket_name`（`role_arn` 不变，只从部署参数读取，不读环境变量），读不到行用量的批量整批按准入上界结算（`JobCharge::Reserved`）。计划测试 `bedrock_batch_and_files_use_the_declared_s3_locations_through_url_policy` 已写在 `infra_providers::bedrock::p5_s4b`，另加 `finalize_with_every_answered_row_readable_reports_upstream_usage` 与 app 侧 `a_batch_with_unreadable_row_usage_settles_at_its_admitted_bound`。vs 由向量库线按同一裁定落地，不在本线。
+
 **Files:** Create `crates/infra-providers-aws/src/{batches.rs, files.rs, vector_stores.rs}`；Modify `lib.rs`；Test `p5_s4b.rs`。
 - [ ] **Step 1: 核对并写失败测试**：BT-N 通用用例（`s4b`），另加 `bedrock_batch_and_files_use_the_declared_s3_locations_through_url_policy`、`bedrock_vector_store_names_are_validated_before_use`。live：`e2e::p5_s4b_live::*`（T2）。
 - [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现与注册。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_s4b`，期望 PASS。
@@ -885,6 +887,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 #### Task 33a: D4 chat 钩子与 OAuth 凭证（dashscope、qwen_ai_platform、qwencloud、minimax、tencent、volcengine、manus、meta、chatgpt、github_copilot、databricks）
 
+**状态回写 [用户裁定 2026-12-04：ruling 28，违背建议实现]**：chatgpt、github_copilot 已实现，每用户 device flow 连接（`/me/provider-connections`，token 与 provider、token 端点 host 绑定加密），端点固定到官方 origin（ChatGPT `auth.openai.com`；GitHub `github.com` 或 `oauth.github_enterprise_hosts` 中的 `<name>.ghe.com`，Copilot token 只从 api.github.com 换取），flow 按 provider 选择，绑定不符即要求重连、不发送 token。manus 已实现（原生 responses 适配器 `infra-providers-native::manus`，按次计价 `input_cost_per_task`，目录无价准入在所有 scope 下拒绝，usage 不默认为 0）；manus files 未做（保留 Task 33b）。用例过滤：`personal_connection_specs`、`personal_origins`、`provider_connections`、`manus`、`p5_service_units`。
+
 依赖 Task 14、16。
 
 - [ ] **Step 1: 核对并写失败测试**：BT-D 通用用例（`d4`），钩子用例 `dashscope_quirk_intl_and_cn_base_urls_and_async_task_header`、`dashscope_variants_share_the_hook_with_distinct_base_urls`、`minimax_quirk_intl_and_cn_base_urls_and_cache_control_stripped`、`tencent_quirk_thinking_payload_converted_per_model`、`volcengine_quirk_thinking_parameter_mapping`、`manus_quirk_agent_responses`、`meta_quirk_realtime_session`、`chatgpt_quirk_responses_only_provider_bridges_chat`、`github_copilot_quirk_initiator_and_vision_headers`、`github_copilot_quirk_anthropic_native_usage_normalisation`、`databricks_quirk_anthropic_thinking_json_mode_to_tool_and_cache_control_moved`，凭证用例 `chatgpt_and_github_copilot_use_the_oauth_device_token_source`、`github_copilot_uses_the_copilot_token_exchange`、`databricks_uses_the_databricks_oauth_kind`、`oauth_providers_refuse_api_key_payloads_of_the_wrong_kind`。live：`e2e::p5_d4_live::*`（chatgpt、github_copilot、databricks 为 T3，其余 T1）。
@@ -917,7 +921,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 34: E1 prompt 渲染与 REST 批（7 个）
 
-**状态（2026-11-21，E-P5T34-1 至 E-P5T34-5，已回写设计）**：已实现 petals、replicate、triton（只 text completion 的 generate）、nlp_cloud、predibase（后两者按第三方证据）与 bytez（改为 compat 纯配置 spec，鉴权为原始密钥，见设计回写①）。scaledown 的 chat 不实现：厂商只文档了 `/compress/raw/`，没有 chat 端点，压缩留给 P8。triton 的 `infer` 与 embeddings 不实现（后端参数名与张量名没有文档）。与计划的偏差：文件是 `src/{prompt.rs, rest.rs, petals.rs, replicate.rs, triton.rs, nlp_cloud.rs, predibase.rs}`（`bytez.rs` 改为 `specs/bytez.toml`，`scaledown.rs` 不建），测试在 `p5_e1.rs`（bytez 在 `p5_c1.rs`），`petals_library_mode_is_not_applicable` 不写（库模式没有代码路径，台账 `note` 对 compat 与 native 行必须为空，所以只在设计 A.1 行记为不适用）。
+**状态（2026-11-21，E-P5T34-1 至 E-P5T34-5，已回写设计）**：已实现 petals、replicate、triton（只 text completion 的 generate）、nlp_cloud、predibase（后两者按第三方证据）与 bytez（改为 compat 纯配置 spec，鉴权为原始密钥，见设计回写①）。scaledown 的 chat 不实现：厂商只文档了 `/compress/raw/`，没有 chat 端点，压缩留给 P8。[用户裁定 2026-12-04：按 Python 参考做原生适配器，覆盖本句] scaledown 已由 `crates/infra-providers-native/src/scaledown.rs` 实现（chat 按模型名映射到五个原生操作，每模型参数白名单，extract schema 上限，input token 价与显式 0.0 output 价，不提供流式），测试在 `tests/test_suite/suite/infra_providers/scaledown.rs`，设计 E-P5T34 回写②同步。triton 的 `infer` 与 embeddings 不实现（后端参数名与张量名没有文档）。与计划的偏差：文件是 `src/{prompt.rs, rest.rs, petals.rs, replicate.rs, triton.rs, nlp_cloud.rs, predibase.rs}`（`bytez.rs` 改为 `specs/bytez.toml`，`scaledown.rs` 不建），测试在 `p5_e1.rs`（bytez 在 `p5_c1.rs`），`petals_library_mode_is_not_applicable` 不写（库模式没有代码路径，台账 `note` 对 compat 与 native 行必须为空，所以只在设计 A.1 行记为不适用）。
 
 **Files:**
 - Create: `crates/infra-providers-native/src/{bytez.rs, nlp_cloud.rs, petals.rs, predibase.rs, replicate.rs, scaledown.rs, triton.rs}`
@@ -936,7 +940,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 35: E2 双协议、OAuth 与变体批（8 个）
 
-**状态（2026-12-04 按台账与代码核对，取代 2026-11-21 的原段；设计回写仍是 E-P5T35-1 至 E-P5T35-3）**：本任务 8 行里 7 行为 `implemented`。snowflake 只实现 OpenAI 形 chat（compat 纯配置 spec `specs/snowflake.toml`，测试在 `p5_c1.rs`，没有 `snowflake.rs`），gigachat 与 sap 已有原生适配器（`gigachat.rs`、`sap.rs`，用例在 `infra_providers/p5_e1.rs`，令牌在 `infra_cloud_auth/p5_token_providers.rs`，live 在 `e2e/p5_token_live.rs`）。变体行已由 Task 13 的别名表落地：`app::providers::aliases::builtin_aliases` 声明 openai 的 `aiohttp_openai`、`text-completion-openai`，cohere 的 `cohere_chat`，ollama 的 `ollama_chat`，`server/src/providers.rs` 装配进 `AliasTable`（用例 `app::providers::p5_ledger::implemented_native_rows_are_exactly_the_adapters_the_crates_register`、`infra_providers::p5_assembly::every_declared_alias_resolves_to_the_adapter_it_stands_for`）。**仍未关闭**：① `anthropic_text` 为 `not_implemented`：目录没有给 claude-2 或 claude-instant-1 文本模型定价，每次调用都会在准入被拒，路由不可达，价格来源出现之前不实现（台账理由原文）；② snowflake 的 Anthropic 形 `/messages` 与 embeddings 没有被别名表关闭，别名表只解决变体行的路由，这两项缺的是官方证据（Cortex 页没有 `/messages` 的用量字段名，embeddings 只有 SQL 函数 `AI_EMBED` 而没有 REST 端点，见 `specs/snowflake.toml` 头注释与设计 §7.3.8 A.1 snowflake 行），需要证据后再做。
+**状态（2026-12-04 按台账与代码核对，取代 2026-11-21 的原段；设计回写仍是 E-P5T35-1 至 E-P5T35-3）**：本任务 8 行里 7 行为 `implemented`。snowflake 只实现 OpenAI 形 chat（compat 纯配置 spec `specs/snowflake.toml`，测试在 `p5_c1.rs`，没有 `snowflake.rs`）（[实现期回写 2026-12-04，按 Python 参考] 现为 chat、Anthropic 形 messages 与 embeddings：spec 改为 `compat_quirks`，钩子 `crates/infra-providers-compat/src/quirks/snowflake.rs`，embeddings 走 `/api/v2/cortex/inference:embed`，用例 `p5_c1.rs` 的 `snowflake_embeddings_*`，设计 E-P5T35 回写①同步），gigachat 与 sap 已有原生适配器（`gigachat.rs`、`sap.rs`，用例在 `infra_providers/p5_e1.rs`，令牌在 `infra_cloud_auth/p5_token_providers.rs`，live 在 `e2e/p5_token_live.rs`）。变体行已由 Task 13 的别名表落地：`app::providers::aliases::builtin_aliases` 声明 openai 的 `aiohttp_openai`、`text-completion-openai`，cohere 的 `cohere_chat`，ollama 的 `ollama_chat`，`server/src/providers.rs` 装配进 `AliasTable`（用例 `app::providers::p5_ledger::implemented_native_rows_are_exactly_the_adapters_the_crates_register`、`infra_providers::p5_assembly::every_declared_alias_resolves_to_the_adapter_it_stands_for`）。**仍未关闭**：① `anthropic_text` 为 `not_implemented`：目录没有给 claude-2 或 claude-instant-1 文本模型定价，每次调用都会在准入被拒，路由不可达，价格来源出现之前不实现（台账理由原文）；② snowflake 的 Anthropic 形 `/messages` 与 embeddings 没有被别名表关闭，别名表只解决变体行的路由，这两项缺的是官方证据（Cortex 页没有 `/messages` 的用量字段名，embeddings 只有 SQL 函数 `AI_EMBED` 而没有 REST 端点，见 `specs/snowflake.toml` 头注释与设计 §7.3.8 A.1 snowflake 行），需要证据后再做。
 
 **Files:**
 - Create: `crates/infra-providers-native/src/{snowflake.rs, gigachat.rs, sap.rs}`
@@ -963,6 +967,10 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 **状态（2026-11-21，已回写设计"Task 36 至 43"段）**：只实现 bedrock_mantle 的 Bearer chat（compat 纯配置 spec，设计 A.1 与台账随之改动）。azure_speech（SSML 的 XML 体）、azure_ai/doc-intelligence（异步作业形态）、azure_text 与 sagemaker_chat、sagemaker_nova（变体，别名无装配）、sagemaker（调用体由容器决定，无证据）、azure_ai/agents（归 P9）不实现。
 
+**[实现期回写 2026-12-04，用户裁定 2026-12-04：裁定 28 要求实现 azure_ai/agents]**：本批（agent-platforms lane）未完成 azure_ai/agents，台账行仍为 `not_implemented`。参考（`litellm/llms/azure_ai/agents/`）是 threads、messages、runs 的轮询流程，Azure AD token 的 scope 是 `https://ai.azure.com/.default`，而 `AzureAdSource` 现在只取 Cognitive Services scope，需要按 provider 选 scope 的令牌源改动；计费按 `agent_chat`（不报 token，按次）。
+
+**[实现期回写 2026-12-04，按 Python 参考，用户裁定 2026-12-04：裁定 28，azure_ai/agents 已实现]**：取代上一段。`crates/infra-providers-azure-ai/src/agents.rs` 的 `AzureAiAgentsAdapter`（provider id `azure_ai_agents`，`builtin_aliases` 别名 `azure_ai/agents`）按参考走 threads → messages（user 与 system 消息）→ runs → 每秒轮询一次、最多 60 次 → messages 列表的流程，每次调用带 `api-version`（默认 `2025-05-01`，部署参数 `api_version`），每次新建线程，客户端 `thread_id`/`assistant_id`/`agent_id`/`instructions` 按 `unsupported_params` 拒绝或丢弃。令牌源改动：`litellm_infra_providers_azure_ai::ad_scope(provider)` 只对 `azure_ai_agents` 返回 `https://ai.azure.com/.default`，`azure`/`azure_ai` 保持 Cognitive Services scope；`azure::ad_credentials(auth, scope)` 带 scope 参数，`AzureAdSource` 放行三者。AD token 只发往 https 的 Azure AI 主机，组织部署从不借用主机身份；计费按 `agent_chat`（不报 token，按次，缺按次价格时 `price_required` 在任何 scope 下拒绝）。台账行改为 implemented（live 例外待凭证）。用例：`tests/test_suite/suite/infra_providers/azure_ai_agents.rs`；过滤 `cargo test --release --test test_suite azure_ai_agents`。
+
 **Files:**
 - Create: `crates/infra-providers-aws/src/{bedrock_mantle.rs, sagemaker.rs}`、`crates/infra-providers-azure-ai/src/{agents.rs, doc_intelligence.rs}`、`crates/infra-providers-openai/src/{azure_speech.rs, azure_text.rs}`
 - Modify: 各 crate `lib.rs`
@@ -981,6 +989,10 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 ### Task 37: F2 Google、OCI 与 IBM 批（6 个）
 
 **状态（2026-11-21，已回写设计"Task 36 至 43"段）**：未实现。oci 与 watsonx 记为推迟（原生适配器，部分证据未确认，oci 需要 HTTP 签名适配器，watsonx 的 IAM 交换未确认），gdc、vertex_ai/agent_engine、vertex_ai_beta 不实现。
+
+**[实现期回写 2026-12-04，用户裁定 2026-12-04：裁定 28 要求实现 vertex_ai/agent_engine]**：本批（agent-platforms lane）未完成 vertex_ai/agent_engine，台账行仍为 `not_implemented`。参考（`litellm/llms/vertex_ai/agent_engine/`）是 `POST {regional}/v1beta1/projects/{p}/locations/{l}/reasoningEngines/{id}:streamQuery`、换行分隔 JSON 应答（`content.parts[].text`、`usage_metadata`），需要新 provider id 在 `GcpSource` 放行并复用 Vertex 的 token 主机钉定与组织部署无宿主身份规则；计费按 `agent_chat`（可能报 token）。
+
+**[实现期回写 2026-12-04，按 Python 参考，用户裁定 2026-12-04：裁定 28，vertex_ai/agent_engine 已实现]**：取代上一段。`crates/infra-providers-google/src/agent_engine.rs` 的 `AgentEngineAdapter`（provider id `vertex_ai_agent_engine`，别名 `vertex_ai/agent_engine`）包一个 `VertexAdapter`：先 `pinned` 钉定 Google 端点，engine id 只允许字母、数字、`-`、`_`，`POST .../reasoningEngines/{engine}:streamQuery`，体 `{"class_method":"stream_query","input":{"message","user_id":"litellm-user-<ulid>"}}`，不发 `session_id`；换行分隔 JSON 取最后一个有文本的事件（`content.parts[].text`，否则 `state_delta` 字符串），`error` 事件即失败，非 JSON 行为 malformed，`usage_metadata` 求和（含 thoughts）。`GcpSource` 放行该 provider，主机身份经该 provider 的 `host_credentials` 取得，组织部署从不借用。计费按 `agent_chat`（`TokenReports::Sometimes`：按次价格必需，token 价格必需，价格齐全时只在硬预算下拒绝）。台账行改为 implemented（live 例外待凭证）。用例：`tests/test_suite/suite/infra_providers/google/agent_engine.rs`；过滤 `cargo test --release --test test_suite agent_engine`。
 
 **Files:**
 - Create: `crates/infra-providers-google/src/{gdc.rs, agent_engine.rs}`、`crates/infra-providers-native/src/{oci.rs, watsonx.rs}`
@@ -1026,7 +1038,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 **状态（2026-12-04 按台账核对，取代 2026-11-21 的原段；设计"Task 36 至 43"段仍是首批回写）**：本任务 8 行里 5 行为 `implemented`：compat spec 的 deepgram、elevenlabs、fal_ai、runwayml（用例在 `p5_c1.rs`、`p5_s1.rs`）与 aws_polly（`infra-providers-aws/src/polly.rs`，SigV4 与二进制音频，用例在 `infra_providers/bedrock/p5_aws_services.rs`）。仍为 `not_implemented` 的 3 行：soniox（REST 加 websocket，引擎之外）、assemblyai（转写 API 是引擎之外的异步作业，网关聊天文档里是裸 key）、nvidia_riva（没有可用的官方文档），理由取自台账原文。
 
-**[实现期回写 2026-12-04，按 Python 参考，用户裁定 2026-12-04：按实现接受]**：soniox 的 stt 已按参考实现交付（`soniox.toml` 与原生服务 `soniox_transcription`，五步调用、有界上传、轮询、取结果与清理，见设计"P5 T33b 补齐"段）；soniox 的 realtime 与 nvidia_riva 仍未实现，原因与补实现所需依赖见设计同段。
+**[实现期回写 2026-12-04，按 Python 参考，用户裁定 2026-12-04：按实现接受]**：soniox 的 stt 已按参考实现交付（`soniox.toml` 与原生服务 `soniox_transcription`，五步调用、有界上传、轮询、取结果与清理，见设计"P5 T33b 补齐"段）；soniox 的 realtime 与 nvidia_riva 仍未实现，原因与补实现所需依赖见设计同段。**[实现期回写 2026-12-04，DESIGN-GAP]** 2026-12-04 只写 lane 复核后仍未落代码：按秒计费的转写会话在现有会话引擎上无法做到"无价格拒绝"与可界定上界，且 `transcription_only` 只由 `intent` 查询参数决定，三处语义与关闭时补记口径待裁定，详见设计同段。（该缺口已由下述裁定解决。）**[用户裁定 2026-12-04：soniox realtime 按参考实现，会话计费修根因]**：soniox 的 realtime 已交付（`infra-providers-media::soniox_realtime`，`ProviderPorts::join` 接到 compat `soniox`，服务端注入 `SocketDialer`；用例在 `infra_providers::soniox_realtime`），同时修了会话计费：无价计量单位在任何作用域下准入拒绝（`price_required`）、仅转写窗口上界为秒数×秒价、soniox 会话形态由引擎固定为仅转写、网关侧结束的仅转写窗口按墙钟秒数结算（用例在 `domain::session` 与 `app::session::realtime`），见设计同段。
 
 **[用户裁定 2026-12-04：nvidia_riva 引入 tonic 实现]**：nvidia_riva 已交付（`crates/infra-providers-media` 的 `riva.rs`、`audio.rs`、`connector.rs` 与 `build.rs`，Riva 的 ASR proto 放在 `proto/riva/proto`，假 gRPC 服务端用例在 `tests/test_suite/suite/infra_providers/nvidia_riva.rs`）：新依赖、连接器与出站 URL 策略、音频格式与计费口径见设计"P5 T33b 补齐"段的第 ⑤ 项；台账行为 `implemented`，live 登记待凭证。
 
@@ -1049,6 +1061,12 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 **状态（2026-11-21，已回写设计"Task 36 至 43"段）**：未实现。langgraph 与 langflow 响应与 SSE 事件未确认，microsoft_365_copilot 仅委托权限（沿用推迟），databricks_agent 无用量字段文档，agentcore 是 SigV4 与 MCP 工具调用，a2a 已于 2026-11-30 裁定并实现 chat（线上方法名 `message/send` 与 `message/stream`，`SendMessage` 只作网关 A2A 路由的入站别名）；桥接 `custom_llm_provider` 与 `model=a2a/<agent>` 入口仍待接（P9 Task 30 顺延项）。
 
+**[实现期回写 2026-12-04，按 Python 参考，用户裁定 2026-12-04：裁定 28，agent 平台作为 chat provider 实现]**：langgraph、langflow、databricks_agent（`crates/infra-providers-agents/src/platforms.rs`，一个 `PlatformAdapter` 按 `Platform` 分派，`AgentDeps` 取代 `A2aDeps` 并带 `prices`）与 agentcore（`crates/infra-providers-aws/src/agentcore.rs`）已交付，台账四行为 `implemented`，live 登记待凭证；microsoft_365_copilot 归另一条 lane（agent-user-auth）。与本任务原计划的差异：① 上游不报用量时不再按 `ContractEstimated` 估算，而是按一次请求计费（`Usage.requests = 1`，目录 `input_cost_per_request`），缺按次价格、或可能报 token 的平台缺 token 价格时准入在任何 scope 下拒绝（`price_required`，`crates/infra-providers-core/src/agent_chat.rs`，`crates/app/src/admission/mod.rs`）；② 流式请求向平台要完整答案（langgraph 用 `runs/wait` 而非 `runs/stream`），作为一个 chunk 转发，结算覆盖客户端读到的全部内容；③ agentcore 实现的是参考 `bedrock/chat/agentcore` 的 chat，search 端点不在裁定 28 范围；④ langgraph、langflow、databricks 的应答解析与选址移入 `litellm_protocol::agent_platforms`，与 P9 的 A2A 桥共用。用例：`tests/test_suite/suite/infra_providers/agent_platforms.rs`、`tests/test_suite/suite/infra_providers/bedrock/agentcore.rs`、`app::admission::e2e::a_missing_required_price_is_refused_without_a_hard_budget`；过滤 `cargo test --release --test test_suite agent_platforms`、`bedrock::agentcore`、`a_missing_required_price`。
+
+**[实现期回写 2026-12-04，按 Python 参考，用户裁定 2026-12-04：裁定 28，agentcore search 已实现，取代上段 ③]**：agentcore 同时提供 search 族（`FamilyPorts.search`），按参考 `bedrock/search/transformation.py` 向工具 `api_base` 的网关 MCP 地址发一次 `tools/call`（工具 `web-search-tool___WebSearch`，头 `MCP-Protocol-Version: 2025-03-26`，SigV4 服务 `bedrock-agentcore` 或工具密钥 Bearer）；`transport::Host::AgentCoreGateway` 只承认 `<id>.gateway.bedrock-agentcore.<region>.amazonaws.com`。单查询 ≤ 200 字符、`max_results` 1 到 25（缺省 10），其他一律发送前拒绝；计费由搜索调用方按目录搜索价每次查询计。另：`AwsSource` 原放行表缺 `strands_decider`，已改为 `litellm_infra_providers_aws::SIGNED_PROVIDERS`（与 `all()` 注册集合一致，用例 `every_adapter_of_the_aws_crate_takes_a_stored_aws_credential`）。用例追加于 `bedrock/agentcore.rs`；过滤 `bedrock::agentcore`、`p5_assembly`。
+
+**状态回写 [用户裁定 2026-12-04：ruling 28]**：microsoft_365_copilot 已实现（`infra-providers-agents::microsoft_365_copilot`），不用 client credentials，改用每用户委托 token（复用 MCP 每用户凭据机制，`CallerCredential::DelegatedOauth`），部署 URL 必须是 Graph beta 基址；用例过滤 `microsoft_365_copilot`。
+
 **Files:**
 - Create: `crates/infra-providers-agents/{Cargo.toml, src/{lib.rs, langgraph.rs, langflow.rs, microsoft_365_copilot.rs, databricks_agent.rs, a2a.rs}}`、`crates/infra-providers-aws/src/agentcore.rs`
 - Modify: 根 `Cargo.toml`、`crates/infra-providers-aws/src/lib.rs`
@@ -1067,6 +1085,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 ### Task 41: G4 搜索批一（9 个，创建 `infra-providers-search`）
 
 **状态（2026-12-04 按台账核对，取代 2026-11-21 的原段）**：本任务 8 行里 5 行为 `implemented`，都是 compat 纯配置 spec 加 `json_search` 表：firecrawl、linkup、fastcrw、searchapi、searxng（GET 型已由引擎支持，searxng 另见 `p5_s2c.rs`）。仍为 `not_implemented` 的 3 行：google_pse（对新客户关闭，2027-01-01 终止，端点未确认）、duckduckgo（没有官方搜索 API）、bing_grounding（agent 工具，没有独立搜索端点）。dataforseo 也已实现（台账归在 Task 42，响应体内状态码在 `p5_s2c.rs` 有用例）。
+
+**[实现期回写 2026-12-04，用户裁定 2026-12-04：裁定 28]**：搜索族另新增 agentcore（AgentCore Gateway web-search 目标，见 Task 40 回写），不属本任务 8 行，台账归 agentcore 行；沿用本任务的搜索计费规则（目录无搜索价即准入拒绝，多查询与超上限数量拒绝，不夹紧）。
 
 **Files:**
 - Create: `crates/infra-providers-search/{Cargo.toml, src/{lib.rs, duckduckgo.rs, searxng.rs, searchapi.rs, google_pse.rs, bing_grounding.rs, dataforseo.rs, fastcrw.rs, firecrawl.rs, linkup.rs}}`
@@ -1105,6 +1125,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 ### Task 43: G6 向量库批（6 个加 ragflow 的 vs，创建 `infra-providers-vector`）
 
 **状态（2026-12-04 按台账核对，与 2026-11-21 的原段一致，设计"Task 36 至 43"段）**：本任务 6 行均仍为 `not_implemented`（代码中没有 `infra-providers-vector` 的适配器）：s3_vectors 与 milvus（向量端口形状未核实，台账记为裁定不实现）、mongodb（没有 HTTP 或 JSON 途径，Data API 已终止）、pg_vector（只有 SQL）、valkey（Redis 协议上的 `FT.SEARCH`）、opensearch（厂商页面只有导航）。
+
+**状态（2026-12-04，lane vector-embedding-seam，未编译，READY FOR SLOT）** **[用户裁定 2026-12-04：第 24 条，查询嵌入接缝加 mongodb、opensearch、valkey、milvus、s3_vectors 只读检索，摄取拒绝；第 25 条的向量库部分，Bedrock 知识库 Retrieve 只做检索]**：上一段的"均仍为 `not_implemented`"被订正。pg_vector 已在 2026-12-04 缺口批以 `Flavor::PgVector` 实现。本批：端口 `VectorStoresProvider::searches_by_vector` 与 `search_vector_on`、`VectorQuery`、部署参数 `embedding_model`（commit 4d5d36201a，应用层查询嵌入作为调用方子调用准入与结算，未定价或调用方不能使用该模型时准入前拒绝）；新 crate `infra-providers-vector`（mongodb、opensearch、valkey、milvus）与 `infra-providers-core::vector_search`（登记模型、拒绝写入与摄取、结果数 1 至 50 拒绝不钳制、名称校验、宏 `search_only_vector_store!`）；aws crate 的 `s3_vectors` 与 `knowledge_base`（BedrockAdapter 的 vs）。台账 mongodb、opensearch、valkey、milvus、s3_vectors 改为 `implemented`（live 为凭证欠账例外）。对 Step 1 用例名的落地：名称校验 `a_stored_reference_that_is_not_a_plain_name_is_refused_before_sending`；valkey 地址策略 `valkey_address_outside_the_deployment_policy_is_refused_before_connecting`；结果数上限 `a_result_count_outside_one_to_fifty_is_refused_not_clamped`；sidecar 地址 `mongodb_sidecar_over_plain_http_off_loopback_or_with_userinfo_query_or_fragment_is_refused`；opensearch 只用 SigV4（basic 未实现，DESIGN-GAP，参考只有 SigV4）`opensearch_takes_no_api_key_and_refuses_a_header_credential_before_sending`；主机与 region `opensearch_aws_hosts_name_their_signing_service_and_region`、`s3_vectors_organization_endpoint_must_be_exactly_the_official_regional_host`；valkey 命令白名单由 `ALLOWED_COMMANDS` 与 `valkey_search_issues_one_ft_search_with_the_packed_vector_and_orders_hits_by_score` 断言只发 `FT.SEARCH`。ragflow 的 vs 不在本批。过滤：`cargo test --release --test test_suite vector_store_search`、`bedrock::vector_stores`、`query_embedding`、`p5_ledger`。
 
 **Files:**
 - Create: `crates/infra-providers-vector/{Cargo.toml, src/{lib.rs, milvus.rs, mongodb.rs, pg_vector.rs, valkey.rs, opensearch.rs}}`、`crates/infra-providers-aws/src/s3_vectors.rs`、`crates/infra-providers-compat/src/native_services/ragflow_vector_stores.rs`
@@ -1205,7 +1227,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | 台账行 | 裁定 | 理由 | 来源与日期 |
 |---|---|---|---|
 | perplexity | 不再实现 Sonar chat completions，改为 Agent API（`POST /v1/agent`，Responses 形，`/v1/responses` 为别名），作为独立任务，厂商给出的 `cost` 只记录，不参与结算（OD-15） | Sonar Chat Completions 支持已在 2026-09-27 结束，同步与流式请求被厂商改写为 Agent API 请求，异步 Sonar 请求不再支持。Agent API 的输出是类型化的 `output` 数组而不是 `choices`，用量字段为 `input_tokens`、`output_tokens`、`total_tokens` 加 `tool_calls_details`，输出上限不在请求字段中，不能声明被强制，工具调用计费需要单独的单位声明，流式事件名未核实 | `docs.perplexity.ai/docs/agent-api/migrate-from-sonar`、`docs.perplexity.ai/docs/agent-api/quickstart`，2026-11-15 |
-| microsoft_365_copilot | 推迟 | Copilot Chat API 只支持委托权限（工作或学校账号），"Application: Not supported"，而计划的 Graph 令牌来自 `ClientCredentialsAuth`（应用流），应用令牌调不通。需要委托用户令牌，是另一种凭证类型和按终端用户身份的问题。接口在 `/beta`，页面标注预览，不支持生产 | `learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/api/ai-services/chat/copilotconversation-chat` 与同目录 `overview`，页面日期 2025-09-26 与 2026-06-18，核对 2026-11-15 |
+| microsoft_365_copilot | 已实现（[用户裁定 2026-12-04：ruling 28] 每用户委托 token，复用 MCP 每用户凭据） | Copilot Chat API 只支持委托权限（工作或学校账号），"Application: Not supported"，而计划的 Graph 令牌来自 `ClientCredentialsAuth`（应用流），应用令牌调不通。需要委托用户令牌，是另一种凭证类型和按终端用户身份的问题。接口在 `/beta`，页面标注预览，不支持生产 | `learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/api/ai-services/chat/copilotconversation-chat` 与同目录 `overview`，页面日期 2025-09-26 与 2026-06-18，核对 2026-11-15 |
 | google_pse | 推迟 | Custom Search JSON API 对新客户关闭，计划于 2027-01-01 下线，Google 指向 Vertex AI Search。新客户关闭日期与下线日期来自多篇厂商博客（商业利益相关），未在 Google 自己的概览页核实 | 搜索结果（非厂商一手来源），`developers.google.com/custom-search/v1/reference/rest/v1/cse/list` 只给出接口参数，核对 2026-11-15 |
 | duckduckgo | 推迟 | 没有官方的结果列表式网页搜索 API，官方免费接口只有 Instant Answer API（`api.duckduckgo.com`，返回即时答案框，文档描述为不再维护），改写前网关的 duckduckgo 用哪个后端未核实 | 搜索结果（`apis.io/apis/duckduckgo/duckduckgo-instant-answers-api/`，非厂商一手来源），核对 2026-11-15 |
 | hosted_vllm 的 video、files、images（含 imgedit） | 推迟，不声明这些端点 | vLLM 文档的 OpenAI 兼容服务列表只有 Completions、Chat、Chat batch、Responses、Embeddings、Transcriptions、Translations，没有 `/v1/videos`、`/v1/files`、图像端点，上游不存在可对照的线格式 | `docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/`，2026-11-15 |
@@ -1244,7 +1266,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | OD-12 **[已撤销]** | `openai_like` 的鉴权可配。设计已有判据：§7.4.7 不允许 deployment 覆盖鉴权，§7.4.6 允许追加 spec | 29、12 | 不是开放决策，按设计执行：内置 `openai_like` 只用 `Authorization: Bearer`，`base_url_override = "deployment"`，自定义头名走追加 spec（`unverified`，硬预算下不可用） |
 | OD-13 **[待设计方决定]** | 免费额度计数键的两个空缺：目录 `shared_group` 缺省时的键，调用没有 `credential_id`（BYOK 请求级凭证）时是否给折扣。快照中 47 条条目全部带 `shared_group` | 1、4 | 推荐 `shared_group` 缺省取目录模型 id，无 `credential_id` 不给折扣（按全价记账）。理由：快照事实上不会触发第一个分支，第二个分支没有计数主体，不给折扣不会少记金额 |
 | OD-14 **[设计方决定，控制方签字，用户可否决]** | 免费额度结算事务的锁顺序。§8.2 把 `free_quota_counters` 排在 `budget_accounts` 之后，扣减量决定结算金额。§8.2 约束的是加锁顺序而不是数据依赖，`settle.rs` 头注释写明账户 delta 在账户锁之后计算 | 4、44 | **采纳方案 A**：含 claim 的结算在 `lock_operations` 之后、`lock_accounts` 之前按主键锁计数行（只对非终态行锁与扣减），折扣后再算金额，顺序 ①②④③，无环：只有结算事务拿④，且拿了④之后只拿③，没有事务先持有③再请求④，准入事务不拿④。设计回写 §8.2 与 §8.23.9 各一句，`concurrency.rs` 既有用例不受影响，补含 claim 的交错用例。**备选方案 B**：保持 ①③④，在 S2 之后追加 S2b 锁计数行，再回改 Applied 金额、usage event 与 `SettleOutcome`，改动面大且三处金额需一致，不采用 |
-| OD-15 **[待设计方决定]** | 上游自报费用（edenai 的 `x-edenai-cost` 头、openrouter 的 usage 费用字段、xai 的 `cost_in_usd_ticks`、opencode_go 的上游报价、amazon_nova 的自有成本计算）是否参与结算 | 19、30、32 | 推荐不参与结算，金额一律由目录价格与归一化 usage 计算（§6.4 `Cost = price.apply(usage)`），上游自报值只作为 evidence 记录供事后核对。理由：设计没有采信上游报价的规则，采信会让可被上游改变的数字进入账本 |
+| OD-15 **[用户裁定 2026-12-04：上游自报费用从不参与结算]** | 上游自报费用（edenai 的 `x-edenai-cost` 头、openrouter 的 usage 费用字段、xai 的 `cost_in_usd_ticks`、opencode_go 的上游报价、amazon_nova 的自有成本计算）是否参与结算 | 19、30、32 | 已裁定（按推荐）：edenai、openrouter、xai、opencode_go、litellm_proxy 等上游自报费用从不用于结算，结算金额是目录价格乘归一化 usage，设计 §6.4 同步回写。原推荐：不参与结算，金额一律由目录价格与归一化 usage 计算（§6.4 `Cost = price.apply(usage)`），上游自报值只作为 evidence 记录供事后核对。理由：设计没有采信上游报价的规则，采信会让可被上游改变的数字进入账本 |
 
 ## 设计 ↔ 计划对照表
 
@@ -1467,7 +1489,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | `amazon_nova` | chat | Bearer | spec + quirks | Task 30（D1） | T1 | 无 |
 | `baseten` | chat, model_info | Bearer（`Api-Key`） | spec + quirks | Task 31（D2） | T1 | 无 |
 | `bigmodel` | chat, msg, resp | Bearer / x-api-key | spec + quirks（zai 子类） | Task 30（D1） | T1 | 无 |
-| `chatgpt` | resp, chat（经 resp） | OAuth device flow（ChatGPT 订阅） | spec + quirks | Task 33（D4） | T3 | 无 |
+| `chatgpt` | resp（仅流式） | 每用户 OAuth device flow（ChatGPT 订阅，[用户裁定 2026-12-04：ruling 28]） | spec + quirks | Task 33（D4） | T3 | 无 |
 | `clarifai` | chat, model_info | Bearer（PAT） | spec + quirks | Task 31（D2） | T1 | 无 |
 | `cloudflare` | chat, dec, extr | Bearer（account 级 URL） | spec + quirks | Task 32（D3） | T1 | dec 归 P9、extr 归 P9（§8.23.3） |
 | `codestral` | chat（mistral 形）, tc（FIM） | Bearer | spec + quirks | Task 32（D3） | T1 | 无 |
@@ -1481,14 +1503,14 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | `edenai` | chat, msg, resp, emb, img, stt, tts, video, model_info | Bearer | spec + quirks | Task 32（D3） | T1 | 无 |
 | `fireworks_ai` | chat, tc, resp, emb, rerank, dec, model_info | Bearer | P3 样板已实现 | P3、Task 18（S1） | T1 | dec 归 P9 |
 | `friendliai` | chat | Bearer | spec + quirks | Task 30（D1） | T1 | 无 |
-| `github_copilot` | chat, msg（Claude）, resp, emb | OAuth device flow（GitHub）→ Copilot token | spec + quirks | Task 33（D4） | T3 | 无 |
+| `github_copilot` | chat, resp | 每用户 OAuth device flow（GitHub）→ Copilot token（[用户裁定 2026-12-04：ruling 28]） | spec + quirks | Task 33（D4） | T3 | 无 |
 | `groq` | chat, stt, tts | Bearer | P3 样板已实现 | P3、Task 18（S1） | T1 | 无 |
 | `heroku` | chat | Bearer | spec + quirks | Task 30（D1） | T1 | 无 |
 | `hosted_vllm` | chat, resp, emb, rerank, stt, imgedit, video, files, dec, pt, model_info | Bearer（可选） | spec + quirks | Task 31（D2） | T0 | dec 归 P9、pt 归 P4 Task 24-26 |
 | `huggingface` | chat, emb, rerank | Bearer | spec + quirks | Task 31（D2） | T1 | 无 |
 | `lemonade` | chat, model_info | Bearer（可选） | spec + quirks | Task 31（D2） | T0 | 无 |
 | `litellm_proxy` | chat, resp, img, imgedit, skills, model_info | Bearer | spec + quirks | Task 31（D2） | T0 | skills 归 P9 |
-| `manus` | resp, files | Bearer | spec + quirks | Task 33（D4） | T1 | 无 |
+| `manus` | resp（files 未做） | `API_KEY` 头 | 原生（infra-providers-native，按次 `input_cost_per_task`，[用户裁定 2026-12-04：ruling 28]） | Task 33（D4） | T1 | 无 |
 | `meta` | chat, resp, msg, rt | Bearer | spec + quirks | Task 33（D4） | T1 | 无 |
 | `minimax` | chat, msg, tts, video | Bearer | spec + quirks | Task 33（D4） | T1 | 无 |
 | `mistral` | chat, emb, stt, tts, ocr, batch, files, mod | Bearer | P3 样板已实现 | P3、Task 18（S1）、Task 19（S2） | T1 | 无 |
@@ -1597,7 +1619,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | `langgraph` | chat（runs/stream SSE） | Bearer | 适配器 agents | Task 40（G3） | T0 | 无 |
 | `laya` | dec | Bearer | 不实现（承接 P9） | P9（decisions，P4 OD-3），P5 不实现 | - | dec 归 P9 |
 | `linkup` | search | Bearer | 适配器 search | Task 41（G4） | T1 | 无 |
-| `microsoft_365_copilot` | chat（Graph conversation，fake stream） | Azure AD（Graph） | 适配器 agents | Task 40（G3） | T3 | 无 |
+| `microsoft_365_copilot` | chat（Graph conversation，fake stream） | 每用户委托 OAuth（MCP 每用户凭据，[用户裁定 2026-12-04：ruling 28]） | 适配器 agents | Task 40（G3） | T3 | 无 |
 | `milvus` | vs | Bearer | 适配器 vector | Task 43（G6） | T0 | 无 |
 | `mongodb` | vs | Bearer（sidecar） | 适配器 vector | Task 43（G6） | T0 | 无 |
 | `nace` | dec | Bearer | 不实现（承接 P9） | P9（decisions，P4 OD-3），P5 不实现 | - | dec 归 P9 |

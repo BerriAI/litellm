@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Instant;
 
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::models::Resolution;
@@ -27,12 +28,14 @@ use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_domain::usage::{ServiceUnit, Usage};
 use litellm_ports::billing::OperationKey;
 use litellm_ports::config::DeploymentRow;
-use litellm_ports::provider::upstream_model_of;
+use litellm_ports::provider::{PARAM_EMBEDDING_MODEL, VectorQuery, upstream_model_of};
 use litellm_protocol::vector_stores::{
-    CreateFileRequest, CreateRequest, SearchRequest, UpdateRequest,
+    CreateFileRequest, CreateRequest, SearchRequest, SearchResponse, UpdateRequest,
 };
+use litellm_protocol::{Extra, embeddings};
 use serde::Serialize;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use super::Deleters;
 use super::misc::ListQuery;
@@ -47,6 +50,8 @@ use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::count_tokens::counted_in_rate;
 use crate::inference::{PipelineServices, price_version, settle_with_retries, zero_bound};
 use crate::responses::read::Read;
+use crate::router::group_deployments;
+use crate::subcall::{SubCallError, SubCallOpts, SubCallParent, SubCallRunner, SubCallShape};
 
 const DEFAULT_LIMIT: u32 = 20;
 const MAX_LIMIT: u32 = 100;
@@ -84,9 +89,11 @@ fn limit_of(query: &ListQuery) -> u32 {
 }
 
 /// What a search is billed on: one query per query string, and the bytes of the query text as
-/// the upper bound of the embedding input tokens. `None` for a request whose cost cannot be
-/// bounded, a query that is not text or one the provider rewrites with a model of its own.
-fn search_usage(request: &SearchRequest) -> Option<Usage> {
+/// the upper bound of the embedding input tokens of a provider that embeds the query itself
+/// (`gateway_embeds` false; when the gateway embeds it, those tokens are the embedding call's).
+/// `None` for a request whose cost cannot be bounded, a query that is not text or one the
+/// provider rewrites with a model of its own.
+fn search_usage(request: &SearchRequest, gateway_embeds: bool) -> Option<Usage> {
     if request.rewrite_query == Some(true) {
         return None;
     }
@@ -101,9 +108,14 @@ fn search_usage(request: &SearchRequest) -> Option<Usage> {
     let bytes = texts.iter().try_fold(0_u64, |sum, text| {
         sum.checked_add(u64::try_from(text.len()).ok()?)
     })?;
-    let queries = u64::try_from(texts.len()).ok()?.max(1);
+    // A store searched by the gateway's query vector runs one search for the joined text.
+    let queries = if gateway_embeds {
+        1
+    } else {
+        u64::try_from(texts.len()).ok()?.max(1)
+    };
     Some(Usage {
-        input_uncached: bytes,
+        input_uncached: if gateway_embeds { 0 } else { bytes },
         service: BTreeMap::from([(
             ServiceUnit::SearchQueries { tier: None },
             Quantity::from_u64(queries),
@@ -123,6 +135,35 @@ pub struct SearchPricing {
     pub unboundable: Option<Unboundable>,
     pub price: litellm_domain::cost::version::PriceVersion,
     pub priced_at: jiff::Timestamp,
+    /// The model group the gateway embeds the query with, for a store searched by vector (user
+    /// ruling 2026-12-04 #24); `None` for a provider that embeds the query itself.
+    pub embedding_model: Option<String>,
+}
+
+/// The embedding of a search's query: the model group the store declares and the query text.
+struct QueryEmbedding {
+    model: String,
+    text: String,
+}
+
+/// What became of a search: the store was asked (with its answer or failure), or it was not
+/// asked because the query embedding failed first.
+enum Searched {
+    Asked(Result<SearchResponse, AppError>),
+    NotAsked(AppError),
+}
+
+/// A failed query embedding as the client sees it. A refused admission stays one, a model the
+/// caller may not use is not found, and the rest name nothing of the embedding call.
+fn embedding_failure(error: SubCallError) -> AppError {
+    match error {
+        SubCallError::BudgetDenied(failure) => AppError::Admission(failure),
+        SubCallError::Upstream(failure) => AppError::Upstream(failure),
+        SubCallError::Cancelled => AppError::Cancelled,
+        SubCallError::Timeout => AppError::Internal("the query embedding timed out"),
+        SubCallError::Internal("model_unavailable") => AppError::ModelNotFound,
+        SubCallError::Internal(_) => AppError::Internal("the query embedding failed"),
+    }
 }
 
 fn search_plan(
@@ -283,10 +324,30 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
         body: &SearchRequest,
     ) -> Result<SearchPricing, AppError> {
         let (store, deployment) = self.stores.search_target(p, id).await?;
-        let usage = search_usage(body).ok_or(AdmissionFailure::Unboundable(Unboundable {
-            unit: "search_queries",
-            reason: "query_not_boundable",
-        }))?;
+        let embedding_model = if self.stores.searches_by_vector(&deployment) {
+            let declared = deployment
+                .params
+                .provider
+                .get(PARAM_EMBEDDING_MODEL)
+                .filter(|model| !model.trim().is_empty())
+                .cloned()
+                .ok_or_else(|| {
+                    tracing::error!(event = "vector_store_embedding_model_not_declared",
+                        deployment = %deployment.id);
+                    AppError::InvalidRequest {
+                        reason: "the vector store declares no embedding model".to_owned(),
+                    }
+                })?;
+            Some(declared)
+        } else {
+            None
+        };
+        let usage = search_usage(body, embedding_model.is_some()).ok_or(
+            AdmissionFailure::Unboundable(Unboundable {
+                unit: "search_queries",
+                reason: "query_not_boundable",
+            }),
+        )?;
         let svc = &*self.svc;
         let snapshot = svc.snapshot.load();
         let price = price_version(&snapshot)?;
@@ -324,7 +385,108 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
             unboundable,
             price,
             priced_at,
+            embedding_model,
         })
+    }
+
+    /// The query embedding of a search of a store searched by vector, checked before anything is
+    /// admitted: the query must be text, the caller must be allowed the embedding model, and every
+    /// deployment of the model's group the caller may be routed to must price the query's tokens
+    /// (an unpriced model is refused, never embedded at no charge).
+    fn query_embedding(
+        &self,
+        p: &Principal,
+        model: &str,
+        body: &SearchRequest,
+    ) -> Result<QueryEmbedding, AppError> {
+        let text = VectorQuery::text_of(body).ok_or_else(|| AppError::InvalidRequest {
+            reason: "the query must be non-empty text of at most 32000 characters".to_owned(),
+        })?;
+        let snapshot = self.svc.snapshot.load();
+        let group = match resolve_requested_model(&snapshot, p, model) {
+            Resolution::Resolved(resolved) => resolved.group,
+            Resolution::Unavailable(group) => return Err(AppError::ModelUnavailable { group }),
+            Resolution::NotFound => return Err(AppError::ModelNotFound),
+        };
+        let price = price_version(&snapshot)?;
+        let at = self.svc.clock.now();
+        let ctx = PricingContext {
+            at,
+            explicit_cache: false,
+            price_version: price,
+        };
+        let usage = Usage {
+            input_uncached: u64::try_from(text.len()).unwrap_or(u64::MAX),
+            ..Usage::estimated()
+        };
+        let rows = group_deployments(&snapshot, p, group);
+        if rows.is_empty() {
+            return Err(AppError::ModelUnavailable { group });
+        }
+        for row in &rows {
+            let entry = snapshot.priced_entry(row, &upstream_model_of(row, None), at);
+            let prices = entry
+                .as_ref()
+                .map(|e| e.lowered.prices.clone())
+                .unwrap_or_default();
+            let adjustments = entry
+                .as_ref()
+                .map(|e| e.lowered.adjustments.clone())
+                .unwrap_or_default();
+            price_upper_bound(&prices, &adjustments, &usage, &ctx)
+                .map_err(|reason| AppError::Admission(AdmissionFailure::Unboundable(reason)))?;
+        }
+        Ok(QueryEmbedding {
+            model: model.to_owned(),
+            text,
+        })
+    }
+
+    /// The query vector, embedded as a call of the caller: a child of the search operation
+    /// `parent`, admitted, limited and settled like the caller's own embeddings call.
+    async fn query_vector(
+        &self,
+        p: &Principal,
+        parent: RequestId,
+        embedding: &QueryEmbedding,
+    ) -> Result<Vec<f32>, AppError> {
+        let timeout = Timeouts::default().total_non_stream;
+        let now = Instant::now();
+        let parent = SubCallParent {
+            principal: Arc::new(p.clone()),
+            request_id: Some(parent),
+            origin: UsageOrigin::RagSubcall,
+            cancel: CancellationToken::new(),
+            deadline: now.checked_add(timeout).unwrap_or(now),
+        };
+        let request = embeddings::Request {
+            model: embedding.model.clone(),
+            input: embeddings::Input::Text(embedding.text.clone()),
+            encoding_format: None,
+            dimensions: None,
+            user: None,
+            extra: Extra::new(),
+        };
+        let opts = SubCallOpts {
+            timeout,
+            shape: SubCallShape::Independent,
+        };
+        let reply = SubCallRunner::new(Arc::clone(&self.svc))
+            .embed(&parent, request, opts)
+            .await
+            .map_err(embedding_failure)?;
+        reply
+            .vectors
+            .into_iter()
+            .next()
+            .filter(|vector| !vector.is_empty() && vector.iter().all(|value| value.is_finite()))
+            .ok_or_else(|| {
+                tracing::error!(
+                    event = "vector_store_query_vector_unusable",
+                    model = %embedding.model
+                );
+                AppError::Internal("the embedding model returned no usable query vector")
+            })
     }
 
     /// The group a request on the store `id` is counted under; the store is looked up as the
@@ -362,7 +524,11 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
             unboundable,
             price,
             priced_at,
+            embedding_model,
         } = self.search_pricing(p, id, &body).await?;
+        let embedding = embedding_model
+            .map(|model| self.query_embedding(p, &model, &body))
+            .transpose()?;
         let svc = &*self.svc;
         let key = OperationKey {
             request_id: RequestId::from_ulid(svc.ids.ulid()),
@@ -387,17 +553,43 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
             svc.admission.abandon(ticket).await;
             return Err(failure.into());
         }
-        let outcome = self
-            .stores
-            .search(p, id, body)
-            .await
-            .and_then(|found| json(found.response));
-        let (end, usage) = match &outcome {
-            Ok(_) => (CallEnd::CompletedEstimated, usage),
-            Err(AppError::Upstream(failure)) if !failure.sent => {
-                (CallEnd::NotInvoked, Usage::estimated())
+        let searched = match embedding {
+            None => Searched::Asked(
+                self.stores
+                    .search(p, id, body)
+                    .await
+                    .map(|found| found.response),
+            ),
+            Some(embedding) => match self.query_vector(p, key.request_id, &embedding).await {
+                Ok(vector) => {
+                    let query = VectorQuery {
+                        request: body,
+                        text: embedding.text,
+                        vector,
+                    };
+                    Searched::Asked(
+                        self.stores
+                            .search_by_vector(p, id, query)
+                            .await
+                            .map(|found| found.response),
+                    )
+                }
+                Err(error) => Searched::NotAsked(error),
+            },
+        };
+        let (outcome, end, usage) = match searched {
+            Searched::Asked(found) => {
+                let outcome = found.and_then(json);
+                let (end, usage) = match &outcome {
+                    Ok(_) => (CallEnd::CompletedEstimated, usage),
+                    Err(AppError::Upstream(failure)) if !failure.sent => {
+                        (CallEnd::NotInvoked, Usage::estimated())
+                    }
+                    Err(_) => (CallEnd::NoEvidence, Usage::estimated()),
+                };
+                (outcome, end, usage)
             }
-            Err(_) => (CallEnd::NoEvidence, Usage::estimated()),
+            Searched::NotAsked(error) => (Err(error), CallEnd::NotInvoked, Usage::estimated()),
         };
         let item = ticket.operations().first().and_then(|admitted| {
             let pricing = Pricing {

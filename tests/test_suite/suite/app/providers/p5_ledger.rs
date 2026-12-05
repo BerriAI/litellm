@@ -9,7 +9,7 @@ use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_tokenizer::builtin_names;
 
 const TOTAL: usize = 215;
-const SPECS_IN_COMPAT: usize = 159;
+const SPECS_IN_COMPAT: usize = 158;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
@@ -208,6 +208,10 @@ fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
         .collect();
     let registered: BTreeSet<&str> = BTreeSet::from([
         litellm_infra_providers_agents::a2a::PROVIDER_ID,
+        litellm_infra_providers_agents::platforms::LANGGRAPH_ID,
+        litellm_infra_providers_agents::platforms::LANGFLOW_ID,
+        litellm_infra_providers_agents::platforms::DATABRICKS_AGENT_ID,
+        litellm_infra_providers_agents::microsoft_365_copilot::PROVIDER_ID,
         litellm_infra_providers_native::ollama::PROVIDER_ID,
         litellm_infra_providers_anthropic::PROVIDER_ID,
         litellm_infra_providers_openai::OPENAI_ID,
@@ -218,9 +222,11 @@ fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
         litellm_infra_providers_aws::PROVIDER_ID,
         litellm_infra_providers_aws::POLLY_ID,
         litellm_infra_providers_aws::DECIDER_ID,
+        litellm_infra_providers_aws::AGENTCORE_ID,
         litellm_infra_providers_aws::TEXTRACT_ID,
         litellm_infra_providers_azure_ai::PROVIDER_ID,
         litellm_infra_providers_native::cohere::PROVIDER_ID,
+        litellm_infra_providers_native::manus::PROVIDER_ID,
         litellm_infra_providers_native::petals::PROVIDER_ID,
         litellm_infra_providers_native::replicate::PROVIDER_ID,
         litellm_infra_providers_native::triton::PROVIDER_ID,
@@ -233,9 +239,15 @@ fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
         litellm_infra_providers_native::watsonx::TEXT_PROVIDER_ID,
         litellm_infra_providers_native::gigachat::PROVIDER_ID,
         litellm_infra_providers_native::reducto::PROVIDER_ID,
+        litellm_infra_providers_native::scaledown::PROVIDER_ID,
         litellm_infra_providers_media::riva::PROVIDER_ID,
         litellm_infra_providers_aws::SAGEMAKER_CHAT_ID,
         litellm_infra_providers_aws::SAGEMAKER_NOVA_ID,
+        litellm_infra_providers_aws::S3_VECTORS_ID,
+        litellm_infra_providers_vector::MONGODB_ID,
+        litellm_infra_providers_vector::OPENSEARCH_ID,
+        litellm_infra_providers_vector::VALKEY_ID,
+        litellm_infra_providers_vector::MILVUS_ID,
     ]);
     let registered: BTreeSet<&str> = registered
         .into_iter()

@@ -8,17 +8,19 @@ use std::future::Future;
 use std::sync::Arc;
 
 use litellm_domain::credential::CredentialPayload;
-use litellm_domain::ids::{McpServerId, ServiceAccountId, UserId};
+use litellm_domain::ids::{AgentId, CredentialId, McpServerId, ServiceAccountId, UserId};
+use litellm_domain::integrations::binding::origin_matches;
 use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
 use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef, UpstreamTransport};
 use litellm_domain::mcp::variable::{Resolved, VarScope, merge};
-use litellm_domain::secret_ref::{SecretField, SecretRef};
-use litellm_ports::config::McpServerRow;
+use litellm_domain::secret_ref::SecretField;
+use litellm_ports::config::{CredentialRow, McpServerRow};
 use litellm_ports::credentials::CredentialRepo;
 use litellm_ports::mcp::{
     AwsIdentity, AwsKeys, ClientKey, CredentialSource, CredentialUser, CredentialUsers,
     HeaderBuildFailure, HeaderRequest, InboundHeaders, OAuthClientSecret, ResolvedCredential,
-    UpstreamHeaders, UpstreamSecret, UpstreamTokenError, UpstreamTokens,
+    SigningKeyRepo, SigningKeyRow, UpstreamHeaders, UpstreamSecret, UpstreamTokenError,
+    UpstreamTokens,
 };
 use litellm_ports::secrets::{Envelope, SecretError, SecretResolver};
 use litellm_util::jws::SigningKey;
@@ -72,11 +74,29 @@ pub trait ServerSecrets: Send + Sync {
         server: &McpServerRow,
     ) -> impl Future<Output = Result<ServerSecret, SecretFailure>> + Send;
 
-    /// The value a global variable of a platform server references.
-    fn reference(
+    /// `credential` opened as a credential of `server`, bound to the server's owner exactly like
+    /// the server's own credential: the next and retired signing keys of a `jwt_signer` server
+    /// (design §8.10.9 E-JWT-4) are read through it, for their public half and their `kid` only.
+    fn open_credential(
         &self,
-        reference: &SecretRef,
-    ) -> impl Future<Output = Result<SecretValue, SecretFailure>> + Send;
+        server: &McpServerRow,
+        credential: CredentialId,
+    ) -> impl Future<Output = Result<ServerSecret, SecretFailure>> + Send;
+
+    /// The values of a server's global variables: the key/value map of the `integration_secret`
+    /// credential the server references for them, bound to the server's owner and, for a server
+    /// with a url, to an allowed origin of the credential. A server without one has no values.
+    fn global_values(
+        &self,
+        server: &McpServerRow,
+    ) -> impl Future<Output = Result<Resolved, SecretFailure>> + Send;
+
+    /// The key of the server's linked `private_key_jwt` client: its `oauth_private_key` credential,
+    /// bound to the server's owner.
+    fn client_key(
+        &self,
+        server: &McpServerRow,
+    ) -> impl Future<Output = Result<ClientKey, SecretFailure>> + Send;
 }
 
 pub struct CredentialServerSecrets<
@@ -121,6 +141,27 @@ impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows>
         }
     }
 
+    /// Credential `id` when it belongs to the server's owner and to no user; any other is as absent
+    /// as one that does not exist.
+    fn bound_row(
+        &self,
+        id: CredentialId,
+        server: &McpServerRow,
+    ) -> Result<CredentialRow, SecretFailure> {
+        let row = self.rows.row(id).ok_or(SecretFailure::NotFound)?;
+        if row.owner_org != server.def.owner_org || row.owner_user_id.is_some() {
+            return Err(SecretFailure::NotFound);
+        }
+        Ok(row)
+    }
+
+    async fn payload(&self, row: &CredentialRow) -> Result<CredentialPayload, SecretFailure> {
+        self.service.open(row).await.map_err(|error| {
+            tracing::error!(credential = %row.id, %error, "mcp_server_credential_unreadable");
+            SecretFailure::Invalid
+        })
+    }
+
     async fn aws(
         &self,
         payload: litellm_domain::credential::AwsPayload,
@@ -149,25 +190,45 @@ impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows>
 impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows> ServerSecrets
     for CredentialServerSecrets<R, E, S, C>
 {
-    async fn reference(&self, reference: &SecretRef) -> Result<SecretValue, SecretFailure> {
-        self.plain(SecretField::Reference(reference.clone()), true)
-            .await
+    async fn global_values(&self, server: &McpServerRow) -> Result<Resolved, SecretFailure> {
+        let Some(id) = server.variables_credential_id else {
+            return Ok(Resolved::new());
+        };
+        let row = self.bound_row(id, server)?;
+        if let Some(url) = &server.def.url
+            && !row
+                .allowed_origins
+                .iter()
+                .any(|entry| origin_matches(entry, url))
+        {
+            return Err(SecretFailure::NotFound);
+        }
+        let platform = server.def.owner_org.is_none();
+        let CredentialPayload::IntegrationSecret(secret) = self.payload(&row).await? else {
+            return Err(SecretFailure::Invalid);
+        };
+        let mut values = Resolved::new();
+        for (name, field) in secret.values {
+            values.insert(name, self.plain(field, platform).await?);
+        }
+        Ok(values)
     }
 
     async fn open(&self, server: &McpServerRow) -> Result<ServerSecret, SecretFailure> {
         let Some(id) = server.credential_id else {
             return Ok(ServerSecret::None);
         };
-        let row = self.rows.row(id).ok_or(SecretFailure::NotFound)?;
-        if row.owner_org != server.def.owner_org || row.owner_user_id.is_some() {
-            return Err(SecretFailure::NotFound);
-        }
+        self.open_credential(server, id).await
+    }
+
+    async fn open_credential(
+        &self,
+        server: &McpServerRow,
+        id: CredentialId,
+    ) -> Result<ServerSecret, SecretFailure> {
+        let row = self.bound_row(id, server)?;
         let platform = server.def.owner_org.is_none();
-        let payload = self.service.open(&row).await.map_err(|error| {
-            tracing::error!(credential = %row.id, %error, "mcp_server_credential_unreadable");
-            SecretFailure::Invalid
-        })?;
-        match payload {
+        match self.payload(&row).await? {
             CredentialPayload::ApiKey(key) => Ok(ServerSecret::Value(
                 self.plain(key.api_key, platform).await?,
             )),
@@ -180,6 +241,23 @@ impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows> Serve
                 pem: self.plain(key.private_key_pem, platform).await?,
                 kid: key.key_id,
             })),
+            _ => Err(SecretFailure::Invalid),
+        }
+    }
+
+    async fn client_key(&self, server: &McpServerRow) -> Result<ClientKey, SecretFailure> {
+        let id = server
+            .oauth_client
+            .as_ref()
+            .and_then(|client| client.credential_id)
+            .ok_or(SecretFailure::NotFound)?;
+        let row = self.bound_row(id, server)?;
+        let platform = server.def.owner_org.is_none();
+        match self.payload(&row).await? {
+            CredentialPayload::OauthPrivateKey(key) => Ok(ClientKey {
+                pem: self.plain(key.private_key_pem, platform).await?,
+                kid: key.key_id,
+            }),
             _ => Err(SecretFailure::Invalid),
         }
     }
@@ -216,6 +294,9 @@ fn owner_source(def: &McpServerDef) -> CredentialSource {
 pub(crate) struct Caller<'a> {
     user: Option<UserId>,
     service_account: Option<ServiceAccountId>,
+    /// The agent the gateway resolved for the caller's session; `None` outside an agent session
+    /// and for an administrator or the gateway itself.
+    agent: Option<AgentId>,
     idp: Option<IdentityProviderId>,
     downstream: Option<&'a SecretValue>,
     headers: &'a HeaderMap,
@@ -228,6 +309,7 @@ impl<'a> Caller<'a> {
         Caller {
             user: principal.principal.user,
             service_account: principal.principal.service_account,
+            agent: principal.agent,
             idp: idp_of(&principal.principal.via),
             downstream: principal.upstream_credential.as_ref(),
             headers: &principal.headers,
@@ -249,6 +331,7 @@ impl<'a> Caller<'a> {
         Caller {
             user: None,
             service_account: None,
+            agent: None,
             idp: None,
             downstream: None,
             headers,
@@ -270,6 +353,7 @@ impl<'a> Caller<'a> {
         Caller {
             user: Some(user),
             service_account: None,
+            agent: None,
             idp: None,
             downstream: None,
             headers,
@@ -292,13 +376,13 @@ fn idp_of(method: &AuthMethod) -> Option<litellm_domain::ids::IdentityProviderId
     }
 }
 
-fn configured_client_id(
-    row: &McpServerRow,
-    configured: Option<&str>,
-) -> Result<String, AccessIssue> {
-    configured
-        .map(str::to_owned)
-        .ok_or_else(|| internal(row, "the server declares no client_id for its auth method"))
+/// The id of the server's linked client. The snapshot holds back a server that needs one and has
+/// none, so a miss here is a configuration fault that slipped past it.
+fn linked_client_id(row: &McpServerRow) -> Result<String, AccessIssue> {
+    row.oauth_client
+        .as_ref()
+        .map(|client| client.client_id.clone())
+        .ok_or_else(|| internal(row, "the server has no linked client for its auth method"))
 }
 
 fn token_issue(row: &McpServerRow, error: UpstreamTokenError) -> AccessIssue {
@@ -318,7 +402,8 @@ fn subject_issue(row: &McpServerRow, error: SubjectError) -> AccessIssue {
         SubjectError::NoLoginProvider => {
             tracing::warn!(
                 server = %row.id,
-                reason = "the caller has no login identity provider, as a virtual key has none, so no stored assertion can be used",
+                reason = "an IdP login is needed: the caller has no login identity provider, as a \
+                          virtual key has none, so no stored assertion can be used",
                 "mcp_auth_required"
             );
             AccessIssue::AuthRequired
@@ -409,66 +494,59 @@ where
             .map_err(|error| subject_issue(row, error))
     }
 
-    /// The values of the global variables a platform server declares with a `secret://`
-    /// reference. A variable without a reference stays unset, and so does a server that is not
-    /// the platform's: it cannot name a secret at all.
+    /// The values of the global variables a server declares, from the `integration_secret`
+    /// credential it references for them. Only names declared `global` take a value, so the map
+    /// never stands in for a user variable; a declared global variable without a value stays unset.
     async fn global_values(&self, row: &McpServerRow) -> Result<Resolved, AccessIssue> {
-        let mut values = Resolved::new();
-        for variable in &row.variables {
-            let Some(reference) = variable
-                .reference
-                .as_ref()
-                .filter(|_| variable.scope == VarScope::Global)
-            else {
-                continue;
-            };
-            if row.def.owner_org.is_some() {
-                return Err(internal(
-                    row,
-                    "an organization server cannot reference a secret",
-                ));
-            }
-            let value = self.secrets.reference(reference).await.map_err(|error| {
-                tracing::error!(server = %row.id, variable = %variable.name, %error, "mcp_global_variable_unavailable");
-                AccessIssue::Internal
-            })?;
-            values.insert(variable.name.clone(), value);
-        }
-        Ok(values)
+        let global = |name: &str| {
+            row.variables
+                .iter()
+                .any(|variable| variable.scope == VarScope::Global && variable.name == name)
+        };
+        let stored = self.secrets.global_values(row).await.map_err(|error| {
+            tracing::error!(server = %row.id, %error, "mcp_global_variable_unavailable");
+            AccessIssue::Internal
+        })?;
+        Ok(stored
+            .into_iter()
+            .filter(|(name, _)| global(name))
+            .collect())
     }
 
     async fn client_credentials(
         &self,
         row: &McpServerRow,
         method: ClientAuthMethod,
-        configured_id: Option<&str>,
     ) -> Result<UpstreamSecret, AccessIssue> {
-        let secret = self.server_secret(row).await?;
-        let client = match (method, secret) {
-            (
-                ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost,
-                ServerSecret::Client { client_id, secret },
-            ) => OAuthClientSecret {
-                client_id,
-                secret: Some(secret),
-                key: None,
-            },
-            (ClientAuthMethod::PrivateKeyJwt, ServerSecret::Key(key)) => OAuthClientSecret {
-                client_id: configured_client_id(row, configured_id)?,
-                secret: None,
-                key: Some(key),
-            },
-            (ClientAuthMethod::None, ServerSecret::None) => OAuthClientSecret {
-                client_id: configured_client_id(row, configured_id)?,
-                secret: None,
-                key: None,
-            },
-            _ => {
-                return Err(internal(
-                    row,
-                    "the client credentials server has no credential of the kind its auth method needs",
-                ));
+        let client = match method {
+            ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost => {
+                match self.server_secret(row).await? {
+                    ServerSecret::Client { client_id, secret } => OAuthClientSecret {
+                        client_id,
+                        secret: Some(secret),
+                        key: None,
+                    },
+                    _ => {
+                        return Err(internal(
+                            row,
+                            "the client credentials server has no client secret credential",
+                        ));
+                    }
+                }
             }
+            ClientAuthMethod::PrivateKeyJwt => OAuthClientSecret {
+                client_id: linked_client_id(row)?,
+                secret: None,
+                key: Some(self.secrets.client_key(row).await.map_err(|error| {
+                    tracing::error!(server = %row.id, %error, "mcp_client_key_unavailable");
+                    AccessIssue::Internal
+                })?),
+            },
+            ClientAuthMethod::None => OAuthClientSecret {
+                client_id: linked_client_id(row)?,
+                secret: None,
+                key: None,
+            },
         };
         let token = self
             .tokens
@@ -518,7 +596,10 @@ where
     }
 
     /// The JWT the gateway signs for the caller. The subject is the authenticated principal, the
-    /// user or else the service account; a caller with neither has no identity to sign for.
+    /// user or else the service account; a caller with neither has no identity to sign for. The
+    /// key is the server's own credential, its current key: a next or retired key of the rotation
+    /// (design §8.10.9 E-JWT-4) is never read here. Inside an agent session the agent the gateway
+    /// resolved is the outermost actor of `act`; no client value reaches the signer.
     async fn jwt_signer(
         &self,
         principal: &Caller<'_>,
@@ -537,7 +618,7 @@ where
             .ok_or_else(|| internal(row, "the caller has no identity to sign for"))?;
         let token = self
             .tokens
-            .jwt_signer(&row.def, &key, &sub)
+            .jwt_signer(&row.def, &key, &sub, principal.agent)
             .map_err(|error| token_issue(row, error))?;
         Ok(UpstreamSecret::Value(token))
     }
@@ -614,12 +695,9 @@ where
             },
             UpstreamAuth::Oauth2ClientCredentials {
                 token_endpoint_auth,
-                client_id,
                 ..
             } => Ok(Prepared {
-                secret: self
-                    .client_credentials(row, *token_endpoint_auth, client_id.as_deref())
-                    .await?,
+                secret: self.client_credentials(row, *token_endpoint_auth).await?,
                 source: owned,
             }),
             UpstreamAuth::Oauth2AuthorizationCode { .. } | UpstreamAuth::Byok { .. } => {
@@ -793,7 +871,12 @@ fn scope_of(principal: &Caller<'_>, row: &McpServerRow, user: Option<UserId>) ->
     let caller_dependent = def.auth.forwards_caller_credential()
         || !def.forward_headers.is_empty()
         || row.allow_caller_credential_override;
+    // A signed token that names an agent in `act` is the agent's, not its user's: a catalog read
+    // under it is never shared with the user's own calls.
+    let agent_token =
+        matches!(def.auth, UpstreamAuth::JwtSigner { .. }) && principal.agent.is_some();
     match (per_user, user.or(principal.user)) {
+        (true, _) if agent_token => CredentialScope::Principal(principal.digest),
         (true, Some(user)) => CredentialScope::User(user),
         (true, None) => CredentialScope::Principal(principal.digest),
         (false, _) if caller_dependent => CredentialScope::Principal(principal.digest),
@@ -865,65 +948,115 @@ where
     }
 }
 
+/// Whether the gateway publishes the keys of `row`: an active platform `jwt_signer` server. An
+/// organization's key is not exposed on the gateway's shared origin (design §8.10.9 E-JWT-3).
+fn publishes(row: &McpServerRow) -> bool {
+    row.def.owner_org.is_none()
+        && matches!(row.def.auth, UpstreamAuth::JwtSigner { .. })
+        && row.def.approval_status == ApprovalStatus::Active
+}
+
+/// The `kid` and public JWK of a signing key: an RSA private key of at least 2048 bits with a
+/// non-empty `kid`. `None` for anything else, which is neither published nor accepted as a next
+/// key.
+pub(crate) fn signing_jwk(secret: &ServerSecret) -> Option<(String, serde_json::Value)> {
+    let ServerSecret::Key(key) = secret else {
+        return None;
+    };
+    let kid = key.kid.as_deref().filter(|kid| !kid.is_empty())?;
+    let jwk = SigningKey::from_pem(key.pem.expose())?.rsa_public_jwk(kid)?;
+    Some((kid.to_owned(), jwk))
+}
+
+/// Adds the public half of one opened key to `published`, unless it cannot be published or its
+/// `kid` is taken: the same material under the same `kid` is published once, and different
+/// material under a `kid` already published is left out, because the first key of the order wins.
+fn offer(
+    published: &mut Vec<serde_json::Value>,
+    row: &McpServerRow,
+    state: &'static str,
+    opened: Result<ServerSecret, SecretFailure>,
+) {
+    let Some((_, jwk)) = opened.ok().as_ref().and_then(signing_jwk) else {
+        tracing::error!(server = %row.id, state, "mcp_jwt_signer_key_unpublishable");
+        return;
+    };
+    match published
+        .iter()
+        .find(|have| have.get("kid") == jwk.get("kid"))
+    {
+        Some(have) if *have == jwk => {}
+        Some(_) => tracing::error!(server = %row.id, state, "mcp_jwt_signer_kid_collision"),
+        None => published.push(jwk),
+    }
+}
+
 /// The public keys of the active platform `jwt_signer` servers among `servers`, the keys an upstream
-/// verifies the gateway's JWTs with (design §8.10.9). A server whose key cannot be read, is not RSA
-/// or has no `kid` is left out and logged; so is a second key under a `kid` another server already
-/// published with different key material.
+/// verifies the gateway's JWTs with (design §8.10.9 E-JWT-3, E-JWT-4). For each server the current
+/// key (the server's credential) comes first, then its keys in `rotated` in their order: the next
+/// key, published before it signs, and the retired keys whose window is still open. A key that
+/// cannot be read, is not RSA or has no `kid` is left out and logged; so is a second key under a
+/// `kid` already published with different key material. Publishing a key never makes it sign:
+/// only the current key signs (`ServerCredentialResolver::jwt_signer`).
 pub async fn published_signing_keys<Sec: ServerSecrets>(
     secrets: &Sec,
     servers: &[McpServerRow],
+    rotated: &[SigningKeyRow],
 ) -> Vec<serde_json::Value> {
     let mut published: Vec<serde_json::Value> = Vec::new();
-    for row in servers.iter().filter(|row| {
-        row.def.owner_org.is_none()
-            && matches!(row.def.auth, UpstreamAuth::JwtSigner { .. })
-            && row.def.approval_status == ApprovalStatus::Active
-    }) {
-        let Some(jwk) = public_jwk(secrets, row).await else {
-            tracing::error!(server = %row.id, "mcp_jwt_signer_key_unpublishable");
-            continue;
-        };
-        match published
-            .iter()
-            .find(|have| have.get("kid") == jwk.get("kid"))
-        {
-            Some(have) if *have == jwk => {}
-            Some(_) => tracing::error!(server = %row.id, "mcp_jwt_signer_kid_collision"),
-            None => published.push(jwk),
+    for row in servers.iter().filter(|row| publishes(row)) {
+        offer(&mut published, row, "current", secrets.open(row).await);
+        for key in rotated.iter().filter(|key| key.server == row.id) {
+            let opened = secrets.open_credential(row, key.credential).await;
+            offer(&mut published, row, key.state.name(), opened);
         }
     }
     published
 }
 
-async fn public_jwk<Sec: ServerSecrets>(
-    secrets: &Sec,
-    row: &McpServerRow,
-) -> Option<serde_json::Value> {
-    let ServerSecret::Key(key) = secrets.open(row).await.ok()? else {
-        return None;
-    };
-    let kid = key.kid.as_deref().filter(|kid| !kid.is_empty())?;
-    SigningKey::from_pem(key.pem.expose())?.rsa_public_jwk(kid)
-}
-
-/// The keys the gateway publishes for the platform's `jwt_signer` servers. Only platform servers
-/// are published: an organization's key is not exposed on the gateway's shared origin.
-pub struct SignerJwks<Sec> {
+/// The keys the gateway publishes for the platform's `jwt_signer` servers: their current keys from
+/// the snapshot and their next and retired keys from the signing key store, read on every request
+/// so that a retired key disappears when its window ends. Only platform servers are published.
+pub struct SignerJwks<Sec, K> {
     secrets: Sec,
+    keys: K,
     snapshot: SnapshotHandle,
 }
 
-impl<Sec: ServerSecrets> SignerJwks<Sec> {
-    pub fn new(secrets: Sec, snapshot: SnapshotHandle) -> SignerJwks<Sec> {
-        SignerJwks { secrets, snapshot }
+impl<Sec: ServerSecrets, K: SigningKeyRepo> SignerJwks<Sec, K> {
+    pub fn new(secrets: Sec, keys: K, snapshot: SnapshotHandle) -> SignerJwks<Sec, K> {
+        SignerJwks {
+            secrets,
+            keys,
+            snapshot,
+        }
     }
 }
 
-impl<Sec: ServerSecrets> UpstreamSigningKeys for SignerJwks<Sec> {
+impl<Sec: ServerSecrets, K: SigningKeyRepo> UpstreamSigningKeys for SignerJwks<Sec, K> {
     fn keys(&self) -> BoxFuture<'_, Vec<serde_json::Value>> {
         Box::pin(async move {
             let snapshot = self.snapshot.load();
-            published_signing_keys(&self.secrets, &snapshot.global.mcp.servers).await
+            let servers = &snapshot.global.mcp.servers;
+            let ids: Vec<McpServerId> = servers
+                .iter()
+                .filter(|row| publishes(row))
+                .map(|row| row.id)
+                .collect();
+            // A store failure publishes the current keys only: an upstream then refuses a token of
+            // a retired key early, which fails closed, instead of the JWKS route failing.
+            let rotated = if ids.is_empty() {
+                Vec::new()
+            } else {
+                self.keys
+                    .published_signing_keys(&ids)
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::error!(%error, "mcp_jwt_signer_rotated_keys_unreadable");
+                        Vec::new()
+                    })
+            };
+            published_signing_keys(&self.secrets, servers, &rotated).await
         })
     }
 }

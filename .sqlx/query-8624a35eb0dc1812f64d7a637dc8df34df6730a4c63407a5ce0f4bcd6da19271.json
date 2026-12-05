@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE user_provider_connections\n                SET state = 'reauth_required', version = version + 1\n              WHERE user_id = $1 AND credential_id = $2 AND version = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8624a35eb0dc1812f64d7a637dc8df34df6730a4c63407a5ce0f4bcd6da19271"
+}

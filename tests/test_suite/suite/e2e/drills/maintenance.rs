@@ -21,7 +21,7 @@ use sqlx::PgPool;
 use ulid::Ulid;
 use url::Url;
 
-use super::support::{chat, require_binary};
+use super::support::{assert_pg_clients_match_the_server, chat, pg_tool, require_binary};
 use crate::server::p3_wiring::{DEFAULT_UPSTREAM_MODEL, Gateway, Upstream};
 use crate::server::{Fixture, STARTUP, is_step, set};
 
@@ -192,8 +192,8 @@ async fn restore_gate_requires_maintenance_mode_and_a_platform_admin() {
 #[serial(pg_heavy)]
 async fn restore_never_resurrects_revoked_keys_or_deleted_resources() {
     let test = "e2e::drills::restore_never_resurrects_revoked_keys_or_deleted_resources";
-    if !require_binary(test, "pg_dump", "--version")
-        || !require_binary(test, "pg_restore", "--version")
+    if !require_binary(test, &pg_tool("pg_dump"), "--version")
+        || !require_binary(test, &pg_tool("pg_restore"), "--version")
     {
         return;
     }
@@ -210,6 +210,7 @@ async fn restore_never_resurrects_revoked_keys_or_deleted_resources() {
     let ids = gateway.ids();
     let (status, _, body) = chat(gateway.port(), &key).await;
     assert_eq!(status, 200, "the key works before the backup: {body}");
+    assert_pg_clients_match_the_server(gateway.pool(), &["pg_dump", "pg_restore"]).await;
     sqlx::query!(
         "INSERT INTO users (id, email, platform_role) VALUES ($1, $2, 'platform_admin')",
         to_uuid(Ulid::new()),
@@ -236,7 +237,7 @@ async fn restore_never_resurrects_revoked_keys_or_deleted_resources() {
     let dump = dist_dir("e2e_drills_gate_files")
         .unwrap()
         .join("backup.dump");
-    let out = Command::new("pg_dump")
+    let out = Command::new(pg_tool("pg_dump"))
         .args(["--format=custom", "--no-owner", "--file"])
         .arg(&dump)
         .arg(gateway.db().url())
@@ -248,7 +249,7 @@ async fn restore_never_resurrects_revoked_keys_or_deleted_resources() {
         String::from_utf8_lossy(&out.stderr)
     );
     let restored = TestDb::empty("e2e_drills_gate_target").unwrap();
-    let out = Command::new("pg_restore")
+    let out = Command::new(pg_tool("pg_restore"))
         .args(["--no-owner", "--exit-on-error", "--dbname"])
         .arg(restored.url())
         .arg(&dump)

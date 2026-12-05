@@ -29,6 +29,10 @@ pub struct SessionOpen {
     pub cancel: CancellationToken,
 }
 
+/// The frames an adapter-side realtime queue holds before its sender waits; the same bound as
+/// the client relay of `api-http` (`CHANNEL_FRAMES` there, which cannot depend on this crate).
+pub const UPSTREAM_QUEUE_FRAMES: usize = 256;
+
 /// One frame from the client, forwarded to the upstream as received.
 #[derive(Debug, Clone)]
 pub struct ClientFrameBytes(pub Bytes);

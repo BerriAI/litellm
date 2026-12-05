@@ -535,7 +535,7 @@ fn admission(data: &Workload, p: &Plan) -> Result<AdmissionBatch, String> {
             deployment: None,
             provider: Some("openai".to_owned()),
             captured_model: None,
-            server: None,
+            parent_resource: None,
             contract: SettlementContract::Metered,
             charge: ChargePolicy::Billable,
             bound: UpperBound {
@@ -604,6 +604,7 @@ fn settlement(data: &Workload, p: &Plan, op: OperationId) -> Result<SettleItem, 
             ..EventMeta::default()
         },
         free_quota: None,
+        settle_at_reservation: None,
     })
 }
 

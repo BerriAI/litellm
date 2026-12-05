@@ -107,6 +107,10 @@ rows = [
   ["viewer", "other_object", "ProviderConnections", "write", "deny"],
   ["billing_admin", "own_object", "ProviderConnections", "read", "allow"],
   ["billing_admin", "other_object", "ProviderConnections", "write", "deny"],
+  # [用户裁定 2026-12-04：ruling 28] the chatgpt and github_copilot device flows start and poll under this same
+  # own-object write; a call only ever uses the calling user's own connection (tests app::providers::p5_assembly)
+  ["platform_viewer", "own_object", "ProviderConnections", "write", "allow"],
+  ["platform_viewer", "other_object", "ProviderConnections", "write", "deny"],
   ["member", "own_team", "Projects", "read", "deny"],
   # viewer: read only
   ["viewer", "own_team", "Projects", "read", "allow"],
@@ -234,6 +238,28 @@ rows = [
   ["org_admin", "platform", "McpServers", "write", "deny"],
   ["team_admin", "own_team", "McpServers", "write", "deny"],
   ["member", "own_team", "McpServers", "write", "deny"],
+  # jwt_signer signing keys (design §8.10.9 E-JWT-4, user ruling 2026-12-04): listing the keys of a
+  # server is McpServers read at the server's owner, adding and promoting a key McpServers write;
+  # platform_viewer reads every resource but a few (role_allows), org_admin reads what org_manages
+  # lists inside its own organization only (grant_reaches), so a platform server is not its own.
+  ["platform_viewer", "platform", "McpServers", "read", "allow"],
+  ["platform_viewer", "platform", "McpServers", "write", "deny"],
+  ["org_admin", "own_org", "McpServers", "read", "allow"],
+  ["org_admin", "other_org", "McpServers", "read", "deny"],
+  ["org_admin", "platform", "McpServers", "read", "deny"],
+
+  # Using a credential on an MCP server (user ruling 2026-12-04, 31): the reference needs the right to
+  # write the credential in its owner scope, not only to see it. platform_viewer reads credentials
+  # and writes none; org_admin writes its own organization's credentials only; a team member writes
+  # none, so a submission that references a credential is refused.
+  ["platform_admin", "platform", "Credentials", "write", "allow"],
+  ["platform_viewer", "platform", "Credentials", "read", "allow"],
+  ["platform_viewer", "platform", "Credentials", "write", "deny"],
+  ["org_admin", "own_org", "Credentials", "write", "allow"],
+  ["org_admin", "other_org", "Credentials", "write", "deny"],
+  ["org_admin", "platform", "Credentials", "write", "deny"],
+  ["team_admin", "own_team", "Credentials", "write", "deny"],
+  ["member", "own_team", "Credentials", "write", "deny"],
 
   # router profiles and subscription accounts (design 8.11.4 routing:write P;O, 8.23.26 platform_admin / org_admin, read allows platform_viewer): a global row is the platform's, an organization's row its own org_admin's
   ["platform_admin", "platform", "RouterProfiles", "write", "allow"],

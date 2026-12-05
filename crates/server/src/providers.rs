@@ -16,7 +16,7 @@ use litellm_app::providers::aliases::{AliasError, AliasTable, Declared, builtin_
 use litellm_app::providers::{CredentialStore, ProviderCredentials, TokenSources};
 use litellm_app::secrets::CredentialService;
 use litellm_domain::credential::{CredentialKind, CredentialPayload, DatabricksOauthPayload};
-use litellm_domain::ids::{CredentialId, OrgId};
+use litellm_domain::ids::{CredentialId, OrgId, UserId};
 use litellm_domain::router::policy::Endpoint;
 use litellm_domain::secret_ref::SecretField;
 use litellm_infra_cloud_auth::CloudIdentities;
@@ -26,23 +26,25 @@ use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::{Egress, TrustRoots};
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
-use litellm_infra_providers_agents::a2a::A2aDeps;
+use litellm_infra_providers_agents::AgentDeps;
+use litellm_infra_providers_agents::platforms::DATABRICKS_AGENT_ID;
 use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
-use litellm_infra_providers_aws::{
-    BedrockAdapter, BedrockDeps, POLLY_ID, PROVIDER_ID as BEDROCK_ID, SAGEMAKER_CHAT_ID,
-    SAGEMAKER_NOVA_ID, TEXTRACT_ID,
-};
-use litellm_infra_providers_azure_ai::PROVIDER_ID as AZURE_AI_ID;
+use litellm_infra_providers_aws::{BedrockAdapter, BedrockDeps, SIGNED_PROVIDERS as AWS_SIGNED};
+use litellm_infra_providers_azure_ai::agents::PROVIDER_ID as AZURE_AI_AGENTS_ID;
+use litellm_infra_providers_azure_ai::{PROVIDER_ID as AZURE_AI_ID, ad_scope};
 use litellm_infra_providers_compat::adapter::{CompatDeps, UnregisteredQuirk};
 use litellm_infra_providers_compat::appended::AppendedSpecs;
 use litellm_infra_providers_compat::validate::SpecSet;
+use litellm_infra_providers_google::agent_engine;
 use litellm_infra_providers_google::vertex::{self, VertexAdapter};
 use litellm_infra_providers_google::{GoogleDeps, GoogleNativeDeps};
 use litellm_infra_providers_media::riva::RivaDeps;
+use litellm_infra_providers_media::soniox_realtime;
 use litellm_infra_providers_native::cohere::CohereDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_native::rest::RestDeps;
 use litellm_infra_providers_openai::{AZURE_ID, BuildError, OpenAiDeps, azure};
+use litellm_infra_providers_vector::{OPENSEARCH_ID, VectorDeps};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
 use litellm_ports::passthrough::{CredentialRefusal, PassthroughCredentials};
@@ -51,6 +53,7 @@ use litellm_ports::provider::{
     TokenSourceError,
 };
 use litellm_ports::secrets::SecretResolver;
+use litellm_ports::session::SocketDialer;
 use litellm_ports::spec_attestation::SpecAttestationRepo;
 use litellm_util::secret::SecretValue;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -115,6 +118,8 @@ pub(crate) struct NativeDeps {
     pub(crate) google: GoogleNativeDeps,
     pub(crate) anthropic: SkillsDeps,
     pub(crate) media: RivaDeps,
+    /// The WebSocket dialer of the realtime sessions joined to a compat adapter (Soniox).
+    pub(crate) sockets: Arc<dyn SocketDialer>,
 }
 
 /// The registry of the providers calls are routed to, and the Vertex adapter that exchanges a
@@ -144,12 +149,13 @@ fn rest_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> RestDeps {
     }
 }
 
-fn agents_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> A2aDeps {
-    A2aDeps {
+fn agents_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> AgentDeps {
+    AgentDeps {
         http: deps.http.clone(),
         global_policy: deps.global_policy.clone(),
         clock: Arc::clone(&deps.clock),
         ids: Arc::clone(&ollama.ids),
+        prices: Arc::clone(&deps.prices),
     }
 }
 
@@ -161,6 +167,14 @@ fn bedrock_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> BedrockDeps {
         clock: Arc::clone(&deps.clock),
         ids: Arc::clone(&ollama.ids),
         estimate_margin_permille: deps.estimate_margin_permille,
+    }
+}
+
+fn vector_deps(deps: &CompatDeps) -> VectorDeps {
+    VectorDeps {
+        http: deps.http.clone(),
+        global_policy: deps.global_policy.clone(),
+        clock: Arc::clone(&deps.clock),
     }
 }
 
@@ -204,6 +218,7 @@ pub(crate) fn build(
         google: google_native,
         anthropic: skills,
         media,
+        sockets,
     } = native;
     let rest_deps = rest_deps(deps, &ollama);
     let agents = agents_deps(deps, &ollama);
@@ -213,6 +228,7 @@ pub(crate) fn build(
         litellm_infra_providers_native::all(ollama, cohere_deps(deps), rest_deps),
         litellm_infra_providers_media::all(media),
         litellm_infra_providers_agents::all(agents),
+        litellm_infra_providers_vector::all(vector_deps(deps)),
         litellm_infra_providers_anthropic::all(anthropic_deps(deps, anthropic_betas), skills),
         litellm_infra_providers_openai::all(deps, openai)?,
         litellm_infra_providers_google::all(
@@ -222,7 +238,7 @@ pub(crate) fn build(
         ),
         litellm_infra_providers_aws::all(bedrock, Arc::clone(&hosted_betas))?,
         litellm_infra_providers_azure_ai::all(deps, hosted_betas)?,
-        litellm_infra_providers_compat::all(deps, specs)?,
+        soniox_realtime::joined(litellm_infra_providers_compat::all(deps, specs)?, &sockets),
         litellm_infra_providers_compat::appended(deps, &appended.loaded())?,
     ]
     .concat();
@@ -244,6 +260,7 @@ impl Providers {
         snapshot: SnapshotHandle,
         service: Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
         secrets: Arc<Resolver>,
+        callers: Arc<dyn litellm_app::providers::CallerTokens>,
     ) -> ProductionCredentials {
         let store = Arc::new(StoredCredentials {
             snapshot: snapshot.clone(),
@@ -317,7 +334,7 @@ impl Providers {
         ]);
         ProductionCredentials {
             snapshot,
-            creds: ProviderCredentials::new(self.registry, store, sources),
+            creds: ProviderCredentials::new(self.registry, store, sources).with_callers(callers),
             databricks,
         }
     }
@@ -392,7 +409,9 @@ impl CredentialStore for StoredCredentials {
     }
 }
 
-/// Bedrock: every request is signed with the credential's own AWS identity. An organization's
+/// Bedrock and every other AWS provider (`SIGNED_PROVIDERS` of the AWS crate, sagemaker and the
+/// OpenSearch vector store): every
+/// request is signed with the credential's own AWS identity. An organization's
 /// credential must carry its own access keys; the host chain is for gateway-wide credentials only.
 struct AwsSource {
     store: Arc<StoredCredentials>,
@@ -406,15 +425,9 @@ impl TokenSource for AwsSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            let aws_providers = [
-                BEDROCK_ID,
-                SAGEMAKER_ID,
-                SAGEMAKER_CHAT_ID,
-                SAGEMAKER_NOVA_ID,
-                POLLY_ID,
-                TEXTRACT_ID,
-            ];
-            if !aws_providers.contains(&d.provider.as_str()) {
+            let provider = d.provider.as_str();
+            if !AWS_SIGNED.contains(&provider) && ![SAGEMAKER_ID, OPENSEARCH_ID].contains(&provider)
+            {
                 return Err(refused(row));
             }
             let CredentialPayload::Aws(payload) = self.store.open(row).await.map_err(failed)?
@@ -456,7 +469,8 @@ impl TokenSource for AwsSource {
     }
 }
 
-/// Azure OpenAI and Azure AI: an Azure AD token of the credential's service principal.
+/// Azure OpenAI, Azure AI and its Agent Service: an Azure AD token of the credential's service
+/// principal, for the scope `ad_scope` names for the deployment's provider.
 struct AzureAdSource {
     store: Arc<StoredCredentials>,
     identities: CloudIdentities,
@@ -469,7 +483,7 @@ impl TokenSource for AzureAdSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            if d.provider != AZURE_ID && d.provider != AZURE_AI_ID {
+            if ![AZURE_ID, AZURE_AI_ID, AZURE_AI_AGENTS_ID].contains(&d.provider.as_str()) {
                 return Err(refused(row));
             }
             let CredentialPayload::AzureClientSecret(principal) =
@@ -490,7 +504,9 @@ impl TokenSource for AzureAdSource {
                 .identities
                 .azure_client_secret(&principal.tenant_id, &principal.client_id, &secret)
                 .map_err(token_failed)?;
-            azure::ad_credentials(&auth).await.map_err(token_failed)
+            azure::ad_credentials(&auth, ad_scope(&d.provider))
+                .await
+                .map_err(token_failed)
         })
     }
 }
@@ -721,7 +737,7 @@ impl TokenSource for IbmIamSource {
     }
 }
 
-/// Databricks: the access token of the credential's service principal. The token is minted for the
+/// Databricks and Databricks agents: the access token of the credential's service principal. The token is minted for the
 /// credential's workspace, so it is only sent to a deployment whose base URL is that workspace.
 struct DatabricksSource {
     store: Arc<StoredCredentials>,
@@ -773,7 +789,7 @@ impl TokenSource for DatabricksSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            if d.provider != DATABRICKS_ID {
+            if d.provider != DATABRICKS_ID && d.provider != DATABRICKS_AGENT_ID {
                 return Err(refused(row));
             }
             let CredentialPayload::DatabricksOauth(principal) =
@@ -789,8 +805,9 @@ impl TokenSource for DatabricksSource {
     }
 }
 
-/// Vertex AI: a stored service account is exchanged for an access token. An account without a
-/// key file means the host's application default credentials, for a gateway-wide deployment only.
+/// Vertex AI and its Agent Engine: a stored service account is exchanged for an access token. An
+/// account without a key file means the host's application default credentials, for a gateway-wide
+/// deployment only.
 struct GcpSource {
     store: Arc<StoredCredentials>,
     registry: Arc<ProviderRegistry>,
@@ -804,7 +821,7 @@ impl TokenSource for GcpSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            if d.provider != vertex::PROVIDER_ID {
+            if ![vertex::PROVIDER_ID, agent_engine::PROVIDER_ID].contains(&d.provider.as_str()) {
                 return Err(refused(row));
             }
             let CredentialPayload::GcpServiceAccount(account) =
@@ -833,7 +850,7 @@ impl GcpSource {
         let host = (d.owner_org.is_none())
             .then(|| {
                 self.registry
-                    .get(&ProviderId(vertex::PROVIDER_ID.to_owned()))
+                    .get(&ProviderId(d.provider.clone()))
                     .and_then(|ports| ports.provider().host_credentials(d))
             })
             .flatten();
@@ -871,6 +888,15 @@ impl CredentialResolver for ProductionCredentials {
         request_key: Option<&'a SecretValue>,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
         CredentialResolver::resolve(&self.creds, deployment, request_key)
+    }
+
+    fn resolve_for<'a>(
+        &'a self,
+        deployment: &'a DeploymentRow,
+        request_key: Option<&'a SecretValue>,
+        user: Option<UserId>,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
+        CredentialResolver::resolve_for(&self.creds, deployment, request_key, user)
     }
 }
 
@@ -978,5 +1004,111 @@ async fn reload_once(specs: &AppendedSpecs, attestations: &PgSpecAttestationRepo
             unavailable = ?report.unavailable,
             "the adapter of a loaded spec is rebuilt at the next start"
         );
+    }
+}
+
+/// The personal-connection token service of the call path.
+pub(crate) type PersonalCallTokens = litellm_app::admin::provider_connections::PersonalTokens<
+    litellm_infra_postgres::provider_connections::PgPersonalConnections,
+    crate::ops_wiring::SharedSealer,
+    litellm_infra_redis::RedisPersonalTokens,
+    crate::ops_wiring::ConnectionFlows,
+    litellm_app::SystemClock,
+>;
+
+/// The delegated-token source the MCP gateway fills once its per-user credential service exists;
+/// until then (or on an instance without the MCP gateway) a delegated call is refused.
+#[derive(Clone, Default)]
+pub(crate) struct LateDelegated(
+    pub(crate) Arc<std::sync::OnceLock<Arc<dyn litellm_app::mcp::credentials::DelegatedTokens>>>,
+);
+
+/// The calling user's own tokens of the call path (design §7.3.5, user ruling 28 of 2026-12-04):
+/// personal connections for `per_user_oauth` credentials, the MCP per-user credential store for
+/// delegated OAuth. Every miss refuses the call.
+pub(crate) struct ServerCallerTokens {
+    pub(crate) personal: PersonalCallTokens,
+    pub(crate) delegated: LateDelegated,
+}
+
+/// The deployment parameter (`params.provider`) naming the MCP server whose per-user delegated
+/// OAuth token a call carries.
+pub(crate) const MCP_SERVER_PARAM: &str = "mcp_server";
+
+fn not_connected(provider: &str) -> AppError {
+    AppError::InvalidRequest {
+        reason: format!("connect your own {provider} account before calling this model"),
+    }
+}
+
+impl ServerCallerTokens {
+    async fn personal(
+        &self,
+        user: litellm_domain::ids::UserId,
+        d: &DeploymentRow,
+        row: Option<&CredentialRow>,
+    ) -> Result<SecretValue, AppError> {
+        use litellm_app::admin::provider_connections::PersonalTokenError;
+        let row = row.ok_or(AppError::Internal(
+            "the deployment's credential is not a personal credential of its provider",
+        ))?;
+        match self.personal.token(user, row.id).await {
+            Ok(token) => Ok(token),
+            Err(PersonalTokenError::NotConnected | PersonalTokenError::ReauthRequired) => {
+                Err(not_connected(&d.provider))
+            }
+            Err(PersonalTokenError::Unavailable) => Err(AppError::Internal(
+                "the caller's provider token is unavailable",
+            )),
+        }
+    }
+
+    async fn delegated(
+        &self,
+        user: litellm_domain::ids::UserId,
+        d: &DeploymentRow,
+    ) -> Result<SecretValue, AppError> {
+        let server = d
+            .params
+            .provider
+            .get(MCP_SERVER_PARAM)
+            .and_then(|id| id.parse::<litellm_domain::ids::McpServerId>().ok())
+            .ok_or(AppError::Internal(
+                "the deployment names no mcp server for its delegated token",
+            ))?;
+        let source = self.delegated.0.get().ok_or(AppError::Internal(
+            "no source of delegated tokens is configured",
+        ))?;
+        match source.delegated(user, server).await {
+            Ok(Some(token)) => Ok(token),
+            Ok(None) => Err(not_connected(&d.provider)),
+            Err(error) => {
+                tracing::warn!(%error, provider = %d.provider, "a delegated token could not be read");
+                Err(AppError::Internal(
+                    "the caller's delegated token is unavailable",
+                ))
+            }
+        }
+    }
+}
+
+impl litellm_app::providers::CallerTokens for ServerCallerTokens {
+    fn token<'a>(
+        &'a self,
+        kind: litellm_ports::provider::CallerCredential,
+        user: litellm_domain::ids::UserId,
+        d: &'a DeploymentRow,
+        row: Option<&'a CredentialRow>,
+    ) -> BoxFuture<'a, Result<SecretValue, AppError>> {
+        use litellm_ports::provider::CallerCredential;
+        Box::pin(async move {
+            match kind {
+                CallerCredential::PersonalConnection => self.personal(user, d, row).await,
+                CallerCredential::DelegatedOauth => self.delegated(user, d).await,
+                CallerCredential::Deployment => Err(AppError::Internal(
+                    "a deployment credential is not a caller's own token",
+                )),
+            }
+        })
     }
 }

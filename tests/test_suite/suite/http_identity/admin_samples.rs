@@ -431,6 +431,15 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
         (rig.base.pg_now().await + SignedDuration::from_hours(24)).to_string(),
     );
     vars.insert("kind_team".to_owned(), "team".to_owned());
+    // The two signing keys of the JWT signer rotation samples, stored by the rig (no management
+    // route makes an `oauth_private_key` credential).
+    for (name, kid) in [
+        ("mcpsrv_signing_a", "samples-signing-a"),
+        ("mcpsrv_signing_b", "samples-signing-b"),
+    ] {
+        let id = rig.signing.platform_key(&rig.base, kid).await;
+        vars.insert(name.to_owned(), id.to_string());
+    }
     // Path segments the management document spells as a template: a sample names them by variable.
     vars.insert("kind_integration".to_owned(), "integration".to_owned());
     vars.insert("detector_budget".to_owned(), "budget_alerts".to_owned());

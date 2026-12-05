@@ -898,11 +898,13 @@ fn classify(id: &str, status: u16, body: &Value) -> Option<UpstreamErrorClass> {
     )
 }
 
-const PART_D_QUIRKS: [&str; 14] = [
+const PART_D_QUIRKS: [&str; 17] = [
     "bigmodel",
+    "chatgpt",
     "deepinfra",
     "docker_model_runner",
     "friendliai",
+    "github_copilot",
     "heroku",
     "hosted_vllm",
     "modelscope",
@@ -910,6 +912,7 @@ const PART_D_QUIRKS: [&str; 14] = [
     "ovhcloud",
     "perplexity",
     "sambanova",
+    "snowflake",
     "tencent",
     "text-completion-codestral",
     "zai",
@@ -995,11 +998,13 @@ fn builtin_specs_pin_every_provider_spec() {
     let quirked = [
         "azure",
         "bigmodel",
+        "chatgpt",
         "deepinfra",
         "docker_model_runner",
         "deepseek",
         "fireworks_ai",
         "friendliai",
+        "github_copilot",
         "groq",
         "heroku",
         "hosted_vllm",
@@ -1010,6 +1015,7 @@ fn builtin_specs_pin_every_provider_spec() {
         "ovhcloud",
         "perplexity",
         "sambanova",
+        "snowflake",
         "tencent",
         "text-completion-codestral",
         "together_ai",
@@ -1741,8 +1747,7 @@ async fn fireworks_unreadable_chat_usage_settles_estimated_and_other_specs_refus
     assert_eq!(usage.usage_source, UsageSource::Estimated);
     let err = chat_outcome("groq", &server, chat_request("m", json!({})))
         .await
-        .err()
-        .expect("groq keeps refusing unreadable usage");
+        .expect_err("groq keeps refusing unreadable usage");
     assert_eq!(err.class, UpstreamErrorClass::Server);
 }
 

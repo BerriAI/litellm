@@ -139,6 +139,7 @@ use litellm_infra_postgres::pools::{PgPools, failure_class};
 use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_infra_postgres::prompts::PgPromptRepo;
 use litellm_infra_postgres::provider_budgets::PgProviderBudgetRepo;
+use litellm_infra_postgres::provider_connections::PgPersonalConnections;
 use litellm_infra_postgres::responses::PgResponseRepo;
 use litellm_infra_postgres::restore_gate::{Applied, PgRestoreGate, Resource, ResourceState};
 use litellm_infra_postgres::router_embeddings::PgRouterEmbeddings;
@@ -166,7 +167,7 @@ use litellm_infra_redis::{
     KeySpace, RedisClient, RedisEmbeddingIndex, RedisEventWake, RedisHealthStore, RedisLimiter,
     RedisMode, RedisOauthTokens, RedisSessionSummaries, RedisStatus,
 };
-use litellm_infra_redis::{RedisBudgetWindow, RedisPriorityQueue};
+use litellm_infra_redis::{RedisBudgetWindow, RedisPersonalTokens, RedisPriorityQueue};
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_infra_telemetry::budget_sources::{COUNTS_TTL, OrgBudgetSource, PlatformCountsSource};
@@ -744,8 +745,12 @@ async fn start(
         pdf_max_concurrent_per_org = cfg.rag.pdf_max_concurrent_per_org,
         pdf_worker_memory_mib = cfg.rag.pdf_worker_memory_mib,
         pdf_worker_cpu_seconds = cfg.rag.pdf_worker_cpu_seconds,
+        pdf_worker_sandbox = cfg.rag.pdf_worker_sandbox().flag(),
         "pdf_extraction_configured"
     );
+    if cfg.rag.pdf_worker_path.is_some() && !cfg!(target_os = "linux") {
+        tracing::warn!(platform = std::env::consts::OS, "pdf_worker_unsandboxed");
+    }
     tracing::info!(
         allowed_hosts = cfg.mcp.allowed_hosts.len(),
         allowed_origins = cfg.mcp.allowed_origins.len(),
@@ -900,7 +905,33 @@ async fn start(
         .with_metrics(Arc::clone(&metrics) as Arc<dyn PlatformMetrics>);
     let health_store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
     register_scrape_sources(&metrics, cfg, &pools, &snapshot, &health_store);
-    let providers = provider_services(&boot, &secrets, &snapshot, &metrics, &credential_service)?;
+    let team_sealer = Arc::new(TeamSealer::new(
+        Arc::clone(&secrets.keyring),
+        PgTeamDekRepo::new(&pools),
+        snapshot.clone(),
+        TEAM_DEK_TTL,
+        TEAM_DEK_CAPACITY,
+    ));
+    let delegated = providers::LateDelegated::default();
+    let callers = caller_tokens(CallerParts {
+        cfg,
+        boot: &boot,
+        pools: &pools,
+        snapshot: &snapshot,
+        redis: &redis,
+        keys: &keys,
+        credential_service: &credential_service,
+        team_sealer: &team_sealer,
+        delegated: delegated.clone(),
+    })?;
+    let providers = provider_services(
+        &boot,
+        &secrets,
+        &snapshot,
+        &metrics,
+        &credential_service,
+        callers,
+    )?;
     check_disabled_providers(cfg, &providers.registry, &boot.aliases)?;
     let search_providers = p9_wiring::search_providers(&providers.registry);
     spec_reload_loop(&boot, attestations, life.tasks());
@@ -915,13 +946,6 @@ async fn start(
     );
     let adaptive = Arc::new(AdaptiveAccumulator::default());
     adaptive_flush_loop(&pools, Arc::clone(&adaptive), life.tasks());
-    let team_sealer = Arc::new(TeamSealer::new(
-        Arc::clone(&secrets.keyring),
-        PgTeamDekRepo::new(&pools),
-        snapshot.clone(),
-        TEAM_DEK_TTL,
-        TEAM_DEK_CAPACITY,
-    ));
     let responses_store: Arc<dyn ResponseStore> = Arc::new(StoredResponses::new(
         PgResponseRepo::new(&pools),
         Arc::clone(&team_sealer),
@@ -1190,6 +1214,7 @@ async fn start(
                         &inference.services,
                     ))),
                     models: Arc::clone(&inference.edge.models),
+                    delegated,
                 },
                 life.tasks(),
             )
@@ -1627,12 +1652,50 @@ impl K8sObserver for K8sMetrics {
     }
 }
 
+/// What the calling users' own tokens of the call path are built from (design §7.3.5, user ruling
+/// 28 of 2026-12-04).
+struct CallerParts<'a> {
+    cfg: &'a BootstrapConfig,
+    boot: &'a Bootstrap,
+    pools: &'a PgPools,
+    snapshot: &'a SnapshotHandle,
+    redis: &'a RedisClient,
+    keys: &'a KeySpace,
+    credential_service: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    team_sealer: &'a Arc<PgTeamSealer>,
+    delegated: providers::LateDelegated,
+}
+
+/// Personal connections are read from the same table, sealed under the same team keys and cached
+/// under the same key space the `/me/provider-connections` routes write and evict.
+fn caller_tokens(
+    parts: CallerParts<'_>,
+) -> Result<Arc<dyn litellm_app::providers::CallerTokens>, StartupError> {
+    let exchange = ops_wiring::ConnectionFlows {
+        snapshot: parts.snapshot.clone(),
+        credentials: Arc::clone(parts.credential_service),
+        connector: ops_wiring::personal_connector(parts.cfg, parts.boot.http.clone(), SCHEDULER)?,
+    };
+    let personal = litellm_app::admin::provider_connections::PersonalTokens::new(
+        PgPersonalConnections::new(parts.pools),
+        ops_wiring::SharedSealer(Arc::clone(parts.team_sealer)),
+        RedisPersonalTokens::new(parts.redis.clone(), parts.keys.clone()),
+        exchange,
+        SystemClock,
+    );
+    Ok(Arc::new(providers::ServerCallerTokens {
+        personal,
+        delegated: parts.delegated,
+    }))
+}
+
 fn provider_services(
     boot: &Bootstrap,
     secrets: &Secrets,
     snapshot: &SnapshotHandle,
     metrics: &Arc<MetricsRegistry>,
     service: &Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    callers: Arc<dyn litellm_app::providers::CallerTokens>,
 ) -> Result<ProviderServices, StartupError> {
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -1676,6 +1739,7 @@ fn provider_services(
             clock: Arc::clone(&clock),
             ids: Arc::new(UlidGen),
         },
+        sockets: Arc::clone(&sockets),
         media: RivaDeps {
             resolver: Arc::new(SystemResolver),
             global_policy: cfg.http.global_url_policy(),
@@ -1714,6 +1778,7 @@ fn provider_services(
         snapshot.clone(),
         Arc::clone(service),
         Arc::clone(&secrets.resolver),
+        callers,
     );
     let served = credentials.provider_count();
     let credentials = Arc::new(credentials);
@@ -3536,8 +3601,11 @@ async fn serve(
                             request
                         },
                     ));
-                    let connection =
-                        watcher.watch(builder.serve_connection(TokioIo::new(stream), service));
+                    // With upgrades: a WebSocket route answers 101 and takes the connection over; a
+                    // connection served without them sends the 101 and then drops the socket.
+                    let connection = watcher.watch(
+                        builder.serve_connection_with_upgrades(TokioIo::new(stream), service),
+                    );
                     // Dropping the connection future closes the socket and leaves the drain set.
                     tokio::select! {
                         result = connection => {

@@ -24,6 +24,16 @@ use crate::router::group_deployments;
 /// Providers whose realtime upstream takes `turn_detection.create_response = false`.
 const MANUAL_RESPONSE_PROVIDERS: [&str; 2] = ["openai", "azure"];
 
+/// Providers whose realtime sessions only transcribe (Soniox `stt-rt-*`): the session shape is
+/// the provider's, so no client query parameter can make one a conversation (user ruling
+/// 2026-12-04).
+const TRANSCRIPTION_ONLY_PROVIDERS: [&str; 1] = ["soniox"];
+
+/// The deployment's provider declares its realtime sessions transcription-only.
+fn transcription_provider(d: &DeploymentRow) -> bool {
+    TRANSCRIPTION_ONLY_PROVIDERS.contains(&d.provider.as_str())
+}
+
 /// What a transcription check is told of the session.
 pub struct TranscriptionCx<'a> {
     pub principal: &'a Principal,
@@ -140,6 +150,7 @@ impl RealtimeEndpoint {
 
 impl SessionEndpoint for RealtimeEndpoint {
     const FAMILY: EndpointFamily = EndpointFamily::Realtime;
+    const SERVES_TRANSCRIPTION: bool = true;
 
     fn model(query: &[(String, String)]) -> Option<&str> {
         query
@@ -149,7 +160,8 @@ impl SessionEndpoint for RealtimeEndpoint {
     }
 
     fn session_overrides(d: &DeploymentRow, query: &[(String, String)]) -> SessionOverrides {
-        let transcription_only = Self::intent(query) == Some("transcription");
+        let transcription_only =
+            transcription_provider(d) || Self::intent(query) == Some("transcription");
         SessionOverrides {
             max_response_output_tokens: d
                 .params
@@ -365,7 +377,7 @@ impl SessionEndpoint for GeminiLiveEndpoint {
                 .max_response_output_tokens
                 .map(|cap| u64::from(cap.get())),
             can_disable_auto_reply: false,
-            transcription_only: false,
+            transcription_only: transcription_provider(d),
         }
     }
 

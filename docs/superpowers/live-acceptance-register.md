@@ -662,7 +662,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | azure_ai chat 的输出上限参数名（E-P5T20-7，UD-38） | `LITELLM_TEST_AZURE_AI_ENDPOINT`、`LITELLM_TEST_AZURE_AI_API_KEY` | `gpt-5*` 与 o 系列部署在 Foundry `/models/chat/completions` 上是否接受 `max_completion_tokens` 并拒绝 `max_tokens`，其余模型是否接受 `max_tokens` 而拒绝 `max_completion_tokens` |
 | azure_ai Cohere embed 批上限（E-P5T20-7，UD-40） | 同上 | `Cohere-embed-*` 在 Foundry `/models/embeddings` 上超过 96 条是否被拒，96 来自 Cohere 官方 Embed 参考页（2026-11-14），微软页未读到逐字句子 |
 
-## 39. P5 Task 21a 登记（bedrock 的 rerank、img、imgedit、resp 已实现，stt 与 rt 未实现，E-P5T21-1 至 E-P5T21-4）
+## 39. P5 Task 21a 登记（bedrock 的 rerank、img、imgedit、resp、stt、rt 已实现，E-P5T21-1 至 E-P5T21-4）
 
 线格式取自 AWS 文档（2026-11-12，Rerank API 页、Nova Canvas 请求结构页、bedrock-mantle 的 Responses 页、Bedrock 定价页，文档示例，未用真实凭证录制）。缺凭证时 skip，验收行保持"实现中"
 
@@ -672,8 +672,8 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | bedrock img | 同上 | Titan Image Generator 与 Nova Canvas 的 `TEXT_IMAGE` 请求体取自 Nova 页（Titan 页未单独核对，实现假定同形），`numberOfImages` 上限、被 RAI 拦截的图是否计费（实现只按返回的图计费），`images` 与 `error` 同时出现时的状态码，Stability 与其他图像模型的线格式未核对，一律拒绝 |
 | bedrock imgedit | 同上 | 只实现 `INPAINTING`，遮罩由非标准字段 `mask_prompt`（`maskPrompt`）给出。OpenAI 的 alpha 遮罩与 Nova 的黑白遮罩不能不解码图片就互转，`mask` 文件一律拒绝。OUTPAINTING、BACKGROUND_REMOVAL、IMAGE_VARIATION、虚拟试穿未实现，variations 端点一律拒绝，待用户裁定遮罩语义 |
 | bedrock resp | 同上（Bedrock API key） | `POST {bedrock-runtime}/openai/v1/responses`，OpenAI 形，Bearer Bedrock API key。SigV4 在文档中支持 HTTP 请求，但共享引擎只承载头部凭证，SigV4 部署现被拒绝（Auth），待裁定是否另写原生 SigV4 路径。`max_output_tokens` 是否被强制执行页面未写，按未强制处理（硬预算下不可界定）。GPT OSS 在 runtime 端点不支持 Responses（页面明示），一律拒绝 |
-| bedrock stt（未实现） | 同上 | 模型参数页（Nova、Titan、Claude、AI21、Cohere、DeepSeek、Luma、Llama、Mistral、OpenAI、Stability、TwelveLabs、Writer）没有语音转写模型，Nova Sonic 是语音到语音的双向流，不是转写端点，没有可依据的线格式，不发明 |
-| bedrock rt（未实现） | 同上 | Nova Sonic 经 `POST /model/{modelId}/invoke-with-bidirectional-stream`（HTTP/2 双向事件流，仅 `amazon.nova-sonic-v1:0`），需要事件流载荷的分块签名与全双工 HTTP/2 客户端，网关现有的 SigV4 只签请求头，Nova 事件与 OpenAI realtime 事件的翻译与 usage 事件字段未核对，待用户裁定 |
+| bedrock stt（live 欠账） | 同上（SigV4） | [用户裁定 2026-12-04：按 Python 参考以 Converse 转写实现，按音频秒计费，无价拒绝]。线格式取自参考 `a713ed6bab:litellm-rust/crates/llms/src/bedrock/audio_transcription/mod.rs` 及其测试（`POST /model/{id}/converse`，audio 块加固定指令，回复只取 text 块），未用真实凭证录制；待核对：voxtral 是否接受 Converse audio 块与四种格式、单次音频大小上限（网关只设 25 MiB 读取上限）、`mistral.voxtral-*` 以外有无音频输入模型。计费欠账：目录的 voxtral 行只有 token 价（mode chat），没有 `input_cost_per_second`，准入按 `price_missing` 拒绝，上线前须补每秒价 |
+| bedrock rt（live 欠账） | 同上（SigV4，Nova Sonic 已开通的区域） | [用户裁定 2026-12-04：按 Python 参考实现 Nova Sonic，官方 SDK 双向流]。传输 `aws-sdk-bedrockruntime =1.153.0` 的 `invoke_model_with_bidirectional_stream`，事件形状取自参考 `litellm/llms/bedrock/realtime/transformation.py` 及其测试，测试用脚本化的事件流，未录制；待核对：`usageEvent` 字段（`totalInputTokens`、`details.total.{input,output}.{speechTokens,textTokens}`）为会话累计值、`additionalModelFields` 的 `generationStage`、`userSpeechStart/End` 事件是否存在、`amazon.nova-2-sonic-v1:0` 与 v1 是否同一事件协议、无客户端音频时 ready 触发音频是否仍需要。计费欠账：目录无 `amazon.nova-sonic-v1:0` 行（只有 `amazon.nova-2-sonic-v1:0`），v1 会话准入时无价拒绝 |
 
 ## 40. P5 Task 21b 登记（bedrock 的 batch、files、vs，设计步骤已做，未实现，E-P5T21-5）
 
@@ -685,7 +685,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | bedrock files（未实现） | 同上 | Bedrock 没有 Files API，文件只能是 S3 对象，需要 S3 的 SigV4（签名名 `s3`）PUT、GET、DELETE 与桶配置，且客户端给出的 `s3://` 不得直接发往上游 |
 | bedrock vs（未实现） | 同上 | 没有对应的官方线格式：OpenAI 向量库与 Bedrock 知识库（控制面 CreateKnowledgeBase 需要嵌入模型与存储配置）、S3 Vectors 不是一一映射，不发明 |
 
-## 41. P5 Task 22a 登记（vertex_ai 的 rerank 与 img 已实现，ocr、stt、tts、imgedit、字符计价未实现，E-P5T22-1 至 E-P5T22-3）
+## 41. P5 Task 22a 登记（vertex_ai 的 rerank、img、tts、stt 已实现，imgedit 未实现，ocr 豁免，字符计价已裁定，E-P5T22-1 至 E-P5T22-3）
 
 下列事实取自 Google Cloud 文档（2026-11-12，`rankingConfigs.rank`、排序 API 概览、Imagen 生成与编辑页，文档示例，未录制）
 
@@ -694,9 +694,10 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | vertex rerank | `LITELLM_TEST_VERTEX_*`，可选 `LITELLM_TEST_VERTEX_RANKING_LOCATION` | `POST https://discoveryengine.googleapis.com/v1/projects/{project}/locations/global/rankingConfigs/default_ranking_config:rank`，模型 `semantic-ranker-default-004`、`semantic-ranker-fast-004` 或 `@latest`。待核对：一个计费 query 对应多少 records（实现按每 100 条一个 query 的保守上界，页面未写，价目页取回为空），项目字段是项目编号还是项目 id 都被接受，`us` 与 `eu` 位置的主机前缀，分数是否恒在 0 到 1 |
 | vertex img | 同上 | `predict` 请求 `instances[{prompt}]`、`parameters{sampleCount 1 至 4, aspectRatio}`，响应 `predictions[{bytesBase64Encoded, mimeType, raiFilteredReason, prompt}]`。待核对：被安全过滤的预测是否计费（实现不计数），`raiFilteredReason` 在默认参数下是否返回（页面说需 `includeRaiReason`，因此全部被过滤时可能只得到空 predictions，实现按 malformed 处理），Imagen 4 的 `imagen-4.0-generate-001` 价格目录条目缺失，需要覆盖价 |
 | vertex imgedit（未实现） | 同上 | `imagen-3.0-capability-001` 的 `referenceImages`（`REFERENCE_TYPE_RAW`、`REFERENCE_TYPE_MASK`）、`editMode`、`editConfig.baseSteps`，文档标注该模型 2026-06-30 下线并建议改用 `gemini-2.5-flash-image`。问题：是否仍为已下线模型实现 predict 编辑，还是把编辑改走 Gemini 图像输出（generateContent，归 Task 22c 的 gemini 形态）。遮罩语义与 Bedrock 同样不能不解码图片就互转 |
-| vertex stt、tts（未实现） | 同上 | Speech-to-Text（`speech.googleapis.com`）与 Text-to-Speech（`texttospeech.googleapis.com`）是独立服务与主机，不在 aiplatform 主机下。问题：主机与项目配额参数如何配置，令牌是否复用 `cloud-platform` 范围，计费分别按 15 秒与字符，响应 `totalBilledTime` 是否可读 |
-| vertex ocr（未实现） | 同上 | Mistral OCR 的 Vertex 页（`partner-models/mistral-ocr`）当前返回 404，无法核对 rawPredict 路径与 `usage_info.pages_processed`，Document AI 是处理器形态（`processors/{id}:process`）。问题：承接哪一种，目录里只有 `vertex_ai/mistral-ocr-2505`（每页 0.0005）与 `deepseek-ocr-maas` |
-| vertex 字符计价聊天（未实现） | 同上 | `TextCharsIn` 在域层与 `apply.rs` 已有，但没有适配器生产它，Vertex 的 `usageMetadata` 没有字符数字段。问题：以请求文本字符数估算（Estimated）还是视为不可界定，选择影响所有按字符计价的老 Gemini 条目 |
+| vertex tts（已实现，用户裁定 2026-12-04） | 同上 | `POST https://texttospeech.googleapis.com/v1/text:synthesize`，模型 `chirp`，请求 `input{text}` 或 `input{ssml}`、`voice{languageCode,name}`、`audioConfig{audioEncoding,speakingRate}`，头 `x-goog-user-project`，响应 `audioContent`（base64）。用例 `infra_providers::google::vertex_audio::*` 只证明请求形态与读取文档形状（doc example, not recorded）。待核对：真实服务账号令牌（cloud-platform）被接受，`x-goog-user-project` 是否必需，aac 映射为 MP3 时上游实际编码，计费字符是否含 SSML 标记（实现按输入全部字符计数），`chirp` 之外的音色名在 chirp 价下是否同价 |
+| vertex stt（已实现，用户裁定 2026-12-04） | 同上 | `POST https://{location}-speech.googleapis.com/v2/projects/{project}/locations/{location}/recognizers/_:recognize`（`global` 为 `speech.googleapis.com`），模型 `chirp_2`、`chirp_3`，内联 `content` 上限 10 MiB。待核对：响应 `metadata.totalBilledDuration` 是否恒返回及其取整粒度（实现读到即以它结算 Upstream，缺失按网关估算），`languageCodes: ["auto"]` 是否被 chirp_2 接受，chirp 模型可用区域 |
+| vertex ocr（豁免：不适用，用户裁定 2026-12-04） | 同上 | 无可用线格式，不实现。原记录：Mistral OCR 的 Vertex 页（`partner-models/mistral-ocr`）当前返回 404，无法核对 rawPredict 路径与 `usage_info.pages_processed`，Document AI 是处理器形态（`processors/{id}:process`）。问题：承接哪一种，目录里只有 `vertex_ai/mistral-ocr-2505`（每页 0.0005）与 `deepseek-ocr-maas` |
+| vertex 字符计价聊天（已裁定 2026-12-04） | 同上 | 目录同时有 token 价时按 token 结算，只有字符价的模型在准入以 `price_missing` 拒绝，网关不估算字符数（用例 `a_character_priced_chat_model_settles_by_tokens_and_a_character_only_one_is_refused`）。无 live 待核对项 |
 
 ## 42. P5 Task 22b 登记（vertex_ai 的 video、files、batch、ft 已实现，vs 未实现，E-P5T22-4 至 E-P5T22-7）
 
@@ -739,7 +740,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 
 | 用例 | 变量 | 说明 |
 |---|---|---|
-| bedrock s3 files | `LITELLM_TEST_BEDROCK_*`、`LITELLM_TEST_BEDROCK_S3_BUCKET` | 部署参数 `s3_bucket`（不含 `.`）。待核对：SigV4 签名名 `s3` 时路径只编码一次、不规范化、带 `x-amz-content-sha256`（S3 的 SigV4 要求，AWS SDK 的做法，未对真实 S3 验证），virtual-hosted 地址 `{bucket}.s3.{region}.amazonaws.com`（中国区 `.cn`），PutObject、GetObject、DeleteObject、HeadObject 与 ListObjectsV2 的真实状态码与响应头（实现读 `content-length`，缺对象按 404 读作 NotFound 与 AlreadyGone），ListObjectsV2 的 XML 标签 `Key`、`IsTruncated`、`NextContinuationToken`，默认加密为 SSE-KMS 的桶（网关不发 SSE 头），64 MiB 缓冲与读取上限 |
+| bedrock s3 files | `LITELLM_TEST_BEDROCK_*`、`LITELLM_TEST_BEDROCK_S3_BUCKET` | 部署参数 `s3_bucket_name`（裁定 25，2026-12-04，原名 `s3_bucket`；不含 `.`）。待核对：SigV4 签名名 `s3` 时路径只编码一次、不规范化、带 `x-amz-content-sha256`（S3 的 SigV4 要求，AWS SDK 的做法，未对真实 S3 验证），virtual-hosted 地址 `{bucket}.s3.{region}.amazonaws.com`（中国区 `.cn`），PutObject、GetObject、DeleteObject、HeadObject 与 ListObjectsV2 的真实状态码与响应头（实现读 `content-length`，缺对象按 404 读作 NotFound 与 AlreadyGone），ListObjectsV2 的 XML 标签 `Key`、`IsTruncated`、`NextContinuationToken`，默认加密为 SSE-KMS 的桶（网关不发 SSE 头），64 MiB 缓冲与读取上限 |
 | bedrock batch | `LITELLM_TEST_BEDROCK_*`、`LITELLM_TEST_BEDROCK_BATCH_ROLE_ARN` | 部署参数 `role_arn`。控制面主机 `bedrock.{region}.amazonaws.com` 的 `POST /model-invocation-job` 请求体键名与 `s3InputFormat: "JSONL"`、`modelInvocationType: "Converse"` 的取值（官方页写 `InvokeModel` 或 `Converse`），`clientRequestToken` 的格式（`[a-zA-Z0-9]{1,256}(-*[a-zA-Z0-9]){0,256}`），响应 `jobArn` 的形态，`recordId` 的取值与长度限制（页面只写 string，示例是 11 字符，实现写 11 位补零行号），输出文件名与目录层级（页面写每个输入文件有一个输出文件，实现读输出前缀下全部以 `.jsonl.out` 结尾的对象，不读 `manifest.json.out`），输出行 `modelOutput` 在 Converse 类型下是否带 `usage`（页面写格式与 Converse 响应体一致），输出顺序不保证，`PartiallyCompleted` 的输出是否完整可读（实现读作已完成），`Stopped` 的输出文件是否存在（实现有成功行才给出），停止已结束作业的状态码（实现按 400 读作已结束），失败或过期作业是否对已完成行计费（实现有成功行就按行用量结算），批量折扣的 `_batches` 档价格键，`jobIdentifier` 用 12 位标识与 ARN 的等价性 |
 | bedrock vs（未实现） | 同上 | 没有官方一一映射，不发明 |
 
@@ -1058,9 +1059,9 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | volcengine chat | 火山方舟密钥 | `thinking.type` 的 auto 页面已读部分没有（参考实现允许），部分模型不支持 `stream_options.include_usage`，`max_tokens` 与 `max_completion_tokens` 不能同时设，输出上限是否强制（未核实） |
 | ovhcloud 转写 | OVHcloud 密钥 | 默认 `response_format` 是 `verbose_json`，用量以秒计，匿名可用但有限流（spec 的鉴权未设可选） |
 | hosted_vllm 转写与 rerank | 自建 vLLM 服务 | `/v1/audio/transcriptions` 只在 `diarized_json` 报用量，`/v1/rerank` 的 usage 结构未定义，二者按准入上界结算直到录制，非 vLLM 的服务可能两者都没有 |
-| 未实现：manus | Manus 密钥 | 鉴权头、端点、用量页面没读到（未核实），v1 文件接口已进入下线期，预签名上传的 PUT 不得带 Manus 凭据 |
+| manus（[用户裁定 2026-12-04：ruling 28] 已实现，live 待验收） | Manus 密钥 | `API_KEY` 头、`/v1/responses`、`task_mode`/`agent_profile`、`createdAt` 字段与任务状态取值（completed、failed 等）的真实字节；单元用例只验证本仓库构造的请求与假服务的应答。files 未做 |
 | 未实现：meta | Meta 密钥 | 参考实现的 `api.meta.ai` 与旧 Llama API 是两套接口，厂商页没读，待用户裁定 |
-| 未实现：chatgpt、github_copilot | 订阅账号 | 没有官方文档的后端，用户裁定不实现，保持搁置 |
+| chatgpt、github_copilot（[用户裁定 2026-12-04：ruling 28] 已实现，live 待验收） | 订阅账号 | Codex 后端与 Copilot 后端无官方文档：流式事件、`ChatGPT-Account-Id` 头是否必需、Copilot 头与 usage 形态的真实字节；microsoft_365_copilot 需要有 Copilot 许可的租户与委托 token |
 | 未实现：databricks | Databricks 工作区 | 鉴权头页面没写，流式每块都带 usage，spec 没有凭据类型字段 |
 | 未实现：dashscope 系的 rerank、img、imgedit、tts、video，minimax 的 tts 与 video | 各自密钥 | 线格式不是 OpenAI 形，引擎的视频作业只支持"同一前缀下创建与按 id 轮询"，dashscope 的轮询在 `/api/v1/tasks/{id}`，minimax 用查询参数且业务错误在 200 里，`X-DashScope-Async` 头只能整份 spec 声明，扩引擎需单独裁定 |
 | 未实现：tencent img、imgedit | 腾讯云密钥 | 签名接口（TC3-HMAC-SHA256 未核实），不是 Bearer |
@@ -1079,7 +1080,7 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | nlp_cloud chat | NLP Cloud token | 第三方：厂商自己的 Python 客户端（URL、`Token` 鉴权、请求字段）与参考实现（`generated_text`、`nb_input_tokens`、`nb_generated_tokens`、`length_no_input` 与 `remove_input` 的含义），docs.nlpcloud.com 返回 403，`stop` 字段名不一致而不转发，输出上限是否强制与 `max_length` 默认值未核实 |
 | predibase chat | Predibase API token 与 tenant id | 第三方：Hugging Face TGI 的 `/generate` OpenAPI 与参考实现的 Predibase URL，Predibase 文档站已跳转，URL、Bearer 鉴权、默认主机 `serving.app.predibase.com` 均未经厂商核实，`details` 与 finish reason 未读 |
 | bytez chat | Bytez 密钥 | 鉴权为原始密钥（用户裁定，页面如此），无用量对象与流式格式，默认输出上限 256，原生路由的 chat 输出形状未核实 |
-| 未实现：scaledown | Scaledown 密钥 | 厂商只文档了压缩端点，没有 chat，压缩留给 P8（用户裁定） |
+| scaledown chat（classify、extract、summarize、compress、decisions） | Scaledown 密钥 | [用户裁定 2026-12-04：按 Python 参考做原生适配器] 来源是参考实现 `litellm/llms/scaledown/chat/transformation.py`（未经厂商核实）：除 `/compress/raw/` 外各原生路径、请求字段、`input_tokens` 与 `original_prompt_tokens`、decisions 的 `classify-1` 与 `usage` 形状、错误体都未核实，不提供流式 |
 
 ## 67. P5 Task 35 登记（snowflake chat，E-P5T35-1 至 E-P5T35-3）
 
@@ -1088,6 +1089,7 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | snowflake chat | Snowflake 账号主机与令牌 | 输出上限参数名与是否强制（未核实，按 `max_tokens`），流式帧与错误 JSON 体（未核实），`response_format` 除 `json_schema` 外是否可用（未核实），会话令牌过期的 200 加 390112 响应，PAT、JWT、OAuth 三种令牌类型头可省略是否对三者都成立（页面说按令牌推断） |
+| snowflake embeddings（`/api/v2/cortex/inference:embed`） | Snowflake 账号主机与令牌 | [实现期回写 2026-12-04，按 Python 参考] 来源只有参考实现（厂商页只有 SQL 函数 `AI_EMBED`）：路径、`{text, model}` 请求体、向量外的一层列表、`usage.total_tokens` 作为输入计数、错误体都未核实 |
 | 未实现：snowflake 的 embeddings | 同上 | embeddings 在 `cortex/v1` 基址之外且答复要拆平嵌套列表（`/messages` 见 §76） |
 | 未实现：gigachat | Sber 授权密钥 | `RqUID` 令牌请求头、俄罗斯可信根证书、新旧主机、`functions` 与 `tools`，需要用户裁定引擎项 |
 | 未实现：sap | SAP AI Core 服务密钥 | 响应体、编排路径与用量字段没有官方证据 |
@@ -1116,7 +1118,7 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | jina_ai embeddings 与 rerank | Jina 密钥 | 各模型接受哪些 embeddings 参数按模型而定，不合法的组合由上游拒绝，失败请求是否免费文档没写，rerank 用量按 token 读取、读不出时按准入上界结算 |
 | tavily、exa_ai、firecrawl、linkup、parallel_ai、you_com、fastcrw 搜索 | 各自密钥 | 一次查询计一个单位，不读厂商的 credits 与 costDollars，linkup 的 `depth` 固定 standard，exa_ai 的流式与 `outputSchema`、firecrawl 的 `scrapeOptions` 未声明，除 tavily 与 exa_ai 外的错误码表只有部分文档，fastcrw 的错误与用量未文档 |
 | 未实现：bing_grounding | Azure 凭证 | 一次调用计搜索与部署 token 两个单位，后者无目录价格（google_pse 与 duckduckgo 见 §76） |
-| 未实现：s3_vectors、milvus | 各自密钥 | 向量端口形状未核实（用户裁定）；mongodb、opensearch、valkey 缺查询嵌入接缝，见 §76 |
+| ~~未实现：s3_vectors、milvus~~ | 各自密钥 | **[用户裁定 2026-12-04：已按 Python 参考实现只读检索，见 §107]** |
 
 ## 70. P5 搜索适配器的计费订正（安全评审发现，按推荐项处理）
 
@@ -1478,5 +1480,32 @@ google_pse、duckduckgo、gdc、pg_vector 与 snowflake 的 `/messages` 来自�
 
 | 用例 | 变量 | 说明 |
 |---|---|---|
-| 未实现：mongodb、opensearch、valkey | 各自凭证 | DESIGN-GAP：参考实现是对既有集合或索引的检索，网关先做查询嵌入；`VectorStoresProvider` 无查询嵌入接缝，也无登记既有索引的办法 |
+| ~~未实现：mongodb、opensearch、valkey~~ | 各自凭证 | **[用户裁定 2026-12-04：已补查询嵌入接缝并实现只读检索，见 §107]** |
 | 未实现：anthropic_text | Anthropic 密钥 | 参考基线价格表无 claude-2 与 claude-instant-1 文本模型价格，无价则准入拒绝 |
+
+## 107. 向量检索接缝与 Bedrock 知识库（2026-12-04，Python 参考，未录制）
+
+**[用户裁定 2026-12-04：第 24 条与第 25 条的向量库部分，按 Python 参考实现只读检索]** mongodb、opensearch、valkey、milvus、s3_vectors 与 Bedrock 知识库的请求形状来自参考基线 `a713ed6bab` 的 Python 实现（`litellm/llms/<provider>/vector_stores/transformation.py`），用例只对本机假服务核对请求，答复由测试写出，不声称是厂商字节。查询嵌入是调用方的子调用，用部署声明的 `embedding_model`，其价格与准入走 embeddings 的既有路径。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| mongodb sidecar 检索 | sidecar 地址与 Bearer 密钥，既有 Atlas 集合与向量索引 | sidecar 是参考实现的 BETA 服务，答复形状（OpenAI 形检索页）与 `timeout_ms` 语义未核实；`mongodb_num_candidates` 缺省为结果数的 10 倍落在 100 至 10000 |
+| opensearch knn 检索 | AWS 身份（`es` 或 `aoss`），既有 k-NN 索引 | knn 查询体、`_source.excludes` 与命中字段映射未核实；Serverless 按账户端点需要集合头而被拒；basic 认证未实现 |
+| valkey `FT.SEARCH` | 服务器地址与密码，既有带向量字段的索引 | KNN 表达式、`DIALECT 2`、距离转分数 `1 - vector_distance` 未核实；`rediss` 走平台根证书校验，明文 `redis` 只给平台部署连回环或允许的私网，托管服务（证书主机名与 SNI）待实机核对 |
+| milvus 检索 | Milvus 或 Zilliz 端点与 Bearer 密钥，既有集合 | 向量字段与文本字段由部署给出；`code` 非 0 的错误码表、`distance` 的方向（越大越近或越小越近随度量而定）未核实 |
+| s3_vectors `QueryVectors` | AWS 身份（`s3vectors`），既有向量桶与索引 | 只保留带 `metadata.source_text` 的命中，`topK` 缺省 5，分数 `1 - distance` 截在 0 至 1；元数据字段名沿用参考实现写入时的约定，未核实 |
+| Bedrock 知识库 Retrieve | AWS 身份（`bedrock`），既有知识库 | 过滤运算符映射与 `andAll`/`orAll` 至少两个元素的规则来自参考实现与 AWS 文档描述，未对实机核对；命中的 `x-amz-bedrock-kb-*` 元数据键未核实 |
+
+## 108. agent 平台 chat provider（2026-12-04，用户裁定 28，Python 参考，未录制）
+
+langgraph、langflow、databricks_agent 与 agentcore 的线格式来自参考基线 `a713ed6bab`，用例只用 `RecordingServer` 与 bedrock `Fake` 桩，没有厂商页或实机核对。需要实机核对的点：langgraph `runs/wait` 的应答是否总带 `messages` 或 `values.messages`，以及 `user` 改写为 `human` 是否被所有图接受；langflow 的 `outputs[0].outputs[0].results.message.text` 是否覆盖非 chat 输出的 flow（现按 malformed 拒绝）；databricks ResponsesAgent 的 `usage` 是否稳定出现（未出现按一次请求计费），`/serving-endpoints/responses` 统一入口与 Apps 主机的 OAuth token（现在 Apps 主机不在凭证的工作区内时拒绝）；agentcore 运行时 JSON 与 SSE 应答的真实形状、`metadata.usage` 的字段名，以及 Bearer JWT 是否被所有运行时接受。四个 provider 的价格目录都没有条目，部署必须由运营方写入 `input_cost_per_request`（databricks_agent 与 agentcore 另需 token 价格），否则准入拒绝（`price_required`）。 [用户裁定 2026-12-04：裁定 28 补齐] azure_ai/agents（provider id `azure_ai_agents`）、vertex_ai/agent_engine（provider id `vertex_ai_agent_engine`）与 agentcore search 随后实现，线格式按参考 `azure_ai/agents`、`vertex_ai/agent_engine`、`bedrock/search/transformation.py`，用例只用 `RecordingServer`、google 本地上游与 bedrock `Fake` 桩；两个 chat provider 同样需要运营方写入按次价格（agent_engine 另需 token 价格），agentcore search 需要目录的搜索价格，否则准入拒绝。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| langgraph chat | LangGraph Platform 部署 URL 与密钥、assistant id | `runs/wait` 应答、角色改写、按次计费 |
+| langflow chat | Langflow 实例 URL 与 `x-api-key`、flow id | flow 运行应答、最后一条 user 消息作输入 |
+| databricks_agent chat | 工作区 URL、PAT 或 `databricks_oauth`、端点名 | 三种选址、`usage` 有无两种计费 |
+| agentcore chat | AgentCore 运行时 ARN、AWS 凭证或 Bearer JWT | SigV4 服务 `bedrock-agentcore`、会话头、JSON 与 SSE 应答 |
+| azure_ai/agents chat | Azure AI Foundry 项目端点、agent id（`asst_...`）、服务主体或 AD token | threads/messages/runs 轮询流程、`api-version=2025-05-01` 是否仍被接受、令牌 scope `https://ai.azure.com/.default`、`url_citation` 注解形状、按次计费 |
+| vertex_ai/agent_engine chat | GCP 服务账号、project、location、reasoning engine id | `:streamQuery` 换行分隔 JSON 事件形状、无 `session_id` 时引擎是否接受、`usage_metadata` 字段名与每轮求和 |
+| agentcore search | AgentCore Gateway MCP 地址（web-search 连接器目标）、AWS 凭证或网关 JWT | `tools/call` 体、`MCP-Protocol-Version: 2025-03-26` 是否被网关接受、文本块 JSON 与 `structuredContent` 的结果形状、搜索价目录条目 |

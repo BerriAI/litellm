@@ -17,6 +17,10 @@ pub struct WindowFacts {
     pub billing_event_seen: bool,
     /// The upstream connection was closed by the gateway before the window settled.
     pub upstream_closed_by_gateway: bool,
+    /// The session only transcribes, billed by the second.
+    pub transcription_only: bool,
+    /// The client sent input audio in the window.
+    pub audio_forwarded: bool,
 }
 
 /// How the window ended.
@@ -61,6 +65,10 @@ pub enum Finding {
     NoBillingEvent,
     /// A billing event was observed but no usage came with it.
     BillingEventWithoutUsage,
+    /// A transcription-only window that took audio or saw a billing event ended from the gateway
+    /// side without usage: it settles on the seconds the gateway measured it open, capped at its
+    /// bound (user ruling 2026-12-04).
+    WallClockSeconds,
     /// Nothing was observed, but the upstream was not closed by the gateway, so it may have
     /// billed after the last event.
     UpstreamNotClosedByGateway,
@@ -86,7 +94,9 @@ fn evidence(ending: Ending, finding: Finding, limit: Option<LimitHit>) -> Eviden
 
 /// The settlement basis and evidence of a window that ended as `situation`. Zero is proven only
 /// when the window saw no billing event and the gateway closed the upstream itself; a crash, a
-/// response without usage and every unproven disconnect keep the reservation (`Unknown`).
+/// response without usage and every unproven disconnect keep the reservation (`Unknown`), except
+/// a transcription-only window that ends from the gateway side, which is estimated on its
+/// wall-clock seconds ([`Finding::WallClockSeconds`]).
 pub fn disposition(situation: &Situation) -> (SettlementBasis, Evidence) {
     match *situation {
         Situation::ResponseDone {
@@ -145,6 +155,14 @@ fn by_facts(
         (SettlementBasis::PartialEvidence, Finding::TurnInFlight)
     } else if facts.transcription_usage {
         (SettlementBasis::Authoritative, Finding::TranscriptionUsage)
+    } else if gateway_closes
+        && facts.transcription_only
+        && (facts.audio_forwarded || facts.billing_event_seen)
+    {
+        (
+            SettlementBasis::ContractEstimated,
+            Finding::WallClockSeconds,
+        )
     } else if facts.billing_event_seen {
         (SettlementBasis::Unknown, Finding::BillingEventWithoutUsage)
     } else if gateway_closes && facts.upstream_closed_by_gateway {

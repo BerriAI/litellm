@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE mcp_servers\n                SET credential_id = $2, version = version + 1, config_version = config_version + 1,\n                    updated_by_user_id = $3, updated_at = now()\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "103fcee7b1ede6d60a1e314188ffcef64995b668f0e0ad824ebd04f69a8cc285"
+}

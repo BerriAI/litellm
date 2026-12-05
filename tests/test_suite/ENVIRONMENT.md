@@ -103,8 +103,10 @@ other projects use it too. Rules:
 `server::*` runs the prebuilt `target/release-fast/litellm-server` as a child process (the suite
 must not depend on the server crate). Build it first with
 `cargo build --profile release-fast -p litellm-server`; `litellm_test_suite::server::binary_path()`
-fails with `StaleServerBinary` when any file under `crates/`, the root `Cargo.toml`,
-`Cargo.lock` or `scripts/schema.sql` is newer than the binary. Each child gets only the
+fails with `StaleServerBinary` when a file in a crate the server links (its normal and build
+dependencies in `cargo metadata`), the root `Cargo.toml`, `Cargo.lock` or `scripts/schema.sql`
+is newer than the binary. `xtask sqlx-prepare` touches the crate roots of the crates that use the
+`sqlx` macros (`crates/server/src/main.rs` among them), so build the binary after it. Each child gets only the
 environment the test passes (PostgreSQL URL and KEK by `secret://env/...` reference), a `TestDb::fresh` database, the
 test's Redis key prefix and a free loopback port; it is killed and reaped when its
 `ServerProcess` is dropped, before the database (declare the `ServerProcess` after the `TestDb`).
@@ -227,5 +229,10 @@ The live drills in `e2e::drills` (runbook: `docs/release/dr-drills.md`) skip in 
 | `LITELLM_TEST_REDIS_CLUSTER_URLS`, `LITELLM_TEST_REDIS_FAILOVER_CMD` | The Redis Cluster drill (disposable cluster only). |
 | `LITELLM_TEST_PREVIOUS_SERVER_BIN` | Absolute path of the `litellm-server` binary of the previous release, for the binary swap drill. |
 
-The local drills need `redis-server`, `pg_dump` and `pg_restore` on `PATH`. A missing binary is a recorded skip in
-`local` mode and a failure in `release` mode.
+The local drills need `redis-server`, `pg_dump` and `pg_restore`. A missing binary is a recorded skip in
+`local` mode and a failure in `release` mode. `redis-server` is taken from `PATH`. `pg_dump` and `pg_restore` are
+taken from `pg_client_bin_dir` in the `[drills]` table of `tests/test_suite/environment.toml` (the suite's machine
+settings file, not environment variables), or from `PATH` when that key or the file is absent. They must be of the
+test server's major version (a newer client writes settings an older server refuses, for example
+`transaction_timeout`); the dump and restore drills check this first and fail naming the program and both versions.
+On a Homebrew machine with a PostgreSQL 16 server, set it to `/opt/homebrew/opt/postgresql@16/bin`.

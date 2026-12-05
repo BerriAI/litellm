@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT server_id, credential_id, state,\n                      (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                      (extract(epoch from retired_at) * 1000000)::bigint AS \"retired_us\",\n                      (extract(epoch from publish_until) * 1000000)::bigint AS \"publish_until_us\"\n                 FROM mcp_signing_keys\n                WHERE server_id = ANY($1) AND (state = 'next' OR publish_until > now())\n                ORDER BY state = 'retired', created_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "credential_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "retired_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "publish_until_us",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "73b1c104d3c6c712fdd89dd867d5ab755f2a09b158c317ae9731e3da2047b77c"
+}

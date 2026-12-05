@@ -2091,14 +2091,19 @@ fn de_cyberark_health_reference<'de, D: Deserializer<'de>>(
 
 /// A non-zero humantime duration (`"30s"`, `"6h"`).
 fn de_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
-    let raw = String::deserialize(d)?;
-    // humantime's error quotes the unit it did not recognize, a piece of the value.
-    let duration = humantime::parse_duration(&raw)
-        .map_err(|_| de::Error::custom("invalid duration (humantime form such as \"30s\")"))?;
+    let duration = de_duration_or_zero(d)?;
     if duration.is_zero() {
         return Err(de::Error::custom("duration must not be zero"));
     }
     Ok(duration)
+}
+
+/// A humantime duration that may be zero (`"0s"`), for a key whose range starts at zero.
+fn de_duration_or_zero<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+    let raw = String::deserialize(d)?;
+    // humantime's error quotes the unit it did not recognize, a piece of the value.
+    humantime::parse_duration(&raw)
+        .map_err(|_| de::Error::custom("invalid duration (humantime form such as \"30s\")"))
 }
 
 fn de_opt_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
@@ -2815,6 +2820,9 @@ pub(crate) struct OauthSection {
     pub(crate) refresh: bool,
     /// Where a GitHub token is exchanged for a Copilot token; GitHub.com when unset.
     pub(crate) copilot_token_url: Option<Url>,
+    /// GHE.com hosts (`<name>.ghe.com`) a GitHub Copilot personal connection may be made on besides
+    /// GitHub.com ([用户裁定 2026-12-04：ruling 28]); any other host is refused.
+    pub(crate) github_enterprise_hosts: Vec<String>,
     /// Ed25519 keys the gateway signs its tokens with, oldest first: the last signs, all verify.
     pub(crate) signing_keys: Vec<OauthSigningKey>,
     /// `host[:port]` or `*.suffix[:port]` of https origins a downstream client may redirect to.
@@ -2849,6 +2857,7 @@ impl Default for OauthSection {
         OauthSection {
             refresh: true,
             copilot_token_url: None,
+            github_enterprise_hosts: Vec::new(),
             signing_keys: Vec::new(),
             trusted_redirect_origins: Vec::new(),
             native_callbacks: Vec::new(),
@@ -2897,6 +2906,22 @@ impl OauthSection {
             return Err(invalid(
                 "oauth.idjag_apps",
                 "client ids must be non-empty and unique",
+            ));
+        }
+        let copilot_url = match &self.copilot_token_url {
+            Some(url) => url.clone(),
+            None => Url::parse(litellm_infra_cloud_auth::device_flow::COPILOT_TOKEN_URL)
+                .map_err(|_| invalid("oauth.copilot_token_url", "must be a url"))?,
+        };
+        if litellm_infra_cloud_auth::device_flow::PersonalOrigins::new(
+            &self.github_enterprise_hosts,
+            copilot_url,
+        )
+        .is_err()
+        {
+            return Err(invalid(
+                "oauth.github_enterprise_hosts",
+                "copilot_token_url must be on api.github.com, each host `<name>.ghe.com`",
             ));
         }
         Ok(())
@@ -4234,6 +4259,9 @@ pub(crate) struct RagSection {
     pub(crate) pdf_worker_path: Option<PathBuf>,
     pub(crate) pdf_worker_memory_mib: u64,
     pub(crate) pdf_worker_cpu_seconds: u64,
+    /// The worker refuses to parse when the kernel cannot apply its landlock sandbox; `false`
+    /// lets it run without one (design §8.23.8).
+    pub(crate) pdf_worker_require_sandbox: bool,
     pub(crate) query_default_top_k: u32,
     pub(crate) query_max_top_k: u32,
     pub(crate) query_default_top_n: u32,
@@ -4256,6 +4284,7 @@ impl Default for RagSection {
             pdf_worker_path: None,
             pdf_worker_memory_mib: 1024,
             pdf_worker_cpu_seconds: 30,
+            pdf_worker_require_sandbox: true,
             query_default_top_k: 10,
             query_max_top_k: 100,
             query_default_top_n: 5,
@@ -4407,6 +4436,15 @@ impl RagSection {
         match self.pdf_worker_path {
             Some(_) => "worker_process",
             None => "in_process",
+        }
+    }
+
+    /// What the worker does when the kernel cannot apply its sandbox.
+    pub(crate) fn pdf_worker_sandbox(&self) -> litellm_infra_documents::SandboxMode {
+        if self.pdf_worker_require_sandbox {
+            litellm_infra_documents::SandboxMode::Required
+        } else {
+            litellm_infra_documents::SandboxMode::BestEffort
         }
     }
 }
@@ -5351,6 +5389,11 @@ pub(crate) struct McpSection {
     pub(crate) semantic_filter_fetch_limit: usize,
     /// The longest `x-litellm-semantic-filter-tools` response header value.
     pub(crate) semantic_filter_tools_header_max: usize,
+    /// The longest time an upstream keeps the gateway's JWK Set before it reads it again. A retired
+    /// `jwt_signer` key stays published for the longest token lifetime plus this time (design
+    /// §8.10.9 E-JWT-4). Zero is allowed: an upstream that does not cache the set.
+    #[serde(deserialize_with = "de_duration_or_zero")]
+    pub(crate) jwt_signer_jwks_cache: Duration,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -5384,6 +5427,7 @@ impl Default for McpSection {
             semantic_filter_index_ttl: Duration::from_secs(24 * 60 * 60),
             semantic_filter_fetch_limit: 1000,
             semantic_filter_tools_header_max: 150,
+            jwt_signer_jwks_cache: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -5448,6 +5492,12 @@ impl McpSection {
             self.semantic_filter_tools_header_max,
             1,
             8192,
+        )?;
+        within(
+            "mcp.jwt_signer_jwks_cache",
+            self.jwt_signer_jwks_cache.as_secs(),
+            0,
+            604_800,
         )?;
         if self.semantic_filter_index_ttl.is_zero() {
             return Err(invalid(

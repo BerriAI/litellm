@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_signing_keys (id, server_id, credential_id, state, created_by_user_id)\n               VALUES ($1, $2, $3, 'next', $4)\n               RETURNING (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "created_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "0739878f19da77a43596c4daf0c552ca4462afea6a40e8d161ab56f31908ba3e"
+}

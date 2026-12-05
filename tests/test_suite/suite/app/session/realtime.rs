@@ -12,17 +12,20 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
+use litellm_app::error::AppError;
 use litellm_app::session::{
     ClientFrameKind, GeminiLiveEndpoint, RealtimeEndpoint, SessionConfig, SessionEnd,
-    SessionEndpoint, SessionOverrides, TranscriptionCheck, TranscriptionCx, UpstreamEventKind,
+    SessionEndpoint, SessionOverrides, TranscriptionCheck, TranscriptionCx, TurnObservation,
+    UpstreamEventKind,
 };
 use litellm_domain::cost::apply::{PricingContext, apply};
 use litellm_domain::cost::catalog::parse_document;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
-use litellm_domain::ids::{CatalogVersionId, InstanceId};
+use litellm_domain::ids::{CatalogVersionId, DeploymentId, InstanceId, ModelGroupId};
 use litellm_domain::limits::{Budget, BudgetPeriod};
 use litellm_domain::money::{Money, Quantity};
-use litellm_domain::session::turn_bound::{TurnCtx, bound};
+use litellm_domain::router::policy::{DeploymentParams, Endpoint};
+use litellm_domain::session::turn_bound::{TurnCtx, bound, window_seconds};
 use litellm_domain::usage::detail::EndpointFamily;
 use litellm_domain::usage::{ServiceUnit, Usage};
 use litellm_infra_catalog::embedded::EMBEDDED_PRICE_CATALOG;
@@ -43,6 +46,12 @@ use crate::app::inference::rig::price_content;
 use crate::support::bounded;
 
 const CAP: u32 = 512;
+
+/// A real catalog row billed by the second on the realtime wire (`input_cost_per_second`).
+const TRANSCRIBE_MODEL: &str = "gpt-realtime-whisper";
+
+/// The real catalog row of the Soniox realtime model (`input_cost_per_second`).
+const SONIOX_MODEL: &str = "soniox/stt-rt-v5";
 
 fn cfg() -> SessionConfig {
     SessionConfig::default()
@@ -115,6 +124,18 @@ async fn next_turn_is_admitted_before_settle_commits() {
     .await;
 }
 
+/// The dispatched operations the stub's connect hook counted. Window 0 is visible before the
+/// gateway connects, so this waits for the hook to have stored its count (`-1` until then).
+async fn armed_at_connect(seen: &AtomicI64) -> i64 {
+    loop {
+        let armed = seen.load(Ordering::SeqCst);
+        if armed >= 0 {
+            return armed;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn server_vad_auto_reply_turn_already_has_committed_intent() {
     bounded(async {
@@ -139,7 +160,7 @@ async fn server_vad_auto_reply_turn_already_has_committed_intent() {
         w.until(run.request, "window 0 armed", |r| r.len() == 1)
             .await;
         assert_eq!(
-            seen.load(Ordering::SeqCst),
+            armed_at_connect(&seen).await,
             1,
             "the window was armed and dispatched before the upstream was connected"
         );
@@ -440,14 +461,21 @@ async fn xai_per_message_pricing_settles_text_message_unit() {
 #[tokio::test]
 async fn transcription_session_window_ends_on_each_completion() {
     bounded(async {
-        let w = open("rt_transcription").await;
+        let w = World::open(
+            "rt_transcription",
+            Setup::default(),
+            TRANSCRIBE_MODEL,
+            Some(CAP),
+        )
+        .await;
         let mut run = w.start::<RealtimeEndpoint>(cfg(), &[("intent", "transcription")]);
-        w.until(run.request, "window 0 armed", |r| r.len() == 1).await;
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
         for n in 0..2 {
             w.stub().push_json(json!({
                 "type": "conversation.item.input_audio_transcription.completed",
                 "item_id": format!("i{n}"), "transcript": "hello",
-                "usage": {"type": "tokens", "input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+                "usage": {"type": "duration", "seconds": 3},
             }));
         }
         let rows = w
@@ -458,7 +486,10 @@ async fn transcription_session_window_ends_on_each_completion() {
                     && r[2].state == "dispatched"
             })
             .await;
-        assert_eq!(rows.iter().map(|row| row.part).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(
+            rows.iter().map(|row| row.part).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
         run.client.disconnect();
         run.finished().await.unwrap();
         w.close().await;
@@ -521,7 +552,7 @@ async fn every_entry_point_arms_before_connect_and_keeps_the_cap() {
             seen.store(-1, Ordering::SeqCst);
             let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
             w.until(run.request, "armed", |r| r.len() == 1).await;
-            assert_eq!(seen.load(Ordering::SeqCst), 1, "{ask}");
+            assert_eq!(armed_at_connect(&seen).await, 1, "{ask}");
             let opened = w.stub().opened.lock().unwrap().clone().unwrap();
             assert_eq!(opened.cap, Some(CAP));
             assert!(opened.query.contains(&("model".to_owned(), "realtime".to_owned())));
@@ -915,6 +946,406 @@ async fn a_window_on_a_covered_deployment_is_admitted_metered_only() {
         .await
         .unwrap();
         assert_eq!(policy, "metered_only");
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+/// The cost of `seconds` of input audio on `model`'s real catalog row.
+fn seconds_cost(model: &str, seconds: u64) -> Money {
+    let doc = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
+    let entry = doc.entry(model).unwrap();
+    let mut usage = Usage::estimated();
+    usage
+        .service
+        .insert(ServiceUnit::AudioInSeconds, Quantity::from_u64(seconds));
+    apply(
+        &entry.lowered.prices,
+        &entry.lowered.adjustments,
+        &usage,
+        &PricingContext {
+            at: jiff::Timestamp::now(),
+            explicit_cache: false,
+            price_version: PriceVersion {
+                catalog: CatalogVersionId::new(Ulid::new()),
+                overrides: OverridesRevision(0),
+            },
+        },
+    )
+    .unwrap()
+    .total
+}
+
+/// The reserved upper bound of window `part` of `request`.
+async fn upper_bound(w: &World, request: litellm_domain::ids::RequestId, part: i64) -> Decimal {
+    sqlx::query_scalar!(
+        "SELECT upper_bound FROM billing_operations WHERE request_id = $1 AND part_index = $2",
+        litellm_infra_postgres::ids::to_uuid(request.ulid()),
+        part
+    )
+    .fetch_one(w.rig.pg())
+    .await
+    .unwrap()
+}
+
+fn deployment_row(provider: &str) -> DeploymentRow {
+    DeploymentRow {
+        id: DeploymentId::new(Ulid::new()),
+        model_group_id: ModelGroupId::new(Ulid::new()),
+        owner_org: None,
+        provider: provider.to_owned(),
+        endpoint: Endpoint::Url {
+            base_url: url::Url::parse("http://127.0.0.1:1/").unwrap(),
+        },
+        upstream_model: "stt-rt-v5".to_owned(),
+        protocol: None,
+        weight: 1,
+        region: None,
+        tags: Vec::new(),
+        params: DeploymentParams::default(),
+        credential_id: None,
+        enabled: true,
+        version: 1,
+        rpm: None,
+        tpm: None,
+        ptu_count: None,
+        cost_per_ptu_per_hour: None,
+        subscription_account: None,
+
+        lar1_type: None,
+    }
+}
+
+/// `d` as a deployment of the `soniox` provider.
+fn as_soniox(d: &DeploymentRow) -> DeploymentRow {
+    DeploymentRow {
+        provider: "soniox".to_owned(),
+        ..d.clone()
+    }
+}
+
+/// The realtime wire on a deployment the session engine reads as a `soniox` one: the overrides
+/// are the realtime endpoint's for a Soniox row, the upstream is the stub.
+struct SonioxWire;
+
+impl SessionEndpoint for SonioxWire {
+    const FAMILY: EndpointFamily = RealtimeEndpoint::FAMILY;
+    const SERVES_TRANSCRIPTION: bool = RealtimeEndpoint::SERVES_TRANSCRIPTION;
+
+    fn model(query: &[(String, String)]) -> Option<&str> {
+        RealtimeEndpoint::model(query)
+    }
+
+    fn session_overrides(d: &DeploymentRow, query: &[(String, String)]) -> SessionOverrides {
+        RealtimeEndpoint::session_overrides(&as_soniox(d), query)
+    }
+
+    fn session_setup(o: &SessionOverrides) -> Option<Bytes> {
+        RealtimeEndpoint::session_setup(o)
+    }
+
+    fn classify_client(frame: &[u8]) -> ClientFrameKind {
+        RealtimeEndpoint::classify_client(frame)
+    }
+
+    fn rewrite_client(frame: Bytes, kind: ClientFrameKind, o: &SessionOverrides) -> Bytes {
+        RealtimeEndpoint::rewrite_client(frame, kind, o)
+    }
+
+    fn classify_upstream(e: &UpstreamEvent) -> Vec<UpstreamEventKind> {
+        RealtimeEndpoint::classify_upstream(e)
+    }
+
+    fn create_response() -> Bytes {
+        RealtimeEndpoint::create_response()
+    }
+
+    fn error_frame(code: &str, message: &str) -> Bytes {
+        RealtimeEndpoint::error_frame(code, message)
+    }
+}
+
+/// The Gemini Live wire on a deployment read as a `soniox` one.
+struct SonioxOnGeminiWire;
+
+impl SessionEndpoint for SonioxOnGeminiWire {
+    const FAMILY: EndpointFamily = GeminiLiveEndpoint::FAMILY;
+
+    fn model(query: &[(String, String)]) -> Option<&str> {
+        GeminiLiveEndpoint::model(query)
+    }
+
+    fn session_overrides(d: &DeploymentRow, query: &[(String, String)]) -> SessionOverrides {
+        GeminiLiveEndpoint::session_overrides(&as_soniox(d), query)
+    }
+
+    fn session_setup(o: &SessionOverrides) -> Option<Bytes> {
+        GeminiLiveEndpoint::session_setup(o)
+    }
+
+    fn classify_client(frame: &[u8]) -> ClientFrameKind {
+        GeminiLiveEndpoint::classify_client(frame)
+    }
+
+    fn rewrite_client(frame: Bytes, kind: ClientFrameKind, o: &SessionOverrides) -> Bytes {
+        GeminiLiveEndpoint::rewrite_client(frame, kind, o)
+    }
+
+    fn classify_upstream(e: &UpstreamEvent) -> Vec<UpstreamEventKind> {
+        GeminiLiveEndpoint::classify_upstream(e)
+    }
+
+    fn create_response() -> Bytes {
+        GeminiLiveEndpoint::create_response()
+    }
+
+    fn error_frame(code: &str, message: &str) -> Bytes {
+        GeminiLiveEndpoint::error_frame(code, message)
+    }
+}
+
+#[test]
+fn soniox_session_shape_is_transcription_only_whatever_the_query_says() {
+    let soniox = deployment_row("soniox");
+    for query in [
+        vec![],
+        vec![("intent".to_owned(), "conversation".to_owned())],
+        vec![("intent".to_owned(), "transcription".to_owned())],
+        vec![("intent".to_owned(), String::new())],
+    ] {
+        assert!(
+            RealtimeEndpoint::session_overrides(&soniox, &query).transcription_only,
+            "{query:?}"
+        );
+        assert!(
+            GeminiLiveEndpoint::session_overrides(&soniox, &query).transcription_only,
+            "{query:?}"
+        );
+    }
+    let openai = deployment_row("openai");
+    assert!(!RealtimeEndpoint::session_overrides(&openai, &[]).transcription_only);
+    assert!(
+        RealtimeEndpoint::session_overrides(
+            &openai,
+            &[("intent".to_owned(), "transcription".to_owned())]
+        )
+        .transcription_only
+    );
+    assert!(!GeminiLiveEndpoint::session_overrides(&openai, &[]).transcription_only);
+}
+
+#[tokio::test]
+async fn unpriced_transcription_session_is_refused_without_a_hard_budget() {
+    bounded(async {
+        let w = open("rt_transcription_unpriced").await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[("intent", "transcription")]);
+        let error = run.client.next().await;
+        assert_eq!(error["error"]["code"], "cost_unbounded");
+        assert!(run.finished().await.is_err());
+        assert_eq!(
+            w.stub().connects.load(Ordering::SeqCst),
+            0,
+            "nothing was connected"
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn soniox_session_bound_is_window_seconds_at_the_price_per_second() {
+    bounded(async {
+        let w = World::open("rt_soniox_shape", Setup::default(), SONIOX_MODEL, Some(CAP)).await;
+        let mut run = w.start::<SonioxWire>(cfg(), &[("intent", "conversation")]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        let seconds = window_seconds(cfg().limits.max_turn_window);
+        let expected = seconds_cost(SONIOX_MODEL, seconds);
+        assert!(expected > Money::ZERO);
+        assert_eq!(upper_bound(&w, run.request, 0).await, expected.amount());
+        w.stub().push_json(json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "i0", "transcript": "hello",
+            "usage": {"type": "duration", "seconds": 2},
+        }));
+        let rows = w
+            .until(run.request, "the completion ended window 0", |r| {
+                r.len() == 2 && r[0].settled_as("authoritative") && r[1].state == "dispatched"
+            })
+            .await;
+        assert_eq!(rows[0].amount, Some(seconds_cost(SONIOX_MODEL, 2).amount()));
+        assert!(
+            w.stub()
+                .frames()
+                .iter()
+                .all(|frame| frame["type"] != "session.update"),
+            "a transcription-only session gets no conversation setup"
+        );
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn transcription_only_provider_is_refused_on_a_wire_without_transcription_events() {
+    bounded(async {
+        let w = World::open(
+            "rt_soniox_gemini",
+            Setup::default(),
+            SONIOX_MODEL,
+            Some(CAP),
+        )
+        .await;
+        let mut run = w.start::<SonioxOnGeminiWire>(cfg(), &[]);
+        let ended = run.finished().await;
+        assert!(
+            matches!(ended, Err(AppError::InvalidRequest { .. })),
+            "{ended:?}"
+        );
+        assert_eq!(w.stub().connects.load(Ordering::SeqCst), 0);
+        assert!(w.ops(run.request).await.is_empty(), "nothing was admitted");
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn client_disconnect_settles_transcription_window_on_wall_clock_seconds() {
+    bounded(async {
+        let w = World::open("rt_wall_clock", Setup::default(), SONIOX_MODEL, Some(CAP)).await;
+        let started = tokio::time::Instant::now();
+        let mut run = w.start::<SonioxWire>(cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        run.client.send(super::audio(1)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !w
+            .stub()
+            .frames()
+            .iter()
+            .any(|frame| frame["type"] == "input_audio_buffer.append")
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the audio went upstream"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        let open_seconds = window_seconds(started.elapsed());
+        let rows = w.ops(run.request).await;
+        assert!(rows[0].settled_as("contract_estimated"), "{rows:?}");
+        assert_eq!(
+            rows[0].evidence.clone().unwrap()["finding"],
+            "wall_clock_seconds"
+        );
+        let amount = rows[0].amount.unwrap();
+        assert!(
+            (1..=open_seconds).any(|k| seconds_cost(SONIOX_MODEL, k).amount() == amount),
+            "{amount} is a whole number of the {open_seconds} seconds the window was open"
+        );
+        assert!(amount <= upper_bound(&w, run.request, 0).await);
+        assert!(w.stub().closed.load(Ordering::SeqCst));
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn uncapped_conversation_window_is_refused_without_a_hard_budget() {
+    bounded(async {
+        let w = World::open("rt_uncapped_no_budget", Setup::default(), MODEL, None).await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        let error = run.client.next().await;
+        assert_eq!(error["error"]["code"], "cost_unbounded");
+        assert!(run.finished().await.is_err());
+        assert_eq!(
+            w.stub().connects.load(Ordering::SeqCst),
+            0,
+            "nothing was connected"
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[test]
+fn conversation_window_without_usage_is_estimated_on_audio_tokens_not_seconds() {
+    let conversation = TurnObservation {
+        audio_in_seconds: 2,
+        audio_in_tokens: 40,
+        ..TurnObservation::default()
+    };
+    let metered = RealtimeEndpoint::turn_meter(&conversation);
+    assert_eq!(metered.usage.audio_in, 40);
+    assert!(
+        !metered
+            .usage
+            .service
+            .contains_key(&ServiceUnit::AudioInSeconds)
+    );
+    let by_the_second = TurnObservation {
+        bills_audio_seconds: true,
+        ..conversation
+    };
+    let metered = RealtimeEndpoint::turn_meter(&by_the_second);
+    assert_eq!(metered.usage.audio_in, 0);
+    assert_eq!(
+        metered
+            .usage
+            .service
+            .get(&ServiceUnit::AudioInSeconds)
+            .map(|seconds| seconds.value()),
+        Some(Decimal::from(2))
+    );
+}
+
+#[tokio::test]
+async fn expired_conversation_window_without_usage_settles_priced_on_audio_tokens() {
+    bounded(async {
+        let w = open("rt_window_audio_tokens").await;
+        let mut config = cfg();
+        config.limits.max_turn_window = Duration::from_millis(300);
+        let mut run = w.start::<RealtimeEndpoint>(config, &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        run.client.send(super::audio(1)).await;
+        let rows = w
+            .until(run.request, "window 0 expired and settled", |r| {
+                r.len() >= 2 && r[0].state == "settled"
+            })
+            .await;
+        assert!(rows[0].settled_as("contract_estimated"), "{rows:?}");
+        let seconds = 48_000_u64.div_ceil(config.audio_bytes_per_second);
+        let mut estimated = Usage::estimated();
+        estimated.audio_in = seconds * config.audio_tokens_per_second;
+        let doc = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
+        let entry = doc.entry(MODEL).unwrap();
+        let expected = apply(
+            &entry.lowered.prices,
+            &entry.lowered.adjustments,
+            &estimated,
+            &PricingContext {
+                at: jiff::Timestamp::now(),
+                explicit_cache: false,
+                price_version: PriceVersion {
+                    catalog: CatalogVersionId::new(Ulid::new()),
+                    overrides: OverridesRevision(0),
+                },
+            },
+        )
+        .unwrap();
+        assert!(
+            expected.price_missing.is_empty(),
+            "the estimate is fully priced"
+        );
+        assert!(expected.total > Money::ZERO);
+        assert_eq!(rows[0].amount, Some(expected.total.amount()));
         run.client.disconnect();
         run.finished().await.unwrap();
         w.close().await;

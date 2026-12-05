@@ -19,8 +19,8 @@ use futures_util::future::BoxFuture;
 use http::{HeaderMap, HeaderName};
 use jiff::Timestamp;
 use litellm_domain::ids::{
-    AgentId, ApiKeyId, EndUserId, IdentityProviderId, InstanceId, McpServerId, McpStdioSpecId,
-    McpToolId, OrgId, TeamId, UserId,
+    AgentId, ApiKeyId, CredentialId, EndUserId, IdentityProviderId, InstanceId, McpServerId,
+    McpStdioSpecId, McpToolId, OrgId, TeamId, UserId,
 };
 use litellm_domain::mcp::ServerEvent;
 use litellm_domain::mcp::event_id::EventId;
@@ -1368,12 +1368,16 @@ pub trait UpstreamTokens: Send + Sync {
     ) -> impl Future<Output = Result<SecretValue, UpstreamTokenError>> + Send;
 
     /// A JWT the gateway signs for `server` (a `jwt_signer` server) with `key`, on behalf of the
-    /// caller `sub`. Everything else in the token comes from the server's configuration.
+    /// caller `sub`. `agent` is the agent the gateway resolved for the session the call runs in,
+    /// never a value the client sent; with one, the RFC 8693 `act` claim names the agent as the
+    /// current actor with the gateway nested under it. Everything else in the token comes from
+    /// the server's configuration.
     fn jwt_signer(
         &self,
         server: &McpServerDef,
         key: &ClientKey,
         sub: &str,
+        agent: Option<AgentId>,
     ) -> Result<SecretValue, UpstreamTokenError>;
 }
 
@@ -1517,6 +1521,43 @@ pub trait McpSettingsRepo: Send + Sync {
     ) -> impl Future<Output = Result<StoredMcpSettings, McpSettingsRepoError>> + Send;
 }
 
+/// The credentials a server references: the one its auth uses and the `integration_secret` one
+/// that holds the values of its global variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerCredentialRefs {
+    pub credential: Option<CredentialId>,
+    pub variables: Option<CredentialId>,
+    pub client: LinkedClientChange,
+}
+
+/// The linked client a write gives a `client_credentials` server that authenticates with
+/// `private_key_jwt` or `none`: its id and, for `private_key_jwt`, the `oauth_private_key`
+/// credential holding its key. The method and the issuer (the token endpoint) come from the
+/// server's auth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedClientWrite {
+    pub client_id: String,
+    pub credential: Option<CredentialId>,
+}
+
+/// What a write does with the linked client: keep the one there is, replace it (the old row is
+/// deleted, its credential kept), or remove it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LinkedClientChange {
+    #[default]
+    Keep,
+    Replace(LinkedClientWrite),
+    Remove,
+}
+
+/// What the write path reads about a credential an MCP server references: its kind and owners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferencedCredential {
+    pub kind: litellm_domain::credential::CredentialKind,
+    pub owner_org: Option<OrgId>,
+    pub owner_user: Option<UserId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ServerRepoError {
     #[error("the server does not exist")]
@@ -1535,8 +1576,99 @@ pub enum ServerRepoError {
     IdempotencyMismatch,
     #[error("the server already has an upstream OAuth client")]
     OauthClientExists,
+    #[error("the server already has a next signing key")]
+    NextKeyExists,
+    #[error("the server has no next signing key to promote")]
+    NoNextKey,
+    #[error("the credential is or was a signing key already")]
+    SigningKeyTaken,
     #[error("database error: {0}")]
     Db(String),
+}
+
+/// The rotation state of a signing key of a `jwt_signer` server beside its current key, the
+/// server's own credential (design §8.10.9 E-JWT-4). Neither state ever signs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigningKeyState {
+    /// Added by an administrator: published, waiting to be promoted.
+    Next,
+    /// The current key before the last promotion: published until its window ends.
+    Retired,
+}
+
+impl SigningKeyState {
+    pub fn name(self) -> &'static str {
+        match self {
+            SigningKeyState::Next => "next",
+            SigningKeyState::Retired => "retired",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<SigningKeyState> {
+        match name {
+            "next" => Some(SigningKeyState::Next),
+            "retired" => Some(SigningKeyState::Retired),
+            _ => None,
+        }
+    }
+}
+
+/// A next or retired signing key of a `jwt_signer` server. The key material stays in the
+/// credential store; the row names the credential only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigningKeyRow {
+    pub server: McpServerId,
+    pub credential: litellm_domain::ids::CredentialId,
+    pub state: SigningKeyState,
+    pub created_at: Timestamp,
+    /// When the key stopped being current; `None` for a next key.
+    pub retired_at: Option<Timestamp>,
+    /// Until when the public key of a retired key is published; `None` for a next key.
+    pub publish_until: Option<Timestamp>,
+}
+
+/// The two-phase rotation of the signing keys of `jwt_signer` servers (design §8.10.9 E-JWT-4).
+/// The current key is the server's `credential_id`; this store holds the next and retired keys.
+pub trait SigningKeyRepo: Send + Sync {
+    /// The next and retired keys of `server`, the next one first, then the retired ones newest
+    /// first.
+    fn signing_keys(
+        &self,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<Vec<SigningKeyRow>, ServerRepoError>> + Send;
+
+    /// The keys of `servers` whose public half is published now: every next key, and every retired
+    /// key whose window has not ended by the database clock. Next keys come before retired ones.
+    fn published_signing_keys(
+        &self,
+        servers: &[McpServerId],
+    ) -> impl Future<Output = Result<Vec<SigningKeyRow>, ServerRepoError>> + Send;
+
+    /// Records `credential` as the next key of the live server `server` and audits it.
+    /// `NextKeyExists` when the server has one already; `SigningKeyTaken` when the credential is
+    /// the current key of a live server or already a next or retired key anywhere, so that a
+    /// retired private key can never become a current, signing key again.
+    fn add_next_signing_key(
+        &self,
+        audit: &AuditEntry,
+        server: McpServerId,
+        credential: litellm_domain::ids::CredentialId,
+        added_by: UserId,
+    ) -> impl Future<Output = Result<SigningKeyRow, ServerRepoError>> + Send;
+
+    /// In one transaction: the next key of `server`, which must still be `next`, becomes the
+    /// server's credential (its current, signing key); the credential it replaces, when there is
+    /// one, becomes a retired key published until the promotion time plus `overlap`; the version
+    /// and config version of the server and the revision of its owner scope are raised and the
+    /// promotion is audited. `NoNextKey` when `next` is no longer the server's next key.
+    fn promote_signing_key(
+        &self,
+        audit: &AuditEntry,
+        server: McpServerId,
+        next: litellm_domain::ids::CredentialId,
+        promoted_by: UserId,
+        overlap: Duration,
+    ) -> impl Future<Output = Result<crate::config::McpServerRow, ServerRepoError>> + Send;
 }
 
 /// Management of server rows (design §8.10.15). Every write bumps the revision of the owner scope
@@ -1546,6 +1678,12 @@ pub trait McpServerRepo: Send + Sync {
         &self,
         id: McpServerId,
     ) -> impl Future<Output = Result<Option<crate::config::McpServerRow>, ServerRepoError>> + Send;
+
+    /// The kind and owners of a credential; `None` when it does not exist.
+    fn credential(
+        &self,
+        id: CredentialId,
+    ) -> impl Future<Output = Result<Option<ReferencedCredential>, ServerRepoError>> + Send;
 
     /// The organization a live team belongs to.
     fn team_org(
@@ -1560,28 +1698,33 @@ pub trait McpServerRepo: Send + Sync {
     ) -> impl Future<Output = Result<Vec<crate::config::McpServerRow>, ServerRepoError>> + Send;
 
     /// Inserts a server. A definition that is `pending_review` records `created_by` as submitter.
+    /// `credentials` are the references the write path checked.
     /// `client` is linked to the new server and `idempotency` recorded in the same transaction;
     /// when the key made a server before, that server's id is returned and nothing is written.
+    #[allow(clippy::too_many_arguments)]
     fn create(
         &self,
         audit: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        credentials: &ServerCredentialRefs,
         created_by: UserId,
         client: Option<&crate::mcp_server_ops::PromotedOAuthClient>,
         idempotency: Option<&crate::idempotency::IdempotencyKey>,
     ) -> impl Future<Output = Result<McpServerId, ServerRepoError>> + Send;
 
     /// Writes the mutable part of the definition (alias, short prefix, url, protocol, auth, static
-    /// and forwarded headers, visibility, network exposure) and the settings (features, timeout, rpm,
-    /// concurrency) when the stored version is `expected`, and raises the version and the config
-    /// version. A default sampling model group the server's owner cannot use is
-    /// `InvalidSettings`.
+    /// and forwarded headers, visibility, network exposure), the credential references and the
+    /// settings (features, timeout, rpm, concurrency) when the stored version is `expected`, and
+    /// raises the version and the config version. A default sampling model group the server's owner
+    /// cannot use is `InvalidSettings`.
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &self,
         audit: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        credentials: &ServerCredentialRefs,
         settings: &crate::config::ServerSettings,
         expected_version: u64,
         updated_by: UserId,

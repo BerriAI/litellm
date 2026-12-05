@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::XtaskError;
@@ -113,6 +113,22 @@ impl CrateGraph {
     /// Builds the graph from `cargo metadata` JSON, keeping only edges between workspace members
     /// (normal, dev and build dependencies all count).
     pub fn from_metadata(json: &serde_json::Value) -> Result<CrateGraph, XtaskError> {
+        CrateGraph::from_metadata_where(json, |_| true)
+    }
+
+    /// Like [`CrateGraph::from_metadata`], but only the edges whose crates are compiled into a
+    /// package's own artifacts: normal and build dependencies. A dev dependency only builds the
+    /// package's tests, examples and benches.
+    pub fn from_metadata_linked(json: &serde_json::Value) -> Result<CrateGraph, XtaskError> {
+        CrateGraph::from_metadata_where(json, |dep| {
+            dep.get("kind").and_then(serde_json::Value::as_str) != Some("dev")
+        })
+    }
+
+    fn from_metadata_where(
+        json: &serde_json::Value,
+        keep: impl Fn(&serde_json::Value) -> bool,
+    ) -> Result<CrateGraph, XtaskError> {
         let packages = json
             .get("packages")
             .and_then(serde_json::Value::as_array)
@@ -138,7 +154,7 @@ impl CrateGraph {
                     .ok_or_else(|| {
                         XtaskError::Metadata(format!("dependency of `{name}` lacks `name`"))
                     })?;
-                if members.contains(dep_name) {
+                if members.contains(dep_name) && keep(dep) {
                     deps.insert(dep_name.to_owned());
                 }
             }
@@ -158,6 +174,45 @@ impl CrateGraph {
             }
         }
         seen
+    }
+}
+
+/// The manifest directory of `package` and of every workspace member compiled into its own
+/// artifacts ([`CrateGraph::from_metadata_linked`]), from `cargo metadata` JSON. A source under
+/// any other directory cannot change what `package` builds.
+pub fn linked_source_dirs(
+    json: &serde_json::Value,
+    package: &str,
+) -> Result<BTreeSet<PathBuf>, XtaskError> {
+    let packages = json
+        .get("packages")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| XtaskError::Metadata("missing `packages` array".to_owned()))?;
+    let mut wanted = CrateGraph::from_metadata_linked(json)?.closure(package);
+    wanted.insert(package.to_owned());
+    let mut dirs = BTreeSet::new();
+    for member in packages {
+        let name = package_name(member)?;
+        if !wanted.remove(name) {
+            continue;
+        }
+        let dir = member
+            .get("manifest_path")
+            .and_then(serde_json::Value::as_str)
+            .map(Path::new)
+            .and_then(Path::parent)
+            .ok_or_else(|| {
+                XtaskError::Metadata(format!(
+                    "package `{name}` lacks a `manifest_path` directory"
+                ))
+            })?;
+        dirs.insert(dir.to_owned());
+    }
+    match wanted.into_iter().next() {
+        Some(missing) => Err(XtaskError::Metadata(format!(
+            "package `{missing}` is not a workspace member"
+        ))),
+        None => Ok(dirs),
     }
 }
 

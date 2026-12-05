@@ -14,7 +14,9 @@
 //! Usage comes from the Converse `metadata` event and from Anthropic's `message_start` and
 //! `message_delta` events; a stream that ends without it is an error, never an estimate.
 
+mod agentcore;
 mod batches;
+mod bidi;
 mod bound;
 mod converse;
 mod count_tokens;
@@ -23,13 +25,17 @@ pub mod event_stream;
 mod files;
 mod images;
 mod invoke;
+mod knowledge_base;
+mod nova_sonic;
 mod polly;
 mod rerank;
 mod responses;
 mod s3;
+mod s3_vectors;
 mod sagemaker_chat;
 pub mod sigv4;
 mod textract;
+mod transcription;
 mod transport;
 
 use std::collections::BTreeSet;
@@ -43,27 +49,33 @@ use litellm_infra_cloud_auth::aws::AwsAuth;
 use litellm_infra_http::{HttpClients, UrlPolicy};
 pub use litellm_infra_providers_core::adapter::BuildError;
 use litellm_infra_providers_core::adapter::CompatAdapter;
+use litellm_infra_providers_core::vector_search::ports_of;
 use litellm_ports::clock::{Clock, IdGen};
+use litellm_ports::provider::Outcome;
 use litellm_ports::provider::{
-    BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
+    AudioProvider, BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
     CountTokensProvider, DeploymentView, FamilyPorts, FilesProvider, ImagesProvider,
     MessagesProvider, NoBetaPlacements, ParamMatrix, PriceLookup, Protocol, ProtocolSet, Provider,
-    ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider,
-    UpstreamError, signature_family, upstream_model_of,
+    ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider, UnaryResult,
+    Upload, UpstreamError, VectorStoresProvider, signature_family, upstream_model_of,
 };
-use litellm_protocol::{chat, messages};
+use litellm_ports::session::RealtimeProvider;
+use litellm_protocol::{audio, chat, messages};
 use litellm_util::secret::SecretValue;
 
 use crate::sigv4::SigV4Signer;
 
+pub use crate::agentcore::{AgentCoreAdapter, PROVIDER_ID as AGENTCORE_ID};
 pub use crate::batches::PARAM_ROLE_ARN;
 pub use crate::batches::control_url as control_url_of;
+pub use crate::bidi::{BidiEvents, BidiTarget, BidiTransport, SdkBidiTransport};
 pub use crate::decider::{
     DeciderAdapter, PARAM_RUNTIME_ARN, PARAM_SESSION_ID, PROVIDER_ID as DECIDER_ID,
 };
 pub use crate::polly::{PROVIDER_ID as POLLY_ID, PollyAdapter};
 pub use crate::s3::PARAM_S3_BUCKET;
 pub use crate::s3::object_url as s3_object_url;
+pub use crate::s3_vectors::{PROVIDER_ID as S3_VECTORS_ID, S3VectorsAdapter};
 pub use crate::sagemaker_chat::{
     CHAT_ID as SAGEMAKER_CHAT_ID, NOVA_ID as SAGEMAKER_NOVA_ID, PARAM_HF_MODEL_NAME,
     PARAM_INFERENCE_COMPONENT, SagemakerChatAdapter,
@@ -80,6 +92,18 @@ pub const PARAM_DEFAULT_MAX_TOKENS: &str = "default_max_tokens";
 pub const PARAM_ANTHROPIC_VERSION: &str = "anthropic_version";
 /// The `anthropic_version` an InvokeModel body carries unless the deployment names another.
 pub const DEFAULT_ANTHROPIC_VERSION: &str = "bedrock-2023-05-31";
+/// Every provider this crate registers: each one signs its calls with an AWS identity, so a
+/// stored `aws` credential serves each of them.
+pub const SIGNED_PROVIDERS: [&str; 8] = [
+    PROVIDER_ID,
+    POLLY_ID,
+    DECIDER_ID,
+    AGENTCORE_ID,
+    TEXTRACT_ID,
+    SAGEMAKER_CHAT_ID,
+    SAGEMAKER_NOVA_ID,
+    S3_VECTORS_ID,
+];
 /// Statuses Bedrock documents as not billed (design §7.3.8): validation, access, not found and
 /// throttling. 408 and 424 are excluded because the model may have run.
 const PROVEN_ZERO: [u16; 4] = [400, 403, 404, 429];
@@ -106,6 +130,8 @@ pub struct BedrockAdapter {
     /// no beta is sent.
     pub(crate) betas: Arc<dyn BetaPlacements>,
     pub(crate) sender: Arc<litellm_infra_providers_core::send::Sender>,
+    /// Opens the bidirectional streams of Nova Sonic sessions.
+    pub(crate) bidi: Arc<dyn BidiTransport>,
 }
 
 impl BedrockAdapter {
@@ -117,12 +143,19 @@ impl BedrockAdapter {
             responses,
             betas: Arc::new(NoBetaPlacements),
             sender,
+            bidi: Arc::new(SdkBidiTransport),
         })
     }
 
     /// This adapter placing the betas of Claude calls by `betas`.
     pub fn with_betas(mut self, betas: Arc<dyn BetaPlacements>) -> BedrockAdapter {
         self.betas = betas;
+        self
+    }
+
+    /// This adapter opening Nova Sonic streams through `bidi` (a recorded upstream in tests).
+    pub fn with_bidi(mut self, bidi: Arc<dyn BidiTransport>) -> BedrockAdapter {
+        self.bidi = bidi;
         self
     }
 
@@ -143,6 +176,9 @@ impl BedrockAdapter {
                 files: Some(Arc::clone(&adapter) as Arc<dyn FilesProvider>),
                 batches: Some(Arc::clone(&adapter) as Arc<dyn BatchesProvider>),
                 rerank: Some(Arc::clone(&adapter) as Arc<dyn RerankProvider>),
+                vector_stores: Some(Arc::clone(&adapter) as Arc<dyn VectorStoresProvider>),
+                audio: Some(Arc::clone(&adapter) as Arc<dyn AudioProvider>),
+                realtime: Some(Arc::clone(&adapter) as Arc<dyn RealtimeProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,
@@ -299,6 +335,8 @@ pub fn family_protocols(model: &str) -> ProtocolSet {
             .collect()
     } else if responses::serves(model) {
         ProtocolSet::EMPTY.with(Protocol::Responses)
+    } else if transcription::serves(model) {
+        ProtocolSet::EMPTY.with(Protocol::Transcription)
     } else {
         ProtocolSet::EMPTY
     }
@@ -306,9 +344,10 @@ pub fn family_protocols(model: &str) -> ProtocolSet {
 
 fn family_usage_source(protocol: Protocol) -> UsageSource {
     match protocol {
-        Protocol::Rerank | Protocol::ImageGeneration | Protocol::ImageEdit => {
-            UsageSource::Estimated
-        }
+        Protocol::Rerank
+        | Protocol::ImageGeneration
+        | Protocol::ImageEdit
+        | Protocol::Transcription => UsageSource::Estimated,
         _ => UsageSource::Upstream,
     }
 }
@@ -397,6 +436,36 @@ impl MessagesProvider for BedrockAdapter {
     }
 }
 
+impl AudioProvider for BedrockAdapter {
+    fn transcribe<'a>(
+        &'a self,
+        call: Call<'a, Upload<audio::TranscriptionRequest>>,
+    ) -> CallResult<'a, audio::TranscriptionResponse, audio::TranscriptEvent> {
+        Box::pin(async move {
+            let (response, usage) = self.transcribe_call(call).await?;
+            Ok(Outcome::Complete(response, usage))
+        })
+    }
+
+    fn translate<'a>(
+        &'a self,
+        _: Call<'a, Upload<audio::TranslationRequest>>,
+    ) -> UnaryResult<'a, audio::TranscriptionResponse> {
+        Box::pin(std::future::ready(Err(refused(
+            UpstreamErrorClass::BadRequest,
+        ))))
+    }
+
+    fn speech<'a>(
+        &'a self,
+        _: Call<'a, audio::SpeechRequest>,
+    ) -> CallResult<'a, bytes::Bytes, bytes::Bytes> {
+        Box::pin(std::future::ready(Err(refused(
+            UpstreamErrorClass::BadRequest,
+        ))))
+    }
+}
+
 impl CountTokensProvider for BedrockAdapter {
     fn count_tokens<'a>(
         &'a self,
@@ -414,8 +483,10 @@ pub fn all(
         BedrockAdapter::new(deps.clone())?.with_betas(betas).ports(),
         PollyAdapter::new(deps.clone())?.ports(),
         DeciderAdapter::new(deps.clone())?.ports(),
+        AgentCoreAdapter::new(deps.clone())?.ports(),
         TextractAdapter::new(deps.clone())?.ports(),
         SagemakerChatAdapter::chat(deps.clone())?.ports(),
+        ports_of(S3VectorsAdapter::new(&deps)),
         SagemakerChatAdapter::nova(deps)?.ports(),
     ])
 }

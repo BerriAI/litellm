@@ -50,7 +50,7 @@ impl PlatformFamilies {
             price_missing: plain_counter(
                 registry,
                 "litellm_price_missing_total",
-                "Operations settled for the first time with a meter that had no price.",
+                "Operations settled for the first time with a meter that had no price, at their reservation.",
             )?,
             admission: plain_histogram(
                 registry,

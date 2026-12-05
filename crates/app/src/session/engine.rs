@@ -30,8 +30,8 @@ use litellm_domain::router::timeouts::RequestBudget;
 use litellm_domain::session::limits::{
     LimitHit, SessionLimits, SessionProgress, check, window_expired,
 };
-use litellm_domain::session::settle::{Situation, WindowFacts, disposition};
-use litellm_domain::session::turn_bound::TurnCtx;
+use litellm_domain::session::settle::{Finding, Situation, WindowFacts, disposition};
+use litellm_domain::session::turn_bound::{TurnCtx, gateway_metered, window_seconds};
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{OperationKey, SettleItem};
@@ -233,6 +233,12 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
         let (deployment, in_flight, probe) =
             (decision.deployment, decision.in_flight, decision.probe);
         let overrides = S::session_overrides(&deployment, &inbound.query);
+        if overrides.transcription_only && !S::SERVES_TRANSCRIPTION {
+            return Err(AppError::InvalidRequest {
+                reason: "the model serves transcription sessions only, on the realtime wire"
+                    .to_owned(),
+            });
+        }
         let priced_at = self.svc.clock.now();
         let entry = snapshot.priced_entry(
             &deployment,
@@ -431,8 +437,10 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
         );
     }
 
-    /// The bound of a window: the endpoint's rule over the deployment's catalog entry; a window
-    /// that cannot be bounded is refused by any hard-budget scope.
+    /// The bound of a window: the endpoint's rule over the deployment's catalog entry. A window
+    /// with a meter the entry does not price (`price_required`) or that cannot be bounded
+    /// (`bound_required`) is refused under every scope; a gateway-metered window that cannot be
+    /// bounded only by a hard-budget scope.
     fn bound_turn(&self, live: &mut Live) {
         let ctx = TurnCtx {
             prices: &live.prices,
@@ -553,6 +561,39 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
         basis: SettlementBasis,
         evidence: serde_json::Value,
     ) -> Option<SettleItem> {
+        self.item_on(live, self.observation(live), basis, evidence)
+    }
+
+    /// The item of a transcription-only window that ended from the gateway side without usage:
+    /// estimated on the seconds the window was open, measured by the gateway and capped at the
+    /// seconds its bound reserved (user ruling 2026-12-04).
+    fn wall_clock_item(&self, live: &Live, evidence: serde_json::Value) -> Option<SettleItem> {
+        let open = live
+            .window
+            .opened
+            .map_or(Duration::ZERO, |opened| opened.elapsed());
+        let observation = TurnObservation {
+            usage: None,
+            transcription: None,
+            audio_in_seconds: window_seconds(open)
+                .min(window_seconds(self.cfg.limits.max_turn_window)),
+            ..self.observation(live)
+        };
+        self.item_on(
+            live,
+            observation,
+            SettlementBasis::ContractEstimated,
+            evidence,
+        )
+    }
+
+    fn item_on(
+        &self,
+        live: &Live,
+        observation: TurnObservation,
+        basis: SettlementBasis,
+        evidence: serde_json::Value,
+    ) -> Option<SettleItem> {
         let ticket = live.turn.as_ref()?;
         let admitted = ticket.operations().first()?;
         let pricing = Pricing {
@@ -564,7 +605,6 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
                 price_version: live.price,
             },
         };
-        let observation = self.observation(live);
         let metered = S::turn_meter(&observation);
         let detail = |usage: Usage| UsageDetail::Llm {
             requested_group: live.requested.group,
@@ -645,16 +685,19 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
                 .get(&Price::online(meter, When::default()))
                 .is_some()
         };
-        let bills_text_messages = priced(Meter::Input(InputUnit::TextMessage));
+        let audio_in_seconds = w
+            .audio_in_bytes
+            .div_ceil(self.cfg.audio_bytes_per_second.max(1));
+        let metered = gateway_metered(&live.prices);
         TurnObservation {
             usage: w.usage.clone().or_else(|| w.observed.clone()),
             transcription: w.transcription.clone(),
-            audio_in_seconds: w
-                .audio_in_bytes
-                .div_ceil(self.cfg.audio_bytes_per_second.max(1)),
+            audio_in_seconds,
+            audio_in_tokens: audio_in_seconds.saturating_mul(self.cfg.audio_tokens_per_second),
+            bills_audio_seconds: live.overrides.transcription_only || metered,
             text_messages: w.text_messages,
-            bills_text_messages,
-            gateway_metered: bills_text_messages && !priced(Meter::TEXT_INPUT),
+            bills_text_messages: priced(Meter::Input(InputUnit::TextMessage)),
+            gateway_metered: metered,
         }
     }
 
@@ -1113,6 +1156,8 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> Driver<'_, S, A> {
         let closed_here = self.close_upstream().await && !matches!(close, Close::UpstreamEnded);
         let facts = WindowFacts {
             upstream_closed_by_gateway: closed_here,
+            transcription_only: self.live.overrides.transcription_only,
+            audio_forwarded: self.live.window.audio_in_bytes > 0,
             ..self.live.window.facts
         };
         let situation = match close {
@@ -1121,8 +1166,13 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> Driver<'_, S, A> {
             Close::Limit(hit) => Situation::LimitReached { hit, facts },
         };
         let (basis, evidence) = disposition(&situation);
+        let wall_clock = evidence.finding == Finding::WallClockSeconds;
         let evidence = serde_json::to_value(evidence).unwrap_or_default();
-        let item = self.pipe.item(&self.live, basis, evidence);
+        let item = if wall_clock {
+            self.pipe.wall_clock_item(&self.live, evidence)
+        } else {
+            self.pipe.item(&self.live, basis, evidence)
+        };
         let tokens = self
             .pipe
             .observation(&self.live)

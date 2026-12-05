@@ -12,7 +12,8 @@ use litellm_domain::router::policy::{DeploymentParams, UnsupportedPolicy};
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_infra_http::{HttpClients, HttpConfig, UrlPolicy};
-use litellm_infra_providers_agents::a2a::{A2aAdapter, A2aDeps, PROVIDER_ID};
+use litellm_infra_providers_agents::AgentDeps;
+use litellm_infra_providers_agents::a2a::{A2aAdapter, PROVIDER_ID};
 use litellm_ports::provider::{
     ChatProvider, CostBoundProvider, FrozenBody, Outcome, Protocol, Provider, ResolvedCredentials,
     StreamItem, UpstreamError,
@@ -30,12 +31,13 @@ use super::wire::price;
 
 const PIXEL: &str = "iVBORw0KGgo=";
 
-fn deps(policy: UrlPolicy) -> A2aDeps {
-    A2aDeps {
+fn deps(policy: UrlPolicy) -> AgentDeps {
+    AgentDeps {
         http: HttpClients::new(HttpConfig::default()).unwrap(),
         global_policy: policy,
         clock: Arc::new(FixedClock),
         ids: Arc::new(litellm_app::UlidGen),
+        prices: Arc::new(super::wire::RealCatalog),
     }
 }
 
@@ -644,9 +646,11 @@ fn credentials_are_a_bearer_header_and_the_adapter_serves_chat_only() {
     assert_eq!(name.as_str(), "authorization");
     assert_eq!(value.expose(), "Bearer k");
     let ports = litellm_infra_providers_agents::all(deps(loopback()));
-    assert_eq!(ports.len(), 1);
-    let ports = &ports[0];
+    assert_eq!(ports.len(), 5);
+    let ports = ports
+        .iter()
+        .find(|ports| ports.provider().id().0 == PROVIDER_ID)
+        .expect("the a2a adapter is registered");
     assert!(ports.chat.is_some());
     assert!(ports.messages.is_none() && ports.responses.is_none() && ports.completions.is_none());
-    assert_eq!(ports.provider().id().0, PROVIDER_ID);
 }

@@ -929,7 +929,10 @@ mod seed_async_jobs {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(at_insert, 6, "an inserted job records its state change at its creation");
+        assert_eq!(
+            at_insert, 6,
+            "an inserted job records its state change at its creation"
+        );
 
         // Three jobs changed state in the first minute, two in the second, one in the third and
         // none in the fourth.
@@ -949,11 +952,15 @@ mod seed_async_jobs {
         .execute(&pool)
         .await
         .unwrap();
-        let at = |minutes: i64| jiff::Timestamp::from_microsecond(base + minutes * 60_000_000).unwrap();
+        let at =
+            |minutes: i64| jiff::Timestamp::from_microsecond(base + minutes * 60_000_000).unwrap();
 
         let busy = minute_buckets(&pool, at(0), at(3)).await.unwrap();
         assert_eq!((busy.minutes, busy.min_per_minute, busy.total), (3, 1, 6));
-        assert_eq!(busy.to_toml(), "minutes = 3\nmin_per_minute = 1\ntotal = 6\n");
+        assert_eq!(
+            busy.to_toml(),
+            "minutes = 3\nmin_per_minute = 1\ntotal = 6\n"
+        );
         let with_idle = minute_buckets(&pool, at(0), at(4)).await.unwrap();
         assert_eq!(
             (with_idle.minutes, with_idle.min_per_minute, with_idle.total),
@@ -961,7 +968,10 @@ mod seed_async_jobs {
             "a minute without a state change is a zero bucket"
         );
         let first = minute_buckets(&pool, at(0), at(1)).await.unwrap();
-        assert_eq!((first.minutes, first.min_per_minute, first.total), (1, 3, 3));
+        assert_eq!(
+            (first.minutes, first.min_per_minute, first.total),
+            (1, 3, 3)
+        );
         pool.close().await;
     }
 }

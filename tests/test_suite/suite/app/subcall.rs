@@ -819,6 +819,7 @@ mod sampling {
             consumed: HashSet::new(),
             headers: HeaderMap::new(),
             client_ip: None,
+            agent: None,
         }
     }
 

@@ -30,8 +30,8 @@ use litellm_domain::mcp::permission::{
 use litellm_domain::mcp::pin::{Drift, PinnedCatalog, ToolDef, drift, drift_signature, served};
 use litellm_domain::mcp::price::{PriceKey, ToolPrice, price_for};
 use litellm_domain::mcp::server::{
-    ApprovalStatus, McpServerDef, NetworkExposure, ProtocolPin, ProtocolVersion, ServerInvalid,
-    ServerWriteContext, UpstreamTransport, Visibility, validate_server,
+    ApprovalStatus, LinkedClientFacts, McpServerDef, NetworkExposure, ProtocolPin, ProtocolVersion,
+    ServerInvalid, ServerWriteContext, UpstreamTransport, Visibility, validate_server,
 };
 use litellm_domain::money::Money;
 use ulid::Ulid;
@@ -169,6 +169,8 @@ fn ctx() -> ServerWriteContext {
     ServerWriteContext {
         platform_admin: true,
         credential: None,
+        variables_credential: None,
+        linked_client: None,
         login_idp_saml: false,
     }
 }
@@ -487,7 +489,6 @@ fn every_variant() -> Vec<UpstreamAuth> {
             audience: None,
             resource: None,
             token_endpoint_auth: ClientAuthMethod::ClientSecretBasic,
-            client_id: None,
         },
         UpstreamAuth::Oauth2AuthorizationCode {
             discovery: DiscoveryMode::PerServer,
@@ -649,23 +650,27 @@ fn credential_binding_rules_follow_the_variant() {
         audience: None,
         resource: None,
         token_endpoint_auth: method,
-        client_id: None,
     };
+    // The key of `private_key_jwt` is the linked client's credential (design §8.10.9, ruling 32):
+    // the server itself takes none, of any kind.
+    for kind in [
+        CredentialKind::OauthPrivateKey,
+        CredentialKind::OauthClientCredentials,
+    ] {
+        assert_eq!(
+            validate_auth(
+                &private_key_jwt(ClientAuthMethod::PrivateKeyJwt),
+                &auth_ctx(None, facts(kind, None))
+            ),
+            Err(AuthInvalid::CredentialNotAllowed)
+        );
+    }
     assert_eq!(
         validate_auth(
             &private_key_jwt(ClientAuthMethod::PrivateKeyJwt),
-            &auth_ctx(None, facts(CredentialKind::OauthPrivateKey, None))
+            &auth_ctx(None, None)
         ),
         Ok(())
-    );
-    assert_eq!(
-        validate_auth(
-            &private_key_jwt(ClientAuthMethod::PrivateKeyJwt),
-            &auth_ctx(None, facts(CredentialKind::OauthClientCredentials, None))
-        ),
-        Err(AuthInvalid::CredentialKindMismatch(
-            "oauth_client_credentials"
-        ))
     );
     assert_eq!(
         validate_auth(
@@ -1640,61 +1645,51 @@ fn a_whole_server_write_carries_the_saml_login_rule() {
     assert_eq!(validate_server(&def, &ctx()), Ok(()));
 }
 
-fn client_credentials_auth(method: ClientAuthMethod, client_id: Option<&str>) -> UpstreamAuth {
+#[test]
+fn a_variables_credential_must_be_an_integration_secret_of_the_server_owner() {
+    let with = |owner: Option<OrgId>, kind: CredentialKind, credential_org: Option<OrgId>| {
+        let def = McpServerDef {
+            owner_org: owner,
+            ..global_http()
+        };
+        let ctx = ServerWriteContext {
+            variables_credential: facts(kind, credential_org),
+            ..ctx()
+        };
+        validate_server(&def, &ctx)
+    };
+    let secret = CredentialKind::IntegrationSecret;
+    assert_eq!(with(None, secret, None), Ok(()));
+    assert_eq!(with(Some(org(1)), secret, Some(org(1))), Ok(()));
+    assert_eq!(
+        with(Some(org(1)), CredentialKind::ApiKey, Some(org(1))),
+        Err(ServerInvalid::VariablesCredentialKind("api_key"))
+    );
+    for (owner, credential_org) in [
+        (Some(org(1)), None),
+        (None, Some(org(1))),
+        (Some(org(1)), Some(org(2))),
+    ] {
+        assert_eq!(
+            with(owner, secret, credential_org),
+            Err(ServerInvalid::VariablesCredentialOrgMismatch)
+        );
+    }
+}
+
+fn client_credentials_auth(method: ClientAuthMethod) -> UpstreamAuth {
     UpstreamAuth::Oauth2ClientCredentials {
         token_url: Url::parse("https://idp.example.test/token").unwrap(),
         scopes: Vec::new(),
         audience: None,
         resource: None,
         token_endpoint_auth: method,
-        client_id: client_id.map(str::to_owned),
     }
 }
 
 #[test]
-fn a_client_id_in_the_auth_parameters_is_for_private_key_jwt_and_none_only() {
-    let key = auth_ctx(None, facts(CredentialKind::OauthPrivateKey, None));
-    let secret = auth_ctx(None, facts(CredentialKind::OauthClientCredentials, None));
-    assert_eq!(
-        validate_auth(
-            &client_credentials_auth(ClientAuthMethod::PrivateKeyJwt, Some("c")),
-            &key
-        ),
-        Ok(())
-    );
-    assert_eq!(
-        validate_auth(
-            &client_credentials_auth(ClientAuthMethod::None, Some("c")),
-            &auth_ctx(None, None)
-        ),
-        Ok(())
-    );
-    for method in [
-        ClientAuthMethod::ClientSecretBasic,
-        ClientAuthMethod::ClientSecretPost,
-    ] {
-        assert_eq!(
-            validate_auth(&client_credentials_auth(method, Some("c")), &secret),
-            Err(AuthInvalid::ClientIdNotAllowed),
-            "{method:?}"
-        );
-        assert_eq!(
-            validate_auth(&client_credentials_auth(method, None), &secret),
-            Ok(())
-        );
-    }
-    assert_eq!(
-        validate_auth(
-            &client_credentials_auth(ClientAuthMethod::PrivateKeyJwt, Some("")),
-            &key
-        ),
-        Err(AuthInvalid::Empty("client_id"))
-    );
-}
-
-#[test]
-fn the_client_id_is_optional_in_the_stored_parameters_and_never_written_when_absent() {
-    let stored = json!({
+fn a_client_id_in_the_stored_auth_parameters_makes_them_unreadable() {
+    let mut stored = json!({
         "kind": "oauth2_client_credentials",
         "token_url": "https://idp.example.test/token",
         "scopes": [],
@@ -1705,15 +1700,103 @@ fn the_client_id_is_optional_in_the_stored_parameters_and_never_written_when_abs
     let parsed = UpstreamAuth::from_json(&stored).unwrap();
     assert_eq!(
         parsed,
-        client_credentials_auth(ClientAuthMethod::PrivateKeyJwt, None)
+        client_credentials_auth(ClientAuthMethod::PrivateKeyJwt)
     );
     assert_eq!(
         serde_json::to_value(&parsed).unwrap().get("client_id"),
         None
     );
-    let with_id = client_credentials_auth(ClientAuthMethod::PrivateKeyJwt, Some("c"));
-    let round = UpstreamAuth::from_json(&serde_json::to_value(&with_id).unwrap()).unwrap();
-    assert_eq!(round, with_id);
+    stored["client_id"] = json!("c");
+    assert!(UpstreamAuth::from_json(&stored).is_err());
+}
+
+#[test]
+fn private_key_jwt_and_none_need_a_linked_client_and_only_private_key_jwt_has_its_key() {
+    let with = |method: ClientAuthMethod, client: Option<LinkedClientFacts>| {
+        let def = McpServerDef {
+            owner_org: Some(org(1)),
+            auth: client_credentials_auth(method),
+            ..global_http()
+        };
+        let ctx = ServerWriteContext {
+            linked_client: client,
+            ..ctx()
+        };
+        validate_server(&def, &ctx)
+    };
+    let key = |kind: CredentialKind, owner: Option<OrgId>| {
+        Some(LinkedClientFacts {
+            credential: facts(kind, owner),
+        })
+    };
+    let keyless = Some(LinkedClientFacts { credential: None });
+    let pkj = ClientAuthMethod::PrivateKeyJwt;
+    let private_key = CredentialKind::OauthPrivateKey;
+    assert_eq!(with(pkj, key(private_key, Some(org(1)))), Ok(()));
+    assert_eq!(with(ClientAuthMethod::None, keyless), Ok(()));
+    for method in [pkj, ClientAuthMethod::None] {
+        assert_eq!(
+            with(method, None),
+            Err(ServerInvalid::LinkedClientRequired),
+            "{method:?}"
+        );
+    }
+    assert_eq!(
+        with(pkj, keyless),
+        Err(ServerInvalid::LinkedClientKeyRequired)
+    );
+    assert_eq!(
+        with(ClientAuthMethod::None, key(private_key, Some(org(1)))),
+        Err(ServerInvalid::LinkedClientKeyNotAllowed)
+    );
+    assert_eq!(
+        with(
+            pkj,
+            key(CredentialKind::OauthClientCredentials, Some(org(1)))
+        ),
+        Err(ServerInvalid::LinkedClientKeyKind(
+            "oauth_client_credentials"
+        ))
+    );
+    for owner in [None, Some(org(2))] {
+        assert_eq!(
+            with(pkj, key(private_key, owner)),
+            Err(ServerInvalid::LinkedClientKeyOrgMismatch),
+            "{owner:?}"
+        );
+    }
+    for method in [
+        ClientAuthMethod::ClientSecretBasic,
+        ClientAuthMethod::ClientSecretPost,
+    ] {
+        let def = McpServerDef {
+            owner_org: Some(org(1)),
+            auth: client_credentials_auth(method),
+            ..global_http()
+        };
+        let secret = ServerWriteContext {
+            credential: facts(CredentialKind::OauthClientCredentials, Some(org(1))),
+            ..ctx()
+        };
+        assert_eq!(validate_server(&def, &secret), Ok(()), "{method:?}");
+        let linked = ServerWriteContext {
+            linked_client: keyless,
+            ..secret
+        };
+        assert_eq!(
+            validate_server(&def, &linked),
+            Err(ServerInvalid::LinkedClientNotAllowed),
+            "{method:?}"
+        );
+    }
+    let plain = ServerWriteContext {
+        linked_client: keyless,
+        ..ctx()
+    };
+    assert_eq!(
+        validate_server(&global_http(), &plain),
+        Err(ServerInvalid::LinkedClientNotAllowed)
+    );
 }
 
 #[test]

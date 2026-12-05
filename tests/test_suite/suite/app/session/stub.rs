@@ -30,6 +30,26 @@ use tokio::sync::mpsc;
 pub(crate) const STUB_REALTIME: &str = "stubrealtime";
 
 type Hook = Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+type Item = Result<UpstreamEvent, UpstreamError>;
+
+/// What a case scripts for the upstream. The gateway arms window 0 before it connects, so a case
+/// that waits for the armed window may push (or hang up) before the session is open: that is kept
+/// for the next connect instead of being lost.
+#[derive(Default)]
+struct Feed {
+    /// The open session's events.
+    live: Option<mpsc::UnboundedSender<Item>>,
+    /// Pushed while no session was open.
+    early: Vec<Item>,
+    /// A hang-up asked for while no session was open.
+    hung_up: bool,
+}
+
+impl Feed {
+    fn open(&self) -> Option<&mpsc::UnboundedSender<Item>> {
+        self.live.as_ref().filter(|live| !live.is_closed())
+    }
+}
 
 /// Opens sessions whose events a case pushes and whose frames and closing it records.
 pub(crate) struct StubRealtimeProvider {
@@ -42,7 +62,7 @@ pub(crate) struct StubRealtimeProvider {
     pub(crate) connects: AtomicUsize,
     pub(crate) refuse: AtomicBool,
     on_connect: Mutex<Option<Hook>>,
-    feed: Mutex<Option<mpsc::UnboundedSender<Result<UpstreamEvent, UpstreamError>>>>,
+    feed: Mutex<Feed>,
     /// The query and cap the last connect carried.
     pub(crate) opened: Mutex<Option<SessionOpenSeen>>,
     /// The helper calls the gateway sent upstream, in order.
@@ -66,7 +86,7 @@ impl Default for StubRealtimeProvider {
             connects: AtomicUsize::new(0),
             refuse: AtomicBool::new(false),
             on_connect: Mutex::new(None),
-            feed: Mutex::new(None),
+            feed: Mutex::new(Feed::default()),
             opened: Mutex::new(None),
             helpers: Mutex::new(Vec::new()),
             helper_body: Mutex::new(Bytes::new()),
@@ -95,19 +115,24 @@ impl StubRealtimeProvider {
         self.push(event(value));
     }
 
-    fn send(&self, item: Result<UpstreamEvent, UpstreamError>) {
-        let feed = self.feed.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(feed) = feed.as_ref() {
-            feed.send(item).ok();
+    fn send(&self, item: Item) {
+        let mut feed = self.feed.lock().unwrap_or_else(PoisonError::into_inner);
+        match feed.open() {
+            Some(live) => {
+                live.send(item).ok();
+            }
+            None => feed.early.push(item),
         }
     }
 
-    /// The upstream drops the connection.
+    /// The upstream drops the connection (the next one to open, when none is open yet).
     pub(crate) fn hang_up(&self) {
-        self.feed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let mut feed = self.feed.lock().unwrap_or_else(PoisonError::into_inner);
+        if feed.open().is_some() {
+            feed.live = None;
+        } else {
+            feed.hung_up = true;
+        }
     }
 
     pub(crate) fn helper_calls(&self) -> Vec<HelperRequest> {
@@ -266,7 +291,13 @@ impl RealtimeProvider for StubRealtimeProvider {
                 });
             }
             let (tx, rx) = mpsc::unbounded_channel();
-            *self.feed.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
+            {
+                let mut feed = self.feed.lock().unwrap_or_else(PoisonError::into_inner);
+                for item in feed.early.drain(..) {
+                    tx.send(item).ok();
+                }
+                feed.live = (!std::mem::take(&mut feed.hung_up)).then_some(tx);
+            }
             let sent = Arc::clone(&self.sent);
             let sink = futures_util::sink::unfold((), move |(), frame: ClientFrameBytes| {
                 let sent = Arc::clone(&sent);

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use litellm_test_suite::drill_probe::{LedgerCheckArgs, LedgerFinding, run_ledger_check};
@@ -11,7 +12,7 @@ use litellm_test_suite::http_fixture::LocalHttp;
 use litellm_test_suite::live::{self, require};
 use litellm_test_suite::server::free_port;
 use litellm_test_suite::sql_checks::backlog;
-use litellm_test_suite::{SupportError, dist_dir};
+use litellm_test_suite::{SupportError, dist_dir, workspace_root};
 use rust_decimal::Decimal;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -505,4 +506,76 @@ impl Sampler {
 /// Whether `rows` hold an outage that ended in a stable run of healthy samples.
 pub(super) fn recovered(rows: &[TimelineRow]) -> bool {
     matches!(rto_from_timeline(rows, STABLE_ROWS), Outage::Recovered(_))
+}
+
+/// The PostgreSQL client program `name`: in `[drills] pg_client_bin_dir` of
+/// `tests/test_suite/environment.toml` when that is set, otherwise the bare name, found on `PATH`.
+pub(super) fn pg_tool(name: &str) -> String {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let path = workspace_root().join("tests/test_suite/environment.toml");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => panic!("{}: {e}", path.display()),
+        };
+        let settings: TestSuiteSettings =
+            toml::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        settings.drills.pg_client_bin_dir
+    });
+    match dir {
+        Some(dir) => dir.join(name).to_string_lossy().into_owned(),
+        None => name.to_owned(),
+    }
+}
+
+/// `tests/test_suite/environment.toml`: machine settings of the suite, every key optional.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestSuiteSettings {
+    #[serde(default)]
+    drills: DrillSettings,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DrillSettings {
+    pg_client_bin_dir: Option<PathBuf>,
+}
+
+/// Fails unless each of `tools` (PostgreSQL client programs, resolved by [`pg_tool`]) is of the
+/// server's major version. A client of another major writes settings the
+/// server does not have: pg_restore 18 sets `transaction_timeout`, which PostgreSQL 16 refuses, so
+/// a dump and restore round trip would stop half way with an unrelated error.
+pub(super) async fn assert_pg_clients_match_the_server(pool: &PgPool, tools: &[&str]) {
+    let server =
+        sqlx::query_scalar!(r#"SELECT current_setting('server_version_num')::int AS "version!""#)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+            / 10_000;
+    for tool in tools {
+        let program = pg_tool(tool);
+        let out = std::process::Command::new(&program)
+            .arg("--version")
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&out.stdout);
+        let client = client_major(&printed)
+            .unwrap_or_else(|| panic!("`{program} --version` printed no version: {printed:?}"));
+        assert_eq!(
+            client,
+            server,
+            "`{program}` is `{}`, the server is PostgreSQL {server}: the drill needs the \
+             PostgreSQL {server} client tools",
+            printed.trim()
+        );
+    }
+}
+
+/// The major version in `pg_dump (PostgreSQL) 18.6` or `pg_restore (PostgreSQL) 16.15 (Homebrew)`.
+fn client_major(printed: &str) -> Option<i32> {
+    printed
+        .split_whitespace()
+        .find_map(|word| word.split('.').next()?.parse().ok())
 }

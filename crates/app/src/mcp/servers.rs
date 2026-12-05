@@ -7,20 +7,25 @@
 use std::future::Future;
 use std::time::Duration;
 
+use jiff::Timestamp;
 use litellm_domain::authz::{Action, AdminResource, Decision, Role, RoleScope, Target, authorize};
-use litellm_domain::ids::{EventId, McpServerId, ModelGroupId, OrgId, UserId};
+use litellm_domain::ids::{CredentialId, EventId, McpServerId, ModelGroupId, OrgId, UserId};
+use litellm_domain::mcp::auth::{CredentialFacts, JWT_SIGNER_MAX_TTL_SECS, UpstreamAuth};
 use litellm_domain::mcp::server::{
-    ApprovalStatus, McpServerDef, ServerInvalid, ServerWriteContext, validate_server,
+    ApprovalStatus, LinkedClientFacts, McpServerDef, ServerInvalid, ServerWriteContext,
+    validate_server,
 };
 use litellm_ports::clock::IdGen;
 pub use litellm_ports::config::McpServerRow;
 use litellm_ports::config::{ServerFeatures, ServerSettings};
 use litellm_ports::idempotency::{IdempotencyKey, principal_id};
-use litellm_ports::mcp::{McpServerRepo, ServerRepoError};
+pub use litellm_ports::mcp::{LinkedClientChange, LinkedClientWrite, ServerCredentialRefs};
+use litellm_ports::mcp::{McpServerRepo, ServerRepoError, SigningKeyRepo, SigningKeyState};
 use litellm_ports::tenancy::Actor;
 
+use super::server_credentials::{SecretFailure, ServerSecrets, signing_jwk};
 use crate::admin::tenancy::audit_entry;
-pub use crate::agents::service::IdempotencyRequest;
+pub use crate::agents::service::{CredentialEdit, IdempotencyRequest};
 use crate::platform::{acting_user, allowed};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -49,6 +54,14 @@ pub enum ServerAdminError {
     NotTestable,
     #[error("the server has no credential the administrator can use")]
     PinRequiresCredential,
+    /// The referenced credential does not exist, belongs to a user, or the actor may not use it;
+    /// the three read the same so that a refusal reveals nothing about the credential.
+    #[error("the credential does not exist or cannot be used by the caller")]
+    CredentialUnavailable,
+    /// A JWT signer server changes its signing credential only through two-phase key rotation
+    /// (`/admin/v1/mcp-servers/{id}/signing-keys`, then `.../signing-keys/promote`).
+    #[error("the signing credential of a jwt_signer server changes only through key rotation")]
+    SigningKeyRotationRequired,
     #[error("the server already has an upstream OAuth client")]
     OauthClientExists,
     #[error("the request is too large")]
@@ -57,6 +70,21 @@ pub enum ServerAdminError {
     /// the draft is kept so that the client can be registered again.
     #[error("the client registered for the draft cannot be saved")]
     DraftClientUnusable,
+    /// A signing key is rotated only on a `jwt_signer` server.
+    #[error("the server does not sign tokens")]
+    NotJwtSigner,
+    /// The credential cannot sign for the server: not a private key bound to its owner, no `kid`,
+    /// not RSA of at least 2048 bits, or a `kid` the server already uses.
+    #[error("the credential cannot be a signing key: {0}")]
+    SigningKeyUnusable(&'static str),
+    #[error("the server already has a next signing key")]
+    NextKeyExists,
+    #[error("the server has no next signing key to promote")]
+    NoNextKey,
+    /// The credential is the current key of a server or was a next or retired key already: a
+    /// retired private key never signs again.
+    #[error("the credential is or was a signing key already")]
+    SigningKeyTaken,
     #[error("the upstream check failed: {0}")]
     ProbeFailed(&'static str),
     #[error("the service is unavailable")]
@@ -71,6 +99,9 @@ impl From<ServerRepoError> for ServerAdminError {
             ServerRepoError::PrefixTaken => ServerAdminError::PrefixTaken,
             ServerRepoError::VersionConflict => ServerAdminError::VersionConflict,
             ServerRepoError::OauthClientExists => ServerAdminError::OauthClientExists,
+            ServerRepoError::NextKeyExists => ServerAdminError::NextKeyExists,
+            ServerRepoError::NoNextKey => ServerAdminError::NoNextKey,
+            ServerRepoError::SigningKeyTaken => ServerAdminError::SigningKeyTaken,
 
             ServerRepoError::InvalidSettings => {
                 ServerAdminError::InvalidSettings("sampling_default_model_group")
@@ -109,6 +140,16 @@ pub struct ServerSettingsPatch {
     pub timeout: Option<Duration>,
     pub rpm: Option<Option<u64>>,
     pub max_concurrent_requests: Option<Option<u32>>,
+}
+
+/// What an update does with the two credential references of a server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerCredentialEdits {
+    pub credential: CredentialEdit,
+    pub variables: CredentialEdit,
+    /// A new linked client for a `client_credentials` server with `private_key_jwt` or `none`;
+    /// `None` keeps the one there is.
+    pub client: Option<LinkedClientWrite>,
 }
 
 /// The longest call timeout an administrator may set.
@@ -167,10 +208,14 @@ pub trait ServerFlows: Send + Sync + 'static {
     ) -> impl Future<Output = Result<McpServerRow, ServerAdminError>> + Send;
 
     /// Creates a server; a key that made a server before answers with that server's id.
+    /// Each credential reference must be one the actor may use and of the server's owner: the
+    /// auth credential of a kind the auth variant takes, the variables credential an
+    /// `integration_secret`.
     fn create(
         &self,
         actor: &Actor,
         def: McpServerDef,
+        credentials: ServerCredentialRefs,
         idempotency: Option<IdempotencyRequest>,
     ) -> impl Future<Output = Result<McpServerId, ServerAdminError>> + Send;
 
@@ -179,16 +224,18 @@ pub trait ServerFlows: Send + Sync + 'static {
         &self,
         actor: &Actor,
         def: McpServerDef,
+        credentials: ServerCredentialRefs,
         idempotency: Option<IdempotencyRequest>,
     ) -> impl Future<Output = Result<McpServerId, ServerAdminError>> + Send;
 
     /// Writes the mutable part of `def`; the owner, name, transport and specs of a server never
-    /// change.
+    /// change. A JWT signer server keeps its credential: changing it is a key rotation.
     fn update(
         &self,
         actor: &Actor,
         id: McpServerId,
         def: McpServerDef,
+        credentials: ServerCredentialEdits,
         patch: ServerSettingsPatch,
         expected_version: u64,
     ) -> impl Future<Output = Result<McpServerRow, ServerAdminError>> + Send;
@@ -254,6 +301,87 @@ impl<R: McpServerRepo, G: IdGen> ServerService<R, G> {
     pub fn new(repo: R, ids: G) -> ServerService<R, G> {
         ServerService { repo, ids }
     }
+
+    /// The facts of a credential `actor` puts on a server. A credential that does not exist, that
+    /// belongs to a user or that the actor may not write is unavailable: seeing a credential does
+    /// not grant using it, and every refusal reads the same.
+    async fn usable_credential(
+        &self,
+        actor: &Actor,
+        id: Option<CredentialId>,
+    ) -> Result<Option<CredentialFacts>, ServerAdminError> {
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        match self.repo.credential(id).await? {
+            Some(found)
+                if found.owner_user.is_none()
+                    && allowed(
+                        actor,
+                        Action::Write(AdminResource::Credentials),
+                        found.owner_org,
+                    ) =>
+            {
+                Ok(Some(CredentialFacts {
+                    kind: found.kind,
+                    owner_org: found.owner_org,
+                }))
+            }
+            _ => Err(ServerAdminError::CredentialUnavailable),
+        }
+    }
+
+    /// The facts of the credentials and the client a create or submission references.
+    async fn usable_refs(
+        &self,
+        actor: &Actor,
+        refs: &ServerCredentialRefs,
+    ) -> Result<ReferencedFacts, ServerAdminError> {
+        Ok(ReferencedFacts {
+            credential: self.usable_credential(actor, refs.credential).await?,
+            variables: self.usable_credential(actor, refs.variables).await?,
+            linked_client: match &refs.client {
+                LinkedClientChange::Replace(write) => Some(LinkedClientFacts {
+                    credential: self.usable_credential(actor, write.credential).await?,
+                }),
+                LinkedClientChange::Keep | LinkedClientChange::Remove => None,
+            },
+        })
+    }
+
+    /// The facts of a reference that is already stored: it was checked when it was set.
+    async fn stored_facts(
+        &self,
+        id: Option<CredentialId>,
+    ) -> Result<Option<CredentialFacts>, ServerAdminError> {
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        Ok(self
+            .repo
+            .credential(id)
+            .await?
+            .map(|found| CredentialFacts {
+                kind: found.kind,
+                owner_org: found.owner_org,
+            }))
+    }
+
+    /// The reference an update leaves in place of `stored` and its facts: a kept reference was
+    /// checked when it was set, a new one must be usable by `actor`.
+    async fn edited_credential(
+        &self,
+        actor: &Actor,
+        edit: CredentialEdit,
+        stored: Option<CredentialId>,
+    ) -> Result<(Option<CredentialId>, Option<CredentialFacts>), ServerAdminError> {
+        let credential = edit.apply(stored);
+        let facts = match edit {
+            CredentialEdit::Set(_) => self.usable_credential(actor, credential).await?,
+            CredentialEdit::Keep | CredentialEdit::Clear => self.stored_facts(credential).await?,
+        };
+        Ok((credential, facts))
+    }
 }
 
 pub(crate) fn check(
@@ -268,11 +396,26 @@ pub(crate) fn check(
     }
 }
 
-/// The write rules of a server definition as the actor's role sees them.
-pub(crate) fn validate(actor: &Actor, def: &McpServerDef) -> Result<(), ServerAdminError> {
+/// What the write path looked up about the credentials and the linked client of a server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReferencedFacts {
+    pub(crate) credential: Option<CredentialFacts>,
+    pub(crate) variables: Option<CredentialFacts>,
+    pub(crate) linked_client: Option<LinkedClientFacts>,
+}
+
+/// The write rules of a server definition as the actor's role sees them, with what `facts` tells
+/// of the credentials and the client it references.
+pub(crate) fn validate(
+    actor: &Actor,
+    def: &McpServerDef,
+    facts: ReferencedFacts,
+) -> Result<(), ServerAdminError> {
     let ctx = ServerWriteContext {
         platform_admin: allowed(actor, Action::Write(AdminResource::McpServers), None),
-        credential: None,
+        credential: facts.credential,
+        variables_credential: facts.variables,
+        linked_client: facts.linked_client,
         login_idp_saml: false,
     };
     validate_server(def, &ctx).map_err(ServerAdminError::Invalid)
@@ -312,6 +455,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         &self,
         actor: &Actor,
         mut def: McpServerDef,
+        credentials: ServerCredentialRefs,
         idempotency: Option<IdempotencyRequest>,
     ) -> Result<McpServerId, ServerAdminError> {
         check(
@@ -321,13 +465,14 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         )?;
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
         def.approval_status = ApprovalStatus::Active;
-        validate(actor, &def)?;
+        let facts = self.usable_refs(actor, &credentials).await?;
+        validate(actor, &def, facts)?;
         let id = McpServerId::new(self.ids.ulid());
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         let key = idempotency_key(actor, idempotency);
         Ok(self
             .repo
-            .create(&audit, id, &def, by, None, key.as_ref())
+            .create(&audit, id, &def, &credentials, by, None, key.as_ref())
             .await?)
     }
 
@@ -335,6 +480,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         &self,
         actor: &Actor,
         mut def: McpServerDef,
+        credentials: ServerCredentialRefs,
         idempotency: Option<IdempotencyRequest>,
     ) -> Result<McpServerId, ServerAdminError> {
         let Some(org) = def.owner_org else {
@@ -346,13 +492,14 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
             return Err(ServerAdminError::StdioSubmission);
         }
         def.approval_status = ApprovalStatus::PendingReview;
-        validate(actor, &def)?;
+        let facts = self.usable_refs(actor, &credentials).await?;
+        validate(actor, &def, facts)?;
         let id = McpServerId::new(self.ids.ulid());
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         let key = idempotency_key(actor, idempotency);
         Ok(self
             .repo
-            .create(&audit, id, &def, by, None, key.as_ref())
+            .create(&audit, id, &def, &credentials, by, None, key.as_ref())
             .await?)
     }
 
@@ -361,6 +508,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         actor: &Actor,
         id: McpServerId,
         def: McpServerDef,
+        credentials: ServerCredentialEdits,
         patch: ServerSettingsPatch,
         expected_version: u64,
     ) -> Result<McpServerRow, ServerAdminError> {
@@ -372,6 +520,24 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         )?;
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
         let settings = patch.apply(&current.settings())?;
+        let stored = current.credential_id;
+        if credentials.credential.apply(stored) != stored
+            && matches!(current.def.auth, UpstreamAuth::JwtSigner { .. })
+        {
+            return Err(ServerAdminError::SigningKeyRotationRequired);
+        }
+        let (credential, credential_facts) = self
+            .edited_credential(actor, credentials.credential, stored)
+            .await?;
+        let (variables, variables_facts) = self
+            .edited_credential(
+                actor,
+                credentials.variables,
+                current.variables_credential_id,
+            )
+            .await?;
+        let current_linked = current.def.auth.linked_client().is_some();
+        let kept_client = current.oauth_client.clone();
         let merged = McpServerDef {
             alias: def.alias,
             short_prefix: def.short_prefix,
@@ -384,11 +550,55 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
             network_exposure: def.network_exposure,
             ..current.def
         };
-        validate(actor, &merged)?;
+        let (client, linked_client) = match (credentials.client, merged.auth.linked_client()) {
+            (Some(write), _) => {
+                let facts = LinkedClientFacts {
+                    credential: self.usable_credential(actor, write.credential).await?,
+                };
+                (LinkedClientChange::Replace(write), Some(facts))
+            }
+            // Only a client this kind of auth linked is kept: a client registered for another auth
+            // (an authorization code server's) never becomes the client_credentials client.
+            (None, Some((method, _))) => {
+                match kept_client.filter(|kept| current_linked && kept.auth_method == method) {
+                    Some(kept) => (
+                        LinkedClientChange::Keep,
+                        Some(LinkedClientFacts {
+                            credential: self.stored_facts(kept.credential_id).await?,
+                        }),
+                    ),
+                    None => (LinkedClientChange::Keep, None),
+                }
+            }
+            // The auth no longer takes a linked client: the one it had goes with it.
+            (None, None) if current_linked => (LinkedClientChange::Remove, None),
+            (None, None) => (LinkedClientChange::Keep, None),
+        };
+        validate(
+            actor,
+            &merged,
+            ReferencedFacts {
+                credential: credential_facts,
+                variables: variables_facts,
+                linked_client,
+            },
+        )?;
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         Ok(self
             .repo
-            .update(&audit, id, &merged, &settings, expected_version, by)
+            .update(
+                &audit,
+                id,
+                &merged,
+                &ServerCredentialRefs {
+                    credential,
+                    variables,
+                    client,
+                },
+                &settings,
+                expected_version,
+                by,
+            )
             .await?)
     }
 
@@ -418,5 +628,238 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
             .repo
             .review(&audit, id, by, approve, notes.as_deref())
             .await?)
+    }
+}
+
+/// The place of a signing key of a `jwt_signer` server in its rotation (design §8.10.9 E-JWT-4).
+/// Only the current key signs; next and retired keys are published, never used to sign.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigningKeyRole {
+    Current,
+    Next,
+    Retired,
+}
+
+impl SigningKeyRole {
+    pub fn name(self) -> &'static str {
+        match self {
+            SigningKeyRole::Current => "current",
+            SigningKeyRole::Next => "next",
+            SigningKeyRole::Retired => "retired",
+        }
+    }
+}
+
+/// One signing key of a server as the management API shows it: the credential and its `kid`,
+/// never key material. `kid` is `None` when the credential can no longer be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigningKeyView {
+    pub role: SigningKeyRole,
+    pub credential: CredentialId,
+    pub kid: Option<String>,
+    pub retired_at: Option<Timestamp>,
+    pub publish_until: Option<Timestamp>,
+}
+
+/// The two-phase `kid` rotation of a `jwt_signer` server (design §8.10.9 E-JWT-4): an
+/// administrator adds a next key, which is published but does not sign; promoting it makes it the
+/// current, signing key and retires the old current key, whose public half stays published for
+/// the overlap window. Reading needs read access to the server, the writes write access.
+pub trait SigningKeyFlows: Send + Sync + 'static {
+    /// The current key first, then the next key, then the retired keys newest first.
+    fn signing_keys(
+        &self,
+        actor: &Actor,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<Vec<SigningKeyView>, ServerAdminError>> + Send;
+
+    fn add_next_key(
+        &self,
+        actor: &Actor,
+        server: McpServerId,
+        credential: CredentialId,
+    ) -> impl Future<Output = Result<Vec<SigningKeyView>, ServerAdminError>> + Send;
+
+    fn promote_next_key(
+        &self,
+        actor: &Actor,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<Vec<SigningKeyView>, ServerAdminError>> + Send;
+}
+
+pub struct SigningKeyService<R, Sec, G> {
+    repo: R,
+    secrets: Sec,
+    ids: G,
+    overlap: Duration,
+}
+
+impl<R: McpServerRepo + SigningKeyRepo, Sec: ServerSecrets, G: IdGen> SigningKeyService<R, Sec, G> {
+    /// `jwks_cache` is the longest time an upstream keeps a JWK Set (`[mcp]
+    /// jwt_signer_jwks_cache`). A retired key stays published for the longest token lifetime plus
+    /// that time, so that every token it signed before the promotion still verifies at an
+    /// upstream that refreshed its JWK Set just before the promotion.
+    pub fn new(
+        repo: R,
+        secrets: Sec,
+        ids: G,
+        jwks_cache: Duration,
+    ) -> SigningKeyService<R, Sec, G> {
+        SigningKeyService {
+            repo,
+            secrets,
+            ids,
+            overlap: Duration::from_secs(u64::from(JWT_SIGNER_MAX_TTL_SECS)) + jwks_cache,
+        }
+    }
+
+    /// The `jwt_signer` server `id` the actor may write.
+    async fn writable(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+    ) -> Result<(McpServerRow, UserId), ServerAdminError> {
+        let row = visible(&self.repo, actor, id).await?;
+        check(
+            actor,
+            Action::Write(AdminResource::McpServers),
+            row.def.owner_org,
+        )?;
+        let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
+        if !matches!(row.def.auth, UpstreamAuth::JwtSigner { .. }) {
+            return Err(ServerAdminError::NotJwtSigner);
+        }
+        Ok((row, by))
+    }
+
+    /// The `kid` of `credential` as a signing key of `row`, or why it cannot sign for it.
+    async fn usable_kid(
+        &self,
+        row: &McpServerRow,
+        credential: CredentialId,
+    ) -> Result<String, ServerAdminError> {
+        let opened = match self.secrets.open_credential(row, credential).await {
+            Ok(opened) => opened,
+            Err(SecretFailure::Unavailable) => return Err(ServerAdminError::Unavailable),
+            Err(SecretFailure::NotFound | SecretFailure::Invalid) => {
+                return Err(ServerAdminError::SigningKeyUnusable("credential_id"));
+            }
+        };
+        signing_jwk(&opened)
+            .map(|(kid, _)| kid)
+            .ok_or(ServerAdminError::SigningKeyUnusable(
+                "rsa_private_key_with_kid",
+            ))
+    }
+
+    async fn kid_of(&self, row: &McpServerRow, credential: CredentialId) -> Option<String> {
+        let opened = self.secrets.open_credential(row, credential).await.ok()?;
+        signing_jwk(&opened).map(|(kid, _)| kid)
+    }
+
+    async fn views(&self, row: &McpServerRow) -> Result<Vec<SigningKeyView>, ServerAdminError> {
+        let mut views = Vec::new();
+        if let Some(credential) = row.credential_id {
+            views.push(SigningKeyView {
+                role: SigningKeyRole::Current,
+                credential,
+                kid: self.kid_of(row, credential).await,
+                retired_at: None,
+                publish_until: None,
+            });
+        }
+        for key in self.repo.signing_keys(row.id).await? {
+            views.push(SigningKeyView {
+                role: match key.state {
+                    SigningKeyState::Next => SigningKeyRole::Next,
+                    SigningKeyState::Retired => SigningKeyRole::Retired,
+                },
+                credential: key.credential,
+                kid: self.kid_of(row, key.credential).await,
+                retired_at: key.retired_at,
+                publish_until: key.publish_until,
+            });
+        }
+        Ok(views)
+    }
+}
+
+impl<R, Sec, G> SigningKeyFlows for SigningKeyService<R, Sec, G>
+where
+    R: McpServerRepo + SigningKeyRepo + 'static,
+    Sec: ServerSecrets + 'static,
+    G: IdGen + 'static,
+{
+    async fn signing_keys(
+        &self,
+        actor: &Actor,
+        server: McpServerId,
+    ) -> Result<Vec<SigningKeyView>, ServerAdminError> {
+        let row = visible(&self.repo, actor, server).await?;
+        if !matches!(row.def.auth, UpstreamAuth::JwtSigner { .. }) {
+            return Err(ServerAdminError::NotJwtSigner);
+        }
+        self.views(&row).await
+    }
+
+    async fn add_next_key(
+        &self,
+        actor: &Actor,
+        server: McpServerId,
+        credential: CredentialId,
+    ) -> Result<Vec<SigningKeyView>, ServerAdminError> {
+        let (row, by) = self.writable(actor, server).await?;
+        let kid = self.usable_kid(&row, credential).await?;
+        // A key of this server again is refused as taken (the store refuses one of another
+        // server). The upstream picks the verification key by `kid`: a key the server publishes
+        // or published under the same `kid` would make the two indistinguishable.
+        let existing = self.views(&row).await?;
+        if existing.iter().any(|view| view.credential == credential) {
+            return Err(ServerAdminError::SigningKeyTaken);
+        }
+        if existing
+            .iter()
+            .any(|view| view.kid.as_deref() == Some(&kid))
+        {
+            return Err(ServerAdminError::SigningKeyUnusable("kid_in_use"));
+        }
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        self.repo
+            .add_next_signing_key(&audit, server, credential, by)
+            .await?;
+        tracing::info!(%server, %credential, %kid, "mcp_jwt_signer_next_key_added");
+        self.views(&row).await
+    }
+
+    async fn promote_next_key(
+        &self,
+        actor: &Actor,
+        server: McpServerId,
+    ) -> Result<Vec<SigningKeyView>, ServerAdminError> {
+        let (row, by) = self.writable(actor, server).await?;
+        let next = self
+            .repo
+            .signing_keys(server)
+            .await?
+            .into_iter()
+            .find(|key| key.state == SigningKeyState::Next)
+            .ok_or(ServerAdminError::NoNextKey)?;
+        // The key is read again: a credential changed or removed since it was added must not
+        // become the signing key.
+        let kid = self.usable_kid(&row, next.credential).await?;
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        let promoted = self
+            .repo
+            .promote_signing_key(&audit, server, next.credential, by, self.overlap)
+            .await?;
+        tracing::info!(
+            %server,
+            credential = %next.credential,
+            %kid,
+            retired = ?row.credential_id,
+            overlap_secs = self.overlap.as_secs(),
+            "mcp_jwt_signer_key_promoted"
+        );
+        self.views(&promoted).await
     }
 }

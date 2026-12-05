@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE spend_events SET evidence = NULL\n          WHERE operation_id = ANY($1) AND kind = 'usage' AND price_missing AND cost = 0\n            AND evidence ->> 'settled_by' = 'price_missing_reserved'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3df83ae21136047ead4262eda2b764e55e0df76375bf7b3d22ecb42646c0a9d2"
+}

@@ -8,17 +8,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use futures_util::future::BoxFuture;
 use litellm_app::error::AppError;
 use litellm_app::inference::CredentialResolver;
-use litellm_app::providers::{CredentialStore, ProviderCredentials, TokenSources};
+use litellm_app::providers::{CallerTokens, CredentialStore, ProviderCredentials, TokenSources};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::credential::{ApiKeyPayload, AwsPayload, CredentialKind, CredentialPayload};
-use litellm_domain::ids::{CredentialId, DeploymentId, ModelGroupId, OrgId};
+use litellm_domain::ids::{CredentialId, DeploymentId, ModelGroupId, OrgId, UserId};
 use litellm_domain::router::policy::{DeploymentParams, Endpoint};
 use litellm_domain::secret_ref::SecretField;
 use litellm_ports::config::{CredentialRow, DeploymentRow};
 use litellm_ports::provider::{
-    Capabilities, CostBoundProvider, DeploymentView, FrozenRequest, Provider, ProviderId,
-    ProviderPorts, ProviderRegistry, ResolvedCredentials, TokenSource, TokenSourceError,
+    CallerCredential, Capabilities, CostBoundProvider, DeploymentView, FrozenRequest, Provider,
+    ProviderId, ProviderPorts, ProviderRegistry, ResolvedCredentials, TokenSource,
+    TokenSourceError,
 };
 use litellm_ports::secrets::{KekId, SealedRecord};
 use litellm_util::secret::SecretValue;
@@ -433,4 +434,289 @@ async fn a_request_key_is_the_only_credential_a_call_to_a_request_url_gets() {
     }
     assert_eq!(asked.load(Ordering::SeqCst), 0);
     assert_eq!(s.host_polled.load(Ordering::SeqCst), 0);
+}
+
+/// An adapter whose calls carry the caller's own token (design §7.3.5, user ruling 28 of
+/// 2026-12-04), formatting it the way the compat specs do.
+struct CallerFake {
+    kind: CallerCredential,
+    host_polled: Arc<AtomicUsize>,
+}
+
+impl Provider for CallerFake {
+    fn id(&self) -> ProviderId {
+        ProviderId("caller_fake".to_owned())
+    }
+
+    fn capabilities(&self, _: &DeploymentView<'_>) -> Capabilities {
+        litellm_test_suite::stubs::no_capabilities()
+    }
+
+    fn credentials_for(&self, key: &SecretValue) -> Option<ResolvedCredentials> {
+        Some(ResolvedCredentials::Header {
+            name: http::header::AUTHORIZATION,
+            value: SecretValue::new(format!("Bearer {}", key.expose())),
+        })
+    }
+
+    fn caller_credential(&self) -> CallerCredential {
+        self.kind
+    }
+
+    fn host_credentials<'a>(
+        &'a self,
+        _: &'a DeploymentRow,
+    ) -> Option<BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>>> {
+        Some(Box::pin(async move {
+            self.host_polled.fetch_add(1, Ordering::SeqCst);
+            Ok(ResolvedCredentials::GcpToken(SecretValue::new(
+                "host-token",
+            )))
+        }))
+    }
+}
+
+impl CostBoundProvider for CallerFake {
+    fn bound(
+        &self,
+        _: &DeploymentView<'_>,
+        _: &FrozenRequest,
+        _: &PriceVersion,
+    ) -> Result<UpperBound, Unboundable> {
+        Err(Unboundable {
+            unit: "requests",
+            reason: "missing_input",
+        })
+    }
+}
+
+/// The caller tokens of the test: each user's own token is `token-of-<user>`; what was asked is
+/// recorded.
+#[derive(Default)]
+struct OwnTokens {
+    asked: std::sync::Mutex<Vec<(CallerCredential, UserId, Option<CredentialId>)>>,
+}
+
+impl CallerTokens for OwnTokens {
+    fn token<'a>(
+        &'a self,
+        kind: CallerCredential,
+        user: UserId,
+        _d: &'a DeploymentRow,
+        row: Option<&'a CredentialRow>,
+    ) -> BoxFuture<'a, Result<SecretValue, AppError>> {
+        Box::pin(async move {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((kind, user, row.map(|row| row.id)));
+            Ok(SecretValue::new(format!("token-of-{user}")))
+        })
+    }
+}
+
+struct CallerSetup {
+    creds: ProviderCredentials,
+    tokens: Arc<OwnTokens>,
+    host_polled: Arc<AtomicUsize>,
+}
+
+fn caller_setup(kind: CallerCredential, rows: Vec<CredentialRow>, callers: bool) -> CallerSetup {
+    let host_polled = Arc::new(AtomicUsize::new(0));
+    let registry = ProviderRegistry::new([ProviderPorts {
+        chat: None,
+        messages: None,
+        responses: None,
+        completions: None,
+        embeddings: None,
+        count_tokens: None,
+        models: None,
+        families: Default::default(),
+        bound: Arc::new(CallerFake {
+            kind,
+            host_polled: Arc::clone(&host_polled),
+        }),
+    }])
+    .unwrap();
+    let tokens = Arc::new(OwnTokens::default());
+    let creds = ProviderCredentials::new(
+        Arc::new(registry),
+        Arc::new(Store {
+            rows,
+            payload: api_key,
+        }),
+        TokenSources::new(),
+    );
+    let creds = if callers {
+        creds.with_callers(Arc::clone(&tokens) as Arc<dyn CallerTokens>)
+    } else {
+        creds
+    };
+    CallerSetup {
+        creds,
+        tokens,
+        host_polled,
+    }
+}
+
+fn personal_row(owner_org: Option<OrgId>) -> CredentialRow {
+    CredentialRow {
+        allowed_provider: Some("caller_fake".to_owned()),
+        ..credential(owner_org, CredentialKind::OauthDevice)
+    }
+}
+
+#[tokio::test]
+async fn a_personal_connection_call_carries_only_the_principals_own_token() {
+    let org = OrgId::new(Ulid::new());
+    let row = personal_row(Some(org));
+    let s = caller_setup(
+        CallerCredential::PersonalConnection,
+        vec![row.clone()],
+        true,
+    );
+    let d = deployment("caller_fake", Some(org), Some(&row));
+    let me = UserId::new(Ulid::new());
+    let resolved = s.creds.resolve_for(&d, None, Some(me)).await.unwrap();
+    assert_eq!(header_value(&resolved), format!("Bearer token-of-{me}"));
+    assert_eq!(
+        *s.tokens.asked.lock().unwrap(),
+        [(CallerCredential::PersonalConnection, me, Some(row.id))]
+    );
+    assert_eq!(s.host_polled.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_caller_credential_call_without_a_user_principal_is_refused_and_asks_no_one() {
+    let row = personal_row(None);
+    let s = caller_setup(
+        CallerCredential::PersonalConnection,
+        vec![row.clone()],
+        true,
+    );
+    let d = deployment("caller_fake", None, Some(&row));
+    let refused = s.creds.resolve_for(&d, None, None).await.unwrap_err();
+    assert!(matches!(refused, AppError::InvalidRequest { .. }));
+    let refused = s.creds.resolve(&d, None).await.unwrap_err();
+    assert!(matches!(refused, AppError::InvalidRequest { .. }));
+    assert!(s.tokens.asked.lock().unwrap().is_empty());
+    assert_eq!(
+        s.host_polled.load(Ordering::SeqCst),
+        0,
+        "the host identity is never a fallback"
+    );
+}
+
+#[tokio::test]
+async fn a_client_key_never_replaces_the_callers_own_token() {
+    let row = personal_row(None);
+    let s = caller_setup(
+        CallerCredential::PersonalConnection,
+        vec![row.clone()],
+        true,
+    );
+    let d = deployment("caller_fake", None, Some(&row));
+    let client = SecretValue::new(CLIENT_KEY);
+    let refused = s
+        .creds
+        .resolve_for(&d, Some(&client), Some(UserId::new(Ulid::new())))
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, AppError::InvalidRequest { .. }));
+    assert!(!format!("{refused:?}").contains(CLIENT_KEY));
+    assert!(s.tokens.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_personal_connection_call_needs_a_personal_credential_of_the_same_provider() {
+    let me = Some(UserId::new(Ulid::new()));
+    let api_key_row = CredentialRow {
+        allowed_provider: Some("caller_fake".to_owned()),
+        ..credential(None, CredentialKind::ApiKey)
+    };
+    let other_provider = CredentialRow {
+        allowed_provider: Some("another".to_owned()),
+        ..credential(None, CredentialKind::OauthDevice)
+    };
+    let owned = CredentialRow {
+        owner_user_id: Some(UserId::new(Ulid::new())),
+        ..personal_row(None)
+    };
+    for row in [api_key_row, other_provider, owned] {
+        let s = caller_setup(
+            CallerCredential::PersonalConnection,
+            vec![row.clone()],
+            true,
+        );
+        let d = deployment("caller_fake", None, Some(&row));
+        let refused = s.creds.resolve_for(&d, None, me).await.unwrap_err();
+        assert!(matches!(refused, AppError::Internal(_)), "{refused:?}");
+        assert!(s.tokens.asked.lock().unwrap().is_empty());
+    }
+    let s = caller_setup(CallerCredential::PersonalConnection, Vec::new(), true);
+    let no_credential = deployment("caller_fake", None, None);
+    assert!(s.creds.resolve_for(&no_credential, None, me).await.is_err());
+    assert_eq!(
+        s.host_polled.load(Ordering::SeqCst),
+        0,
+        "a gateway-wide deployment without a credential does not borrow the host identity"
+    );
+}
+
+#[tokio::test]
+async fn an_org_deployment_never_reaches_another_owners_personal_credential() {
+    let org = OrgId::new(Ulid::new());
+    let gateway_wide = personal_row(None);
+    let s = caller_setup(
+        CallerCredential::PersonalConnection,
+        vec![gateway_wide.clone()],
+        true,
+    );
+    let d = deployment("caller_fake", Some(org), Some(&gateway_wide));
+    let refused = s
+        .creds
+        .resolve_for(&d, None, Some(UserId::new(Ulid::new())))
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, AppError::Internal(_)));
+    assert!(s.tokens.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn caller_credential_calls_fail_closed_without_a_caller_token_source() {
+    let row = personal_row(None);
+    let s = caller_setup(
+        CallerCredential::PersonalConnection,
+        vec![row.clone()],
+        false,
+    );
+    let d = deployment("caller_fake", None, Some(&row));
+    let refused = s
+        .creds
+        .resolve_for(&d, None, Some(UserId::new(Ulid::new())))
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, AppError::Internal(_)));
+    let s = caller_setup(CallerCredential::DelegatedOauth, Vec::new(), false);
+    let d = deployment("caller_fake", None, None);
+    assert!(
+        s.creds
+            .resolve_for(&d, None, Some(UserId::new(Ulid::new())))
+            .await
+            .is_err()
+    );
+    assert_eq!(s.host_polled.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_delegated_oauth_call_asks_for_the_principals_own_token_without_a_credential_row() {
+    let s = caller_setup(CallerCredential::DelegatedOauth, Vec::new(), true);
+    let d = deployment("caller_fake", None, None);
+    let me = UserId::new(Ulid::new());
+    let resolved = s.creds.resolve_for(&d, None, Some(me)).await.unwrap();
+    assert_eq!(header_value(&resolved), format!("Bearer token-of-{me}"));
+    assert_eq!(
+        *s.tokens.asked.lock().unwrap(),
+        [(CallerCredential::DelegatedOauth, me, None)]
+    );
 }

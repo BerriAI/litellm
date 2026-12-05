@@ -324,7 +324,7 @@ impl<B: BillingRepo, C: Clock> SandboxBilling<B, C> {
                 deployment: None,
                 provider: None,
                 captured_model: None,
-                server: None,
+                parent_resource: None,
                 contract: SettlementContract::Metered,
                 charge: ChargePolicy::Billable,
                 bound,
@@ -376,6 +376,7 @@ impl<B: BillingRepo, C: Clock> SandboxBilling<B, C> {
             evidence,
             meta: EventMeta::default(),
             free_quota: None,
+            settle_at_reservation: None,
         })
     }
 
@@ -735,7 +736,7 @@ impl<B: BillingRepo, C: Clock> SandboxBilling<B, C> {
                 deployment: None,
                 provider: None,
                 captured_model: None,
-                server: None,
+                parent_resource: None,
                 contract: SettlementContract::Metered,
                 charge: ChargePolicy::Billable,
                 bound,

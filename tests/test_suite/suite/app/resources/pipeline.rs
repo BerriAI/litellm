@@ -173,8 +173,12 @@ async fn world(case: &str) -> World {
     let group = rig
         .group(MODEL, ModelGroupKind::Exact, GroupPolicy::default())
         .await;
-    let unbound = rig.deployment(group, STUB, closed_base(), PRICED).await;
-    let bound = rig.deployment(group, STUB, closed_base(), PRICED).await;
+    let first = rig.deployment(group, STUB, closed_base(), PRICED).await;
+    let second = rig.deployment(group, STUB, closed_base(), PRICED).await;
+    // The rig's router draws 0 and serves the first deployment in snapshot (id) order, and ids
+    // made within one millisecond are not ordered by creation: the copy is withheld from the one
+    // an unreferenced call is served by.
+    let (unbound, bound) = (first.min(second), first.max(second));
     rig.publish().await;
     let kind = Arc::new(Kind::default());
     kind.fail_create_on(unbound);
