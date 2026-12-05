@@ -278,6 +278,7 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
+from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.router_utils.common_utils import resolve_model_group_alias
 from litellm.router_utils.deployment_pricing import pricing_models
 from litellm.router_utils.pattern_match_deployments import PatternMatchRouter
@@ -1614,6 +1615,10 @@ def _call_type_for_route(route: str | None, *, method: str | None = None) -> str
     operations: Final = frozenset(call_type.value.removeprefix("a") for call_type in call_types)
     return call_types[0].value if len(operations) == 1 else None
 
+
+FAILURE_ROW_ALREADY_WRITTEN_KEY: Final = "litellm_failure_row_already_written"
+FAILURE_ROW_ALREADY_WRITTEN: Final = object()
+"""An object rather than ``True`` so the client body, which ``request_data`` carries, cannot forge it."""
 
 _PROXY_ONLY_LLM_API_ERRORS: Final = (HTTPException, ProxyException, GuardrailRaisedException)
 _PROXY_ONLY_ERROR_LOGGED_FIELDS: Final = frozenset(
@@ -5112,6 +5117,32 @@ class ProxyLogging:
         record_served_output_texts(logging_obj.model_call_details, texts)
 
     @staticmethod
+    async def _log_served_stream(
+        request_data: Mapping[str, object],
+        served_chunks: Sequence[object],
+        deferred_logging: Coroutine[object, object, object],
+    ) -> None:
+        try:
+            await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+        finally:
+            _ = await deferred_logging
+
+    @staticmethod
+    def _take_deferred_stream_logging(request_data: Mapping[str, object]) -> Coroutine[object, object, object] | None:
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        if logging_obj is None:
+            return None
+        _deferred_cb: Final[Callable[..., Coroutine[object, object, object]] | None] = getattr(
+            logging_obj, "_on_deferred_stream_complete", None
+        )
+        _args: Final[tuple[object, ...] | None] = getattr(logging_obj, "_deferred_stream_complete_args", None)
+        if _deferred_cb is None or _args is None:
+            return None
+        logging_obj._on_deferred_stream_complete = None  # pyright: ignore[reportAttributeAccessIssue]  # slot parked by the stream iterators
+        logging_obj._deferred_stream_complete_args = None  # pyright: ignore[reportAttributeAccessIssue]  # slot parked by the stream iterators
+        return _deferred_cb(*_args)
+
+    @staticmethod
     def fire_deferred_stream_logging(request_data: dict) -> None:
         """
         Fire the deferred streaming logging callback after the full streaming
@@ -5121,17 +5152,9 @@ class ProxyLogging:
         scheduling via create_task (which would race with unified_guardrail's
         end-of-stream block).  This method retrieves and fires them.
         """
-        logging_obj: Final = request_data.get("litellm_logging_obj")
-        if logging_obj is None:
-            return
-        _deferred_cb: Final[Callable[..., Coroutine[object, object, object]] | None] = getattr(
-            logging_obj, "_on_deferred_stream_complete", None
-        )
-        _args: Final[tuple[object, ...] | None] = getattr(logging_obj, "_deferred_stream_complete_args", None)
-        if _deferred_cb is not None and _args is not None:
-            logging_obj._on_deferred_stream_complete = None
-            logging_obj._deferred_stream_complete_args = None
-            asyncio.create_task(_deferred_cb(*_args))
+        deferred_logging: Final = ProxyLogging._take_deferred_stream_logging(request_data)
+        if deferred_logging is not None:
+            asyncio.create_task(deferred_logging)
 
     _fire_deferred_stream_logging = fire_deferred_stream_logging
 
@@ -5146,6 +5169,27 @@ class ProxyLogging:
             return True
         await ProxyLogging._record_cut_stream_usage_for_failure(request_data, stream)
         return False
+
+    def log_finished_stream_after_chunk_hook_error(
+        self,
+        request_data: dict[str, object],  # mutable-ok: marks the request so its failure hook writes no second row
+        user_api_key_dict: UserAPIKeyAuth,
+        error: Exception,
+        served_chunks: Sequence[object],
+    ) -> None:
+        if self._is_proxy_only_llm_api_error(
+            original_exception=error, route=user_api_key_dict.request_route, team_id=user_api_key_dict.team_id
+        ):
+            return
+        deferred_logging: Final = ProxyLogging._take_deferred_stream_logging(request_data)
+        if deferred_logging is None:
+            return
+        request_data[FAILURE_ROW_ALREADY_WRITTEN_KEY] = FAILURE_ROW_ALREADY_WRITTEN  # rebind-ok: failure hook reads it
+        spawn_logging_task(
+            asyncio.get_running_loop(),
+            ProxyLogging._log_served_stream(request_data, served_chunks, deferred_logging),
+            task_name="Deferred stream success log",
+        )
 
     @staticmethod
     async def _record_cut_stream_usage_for_failure(request_data: Mapping[str, object], stream: object) -> None:

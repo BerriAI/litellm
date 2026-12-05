@@ -35,7 +35,12 @@ from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.spend_event import SpendEventDecodeError, build_spend_event, decode_spend_event
 from litellm.proxy.spend_tracking.spend_event_producer import SpendEventProducer, UnixAddress
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
-from litellm.proxy.utils import BilledFailedAttempt, ProxyUpdateSpend
+from litellm.proxy.utils import (
+    FAILURE_ROW_ALREADY_WRITTEN,
+    FAILURE_ROW_ALREADY_WRITTEN_KEY,
+    BilledFailedAttempt,
+    ProxyUpdateSpend,
+)
 from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.types.utils import CallTypes, LiteLLMBatch, ModelResponse, PromptTokensDetailsWrapper, Usage
 
@@ -3799,6 +3804,24 @@ async def test_async_post_call_failure_hook_writes_no_row_for_a_failed_authentic
     await ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, writer)).async_post_call_failure_hook(
         request_data={"metadata": dict[str, object]()},
         original_exception=refusal,
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key", request_route="/chat/completions"),
+    )
+    assert len(writer.rows) == rows_written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("marker", "rows_written"),
+    [(FAILURE_ROW_ALREADY_WRITTEN, 0), (True, 1)],
+    ids=["already-written", "client-spoofed-marker"],
+)
+async def test_async_post_call_failure_hook_writes_no_second_row_for_a_request_another_row_bills(
+    marker: object, rows_written: int
+) -> None:
+    writer: Final = _RecordingSpendWriter()
+    await ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, writer)).async_post_call_failure_hook(
+        request_data={"metadata": dict[str, object](), FAILURE_ROW_ALREADY_WRITTEN_KEY: marker},
+        original_exception=ValueError("chunk hook crashed"),
         user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key", request_route="/chat/completions"),
     )
     assert len(writer.rows) == rows_written
