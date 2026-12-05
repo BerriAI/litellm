@@ -141,6 +141,23 @@ def test_listed_lens_tool_prefix_stays_valid_after_a_short_prefix_collision_disa
         owner: Final = manager.server_owning_tool_name_prefix(f"{prefix}-list_traces")
         assert owner is not None and owner.server_id == LENS_MCP_ID
 
+        added: Final = MCPServer(server_id="later", name="later", transport="http")
+
+        def collide(server_id: str, attempt: int = 0) -> str:
+            return (
+                prefix
+                if server_id == added.server_id and attempt == 0
+                else compute_short_server_prefix(server_id, attempt)
+            )
+
+        monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.compute_short_server_prefix", collide)
+        staged: Final = {added.server_id: added}
+        manager.assign_unique_short_prefix(added, registry=staged)
+        manager.registry.update(staged)
+        previous_owner: Final = manager.server_owning_tool_name_prefix(f"{prefix}-list_traces")
+        assert previous_owner is not None and previous_owner.server_id == LENS_MCP_ID
+        assert get_server_prefix(added) != prefix
+
 
 @pytest.mark.asyncio
 async def test_lens_health_reports_reachability_without_a_caller(

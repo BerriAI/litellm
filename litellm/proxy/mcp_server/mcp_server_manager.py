@@ -6152,7 +6152,13 @@ class MCPServerManager:
             return None
 
         registry_for_collision_check: Final = registry if registry is not None else self.get_registry()
-        used: Final = {
+        lens: Final = self._lens_fallback
+        published_lens: Final = (
+            {lens.short_prefix: lens.server_id}
+            if lens and lens.short_prefix and lens.server_id != server.server_id
+            else {}
+        )
+        used: Final = published_lens | {
             other.short_prefix: other.server_id
             for other in registry_for_collision_check.values()
             if other.server_id != server.server_id and other.short_prefix
