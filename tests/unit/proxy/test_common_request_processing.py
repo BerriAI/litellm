@@ -6293,7 +6293,7 @@ class TestHandleLLMApiExceptionFramingHeaders:
 
     @pytest.mark.parametrize(
         ("raised_as_proxy_exception", "answered_authorization"),
-        [(False, None), (True, "Bearer guardrail-secret")],
+        [(False, None), (True, "<GUARDRAIL_CREDENTIAL>")],
         ids=["http-exception", "proxy-exception"],
     )
     async def test_drops_headers_http_cannot_carry_and_credentials_only_from_an_http_exception(
@@ -6303,7 +6303,7 @@ class TestHandleLLMApiExceptionFramingHeaders:
 
         raised_headers: Final = {
             "retry-after": "3",
-            "authorization": "Bearer guardrail-secret",
+            "authorization": "<GUARDRAIL_CREDENTIAL>",
             "x-busy-reason": "queue full \u2192 retry",
             "x-split": "1\r\nSet-Cookie: session=stolen",
         }
@@ -6336,13 +6336,24 @@ class TestHandleLLMApiExceptionFramingHeaders:
 
     async def test_keeps_credential_named_headers_the_hook_sets_and_drops_raised_ones(self) -> None:
         raised: Final = HTTPException(
-            status_code=429, detail="busy", headers={"retry-after": "3", "x-api-key": "guardrail-secret"}
+            status_code=429, detail="busy", headers={"retry-after": "3", "x-api-key": "<GUARDRAIL_API_KEY>"}
         )
 
-        proxy_exc: Final = await self._invoke(raised, callback_headers={"authorization": "Bearer operator-set"})
+        proxy_exc: Final = await self._invoke(raised, callback_headers={"authorization": "<OPERATOR_CREDENTIAL>"})
 
-        assert proxy_exc.headers["authorization"] == "Bearer operator-set"
+        assert proxy_exc.headers["authorization"] == "<OPERATOR_CREDENTIAL>"
         assert "x-api-key" not in proxy_exc.headers
+
+    async def test_a_hook_header_replaces_a_raised_one_spelled_in_another_case(self) -> None:
+        raised: Final = HTTPException(
+            status_code=429, detail="busy", headers={"Retry-After": "3", "X-Request-Id": "raised"}
+        )
+
+        proxy_exc: Final = await self._invoke(raised, callback_headers={"x-request-id": "set-by-hook"})
+
+        assert [value for name, value in proxy_exc.headers.items() if name.lower() == "x-request-id"] == [
+            "set-by-hook"
+        ]
 
     def test_an_http_exceptions_relayable_headers_survive_the_conversion_under_the_callers(self) -> None:
         from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
@@ -6353,8 +6364,8 @@ class TestHandleLLMApiExceptionFramingHeaders:
             headers={
                 "Retry-After": "3",
                 "Content-Length": "1",
-                "Authorization": "Bearer guardrail-secret",
-                "x-litellm-call-id": "raised",
+                "Authorization": "<GUARDRAIL_CREDENTIAL>",
+                "X-Litellm-Call-Id": "raised",
             },
         )
 
@@ -16010,12 +16021,12 @@ async def test_a_hooks_credential_named_header_reaches_the_client_when_the_call_
     response: Final = httpx.Response(status_code=503, content=b'{"message": "busy"}', request=request)
     proxy_logging_obj: Final = MagicMock()
     proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
-    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={"x-api-key": "set-by-a-hook"})
+    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={"x-api-key": "<HOOK_API_KEY>"})
 
     with pytest.raises(HTTPException) as exc_info:
         await ProxyBaseLLMRequestProcessing(data={})._handle_llm_api_exception(
             e=httpx.HTTPStatusError("busy", request=request, response=response),
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
             proxy_logging_obj=proxy_logging_obj,
         )
     answered: Final = await otlp_http_exception_handler(
@@ -16024,7 +16035,7 @@ async def test_a_hooks_credential_named_header_reaches_the_client_when_the_call_
 
     assert answered is not None
     assert answered.status_code == 503
-    assert answered.headers["x-api-key"] == "set-by-a-hook"
+    assert answered.headers["x-api-key"] == "<HOOK_API_KEY>"
 
 
 @pytest.mark.asyncio

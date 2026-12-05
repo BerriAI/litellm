@@ -12510,7 +12510,7 @@ async def test_chat_completion_pass_through_endpoint_answers_an_openai_typed_err
 _BUSY_GUARDRAIL: Final = HTTPException(
     status_code=429,
     detail="busy, retry later",
-    headers={"Retry-After": "3", "Authorization": "Bearer guardrail-secret", "x-litellm-call-id": "raised"},
+    headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>", "X-Litellm-Call-Id": "raised"},
 )
 
 
@@ -12541,12 +12541,13 @@ async def test_chat_completion_pass_through_endpoint_keeps_a_guardrails_retry_af
             fastapi_response=Response(),
             request=request,
             adapter_id="anthropic",
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
         )
 
     assert raised.value.code == "429"
     assert raised.value.headers["Retry-After"] == "3"
     assert raised.value.headers["x-litellm-call-id"] != "raised"
+    assert "raised" not in raised.value.headers.values()
     assert "Authorization" not in raised.value.headers
 
 
@@ -12565,13 +12566,14 @@ async def test_pass_through_request_keeps_a_guardrails_retry_after_under_the_pro
                 request=mock_request,
                 target="http://test.com",
                 custom_headers={},
-                user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+                user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
                 custom_body={"model": "gpt-5.4-mini"},
             )
 
     assert raised.value.code == "429"
     assert raised.value.headers["Retry-After"] == "3"
     assert raised.value.headers["x-litellm-call-id"] != "raised"
+    assert "raised" not in raised.value.headers.values()
     assert "Authorization" not in raised.value.headers
 
 

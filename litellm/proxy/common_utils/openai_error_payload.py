@@ -256,7 +256,7 @@ def route_failure_proxy_exception(
         message=message,
         type=_route_failure_error_type(exc, raised_status, answered_status),
         param=openai_error_param(exc),
-        headers={**relayable_raised_headers(exc), **(headers or {})},
+        headers=under_caller_headers(relayable_raised_headers(exc), headers or {}),
         openai_code=openai_code,
         code=answered_status,
         provider_specific_fields=relayed_provider_specific_fields(exc),
@@ -269,24 +269,30 @@ def _route_failure_error_type(exc: Exception, raised_status: int, answered_statu
     return openai_error_type(exc, answered_status)
 
 
-def openai_shaped_proxy_exception(exc: Exception, message: str, status_code: int) -> ProxyException:
+def openai_shaped_proxy_exception(
+    exc: Exception, message: str, status_code: int, caller_headers: Mapping[str, str] | None = None
+) -> ProxyException:
     answered_status: Final = answered_status_code(message, status_code)
-    return _proxy_exception(exc, message, answered_status, _catch_all_error_type(exc, answered_status))
+    return _proxy_exception(
+        exc, message, answered_status, _catch_all_error_type(exc, answered_status), caller_headers or {}
+    )
 
 
 def status_typed_proxy_exception(exc: HTTPException) -> ProxyException:
     message: Final = str(exc.detail)
     answered_status: Final = answered_status_code(message, exc.status_code)
-    return _proxy_exception(exc, message, answered_status, openai_error_type(exc, answered_status))
+    return _proxy_exception(exc, message, answered_status, openai_error_type(exc, answered_status), {})
 
 
-def _proxy_exception(exc: Exception, message: str, answered_status: int, error_type: str) -> ProxyException:
+def _proxy_exception(
+    exc: Exception, message: str, answered_status: int, error_type: str, caller_headers: Mapping[str, str]
+) -> ProxyException:
     return ProxyException(
         message=message,
         type=error_type,
         param=openai_error_param(exc),
         code=answered_status,
-        headers=relayable_raised_headers(exc),
+        headers=under_caller_headers(relayable_raised_headers(exc), caller_headers),
     )
 
 
@@ -306,6 +312,13 @@ def relayable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutab
         for name, value in sendable_headers(headers).items()
         if name.lower() not in _UNRELAYABLE_HEADER_NAMES
     }
+
+
+def under_caller_headers(
+    raised: Mapping[str, str], caller: Mapping[str, str]
+) -> dict[str, str]:  # mutable-ok: ProxyException.headers
+    caller_names: Final = frozenset(name.lower() for name in caller)
+    return {**{name: value for name, value in raised.items() if name.lower() not in caller_names}, **caller}
 
 
 def sendable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers

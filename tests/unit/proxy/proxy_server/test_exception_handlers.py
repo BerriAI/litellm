@@ -1028,7 +1028,7 @@ def _busy_proxy_exception() -> ProxyException:
         code=429,
         headers={
             "Retry-After": "3",
-            "x-api-key": "set-by-a-hook",
+            "x-api-key": "<HOOK_API_KEY>",
             "X-Busy-Reason": "queue full \u2192 retry",
             "X-Padded": " 3",
         },
@@ -1054,9 +1054,27 @@ async def test_a_proxy_exception_answers_its_status_with_only_the_headers_http_c
 
     assert response.status_code == 429
     assert response.headers["retry-after"] == "3"
-    assert response.headers["x-api-key"] == "set-by-a-hook"
+    assert response.headers["x-api-key"] == "<HOOK_API_KEY>"
     assert "x-busy-reason" not in response.headers
     assert response.headers["x-padded"] == "3"
+
+
+@pytest.mark.asyncio
+async def test_an_aws_error_answers_one_error_type_even_when_the_raised_headers_spell_it_differently() -> None:
+    raised: Final = ProxyException(
+        message="busy",
+        type="rate_limit_error",
+        param=None,
+        code=429,
+        headers={"Retry-After": "3", "X-Amzn-ErrorType": "Raised"},
+    )
+
+    response: Final = await aws_error_type_exception_handler(
+        _make_request(), AwsErrorTypeProxyException(raised, "ThrottlingException")
+    )
+
+    assert response.headers.getlist("x-amzn-errortype") == ["ThrottlingException"]
+    assert response.headers["retry-after"] == "3"
 
 
 @pytest.mark.asyncio

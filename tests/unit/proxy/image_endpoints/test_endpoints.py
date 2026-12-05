@@ -335,7 +335,7 @@ async def test_a_guardrails_retry_after_reaches_the_client_under_the_proxys_head
         raise HTTPException(
             status_code=429,
             detail="busy, retry later",
-            headers={"Retry-After": "3", "Authorization": "Bearer guardrail-secret", "x-litellm-call-id": "raised"},
+            headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>", "X-Litellm-Call-Id": "raised"},
         )
 
     async def fake_post_call_failure_hook(**_: object) -> None:

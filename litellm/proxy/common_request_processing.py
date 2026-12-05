@@ -191,6 +191,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     relayable_headers,
     relayed_provider_specific_fields,
     sendable_headers,
+    under_caller_headers,
 )
 from litellm.proxy.common_utils.proxy_rate_limit_error import (
     ATTEMPTED_FALLBACKS_HEADER,
@@ -1234,7 +1235,7 @@ def proxy_exception_from_http_exception(exc: StarletteHTTPException, headers: di
         param=openai_error_param(exc),
         code=error_status,
         provider_specific_fields=merged_fields,
-        headers={**relayable_headers(exc.headers or {}), **headers},
+        headers=under_caller_headers(relayable_headers(exc.headers or {}), headers),
     )
 
 
@@ -5795,10 +5796,10 @@ class ProxyBaseLLMRequestProcessing:
             read_timing_from_logging_obj=False,
         )
         callback_headers: Final = await self._failure_response_headers_from_hook(user_api_key_dict, proxy_logging_obj)
-        safe_headers: Final = {
-            **_relayed_failure_headers(failure),
-            **_safe_proxy_set_headers({**custom_headers, **callback_headers}),
-        }
+        safe_headers: Final = under_caller_headers(
+            _relayed_failure_headers(failure),
+            _safe_proxy_set_headers({**custom_headers, **callback_headers}),
+        )
 
         self._apply_router_cooldown_retry_after(safe_headers, failure)
 

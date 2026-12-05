@@ -2605,7 +2605,7 @@ class _BusyGuardrail(_NativeFindingGuardrail):
                 "Retry-After": "3",
                 "Content-Length": "1",
                 "Access-Control-Allow-Origin": "*",
-                "Authorization": "Bearer guardrail-secret",
+                "Authorization": "<GUARDRAIL_CREDENTIAL>",
                 "X-Busy-Reason": "queue full \u2192 retry",
             },
         )

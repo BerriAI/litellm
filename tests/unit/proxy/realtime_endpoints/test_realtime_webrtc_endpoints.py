@@ -2391,7 +2391,7 @@ def test_a_guardrails_retry_after_reaches_the_realtime_client(
     proxy_logging = MagicMock()
     proxy_logging.pre_call_hook = AsyncMock(
         side_effect=HTTPException(
-            status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "Bearer guardrail-secret"}
+            status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"}
         )
     )
     proxy_logging.post_call_failure_hook = AsyncMock()
@@ -2400,7 +2400,7 @@ def test_a_guardrails_retry_after_reaches_the_realtime_client(
     proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="test-user")
     try:
         response = TestClient(proxy_app, raise_server_exceptions=False).post(
-            route, **{"headers": {"Authorization": "Bearer sk-test-master-key"}, **request_kwargs()}
+            route, **request_kwargs()
         )
     finally:
         proxy_app.dependency_overrides.pop(user_api_key_auth, None)

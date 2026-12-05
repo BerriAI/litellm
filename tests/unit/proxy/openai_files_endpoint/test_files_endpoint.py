@@ -753,7 +753,7 @@ def test_a_guardrails_retry_after_reaches_the_caller_of_every_file_route(
         "pre_call_hook",
         AsyncMock(
             side_effect=HTTPException(
-                status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "Bearer guardrail-secret"}
+                status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"}
             )
         ),
     )
@@ -763,7 +763,7 @@ def test_a_guardrails_retry_after_reaches_the_caller_of_every_file_route(
         lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
     )
 
-    response: Final = client.request(method, route, headers={"Authorization": "Bearer test-key"})
+    response: Final = client.request(method, route)
 
     assert response.status_code == 429, response.text
     assert response.headers.get("retry-after") == "3"
@@ -782,7 +782,7 @@ def test_a_guardrails_retry_after_reaches_the_uploader(monkeypatch: pytest.Monke
         "pre_call_hook",
         AsyncMock(
             side_effect=HTTPException(
-                status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "Bearer guardrail-secret"}
+                status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"}
             )
         ),
     )
@@ -796,7 +796,6 @@ def test_a_guardrails_retry_after_reaches_the_uploader(monkeypatch: pytest.Monke
         "/v1/files",
         files={"file": ("notes.txt", b"hello", "text/plain")},
         data={"purpose": "user_data"},
-        headers={"Authorization": "Bearer test-key"},
     )
 
     assert response.status_code == 429
