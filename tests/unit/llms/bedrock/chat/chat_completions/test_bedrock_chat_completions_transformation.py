@@ -1315,22 +1315,15 @@ def test_sampling_flagged_row_refuses_temperature_at_an_effort_none_it_does_not_
     assert "reasoning_effort to 'none'" not in str(refused.value)
 
 
-def test_daybreak_name_without_a_row_ties_sampling_to_reasoning_effort_none() -> None:
-    model: Final = "us.openai.gpt-daybreak-blue-99-example"
-    dropped: Final = AmazonBedrockRuntimeChatCompletionsConfig().map_openai_params(
-        non_default_params={"temperature": 0.2, "top_p": 0.9, "max_tokens": 64},
+def test_listed_daybreak_row_drops_only_its_flagged_sampling_params_while_reasoning() -> None:
+    mapped: Final = AmazonBedrockRuntimeChatCompletionsConfig().map_openai_params(
+        non_default_params={"temperature": 0.2, "top_p": 0.9, "logprobs": True, "frequency_penalty": 0.5},
         optional_params={},
-        model=model,
+        model="us.openai.gpt-daybreak-blue-5.6-sol",
         drop_params=True,
     )
-    kept: Final = AmazonBedrockRuntimeChatCompletionsConfig().map_openai_params(
-        non_default_params={"temperature": 0.2, "reasoning_effort": "none"},
-        optional_params={},
-        model=model,
-        drop_params=False,
-    )
 
-    assert (dropped, kept.get("temperature")) == ({"max_completion_tokens": 64}, 0.2)
+    assert mapped == {"logprobs": True, "frequency_penalty": 0.5}
 
 
 def test_split_reasoning_tag_splits_leading_tag():

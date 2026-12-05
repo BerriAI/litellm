@@ -477,11 +477,14 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         row: Final = self._sampling_row(model)
         return row is not None and row["supports_sampling_params"] is False
 
-    def _allows_effort_none(self, model: str) -> bool:
+    def _allows_effort_none(self, model: str, follows_gpt_5_rule: bool) -> bool:
         row: Final = self._sampling_row(model)
-        if row is None:
-            return self._supports_reasoning_effort_none(model=self._model_map_lookup_name(model))
-        return row.get("supports_none_reasoning_effort") is True
+        declared: Final = None if row is None else row.get("supports_none_reasoning_effort")
+        if isinstance(declared, bool):
+            return declared
+        if row is not None and not follows_gpt_5_rule:
+            return False
+        return self._supports_reasoning_effort_none(model=self._model_map_lookup_name(model))
 
     @staticmethod
     def _supports_reasoning_effort_none(model: str) -> bool:
@@ -685,9 +688,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         if follows_gpt_5_rule or self._declares_no_sampling(model):
             forwarded_reasoning: Final = params.get("reasoning")
             effort: Final = forwarded_reasoning.get("effort") if isinstance(forwarded_reasoning, dict) else None
-            supports_none: Final = self._allows_effort_none(model) or (
-                follows_gpt_5_rule and self._supports_reasoning_effort_none(model=lookup_name)
-            )
+            supports_none: Final = self._allows_effort_none(model, follows_gpt_5_rule)
             effort_is_none: Final = supports_none and self._effort_resolves_to_none(lookup_name, effort)
             effort_none_hint: Final = (
                 " unless reasoning.effort resolves to 'none', either set explicitly on the request or declared as "

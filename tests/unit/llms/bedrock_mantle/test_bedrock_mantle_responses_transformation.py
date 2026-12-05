@@ -663,6 +663,30 @@ class TestBedrockMantleSamplingParams:
 
         assert mapped == kept, mapped
 
+    def test_a_gpt_name_follows_its_mantle_row_that_refuses_effort_none(
+        self, local_cost_map: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rows: Final = model_cost_table.published()
+        monkeypatch.setitem(
+            rows,
+            "bedrock_mantle/openai.gpt-5.6-sol",
+            {
+                "litellm_provider": "bedrock_mantle",
+                "mode": "responses",
+                "supports_sampling_params": False,
+                "supports_none_reasoning_effort": False,
+            },
+        )
+        monkeypatch.setitem(rows, "gpt-5.6-sol", {**rows["gpt-5.6-sol"], "supports_none_reasoning_effort": True})
+
+        mapped: Final = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"temperature": 0.2, "reasoning": {"effort": "none"}},
+            model="openai.gpt-5.6-sol",
+            drop_params=True,
+        )
+
+        assert mapped == {"reasoning": {"effort": "none"}}, mapped
+
 
 class TestBedrockMantleResponsesWebSearch:
     """Web Search on Amazon Bedrock is a server-side built-in tool that Mantle runs
