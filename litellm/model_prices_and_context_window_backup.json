@@ -85826,7 +85826,7 @@
         "cache_read_input_token_cost": 2e-08,
         "input_cost_per_token": 1.6e-07,
         "litellm_provider": "oathbreaker",
-        "max_input_tokens": 32768,
+        "max_input_tokens": 65536,
         "max_output_tokens": 24576,
         "mode": "chat",
         "output_cost_per_token": 4.8e-07,
