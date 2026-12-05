@@ -14965,7 +14965,7 @@ async def count_request_tokens(
         {} if llm_router is None else _router_default_litellm_params(llm_router)
     )
     count_drops: Final = _count_drops_params(deployment, {**router_defaults, **request_litellm_params})
-    request_messages: Final = _counted_request_messages(
+    request_messages: Final = await asyncify(_counted_request_messages)(
         messages, messages_format, count_drops, deployment_view, request.model
     )
     request_system: Final = _counted_request_system(system, messages_format, count_drops)
