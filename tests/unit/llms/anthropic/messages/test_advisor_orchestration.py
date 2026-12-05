@@ -1360,8 +1360,9 @@ def _sent_roles(calls: respx.models.CallList) -> list[list[str]]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("through_router", [False, True], ids=["sdk", "router"])
+@pytest.mark.parametrize("drop_params", [True, "true"], ids=["bool", "string"])
 async def test_advisor_drops_a_made_up_role_on_every_call_under_the_request_drop_params(
-    monkeypatch: pytest.MonkeyPatch, through_router: bool
+    monkeypatch: pytest.MonkeyPatch, through_router: bool, drop_params: object
 ) -> None:
     import litellm.proxy.proxy_server as proxy_server
     from litellm.llms.anthropic.pass_through.messages.interceptors import advisor
@@ -1399,13 +1400,41 @@ async def test_advisor_drops_a_made_up_role_on_every_call_under_the_request_drop
             stream=False,
             max_tokens=512,
             custom_llm_provider="fireworks_ai",
-            drop_params=True,
+            drop_params=drop_params,
         )
         sent_roles: Final = _sent_roles(provider.calls)
 
     assert result["content"][0]["text"] == "Final answer."
     assert len(sent_roles) == 3
     assert all(roles and "developer" not in roles for roles in sent_roles), sent_roles
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", [False, None], ids=["false", "unset"])
+async def test_advisor_rejects_a_made_up_role_before_any_provider_call_when_drop_params_is_off(
+    monkeypatch: pytest.MonkeyPatch, drop_params: object
+) -> None:
+    from litellm.llms.anthropic.pass_through.messages.interceptors import advisor
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fireworks-key")
+    model: Final = "fireworks_ai/accounts/fireworks/models/kimi-k3"
+    with respx.mock(assert_all_called=False) as upstream:
+        provider: Final = upstream.route().mock(
+            return_value=_chat_completion({"role": "assistant", "content": "Final answer."}, "stop")
+        )
+        with pytest.raises(litellm.MissingMessageRoleError):
+            await advisor.AdvisorOrchestrationHandler().handle(
+                model=model,
+                messages=[{"role": "developer", "content": "Be terse."}, *MESSAGES],
+                tools=[{**ADVISOR_TOOL, "model": model}],
+                stream=False,
+                max_tokens=512,
+                custom_llm_provider="fireworks_ai",
+                drop_params=drop_params,
+            )
+
+    assert provider.call_count == 0
 
 
 @pytest.mark.asyncio
@@ -1420,9 +1449,7 @@ async def test_advisor_sub_call_keeps_its_deployment_drop_params_when_the_reques
     monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fireworks-key")
     advisor_model: Final = "fireworks_ai/accounts/fireworks/models/kimi-k3"
     router: Final = Router(
-        model_list=[
-            {"model_name": advisor_model, "litellm_params": {"model": advisor_model, "drop_params": True}}
-        ],
+        model_list=[{"model_name": advisor_model, "litellm_params": {"model": advisor_model, "drop_params": True}}],
         num_retries=0,
     )
     real_call: Final = advisor._call_messages_handler
