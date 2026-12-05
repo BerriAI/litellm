@@ -267,13 +267,18 @@ def converse_redacted_reasoning_signers(data: str) -> frozenset[str]:
     return frozenset() if token is None else _signers(token)
 
 
+def is_converse_reasoning_signature(signature: str) -> bool:
+    """Whether a `reasoningText.signature` is the `rsn_`-signed kind a non-Claude model returned on Converse."""
+    return signature.startswith(_SIGNED_REASONING_TAG)
+
+
 def converse_reasoning_signature_signers(signature: str) -> frozenset[str] | None:
     """Who signed a `reasoningText.signature` a non-Claude model returned on Converse, or None for any other signature.
 
     Grok 4.6 signs its reasoning text with `rsn_` and the same JWS its `redactedContent` carries, unwrapped
     (us-east-1, 2026-12-04). Claude's signatures never start with `rsn_`.
     """
-    if not signature.startswith(_SIGNED_REASONING_TAG):
+    if not is_converse_reasoning_signature(signature):
         return None
     return _signers(signature.removeprefix(_SIGNED_REASONING_TAG))
 
@@ -284,7 +289,8 @@ def _signers(token: str) -> frozenset[str]:
         claims: Final = _SignerCertificateClaims.model_validate_json(_jws_segment(header.certificate, 1))
     except (ValueError, IndexError):
         verbose_logger.warning(
-            "Bedrock Converse returned signed reasoning whose signer could not be read, so it is not replayed"
+            "Dropped Bedrock Converse signed reasoning whose signer could not be read. A signature cut short, like one"
+            " stored past MAX_STRING_LENGTH_PROMPT_IN_DB, reads this way"
         )
         return frozenset()
     return frozenset(claims.providers)

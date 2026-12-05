@@ -1946,6 +1946,10 @@ _CLAUDE_REDACTED_CONTENT: Final = base64.b64encode(
         ("us.amazon.nova-pro-v1:0", {}, _ERGO_REDACTED_CONTENT, False),
         ("us.amazon.nova-pro-v1:0", {"base_model": "openai.gpt-6-luna"}, _GPT_REDACTED_CONTENT, False),
         (_APPLICATION_PROFILE_ARN, {}, _GPT_REDACTED_CONTENT, False),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "xai.grok-4.6"}, _GROK_REDACTED_CONTENT, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "amazon.ergo-1.0"}, _ERGO_REDACTED_CONTENT, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "bedrock/openai.gpt-5.5"}, _GPT_REDACTED_CONTENT, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "xai.grok-4.6"}, _GPT_REDACTED_CONTENT, False),
     ],
 )
 async def test_transform_request_replays_signed_redacted_reasoning_exactly_as_converse_returned_it(
@@ -2015,23 +2019,28 @@ async def test_transform_request_drops_redacted_reasoning_another_model_family_r
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
-    "model, signature, replays_reasoning",
+    "model, litellm_params, signature, replays_reasoning",
     [
-        ("us.xai.grok-4.6", _GROK_REASONING_SIGNATURE, True),
-        ("converse/global.xai.grok-4.7", _GROK_REASONING_SIGNATURE, True),
-        (_APPLICATION_PROFILE_ARN, _GROK_REASONING_SIGNATURE, False),
-        ("us.openai.gpt-6-luna", _GROK_REASONING_SIGNATURE, False),
-        ("us.amazon.ergo-1.0", _GROK_REASONING_SIGNATURE, False),
-        ("us.anthropic.claude-sonnet-4-6", _GROK_REASONING_SIGNATURE, False),
-        ("us.amazon.nova-pro-v1:0", _GROK_REASONING_SIGNATURE, False),
-        ("us.xai.grok-4.6", _GPT_REASONING_SIGNATURE, False),
-        ("us.openai.gpt-6-luna", _GPT_REASONING_SIGNATURE, True),
-        ("us.xai.grok-4.6", _CLAUDE_REASONING_SIGNATURE, False),
-        ("us.anthropic.claude-sonnet-4-6", _CLAUDE_REASONING_SIGNATURE, True),
+        ("us.xai.grok-4.6", {}, _GROK_REASONING_SIGNATURE, True),
+        ("converse/global.xai.grok-4.7", {}, _GROK_REASONING_SIGNATURE, True),
+        (_APPLICATION_PROFILE_ARN, {}, _GROK_REASONING_SIGNATURE, True),
+        (_APPLICATION_PROFILE_ARN, {}, _CLAUDE_REASONING_SIGNATURE, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "xai.grok-4.7"}, _GROK_REASONING_SIGNATURE, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "bedrock/xai.grok-4.6"}, _GPT_REASONING_SIGNATURE, False),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "us.anthropic.claude-sonnet-4-6"}, _GROK_REASONING_SIGNATURE, False),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "us.amazon.nova-pro-v1:0"}, _GROK_REASONING_SIGNATURE, False),
+        ("us.openai.gpt-6-luna", {}, _GROK_REASONING_SIGNATURE, False),
+        ("us.amazon.ergo-1.0", {}, _GROK_REASONING_SIGNATURE, False),
+        ("us.anthropic.claude-sonnet-4-6", {}, _GROK_REASONING_SIGNATURE, False),
+        ("us.amazon.nova-pro-v1:0", {}, _GROK_REASONING_SIGNATURE, False),
+        ("us.xai.grok-4.6", {}, _GPT_REASONING_SIGNATURE, False),
+        ("us.openai.gpt-6-luna", {}, _GPT_REASONING_SIGNATURE, True),
+        ("us.xai.grok-4.6", {}, _CLAUDE_REASONING_SIGNATURE, False),
+        ("us.anthropic.claude-sonnet-4-6", {}, _CLAUDE_REASONING_SIGNATURE, True),
     ],
 )
 async def test_transform_request_replays_signed_reasoning_text_only_to_the_family_that_signed_it(
-    use_async: bool, model: str, signature: str, replays_reasoning: bool
+    use_async: bool, model: str, litellm_params: dict[str, str], signature: str, replays_reasoning: bool
 ):
     """Grok on Converse takes back its own signed reasoningText and loses that reasoning without the signature, while
     GPT, Ergo and Claude 400 on Grok's (us-east-1, 2026-12-04)."""
@@ -2044,7 +2053,7 @@ async def test_transform_request_replays_signed_reasoning_text_only_to_the_famil
         {"role": "assistant", "content": "hello", "thinking_blocks": returned_blocks},
         {"role": "user", "content": "again"},
     ]
-    kwargs: Final = dict(model=model, messages=messages, optional_params={}, litellm_params={})
+    kwargs: Final = dict(model=model, messages=messages, optional_params={}, litellm_params=dict(litellm_params))
 
     request: Final = (
         await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)

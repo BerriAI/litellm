@@ -94,6 +94,7 @@ from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unr
 from .reasoning_utils import (
     converse_reasoning_signature_signers,
     converse_redacted_reasoning_signers,
+    is_converse_reasoning_signature,
     is_converse_signed_redacted_reasoning,
 )
 
@@ -6195,13 +6196,14 @@ class BedrockConverseMessagesProcessor:
     def _replays_signature(
         signature: str, *, reasoning_target: BedrockConverseReasoningTarget, drop_signed: bool
     ) -> bool:
-        match converse_reasoning_signature_signers(signature), reasoning_target:
-            case None, _:
-                return not drop_signed
-            case signers, BedrockConverseReasoningSigner(name=signer):
-                return signer in signers
+        match reasoning_target:
+            case BedrockConverseReasoningSigner(name=signer):
+                signers: Final = converse_reasoning_signature_signers(signature)
+                return not drop_signed if signers is None else signer in signers
+            case "claude":
+                return not is_converse_reasoning_signature(signature)
             case _:
-                return False
+                return not drop_signed
 
     @staticmethod
     def _to_reasoning_content_block(
