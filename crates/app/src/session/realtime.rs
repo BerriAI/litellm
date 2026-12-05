@@ -24,10 +24,10 @@ use crate::router::group_deployments;
 /// Providers whose realtime upstream takes `turn_detection.create_response = false`.
 const MANUAL_RESPONSE_PROVIDERS: [&str; 2] = ["openai", "azure"];
 
-/// Providers whose realtime sessions only transcribe (Soniox `stt-rt-*`): the session shape is
-/// the provider's, so no client query parameter can make one a conversation (user ruling
-/// 2026-12-04).
-const TRANSCRIPTION_ONLY_PROVIDERS: [&str; 1] = ["soniox"];
+/// Providers whose realtime sessions only transcribe (Soniox `stt-rt-*`, Meta Muse Voice on
+/// `meta_llama`): the session shape is the provider's, so no client query parameter can make one a
+/// conversation (user ruling 2026-12-04).
+const TRANSCRIPTION_ONLY_PROVIDERS: [&str; 2] = ["soniox", "meta_llama"];
 
 /// The deployment's provider declares its realtime sessions transcription-only.
 fn transcription_provider(d: &DeploymentRow) -> bool {
