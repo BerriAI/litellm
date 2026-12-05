@@ -21,7 +21,7 @@ use litellm_domain::controls::{
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::guardrails::mounts::RequestGuardrails;
-use litellm_domain::ids::{DeploymentId, EndUserRef, ModelGroupId, RequestId, ResponseId};
+use litellm_domain::ids::{AgentId, DeploymentId, EndUserRef, ModelGroupId, RequestId, ResponseId};
 use litellm_domain::money::Money;
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::ResourceRef;
@@ -374,7 +374,18 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// upstream call starts abandons it; once dispatched, the call is carried to its settlement
     /// whatever the client does (§8.4: the upstream bills the full generation).
     pub async fn run(&self, inbound: Inbound) -> Result<CallResponse<E>, AppError> {
-        self.run_source(inbound, None).await
+        self.run_source(inbound, None, None).await
+    }
+
+    /// [`CallPipeline::run`] for the model call of the stored agent definition `agent`
+    /// (§8.23.7.1): the caller authenticates as for any call and pays for it, and its usage events
+    /// name `agent` as the target of their agent attribution.
+    pub async fn run_for_agent(
+        &self,
+        inbound: Inbound,
+        agent: AgentId,
+    ) -> Result<CallResponse<E>, AppError> {
+        self.run_source(inbound, None, Some(agent)).await
     }
 
     /// [`CallPipeline::run`] for a request the edge already holds as a typed value (a multipart
@@ -384,18 +395,19 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         inbound: Inbound,
         request: E::Req,
     ) -> Result<CallResponse<E>, AppError> {
-        self.run_source(inbound, Some(request)).await
+        self.run_source(inbound, Some(request), None).await
     }
 
     async fn run_source(
         &self,
         inbound: Inbound,
         staged: Option<E::Req>,
+        agent_target: Option<AgentId>,
     ) -> Result<CallResponse<E>, AppError> {
         let started = Instant::now();
         let span = tracing::info_span!("request", request_id = %inbound.request_id);
         let mut seen = Observed::default();
-        let result = Box::pin(self.execute(inbound, staged, started, &mut seen))
+        let result = Box::pin(self.execute(inbound, staged, agent_target, started, &mut seen))
             .instrument(span)
             .await;
         self.record(&seen, &result, started, false);
@@ -457,14 +469,18 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         &self,
         inbound: Inbound,
         staged: Option<E::Req>,
+        agent_target: Option<AgentId>,
         started: Instant,
         seen: &mut Observed,
     ) -> Result<CallResponse<E>, AppError> {
         let svc = &*self.svc;
-        let principal = svc
+        let mut principal = svc
             .auth
             .authenticate_inference(inbound.creds.as_ref(), &inbound.ctx)
             .await?;
+        if let Some(agent) = agent_target {
+            Arc::make_mut(&mut principal).agent_target = Some(agent);
+        }
         Box::pin(self.execute_as(principal, inbound, staged, started, seen, None)).await
     }
 
@@ -2350,7 +2366,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             timeline: None,
             error: None,
             payload: None,
-            agent: None,
+            agent: f.principal.agent_attribution(),
         }
     }
 }

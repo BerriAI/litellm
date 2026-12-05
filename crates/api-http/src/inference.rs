@@ -151,7 +151,13 @@ impl<A: ApiAuthentication + 'static> AgentModelCalls for PipelineAgentModels<A> 
                     ToolLoopReply::Stream(_) => Err(streamed()),
                 };
             }
-            let response = CallPipeline::<ChatEndpoint, A>::new(svc).run(inbound).await?;
+            let pipeline = CallPipeline::<ChatEndpoint, A>::new(svc);
+            // The pipeline authenticates the caller again; the definition the call runs for goes
+            // with it, so its usage events name the definition as their agent target.
+            let response = match principal.agent_target {
+                Some(agent) => pipeline.run_for_agent(inbound, agent).await?,
+                None => pipeline.run(inbound).await?,
+            };
             match response.body {
                 ResponseBody::Complete(answer) => serde_json::to_value(answer)
                     .map_err(|_| AppError::Internal("response encoding")),

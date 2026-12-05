@@ -1844,7 +1844,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             }),
             error: None,
             payload: None,
-            agent: None,
+            agent: f.principal.agent_attribution(),
         }
     }
 

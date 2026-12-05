@@ -38,6 +38,7 @@ use litellm_domain::platform::agent::record::{
 use litellm_domain::resource::TargetRef;
 use litellm_domain::usage::UsageSource;
 use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
+use litellm_domain::usage::event::AgentAttribution;
 use litellm_infra_a2a::{A2aLimits, HttpA2aClient};
 use litellm_infra_http::{HttpClients, HttpConfig};
 use litellm_infra_postgres::ids::to_uuid;
@@ -2053,6 +2054,54 @@ async fn definition_tool_waiting_for_approval_never_runs_and_hands_the_call_to_t
             mcp.calls.lock().unwrap_or_else(PoisonError::into_inner).is_empty(),
             "the gateway never ran a tool that waits for approval"
         );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn definition_call_spend_event_names_the_definition_and_the_callers_key_pays() {
+    bounded(async {
+        let mut w = definition_world("agent_definition_attribution").await;
+        let agent = w.served_definition("attributed").await;
+        let body =
+            json!({"model": "a2a/attributed", "messages": [{"role": "user", "content": "hi"}]});
+        w.definition_chat(body, Some(w.caller_call())).await.unwrap();
+        let settled = w.settled_count(1).await;
+        assert_eq!(settled.len(), 1, "one settlement, the caller's model call");
+        assert_eq!(
+            settled[0].meta.agent,
+            Some(AgentAttribution {
+                actor: None,
+                target: Some(agent),
+            }),
+            "the definition is the target; the caller's key acts as no agent"
+        );
+        let mut rows = Vec::new();
+        for _ in 0..250 {
+            rows = sqlx::query!(
+                "SELECT key_id, resource_kind, agent_actor_id, agent_target_id, agent_billing_id
+                   FROM spend_events WHERE agent_target_id = $1",
+                to_uuid(agent.ulid())
+            )
+            .fetch_all(w.env.rig.pg())
+            .await
+            .unwrap();
+            if !rows.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(rows.len(), 1, "the call's one spend event names the definition");
+        let row = &rows[0];
+        assert_eq!(
+            row.key_id,
+            Some(to_uuid(w.env.rig.stack.key.key.ulid())),
+            "the caller's key pays"
+        );
+        assert_eq!(row.agent_billing_id, Some(to_uuid(agent.ulid())));
+        assert_eq!(row.agent_actor_id, None);
+        assert_ne!(row.resource_kind, "agent", "no agent price is booked");
         w.close().await;
     })
     .await;
