@@ -16,6 +16,7 @@ from litellm.utils import (
     validate_openai_optional_params,
 )
 from litellm.exceptions import UnsupportedParamsError
+from litellm.types.utils import LlmProviders
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.prompt_templates.factory import map_system_message_pt
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
@@ -2568,3 +2569,19 @@ def test_dropped_param_warnings_never_repeat_once_the_dedup_set_is_full(caplog: 
     assert len(_dropped_param_warnings(caplog)) == litellm.utils._MAX_DROPPED_PARAM_WARNINGS
     assert sum("further ones are suppressed" in record.getMessage() for record in caplog.records) == 1
     litellm.utils._warned_dropped_params.clear()
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["dashscope", LlmProviders.DASHSCOPE])
+def test_get_optional_params_maps_params_with_the_config_of_a_listed_provider(custom_llm_provider: str) -> None:
+    optional_params: Final = get_optional_params(
+        model="qwen-plus", custom_llm_provider=custom_llm_provider, max_completion_tokens=10
+    )
+
+    assert optional_params["max_completion_tokens"] == 10
+    assert "max_tokens" not in optional_params
+
+
+def test_get_optional_params_maps_params_for_a_provider_outside_the_provider_enum() -> None:
+    optional_params: Final = get_optional_params(model="some-model", custom_llm_provider="veniceai", temperature=0.3)
+
+    assert optional_params["temperature"] == 0.3
