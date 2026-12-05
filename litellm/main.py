@@ -134,6 +134,7 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, with_attribution_headers
+from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import (
     BedrockModelInfo,
     NativeOutputFallback,
@@ -4425,7 +4426,8 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
                 api_key=api_key,
             )
 
-        response = call_with_native_output_fallback(
+        converse_call: Final = partial(
+            call_with_native_output_fallback,
             converse_attempt,
             (
                 partial(_converse_native_output_fallback, ctx, converse_params, dict(litellm_params))
@@ -4434,24 +4436,33 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
             ),
             converse_model,
         )
+        response = call_with_unresolved_arn_thinking_hint(
+            converse_model, litellm_params.get("base_model"), converse_call
+        )
     elif bedrock_route == "converse_like":
-        model = model.replace("converse_like/", "")
-        response = base_llm_http_handler.completion(
-            model=model,
-            stream=stream,
-            messages=messages,
-            acompletion=acompletion,
-            api_base=api_base,
-            model_response=model_response,
-            optional_params=optional_params,
-            litellm_params=litellm_params,
-            custom_llm_provider="bedrock",
-            timeout=timeout,
-            headers=headers,
-            encoding=_get_encoding(),
-            api_key=api_key,
-            logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
-            client=client,
+        converse_like_model: Final = model.replace("converse_like/", "")
+
+        def converse_like_attempt() -> NativeOutputAttemptResult:
+            return base_llm_http_handler.completion(
+                model=converse_like_model,
+                stream=stream,
+                messages=messages,
+                acompletion=acompletion,
+                api_base=api_base,
+                model_response=model_response,
+                optional_params=optional_params,
+                litellm_params=litellm_params,
+                custom_llm_provider="bedrock",
+                timeout=timeout,
+                headers=headers,
+                encoding=_get_encoding(),
+                api_key=api_key,
+                logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
+                client=client,
+            )
+
+        response = call_with_unresolved_arn_thinking_hint(
+            converse_like_model, litellm_params.get("base_model"), converse_like_attempt
         )
     else:
         headers_before_first_attempt: Final = dict(headers)
@@ -6133,6 +6144,7 @@ def completion(
                     *OPENAI_WIF_KWARGS_KEYS,
                     *OAUTH_TOKEN_EXCHANGE_KWARGS_KEYS,
                     "github_copilot_auth_type",
+                    "github_copilot_host",
                     "github_copilot_user_session",
                     PROVIDER_AFFINITY_HEADER_KWARG_KEY,
                     "fireworks_forward_user_id",

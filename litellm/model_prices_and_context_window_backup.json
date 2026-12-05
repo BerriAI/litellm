@@ -63425,6 +63425,264 @@
         ],
         "supports_audio_input": true
     },
+    "zoom_ai/add-on/diarization": {
+        "input_cost_per_second": 1.333e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0008/60 seconds = $0.00001333 per second",
+            "note": "Diarization add-on, billed on top of the Scribe model's own rate",
+            "original_pricing_per_minute": 0.0008
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/add-on/language_detection": {
+        "input_cost_per_second": 1.333e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0008/60 seconds = $0.00001333 per second",
+            "note": "Language Detection add-on, billed on top of the Scribe model's own rate",
+            "original_pricing_per_minute": 0.0008
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/add-on/text_polishing": {
+        "input_cost_per_second": 2.833e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0017/60 seconds = $0.00002833 per second",
+            "note": "Text Polishing add-on, billed on top of the Scribe model's own rate",
+            "original_pricing_per_minute": 0.0017
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/auto": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "note": "zoom.ai/pricing has no auto rate. Used only when the model Scribe picked has no row of its own, at the Fast rate since Scribe's automatic selection picks a standard model and the multilingual and whisper models have rows",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/whisper": {
+        "input_cost_per_second": 9.667e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0058/60 seconds = $0.00009667 per second",
+            "note": "zoom.ai/pricing has no Whisper line, so this assumes the Multilingual tier Whisper's languages fall under. Scribe does not auto-detect for Whisper, so pass language",
+            "original_pricing_per_minute": 0.0058,
+            "pricing_tier": "Scribe API Pro High-Accuracy / Multilingual Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-ar": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-de": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-en": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-en-pro": {
+        "input_cost_per_second": 9.667e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0058/60 seconds = $0.00009667 per second",
+            "original_pricing_per_minute": 0.0058,
+            "pricing_tier": "Scribe API Pro High-Accuracy / Multilingual Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-es": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-fr": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-it": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-ja": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-ko": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-multilingual": {
+        "input_cost_per_second": 9.667e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0058/60 seconds = $0.00009667 per second",
+            "original_pricing_per_minute": 0.0058,
+            "pricing_tier": "Scribe API Pro High-Accuracy / Multilingual Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ],
+        "supports_continuous_language_detection": true
+    },
+    "zoom_ai/zoom-scribe-pt": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-zh": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
     "tensormesh/Qwen/Qwen3.5-397B-A17B-FP8": {
         "litellm_provider": "tensormesh",
         "mode": "chat",
@@ -65031,6 +65289,15 @@
                 "description": "Claude at major 5 or higher, in any id shape that contains claude-<family>-<major>. Anthropic's thinking docs list every Claude 5+ model as thinking by default (on or always on) when the request sends no thinking param, and every 4.x as off. Two-digit majors are deliberately not matched so ids like claude-opus-41 (4.1) are not read as major 41.",
                 "model_info": {
                     "thinking_on_by_default": true
+                }
+            },
+            {
+                "name": "claude-xhigh-effort",
+                "pattern": "claude-[a-z]+-[5-9](?!\\d)",
+                "description": "Claude at major 5 or higher, in any id shape that contains claude-<family>-<major>, with the same version boundary as claude-thinking-on-by-default. Every mapped Claude 5+ row that declares supports_xhigh_reasoning_effort sets it true on every host that lists it, so an unmapped 5+ id accepts reasoning_effort xhigh and forwards output_config.effort=xhigh instead of being rejected before the request is sent. Claude 4.x is deliberately not matched, since 4.6 rows carry no xhigh and only some 4.7 and 4.8 rows do. Two-digit majors are deliberately not matched so ids like claude-opus-41 (4.1) are not read as major 41. It has no fill_missing_for_providers, so a mapped row keeps its own answer. supports_max_reasoning_effort and supports_speed stay off this rule because mapped 5+ rows do not all set them true. supports_none_reasoning_effort is false because an unmapped id cannot show whether its thinking can be turned off, and Opus and Sonnet 5.5 refuse thinking.type.disabled, so /model_group/info leaves none out of their effort levels.",
+                "model_info": {
+                    "supports_xhigh_reasoning_effort": true,
+                    "supports_none_reasoning_effort": false
                 }
             },
             {
@@ -69091,6 +69358,39 @@
         "metadata": {
             "calculation": "$0.05/hour = $0.000013889 per second",
             "note": "Keyterm prompting add-on for Scribe v2 Realtime, billed on top of the base rate",
+            "original_pricing_per_hour": 0.05
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://elevenlabs.io/pricing/api"
+    },
+    "elevenlabs/scribe_v3_live": {
+        "input_cost_per_second": 6.1111e-05,
+        "litellm_provider": "elevenlabs",
+        "metadata": {
+            "calculation": "$0.22/hour = $0.003667/minute = $0.000061111 per second",
+            "original_pricing_per_hour": 0.22
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://elevenlabs.io/pricing/api",
+        "supported_endpoints": [
+            "/v1/realtime"
+        ],
+        "supported_modalities": [
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true
+    },
+    "elevenlabs/scribe_v3_live/keyterms": {
+        "input_cost_per_second": 1.3889e-05,
+        "litellm_provider": "elevenlabs",
+        "metadata": {
+            "calculation": "$0.05/hour = $0.000013889 per second",
+            "note": "Keyterm prompting add-on for Scribe v3 Live, billed on top of the base rate",
             "original_pricing_per_hour": 0.05
         },
         "mode": "audio_transcription",

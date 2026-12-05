@@ -15,12 +15,15 @@ from litellm._logging import verbose_proxy_logger
 import json
 import logging
 import litellm
+from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
 from litellm.proxy.auth.user_api_key_auth import (
     user_api_key_auth,
     UserAPIKeyAuth,
+    get_api_key,
     get_api_key_from_custom_header,
 )
 from fastapi import WebSocket, HTTPException, status
+from fastapi import Request as FastAPIRequest
 
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles
 from tests._master_key import MASTER_KEY
@@ -885,6 +888,64 @@ async def test_user_api_key_auth_websocket():
         assert mock_user_api_key_auth.call_args.kwargs["api_key"] == "Bearer some_api_key"
 
 
+def _websocket_with_authorization(sent: list[Message], authorization: str) -> WebSocket:
+    async def receive() -> Message:
+        return {"type": "websocket.connect"}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    return WebSocket(
+        {
+            "type": "websocket",
+            "path": "/v1/responses",
+            "query_string": b"model=gpt-5.4",
+            "headers": [(b"authorization", authorization.encode())],
+        },
+        receive,
+        send,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authorization", ["bearer {key}", "BEARER {key}", "bEaReR {key}", "bearer  {key} "])
+async def test_user_api_key_auth_websocket_accepts_a_non_canonical_case_of_the_bearer_scheme(
+    authorization: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
+
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {})
+    sent: Final[list[Message]] = []
+
+    authorized: Final = await user_api_key_auth_websocket(
+        _websocket_with_authorization(sent, authorization.format(key=MASTER_KEY))
+    )
+
+    assert authorized.user_role == LitellmUserRoles.PROXY_ADMIN
+    assert authorized.api_key == LITELLM_PROXY_MASTER_KEY_ALIAS
+    assert sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authorization", ["Basic {key}", "Bearer{key}", "bearer", "NotBearer {key}", "Token {key}"])
+async def test_user_api_key_auth_websocket_rejects_a_non_bearer_authorization_header(
+    authorization: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
+
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {})
+    sent: Final[list[Message]] = []
+
+    with pytest.raises(HTTPException) as rejection:
+        await user_api_key_auth_websocket(_websocket_with_authorization(sent, authorization.format(key=MASTER_KEY)))
+
+    assert rejection.value.status_code == 403
+    assert rejection.value.detail == "Invalid Authorization header format"
+    assert sent == [{"type": "websocket.close", "code": status.WS_1008_POLICY_VIOLATION, "reason": ""}]
+
+
 @pytest.mark.asyncio
 async def test_user_api_key_auth_websocket_carries_asgi_path():
     """
@@ -1273,6 +1334,36 @@ async def test_auth_custom_key_header_precedence_and_fallback(
 
     assert valid_token.user_role == LitellmUserRoles.PROXY_ADMIN
     assert valid_token.api_key == LITELLM_PROXY_MASTER_KEY_ALIAS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("master_key", "presented"),
+    [
+        pytest.param(f"BEARER {MASTER_KEY}", f"BEARER {MASTER_KEY}", id="raw_uppercase_master_key"),
+        pytest.param(f"bEaReR {MASTER_KEY}", f"bEaReR {MASTER_KEY}", id="raw_mixed_case_master_key"),
+        pytest.param(MASTER_KEY, f"BEARER {MASTER_KEY}", id="uppercase_scheme_then_master_key"),
+    ],
+)
+async def test_litellm_key_header_authenticates_a_raw_master_key_that_starts_with_a_bearer_scheme(
+    master_key: str, presented: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", master_key)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {})
+    request: Final = FastAPIRequest(
+        scope={
+            "type": "http",
+            "method": "GET",
+            "path": "/v1/models",
+            "headers": [(b"x-litellm-api-key", presented.encode())],
+        },
+        receive=AsyncMock(return_value={"type": "http.request", "body": b"", "more_body": False}),
+    )
+
+    authorized: Final = await user_api_key_auth(request=request, api_key="", custom_litellm_key_header=presented)
+
+    assert authorized.user_role == LitellmUserRoles.PROXY_ADMIN
+    assert authorized.api_key == LITELLM_PROXY_MASTER_KEY_ALIAS
 
 
 @pytest.mark.asyncio
@@ -1949,22 +2040,7 @@ def test_mapped_key_jwt_falls_through_to_the_shared_user_budget_attach():
 
 
 def _rejected_websocket(sent: list[Message], bearer: str) -> WebSocket:
-    async def receive() -> Message:
-        return {"type": "websocket.connect"}
-
-    async def send(message: Message) -> None:
-        sent.append(message)
-
-    return WebSocket(
-        {
-            "type": "websocket",
-            "path": "/v1/responses",
-            "query_string": b"model=gpt-5.4",
-            "headers": [(b"authorization", f"Bearer {bearer}".encode())],
-        },
-        receive,
-        send,
-    )
+    return _websocket_with_authorization(sent, f"Bearer {bearer}")
 
 
 def _serve_virtual_key(monkeypatch: pytest.MonkeyPatch, user_key: str, token: UserAPIKeyAuth) -> None:
@@ -2258,6 +2334,49 @@ async def test_jwt_authentication_failure_is_marked_while_authorization_failure_
     with pytest.raises(HTTPException) as raised_custom:
         await JWTAuthManager.authenticate_jwt(api_key=_SAMPLE_JWT, jwt_handler=rejected_custom_handler)
     assert is_authentication_failure(raised_custom.value)
+
+
+@pytest.mark.parametrize(
+    ("header", "value", "expected"),
+    [
+        pytest.param("authorization", f"BEARER {MASTER_KEY}", MASTER_KEY, id="uppercase_bearer"),
+        pytest.param("authorization", f"bEaReR {MASTER_KEY}", MASTER_KEY, id="mixed_case_bearer"),
+        pytest.param("authorization", f"Bearer  {MASTER_KEY}", f" {MASTER_KEY}", id="canonical_bearer_extra_space"),
+        pytest.param("authorization", f"bearer  {MASTER_KEY}", f" {MASTER_KEY}", id="lowercase_bearer_extra_space"),
+        pytest.param("authorization", f"BEARER  {MASTER_KEY}", f" {MASTER_KEY}", id="uppercase_bearer_extra_space"),
+        pytest.param("authorization", f"bEaReR  {MASTER_KEY}", f" {MASTER_KEY}", id="mixed_case_bearer_extra_space"),
+        pytest.param("authorization", f"Bearer Bearer {MASTER_KEY}", MASTER_KEY, id="doubled_scheme"),
+        pytest.param("authorization", f"bearer bearer {MASTER_KEY}", MASTER_KEY, id="doubled_lowercase_scheme"),
+        pytest.param("authorization", "BEARER", "", id="scheme_without_credential"),
+        pytest.param("authorization", f"BEARER{MASTER_KEY}", "", id="scheme_glued_to_credential"),
+        pytest.param("authorization", f"BEARER\t{MASTER_KEY}", "", id="tab_is_not_a_separator"),
+        pytest.param("x-litellm-api-key", f"BEARER {MASTER_KEY}", MASTER_KEY, id="litellm_header_uppercase_bearer"),
+        pytest.param("x-litellm-api-key", f"Bearer  {MASTER_KEY}", f" {MASTER_KEY}", id="custom_canonical_extra_space"),
+        pytest.param("x-litellm-api-key", f"bearer  {MASTER_KEY}", f" {MASTER_KEY}", id="custom_lowercase_extra_space"),
+        pytest.param("x-litellm-api-key", f"BEARER  {MASTER_KEY}", f" {MASTER_KEY}", id="custom_uppercase_extra_space"),
+        pytest.param("x-litellm-api-key", f"bEaReR  {MASTER_KEY}", f" {MASTER_KEY}", id="custom_mixed_extra_space"),
+        pytest.param(
+            "x-litellm-api-key", f"Bearer Bearer {MASTER_KEY}", MASTER_KEY, id="litellm_header_doubled_scheme"
+        ),
+    ],
+)
+def test_presented_key_matches_the_gateway_api_key_contract(header: str, value: str, expected: str) -> None:
+    path: Final = "/v1/chat/completions"
+    request: Final = FastAPIRequest(
+        {"type": "http", "method": "POST", "path": path, "headers": [(header.encode(), value.encode())]}
+    )
+    credential, _ = get_api_key(
+        custom_litellm_key_header=request.headers.get("x-litellm-api-key"),
+        api_key=request.headers.get("authorization", ""),
+        azure_api_key_header=None,
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        pass_through_endpoints=None,
+        route=path,
+        request=request,
+    )
+    assert credential == expected
 
 
 @pytest.mark.parametrize(

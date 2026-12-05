@@ -152,6 +152,8 @@ ignored_function_names = [
     "source_logging",  # Tested through the retry tests that log the message id the client saw in test_router.py
     "_anthropic_replayed_stream",  # Tested through the retry answering without streaming test in test_router.py
     "_anthropic_messages_other_fallback_available",  # Tested through the fallback-held and fallbacks-off tests in test_router.py
+    "adopt_final_response_cost",  # Tested through the router stream final cost tests in test_cost_calculator.py
+    "_adopt_final_response_cost",  # Tested through the router stream final cost tests in test_cost_calculator.py
 ]
 
 
