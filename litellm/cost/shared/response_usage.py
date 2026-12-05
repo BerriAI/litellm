@@ -277,6 +277,13 @@ def extraction_usage(usage: ExtractionUsage) -> Usage:
     )
 
 
+def with_known_usage_object(completion_response: BaseModel) -> None:
+    """Replace a usage model the cost code does not know with its `Usage` form, on the response itself."""
+    usage_obj: Final[object] = getattr(completion_response, "usage", None)
+    if isinstance(usage_obj, BaseModel) and not is_known_usage_objects(usage_obj=usage_obj):
+        setattr(completion_response, "usage", usage_from_model(usage_obj))
+
+
 def is_known_usage_objects(usage_obj: object) -> bool:
     """Returns True if the usage obj is a known Usage type"""
     return (

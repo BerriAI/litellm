@@ -4,7 +4,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, TypeAlias
 
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.cost.shared.constants import A2A_CALL_TYPES, MCP_CALL_TYPE, SEARCH_CALL_TYPES
+from litellm.types.utils import ImageResponse
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
@@ -25,6 +27,10 @@ class CostRequest:
     router_model_id: str | None = None
     service_tier: str | None = None
     data_residency: str | None = None
+    vertex_location: str | None = None
+    size: str | None = None
+    quality: str | None = None
+    n: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,11 +49,16 @@ class SearchRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class ImageRoute:
+    response: ImageResponse
+
+
+@dataclass(frozen=True, slots=True)
 class UnroutedCall:
     """A call type that has no route of its own yet and is still priced by the shared body of `completion_cost`"""
 
 
-CostRoute: TypeAlias = A2ARoute | McpRoute | SearchRoute | UnroutedCall
+CostRoute: TypeAlias = A2ARoute | McpRoute | SearchRoute | ImageRoute | UnroutedCall
 
 _A2A_ROUTE: Final = A2ARoute()
 _MCP_ROUTE: Final = McpRoute()
@@ -62,4 +73,8 @@ def cost_route(request: CostRequest) -> CostRoute:
         return _MCP_ROUTE
     if request.call_type in SEARCH_CALL_TYPES:
         return _SEARCH_ROUTE
+    if CostCalculatorUtils.call_type_has_image_response(request.call_type) and isinstance(
+        request.completion_response, ImageResponse
+    ):
+        return ImageRoute(request.completion_response)
     return _UNROUTED_CALL
