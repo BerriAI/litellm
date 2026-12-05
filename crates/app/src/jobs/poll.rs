@@ -767,18 +767,21 @@ impl AsyncJobPoller {
             finalized.evidence.clone(),
             &owned.view(),
         )?;
-        if let Some(total) = finalized.charge.map(|charge| match charge {
-            JobCharge::Amount(amount) => amount,
-            JobCharge::Reserved => claim.facts.reserved,
-        }) {
-            item.cost = CostBreakdown {
-                total,
-                lines: Vec::new(),
-                price_missing: BTreeSet::new(),
-                price_tier_fallback: BTreeSet::new(),
-                price_version: claim.facts.price_version,
-            };
-        }
+        let total = match finalized.charge {
+            Some(JobCharge::Amount(amount)) => amount,
+            // A priced usage with an unpriced meter keeps its `price_missing`: the ledger settles
+            // it at the reservation (`reserved_cost`, user ruling 2026-12-05) and records why.
+            Some(JobCharge::Reserved) if !item.cost.is_complete() => return Ok(item),
+            Some(JobCharge::Reserved) => claim.facts.reserved,
+            None => return Ok(item),
+        };
+        item.cost = CostBreakdown {
+            total,
+            lines: Vec::new(),
+            price_missing: BTreeSet::new(),
+            price_tier_fallback: BTreeSet::new(),
+            price_version: claim.facts.price_version,
+        };
         Ok(item)
     }
 

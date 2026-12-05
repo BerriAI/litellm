@@ -159,7 +159,10 @@ fn by_facts(
         && facts.transcription_only
         && (facts.audio_forwarded || facts.billing_event_seen)
     {
-        (SettlementBasis::ContractEstimated, Finding::WallClockSeconds)
+        (
+            SettlementBasis::ContractEstimated,
+            Finding::WallClockSeconds,
+        )
     } else if facts.billing_event_seen {
         (SettlementBasis::Unknown, Finding::BillingEventWithoutUsage)
     } else if gateway_closes && facts.upstream_closed_by_gateway {

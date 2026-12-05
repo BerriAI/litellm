@@ -449,9 +449,16 @@ async fn xai_per_message_pricing_settles_text_message_unit() {
 #[tokio::test]
 async fn transcription_session_window_ends_on_each_completion() {
     bounded(async {
-        let w = World::open("rt_transcription", Setup::default(), TRANSCRIBE_MODEL, Some(CAP)).await;
+        let w = World::open(
+            "rt_transcription",
+            Setup::default(),
+            TRANSCRIBE_MODEL,
+            Some(CAP),
+        )
+        .await;
         let mut run = w.start::<RealtimeEndpoint>(cfg(), &[("intent", "transcription")]);
-        w.until(run.request, "window 0 armed", |r| r.len() == 1).await;
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
         for n in 0..2 {
             w.stub().push_json(json!({
                 "type": "conversation.item.input_audio_transcription.completed",
@@ -467,7 +474,10 @@ async fn transcription_session_window_ends_on_each_completion() {
                     && r[2].state == "dispatched"
             })
             .await;
-        assert_eq!(rows.iter().map(|row| row.part).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(
+            rows.iter().map(|row| row.part).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
         run.client.disconnect();
         run.finished().await.unwrap();
         w.close().await;
@@ -1137,7 +1147,8 @@ async fn soniox_session_bound_is_window_seconds_at_the_price_per_second() {
     bounded(async {
         let w = World::open("rt_soniox_shape", Setup::default(), SONIOX_MODEL, Some(CAP)).await;
         let mut run = w.start::<SonioxWire>(cfg(), &[("intent", "conversation")]);
-        w.until(run.request, "window 0 armed", |r| r.len() == 1).await;
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
         let seconds = window_seconds(cfg().limits.max_turn_window);
         let expected = seconds_cost(SONIOX_MODEL, seconds);
         assert!(expected > Money::ZERO);
@@ -1170,7 +1181,13 @@ async fn soniox_session_bound_is_window_seconds_at_the_price_per_second() {
 #[tokio::test]
 async fn transcription_only_provider_is_refused_on_a_wire_without_transcription_events() {
     bounded(async {
-        let w = World::open("rt_soniox_gemini", Setup::default(), SONIOX_MODEL, Some(CAP)).await;
+        let w = World::open(
+            "rt_soniox_gemini",
+            Setup::default(),
+            SONIOX_MODEL,
+            Some(CAP),
+        )
+        .await;
         let mut run = w.start::<SonioxOnGeminiWire>(cfg(), &[]);
         let ended = run.finished().await;
         assert!(
@@ -1190,7 +1207,8 @@ async fn client_disconnect_settles_transcription_window_on_wall_clock_seconds() 
         let w = World::open("rt_wall_clock", Setup::default(), SONIOX_MODEL, Some(CAP)).await;
         let started = tokio::time::Instant::now();
         let mut run = w.start::<SonioxWire>(cfg(), &[]);
-        w.until(run.request, "window 0 armed", |r| r.len() == 1).await;
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
         run.client.send(super::audio(1)).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         while !w
@@ -1199,7 +1217,10 @@ async fn client_disconnect_settles_transcription_window_on_wall_clock_seconds() 
             .iter()
             .any(|frame| frame["type"] == "input_audio_buffer.append")
         {
-            assert!(tokio::time::Instant::now() < deadline, "the audio went upstream");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the audio went upstream"
+            );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         run.client.disconnect();
@@ -1279,7 +1300,8 @@ async fn expired_conversation_window_without_usage_settles_priced_on_audio_token
         let mut config = cfg();
         config.limits.max_turn_window = Duration::from_millis(300);
         let mut run = w.start::<RealtimeEndpoint>(config, &[]);
-        w.until(run.request, "window 0 armed", |r| r.len() == 1).await;
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
         run.client.send(super::audio(1)).await;
         let rows = w
             .until(run.request, "window 0 expired and settled", |r| {
@@ -1306,7 +1328,10 @@ async fn expired_conversation_window_without_usage_settles_priced_on_audio_token
             },
         )
         .unwrap();
-        assert!(expected.price_missing.is_empty(), "the estimate is fully priced");
+        assert!(
+            expected.price_missing.is_empty(),
+            "the estimate is fully priced"
+        );
         assert!(expected.total > Money::ZERO);
         assert_eq!(rows[0].amount, Some(expected.total.amount()));
         run.client.disconnect();

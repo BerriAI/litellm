@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deployments SET params = params || '{\"max_response_output_tokens\": 4096}'::jsonb",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "242a11d37cdf254dae8691eca825ba2691f39cc4c4f96b7baadd4fb91244f927"
+}

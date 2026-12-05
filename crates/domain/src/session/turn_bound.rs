@@ -12,7 +12,7 @@ use crate::cost::bound::{
     BOUND_REQUIRED, PRICE_REQUIRED, Unboundable, UpperBound, price_upper_bound,
 };
 use crate::cost::meter::{InputUnit, Meter};
-use crate::cost::price::{Adjustments, Price, Prices, When};
+use crate::cost::price::{Adjustments, Band, Channel, Prices, RateTier};
 use crate::cost::version::PriceVersion;
 use crate::money::Quantity;
 use crate::usage::{ServiceUnit, Usage};
@@ -59,9 +59,15 @@ pub fn window_seconds(max_turn_window: Duration) -> u64 {
 /// The price table bills text messages and seconds of input audio and no text tokens (xai voice):
 /// the gateway's own counts of seconds and messages are the authority, and no token meter of the
 /// window is billed. Both of its units must be priced; a table missing either is not gateway
-/// metered and is bounded, and refused, as any other.
+/// metered and is bounded, and refused, as any other. A unit is priced when billing finds a rate
+/// for it ([`Prices::peak_rate`], the lookup `apply` bills with): the seconds of input audio take
+/// the catalog's `input_cost_per_second` (`InputUnit::Second`) when they have no rate of their own.
 pub fn gateway_metered(prices: &Prices) -> bool {
-    let priced = |meter: Meter| prices.get(&Price::online(meter, When::default())).is_some();
+    let priced = |meter: Meter| {
+        prices
+            .peak_rate(&meter, Channel::Online, RateTier::Standard, Band::Base)
+            .is_some()
+    };
     priced(Meter::Input(InputUnit::TextMessage))
         && priced(Meter::Input(InputUnit::AudioSecond))
         && !priced(Meter::TEXT_INPUT)
