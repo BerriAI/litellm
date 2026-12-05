@@ -1581,7 +1581,28 @@ class GeminiMediaSource:
     inline_in_tool_result: bool = False
     document_metadata: Mapping[str, object] | None = None
     spreadsheet_metadata: Mapping[str, object] | None = None
+    audio_metadata: Mapping[str, object] | None = None
     max_download_bytes: int | None = None
+    malformed_slices: tuple[str, ...] = ()
+
+
+def _malformed_slices(fields: Mapping[str, object], keys: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(key for key in keys if fields.get(key) is not None and as_str_mapping(fields.get(key)) is None)
+
+
+def require_well_formed_slices(
+    source: GeminiMediaSource, *, model: str | None, custom_llm_provider: str, drop_params: bool
+) -> GeminiMediaSource:
+    if not source.malformed_slices or drop_params:
+        return source
+    raise litellm.BadRequestError(
+        message=(
+            f"{', '.join(source.malformed_slices)} on media must be an object. "
+            "Fix them, remove them, or set drop_params=True."
+        ),
+        model=model or "",
+        llm_provider=custom_llm_provider,
+    )
 
 
 def gemini_tool_media_needs_download(source: GeminiMediaSource) -> bool:
@@ -1642,6 +1663,8 @@ def _gemini_url_media_source(url: str, fields: Mapping[str, object]) -> GeminiMe
         detail=detail if isinstance(detail, str) else None,
         video_metadata=as_str_mapping(fields.get("video_metadata")),
         inline_in_tool_result=True,
+        audio_metadata=as_str_mapping(fields.get("audio_metadata")),
+        malformed_slices=_malformed_slices(fields, ("video_metadata", "audio_metadata")),
     )
 
 
@@ -1679,11 +1702,14 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
         if not isinstance(audio_data, str) or not isinstance(audio_format, str):
             return None
         audio_mime: Final = audio_format if audio_format.startswith("audio/") else f"audio/{audio_format}"
+        audio_fields: Final = {**content, **audio}
         return GeminiMediaSource(
             url=convert_generic_image_chunk_to_openai_image_obj(
                 GenericImageParsingChunk(type="base64", media_type=audio_mime, data=audio_data)
             ),
             format=audio_mime,
+            audio_metadata=as_str_mapping(audio_fields.get("audio_metadata")),
+            malformed_slices=_malformed_slices(audio_fields, ("audio_metadata",)),
         )
     if content_type not in ("file", "input_file"):
         return None
@@ -1707,6 +1733,10 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
         inline_in_tool_result=source == file_data,
         document_metadata=as_str_mapping(file.get("document_metadata")),
         spreadsheet_metadata=as_str_mapping(file.get("spreadsheet_metadata")),
+        audio_metadata=as_str_mapping(file.get("audio_metadata")),
+        malformed_slices=_malformed_slices(
+            file, ("video_metadata", "document_metadata", "spreadsheet_metadata", "audio_metadata")
+        ),
     )
 
 
@@ -1721,7 +1751,10 @@ def _gemini_tool_media_part(
     drop_params: bool = False,
 ) -> VertexPartType | None:
     from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_URI_PREFIXES, gemini_fetches_url_itself
-    from litellm.llms.vertex_ai.gemini.transformation import changes_gemini_media_settings, encode_gemini_media_source
+    from litellm.llms.vertex_ai.gemini.transformation import (
+        encode_gemini_media_source,
+        vertex_supported_media_source,
+    )
 
     source: Final = gemini_media_source(content)
     if source is None:
@@ -1732,21 +1765,23 @@ def _gemini_tool_media_part(
                 llm_provider=custom_llm_provider or "gemini",
             )
         return None
-    vertex_nested: Final = nested and custom_llm_provider in ("vertex_ai", "vertex_ai_beta")
-    drops_video_settings: Final = (
-        vertex_nested
-        and content.get("type") == "video_url"
-        and changes_gemini_media_settings(source.detail, source.video_metadata)
+    checked_source: Final = require_well_formed_slices(
+        source, model=model, custom_llm_provider=custom_llm_provider or "gemini", drop_params=drop_params
     )
-    if drops_video_settings and not drop_params:
-        raise litellm.BadRequestError(
-            message=(
-                "Vertex ignores detail and video_metadata on a video inside a tool result. "
-                "Move the video to a user message, remove them, or set drop_params=True."
-            ),
-            model=model or "",
-            llm_provider=custom_llm_provider or "vertex_ai",
+    vertex: Final = custom_llm_provider in ("vertex_ai", "vertex_ai_beta")
+    vertex_nested: Final = nested and vertex
+    kept_source: Final = (
+        vertex_supported_media_source(
+            checked_source,
+            in_tool_result=nested,
+            is_video_url=content.get("type") == "video_url",
+            model=model,
+            custom_llm_provider=custom_llm_provider or "vertex_ai",
+            drop_params=drop_params,
         )
+        if vertex
+        else checked_source
+    )
     inline_only: Final = nested and not vertex_nested and not source.url.startswith(GEMINI_FILES_API_URI_PREFIXES)
     if inline_only and (source.url.startswith("gs://") or gemini_fetches_url_itself(source.url)):
         if drop_params:
@@ -1760,7 +1795,6 @@ def _gemini_tool_media_part(
             model=model or "",
             llm_provider=custom_llm_provider or "gemini",
         )
-    kept_source: Final = replace(source, detail=None, video_metadata=None) if vertex_nested else source
     try:
         encoded_source: Final = (
             replace(
@@ -1848,7 +1882,11 @@ def _function_response_part(part: VertexPartType, *, include_file_inspection: bo
     )
     selection: Final = (
         FunctionResponsePartType(
-            **gemini_file_inspection_metadata(part.get("document_metadata"), part.get("spreadsheet_metadata"))
+            **gemini_file_inspection_metadata(
+                document_metadata=part.get("document_metadata"),
+                spreadsheet_metadata=part.get("spreadsheet_metadata"),
+                audio_metadata=part.get("audio_metadata"),
+            )
         )
         if include_file_inspection
         else FunctionResponsePartType()

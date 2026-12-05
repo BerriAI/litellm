@@ -51789,6 +51789,11 @@
         },
         "ChatCompletionAudioObject": {
           "properties": {
+            "audio_metadata": {
+              "additionalProperties": true,
+              "title": "Audio Metadata",
+              "type": "object"
+            },
             "cache_control": {
               "$ref": "#/components/schemas/ChatCompletionCachedContent"
             },
@@ -52029,6 +52034,11 @@
         },
         "ChatCompletionImageUrlObject": {
           "properties": {
+            "audio_metadata": {
+              "additionalProperties": true,
+              "title": "Audio Metadata",
+              "type": "object"
+            },
             "detail": {
               "title": "Detail",
               "type": "string"
@@ -52055,6 +52065,11 @@
         },
         "ChatCompletionInputAudio": {
           "properties": {
+            "audio_metadata": {
+              "additionalProperties": true,
+              "title": "Audio Metadata",
+              "type": "object"
+            },
             "data": {
               "title": "Data",
               "type": "string"

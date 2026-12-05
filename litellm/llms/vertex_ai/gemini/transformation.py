@@ -7,8 +7,9 @@ Why separate file? Make it easy to see how transformation works
 import os
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from urllib.parse import quote
 
@@ -38,6 +39,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     gemini_media_source,
     gemini_tool_media_needs_download,
     get_thought_signature_from_tool,
+    require_well_formed_slices,
     response_schema_prompt,
     skip_unfetched_media,
 )
@@ -161,9 +163,64 @@ def _convert_detail_to_media_resolution_enum(
     return None
 
 
-def changes_gemini_media_settings(detail: str | None, video_metadata: Mapping[str, object] | None) -> bool:
-    return _convert_detail_to_media_resolution_enum(detail) is not None or bool(
-        gemini_video_metadata_from_openai(video_metadata or {})
+_HONORED_IN_VERTEX_USER_MESSAGES: Final = frozenset({"detail", "video_metadata"})
+
+
+def vertex_supported_media_source(
+    source: GeminiMediaSource,
+    *,
+    in_tool_result: bool,
+    is_video_url: bool,
+    model: str | None,
+    custom_llm_provider: str,
+    drop_params: bool,
+) -> GeminiMediaSource:
+    video_metadata: Final = source.video_metadata or {}
+    kept_video_metadata: Final = MappingProxyType(
+        {key: value for key, value in video_metadata.items() if key != "content_layers"}
+    )
+    settings: Final = (
+        (
+            "detail",
+            in_tool_result and is_video_url and _convert_detail_to_media_resolution_enum(source.detail) is not None,
+        ),
+        (
+            "video_metadata",
+            in_tool_result and is_video_url and bool(gemini_video_metadata_from_openai(kept_video_metadata)),
+        ),
+        ("video_metadata.content_layers", bool(video_metadata.get("content_layers"))),
+        ("document_metadata", bool(source.document_metadata)),
+        ("spreadsheet_metadata", bool(source.spreadsheet_metadata)),
+        ("audio_metadata", bool(source.audio_metadata)),
+    )
+    ignored: Final = tuple(name for name, is_set in settings if is_set)
+    if ignored and not drop_params:
+        location: Final = " inside a tool result" if in_tool_result else ""
+        honored_in_user_message: Final = (
+            in_tool_result
+            and not video_metadata.get("content_layers")
+            and set(ignored) <= _HONORED_IN_VERTEX_USER_MESSAGES
+        )
+        fixes: Final = (
+            "Move the media to a user message, use a gemini/ model"
+            if honored_in_user_message
+            else "Use a gemini/ model"
+        )
+        raise litellm.BadRequestError(
+            message=(
+                f"Vertex ignores {', '.join(ignored)} on media{location}. "
+                f"{fixes}, remove them, or set drop_params=True."
+            ),
+            model=model or "",
+            llm_provider=custom_llm_provider,
+        )
+    return replace(
+        source,
+        detail=None if in_tool_result else source.detail,
+        video_metadata=None if in_tool_result else kept_video_metadata,
+        document_metadata=None,
+        spreadsheet_metadata=None,
+        audio_metadata=None,
     )
 
 
@@ -660,7 +717,14 @@ def encode_gemini_media_source(
         custom_llm_provider=custom_llm_provider,
         max_download_bytes=source.max_download_bytes,
     )
-    return {**part, **encode_gemini_file_inspection_metadata(source.document_metadata, source.spreadsheet_metadata)}
+    return {
+        **part,
+        **encode_gemini_file_inspection_metadata(
+            document_metadata=source.document_metadata,
+            spreadsheet_metadata=source.spreadsheet_metadata,
+            audio_metadata=source.audio_metadata,
+        ),
+    }
 
 
 def snake_to_camel(snake_str: str) -> str:
@@ -672,38 +736,45 @@ def snake_to_camel(snake_str: str) -> str:
 _snake_to_camel = snake_to_camel
 
 
+def _camel_case_keys(metadata: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    return None if metadata is None else {snake_to_camel(key): value for key, value in metadata.items()}
+
+
 def encode_gemini_file_inspection_metadata(
+    *,
     document_metadata: Mapping[str, object] | None,
     spreadsheet_metadata: Mapping[str, object] | None,
-    media_resolution: Mapping[str, str] | None = None,
+    audio_metadata: Mapping[str, object] | None,
 ) -> GeminiFileInspectionMetadata:
     return gemini_file_inspection_metadata(
-        {snake_to_camel(key): value for key, value in document_metadata.items()}
-        if document_metadata is not None
-        else None,
-        {snake_to_camel(key): value for key, value in spreadsheet_metadata.items()}
-        if spreadsheet_metadata is not None
-        else None,
-        media_resolution,
+        document_metadata=_camel_case_keys(document_metadata),
+        spreadsheet_metadata=_camel_case_keys(spreadsheet_metadata),
+        audio_metadata=_camel_case_keys(audio_metadata),
     )
 
 
 def gemini_file_inspection_metadata(
+    *,
     document_metadata: Mapping[str, object] | None,
     spreadsheet_metadata: Mapping[str, object] | None,
-    media_resolution: Mapping[str, str] | None = None,
+    audio_metadata: Mapping[str, object] | None,
 ) -> GeminiFileInspectionMetadata:
     document: Final = (
         GeminiFileInspectionMetadata(document_metadata=document_metadata)
         if document_metadata is not None
         else GeminiFileInspectionMetadata()
     )
-    selection: Final[GeminiFileInspectionMetadata] = (
-        {**document, "spreadsheet_metadata": spreadsheet_metadata} if spreadsheet_metadata is not None else document
+    spreadsheet: Final = (
+        GeminiFileInspectionMetadata(spreadsheet_metadata=spreadsheet_metadata)
+        if spreadsheet_metadata is not None
+        else GeminiFileInspectionMetadata()
     )
-    if media_resolution is None:
-        return selection
-    return {**selection, "media_resolution": media_resolution}
+    audio: Final = (
+        GeminiFileInspectionMetadata(audio_metadata=audio_metadata)
+        if audio_metadata is not None
+        else GeminiFileInspectionMetadata()
+    )
+    return document | spreadsheet | audio
 
 
 def camel_to_snake(camel_str: str) -> str:
@@ -1064,9 +1135,24 @@ def _gemini_history_media_part(
                 )
             raise Exception("Unknown file type. Please pass in a file_id or file_data")
         return None
+    checked_source: Final = require_well_formed_slices(
+        source, model=model, custom_llm_provider=provider, drop_params=drop_params
+    )
+    sent_source: Final = (
+        vertex_supported_media_source(
+            checked_source,
+            in_tool_result=False,
+            is_video_url=content.get("type") == "video_url",
+            model=model,
+            custom_llm_provider=provider,
+            drop_params=drop_params,
+        )
+        if custom_llm_provider in ("vertex_ai", "vertex_ai_beta")
+        else checked_source
+    )
     try:
         part: Final = encode_gemini_media_source(
-            source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
+            sent_source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
         )
     except litellm.ImageFetchError:
         if content.get("type") != "video_url":
