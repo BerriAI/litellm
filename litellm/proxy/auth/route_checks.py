@@ -127,7 +127,7 @@ _MAX_PASS_THROUGH_PATH_DECODE_ROUNDS: Final = 8
 
 def _url_path(path: str) -> str:
     try:
-        return httpx.URL(path).path
+        return httpx.URL("/" + path.lstrip("/")).path
     except httpx.InvalidURL:
         return path
 

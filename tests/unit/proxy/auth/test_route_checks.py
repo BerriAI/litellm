@@ -5010,6 +5010,11 @@ def test_denied_passthrough_routes_leave_other_routes_untouched(route: str) -> N
             id="fal-ai-grant-twice-encoded-dot-segments",
         ),
         pytest.param(
+            "/fal_ai//fal-ai/flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
+            id="fal-ai-deny-repeated-leading-slash",
+        ),
+        pytest.param(
             "/fal_ai/fal-ai/x/%2e%2e/flux-pro/v1.1",
             {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
             id="fal-ai-deny-encoded-dot-segments",
