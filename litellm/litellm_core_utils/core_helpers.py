@@ -71,6 +71,11 @@ def is_github_copilot_chat_user_agent(user_agent: str) -> bool:
     return user_agent.startswith("GitHubCopilotChat/")
 
 
+def is_opencode_user_agent(user_agent: str) -> bool:
+    """The opencode 1.x user agent is `opencode/<version> ai-sdk/...` and 2.x is `opencode/<channel>/<version>/<client>`"""
+    return user_agent.startswith("opencode/")
+
+
 def qualify_provider_stripped_model(model: str, custom_llm_provider: str) -> str:
     """Put the provider prefix back on a provider-stripped model."""
     if not custom_llm_provider or model.startswith(f"{custom_llm_provider}/"):
@@ -594,6 +599,8 @@ _FINISH_REASON_MAP: Final[Mapping[str, OpenAIChatCompletionFinishReason]] = {
     "ESCALATION": "content_filter",
     "UNEXPECTED_TOOL_CALL": "stop",
     "MISSING_THOUGHT_SIGNATURE": "stop",
+    # Mistral
+    "model_length": "length",
     # Zhipu GLM
     "network_error": "stop",
     "sensitive": "content_filter",
@@ -711,6 +718,10 @@ def get_or_create_metadata_bucket(
         metadata_bucket = {}
         request_data[metadata_key] = metadata_bucket
     return metadata_key, metadata_bucket
+
+
+def claude_subscription_covers_cost(usage: "ClaudeSubscriptionUsage | None") -> bool:
+    return usage is not None and not usage["is_overage"] and not litellm.price_subscriptions_at_api_rates
 
 
 def proxy_stamped_used_client_oauth_token(metadata: object, litellm_params: Mapping[str, object] | None) -> object:

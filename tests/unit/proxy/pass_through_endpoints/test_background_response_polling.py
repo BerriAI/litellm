@@ -115,9 +115,7 @@ class _Row:
     poll_lease_expires_at: datetime | None = None
 
 
-def _row(
-    creator: BackgroundResponseCreator, created_at: datetime = RESUMED_AT, lease: datetime | None = None
-) -> _Row:
+def _row(creator: BackgroundResponseCreator, created_at: datetime = RESUMED_AT, lease: datetime | None = None) -> _Row:
     return _Row(creator.response_id, creator.upstream_url, creator.context.model_dump(mode="json"), created_at, lease)
 
 
@@ -726,6 +724,29 @@ async def test_interactions_without_a_credential_do_not_use_up_a_sweeps_poll_slo
     await asyncio.gather(*polls)
 
     assert settled.bodies == [(INTERACTION_ID, COMPLETED_INTERACTION)]
+
+
+@pytest.mark.asyncio
+async def test_a_sweep_that_does_not_resume_interactions_leaves_them_for_the_sweep_that_does():
+    provider: Final = _Provider((httpx.Response(200, json=COMPLETED),))
+    table: Final = _CreatorTable(_row(_creator()), _row(_creator(INTERACTION_ID, VERTEX_INTERACTIONS_URL)))
+
+    async def google_credential(url: httpx.URL) -> Mapping[str, str] | None:
+        return {"authorization": "Bearer resumed-google-token"}
+
+    polls: Final = await sweep_background_response_polls(
+        creators=_store(table),
+        poller=provider.poller(),
+        settle=_Settled(),
+        api_base="https://api.openai.com/",
+        poll_headers=_credential,
+        interaction_poll_headers=google_credential,
+        resumes_interactions=False,
+    )
+    await asyncio.gather(*polls)
+
+    assert [str(request.url) for request in provider.requests] == [f"{RESPONSES_URL}/{RESPONSE_ID}"]
+    assert table.rows[INTERACTION_ID].poll_lease_expires_at is None
 
 
 @pytest.mark.asyncio

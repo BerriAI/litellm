@@ -1554,7 +1554,7 @@ async def test_create_mcp_server_decrypts_env_vars_when_prisma_returns_json_stri
         return LiteLLM_MCPServerTable.model_validate({
             "server_id": "srv-returned", "transport": "http", "mcp_access_groups": [], "allowed_tools": [],
             "extra_headers": [], "args": [], "allow_all_keys": False, "available_on_public_internet": True,
-            "delegate_auth_to_upstream": False, "oauth_passthrough": False, "per_server_oauth_discovery": False,
+            "delegate_auth_to_upstream": False, "oauth_passthrough": False, "per_server_oauth_discovery": False, "forward_client_meta": False,
             "is_byok": False, "byok_description": [], "env_vars": json.dumps(encrypted_env_vars_str),
         })
 
