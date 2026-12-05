@@ -54,6 +54,8 @@ resource "litellm_guardrail" "order_mask" {
 
 The declaration only registers the class name. The proxy loads the file when it creates or restores the rule from the database. The constructor receives the settings in `litellm_params`.
 
+Before restarting, review any saved rules that use this class. The proxy activates them on startup, including rules with `default_on` enabled.
+
 ## Argument Reference
 
 * `guardrail_name` - (Required) Human-readable name for the guardrail.
