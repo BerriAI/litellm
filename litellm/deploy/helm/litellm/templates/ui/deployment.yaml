@@ -82,6 +82,7 @@ spec:
             - name: LITELLM_BACKEND_URL
               value: {{ include "litellm.ui.backendOrigin" . | quote }}
             {{- end }}
+            {{- include "litellm.envVars" (.Values.ui.envVars | default dict) | nindent 12 }}
             {{- with .Values.ui.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

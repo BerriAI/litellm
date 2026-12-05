@@ -38,6 +38,15 @@ image:
 
 imagePullSecrets: []
 
+# Shared plain string environment variables (`KEY: value`) injected into all
+# Python server components (gateway, monolith, backend, and migrationJob).
+# Unlike `extraEnv` (a list that Helm replaces across values files), this map
+# deep-merges cleanly across layered values files (`-f values.yaml -f env.yaml`)
+# and `--set envVars.KEY=val`. Per-component `<component>.envVars` overrides
+# keys set here; setting a key to `null` omits it. Use `<component>.extraEnv`
+# for entries that need `valueFrom` (`secretKeyRef`, `fieldRef`, etc.).
+envVars: {}
+
 # Monolith mode. When enabled the chart renders a single Deployment named
 # `<release>-litellm` running `args: [proxy, --port, 4000, --config,
 # /app/config/config.yaml]` (the --config pair only when gateway.config.create
@@ -225,6 +234,9 @@ migrationJob:
   # Extra init containers and sidecars on the Job pod, rendered through `tpl`.
   extraInitContainers: []
   extraContainers: []
+  # Map of plain string env vars (`KEY: value`) merged over top-level `envVars`.
+  # Set a key to `null` to omit a key inherited from top-level `envVars`.
+  envVars: {}
   # Extra env appended to the migration container. The migration entrypoint
   # uses the v2 resolver by default (no diff-and-force recovery — avoids the
   # schema thrashing seen during rolling deploys). To opt back into the v1
@@ -363,6 +375,7 @@ gateway:
   # Number of worker processes per pod. Sets NUM_WORKERS, read by the gateway
   # launcher and by the proxy's --num_workers default. Default is 1.
   numWorkers: 1
+  envVars: {} # Map of plain string env vars (`KEY: value`), merged over top-level `envVars`
   extraEnv: [] # Add extra environment variables to the gateway
   envConfigMaps: [] # Add extra environment variables to the gateway from config maps
   envSecrets: [] # Add extra environment variables to the gateway from secrets
@@ -638,6 +651,7 @@ backend:
   enabled: true
   logLevel: INFO
   gatewayUrl: ""
+  envVars: {} # Map of plain string env vars (`KEY: value`), merged over top-level `envVars`
   extraEnv: []
   envConfigMaps: []
   envSecrets: []
@@ -721,6 +735,7 @@ backend:
 ui:
   enabled: true
   logLevel: INFO
+  envVars: {} # Map of plain string env vars (`KEY: value`) for the UI container
   extraEnv: []
   envConfigMaps: []
   envSecrets: []
