@@ -1321,7 +1321,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | 路线图 P5 入口（凭证与录制、矩阵确认） | 两层退出 | 验收策略、OD-1、45 |
 | 路线图 P5 退出（A.1 全部行已验收或不适用，release 回放通过） | R 类 | 45，核心退出之外不可达（OD-1） |
 | live-acceptance-register G16 | provider 凭证 | 验收策略的分层，44 追加 G22 至 G25 |
-| §8.4.2.4 原生适配器的 `ModelListingProvider`（审计 2026-12-05 l.1907；anthropic、azure_ai、bedrock） | anthropic `GET /v1/models` 翻页、bedrock 控制面 profiles 与 foundation models、azure_ai 参考实现无列表（DESIGN-GAP） | native-listing 线（2026-12-05） |
+| §8.4.2.4 原生适配器的 `ModelListingProvider`（审计 2026-12-05 l.1907；anthropic、azure_ai、bedrock） | anthropic `GET /v1/models` 翻页、bedrock 控制面 profiles 与 foundation models、azure_ai Foundry v1 `GET /openai/v1/models`（用户裁定 60） | native-listing 线（2026-12-05） |
 
 ### 反向（任务 → 设计条目）
 
