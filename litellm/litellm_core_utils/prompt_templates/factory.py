@@ -1882,6 +1882,8 @@ _ANTHROPIC_TOOL_USE_ID_INVALID_CHARS: Final = re.compile(r"[^a-zA-Z0-9_-]")
 _BEDROCK_TOOL_USE_ID_INVALID_CHARS: Final = re.compile(r"[^a-zA-Z0-9_.:-]")
 _TOOL_CALL_ID_MAX_LEN: Final = 64
 _TOOL_CALL_ID_HASH_LEN: Final = 8
+_BEDROCK_TOOL_USE_ID_MAX_LEN: Final = _TOOL_CALL_ID_MAX_LEN
+_BEDROCK_TOOL_USE_ID_HASH_LEN: Final = _TOOL_CALL_ID_HASH_LEN
 
 
 def _replace_invalid_tool_use_id_chars(tool_use_id: str, invalid_chars: re.Pattern[str]) -> str:
