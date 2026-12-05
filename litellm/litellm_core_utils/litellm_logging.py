@@ -211,6 +211,7 @@ from litellm.litellm_core_utils.served_output_texts import (
     SERVED_OUTPUT_TEXTS_KEY,
     overlay_served_output_texts,
 )
+from litellm.litellm_core_utils.socket_logging import settles_socket_turn, socket_turn_settled
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.litellm_core_utils.tool_fields import (
     BRIDGED_TOOL_NAMES_KWARG,
@@ -251,6 +252,7 @@ from litellm.types.llms.vertex_ai import GenerateContentResponseBody, UsageMetad
 from litellm.types.mcp import MCPPostCallResponseObject
 from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.rerank import RerankResponse, get_rerank_usage
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnTokenReserver
 from litellm.types.router import RouterRateLimitError, SilentExperimentFlag
 from litellm.types.utils import (
     DEPLOYMENT_SCOPED_PRICING_FIELDS,
@@ -1000,6 +1002,38 @@ async def _run_callbacks(
         started = binding(callback, kwargs)
         if started is not None:
             _ = await started
+
+
+async def _deliver_attempt_ended(
+    callbacks: Sequence[object],
+    kwargs: object,
+    binding: LegacyBinding,
+    include_v2: bool,
+    owner: "Logging",
+    args: HookArgs,
+) -> None:
+    if not settles_socket_turn():
+        await _run_callbacks(
+            Hook.attempt_ended, callbacks, kwargs, binding, include_v2=include_v2, owner=owner, args=args
+        )
+        return
+    reservers: Final = tuple(callback for callback in callbacks if isinstance(callback, ResponsesWsTurnTokenReserver))
+    try:
+        await _run_callbacks(
+            Hook.attempt_ended, reservers, kwargs, binding, include_v2=include_v2, owner=owner, args=args
+        )
+        await flush_post_call_redis_batches()
+    finally:
+        socket_turn_settled()
+    await _run_callbacks(
+        Hook.attempt_ended,
+        tuple(callback for callback in callbacks if not isinstance(callback, ResponsesWsTurnTokenReserver)),
+        kwargs,
+        binding,
+        include_v2=include_v2,
+        owner=owner,
+        args=args,
+    )
 
 
 @dataclass(slots=True, eq=False)
@@ -5494,14 +5528,13 @@ class Logging(LiteLLMLoggingBaseClass):
 
         self.mark_logging_complete(event_type="async_success")
 
-        await _run_callbacks(
-            Hook.attempt_ended,
+        await _deliver_attempt_ended(
             delivery_callbacks,
             self.model_call_details,
             functools.partial(self._deliver_async_success, result, start_time, end_time, delivers_final_stream_log),
-            include_v2=include_v2,
-            owner=self,
-            args=HookArgs(
+            include_v2,
+            self,
+            HookArgs(
                 request=self.model_call_details,
                 result=result,
                 start_time=start_time,
@@ -6225,8 +6258,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         self._stash_failure_logged = True
         self.mark_logging_complete(event_type="async_failure")
-        await _run_callbacks(
-            Hook.attempt_ended,
+        await _deliver_attempt_ended(
             callbacks,
             self.model_call_details,
             functools.partial(
@@ -6234,9 +6266,9 @@ class Logging(LiteLLMLoggingBaseClass):
                 start_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped failure helper
                 end_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped failure helper
             ),
-            include_v2=self.claim_v2_failure(True),
-            owner=self,
-            args=HookArgs(
+            self.claim_v2_failure(True),
+            self,
+            HookArgs(
                 request=self.model_call_details,
                 start_time=start_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped failure helper
                 end_time=end_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped failure helper

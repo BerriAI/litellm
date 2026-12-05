@@ -60,6 +60,7 @@ IO_TOKEN_RESERVATION_KEYS: Final = frozenset(
     }
 )
 SOCKET_TURN_TPM_RESERVATION_ID_KEY: Final = "_litellm_socket_turn_tpm_reservation_id"
+SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY: Final = "_litellm_socket_turn_capacity_reservation_id"
 
 MODEL_ACCESS_GROUP_METADATA_KEY: Final = "user_api_key_matched_model_access_groups"
 """Where auth records the model access groups that authorized the request, for the spend writer.

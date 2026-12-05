@@ -69,7 +69,8 @@ from litellm.litellm_core_utils.llm_response_utils.get_headers import provider_r
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
 )
-from litellm.litellm_core_utils.socket_logging import track_socket_logging
+from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import instruction_text
+from litellm.litellm_core_utils.socket_logging import give_back_turn_reservations, track_socket_logging
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
@@ -2503,7 +2504,15 @@ def _with_served_context_tokens(served: Mapping[str, int], terminal_event: objec
     output_tokens: Final = usage.get("output_tokens") if _is_json_object(usage) else None
     if not isinstance(response_id, str) or not isinstance(input_tokens, int) or not isinstance(output_tokens, int):
         return served
-    return MappingProxyType({**served, _original_response_id(response_id): input_tokens + output_tokens})
+    uncarried_instruction_tokens: Final = (
+        len(instruction_text(response.get("instructions"))) // _FRAME_CHARS_PER_TOKEN_ESTIMATE
+    )
+    return MappingProxyType(
+        {
+            **served,
+            _original_response_id(response_id): max(input_tokens + output_tokens - uncarried_instruction_tokens, 0),
+        }
+    )
 
 
 def _chained_context_tokens(served: Mapping[str, int], turn_params: Mapping[str, object]) -> int:
@@ -2851,9 +2860,12 @@ class _ResponsesWsTurn:
 
     logging_obj: LiteLLMLoggingObj
     events: tuple[Mapping[str, object], ...] = ()
+    reservation: Mapping[str, object] = _NO_IO_TOKEN_RESERVATION
 
     def with_event(self, event: Mapping[str, object]) -> _ResponsesWsTurn:
-        return _ResponsesWsTurn(logging_obj=self.logging_obj, events=(*self.events, event))
+        return _ResponsesWsTurn(
+            logging_obj=self.logging_obj, events=(*self.events, event), reservation=self.reservation
+        )
 
     def failure(
         self, model: str, custom_llm_provider: str, connection_logging_obj: LiteLLMLoggingObj
@@ -2994,7 +3006,10 @@ class ResponsesWebSocketStreaming:
         _set_turn_io_token_reservation(turn_logging_obj, io_token_reservation)
         turn_logging_obj.update_messages(list(_logged_input_items(client_frame)))
         turn_logging_obj.pre_call(input=client_frame, api_key="")
-        self._open_turns = (*self._open_turns, _ResponsesWsTurn(logging_obj=turn_logging_obj))
+        self._open_turns = (
+            *self._open_turns,
+            _ResponsesWsTurn(logging_obj=turn_logging_obj, reservation=io_token_reservation),
+        )
 
     def _detach_budget_reservation(self) -> None:
         """Only the first turn settles the connection's admission reservation; later turns charge their cost directly."""
@@ -3103,6 +3118,12 @@ class ResponsesWebSocketStreaming:
         for turn in open_turns:
             if turn.events:
                 self._log_turn(turn)
+            else:
+                _ = spawn_logging_task(
+                    asyncio.get_running_loop(),
+                    give_back_turn_reservations(turn.reservation.values()),
+                    task_name="Responses WebSocket unanswered turn reservation give-back",
+                )
 
     def _log_turn(self, turn: _ResponsesWsTurn) -> None:
         events: Final = list(turn.events)
@@ -4092,17 +4113,6 @@ class ManagedResponsesWebSocketHandler:
         guarded: Final = await self._guard_frame(raw_message)
         if guarded is None:
             return
-        verdict: Final = await _admit_frame_turn(
-            turn_admission, self.token_limits, self._served_context_tokens, raw_message
-        )
-        if isinstance(verdict, _RefusedTurn):
-            if self._failure is None:
-                self._failure = verdict.rejection
-            await _reject_guarded_turn(self.websocket, guarded, verdict.rejection, quota_refunds)
-            return
-        if guarded.pii_tokens:
-            self._pii_tokens = {**self._pii_tokens, **guarded.pii_tokens}
-
         call_kwargs: Final = self._build_base_call_kwargs(_load_json_object(guarded.frame))
         call_kwargs["stream"] = True
 
@@ -4131,6 +4141,16 @@ class ManagedResponsesWebSocketHandler:
             )
         self._update_proxy_request(call_kwargs, requested_model or self.model_group or model)
         call_kwargs.update(self.extra_kwargs)
+        verdict: Final = await _admit_frame_turn(
+            turn_admission, self.token_limits, self._served_context_tokens, raw_message
+        )
+        if isinstance(verdict, _RefusedTurn):
+            if self._failure is None:
+                self._failure = verdict.rejection
+            await _reject_guarded_turn(self.websocket, guarded, verdict.rejection, quota_refunds)
+            return
+        if guarded.pii_tokens:
+            self._pii_tokens = {**self._pii_tokens, **guarded.pii_tokens}
         turn_litellm_metadata: Final = call_kwargs.get("litellm_metadata")
         call_kwargs["litellm_metadata"] = {
             **(turn_litellm_metadata if _is_json_object(turn_litellm_metadata) else {}),
@@ -4142,6 +4162,11 @@ class ManagedResponsesWebSocketHandler:
             terminal_event: Final = await self._stream_and_forward(model, call_kwargs)
         except Exception as exc:
             verbose_logger.exception("ManagedResponsesWS: error processing response.create: %s", exc)
+            _ = spawn_logging_task(
+                asyncio.get_running_loop(),
+                give_back_turn_reservations(verdict.reservation.values()),
+                task_name="Responses WebSocket failed turn reservation give-back",
+            )
             await self._send_frame(_turn_failure_frame(exc))
             return
 

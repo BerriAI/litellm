@@ -2263,7 +2263,9 @@ _OUTPUT_TOKENS_PER_TURN: Final = 2
 _UPSTREAM_ERROR: Final = json.dumps({"type": "error", "error": {"type": "server_error", "message": "upstream failed"}})
 
 
-def _turn_completed(input_tokens: int = 5, output_tokens: int = _OUTPUT_TOKENS_PER_TURN) -> str:
+def _turn_completed(
+    input_tokens: int = 5, output_tokens: int = _OUTPUT_TOKENS_PER_TURN, instructions: str | None = None
+) -> str:
     return json.dumps(
         {
             "type": "response.completed",
@@ -2276,6 +2278,7 @@ def _turn_completed(input_tokens: int = 5, output_tokens: int = _OUTPUT_TOKENS_P
                     "output_tokens": output_tokens,
                     "total_tokens": input_tokens + output_tokens,
                 },
+                **({} if instructions is None else {"instructions": instructions}),
             },
         }
     )
@@ -2526,24 +2529,28 @@ _TPM_KEY: Final = "hashed-tpm-limited-key"
 
 
 class _ClientChainingOnEachReply(_ClientSocket):
-    """Like Codex, a client that sends each later turn only once the last one completed, chained on a response id."""
+    """Like Codex, a client that sends each later turn, or leaves, only once the socket answered its last turn,
+    chained on the response id of a completed one."""
 
     def __init__(self, *turns: Callable[[str], str]) -> None:
         super().__init__()
         self._turns: Final = iter(turns)
-        self._completed_ids: Final[asyncio.Queue[str]] = asyncio.Queue()
+        self._answers: Final[asyncio.Queue[str]] = asyncio.Queue()
 
     async def send_text(self, data: str) -> None:
         await super().send_text(data)
         event: Final = json.loads(data)
         if event.get("type") == "response.completed":
-            self._completed_ids.put_nowait(event["response"]["id"])
+            self._answers.put_nowait(event["response"]["id"])
+        if event.get("type") == "error":
+            self._answers.put_nowait("")
 
     async def receive_text(self) -> str:
+        answer: Final = await asyncio.wait_for(self._answers.get(), timeout=10)
         turn: Final = next(self._turns, None)
         if turn is None:
             raise RuntimeError("WebSocket is not connected")
-        return turn(await asyncio.wait_for(self._completed_ids.get(), timeout=10))
+        return turn(answer)
 
 
 def _chained_on_the_reply(completed_id: str) -> str:
@@ -2554,12 +2561,31 @@ def _chained_on_another_sockets_response(_completed_id: str) -> str:
     return json.dumps({**_FIVE_HUNDRED_TOKEN_FRAME, "previous_response_id": "resp_from_another_socket"})
 
 
-async def _relay_natively(websocket: _ClientSocket, first_message: str, user_api_key_dict: "UserAPIKeyAuth") -> int:
+_TWO_HUNDRED_TOKEN_INSTRUCTIONS: Final = "y" * 800
+
+
+def _chained_on_the_reply_resending_its_instructions(completed_id: str) -> str:
+    return json.dumps(
+        {
+            **_FIVE_HUNDRED_TOKEN_FRAME,
+            "instructions": _TWO_HUNDRED_TOKEN_INSTRUCTIONS,
+            "previous_response_id": completed_id,
+        }
+    )
+
+
+def _provider_down() -> str:
+    raise RuntimeError("provider down")
+
+
+async def _relay_natively(
+    websocket: _ClientSocket, first_message: str, user_api_key_dict: "UserAPIKeyAuth", served_turn: Callable[[], str]
+) -> int:
     from unittest.mock import patch
 
     from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 
-    provider: Final = _ProviderResponsesSocket(partial(_turn_completed, *_SERVED_TURN_USAGE))
+    provider: Final = _ProviderResponsesSocket(served_turn)
     config: Final = MagicMock(spec=OpenAIResponsesAPIConfig)
     config.supports_native_websocket.return_value = True
     config.model_in_websocket_url.return_value = True
@@ -2582,7 +2608,9 @@ async def _relay_natively(websocket: _ClientSocket, first_message: str, user_api
     return len(provider.sent)
 
 
-async def _relay_managed(websocket: _ClientSocket, first_message: str, user_api_key_dict: "UserAPIKeyAuth") -> int:
+async def _relay_managed(
+    websocket: _ClientSocket, first_message: str, user_api_key_dict: "UserAPIKeyAuth", served_turn: Callable[[], str]
+) -> int:
     from unittest.mock import patch
 
     from litellm.litellm_core_utils.litellm_logging import Logging
@@ -2594,7 +2622,7 @@ async def _relay_managed(websocket: _ClientSocket, first_message: str, user_api_
         provider_calls.append(kwargs.get("input"))
 
         async def stream() -> AsyncIterator[object]:
-            yield json.loads(_turn_completed(*_SERVED_TURN_USAGE))
+            yield json.loads(served_turn())
 
         return stream()
 
@@ -2619,15 +2647,21 @@ async def _relay_managed(websocket: _ClientSocket, first_message: str, user_api_
     return len(provider_calls)
 
 
-_Relay: TypeAlias = Callable[[_ClientSocket, str, "UserAPIKeyAuth"], Awaitable[int]]
+_Relay: TypeAlias = Callable[[_ClientSocket, str, "UserAPIKeyAuth", Callable[[], str]], Awaitable[int]]
 _RELAYS: Final = pytest.mark.parametrize("relay", [_relay_natively, _relay_managed], ids=["native", "managed"])
 
 
 async def _relay_on_a_tpm_limited_key(
-    monkeypatch: pytest.MonkeyPatch, relay: _Relay, websocket: _ClientSocket, first_message: str, tpm_limit: int
+    monkeypatch: pytest.MonkeyPatch,
+    relay: _Relay,
+    websocket: _ClientSocket,
+    first_message: str,
+    tpm_limit: int,
+    served_turn: Callable[[], str] = partial(_turn_completed, *_SERVED_TURN_USAGE),
 ) -> tuple[int, float]:
     import litellm
     from litellm.caching.dual_cache import DualCache
+    from litellm.litellm_core_utils.socket_logging import collect_socket_logging
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.hooks.parallel_request_limiter_v3 import (
         PROXY_MaxParallelRequestsHandler_v3,
@@ -2640,7 +2674,11 @@ async def _relay_on_a_tpm_limited_key(
     monkeypatch.setattr(litellm, "callbacks", [limiter])
     get_or_create_request_stash().owner_litellm_call_id = "socket-open"
 
-    turns_sent: Final = await relay(websocket, first_message, UserAPIKeyAuth(api_key=_TPM_KEY, tpm_limit=tpm_limit))
+    with collect_socket_logging() as socket_logging:
+        turns_sent: Final = await relay(
+            websocket, first_message, UserAPIKeyAuth(api_key=_TPM_KEY, tpm_limit=tpm_limit), served_turn
+        )
+        _ = await socket_logging.finished()
 
     held: Final = limiter.rate_limits.local((RateLimitScope("api_key", _TPM_KEY).counter("tokens"),))[0]
     return turns_sent, float(held or 0)
@@ -3601,7 +3639,7 @@ class TestWebSocketTurnAdmission:
     ) -> None:
         from litellm.proxy.hooks.parallel_request_limiter_v3 import rate_limit_window_size
 
-        websocket: Final = _ClientSocket(json.dumps(_THREE_HUNDRED_TOKEN_FRAME))
+        websocket: Final = _ClientChainingOnEachReply(lambda _answer: json.dumps(_THREE_HUNDRED_TOKEN_FRAME))
 
         turns_sent, tokens_held = await _relay_on_a_tpm_limited_key(
             monkeypatch, relay, websocket, json.dumps(_FIVE_HUNDRED_TOKEN_FRAME), tpm_limit=400
@@ -3640,6 +3678,42 @@ class TestWebSocketTurnAdmission:
         )
         assert _retry_afters(websocket) == ([str(rate_limit_window_size())] if refused else [])
         assert outcome == (turns_sent, tokens_held)
+
+    @pytest.mark.asyncio
+    @_RELAYS
+    async def test_a_chained_turn_that_resends_its_instructions_reserves_them_once(
+        self, monkeypatch: pytest.MonkeyPatch, relay: _Relay
+    ) -> None:
+        websocket: Final = _ClientChainingOnEachReply(_chained_on_the_reply_resending_its_instructions)
+        served_with_its_instructions: Final = partial(_turn_completed, 600, 200, _TWO_HUNDRED_TOKEN_INSTRUCTIONS)
+
+        outcome: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            relay,
+            websocket,
+            json.dumps({**_FIVE_HUNDRED_TOKEN_FRAME, "instructions": _TWO_HUNDRED_TOKEN_INSTRUCTIONS}),
+            tpm_limit=2100,
+            served_turn=served_with_its_instructions,
+        )
+
+        assert _errors(websocket) == []
+        assert outcome == (2, 700 + 700 + (600 + 200 - 200))
+
+    @pytest.mark.asyncio
+    @_RELAYS
+    async def test_a_turn_whose_provider_fails_before_answering_gives_back_its_tpm_reservation(
+        self, monkeypatch: pytest.MonkeyPatch, relay: _Relay
+    ) -> None:
+        outcome: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            relay,
+            _ClientSocket(),
+            json.dumps(_FIVE_HUNDRED_TOKEN_FRAME),
+            tpm_limit=1000,
+            served_turn=_provider_down,
+        )
+
+        assert outcome == (1, 0)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

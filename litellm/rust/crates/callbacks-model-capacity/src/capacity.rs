@@ -41,6 +41,7 @@ impl From<CapacityError> for AdmitError {
 
 pub enum Frame {
     Allow,
+    Reserved,
     Refuse(Refusal),
     Unverifiable(CapacityError),
 }
@@ -76,6 +77,46 @@ fn socket_turn_tpm_windows(descriptors: &[Descriptor]) -> Vec<Descriptor> {
                         .and_then(|limit| limit.window_size),
                 }),
             })
+        })
+        .collect()
+}
+
+/// What a socket turn adds to each of its token windows: the tokens a borrower holds on its own share or ceiling,
+/// nothing on the windows it is only checked against.
+fn turn_increments(windows: &[Descriptor], held: &[HeldShare]) -> Vec<Increment> {
+    windows
+        .iter()
+        .map(|window| Increment {
+            requests: 0,
+            tokens: held
+                .iter()
+                .find(|share| {
+                    share
+                        .descriptors()
+                        .any(|held| held.key == window.key && held.value == window.value)
+                })
+                .map_or(0, |share| share.reservation),
+        })
+        .collect()
+}
+
+/// The operations that give back what a socket turn reserved, each guarded by the window it was reserved in.
+fn turn_refund(
+    windows: &[Descriptor],
+    increments: &[Increment],
+    reserved: &LimiterResponse,
+    ttl: i64,
+) -> Vec<ReservationOp> {
+    windows
+        .iter()
+        .zip(increments)
+        .flat_map(|(window, increment)| {
+            window_guarded(
+                team_increment(Some(window), -increment.tokens, ttl),
+                reserved
+                    .window_of(&window.counter(CounterKind::Tokens))
+                    .as_ref(),
+            )
         })
         .collect()
 }
@@ -1115,11 +1156,14 @@ impl Engine {
         let _ = self.host.record_throttle(&event).await;
     }
 
+    /// Check a socket turn against the shares it would draw on. With `turn` the turn also holds its estimated tokens
+    /// on the shares an HTTP call would hold them on, until `refund_turn` gives them back.
     pub async fn enforce_frame(
         &self,
         request: &Request<'_>,
         model: &str,
         connection: Option<&SharedStash>,
+        turn: Option<&str>,
     ) -> Result<Frame, CapacityError> {
         let Some(group) = request.facts.group()? else {
             return Ok(Frame::Allow);
@@ -1168,16 +1212,46 @@ impl Engine {
             return Ok(Frame::Allow);
         }
         let windows = socket_turn_tpm_windows(&descriptors);
-        let response = match self
-            .limiter
-            .should_rate_limit(&windows, true, true, request.ctx())
-            .await
-        {
+        let reserving = match (connection, turn) {
+            (Some(stash), Some(turn)) => {
+                let reservation = self
+                    .tightest_token_reservation(
+                        &holding(&borrowing, saturated),
+                        model,
+                        request.call_type,
+                    )
+                    .await?;
+                let held = held_shares(&borrowing, saturated, reservation);
+                Some((stash, turn, turn_increments(&windows, &held)))
+            }
+            _ => None,
+        };
+        let checked = match &reserving {
+            Some((_, _, increments)) => {
+                self.limiter
+                    .check_and_increment(&windows, increments, request.ctx())
+                    .await
+            }
+            None => {
+                self.limiter
+                    .should_rate_limit(&windows, true, true, request.ctx())
+                    .await
+            }
+        };
+        let response = match checked {
             Ok(response) => response,
             Err(error) => return Ok(Frame::Unverifiable(error)),
         };
         let Some(over_limit) = response.statuses.iter().find(|status| status.over_limit()) else {
-            return Ok(Frame::Allow);
+            let Some((stash, turn, increments)) = reserving else {
+                return Ok(Frame::Allow);
+            };
+            let refund = turn_refund(&windows, &increments, &response, settings.window_size);
+            if refund.is_empty() {
+                return Ok(Frame::Allow);
+            }
+            stash.lock().turn_refunds.push((turn.to_owned(), refund));
+            return Ok(Frame::Reserved);
         };
         let priority = request.priority_value();
         let context = Context {
@@ -1529,6 +1603,20 @@ impl Engine {
         Ok((failed, queued))
     }
 
+    /// Give back what a socket turn reserved, once: its log charges the turn's usage, or the turn never ran.
+    pub async fn refund_turn(
+        &self,
+        connection: &SharedStash,
+        turn: &str,
+        redis: Option<&RequestRedis>,
+    ) -> Result<(), CapacityError> {
+        let refund = connection.lock().take_turn_refund(turn);
+        if refund.is_empty() {
+            return Ok(());
+        }
+        self.limiter.apply(&refund, redis).await.map(|_| ())
+    }
+
     pub async fn release_admission(
         &self,
         settings: &Settings,
@@ -1725,6 +1813,7 @@ mod tests {
         ttls: Mutex<Vec<(Counter, Value)>>,
         script: Mutex<Vec<LimiterResponse>>,
         checked: Mutex<Vec<(Vec<Descriptor>, Vec<Increment>)>>,
+        applied: Mutex<Vec<Vec<ReservationOp>>>,
     }
 
     impl FakeLimiter {
@@ -1740,6 +1829,7 @@ mod tests {
                 ttls: Mutex::new(Vec::new()),
                 script: Mutex::new(Vec::new()),
                 checked: Mutex::new(Vec::new()),
+                applied: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1791,15 +1881,18 @@ mod tests {
 
         fn apply<'a>(
             &'a self,
-            _operations: &'a [ReservationOp],
+            operations: &'a [ReservationOp],
             _redis: Option<&'a RequestRedis>,
         ) -> SeamFuture<'a, Vec<ReservationOp>> {
+            self.applied.lock().push(operations.to_vec());
             Box::pin(async move { Ok(Vec::new()) })
         }
     }
 
     #[derive(Default)]
-    struct FakeHost;
+    struct FakeHost {
+        estimate: Option<i64>,
+    }
 
     #[derive(Clone, Default)]
     struct Lines(Arc<Mutex<Vec<(Level, String)>>>);
@@ -1857,7 +1950,7 @@ mod tests {
             _model: Option<&'a str>,
             _call_type: Option<&'a str>,
         ) -> SeamFuture<'a, Estimate> {
-            done(Estimate::NoBody)
+            done(self.estimate.map_or(Estimate::NoBody, Estimate::Tokens))
         }
 
         fn post_call_success<'a>(&'a self, _headers: &'a [(String, Value)]) -> SeamFuture<'a, ()> {
@@ -1986,7 +2079,7 @@ mod tests {
             None,
             limiter_response("OK", Vec::new()),
         ));
-        let host = Arc::new(FakeHost);
+        let host = Arc::new(FakeHost::default());
         let engine = engine(&limiter, &host);
         let model_group = group(Some(1000), Some(100));
         engine
@@ -2017,7 +2110,7 @@ mod tests {
             Some(json!(3)),
             limiter_response("OK", Vec::new()),
         ));
-        let host = Arc::new(FakeHost);
+        let host = Arc::new(FakeHost::default());
         let lines = Lines::default();
         let saturation = Logger::new(lines.clone())
             .instrument(engine(&limiter, &host).saturation(
@@ -2079,7 +2172,7 @@ mod tests {
             None,
             limiter_response("OVER_LIMIT", vec![unknown]),
         ));
-        let host = Arc::new(FakeHost);
+        let host = Arc::new(FakeHost::default());
         let PreCall::Refuse(refusal) = pre_call(
             &engine(&limiter, &host),
             &settings(json!(60)),
@@ -2138,7 +2231,7 @@ mod tests {
             limiter_response("OVER_LIMIT", vec![counted.clone(), full.clone()]),
             limiter_response("OK", vec![counted.clone()]),
         ]);
-        let host = Arc::new(FakeHost);
+        let host = Arc::new(FakeHost::default());
         let engine = engine(&limiter, &host);
         let settings = settings(json!(60));
         let key = KeyFacts::default();
@@ -2216,6 +2309,123 @@ mod tests {
                 .map(|(tpm, _)| descriptor(kind.max_borrow_multiple(), tpm)),
             borrower: limits,
         }
+    }
+
+    struct TurnOutcome {
+        frame: &'static str,
+        checked: Vec<(Vec<Descriptor>, Vec<Increment>)>,
+        refunds: Vec<Vec<ReservationOp>>,
+    }
+
+    async fn reserve_and_refund_a_turn_twice(
+        estimate: Option<i64>,
+        atomic: LimiterResponse,
+    ) -> TurnOutcome {
+        let limiter = Arc::new(FakeLimiter::new(Ok(None), None, atomic));
+        let host = Arc::new(FakeHost { estimate });
+        let engine = engine(&limiter, &host);
+        let settings = settings(json!(60));
+        let key = KeyFacts::default();
+        let connection: SharedStash = Arc::new(Mutex::new(Stash::default()));
+        let facts = Facts {
+            group: Some(Fact::Ok(Some(group(Some(1000), Some(100))))),
+            borrowing: Some(Fact::Ok(vec![BorrowingLimits {
+                kind: BorrowerKind::Key,
+                entity_id: "k".into(),
+                alias: None,
+                group: "m".into(),
+                tpm: Some(100),
+                rpm: None,
+                max_borrow_multiple: Some(2.0),
+            }])),
+            ..Facts::default()
+        };
+        let request = Request {
+            key: &key,
+            call_type: Some("aresponses"),
+            settings: &settings,
+            stash: &connection,
+            fallback: SaturationFallback::default(),
+            redis: None,
+            facts: &facts,
+        };
+        let frame = match engine
+            .enforce_frame(&request, "m", Some(&connection), Some("turn"))
+            .await
+        {
+            Ok(Frame::Allow) => "allowed",
+            Ok(Frame::Reserved) => "reserved",
+            Ok(Frame::Refuse(_)) => "refused",
+            Ok(Frame::Unverifiable(_)) | Err(_) => "failed",
+        };
+        let refunded = engine.refund_turn(&connection, "turn", None).await;
+        let refunded_again = engine.refund_turn(&connection, "turn", None).await;
+        assert!(refunded.is_ok() && refunded_again.is_ok());
+        let checked = limiter.checked.lock().clone();
+        let refunds = limiter.applied.lock().clone();
+        TurnOutcome {
+            frame,
+            checked,
+            refunds,
+        }
+    }
+
+    fn key_ceiling() -> Descriptor {
+        Descriptor {
+            key: BorrowerKind::Key.max_borrow_multiple(),
+            value: "k:m".into(),
+            rate_limit: Some(RateLimit {
+                requests_per_unit: None,
+                tokens_per_unit: Some(200),
+                window_size: Some(60),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_socket_turn_holds_its_estimate_on_the_borrow_ceiling_until_one_refund_gives_it_back() {
+        let outcome =
+            reserve_and_refund_a_turn_twice(Some(120), limiter_response("OK", Vec::new())).await;
+        assert_eq!(outcome.frame, "reserved");
+        assert_eq!(
+            outcome.checked,
+            vec![(
+                vec![key_ceiling()],
+                vec![Increment {
+                    requests: 0,
+                    tokens: 120,
+                }],
+            )]
+        );
+        assert_eq!(
+            outcome.refunds,
+            vec![vec![ReservationOp::Increment {
+                counter: key_ceiling().counter(CounterKind::Tokens),
+                amount: -120,
+                ttl: Some(60),
+            }]]
+        );
+    }
+
+    #[rstest]
+    #[case::over_the_ceiling(Some(120), "OVER_LIMIT", "refused")]
+    #[case::nothing_to_estimate(None, "OK", "allowed")]
+    #[tokio::test]
+    async fn a_socket_turn_that_holds_no_tokens_has_nothing_to_give_back(
+        #[case] estimate: Option<i64>,
+        #[case] code: &str,
+        #[case] frame: &str,
+    ) {
+        let over = status(
+            code,
+            &BorrowerKind::Key.max_borrow_multiple(),
+            "k:m",
+            "tokens",
+        );
+        let outcome =
+            reserve_and_refund_a_turn_twice(estimate, limiter_response(code, vec![over])).await;
+        assert_eq!(outcome.frame, frame);
+        assert_eq!(outcome.refunds, Vec::<Vec<ReservationOp>>::new());
     }
 
     #[rstest]

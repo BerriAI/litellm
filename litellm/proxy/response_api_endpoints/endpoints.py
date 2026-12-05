@@ -49,6 +49,7 @@ from litellm.integrations.custom_guardrail import (
     guardrail_request_data_with_streaming,
     without_server_streaming_classification,
 )
+from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
     as_str_mapping,
@@ -2983,6 +2984,7 @@ async def _responses_websocket_session(
         try:
             failure_row: Final = await relay_and_bill_failure()
         finally:
+            _ = release_in_background(socket_logging.give_back_unclaimed())
             await proxy_logging_obj.arelease_responses_websocket_slot(
                 user_api_key_dict,
                 "turn_unfinished"

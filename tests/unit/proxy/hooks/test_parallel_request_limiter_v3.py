@@ -3,6 +3,7 @@ Unit Tests for the max parallel request limiter v3 for the proxy
 """
 
 import asyncio
+import logging
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
@@ -2425,6 +2426,67 @@ async def test_a_responses_websocket_turn_sent_before_the_last_turn_logged_is_ch
         _ = await admit(_FIVE_HUNDRED_TOKEN_TURN)
 
     assert _tokens(handler, "api_key", api_key) == 150 + 500
+
+
+@pytest.mark.asyncio
+async def test_a_responses_websocket_turn_on_a_key_without_a_token_limit_does_not_wait_for_earlier_turns_logging(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    api_key: Final = hash_token("sk-ws-unlimited-turns")
+    earlier_turn_may_log: Final = asyncio.Event()
+
+    with collect_socket_logging():
+        admit: Final = _admit_responses_websocket_turns(handler, api_key, tpm_limit=None)
+        earlier_turns_logging: Final = spawn_logging_task(
+            asyncio.get_running_loop(), earlier_turn_may_log.wait(), task_name="earlier turn logging"
+        )
+        await asyncio.sleep(0)
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            admitted: Final = await asyncio.wait_for(admit(_FIVE_HUNDRED_TOKEN_TURN), timeout=30)
+        earlier_turn_may_log.set()
+        await earlier_turns_logging
+
+    assert (dict(admitted), "still running" in caplog.text) == ({}, False)
+
+
+@pytest.mark.parametrize("logged_usage", [None, 150], ids=["never-logged", "logged"])
+@pytest.mark.asyncio
+async def test_a_closing_socket_gives_back_each_turn_reservation_no_log_claimed_exactly_once(
+    logged_usage: int | None,
+) -> None:
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    api_key: Final = hash_token(f"sk-ws-closing-socket-{logged_usage}")
+
+    with collect_socket_logging() as socket_logging:
+        admitted: Final = await _admit_responses_websocket_turns(handler, api_key)(_FIVE_HUNDRED_TOKEN_TURN)
+        reserved: Final = _tokens(handler, "api_key", api_key)
+        if logged_usage is not None:
+            await _log_success(
+                handler,
+                _responses_websocket_turn_kwargs(api_key, admitted),
+                _responses_websocket_turn_events(total_tokens=logged_usage),
+            )
+        await socket_logging.give_back_unclaimed()
+        await socket_logging.give_back_unclaimed()
+
+    assert (reserved, _tokens(handler, "api_key", api_key)) == (500, logged_usage or 0)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_reservation_is_kept_when_the_socket_closes_while_its_logging_still_runs() -> None:
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    api_key: Final = hash_token("sk-ws-closing-while-logging")
+
+    with collect_socket_logging(wait_seconds=0.01) as socket_logging:
+        _ = await _admit_responses_websocket_turns(handler, api_key)(_FIVE_HUNDRED_TOKEN_TURN)
+        turn_logging: Final = spawn_logging_task(
+            asyncio.get_running_loop(), asyncio.Event().wait(), task_name="turn logging"
+        )
+        await socket_logging.give_back_unclaimed()
+    turn_logging.cancel()
+
+    assert _tokens(handler, "api_key", api_key) == 500
 
 
 @pytest.mark.asyncio
