@@ -359,18 +359,23 @@ fn tools_with(
         .collect()
 }
 
+/// A request with the breakpoints a policy put on it.
+#[derive(Debug, PartialEq)]
+pub struct Placed {
+    pub request: MessagesRequest,
+    /// The breakpoints added, none of them the caller's.
+    pub added: usize,
+}
+
 /// `request` with the breakpoints of `policy` the provider's rules and the model's `limits`
 /// leave room for, each for the lifetime the model offers its ask.
-pub fn place_messages(
-    request: MessagesRequest,
-    policy: &Policy,
-    limits: CacheLimits,
-) -> MessagesRequest {
+pub fn place_messages(request: MessagesRequest, policy: &Policy, limits: CacheLimits) -> Placed {
+    let unchanged = |request| Placed { request, added: 0 };
     if policy.is_empty() {
-        return request;
+        return unchanged(request);
     }
     let Ok(prompt) = Prompt::try_from(&request) else {
-        return request;
+        return unchanged(request);
     };
     let placements = plan(
         candidates(policy, &prompt),
@@ -385,7 +390,7 @@ pub fn place_messages(
         .filter_map(|placed| written(placed, limits.lifetimes))
         .collect();
     let placed = |section: Section| writes.iter().find(|write| write.section == section);
-    MessagesRequest {
+    let request = MessagesRequest {
         messages: request
             .messages
             .into_iter()
@@ -404,6 +409,10 @@ pub fn place_messages(
             ..request.params
         },
         ..request
+    };
+    Placed {
+        request,
+        added: writes.len(),
     }
 }
 
@@ -464,7 +473,8 @@ mod tests {
 
     fn placed_under(request: &Value, written: &Value, limits: CacheLimits) -> Value {
         let request: MessagesRequest = serde_json::from_value(request.clone()).unwrap();
-        serde_json::to_value(place_messages(request, &policy(written.clone()), limits)).unwrap()
+        serde_json::to_value(place_messages(request, &policy(written.clone()), limits).request)
+            .unwrap()
     }
 
     const SYSTEM_AND_LAST: &str = r#"[{"location": "message", "role": "system", "control": {"type": "ephemeral", "ttl": "1h"}}, {"location": "message", "index": -1, "control": {"type": "ephemeral", "ttl": "5m"}}]"#;
@@ -1258,6 +1268,32 @@ mod tests {
             let once = placed_under(&request, &written, limits);
 
             prop_assert_eq!(placed_under(&once, &written, limits), once);
+        }
+
+        #[test]
+        fn the_count_placed_is_the_marks_the_request_gained(
+            request in request(),
+            written in prop::collection::vec(point(), 0..4),
+        ) {
+            let given: MessagesRequest = serde_json::from_value(request.clone()).unwrap();
+            let placed = place_messages(given, &policy(Value::from(written)), CacheLimits::default());
+            let sent = serde_json::to_value(&placed.request).unwrap();
+
+            prop_assert_eq!(marks(&sent), marks(&request) + placed.added);
+        }
+    }
+
+    fn marks(value: &Value) -> usize {
+        match value {
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(key, value)| match (key.as_str(), value) {
+                    ("cache_control", Value::Object(_)) => 1,
+                    _ => marks(value),
+                })
+                .sum(),
+            Value::Array(items) => items.iter().map(marks).sum(),
+            _ => 0,
         }
     }
 }
