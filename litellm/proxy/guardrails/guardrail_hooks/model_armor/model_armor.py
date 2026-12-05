@@ -1298,6 +1298,33 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         # status back out of this form, so the refusal keeps its code instead of arriving as a 200
         return (f"data: {json.dumps({'error': payload})}\n\n",)
 
+    @staticmethod
+    async def _report_streaming_failure(
+        *,
+        exc: HTTPException,
+        user_api_key_dict: UserAPIKeyAuth,
+        request_data: dict[str, object],
+    ) -> HTTPException:
+        """Report a terminal streaming guardrail refusal so failure hooks and spend logs run."""
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.proxy.proxy_server import proxy_logging_obj
+        from litellm.proxy.utils import ProxyLogging
+
+        ProxyLogging._discard_deferred_stream_logging_for_failure(request_data, exc)  # pyright: ignore[reportPrivateUsage]  # discards parked success dispatch so post_call_failure_hook logs the refusal
+        logging_obj: Final[object] = request_data.get("litellm_logging_obj")
+        if isinstance(logging_obj, Logging) and not logging_obj.claim_stream_failure_report():
+            return exc
+        try:
+            transformed: Final = await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
+                user_api_key_dict=user_api_key_dict,
+                original_exception=exc,
+                request_data=request_data,
+            )
+        except Exception:
+            verbose_proxy_logger.exception("Model Armor: post_call_failure_hook failed")
+            return exc
+        return transformed if isinstance(transformed, HTTPException) else exc
+
     async def async_post_call_streaming_iterator_hook(
         self,
         user_api_key_dict: UserAPIKeyAuth,
@@ -1305,12 +1332,18 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         request_data: dict[str, object],
     ) -> AsyncGenerator[ModelResponseStream, None]:
         """Process streaming response chunks."""
-        async with contextlib.aclosing(self._moderated_stream(response, request_data)) as moderated:
+        async with contextlib.aclosing(
+            self._moderated_stream(response, request_data, user_api_key_dict=user_api_key_dict)
+        ) as moderated:
             async for moderated_item in moderated:
                 yield moderated_item
 
     async def _moderated_stream(
-        self, response: AsyncIterable[object], request_data: dict[str, object]
+        self,
+        response: AsyncIterable[object],
+        request_data: dict[str, object],
+        *,
+        user_api_key_dict: UserAPIKeyAuth,
     ) -> AsyncGenerator[object, None]:
         from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
         from litellm.proxy.common_utils.callback_utils import (
@@ -1346,13 +1379,15 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
             # Forwarding an unscannable stream would silently disable the guardrail, so fail closed
             add_guardrail_to_applied_guardrails_header(request_data=request_data, guardrail_name=self.guardrail_name)
-            for error_item in self._stream_error_items(
-                HTTPException(
+            unscannable_exc: Final = await self._report_streaming_failure(
+                exc=HTTPException(
                     status_code=500,
                     detail=f"{self.guardrail_name}: streamed response could not be assembled for scanning, blocking it",
                 ),
-                surface=surface,
-            ):
+                user_api_key_dict=user_api_key_dict,
+                request_data=request_data,
+            )
+            for error_item in self._stream_error_items(unscannable_exc, surface=surface):
                 yield error_item
             return
 
@@ -1424,16 +1459,24 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
         except ModelArmorAPIError as e:
             if self.optional_params.get("fail_on_error", True):
-                for error_item in self._stream_error_items(
-                    HTTPException(status_code=500, detail=e.detail), surface=surface
-                ):
+                api_exc: Final = await self._report_streaming_failure(
+                    exc=HTTPException(status_code=500, detail=e.detail),
+                    user_api_key_dict=user_api_key_dict,
+                    request_data=request_data,
+                )
+                for error_item in self._stream_error_items(api_exc, surface=surface):
                     yield error_item
                 return
         except HTTPException as e:
             # Yield the error as a terminal stream item so create_response() detects it and returns
             # a proper JSON error response with the correct status code. Raising from a generator
             # instead hits create_response's generic except and becomes a 500.
-            for error_item in self._stream_error_items(e, surface=surface):
+            reported_exc: Final = await self._report_streaming_failure(
+                exc=e,
+                user_api_key_dict=user_api_key_dict,
+                request_data=request_data,
+            )
+            for error_item in self._stream_error_items(reported_exc, surface=surface):
                 yield error_item
             return
         except Exception as e:
