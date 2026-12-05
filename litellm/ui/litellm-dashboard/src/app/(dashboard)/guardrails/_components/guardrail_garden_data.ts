@@ -738,6 +738,17 @@ export const PARTNER_GUARDRAIL_CARDS: GuardrailCardInfo[] = [
     tags: ["Security", "Prompt Injection", "Data Protection", "Policy"],
     providerKey: "Reco",
   },
+  {
+    id: "trendai",
+    name: "TrendAI",
+    description:
+      "TrendAI Vision One AI Guard. Scans every prompt and response for prompt attacks, harmful content, and sensitive data, then masks or blocks them according to your Vision One policy.",
+    descriptionKey: "guardrails.gardenCatalog.partner.trendai.description",
+    category: "partner",
+    logo: guardrailLogoMap["TrendAI"],
+    tags: ["Security", "Prompt Injection", "PII", "Content Moderation", "Redaction"],
+    providerKey: "Trendai",
+  },
 ];
 
 export const ALL_CARDS = [...LITELLM_CONTENT_FILTER_CARDS, ...DECISION_MODEL_CARDS, ...PARTNER_GUARDRAIL_CARDS];

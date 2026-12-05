@@ -11,6 +11,7 @@ const THIRD_PARTY_NAMES: readonly string[] = [
   "Prisma AI Runtime Security",
   "XecGuard AI",
   "Airia AI",
+  "Vision One AI Guard",
 ];
 
 const THIRD_PARTY_NAME_PATTERN = new RegExp(`(${THIRD_PARTY_NAMES.join("|")})`);
