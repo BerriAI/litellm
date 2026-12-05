@@ -33,6 +33,7 @@ pub fn database_endpoint() -> Result<Endpoint, Box<dyn StdError>> {
         pool: PoolLimits {
             max_connections: 4,
             acquire_timeout_seconds: Some(10.0),
+            connect_timeout_seconds: Some(5.0),
             idle_timeout_seconds: None,
             socket_timeout_seconds: None,
         },
