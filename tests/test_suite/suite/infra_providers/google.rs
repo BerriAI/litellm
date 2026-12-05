@@ -65,6 +65,7 @@ use ulid::Ulid;
 use url::Url;
 
 mod agent_engine;
+mod gemini_transcription;
 mod interactions;
 mod listing;
 mod p5_s5a;

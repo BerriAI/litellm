@@ -16,6 +16,7 @@ pub mod gcs;
 pub mod gemini;
 mod gemini_batches;
 mod gemini_files;
+pub mod gemini_transcription;
 mod images;
 pub mod interactions;
 pub mod listing;

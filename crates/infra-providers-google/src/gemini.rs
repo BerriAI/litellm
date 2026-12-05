@@ -1299,8 +1299,8 @@ impl GeminiAdapter {
         }
     }
 
-    /// Chat, embeddings, model listing, files, batches and interactions; Messages and Responses
-    /// calls reach the adapter through the bridges.
+    /// Chat, embeddings, model listing, files, batches, interactions and transcriptions; Messages
+    /// and Responses calls reach the adapter through the bridges.
     pub fn ports(self) -> ProviderPorts {
         let adapter = Arc::new(self);
         ProviderPorts {
@@ -1320,6 +1320,9 @@ impl GeminiAdapter {
                 ),
                 interactions: Some(
                     Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::InteractionsProvider>
+                ),
+                audio: Some(
+                    Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::AudioProvider>
                 ),
                 ..litellm_ports::provider::FamilyPorts::default()
             },
@@ -1406,7 +1409,12 @@ impl Provider for GeminiAdapter {
         ProviderId(PROVIDER_ID.to_owned())
     }
 
-    fn capabilities(&self, _: &DeploymentView<'_>) -> Capabilities {
+    /// A transcription model serves transcriptions (through the Interactions API) only.
+    fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities {
+        let model = upstream_model_of(d.row, d.captured_model);
+        if crate::gemini_transcription::serves(&model) {
+            return chat_capabilities(ProtocolSet::EMPTY.with(Protocol::Transcription), None);
+        }
         let native = ProtocolSet::EMPTY
             .with(Protocol::Chat)
             .with(Protocol::Embeddings)

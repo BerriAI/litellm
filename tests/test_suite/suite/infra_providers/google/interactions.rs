@@ -423,7 +423,7 @@ fn an_inconsistent_interaction_usage_is_unreadable() {
 
 /// The gemini provider as `all` registers it: the Gemini API adapter joined with the native one,
 /// whose bound covers every family body.
-fn joined_gemini() -> ProviderPorts {
+pub(super) fn joined_gemini() -> ProviderPorts {
     let google = deps();
     let native = GoogleNativeDeps {
         http: google.http.clone(),
