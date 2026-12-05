@@ -3121,6 +3121,8 @@ async def _build_oauth_protected_resource_response(
     mcp_server: MCPServer | None = None
     if mcp_server_name:
         mcp_server = _resolve_mcp_server_by_name_or_id(mcp_server_name, client_ip)
+    if mcp_server is not None and mcp_server.disabled:
+        raise MCPServerDisabledError()
 
     # Build resource URL based on the pattern
     if mcp_server_name:
