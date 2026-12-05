@@ -265,16 +265,13 @@ class TeamRouteWrite:
 def _team_route_after(
     llm_router: "Router", team_id: str, regex: str, model: str, write: TeamRouteWrite
 ) -> Sequence[Mapping[str, object]]:
+    written: Final = () if write.model_info is None else ({"model_info": write.model_info},)
     team_router: Final = llm_router.registry().patterns(team=True).get(team_id)
     if team_router is None:
-        registered: Sequence[Mapping[str, object]] = ()
-        routed: Sequence[Mapping[str, object]] = ()
-    else:
-        registered = tuple(team_router.patterns.get(regex, ()))
-        routed = tuple(deployment for deployment, _ in team_router.get_routed_deployments(model))
+        return written
+    registered: Final[Sequence[Mapping[str, object]]] = tuple(team_router.patterns.get(regex, ()))
     kept: Final = tuple(deployment for deployment in registered if _deployment_id(deployment) != write.replaced_id)
-    written: Final = () if write.model_info is None else ({"model_info": write.model_info},)
-    return (*kept, *written) or routed
+    return (*kept, *written) or tuple(deployment for deployment, _ in team_router.get_routed_deployments(model))
 
 
 def _proxy_wide_pattern_serves_instead(
