@@ -15,6 +15,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy.utils import get_docs_url, get_openapi_url, get_redoc_url
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.utils import GenericStreamingChunk
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -4160,6 +4161,61 @@ async def test_chat_stream_blocked_partway_logs_only_its_failure_when_the_client
     _, _, streamed_tokens, streamed_cost = spend_rows.rows[0]
     assert streamed_tokens > 0
     assert streamed_cost > 0
+
+
+class _PricedChatProvider(litellm.CustomLLM):
+    async def astreaming(self, *args: object, **kwargs: object) -> AsyncIterator[GenericStreamingChunk]:
+        for text in ("Call ", "212-", "555-", "0187"):
+            yield {"text": text, "is_finished": False, "finish_reason": None, "usage": None, "index": 0, "tool_use": None}
+        yield {
+            "text": "",
+            "is_finished": True,
+            "finish_reason": "stop",
+            "usage": {"prompt_tokens": 40, "completion_tokens": 300, "total_tokens": 340},
+            "index": 0,
+            "tool_use": None,
+        }
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_a_callback_blocks_after_its_last_chunk_is_billed_once(monkeypatch):
+    from litellm.proxy import proxy_server
+
+    class BlockingAtTheEnd(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+            async for chunk in response:
+                yield chunk
+            raise HTTPException(status_code=400, detail={"error": "Violated content safety policy"})
+
+    spend_rows: Final = _SpendRows()
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "priced", "custom_handler": _PricedChatProvider()}])
+    monkeypatch.setattr(litellm, "callbacks", [BlockingAtTheEnd(), spend_rows])
+    response: Final = await litellm.acompletion(
+        model="priced/m",
+        messages=[{"role": "user", "content": "Repeat my phone number"}],
+        stream=True,
+        input_cost_per_token=1e-6,
+        output_cost_per_token=4e-6,
+    )
+
+    async def client_gone() -> dict[str, str]:
+        return {"type": "http.disconnect"}
+
+    with pytest.raises(HTTPException):
+        await _read_all(
+            proxy_server.async_data_generator(
+                response,
+                UserAPIKeyAuth(api_key="sk-1", request_route="/chat/completions"),
+                {"model": "priced/m", "litellm_logging_obj": response.logging_obj},
+                Request({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}, client_gone),
+            )
+        )
+    await _eventually(lambda: len(spend_rows.rows) == 2)
+
+    assert sorted(row[0] for row in spend_rows.rows) == ["failure", "success"]
+    billed: Final = {status: cost for status, _, _, cost in spend_rows.rows}
+    assert billed["success"] > 0
+    assert billed["failure"] == 0
 
 
 @pytest.mark.asyncio
