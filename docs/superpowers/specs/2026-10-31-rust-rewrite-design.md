@@ -6000,34 +6000,34 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
   - 模型组：必须是所有者作用域按名称解析能到达的精确组。判定函数 `auth::reachable_exact_group(snapshot, org, team, id)` 用的正是数据面名称解析 `resolve_model_group`（不经 team alias、不经通配）：组织自己的组，或授予该组织（或所有者 team）的全局组，且按组名解析落在该组本身（同名的组织私有组会遮住全局组，此时全局组不可达）；全局定义只能指向全局组；通配组与设置无法加载的组拒绝。写入可以给名称（`model_group`）或 id（`model_group_id`），都按此判定，存 id。
   - MCP server：必须在所有者作用域内。判定函数 `mcp::authz::reachable_server(snapshot, org, team, project, id)` 与 MCP 授权器的可见性（`visible`）共用同一谓词 `scope_servers`：组织自己的已启用 server，或对所有 key 开放、或授予该组织（或所有者 team）的全局已启用 server；全局定义只能引用全局已启用 server。
   - 所有者作用域总在创建者的写权限之内（上一条授权），因此只能使用创建者可见范围内的组与 server。
-- 所有者作用域的一致性：`owner_team` 必须是 `owner_org` 的 team（快照判定，否则 422）；`owner_user` 只能是执行写入的用户本人（任何角色都只能为自己建 user 作用域的定义，不必另查成员关系；没有用户的调用方不能建 user 作用域）。所有者作用域与 `backend_kind` 是否为 `model_group` 在更新时都不能改变（400）。
+- 所有者作用域的一致性：`owner_team` 必须是 `owner_org` 的 team（快照判定，否则 422）；`owner_user` 只能是执行写入的用户本人（任何角色都只能为自己建 user 作用域的定义，不必另查成员关系；没有用户的调用方不能建 user 作用域；否则 403，只在创建时判定，更新沿用存储的所有者）。所有者作用域与 `backend_kind` 是否为 `model_group` 在更新时都不能改变（400）。
 - 写入错误：引用不可达为 422 `invalid_reference`（与不存在同一错误，不泄露他组织的资源是否存在）；字段不合法 400；无权限 403；读不到的定义 404（D3）。
 
 **谁付费**：调用方自己的 key。定义的调用就是调用方对后端模型组的一次普通 chat 调用：完整准入（`AdmissionShape::CALL`，含模型权限、限流、预算）、部署价格、缺价在准入拒绝（402 `cost_unbounded`），工具循环逐轮计费（§8.10.17），MCP 工具按 §8.10 计价计入调用方。定义没有自己的价格与限额（CHECK 保证），所以不存在第二个价格，也没有免费路径；`AgentCaller` 对定义不做 agent 自己的准入与结算（不用 `AGENT_SHAPE`），同一调用不会记两次。
 
 **调用如何解析**
 - 入口一（对等参考的调用面）：`POST /v1/chat/completions`，`model = a2a/<agent 名或 id>`（§8.23.7 既有入口；边缘先按 `/a2a` 路由认证，判定 key 的路由白名单）。
-- 入口二（B10）：`POST /a2a/{agent}`、`/a2a/{agent}/message/send`、`/v1/a2a/{agent}/message/send` 的 `message/send` 与 `message/stream`。A2A message 经 `bridge::b10::to_chat`（B10a，history 为空，`stream = false`，`target_model` 为组名，目标能力取网关 chat 端点的全部能力 `ModelCaps::GATEWAY_CHAT`，因为管道之后还会按部署桥接，`unsupported = Reject`）变为 chat 请求；回答经 `b10::from_chat` 变为 A2A Task 作 JSON-RPC result；`message/stream` 取回整段答案后发 task、working、artifact、completed 四个事件（与桥接 agent 同一规则，§8.23.7 桥接 (3)），所以流开始时结算已覆盖其内容。`tasks/*`、push 配置与扩展 card 回 `-32601`。card 照常由存储的 card 改写网关地址给出。没有任务存储，`contextId` 不召回历史，每条 message 是单轮（DESIGN-GAP，见下）。
-- 两个入口共用 `agents::model`，步骤固定：
-  1. `reachable`（与所有 agent 相同：可见、启用、非托管身份、key 与 team 的 agent 授权交集），另加作用域收窄：team 作用域只对 `principal.team == owner_team` 的调用方可见，user 作用域还要求 `principal.user == owner_user`（`AgentScope.user`，在 `list_visible` 的 SQL 中施加）；不可达一律 404；
+- 入口二（B10）：`POST /a2a/{agent}`、`/a2a/{agent}/message/send`、`/v1/a2a/{agent}/message/send` 的 `message/send` 与 `message/stream`。A2A message 按桥接 agent 的同一文本契约变为 chat 请求：只接受全为 text part 的 message（`message_text`，其余 part 400 `-32602`，不静默丢弃），作一条 user 消息；回答取第一个 choice 的文本，经 `message_answer` 作 JSON-RPC result（`kind = message`）。**[实现期回写 2026-12-05]** 不经 `b10::to_chat`/`from_chat`：B10 对 A2A 文件与数据 part 的有损映射在这里没有调用方需要，文本契约与桥接 agent 一致、面更小；B10 的接线仍属 bridges-wiring lane。`message/stream` 取回整段答案后发 task、working、artifact、completed 四个事件（与桥接 agent 同一规则，§8.23.7 桥接 (3)），所以流开始时结算已覆盖其内容。`message/send`、`message/stream` 以外的方法（`tasks/*`、push 配置、扩展 card）回 HTTP 404 `-32601`。card 照常由存储的 card 改写网关地址给出。没有任务存储，`contextId` 不召回历史，每条 message 是单轮（DESIGN-GAP，见下）。
+- 两个入口共用 `AgentCaller::defined_chat`（`app::agents::call`），步骤固定：
+  1. `reachable`（与所有 agent 相同：可见、启用、非托管身份、key 与 team 的 agent 授权交集），另加作用域收窄：team 作用域只对 `principal.team == owner_team` 的调用方可见，user 作用域还要求 `principal.user == owner_user`（领域函数 `AgentSpec::admits_caller`，在 `reachable` 的名称匹配与 `GET /v1/agents` 的数据面列表中施加）；不可达一律 404。**[实现期回写 2026-12-05]** 不放进 `list_visible` 的 SQL：管理面读者以 `team = None` 调 `list_visible`（组织管理员要看见本组织所有 team 的定义），SQL 收窄会把它们一起藏掉；
   2. `require_trace_id` 照常检查（400）；
   3. 失效判定（fail closed，什么都不准入也不发送）：模型组须对**调用方**仍可达（`reachable_exact_group(principal.org, principal.team)`），且调用方按该名称解析（`resolve_requested_model`，含 team alias）落在同一 id；每个 server 须对调用方仍可达（`reachable_server`）。任一不成立为 409 `agent_backend_unavailable`；
   4. 客户端字段永不放宽：请求带 `tools`、`tool_choice`、`functions`、`function_call` 一律 400（工具由定义固定）；定义有 system prompt 时，请求中的 `system` 或 `developer` 消息 400（system prompt 不能被覆盖或稀释）；`x-mcp-servers` 头与 MCP 权限层只会进一步收窄工具；其余字段（采样参数、`stream`、`max_tokens` 等）按调用方直接调用该组时的同一管道规则判定，不能越过调用方本来的权限；
-  5. 改写：`model` 为组的当前名称，`messages` 前置 `{"role":"system","content":system_prompt}`，`tools` 为每个 server 一项 `{"type":"mcp","server_url":"litellm_proxy/mcp/<server 名>","allowed_tools":[...]}`，`auto_execute` 时加 `"require_approval":"never"`；
-  6. 以调用方的主体、原请求的凭证与上下文执行（`AgentModelCalls`）：有工具走工具循环（§8.10.17，工具只展开调用方经 MCP 授权器可达的部分），否则走 chat 管道；入口一的回答原样（整段或流）返回（回答的 `model` 是组名，调用方本来就能按该名称调用它），入口二按上文转为 A2A。流式回答在流结束前一直占着实例的在途计数。
+  5. 改写：`model` 为组的当前名称，`messages` 前置 `{"role":"system","content":system_prompt}`，`tools` 为每个 server 一项 `{"type":"mcp","server_url":"litellm_proxy/mcp/<server 名>","allowed_tools":[...]}`，`server_label` 为 server 名，`auto_execute` 时 `"require_approval":"never"`，否则 `"always"`；`stream` 置 false 并去掉 `stream_options`；
+  6. 以调用方的主体、原请求的凭证与 chat 路由上下文执行（`AgentModelCalls`，实现为 `api_http::inference::PipelineAgentModels`，装配于 `server::p9_wiring::a2a_routes`）：请求体被工具循环接收（`ToolLoopEntry::wants`）时走工具循环（§8.10.17，工具只展开调用方经 MCP 授权器可达的部分），否则走 `CallPipeline::<ChatEndpoint>`；两条路径都会以 chat 路由重新认证调用方的 key，所以 key 的路由白名单须同时允许 `/a2a` 与 `/v1/chat/completions`。凭证经 `CallerCall`（`AgentChatRequest.caller`、`AgentRequest.caller`）由两个边缘交给 `AgentCaller`。**[实现期回写 2026-12-05]** 模型调用总是整段（`stream = false`）：入口一 `stream = true` 时把整段答案作一个 chunk、`stop`、`[DONE]` 三帧发出（与 §8.23.7 agent chat 同一规则），回答的 `model` 改写为客户端请求的 `a2a/<agent>`；入口二按上文转为 A2A，`message/stream` 为四个事件。流开始时结算已完成，不存在未结算的在途流。
 - `auto_execute` 是定义作者对"工具不经客户端确认即执行"的选择，执行时仍以调用方的主体经 MCP 授权器与权限层判定，作者不能借此让调用方执行其不可达的工具。
 - 可观测性：失效判定记 `agent_definition_backend_unavailable`（agent id 与原因 `model_group` 或 `mcp_server`，不记 prompt），请求日志记 agent id（`set_agent`），调用本身的指标、请求日志与 spend 与普通 chat 调用相同。
-- 实例未装配模型调用器时，定义的调用为 501（与无桥接适配器的 kind 相同），不回退到任何其他路径。
+- 实例未装配模型调用器，或入口没有交来调用方凭证时，定义的调用为 501 `agent_backend_not_served`（A2A 为 `-32000`），不回退到任何其他路径。错误码为 `PlatformError::AgentBackendUnavailable`（409）与 `PlatformError::AgentBackendNotServed`（501）。
 
-**错误路径**：不可达 404；trace id 缺失 400；工具或 system 覆盖 400；B10 不可承载的 part（`BridgeError`）400（`-32602`）；组或 server 失效 409 `agent_backend_unavailable`（A2A 为 `-32000`，HTTP 409）；登记表或快照不可用 503；未装配 501；准入、上游、工具循环的错误与普通 chat 调用相同。
+**错误路径**：不可达 404；trace id 缺失 400；工具或 system 覆盖 400；A2A message 含非 text part 400（`-32602`）；组或 server 失效 409 `agent_backend_unavailable`（A2A 为 `-32000`，HTTP 409）；登记表或快照不可用 503；未装配或无调用方凭证 501；准入、上游、工具循环的错误与普通 chat 调用相同。
 
 **审计**：每次写入都有审计行（同一事务，§8.23.7 仓储）：`agent.create`、`agent.update`、`agent.delete`；定义的 details 记 `backend_kind`、`model_group_id`、`mcp_server_ids`、`owner_team`、`owner_user`，不记 system prompt 文本；审计行的 team 为 `owner_team`。
 
-**授权矩阵**（`authz_matrix.toml`）：team_admin `own_team` Agents 读写 allow、`other_team_same_org` deny；member `own_object` Agents 读写 allow、`other_object` deny；viewer、project_admin deny；原有 org_admin、platform_admin 行不变。拒绝测试见 `app::agents::definitions`。
+**授权矩阵**（`authz_matrix.toml`）：team_admin `own_team` Agents 读写 allow、`other_team_same_org` deny；member `own_object` Agents 读写 allow、`other_object` deny；viewer、project_admin deny；原有 org_admin、platform_admin 行不变。拒绝测试见 `app::agents::service::definition_owner_scope_follows_the_authz_matrix_and_never_moves`。
 
 **呈现**
-- 管理面：沿用 `/admin/v1/agents` 的 CRUD（utoipa 已登记）：`POST`、`PUT` 的请求体增加 `definition` 对象（`model_group` 或 `model_group_id`、`system_prompt`、`mcp_tools`、`owner_team_id`、`owner_user_id`），`backend_kind` 为 `model_group`；读视图带回 `definition`（`model_group_id`，不回显组名）。列表对 team_admin 列其 team 的定义，对 member 列其本人的定义。
-- 数据面：入口一与入口二如上；`GET /v1/agents` 与语义搜索经 `list_visible`，作用域收窄自动生效。
+- 管理面：沿用 `/admin/v1/agents` 的 CRUD（utoipa 已登记）：`POST`、`PUT` 的请求体增加 `definition` 对象（`model_group` 或 `model_group_id`、`system_prompt`、`mcp_tools`、`owner_team_id`、`owner_user_id`），`backend_kind` 为 `model_group`；读视图带回 `definition`（`model_group_id`，不回显组名）。列表对 team_admin 列其 team 的定义，对 member 列其本人的定义（经 team 级角色的 team 找到其组织，再按 `AgentSpec::target()` 逐条授权）。
+- 数据面：入口一与入口二如上；`GET /v1/agents` 与语义搜索经 `list_visible` 后再以 `admits_caller` 收窄。
 - 控制台：playground 的 agent builder 用上述管理路由保存与读取（名称、模型组、system prompt、MCP server），用 `/admin/v1/me/mcp-servers` 选 server，用 playground key 以 `model = a2a/<名称>` 试聊。
 
 **DESIGN-GAP（本节不实现，fail closed）**
