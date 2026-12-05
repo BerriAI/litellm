@@ -37,6 +37,7 @@ from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.a2a.agent_card import point_agent_card_at_proxy
 from litellm.proxy.a2a.version_convert import (
     A2AVersion,
+    forward_request_params,
     normalize_agent_card,
     normalize_jsonrpc_response,
     normalize_request_params,
@@ -125,6 +126,7 @@ _PASCAL_TO_WIRE: Final[Mapping[str, str]] = {
     "DeleteTaskPushNotificationConfig": "tasks/pushNotificationConfig/delete",
     "GetExtendedAgentCard": "agent/getAuthenticatedExtendedCard",
 }
+_WIRE_TO_PASCAL: Final[Mapping[str, str]] = MappingProxyType({wire: pascal for pascal, wire in _PASCAL_TO_WIRE.items()})
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -194,6 +196,34 @@ def _served_version(agent: "AgentResponse", request: Request, original_method: s
     if original_method in _PASCAL_TO_WIRE:
         return "1.0"
     return "1.0" if request.headers.get("a2a-version", "").startswith("1.") else "0.3"
+
+
+def _backend_version(agent: "AgentResponse") -> A2AVersion:
+    """Protocol version of the backend agent for raw forwarded JSON-RPC calls (``tasks/*``).
+
+    The per-agent ``a2a_protocol_version`` pin, as for ``message/*``; unpinned agents keep 0.3.
+    """
+    from litellm.a2a_protocol.card_resolver import A2A_PROTOCOL_VERSION_PARAM, resolve_a2a_protocol_version
+
+    pinned: Final = resolve_a2a_protocol_version((agent.litellm_params or {}).get(A2A_PROTOCOL_VERSION_PARAM))
+    return "1.0" if pinned == "1.0" else "0.3"
+
+
+def _backend_method(method: str, backend: A2AVersion) -> str:
+    """The JSON-RPC method name in the backend's dialect: 1.0 backends only know the PascalCase names."""
+    return _WIRE_TO_PASCAL.get(method, method) if backend == "1.0" else method
+
+
+def _backend_params(params: object, *, backend: A2AVersion, method: str) -> object:
+    """Validated 0.3 task ``params`` in the backend's dialect; anything but an object passes through."""
+    if not is_str_keyed_dict(params):
+        return params
+    return forward_request_params(params, served="0.3", backend=backend, method=method)
+
+
+def _backend_headers(headers: Mapping[str, str] | None, backend: A2AVersion) -> Mapping[str, str] | None:
+    """Forwarding headers plus ``A2A-Version: 1.0`` for a 1.0 backend."""
+    return {**(headers or {}), "A2A-Version": "1.0"} if backend == "1.0" else headers
 
 
 def _validate_push_notification_url(url: str) -> None:
@@ -1184,13 +1214,18 @@ async def invoke_agent_a2a(
                             detail="Push notification URL must be a string",
                         )
                     _validate_push_notification_url(callback_url)
+            # ``params`` are 0.3 here (validated above); a backend pinned to 1.0 gets them, and the method,
+            # in its own dialect.
+            backend_version: Final = _backend_version(agent)
             forward_body: dict[str, object] = {
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "method": method,
-                "params": params,
+                "method": _backend_method(method, backend_version),
+                "params": _backend_params(params, backend=backend_version, method=method),
             }
-            result = await _forward_jsonrpc(task_url, forward_body, extra_headers=agent_extra_headers)
+            result = await _forward_jsonrpc(
+                task_url, forward_body, extra_headers=_backend_headers(agent_extra_headers, backend_version)
+            )
             if method == "agent/getAuthenticatedExtendedCard":
                 card: Final = result.get("result")
                 if isinstance(card, dict):
@@ -1224,19 +1259,22 @@ async def invoke_agent_a2a(
             resubscribe_url: Final[object] = agent_url
             if not resubscribe_url:
                 return _jsonrpc_error(request_id, -32000, f"Agent '{agent_id}' has no URL configured", 500)
+            resubscribe_backend: Final = _backend_version(agent)
             if is_str_keyed_dict(params):
-                params = normalize_request_params(params, served_version, method=method)
+                params = forward_request_params(
+                    params, served=served_version, backend=resubscribe_backend, method=method
+                )
             forward_body = {
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "method": method,
+                "method": _backend_method(method, resubscribe_backend),
                 "params": params,
             }
             return await _forward_jsonrpc_sse(
                 resubscribe_url,
                 forward_body,
                 request_id=request_id,
-                extra_headers=agent_extra_headers,
+                extra_headers=_backend_headers(agent_extra_headers, resubscribe_backend),
                 proxy_logging_obj=proxy_logging_obj,
                 user_api_key_dict=user_api_key_auth_for_call,
                 request_data=data,

@@ -918,6 +918,80 @@ async def test_task_methods_forward_jsonrpc(method: str, params: dict):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "params", "backend_method", "backend_params"),
+    [
+        pytest.param("tasks/get", {"id": "task-1"}, "GetTask", {"id": "task-1"}, id="0.3-get"),
+        pytest.param("GetTask", {"id": "task-1"}, "GetTask", {"id": "task-1"}, id="pascal-get"),
+        pytest.param("tasks/cancel", {"id": "task-1"}, "CancelTask", {"id": "task-1"}, id="0.3-cancel"),
+        pytest.param(
+            "tasks/pushNotificationConfig/get",
+            {"id": "task-1", "pushNotificationConfigId": "cfg-1"},
+            "GetTaskPushNotificationConfig",
+            {"taskId": "task-1", "id": "cfg-1"},
+            id="0.3-push-config-get",
+        ),
+    ],
+)
+async def test_task_methods_reach_a_1_0_backend_in_its_own_dialect(
+    method: str, params: dict, backend_method: str, backend_params: dict
+):
+    """An agent pinned to ``a2a_protocol_version: "1.0"`` gets 1.0 method names, params and the
+    ``A2A-Version`` header for forwarded task calls, while a 0.3 caller still gets a 0.3 task back.
+    A 1.0 backend (e.g. kagent 1.0) rejects the 0.3 names with -32601 Method not found."""
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    upstream_response = {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "result": {"id": "task-1", "contextId": "ctx-1", "status": {"state": "TASK_STATE_COMPLETED"}},
+    }
+    agent = _make_agent_mock()
+    agent.agent_card_params = {**agent.agent_card_params, "protocolVersion": "0.3"}
+    agent.litellm_params = {"a2a_protocol_version": "1.0"}
+    mock_request = _make_request_mock(method, params)
+
+    mock_http_response = MagicMock()
+    mock_http_response.json.return_value = upstream_response
+    mock_http_response.is_success = True
+    mock_http_response.raise_for_status = MagicMock()
+
+    mock_handler = MagicMock()
+    mock_handler.post = AsyncMock(return_value=mock_http_response)
+    mock_handler.client = MagicMock()
+
+    with ExitStack() as stack:
+        for p in _base_patches(agent):
+            stack.enter_context(p)
+        stack.enter_context(
+            patch(
+                "litellm.llms.custom_httpx.http_handler.get_async_httpx_client",
+                return_value=mock_handler,
+            )
+        )
+
+        from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+
+        response = await invoke_agent_a2a(
+            agent_id="test-agent",
+            request=mock_request,
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1"),
+        )
+
+    posted = mock_handler.post.call_args
+    forwarded_body = posted.kwargs.get("json") or posted.args[1]
+    assert forwarded_body["method"] == backend_method
+    assert forwarded_body["params"] == backend_params
+    assert posted.kwargs["headers"]["A2A-Version"] == "1.0"
+
+    body = json.loads(response.body.decode())
+    if backend_method in ("GetTask", "CancelTask"):
+        assert body["result"]["kind"] == "task"
+        assert body["result"]["status"]["state"] == "completed"
+
+
+@pytest.mark.asyncio
 async def test_task_methods_forward_the_entra_bearer_for_azure_agents():
     """tasks/get on a Foundry agent polls the task the agent created, so the forwarded call needs
     the same Entra bearer as message/send."""
@@ -1083,6 +1157,61 @@ async def test_subscribe_to_task_returns_sse_stream():
     full = "".join(chunks)
     assert "working" in full
     assert "completed" in full
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pin", "backend_method", "version_header"),
+    [
+        pytest.param({}, "tasks/resubscribe", None, id="unpinned-agent-keeps-0.3"),
+        pytest.param({"a2a_protocol_version": "1.0"}, "SubscribeToTask", "1.0", id="1.0-agent-gets-1.0"),
+    ],
+)
+async def test_subscribe_to_task_reaches_the_backend_in_its_dialect(
+    pin: dict, backend_method: str, version_header: str | None
+):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    agent = _make_agent_mock()
+    agent.agent_card_params = {**agent.agent_card_params, "protocolVersion": "0.3"}
+    agent.litellm_params = pin
+    mock_request = _make_request_mock("tasks/resubscribe", {"id": "task-1"})
+
+    mock_async_client = MagicMock()
+    mock_async_client.build_request = MagicMock(return_value=MagicMock())
+    mock_async_client.send = AsyncMock(
+        return_value=_sse_upstream_response(
+            'data: {"jsonrpc":"2.0","id":"req-1","result":{"taskId":"task-1","status":{"state":"completed"}}}'
+        )
+    )
+    mock_handler = MagicMock()
+    mock_handler.client = mock_async_client
+    mock_handler.post = AsyncMock()
+
+    with ExitStack() as stack:
+        for p in _base_patches(agent):
+            stack.enter_context(p)
+        stack.enter_context(
+            patch(
+                "litellm.llms.custom_httpx.http_handler.get_async_httpx_client",
+                return_value=mock_handler,
+            )
+        )
+
+        from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+
+        response = await invoke_agent_a2a(
+            agent_id="test-agent",
+            request=mock_request,
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1"),
+        )
+        _ = [chunk async for chunk in response.body_iterator]
+
+    built = mock_async_client.build_request.call_args
+    assert built.kwargs["json"]["method"] == backend_method
+    assert built.kwargs["json"]["params"] == {"id": "task-1"}
+    assert built.kwargs["headers"].get("A2A-Version") == version_header
 
 
 @pytest.mark.asyncio

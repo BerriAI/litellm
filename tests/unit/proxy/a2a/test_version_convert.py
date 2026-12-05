@@ -9,6 +9,7 @@ fails the suite.
 import pytest
 
 from litellm.proxy.a2a.version_convert import (
+    forward_request_params,
     normalize_agent_card,
     normalize_jsonrpc_response,
     normalize_request_params,
@@ -322,4 +323,63 @@ def test_detect_card_version_normalizes_semver_protocol_version():
     assert (
         _detect_card_version({"protocolVersion": "0.3.0", "supportedInterfaces": []})
         == "0.3"
+    )
+
+
+@pytest.mark.parametrize(
+    ("params", "served", "backend", "method", "expected"),
+    [
+        pytest.param(
+            {"id": "t1", "historyLength": 2},
+            "0.3",
+            "1.0",
+            "tasks/get",
+            {"id": "t1", "historyLength": 2},
+            id="0.3-caller-raised-for-1.0-backend",
+        ),
+        pytest.param(
+            {"id": "t1", "pushNotificationConfigId": "c1"},
+            "0.3",
+            "1.0",
+            "tasks/pushNotificationConfig/get",
+            {"taskId": "t1", "id": "c1"},
+            id="0.3-push-config-ids-renamed-for-1.0-backend",
+        ),
+        pytest.param(
+            {"taskId": "t1", "id": "c1"},
+            "1.0",
+            "1.0",
+            "tasks/pushNotificationConfig/get",
+            {"taskId": "t1", "id": "c1"},
+            id="1.0-caller-1.0-backend-untouched",
+        ),
+        pytest.param(
+            {"id": "t1"},
+            "0.3",
+            "0.3",
+            "tasks/get",
+            {"id": "t1"},
+            id="0.3-caller-0.3-backend-untouched",
+        ),
+        pytest.param(
+            {"contextId": "ctx-1"},
+            "0.3",
+            "1.0",
+            "tasks/list",
+            {"contextId": "ctx-1"},
+            id="list-has-the-same-shape-in-both",
+        ),
+    ],
+)
+def test_forward_request_params_speaks_the_backend_dialect(params, served, backend, method, expected):
+    assert forward_request_params(params, served=served, backend=backend, method=method) == expected
+
+
+def test_forward_request_params_still_lowers_a_1_0_caller_for_a_0_3_backend():
+    params = {"taskId": "t1", "id": "c1"}
+    lowered = normalize_request_params(params, "1.0", method="tasks/pushNotificationConfig/get")
+    assert lowered != params
+    assert (
+        forward_request_params(params, served="1.0", backend="0.3", method="tasks/pushNotificationConfig/get")
+        == lowered
     )
