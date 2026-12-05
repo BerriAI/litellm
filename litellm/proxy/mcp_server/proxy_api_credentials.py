@@ -126,7 +126,7 @@ async def authorize_hosted_request(
     # Previously issued DPoP sessions carry only the legacy inference route group.
     grant: Final = HostedGrant.from_credential(caller) or HostedGrant.MODELS
     if grant.require_operation(method, route) == "model":
-        require_hosted_model_request(body)
+        require_hosted_model_request(route, body)
         return caller
     return await _current_resource_caller(caller)
 

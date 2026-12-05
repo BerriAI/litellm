@@ -395,3 +395,23 @@ async def test_hosted_model_requests_allow_local_function_tools_and_require_sepa
         with pytest.raises(HTTPException) as denied:
             await authorize_hosted_request(caller, "GET", "/agents", {})
         assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routes", [["llm_api_routes"], ["hosted_model_routes"], ["moyai.resources"]])
+async def test_hosted_messages_accepts_model_tools_without_delegating_gateway_resources(routes):
+    caller = UserAPIKeyAuth(user_id="member", allowed_routes=routes)
+    native_tools = {
+        "tools": [{"name": "weather", "input_schema": {"type": "object", "properties": {}}}],
+        "container": {"skills": [{"type": "anthropic", "skill_id": "pdf"}]},
+        "mcp_servers": [{"type": "url", "name": "external", "url": "https://tools.example.test/remote"}],
+    }
+    assert await authorize_hosted_request(caller, "POST", "/v1/messages", native_tools) is caller
+    for resource in (
+        {"model": "a2a/team-agent"},
+        {"mcp_servers": [{"type": "url", "name": "internal", "url": "litellm_proxy/mcp/team"}]},
+        {"container": {"skills": [{"type": "custom", "skill_id": "litellm_skill_team"}]}},
+    ):
+        with pytest.raises(HTTPException) as denied:
+            await authorize_hosted_request(caller, "POST", "/v1/messages", resource)
+        assert denied.value.status_code == 403

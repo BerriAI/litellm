@@ -5426,6 +5426,9 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
     [
         ("GET", "/v1/models", "model"),
         ("POST", "/v1/chat/completions", "model"),
+        ("POST", "/v1/messages", "model"),
+        ("GET", "/v1/messages", "denied"),
+        ("POST", "/messages", "denied"),
         ("POST", "/responses", "model"),
         ("POST", "/v1/responses/compact", "model"),
         ("GET", "/mcp-rest/tools/list", "resource"),
