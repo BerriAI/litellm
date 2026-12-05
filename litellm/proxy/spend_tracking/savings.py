@@ -211,6 +211,15 @@ def _pricing_basis(cost_breakdown: Mapping[str, object] | None) -> PricingBasis:
     )
 
 
+def _priced_start(cost_breakdown: Mapping[str, object] | None, row_start: datetime | str | None) -> datetime | None:
+    """The call start the biller read an off-peak window at, falling back to the row's start for rows that never
+    recorded one (written before the field shipped, or by the Rust gateway, whose row start is its priced start)."""
+    if cost_breakdown is None or "priced_start" not in cost_breakdown:
+        return _coerce_billed_at(row_start)
+    recorded: Final = cost_breakdown["priced_start"]
+    return _coerce_billed_at(recorded) if isinstance(recorded, str) else None
+
+
 def _recorded_token_cost(cost_breakdown: Mapping[str, object] | None) -> float | None:
     """What the biller charged for this request's tokens, or ``None`` when unrecorded.
 
@@ -577,7 +586,7 @@ def _prompt_caching_savings(
         data_residency=basis.data_residency,
         vertex_location=basis.vertex_location,
         billed_at=_coerce_billed_at(billed_at),
-        started_at=_coerce_billed_at(started_at),
+        started_at=_priced_start(cost_breakdown, started_at),
     )
     return result if isfinite(result) else None
 

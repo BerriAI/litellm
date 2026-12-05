@@ -34,6 +34,7 @@ from typing_extensions import TypedDict
 import litellm
 from litellm._internal_context import (
     call_started_at,
+    current_call_start,
     in_mirrored_call,
     outside_mirrored_call,
     post_response_phase,
@@ -2710,11 +2711,13 @@ class Logging(LiteLLMLoggingBaseClass):
         """
 
         self.billed_token_rates = billed_token_rates
+        priced_start: Final = current_call_start()
         self.cost_breakdown = CostBreakdown(
             total_cost=total_cost,
             service_tier=service_tier,
             data_residency=data_residency,
             vertex_location=vertex_location,
+            priced_start=None if priced_start is None else priced_start.isoformat(),
         )
         if input_cost is not None:
             self.cost_breakdown["input_cost"] = input_cost
