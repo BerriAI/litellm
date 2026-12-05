@@ -128,8 +128,7 @@ class GroqChatConfig(OpenAILikeChatConfig):
     def _model_supports_reasoning_effort(cls, model: str) -> bool:
         """
         Check if the model accepts reasoning_effort on Groq.
-        First consults the model catalog (if an explicit flag like supports_reasoning_effort is present),
-        and falls back to excluding DeepSeek R1 models which reason unconditionally and reject this parameter.
+        Consults the model catalog and returns False only if supports_reasoning_effort is explicitly False.
         """
         try:
             from litellm.utils import get_model_info
@@ -139,12 +138,7 @@ class GroqChatConfig(OpenAILikeChatConfig):
                 return bool(supports_effort)
         except Exception:
             pass
-        return not cls._is_deepseek_r1_model(model)
-
-    @staticmethod
-    def _is_deepseek_r1_model(model: str) -> bool:
-        clean_model = model.removeprefix("groq/").lower()
-        return "deepseek-r1" in clean_model
+        return True
 
     @staticmethod
     def _is_compound_model(model: str) -> bool:
