@@ -1802,6 +1802,8 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     init_verbose_loggers()
 
     running_loop: Final = asyncio.get_running_loop()
+    app.state.lens_callback_loop = running_loop
+    resources.callback(delattr, app.state, "lens_callback_loop")
     if isinstance(running_loop, asyncio.BaseEventLoop) and running_loop.get_debug():
         log_slow_gc_passes(threshold_seconds=running_loop.slow_callback_duration, log=verbose_proxy_logger.warning)
 

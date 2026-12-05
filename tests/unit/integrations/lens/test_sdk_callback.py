@@ -1,6 +1,8 @@
+import asyncio
 import logging
 from collections.abc import Iterator
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Final
 
 import pytest
@@ -154,6 +156,41 @@ async def test_lens_callback_respects_authenticated_export_policy(
 
     assert callback._tracer_provider.force_flush()
     assert bool(endpoint.call_count) is enabled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", (False, True))
+async def test_threaded_sdk_export_waits_for_the_proxy_owners_preference(
+    allowed: bool, requests_mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.proxy import proxy_server
+
+    reading: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def read(_sql: str, _owners: str) -> tuple[dict[str, str], ...]:
+        reading.set()
+        await release.wait()
+        return () if allowed else ({"user_id": "owner"},)
+
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read)))
+    monkeypatch.setattr(proxy_server.app.state, "lens_callback_loop", asyncio.get_running_loop(), raising=False)
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback: Final = LensLogger("https://lens.example", "<API_KEY>")
+    auth: Final = UserAPIKeyAuth(user_id="owner", metadata={"lens_enabled": True})
+    details: Final = {
+        "litellm_params": {"metadata": {"user_api_key_auth": auth}},
+        "standard_logging_object": {"metadata": {}},
+    }
+    start: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    await asyncio.to_thread(callback.log_success_event, details, None, start, start)
+    await reading.wait()
+    assert endpoint.call_count == 0
+    release.set()
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert callback._tracer_provider.force_flush()
+    assert bool(endpoint.call_count) is allowed
 
 
 @pytest.mark.asyncio

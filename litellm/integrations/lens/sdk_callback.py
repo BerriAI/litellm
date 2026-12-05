@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
+from functools import partial
 from types import MappingProxyType
 from typing import Final
 
 from litellm._logging import verbose_logger
-from litellm.integrations.lens.policy import lens_logging_enabled, lens_logging_enabled_for_call
+from litellm.integrations.lens.policy import (
+    LensLoggingPolicy,
+    lens_export_allowed,
+    lens_policy_for_auth,
+    lens_policy_for_call,
+)
 from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.utils import LLMResponseTypes
 
@@ -49,6 +58,41 @@ class LensLogger(OpenTelemetry):
     def _init_otel_logger_on_litellm_proxy(self) -> None:
         return None
 
+    @staticmethod
+    def _queue_owner_export(policy: LensLoggingPolicy, export: Callable[[], object]) -> None:
+        from litellm.proxy.proxy_server import app
+
+        async def checked_export() -> None:
+            if await lens_export_allowed(policy):
+                result: Final = export()
+                if inspect.isawaitable(result):
+                    await result
+
+        def enqueue() -> None:
+            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(checked_export())
+
+        loop: Final = getattr(app.state, "lens_callback_loop", None)
+        try:
+            current: Final = asyncio.get_running_loop()
+        except RuntimeError:
+            if isinstance(loop, asyncio.AbstractEventLoop) and loop.is_running():
+                loop.call_soon_threadsafe(enqueue)
+            else:
+                asyncio.run(checked_export())
+            return
+        if isinstance(loop, asyncio.AbstractEventLoop) and loop is not current and loop.is_running():
+            loop.call_soon_threadsafe(enqueue)
+        else:
+            enqueue()
+
+    def _emit_event(self, policy: LensLoggingPolicy, export: Callable[[], None]) -> None:
+        if not policy.enabled:
+            return
+        if policy.owner_id:
+            self._queue_owner_export(policy, export)
+        else:
+            export()
+
     def _handle_success(
         self,
         kwargs: dict[str, object],  # mutable-ok: OTel writes request-local dedupe state
@@ -56,10 +100,16 @@ class LensLogger(OpenTelemetry):
         start_time: datetime | float | None,
         end_time: datetime | float | None,
     ) -> None:
-        if lens_logging_enabled_for_call(kwargs):
-            super()._handle_success(  # pyright: ignore[reportUnknownMemberType]  # Legacy base leaves times untyped.
-                kwargs, response_obj, start_time, end_time
-            )
+        self._emit_event(
+            lens_policy_for_call(kwargs),
+            partial(
+                super()._handle_success,  # pyright: ignore[reportUnknownMemberType]  # OTel leaves times untyped.
+                kwargs,
+                response_obj,
+                start_time,
+                end_time,
+            ),
+        )
 
     def _handle_failure(
         self,
@@ -68,10 +118,16 @@ class LensLogger(OpenTelemetry):
         start_time: datetime | float | None,
         end_time: datetime | float | None,
     ) -> None:
-        if lens_logging_enabled_for_call(kwargs):
-            super()._handle_failure(  # pyright: ignore[reportUnknownMemberType]  # Legacy base leaves times untyped.
-                kwargs, response_obj, start_time, end_time
-            )
+        self._emit_event(
+            lens_policy_for_call(kwargs),
+            partial(
+                super()._handle_failure,  # pyright: ignore[reportUnknownMemberType]  # OTel leaves times untyped.
+                kwargs,
+                response_obj,
+                start_time,
+                end_time,
+            ),
+        )
 
     async def async_post_call_success_hook(
         self,
@@ -79,9 +135,16 @@ class LensLogger(OpenTelemetry):
         user_api_key_dict: UserAPIKeyAuth,
         response: LLMResponseTypes,
     ) -> LLMResponseTypes:
-        if not lens_logging_enabled(user_api_key_dict):
+        if data.get("litellm_logging_obj") is None:
             return response
-        return await super().async_post_call_success_hook(data, user_api_key_dict, response)
+        policy: Final = lens_policy_for_auth(user_api_key_dict)
+        if policy.enabled:
+            export: Final = partial(super().async_post_call_success_hook, data, user_api_key_dict, response)
+            if policy.owner_id:
+                self._queue_owner_export(policy, export)
+            else:
+                await export()
+        return response
 
     async def async_post_call_failure_hook(
         self,
@@ -90,7 +153,14 @@ class LensLogger(OpenTelemetry):
         user_api_key_dict: UserAPIKeyAuth,
         traceback_str: str | None = None,
     ) -> None:
-        if lens_logging_enabled(user_api_key_dict):
-            await super().async_post_call_failure_hook(
-                request_data, original_exception, user_api_key_dict, traceback_str
+        if user_api_key_dict.parent_otel_span is None:
+            return
+        policy: Final = lens_policy_for_auth(user_api_key_dict)
+        if policy.enabled:
+            export: Final = partial(
+                super().async_post_call_failure_hook, request_data, original_exception, user_api_key_dict, traceback_str
             )
+            if policy.owner_id:
+                self._queue_owner_export(policy, export)
+            else:
+                await export()

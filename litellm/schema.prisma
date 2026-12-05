@@ -498,18 +498,10 @@ model LiteLLM_DeletedTeamTable {
     @@index([created_at])
 }
 
-model LiteLLM_LensUserPrivacy {
-  user_id   String  @id
-  opted_out Boolean @default(false)
-  excluded  Boolean @default(false)
-  user      LiteLLM_UserTable @relation(fields: [user_id], references: [user_id], onDelete: Cascade, onUpdate: Cascade)
-
-  @@index([excluded, user_id])
-}
-
 // Track spend, rate limit, budget Users
 model LiteLLM_UserTable {
-    lens_privacy LiteLLM_LensUserPrivacy?
+    lens_self_opted_out Boolean @default(false) @ignore
+    lens_admin_excluded Boolean @default(false) @ignore
     rollover_max_budget Float?
     rollover_credit Float?
     budget_limits Json?

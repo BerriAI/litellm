@@ -40,7 +40,6 @@ from starlette.datastructures import UploadFile
 import litellm
 import litellm.proxy.proxy_server
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.integrations.lens.policy import lens_logging_enabled
 from litellm._internal_context import current_request_parent_otel_span
 from litellm.proxy import utils as proxy_utils
 from litellm.caching.dual_cache import DualCache
@@ -598,34 +597,26 @@ def _proxy_server_attrs_for_custom_auth(*, user_custom_auth):
 
 
 @pytest.mark.asyncio
-async def test_custom_auth_uses_current_owner_privacy_even_when_common_checks_are_disabled(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("path", ("/v1/models", "/key/info", "/v1/traces"))
+async def test_authenticating_a_custom_owner_does_not_read_lens_privacy(
+    monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
-    owner: Final = UserAPIKeyAuth(
-        user_id="custom-owner", user_role=LitellmUserRoles.INTERNAL_USER, metadata={"lens_enabled": True}
-    )
+    owner: Final = UserAPIKeyAuth(user_id="custom-owner", user_role=LitellmUserRoles.INTERNAL_USER)
     database: Final = prisma_with_empty_config()
-    database.writer_db.query_raw = AsyncMock(
-        side_effect=(
-            [{"allowed": True}],
-            [{"allowed": False}],
-            OSError("writer unavailable"),
-            [],
-            [{"allowed": True}],
-        )
-    )
+    query: Final = AsyncMock(side_effect=AssertionError("Unexpected writer read during authentication"))
+    database.writer_db.query_raw = query
     server: Final = litellm.proxy.proxy_server
     monkeypatch.setattr(server, "general_settings", {})
     monkeypatch.setattr(server, "user_custom_auth", AsyncMock(return_value=owner))
     monkeypatch.setattr(server, "prisma_client", database)
     monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example.test")
-    for allowed in (True, False, False, False, True):
-        request: Final = Request(
-            {"type": "http", "method": "POST", "path": "/v1/traces", "headers": []},
-            receive=AsyncMock(return_value={"type": "http.request", "body": b"{}", "more_body": False}),
-        )
-        admitted: Final = await user_api_key_auth(request, api_key=" ".join(("Bearer", "example")))
-        assert lens_logging_enabled(admitted) is allowed
+    request: Final = Request(
+        {"type": "http", "method": "GET", "path": path, "headers": []},
+        receive=AsyncMock(return_value={"type": "http.request", "body": b"", "more_body": False}),
+    )
+    admitted: Final = await user_api_key_auth(request, api_key=" ".join(("Bearer", "example")))
+    assert admitted.user_id == owner.user_id
+    query.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -7,6 +7,7 @@ from collections.abc import Generator
 from datetime import datetime
 from pathlib import Path
 from queue import SimpleQueue
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -160,13 +161,17 @@ async def test_sdk_rejection_obeys_lens_policy_without_disabling_audit_logging(
     team_value: bool | None,
     owner_allowed: bool,
     enabled: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     auth: Final = UserAPIKeyAuth(
         user_id="lens-policy-user",
         metadata={"lens_enabled": key_value},
         team_metadata={"lens_enabled": team_value},
     )
-    auth.set_lens_user_collection_allowed(owner_allowed)
+    query: Final = AsyncMock(return_value=[] if owner_allowed else [{"user_id": "lens-policy-user"}])
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
+    )
     received: Final = SimpleQueue[httpx.Request]()
 
     def accept(request: httpx.Request) -> httpx.Response:
