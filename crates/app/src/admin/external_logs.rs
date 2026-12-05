@@ -1,6 +1,7 @@
-//! External log replay, `POST /v1/rust_control_plane/logs` (design §8.19.5, ruling 53): an
-//! outside producer hands back finished `StandardLoggingPayload` records, and each accepted one
-//! becomes an `external_log` integration event. Only `platform_admin` may call it
+//! External log replay, `POST /admin/v1/external-logs` (design §8.19.5, ruling 53; legacy
+//! `/v1/rust_control_plane/logs`): an outside producer hands back finished
+//! `StandardLoggingPayload` records, and each accepted one becomes an `external_log` integration
+//! event. Only `platform_admin` may call it
 //! (`Action::IngestExternalLogs`). Only allowlisted, non-content fields are copied into the event;
 //! nothing reaches the ledger, `spend_events` or `request_logs`, and the `response_cost` a
 //! producer claims is carried as `reported_cost` for display only.
