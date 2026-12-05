@@ -91,7 +91,12 @@ impl Gateway {
         let state = AppState::build(&config, &Environment::default())
             .await
             .unwrap();
-        let admit = Arc::new(Admit::new(&config, &state, StoredConfig::Unused));
+        let admit = Arc::new(Admit::new(
+            &config,
+            &state,
+            StoredConfig::Unused,
+            litellm_gateway::Companion::Python,
+        ));
         Self {
             _held: held,
             upstream,
@@ -550,7 +555,12 @@ impl StreamingGateway {
         let state = AppState::build(&config, &Environment::default())
             .await
             .unwrap();
-        let admit = Arc::new(Admit::new(&config, &state, StoredConfig::Unused));
+        let admit = Arc::new(Admit::new(
+            &config,
+            &state,
+            StoredConfig::Unused,
+            litellm_gateway::Companion::Python,
+        ));
         Self {
             _held: held,
             config,

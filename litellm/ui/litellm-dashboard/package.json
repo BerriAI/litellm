@@ -42,6 +42,7 @@
     "cmdk": "1.1.1",
     "date-fns": "^4.4.0",
     "dayjs": "1.11.19",
+    "html-to-image": "1.11.13",
     "i18next": "26.5.11",
     "jwt-decode": "4.0.0",
     "lucide-react": "0.513.0",

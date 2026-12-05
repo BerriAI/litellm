@@ -810,7 +810,7 @@ def _cache_call(
             )
             response: Final = raw.parse()
             assert _normalize_responses_caller_body(response.model_dump(mode="json", exclude_unset=True)) == (
-                _responses_caller_response(_responses_response(marker), rig.model)
+                _responses_caller_response(_responses_response(marker), rig.model, cache_hit=cache_hit)
             ), response
             call: Final = response.output[0]
             assert call.type == "function_call", response

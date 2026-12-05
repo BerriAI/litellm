@@ -80,6 +80,7 @@ litellm-cache = { path = "crates/cache" }
 litellm-cache-azure-blob = { path = "crates/cache-azure-blob" }
 litellm-cache-memory = { path = "crates/cache-memory" }
 litellm-cache-s3 = { path = "crates/cache-s3" }
+litellm-cache-redis = { path = "crates/cache-redis" }
 litellm-s3 = { path = "crates/s3" }
 litellm-cache-gcs = { path = "crates/cache-gcs" }
 litellm-cache-disk = { path = "crates/cache-disk" }

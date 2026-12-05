@@ -38,6 +38,9 @@ fn refusal(error: &EngineError) -> Admission {
         EngineError::Exceeded(exceeded) => (
             "budget_exceeded",
             Map::from_iter([
+                ("counter_key".to_owned(), json!(exceeded.counter_key)),
+                ("observed_spend".to_owned(), json!(exceeded.observed_spend)),
+                ("estimate_only".to_owned(), json!(exceeded.estimate_only)),
                 ("current_cost".to_owned(), json!(exceeded.current_cost)),
                 ("max_budget".to_owned(), json!(exceeded.max_budget)),
                 ("message".to_owned(), json!(exceeded.message)),
