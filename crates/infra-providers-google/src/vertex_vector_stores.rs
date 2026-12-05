@@ -200,10 +200,7 @@ pub fn retrieve_body(corpus: &str, query: &str, top_k: Option<u32>) -> Value {
     let mut text = Map::new();
     text.insert("text".to_owned(), json!(query));
     if let Some(top_k) = top_k {
-        text.insert(
-            "rag_retrieval_config".to_owned(),
-            json!({"top_k": top_k}),
-        );
+        text.insert("rag_retrieval_config".to_owned(), json!({"top_k": top_k}));
     }
     json!({
         "vertex_rag_store": {"rag_resources": [{"rag_corpus": corpus}]},
@@ -638,7 +635,11 @@ impl VertexAdapter {
         self.delete_at(&attempt, &url).await
     }
 
-    async fn delete_at(&self, attempt: &Attempt<'_>, url: &Url) -> Result<DeleteOutcome, UpstreamError> {
+    async fn delete_at(
+        &self,
+        attempt: &Attempt<'_>,
+        url: &Url,
+    ) -> Result<DeleteOutcome, UpstreamError> {
         let out = self
             .sender
             .request(attempt, Method::DELETE, url, Bytes::new(), None, JSON)?;
@@ -809,8 +810,7 @@ impl VertexAdapter {
         };
         let id = rag_file_id(&found.name, corpus)?;
         let path = format!("{}/ragFiles/{id}", corpus_path(d, corpus)?);
-        self.delete_at(&attempt, &endpoint(d.base_url, &path, None))
-            .await
+        self.delete_at(&attempt, &endpoint(d.base_url, &path, None)).await
     }
 }
 
