@@ -27,9 +27,17 @@ from typing_extensions import assert_never
 
 from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import GuardrailRaisedException
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, is_undecodable_json_object, loads_json_object
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    is_undecodable_json_object,
+    loads_json_object,
+)
 from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH, truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+from litellm.llms.anthropic.common_utils import (
+    claude_code_billing_header_text,
+)
 from litellm.llms.anthropic.pass_through.adapters.transformation import (
     LiteLLMAnthropicMessagesAdapter,
     is_anthropic_web_search_tool,
@@ -439,12 +447,49 @@ def _tools_after_guardrail(
     ]
 
 
-def _write_back_system_block(system: object, block_idx: int, response: str) -> None:
-    if not isinstance(system, list):
+def _scanned_system_text_block_indexes(system: object) -> tuple[int, ...]:
+    blocks: Final = as_object_list(system)
+    if blocks is None:
+        return ()
+    first_scanned: Final = 0 if claude_code_billing_header_text(system, only_claude_code_fields=True) is None else 1
+    return tuple(
+        idx
+        for idx, block in enumerate(blocks)
+        if idx >= first_scanned and (mapping := as_str_mapping(block)) is not None and mapping.get("type") == "text"
+    )
+
+
+def _write_back_system_block(system: object, scanned_indexes: tuple[int, ...], block_idx: int, response: str) -> None:
+    blocks: Final = as_object_list(system)
+    if blocks is None or block_idx >= len(scanned_indexes):
         return
-    text_blocks: Final = tuple(block for block in system if isinstance(block, dict) and block.get("type") == "text")
-    if block_idx < len(text_blocks):
-        text_blocks[block_idx]["text"] = response
+    block: Final = blocks[scanned_indexes[block_idx]]
+    if isinstance(block, dict):
+        block["text"] = response
+
+
+def _claude_code_billing_header_only(system: object) -> str | Sequence[object] | None:
+    billing_header: Final = claude_code_billing_header_text(system, only_claude_code_fields=True)
+    blocks: Final = as_object_list(system)
+    if billing_header is None:
+        return None
+    return billing_header if blocks is None else blocks[:1]
+
+
+def _system_string_after_guardrail(system: str, guardrail_response: str) -> str:
+    billing_header: Final = claude_code_billing_header_text(system, only_claude_code_fields=True)
+    return guardrail_response if billing_header is None else f"{billing_header}\n{guardrail_response}"
+
+
+def _string_system_keeping_billing_header(
+    system: object, converted_rows: Sequence[Mapping[str, object] | None]
+) -> str | None:
+    if not isinstance(system, str) or claude_code_billing_header_text(system) is None:
+        return None
+    contents: Final = tuple(row["content"] for row in converted_rows if row is not None)
+    if len(contents) != 1 or not isinstance(only_content := contents[0], str):
+        return None
+    return _system_string_after_guardrail(system, only_content)
 
 
 def _write_back_message_text(message: _WritableMessage, target: MessageTextTarget, response: str) -> None:
@@ -821,7 +866,10 @@ class AnthropicMessagesHandler(BaseTranslation):
         (
             chat_completion_compatible_request,
             _tool_name_mapping,
-        ) = LiteLLMAnthropicMessagesAdapter(keep_cache_control=keep_cache_control).translate_anthropic_to_openai(
+        ) = LiteLLMAnthropicMessagesAdapter(
+            keep_cache_control=keep_cache_control,
+            only_claude_code_billing_fields=True,
+        ).translate_anthropic_to_openai(
             anthropic_message_request=cast(AnthropicMessagesRequest, data.copy()),
             preserve_midturn_system=True,
         )
@@ -1092,7 +1140,8 @@ class AnthropicMessagesHandler(BaseTranslation):
         include_existing_system: bool,
     ) -> None:
         """Deliver leading system rows through Anthropic's top-level system param, which rejects them in messages."""
-        existing: Final = data.get("system") if include_existing_system else None
+        system: Final = data.get("system")
+        existing: Final = system if include_existing_system else _claude_code_billing_header_only(system)
         existing_blocks: Final[list[object]] = (  # mutable-ok: API message payload
             [{"type": "text", "text": existing}]
             if isinstance(existing, str) and existing
@@ -1105,6 +1154,12 @@ class AnthropicMessagesHandler(BaseTranslation):
             for message in leading_systems
             if isinstance(message, dict)
         )
+        string_system: Final = (
+            None if include_existing_system else _string_system_keeping_billing_header(system, converted_rows)
+        )
+        if string_system is not None:
+            data["system"] = string_system  # rebind-ok: write-back mutates the request payload in place
+            return
         folded: Final[list[object]] = existing_blocks + [  # mutable-ok: API message payload
             block
             for row in converted_rows
@@ -1432,13 +1487,14 @@ class AnthropicMessagesHandler(BaseTranslation):
         """
         raw_messages: Final = data.get("messages")
         messages: Final[Sequence[_WritableMessage]] = raw_messages if isinstance(raw_messages, list) else ()
+        system_block_indexes: Final = _scanned_system_text_block_indexes(data.get("system"))
         for item, guardrail_response in zip(scanned, responses):
             match item.target:
                 case SystemStringTarget():
-                    if isinstance(data.get("system"), str):
-                        data["system"] = guardrail_response
+                    if isinstance(system := data.get("system"), str):
+                        data["system"] = _system_string_after_guardrail(system, guardrail_response)
                 case SystemBlockTextTarget(block_idx=block_idx):
-                    _write_back_system_block(data.get("system"), block_idx, guardrail_response)
+                    _write_back_system_block(data.get("system"), system_block_indexes, block_idx, guardrail_response)
                 case (
                     MessageContentTarget()
                     | ContentBlockTextTarget()
