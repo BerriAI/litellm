@@ -2,9 +2,11 @@
 Cost calculation for search providers.
 """
 
+from __future__ import annotations
+
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -13,6 +15,10 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.utils import get_model_info
+
+if TYPE_CHECKING:
+    from litellm.cost.routes import CostRequest
+    from litellm.cost.shared.candidates import Candidate
 
 PROVIDER_USAGE_ADAPTER: Final[TypeAdapter[tuple[Mapping[str, object], ...]]] = TypeAdapter(
     tuple[Mapping[str, object], ...]
@@ -141,3 +147,88 @@ def search_provider_cost_per_query(
 
     total_cost: Final = number_of_queries * cost_per_query
     return (total_cost, 0.0)  # (input_cost, output_cost)
+
+
+def _number_of_queries(optional_params: Mapping[str, object] | None) -> int:
+    query: Final = (optional_params if optional_params is not None else EMPTY_OPTIONAL_PARAMS).get("query")
+    return len(query) if isinstance(query, list) else 1
+
+
+def search_cost(request: CostRequest) -> float:
+    from litellm.cost.shared.candidates import model_name_candidates, price_first_candidate
+    from litellm.cost.shared.model_resolution import configured_search_cost_per_query
+    from litellm.cost.shared.response_costs import adjusted_stored_cost, without_provider_stated_cost
+    from litellm.cost.shared.response_usage import get_usage_object, request_service_tier
+
+    custom_llm_provider: Final = (
+        request.pricing_provider if request.pricing_provider is not None else request.custom_llm_provider
+    )
+    reported_usage: Final = get_usage_object(completion_response=request.completion_response)
+    service_tier: Final = request_service_tier(
+        request.service_tier,
+        request.optional_params,
+        request.completion_response,
+        without_provider_stated_cost(reported_usage) if request.custom_pricing else reported_usage,
+    )
+    configured_cost_per_query: Final = (
+        configured_search_cost_per_query(request.litellm_logging_obj) if request.custom_pricing else None
+    )
+    number_of_queries: Final = _number_of_queries(request.optional_params)
+
+    def price(candidate: Candidate) -> float:
+        query_cost, _ = (
+            (number_of_queries * configured_cost_per_query, 0.0)
+            if configured_cost_per_query is not None
+            else search_provider_cost_per_query(
+                model=f"{candidate.custom_llm_provider}/search"
+                if candidate.custom_llm_provider and "/" not in candidate.model
+                else candidate.model,
+                custom_llm_provider=candidate.custom_llm_provider,
+                number_of_queries=number_of_queries,
+                optional_params=request.optional_params,
+                search_response=request.completion_response
+                if isinstance(request.completion_response, SearchResponse)
+                else None,
+            )
+        )
+        return adjusted_stored_cost(
+            original_cost=query_cost,
+            prompt_cost=query_cost,
+            completion_cost=0.0,
+            tool_cost=0.0,
+            additional_costs=None,
+            custom_llm_provider=candidate.custom_llm_provider,
+            pricing_provider=candidate.custom_llm_provider,
+            model=candidate.model,
+            discount_model=candidate.model,
+            region_name=candidate.region_name,
+            litellm_logging_obj=request.litellm_logging_obj,
+            usage=None,
+            service_tier=service_tier,
+            data_residency=request.data_residency,
+            vertex_location=None,
+            custom_cost_per_token=None,
+            bedrock_model_info=None,
+            api_base=None,
+            api_key=None,
+        )
+
+    return price_first_candidate(
+        model_name_candidates(
+            model=request.model,
+            completion_response=request.completion_response,
+            custom_llm_provider=custom_llm_provider,
+            custom_pricing=request.custom_pricing,
+            base_model=request.base_model,
+            router_model_id=request.router_model_id,
+            region_name=request.region_name,
+            optional_params=request.optional_params,
+            litellm_logging_obj=request.litellm_logging_obj,
+        ),
+        completion_response=request.completion_response,
+        custom_llm_provider=custom_llm_provider,
+        pricing_provider=request.pricing_provider,
+        region_name=request.region_name,
+        litellm_logging_obj=request.litellm_logging_obj,
+        price=price,
+    )
