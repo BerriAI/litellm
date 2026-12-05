@@ -15,6 +15,7 @@ import re
 import threading
 import time
 import uuid
+import wave
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -10600,6 +10601,53 @@ def test_trimming_with_untokenizable_field(caplog: pytest.LogCaptureFixture) -> 
         trimmed_messages = trim_messages(messages, max_tokens=999)
 
     assert trimmed_messages == messages
+
+
+_LOW_DETAIL_IMAGE: Final = {"type": "image_url", "image_url": {"url": "https://example.com/chart.png", "detail": "low"}}
+
+
+def _wav_clip(seconds: int) -> dict[str, object]:
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(b"\x00\x00" * 8000 * seconds)
+    return {"type": "input_audio", "input_audio": {"data": base64.b64encode(buffer.getvalue()).decode(), "format": "wav"}}
+
+
+def test_trimming_shortens_an_older_turn_with_text_and_an_image_instead_of_dropping_it() -> None:
+    history: Final = [
+        {"role": "user", "content": [{"type": "text", "text": "chart notes " * 300}, _LOW_DETAIL_IMAGE]},
+        {"role": "assistant", "content": "Revenue rose in the third quarter."},
+        {"role": "user", "content": "What drove it?"},
+    ]
+
+    trimmed: Final = trim_messages(history, model="gpt-4o", max_tokens=400)
+
+    assert trimmed[1:] == history[1:]
+    assert trimmed[0]["content"][1] == _LOW_DETAIL_IMAGE
+    assert 0 < len(trimmed[0]["content"][0]["text"]) < len(history[0]["content"][0]["text"])
+    assert litellm.token_counter(model="gpt-4o", messages=trimmed) <= 400
+
+
+def test_trimming_keeps_the_newest_audio_turn_when_it_alone_is_over_the_limit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clip: Final = _wav_clip(60)
+    history: Final = [
+        {"role": "user", "content": "Here is some background on the account."},
+        {"role": "assistant", "content": "Thanks, noted."},
+        {"role": "user", "content": [{"type": "text", "text": "What does the caller want?"}, clip]},
+    ]
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        trimmed: Final = trim_messages(history, model="gpt-audio-1.5", max_tokens=300)
+
+    assert len(trimmed) == 1
+    assert trimmed[0]["role"] == "user"
+    assert trimmed[0]["content"][1] == clip
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
 @pytest.fixture
