@@ -1,4 +1,5 @@
-//! OAuth device flow against the real providers (plan P5 Task 16, E-LIVE-1). Each case needs a
+//! Personal-connection OAuth device flow against the real providers (plan P5 Task 16, E-LIVE-1;
+//! the deployment-level xAI OAuth case went with ruling 47 of 2026-12-05). Each case needs a
 //! person to confirm the user code in a browser. Without the variables a case is skipped and
 //! recorded in `skipped.tsv`; the acceptance rows stay "implementing" until they run.
 
@@ -24,13 +25,4 @@ async fn github_copilot() {
         return;
     }
     panic!("{TEST}: the live provider path is not wired yet (the github_copilot family task)");
-}
-
-#[tokio::test]
-async fn xai_oauth() {
-    const TEST: &str = "e2e::p5_device_live::xai_oauth";
-    if !require(TEST, "LITELLM_TEST_XAI_DEVICE_CLIENT_ID") {
-        return;
-    }
-    panic!("{TEST}: the live provider path is not wired yet (the xai family task)");
 }

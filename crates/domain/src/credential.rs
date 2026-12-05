@@ -140,12 +140,15 @@ pub struct AzureClientSecretPayload {
     pub client_secret: SecretField,
 }
 
+/// The settings of a personal provider connection (`per_user_oauth`, [用户裁定 2026-12-04：ruling
+/// 28]): each user's own token is kept with the connection, never in the credential. The
+/// deployment-level device credential that held a platform refresh token is removed
+/// ([用户裁定 2026-12-05：ruling 47]).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OauthDevicePayload {
     pub client_id: String,
     pub token_endpoint: Url,
-    pub refresh_token: SecretField,
     pub scopes: Vec<String>,
 }
 
@@ -484,12 +487,11 @@ impl CredentialPayload {
                 .collect(),
             Self::GcpServiceAccount(p) => p.service_account_json.iter().collect(),
             Self::AzureClientSecret(p) => vec![&p.client_secret],
-            Self::OauthDevice(p) => vec![&p.refresh_token],
+            Self::OauthDevice(_) | Self::WorkloadIdentity(_) => Vec::new(),
             Self::OauthClientCredentials(p) => vec![&p.client_secret],
             Self::IbmIam(p) => vec![&p.api_key],
             Self::OciApiKey(p) => vec![&p.private_key_pem],
             Self::GdchServiceAccount(p) => vec![&p.service_account_json],
-            Self::WorkloadIdentity(_) => Vec::new(),
             Self::IntegrationSecret(p) => p.values.values().collect(),
             Self::TlsClient(p) => vec![&p.private_key_pem],
             Self::DatabricksOauth(p) => vec![&p.client_secret],
