@@ -54,4 +54,11 @@ class NscaleConfig(OpenAIGPTConfig):
             "response_format",
             "stop",
             "logit_bias",
+            "max_completion_tokens",
+            "seed",
+            "stream_options",
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+            "reasoning_effort",
         ]
