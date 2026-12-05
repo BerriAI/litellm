@@ -30,6 +30,7 @@ from litellm.proxy.guardrails.guardrail_endpoints import (
     RegisterGuardrailRequest,
     TestCustomCodeGuardrailRequest,
     UpdateGuardrailRequest,
+    _get_fields_from_model,
     _get_guardrails_list_response,
     apply_guardrail,
     approve_guardrail_submission,
@@ -49,6 +50,7 @@ from litellm.proxy.guardrails.guardrail_endpoints import (
 from litellm.proxy.guardrails.guardrail_endpoints import (
     test_custom_code_guardrail as run_custom_code_test_endpoint,
 )
+from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import GenericGuardrailAPIOptionalParams
 from litellm.proxy.guardrails.guardrail_hooks.azure.prompt_shield import AzureContentSafetyPromptShieldGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
@@ -833,6 +835,19 @@ def test_get_guardrails_list_response_includes_guardrail_id():
     )
 
     assert response.guardrails[0].guardrail_id == "stable-config-id"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("exclude_payload_fields", ["request_headers"]), ("strip_patterns", [r"<ts>\d+</ts>"])],
+    ids=["exclude_payload_fields", "strip_patterns"],
+)
+def test_a_config_only_list_option_stays_out_of_the_form_but_still_validates(field, value):
+    form_fields: Final = _get_fields_from_model(GenericGuardrailAPIOptionalParams)
+
+    assert field not in form_fields
+    assert {"send_images", "max_messages", "max_text_chars"} <= set(form_fields)
+    assert getattr(GenericGuardrailAPIOptionalParams(**{field: value}), field) == tuple(value)
 
 
 def test_get_guardrails_list_response_tolerates_invalid_config_stream_scope():
