@@ -1756,27 +1756,15 @@ Model Info:
         slack_webhook_url: Final = self._slack_webhook_url(alert_type)
         if slack_webhook_url is None:
             raise ValueError("Missing SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL from environment")
-        payload: Final = {"text": formatted_message}
-        headers: Final = {"Content-type": "application/json"}
+        self._queue_slack_text(slack_webhook_url, formatted_message, alert_type)
 
-        if isinstance(slack_webhook_url, list):
-            for url in slack_webhook_url:
-                self.log_queue.append(
-                    {
-                        "url": url,
-                        "headers": headers,
-                        "payload": payload,
-                        "alert_type": alert_type,
-                    }
-                )
-        else:
+    def _queue_slack_text(self, urls: str | list[str], text: str, alert_type: str) -> None:
+        payload: Final[AlertText] = {"text": text}
+        for url in (urls,) if isinstance(urls, str) else urls:
             self.log_queue.append(
-                {
-                    "url": slack_webhook_url,
-                    "headers": headers,
-                    "payload": payload,
-                    "alert_type": alert_type,
-                }
+                AlertQueueItem(
+                    url=url, headers={"Content-type": "application/json"}, payload=payload, alert_type=alert_type
+                )
             )
 
     def _slack_webhook_url(self, alert_type: AlertType) -> str | list[str] | None:
@@ -1855,37 +1843,18 @@ Model Info:
                 if elapsed < _atc.digest_interval:
                     continue
 
-                formatted_message: Final = _digest_text(
+                self._queue_slack_text(
+                    entry["webhook_url"],
+                    _digest_text(
+                        alert_type_name,
+                        entry["level"],
+                        entry["start_time"],
+                        entry["first_message"],
+                        end=entry["last_time"],
+                        count=entry["count"],
+                    ),
                     alert_type_name,
-                    entry["level"],
-                    entry["start_time"],
-                    entry["first_message"],
-                    end=entry["last_time"],
-                    count=entry["count"],
                 )
-                payload = {"text": formatted_message}
-                headers = {"Content-type": "application/json"}
-                webhook_url = entry["webhook_url"]
-
-                if isinstance(webhook_url, list):
-                    for url in webhook_url:
-                        self.log_queue.append(
-                            {
-                                "url": url,
-                                "headers": headers,
-                                "payload": payload,
-                                "alert_type": alert_type_name,
-                            }
-                        )
-                else:
-                    self.log_queue.append(
-                        {
-                            "url": webhook_url,
-                            "headers": headers,
-                            "payload": payload,
-                            "alert_type": alert_type_name,
-                        }
-                    )
                 flushed_keys.append(key)
 
             for key in flushed_keys:
