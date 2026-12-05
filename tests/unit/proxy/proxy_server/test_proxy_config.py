@@ -3207,8 +3207,12 @@ async def test_load_config_refuses_to_start_when_a_guardrail_setting_has_the_wro
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "general_settings_yaml",
-    ["", "general_settings:\n  fail_startup_on_invalid_guardrail: false\n"],
-    ids=["unset", "false"],
+    [
+        "",
+        "general_settings:\n  fail_startup_on_invalid_guardrail: false\n",
+        "general_settings:\n  fail_startup_on_invalid_guardrail: 'false'\n",
+    ],
+    ids=["unset", "false", "quoted_false"],
 )
 async def test_load_config_starts_without_a_guardrail_that_fails_to_initialize_by_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, general_settings_yaml: str
