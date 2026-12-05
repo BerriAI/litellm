@@ -22,6 +22,7 @@ from litellm.constants import (
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     DEFAULT_IN_MEMORY_TTL,
 )
+from litellm.cost.shared.guardrail_cost import guardrail_information_cost
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import defers_batch_cost, repeat_poll_cost
 from litellm.litellm_core_utils.core_helpers import (
@@ -35,7 +36,6 @@ from litellm.litellm_core_utils.litellm_logging import (
     StandardLoggingPayloadSetup,
     UsageObservation,
 )
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import guardrail_information_cost
 from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
@@ -164,6 +164,10 @@ _UNATTRIBUTED_TRACKABLE_CALL_TYPES: Final[frozenset[str]] = frozenset(
         # key. The batch already incurred real provider cost, so track it regardless.
         CallTypes.aretrieve_batch.value,
     }
+)
+
+_PAYLOADLESS_CALL_TYPES: Final[frozenset[str]] = frozenset(
+    ("_arealtime", "aget_interaction", "adelete_interaction", "acancel_interaction")
 )
 
 # Both spellings, because call_type reaches the callback as str(...) of either the
@@ -542,6 +546,25 @@ def tracks_failure_spend(
     )
 
 
+def _trusted_actor_chain_fields(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str]:
+    from litellm.types.proxy.agent_identity import ManagedAgentContext
+
+    managed: Final[object] = getattr(user_api_key_dict, "managed_agent_context", None)
+    return (
+        {"agent_actor_chain": ",".join(managed.actor_chain)}
+        if isinstance(managed, ManagedAgentContext) and managed.actor_chain
+        else {}
+    )
+
+
+def _apply_failure_metadata(target: object, updates: Mapping[str, object]) -> None:
+    if not isinstance(target, dict):
+        return
+    fields: Final = cast(dict[object, object], target)  # cast-ok: isinstance(target, dict) verified immediately above
+    fields.pop("agent_actor_chain", None)
+    fields.update(updates)
+
+
 def _failure_metadata(
     user_api_key_dict: UserAPIKeyAuth, original_exception: Exception, traceback_str: str | None
 ) -> Mapping[str, object]:
@@ -552,6 +575,7 @@ def _failure_metadata(
         **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict=user_api_key_dict),
         "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
         **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict),
+        **_trusted_actor_chain_fields(user_api_key_dict),
         "status": "failure",
         "error_information": {
             key: value
@@ -566,7 +590,7 @@ def _failure_spend_request(
 ) -> Mapping[str, object]:
     litellm_metadata: Final = _str_keyed_fields(request_data.get("litellm_metadata"))
     stamped: Final = {
-        **_str_keyed_fields(request_data.get("metadata")),
+        **{k: v for k, v in _str_keyed_fields(request_data.get("metadata")).items() if k != "agent_actor_chain"},
         **_routed_metadata_fallback(request_data),
         **_proxy_stamped_request_fields(request_data, request_route),
         **metadata,
@@ -582,8 +606,7 @@ def _failure_spend_request(
     params_metadata: Final = _str_keyed_fields(params.get("metadata"))
     existing: Final = {**with_guardrails, **({"tags": params_metadata["tags"]} if params_metadata.get("tags") else {})}
     held: Final = request_data.get("metadata")
-    if isinstance(held, dict):
-        held.update(existing)  # pyright: ignore[reportUnknownMemberType]  # main stamps the request's own metadata, which the stored request body shares
+    _apply_failure_metadata(held, existing)
     logging_obj: Final = request_data.get("litellm_logging_obj")
     return {
         **request_data,
@@ -741,6 +764,7 @@ class _ProxyDBLogger(CustomLogger):
         )
         _metadata["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
         _metadata.update(LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict))
+        _metadata.update(_trusted_actor_chain_fields(user_api_key_dict))
         _metadata["status"] = "failure"
         _error_information = StandardLoggingPayloadSetup.get_error_information(
             original_exception=original_exception,
@@ -764,12 +788,13 @@ class _ProxyDBLogger(CustomLogger):
         _metadata["used_client_oauth_token"] = _proxy_stamped_used_client_oauth_token(request_fields, request_route)
 
         existing_metadata: Final[dict] = request_data.get("metadata", None) or {}
-        existing_metadata.update(
+        _apply_failure_metadata(
+            cast(object, existing_metadata),  # cast-ok: widens untyped legacy dict to object for helper
             {
                 **_routed_metadata_fallback(request_fields),
                 **_proxy_stamped_request_fields(request_fields, request_route),
                 **_metadata,
-            }
+            },
         )
 
         litellm_metadata_bucket: Final = request_data.get("litellm_metadata")
@@ -1209,7 +1234,9 @@ class _ProxyDBLogger(CustomLogger):
                 await _release_budget_reservation(budget_reservation=budget_reservation)
                 # Non-model call types (health checks, afile_delete) have no model or standard_logging_object.
                 # Use .get() for "stream" to avoid KeyError on health checks.
-                if sl_object is None and (not kwargs.get("model") or kwargs.get("call_type") == "_arealtime"):
+                if sl_object is None and (
+                    not kwargs.get("model") or kwargs.get("call_type") in _PAYLOADLESS_CALL_TYPES
+                ):
                     verbose_proxy_logger.warning(
                         "Cost tracking - skipping, no standard_logging_object for call_type=%s",
                         kwargs.get("call_type", "unknown"),

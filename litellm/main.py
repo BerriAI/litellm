@@ -24,7 +24,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Itera
 from concurrent import futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, Union, cast, get_args
@@ -156,13 +156,16 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, with_attribution_headers
+from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import (
+    BedrockError,
     BedrockModelInfo,
     NativeOutputFallback,
     bedrock_route_for_request,
     bedrock_strict_tools_fallback,
     deployment_model_info,
     for_bedrock_json_tool_retry,
+    is_bedrock_service_tier_rejection,
     without_bedrock_route_prefix,
 )
 from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
@@ -4718,6 +4721,58 @@ def _native_output_attempt_timeout(
 
 
 def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    params: Final = ctx.optional_params
+    tier: Final = params.get("service_tier")
+    converse_params: Final = as_str_mapping(params.get("serviceTier"))
+    requested_tier: Final = converse_params.get("type") if converse_params is not None else tier
+    if not isinstance(requested_tier, str) or not drops_unsupported_params(ctx.litellm_params.get("drop_params")):
+        return _complete_bedrock_attempt(ctx)
+
+    def retry() -> _CompletionDispatchResult:
+        verbose_logger.warning(
+            "Bedrock rejected service_tier=%r for %s. Retrying without it.", requested_tier, ctx.model
+        )
+        ctx.logging.record_dropped_service_tier()
+        without_tier: Final = without(params, "service_tier", "serviceTier")
+
+        def remap_without_tier(model_info: Mapping[str, object] | None) -> dict[str, object]:
+            return without(ctx.optional_params_for_model_info(model_info), "service_tier", "serviceTier")
+
+        return _complete_bedrock_attempt(
+            replace(
+                ctx,
+                optional_params=without_tier,
+                unnarrowed_optional_params=without_tier,
+                optional_params_for_model_info=remap_without_tier,
+            )
+        )
+
+    try:
+        initial: Final = _complete_bedrock_attempt(replace(ctx, unnarrowed_optional_params=dict(params)))
+    except BedrockError as error:
+        if not is_bedrock_service_tier_rejection(error, requested_tier):
+            raise
+        return retry()
+    if isinstance(initial, Coroutine):
+        return _await_bedrock_service_tier_attempt(initial, requested_tier, retry)
+    return initial
+
+
+async def _await_bedrock_service_tier_attempt(
+    initial: Coroutine[object, object, ModelResponse | CustomStreamWrapper],
+    tier: str,
+    retry: Callable[[], _CompletionDispatchResult],
+) -> ModelResponse | CustomStreamWrapper:
+    try:
+        return await initial
+    except BedrockError as error:
+        if not is_bedrock_service_tier_rejection(error, tier):
+            raise
+    result: Final = retry()
+    return await result if isinstance(result, Coroutine) else result
+
+
+def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     acompletion: Final = ctx.acompletion
     api_base: Final = ctx.api_base
     api_key: Final = ctx.api_key
@@ -4816,7 +4871,8 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
         converse_uses_native_output: Final = AmazonConverseConfig().uses_native_output(
             converse_model, converse_params, litellm_params
         )
-        response = call_with_native_output_fallback(
+        converse_call: Final = partial(
+            call_with_native_output_fallback,
             converse_attempt,
             (
                 partial(_converse_native_output_fallback, ctx, converse_params, dict(litellm_params))
@@ -4835,24 +4891,33 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
                 else None
             ),
         )
+        response = call_with_unresolved_arn_thinking_hint(
+            converse_model, litellm_params.get("base_model"), converse_call
+        )
     elif bedrock_route == "converse_like":
-        model = model.replace("converse_like/", "")
-        response = base_llm_http_handler.completion(
-            model=model,
-            stream=stream,
-            messages=messages,
-            acompletion=acompletion,
-            api_base=api_base,
-            model_response=model_response,
-            optional_params=optional_params,
-            litellm_params=litellm_params,
-            custom_llm_provider="bedrock",
-            timeout=timeout,
-            headers=headers,
-            encoding=_get_encoding(),
-            api_key=api_key,
-            logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
-            client=client,
+        converse_like_model: Final = model.replace("converse_like/", "")
+
+        def converse_like_attempt() -> NativeOutputAttemptResult:
+            return base_llm_http_handler.completion(
+                model=converse_like_model,
+                stream=stream,
+                messages=messages,
+                acompletion=acompletion,
+                api_base=api_base,
+                model_response=model_response,
+                optional_params=optional_params,
+                litellm_params=litellm_params,
+                custom_llm_provider="bedrock",
+                timeout=timeout,
+                headers=headers,
+                encoding=_get_encoding(),
+                api_key=api_key,
+                logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
+                client=client,
+            )
+
+        response = call_with_unresolved_arn_thinking_hint(
+            converse_like_model, litellm_params.get("base_model"), converse_like_attempt
         )
     else:
 

@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::Mutex,
+    sync::{Mutex, Once},
     time::Duration,
 };
 
@@ -23,6 +23,12 @@ use crate::{
         key::Owner,
     },
 };
+
+/// The JWT crypto provider installed once for the whole test binary, since a second install is refused.
+pub(crate) fn jwt_crypto_provider() {
+    static PROVIDER: Once = Once::new();
+    PROVIDER.call_once(|| crate::authn::jwt::install_crypto_provider().unwrap());
+}
 
 /// Rows the scripted host labels by where they came from, so a test can tell which row an
 /// identity carries.
