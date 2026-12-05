@@ -597,9 +597,13 @@ def _invoke_chunk(payload: dict) -> bytes:
     return _event_frame("chunk", {"bytes": base64.b64encode(json.dumps(payload).encode()).decode()})
 
 
-def _stream_logging_obj(endpoint: str, dynamic_async_success_callbacks: list[CustomLogger] | None = None) -> Logging:
+def _stream_logging_obj(
+    endpoint: str,
+    dynamic_async_success_callbacks: list[CustomLogger] | None = None,
+    model: str = CONVERSE_MODEL,
+) -> Logging:
     logging_obj = Logging(
-        model=f"bedrock/{CONVERSE_MODEL}",
+        model=f"bedrock/{model}",
         messages=[],
         stream=True,
         call_type="pass_through_endpoint",
