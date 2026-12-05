@@ -1,7 +1,9 @@
 import re
 from collections.abc import Collection, Iterable, Mapping
+from itertools import accumulate
 from typing import Final, cast
 
+import httpx
 from fastapi import HTTPException, Request, status
 
 from litellm._logging import verbose_proxy_logger
@@ -120,6 +122,14 @@ _TOKEN_COUNTING_ACTION: Final = "countTokens"
 
 
 _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse", "/fal_ai")
+_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS: Final = 8
+
+
+def _url_path(path: str) -> str:
+    try:
+        return httpx.URL(path).path
+    except httpx.InvalidURL:
+        return path
 
 
 def is_proxy_credential_pass_through_route(route: str) -> bool:
@@ -825,13 +835,18 @@ class RouteChecks:
 
         return tuple(
             dict.fromkeys(
-                RouteChecks._proxy_credential_forwarded_route(forwarded)
+                candidate
                 for forwarded in InitPassThroughEndpointHelpers.forwarded_routes(route)
+                for candidate in RouteChecks._proxy_credential_forwarded_routes(forwarded)
             )
         )
 
     @staticmethod
-    def _proxy_credential_forwarded_route(route: str) -> str:
+    def _proxy_credential_forwarded_routes(route: str) -> tuple[str, ...]:
+        """
+        ``route`` as a proxy-credential pass-through forwards it, percent-decoded then resolved, plus every
+        further decoding of it, since the upstream may decode an escape the forwarder left in place.
+        """
         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
             HttpPassThroughEndpointHelpers,
         )
@@ -840,8 +855,15 @@ class RouteChecks:
             (prefix for prefix in _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES if route.startswith(prefix + "/")), None
         )
         if prefix is None:
-            return route
-        return HttpPassThroughEndpointHelpers.forwarded_route(endpoint_path=prefix, subpath=route[len(prefix) :])
+            return (route,)
+        decodings: Final = tuple(
+            accumulate(
+                range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS),
+                lambda subpath, _: _url_path(subpath),
+                initial=_url_path(route[len(prefix) :]),
+            )
+        )
+        return tuple(f"{prefix}/{HttpPassThroughEndpointHelpers.resolve_subpath(subpath)}" for subpath in decodings)
 
     @staticmethod
     def matching_denied_passthrough_route(

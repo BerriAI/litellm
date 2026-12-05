@@ -217,9 +217,7 @@ def test_user_banner_read_open_to_non_admin_roles(role):
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_latest_release_info_read_open_to_non_admin_roles(
-    role,
-):  # test-quality-ok: allowed path returns None, not raising is the observable
+def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality-ok: allowed path returns None, not raising is the observable
     user_obj = LiteLLM_UserTable(
         user_id="test_user",
         user_email="test@example.com",
@@ -246,9 +244,7 @@ def test_latest_release_info_read_open_to_non_admin_roles(
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_reference_exchange_rates_read_open_to_non_admin_roles(
-    role: str,
-) -> None:  # test-quality-ok: allowed path returns None, not raising is the observable
+def test_reference_exchange_rates_read_open_to_non_admin_roles(role: str) -> None:  # test-quality-ok: allowed path returns None, not raising is the observable
     RouteChecks.non_proxy_admin_allowed_routes_check(
         user_obj=LiteLLM_UserTable(user_id="test_user", user_email="test@example.com", user_role=role),
         _user_role=role,
@@ -4999,6 +4995,26 @@ def test_denied_passthrough_routes_leave_other_routes_untouched(route: str) -> N
             id="fal-ai-grant",
         ),
         pytest.param(
+            "/fal_ai/fal-ai/flux/schnell/%2e%2e/%2e%2e/flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai/fal-ai/flux/schnell"]},
+            id="fal-ai-grant-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/fal_ai/fal-ai/flux/schnell%2F..%2F..%2Fflux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai/fal-ai/flux/schnell"]},
+            id="fal-ai-grant-encoded-slashes",
+        ),
+        pytest.param(
+            "/fal_ai/fal-ai/flux/schnell/%252e%252e/%252e%252e/flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai/fal-ai/flux/schnell"]},
+            id="fal-ai-grant-twice-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/fal_ai/fal-ai/x/%2e%2e/flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
+            id="fal-ai-deny-encoded-dot-segments",
+        ),
+        pytest.param(
             "/fal_ai/fal-ai/x/../flux-pro/v1.1",
             {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
             id="fal-ai-deny",
@@ -5046,7 +5062,9 @@ def test_dot_segments_cannot_leave_a_pass_through_grant_or_skip_a_deny_entry(
     ],
     ids=["fal-ai", "registered-endpoint"],
 )
-def test_a_dot_segment_route_that_resolves_inside_the_grant_is_allowed(route: str, allowed_route: str) -> None:
+def test_a_dot_segment_route_that_resolves_inside_the_grant_is_allowed(  # test-quality-ok: allowed path returns None, not raising is the observable
+    route: str, allowed_route: str
+) -> None:
     valid_token: Final = UserAPIKeyAuth(
         user_id="test_user",
         user_role=LitellmUserRoles.INTERNAL_USER.value,
