@@ -1450,6 +1450,36 @@ def _stream_mistral_invoke_events(
             (17, 2, 19),
             id="list-content-keeps-finish-reason-and-usage",
         ),
+        pytest.param(
+            "bedrock/invoke/mistral.mistral-large-3-675b-instruct",
+            (
+                {
+                    "object": "chat.completion.chunk",
+                    "id": "chatcmpl-b8f67f24",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                },
+                {
+                    "object": "chat.completion.chunk",
+                    "id": "chatcmpl-b8f67f24",
+                    "choices": [{"index": 0, "delta": {"content": "Hey"}, "finish_reason": None}],
+                },
+                {
+                    "object": "chat.completion.chunk",
+                    "id": "chatcmpl-b8f67f24",
+                    "choices": [{"index": 0, "delta": {"content": "!"}, "finish_reason": "stop"}],
+                    "amazon-bedrock-invocationMetrics": {
+                        "inputTokenCount": 9,
+                        "outputTokenCount": 3,
+                        "invocationLatency": 680,
+                        "firstByteLatency": 451,
+                    },
+                },
+            ),
+            "Hey!",
+            "stop",
+            (9, 3, 12),
+            id="large-3-delta-chunks-with-invocation-metrics-usage",
+        ),
     ],
 )
 def test_mistral_chat_completion_invoke_stream_yields_text_finish_reason_and_usage(
