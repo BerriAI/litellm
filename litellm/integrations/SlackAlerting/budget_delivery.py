@@ -3,7 +3,7 @@
 import asyncio
 import hashlib
 import time
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Final, Literal, Protocol, TypeAlias
@@ -57,7 +57,7 @@ class _DigestCommands(Protocol):
 
 
 @contextmanager
-def _digest_queue_outage() -> Iterator[None]:
+def _digest_queue_outage() -> Generator[None, None, None]:
     try:
         with service_target(_TARGET):
             yield

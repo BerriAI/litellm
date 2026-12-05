@@ -202,7 +202,7 @@ class SlackAlerting(CustomBatchLogger):
                 self.alert_type_config[key] = AlertTypeConfig(**val) if isinstance(val, dict) else val
         self.digest_buckets: dict[str, DigestEntry] = {}
         self._memory_digests: Final = MemoryDigestQueue()
-        self._budget_digests_queued: Final[TTLCache[str, bool]] = TTLCache(maxsize=1024, ttl=60)
+        self._budget_digests_queued: Final[TTLCache[str, bool]] = TTLCache(maxsize=1024, ttl=60, timer=time.monotonic)
         self.digest_lock = asyncio.Lock()
         self._budget_chat_delivery: Final[Mapping[_BudgetChatTransport, BudgetDelivery]] = MappingProxyType(
             {
