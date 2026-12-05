@@ -106,8 +106,8 @@ impl EndpointFamily {
 
 /// The segment that names the family: after `/openai` or `/harness/v1`, after the
 /// `deployments/{model}` or `engines/{model}` of the Azure-style paths and after the version prefix.
-/// Three shapes name their family without a leading segment of it: the file routes under a
-/// provider name (`/{provider}/v1/files`), the skills well-known documents (`skills` and
+/// Three shapes name their family without a leading segment of it: the file and batch routes under
+/// a provider name (`/{provider}/v1/files`, `/{provider}/v1/batches`), the skills well-known documents (`skills` and
 /// `agent-skills`) and the Gemini live socket.
 fn family_segment(path: &str) -> Option<&str> {
     let segments: Vec<&str> = path
@@ -117,6 +117,7 @@ fn family_segment(path: &str) -> Option<&str> {
     let mut rest: &[&str] = &segments;
     match rest {
         [_, "v1", "files", ..] => return Some("files"),
+        [_, "v1", "batches", ..] => return Some("batches"),
         [".well-known", "skills" | "agent-skills", ..] => return Some("skills"),
         ["vertex_ai", "live", ..] => return Some("live"),
         _ => {}

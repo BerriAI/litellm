@@ -118,14 +118,14 @@ fn render(response: PassthroughResponse, in_flight: crate::ops::InFlightGuard) -
 }
 
 /// Whether the passthrough providers may serve the path: no router route matched it, or only the
-/// files alias did and its first segment names no provider of the registry. The alias answers for
-/// the providers the gateway has a files family for; a passthrough-only prefix belongs to the
-/// passthrough route, which authenticates first.
+/// files or batches alias did and its first segment names no provider of the registry. The aliases
+/// answer for the providers of the registry; a passthrough-only prefix belongs to the passthrough
+/// route, which authenticates first.
 fn owns_path<A: ApiAuthentication + 'static>(http: &Http<A>, req: &Request) -> bool {
     let Some(matched) = req.extensions().get::<MatchedPath>() else {
         return true;
     };
-    crate::files::is_alias(matched.as_str())
+    (crate::files::is_alias(matched.as_str()) || crate::jobs::is_alias(matched.as_str()))
         && req
             .uri()
             .path()

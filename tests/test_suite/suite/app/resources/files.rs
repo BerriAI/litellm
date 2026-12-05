@@ -1539,6 +1539,7 @@ async fn an_inline_upstream_gets_the_validated_lines_that_were_kept_sealed_and_g
                 &owner,
                 RequestId::from_ulid(Ulid::new()),
                 batch_request(&stored.id),
+                None,
             )
             .await
             .unwrap();
@@ -1610,6 +1611,7 @@ async fn an_inline_batch_serves_the_one_model_group_its_deployment_belongs_to() 
                 &owner,
                 RequestId::from_ulid(Ulid::new()),
                 batch_request(&stored.id),
+                None,
             )
             .await
             .unwrap_err();
