@@ -888,7 +888,11 @@ def _own_max_output_tokens(model: str) -> int | None:
 def requests_summarized_thinking(request: object) -> bool:
     fields: Final = as_str_mapping(request)
     thinking: Final = as_str_mapping(fields.get("thinking")) if fields is not None else None
-    return thinking is not None and thinking.get("display") == "summarized"
+    if thinking is None:
+        return False
+    # Claude never returns raw thinking, so any text a request without `display` gets back is a summary
+    # https://platform.claude.com/docs/en/build-with-claude/thinking#controlling-thinking-display (2026-12-05)
+    return thinking.get("display", "summarized") == "summarized" and thinking.get("type") in ("enabled", "adaptive")
 
 
 class AnthropicConfig(AnthropicModelInfo, BaseConfig):

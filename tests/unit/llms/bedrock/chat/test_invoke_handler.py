@@ -2523,11 +2523,12 @@ _INVOKE_THINKING_MESSAGE: Final = {
     ("thinking", "is_summary"),
     [
         pytest.param({"type": "enabled", "budget_tokens": 1024, "display": "summarized"}, True, id="summarized"),
-        pytest.param({"type": "enabled", "budget_tokens": 1024}, None, id="unlabelled"),
+        pytest.param({"type": "enabled", "budget_tokens": 1024}, True, id="fixed-budget"),
+        pytest.param(None, None, id="no-thinking-requested"),
     ],
 )
 def test_invoke_claude_labels_its_reasoning_the_same_way_streamed_and_whole(
-    thinking: Mapping[str, object], is_summary: bool | None
+    thinking: Mapping[str, object] | None, is_summary: bool | None
 ) -> None:
     def completion(stream: bool) -> object:
         response: Final = MagicMock()
@@ -2547,6 +2548,87 @@ def test_invoke_claude_labels_its_reasoning_the_same_way_streamed_and_whole(
             aws_access_key_id="fake",
             aws_secret_access_key="fake",
             aws_region_name="us-east-1",
+        )
+
+    whole: Final = completion(stream=False)
+    assert isinstance(whole, litellm.ModelResponse)
+    streamed_labels: Final = [
+        chunk.choices[0].delta.reasoning_is_summary
+        for chunk in completion(stream=True)
+        if getattr(chunk.choices[0].delta, "reasoning_content", None)
+    ]
+
+    assert whole.choices[0].message.reasoning_content == "Weigh both"
+    assert whole.choices[0].message.reasoning_is_summary is is_summary
+    assert streamed_labels == [is_summary]
+
+
+_CONVERSE_THINKING_EVENTS: Final = (
+    ("messageStart", {"role": "assistant"}),
+    ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "Weigh both"}}}),
+    ("contentBlockStop", {"contentBlockIndex": 0}),
+    ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"text": "Answer"}}),
+    ("contentBlockStop", {"contentBlockIndex": 1}),
+    ("messageStop", {"stopReason": "end_turn"}),
+    ("metadata", {"usage": {"inputTokens": 1, "outputTokens": 9, "totalTokens": 10}}),
+)
+_CONVERSE_THINKING_MESSAGE: Final = {
+    "output": {
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"reasoningContent": {"reasoningText": {"text": "Weigh both", "signature": "sig"}}},
+                {"text": "Answer"},
+            ],
+        }
+    },
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 1, "outputTokens": 9, "totalTokens": 10},
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "request_params", "is_summary"),
+    [
+        pytest.param(
+            "bedrock/converse/anthropic.claude-sonnet-5-5-v1:0",
+            {"thinking": {"type": "adaptive", "display": "summarized"}},
+            True,
+            id="claude-summarized",
+        ),
+        pytest.param(
+            "bedrock/converse/anthropic.claude-haiku-4-5-20251001-v1:0",
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+            True,
+            id="claude-fixed-budget",
+        ),
+        pytest.param("bedrock/converse/deepseek.v3-v1:0", {"reasoning_effort": "low"}, None, id="deepseek"),
+    ],
+)
+def test_converse_labels_only_claude_reasoning_as_a_summary_streamed_and_whole(
+    model: str, request_params: Mapping[str, object], is_summary: bool | None
+) -> None:
+    def completion(stream: bool) -> object:
+        response: Final = MagicMock()
+        response.status_code = 200
+        response.headers = _event_stream_headers() if stream else httpx.Headers({"content-type": "application/json"})
+        response.iter_bytes = MagicMock(
+            return_value=iter(_converse_event_frame(event, body) for event, body in _CONVERSE_THINKING_EVENTS)
+        )
+        response.json = MagicMock(return_value=_CONVERSE_THINKING_MESSAGE)
+        response.text = json.dumps(_CONVERSE_THINKING_MESSAGE)
+        client: Final = HTTPHandler()
+        client.post = MagicMock(return_value=response)
+        return litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=4096,
+            stream=stream,
+            client=client,
+            aws_access_key_id="fake",
+            aws_secret_access_key="fake",
+            aws_region_name="us-east-1",
+            **request_params,
         )
 
     whole: Final = completion(stream=False)

@@ -931,11 +931,12 @@ def _bedrock_mantle_config() -> BaseConfig:
     ("thinking", "is_summary"),
     (
         pytest.param({"type": "adaptive", "display": "summarized"}, True, id="summarized"),
-        pytest.param({"type": "enabled", "budget_tokens": 1024}, None, id="unlabelled"),
+        pytest.param({"type": "enabled", "budget_tokens": 1024}, True, id="fixed-budget"),
+        pytest.param(None, None, id="no-thinking-requested"),
     ),
 )
-def test_messages_stream_labels_reasoning_as_a_summary_only_when_the_request_asked_for_one(
-    config: Callable[[], BaseConfig], thinking: Mapping[str, object], is_summary: bool | None
+def test_messages_stream_labels_reasoning_as_a_summary_only_when_the_request_turned_thinking_on(
+    config: Callable[[], BaseConfig], thinking: Mapping[str, object] | None, is_summary: bool | None
 ) -> None:
     stream: Final = config().get_model_response_iterator_for_request(
         iter(_THINKING_SSE), True, False, {"thinking": thinking}

@@ -73,6 +73,7 @@ from litellm.llms.anthropic.chat.transformation import (
     DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING,
     REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT,
     AnthropicConfig,
+    requests_summarized_thinking,
     tools_without_unsupported_tool_search,
     without_malformed_thinking_blocks,
 )
@@ -201,6 +202,19 @@ UNSUPPORTED_BEDROCK_CONVERSE_BETA_PATTERNS: Final = [
     "prompt-caching",  # Prompt caching not supported in Converse API
     "compact-2026-01-12",  # The compact beta feature is not currently supported on the Converse and ConverseStream APIs
 ]
+
+
+def request_summarizes_thinking(data: Mapping[str, object] | str, model: str) -> bool | None:
+    try:
+        body: Final = as_str_mapping(json.loads(data) if isinstance(data, str) else data)
+    except json.JSONDecodeError:
+        return None
+    if body is None:
+        return None
+    converse_summary: Final = "claude" in model and requests_summarized_thinking(
+        body.get("additionalModelRequestFields")
+    )
+    return requests_summarized_thinking(body) or converse_summary or None
 
 
 _TOOLS_AS_SENT: Final = TypeAdapter(tuple[Mapping[str, object], ...])
@@ -3687,6 +3701,8 @@ class AmazonConverseConfig(BaseConfig):
 
         ## HANDLE TOOL CALLS
         _message: Final = Message(**chat_completion_message)
+        if reasoningContentBlocks:
+            _message.reasoning_is_summary = request_summarizes_thinking(data, model)
         mapped_finish_reason: Final = map_finish_reason(completion_response["stopReason"])
 
         initial_finish_reason: Final = (

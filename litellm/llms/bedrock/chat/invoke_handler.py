@@ -24,7 +24,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
 from litellm.llms.anthropic.chat.handler import (
     ModelResponseIterator as AnthropicModelResponseIterator,
 )
-from litellm.llms.anthropic.chat.transformation import JsonModeRequest, requests_summarized_thinking
+from litellm.llms.anthropic.chat.transformation import JsonModeRequest
 from litellm.llms.base_llm import base_model_iterator
 from litellm.llms.base_llm.base_utils import ResponseFormatSchema
 from litellm.llms.bedrock.common_utils import BEDROCK_INVOKE_TRACE_FIELD
@@ -77,7 +77,7 @@ from ..common_utils import (
 )
 
 bedrock_tool_name_mappings: Final[InMemoryCache] = InMemoryCache(max_size_in_memory=50, default_ttl=600)
-from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig, request_summarizes_thinking
 
 if TYPE_CHECKING:
     from botocore.eventstream import EventStreamMessage
@@ -198,13 +198,6 @@ class AmazonCohereChatConfig:
 _REQUEST_BODY: Final = TypeAdapter(Mapping[str, object])
 
 
-def _requests_summarized_thinking(data: str) -> bool | None:
-    try:
-        return requests_summarized_thinking(json.loads(data)) or None
-    except json.JSONDecodeError:
-        return None
-
-
 def response_format_schema_from_request(data: str, json_mode: bool | None) -> ResponseFormatSchema | None:
     if not json_mode:
         return None
@@ -236,7 +229,7 @@ def _stream_decoder(
         return AmazonDeepSeekR1StreamDecoder(model=model, sync_stream=sync_stream)
     if bedrock_invoke_provider in ("moonshot", "openai"):
         return AmazonOpenAICompatibleStreamDecoder(model=model, sync_stream=sync_stream)
-    return AWSEventStreamDecoder(model=model, json_mode=json_mode)
+    return AWSEventStreamDecoder(model=model, json_mode=json_mode, reasoning_is_summary=reasoning_is_summary)
 
 
 _StreamChunk = TypeVar("_StreamChunk")
@@ -322,7 +315,7 @@ async def make_call(
                 json_mode=json_mode,
                 sync_stream=False,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
-                reasoning_is_summary=_requests_summarized_thinking(data),
+                reasoning_is_summary=request_summarizes_thinking(data, model),
             )
             completion_stream = AsyncStreamThatClosesItsResponse(
                 decoder.aiter_bytes(
@@ -426,7 +419,7 @@ def make_sync_call(
                 json_mode=json_mode,
                 sync_stream=True,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
-                reasoning_is_summary=_requests_summarized_thinking(data),
+                reasoning_is_summary=request_summarizes_thinking(data, model),
             )
             completion_stream = SyncStreamThatClosesItsResponse(
                 decoder.iter_bytes(
@@ -478,11 +471,12 @@ def _llama_finish_reason(stop_reason: object) -> str:
 
 
 class AWSEventStreamDecoder:
-    def __init__(self, model: str, json_mode: bool | None = False) -> None:
+    def __init__(self, model: str, json_mode: bool | None = False, reasoning_is_summary: bool | None = None) -> None:
         ensure_optional_import("botocore")
         from botocore.parsers import EventStreamJSONParser
 
         self.model = model
+        self._reasoning_is_summary = reasoning_is_summary
         self.parser = EventStreamJSONParser()
         self.content_blocks: list[ContentBlockDeltaEvent] = []
         self.tool_calls_index: int | None = None
@@ -762,6 +756,7 @@ class AWSEventStreamDecoder:
                             provider_specific_fields=(provider_specific_fields if provider_specific_fields else None),
                             thinking_blocks=thinking_blocks,
                             reasoning_content=reasoning_content,
+                            reasoning_is_summary=self._reasoning_is_summary if reasoning_content else None,
                         ),
                     )
                 ],
