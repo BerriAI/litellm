@@ -75,6 +75,8 @@ pub enum AgentError {
     NotGlobal,
     #[error("semantic search needs an embedding model for the organization")]
     SearchNotConfigured,
+    #[error("`top_k` must be a number from 1 to {SEARCH_TOP_K_MAX}")]
+    TopKOutOfRange,
     #[error("semantic search is unavailable")]
     SearchUnavailable,
     #[error("the query could not be embedded within the caller's limits")]
@@ -819,6 +821,13 @@ where
         caller: &Arc<Principal>,
         query: ListQuery,
     ) -> Result<Vec<Listed>, AgentError> {
+        if query
+            .search
+            .as_ref()
+            .is_some_and(|search| !(1..=SEARCH_TOP_K_MAX).contains(&search.top_k))
+        {
+            return Err(AgentError::TopKOutOfRange);
+        }
         let scope = AgentScope {
             org: caller.org,
             team: Some(caller.team),
@@ -932,10 +941,9 @@ where
                     .then(|| (agent.id, Arc::clone(&entry.vector)))
             })
             .collect();
-        let k = search.top_k.clamp(1, SEARCH_TOP_K_MAX);
         let mut by_id: BTreeMap<AgentId, Agent> =
             agents.into_iter().map(|agent| (agent.id, agent)).collect();
-        Ok(top_k(&query, &items, k)
+        Ok(top_k(&query, &items, search.top_k)
             .into_iter()
             .filter_map(|(id, score)| {
                 by_id.remove(&id).map(|agent| Listed {

@@ -35,7 +35,7 @@ use super::async_jobs::{
 };
 use crate::auth::Principal;
 use crate::config::SnapshotHandle;
-use crate::error::AppError;
+use crate::error::{AppError, bounded_count};
 use crate::resources::ManagedResourceService;
 use crate::resources::files::{base_url, gateway_fault, view_of};
 use crate::router::group_deployments;
@@ -516,7 +516,7 @@ impl FineTuningService {
         after: Option<&str>,
         limit: Option<u32>,
     ) -> Result<fine_tuning::FineTuningJobPage, AppError> {
-        let limit = limit.unwrap_or(20).clamp(1, LIST_MAX);
+        let limit = bounded_count(limit, 20, LIST_MAX, "limit")?;
         let rows = self
             .resources
             .list(

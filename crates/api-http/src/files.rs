@@ -29,7 +29,6 @@ use crate::ops::json_response;
 
 const BARE: [&str; 2] = ["/v1/files", "/files"];
 const ALIAS: &str = "/{provider}/v1/files";
-const DEFAULT_LIST_LIMIT: u32 = 10_000;
 
 /// Whether `matched` is the pattern of a `/{provider}/v1/files` alias route.
 pub(crate) fn is_alias(matched: &str) -> bool {
@@ -271,7 +270,7 @@ fn render(answer: Answer) -> Response {
 
 struct ListQuery {
     after: Option<String>,
-    limit: u32,
+    limit: Option<u32>,
     purpose: Option<String>,
 }
 
@@ -279,7 +278,7 @@ impl ListQuery {
     fn parse(query: Option<&str>) -> Result<ListQuery, AppError> {
         let mut parsed = ListQuery {
             after: None,
-            limit: DEFAULT_LIST_LIMIT,
+            limit: None,
             purpose: None,
         };
         let pairs = query
@@ -292,9 +291,9 @@ impl ListQuery {
                 "after" => parsed.after = Some(value.to_owned()),
                 "purpose" => parsed.purpose = Some(value.to_owned()),
                 "limit" => {
-                    parsed.limit = value.parse().map_err(|_| AppError::InvalidRequest {
+                    parsed.limit = Some(value.parse().map_err(|_| AppError::InvalidRequest {
                         reason: "limit must be a positive integer".to_owned(),
-                    })?;
+                    })?);
                 }
                 _ => {}
             }

@@ -404,7 +404,7 @@ where
                     .search
                     .proxy_search(principal, scope, &request.arguments)
                     .await
-                    .map(ToolReply::Result)
+                    .map(|found| found.map_or(ToolReply::InvalidArguments, ToolReply::Result))
                     .map_err(|_| McpFlowError::Features);
             }
             (RouteScope::Proxy, PROXY_SCHEMA_TOOL) => {
@@ -426,7 +426,7 @@ where
                     .search
                     .search(principal, scope, &request.arguments)
                     .await
-                    .map(ToolReply::Result)
+                    .map(|found| found.map_or(ToolReply::InvalidArguments, ToolReply::Result))
                     .map_err(|_| McpFlowError::Features);
             }
             (_, CALL_TOOL) => {
