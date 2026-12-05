@@ -16,10 +16,27 @@ def test_azure_ai_cohere_request_splits_images_from_text_and_keeps_order():
     )
 
     assert image_request == {
-        "input": [{"image": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"}]
+        "input": [{"image": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"}],
+        "model": "Cohere-embed-v3-multilingual",
     }
     assert text_request == {"input": ["describe this image"], "model": "Cohere-embed-v3-multilingual"}
     assert image_indexes == [1]
+
+
+def test_azure_ai_cohere_image_embedding_request_includes_model():
+    config: Final = AzureAICohereConfig()
+    image_request, text_request, image_indexes = config.transform_request(
+        input=["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"],
+        optional_params={},
+        model="cohere-embed-v4",
+    )
+
+    assert image_request == {
+        "input": [{"image": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"}],
+        "model": "cohere-embed-v4",
+    }
+    assert text_request == {"input": [], "model": "cohere-embed-v4"}
+    assert image_indexes == [0]
 
 
 def test_azure_ai_cohere_response_maps_model_group_and_usage_headers():
