@@ -681,13 +681,11 @@ async def _enforce_gemini_passthrough_file_ownership(
     return hook if isinstance(hook, _ProviderFileListGuard) and lists_files else None
 
 
-def _is_batch_create(method: str, target_url: str) -> bool:
+def _is_batch_create(method: str, target_url: str) -> bool | None:
     if method.upper() != "POST":
         return False
     decoded_path: Final = _fully_decoded_path(httpx.URL(target_url).path)
-    if decoded_path is None:
-        raise HTTPException(status_code=400, detail=_OVER_ENCODED_PATH_DETAIL)
-    return posixpath.normpath(decoded_path).lower().endswith("/batches")
+    return None if decoded_path is None else posixpath.normpath(decoded_path).lower().endswith("/batches")
 
 
 async def _enforce_batch_input_file_ownership(
@@ -696,7 +694,12 @@ async def _enforce_batch_input_file_ownership(
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     hook: Final = proxy_logging_obj.get_proxy_hook("managed_files")
-    if not isinstance(hook, _ProviderFileAccessGuard) or not _is_batch_create(request.method, target_url):
+    if not isinstance(hook, _ProviderFileAccessGuard):
+        return
+    is_batch_create: Final = _is_batch_create(request.method, target_url)
+    if is_batch_create is None:
+        raise HTTPException(status_code=400, detail=_OVER_ENCODED_PATH_DETAIL)
+    if not is_batch_create:
         return
     body: Final = TypeAdapter(dict[str, object]).validate_python(await read_request_body(request))
     input_file_id: Final = body.get("input_file_id")
