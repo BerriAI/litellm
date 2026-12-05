@@ -643,7 +643,7 @@ def _stream_output_index(chunk: _StreamEvent) -> int | None:
     return output_index if isinstance(output_index, int) and not isinstance(output_index, bool) else None
 
 
-_TOOL_CALL_ITEM_TYPES: Final = ("function_call", "custom_tool_call")
+_TOOL_CALL_ITEM_TYPES: Final = ("function_call", "custom_tool_call", "apply_patch_call")
 _TOOL_ARGUMENTS_DELTA_EVENTS: Final = (
     ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA.value,
     ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DELTA.value,
@@ -660,6 +660,9 @@ def _tool_item_arguments(raw_item: object) -> str | None:
         return None
     if item.get("type") not in _TOOL_CALL_ITEM_TYPES:
         return None
+    if item.get("type") == "apply_patch_call":
+        operation: Final = item.get("operation")
+        return json.dumps(operation) if isinstance(operation, dict) else None
     arguments: Final = item.get("input") if item.get("type") == "custom_tool_call" else item.get("arguments")
     return arguments if isinstance(arguments, str) and arguments else None
 
@@ -846,7 +849,9 @@ def completed_stream_history(
     structured_output: bool,
 ) -> dict[str, object] | None:  # mutable-ok: Delta.provider_specific_fields is typed as a dict
     items: Final = _STREAMED_OUTPUT_ITEMS.validate_python(output_payload)
-    calls: Final = tuple(item for item in items if item.get("type") in ("function_call", "custom_tool_call"))
+    calls: Final = tuple(
+        item for item in items if item.get("type") in ("function_call", "custom_tool_call", "apply_patch_call")
+    )
     streamed_message: Final = {
         "role": "assistant",
         "content": output_message_text(items, first_message_only=structured_output),
@@ -1048,11 +1053,12 @@ def bounded_call_id_fields(request: Mapping[str, object]) -> Mapping[str, object
 def tool_call_dict_from_output_item(
     item: Mapping[str, Any], index: int, *, include_namespace: bool = False
 ) -> _ChatToolCallDict:
-    """Convert a ``function_call`` or ``custom_tool_call`` output item dict to a chat
-    completions tool_call dict. Custom (grammar/freeform) tool calls carry their raw
-    string payload in ``input`` rather than ``arguments``; both map to
-    ``function.arguments`` so chat clients (e.g. Cursor agent mode) receive them like
-    any other tool call. The single conversion rule shared by the non-streaming
+    """Convert a ``function_call``, ``custom_tool_call`` or ``apply_patch_call`` output
+    item dict to a chat completions tool_call dict. Custom (grammar/freeform) tool
+    calls carry their raw string payload in ``input`` rather than ``arguments``;
+    apply_patch calls carry their operation object in ``operation``. All three map
+    to ``function.arguments`` so chat clients (e.g. Cursor agent mode) receive them
+    like any other tool call. The single conversion rule shared by the non-streaming
     accumulator and the streaming ``output_item.added`` branch."""
     from litellm.responses.litellm_completion_transformation.transformation import (
         LiteLLMCompletionResponsesConfig,
@@ -1060,8 +1066,14 @@ def tool_call_dict_from_output_item(
 
     item_type: Final[object] = item.get("type")
     is_custom: Final = item_type == "custom_tool_call"
-    arguments: Final = (item.get("input") if is_custom else item.get("arguments")) or ""
-    name: Final = item.get("name") or ("custom_tool" if is_custom else "")
+    is_apply_patch: Final = item_type == "apply_patch_call"
+    operation: Final = item.get("operation")
+    arguments: Final = (
+        json.dumps(operation)
+        if is_apply_patch and isinstance(operation, dict)
+        else (item.get("input") if is_custom else item.get("arguments")) or ""
+    )
+    name: Final = "apply_patch" if is_apply_patch else item.get("name") or ("custom_tool" if is_custom else "")
     function_chunk: Final = ChatCompletionToolCallFunctionChunk(name=name, arguments=arguments)
     tool_call_dict: Final = _ChatToolCallDict(
         id=LiteLLMCompletionResponsesConfig.tool_call_id_from_responses_item(item.get("id"), item.get("call_id")),
@@ -1793,7 +1805,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 # openai SDK class above: typed ResponseCustomToolCall and litellm's own
                 # GenericResponseOutputItem from the completion bridge both land here
                 raw_item = item if isinstance(item, dict) else item.model_dump()
-                if raw_item.get("type") in ("function_call", "custom_tool_call"):
+                if raw_item.get("type") in ("function_call", "custom_tool_call", "apply_patch_call"):
                     # Tool calls accumulate into the single trailing tool_calls choice
                     # like the typed branches above; a choice per call would hide every
                     # call after choices[0] from chat clients
@@ -2558,7 +2570,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         elif event_type == "response.output_item.added":
             # New output item added
             output_item = parsed_chunk.get("item", {})
-            if output_item.get("type") in ("function_call", "custom_tool_call"):
+            if output_item.get("type") in ("function_call", "custom_tool_call", "apply_patch_call"):
                 converted: Final = tool_call_dict_from_output_item(
                     output_item, parsed_chunk.get("output_index", 0), include_namespace=True
                 )
@@ -2623,7 +2635,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         elif event_type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE:
             # New output item added
             output_item = parsed_chunk.get("item", {})
-            if output_item.get("type") in ("function_call", "custom_tool_call"):
+            if output_item.get("type") in ("function_call", "custom_tool_call", "apply_patch_call"):
                 if tool_call_index_map is None:
                     # Stateless callers (the responses guardrail handler extracting
                     # tool calls from a buffered output_item.done) get the complete
@@ -2719,7 +2731,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             output_items: Final = response_data.get("output", []) if response_data else []
 
             has_function_calls: Final = any(
-                item.get("type") in ("function_call", "custom_tool_call")
+                item.get("type") in ("function_call", "custom_tool_call", "apply_patch_call")
                 for item in output_items
                 if isinstance(item, dict)
             )
