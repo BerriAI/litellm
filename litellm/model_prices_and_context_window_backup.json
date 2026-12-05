@@ -29372,6 +29372,15 @@
             "comment": "image-to-3D, returns a GLB mesh; priced by the request's resolution field (default 1024); served through the /fal_ai pass-through route"
         }
     },
+    "fal_ai/fal-ai/rife/exr": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "frame interpolation between OpenEXR frames; fal bills $0.00025 per megapixel of generated frames (source frames are not billed) and reports the megapixel count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.00025,
+        "source": "https://fal.ai/models/fal-ai/rife/exr"
+    },
     "fal_ai/fal-ai/flux-lora-depth": {
         "litellm_provider": "fal_ai",
         "metadata": {"notes":"fal bills fal-ai/flux-lora-depth at $0.035 per megapixel, rounding each image up to the nearest megapixel. The per-pixel rate is used when Fal reports the output size, and the flat per-image price prices the default 1 MP output like the sibling flux entries"},
@@ -41269,7 +41278,8 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_system_messages": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "gpt-realtime-2.1-mini": {
         "cache_creation_input_audio_token_cost": 3e-07,
@@ -41307,7 +41317,8 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_system_messages": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "gpt-realtime-mini": {
         "cache_creation_input_audio_token_cost": 3e-07,
@@ -75853,6 +75864,8 @@
     },
     "azure/us-gov/gpt-4.1": {
         "cache_read_input_token_cost": 6.88e-07,
+        "deprecation_date": "2027-04-14",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "input_cost_per_token": 2.75e-06,
         "output_cost_per_token": 1.1e-05,
         "litellm_provider": "azure",
@@ -75883,6 +75896,8 @@
     },
     "azure/us-gov/gpt-4.1-mini": {
         "cache_read_input_token_cost": 1.38e-07,
+        "deprecation_date": "2027-04-14",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "input_cost_per_token": 5.5e-07,
         "output_cost_per_token": 2.2e-06,
         "litellm_provider": "azure",
@@ -75913,6 +75928,8 @@
     },
     "azure/us-gov/gpt-4o": {
         "cache_read_input_token_cost": 1.719e-06,
+        "deprecation_date": "2027-04-14",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "input_cost_per_token": 3.438e-06,
         "output_cost_per_token": 1.375e-05,
         "litellm_provider": "azure",
@@ -76064,6 +76081,8 @@
         "source": "https://prices.azure.com/api/retail/prices?$filter=armRegionName%20eq%20'usgovvirginia'%20and%20contains(productName,'OpenAI')"
     },
     "azure/us-gov/text-embedding-ada-002": {
+        "deprecation_date": "2027-04-15",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "input_cost_per_token": 1.25e-07,
         "litellm_provider": "azure",
         "max_input_tokens": 8192,
@@ -76073,6 +76092,8 @@
     },
     "azure/us-gov/gpt-5.1": {
         "cache_read_input_token_cost": 1.71875e-07,
+        "deprecation_date": "2027-07-13",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "default_reasoning_effort": "none",
         "input_cost_per_token": 1.71875e-06,
         "litellm_provider": "azure",
@@ -76107,6 +76128,8 @@
     },
     "azure/us-gov/o3-mini": {
         "cache_read_input_token_cost": 7.57e-07,
+        "deprecation_date": "2026-11-19",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "input_cost_per_token": 1.513e-06,
         "litellm_provider": "azure",
         "max_input_tokens": 200000,
@@ -76120,6 +76143,8 @@
         "supports_vision": false
     },
     "azure/us-gov/text-embedding-3-large": {
+        "deprecation_date": "2027-04-15",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "input_cost_per_token": 1.63e-07,
         "litellm_provider": "azure",
         "max_input_tokens": 8191,
@@ -76127,6 +76152,8 @@
         "output_cost_per_token": 0.0
     },
     "azure/us-gov/text-embedding-3-small": {
+        "deprecation_date": "2027-04-15",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "input_cost_per_token": 2.5e-08,
         "litellm_provider": "azure",
         "max_input_tokens": 8191,
