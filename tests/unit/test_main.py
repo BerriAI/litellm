@@ -4614,6 +4614,70 @@ def test_native_responses_sends_the_rest_when_additional_drop_params_removes_the
     assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low"}
 
 
+def test_native_responses_extra_body_reasoning_is_rejected_when_the_backend_ignores_a_field_without_drop_params(
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"reasoning\.mode") as raised:
+        litellm.responses(
+            model=model, input="hello", extra_body={"reasoning": {"effort": "low", "mode": "pro"}}, **kwargs
+        )
+
+    assert raised.value.status_code == 400
+    assert route.called is False
+
+
+def test_native_responses_extra_body_reasoning_drops_the_field_the_backend_ignores_under_drop_params(
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.responses(
+        model=model,
+        input="hello",
+        extra_body={"reasoning": {"effort": "low", "mode": "pro", "context": "all_turns"}, "vendor_field": 1},
+        drop_params=True,
+        **kwargs,
+    )
+
+    request_body: Final = json.loads(route.calls[0].request.content)
+    assert request_body["reasoning"] == {"effort": "low", "context": "all_turns"}
+    assert request_body["vendor_field"] == 1
+
+
+@pytest.mark.parametrize("base_source", ["argument", "env"])
+def test_native_openai_responses_judges_reasoning_fields_only_when_the_request_reaches_openai(
+    base_source: str,
+    openai_chat_route: respx.Route,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    openai_base: Final = "https://api.openai.com/v1"
+    compatible_base: Final = "https://compatible.example/v1"
+    routes: Final = {
+        base: respx_mock.post(f"{base}/responses").respond(
+            content=_BRIDGED_RESPONSE_ANSWER, headers={"content-type": "application/json"}
+        )
+        for base in (openai_base, compatible_base)
+    }
+    request: Final = {
+        "model": "openai/gpt-6.1-standard-only",
+        "input": "hello",
+        "reasoning": _REFUSED_MODE_REASONING,
+        "drop_params": True,
+        "api_key": "fake-key",
+    }
+
+    litellm.responses(**request)
+    if base_source == "env":
+        monkeypatch.setenv("OPENAI_BASE_URL", compatible_base)
+    litellm.responses(**request, api_base=compatible_base if base_source == "argument" else None)
+
+    assert json.loads(routes[openai_base].calls[0].request.content)["reasoning"] == {"effort": "low"}
+    assert json.loads(routes[compatible_base].calls[0].request.content)["reasoning"] == _REFUSED_MODE_REASONING
+
+
 @pytest.mark.parametrize("extra_body_key", ["reasoning", "reasoning_effort"])
 def test_chat_extra_body_reasoning_is_rejected_when_the_backend_ignores_a_field_without_drop_params(
     extra_body_key: str,

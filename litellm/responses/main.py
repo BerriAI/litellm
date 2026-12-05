@@ -79,6 +79,7 @@ from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfi
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.openai.common_utils import get_openai_credentials
 from litellm.llms.openai_like.responses.transformation import OpenAILikeResponsesConfig
+from litellm.responses.bridge_check import is_openai_compatible_backend
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     with_compaction_items_as_summaries,
 )
@@ -901,17 +902,17 @@ def _resolve_responses_api_provider_config(
 
 
 def _with_reasoning_the_backend_accepts(
-    params: ResponsesAPIOptionalRequestParams,
+    fields: Mapping[str, object],
     *,
     model: str,
     custom_llm_provider: str,
     request_kwargs: Mapping[str, object],
     api_base: str | None,
     deployment_model_info: object,
-) -> ResponsesAPIOptionalRequestParams:
-    requested: Final = as_str_mapping(params["reasoning"]) if "reasoning" in params else None
-    if requested is None:
-        return params
+) -> Mapping[str, object]:
+    requested: Final = as_str_mapping(fields.get("reasoning"))
+    if requested is None or is_openai_compatible_backend(custom_llm_provider, api_base):
+        return fields
     model_info: Final = as_str_mapping(deployment_model_info)
     checked: Final = native_reasoning(
         requested,
@@ -925,11 +926,9 @@ def _with_reasoning_the_backend_accepts(
     if isinstance(checked, RefusedReasoningFields):
         raise_refused_reasoning_fields(checked, model, custom_llm_provider, param="reasoning")
     if checked is requested:
-        return params
-    without_reasoning: Final = {key: value for key, value in params.items() if key != "reasoning"}
-    return cast(  # cast-ok: the caller's own params, reasoning narrowed to a subset of its keys
-        ResponsesAPIOptionalRequestParams, {**without_reasoning, "reasoning": checked} if checked else without_reasoning
-    )
+        return fields
+    without_reasoning: Final = {key: value for key, value in fields.items() if key != "reasoning"}
+    return {**without_reasoning, "reasoning": checked} if checked else without_reasoning
 
 
 _PROVIDERS_ADDRESSING_STORED_RESPONSES_BY_MODEL: Final = frozenset({litellm.LlmProviders.BEDROCK_MANTLE.value})
@@ -2013,13 +2012,16 @@ def responses(
             {k: v for k, v in {**local_vars, "reasoning": deployment_reasoning}.items() if k != "reasoning_effort"}
         )
         response_api_optional_params: Final[ResponsesAPIOptionalRequestParams] = (
-            _with_reasoning_the_backend_accepts(
-                requested_optional_params,
-                model=model,
-                custom_llm_provider=custom_llm_provider,
-                request_kwargs=request_kwargs,
-                api_base=litellm_params.api_base,
-                deployment_model_info=deployment_model_info,
+            cast(  # cast-ok: the caller's own params, reasoning narrowed to a subset of its keys
+                ResponsesAPIOptionalRequestParams,
+                _with_reasoning_the_backend_accepts(
+                    requested_optional_params,
+                    model=model,
+                    custom_llm_provider=custom_llm_provider,
+                    request_kwargs=request_kwargs,
+                    api_base=litellm_params.api_base,
+                    deployment_model_info=deployment_model_info,
+                ),
             )
             if custom_llm_provider is not None
             and not _bridges_to_chat_completions(responses_api_provider_config, use_chat_completions_api)
@@ -2158,7 +2160,18 @@ def responses(
             litellm_params=litellm_params,
             logging_obj=litellm_logging_obj,
             extra_headers=effective_extra_headers,
-            extra_body=extra_body,
+            extra_body=(
+                None
+                if extra_body is None
+                else _with_reasoning_the_backend_accepts(
+                    extra_body,
+                    model=model,
+                    custom_llm_provider=custom_llm_provider,
+                    request_kwargs=request_kwargs,
+                    api_base=litellm_params.api_base,
+                    deployment_model_info=deployment_model_info,
+                )
+            ),
             timeout=applied_timeout,
             _is_async=_is_async,
             client=http_client_of(kwargs.get("client")),
