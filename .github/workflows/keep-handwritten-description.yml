@@ -1,8 +1,7 @@
-name: Keep Handwritten PR Description
+name: Keep PR Description
 
-# Agents that rewrite a PR body from the template reset the author's handwritten description to the
-# placeholder. This puts the author's text back. Fork PRs are skipped because their token cannot edit
-# the PR, and the agents that do this push branches to this repo.
+# Restore the author's text if a PR body edit resets it to the template placeholder.
+# Fork PRs are skipped because their token cannot edit the PR.
 
 on:
   pull_request:
@@ -15,7 +14,7 @@ concurrency:
 
 jobs:
   restore:
-    name: Restore handwritten description
+    name: Restore PR description
     if: github.event.changes.body && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
