@@ -310,6 +310,8 @@ _COUNTED_LITELLM_PARAMS: Final = (
     "drop_params",
     "store",
     "extra_body",
+    "chat_template_kwargs",
+    "reasoning_effort",
     "previous_response_id",
     "conversation",
     "truncation",

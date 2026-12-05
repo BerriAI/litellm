@@ -2280,12 +2280,16 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model: str,
         drop_params: bool,
     ) -> dict:
-        request_params: Final = tool_params_without_hosted_mcp(
-            non_default_params,
-            model=model,
-            route=self._resolved_provider,
-            drop_params=drop_params,
-            handling=self.hosted_mcp_tool_handling(model),
+        request_params: Final = (
+            tool_params_without_hosted_mcp(
+                non_default_params,
+                model=model,
+                route=self._resolved_provider,
+                drop_params=drop_params,
+                handling=self.hosted_mcp_tool_handling(model),
+            )
+            if "tools" in non_default_params or "tool_choice" in non_default_params
+            else non_default_params
         )
         response_format_tool_is_forced: Final = (
             "response_format" in request_params
