@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import certifi
 import httpx
+from httpx import USE_CLIENT_DEFAULT
 import pytest
 import respx
 from aiohttp import ClientResponse, ClientSession, RequestInfo, TCPConnector
@@ -32,6 +33,8 @@ from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
 from litellm.llms.custom_httpx.http_handler import (
     _CLIENT_REFCOUNT_WHEN_HANDLER_IS_SOLE_REFERRER,
     _STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
+    _build_request,
+    _normalize_timeout_value,
     _prepare_request_data_and_content,
     AsyncHTTPHandler,
     HTTPHandler,
@@ -2638,3 +2641,66 @@ def test_explicit_content_wins_without_mutating_form_fields():
     assert prepared[0] is fields
     assert prepared[1] == "\ufffd"
     assert _prepare_request_data_and_content(data="ignored\ud800", content=b"chosen") == (None, b"chosen")
+
+
+def test_normalize_timeout_value_passes_non_strings_through():
+    timeout_obj: Final = httpx.Timeout(600)
+    assert _normalize_timeout_value(None) is None
+    assert _normalize_timeout_value(300) == 300
+    assert _normalize_timeout_value(300.5) == 300.5
+    assert _normalize_timeout_value(timeout_obj) is timeout_obj
+    assert _normalize_timeout_value(USE_CLIENT_DEFAULT) is USE_CLIENT_DEFAULT
+
+
+def test_normalize_timeout_value_coerces_numeric_strings():
+    assert _normalize_timeout_value("300") == 300.0
+    assert isinstance(_normalize_timeout_value("300"), float)
+    assert _normalize_timeout_value("  300  ") == 300.0
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_normalize_timeout_value_treats_blank_string_as_unset(blank):
+    assert _normalize_timeout_value(blank) is USE_CLIENT_DEFAULT
+
+
+def test_normalize_timeout_value_keeps_non_numeric_string():
+    # e.g. an "os.environ/..." reference handled further upstream
+    assert _normalize_timeout_value("os.environ/TIMEOUT") == "os.environ/TIMEOUT"
+
+
+def _build_request_extensions(timeout: object) -> dict:
+    with httpx.Client() as client:
+        request: Final = _build_request(
+            client,
+            "POST",
+            "https://example.org/v1/images/generations",
+            params=None,
+            headers=None,
+            json={"prompt": "a red dot"},
+            timeout=timeout,  # pyright: ignore[reportArgumentType]
+        )
+    return request.extensions.get("timeout") or {}
+
+
+def test_build_request_string_timeout_reaches_httpx_as_numbers():
+    # httpx.Timeout("300") stores the raw string in request extensions and
+    # httpcore then raises TypeError; the handler must coerce first (#56252).
+    extensions: Final = _build_request_extensions("300")
+    assert extensions == {"connect": 300.0, "read": 300.0, "write": 300.0, "pool": 300.0}
+
+
+def test_build_request_blank_timeout_falls_back_to_client_default():
+    with httpx.Client() as client:
+        default_request: Final = _build_request(
+            client, "POST", "https://example.org/", params=None, headers=None, json={}
+        )
+        blank_request: Final = _build_request(
+            client,
+            "POST",
+            "https://example.org/",
+            params=None,
+            headers=None,
+            json={},
+            timeout="",  # pyright: ignore[reportArgumentType]
+        )
+    assert blank_request.extensions.get("timeout") == default_request.extensions.get("timeout")

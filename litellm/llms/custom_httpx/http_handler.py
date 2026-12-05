@@ -89,6 +89,31 @@ def _query_params_of(params: _RequestParams | None) -> httpx.QueryParams:
     return httpx.QueryParams(params)  # pyright: ignore[reportArgumentType]  # httpx handles a non-primitive value itself
 
 
+def _normalize_timeout_value(
+    timeout: float | httpx.Timeout | UseClientDefault | None,
+) -> float | httpx.Timeout | UseClientDefault | None:
+    """
+    A deployment's Timeout is edited as free text in the UI, so it can arrive
+    as a numeric string ("300") or an empty string (""), and the SDK forwards
+    whatever it is given. httpx's Timeout(value) accepts numeric strings but
+    stores the raw string in the request's timeout extensions via as_dict(),
+    and httpcore then fails with: TypeError: 'str' object cannot be
+    interpreted as an integer (seen on /v1/images/generations and
+    /v1/images/edits, #56252). Coerce numeric strings to float, treat "" as
+    unset (fall back to the client's default timeout), and leave every other
+    value untouched.
+    """
+    if not isinstance(timeout, str):
+        return timeout
+    stripped = timeout.strip()
+    if not stripped:
+        return USE_CLIENT_DEFAULT
+    try:
+        return float(stripped)
+    except ValueError:
+        return timeout
+
+
 def _build_request(
     client: httpx.Client | httpx.AsyncClient,
     method: str,
@@ -102,6 +127,7 @@ def _build_request(
     content: _RequestContent | None = None,
     timeout: float | httpx.Timeout | UseClientDefault | None = USE_CLIENT_DEFAULT,
 ) -> httpx.Request:
+    timeout = _normalize_timeout_value(timeout)
     return client.build_request(
         method,
         url,
