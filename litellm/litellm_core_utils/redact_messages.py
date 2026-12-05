@@ -488,10 +488,14 @@ def _token_data_outputs(response: object) -> tuple[_TokenDataOutput, ...]:
     )
 
 
-def _drop_token_data(holder: object) -> None:
-    drop_token_ids(holder)
+def drop_logprobs(holder: object) -> None:
     if _carries_logprobs(holder):
         _set_field(holder, "logprobs", None)
+
+
+def _drop_token_data(holder: object) -> None:
+    drop_token_ids(holder)
+    drop_logprobs(holder)
 
 
 def _keeps_every_field(original: tuple[object, ...], served: tuple[object, ...]) -> bool:

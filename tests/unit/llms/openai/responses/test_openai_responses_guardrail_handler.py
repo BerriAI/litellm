@@ -7727,3 +7727,97 @@ def test_a_refusal_done_event_alone_supplies_the_text_to_scan() -> None:
     done_event: Final = {"type": "response.refusal.done", "output_index": 0, "content_index": 0, "refusal": refusal}
 
     assert OpenAIResponsesHandler().get_streaming_string_so_far([done_event]) == refusal
+
+
+class _TextMappingGuardrail(CustomGuardrail):
+    def __init__(self, guardrail_name: str, rewrite: Callable[[str], str]) -> None:
+        super().__init__(guardrail_name=guardrail_name)
+        self.rewrite: Final = rewrite
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "texts": [self.rewrite(text) for text in inputs.get("texts", [])]}
+
+
+class TestStreamedLogprobsAfterRewrite:
+    @staticmethod
+    def _logprob(token: str) -> dict[str, object]:
+        return {"token": token, "logprob": -0.1, "bytes": list(token.encode()), "top_logprobs": []}
+
+    @classmethod
+    def _ended_stream_events(cls) -> list[dict[str, object]]:
+        def text_part() -> dict[str, object]:
+            return {
+                "type": "output_text",
+                "text": "hello world",
+                "annotations": [],
+                "logprobs": [cls._logprob("hello "), cls._logprob("world")],
+            }
+
+        def message() -> dict[str, object]:
+            return {
+                "type": "message",
+                "id": "msg_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [text_part()],
+            }
+
+        position: Final = {"item_id": "msg_1", "output_index": 0, "content_index": 0}
+        return [
+            {"type": "response.output_text.delta", **position, "delta": "hello ", "logprobs": [cls._logprob("hello ")]},
+            {"type": "response.output_text.delta", **position, "delta": "world", "logprobs": [cls._logprob("world")]},
+            {
+                "type": "response.output_text.done",
+                **position,
+                "text": "hello world",
+                "logprobs": text_part()["logprobs"],
+            },
+            {"type": "response.content_part.done", **position, "part": text_part()},
+            {"type": "response.output_item.done", "output_index": 0, "item": message()},
+            {
+                "type": "response.completed",
+                "response": {"id": "resp_1", "model": "gpt-4.1-mini", "status": "completed", "output": [message()]},
+            },
+        ]
+
+    @staticmethod
+    def _logprob_tokens(holder: object) -> str:
+        assert isinstance(holder, dict)
+        return "".join(entry["token"] for entry in holder.get("logprobs") or ())
+
+    @pytest.mark.asyncio
+    async def test_a_masked_stream_spells_the_original_text_in_no_event(self):
+        events: Final = self._ended_stream_events()
+
+        await OpenAIResponsesHandler().process_output_streaming_response(
+            responses_so_far=events,
+            guardrail_to_apply=_TextMappingGuardrail("mask", lambda text: text.replace("world", "[MASKED]")),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert events[2]["text"] == "hello [MASKED]"
+        assert "world" not in json.dumps(events)
+        assert [event["logprobs"] for event in events[:3]] == [[], [], []]
+
+    @pytest.mark.asyncio
+    async def test_appended_text_keeps_the_logprobs_of_the_original_answer(self):
+        events: Final = self._ended_stream_events()
+
+        await OpenAIResponsesHandler().process_output_streaming_response(
+            responses_so_far=events,
+            guardrail_to_apply=_TextMappingGuardrail("disclaimer", lambda text: f"{text} [checked]"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        completed_part: Final = events[5]["response"]["output"][0]["content"][0]
+        assert completed_part["text"] == "hello world [checked]"
+        assert self._logprob_tokens(completed_part) == self._logprob_tokens(events[2]) == "hello world"
+        assert self._logprob_tokens(events[0]) + self._logprob_tokens(events[1]) == "hello world"

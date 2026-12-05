@@ -987,6 +987,83 @@ async def test_post_call_stream_keeps_token_ids_when_no_guardrail_runs_on_the_re
     assert served_token_ids == ([1, 2, 3], [4])
 
 
+def _masks_zebra(default_on: bool) -> CustomGuardrail:
+    from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
+        ContentFilterGuardrail,
+    )
+    from litellm.types.guardrails import BlockedWord, ContentFilterAction
+
+    return ContentFilterGuardrail(
+        guardrail_name="output-filter",
+        blocked_words=[BlockedWord(keyword="zebra", action=ContentFilterAction("MASK"))],
+        event_hook="post_call",
+        default_on=default_on,
+    )
+
+
+async def _served_text_and_logprob_tokens(monkeypatch, guardrail: CustomGuardrail) -> tuple[str, tuple[str, ...]]:
+    from litellm.caching.caching import DualCache
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+    def chunk(token: str, finish_reason: str | None = None) -> ModelResponseStream:
+        return ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(content=token),
+                    finish_reason=finish_reason,
+                    logprobs={"content": [{"token": token, "logprob": -0.1, "bytes": None, "top_logprobs": []}]},
+                )
+            ]
+        )
+
+    async def fake_stream():
+        yield chunk("the ")
+        yield chunk("zebra")
+        yield chunk(" runs", finish_reason="stop")
+
+    served = [
+        served_chunk
+        async for served_chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            response=fake_stream(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", request_route="/chat/completions"),
+            request_data={"model": "gpt-4o-mini", "metadata": {}},
+        )
+    ]
+    served_text = "".join(served_chunk.choices[0].delta.content or "" for served_chunk in served)
+    served_logprobs = tuple(served_chunk.choices[0].logprobs for served_chunk in served)
+    return served_text, tuple(entry.token for logprobs in served_logprobs if logprobs for entry in logprobs.content)
+
+
+@pytest.mark.asyncio
+async def test_post_call_stream_guardrail_hook_serves_no_logprobs_that_spell_the_masked_text(monkeypatch):
+    served_text, served_logprob_tokens = await _served_text_and_logprob_tokens(monkeypatch, _masks_zebra(True))
+
+    assert "zebra" not in served_text
+    assert served_text.startswith("the ")
+    assert served_logprob_tokens == ()
+
+
+@pytest.mark.asyncio
+async def test_post_call_stream_keeps_logprobs_when_no_guardrail_runs_on_the_request(monkeypatch):
+    served_text, served_logprob_tokens = await _served_text_and_logprob_tokens(monkeypatch, _masks_zebra(False))
+
+    assert served_text == "the zebra runs"
+    assert "".join(served_logprob_tokens) == served_text
+
+
+@pytest.mark.asyncio
+async def test_post_call_stream_keeps_logprobs_when_an_apply_guardrail_check_leaves_the_text_alone(monkeypatch):
+    served_text, served_logprob_tokens = await _served_text_and_logprob_tokens(
+        monkeypatch, _AppliesGuardrail(event_hook="post_call", default_on=True)
+    )
+
+    assert served_text == "the zebra runs"
+    assert "".join(served_logprob_tokens) == served_text
+
+
 class _ChecksEachChunkText(CustomGuardrail):
     async def async_post_call_streaming_hook(self, user_api_key_dict, response):
         return None
