@@ -57,6 +57,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX,
     ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
+    FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
     AllAnthropicPassThroughMessageValues,
     AllAnthropicToolsValues,
     AnthropicMcpServerTool,
@@ -132,7 +133,7 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _CLAUDE_CODE_USER_AGENT_PREFIXES: Final = ("claude-cli/", "claude-code/")
 
 
-_CLAUDE_MODEL_PROVIDERS: Final = frozenset({"anthropic", "bedrock", "azure_ai", "vertex_ai"})
+_CLAUDE_MODEL_PROVIDERS: Final = FIRST_PARTY_ANTHROPIC_API_PROVIDERS | {"bedrock", "azure_ai", "vertex_ai"}
 
 
 def is_claude_model_target(custom_llm_provider: str | None, model: str) -> bool:
@@ -200,7 +201,7 @@ def requires_native_compaction_beta(
     optional_params: Mapping[str, object],
     messages: Sequence[object],
 ) -> bool:
-    return custom_llm_provider == "anthropic" and (
+    return custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS and (
         optional_params.get("compaction") is not None
         or any(
             isinstance(block, Mapping)
@@ -225,7 +226,7 @@ def supports_anthropic_cache_control(model: str, custom_llm_provider: str | None
     except Exception:  # noqa: BLE001  # Optional caching must not block an unroutable request
         return False
     return (
-        provider in ("anthropic", "bedrock", "vertex_ai", "azure_ai")
+        provider in ("anthropic", "anthropic_google_cloud", "bedrock", "vertex_ai", "azure_ai")
         and "claude" in model.lower()
         and supports_prompt_caching(model=model, custom_llm_provider=provider)
     )
@@ -962,10 +963,19 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return value if isinstance(value, bool) else None
 
     @staticmethod
+    def _host_model_map_key(model: str, custom_llm_provider: str | None) -> str:
+        if custom_llm_provider in (None, "anthropic") or model.startswith(f"{custom_llm_provider}/"):
+            return model
+        return f"{custom_llm_provider}/{model}"
+
+    @staticmethod
     def supports_fast_mode(model: str, custom_llm_provider: str) -> bool:
         return (
-            custom_llm_provider == "anthropic"
-            and AnthropicModelInfo._get_exact_model_capability(model, "supports_fast_mode") is True
+            custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS
+            and AnthropicModelInfo._get_exact_model_capability(
+                AnthropicModelInfo._host_model_map_key(model, custom_llm_provider), "supports_fast_mode"
+            )
+            is True
         )
 
     @staticmethod
@@ -1438,38 +1448,25 @@ class AnthropicModelInfo(BaseLLMModelInfo):
 
         return headers
 
-    def validate_environment(
+    def _resolve_chat_auth(
         self,
-        headers: dict,
+        headers: dict[str, str],  # mutable-ok: the consumer OAuth tier updates the caller's headers
         model: str,
-        messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        api_key: str | None = None,
-        api_base: str | None = None,
-    ) -> dict:
-        params_mapping: Final = litellm_params if isinstance(litellm_params, dict) else None
-        if api_base is None and params_mapping is not None:
-            api_base = params_mapping.get("api_base")
-        use_bearer_for_custom_base: Final[bool] = bool(
-            params_mapping is not None and params_mapping.get("use_bearer_for_custom_base", False)
-        )
-        # Check for Anthropic OAuth token in headers
-        headers, api_key = optionally_handle_anthropic_oauth(headers=headers, api_key=api_key)
-        api_key = AnthropicModelInfo.get_api_key(api_key)
-        # Resolve auth_token from ANTHROPIC_AUTH_TOKEN if api_key is not set
-        auth_token: str | None = None
-        if api_key is None:
-            auth_token = AnthropicModelInfo.get_auth_token()
-        if (api_key is not None or auth_token is not None) and config_allows_workload_identity(self):
+        params_mapping: Mapping[str, object] | None,
+        api_key: str | None,
+        api_base: str | None,
+    ) -> tuple[Mapping[str, str], str | None, str | None, bool]:
+        _, oauth_key = optionally_handle_anthropic_oauth(headers=headers, api_key=api_key)
+        configured_key: Final = AnthropicModelInfo.get_api_key(oauth_key)
+        auth_token: Final = AnthropicModelInfo.get_auth_token() if configured_key is None else None
+        if (configured_key is not None or auth_token is not None) and config_allows_workload_identity(self):
             warn_if_static_credential_shadows_federation(params_mapping, model)
         wif_token: Final = (
             get_anthropic_wif_token(params_mapping, api_base, model)
-            if api_key is None and auth_token is None and config_allows_workload_identity(self)
+            if configured_key is None and auth_token is None and config_allows_workload_identity(self)
             else None
         )
-        wif_minted: Final = wif_token is not None
-        resolved_api_key: Final = wif_token if wif_token is not None else api_key
+        resolved_api_key: Final = wif_token if wif_token is not None else configured_key
         if resolved_api_key is None and auth_token is None:
             raise litellm.AuthenticationError(
                 message=(
@@ -1483,7 +1480,27 @@ class AnthropicModelInfo(BaseLLMModelInfo):
                 llm_provider="anthropic",
                 model=model,
             )
+        return headers, resolved_api_key, auth_token, wif_token is not None
 
+    def validate_environment(
+        self,
+        headers: dict,
+        model: str,
+        messages: list[AllMessageValues],
+        optional_params: dict,
+        litellm_params: dict,
+        api_key: str | None = None,
+        api_base: str | None = None,
+    ) -> dict:
+        params_mapping: Final = litellm_params if isinstance(litellm_params, dict) else None
+        configured_base: Final = params_mapping.get("api_base") if params_mapping is not None else None
+        resolved_api_base: Final = configured_base if api_base is None else api_base
+        use_bearer_for_custom_base: Final[bool] = bool(
+            params_mapping is not None and params_mapping.get("use_bearer_for_custom_base", False)
+        )
+        resolved_headers, resolved_api_key, auth_token, wif_minted = self._resolve_chat_auth(
+            headers, model, params_mapping, api_key, resolved_api_base
+        )
         tools: Final = optional_params.get("tools")
         prompt_caching_set: Final = self.is_cache_control_set(messages=messages)
         computer_tool_used: Final = self.is_computer_tool_used(tools=tools)
@@ -1499,7 +1516,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         code_execution_tool_used: Final = self.is_code_execution_tool_used(tools=tools)
         container_with_skills_used: Final = self.is_container_with_skills_used(optional_params=optional_params)
         user_anthropic_beta_headers: Final = self._get_user_anthropic_beta_headers(
-            anthropic_beta_header=headers.get("anthropic-beta")
+            anthropic_beta_header=resolved_headers.get("anthropic-beta")
         )
         anthropic_headers: Final = self.get_anthropic_headers(
             computer_tool_used=computer_tool_used,
@@ -1521,12 +1538,12 @@ class AnthropicModelInfo(BaseLLMModelInfo):
             effort_used=effort_used,
             code_execution_tool_used=code_execution_tool_used,
             container_with_skills_used=container_with_skills_used,
-            api_base=api_base,
+            api_base=resolved_api_base,
             use_bearer_for_custom_base=use_bearer_for_custom_base,
             wif_minted=wif_minted,
         )
 
-        caller_headers: Final = without_caller_credential_headers(headers) if wif_minted else headers
+        caller_headers: Final = without_caller_credential_headers(resolved_headers) if wif_minted else resolved_headers
 
         return {**caller_headers, **anthropic_headers}
 

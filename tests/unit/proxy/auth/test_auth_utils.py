@@ -177,6 +177,59 @@ def _azure_entra_router(configurable_clientside_auth_params: tuple[str, ...] = (
     )
 
 
+def _claude_on_google_cloud_router(configurable_clientside_auth_params: tuple[str, ...] = ()) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "claude-gcp",
+                "litellm_params": {
+                    "model": "anthropic_google_cloud/claude-opus-5-5",
+                    "workspace_id": "wrkspc_admin",
+                    "configurable_clientside_auth_params": list(configurable_clientside_auth_params),
+                },
+            },
+            {"model_name": "gpt", "litellm_params": {"model": "openai/gpt-6.2", "api_key": "admin-key"}},
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "request_fields"),
+    [
+        ("claude-gcp", {"vertex_project": "caller-project"}),
+        ("claude-gcp", {"extra_body": {"vertex_project": "caller-project"}}),
+        ("anthropic_google_cloud/claude-opus-5-5", {"vertex_project": "caller-project"}),
+        ("gpt", {"fallbacks": ["claude-gcp"], "vertex_project": "caller-project"}),
+        ("gpt", {"fallbacks": [{"model": "claude-gcp", "vertex_project": "caller-project"}]}),
+    ],
+    ids=["body", "extra_body", "direct-model", "fallback-group", "fallback-target"],
+)
+def test_a_caller_cannot_pick_the_google_project_a_claude_on_google_cloud_group_bills(
+    model: str, request_fields: dict[str, object]
+) -> None:
+    with pytest.raises(ValueError, match="vertex_project is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": model, **request_fields},
+            general_settings={},
+            llm_router=_claude_on_google_cloud_router(),
+            model=model,
+            route="/v1/chat/completions",
+        )
+
+
+def test_a_claude_on_google_cloud_deployment_can_opt_in_to_a_caller_chosen_project() -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "claude-gcp", "vertex_project": "caller-project"},
+            general_settings={},
+            llm_router=_claude_on_google_cloud_router(configurable_clientside_auth_params=("vertex_project",)),
+            model="claude-gcp",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
 @pytest.mark.parametrize("param", _AZURE_ENTRA_CREDENTIAL_PARAMS)
 @pytest.mark.parametrize("container", (None, "extra_body", "litellm_embedding_config"))
 def test_azure_entra_credential_params_in_request_body_are_rejected(param: str, container: str | None) -> None:

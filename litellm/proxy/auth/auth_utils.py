@@ -49,7 +49,7 @@ from litellm.types.router import (
     server_owned_wif_fields_present,
 )
 from litellm.types.router import reject_server_owned_wif_params as _reject_server_owned_wif_params
-from litellm.types.utils import CustomPricingLiteLLMParams, oauth_token_exchange_litellm_params
+from litellm.types.utils import CustomPricingLiteLLMParams, LlmProviders, oauth_token_exchange_litellm_params
 from litellm.types.videos.main import DecodedVideoId
 
 
@@ -585,6 +585,7 @@ def _check_banned_params(
     route_owned_params: frozenset[str] = frozenset(),
     rejects_secret_references: bool = True,
     banned_params: tuple[str, ...] = _BANNED_REQUEST_BODY_PARAMS,
+    checks_claude_on_google_cloud_project: bool = False,
 ) -> None:
     """Raise ``ValueError`` if ``body`` carries a banned param without admin opt-in.
 
@@ -601,12 +602,34 @@ def _check_banned_params(
         reject_federated_credential_reference(body)
         if rejects_secret_references:
             _reject_secret_references(body)
+    proxy_wide_opt_in: Final = general_settings.get("allow_client_side_credentials") is True
+    _reject_params_without_clientside_opt_in(
+        body, proxy_wide_opt_in, llm_router, model, banned_params, route_owned_params
+    )
+    if not checks_claude_on_google_cloud_project or not any(
+        param in body for param in _CLAUDE_ON_GOOGLE_CLOUD_PROJECT_PARAMS
+    ):
+        return
+    for group in _claude_on_google_cloud_groups(body, model, llm_router):
+        _reject_params_without_clientside_opt_in(
+            body, proxy_wide_opt_in, llm_router, group, _CLAUDE_ON_GOOGLE_CLOUD_PROJECT_PARAMS, frozenset()
+        )
+
+
+def _reject_params_without_clientside_opt_in(
+    body: Mapping[str, object],
+    proxy_wide_opt_in: bool,
+    llm_router: Router | None,
+    model: str,
+    banned_params: tuple[str, ...],
+    route_owned_params: frozenset[str],
+) -> None:
     for param in banned_params:
         if param not in body:
             continue
         if param in route_owned_params:
             continue
-        if general_settings.get("allow_client_side_credentials") is True:
+        if proxy_wide_opt_in:
             # Proxy-wide opt-in: every banned param is permitted, exit
             # entirely so the rest of the loop doesn't waste work.
             return
@@ -816,6 +839,7 @@ def is_request_body_safe(
         manages_deployments=manages_deployments,
         mcp_server_fields_allowed=route_manages_mcp_servers(route),
         route_owned_params=_entra_params_owned_by_route(route),
+        checks_claude_on_google_cloud_project=True,
     )
     for nested_key in _NESTED_CONFIG_KEYS:
         nested = _coerce_metadata_to_dict(request_body.get(nested_key))
@@ -827,6 +851,7 @@ def is_request_body_safe(
                 model,
                 manages_deployments=manages_deployments,
                 banned_params=_BANNED_EXTRA_BODY_PARAMS if nested_key == "extra_body" else _BANNED_REQUEST_BODY_PARAMS,
+                checks_claude_on_google_cloud_project=True,
             )
     for metadata_key in _NESTED_METADATA_KEYS:
         metadata = _coerce_metadata_to_dict(request_body.get(metadata_key))
@@ -852,7 +877,14 @@ def is_request_body_safe(
             )
     for target in iter_request_fallback_targets(request_body):
         if isinstance(target, dict):
-            _check_banned_params(target, general_settings, llm_router, model, manages_deployments=manages_deployments)
+            _check_banned_params(
+                target,
+                general_settings,
+                llm_router,
+                model,
+                manages_deployments=manages_deployments,
+                checks_claude_on_google_cloud_project=True,
+            )
             _check_banned_params(
                 _fallbacks_only(_coerce_metadata_to_dict(target.get("extra_body")) or {}),
                 general_settings,
@@ -888,6 +920,37 @@ def is_request_body_safe(
     ):
         _reject_user_config_secret_references(user_config_params)
     return True
+
+
+_CLAUDE_ON_GOOGLE_CLOUD_PROJECT_PARAMS: Final[tuple[str, ...]] = ("vertex_project",)
+
+
+def _is_claude_on_google_cloud(litellm_params: Mapping[str, object]) -> bool:
+    return litellm_params.get("custom_llm_provider") == LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value or str(
+        litellm_params.get("model", "")
+    ).startswith(f"{LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value}/")
+
+
+def _serves_claude_on_google_cloud(model: str, llm_router: Router | None) -> bool:
+    deployments: Final = (llm_router.get_model_list(model_name=model) or ()) if llm_router is not None else ()
+    return _is_claude_on_google_cloud({"model": model}) or any(
+        _is_claude_on_google_cloud(deployment["litellm_params"]) for deployment in deployments
+    )
+
+
+def _claude_on_google_cloud_groups(
+    body: Mapping[str, object], model: str, llm_router: Router | None
+) -> tuple[str, ...]:
+    requested: Final = (
+        model,
+        fallback_target_model_name(body),
+        *(fallback_target_model_name(target) for target in iter_request_fallback_targets(body)),
+    )
+    return tuple(
+        group
+        for group in dict.fromkeys(requested)
+        if group is not None and _serves_claude_on_google_cloud(group, llm_router)
+    )
 
 
 def _reject_user_config_secret_references(litellm_params: Mapping[str, object]) -> None:
