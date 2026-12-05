@@ -780,6 +780,12 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       loading={loading}
                       thresholdPct={cacheAlertThreshold}
                       onThresholdChange={setCacheAlertThreshold}
+                      dimension={modelViewType === "groups" ? "model_groups" : "models"}
+                      claudeSettingsAccessToken={
+                        isProxyAdminRole(userRole || "") && hasCapability(userRole, "viewProxyWideCostData")
+                          ? accessToken
+                          : null
+                      }
                     />
                   </TabsContent>
                   <TabsContent value="keys" keepMounted>
