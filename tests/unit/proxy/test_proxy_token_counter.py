@@ -2073,6 +2073,43 @@ async def test_google_count_tokens_keeps_the_thought_signature_for_a_gemini_depl
 
 
 @pytest.mark.asyncio
+async def test_google_count_tokens_drops_the_thought_signature_when_routing_skips_the_reserved_gemini_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "agent",
+                "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"},
+                "model_info": {
+                    "id": "gemini-agent",
+                    "ptu_count": 1,
+                    "cost_per_ptu_per_hour": 1.0,
+                    "ptu_effective_from": "2026-01-01T00:00:00Z",
+                    "ptu_shares": {"team-a": 1},
+                },
+            },
+            {
+                "model_name": "agent",
+                "litellm_params": {"model": "openai/gpt-5.6"},
+                "model_info": {"id": "openai-agent"},
+            },
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    router.cooldown_cache.add_deployment_to_cooldown(
+        model_id="openai-agent",
+        original_exception=Exception("rate limited"),
+        exception_status=429,
+        cooldown_time=60,
+    )
+
+    signed, unsigned = await _google_counts_with_and_without_a_thought_signature("agent")
+
+    assert signed == unsigned
+
+
+@pytest.mark.asyncio
 async def test_count_for_a_model_routing_cannot_pick_reads_secrets_on_the_loop_only_while_routing(
     monkeypatch: pytest.MonkeyPatch,
 ):

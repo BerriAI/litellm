@@ -14701,8 +14701,8 @@ _TOKEN_COUNT_DEPLOYMENT: Final = TypeAdapter(_TokenCountDeployment)
 def _first_routable_deployment(router: Router | None, model: str) -> Mapping[str, object] | None:
     if router is None:
         return None
-    named: Final = router.get_all_deployments(model_name=router.routable_model_group(model))
-    return next(iter(named or router.get_routable_deployments(model)), None)
+    routable: Final = router.get_routable_deployments(model)
+    return next(iter(routable or router.get_all_deployments(model_name=router.routable_model_group(model))), None)
 
 
 def _messages_count_bridges(deployment: _TokenCountDeployment, request_model: str) -> bool:
