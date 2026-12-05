@@ -215,7 +215,6 @@ if TYPE_CHECKING:
 
 
 _ENVIRONMENT_VARIABLES_REVISION_MIGRATION: Final = "20261015120000_add_environment_variables_revision_trigger"
-_MCP_ACCESS_REQUESTS_MIGRATION: Final = "20261205120000_mcp_access_requests"
 
 __all__ = (
     "IAMEndpoint",
@@ -1227,6 +1226,18 @@ class PrismaManager:
         return dname
 
     @staticmethod
+    def _apply_mcp_access_request_indexes() -> None:
+        from litellm_proxy_extras.prisma_toolchain import prisma_command_timeout, run_prisma
+
+        indexes: Final = importlib.resources.files("litellm.proxy.db") / "mcp_access_request_indexes.sql"
+        with importlib.resources.as_file(indexes) as path:
+            run_prisma(
+                ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", str(path)],
+                timeout=prisma_command_timeout(),
+                env=os.environ.copy(),
+            )
+
+    @staticmethod
     def _apply_replica_identity_full_if_requested() -> None:
         """
         `prisma db push` bypasses litellm-proxy-extras, so the opt-in
@@ -1349,17 +1360,7 @@ class PrismaManager:
                         stderr=None,
                     )
                     PrismaManager._apply_environment_variables_revision_trigger()
-                    migration: Final = (
-                        importlib.resources.files("litellm_proxy_extras")
-                        / "migrations"
-                        / _MCP_ACCESS_REQUESTS_MIGRATION
-                        / "migration.sql"
-                    )
-                    run_prisma(
-                        ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", str(migration)],
-                        timeout=prisma_command_timeout(),
-                        env=os.environ.copy(),
-                    )
+                    PrismaManager._apply_mcp_access_request_indexes()
                     PrismaManager._apply_replica_identity_full_if_requested()
                     return True
             except subprocess.TimeoutExpired as e:
