@@ -96,7 +96,7 @@ from litellm.redis.stores.rate_limits import RateLimitScope
 from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
 from litellm.types import utils as types_utils
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.utils import CallTypes
+from litellm.types.utils import CallTypes, StandardLoggingPayload
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
@@ -10485,6 +10485,156 @@ async def test_websocket_passthrough_vertex_live_setup_ack_names_the_model_but_i
     assert success_call["response_body"] == [json.loads(server_content)]
     assert success_call["logging_obj"].model == "gemini-live-2.5-flash"
     assert success_call["logging_obj"].model_call_details["custom_llm_provider"] == "vertex_ai_language_models"
+
+
+def _vertex_live_audio_frame(mime_type: str, byte_count: int) -> str:
+    return json.dumps(
+        {"realtimeInput": {"audio": {"mimeType": mime_type, "data": base64.b64encode(bytes(byte_count)).decode()}}}
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _LegacyCallbackRead:
+    response_type: type
+    response: object
+    kwargs: Mapping[str, object]
+    start_time: datetime
+    end_time: datetime
+
+
+class _LegacyResponseCallback(CustomLogger):
+    """A custom callback written against the generic pass-through body, which reads ``response_obj["response"]``"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final = asyncio.Event()
+        self.reads: tuple[_LegacyCallbackRead, ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        try:
+            read: Final = _LegacyCallbackRead(
+                response_type=type(response_obj),
+                response=cast(Mapping[str, object], response_obj)["response"],
+                kwargs=dict(kwargs),
+                start_time=start_time,
+                end_time=end_time,
+            )
+            self.reads = (*self.reads, read)
+        finally:
+            self.logged.set()
+
+
+async def _vertex_live_transcription_session(
+    monkeypatch: pytest.MonkeyPatch, binary_audio_mime_type: str
+) -> _LegacyCallbackRead:
+    model: Final = f"transcribe-live-test-{uuid.uuid4().hex}"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"vertex_ai/{model}",
+        {
+            "litellm_provider": "vertex_ai",
+            "mode": "audio_transcription",
+            "input_cost_per_second": 0.25,
+            "output_cost_per_token": 1e-05,
+        },
+    )
+    callback: Final = _LegacyResponseCallback()
+    monkeypatch.setattr(litellm, "_async_success_callback", [callback])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    client_frames: Final = (
+        json.dumps({"setup": {"model": f"projects/p/locations/us-central1/publishers/google/models/{model}"}}),
+        _vertex_live_audio_frame("audio/pcm;rate=16000", 32000),
+        _vertex_live_audio_frame(binary_audio_mime_type, 6000).encode(),
+    )
+    websocket: Final = _client_websocket(
+        AsyncMock(
+            side_effect=[
+                {"type": "websocket.receive", "text": client_frames[0]},
+                {"type": "websocket.receive", "text": client_frames[1]},
+                {"type": "websocket.receive", "bytes": client_frames[2]},
+                {"type": "websocket.disconnect"},
+            ]
+        )
+    )
+    upstream_ws: Final = RecordingUpstreamWebSocket()
+    queued: Final[list[Coroutine[object, object, None]]] = []  # mutable-ok: collects the enqueued logging work
+
+    with (
+        _patched_websocket_passthrough_environment(upstream_ws),
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as logging_worker,
+    ):
+        logging_worker.ensure_initialized_and_enqueue = MagicMock(
+            side_effect=lambda async_coroutine: queued.append(async_coroutine)
+        )
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target="wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent",
+            custom_headers={"Authorization": "Bearer token"},
+            user_api_key_dict=UserAPIKeyAuth(),
+            forward_headers=False,
+            endpoint="/vertex_ai/live",
+            accept_websocket=False,
+        )
+        assert len(queued) == 1
+        await queued[0]
+        await asyncio.wait_for(callback.logged.wait(), 30)
+
+    assert [call.args[0] for call in upstream_ws.send.await_args_list] == list(client_frames)
+    assert len(callback.reads) == 1
+    return callback.reads[0]
+
+
+def _spend_log_row(read: _LegacyCallbackRead) -> Mapping[str, object]:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    row: Final = get_logging_payload(
+        kwargs=dict(read.kwargs),
+        response_obj={"response": read.response},
+        start_time=read.start_time,
+        end_time=read.end_time,
+    )
+    return {**row, "metadata": json.loads(row["metadata"])}
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_vertex_live_transcription_without_usage_bills_forwarded_pcm(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    read: Final = await _vertex_live_transcription_session(monkeypatch, "audio/pcm;rate=24000")
+
+    assert read.response_type is dict
+    assert read.response == "WebSocket connection successful"
+    logged: Final = cast(StandardLoggingPayload, read.kwargs["standard_logging_object"])
+    assert logged["response_cost"] == 1.125 * 0.25
+    assert logged["prompt_tokens"] == 0
+    assert logged["completion_tokens"] == 0
+    row: Final = _spend_log_row(read)
+    assert row["spend"] == 1.125 * 0.25
+    assert row["prompt_tokens"] == 0
+    assert row["completion_tokens"] == 0
+    assert row["metadata"]["spend_logs_metadata"] == {
+        "vertex_ai_live_transcription_usage_status": "forwarded_audio_duration",
+        "vertex_ai_live_transcription_forwarded_audio_seconds": 1.125,
+    }
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_vertex_live_transcription_with_unmeasurable_audio_is_marked_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    read: Final = await _vertex_live_transcription_session(monkeypatch, "audio/pcm")
+
+    assert read.response_type is dict
+    assert read.response == "WebSocket connection successful"
+    assert not cast(StandardLoggingPayload, read.kwargs["standard_logging_object"])["response_cost"]
+    row: Final = _spend_log_row(read)
+    assert not row["spend"]
+    assert row["metadata"]["spend_logs_metadata"] == {
+        "vertex_ai_live_transcription_usage_status": "unavailable",
+        "vertex_ai_live_transcription_usage_unavailable_reason": "unmeasurable_audio",
+    }
 
 
 def _passthrough_kwargs_for_reservation(

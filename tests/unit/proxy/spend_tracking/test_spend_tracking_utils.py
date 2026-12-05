@@ -9658,3 +9658,55 @@ def test_invalid_prompt_usage_drops_prefix_hashes_without_losing_the_spend_row(
         "spend_logs_metadata": {**plain, "prefix_block_hashes_status": "token_count_mismatch"},
     }
     assert row["spend"] == original["spend"] == 0.125
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        pytest.param({"agent_actor_chain": "wlp1agent -> 0oa1service"}, "wlp1agent -> 0oa1service", id="string"),
+        pytest.param({}, None, id="missing"),
+        pytest.param({"agent_actor_chain": ["wlp1agent"]}, None, id="non_string"),
+    ],
+)
+def test_spend_row_stores_string_agent_actor_chain_and_clears_others(
+    metadata: Mapping[str, object], expected: str | None
+) -> None:
+    stored: Final = _stored_spend_metadata("acompletion", {"metadata": metadata})
+    assert stored["agent_actor_chain"] == expected
+
+
+@pytest.mark.parametrize(
+    ("actor_chain", "expected"),
+    [
+        pytest.param((), None, id="unverified_strips_forged"),
+        pytest.param(("wlp1agent", "0oa1service"), "wlp1agent,0oa1service", id="verified_replaces_forged"),
+    ],
+)
+def test_failure_spend_request_strips_forged_actor_chain_and_stamps_verified_chain(
+    actor_chain: tuple[str, ...], expected: str | None
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.proxy_track_cost_callback import _failure_metadata, _failure_spend_request
+    from litellm.types.proxy.agent_identity import ManagedAgentContext
+
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", agent_id="invoice-bot", user_id="maria")
+    if actor_chain:
+        auth.managed_agent_context = ManagedAgentContext(
+            agent_id="invoice-bot", mode="delegated", user_id="maria", actor_chain=actor_chain
+        )
+    metadata: Final = _failure_metadata(auth, ValueError("model must be a string"), None)
+    request_data: Final[dict[str, object]] = {
+        "model": 123,
+        "metadata": {"agent_actor_chain": "forged-actor", "caller_key": "kept"},
+    }
+    failure_request: Final = _failure_spend_request(request_data, metadata, "/v1/chat/completions")
+    params: Final = failure_request["litellm_params"]
+    assert isinstance(params, dict)
+    logged_metadata: Final = params["metadata"]
+    assert isinstance(logged_metadata, dict)
+    assert logged_metadata.get("agent_actor_chain") == expected
+    assert ("agent_actor_chain" in logged_metadata) is (expected is not None)
+    assert logged_metadata["caller_key"] == "kept"
+    held: Final = request_data["metadata"]
+    assert isinstance(held, dict)
+    assert held.get("agent_actor_chain") == expected

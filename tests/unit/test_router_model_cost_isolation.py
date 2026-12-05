@@ -34,9 +34,10 @@ import time_machine
 import litellm
 from litellm import Router
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
-from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
+from litellm.cost.shared.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
+from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.proxy.utils import create_model_info_response
@@ -52,8 +53,6 @@ from litellm.types.router import (
 from litellm.utils import (
     reapply_runtime_model_cost_registrations,
 )
-from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
-
 
 _COPILOT_TOKEN_EXPIRES_AT: Final = 4_102_444_800
 
@@ -1789,8 +1788,8 @@ def test_bedrock_deployment_inherits_invoked_profile_around_custom_prices(
     registration_path: str,
     service_tier: str,
 ) -> None:
-    from litellm.cost_calculator import completion_cost
-    from litellm.types.utils import ModelResponse, Usage, PromptTokensDetailsWrapper
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
     model: Final = "openai.gpt-5.6-sol"
     profile: Final = f"us.{model}"
@@ -1869,8 +1868,8 @@ def test_bedrock_deployment_keeps_custom_prices_when_profile_lookup_fails(
     override: str | None,
     reload: bool,
 ) -> None:
-    from litellm.cost_calculator import completion_cost
-    from litellm.types.utils import ModelResponse, Usage, PromptTokensDetailsWrapper
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
     model: Final = "anthropic.unmapped-profile-pricing-test"
     profile: Final = (
@@ -1960,7 +1959,7 @@ def test_bedrock_model_id_deployment_prices_the_same_beside_an_arn_deployment_of
     upserted: tuple[str, ...],
     arn_deployment_id: str,
 ) -> None:
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
     model: Final = "anthropic.arn-sibling-profile-pricing-test"
@@ -2070,7 +2069,7 @@ def test_bedrock_model_id_deployment_takes_the_price_its_profile_row_declares(
 def test_bedrock_model_id_deployment_bills_tokens_at_base_rates_its_profile_row_leaves_out(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import ModelResponse, Usage
 
     model: Final = "anthropic.cache-only-profile-row-test"
@@ -2115,7 +2114,7 @@ def test_bedrock_model_id_deployment_bills_tokens_at_base_rates_its_profile_row_
 def test_bedrock_model_id_deployment_bills_cached_tokens_at_the_served_model_cache_price_its_profile_row_leaves_out(
     monkeypatch: pytest.MonkeyPatch, profile_mode: str | None, route: str, custom_pricing: bool
 ) -> None:
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
     model: Final = "anthropic.priced-profile-cache-test"
@@ -2166,7 +2165,7 @@ def test_bedrock_model_id_deployment_bills_cached_tokens_at_the_served_model_cac
 def test_bedrock_model_id_deployment_bills_cached_tokens_at_the_cache_price_its_profile_row_declares_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
     model: Final = "anthropic.cache-only-profile-price-test"
@@ -2226,7 +2225,7 @@ def test_bedrock_model_id_deployment_bills_a_long_prompt_at_the_flat_input_price
     registered_price: float | None,
     flat_input_price: float,
 ) -> None:
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import ModelResponse, Usage
 
     model: Final = "anthropic.flat-price-over-threshold-test"
@@ -2275,7 +2274,7 @@ def test_bedrock_model_id_deployment_bills_a_long_prompt_at_the_flat_input_price
 def test_bedrock_deployment_with_its_profile_as_base_model_bills_the_served_model_cache_price_beside_an_arn_deployment(
     monkeypatch: pytest.MonkeyPatch, arn_deployment: str
 ) -> None:
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
     model: Final = "anthropic.profile-base-model-test"
@@ -2601,7 +2600,7 @@ def test_bedrock_deployment_with_its_unpriced_profile_as_base_model_shows_served
 def test_bedrock_unpriced_profile_as_base_model_keeps_the_served_region_price(
     monkeypatch: pytest.MonkeyPatch, arn_deployment: bool
 ) -> None:
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import ModelResponse, Usage
 
     model: Final = "anthropic.govcloud-profile-test"
@@ -2732,7 +2731,7 @@ def test_bedrock_profile_row_outside_chat_mode_bills_its_declared_prices_with_re
 def test_bedrock_model_id_deployment_bills_a_zero_price_its_profile_row_declares(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
     model: Final = "anthropic.zero-price-profile-row-test"
@@ -5913,7 +5912,7 @@ def test_a_routers_cached_deployment_price_follows_a_scheduled_switch_of_its_bac
                 "mode": "chat",
                 "input_cost_per_token": 1.0,
                 "output_cost_per_token": 1.0,
-                "scheduled_pricing": [{"effective_at": "2026-12-01", "input_cost_per_token": 2.0}],
+                "scheduled_pricing": [{"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": 2.0}],
             }
         }
     )
