@@ -5,6 +5,7 @@ Covers schema utilities, signing helpers, and credential resolution paths
 that require no real OCI credentials or network calls.
 """
 
+import json
 import sys
 import types
 from types import MappingProxyType
@@ -625,6 +626,44 @@ def test_sanitize_schema_removes_title():
     assert "title" not in result
 
 
+def test_sanitize_schema_keeps_names_and_data_that_look_like_schema_keywords():
+    schema: Final = {
+        "title": "CreateIssue",
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "title": "Title", "default": {"title": "Untitled"}},
+            "required": {"type": "boolean"},
+            "fields": {"type": "string", "enum": [{"title": "a"}]},
+        },
+        "required": ["title"],
+        "$defs": {"title": {"type": "string", "title": "Title"}},
+    }
+    assert sanitize_oci_schema(schema) == {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "default": {"title": "Untitled"}},
+            "required": {"type": "boolean"},
+            "fields": {"type": "string", "enum": [{"title": "a"}]},
+        },
+        "required": ["title"],
+        "$defs": {"title": {"type": "string"}},
+    }
+
+
+@pytest.mark.parametrize("keyword", ("default", "const", "enum", "examples", "example", "dependentRequired"))
+def test_sanitize_schema_passes_data_values_through(keyword: str):
+    value: Final = [{"title": "Untitled", "type": ["string", "null"]}]
+    assert sanitize_oci_schema({"type": "string", keyword: value}) == {"type": "string", keyword: value}
+
+
+@pytest.mark.parametrize(
+    "keyword", ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies")
+)
+def test_sanitize_schema_keeps_entry_names_under_schema_maps(keyword: str):
+    schema: Final = {"type": "object", keyword: {"title": {"type": ["string", "null"], "title": "Title"}}}
+    assert sanitize_oci_schema(schema) == {"type": "object", keyword: {"title": {"type": "string"}}}
+
+
 def test_sanitize_schema_removes_null_default():
     schema = {"type": "string", "default": None}
     result = sanitize_oci_schema(schema)
@@ -727,6 +766,35 @@ def test_enrich_description_range_max_only():
 def test_enrich_description_pattern():
     result = enrich_cohere_param_description("An ID", {"pattern": "^[a-z]+$"})
     assert "Pattern: ^[a-z]+$" in result
+
+
+def test_enrich_description_carries_array_item_schema():
+    items: Final = {
+        "type": "object",
+        "properties": {
+            "content": {"type": "string", "description": "内容"},
+            "status": {"type": "string", "enum": ["pending", "done"]},
+        },
+        "required": ["content", "status"],
+    }
+    result: Final = enrich_cohere_param_description("The todo list", {"type": "array", "items": items})
+    assert result.startswith("The todo list")
+    assert json.loads(result.split("Item schema: ", 1)[1]) == items
+    assert "内容" in result
+
+
+def test_enrich_description_skips_item_schema_for_plain_item_types():
+    result: Final = enrich_cohere_param_description("Extension names", {"type": "array", "items": {"type": "string"}})
+    assert result == "Extension names"
+
+
+def test_enrich_description_carries_object_fields():
+    properties: Final = {"city": {"type": "string", "description": "都市"}, "days": {"type": "integer"}}
+    result: Final = enrich_cohere_param_description(
+        "Forecast query", {"type": "object", "properties": properties, "required": ["city"]}
+    )
+    assert json.loads(result.split("Fields: ", 1)[1]) == {"properties": properties, "required": ["city"]}
+    assert "都市" in result
 
 
 def test_enrich_description_all_constraints():
