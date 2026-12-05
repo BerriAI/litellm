@@ -95,7 +95,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
             (synthetic_advisor_tool if t.get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE else t) for t in (tools or [])
         ]
 
-        request_drop_params: Final[Mapping[str, object]] = {} if drop_params is None else {"drop_params": drop_params}
+        advisor_drop_params: Final[Mapping[str, object]] = {"drop_params": True} if drop_params is True else {}
 
         # Strip prior advisor blocks from history, preserving advice text as context.
         current_messages: list[dict[str, object]] = strip_advisor_blocks_from_messages(
@@ -131,8 +131,8 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
                     "advisor_sub_call": False,
                     "parent_request_id": parent_request_id,
                 },
+                drop_params=drop_params,
                 **kwargs,
-                **request_drop_params,
             )
 
             advisor_use_block = _find_advisor_tool_use(executor_response)
@@ -165,7 +165,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
                         stream=False,
                         max_tokens=max_tokens,
                         metadata=advisor_metadata,
-                        **request_drop_params,
+                        **advisor_drop_params,
                     )
                     if advisor_router is not None
                     else await _call_messages_handler(
@@ -178,7 +178,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
                         metadata=advisor_metadata,
                         api_key=advisor_api_key,
                         api_base=advisor_api_base,
-                        **request_drop_params,
+                        **advisor_drop_params,
                     )
                 )
             except Exception as advisor_sub_call_exception:
