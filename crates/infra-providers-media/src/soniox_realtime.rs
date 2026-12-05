@@ -22,11 +22,9 @@
 //! bounding every other request of the provider.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use base64::Engine;
-use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::{SinkExt, StreamExt};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
@@ -43,15 +41,19 @@ use litellm_ports::provider::{
     upstream_model_of,
 };
 use litellm_ports::session::{
-    ClientFrameBytes, DialRequest, RealtimeProvider, SessionOpen, SocketDialer, UpstreamEvent,
-    UpstreamSession,
+    ClientFrameBytes, DialRequest, RealtimeProvider, SessionOpen, SocketDialer, UpstreamSession,
 };
-use litellm_protocol::realtime::ServerEvent;
 use litellm_util::secret::SecretValue;
 use serde_json::{Map, Number, Value, json};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use url::Url;
+
+pub use crate::transcription::MAX_PENDING_CLIENT_EVENTS;
+use crate::transcription::{
+    Refusal, SESSION_UPDATES, Update, client_error, decode_pcm16, event_of, locked, merged, new_id,
+    parse_update, pend, refusal, speech_event, uses_server_vad,
+};
 
 /// The provider id the realtime port joins.
 pub const PROVIDER_ID: &str = "soniox";
@@ -65,18 +67,12 @@ const ASYNC_HOST: &str = "api.soniox.com";
 const DEFAULT_SAMPLE_RATE: u64 = 24_000;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
-/// The most events the adapter itself emitted (session creation, refusals of client frames) that
-/// the session engine has not read yet. A client whose frames produce events faster than they are
-/// read past this cap has its session closed with an error, never buffered without bound and never
-/// dropped silently.
-pub const MAX_PENDING_CLIENT_EVENTS: usize = 64;
 const FINALIZE: &str = r#"{"type":"finalize"}"#;
 const KEEPALIVE: &str = r#"{"type":"keepalive"}"#;
 const ENDPOINT_TOKEN: &str = "<end>";
 const FINALIZED_TOKEN: &str = "<fin>";
-const SESSION_UPDATES: [&str; 2] = ["session.update", "transcription_session.update"];
-const PCM16_ENCODINGS: [&str; 2] = ["pcm16", "audio/pcm"];
-const SUPPORTED_TRANSCRIPTION_KEYS: [&str; 2] = ["model", "language"];
+/// The backend name of the refusals of an unsupported turn detection.
+const BACKEND: &str = "Soniox realtime";
 const CHANGED_STREAM: &str = "Soniox realtime can't change the session once the stream has started";
 
 /// The deployment options the reference reads from `litellm_params`, as deployment provider
@@ -248,24 +244,6 @@ fn dial_credentials(
     }
 }
 
-/// Queues an event the adapter emitted for the engine to read. Past [`MAX_PENDING_CLIENT_EVENTS`]
-/// unread events the client frame is refused and the session ends: the engine cannot be made to
-/// wait here, since it reads the events only between client frames.
-fn pend(local: &mpsc::Sender<Value>, event: Value) -> Result<(), UpstreamError> {
-    local.try_send(event).map_err(|full| {
-        tracing::warn!(
-            event = "soniox_realtime_client_events_overflow",
-            cap = MAX_PENDING_CLIENT_EVENTS,
-            closed = matches!(full, mpsc::error::TrySendError::Closed(_)),
-        );
-        refused(UpstreamErrorClass::BadRequest)
-    })
-}
-
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// The open session over `socket`: client frames are translated before they go upstream, Soniox
 /// frames before they reach the engine, and the events the adapter itself emits (the session
 /// creation, refusals of client frames) join the events in the order they arise.
@@ -280,7 +258,7 @@ fn session(socket: UpstreamSocket, translator: Translator) -> UpstreamSession {
         |(translator, sink, local), frame: ClientFrameBytes| async move {
             let outbound = locked(&translator).client_frame(&frame.0);
             for event in outbound.client {
-                pend(&local, event)?;
+                pend(PROVIDER_ID, &local, event)?;
             }
             if !outbound.upstream.is_empty() {
                 let mut socket = sink.lock().await;
@@ -302,19 +280,7 @@ fn session(socket: UpstreamSocket, translator: Translator) -> UpstreamSession {
             },
         })
         .boxed();
-    let merged = futures_util::stream::unfold(
-        (upstream, local_events),
-        |(mut upstream, mut local)| async move {
-            let batch = tokio::select! {
-                biased;
-                Some(event) = local.recv() => Some(vec![event_of(event)]),
-                next = upstream.next() => next,
-            };
-            batch.map(|batch| (futures_util::stream::iter(batch), (upstream, local)))
-        },
-    )
-    .flatten()
-    .boxed();
+    let merged = merged(upstream, local_events);
     let closing = Arc::clone(&sink);
     UpstreamSession::new(
         Box::pin(client),
@@ -360,32 +326,6 @@ async fn keepalive(sink: Weak<tokio::sync::Mutex<SocketSink>>, translator: Arc<M
         }
         locked(&translator).last_sent = Instant::now();
     }
-}
-
-fn event_of(value: Value) -> Result<UpstreamEvent, UpstreamError> {
-    serde_json::from_str::<ServerEvent>(&value.to_string())
-        .map(|event| UpstreamEvent::Event(Box::new(event)))
-        .map_err(|_| malformed())
-}
-
-fn new_id(prefix: &str) -> String {
-    format!("{prefix}_{}", ulid::Ulid::new().to_string().to_lowercase())
-}
-
-/// Why a client frame was not translated; the client reads it as an `error` event.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Refusal(String);
-
-fn refusal(message: &str) -> Refusal {
-    Refusal(message.to_owned())
-}
-
-fn client_error(Refusal(message): &Refusal) -> Value {
-    json!({
-        "type": "error",
-        "event_id": new_id("event"),
-        "error": {"type": "invalid_request_error", "message": message},
-    })
 }
 
 /// The deployment's Soniox options.
@@ -488,144 +428,12 @@ fn language_hints(
     }
 }
 
-/// The input audio format a session update asks for.
-#[derive(Debug, Clone, Default)]
-struct AudioFormat {
-    encoding: Option<String>,
-    rate: Option<i64>,
-    channels: Option<i64>,
-}
-
-/// What the adapter reads of a `session.update` (beta and GA layouts).
-#[derive(Debug, Clone, Default)]
-struct Update {
-    audio_format: Option<AudioFormat>,
-    language: Option<String>,
-    unsupported: Vec<String>,
-    turn_detection: Option<Map<String, Value>>,
-    turn_detection_disabled: bool,
-}
-
-/// A JSON object, a missing or null value read as an empty one.
-fn mapping(value: Option<&Value>, name: &str) -> Result<Map<String, Value>, Refusal> {
-    match value {
-        None | Some(Value::Null) => Ok(Map::new()),
-        Some(Value::Object(object)) => Ok(object.clone()),
-        Some(_) => Err(Refusal(format!("{name} must be an object"))),
-    }
-}
-
-fn string(value: Option<&Value>, name: &str) -> Result<Option<String>, Refusal> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) => Ok(Some(text.clone())),
-        Some(_) => Err(Refusal(format!("{name} must be a string"))),
-    }
-}
-
-fn integer(value: Option<&Value>, name: &str) -> Result<Option<i64>, Refusal> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(number)) if number.is_i64() => Ok(number.as_i64()),
-        Some(_) => Err(Refusal(format!("{name} must be an integer"))),
-    }
-}
-
-/// A present, non-null value.
-fn present<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
-    object.get(key).filter(|value| !value.is_null())
-}
-
-fn parse_update(message: &Map<String, Value>) -> Result<Update, Refusal> {
-    let session = mapping(message.get("session"), "session")?;
-    if session.is_empty() {
-        return Err(refusal("session.update requires a session object"));
-    }
-    let audio = mapping(session.get("audio"), "session.audio")?;
-    let input = mapping(audio.get("input"), "session.audio.input")?;
-    let beta = present(&session, "input_audio_transcription");
-    let ga = present(&input, "transcription");
-    if beta.is_some() && ga.is_some() {
-        return Err(refusal(
-            "input transcription must use either beta or GA layout",
-        ));
-    }
-    let transcription = mapping(beta.or(ga), "input audio transcription")?;
-    string(session.get("type"), "session.type")?;
-    string(transcription.get("model"), "transcription model")?;
-    let present_detection =
-        session.contains_key("turn_detection") || input.contains_key("turn_detection");
-    let detection = if session.contains_key("turn_detection") {
-        session.get("turn_detection")
-    } else {
-        input.get("turn_detection")
-    };
-    let turn_detection = match detection {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(mapping(Some(value), "turn_detection")?),
-    };
-    let mut unsupported: Vec<String> = transcription
-        .keys()
-        .filter(|key| !SUPPORTED_TRANSCRIPTION_KEYS.contains(&key.as_str()))
-        .cloned()
-        .collect();
-    unsupported.sort();
-    Ok(Update {
-        audio_format: audio_format(&session, &input)?,
-        language: string(transcription.get("language"), "language")?,
-        unsupported,
-        turn_detection_disabled: present_detection && turn_detection.is_none(),
-        turn_detection,
-    })
-}
-
-fn audio_format(
-    session: &Map<String, Value>,
-    input: &Map<String, Value>,
-) -> Result<Option<AudioFormat>, Refusal> {
-    let beta = present(session, "input_audio_format");
-    let ga = present(input, "format");
-    if beta.is_some() && ga.is_some() {
-        return Err(refusal(
-            "input audio format must use either beta or GA layout",
-        ));
-    }
-    if let Some(beta) = beta {
-        return Ok(Some(AudioFormat {
-            encoding: string(Some(beta), "session.input_audio_format")?,
-            ..AudioFormat::default()
-        }));
-    }
-    match ga {
-        None => Ok(None),
-        Some(Value::String(encoding)) => Ok(Some(AudioFormat {
-            encoding: Some(encoding.clone()),
-            ..AudioFormat::default()
-        })),
-        Some(format) => {
-            let format = mapping(Some(format), "session.audio.input.format")?;
-            Ok(Some(AudioFormat {
-                encoding: string(format.get("type"), "session.audio.input.format.type")?,
-                rate: integer(format.get("rate"), "session.audio.input.format.rate")?,
-                channels: integer(
-                    format.get("channels"),
-                    "session.audio.input.format.channels",
-                )?,
-            }))
-        }
-    }
-}
-
 /// The sample rate of the stream: PCM16 mono only, 24 kHz unless the update names a rate.
 fn sample_rate(update: Option<&Update>) -> Result<u64, Refusal> {
     let Some(format) = update.and_then(|update| update.audio_format.as_ref()) else {
         return Ok(DEFAULT_SAMPLE_RATE);
     };
-    let pcm16 = format
-        .encoding
-        .as_deref()
-        .is_some_and(|encoding| PCM16_ENCODINGS.contains(&encoding));
-    if !pcm16 {
+    if !format.is_pcm16() {
         return Err(refusal("Soniox realtime requires pcm16 input audio"));
     }
     if format.channels.is_some_and(|channels| channels != 1) {
@@ -638,38 +446,6 @@ fn sample_rate(update: Option<&Update>) -> Result<u64, Refusal> {
             .filter(|rate| *rate > 0)
             .ok_or_else(|| refusal("sample rate must be positive")),
     }
-}
-
-/// Whether the update keeps Soniox's endpoint detection on: server VAD or no turn detection
-/// type keeps it, an explicit `null` turns it off, any other turn detection is refused.
-fn uses_server_vad(update: &Update) -> Result<bool, Refusal> {
-    if update.turn_detection_disabled {
-        return Ok(false);
-    }
-    let kind = update
-        .turn_detection
-        .as_ref()
-        .and_then(|detection| detection.get("type"));
-    match kind {
-        None | Some(Value::Null) => Ok(true),
-        Some(Value::String(kind)) if kind == "server_vad" => Ok(true),
-        Some(_) => Err(refusal(
-            "Soniox realtime supports server_vad turn detection or null",
-        )),
-    }
-}
-
-fn decode_pcm16(audio: Option<&Value>) -> Result<Bytes, Refusal> {
-    let Some(Value::String(encoded)) = audio else {
-        return Err(refusal("Audio must be a base64 string"));
-    };
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|_| refusal("Audio must be valid base64"))?;
-    if decoded.len() % 2 != 0 {
-        return Err(refusal("PCM16 audio must contain complete samples"));
-    }
-    Ok(Bytes::from(decoded))
 }
 
 /// The start request a stream was opened with.
@@ -693,7 +469,7 @@ impl Started {
             sample_rate: sample_rate(update)?,
             endpoint_detection: match update {
                 None => true,
-                Some(update) => uses_server_vad(update)?,
+                Some(update) => uses_server_vad(update, BACKEND)?,
             },
         })
     }
@@ -732,7 +508,7 @@ impl Started {
             return Ok(true);
         }
         let detection_set = update.turn_detection.is_some() || update.turn_detection_disabled;
-        Ok(detection_set && uses_server_vad(update)? != self.endpoint_detection)
+        Ok(detection_set && uses_server_vad(update, BACKEND)? != self.endpoint_detection)
     }
 }
 
@@ -778,10 +554,6 @@ impl Token {
             event.insert("language".to_owned(), json!(language));
         }
     }
-}
-
-fn speech_event(kind: &str, item_id: &str) -> Value {
-    json!({"type": kind, "event_id": new_id("event"), "item_id": item_id})
 }
 
 fn delta_event(item_id: &str, token: &Token) -> Value {
@@ -899,7 +671,7 @@ impl Translator {
                 self.start(Some(&update), &mut out)?;
             }
             "input_audio_buffer.append" => {
-                let audio = decode_pcm16(request.get("audio"))?;
+                let audio = decode_pcm16(request.get("audio"), None)?;
                 self.start(None, &mut out)?;
                 out.upstream.push(SocketMessage::Binary(audio));
             }

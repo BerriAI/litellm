@@ -39,7 +39,7 @@ use litellm_infra_providers_google::agent_engine;
 use litellm_infra_providers_google::vertex::{self, VertexAdapter};
 use litellm_infra_providers_google::{GoogleDeps, GoogleNativeDeps};
 use litellm_infra_providers_media::riva::RivaDeps;
-use litellm_infra_providers_media::soniox_realtime;
+use litellm_infra_providers_media::{meta_realtime, soniox_realtime};
 use litellm_infra_providers_native::cohere::CohereDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_native::ragflow;
@@ -240,7 +240,13 @@ pub(crate) fn build(
         litellm_infra_providers_aws::all(bedrock, Arc::clone(&hosted_betas))?,
         litellm_infra_providers_azure_ai::all(deps, hosted_betas)?,
         ragflow::joined(
-            soniox_realtime::joined(litellm_infra_providers_compat::all(deps, specs)?, &sockets),
+            meta_realtime::joined(
+                soniox_realtime::joined(
+                    litellm_infra_providers_compat::all(deps, specs)?,
+                    &sockets,
+                ),
+                &sockets,
+            ),
             &rest_deps,
         ),
         litellm_infra_providers_compat::appended(deps, &appended.loaded())?,
