@@ -929,7 +929,7 @@ task = "P3、P4 Task 21e、Task 22（S5）"
 tier = "T1"
 status = "implemented"
 deferred_to = ""
-note = ""
+note = "[用户裁定 2026-12-05：裁定 44] img、imgedit、video 不适用：Imagen 与 Veo 3.1 Preview 已在 Gemini API 下线（Imagen 页与视频页原文），替代模型只经 Interactions API 输出图像与视频并按 token 计价，不在 ImagesProvider 与 VideoProvider 的形状内；stt 经 Interactions 转写，vs 为 File Search store，model_info 为原生模型列表"
 live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
@@ -2402,7 +2402,7 @@ task = "P3、P4 Task 21e、Task 22（S5）"
 tier = "T2"
 status = "implemented"
 deferred_to = ""
-note = ""
+note = "[用户裁定 2026-12-05：裁定 44] Gemini 模型的 img、imgedit、video 不适用（Gemini API 已下线 Imagen 与 Veo 3.1 Preview，替代只经 Interactions API）；Vertex 的 img 与 imgedit 由 Imagen predict 承接，video 由 Veo 承接；tts 含 Gemini TTS（Cloud Text-to-Speech），vs 为 RAG Engine 语料库与 Vertex AI Search 数据存储，RAG 附加文件经 ragFiles:import，不向租户计费（用户裁定 2026-12-05，同 Python），GCS 桶只取部署配置；model_info 不适用（参考未实现 Vertex 模型列表）"
 live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]

@@ -1520,3 +1520,18 @@ langgraph、langflow、databricks_agent 与 agentcore 的线格式来自参考�
 | ragflow vs 数据集管理（Task 43） | 自建 RAGFlow、API key | `POST/GET/DELETE /api/v1/datasets` 的 `code`/`data` 体、`create_time` 的毫秒单位、`chunk_method` 与 `pipeline_id` 互斥是否由服务端拒绝、删除不存在的数据集的状态码（本实现 404 视为已删除） |
 | manus files（Task 33c） | Manus 密钥 | `POST /v1/files {filename}` 的 `upload_url` 是否为预签名 URL、PUT 是否需要 Content-Type、`status`、`created_at` 字段名与时间格式、`DELETE` 的 `deleted` 字段 |
 | meta Muse Voice realtime（Task 33c） | Meta 密钥（Muse Voice 权限） | `wss://api.meta.ai/v1/asr/realtime` 的握手体（`authorization.accessToken` 是否要 `Bearer ` 前缀）、`sessionId` 应答、`speechStart`/`transcript`/`speechEnd`/`speechComplete`/`audioProgress` 帧与 `turnId` 类型、`endStream` 后的关闭方式、80 ms 包与实时节奏是否必需、`audioProcessedMs` 是否累计（本实现按累计取增量计费），以及目录 `meta/muse-voice-transcribe-1.0` 的每秒价 |
+
+## (number at merge) Google interactions、模型列表与媒体（2026-12-05，用户裁定 44，Python 参考，未录制）
+
+线格式来自参考基线 `a713ed6bab` 与 Google 文档示例，用例只用 `google` 测试模块的本地 `Upstream` 桩，没有实机核对。缺凭证时不跑实机，验收行保持"实现中"。未实测的线格式事实登记待验，读不到的用量按准入上界结算，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| gemini / vertex_ai int | Gemini API key；GCP 服务账号、project、location | `api-revision` 头的取值、流式事件序列与 `interaction.completed` 的 usage 字段名、Vertex 取消用 `{id}:cancel` 而 Gemini 用 `{id}/cancel`、后台 agent 运行的轮询与删除状态码 |
+| gemini model_info | Gemini API key | `models` 列表分页（`pageSize` 1000、`nextPageToken`）与名称前缀 `models/` |
+| gemini stt（Interactions） | Gemini API key、转写模型 | 应答是否总带 usage（缺失即失败关闭）、`transcription_config` 的 `language_codes` 与 `mode`、`word_info` 注解的偏移格式（`"0.1s"`）、`input_tokens_by_modality` 的音频 token 数 |
+| vertex_ai tts（Gemini TTS） | GCP 服务账号、Cloud TTS 已启用 | `text:synthesize` 的 `modelName`、`prompt` 字段，区域主机表（`us`、`eu`、`northamerica-northeast1`），音频 token = ceil(时长秒 × 25) 与实际账单是否一致，输入按 UTF-8 字节上界结算与实际输入 token 的差距，单次音频上限 655 秒与 4000 字节输入上限 |
+| vertex_ai imgedit（Imagen） | GCP 服务账号、`imagen-3.0-capability-001` | `EDIT_MODE_INPAINT_INSERTION` 的 RAW 加 MASK 参考图、`maskMode` 与 `dilation`、`baseSteps`；目录暂无 Vertex Imagen 价格，准入拒绝 |
+| gemini vs（File Search） | Gemini API key、File Search store | `fileSearchStores` 创建与删除状态码、`groundingMetadata` 的 `retrievedContext` 形状；Gemini 目录行无每次检索价，准入拒绝 |
+| vertex_ai vs（RAG Engine） | GCP 服务账号、project、location、`gcs_bucket`（RAG 服务代理可读） | `ragCorpora` 创建回答为长时操作时的名称、`:retrieveContexts` 的 `contexts.contexts` 形状、`ragFiles:import` 的 `rag_file_transformation_config.rag_file_chunking_config.fixed_length_chunking` 字段（参考注明 REST 导入未必公开，用 SDK）、`ragFiles` 列表的 `gcsSource.uris` 与 `fileStatus.state`、`force=true` 删除；附加文件不向租户计费（用户裁定 2026-12-05）；目录无 RAG Engine 检索价，准入拒绝 |
+| vertex_ai vs（Vertex AI Search） | GCP 服务账号、Discovery Engine 数据存储或 app | `discoveryengine.googleapis.com` 与 `us`/`eu` 多区域主机、`default_config` 与 `default_serving_config` 两种 serving config、文档与分块两种命中形状；按目录 `vertex_ai/search_api` 每次 0.0015 计价 |

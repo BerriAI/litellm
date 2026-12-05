@@ -1299,7 +1299,8 @@ impl GeminiAdapter {
         }
     }
 
-    /// Chat and embeddings; Messages and Responses calls reach the adapter through the bridges.
+    /// Chat, embeddings, model listing, files, batches, interactions, transcriptions and File
+    /// Search stores; Messages and Responses calls reach the adapter through the bridges.
     pub fn ports(self) -> ProviderPorts {
         let adapter = Arc::new(self);
         ProviderPorts {
@@ -1309,11 +1310,22 @@ impl GeminiAdapter {
             completions: None,
             embeddings: Some(Arc::clone(&adapter) as Arc<dyn EmbeddingsProvider>),
             count_tokens: None,
-            models: None,
+            models: Some(
+                Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::ModelListingProvider>
+            ),
             families: litellm_ports::provider::FamilyPorts {
                 files: Some(Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::FilesProvider>),
                 batches: Some(
                     Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::BatchesProvider>
+                ),
+                interactions: Some(
+                    Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::InteractionsProvider>
+                ),
+                audio: Some(
+                    Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::AudioProvider>
+                ),
+                vector_stores: Some(
+                    Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::VectorStoresProvider>
                 ),
                 ..litellm_ports::provider::FamilyPorts::default()
             },
@@ -1400,10 +1412,16 @@ impl Provider for GeminiAdapter {
         ProviderId(PROVIDER_ID.to_owned())
     }
 
-    fn capabilities(&self, _: &DeploymentView<'_>) -> Capabilities {
+    /// A transcription model serves transcriptions (through the Interactions API) only.
+    fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities {
+        let model = upstream_model_of(d.row, d.captured_model);
+        if crate::gemini_transcription::serves(&model) {
+            return chat_capabilities(ProtocolSet::EMPTY.with(Protocol::Transcription), None);
+        }
         let native = ProtocolSet::EMPTY
             .with(Protocol::Chat)
-            .with(Protocol::Embeddings);
+            .with(Protocol::Embeddings)
+            .with(Protocol::Interactions);
         chat_capabilities(native, Some(MAX_EMBEDDINGS_BATCH))
     }
 
