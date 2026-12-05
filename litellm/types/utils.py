@@ -4987,6 +4987,7 @@ class LlmProviders(str, Enum):
     HUAWEI_MAAS = "huawei_maas"
     LYCEUM = "lyceum"
     SARVAM = "sarvam"
+    WIRO = "wiro"
     LITELLM_AGENT = "litellm_agent"
     CURSOR = "cursor"
     BEDROCK_MANTLE = "bedrock_mantle"
