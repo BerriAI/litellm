@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::Router;
+use axum::extract::rejection::PathRejection;
 use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -155,6 +156,27 @@ pub struct JsonWebKey {
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct JwksDocument {
     pub keys: Vec<JsonWebKey>,
+}
+
+/// One public key a `jwt_signer` MCP server's upstream tokens are signed with (RSA, `RS256`,
+/// RFC 7518 section 6.3). Never private material.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct RsaJsonWebKey {
+    pub kty: String,
+    pub n: String,
+    pub e: String,
+    pub kid: String,
+    pub alg: String,
+    #[serde(rename = "use")]
+    pub use_: String,
+}
+
+/// The public keys of one `jwt_signer` MCP server (a JWK Set): its current key, its next key and
+/// its retired keys still inside the overlap window. The signing service builds the document;
+/// this shape names what it holds.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ServerJwksDocument {
+    pub keys: Vec<RsaJsonWebKey>,
 }
 
 /// The body of a dynamic client registration (RFC 7591); the handler reads the three members
@@ -366,6 +388,10 @@ pub fn router<S: OAuthFlows, A: SessionFlows>(
             get(protected_resource::<S, A>),
         )
         .route("/.well-known/jwks.json", get(jwks::<S, A>))
+        .route(
+            "/.well-known/mcp-servers/{server_id}/jwks.json",
+            get(server_jwks::<S, A>),
+        )
         .route("/oauth/client-metadata.json", get(client_metadata::<S, A>))
         .route("/.well-known/litellm-cli-auth", get(cli_contract::<S, A>))
         .route("/register", post(register::<S, A>))
@@ -685,6 +711,28 @@ async fn jwks<S: OAuthFlows, A: SessionFlows>(
     _admitted: Admitted,
 ) -> Response {
     json_ok(&st.service.jwks().await)
+}
+
+/// The JWK Set of one MCP server's upstream signing keys (design §8.10.9 E-JWT-3, user ruling
+/// 2026-12-05): public, no principal. Only an active `jwt_signer` server has one. A malformed id,
+/// an unknown id and every other server get the same empty `404`, and none of them reaches the key
+/// store, so the reply does not tell which it was.
+async fn server_jwks<S: OAuthFlows, A: SessionFlows>(
+    State(st): State<OAuthState<S, A>>,
+    _admitted: Admitted,
+    path: Result<Path<String>, PathRejection>,
+) -> Response {
+    let server = path
+        .ok()
+        .and_then(|Path(raw)| raw.parse::<McpServerId>().ok());
+    let document = match server {
+        Some(server) => st.service.server_jwks(server).await,
+        None => None,
+    };
+    match document {
+        Some(document) => json_ok(&document),
+        None => no_store(StatusCode::NOT_FOUND.into_response()),
+    }
 }
 
 async fn cli_contract<S: OAuthFlows, A: SessionFlows>(
@@ -1603,6 +1651,7 @@ pub fn unconfigured_router() -> Router {
         "/.well-known/oauth-protected-resource",
         "/.well-known/oauth-protected-resource/{*rest}",
         "/.well-known/jwks.json",
+        "/.well-known/mcp-servers/{server_id}/jwks.json",
         "/.well-known/litellm-cli-auth",
         "/oauth/client-metadata.json",
         "/oauth/device_authorization",

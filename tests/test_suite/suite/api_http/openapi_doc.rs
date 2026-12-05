@@ -1077,6 +1077,7 @@ fn is_mcp_or_oauth_route(path: &str) -> bool {
         || path.starts_with("/toolset/")
         || path.starts_with("/.well-known/oauth")
         || path == "/.well-known/jwks.json"
+        || path == "/.well-known/mcp-servers/{server_id}/jwks.json"
         || path == "/.well-known/litellm-cli-auth"
         || path.starts_with("/oauth/")
         || path == "/register"
@@ -1217,6 +1218,7 @@ fn oauth_endpoints_document_their_wire_shapes() {
     for (path, method) in [
         ("/.well-known/oauth-protected-resource", "get"),
         ("/.well-known/jwks.json", "get"),
+        ("/.well-known/mcp-servers/{server_id}/jwks.json", "get"),
         ("/registry.json", "get"),
         ("/revoke", "post"),
     ] {
@@ -1345,4 +1347,34 @@ fn oauth_and_mcp_replies_serialize_to_the_members_the_document_names() {
         serde_json::to_value(&inactive).unwrap(),
         serde_json::json!({"active": false})
     );
+}
+
+/// The public routes the authorization matrix declares (`public_routes`: no principal): each is in
+/// the data-plane document with an empty security requirement, so no gateway credential is asked.
+#[test]
+fn every_public_route_of_the_authz_matrix_needs_no_credential_in_the_document() {
+    let path = workspace_root().join("tests/test_suite/fixtures/admin/authz_matrix.toml");
+    let table: toml::Table = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let rows = table["public_routes"].as_array().unwrap();
+    assert!(!rows.is_empty(), "the matrix declares no public route");
+    let doc: Value = serde_json::from_str(&data_plane_document().unwrap()).unwrap();
+    for row in rows {
+        let cells: Vec<&str> = row
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|cell| cell.as_str().unwrap())
+            .collect();
+        let &[method, route, principal, _rule] = cells.as_slice() else {
+            panic!("a public route row has four cells: {cells:?}");
+        };
+        assert_eq!(principal, "none", "{method} {route}");
+        let operation = &doc["paths"][route][method.to_lowercase()];
+        assert!(operation.is_object(), "{method} {route} is not documented");
+        assert_eq!(
+            operation["security"],
+            serde_json::json!([]),
+            "{method} {route} must need no credential"
+        );
+    }
 }

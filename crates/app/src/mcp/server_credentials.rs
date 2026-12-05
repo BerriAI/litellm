@@ -948,12 +948,17 @@ where
     }
 }
 
-/// Whether the gateway publishes the keys of `row`: an active platform `jwt_signer` server. An
-/// organization's key is not exposed on the gateway's shared origin (design §8.10.9 E-JWT-3).
-fn publishes(row: &McpServerRow) -> bool {
-    row.def.owner_org.is_none()
-        && matches!(row.def.auth, UpstreamAuth::JwtSigner { .. })
+/// Whether `row` is an active `jwt_signer` server, whoever owns it: a server whose keys have a JWK
+/// Set of their own (design §8.10.9 E-JWT-3, user ruling 2026-12-05).
+fn active_signer(row: &McpServerRow) -> bool {
+    matches!(row.def.auth, UpstreamAuth::JwtSigner { .. })
         && row.def.approval_status == ApprovalStatus::Active
+}
+
+/// Whether the shared JWK Set publishes the keys of `row`: an active platform `jwt_signer` server.
+/// An organization's key is not in the shared set; it has its server's own route (E-JWT-3).
+fn publishes(row: &McpServerRow) -> bool {
+    row.def.owner_org.is_none() && active_signer(row)
 }
 
 /// The `kid` and public JWK of a signing key: an RSA private key of at least 2048 bits with a
@@ -1005,18 +1010,57 @@ pub async fn published_signing_keys<Sec: ServerSecrets>(
 ) -> Vec<serde_json::Value> {
     let mut published: Vec<serde_json::Value> = Vec::new();
     for row in servers.iter().filter(|row| publishes(row)) {
-        offer(&mut published, row, "current", secrets.open(row).await);
-        for key in rotated.iter().filter(|key| key.server == row.id) {
-            let opened = secrets.open_credential(row, key.credential).await;
-            offer(&mut published, row, key.state.name(), opened);
-        }
+        offer_server_keys(&mut published, secrets, row, rotated).await;
     }
     published
 }
 
-/// The keys the gateway publishes for the platform's `jwt_signer` servers: their current keys from
-/// the snapshot and their next and retired keys from the signing key store, read on every request
-/// so that a retired key disappears when its window ends. Only platform servers are published.
+/// Offers the keys of `row` in their order: its current key, then its keys in `rotated` (the
+/// other servers' rows are skipped and never opened).
+async fn offer_server_keys<Sec: ServerSecrets>(
+    published: &mut Vec<serde_json::Value>,
+    secrets: &Sec,
+    row: &McpServerRow,
+    rotated: &[SigningKeyRow],
+) {
+    offer(published, row, "current", secrets.open(row).await);
+    for key in rotated.iter().filter(|key| key.server == row.id) {
+        let opened = secrets.open_credential(row, key.credential).await;
+        offer(published, row, key.state.name(), opened);
+    }
+}
+
+/// The active `jwt_signer` server `id` among `servers`, platform or organization owned: the server
+/// whose own JWK Set `GET /.well-known/mcp-servers/{server_id}/jwks.json` serves (user ruling
+/// 2026-12-05). `None` for an unknown id and for a server that is not an active `jwt_signer` one;
+/// the caller answers all of them alike.
+pub fn signing_server<'a>(
+    servers: impl IntoIterator<Item = &'a McpServerRow>,
+    id: McpServerId,
+) -> Option<&'a McpServerRow> {
+    servers
+        .into_iter()
+        .find(|row| row.id == id)
+        .filter(|row| active_signer(row))
+}
+
+/// The public keys of the one server `row`: its current key, then its next key and its retired
+/// keys whose window is still open, under the same rules as the shared set (only public halves,
+/// one `kid` once, an unreadable key left out and logged). Only `row`'s own keys are published.
+pub async fn server_signing_keys<Sec: ServerSecrets>(
+    secrets: &Sec,
+    row: &McpServerRow,
+    rotated: &[SigningKeyRow],
+) -> Vec<serde_json::Value> {
+    let mut published: Vec<serde_json::Value> = Vec::new();
+    offer_server_keys(&mut published, secrets, row, rotated).await;
+    published
+}
+
+/// The keys the gateway publishes for its `jwt_signer` servers: their current keys from the
+/// snapshot and their next and retired keys from the signing key store, read on every request so
+/// that a retired key disappears when its window ends. The shared set holds platform servers only;
+/// each active signer, an organization's included, also has a set of its own.
 pub struct SignerJwks<Sec, K> {
     secrets: Sec,
     keys: K,
@@ -1031,6 +1075,19 @@ impl<Sec: ServerSecrets, K: SigningKeyRepo> SignerJwks<Sec, K> {
             snapshot,
         }
     }
+
+    /// The published next and retired keys of `servers`. A store failure publishes the current
+    /// keys only: an upstream then refuses a token of a retired key early, which fails closed,
+    /// instead of the JWKS route failing.
+    async fn rotated(&self, servers: &[McpServerId]) -> Vec<SigningKeyRow> {
+        self.keys
+            .published_signing_keys(servers)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "mcp_jwt_signer_rotated_keys_unreadable");
+                Vec::new()
+            })
+    }
 }
 
 impl<Sec: ServerSecrets, K: SigningKeyRepo> UpstreamSigningKeys for SignerJwks<Sec, K> {
@@ -1043,20 +1100,28 @@ impl<Sec: ServerSecrets, K: SigningKeyRepo> UpstreamSigningKeys for SignerJwks<S
                 .filter(|row| publishes(row))
                 .map(|row| row.id)
                 .collect();
-            // A store failure publishes the current keys only: an upstream then refuses a token of
-            // a retired key early, which fails closed, instead of the JWKS route failing.
             let rotated = if ids.is_empty() {
                 Vec::new()
             } else {
-                self.keys
-                    .published_signing_keys(&ids)
-                    .await
-                    .unwrap_or_else(|error| {
-                        tracing::error!(%error, "mcp_jwt_signer_rotated_keys_unreadable");
-                        Vec::new()
-                    })
+                self.rotated(&ids).await
             };
             published_signing_keys(&self.secrets, servers, &rotated).await
+        })
+    }
+
+    fn server_keys(&self, server: McpServerId) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
+        Box::pin(async move {
+            let snapshot = self.snapshot.load();
+            // Only the snapshot is consulted before the server is known to be an active signer, so
+            // an unknown id and every other server answer alike without touching the key store.
+            let platform = snapshot.global.mcp.servers.iter();
+            let organizations = snapshot
+                .orgs
+                .values()
+                .flat_map(|org| org.mcp.servers.iter());
+            let row = signing_server(platform.chain(organizations), server)?.clone();
+            let rotated = self.rotated(&[row.id]).await;
+            Some(server_signing_keys(&self.secrets, &row, &rotated).await)
         })
     }
 }

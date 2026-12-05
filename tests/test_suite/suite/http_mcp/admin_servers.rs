@@ -599,14 +599,17 @@ fn draft_relay(ops: Arc<Ops>, org: OrgId, pools: &PgPools) -> Arc<DraftRelay> {
         crate::app::oauth::support::shared_keys(),
         Arc::new(litellm_api_http::admin::mcp_servers::draft_definition),
         Arc::new(crate::app::oauth::support::TestClock::new()),
-        Arc::new(litellm_app::oauth::OAuthConfig::new(
-            base.clone(),
-            litellm_domain::oauth::redirect::RedirectPolicy {
-                gateway_origin: base,
-                trusted_https: Vec::new(),
-                native_callbacks: Vec::new(),
-            },
-        )),
+        Arc::new(
+            litellm_app::oauth::OAuthConfig::new(
+                base.clone(),
+                litellm_domain::oauth::redirect::RedirectPolicy {
+                    gateway_origin: base,
+                    trusted_https: Vec::new(),
+                    native_callbacks: Vec::new(),
+                },
+            )
+            .with_console_served(true),
+        ),
         litellm_app::mcp::draft_oauth::DraftOAuthConfig {
             ephemeral_ttl: Duration::from_secs(600),
             state_ttl: Duration::from_secs(600),
@@ -2982,14 +2985,17 @@ mod draft_oauth {
             shared_keys(),
             Arc::new(litellm_api_http::admin::mcp_servers::draft_definition),
             Arc::new(TestClock::new()),
-            Arc::new(OAuthConfig::new(
-                base.clone(),
-                RedirectPolicy {
-                    gateway_origin: base,
-                    trusted_https: Vec::new(),
-                    native_callbacks: Vec::new(),
-                },
-            )),
+            Arc::new(
+                OAuthConfig::new(
+                    base.clone(),
+                    RedirectPolicy {
+                        gateway_origin: base,
+                        trusted_https: Vec::new(),
+                        native_callbacks: Vec::new(),
+                    },
+                )
+                .with_console_served(true),
+            ),
             DraftOAuthConfig {
                 ephemeral_ttl: Duration::from_secs(600),
                 state_ttl: Duration::from_secs(600),
@@ -3311,6 +3317,57 @@ mod draft_oauth {
         let migrated = lock(&w.tokens.0).clone();
         assert_eq!(migrated.len(), 1);
         assert_eq!(migrated[0].3, "draft-access-token");
+        w.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forwarded_host_headers_never_change_the_console_callback_a_draft_flow_sends() {
+        let mut w = world("http_mcp_ops_draft_console_callback").await;
+        let (_relay, upstream) = with_relay(&mut w);
+        let org = w.org_a;
+        let admin = w.org_admin(org);
+        let (status, reply) = w
+            .call(
+                "POST",
+                "/admin/v1/mcp-server-drafts",
+                &admin,
+                Some(relayed(org)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        let id = reply["id"].as_str().unwrap().to_owned();
+        let register = format!("/admin/v1/mcp-server-drafts/{id}/oauth/register");
+        let authorize = format!("/admin/v1/mcp-server-drafts/{id}/oauth/authorize");
+        // The request's own host is `gateway.test`; the forwarded headers name another one. Neither
+        // is the configured external base, and neither reaches the redirect.
+        let forged = [
+            ("x-forwarded-host", "evil.example".to_owned()),
+            ("x-forwarded-proto", "http".to_owned()),
+            ("forwarded", "host=evil.example;proto=http".to_owned()),
+        ];
+        let (status, client) = w
+            .call_as("POST", &register, &admin, w.admin, &forged, Some(json!({})))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{client}");
+        let (status, started) = w
+            .call_as(
+                "POST",
+                &authorize,
+                &admin,
+                w.admin,
+                &forged,
+                Some(json!({"return_to": "/ui/servers"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let console = "https://gw.example.com/ui/mcp/oauth/callback";
+        assert_eq!(
+            lock(&upstream.0.registrations)[0].redirect_uris,
+            [console, "https://gw.example.com/callback"]
+        );
+        let seen = lock(&upstream.0.authorizations).clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].redirect, console);
         w.close().await;
     }
 }

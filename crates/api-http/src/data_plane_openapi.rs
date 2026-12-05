@@ -930,6 +930,8 @@ fn error_reply(error_schema: Option<&str>) -> utoipa::openapi::response::Respons
         crate::oauth::JwksDocument,
         crate::oauth::OAuthErrorBody,
         crate::oauth::ProtectedResourceMetadata,
+        crate::oauth::RsaJsonWebKey,
+        crate::oauth::ServerJwksDocument,
         crate::oauth::TokenIntrospectionForm,
         crate::oauth::TokenReply,
         crate::oauth::TokenRequestForm,
@@ -1339,6 +1341,17 @@ fn oauth_routes() -> Vec<RouteDoc<'static>> {
             "The token signing keys",
         )
         .success(json("JwksDocument"))
+        .public()
+        .error("OAuthErrorBody"),
+    );
+    routes.push(
+        RouteDoc::new(
+            "GET",
+            "/.well-known/mcp-servers/{server_id}/jwks.json",
+            "oauth",
+            "The upstream signing keys of one active jwt_signer MCP server",
+        )
+        .success(json("ServerJwksDocument"))
         .public()
         .error("OAuthErrorBody"),
     );

@@ -2,9 +2,11 @@
 //! temporary server routes `/server/oauth/{id}/{register,authorize}` and their callback.
 //!
 //! A draft is a server definition that is not saved. Its creator can register a client at the
-//! upstream authorization server (the request goes upstream as RFC 7591 metadata whose redirect is
-//! the gateway's own callback), start an authorization and let the upstream's callback bring the
-//! token back; what the flow obtains is attached to the draft, and becomes a server only when the
+//! upstream authorization server (the request goes upstream as RFC 7591 metadata), start an
+//! authorization and let the upstream's callback bring the token back. The upstream redirects to
+//! the console's callback page `/ui/mcp/oauth/callback` (user ruling 2026-12-05), which checks the
+//! state the console stored and hands the code to the gateway's own `/callback`, where the parked
+//! flow is checked (state, single use, expiry, PKCE). What the flow obtains is attached to the draft, and becomes a server only when the
 //! draft is saved through the ordinary save route. The flow itself writes no server row, no
 //! client row and no credential.
 //!
@@ -167,6 +169,10 @@ pub enum DraftOAuthError {
     Upstream(RelayFault),
     #[error("the service is unavailable")]
     Unavailable,
+    /// The gateway does not serve the console whose page an upstream redirects a draft's
+    /// authorization to, so the flow is not started.
+    #[error("the console callback page is not served")]
+    NoConsoleCallback,
 }
 
 impl From<ServerAdminError> for DraftOAuthError {
@@ -415,8 +421,20 @@ where
         Ok(opened.and_then(|plain| serde_json::from_slice(&plain).ok()))
     }
 
+    /// The gateway's own callback: the redirect a saved server's client is registered with, which
+    /// the per-user authorization of the saved server sends.
     fn callback_url(&self) -> Result<Url, DraftOAuthError> {
         Url::parse(&self.oauth.callback_url()).map_err(|_| DraftOAuthError::Unavailable)
+    }
+
+    /// The console page a draft's authorization comes back to, from configuration only; a gateway
+    /// that does not serve the console refuses before anything is asked of the upstream.
+    fn draft_callback_url(&self) -> Result<Url, DraftOAuthError> {
+        let url = self
+            .oauth
+            .draft_callback_url()
+            .ok_or(DraftOAuthError::NoConsoleCallback)?;
+        Url::parse(&url).map_err(|_| DraftOAuthError::Unavailable)
     }
 
     fn now(&self) -> i64 {
@@ -510,10 +528,11 @@ where
             .map_err(|_| DraftOAuthError::Unavailable)
     }
 
+    /// The RFC 7591 metadata of a client of `def` registered with `redirect_uris`.
     fn registration(
-        &self,
         def: &McpServerDef,
         request: ClientRequest,
+        redirect_uris: Vec<String>,
     ) -> Result<UpstreamRegistration, DraftOAuthError> {
         let method =
             nonempty(request.token_endpoint_auth_method).unwrap_or_else(|| "none".to_owned());
@@ -531,7 +550,7 @@ where
         }
         Ok(UpstreamRegistration {
             client_name: nonempty(request.client_name).unwrap_or_else(|| def.name.clone()),
-            redirect_uris: vec![self.callback_url()?.to_string()],
+            redirect_uris,
             grant_types: vec!["authorization_code".to_owned(), "refresh_token".to_owned()],
             response_types: vec!["code".to_owned()],
             token_endpoint_auth_method: method,
@@ -541,13 +560,14 @@ where
 
     /// Registers a client for `def` at its upstream authorization server and returns what was
     /// registered, as stored with a draft or a saved server, with the redirect the upstream
-    /// recorded (the gateway's callback when it echoes none).
+    /// recorded (the requested `redirect_uris` when it echoes none).
     async fn register_upstream(
         &self,
         def: &McpServerDef,
         request: ClientRequest,
+        redirect_uris: Vec<String>,
     ) -> Result<(UpstreamClient, DraftOAuthClient), DraftOAuthError> {
-        let registration = self.registration(def, request)?;
+        let registration = Self::registration(def, request, redirect_uris)?;
         let client = self.upstream.register(def, &registration).await?;
         let redirect_uris = if client.redirect_uris.is_empty() {
             registration.redirect_uris
@@ -589,8 +609,14 @@ where
         def: &McpServerDef,
         request: ClientRequest,
     ) -> Result<RegisteredView, DraftOAuthError> {
+        // The draft flow sends the console page; the gateway's own callback is registered too, for
+        // the per-user authorization of the server the draft becomes when it is saved.
+        let redirect_uris = vec![
+            self.draft_callback_url()?.to_string(),
+            self.callback_url()?.to_string(),
+        ];
         let (_, creator) = self.contents(actor, id, def).await?;
-        let (client, stored) = self.register_upstream(def, request).await?;
+        let (client, stored) = self.register_upstream(def, request, redirect_uris).await?;
         self.park_client(id, creator, &ParkedClient::of(&client))
             .await?;
         self.drafts
@@ -623,7 +649,8 @@ where
     ) -> Result<RegisteredView, DraftOAuthError> {
         let creator = acting_user(actor).ok_or(DraftOAuthError::Forbidden)?;
         let def = self.drafts.server_target(actor, id).await?;
-        let (client, stored) = self.register_upstream(&def, request).await?;
+        let redirect_uris = vec![self.callback_url()?.to_string()];
+        let (client, stored) = self.register_upstream(&def, request, redirect_uris).await?;
         self.drafts
             .store_server_client(actor, id, stored.clone())
             .await?;
@@ -705,7 +732,9 @@ where
         if let Some(client) = self.kept_ephemeral(id, creator).await? {
             return Ok(client);
         }
-        let registration = self.registration(def, ClientRequest::default())?;
+        // An ephemeral client only ever runs the draft flow, which sends the console page.
+        let redirect_uris = vec![self.draft_callback_url()?.to_string()];
+        let registration = Self::registration(def, ClientRequest::default(), redirect_uris)?;
         let client = match self.upstream.register(def, &registration).await {
             Ok(client) => client,
             Err(RelayFault::NoRegistration) => return Err(DraftOAuthError::NoClient),
@@ -769,6 +798,7 @@ where
         def: &McpServerDef,
         request: DraftAuthorize,
     ) -> Result<Url, DraftOAuthError> {
+        let redirect = self.draft_callback_url()?;
         let (contents, creator) = self.contents(actor, id, def).await?;
         let return_to = checked_return(&request.return_to)?.to_owned();
         let user = self.user(creator).await?;
@@ -792,12 +822,7 @@ where
         };
         let url = self
             .upstream
-            .authorize(
-                &target,
-                &flow_client,
-                &self.callback_url()?,
-                &request.scopes,
-            )
+            .authorize(&target, &flow_client, &redirect, &request.scopes)
             .await?;
         let state = url
             .query_pairs()
