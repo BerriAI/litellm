@@ -489,21 +489,29 @@ def test_bedrock_json_schema_description_is_sent_in_request(respx_mock: respx.Ro
 
 
 @pytest.mark.parametrize(
-    ("model", "request_params", "schema_description", "forced"),
+    ("model", "request_params", "schema_description", "forced", "instructed"),
     [
-        ("us.meta.llama3-3-70b-instruct-v1:0", {}, "The capital of a country", False),
-        ("openai.gpt-oss-120b-1:0", {"reasoning_effort": "low"}, "The capital of a country", False),
-        ("openai.gpt-oss-120b-1:0", {"reasoning_effort": "low"}, None, False),
-        ("openai.gpt-oss-120b-1:0", {}, "The capital of a country", True),
-        ("openai.gpt-oss-120b-1:0", {}, None, True),
-        ("amazon.nova-pro-v1:0", {}, "The capital of a country", True),
+        ("us.meta.llama3-3-70b-instruct-v1:0", {}, "The capital of a country", False, True),
+        ("openai.gpt-oss-120b-1:0", {"reasoning_effort": "low"}, "The capital of a country", False, True),
+        ("openai.gpt-oss-120b-1:0", {"reasoning_effort": "low"}, None, False, True),
+        ("openai.gpt-oss-120b-1:0", {}, "The capital of a country", True, True),
+        ("openai.gpt-oss-120b-1:0", {}, None, True, True),
+        ("amazon.nova-pro-v1:0", {}, "The capital of a country", True, True),
         (
             "anthropic.claude-3-7-sonnet-20250219-v1:0",
             {"thinking": {"type": "enabled", "budget_tokens": 1024}},
             "The capital of a country",
             False,
+            True,
         ),
-        ("anthropic.claude-3-7-sonnet-20250219-v1:0", {}, "The capital of a country", True),
+        (
+            "anthropic.claude-3-7-sonnet-20250219-v1:0",
+            {"thinking": {"type": "adaptive"}},
+            "The capital of a country",
+            False,
+            True,
+        ),
+        ("us.anthropic.claude-3-7-sonnet-20250219-v1:0", {}, "The capital of a country", True, False),
     ],
     ids=[
         "llama-cannot-force",
@@ -513,15 +521,17 @@ def test_bedrock_json_schema_description_is_sent_in_request(respx_mock: respx.Ro
         "gpt-oss-forced-no-schema-description",
         "nova-forced",
         "claude-thinking",
+        "claude-adaptive-thinking-downgraded-to-legacy",
         "claude-forced",
     ],
 )
-def test_json_tool_asks_to_be_called_whether_or_not_it_is_forced(
+def test_json_tool_asks_to_be_called_unless_claude_is_forced_to_call_it(
     set_native_structured_output: Callable[[str, None], None],
     model: str,
     request_params: Mapping[str, object],
     schema_description: str | None,
     forced: bool,
+    instructed: bool,
 ) -> None:
     set_native_structured_output(model, None)
     config: Final = AmazonConverseConfig()
@@ -547,9 +557,11 @@ def test_json_tool_asks_to_be_called_whether_or_not_it_is_forced(
     )
 
     assert "outputConfig" not in request
-    assert ("toolChoice" in request["toolConfig"]) is forced
+    assert (request["toolConfig"].get("toolChoice") == {"tool": {"name": "json_tool_call"}}) is forced
     assert [tool["toolSpec"].get("description") for tool in request["toolConfig"]["tools"]] == [
         " ".join(filter(None, (RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION, schema_description)))
+        if instructed
+        else schema_description
     ]
 
 

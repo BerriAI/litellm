@@ -1679,11 +1679,12 @@ class AmazonConverseConfig(BaseConfig):
         if "type" in value and value["type"] == "text":
             return optional_params
 
+        thinking_requested: Final = self.is_thinking_requested(REQUEST_PARAMS.validate_python(non_default_params))
         native_schema: Final = (
             self._native_output_schema(
                 model,
                 json_schema,
-                self.is_thinking_requested(REQUEST_PARAMS.validate_python(non_default_params)),
+                thinking_requested,
                 model_info,
             )
             if json_schema is not None
@@ -1703,18 +1704,28 @@ class AmazonConverseConfig(BaseConfig):
         elif json_schema is not None:
             # Fallback: translate to a synthetic tool call
             # https://docs.anthropic.com/en/docs/build-with-claude/tool-use#json-mode
-            schema_description: Final = description if isinstance(description, str) else None
-            _tool: Final = self._create_json_tool_call_for_response_format(
-                json_schema=json_schema,
-                description=" ".join(filter(None, (RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION, schema_description))),
-            )
-            optional_params = self._add_tools_to_optional_params(optional_params=optional_params, tools=[_tool])
-
-            if (
+            tool_is_forced: Final = (
                 litellm.utils.supports_tool_choice(model=model, custom_llm_provider=self.custom_llm_provider)
                 and not is_thinking_enabled
                 and not AnthropicModelInfo.forced_tool_use_unsupported(model)
-            ):
+            )
+            schema_description: Final = description if isinstance(description, str) else None
+            claude_follows_forced_tool: Final = (
+                tool_is_forced
+                and not thinking_requested
+                and BedrockModelInfo.get_base_model(model).startswith("anthropic")
+            )
+            _tool: Final = self._create_json_tool_call_for_response_format(
+                json_schema=json_schema,
+                description=(
+                    description
+                    if claude_follows_forced_tool
+                    else " ".join(filter(None, (RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION, schema_description)))
+                ),
+            )
+            optional_params = self._add_tools_to_optional_params(optional_params=optional_params, tools=[_tool])
+
+            if tool_is_forced:
                 optional_params["tool_choice"] = ToolChoiceValuesBlock(
                     tool=SpecificToolChoiceBlock(name=RESPONSE_FORMAT_TOOL_NAME)
                 )
