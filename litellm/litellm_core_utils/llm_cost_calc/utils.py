@@ -7,13 +7,17 @@ from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypedDict, cast
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from typing_extensions import ReadOnly
 
 import litellm
 from litellm._internal_context import current_billing_time, current_call_start
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.llm_cost_calc.off_peak_schedule import (
+    named_timezone,
+    utc_window_bounds,
+    weekday_number,
+)
 from litellm.litellm_core_utils.llm_cost_calc.tiered_pricing import (
     select_tier_for_input,
     tier_rate,
@@ -425,12 +429,10 @@ def _is_within_off_peak_window(off_peak_hours_utc: str | Sequence[str], current_
     now: Final = (reference.astimezone(timezone.utc) if reference.tzinfo is not None else reference).time()
     windows: Final = (off_peak_hours_utc,) if isinstance(off_peak_hours_utc, str) else off_peak_hours_utc
     for window in windows:
-        try:
-            start_str, end_str = window.split("-")
-            start = datetime.strptime(start_str.strip(), "%H:%M").replace(tzinfo=timezone.utc).time()
-            end = datetime.strptime(end_str.strip(), "%H:%M").replace(tzinfo=timezone.utc).time()
-        except (ValueError, AttributeError):
+        bounds = utc_window_bounds(window)
+        if bounds is None:
             continue
+        start, end = bounds
         if start < end:
             if start <= now < end:
                 return True
@@ -439,45 +441,9 @@ def _is_within_off_peak_window(off_peak_hours_utc: str | Sequence[str], current_
     return False
 
 
-_WEEKDAY_NUMBERS: Final = MappingProxyType(
-    {
-        "mon": 1,
-        "monday": 1,
-        "tue": 2,
-        "tues": 2,
-        "tuesday": 2,
-        "wed": 3,
-        "wednesday": 3,
-        "thu": 4,
-        "thur": 4,
-        "thurs": 4,
-        "thursday": 4,
-        "fri": 5,
-        "friday": 5,
-        "sat": 6,
-        "saturday": 6,
-        "sun": 7,
-        "sunday": 7,
-    }
-)
-
-
-def _normalize_weekday(value: object) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value if 1 <= value <= 7 else None
-    if isinstance(value, str):
-        return _WEEKDAY_NUMBERS.get(value.strip().lower())
-    return None
-
-
 def _weekday_calendar(weekday_timezone: object) -> tzinfo:
     if isinstance(weekday_timezone, str) and weekday_timezone.strip():
-        try:
-            return ZoneInfo(weekday_timezone.strip())
-        except (ValueError, ZoneInfoNotFoundError):
-            return timezone.utc
+        return named_timezone(weekday_timezone) or timezone.utc
     return timezone.utc
 
 
@@ -491,7 +457,7 @@ def _matches_weekdays(reference_utc: datetime, weekdays: object, weekday_timezon
         return True
     if isinstance(weekdays, str) or not isinstance(weekdays, Sequence):
         return False
-    allowed: Final = frozenset(day for day in map(_normalize_weekday, weekdays) if day is not None)
+    allowed: Final = frozenset(day for day in map(weekday_number, weekdays) if day is not None)
     return reference_utc.astimezone(_weekday_calendar(weekday_timezone)).isoweekday() in allowed
 
 

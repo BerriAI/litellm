@@ -40,6 +40,7 @@ from types import MappingProxyType
 import dotenv
 import httpx
 import openai
+from annotated_types import Predicate
 from httpx import Proxy
 from httpx._utils import get_environment_proxies
 from openai.lib import _parsing, _pydantic  # pyright: ignore[reportPrivateUsage]  # OpenAI parser module is private
@@ -110,6 +111,7 @@ from litellm.litellm_core_utils.fallback_generalizations import (
     match_fill_missing_generalizations,
 )
 from litellm.litellm_core_utils.get_model_cost_map import AliasedCostEntry, GetModelCostMap
+from litellm.litellm_core_utils.llm_cost_calc.off_peak_schedule import named_timezone, utc_window_bounds, weekday_number
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
@@ -275,6 +277,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     OffPeakPricing,
+    OffPeakWindow,
     ProviderField,
     ProviderSpecificModelInfo,
     RawRequestTypedDict,
@@ -321,7 +324,7 @@ import importlib.metadata
 from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol, TypeVar, cast, runtime_checkable
 
-from typing_extensions import assert_never
+from typing_extensions import ReadOnly, TypedDict, assert_never
 
 from litellm import utils as litellm_utils
 
@@ -3675,7 +3678,32 @@ def _registration_attempt(
     return write if final_attempt or litellm.model_cost is source else None
 
 
-_OFF_PEAK_PRICING: Final = TypeAdapter(OffPeakPricing)
+def _reads_as_off_peak_hours(hours: str | Sequence[str]) -> bool:
+    return all(utc_window_bounds(window) is not None for window in ((hours,) if isinstance(hours, str) else hours))
+
+
+def _reads_as_weekday(day: int | str) -> bool:
+    return weekday_number(day) is not None
+
+
+def _reads_as_timezone(name: str) -> bool:
+    return not name.strip() or named_timezone(name) is not None
+
+
+class _ReadableOffPeakWindow(OffPeakWindow, total=False):
+    hours_utc: ReadOnly[Annotated[str | Sequence[str], Predicate(_reads_as_off_peak_hours)]]
+    weekdays: ReadOnly[Sequence[Annotated[StrictInt | str, Predicate(_reads_as_weekday)]]]
+
+
+@with_config(ConfigDict(extra="allow"))
+class _ReadableOffPeakPricing(OffPeakPricing, total=False):
+    hours_utc: ReadOnly[Annotated[str | Sequence[str], Predicate(_reads_as_off_peak_hours)]]
+    windows: ReadOnly[Sequence[_ReadableOffPeakWindow]]
+    weekday_timezone: ReadOnly[Annotated[str, Predicate(_reads_as_timezone)]]
+
+
+_OFF_PEAK_PRICING: Final = TypeAdapter(_ReadableOffPeakPricing)
+_OFF_PEAK_WINDOW_FIELDS: Final = OffPeakWindow.__required_keys__ | OffPeakWindow.__optional_keys__
 _OFF_PEAK_FIELDS: Final = OffPeakPricing.__required_keys__ | OffPeakPricing.__optional_keys__
 _OFF_PEAK_RATES: Final = "|".join(sorted(name for name in _OFF_PEAK_FIELDS if "cost" in name and "_above_" not in name))
 _OFF_PEAK_BANDS: Final = TypeAdapter(
@@ -3704,7 +3732,11 @@ def _off_peak_field_name(loc: tuple[int | str, ...]) -> str:
         return "off_peak_pricing"
     if loc[0] not in _OFF_PEAK_FIELDS:
         return str(loc[0])
-    return ".".join(str(part) for part in loc)
+    return ".".join(
+        str(part)
+        for index, part in enumerate(loc)
+        if index == 0 or isinstance(part, int) or part in _OFF_PEAK_WINDOW_FIELDS
+    )
 
 
 def _warn_unreadable_off_peak_pricing(
@@ -6418,9 +6450,6 @@ def _check_provider_match(model_info: dict, custom_llm_provider: str | None) -> 
             return False
 
     return True
-
-
-from typing_extensions import ReadOnly, TypedDict
 
 
 @with_config(ConfigDict(extra="allow", strict=True, hide_input_in_errors=True))

@@ -10347,6 +10347,24 @@ async def test_pre_call_deployment_hook_hands_responses_compact_its_call_type(mo
         ({"input_cost_per_token_above_200k_tokens": True}, "input_cost_per_token_above_200k_tokens"),
         ({"input_cost_per_token_above_200k_tokens_flex": 5e-07}, "input_cost_per_token_above_200k_tokens_flex"),
         ({"input_cost_per_tokn": 5e-07}, "input_cost_per_tokn"),
+        (
+            {
+                "hours_utc": "9:00-10:00",
+                "windows": [{"hours_utc": "00:00-00:00", "weekdays": [6, " Sunday ", "SAT"]}],
+                "weekday_timezone": "Asia/Shanghai",
+            },
+            None,
+        ),
+        ({"weekday_timezone": " "}, None),
+        ({"weekday_timezone": "Europe/Amsterdm"}, "weekday_timezone"),
+        (
+            {"windows": [{"hours_utc": "00:00-00:00", "weekdays": [0, 8]}]},
+            "windows.0.weekdays.0, windows.0.weekdays.1",
+        ),
+        ({"windows": [{"hours_utc": "00:00-00:00", "weekdays": ["Samstag"]}]}, "windows.0.weekdays.0"),
+        ({"windows": [{"hours_utc": "00:00-00:00", "weekdays": [True]}]}, "windows.0.weekdays.0"),
+        ({"hours_utc": "25:00-26:00"}, "hours_utc"),
+        ({"windows": [{"hours_utc": ["00:00-06:00", "06:00-07:00-08:00"]}]}, "windows.0.hours_utc"),
     ),
     ids=(
         "valid",
@@ -10356,6 +10374,14 @@ async def test_pre_call_deployment_hook_hands_responses_compact_its_call_type(mo
         "band_as_a_bool",
         "band_with_a_tier",
         "misspelled_rate",
+        "valid_weekend_schedule",
+        "blank_timezone",
+        "unknown_timezone",
+        "weekdays_out_of_range",
+        "weekday_not_in_english",
+        "weekday_not_a_number",
+        "hour_past_midnight",
+        "window_with_three_times",
     ),
 )
 def test_register_model_warns_about_an_off_peak_block_it_cannot_read(
