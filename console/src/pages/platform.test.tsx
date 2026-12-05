@@ -1,6 +1,6 @@
 import { cleanup, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { runtime } from '../api/request';
 import { clearBrowserCookies, connectGateway } from '../test/gateway';
@@ -20,15 +20,21 @@ beforeEach(async () => {
 
 afterEach(async () => {
   cleanup();
+  vi.unstubAllGlobals();
   clearBrowserCookies();
   await model.stop();
 });
 
 const SPEC_PAGES = ['agents', 'memory', 'skills', 'workflows', 'search-tools', 'model-hub-table', 'ui-theme'] as const;
 
-async function openPlayground() {
+/** `stub` answers some management routes in their own shape before the page reads them. */
+async function openPlayground(stub?: (path: string) => Response | undefined) {
   const gateway = connectGateway();
   wireModel(model, gateway);
+  if (stub !== undefined) {
+    const live = runtime.fetch;
+    runtime.fetch = async (input, init) => stub(new URL(String(input)).pathname) ?? live(input, init);
+  }
   // The playground mints a key for the caller's team: the member has one, the administrator none.
   await signIn(gateway.member);
   renderApp('/playground');
@@ -118,6 +124,105 @@ describe('platform', () => {
     const { default: axe } = await import('axe-core');
     const result = await axe.run(view.container, { rules: { 'color-contrast': { enabled: false } } });
     expect(result.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical').map((v) => v.id)).toEqual([]);
+  });
+
+  it('pages_platform::playground_decisions_and_compliance_reach_the_data_plane_with_the_playground_key', async () => {
+    const user = await openPlayground();
+    const section = await sectionOf('playground', 'chat_compare_agent_builder_compliance_systemone');
+    const select = await within(section).findByLabelText(say('fields.endpoint'));
+    expect([...(select as HTMLSelectElement).options].map((option) => option.value)).toEqual([
+      '/v1/decisions',
+      '/v1/systemone',
+      '/compliance/eu-ai-act',
+      '/compliance/gdpr',
+    ]);
+    await user.selectOptions(select, '/compliance/gdpr');
+    const field = within(section).getByLabelText(say('fields.body'));
+    await user.clear(field);
+    await user.type(field, '{{"request_id": "req-1"}');
+    model.says.push('gdpr report');
+    const runner = select.closest('form');
+    if (runner === null) throw new Error('the endpoint select is outside its form');
+    await user.click(within(runner).getByRole('button', { name: say('actions.send') }));
+    await within(runner).findByText(/gdpr report/);
+    const sent = model.seen.filter((entry) => entry.url === '/compliance/gdpr');
+    expect(sent.map((entry) => [entry.method, entry.body])).toEqual([['POST', { request_id: 'req-1' }]]);
+    for (const entry of sent) {
+      expect(entry.authorization).toMatch(/^Bearer \S+/);
+      expect(entry.cookie).toBeUndefined();
+    }
+  });
+
+  it('pages_platform::playground_agent_builder_names_the_stored_agent_route_it_lacks', async () => {
+    await openPlayground();
+    const section = await sectionOf('playground', 'chat_compare_agent_builder_compliance_systemone');
+    expect(within(section).getByText(say('kit.unavailable'))).toBeInTheDocument();
+    expect(within(section).getByText(/stored agent definition/)).toBeInTheDocument();
+  });
+
+  it('pages_platform::playground_realtime_carries_the_key_as_a_subprotocol_and_never_in_the_url', async () => {
+    const opened: { url: string; protocols: string[] }[] = [];
+    const Live = globalThis.WebSocket;
+    vi.stubGlobal(
+      'WebSocket',
+      class extends Live {
+        constructor(url: string | URL, protocols?: string | string[]) {
+          opened.push({ url: String(url), protocols: protocols === undefined ? [] : [protocols].flat() });
+          super(url, protocols);
+        }
+      },
+    );
+    const user = await openPlayground();
+    const section = await sectionOf('playground', 'endpoint_matrix_chat_responses_messages_images_audio_embeddings_realtime');
+    const group = await within(section).findByRole('group', { name: say('pages.playground.realtime') });
+    await waitFor(() => expect(within(group).getByLabelText(say('fields.model'))).toHaveValue('model-a'));
+    expect(within(group).getByText(say('pages.playground.realtime_idle'))).toBeInTheDocument();
+    await user.click(within(group).getByRole('button', { name: say('actions.connect') }));
+    await waitFor(() => expect(opened).toHaveLength(1));
+    const [socket] = opened;
+    const url = new URL(socket?.url ?? '');
+    expect(url.protocol).toBe('ws:');
+    expect(url.host).toBe(new URL(model.url).host);
+    expect(url.pathname).toBe('/v1/realtime');
+    expect([...url.searchParams.keys()]).toEqual(['model']);
+    expect(url.searchParams.get('model')).toBe('model-a');
+    // The key the model list was read with is the one the subprotocol token carries.
+    const bearer = model.seen.find((entry) => entry.url === '/v1/models')?.authorization?.replace(/^Bearer /, '');
+    expect(bearer).toMatch(/\S{8,}/);
+    expect(socket?.protocols).toEqual(['realtime', `openai-insecure-api-key.${bearer}`]);
+    expect(socket?.url).not.toContain(bearer ?? '');
+    // The stand-in data plane speaks no WebSocket: the session ends, and nothing can be sent.
+    await within(group).findByText(say('pages.playground.realtime_closed'));
+    const sendEvent = within(group).getByRole('form', { name: say('pages.playground.realtime_send') });
+    expect(within(sendEvent).getByRole('button', { name: say('actions.send') })).toBeDisabled();
+    expect(document.body.textContent).not.toContain(bearer ?? '');
+  });
+
+  it('pages_platform::playground_attaches_visible_mcp_servers_and_reads_vector_stores_from_the_live_route', async () => {
+    const asked: string[] = [];
+    const user = await openPlayground((path) => {
+      asked.push(path);
+      if (path !== '/admin/v1/me/mcp-servers') return undefined;
+      const items = ['docs', 'billing'].map((name) => ({ server_id: `id-${name}`, name, transport: 'http', credential: null, missing_variables: [] }));
+      return new Response(JSON.stringify({ items }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    const attach = await sectionOf('playground', 'attach_mcp_vector_guardrail_policy');
+    await settled(attach);
+    expect(within(attach).queryByText(say('kit.unavailable'))).toBeNull();
+    // The vector stores are read from the live management route: rows, or the refusal in words.
+    expect(asked).toContain('/admin/v1/vector-stores');
+    expect(within(attach).queryAllByRole('table').length + within(attach).queryAllByRole('alert').length).toBeGreaterThan(0);
+    await user.click(await within(attach).findByLabelText('docs'));
+    // The checked server narrows the tools of both conversations.
+    model.tools = [{ name: 'docs-search', description: 'search the docs', inputSchema: { type: 'object' } }];
+    model.replies.push({ content: 'answered with tools offered' });
+    const left = await screen.findByRole('group', { name: say('pages.playground.left') });
+    await waitFor(() => expect(within(left).getByLabelText(say('fields.model'))).toHaveValue('model-a'));
+    await user.type(within(left).getByLabelText(say('fields.message')), 'look it up');
+    await user.click(within(left).getByRole('button', { name: say('actions.send') }));
+    await within(left).findByText(/answered with tools offered/);
+    const listed = model.seen.filter((entry) => entry.url.startsWith('/mcp-rest/tools/list'));
+    expect(listed.map((entry) => entry.mcpServers)).toEqual(['docs']);
   });
 
   it('pages_platform::agent_identity_providers_read_the_served_identity_routes', () => {
