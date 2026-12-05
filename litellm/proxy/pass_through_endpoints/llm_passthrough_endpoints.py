@@ -20,9 +20,10 @@ import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
+from itertools import accumulate
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, TypeAlias, cast, runtime_checkable
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 import openai
@@ -684,8 +685,14 @@ async def _enforce_gemini_passthrough_file_ownership(
 def _is_batch_create(method: str, target_url: str) -> bool | None:
     if method.upper() != "POST":
         return False
-    decoded_path: Final = _fully_decoded_path(httpx.URL(target_url).path)
-    return None if decoded_path is None else posixpath.normpath(decoded_path).lower().endswith("/batches")
+    decode_rounds: Final = tuple(
+        accumulate(
+            range(_MAX_PATH_DECODE_ROUNDS), lambda current, _: unquote(current), initial=urlsplit(target_url).path
+        )
+    )
+    if unquote(decode_rounds[-1]) != decode_rounds[-1]:
+        return None
+    return any(posixpath.normpath(path).lower().endswith("/batches") for path in decode_rounds)
 
 
 async def _enforce_batch_input_file_ownership(

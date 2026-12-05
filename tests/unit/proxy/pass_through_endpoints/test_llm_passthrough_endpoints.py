@@ -1599,7 +1599,14 @@ async def _create_batch_through_azure_model_group(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "endpoint",
-    ["azgroup/openai/batches", "openai/deployments/azgroup/batches", "azgroup/openai/%62atches"],
+    [
+        "azgroup/openai/batches",
+        "openai/deployments/azgroup/batches",
+        "azgroup/openai/%62atches",
+        "azgroup/openai/batches/x%2F../..",
+        "openai/deployments/azgroup/batches/x%2F../..",
+        "azgroup/openai/batches/x%252F../..",
+    ],
 )
 async def test_azure_model_group_batch_create_refuses_an_input_file_another_team_uploaded(
     endpoint: str, monkeypatch: pytest.MonkeyPatch
