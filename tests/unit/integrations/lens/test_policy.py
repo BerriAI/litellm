@@ -1,6 +1,7 @@
 import asyncio
 from types import SimpleNamespace
 from typing import Final
+from unittest.mock import Mock
 
 import pytest
 from pydantic import TypeAdapter
@@ -20,6 +21,7 @@ from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broad
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 
 
 @pytest.mark.parametrize(
@@ -149,3 +151,27 @@ async def test_invalidation_during_a_writer_read_cannot_restore_an_old_allow(mon
     release.set()
     assert await first == owners
     assert await blocked_lens_owners(owners) == owners
+
+
+@pytest.mark.asyncio
+async def test_peer_reuses_shared_allow_and_deny_locally_until_its_configured_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    allowed: Final = AuthObject.lens_user_privacy("allowed").key
+    excluded: Final = AuthObject.lens_user_privacy("excluded").key
+    clock: Final = Mock(return_value=20.0)
+    cache, store = shared_cache(
+        FakeAuthCache(redis={allowed: False, excluded: True}, clock=clock), default_in_memory_ttl=5
+    )
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    owners: Final = frozenset(("allowed", "excluded"))
+
+    assert await blocked_lens_owners(owners) == {"excluded"}
+    store.redis.update({allowed: True, excluded: False})
+    clock.return_value = 24.0
+    assert await blocked_lens_owners(owners) == {"excluded"}
+    assert len(store.commands) == 1
+    clock.return_value = 26.0
+    assert await blocked_lens_owners(owners) == {"allowed"}
+    assert len(store.commands) == 2

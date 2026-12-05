@@ -5,8 +5,7 @@ from typing import TYPE_CHECKING, Final, TypeVar
 
 from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
-from litellm._internal_context import service_target
-from litellm.constants import AUTH_OBJECTS_TARGET, LITELLM_PROXY_MASTER_KEY_ALIAS, PROXY_DB_LOOKUP_DEADLINE_SECONDS
+from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS, PROXY_DB_LOOKUP_DEADLINE_SECONDS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
@@ -115,6 +114,7 @@ async def _load_restrictions(
 async def lens_owner_restrictions(owners: frozenset[str]) -> Mapping[str, bool]:
     if not owners:
         return {}
+    from litellm.proxy.common_utils.user_api_key_cache import get_management_object_ttl
     from litellm.proxy.proxy_server import (
         database_url_configured,
         general_settings_view,
@@ -130,23 +130,23 @@ async def lens_owner_restrictions(owners: frozenset[str]) -> Mapping[str, bool]:
         return dict.fromkeys(owners, False)
     keys: Final = {owner: AuthObject.lens_user_privacy(owner) for owner in owners}
     local: Final = {
-        owner: value
-        for owner, key in keys.items()
-        if isinstance(value := user_api_key_cache.get_cache(key, local_only=True), bool)
+        owner: value for owner, key in keys.items() if isinstance(value := user_api_key_cache.get_local(key), bool)
     }
     pending: Final = {owner: keys[owner] for owner in owners - local.keys()}
     if not pending:
         return local
 
     deadline: Final = asyncio.get_running_loop().time() + PROXY_DB_LOOKUP_DEADLINE_SECONDS
-    with service_target(AUTH_OBJECTS_TARGET):
-        shared: Final[Mapping[AuthObject, object] | None] = (
-            await _before_privacy_deadline(user_api_key_cache.store.read_missing(tuple(pending.values())), deadline)
-            if user_api_key_cache.has_redis
-            else {}
-        )
+    shared: Final[Mapping[AuthObject, object] | None] = (
+        await _before_privacy_deadline(user_api_key_cache.store.read_missing(tuple(pending.values())), deadline)
+        if user_api_key_cache.has_redis
+        else {}
+    )
     found: Final[Mapping[AuthObject, object]] = shared or {}
     cached: Final = {owner: decision for owner, key in pending.items() if isinstance(decision := found.get(key), bool)}
+    ttl: Final = get_management_object_ttl(user_api_key_cache)
+    for owner, blocked in cached.items():
+        user_api_key_cache.set_local(pending[owner], blocked, ttl)
     known: Final = local | cached
     missing: Final = {owner: keys[owner] for owner in owners - known.keys()}
     if not missing:
