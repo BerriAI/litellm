@@ -8,7 +8,7 @@ import { ApiError } from '../api/errors';
 import { clearBrowserCookies } from '../test/gateway';
 import { FakeModel, wireModel } from '../test/fakeModel';
 import { renderApp, signIn, strictI18n } from '../test/harness';
-import { definePageCases, entryOf, openAs, say, sectionOf, watchReplies, wire } from '../test/pages';
+import { dataCalls, definePageCases, entryOf, openAs, say, sectionOf, settled, watchReplies, wire } from '../test/pages';
 
 let model: FakeModel;
 
@@ -59,6 +59,17 @@ async function ask(user: ReturnType<typeof userEvent.setup>, text: string) {
   await user.click(screen.getByRole('button', { name: say('actions.send') }));
 }
 
+/** Switches the public catalog on or off as the administrator, through the hub settings. */
+async function setCatalog(on: boolean) {
+  await openAs('admin', 'model_hub');
+  const held = await request('GET', '/admin/v1/hub-settings').catch(() => undefined);
+  await request('PUT', '/admin/v1/hub-settings', {
+    body: { public_catalog: on, introduction: 'console catalog intro', useful_links: [] },
+    ...(held?.etag === undefined ? {} : { ifMatch: held.etag }),
+  });
+  cleanup();
+}
+
 describe('top', () => {
   for (const id of ['chat-api-keys', 'chat-usage', 'chat-integrations', 'chat-logs', 'chat-credentials']) {
     describe(id, () => definePageCases(id));
@@ -70,15 +81,6 @@ describe('top', () => {
   }
 
   it('pages_top::public_catalog_answers_without_a_session_only_while_the_hub_setting_is_on', async () => {
-    const setCatalog = async (on: boolean) => {
-      await openAs('admin', 'model_hub');
-      const held = await request('GET', '/admin/v1/hub-settings').catch(() => undefined);
-      await request('PUT', '/admin/v1/hub-settings', {
-        body: { public_catalog: on, introduction: 'console catalog intro', useful_links: [] },
-        ...(held?.etag === undefined ? {} : { ifMatch: held.etag }),
-      });
-      cleanup();
-    };
     const refusal = async (path: string): Promise<number | undefined> => {
       const error: unknown = await request('GET', path).then(
         () => undefined,
@@ -102,6 +104,34 @@ describe('top', () => {
     await openAs('anonymous', 'model_hub');
     expect(await refusal('/public/model_hub')).toBe(404);
     expect(await refusal('/public/model_hub/info')).toBe(404);
+  });
+
+  it('pages_top::catalog_cards_read_the_model_agent_mcp_and_skill_hubs_and_no_management_route', async () => {
+    await setCatalog(true);
+    const hubs = ['/public/model_hub', '/public/agent_hub', '/public/mcp_hub', '/public/skill_hub'];
+    const answered = new Map<string, number>();
+    const urls: string[] = [];
+    wire();
+    const live = runtime.fetch;
+    runtime.fetch = async (input, init) => {
+      const resp = await live(input, init);
+      urls.push(String(input));
+      answered.set(new URL(String(input)).pathname, resp.status);
+      return resp;
+    };
+    renderApp(entryOf('model_hub').path);
+    const section = await sectionOf('model_hub', 'public_catalog_cards');
+    await settled(section);
+    // Each hub is read without a session; one its own switch turns off answers 404 and shows that
+    // failure, one that answers shows its rows.
+    for (const hub of hubs) {
+      expect(answered.has(hub)).toBe(true);
+      if (answered.get(hub) === 200) expect(within(section).getByRole('table', { name: hub })).toBeInTheDocument();
+    }
+    expect(answered.get('/public/model_hub')).toBe(200);
+    expect(dataCalls(urls)).toEqual([]);
+    cleanup();
+    await setCatalog(false);
   });
 
   // The `dashboard` page of the old console is the root of its `(dashboard)` route group: it sends
