@@ -5510,6 +5510,32 @@
         "generateContent": true
       }
     },
+    "synap": {
+      "display_name": "Synap402 (`synap`)",
+      "url": "https://docs.litellm.ai/docs/providers/synap",
+      "endpoints": {
+        "chat_completions": true,
+        "responses": true,
+        "text_completion": true,
+        "embeddings": false,
+        "image_generations": false,
+        "image_edits": false,
+        "audio_transcriptions": false,
+        "audio_speech": false,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": false,
+        "batches": false,
+        "messages": true,
+        "interactions": true,
+        "systemone": false,
+        "a2a": true,
+        "generateContent": true
+      }
+    },
     "lyceum": {
       "display_name": "Lyceum (`lyceum`)",
       "url": "https://docs.litellm.ai/docs/providers/lyceum",
