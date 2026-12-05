@@ -351,3 +351,50 @@ def test_openai_key_pattern_scans_repeated_prefixes_without_stalling(prefix: str
     elapsed: Final = time.perf_counter() - started
     assert match is None
     assert elapsed < 1.0
+
+
+@pytest.mark.parametrize(
+    ("text", "spans"),
+    [
+        ("Ship to 123 Main Street please", ((8, 23),)),
+        ("I live at 1600 Pennsylvania Ave.", ((10, 31),)),
+        ("Send it to 42 O'Brien-Smith Rd today", ((11, 30),)),
+        ("From 12 Oak Street and then 5 Elm Street", ((5, 40),)),
+        ("123 Main St, 456 Oak Ave", ((0, 11), (13, 24))),
+        ("99 elm blvd", ((0, 11),)),
+        ("7 5th Avenue", ((0, 12),)),
+        ("123456 Main Street", ((0, 18),)),
+        ("123 Main" + " " * 500 + "St", ((0, 510),)),
+        ("123 Main - Street", ((0, 17),)),
+        ("123 Main   Street", ((0, 17),)),
+        ("1234567 Main Street", ()),
+        ("I have 3 apples and 4 oranges", ()),
+        ("1 1 1 1 X", ()),
+    ],
+)
+def test_street_address_ordinary_text_matches_as_before(text: str, spans: tuple[tuple[int, int], ...]) -> None:
+    pattern: Final = get_compiled_pattern("street_address")
+
+    assert tuple(m.span() for m in pattern.finditer(text)) == spans
+
+
+@pytest.mark.parametrize("name_words", [31, 32])
+def test_street_address_name_up_to_32_words_is_matched(name_words: int) -> None:
+    text: Final = "At 7 " + "word " * (name_words - 1) + "Main Street we met"
+
+    assert [m.span() for m in get_compiled_pattern("street_address").finditer(text)] == [(3, len(text) - 7)]
+
+
+def test_street_address_match_length_does_not_grow_with_text_before_it() -> None:
+    pattern: Final = get_compiled_pattern("street_address")
+
+    def match_lengths(repeats: int) -> tuple[int, ...]:
+        text: Final = "1 " * repeats + "Main Street"
+        return tuple(end - start for start, end in (m.span() for m in pattern.finditer(text)))
+
+    assert match_lengths(200) == match_lengths(400)
+    assert max(match_lengths(200)) < 200
+
+
+def test_street_address_name_of_33_words_is_not_matched() -> None:
+    assert get_compiled_pattern("street_address").search("1 " + "word " * 33 + "Street") is None
