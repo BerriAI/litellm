@@ -55,6 +55,7 @@ from litellm.litellm_core_utils.hidden_params import (
     set_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.litellm_core_utils.tool_fields import chat_member_name, qualified_member_name
 from litellm.llms.anthropic.common_utils import supports_anthropic_cache_control
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
@@ -69,7 +70,7 @@ from litellm.responses.litellm_completion_transformation.session_handler import 
     ResponsesSessionHandler,
 )
 from litellm.responses.utils import held_by_a_provider
-from litellm.types.llms.anthropic import AnthropicToolSearchToolRegex
+from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX, AnthropicToolSearchToolRegex
 from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.llms.bedrock import S3MediaImageUrlObject
 from litellm.types.llms.openai import (
@@ -1384,7 +1385,9 @@ class LiteLLMCompletionResponsesConfig:
         a reasoning message that hosted search text was merged onto. A reasoning item does not
         record where each block sat between the turn's server tool steps and
         text, and Claude rejects a latest assistant message whose thinking
-        blocks sit side by side when it wrote them apart.
+        blocks sit side by side when it wrote them apart. A message carrying
+        Claude's own server tool calls (a tool search) keeps every block, since
+        the Anthropic prompt factory puts each one back ahead of its tool step.
 
         If the reasoning item is not followed by an assistant message (e.g. a
         stateless chain replays ``reasoning`` + ``user``), the standalone
@@ -1422,6 +1425,12 @@ class LiteLLMCompletionResponsesConfig:
                 return msg.get("tool_calls")
             return getattr(msg, "tool_calls", None)
 
+        def _places_blocks_between_server_tool_steps(msg: object) -> bool:
+            return isinstance(_content(msg), (str, type(None))) and any(
+                str(message_field(tool_call, "id") or "").startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX)
+                for tool_call in parts_of(_tool_calls(msg))
+            )
+
         def _apply_pending(
             msg: object,
             pending_items: Sequence[
@@ -1433,6 +1442,8 @@ class LiteLLMCompletionResponsesConfig:
         ) -> None:
             pending_texts: Final = tuple(text for text, _ in pending_items if text)
             pending_blocks: Final = tuple(chain.from_iterable(blocks or () for _, blocks in pending_items))
+            own_blocks: Final = _thinking_blocks(msg) or ()
+            keeps_every_block: Final = _places_blocks_between_server_tool_steps(msg)
             if pending_texts:
                 existing_text: Final = _reasoning_text(msg)
                 combined: Final = "\n".join(pending_texts + ((existing_text,) if existing_text else ()))
@@ -1440,9 +1451,9 @@ class LiteLLMCompletionResponsesConfig:
                     cast(dict[str, object], msg)["reasoning_content"] = combined  # cast-ok: mutable reasoning carrier
                 else:
                     setattr(msg, "reasoning_content", combined)  # noqa: B010  # attribute name is fixed, not dynamic
-            own_blocks: Final = _thinking_blocks(msg) or ()
-            if pending_blocks or len(own_blocks) > 1:
-                replayed: Final = list((pending_blocks + own_blocks)[-1:])
+            if pending_blocks or (len(own_blocks) > 1 and not keeps_every_block):
+                blocks: Final = pending_blocks + own_blocks
+                replayed: Final = list(blocks if keeps_every_block else blocks[-1:])
                 if isinstance(msg, dict):
                     cast(dict[str, object], msg)["thinking_blocks"] = replayed  # cast-ok: mutable reasoning carrier
                 else:

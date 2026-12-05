@@ -277,6 +277,46 @@ class TestEncryptedReasoningRoundTrip:
         assert len(messages) == 1
         assert [block["thinking"] for block in messages[0]["thinking_blocks"]] == ["newer"]
 
+    @pytest.mark.parametrize("blocks_from_reasoning_item", [False, True], ids=["own_blocks", "reasoning_item_blocks"])
+    @pytest.mark.parametrize(
+        ("content", "call_id", "kept"),
+        [
+            pytest.param(None, "srvtoolu_01Search", ["a", "b"], id="tool_search_without_text"),
+            pytest.param("Searching my tools.", "srvtoolu_01Search", ["a", "b"], id="tool_search_with_text"),
+            pytest.param(
+                [{"type": "text", "text": "Searching my tools."}], "srvtoolu_01Search", ["b"], id="list_content"
+            ),
+            pytest.param(None, "toolu_01Weather", ["b"], id="client_tool_call"),
+        ],
+    )
+    def test_turn_with_server_tool_calls_keeps_every_block_the_factory_can_place(
+        self, content, call_id, kept, blocks_from_reasoning_item
+    ):
+        first = {"type": "thinking", "thinking": "find a weather tool", "signature": "a"}
+        second = {"type": "thinking", "thinking": "call it", "signature": "b"}
+        tool_call_turn = {
+            "role": "assistant",
+            "content": content,
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": "tool_search_tool_regex", "arguments": '{"pattern": "weather"}'},
+                }
+            ],
+        }
+        turns = (
+            [
+                {"role": "assistant", "content": None, "thinking_blocks": [first]},
+                {**tool_call_turn, "thinking_blocks": [second]},
+            ]
+            if blocks_from_reasoning_item
+            else [{**tool_call_turn, "thinking_blocks": [first, second]}]
+        )
+        messages = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(turns)
+        assert len(messages) == 1
+        assert [block["signature"] for block in messages[0]["thinking_blocks"]] == kept
+
     @pytest.mark.parametrize("block_count", [2, 3])
     @pytest.mark.parametrize("answer_first", [True, False], ids=["answer_before_searches", "searches_before_answer"])
     def test_web_search_turn_replays_only_its_last_thinking_block(self, answer_first, block_count):
