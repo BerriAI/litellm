@@ -25,6 +25,7 @@ from litellm.types.utils import (
     Choices,
     ModelResponse,
     TextCompletionResponse,
+    Usage,
 )
 
 if TYPE_CHECKING:
@@ -110,6 +111,14 @@ class GeminiPassthroughLoggingHandler:
                 "kwargs": kwargs,
             }
 
+        if GeminiPassthroughLoggingHandler._is_cached_contents_create(httpx_response, url_route):
+            return GeminiPassthroughLoggingHandler._cached_contents_create_handler(
+                response_body=response_body,
+                logging_obj=logging_obj,
+                request_body=request_body,
+                kwargs=kwargs,
+            )
+
         if "generateContent" in url_route:
             model = GeminiPassthroughLoggingHandler.extract_model_from_url(url_route)
 
@@ -137,6 +146,54 @@ class GeminiPassthroughLoggingHandler:
                 "result": None,
                 "kwargs": kwargs,
             }
+
+    @staticmethod
+    def _is_cached_contents_create(httpx_response: httpx.Response, url_route: str) -> bool:
+        try:
+            request: Final = httpx_response.request
+        except RuntimeError:
+            return False
+        if request.method != "POST":
+            return False
+        return httpx.URL(url_route).path.rstrip("/").endswith("cachedContents")
+
+    @staticmethod
+    def _cached_contents_create_handler(
+        response_body: Mapping[str, object],
+        logging_obj: LiteLLMLoggingObj,
+        request_body: Mapping[str, object],
+        kwargs: Mapping[str, object],
+    ) -> PassThroughEndpointLoggingTypedDict:
+        usage_metadata: Final = response_body.get("usageMetadata")
+        total_tokens: Final = usage_metadata.get("totalTokenCount") if isinstance(usage_metadata, dict) else None
+        if not isinstance(total_tokens, int) or total_tokens <= 0:
+            return {"result": None, "kwargs": dict(kwargs)}
+        raw_model: Final = response_body.get("model") or request_body.get("model") or "unknown"
+        model: Final = str(raw_model).removeprefix("models/")
+        litellm_model_response: Final = ModelResponse(
+            id=logging_obj.litellm_call_id,
+            model=model,
+            usage=Usage(prompt_tokens=total_tokens, completion_tokens=0, total_tokens=total_tokens),
+        )
+        response_cost: Final = litellm.completion_cost(
+            completion_response=litellm_model_response,
+            model=model,
+            custom_llm_provider="gemini",
+        )
+        set_hidden_param(litellm_model_response, "response_cost", response_cost)
+        set_hidden_param(litellm_model_response, "provider_response_id", litellm_model_response.id)
+        logging_obj.model = litellm_model_response.model or model  # rebind-ok: logging object must carry billed model
+        logging_obj.model_call_details["model"] = logging_obj.model  # rebind-ok: spend row reads the model from here
+        logging_obj.model_call_details["custom_llm_provider"] = "gemini"  # rebind-ok: spend row needs the provider
+        return {
+            "result": litellm_model_response,
+            "kwargs": {
+                **kwargs,
+                "response_cost": response_cost,
+                "model": model,
+                "custom_llm_provider": "gemini",
+            },
+        }
 
     @staticmethod
     def gemini_deployment_id(model: str) -> str | None:
