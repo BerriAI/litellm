@@ -5086,7 +5086,7 @@
         "priorityDescription": "Optional. Leave blank to keep the default order: global, then teams, keys, tags, models.",
         "priorityPlaceholder": "e.g. 10",
         "default": "Default (fallback)",
-        "defaultHint": "A default attachment is applied only when no non-default attachment matches the request on the same hook. A policy whose guardrails are all steps of its pipeline and run only on the pipeline's mode runs only on that mode. Any other policy runs on every hook.",
+        "defaultHint": "A default attachment is applied only when no non-default attachment matches the request on the same hook. A policy whose guardrails are all steps of its pipeline and run only on the pipeline's mode runs only on that mode. Any other policy counts as running on every hook, so defaults on every hook are skipped when it matches.",
         "defaultDescription": "Use this for the guardrail everyone gets unless they opt in to another attachment."
       },
       "scopeTypes": {
