@@ -976,6 +976,17 @@ fn committed_required_drills_name_cases_of_the_drill_runbook() {
     for case in cases {
         assert!(case.starts_with("e2e::drills::"), "{case}");
         assert!(runbook.contains(case), "{case} is not in dr-drills.md");
+        let (module, name) = case.rsplit_once("::").unwrap();
+        let file = root
+            .join("tests/test_suite/suite")
+            .join(format!("{}.rs", module.replace("::", "/")));
+        let source = std::fs::read_to_string(&file)
+            .unwrap_or_else(|err| panic!("{case}: no module file {}: {err}", file.display()));
+        assert!(
+            source.contains(&format!("fn {name}(")),
+            "{case} names no test of {}",
+            file.display()
+        );
     }
 }
 
