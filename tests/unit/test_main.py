@@ -3933,6 +3933,39 @@ def test_azure_chat_sends_the_effort_of_a_mode_no_row_refuses_without_drop_param
     assert json.loads(azure_chat_route.calls[0].request.content)["reasoning_effort"] == "low"
 
 
+_FOUNDRY_HOST: Final = "https://reasoning.services.ai.azure.com"
+
+
+@pytest.fixture
+def foundry_chat_route(openai_chat_route: respx.Route, respx_mock: respx.MockRouter) -> respx.Route:
+    return respx_mock.post(url__regex=rf"{_FOUNDRY_HOST}/.*chat/completions.*").respond(json=_OPENAI_CHAT_ANSWER)
+
+
+@pytest.mark.parametrize("model", _MODE_REFUSING_CHAT_MODELS)
+@pytest.mark.parametrize("api_path", ["/openai/v1", "/models"])
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_azure_ai_chat_on_a_foundry_host_follows_drop_params_for_a_refused_reasoning_mode(
+    model: str, api_path: str, drop_params: bool, foundry_chat_route: respx.Route
+):
+    def call() -> litellm.ModelResponse | litellm.CustomStreamWrapper:
+        return litellm.completion(
+            model=f"azure_ai/{model}",
+            messages=[{"role": "user", "content": "hello"}],
+            api_base=f"{_FOUNDRY_HOST}{api_path}",
+            api_key="fake-key",
+            reasoning_effort=_REFUSED_MODE_REASONING,
+            drop_params=drop_params,
+        )
+
+    if not drop_params:
+        with pytest.raises(litellm.UnsupportedParamsError, match=r"reasoning_effort\.mode"):
+            call()
+        assert foundry_chat_route.called is False
+        return
+    call()
+    assert json.loads(foundry_chat_route.calls[0].request.content)["reasoning_effort"] == "low"
+
+
 @pytest.mark.parametrize(
     "reasoning_effort, drop_params, sent",
     [

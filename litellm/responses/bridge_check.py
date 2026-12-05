@@ -152,8 +152,11 @@ def _reaches_openai(custom_llm_provider: str, api_base: str | None) -> bool:
     return custom_llm_provider == "openai" and _targets_openai_api(api_base)
 
 
+_AZURE_CHAT_PROVIDERS: Final = frozenset({LlmProviders.AZURE.value, LlmProviders.AZURE_AI.value})
+
+
 def _checks_chat_reasoning_object(custom_llm_provider: str, api_base: str | None) -> bool:
-    return custom_llm_provider == LlmProviders.AZURE.value or _reaches_openai(custom_llm_provider, api_base)
+    return custom_llm_provider in _AZURE_CHAT_PROVIDERS or _reaches_openai(custom_llm_provider, api_base)
 
 
 def _chat_refuses_effort_level(model: str, level: str) -> bool:
