@@ -32,6 +32,7 @@ from litellm.proxy.proxy_server import app
 from litellm.types.utils import SpecialEnums
 from litellm.types.vector_stores import LiteLLM_ManagedVectorStore
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
+from tests.unit.proxy._prisma import prisma_with_empty_config
 
 _TEAM_PROVIDER_KEY: Final = "team-openai-key"
 _REGISTRY_PROVIDER_KEY: Final = "registry-openai-key"
@@ -2753,3 +2754,150 @@ class TestVectorStoreUploadControls:
         assert server_filename.endswith(".txt")
         assert secured_content_type == "text/plain"
         assert content_bytes == b"benign document text\n"
+
+
+@dataclass(frozen=True, slots=True)
+class _CustomerRows:
+    identifier: str
+    rows: Mapping[str, Mapping[str, object]]
+
+    async def find_unique(
+        self, where: Mapping[str, object], include: Mapping[str, bool] | None = None
+    ) -> Mapping[str, object] | None:
+        return self.rows.get(str(where[self.identifier]))
+
+
+@dataclass(frozen=True, slots=True)
+class _NoManagedVectorStores:
+    async def find_many(self, where: Mapping[str, object], take: int) -> Sequence[object]:
+        return ()
+
+
+def _customer_database(allowed_models: Sequence[str]) -> object:
+    client: Final = prisma_with_empty_config()
+    database: Final = client.db
+    database.litellm_customerorganizationtable = _CustomerRows(
+        "customer_org_id", {"org-1": {"budget": {"allowed_models": list(allowed_models)}}}
+    )
+    database.litellm_customerteamtable = _CustomerRows("customer_team_id", {})
+    database.litellm_customermembertable = _CustomerRows("customer_member_id", {})
+    database.litellm_managedvectorstorestable = _NoManagedVectorStores()
+    return client
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenAIUpstream:
+    search: respx.Route
+    completion: respx.Route
+
+
+@pytest.fixture
+def openai_upstream(
+    httpx_transport: None, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> _OpenAIUpstream:
+    monkeypatch.setenv("OPENAI_API_KEY", _ENVIRONMENT_OPENAI_KEY)
+    for unset in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(unset, raising=False)
+    return _OpenAIUpstream(
+        search=respx_mock.post("https://api.openai.com/v1/vector_stores/vs_test_123/search").respond(
+            json=_OPENAI_SEARCH_PAGE
+        ),
+        completion=respx_mock.post(f"{_TEAM_OPENAI_BASE}/chat/completions").respond(
+            json={
+                "id": "chatcmpl-a",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "answer-a"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
+        ),
+    )
+
+
+def _rag_query_as_customer_key(
+    customer_models: Sequence[str] | None,
+    rerank_model: str,
+    check_rerank_model: bool = True,
+    model_group_alias: Mapping[str, str] = MappingProxyType({}),
+) -> httpx.Response:
+    auth: Final = UserAPIKeyAuth(
+        user_id="user-a",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        metadata={"customer_org_id": "org-1"} if customer_models is not None else {},
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model-a",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "completion-key",
+                    "api_base": _TEAM_OPENAI_BASE,
+                },
+            }
+        ],
+        model_group_alias=dict(model_group_alias),
+    )
+    with (
+        patch.dict(app.dependency_overrides, {user_api_key_auth: lambda: auth}),
+        patch("litellm.vector_store_registry", None),
+        patch("litellm.rag_query_check_rerank_model", check_rerank_model),
+        patch("litellm.proxy.proxy_server.llm_router", router),
+        patch(
+            "litellm.proxy.proxy_server.prisma_client",
+            _customer_database(customer_models) if customer_models is not None else None,
+        ),
+    ):
+        return TestClient(app).post(
+            "/v1/rag/query",
+            json={
+                "model": "model-a",
+                "messages": [{"role": "user", "content": "question-a"}],
+                "retrieval_config": {"vector_store_id": "vs_test_123", "custom_llm_provider": "openai"},
+                "rerank": {"enabled": True, "model": rerank_model},
+            },
+        )
+
+
+@pytest.mark.parametrize(
+    "customer_models, check_rerank_model, expected, upstream_calls",
+    (
+        (["model-a"], True, 403, 0),
+        (["other-model"], True, 403, 0),
+        (["model-a", "rerank-model-a"], True, 200, 1),
+        (None, True, 200, 1),
+        (["other-model"], False, 200, 1),
+    ),
+    ids=(
+        "customer_allows_only_the_chat_model",
+        "customer_allows_neither",
+        "customer_allows_both",
+        "no_customer_binding",
+        "rerank_check_off_customer_omits_the_chat_model",
+    ),
+)
+def test_rag_query_checks_the_customer_model_scopes_for_both_models(
+    openai_upstream: _OpenAIUpstream,
+    customer_models: Sequence[str] | None,
+    check_rerank_model: bool,
+    expected: int,
+    upstream_calls: int,
+) -> None:
+    response: Final = _rag_query_as_customer_key(customer_models, "rerank-model-a", check_rerank_model)
+
+    assert response.status_code == expected, response.text
+    assert openai_upstream.search.call_count == upstream_calls
+    assert openai_upstream.completion.call_count == upstream_calls
+
+
+def test_rag_query_reads_the_customer_rerank_model_by_its_exact_name(openai_upstream: _OpenAIUpstream) -> None:
+    response: Final = _rag_query_as_customer_key(
+        ["model-a"], "rerank-model-a", model_group_alias={"rerank-model-a": "model-a"}
+    )
+
+    assert response.status_code == 403, response.text
+    assert openai_upstream.search.call_count == 0
+    assert openai_upstream.completion.call_count == 0

@@ -13,7 +13,7 @@ aquery carries the completion response with real usage and cost.
 import asyncio
 import datetime
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from types import MappingProxyType
 from typing import Final, cast
@@ -260,7 +260,7 @@ async def test_aquery_billed_cost_includes_priced_vector_store_search():
 
 
 @pytest.mark.asyncio
-async def test_aquery_with_rerank_bills_once_and_folds_rerank_cost():
+async def test_aquery_with_rerank_bills_once_and_folds_rerank_cost() -> None:
     """
     When rerank is enabled, its sub-call must run under the internal-call
     context (no standalone billing event) and its cost must be folded into
@@ -274,8 +274,9 @@ async def test_aquery_with_rerank_bills_once_and_folds_rerank_cost():
     litellm.callbacks = [recording_logger]
     rerank_seen = {}
 
-    async def fake_arerank(**kwargs):
+    async def fake_arerank(model: str, query: str, documents: Sequence[str], top_n: int) -> RerankResponse:
         rerank_seen["internal"] = is_internal_call.get()
+        rerank_seen["model"] = model
         rerank_result = RerankResponse(id="rr_1", results=[{"index": 0, "relevance_score": 0.9}], meta={})
         rerank_result._hidden_params["response_cost"] = 0.001
         return rerank_result
@@ -295,6 +296,7 @@ async def test_aquery_with_rerank_bills_once_and_folds_rerank_cost():
         litellm.callbacks = original_callbacks
 
     assert rerank_seen["internal"] is True
+    assert rerank_seen["model"] == "cohere/rerank-english-v3.0"
     assert is_internal_call.get() is False
 
     assert isinstance(response, ModelResponse)

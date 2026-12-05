@@ -52,6 +52,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     safe_get_request_parsed_body,
 )
 from litellm.proxy.pricing_currency import PRICING_CURRENCY_FIELD
+from litellm.rag.rag_query import RAGQuery
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
 )
@@ -2580,6 +2581,7 @@ _MODEL_ROUTING_SESSION_MODEL_ROUTE_MARKERS: Final = (
     "/realtime/calls",
     "/live/sessions",
 )
+_MODEL_ROUTING_RAG_QUERY_ROUTE_MARKERS: Final = ("/rag/query",)
 _MODEL_ROUTING_ID_FIELDS: Final = (
     "file_id",
     "input_file_id",
@@ -2779,6 +2781,14 @@ def _cache_prediction_model_candidates(
         current_deployment_id=current_id, candidate_deployment_id=candidate_id, llm_router=llm_router, team_id=team_id
     )
     return tuple(deployment.model_name for deployment in deployments) if deployments is not None else ()
+
+
+def rag_query_rerank_model(request_data: Mapping[str, object], route: str) -> str | None:
+    if not litellm.rag_query_check_rerank_model:
+        return None
+    if not _route_matches_any_marker(route=route, markers=_MODEL_ROUTING_RAG_QUERY_ROUTE_MARKERS):
+        return None
+    return RAGQuery.rerank_model(request_data.get("rerank"))
 
 
 def _extract_model_candidates_from_request(

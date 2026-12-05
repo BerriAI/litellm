@@ -80,6 +80,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     check_end_user_budget,
     common_checks,
     delete_cache_key_object,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
+    exact_model_names,
     get_end_user_object,
     get_key_end_user_budget_id,
     get_org_object_for_request,
@@ -97,6 +98,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     key_access_group_grants_model,
     key_model_aliases_for_auth_check,
     model_max_budget_of,
+    model_name_only_token,
     personal_key_team_model_access_applies,
     request_skips_budget_checks,
     resolve_and_validate_end_user_id,
@@ -134,6 +136,7 @@ from litellm.proxy.auth.auth_utils import (
     mark_authentication_failure,
     normalize_request_route,
     pre_db_read_auth_checks,
+    rag_query_rerank_model,
     refusals_fail_authentication,
     request_dispatched_to_pass_through_endpoint,
     request_dispatched_to_provider_pass_through,
@@ -4090,6 +4093,16 @@ async def enforce_key_and_fallback_model_access(
                 valid_token=valid_token,
                 llm_router=llm_router,
             )
+
+        rerank_model: Final = rag_query_rerank_model(request_data, route)
+        if rerank_model is not None:
+            with exact_model_names():
+                await can_key_call_model(
+                    model=rerank_model,
+                    llm_model_list=llm_model_list,
+                    valid_token=model_name_only_token(valid_token),
+                    llm_router=llm_router,
+                )
 
         fallback_names: Final = tuple(
             name

@@ -887,6 +887,92 @@ async def test_dashboard_denied_fallback_keeps_its_existing_reservation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/rag/query", "/v1/rag/query"])
+async def test_dashboard_rag_query_with_rerank_bills_the_team_granting_the_chat_model(
+    monkeypatch: pytest.MonkeyPatch, teams: None, route: str
+) -> None:
+    _billing_database(monkeypatch, LiteLLM_UserTable(user_id="u1", models=["no-default-models"], teams=["team-a"]))
+    token: Final = UserAPIKeyAuth(
+        api_key="dashboard-key",
+        user_id="u1",
+        team_id=UI_TEAM_ID,
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        max_budget=20,
+        spend=0,
+    )
+    request: Final = Request({"type": "http", "method": "POST", "path": route, "headers": []})
+    body: Final = {
+        "model": "gpt-a",
+        "messages": [{"role": "user", "content": "question-a"}],
+        "retrieval_config": {"vector_store_id": "store-a"},
+        "rerank": {"enabled": True, "model": "shared"},
+    }
+
+    billed: Final = await _authorize_authenticated_request(
+        token, request, dict(body), route, "dashboard-key", force_virtual_key_checks=True
+    )
+
+    assert billed is not None
+    assert billed.team_id == "team-a"
+    assert billed.budget_reservation is not None
+    await release_budget_reservation(billed.budget_reservation)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rerank_model, aliases, allowed",
+    (
+        ("gpt-b", {}, True),
+        ("gpt-c", {}, False),
+        ("alias-b", {"alias-b": "gpt-b"}, False),
+    ),
+    ids=(
+        "rerank_model_granted_by_another_team",
+        "rerank_model_granted_by_no_team",
+        "rerank_model_granted_by_alias_only",
+    ),
+)
+async def test_dashboard_rag_query_rerank_model_follows_any_team_of_the_user_by_exact_name(
+    monkeypatch: pytest.MonkeyPatch, teams: None, rerank_model: str, aliases: Mapping[str, str], allowed: bool
+) -> None:
+    route: Final = "/v1/rag/query"
+    _billing_database(
+        monkeypatch, LiteLLM_UserTable(user_id="u1", models=["no-default-models"], teams=["team-a", "team-b"])
+    )
+    token: Final = UserAPIKeyAuth(
+        api_key="dashboard-key",
+        user_id="u1",
+        team_id=UI_TEAM_ID,
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        aliases=dict(aliases),
+        max_budget=20,
+        spend=0,
+    )
+    request: Final = Request({"type": "http", "method": "POST", "path": route, "headers": []})
+    body: Final = {
+        "model": "gpt-a",
+        "messages": [{"role": "user", "content": "question-a"}],
+        "retrieval_config": {"vector_store_id": "store-a"},
+        "rerank": {"enabled": True, "model": rerank_model},
+    }
+
+    check: Final = _authorize_authenticated_request(
+        token, request, dict(body), route, "dashboard-key", force_virtual_key_checks=True
+    )
+
+    if not allowed:
+        with pytest.raises(ModelAccessDeniedProxyException) as refused:
+            await check
+        assert refused.value.code == "403"
+        return
+    billed: Final = await check
+    assert billed is not None
+    assert billed.team_id == "team-a"
+    if billed.budget_reservation is not None:
+        await release_budget_reservation(billed.budget_reservation)
+
+
+@pytest.mark.asyncio
 async def test_dashboard_billing_denies_an_exhausted_only_team(monkeypatch: pytest.MonkeyPatch, teams: None) -> None:
     owner: Final = LiteLLM_UserTable(user_id="u1", models=["no-default-models"], teams=["team-exhausted"])
     _billing_database(monkeypatch, owner)

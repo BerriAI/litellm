@@ -7,8 +7,9 @@ nothing, and every level that can name a group (key, team, team-member scope, pr
 unioned rather than ranked.
 """
 
+from collections.abc import Mapping
 from types import SimpleNamespace
-from typing import NoReturn
+from typing import Final, NoReturn
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -540,3 +541,79 @@ async def test_common_checks_blocks_a_request_whose_group_is_over_budget(rust_au
 async def test_free_model_routes_skip_the_model_access_group_budget_check(rust_auth_stores: RustAuthStores):
     """skip_budget_checks is how free models stay free; it has to cover this budget too."""
     assert await _common_checks_with_over_budget_group(rust_auth_stores, skip_budget_checks=True) is True
+
+
+_RERANK_MODEL_LIST: Final = (
+    *MODEL_LIST,
+    {
+        "model_name": "rerank-a",
+        "litellm_params": {"model": "cohere/rerank-english-v3.0", "api_key": "k"},
+        "model_info": {"access_groups": ["tier-a"]},
+    },
+)
+
+
+async def _rag_query_with_rerank_group(
+    stores: RustAuthStores, *, group_spend: float, rerank: Mapping[str, object] | None
+) -> UserAPIKeyAuth:
+    cache: Final = await _cache()
+    stores.model_access_group.groups.update([_budget_row("tier-a", max_budget=1.0)])
+    read, _ = _spend_reader({MODEL_ACCESS_GROUP_COUNTER_KEY: group_spend})
+    token: Final = UserAPIKeyAuth(api_key="hashed", models=["claude-sonnet", "tier-a"], user_id=USER_ID)
+
+    with (
+        patch(  # test-quality-ok: common_checks lazily imports prisma_client from proxy_server
+            "litellm.proxy.proxy_server.prisma_client", _ExplodingPrismaClient()
+        ),
+        patch(  # test-quality-ok: common_checks lazily imports user_api_key_cache from proxy_server
+            "litellm.proxy.proxy_server.user_api_key_cache", cache
+        ),
+        patch(  # test-quality-ok: get_current_spend is lazily imported inside the budget check
+            "litellm.proxy.proxy_server.get_current_spend", read
+        ),
+    ):
+        await common_checks(
+            request_body={
+                "model": "claude-sonnet",
+                "messages": [],
+                "retrieval_config": {"vector_store_id": "store-a"},
+                "rerank": rerank,
+            },
+            team_object=None,
+            user_object=None,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/v1/rag/query",
+            llm_router=Router(model_list=list(_RERANK_MODEL_LIST)),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=cache),
+            valid_token=token,
+            request=SimpleNamespace(
+                method="POST", headers={}, query_params={}, url=SimpleNamespace(path="/v1/rag/query")
+            ),
+        )
+    return token
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rerank, check_rerank_model",
+    (
+        ({"enabled": True, "model": "rerank-a"}, True),
+        (None, True),
+        ({"enabled": False, "model": "rerank-a"}, True),
+        ({"enabled": True, "model": "rerank-a"}, False),
+    ),
+    ids=("rerank_enabled", "no_rerank", "rerank_disabled", "rerank_check_off"),
+)
+async def test_rag_query_stamps_and_budgets_only_the_top_level_model_as_on_main(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    rerank: Mapping[str, object] | None,
+    check_rerank_model: bool,
+) -> None:
+    monkeypatch.setattr("litellm.rag_query_check_rerank_model", check_rerank_model)
+
+    token: Final = await _rag_query_with_rerank_group(rust_auth_stores, group_spend=99.0, rerank=rerank)
+
+    assert token.matched_model_access_groups is None
