@@ -1,4 +1,4 @@
-`POST me/cli-keys`（CLI 登录 key，§8.11 ApiKey 来源）；# LiteLLM 纯 Rust 重构整体架构设计
+# LiteLLM 纯 Rust 重构整体架构设计
 
 | 项 | 值 |
 |---|---|
@@ -2881,7 +2881,7 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 | 资源 | 操作 | 权限 | 作用域 | 门控 |
 |---|---|---|---|---|
 | `bootstrap` | `POST` | master_key（§8.1） | — | — |
-| `me` | `GET`；`POST me/password`；`GET/DELETE sessions?user=me`（§8.21.14）；`POST me/playground-keys`；`me/provider-connections`（list/start/poll/delete）；`GET me/mcp-servers` | 已登录即可 | 自己 | —（核心：个人 provider 连接与 BYOK 在旧服务端无授权判定，§8.17.4 表 A 未列） |
+| `me` | `GET`；`POST me/password`；`GET/DELETE sessions?user=me`（§8.21.14）；`POST me/playground-keys`；`POST me/cli-keys`（CLI 登录 key，§8.11 ApiKey 来源）；`me/provider-connections`（list/start/poll/delete）；`GET me/mcp-servers` | 已登录即可 | 自己 | —（核心：个人 provider 连接与 BYOK 在旧服务端无授权判定，§8.17.4 表 A 未列） |
 | 公共认证端点 `/auth/v1/*` | 本地登录、OIDC、SAML、登出（见 §8.21.14） | 公开（受登录限流） | — | 组织级 IdP：`org_idp` |
 | 网关授权服务器端点（§8.10.12） | `/.well-known/*` discovery、`/register`（DCR）、`/authorize`、`/token`、`/revoke`、`/oauth/device_authorization`；CLI 与 MCP 客户端共用（§8.27.1） | 公开（受限流） | — | — |
 | `oauth-clients` | list、revoke（查看与吊销 CLI 与 MCP 客户端在 §8.10.12 授权服务器上的授权，表 `oauth_clients`、`oauth_grants`） | `oauth_clients:read/write` | P；M（只限自己的授权） | — |
