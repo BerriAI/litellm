@@ -281,12 +281,18 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
         regional: Final = (f"bedrock_mantle/{region}/{bare}",) if region else ()
         return (*regional, f"bedrock_mantle/{bare}")
 
+    def _is_unlisted_daybreak(self, model: str) -> bool:
+        return bedrock_model_is_openai_daybreak(model) and self._sampling_row(model) is None
+
     def _follows_gpt_5_sampling_rule(self, model: str) -> bool:
         return (
             super()._follows_gpt_5_sampling_rule(model)
             or bedrock_model_is_openai_gpt(model)
-            or (bedrock_model_is_openai_daybreak(model) and self._sampling_row(model) is None)
+            or self._is_unlisted_daybreak(model)
         )
+
+    def _allows_effort_none(self, model: str, follows_gpt_5_rule: bool) -> bool:
+        return self._is_unlisted_daybreak(model) or super()._allows_effort_none(model, follows_gpt_5_rule)
 
     def map_openai_params(
         self,

@@ -246,12 +246,18 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
     def _model_map_lookup_name(model: str) -> str:
         return _without_chat_completions_route(model)
 
+    def _is_unlisted_daybreak(self, model: str) -> bool:
+        return bedrock_model_is_openai_daybreak(model) and not bedrock_price_map_lists(model)
+
     def _follows_gpt_5_sampling_rule(self, model: str) -> bool:
         return (
             super()._follows_gpt_5_sampling_rule(model)
             or bedrock_model_is_openai_gpt(model)
-            or (bedrock_model_is_openai_daybreak(model) and not bedrock_price_map_lists(model))
+            or self._is_unlisted_daybreak(model)
         )
+
+    def _allows_effort_none(self, model: str, follows_gpt_5_rule: bool) -> bool:
+        return self._is_unlisted_daybreak(model) or super()._allows_effort_none(model, follows_gpt_5_rule)
 
     def supports_native_file_search(self) -> bool:
         return False
