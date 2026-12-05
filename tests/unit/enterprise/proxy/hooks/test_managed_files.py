@@ -4803,6 +4803,7 @@ async def test_list_batches_pagination_stable_when_created_at_ties():
 def _managed_batch_row(index, file_object=None):
     row = MagicMock()
     row.id = f"pk-{index:03d}"
+    row.team_id = None
     raw = f"litellm_proxy;model_id:gpt-4o-batch;llm_batch_id:batch_{index:03d}"
     row.unified_object_id = base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
     row.created_at = 1_000_000 + index
@@ -5041,6 +5042,59 @@ async def test_list_batches_on_a_provider_route_lists_a_batch_run_on_a_wildcard_
     }
 
     assert [batch.id for batch in pages["fireworks_ai"]["data"]] == [wildcard_row.unified_object_id]
+    assert [batch.id for batch in pages["openai"]["data"]] == [rows[1].unified_object_id]
+
+
+@pytest.mark.parametrize(
+    "proxy_wide_routes",
+    [
+        (),
+        (
+            {
+                "model_name": "fw/*",
+                "litellm_params": {"model": "openai/*"},
+                "model_info": {"id": "proxy-wide-wildcard"},
+            },
+        ),
+    ],
+    ids=["team-only wildcard", "team wildcard over a proxy-wide one"],
+)
+@pytest.mark.asyncio
+async def test_list_batches_on_a_provider_route_reads_a_team_wildcard_batch_by_its_team_s_route(proxy_wide_routes):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-a_fw",
+                "litellm_params": {"model": "fireworks_ai/accounts/fireworks/models/*"},
+                "model_info": {"id": "team-a-wildcard", "team_id": "team-a", "team_public_model_name": "fw/*"},
+            },
+            *proxy_wide_routes,
+            {
+                "model_name": "openai-model",
+                "litellm_params": {"model": "openai/gpt-4o-mini"},
+                "model_info": {"id": "openai-deployment"},
+            },
+        ]
+    )
+    team_row = _managed_batch_row_on(0, "fw/deepseek-v4p1-flash")
+    team_row.file_object = json.dumps({**json.loads(team_row.file_object), "model": "fw/deepseek-v4p1-flash"})
+    team_row.team_id = "team-a"
+    rows = [team_row, _managed_batch_row_on(1, "openai-deployment")]
+    proxy_managed_files = PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=_fake_managed_object_table(rows))
+
+    pages = {
+        provider: await proxy_managed_files.list_user_batches(
+            user_api_key_dict=UserAPIKeyAuth(user_id="test-user", team_id="team-a"),
+            limit=20,
+            provider=provider,
+            llm_router=router,
+        )
+        for provider in ("fireworks_ai", "openai")
+    }
+
+    assert [batch.id for batch in pages["fireworks_ai"]["data"]] == [team_row.unified_object_id]
     assert [batch.id for batch in pages["openai"]["data"]] == [rows[1].unified_object_id]
 
 

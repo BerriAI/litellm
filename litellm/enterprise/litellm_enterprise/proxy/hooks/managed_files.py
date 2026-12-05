@@ -205,7 +205,8 @@ def _stored_model_provider(row: "PrismaManagedObjectRow", llm_router: Router) ->
         if (deployment := registry.deployment(model_id)) is not None
     )
     providers: Final = named or frozenset(
-        _model_list_entry_provider(entry) for entry in registry.deployments(batch_obj.model, source="wildcard")
+        _model_list_entry_provider(entry)
+        for entry in registry.deployments(batch_obj.model, source="wildcard", team_id=row.team_id)
     )
     return next(iter(providers)) if len(providers) == 1 else None
 
