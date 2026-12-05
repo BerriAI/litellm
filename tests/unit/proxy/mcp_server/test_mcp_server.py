@@ -1504,10 +1504,17 @@ async def test_add_update_server_uses_alias_then_name_then_id(
         server_name=server_name,
         transport="http",
         url="https://example.com/mcp",
+        discoverable=alias is not None,
+        created_by="server-owner" if alias is not None else None,
     )
+    if server_name is None:
+        del row.discoverable
+        object.__setattr__(row, "created_by", object())
     await manager.add_server(row)
     added: Final = manager.registry[row.server_id]
     assert (added.name, added.alias, added.server_name) == (expected_name, alias, server_name)
+    assert added.discoverable is (alias is not None)
+    assert added.created_by == ("server-owner" if alias is not None else None)
 
 
 def test_normalize_server_name():
