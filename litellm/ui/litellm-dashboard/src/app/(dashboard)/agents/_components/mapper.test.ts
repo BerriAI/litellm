@@ -63,4 +63,11 @@ describe("agent request identity validation", () => {
     expect(mapAgentCreate(values, createContext, createOptions)).toMatchObject({ agentData: expected });
     expect(mapAgentEdit(values, existing, editOptions)).toMatchObject(expected);
   });
+
+  it("creates a managed Okta agent without an upstream card", () => {
+    const result = mapAgentCreate(values, createContext, createOptions);
+
+    expect(result).toMatchObject({ agentData: { agent_name: "Test agent", identity: { provider: "okta" } } });
+    expect(result).not.toHaveProperty("agentData.agent_card_params");
+  });
 });
