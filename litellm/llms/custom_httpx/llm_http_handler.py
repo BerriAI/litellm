@@ -42,7 +42,11 @@ from litellm.constants import MAX_FILE_LIST_LIMIT, REALTIME_WEBSOCKET_MAX_MESSAG
 from litellm.exceptions import with_provider_reply
 from litellm.files.types import FileContentStreamingResult
 from litellm.images.retries import async_retried, retried
-from litellm.litellm_core_utils.agentic_followup_failure import is_failed_response, mark_agentic_followup_failure
+from litellm.litellm_core_utils.agentic_followup_failure import (
+    is_failed_response,
+    later_round_failures_marked,
+    mark_agentic_followup_failure,
+)
 from litellm.litellm_core_utils.agentic_followup_kwargs import build_agentic_followup_kwargs
 from litellm.litellm_core_utils.agentic_loop_settings import (
     DEFAULT_MAX_AGENTIC_LOOPS,
@@ -6132,13 +6136,28 @@ class BaseLLMHTTPHandler:
                 )
 
             try:
-                kwargs_with_provider = hook_kwargs.copy()
-                kwargs_with_provider["custom_llm_provider"] = custom_llm_provider
-                build_plan_overridden = (
-                    callback.__class__.async_build_agentic_loop_plan is not CustomLogger.async_build_agentic_loop_plan
-                )
-                if not build_plan_overridden:
-                    agentic_result: object = await callback.async_run_agentic_loop(
+                with later_round_failures_marked():
+                    kwargs_with_provider = hook_kwargs.copy()
+                    kwargs_with_provider["custom_llm_provider"] = custom_llm_provider
+                    build_plan_overridden = (
+                        callback.__class__.async_build_agentic_loop_plan
+                        is not CustomLogger.async_build_agentic_loop_plan
+                    )
+                    if not build_plan_overridden:
+                        agentic_result: object = await callback.async_run_agentic_loop(
+                            tools=tool_calls,
+                            model=model,
+                            messages=messages,
+                            response=response,
+                            anthropic_messages_provider_config=anthropic_messages_provider_config,
+                            anthropic_messages_optional_request_params=anthropic_messages_optional_request_params,
+                            logging_obj=logging_obj,
+                            stream=stream,
+                            kwargs=kwargs_with_provider,
+                        )
+                        return self._maybe_wrap_in_fake_stream(agentic_result, logging_obj, api_surface)
+
+                    plan = await callback.async_build_agentic_loop_plan(
                         tools=tool_calls,
                         model=model,
                         messages=messages,
@@ -6149,72 +6168,61 @@ class BaseLLMHTTPHandler:
                         stream=stream,
                         kwargs=kwargs_with_provider,
                     )
-                    return self._maybe_wrap_in_fake_stream(agentic_result, logging_obj, api_surface)
 
-                plan = await callback.async_build_agentic_loop_plan(
-                    tools=tool_calls,
-                    model=model,
-                    messages=messages,
-                    response=response,
-                    anthropic_messages_provider_config=anthropic_messages_provider_config,
-                    anthropic_messages_optional_request_params=anthropic_messages_optional_request_params,
-                    logging_obj=logging_obj,
-                    stream=stream,
-                    kwargs=kwargs_with_provider,
-                )
+                    if plan.response_override is not None:
+                        return self._maybe_wrap_in_fake_stream(plan.response_override, logging_obj, api_surface)
+                    if plan.terminate:
+                        verbose_logger.debug(
+                            "Agentic loop terminated by callback=%s reason=%s",
+                            callback.__class__.__name__,
+                            plan.stop_reason,
+                        )
+                        return self._maybe_wrap_in_fake_stream(
+                            await callback.async_post_agentic_loop_response_hook(
+                                response=self._finalize_refused_agentic_response(
+                                    response=response, tool_calls=tool_calls
+                                ),
+                                plan=plan,
+                                kwargs=kwargs_with_provider,
+                            ),
+                            logging_obj,
+                            api_surface,
+                        )
+                    if not plan.run_agentic_loop:
+                        continue
 
-                if plan.response_override is not None:
-                    return self._maybe_wrap_in_fake_stream(plan.response_override, logging_obj, api_surface)
-                if plan.terminate:
-                    verbose_logger.debug(
-                        "Agentic loop terminated by callback=%s reason=%s",
-                        callback.__class__.__name__,
-                        plan.stop_reason,
-                    )
-                    return self._maybe_wrap_in_fake_stream(
-                        await callback.async_post_agentic_loop_response_hook(
-                            response=self._finalize_refused_agentic_response(response=response, tool_calls=tool_calls),
+                    if api_surface == "responses":
+                        return await self._execute_responses_agentic_plan(
                             plan=plan,
+                            model=model,
+                            response_api_optional_request_params=anthropic_messages_optional_request_params,
+                            logging_obj=logging_obj,
                             kwargs=kwargs_with_provider,
+                            depth=depth,
+                            max_loops=max_loops,
+                            fingerprints=fingerprints,
+                            fingerprint=fingerprint,
+                            callback=callback,
+                        )
+
+                    return self._maybe_wrap_in_fake_stream(
+                        await self._execute_anthropic_agentic_plan(
+                            plan=plan,
+                            model=model,
+                            messages=messages,
+                            anthropic_messages_optional_request_params=anthropic_messages_optional_request_params,
+                            logging_obj=logging_obj,
+                            kwargs=kwargs_with_provider,
+                            depth=depth,
+                            max_loops=max_loops,
+                            fingerprints=fingerprints,
+                            fingerprint=fingerprint,
+                            stream=stream,
+                            callback=callback,
                         ),
                         logging_obj,
                         api_surface,
                     )
-                if not plan.run_agentic_loop:
-                    continue
-
-                if api_surface == "responses":
-                    return await self._execute_responses_agentic_plan(
-                        plan=plan,
-                        model=model,
-                        response_api_optional_request_params=anthropic_messages_optional_request_params,
-                        logging_obj=logging_obj,
-                        kwargs=kwargs_with_provider,
-                        depth=depth,
-                        max_loops=max_loops,
-                        fingerprints=fingerprints,
-                        fingerprint=fingerprint,
-                        callback=callback,
-                    )
-
-                return self._maybe_wrap_in_fake_stream(
-                    await self._execute_anthropic_agentic_plan(
-                        plan=plan,
-                        model=model,
-                        messages=messages,
-                        anthropic_messages_optional_request_params=anthropic_messages_optional_request_params,
-                        logging_obj=logging_obj,
-                        kwargs=kwargs_with_provider,
-                        depth=depth,
-                        max_loops=max_loops,
-                        fingerprints=fingerprints,
-                        fingerprint=fingerprint,
-                        stream=stream,
-                        callback=callback,
-                    ),
-                    logging_obj,
-                    api_surface,
-                )
             except Exception as e:
                 self._raise_a_failed_followup(e, response, logging_obj)
                 _call_id = getattr(logging_obj, "litellm_call_id", "unknown")

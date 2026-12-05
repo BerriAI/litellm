@@ -3345,6 +3345,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 self.model_call_details["response_cost"] = self.response_cost_calculator(
                     result=complete_streaming_response
                 )
+                self._add_failed_attempts_spend(complete_streaming_response, None)
                 self._merge_hidden_params_from_response_into_metadata(complete_streaming_response)
                 logged_streaming_response: Final = self._with_full_tool_names(
                     self._with_client_facing_stream_model(complete_streaming_response)
@@ -3920,6 +3921,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     self.model,
                 )
                 self.model_call_details["response_cost"] = None
+            self._add_failed_attempts_spend(complete_streaming_response, None)
 
             self._merge_hidden_params_from_response_into_metadata(complete_streaming_response)
 

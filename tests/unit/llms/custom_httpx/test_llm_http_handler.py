@@ -6439,7 +6439,9 @@ class _ToolFollowUpLoop(CustomLogger):
         stream: bool,
         kwargs: dict,
     ) -> object:
-        return await litellm.aresponses(input="lookup result", _agentic_loop_depth=1, **_HOSTED_VLLM_PARAMS)
+        return await litellm.aresponses(
+            input="lookup result", _agentic_loop_depth=1, num_retries=2, **_HOSTED_VLLM_PARAMS
+        )
 
 
 def _follow_up_failed(request: httpx.Request) -> httpx.Response:
