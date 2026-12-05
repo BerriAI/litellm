@@ -1,7 +1,7 @@
 //! The upper bound of one realtime turn window (design §8.18.5.3): the context the model can
-//! read, the audio that can arrive in the longest window and the output the session is capped
-//! to. A transcription-only window is bounded by the seconds of the longest window at the price
-//! per second. A window with a meter the price table does not price, or that the gateway cannot
+//! read, the audio that can arrive in the longest window plus the audio the provider declares it
+//! sends itself, and the output the session is capped to. A transcription-only window is bounded
+//! by those seconds at the price per second. A window with a meter the price table does not price, or that the gateway cannot
 //! bound, is refused at admission under every scope ([`PRICE_REQUIRED`], [`BOUND_REQUIRED`]), so it
 //! is never admitted and then settled at nothing (user ruling 2026-12-04).
 
@@ -49,11 +49,24 @@ pub struct TurnCtx<'a> {
     pub max_output_tokens: Option<u64>,
     /// The session only transcribes its input audio, billed by the second.
     pub transcription: bool,
+    /// The seconds of input audio the provider sends upstream itself in one window, apart from
+    /// the client's (Nova Sonic's trigger audio before a text turn, declared by the provider
+    /// through `RealtimeProvider::injected_response_audio_seconds`); zero for every other one.
+    /// They go upstream at once, not in real time, so they add to the longest window's audio.
+    pub injected_audio_seconds: u64,
 }
 
 /// The seconds of the longest window, rounded up: the most seconds one window bills.
 pub fn window_seconds(max_turn_window: Duration) -> u64 {
     max_turn_window.as_secs() + u64::from(max_turn_window.subsec_nanos() > 0)
+}
+
+/// The most seconds of input audio one window carries: the longest window plus the audio the
+/// provider sends itself.
+fn window_audio_seconds(ctx: &TurnCtx<'_>) -> Result<u64, Unboundable> {
+    window_seconds(ctx.max_turn_window)
+        .checked_add(ctx.injected_audio_seconds)
+        .ok_or(OVERFLOW)
 }
 
 /// The price table bills text messages and seconds of input audio and no text tokens (xai voice):
@@ -88,11 +101,11 @@ pub fn bound(ctx: &TurnCtx<'_>, price: &PriceVersion) -> Result<UpperBound, Unbo
         price_version: *price,
     };
     if ctx.transcription {
+        let seconds = window_audio_seconds(ctx).map_err(required)?;
         let mut units = Usage::estimated();
-        units.service.insert(
-            ServiceUnit::AudioInSeconds,
-            Quantity::from_u64(window_seconds(ctx.max_turn_window)),
-        );
+        units
+            .service
+            .insert(ServiceUnit::AudioInSeconds, Quantity::from_u64(seconds));
         return price_upper_bound(ctx.prices, ctx.adjustments, &units, &pricing)
             .map_err(price_required);
     }
@@ -137,7 +150,7 @@ fn conversation_bound(
 ) -> Result<UpperBound, Unboundable> {
     let context = ctx.context_tokens.ok_or(MISSING_CONTEXT)?;
     let cap = ctx.max_output_tokens.ok_or(OUTPUT_UNCAPPED)?;
-    let window_audio = window_seconds(ctx.max_turn_window)
+    let window_audio = window_audio_seconds(ctx)?
         .checked_mul(ctx.audio_tokens_per_second)
         .ok_or(OVERFLOW)?;
     let mut dearest: Option<UpperBound> = None;
