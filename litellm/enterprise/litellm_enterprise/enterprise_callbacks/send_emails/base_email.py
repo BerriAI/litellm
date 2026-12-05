@@ -48,6 +48,7 @@ from litellm.integrations.email_templates.user_invitation_email import (
     USER_INVITATION_INSTRUCTIONS,
     USER_INVITATION_MESSAGE,
 )
+from litellm.integrations.SlackAlerting.budget_alert_types import get_budget_alert_type
 from litellm.proxy._types import (
     CallInfo,
     InvitationNew,
@@ -96,6 +97,18 @@ def _max_budget_alert_id(user_info: CallInfo) -> str:
         return f"team:{user_info.team_id}"
     if user_info.event_group == Litellm_EntityType.TEAM_MEMBER:
         return f"team_member:{user_info.user_id}:{user_info.team_id}"
+    return user_info.token or user_info.user_id or "default_id"
+
+
+def _soft_budget_alert_id(user_info: CallInfo) -> str:
+    if user_info.event_group == Litellm_EntityType.PROJECT and user_info.project_id:
+        return f"{get_budget_alert_type('soft_budget').get_id(user_info)}:{user_info.user_email or user_info.user_id}"
+    if user_info.event_group == Litellm_EntityType.TEAM:
+        return user_info.team_id or "default_id"
+    if user_info.event_group == Litellm_EntityType.ORGANIZATION:
+        return user_info.organization_id or "default_id"
+    if user_info.event_group == Litellm_EntityType.USER:
+        return user_info.user_id or "default_id"
     return user_info.token or user_info.user_id or "default_id"
 
 
@@ -574,18 +587,8 @@ class BaseEmailLogger(CustomLogger):
                 user_info.soft_budget is not None
                 and user_info.spend >= user_info.soft_budget
             ):
-                # Generate cache key based on event type and identifier
-                # Use appropriate ID based on event_group to ensure unique cache keys per entity type
-                if user_info.event_group == Litellm_EntityType.TEAM:
-                    _id = user_info.team_id or "default_id"
-                elif user_info.event_group == Litellm_EntityType.ORGANIZATION:
-                    _id = user_info.organization_id or "default_id"
-                elif user_info.event_group == Litellm_EntityType.USER:
-                    _id = user_info.user_id or "default_id"
-                else:
-                    # For KEY and other types, use token or user_id
-                    _id = user_info.token or user_info.user_id or "default_id"
-                _cache_key = f"email_budget_alerts:soft_budget_crossed:{_id}"
+                soft_budget_id: Final = _soft_budget_alert_id(user_info)
+                _cache_key = f"email_budget_alerts:soft_budget_crossed:{soft_budget_id}"
 
                 send_count = await _cache.async_increment_cache(
                     key=_cache_key,
@@ -607,6 +610,7 @@ class BaseEmailLogger(CustomLogger):
                         team_id=user_info.team_id,
                         team_alias=user_info.team_alias,
                         organization_id=user_info.organization_id,
+                        project_id=user_info.project_id,
                         user_email=user_info.user_email,
                         key_alias=user_info.key_alias,
                         projected_exceeded_date=user_info.projected_exceeded_date,

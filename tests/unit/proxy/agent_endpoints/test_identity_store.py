@@ -7,7 +7,11 @@ import pytest
 from fastapi import HTTPException
 from prisma.models import LiteLLM_VerifiedSubject
 
-from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore, forget_bindings, resolve_managed_agent
+from litellm.proxy.agent_endpoints.identity_store import (
+    AgentIdentityStore,
+    evict_cached_bindings,
+    resolve_managed_agent,
+)
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.repositories.table_repositories import (
     AgentIdentityRepository,
@@ -74,7 +78,9 @@ def setup_store(
         )
     )
     return (
-        AgentIdentityStore(AgentsRepository(db), AgentIdentityRepository(db), VerifiedSubjectRepository(db), cache=cache),
+        AgentIdentityStore(
+            AgentsRepository(db), AgentIdentityRepository(db), VerifiedSubjectRepository(db), cache=cache
+        ),
         agents,
         identities,
         humans,
@@ -109,7 +115,7 @@ async def test_a_binding_read_that_overlaps_eviction_cannot_refill_the_cache() -
     store, _, identities, _ = setup_store(cache=cache)
 
     async def previous_binding(*, where: object) -> AgentIdentityBinding:
-        await forget_bindings(cache, [("microsoft_entra", TENANT, CLIENT)])
+        await evict_cached_bindings(cache, [("microsoft_entra", TENANT, CLIENT)])
         return BINDING
 
     identities.find_unique.side_effect = previous_binding

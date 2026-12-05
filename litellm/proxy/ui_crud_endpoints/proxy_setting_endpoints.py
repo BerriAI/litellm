@@ -38,6 +38,7 @@ from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+from litellm.proxy.common_utils.rerank_shortlist import rerank_model_warning
 from litellm.proxy.common_utils.validation_error_body import public_validation_errors
 from litellm.proxy.config_resolvers import FieldSource, SettingsStore, source_for
 from litellm.proxy.config_resolvers.settings_store import ConfigOwnedKeyError
@@ -1862,12 +1863,16 @@ async def update_mcp_tool_search_settings(
             detail="Only proxy admins can update MCP tool search settings.",
         )
 
-    return await _update_litellm_setting(
+    from litellm.proxy.proxy_server import llm_router
+
+    saved: Final = await _update_litellm_setting(
         settings=settings,
         settings_key=MCP_TOOL_SEARCH_SETTINGS_KEY,
         success_message="MCP tool search settings updated successfully. Changes will be applied across all pods within 10 seconds.",
         user_api_key_dict=user_api_key_dict,
     )
+    warning: Final = None if settings.rerank_model is None else rerank_model_warning(llm_router, settings.rerank_model)
+    return saved if warning is None else {**saved, "warning": warning}
 
 
 UI_SETTINGS_CACHE_KEY: Final = "ui_settings:settings_dict"
