@@ -5044,6 +5044,7 @@ class SearchProviders(str, Enum):
     WEBIQ = "webiq"
     DEEPSEEK = "deepseek"
     XAI = "xai"
+    EPOCHAL = "epochal"
     LITELLM_PROXY = "litellm_proxy"
 
 

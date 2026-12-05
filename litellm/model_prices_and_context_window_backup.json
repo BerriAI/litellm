@@ -26598,6 +26598,11 @@
         "litellm_provider": "webiq",
         "mode": "search"
     },
+    "epochal/search": {
+        "input_cost_per_query": 0.005,
+        "litellm_provider": "epochal",
+        "mode": "search"
+    },
     "perplexity/search": {
         "input_cost_per_query": 0.005,
         "litellm_provider": "perplexity",

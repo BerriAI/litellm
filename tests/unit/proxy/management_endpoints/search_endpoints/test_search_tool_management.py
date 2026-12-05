@@ -40,6 +40,16 @@ def test_dashboard_discovers_webiq_with_its_display_name() -> None:
     ]
 
 
+def test_dashboard_discovers_epochal_with_its_display_name() -> None:
+    with _override_auth(UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)):
+        response: Final = client.get("/search_tools/ui/available_providers")
+
+    assert response.status_code == 200, response.text
+    assert [provider for provider in response.json()["providers"] if provider["provider_name"] == "epochal"] == [
+        {"provider_name": "epochal", "ui_friendly_name": "Epochal"}
+    ]
+
+
 def test_dashboard_omits_the_litellm_proxy_provider_its_form_cannot_configure() -> None:
     with _override_auth(UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)):
         response: Final = client.get("/search_tools/ui/available_providers")

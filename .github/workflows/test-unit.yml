@@ -327,6 +327,7 @@ jobs:
               tests/unit/llms/edenai
               tests/unit/llms/elevenlabs
               tests/unit/llms/empiriolabs
+              tests/unit/llms/epochal
               tests/unit/llms/exa_ai
               tests/unit/llms/fal_ai
               tests/unit/llms/fastcrw
