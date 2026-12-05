@@ -104,6 +104,24 @@ describe('top', () => {
     expect(await refusal('/public/model_hub/info')).toBe(404);
   });
 
+  // The `dashboard` page of the old console is the root of its `(dashboard)` route group: it sends
+  // a caller without a session to sign in, coming back to the root, and a signed-in caller on.
+  it('pages_top::dashboard_root_sends_an_anonymous_caller_to_sign_in_and_a_signed_in_caller_to_its_landing_page', async () => {
+    wire();
+    renderApp('/');
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/login\?return_to=%2F$/));
+    cleanup();
+    // The administrator holds analytics:read and lands on home; a member does not and lands on chat.
+    const gateway = wire();
+    await signIn(gateway.admin);
+    renderApp('/');
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/home$/));
+    cleanup();
+    await signIn(wire().member);
+    renderApp('/');
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/chat$/));
+  });
+
   it('login::allowed', async () => {
     wire();
     renderApp('/login');
