@@ -174,6 +174,22 @@ impl Harness {
         (r.high, r.leader_epoch)
     }
 
+    /// `xmin/xmax` of the job's lease row and of the watermark: a row lock (`FOR SHARE`,
+    /// `FOR UPDATE`) or an update sets them to the transaction id it was assigned.
+    async fn row_marks(&self) -> (String, String) {
+        let r = sqlx::query!(
+            r#"SELECT (SELECT xmin::text || '/' || xmax::text FROM job_runs WHERE job_name = $1)
+                        AS "lease!",
+                      (SELECT xmin::text || '/' || xmax::text FROM event_log_watermark
+                        WHERE singleton) AS "mark!""#,
+            JOB.0
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        (r.lease, r.mark)
+    }
+
     async fn dedup_expiry_micros(&self, key: &str) -> i64 {
         sqlx::query_scalar!(
             r#"SELECT (extract(epoch FROM expires_at) * 1000000)::bigint AS "us!"
@@ -452,6 +468,72 @@ async fn fenced_old_epoch_cannot_commit() {
         let newer = h.elect(6).await;
         assert_eq!(h.log.sequence_batch(&newer, 100).await.unwrap().moved, 3);
         assert_eq!(h.watermark().await, (3, 6));
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn idle_polls_lock_no_row_and_assign_no_transaction_id() {
+    bounded(async {
+        let h = harness("event_log_idle_no_xid").await;
+        let lease = h.elect(1).await;
+        let before = h.row_marks().await;
+        for _ in 0..20 {
+            let idle = h.log.sequence_batch(&lease, 100).await.unwrap();
+            assert_eq!((idle.moved, idle.deduplicated, idle.high), (0, 0, 0));
+        }
+        assert_eq!(
+            h.row_marks().await,
+            before,
+            "an idle poll locked or wrote the lease or the watermark"
+        );
+        assert_eq!(
+            h.watermark().await,
+            (0, 0),
+            "the new epoch waits for the first batch"
+        );
+
+        h.outbox("ops", json!({}), None).await;
+        assert_eq!(h.log.sequence_batch(&lease, 100).await.unwrap().moved, 1);
+        assert_eq!(h.watermark().await, (1, 1));
+        let after_batch = h.row_marks().await;
+        assert_ne!(
+            after_batch, before,
+            "a batch locks the lease and the watermark"
+        );
+        for _ in 0..20 {
+            assert_eq!(h.log.sequence_batch(&lease, 100).await.unwrap().high, 1);
+        }
+        assert_eq!(h.row_marks().await, after_batch);
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_fenced_idle_leader_writes_nothing_and_is_fenced_once_rows_exist() {
+    bounded(async {
+        let h = harness("event_log_fenced_idle").await;
+        let old = h.elect(1).await;
+        h.elect(2).await;
+        let before = h.row_marks().await;
+        let idle = h.log.sequence_batch(&old, 100).await.unwrap();
+        assert_eq!((idle.moved, idle.deduplicated), (0, 0));
+        assert_eq!(h.row_marks().await, before);
+
+        h.outbox("ops", json!({}), None).await;
+        let fenced = h.log.sequence_batch(&old, 100).await;
+        assert!(
+            matches!(
+                fenced,
+                Err(EventLogError::Job(JobError::Fenced { mine, current }))
+                    if mine == LeaderEpoch(1) && current == LeaderEpoch(2)
+            ),
+            "{fenced:?}"
+        );
+        assert_eq!(h.outbox_len().await, 1);
+        assert_eq!(h.watermark().await, (0, 0));
         h.close().await;
     })
     .await;
