@@ -512,6 +512,7 @@ def test_bedrock_json_schema_description_is_sent_in_request(respx_mock: respx.Ro
             True,
         ),
         ("us.anthropic.claude-3-7-sonnet-20250219-v1:0", {}, "The capital of a country", True, False),
+        ("us.anthropic.claude-opus-4-7", {"thinking": {"type": "adaptive"}}, "The capital of a country", True, False),
     ],
     ids=[
         "llama-cannot-force",
@@ -523,6 +524,7 @@ def test_bedrock_json_schema_description_is_sent_in_request(respx_mock: respx.Ro
         "claude-thinking",
         "claude-adaptive-thinking-downgraded-to-legacy",
         "claude-forced",
+        "claude-adaptive-thinking-forced",
     ],
 )
 def test_json_tool_asks_to_be_called_unless_claude_is_forced_to_call_it(
@@ -563,6 +565,38 @@ def test_json_tool_asks_to_be_called_unless_claude_is_forced_to_call_it(
         if instructed
         else schema_description
     ]
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["us.anthropic.claude-3-7-sonnet-20250219-v1:0", "openai.gpt-oss-120b-1:0"],
+    ids=["claude-forced", "gpt-oss-forced"],
+)
+def test_json_tool_treats_a_schema_description_that_is_not_a_string_as_absent(
+    set_native_structured_output: Callable[[str, None], None], model: str
+) -> None:
+    set_native_structured_output(model, None)
+    config: Final = AmazonConverseConfig()
+
+    def json_tools(json_schema: Mapping[str, object]) -> object:
+        optional_params: Final = config.map_openai_params(
+            non_default_params={"response_format": {"type": "json_schema", "json_schema": json_schema}},
+            optional_params={},
+            model=model,
+            drop_params=False,
+        )
+        return config._transform_request(
+            model=model,
+            messages=[{"role": "user", "content": "Name the capital of France."}],
+            optional_params=optional_params,
+            litellm_params={},
+            headers={},
+        )["toolConfig"]["tools"]
+
+    schema: Final = {"type": "object", "properties": {"capital": {"type": "string"}}}
+    assert json_tools({"name": "capital", "description": 123, "schema": schema}) == json_tools(
+        {"name": "capital", "schema": schema}
+    )
 
 
 def test_bedrock_empty_text_block_is_removed_from_converse_request() -> None:
