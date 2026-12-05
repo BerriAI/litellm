@@ -35,6 +35,7 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.anthropic.messages.native.streaming_iterator import (
     BaseAnthropicMessagesStreamingIterator,
 )
+from litellm.llms.openai.completion.handler import OpenAITextCompletionStream
 from litellm.proxy._types import StreamingCallbackError, UserAPIKeyAuth
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
@@ -1304,15 +1305,34 @@ def _stream_on_the_request_logging(
     return answer
 
 
+def _served_as_a_text_completion_relay(
+    **request: object,  # kwargs-ok: the host passes the request kwargs
+) -> OpenAITextCompletionStream:
+    async def open_stream() -> CustomStreamWrapper:
+        stream: Final = await litellm.acompletion(**request)  # pyright: ignore[reportArgumentType]  # request kwargs
+        assert isinstance(stream, CustomStreamWrapper)
+        return stream
+
+    return OpenAITextCompletionStream(open_stream)
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fallback_serves",
+    [litellm.acompletion, _served_as_a_text_completion_relay],
+    ids=["chat_stream", "text_completion_relay"],
+)
 async def test_stream_blocked_after_a_mid_stream_fallback_bills_the_fallbacks_tokens_at_its_price(
-    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth,
+    monkeypatch: pytest.MonkeyPatch,
+    fallback_serves: Callable[..., object],
 ) -> None:
     events: Final[list[str]] = []
     request_logging_obj: Final = request_logging(_CUT_MODEL)
     host: Final = ScriptedHost()
     host.answer("openai/a", _stream_on_the_request_logging(_CUT_MODEL, role_chunk(), error=rate_limit()))
-    host.answer(_FALLBACK_MODEL, litellm.acompletion)
+    host.answer(_FALLBACK_MODEL, fallback_serves)
     core: Final = rust_core(
         host,
         model_list=[deployment("a", "a"), deployment("b", "b", model=_FALLBACK_MODEL, mock_response=_CUT_REPLY)],

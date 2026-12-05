@@ -197,7 +197,7 @@ from litellm.integrations.prometheus import PrometheusLogger
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.integrations.SlackAlerting.utils import add_langfuse_trace_id_to_alert
 from litellm.litellm_core_utils import model_cost_table
-from litellm.litellm_core_utils.add_retry_fallback_headers import HiddenParamsAsyncIteratorWrapper
+from litellm.litellm_core_utils.add_retry_fallback_headers import partial_usage_recorder
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
@@ -236,7 +236,6 @@ from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
     served_stream_output_texts,
 )
-from litellm.litellm_core_utils.stream_usage_chunks import RecordsPartialStreamUsage
 from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
 from litellm.litellm_core_utils.total_deadline import TotalTimeoutExpired
 from litellm.llms import load_guardrail_translation_mappings
@@ -6153,20 +6152,10 @@ class ProxyLogging:
             return
         if getattr(logging_obj, "_deferred_stream_complete_args", None) is not None:
             return
-        recorder: Final = ProxyLogging._partial_usage_recorder(stream)
+        recorder: Final = partial_usage_recorder(stream)
         if recorder is None:
             return
         await offload_token_count(recorder.record_streamed_usage_for_failure)()
-
-    @staticmethod
-    def _partial_usage_recorder(stream: object) -> RecordsPartialStreamUsage | None:
-        match stream:
-            case HiddenParamsAsyncIteratorWrapper(inner=inner):
-                return ProxyLogging._partial_usage_recorder(inner)
-            case RecordsPartialStreamUsage():
-                return stream
-            case _:
-                return None
 
     @staticmethod
     def _discard_deferred_stream_logging_for_failure(request_data: Mapping[str, object], error: Exception) -> bool:

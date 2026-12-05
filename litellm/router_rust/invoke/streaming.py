@@ -66,6 +66,7 @@ from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
     get_hidden_params_dict,
+    partial_usage_recorder,
     replace_complexity_router_headers,
 )
 from litellm.litellm_core_utils.core_helpers import (
@@ -77,7 +78,6 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.on_end_byte_stream import StreamClosedEarly, StreamCompleted, StreamEnd, StreamFailed
-from litellm.litellm_core_utils.stream_usage_chunks import RecordsPartialStreamUsage
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import chunk_has_reported_usage
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported
@@ -961,9 +961,11 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
         return self._source_stream.finish_evidence
 
     def record_streamed_usage_for_failure(self) -> None:
-        serving: Final = self._source_stream if self._serving_stream is None else self._serving_stream
-        if isinstance(serving, RecordsPartialStreamUsage):
-            serving.record_streamed_usage_for_failure()
+        recorder: Final = partial_usage_recorder(
+            self._source_stream if self._serving_stream is None else self._serving_stream
+        )
+        if recorder is not None:
+            recorder.record_streamed_usage_for_failure()
 
     def adopt_fallback_response_headers(
         self,
