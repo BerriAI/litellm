@@ -50,6 +50,7 @@ from litellm.proxy.guardrails.guardrail_registry import (
     contains_encrypted_marker,
     decrypt_guardrail_litellm_params,
     encrypt_guardrail_litellm_params,
+    guardrail_from_db_row,
     mounted_guardrail_class,
     parse_tolerant_litellm_params,
 )
@@ -482,20 +483,23 @@ async def _save_admin_guardrail(
         if mounted is not None and not preserve_activation
         else None
     )
-    activation: Final = {"activated_mounted_class": prepared.class_name} if prepared is not None else {}
+    activation: Final = prepared.class_name if prepared is not None else None
     saved: Final = (
-        await GUARDRAIL_REGISTRY.add_guardrail_to_db(guardrail=guardrail, prisma_client=prisma_client, **activation)
+        await GUARDRAIL_REGISTRY.add_guardrail_to_db(
+            guardrail=guardrail, prisma_client=prisma_client, activated_mounted_class=activation
+        )
         if guardrail_id is None
         else await GUARDRAIL_REGISTRY.update_guardrail_in_db(
             guardrail_id=guardrail_id,
             guardrail=guardrail,
             prisma_client=prisma_client,
-            **activation,
-            **({"preserve_activation": True} if mounted is not None and preserve_activation else {}),
+            activated_mounted_class=activation,
+            preserve_activation=mounted is not None and preserve_activation,
         )
     )
-    if prepared is not None:
-        IN_MEMORY_GUARDRAIL_HANDLER.install_mounted_guardrail(str(saved["guardrail_id"]), guardrail, prepared)
+    saved_id: Final = _as_str_object_mapping(saved).get("guardrail_id")
+    if prepared is not None and isinstance(saved_id, str):
+        IN_MEMORY_GUARDRAIL_HANDLER.install_mounted_guardrail(saved_id, guardrail, prepared)
     return saved
 
 
@@ -580,7 +584,7 @@ async def create_guardrail(
 
         try:
             IN_MEMORY_GUARDRAIL_HANDLER.initialize_guardrail(
-                guardrail=cast(Guardrail, result),
+                guardrail=result,
                 source="db",
                 reject_invalid_logging_only_scope=True,
             )
@@ -1276,18 +1280,19 @@ async def approve_guardrail_submission(
                 status_code=500,
                 detail="Guardrail litellm_params is missing or invalid",
             )
-        guardrail_dict: Final = {
+        guardrail_fields: Final = {
             "guardrail_id": row.guardrail_id,
             "guardrail_name": row.guardrail_name,
-            "litellm_params": decrypted_params,
+            "litellm_params": litellm_params,
             "guardrail_info": guardrail_info or {},
             "team_id": row.team_id,
         }
+        guardrail: Final = guardrail_from_db_row(guardrail_fields.items())
         try:
             if decrypted_params.get("guardrail") == GENERIC_GUARDRAIL_API:
-                IN_MEMORY_GUARDRAIL_HANDLER.initialize_guardrail(guardrail=cast(Guardrail, guardrail_dict), source="db")
+                IN_MEMORY_GUARDRAIL_HANDLER.initialize_guardrail(guardrail=guardrail, source="db")
             else:
-                IN_MEMORY_GUARDRAIL_HANDLER.sync_guardrail_from_db(guardrail=cast(Guardrail, guardrail_dict))
+                IN_MEMORY_GUARDRAIL_HANDLER.sync_guardrail_from_db(guardrail=guardrail)
             verbose_proxy_logger.info(
                 "Approved guardrail %s (ID: %s) and initialized in memory",
                 row.guardrail_name,

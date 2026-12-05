@@ -1343,7 +1343,7 @@ async def test_create_guardrail_endpoint(
         assert result["guardrail_name"] == "Test DB Guardrail"
 
         mock_guardrail_registry.add_guardrail_to_db.assert_called_once_with(
-            guardrail=MOCK_CREATE_REQUEST.guardrail, prisma_client=mocker.ANY
+            guardrail=MOCK_CREATE_REQUEST.guardrail, prisma_client=mocker.ANY, activated_mounted_class=None
         )
 
         mock_in_memory_handler.initialize_guardrail.assert_called_once()
@@ -1478,6 +1478,8 @@ async def test_update_guardrail_endpoint(
             guardrail_id="test-guardrail-id",
             guardrail=MOCK_UPDATE_REQUEST.guardrail,
             prisma_client=mocker.ANY,
+            activated_mounted_class=None,
+            preserve_activation=False,
         )
 
         mock_in_memory_handler.sync_guardrail_from_db.assert_called_once_with(

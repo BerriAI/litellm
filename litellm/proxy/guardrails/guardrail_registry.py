@@ -281,9 +281,8 @@ def guardrail_from_db_row(row: Iterable[tuple[str, object]]) -> Guardrail:
         if stored_params is not None
         else public_fields
     )
-    return cast(
-        Guardrail, _StoredGuardrail(decrypted, fields.get("activated_mounted_class"))
-    )  # cast-ok: Prisma stores Guardrail fields and separate server-owned activation
+    stored: Final = _StoredGuardrail(decrypted, fields.get("activated_mounted_class"))
+    return cast(Guardrail, stored)  # cast-ok: Prisma rows carry the Guardrail fields plus server-owned state
 
 
 async def _rotate_guardrail_row(
@@ -558,10 +557,8 @@ class GuardrailRegistry:
             )
 
             # Add guardrail_id to the returned guardrail object
-            guardrail_dict: Final = dict(guardrail)
-            guardrail_dict["guardrail_id"] = created_guardrail.guardrail_id
-
-            return guardrail_dict
+            saved: Final[Guardrail] = {**guardrail, "guardrail_id": created_guardrail.guardrail_id}
+            return saved
         except Exception as e:
             raise Exception(f"Error adding guardrail to DB: {e}")
 

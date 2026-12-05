@@ -328,7 +328,8 @@ def test_registered_python_class_loads_when_created_via_api(gateway: Gateway, tm
     marker: Final = tmp_path / "imported"
     (tmp_path / "order_mask.py").write_text(
         "from pathlib import Path\n"
-        f"Path({str(marker)!r}).touch()\n"
+        f"with Path({str(marker)!r}).open('a') as marker:\n"
+        "    marker.write('loaded\\n')\n"
         "from litellm.integrations.custom_guardrail import CustomGuardrail\n"
         "class OrderMask(CustomGuardrail):\n"
         "    def __init__(self, mask_value, **kwargs):\n"
@@ -376,6 +377,12 @@ def test_registered_python_class_loads_when_created_via_api(gateway: Gateway, tm
             f"order-mask-{uuid.uuid4().hex}",
             {"guardrail": "order_mask.OrderMask", "mode": "pre_call", "mask_value": "DEMO-123"},
         )
+        imports: Final = marker.read_text()
+        repeated: Final = candidate.request(
+            "PUT", f"/guardrails/{saved_id}", {"guardrail": {"guardrail_name": saved_id, "litellm_params": params}}
+        )
+        assert repeated.status_code == 200, repeated.text
+        assert marker.read_text() == imports
         response: Final = candidate.request(
             "POST", "/guardrails/apply_guardrail", {"guardrail_name": name, "text": "Order DEMO-123 is ready"}
         )
