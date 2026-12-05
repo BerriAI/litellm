@@ -2492,3 +2492,71 @@ async def test_aws_event_stream_decoder_aiter_bytes_closes_its_source_on_aclose(
     await anext(stream)
     await aclose_if_supported(stream)
     assert source_closed.is_set()
+
+
+_INVOKE_THINKING_EVENTS: Final = (
+    {"type": "message_start", "message": {"id": "msg_1", "usage": {"input_tokens": 1, "output_tokens": 0}}},
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Weigh both"}},
+    {"type": "content_block_stop", "index": 0},
+    {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+    {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Answer"}},
+    {"type": "content_block_stop", "index": 1},
+    {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 9}},
+    {"type": "message_stop"},
+)
+_INVOKE_THINKING_MESSAGE: Final = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "content": [
+        {"type": "thinking", "thinking": "Weigh both", "signature": "sig"},
+        {"type": "text", "text": "Answer"},
+    ],
+    "stop_reason": "end_turn",
+    "usage": {"input_tokens": 1, "output_tokens": 9},
+}
+
+
+@pytest.mark.parametrize(
+    ("thinking", "is_summary"),
+    [
+        pytest.param({"type": "enabled", "budget_tokens": 1024, "display": "summarized"}, True, id="summarized"),
+        pytest.param({"type": "enabled", "budget_tokens": 1024}, None, id="unlabelled"),
+    ],
+)
+def test_invoke_claude_labels_its_reasoning_the_same_way_streamed_and_whole(
+    thinking: Mapping[str, object], is_summary: bool | None
+) -> None:
+    def completion(stream: bool) -> object:
+        response: Final = MagicMock()
+        response.status_code = 200
+        response.headers = _event_stream_headers() if stream else httpx.Headers({"content-type": "application/json"})
+        response.iter_bytes = MagicMock(return_value=iter(map(_bedrock_event_stream_frame, _INVOKE_THINKING_EVENTS)))
+        response.json = MagicMock(return_value=_INVOKE_THINKING_MESSAGE)
+        response.text = json.dumps(_INVOKE_THINKING_MESSAGE)
+        client: Final = HTTPHandler()
+        client.post = MagicMock(return_value=response)
+        return litellm.completion(
+            model="bedrock/invoke/anthropic.claude-sonnet-5-5-v1:0",
+            messages=[{"role": "user", "content": "hi"}],
+            thinking=thinking,
+            stream=stream,
+            client=client,
+            aws_access_key_id="fake",
+            aws_secret_access_key="fake",
+            aws_region_name="us-east-1",
+        )
+
+    whole: Final = completion(stream=False)
+    assert isinstance(whole, litellm.ModelResponse)
+    streamed_labels: Final = [
+        chunk.choices[0].delta.reasoning_is_summary
+        for chunk in completion(stream=True)
+        if getattr(chunk.choices[0].delta, "reasoning_content", None)
+    ]
+
+    assert whole.choices[0].message.reasoning_content == "Weigh both"
+    assert whole.choices[0].message.reasoning_is_summary is is_summary
+    assert streamed_labels == [is_summary]

@@ -7,7 +7,12 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicModelResponseIterator
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest, request_extra_body
+from litellm.llms.anthropic.chat.transformation import (
+    AnthropicConfig,
+    JsonModeRequest,
+    request_extra_body,
+    requests_summarized_thinking,
+)
 from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig
@@ -150,6 +155,7 @@ class OpenCodeGoMessagesChatConfig(_GoReportedCostMixin, AnthropicConfig):
             sync_stream=sync_stream,
             json_mode=json_mode,
             response_format_schema=JsonModeRequest.model_validate(optional_params).tool_schema() if json_mode else None,
+            reasoning_is_summary=requests_summarized_thinking(optional_params) or None,
         )
         return iter(iterator) if sync_stream else iterator
 

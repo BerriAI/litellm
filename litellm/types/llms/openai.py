@@ -64,6 +64,7 @@ from openai.types.responses.response_create_params import (
 )
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
+from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 from pydantic import (
     ConfigDict,
     Discriminator,
@@ -1651,6 +1652,7 @@ class ResponsesAPIResponse(BaseLiteLLMOpenAIResponseObject):
             | OutputToolSearchCall
             | OutputToolSearchOutput
             | ResponseCompactionItem
+            | ResponseReasoningItem
         ]
     )
     parallel_tool_calls: bool | None = None
@@ -1768,6 +1770,8 @@ class ResponsesAPIStreamEvents(str, Enum):
     REASONING_SUMMARY_TEXT_DELTA = "response.reasoning_summary_text.delta"
     REASONING_SUMMARY_TEXT_DONE = "response.reasoning_summary_text.done"
     REASONING_SUMMARY_PART_DONE = "response.reasoning_summary_part.done"
+    REASONING_TEXT_DELTA = "response.reasoning_text.delta"
+    REASONING_TEXT_DONE = "response.reasoning_text.done"
 
     # Output item events
     OUTPUT_ITEM_ADDED = "response.output_item.added"
@@ -1920,6 +1924,22 @@ class ReasoningSummaryPartDoneEvent(BaseResponsesStreamEvent):
     part: BaseLiteLLMOpenAIResponseObject
 
 
+class ReasoningTextDeltaEvent(BaseResponsesStreamEvent):  # frozen-ok: guardrails rewrite reasoning deltas in place
+    type: Literal[ResponsesAPIStreamEvents.REASONING_TEXT_DELTA]
+    item_id: str
+    output_index: int
+    content_index: int
+    delta: str
+
+
+class ReasoningTextDoneEvent(BaseResponsesStreamEvent):  # frozen-ok: guardrails rewrite final reasoning text in place
+    type: Literal[ResponsesAPIStreamEvents.REASONING_TEXT_DONE]
+    item_id: str
+    output_index: int
+    content_index: int
+    text: str
+
+
 class OutputItemAddedEvent(BaseResponsesStreamEvent):
     type: Literal[ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED]
     output_index: int
@@ -1930,7 +1950,7 @@ class OutputItemDoneEvent(BaseResponsesStreamEvent):
     type: Literal[ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE]
     output_index: int
     sequence_number: int = 1
-    item: BaseLiteLLMOpenAIResponseObject
+    item: ResponseReasoningItem | BaseLiteLLMOpenAIResponseObject
 
 
 class OpenAIChatCompletionLogprobsContentTopLogprobs(TypedDict, total=False):
@@ -2174,6 +2194,8 @@ ResponsesAPIStreamingResponse = Annotated[
     | ReasoningSummaryTextDeltaEvent
     | ReasoningSummaryTextDoneEvent
     | ReasoningSummaryPartDoneEvent
+    | ReasoningTextDeltaEvent
+    | ReasoningTextDoneEvent
     | OutputItemAddedEvent
     | OutputItemDoneEvent
     | ContentPartAddedEvent

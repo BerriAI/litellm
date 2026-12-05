@@ -13,14 +13,19 @@ spend tracking stores, so a follow-up previous_response_id still finds the conve
 import asyncio
 import itertools
 import json
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from itertools import accumulate, chain, islice, product
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+import respx
+from openai.types.responses.response_reasoning_item import ResponseReasoningItem
+from pydantic import BaseModel
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_items, loads_json_object
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.responses.litellm_completion_transformation.streaming_iterator import (
@@ -30,6 +35,11 @@ from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (
     BaseLiteLLMOpenAIResponseObject,
     OutputTextDeltaEvent,
+    ReasoningSummaryTextDeltaEvent,
+    ReasoningTextDeltaEvent,
+    ReasoningTextDoneEvent,
+    ResponseCompletedEvent,
+    ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
 )
 from litellm.types.responses.main import build_web_search_call
@@ -1374,7 +1384,9 @@ def test_streamed_unrecognized_tool_choice_is_echoed_as_auto() -> None:
     assert [event.response.tool_choice for event in response_events] == ["auto", "auto", "auto"]
 
 
-def _reasoning_chunk(reasoning: str, finish_reason: str | None = None) -> ModelResponseStream:
+def _reasoning_chunk(
+    reasoning: str, finish_reason: str | None = None, *, is_summary: bool | None = None, content: str | None = None
+) -> ModelResponseStream:
     return ModelResponseStream(
         id=CHAT_COMPLETION_ID,
         created=1748575031,
@@ -1383,7 +1395,9 @@ def _reasoning_chunk(reasoning: str, finish_reason: str | None = None) -> ModelR
         choices=[
             StreamingChoices(
                 index=0,
-                delta=Delta(role="assistant", reasoning_content=reasoning),
+                delta=Delta(
+                    role="assistant", reasoning_content=reasoning, reasoning_is_summary=is_summary, content=content
+                ),
                 finish_reason=finish_reason,
             )
         ],
@@ -1591,6 +1605,10 @@ async def test_signature_only_thinking_streams_a_replayable_reasoning_item(sync_
     assert added_item_types[0] == "reasoning"
     assert len(reasoning_items) == 1
     assert json.loads(reasoning_items[0].encrypted_content)[0]["signature"] == "sig_only"
+    assert all(_wire(event)["type"] not in _REASONING_ITEM_EVENT_TYPES for event in events)
+    _, done = _wire_reasoning_event(tuple(map(_wire, events)), "response.output_item.done")
+    assert isinstance(reasoning_items[0], ResponseReasoningItem)
+    assert done == _wire(reasoning_items[0])
 
 
 @REASONING_THEN_TEXT_STREAMS
@@ -1628,7 +1646,7 @@ async def test_reasoning_then_text_announces_message_item_before_text_events(
             assert event.item.id in announced_message_ids
     assert saw_text_delta
     assert _event_text(events, ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA) == "Hello!"
-    assert _event_text(events, ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA) == "let me think"
+    assert _event_text(events, ResponsesAPIStreamEvents.REASONING_TEXT_DELTA) == "let me think"
     assert announced_indexes_by_item_type["message"] != announced_indexes_by_item_type["reasoning"]
 
 
@@ -1855,8 +1873,30 @@ _REASONING_ITEM_EVENT_TYPES: Final = frozenset(
         ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA,
         ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DONE,
         ResponsesAPIStreamEvents.REASONING_SUMMARY_PART_DONE,
+        ResponsesAPIStreamEvents.REASONING_TEXT_DELTA,
+        ResponsesAPIStreamEvents.REASONING_TEXT_DONE,
     }
 )
+
+
+def _wire(model: BaseModel) -> Mapping[str, object]:
+    payload: Final = loads_json_object(model.model_dump_json())
+    assert payload is not None
+    return payload
+
+
+def _wire_reasoning_event(
+    events: tuple[Mapping[str, object], ...], event_type: str
+) -> tuple[Mapping[str, object], Mapping[str, object]]:
+    return next(
+        (event, item)
+        for event in events
+        if event["type"] == event_type and (item := as_str_mapping(event.get("item"))) and item["type"] == "reasoning"
+    )
+
+
+def _wire_reasoning_item(response: ResponsesAPIResponse) -> Mapping[str, object]:
+    return _wire(next(item for item in attribute_items(response, "output") if isinstance(item, ResponseReasoningItem)))
 
 
 def _reasoning_item_ids(events: list[BaseLiteLLMOpenAIResponseObject]) -> set[str]:
@@ -1871,6 +1911,150 @@ def _reasoning_item_ids(events: list[BaseLiteLLMOpenAIResponseObject]) -> set[st
     }
     completed_items: Final = {item.id for item in completed.response.output if item.type == "reasoning"}
     return streamed_items | scoped_events | completed_items
+
+
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_reasoning_closed_before_a_truncated_answer_claims_no_status_the_final_response_contradicts(
+    sync_mode: bool,
+) -> None:
+    chunks: Final = (
+        _reasoning_chunk("thinking"),
+        _chunk("Answer cut"),
+        _chunk(" short", finish_reason="length"),
+    )
+    events: Final = await _collect_events(_build_iterator(chunks), sync_mode)
+    _, done_item = _wire_reasoning_event(tuple(map(_wire, events)), "response.output_item.done")
+    final_item: Final = _wire_reasoning_item(getattr(events[-1], "response"))
+
+    assert final_item["status"] == "incomplete"
+    assert done_item.get("status") in (None, final_item["status"])
+    assert {**done_item, "status": final_item["status"]} == final_item
+
+
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("is_summary", [True, False], ids=["summary", "raw"])
+@pytest.mark.asyncio
+async def test_reasoning_stream_keeps_one_consistent_representation(sync_mode: bool, is_summary: bool) -> None:
+    texts: Final = ("first ", "second")
+    chunks: Final = (
+        _reasoning_chunk(""),
+        _reasoning_chunk(texts[0], is_summary=is_summary),
+        _reasoning_chunk(texts[1], finish_reason="stop", is_summary=is_summary, content="Answer"),
+    )
+    assert "reasoning_is_summary" not in chunks[1].model_dump_json()
+    events: Final = await _collect_events(_build_iterator(chunks), sync_mode)
+    payloads: Final = tuple(map(_wire, events))
+    added_event, added_item = _wire_reasoning_event(payloads, "response.output_item.added")
+    done_event, done_item = _wire_reasoning_event(payloads, "response.output_item.done")
+    terminal: Final = events[-1]
+    assert isinstance(terminal, ResponseCompletedEvent)
+    completed: Final = _wire_reasoning_item(terminal.response)
+    reasoning_events: Final = [event for event in payloads if event["type"] in _REASONING_ITEM_EVENT_TYPES]
+
+    assert added_item["summary"] == []
+    assert done_item == completed
+    assert {event["item_id"] for event in reasoning_events} == {added_item["id"]} == {completed["id"]}
+    assert all(
+        event["output_index"] == added_event["output_index"] == done_event["output_index"] for event in reasoning_events
+    )
+    assert payloads.index(added_event) < payloads.index(reasoning_events[0]) < payloads.index(done_event)
+    rebuilt_chat: Final = litellm.stream_chunk_builder(  # pyright: ignore[reportUnknownMemberType]  # legacy list input
+        list(chunks)
+    )
+    assert isinstance(rebuilt_chat, ModelResponse)
+    assert bool(rebuilt_chat.choices[0].message.reasoning_is_summary) is is_summary
+    if is_summary:
+        assert [event["type"] for event in reasoning_events] == [
+            "response.reasoning_summary_part.added",
+            "response.reasoning_summary_text.delta",
+            "response.reasoning_summary_text.delta",
+            "response.reasoning_summary_text.done",
+            "response.reasoning_summary_part.done",
+        ]
+        assert reasoning_events[0]["part"] == {"type": "summary_text", "text": ""}
+        assert [event["summary_index"] for event in reasoning_events] == [0] * len(reasoning_events)
+        assert [event["delta"] for event in reasoning_events[1:3]] == list(texts)
+        assert reasoning_events[3]["text"] == "".join(texts)
+        assert completed["summary"] == [{"type": "summary_text", "text": "".join(texts)}]
+        assert completed["content"] == []
+    else:
+        assert [event["type"] for event in reasoning_events] == [
+            "response.reasoning_text.delta",
+            "response.reasoning_text.delta",
+            "response.reasoning_text.done",
+        ]
+        assert [event["content_index"] for event in reasoning_events] == [0, 0, 0]
+        assert [event["delta"] for event in reasoning_events[:2]] == list(texts)
+        assert reasoning_events[2]["text"] == "".join(texts)
+        assert completed["content"] == [{"type": "reasoning_text", "text": "".join(texts)}]
+        assert completed["summary"] == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_anthropic_summarized_thinking_reaches_responses_output(respx_mock: respx.MockRouter, stream: bool) -> None:
+    model: Final = "claude-sonnet-5-5"
+    summary: Final = "A summary of what I considered."
+    message: Final[Mapping[str, object]] = {
+        "id": "msg_upstream",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [],
+        "usage": {"input_tokens": 8, "output_tokens": 1},
+    }
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages")
+    if stream:
+        events: Final[tuple[Mapping[str, object], ...]] = (
+            {"type": "message_start", "message": message},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": summary}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Answer"}},
+            {"type": "content_block_stop", "index": 1},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 4}},
+            {"type": "message_stop"},
+        )
+        route.mock(
+            return_value=httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text="".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events),
+            )
+        )
+    else:
+        route.mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    **message,
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "thinking", "thinking": summary}, {"type": "text", "text": "Answer"}],
+                },
+            )
+        )
+
+    result: Final = litellm.responses(
+        model=f"anthropic/{model}", input="Question", reasoning={"effort": "high"}, stream=stream, api_key="<API_KEY>"
+    )
+    if stream:
+        assert isinstance(result, LiteLLMCompletionStreamingIterator)
+        stream_events: Final = list(result)
+        assert [event.delta for event in stream_events if isinstance(event, ReasoningSummaryTextDeltaEvent)] == [
+            summary
+        ]
+        terminal: Final = stream_events[-1]
+        assert isinstance(terminal, ResponseCompletedEvent)
+        assert _wire_reasoning_item(terminal.response)["summary"] == [{"type": "summary_text", "text": summary}]
+        assert json.loads(route.calls.last.request.content)["thinking"]["display"] == "summarized"
+        return
+
+    assert isinstance(result, ResponsesAPIResponse)
+    assert json.loads(route.calls.last.request.content)["thinking"]["display"] == "summarized"
+    item: Final = _wire_reasoning_item(result)
+    assert item["summary"] == [{"type": "summary_text", "text": summary}]
+    assert item["content"] == []
 
 
 @pytest.mark.parametrize(
@@ -2221,7 +2405,6 @@ async def test_citation_during_reasoning_streams_once_reasoning_closes(
     output: Final = events[-1].response.output
     message_index: Final = next(index for index, item in enumerate(output) if item.type == "message")
     message: Final = output[message_index]
-    reasoning: Final = next(item for item in output if item.type == "reasoning")
     reasoning_done: Final = next(
         index
         for index, event in enumerate(events)
@@ -2232,15 +2415,20 @@ async def test_citation_during_reasoning_streams_once_reasoning_closes(
     text_done: Final = next(index for index, event in enumerate(events) if event.type == "response.output_text.done")
     citations: Final = [event for event in events if event.type == "response.output_text.annotation.added"]
     reasoning_deltas: Final = [
-        index for index, event in enumerate(events) if event.type == "response.reasoning_summary_text.delta"
+        index for index, event in enumerate(events) if isinstance(event, ReasoningTextDeltaEvent)
     ]
-    summary_done: Final = next(event for event in events if event.type == "response.reasoning_summary_text.done")
+    raw_text_done: Final = next(event for event in events if isinstance(event, ReasoningTextDoneEvent))
     text_delta: Final = next(event for event in events if event.type == "response.output_text.delta")
 
     assert len(citations) == 1
     assert reasoning_done < message_added < part_added < events.index(citations[0]) < text_done
     assert all(index < reasoning_done for index in reasoning_deltas)
-    assert summary_done.text == reasoning.content[0].text == "let me think"
+    terminal: Final = events[-1]
+    assert isinstance(terminal, ResponseCompletedEvent)
+    assert _wire_reasoning_item(terminal.response)["content"] == [
+        {"type": "reasoning_text", "text": raw_text_done.text}
+    ]
+    assert raw_text_done.text == "let me think"
     assert citations[0].item_id == message.id
     assert citations[0].output_index == message_index
     assert citations[0].annotation_index == 0
@@ -2379,7 +2567,7 @@ async def test_citation_before_a_tool_call_keeps_the_message_ahead_of_it(
 
 def test_disconnect_after_a_held_citation_still_bills_it() -> None:
     iterator: Final = _build_iterator((*_citation_between_reasoning_chunks(), _chunk("Claim", finish_reason="stop")))
-    reasoning_deltas: Final = (event for event in iterator if event.type == "response.reasoning_summary_text.delta")
+    reasoning_deltas: Final = (event for event in iterator if isinstance(event, ReasoningTextDeltaEvent))
     assert len(list(islice(reasoning_deltas, 2))) == 2
 
     incomplete: Final = iterator.partial_response_on_disconnect()

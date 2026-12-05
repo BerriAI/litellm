@@ -937,8 +937,9 @@ class ChunkProcessor:
         # Update the "content" field within the response dictionary
         return combined_content
 
+    @staticmethod
     def get_combined_thinking_content(
-        self, chunks: Sequence["_ThinkingChunk"]
+        chunks: Sequence["_ThinkingChunk"],
     ) -> list[Union["ChatCompletionThinkingBlock", "ChatCompletionRedactedThinkingBlock"]] | None:
         from litellm.types.llms.openai import (
             ChatCompletionRedactedThinkingBlock,
@@ -1863,6 +1864,14 @@ def _simple_text(chunks: Sequence[_BaseChunk]) -> str | None:
     return "".join(filter(None, parts)) if len(parts) == len(choices_per_chunk) else None
 
 
+def combined_thinking_blocks(
+    chunks: Sequence[Mapping[str, object]],
+) -> list[Union["ChatCompletionThinkingBlock", "ChatCompletionRedactedThinkingBlock"]] | None:
+    return ChunkProcessor.get_combined_thinking_content(
+        cast(Sequence[_ThinkingChunk], chunks)  # cast-ok: chunks are dumped stream deltas
+    )
+
+
 def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> Iterator[tuple[str, object]]:
     tool_call_chunks: Final = [
         chunk
@@ -1924,6 +1933,11 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
         yield "reasoning_content", processor.get_combined_reasoning_content(reasoning_chunks)
 
     typed_chunks: Final = cast(Sequence[object], chunks)  # cast-ok: chunks are untyped upstream
+    if reasoning_chunks and any(
+        _field_of(delta, "reasoning_content") and _field_of(delta, "reasoning_is_summary") is True
+        for delta in map(_chunk_first_delta, typed_chunks)
+    ):
+        yield "reasoning_is_summary", True
     combined_refusal: Final = "".join(_chunk_refusal(chunk) for chunk in typed_chunks)
     if combined_refusal:
         yield "refusal", combined_refusal

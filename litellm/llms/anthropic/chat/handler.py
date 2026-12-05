@@ -91,6 +91,7 @@ from .transformation import (
     ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY,
     AnthropicConfig,
     JsonModeRequest,
+    requests_summarized_thinking,
     with_extra_body_fields,
 )
 
@@ -243,6 +244,7 @@ async def make_call(
     speed: str | None = None,
     tool_name_reverse_map: dict[str, str] | None = None,
     response_format_schema: ResponseFormatSchema | None = None,
+    reasoning_is_summary: bool | None = None,
 ) -> tuple["ModelResponseIterator", httpx.Headers]:
     if client is None:
         client = litellm.module_level_aclient
@@ -283,6 +285,7 @@ async def make_call(
         tool_name_reverse_map=tool_name_reverse_map,
         response_format_schema=response_format_schema,
         response=response,
+        reasoning_is_summary=reasoning_is_summary,
     )
 
     # LOGGING
@@ -309,6 +312,7 @@ def make_sync_call(
     speed: str | None = None,
     tool_name_reverse_map: dict[str, str] | None = None,
     response_format_schema: ResponseFormatSchema | None = None,
+    reasoning_is_summary: bool | None = None,
 ) -> tuple["ModelResponseIterator", httpx.Headers]:
     if client is None:
         client = litellm.module_level_client  # re-use a module level client
@@ -360,6 +364,7 @@ def make_sync_call(
         tool_name_reverse_map=tool_name_reverse_map,
         response_format_schema=response_format_schema,
         response=response,
+        reasoning_is_summary=reasoning_is_summary,
     )
 
     # LOGGING
@@ -456,6 +461,7 @@ class AnthropicChatCompletion(BaseLLM):
             response_format_schema=(
                 JsonModeRequest.model_validate(optional_params).tool_schema() if json_mode and optional_params else None
             ),
+            reasoning_is_summary=requests_summarized_thinking(data) or None,
         )
         streamwrapper: Final = CustomStreamWrapper(
             completion_stream=completion_stream,
@@ -591,8 +597,8 @@ class AnthropicChatCompletion(BaseLLM):
         transform_params: Final = {**optional_params, "is_vertex_request": is_vertex_request}
 
         def finish_request(
-            request_data: dict,  # mutable-ok: dict-typed callees take it
-        ) -> tuple[dict[str, str], dict]:  # mutable-ok: rewritten in place downstream
+            request_data: dict[str, object],  # mutable-ok: dict-typed callees take it
+        ) -> tuple[dict[str, str], dict[str, object]]:  # mutable-ok: rewritten in place downstream
             """Filter beta headers and emit pre_call, returning `(headers, data)`.
 
             The pair stays mutable because the streaming path rewrites it in
@@ -721,6 +727,7 @@ class AnthropicChatCompletion(BaseLLM):
                     response_format_schema=(
                         JsonModeRequest.model_validate(optional_params).tool_schema() if json_mode else None
                     ),
+                    reasoning_is_summary=requests_summarized_thinking(data) or None,
                 )
                 return CustomStreamWrapper(
                     completion_stream=completion_stream,
@@ -802,11 +809,13 @@ class ModelResponseIterator:
         tool_name_reverse_map: dict[str, str] | None = None,
         response_format_schema: ResponseFormatSchema | None = None,
         response: httpx.Response | None = None,
+        reasoning_is_summary: bool | None = None,
     ):
         self.streaming_response = streaming_response
         self.response_iterator = self.streaming_response
         self.sync_stream = sync_stream
         self._response = response
+        self._reasoning_is_summary = reasoning_is_summary
         self.content_blocks: list[ContentBlockDelta] = []
         self.tool_index = -1
         self.thinking_block_index = -1
@@ -1360,6 +1369,7 @@ class ModelResponseIterator:
                             provider_specific_fields=(provider_specific_fields if provider_specific_fields else None),
                             thinking_blocks=(thinking_blocks if thinking_blocks else None),
                             reasoning_content=reasoning_content,
+                            reasoning_is_summary=self._reasoning_is_summary if reasoning_content else None,
                             **refusal_fields,
                         ),
                         finish_reason=finish_reason,

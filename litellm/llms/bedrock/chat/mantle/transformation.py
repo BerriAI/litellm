@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, Final
 
 from litellm.litellm_core_utils.prompt_templates.image_handling import async_inline_remote_media
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest, requests_summarized_thinking
 from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeConfig,
 )
@@ -178,4 +178,5 @@ class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
             sync_stream=sync_stream,
             json_mode=json_mode,
             response_format_schema=JsonModeRequest.model_validate(optional_params).tool_schema() if json_mode else None,
+            reasoning_is_summary=requests_summarized_thinking(optional_params) or None,
         )

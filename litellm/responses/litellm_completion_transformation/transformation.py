@@ -26,6 +26,7 @@ from typing import (
 from openai.types.responses import ResponseFunctionToolCall, ResponseFunctionWebSearch, ResponseOutputRefusal
 from openai.types.responses.response_compaction_item import ResponseCompactionItem
 from openai.types.responses.response_create_params import ResponseInputParam
+from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 from openai.types.responses.tool_choice_custom_param import ToolChoiceCustomParam
 from openai.types.responses.tool_choice_function_param import ToolChoiceFunctionParam
 from openai.types.responses.tool_param import FunctionToolParam
@@ -202,7 +203,12 @@ from .custom_tools import (
     validated_tool_search_execution,
     without_malformed_tool_flags,
 )
-from .reasoning_items import decode_thinking_blocks, encode_thinking_blocks, mint_reasoning_item_id
+from .reasoning_items import (
+    decode_thinking_blocks,
+    encode_thinking_blocks,
+    mint_reasoning_item_id,
+    reasoning_output_item,
+)
 from .tool_search import (
     CompletionRoute,
     ToolSearchRouting,
@@ -4117,6 +4123,7 @@ class LiteLLMCompletionResponsesConfig:
         | OutputToolSearchCall
         | OutputToolSearchOutput
         | ResponseCompactionItem
+        | ResponseReasoningItem
     ]:
         responses_output: list[
             GenericResponseOutputItem
@@ -4129,6 +4136,7 @@ class LiteLLMCompletionResponsesConfig:
             | OutputToolSearchCall
             | OutputToolSearchOutput
             | ResponseCompactionItem
+            | ResponseReasoningItem
         ] = []
 
         responses_output.extend(LiteLLMCompletionResponsesConfig._extract_compaction_output_items(choices))
@@ -4245,7 +4253,7 @@ class LiteLLMCompletionResponsesConfig:
     def _extract_reasoning_output_items(
         chat_completion_response: ModelResponse,
         choices: list[Choices],
-    ) -> list[GenericResponseOutputItem]:
+    ) -> tuple[ResponseReasoningItem, ...]:
         for choice in choices:
             if hasattr(choice, "message") and choice.message:
                 message = choice.message
@@ -4253,25 +4261,20 @@ class LiteLLMCompletionResponsesConfig:
                 encrypted_content = LiteLLMCompletionResponsesConfig._encode_thinking_blocks(message)
                 if reasoning_content or encrypted_content:
                     # Only check the first choice for reasoning content
-                    return [
-                        GenericResponseOutputItem(
-                            type="reasoning",
-                            id=mint_reasoning_item_id(),
-                            status=LiteLLMCompletionResponsesConfig._responses_status_for_choice(choice),
-                            role="assistant",
-                            content=[
-                                OutputText(
-                                    type="output_text",
-                                    text=text,
-                                    annotations=[],
-                                )
-                                for text in (reasoning_content,)
-                                if text
-                            ],
+                    return (
+                        reasoning_output_item(
+                            mint_reasoning_item_id(),
+                            text=reasoning_content or "",
+                            is_summary=message.reasoning_is_summary is True,
+                            status=(
+                                "incomplete"
+                                if LiteLLMCompletionResponsesConfig._responses_status_for_choice(choice) == "incomplete"
+                                else "completed"
+                            ),
                             encrypted_content=encrypted_content,
-                        )
-                    ]
-        return []
+                        ),
+                    )
+        return ()
 
     @staticmethod
     def _extract_image_generation_output_items(
