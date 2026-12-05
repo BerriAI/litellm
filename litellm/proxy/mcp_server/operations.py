@@ -794,7 +794,9 @@ async def _get_allowed_mcp_servers_from_mcp_server_names(
         )
         return []
 
-    return allowed_mcp_servers if include_disabled else [server for server in allowed_mcp_servers if not server.disabled]
+    return (
+        allowed_mcp_servers if include_disabled else [server for server in allowed_mcp_servers if not server.disabled]
+    )
 
 
 def _http_detail_message(detail: object) -> str:

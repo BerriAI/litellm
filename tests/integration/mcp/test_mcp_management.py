@@ -400,7 +400,9 @@ def test_yaml_mcp_kill_switch_applies_to_another_proxy_and_survives_startup(gate
         with owned_proxy(
             gateway, tmp_path, {}, config=path, database_setup=(), state=OwnedState.SHARED_WITH_WORKER
         ) as first, first.scenario() as scenario:
-            assert server_id in _servers(first)
+            initial_info: Final = _servers(first)[server_id]["mcp_info"]
+            assert isinstance(initial_info, dict)
+            assert initial_info["description"] == "YAML configuration stays intact"
             key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
             names: Final = tool_names(first, key, server_id)
             assert set(names) == {"add"}
@@ -422,11 +424,7 @@ def test_yaml_mcp_kill_switch_applies_to_another_proxy_and_survives_startup(gate
             restarted_key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
             server: Final = _servers(restarted)[server_id]
             assert server["is_config"] is True
-            assert server["mcp_info"] == {
-                "description": "YAML configuration stays intact",
-                "server_name": server_id,
-                "disabled": True,
-            }
+            assert server["mcp_info"] == {**initial_info, "disabled": True}
             assert server["allowed_tools"] == ["add"]
             blocked_after_restart: Final = call_tool(restarted, restarted_key, server_id, names["add"], ADD)
             assert blocked_after_restart.status_code == 400, blocked_after_restart.text
