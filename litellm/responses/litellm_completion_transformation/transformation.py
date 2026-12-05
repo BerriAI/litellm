@@ -667,13 +667,9 @@ def _output_call_ids_at_turn(indexed_message: tuple[int, object]) -> tuple[tuple
     return ((call_id, index),) if call_id else ()
 
 
-def _latest_turn_outside_tool_runs(latest: int, indexed_pair: tuple[int, tuple[object, object]]) -> int:
-    index, (previous, message) = indexed_pair
+def _starts_a_turn_outside_tool_runs(previous: object, message: object) -> bool:
     role: Final = message_field(message, "role")
-    starts_a_turn: Final = role not in ("assistant", "tool") or (
-        role == "assistant" and message_field(previous, "role") == "tool"
-    )
-    return index if starts_a_turn else latest
+    return role not in ("assistant", "tool") or (role == "assistant" and message_field(previous, "role") == "tool")
 
 
 def _first_turn_by_call_id(call_ids_at_turns: Iterable[tuple[str | None, int]]) -> Mapping[str | None, int]:
@@ -681,20 +677,43 @@ def _first_turn_by_call_id(call_ids_at_turns: Iterable[tuple[str | None, int]]) 
 
 
 @dataclass(frozen=True, slots=True)
+class _KeptTurnScan:
+    latest_turn_outside_tool_runs: int
+    previous_kept: object
+    kept: bool
+
+
+@dataclass(frozen=True, slots=True)
 class _ToolCallTurns:
     first_call: Mapping[str | None, int]
     first_output: Mapping[str | None, int]
-    latest_turn_outside_tool_runs: tuple[int, ...]
 
-    def only_repeats_open_calls(self, message: object, turn: int) -> bool:
+    def _repeats_an_earlier_call(self, call_id: str, turn: int, latest_turn_outside_tool_runs: int) -> bool:
+        first_call: Final = self.first_call[call_id]
+        first_output: Final = self.first_output.get(call_id, turn)
+        answered_before: Final = first_call < first_output < turn
+        still_open: Final = first_call < turn <= first_output and latest_turn_outside_tool_runs < first_call
+        return answered_before or still_open
+
+    def only_repeats_earlier_calls(self, message: object, turn: int, latest_turn_outside_tool_runs: int) -> bool:
         call_ids: Final = tuple(_str_field(call, "id") for call in _assistant_tool_calls(message))
         return (
             bool(call_ids)
             and not message_field(message, "content")
             and all(call_ids)
-            and all(self.first_call[call_id] < turn <= self.first_output.get(call_id, turn) for call_id in call_ids)
-            and self.latest_turn_outside_tool_runs[turn] < min(self.first_call[call_id] for call_id in call_ids)
+            and all(
+                self._repeats_an_earlier_call(call_id, turn, latest_turn_outside_tool_runs)
+                for call_id in call_ids
+                if call_id
+            )
         )
+
+    def scan(self, state: _KeptTurnScan, indexed_message: tuple[int, object]) -> _KeptTurnScan:
+        turn, message = indexed_message
+        if self.only_repeats_earlier_calls(message, turn, state.latest_turn_outside_tool_runs):
+            return _KeptTurnScan(state.latest_turn_outside_tool_runs, state.previous_kept, kept=False)
+        starts_a_turn: Final = _starts_a_turn_outside_tool_runs(state.previous_kept, message)
+        return _KeptTurnScan(turn if starts_a_turn else state.latest_turn_outside_tool_runs, message, kept=True)
 
 
 def _call_ids_made_in(messages: Iterable[object]) -> frozenset[str]:
@@ -720,11 +739,9 @@ def without_repeated_tool_call_turns(messages: Sequence[_MessageT]) -> tuple[_Me
     turns: Final = _ToolCallTurns(
         first_call=_first_turn_by_call_id(chain.from_iterable(map(_call_ids_at_turn, indexed))),
         first_output=_first_turn_by_call_id(chain.from_iterable(map(_output_call_ids_at_turn, indexed))),
-        latest_turn_outside_tool_runs=tuple(
-            accumulate(enumerate(zip((None, *messages), messages)), _latest_turn_outside_tool_runs, initial=-1)
-        ),
     )
-    return tuple(message for turn, message in indexed if not turns.only_repeats_open_calls(message, turn))
+    scans: Final = tuple(accumulate(indexed, turns.scan, initial=_KeptTurnScan(-1, None, kept=True)))[1:]
+    return tuple(message for message, scan in zip(messages, scans, strict=True) if scan.kept)
 
 
 def _tool_output_as_user_turn(tool_message: object) -> ChatCompletionUserMessage:
