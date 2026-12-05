@@ -220,3 +220,39 @@ def test_cli_refuses_a_baseline_table_that_does_not_exist(tmp_path: Path) -> Non
 
     with pytest.raises(ValidationError, match="old"):
         _ = main(("regressions", "--old", str(tmp_path / "missing.json"), "--new", str(new)))
+
+
+def test_publish_replaces_the_published_table_when_no_green_cell_turned_red(tmp_path: Path) -> None:
+    published: Final = tmp_path / "published.json"
+    new: Final = tmp_path / "new.json"
+    _ = published.write_text(_matrix(MappingProxyType({("vision", "openai"): Failed(error="no image")})).model_dump_json())
+    newer: Final = _matrix(MappingProxyType({("vision", "openai"): Passed(), ("vision", "vertex_ai"): Passed()}))
+    _ = new.write_text(newer.model_dump_json())
+
+    assert main(("publish", "--new", str(new), "--published", str(published))) == 0
+    assert Matrix.model_validate_json(published.read_bytes()) == newer
+
+
+def test_publish_refuses_a_table_that_turns_a_green_cell_red(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    published: Final = tmp_path / "published.json"
+    new: Final = tmp_path / "new.json"
+    _ = published.write_text(_matrix(MappingProxyType({("vision", "openai"): Passed()})).model_dump_json())
+    _ = new.write_text(_matrix(MappingProxyType({("vision", "openai"): Failed(error="no image")})).model_dump_json())
+    before: Final = published.read_bytes()
+
+    assert main(("publish", "--new", str(new), "--published", str(published))) == REGRESSION_EXIT_CODE
+    assert published.read_bytes() == before
+    assert [(r["provider"], r["new_status"]) for r in JSON_OBJECTS.validate_json(capsys.readouterr().out)] == [
+        ("openai", "fail")
+    ]
+
+
+def test_publish_refuses_a_published_table_that_does_not_exist(tmp_path: Path) -> None:
+    new: Final = tmp_path / "new.json"
+    _ = new.write_text(_matrix(MappingProxyType({("vision", "openai"): Passed()})).model_dump_json())
+
+    with pytest.raises(ValidationError, match="published"):
+        _ = main(("publish", "--new", str(new), "--published", str(tmp_path / "missing.json")))
+    assert not (tmp_path / "missing.json").exists()

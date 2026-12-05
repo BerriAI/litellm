@@ -60,8 +60,14 @@ class RegressionArgs(_Frozen):
     new: FilePath
 
 
-CLI_ARGS: Final = TypeAdapter[BuildArgs | RegressionArgs](
-    Annotated[BuildArgs | RegressionArgs, Field(discriminator="command")]
+class PublishArgs(_Frozen):
+    command: Literal["publish"]
+    new: FilePath
+    published: FilePath
+
+
+CLI_ARGS: Final = TypeAdapter[BuildArgs | RegressionArgs | PublishArgs](
+    Annotated[BuildArgs | RegressionArgs | PublishArgs, Field(discriminator="command")]
 )
 REGRESSIONS: Final = TypeAdapter(tuple[Regression, ...])
 
@@ -185,17 +191,35 @@ def _build(args: BuildArgs) -> int:
         codex_version=args.codex_version,
         generated_at=datetime.now(timezone.utc),
     )
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    _ = args.out.write_text(matrix.model_dump_json(indent=2, exclude_none=True) + "\n")
+    _write(matrix, args.out)
     return 0
 
 
 def _regressions(args: RegressionArgs) -> int:
-    regressions: Final = find_regressions(
-        Matrix.model_validate_json(args.old.read_bytes()), Matrix.model_validate_json(args.new.read_bytes())
-    )
+    return REGRESSION_EXIT_CODE if _report_regressions(_read(args.old), _read(args.new)) else 0
+
+
+def _publish(args: PublishArgs) -> int:
+    new: Final = _read(args.new)
+    if _report_regressions(_read(args.published), new):
+        return REGRESSION_EXIT_CODE
+    _write(new, args.published)
+    return 0
+
+
+def _read(path: Path) -> Matrix:
+    return Matrix.model_validate_json(path.read_bytes())
+
+
+def _write(matrix: Matrix, out: Path) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _ = out.write_text(matrix.model_dump_json(indent=2, exclude_none=True) + "\n")
+
+
+def _report_regressions(old: Matrix, new: Matrix) -> tuple[Regression, ...]:
+    regressions: Final = find_regressions(old, new)
     _ = sys.stdout.write(REGRESSIONS.dump_json(regressions, indent=2).decode() + "\n")
-    return REGRESSION_EXIT_CODE if regressions else 0
+    return regressions
 
 
 def main(argv: tuple[str, ...]) -> int:
@@ -209,11 +233,16 @@ def main(argv: tuple[str, ...]) -> int:
     regressions: Final = commands.add_parser("regressions")
     _ = regressions.add_argument("--old", required=True)
     _ = regressions.add_argument("--new", required=True)
+    publish: Final = commands.add_parser("publish")
+    _ = publish.add_argument("--new", required=True)
+    _ = publish.add_argument("--published", required=True)
     match CLI_ARGS.validate_python(vars(parser.parse_args(argv))):
         case BuildArgs() as build_args:
             return _build(build_args)
         case RegressionArgs() as regression_args:
             return _regressions(regression_args)
+        case PublishArgs() as publish_args:
+            return _publish(publish_args)
 
 
 if __name__ == "__main__":
