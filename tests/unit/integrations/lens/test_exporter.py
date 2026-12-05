@@ -288,6 +288,29 @@ def test_oversized_event_is_rejected_before_queueing(value: str) -> None:
 
 
 @pytest.mark.asyncio
+async def test_unavailable_privacy_counts_lost_owned_records_and_delivers_unowned_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    query: Final = AsyncMock(side_effect=OSError("writer unavailable"))
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
+    )
+    requests: Final = asyncio.Queue[bytes]()
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        requests.put_nowait(request.content)
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(base_url="https://lens.example", transport=httpx.MockTransport(receive)) as client:
+        exporter: Final = LensExporter(client)
+        exporter.start()
+        assert exporter.enqueue(b'{"id":1}', owner="owner")
+        assert exporter.enqueue(b'{"id":2}')
+        await exporter.aclose()
+    assert (requests.get_nowait(), exporter.rows_dropped, exporter.rows_written) == (b'[{"id":2}]', 1, 1)
+
+
+@pytest.mark.asyncio
 async def test_spend_retry_respects_an_opt_out_committed_after_the_first_attempt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

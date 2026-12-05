@@ -258,36 +258,45 @@ class LensExporter(CustomLogger):
     async def _allowed_records(self, batch: tuple[_QueuedRecord, ...]) -> tuple[_QueuedRecord, ...]:
         owners: Final = frozenset(record.owner for record in batch if record.owner is not None)
         blocked: Final = await blocked_lens_owners(owners)
+        if blocked is None:
+            unowned: Final = tuple(record for record in batch if record.owner is None)
+            self._drop(len(batch) - len(unowned))
+            self._log_failure("owner privacy unavailable")
+            return unowned
         return tuple(record for record in batch if record.owner not in blocked) if blocked else batch
 
     async def _send(self, batch: tuple[_QueuedRecord, ...]) -> None:
         remaining = batch  # rebind-ok: a retry must discard any records newly excluded since the last attempt
-        for attempt in range(3):
-            remaining = await self._allowed_records(remaining)
-            if not remaining:
-                return
-            try:
-                async with self.client.stream(
-                    "POST",
-                    "/internal/spend",
-                    content=b"[" + b",".join(record.data for record in remaining) + b"]",
-                    headers={"Content-Type": "application/json"},
-                    timeout=5,
-                ) as response:
-                    if response.status_code == 204:
-                        self.last_error = ""
-                        self._wrote(len(remaining))
-                        return
-                    if response.status_code not in (429, 502, 503, 504):
-                        self._log_failure(f"HTTP {response.status_code}")
-                        self._drop(len(remaining))
-                        return
-            except httpx.HTTPError:
-                pass
-            if attempt < 2:
-                await self.sleep(float(1 << attempt))
-        self._log_failure("retry limit reached")
-        self._drop(len(remaining))
+        try:
+            for attempt in range(3):
+                remaining = await self._allowed_records(remaining)
+                if not remaining:
+                    return
+                try:
+                    async with self.client.stream(
+                        "POST",
+                        "/internal/spend",
+                        content=b"[" + b",".join(record.data for record in remaining) + b"]",
+                        headers={"Content-Type": "application/json"},
+                        timeout=5,
+                    ) as response:
+                        if response.status_code == 204:
+                            self.last_error = ""
+                            self._wrote(len(remaining))
+                            return
+                        if response.status_code not in (429, 502, 503, 504):
+                            self._log_failure(f"HTTP {response.status_code}")
+                            self._drop(len(remaining))
+                            return
+                except httpx.HTTPError:
+                    pass
+                if attempt < 2:
+                    await self.sleep(float(1 << attempt))
+            self._log_failure("retry limit reached")
+            self._drop(len(remaining))
+        except asyncio.CancelledError:
+            self._drop(len(remaining))
+            raise
 
     async def _run(self) -> None:
         while not self.closed or self.queue:
@@ -301,9 +310,6 @@ class LensExporter(CustomLogger):
         batch: Final = self._batch()
         try:
             await self._send(batch)
-        except asyncio.CancelledError:
-            self._drop(len(batch))
-            raise
         finally:
             self.buffered_events -= len(batch)
             self.buffered_bytes -= sum(len(record.data) for record in batch)
