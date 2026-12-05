@@ -26946,6 +26946,34 @@
             "notes": "Nimble Search API pay-as-you-go list price: $5 per 1,000 searches, up to 100 results per search. Volume plans price differently."
         }
     },
+    "gnani/evon-v3.5": {
+        "cache_read_input_token_cost": 4.301578e-08,
+        "comment": "Free and pay-as-you-go limits (https://docs.gnani.ai/api/LLM/limits): 64K combined context, 62K input and 16K output. Prices per million tokens are INR 14 input, INR 4 cached input and INR 55 output (https://app.gnani.ai/voice/pricing), converted using the ECB rates on 2026-12-02 (EUR 1 = INR 100.9490 = USD 1.0856).",
+        "input_cost_per_token": 1.5055523e-07,
+        "litellm_provider": "gnani",
+        "max_input_tokens": 63488,
+        "max_output_tokens": 16384,
+        "mode": "chat",
+        "output_cost_per_token": 5.9146698e-07,
+        "reasoning_effort_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high"
+        ],
+        "source": "https://docs.gnani.ai/api/LLM/chat-completions",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true
+    },
     "gnani/prisma-v2.5": {
         "litellm_provider": "gnani",
         "mode": "audio_transcription",
