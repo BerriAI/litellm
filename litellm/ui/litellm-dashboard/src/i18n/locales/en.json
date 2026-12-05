@@ -22223,6 +22223,28 @@
       "members": "Customer members"
     }
   },
+  "lensPrivacy": {
+    "preference": "Opt out of Lens collection",
+    "preferenceLoadFailed": "Could not load your Lens preference.",
+    "preferenceSaveFailed": "Could not save your Lens preference.",
+    "excludedByAdmin": "Excluded by an admin",
+    "allowSelfOptOut": "Allow users to opt out of Lens collection",
+    "allowSelfOptOutDescription": "Show the Lens opt-out switch in each user's account menu. Turning this off does not clear existing opt-outs.",
+    "settingsTab": "Lens Settings",
+    "exclusionsTitle": "Lens collection exclusions",
+    "exclusionsDescription": "Stop new Lens collection through the gateway for all keys assigned to these users. Removing an exclusion leaves the user's own choice unchanged.",
+    "userId": "User ID",
+    "addExclusion": "Add exclusion",
+    "exclusionAdded": "Excluded {{userId}} from Lens collection.",
+    "loadingExclusions": "Loading exclusions…",
+    "loadExclusionsFailed": "Could not load Lens exclusions.",
+    "retry": "Retry",
+    "actions": "Actions",
+    "noExclusions": "No users excluded.",
+    "remove": "Remove",
+    "removeUser": "Remove exclusion for {{userId}}",
+    "loadMore": "Load more"
+  },
   "lensWorkspace": {
     "opening": "Opening Lens…",
     "frameTitle": "Lens",

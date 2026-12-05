@@ -1,16 +1,24 @@
 from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final
 
 import pytest
+import time_machine
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
+from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 from litellm.integrations.lens.proxy import privacy_endpoints
 from litellm.proxy import proxy_server
+from litellm.proxy._types import LiteLLM_UserTable, hash_token
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
+from tests.unit.proxy._prisma import prisma_with_empty_config
+from tests.unit.proxy.rust_auth_stores import FakeKeyStore, RustAuthStores, install_rust_auth_stores
 
 
 class _ExclusionsDB:
@@ -123,3 +131,54 @@ def test_self_service_only_changes_the_dashboard_users_preference(
     status: Final = client.get(path)
     assert (status.status_code, status.json()) == (200, enabled_status)
     assert not db.opted_out
+
+
+@pytest.mark.parametrize("header", ("authorization", "x-dashboard-key"))
+@pytest.mark.parametrize(("team_id", "expected"), ((UI_SESSION_TOKEN_TEAM_ID, 200), (None, 401)))
+def test_cross_origin_privacy_accepts_only_dashboard_session_keys(
+    monkeypatch: pytest.MonkeyPatch, header: str, team_id: str | None, expected: int
+) -> None:
+    client: Final = _client(LitellmUserRoles.INTERNAL_USER)
+    db: Final = _ExclusionsDB()
+    db.allow_opt_out = True
+    now: Final = datetime(2026, 11, 25, 12, tzinfo=timezone.utc)
+    key: Final = "-".join(("sk", "privacy", "session", "fixture"))
+    hashed: Final = hash_token(key)
+    install_rust_auth_stores(
+        monkeypatch,
+        RustAuthStores(
+            key=FakeKeyStore(
+                rows={
+                    hashed: {
+                        "token": hashed,
+                        "user_id": "owner",
+                        "team_id": team_id,
+                        "expires": now + timedelta(hours=1),
+                    }
+                }
+            )
+        ),
+    )
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(
+        AuthObject.user("owner"),
+        LiteLLM_UserTable(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER.value),
+        model_type=LiteLLM_UserTable,
+    )
+    prisma: Final = prisma_with_empty_config()
+    db.writer_db.litellm_config = prisma.db.litellm_config
+    prisma.writer_db = db.writer_db
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "master_key", "dashboard privacy fixture")
+    monkeypatch.setattr(proxy_server, "general_settings", {"litellm_key_header_name": "X-Dashboard-Key"})
+    headers: Final = {header: f"Bearer {key}", "origin": "http://dashboard.test", "sec-fetch-site": "cross-site"}
+    path: Final = "/lens/privacy/me"
+    with time_machine.travel(now, tick=False):
+        status: Final = client.get(path, headers=headers)
+        saved: Final = client.patch(path, headers=headers, json={"opted_out": False})
+    assert (status.status_code, saved.status_code, db.opted_out) == (
+        expected,
+        expected,
+        expected != 200,
+    )
