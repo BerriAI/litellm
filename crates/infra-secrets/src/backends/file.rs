@@ -27,7 +27,7 @@ pub fn read(path: &str) -> Result<SecretValue, SecretError> {
     let value = text
         .strip_suffix("\r\n")
         .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(&text);
+        .unwrap_or(text.as_str());
     if value.is_empty() {
         return Err(SecretError::Malformed("secret file is empty".to_owned()));
     }
