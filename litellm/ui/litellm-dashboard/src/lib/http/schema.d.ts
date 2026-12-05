@@ -16050,7 +16050,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get Sandbox Cost */
+        /**
+         * Get Sandbox Cost
+         * @description What the sandbox has cost so far.
+         */
         get: operations["get_sandbox_cost_sandboxes__sandbox_id__cost_get"];
         put?: never;
         post?: never;
@@ -16069,7 +16072,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Run Code In Sandbox */
+        /**
+         * Run Code In Sandbox
+         * @description Run `code` in the sandbox and return its stdout, stderr, results and error.
+         */
         post: operations["run_code_in_sandbox_sandboxes__sandbox_id__run_post"];
         delete?: never;
         options?: never;
@@ -24362,7 +24368,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get Sandbox Cost */
+        /**
+         * Get Sandbox Cost
+         * @description What the sandbox has cost so far.
+         */
         get: operations["get_sandbox_cost_v1_sandboxes__sandbox_id__cost_get"];
         put?: never;
         post?: never;
@@ -24381,7 +24390,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Run Code In Sandbox */
+        /**
+         * Run Code In Sandbox
+         * @description Run `code` in the sandbox and return its stdout, stderr, results and error.
+         */
         post: operations["run_code_in_sandbox_v1_sandboxes__sandbox_id__run_post"];
         delete?: never;
         options?: never;
@@ -33062,6 +33074,39 @@ export interface components {
              * @description Timezone for date handling
              */
             timezone?: string | null;
+        };
+        /**
+         * CodeExecutionResult
+         * @description Passthrough of the sandbox's own execution output.
+         */
+        CodeExecutionResult: {
+            /** Error */
+            error?: {
+                [key: string]: unknown;
+            } | null;
+            /** Execution Count */
+            execution_count?: number | null;
+            /**
+             * Object
+             * @default code_execution
+             */
+            object: string;
+            /** Results */
+            results?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Stderr
+             * @default
+             */
+            stderr: string;
+            /**
+             * Stdout
+             * @default
+             */
+            stdout: string;
+        } & {
+            [key: string]: unknown;
         };
         /**
          * CodeInterpreter
@@ -50241,6 +50286,56 @@ export interface components {
             values: {
                 [key: string]: unknown;
             };
+        };
+        /**
+         * SandboxCost
+         * @description What a sandbox has cost so far. `cost_usd` is None when it cannot be known, never a guessed 0.
+         */
+        SandboxCost: {
+            /** Cost Usd */
+            cost_usd?: number | null;
+            /** Seconds */
+            seconds?: number | null;
+            /**
+             * Source
+             * @default unknown
+             * @enum {string}
+             */
+            source: "provider" | "estimate" | "unknown";
+        };
+        /** SandboxDeletedResponse */
+        SandboxDeletedResponse: {
+            cost?: components["schemas"]["SandboxCost"] | null;
+            /**
+             * Deleted
+             * @default true
+             */
+            deleted: boolean;
+            /** Id */
+            id: string;
+            /**
+             * Object
+             * @default sandbox.deleted
+             */
+            object: string;
+        };
+        /** SandboxResponse */
+        SandboxResponse: {
+            /** Created At */
+            created_at?: number | null;
+            /** Expires At */
+            expires_at?: number | null;
+            /** Id */
+            id: string;
+            /**
+             * Object
+             * @default sandbox
+             */
+            object: string;
+            /** Provider */
+            provider: string;
+            /** Sandbox Tool Name */
+            sandbox_tool_name: string;
         };
         /** SandboxTool */
         SandboxTool: {
@@ -81133,9 +81228,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["SandboxResponse"];
                 };
             };
             /** @description Validation Error */
@@ -81166,9 +81259,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["SandboxDeletedResponse"];
                 };
             };
             /** @description Validation Error */
@@ -81199,9 +81290,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["SandboxCost"];
                 };
             };
             /** @description Validation Error */
@@ -81236,9 +81325,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["CodeExecutionResult"];
                 };
             };
             /** @description Validation Error */
@@ -93474,9 +93561,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["SandboxResponse"];
                 };
             };
             /** @description Validation Error */
@@ -93507,9 +93592,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["SandboxDeletedResponse"];
                 };
             };
             /** @description Validation Error */
@@ -93540,9 +93623,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["SandboxCost"];
                 };
             };
             /** @description Validation Error */
@@ -93577,9 +93658,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["CodeExecutionResult"];
                 };
             };
             /** @description Validation Error */
