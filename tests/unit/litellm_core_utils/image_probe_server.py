@@ -1,7 +1,7 @@
 import gzip
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,9 +41,9 @@ def large_chunked_image(finished: threading.Event) -> Served:
 @dataclass(frozen=True, slots=True)
 class ProbeServer:
     base_url: str
-    routes: dict[str, Served]
-    seen: list[tuple[str, str | None]]
-    sent: dict[str, int]
+    routes: dict[str, Served]  # mutable-ok: tests register routes after the server starts
+    seen: list[tuple[str, str | None]]  # mutable-ok: handler threads record each request for the test to read
+    sent: dict[str, int]  # mutable-ok: handler threads record bytes written for the test to read
 
     def serve(self, path: str, served: Served) -> str:
         self.routes[path] = served
@@ -51,27 +51,27 @@ class ProbeServer:
 
 
 @contextmanager
-def running_probe_server() -> Iterator[ProbeServer]:
-    routes: Final[dict[str, Served]] = {}
-    seen: Final[list[tuple[str, str | None]]] = []
-    sent: Final[dict[str, int]] = {}
+def running_probe_server() -> Generator[ProbeServer]:
+    routes: Final[dict[str, Served]] = {}  # mutable-ok: tests register routes after the server starts
+    seen: Final[list[tuple[str, str | None]]] = []  # mutable-ok: handler threads record each request
+    sent: Final[dict[str, int]] = {}  # mutable-ok: handler threads record bytes written per path
 
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            served = routes[self.path]
-            requested_range = self.headers.get("Range")
+        def do_GET(self) -> None:
+            served: Final = routes[self.path]
+            requested_range: Final = self.headers.get("Range")
             seen.append((self.path, requested_range))
             if served.barrier is not None:
                 served.barrier.wait()
             if served.respond_after is not None:
                 served.respond_after.wait(timeout=30)
-            ranged = served.honors_range and requested_range == "bytes=0-1023"
-            plain = served.body[:1024] if ranged else served.body
-            gzipped = served.gzip == "always" or (
+            ranged: Final = served.honors_range and requested_range == "bytes=0-1023"
+            plain: Final = served.body[:1024] if ranged else served.body
+            gzipped: Final = served.gzip == "always" or (
                 served.gzip == "when_accepted" and "gzip" in self.headers.get("Accept-Encoding", "")
             )
-            body = gzip.compress(plain) if gzipped else plain
-            content_encoding = "gzip" if gzipped else served.content_encoding
+            body: Final = gzip.compress(plain) if gzipped else plain
+            content_encoding: Final = "gzip" if gzipped else served.content_encoding
             if served.chunked:
                 self.protocol_version = "HTTP/1.1"
             self.send_response(206 if ranged and served.status == 200 else served.status)
@@ -95,14 +95,14 @@ def running_probe_server() -> Iterator[ProbeServer]:
             if served.hold_open_until is not None:
                 served.hold_open_until.wait(timeout=30)
 
-        def _write_body(self, served, body):
+        def _write_body(self, served: Served, body: bytes) -> int:
             if served.drip_every is not None:
                 for byte in body:
                     self.wfile.write(bytes([byte]))
                     self.wfile.flush()
                     time.sleep(served.drip_every)
                 return len(body)
-            frame = f"{len(body):x}\r\n".encode() + body + b"\r\n" if served.chunked else body
+            frame: Final = f"{len(body):x}\r\n".encode() + body + b"\r\n" if served.chunked else body
             for written in range(served.repeats):
                 try:
                     self.wfile.write(frame)
@@ -112,7 +112,7 @@ def running_probe_server() -> Iterator[ProbeServer]:
                 self.wfile.write(b"0\r\n\r\n")
             return served.repeats * len(body)
 
-        def log_message(self, *args):
+        def log_message(self, format: str, *args: object) -> None:
             pass
 
     server: Final = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
