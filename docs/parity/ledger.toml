@@ -9924,6 +9924,143 @@ kind = "local"
 fresh = "hours72"
 
 [[evidence]]
+id = "a3-11-14"
+rows = [
+  "A3.11:dashboard",
+]
+tests = [
+  "console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway",
+  "console::pages_shell::shell_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-15"
+rows = [
+  "A3.11:错误分析与网关活动",
+  "A3.11:模型洞察",
+  "A3.11:user-agent DAU/WAU/MAU 与按用户分析",
+  "A3.11:prompt caching 分析、cache leakage key",
+  "A3.11:auto router 基准与影子评估",
+  "A3.11:工具注册表与工具策略",
+  "A3.11:guardrail 效果监控",
+]
+tests = [
+  "console::pages_usage::usage_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-16"
+rows = [
+  "A3.11:逐请求日志（含被拒绝的请求）、正文保留、会话视图",
+]
+tests = [
+  "console::pages_usage::usage_pages_vitest_suite_passes_against_a_real_gateway",
+  "console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-17"
+rows = [
+  "A3.11:margin、discount、无价格拒绝、成本估算",
+  "A3.11:请求转换预览",
+]
+tests = [
+  "console::pages_models::model_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-18"
+rows = [
+  "A3.11:限额模板（旧 budgets 页）",
+  "A3.11:访问组",
+]
+tests = [
+  "console::pages_tenancy::tenancy_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-19"
+rows = [
+  "A3.11:邀请与 onboarding",
+]
+tests = [
+  "console::pages_tenancy::tenancy_pages_vitest_suite_passes_against_a_real_gateway",
+  "console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-20"
+rows = [
+  "A3.11:SSO / SCIM / IP 白名单的运行时编辑",
+  "A3.11:UI 插件（iframe 嵌入加身份声明）",
+]
+tests = [
+  "console::pages_admin_panel::admin_panel_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-21"
+rows = [
+  "A3.11:公开 hub（模型、agent、MCP、skill）与可见性",
+]
+tests = [
+  "console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway",
+  "console::pages_platform::platform_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-22"
+rows = [
+  "A3.11:Claude Code 插件市场",
+  "A3.11:agent 身份提供方、agent spend",
+]
+tests = [
+  "console::pages_platform::platform_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-23"
+rows = [
+  "A3.11:guardrail 与 MCP server 的提交审批",
+  "A3.11:MCP toolset、会话终止、用户环境变量、出站 IP",
+  "A3.11:policy 模板的 enrich/suggest（调用 LLM）",
+]
+tests = [
+  "console::pages_integrations::integration_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-24"
+rows = [
+  "A3.11:个人 provider 连接",
+]
+tests = [
+  "console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
 id = "a3-12-01"
 rows = [
   "A3.12:审计日志接口",

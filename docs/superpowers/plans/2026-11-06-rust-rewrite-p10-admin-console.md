@@ -1741,6 +1741,7 @@
 | A.2-g49 | Health、Metrics、Debug、Ops（31） | 7、21、22、35 | P1、P3、P6、P8 行 `other_phase`，OD-8 |
 | A.2-g50 | 运行时注册路由中的文档、OpenAPI、根路径 | 7、35 | |
 | A.3.11 | 管理 UI | 34 至 45 | 每页一项验收 |
+| A.3.11 `dashboard`、`mcp` 页与 UI 能力表 22 行（console-pages 2026-12-05 核对） | 旧 `(dashboard)` 根页；`/mcp/oauth/callback`；日志、错误、模型洞察、DAU、prompt caching、router 基准、成本、限额模板、访问组、SSO 编辑、邀请、UI 插件、公开 hub、CC 市场、工具策略、提交审批、MCP toolset、个人连接、转换预览、guardrail 监控、policy enrich、agent IdP 与 spend | 36、37 至 43 | `dashboard` 用例在 37 的 top 批次（加 36 的 shell 批次）；`mcp` 记不适用（页面已取消，§8.25.2 回写）；22 行能力均已由对应页面功能键交付，单元格原为过期状态；公开 hub 的 agent、MCP、skill 列表在本次补入 37 的 `model_hub` 卡片 |
 | P0 Task 19 转来 | `Target` 取自 DB 行、角色上限 | 3、8、9 | D7、D8 |
 | P2 转来 | tag 删除、deployment 校验、key 编辑 bump revision、来源 IP、默认 EndUser 策略 version、EndUser 删除计数 | 9、16、13、6（来源 IP 经 P6 `RequestContext`）、8、9 | |
 | P3 转来 | team 别名校验、SSRF、`CapabilitySource`、补价覆盖写入 | 8、16、3 与 46、19 | |
