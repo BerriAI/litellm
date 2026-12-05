@@ -28,6 +28,7 @@ from litellm.proxy.hooks import parallel_request_limiter_v3 as parallel_request_
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     PARALLEL_REQUEST_SLOT_TTL_SECONDS,
     PROXY_MaxParallelRequestsHandler_v3,
+    PTUShareExceededError,
     RateLimitDescriptor,
     RateLimitedModel,
     RateLimitResponse,
@@ -2479,7 +2480,7 @@ async def test_a_responses_websocket_turn_too_large_for_the_team_ptu_share_can_n
         handler, hash_token("sk-ptu-ws-oversize"), tpm_limit=None, team_id="t", model="test-model"
     )
 
-    with pytest.raises(litellm.BadRequestError, match=r"needs 18000 normalized tokens.*so it can never be admitted"):
+    with pytest.raises(PTUShareExceededError, match=r"needs 18000 normalized tokens.*so it can never be admitted"):
         await admit({**_PTU_SHARE_TURN, "max_output_tokens": 4000})
 
     assert _ptu_tokens(handler) == 0

@@ -2182,24 +2182,45 @@ def _counters_unverifiable() -> Exception:
     return ServiceUnavailableError(message="counters could not be verified", llm_provider="litellm_proxy", model="")
 
 
-def _past_the_team_ptu_share() -> Exception:
-    from litellm.exceptions import BadRequestError
+_PAST_THE_TEAM_MODEL_SHARE: Final = "Team model_tpm_limit reached for ws-model and the model is saturated."
 
-    return BadRequestError(
-        message="This request needs 18000 normalized tokens, so it can never be admitted.",
-        llm_provider="litellm_proxy",
-        model="",
+
+def _past_the_team_model_share() -> Exception:
+    from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+
+    return ProxyRateLimitError(detail={"error": _PAST_THE_TEAM_MODEL_SHARE}, headers={"retry-after": "60"})
+
+
+def _past_the_team_ptu_share() -> Exception:
+    from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import PTUShareExceededError
+
+    return PTUShareExceededError(
+        PTUTeamCeiling(model_group="ws-model", tpm_limit=3000, output_to_input_ratio=4.0, cached_input_ratio=0.0),
+        3568,
     )
 
 
 _TURN_REFUSALS: Final = pytest.mark.parametrize(
     "refusal, refusal_frame",
     [
-        (_out_of_tokens(), (429, "rate_limit_exceeded")),
-        (_counters_unverifiable(), (503, "server_error")),
-        (_past_the_team_ptu_share(), (400, "invalid_request_error")),
+        (_out_of_tokens(), (429, "rate_limit_exceeded", "litellm.RateLimitError: key is out of tokens")),
+        (
+            _counters_unverifiable(),
+            (503, "server_error", "litellm.ServiceUnavailableError: counters could not be verified"),
+        ),
+        (_past_the_team_model_share(), (429, "rate_limit_exceeded", _PAST_THE_TEAM_MODEL_SHARE)),
+        (
+            _past_the_team_ptu_share(),
+            (
+                400,
+                "invalid_request_error",
+                "This request needs 3568 normalized tokens, more than your team's PTU share of ws-model allows in a "
+                "minute (3000), so it can never be admitted. Lower max_tokens or shorten the prompt.",
+            ),
+        ),
     ],
-    ids=["out-of-tokens", "counters-unverifiable", "past-the-team-ptu-share"],
+    ids=["out-of-tokens", "counters-unverifiable", "past-the-team-model-share", "past-the-team-ptu-share"],
 )
 
 
@@ -3413,7 +3434,7 @@ class TestWebSocketTurnAdmission:
     @pytest.mark.asyncio
     @_TURN_REFUSALS
     async def test_managed_socket_checks_token_limits_before_every_turn_and_marks_each_turn(
-        self, monkeypatch: pytest.MonkeyPatch, refusal: Exception, refusal_frame: tuple[int, str]
+        self, monkeypatch: pytest.MonkeyPatch, refusal: Exception, refusal_frame: tuple[int, str, str]
     ) -> None:
         import litellm
         from litellm.constants import RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY
@@ -3473,7 +3494,7 @@ class TestWebSocketTurnAdmission:
         assert [socket_call_id for _, socket_call_id in answered] == ["socket-open", "socket-open"]
         assert token_limits.checked == [(user_api_key_dict, "claude-ws")] * 3
         assert deployment_admission.await_count == 1
-        assert [(status, error["type"]) for status, error in _errors(websocket)] == [refusal_frame]
+        assert [(status, error["type"], error["message"]) for status, error in _errors(websocket)] == [refusal_frame]
 
     @pytest.mark.asyncio
     @_TURN_REFUSALS
@@ -3489,7 +3510,7 @@ class TestWebSocketTurnAdmission:
         forwarded: list[str],
         refused: bool,
         refusal: Exception,
-        refusal_frame: tuple[int, str],
+        refusal_frame: tuple[int, str, str],
     ) -> None:
         from unittest.mock import patch
 
@@ -3525,7 +3546,9 @@ class TestWebSocketTurnAdmission:
 
         assert [frame["input"] for frame in provider.sent] == forwarded
         assert token_limits.checked == ([(user_api_key_dict, "gpt-5.4")] * 3 if keyed else [])
-        assert [(status, error["type"]) for status, error in _errors(websocket)] == ([refusal_frame] if refused else [])
+        assert [(status, error["type"], error["message"]) for status, error in _errors(websocket)] == (
+            [refusal_frame] if refused else []
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

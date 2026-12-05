@@ -44,7 +44,7 @@ from litellm.constants import (
     NO_MAX_TOKENS_TPM_RESERVATION_FRACTION,
     RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY,
 )
-from litellm.exceptions import BadRequestError, ServiceUnavailableError
+from litellm.exceptions import ServiceUnavailableError
 from litellm.google_genai.adapters.transformation import (
     generate_content_body_to_completion,
     google_genai_config_field,
@@ -1402,10 +1402,6 @@ class ParallelRequestLimiterHook(CustomLogger):
             raise ServiceUnavailableError(
                 message=RATE_LIMIT_UNVERIFIABLE_MESSAGE, llm_provider="litellm_proxy", model=requested_model or ""
             ) from unverifiable
-        except PTUShareExceededError as exceeded:
-            raise BadRequestError(
-                message=exceeded.message, model=requested_model or "", llm_provider="litellm_proxy"
-            ) from exceeded
         if response["overall_code"] == "OVER_LIMIT":
             handle_rate_limit_error(self, response, reserved.descriptors, requested_model)
         reservation_id: Final = connection_stash.hold_socket_turn_reservation(

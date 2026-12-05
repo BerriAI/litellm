@@ -41,7 +41,7 @@ from litellm.constants import (
     RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY,
     STREAM_SSE_DONE_STRING,
 )
-from litellm.exceptions import BadRequestError, MidStreamFallbackError, RateLimitError, ServiceUnavailableError
+from litellm.exceptions import MidStreamFallbackError, RateLimitError
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
@@ -2593,10 +2593,9 @@ async def _admit_frame_turn(
         return _AdmittedTurn()
     try:
         return _AdmittedTurn(await admission(turn_params))
-    except (RateLimitError, BadRequestError) as refusal:
-        return _RefusedTurn(refusal)
     except Exception as e:
-        verbose_logger.exception("Responses WS turn admission failed: %s", e)
+        if error_status_code(e, 500) >= 500:
+            verbose_logger.exception("Responses WS turn admission failed: %s", e)
         return _RefusedTurn(e)
 
 
@@ -2647,20 +2646,25 @@ def _turn_failure_frame(failure: Exception) -> str:
     )
 
 
+def _client_error_message(failure: Exception) -> str:
+    match attribute_or_none(failure, "detail"):
+        case {"error": str() as message}:
+            return message
+        case _:
+            return str(failure)
+
+
 def turn_refusal_frame(refusal: RateLimitError) -> str:
-    return responses_ws_error_frame(429, "rate_limit_exceeded", str(refusal), headers=refusal.headers or {})
+    return responses_ws_error_frame(
+        429, "rate_limit_exceeded", _client_error_message(refusal), headers=refusal.headers or {}
+    )
 
 
 def _turn_rejection_frame(rejection: Exception) -> str:
-    match rejection:
-        case RateLimitError():
-            return turn_refusal_frame(rejection)
-        case BadRequestError() | ServiceUnavailableError():
-            return responses_ws_error_frame(
-                rejection.status_code, responses_ws_error_type(rejection.status_code), str(rejection)
-            )
-        case _:
-            return responses_ws_error_frame(500, "server_error", str(rejection))
+    if isinstance(rejection, RateLimitError):
+        return turn_refusal_frame(rejection)
+    status: Final = error_status_code(rejection, 500)
+    return responses_ws_error_frame(status, responses_ws_error_type(status), _client_error_message(rejection))
 
 
 RESPONSES_WS_LOGGED_EVENT_TYPES: Final = [
