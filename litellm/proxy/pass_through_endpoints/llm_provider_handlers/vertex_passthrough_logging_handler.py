@@ -12,6 +12,7 @@ from pydantic import ConfigDict, TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import VERTEX_BATCH_PREDICTION_JOBS_ROUTE
+from litellm.cost.shared.usage import InteractionsUsageObjectTransformation
 from litellm.litellm_core_utils.core_helpers import (
     SupportsGet,
     as_object_list,
@@ -23,9 +24,6 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.llm_cost_calc.usage_object_transformation import (
-    InteractionsUsageObjectTransformation,
-)
 from litellm.llms.vertex_ai.common_utils import (
     get_vertex_ai_lyria_generation_cost,
     get_vertex_location_from_url,
@@ -80,6 +78,8 @@ else:
     LiteLLMBatch = Any
 
 _VERTEX_INTERACTIONS_PATH: Final = re.compile(r"/projects/[^/]+/locations/[^/]+/interactions/?$")
+_INTERACTION_ITEM_PATH: Final = re.compile(r"/interactions/([^/]+)/?$")
+_PENDING_INTERACTION_STATUSES: Final = frozenset({"queued", "in_progress"})
 _INTERACTIONS_RESPONSE_BODY: Final = TypeAdapter(dict[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
@@ -104,11 +104,12 @@ def _stream_events(chunks: Iterable[str]) -> Iterator[Mapping[str, object]]:
     return filter(None, (loads_json_object(chunk.lstrip().removeprefix("data:")) for chunk in chunks))
 
 
+def _stream_interactions(chunks: Iterable[str]) -> Iterator[Mapping[str, object]]:
+    return filter(None, (as_str_mapping(event.get("interaction")) for event in _stream_events(chunks)))
+
+
 def _last_interaction_with_usage(all_chunks: Sequence[str]) -> Mapping[str, object] | None:
-    for event in _stream_events(reversed(all_chunks)):
-        if (interaction := as_str_mapping(event.get("interaction"))) and interaction.get("usage"):
-            return interaction
-    return None
+    return next((item for item in _stream_interactions(reversed(all_chunks)) if item.get("usage")), None)
 
 
 def _record_vertex_location(logging_obj: LiteLLMLoggingObj, url_route: str) -> str | None:
@@ -179,6 +180,55 @@ class VertexPassthroughLoggingHandler:
     @staticmethod
     def is_vertex_interactions_route(url_route: str) -> bool:
         return _VERTEX_INTERACTIONS_PATH.search(urlparse(url_route).path) is not None
+
+    @staticmethod
+    def interactions_provider(url_route: str, custom_llm_provider: str | None) -> Literal["vertex_ai", "gemini"] | None:
+        if not VertexPassthroughLoggingHandler.is_interactions_route(url_route):
+            return None
+        if custom_llm_provider == "gemini":
+            return "gemini"
+        return "vertex_ai" if VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route) else None
+
+    @staticmethod
+    def interaction_id_of_item_route(url_route: str) -> str | None:
+        match: Final = _INTERACTION_ITEM_PATH.search(urlparse(url_route).path)
+        return None if match is None else match.group(1)
+
+    @staticmethod
+    def creates_pollable_background_interaction(
+        method: str,
+        url_route: str,
+        request_body: Mapping[str, object],
+        response_body: Mapping[str, object],
+    ) -> bool:
+        return (
+            method == "POST"
+            and VertexPassthroughLoggingHandler.is_interactions_route(url_route)
+            and request_body.get("background") is True
+            and response_body.get("status") in _PENDING_INTERACTION_STATUSES
+            and isinstance(response_body.get("id"), str)
+        )
+
+    @staticmethod
+    def background_interaction_left_unfinished_by_stream(all_chunks: Sequence[str]) -> Mapping[str, object] | None:
+        if _last_interaction_with_usage(all_chunks) is not None:
+            return None
+        return next(
+            (
+                interaction
+                for interaction in _stream_interactions(all_chunks)
+                if interaction.get("status") in _PENDING_INTERACTION_STATUSES
+            ),
+            None,
+        )
+
+    @staticmethod
+    def is_finished_interaction(response_body: Mapping[str, object]) -> bool:
+        return response_body.get(
+            "status"
+        ) not in _PENDING_INTERACTION_STATUSES and InteractionsUsageObjectTransformation.is_interactions_usage_object(
+            response_body.get("usage")
+        )
 
     @staticmethod
     def interactions_passthrough_handler(

@@ -7,8 +7,13 @@ from starlette.requests import Request
 import litellm
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
+from litellm.proxy.auth import core as auth_core
 from litellm.proxy.auth.auth_utils import get_model_from_request
-from litellm.proxy.auth.user_api_key_auth import normalize_model_for_auth, user_api_key_auth
+from litellm.proxy.auth.user_api_key_auth import (
+    _resolve_latest_alias_before_jwt_auth,
+    normalize_model_for_auth,
+    user_api_key_auth,
+)
 from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_versioned_models
 from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -357,3 +362,48 @@ async def test_startup_is_silent_when_no_latest_alias_is_served_as_another_confi
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         await warn_of_settings_on_latest_aliases(_router(("flash-latest", ALIAS, {"rpm": 2})), _Db())
     assert [record.getMessage() for record in caplog.records] == []
+
+
+async def _jwt_auth_checks(
+    monkeypatch: pytest.MonkeyPatch, router: litellm.Router, requested: str, **body_extras: object
+) -> tuple[str | None, object]:
+    """The model a JWT's role, scope and team models are checked on, and the model the request is then served as."""
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    request, body = _chat_request(requested)
+    body.update(body_extras)
+    facts = auth_core.request("header.payload.signature", "/v1/chat/completions", "POST", model=requested)
+    checked = await _resolve_latest_alias_before_jwt_auth(facts, body, request)
+    return checked.model, body["model"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entries", "requested", "extras", "expected"),
+    [
+        pytest.param([("luna-latest", ALIAS), ("luna-v", VERSIONED)], "luna-latest", {}, "luna-v", id="latest alias"),
+        pytest.param(
+            [("luna-latest", ALIAS), ("luna-v", VERSIONED), ("luna-v2", VERSIONED)],
+            "luna-latest",
+            {},
+            "luna-v",
+            id="first of several versioned config models",
+        ),
+        pytest.param([("luna-latest", ALIAS), ("luna-v", VERSIONED)], "luna-v", {}, "luna-v", id="versioned name"),
+        pytest.param([("luna-latest", ALIAS)], "luna-latest", {}, "luna-latest", id="no versioned config model"),
+        pytest.param(
+            [("luna-latest", ALIAS), ("luna-v", VERSIONED)],
+            "luna-latest",
+            {"user_config": {"model_list": []}},
+            "luna-latest",
+            id="request brings its own router config",
+        ),
+    ],
+)
+async def test_a_jwt_is_authenticated_on_the_versioned_config_model_a_latest_alias_is_served_as(
+    monkeypatch: pytest.MonkeyPatch,
+    entries: list[tuple[str, str]],
+    requested: str,
+    extras: dict[str, object],
+    expected: str,
+) -> None:
+    assert await _jwt_auth_checks(monkeypatch, _router(*entries), requested, **extras) == (expected, expected)

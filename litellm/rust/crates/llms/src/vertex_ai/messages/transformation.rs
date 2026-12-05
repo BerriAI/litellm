@@ -188,6 +188,7 @@ impl MessagesDialect for VertexAiMessagesConfig {
             request,
             &existing_betas(&headers),
             context.drops_unsupported_params,
+            context.thinking.capabilities.supports_per_turn_effort,
             BetaProvider::VertexAi,
         );
         let request = normalize_system_role_messages(

@@ -271,6 +271,10 @@ impl Engine {
         (self.now)()
     }
 
+    pub fn clock(&self) -> Now {
+        Arc::clone(&self.now)
+    }
+
     pub fn has_redis(&self) -> bool {
         self.store.has_redis()
     }
