@@ -412,6 +412,24 @@ def test_transform_custom_tool_uses_the_flat_responses_shape(tool):
     ]
 
 
+@pytest.mark.parametrize(
+    ("tool", "bad_format"),
+    (
+        ({"type": "custom", "custom": {"name": "code_exec", "format": 5}}, 5),
+        ({"type": "custom", "custom": {"name": "code_exec", "format": ["grammar"]}}, ["grammar"]),
+        ({"type": "custom", "custom": {}, "name": "code_exec", "format": 5}, 5),
+        ({"type": "custom", "custom": {}, "name": "code_exec", "format": ["grammar"]}, ["grammar"]),
+    ),
+    ids=("chat-shape-int", "chat-shape-list", "flat-int", "flat-list"),
+)
+def test_transform_custom_tool_keeps_a_malformed_format_for_openai_to_reject(tool, bad_format):
+    result: Final = OpenAICountTokensConfig().transform_request_to_count_tokens(
+        model="gpt-4o", input="Run it", tools=[tool]
+    )
+
+    assert result["tools"] == [{"type": "custom", "name": "code_exec", "format": bad_format}]
+
+
 def test_messages_to_responses_input_preserves_images():
     """An image block must survive the round trip, or OpenAI counts only the text.
 

@@ -120,14 +120,19 @@ def _responses_tool_call_item(tool_call: _FieldReader) -> Mapping[str, object]:
     return {"type": "function_call", "call_id": call_id, "name": function_name, "arguments": arguments}
 
 
+def _responses_custom_tool_format(raw_format: object) -> object:
+    format_obj: Final = as_str_mapping(raw_format)
+    return convert_custom_tool_format_to_responses_shape(format_obj) if format_obj is not None else raw_format
+
+
 def _responses_custom_tool(custom: Mapping[str, object]) -> Mapping[str, object]:
     description: Final = custom.get("description")
-    format_obj: Final = as_str_mapping(custom.get("format"))
+    raw_format: Final = custom.get("format")
     return {
         "type": "custom",
         "name": custom.get("name", ""),
         **({"description": description} if description is not None else {}),
-        **({"format": convert_custom_tool_format_to_responses_shape(format_obj)} if format_obj is not None else {}),
+        **({"format": _responses_custom_tool_format(raw_format)} if raw_format is not None else {}),
     }
 
 
