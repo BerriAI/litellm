@@ -15,6 +15,7 @@ JSON array of thinking blocks on the response side.
 
 import json
 from itertools import chain
+from typing import Final
 
 import pytest
 
@@ -315,6 +316,43 @@ class TestEncryptedReasoningRoundTrip:
         )
         messages = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(turns)
         assert len(messages) == 1
+        assert [block["signature"] for block in messages[0]["thinking_blocks"]] == kept
+
+    @pytest.mark.parametrize(
+        ("tool_search_steps", "kept"),
+        [
+            pytest.param(1, ["c"], id="more_blocks_than_tool_steps_plus_one"),
+            pytest.param(2, ["a", "b", "c"], id="one_block_ahead_of_each_tool_step"),
+        ],
+    )
+    def test_server_tool_turn_keeps_every_block_only_while_none_land_side_by_side(
+        self, tool_search_steps: int, kept: list[str]
+    ) -> None:
+        tool_searches: Final = [
+            {
+                "id": f"srvtoolu_0{step}Search",
+                "type": "function",
+                "function": {"name": "tool_search_tool_regex", "arguments": '{"pattern": "weather"}'},
+            }
+            for step in range(tool_search_steps)
+        ]
+        weather_call: Final = {
+            "id": "toolu_01Weather",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+        }
+        messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
+            [
+                {
+                    "role": "assistant",
+                    "content": "Searched the web.",
+                    "tool_calls": [*tool_searches, weather_call],
+                    "thinking_blocks": [
+                        {"type": "thinking", "thinking": step, "signature": step} for step in ("a", "b", "c")
+                    ],
+                }
+            ]
+        )
         assert [block["signature"] for block in messages[0]["thinking_blocks"]] == kept
 
     @pytest.mark.parametrize("block_count", [2, 3])
