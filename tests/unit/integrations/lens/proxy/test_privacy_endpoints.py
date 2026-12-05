@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+from litellm.integrations.lens.policy import LensLoggingPolicy, lens_export_allowed
 from litellm.integrations.lens.proxy import privacy_endpoints
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_UserTable, hash_token
@@ -43,6 +44,8 @@ class _ExclusionsDB:
                     self.opted_out = opted_out
                 if isinstance(excluded, bool):
                     self.excluded = excluded
+            case ('["owner"]',):
+                return ({"user_id": "owner"},) if self.excluded or self.opted_out else ()
             case ("owner",):
                 pass
             case _:
@@ -182,3 +185,24 @@ def test_cross_origin_privacy_accepts_only_dashboard_session_keys(
         expected,
         expected != 200,
     )
+
+
+@pytest.mark.asyncio
+async def test_exports_follow_both_privacy_settings_after_each_edit(monkeypatch: pytest.MonkeyPatch) -> None:
+    db: Final = _ExclusionsDB()
+    db.allow_opt_out = True
+    monkeypatch.setattr(proxy_server, "prisma_client", db)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    owner: Final = LensLoggingPolicy(enabled=True, owner_id="owner")
+    assert not await lens_export_allowed(owner)
+    await privacy_endpoints.update_lens_privacy(privacy_endpoints.LensPrivacyPreference(opted_out=False), "owner")
+    assert await lens_export_allowed(owner)
+    await privacy_endpoints.add_lens_exclusion("owner")
+    assert not await lens_export_allowed(owner)
+    await privacy_endpoints.update_lens_privacy(privacy_endpoints.LensPrivacyPreference(opted_out=True), "owner")
+    await privacy_endpoints.remove_lens_exclusion("owner")
+    assert not await lens_export_allowed(owner)
+    await privacy_endpoints.update_lens_privacy(privacy_endpoints.LensPrivacyPreference(opted_out=False), "owner")
+    assert await lens_export_allowed(owner)
+    await privacy_endpoints.update_lens_privacy(privacy_endpoints.LensPrivacyPreference(opted_out=True), "owner")
+    assert not await lens_export_allowed(owner)
