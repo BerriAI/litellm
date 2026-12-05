@@ -29,7 +29,7 @@ from litellm.llms.vertex_ai.batches.transformation import (
 from litellm.types.llms.openai import Batch, BatchInputFormat
 from litellm.types.utils import ModelInfo, Usage
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
-from litellm.utils import token_counter
+from litellm.utils import cached_cost_map_key, token_counter
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +109,12 @@ def batch_cost_and_usage(
     )
 
 
+def _bedrock_batch_cost_model(model_name: str | None, batch_metadata: Mapping[str, object] | None) -> str | None:
+    if model_name is not None and cached_cost_map_key(model_name, "bedrock") is not None:
+        return model_name
+    return bedrock_batch_job_cost_model(batch_metadata) or model_name
+
+
 async def handle_completed_batch(
     batch: Batch,
     custom_llm_provider: Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic", "bedrock", "mistral"],
@@ -155,8 +161,8 @@ async def handle_completed_batch(
     error_file_failed_requests: Final = await count_error_file_failed_requests(
         batch, custom_llm_provider=custom_llm_provider, litellm_params=litellm_params
     )
-    cost_model_name: Final = model_name or (
-        bedrock_batch_job_cost_model(batch.metadata) if custom_llm_provider == "bedrock" else None
+    cost_model_name: Final = (
+        _bedrock_batch_cost_model(model_name, batch.metadata) if custom_llm_provider == "bedrock" else model_name
     )
 
     output_file_result: Final = (

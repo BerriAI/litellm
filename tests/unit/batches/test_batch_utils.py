@@ -1943,6 +1943,39 @@ async def test_bedrock_batch_deployment_model_wins_over_the_job_model(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model_group", ("claude-sonnet-batch", "bedrock/claude-sonnet-batch"))
+async def test_bedrock_batch_read_by_its_model_group_name_prices_with_the_job_model(
+    monkeypatch: pytest.MonkeyPatch, model_group: str
+) -> None:
+    rows: Final = [_bedrock_row("claude-sonnet-4-6", 19, 5)] * 100
+    sonnet_job: Final = {
+        "model_arn": "arn:aws:bedrock:us-west-2:111122223333:inference-profile/us.anthropic.claude-sonnet-4-6"
+    }
+
+    priced_by_group: Final = await _completed_bedrock_batch(monkeypatch, rows, sonnet_job, model_name=model_group)
+    priced_by_job: Final = await _completed_bedrock_batch(monkeypatch, rows, sonnet_job, model_name=None)
+
+    assert priced_by_group.cost > 0
+    assert priced_by_group.cost == pytest.approx(priced_by_job.cost)
+    assert priced_by_group.models == ["bedrock/us.anthropic.claude-sonnet-4-6"]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_batch_read_by_a_model_group_on_a_job_that_names_no_model_keeps_the_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile_job: Final = {
+        "model_arn": "arn:aws:bedrock:us-west-2:111122223333:application-inference-profile/a1b2c3d4e5f6"
+    }
+
+    result: Final = await _completed_bedrock_batch(
+        monkeypatch, [_bedrock_row("claude-sonnet-4-6", 19, 5)] * 2, profile_job, model_name="claude-sonnet-batch"
+    )
+
+    assert result.models == ["claude-sonnet-batch"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "job_arn",
     (
