@@ -15,7 +15,10 @@ import respx
 from httpx import Request, Response
 
 import litellm
-from litellm.litellm_core_utils.prompt_templates.common_utils import TOOL_RESULT_IMAGE_BOUNDARY
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    TOOL_RESULT_IMAGE_BOUNDARY,
+    TOOL_RESULT_IMAGE_PLACEHOLDER,
+)
 from litellm.litellm_core_utils.prompt_templates.image_handling import in_memory_cache
 from litellm.llms.bedrock.chat.chat_completions.transformation import AmazonBedrockRuntimeChatCompletionsConfig
 from litellm.llms.deepinfra.chat.transformation import DeepInfraConfig
@@ -2073,7 +2076,14 @@ class TestToolReferenceAsText:
             headers={},
         )
 
-        assert request["messages"][2] == {"role": "tool", "tool_call_id": "call_1", "content": "Loaded tool WebFetch."}
+        assert request["messages"][2] == {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [
+                {"type": "text", "text": "Loaded tool WebFetch."},
+                {"type": "text", "text": TOOL_RESULT_IMAGE_PLACEHOLDER},
+            ],
+        }
         assert request["messages"][3]["role"] == "user"
         assert image_part in request["messages"][3]["content"]
 

@@ -192,6 +192,20 @@ def is_unrendered_block_without_text(block: object) -> bool:
 def convert_content_list_to_str(
     message: AllMessageValues | ChatCompletionResponseMessage,
 ) -> str:
+    reference_text: Final = _tool_reference_message_text(message)
+    return convert_text_parts_to_str(message) if reference_text is None else reference_text
+
+
+def _tool_reference_message_text(message: Mapping[str, object]) -> str | None:
+    reference_text: Final = tool_reference_result_text(message)
+    if reference_text is None:
+        return None
+    return reference_text + extract_search_results_text(message.get("search_results"))
+
+
+def convert_text_parts_to_str(
+    message: AllMessageValues | ChatCompletionResponseMessage,
+) -> str:
     """
     - handles scenario where content is list and not string
     - content list is just text, and no images
@@ -199,8 +213,7 @@ def convert_content_list_to_str(
     Motivation: mistral api + azure ai don't support content as a list
     """
     texts = ""
-    reference_text: Final = tool_reference_result_text(message)
-    message_content: Final = message.get("content") if reference_text is None else reference_text
+    message_content: Final = message.get("content")
     if message_content:
         if message_content is not None and isinstance(message_content, list):
             for c in message_content:
@@ -3102,8 +3115,8 @@ def _tool_message_carries_image(message: AllMessageValues) -> bool:
 def _split_images_from_tool_message(
     message: AllMessageValues,
 ) -> tuple[AllMessageValues, tuple[ChatCompletionImageObject, ...]]:
-    content = message.get("content")
-    if not isinstance(content, list):
+    content = as_object_list(message.get("content"))
+    if content is None:
         return message, ()
     image_parts = tuple(
         cast(ChatCompletionImageObject, part)  # cast-ok: shape checked by _is_image_url_part
@@ -3113,9 +3126,16 @@ def _split_images_from_tool_message(
     if not image_parts:
         return message, ()
     remaining_parts = [part for part in content if not _is_image_url_part(part)]
-    new_content = remaining_parts if remaining_parts else TOOL_RESULT_IMAGE_PLACEHOLDER
-    rewritten = {**message, "content": new_content}
+    rewritten = {**message, "content": _tool_content_without_images(remaining_parts)}
     return cast(AllMessageValues, rewritten), image_parts  # cast-ok: dict spread keeps keys like cache_control
+
+
+def _tool_content_without_images(remaining_parts: Sequence[object]) -> Sequence[object] | str:
+    if not remaining_parts:
+        return TOOL_RESULT_IMAGE_PLACEHOLDER
+    if all(map(is_tool_reference_part, remaining_parts)):
+        return [*remaining_parts, ChatCompletionTextObject(type="text", text=TOOL_RESULT_IMAGE_PLACEHOLDER)]
+    return list(remaining_parts)
 
 
 def _hoist_images_in_tool_message_run(
