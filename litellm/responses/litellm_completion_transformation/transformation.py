@@ -958,7 +958,10 @@ def _call_ids_a_tool_output_can_answer(
     latest: frozenset[str], previous_and_message: tuple[object, object]
 ) -> frozenset[str]:
     previous, message = previous_and_message
-    if _message_field(message, "role") != "assistant":
+    role: Final = _message_field(message, "role")
+    if role == "tool":
+        return latest - _call_ids_with_a_tool_output((message,))
+    if role != "assistant":
         return latest
     call_ids: Final = frozenset(filter(None, (_str_field(call, "id") for call in _assistant_tool_calls(message))))
     return latest | call_ids if _message_field(previous, "role") == "assistant" else call_ids
@@ -971,9 +974,10 @@ def _answers_no_call(message: object, answerable_call_ids: frozenset[str]) -> bo
 def with_unpaired_tool_outputs_as_user_turns(
     messages: Sequence[_MessageT],
 ) -> tuple[_MessageT | ChatCompletionUserMessage, ...]:
-    """A tool output that answers no call of the assistant turn before it reaches the model as a user turn
-    carrying its content, since dropping it can end the conversation on an assistant turn. Back-to-back
-    assistant messages count as one turn, because a replayed reasoning item lands between a call and its output."""
+    """A tool output that answers no call of the assistant turn before it, or a call an earlier output of the same
+    turn already answered, reaches the model as a user turn carrying its content, since dropping it can end the
+    conversation on an assistant turn. Back-to-back assistant messages count as one turn, because a replayed
+    reasoning item lands between a call and its output."""
     answerable: Final = tuple(
         accumulate(zip((None, *messages), messages), _call_ids_a_tool_output_can_answer, initial=frozenset[str]())
     )
@@ -1055,6 +1059,24 @@ class _ToolCallTurns:
             and all(self.first_call[call_id] < turn <= self.first_output.get(call_id, turn) for call_id in call_ids)
             and self.latest_turn_outside_tool_runs[turn] < min(self.first_call[call_id] for call_id in call_ids)
         )
+
+
+def _call_ids_made_in(messages: Iterable[object]) -> frozenset[str]:
+    return frozenset(
+        filter(None, (_str_field(call, "id") for call in chain.from_iterable(map(_assistant_tool_calls, messages))))
+    )
+
+
+def _only_repeats_calls_from(message: object, made_call_ids: frozenset[str]) -> bool:
+    call_ids: Final = tuple(_str_field(call, "id") for call in _assistant_tool_calls(message))
+    return bool(call_ids) and not _message_field(message, "content") and made_call_ids.issuperset(call_ids)
+
+
+def without_calls_the_history_made(
+    request_messages: Sequence[_MessageT], history: Sequence[object]
+) -> tuple[_MessageT, ...]:
+    made_call_ids: Final = _call_ids_made_in(history)
+    return tuple(message for message in request_messages if not _only_repeats_calls_from(message, made_call_ids))
 
 
 def without_repeated_tool_call_turns(messages: Sequence[_MessageT]) -> tuple[_MessageT, ...]:
@@ -2078,6 +2100,9 @@ class LiteLLMCompletionResponsesConfig:
         )
 
         original_new_messages: Final = _OBJECT_LIST_ADAPTER.validate_python(_messages)
+        leading_system_message_count: Final = (
+            1 if carried_instructions else min(instructions_end, len(original_new_messages))
+        )
 
         new_messages: Final = (
             with_stored_calls_the_input_answers(_messages[instructions_end:], session_history)
@@ -2115,7 +2140,8 @@ class LiteLLMCompletionResponsesConfig:
         combined_messages = list(
             with_unpaired_tool_outputs_after_answered_ones(
                 LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
-                    messages=combined_messages
+                    messages=combined_messages,
+                    stored_history_length=leading_system_message_count + len(session_messages),
                 )
             )
         )
@@ -2765,6 +2791,7 @@ class LiteLLMCompletionResponsesConfig:
             | ChatCompletionMessageToolCall
             | Message
         ],
+        stored_history_length: int = 0,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2780,6 +2807,8 @@ class LiteLLMCompletionResponsesConfig:
 
         Args:
             messages: List of messages that may include tool_result messages
+            stored_history_length: How many leading messages come from the stored session, so a request turn
+                that only repeats calls the session already made is dropped
 
         Returns:
             List of messages with tool_calls added to assistant messages when needed
@@ -2790,7 +2819,13 @@ class LiteLLMCompletionResponsesConfig:
         # Create a deep copy to avoid modifying the original (use list() so we can mutate and return List)
         import copy
 
-        sent: Final = without_repeated_tool_call_turns(messages)
+        sent: Final = without_repeated_tool_call_turns(
+            (
+                *messages[:stored_history_length],
+                *without_calls_the_history_made(messages[stored_history_length:], messages[:stored_history_length]),
+            )
+        )
+        made_call_ids: Final = _call_ids_made_in(sent)
         fixed_messages: list[
             AllMessageValues
             | GenericChatCompletionMessage
@@ -2834,9 +2869,11 @@ class LiteLLMCompletionResponsesConfig:
                 prev_assistant = fixed_messages[prev_assistant_idx]
                 tool_calls = LiteLLMCompletionResponsesConfig._get_tool_calls_list(prev_assistant)
 
-                if not LiteLLMCompletionResponsesConfig._get_tool_calls_list(
-                    sent[prev_assistant_idx]
-                ) and not LiteLLMCompletionResponsesConfig._check_tool_call_exists(tool_calls, tool_call_id):
+                if (
+                    tool_call_id not in made_call_ids
+                    and not LiteLLMCompletionResponsesConfig._get_tool_calls_list(sent[prev_assistant_idx])
+                    and not LiteLLMCompletionResponsesConfig._check_tool_call_exists(tool_calls, tool_call_id)
+                ):
                     _tool_use_definition: object = TOOL_CALLS_CACHE.get_cache(key=tool_call_id)
 
                     normalized_tool_use_definition = LiteLLMCompletionResponsesConfig._normalize_tool_use_definition(
