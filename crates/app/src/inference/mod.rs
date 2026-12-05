@@ -330,6 +330,14 @@ pub trait CallEndpoint: Send + Sync + 'static {
     fn asks_for_thoughts(_req: &Self::Req) -> bool {
         true
     }
+    /// Whether `sent`, the request as converted for a messages deployment, carries the client's
+    /// JSON-schema answer on the forced tool, which only a chat request can ask for (B1).
+    fn json_answer(
+        _req: &Self::Req,
+        _sent: &litellm_protocol::messages::Request,
+    ) -> crate::bridge::b1::JsonAnswer {
+        crate::bridge::b1::JsonAnswer::default()
+    }
     /// A chat response as this endpoint's response.
     fn from_chat_response(
         _resp: litellm_protocol::chat::Response,

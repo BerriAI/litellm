@@ -19,6 +19,7 @@ use litellm_protocol::{chat, messages, responses};
 
 use super::attempt::{Opened, internal_failure};
 use super::{CallEndpoint, ChatEndpoint, Identity};
+use crate::bridge::b1::JsonAnswer;
 use crate::bridge::b7::{IdRestore, ReplyCx, ResponseError, StreamFault, Streamed};
 use crate::bridge::{Bridge, BridgeCx, EffortTable, LossyReport, ModelCaps};
 
@@ -47,6 +48,7 @@ pub(super) struct TargetBridge {
     pub(super) catalog_max_output: Option<u64>,
     pub(super) created: u64,
     pub(super) reasoning_requested: bool,
+    pub(super) json_answer: JsonAnswer,
 }
 
 fn locked<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -161,6 +163,7 @@ impl TargetBridge {
             ids: &self.ids,
             created: self.created,
             reasoning_requested: self.reasoning_requested,
+            json_answer: self.json_answer,
         };
         let conversion = Conversion {
             bridge: self.bridge,
