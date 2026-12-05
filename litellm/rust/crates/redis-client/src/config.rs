@@ -483,7 +483,6 @@ zXA1SpqeOrKcBoTKZLC4qYz3gAVroajHXDfTrpKq/N+ojqtnYPwGCWpD";
         "MFAwHAYKKoZIhvcNAQwBATAOBAjTvdpgk5rFsQICCAAEMKXaF0krhnKC9g4DqR0A
 7s6f0+miF76+Nl6x6lN0KbFcxUIAju2eZsGlwWmfs8fgXA==";
 
-    /// An OpenSSL PEM block from its label and base64 body
     fn openssl_pem(label: &str, body: &str) -> pem::Pem {
         pem::parse(format!(
             "-----BEGIN {label}-----\n{body}\n-----END {label}-----"
