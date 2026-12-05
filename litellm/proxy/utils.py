@@ -4175,6 +4175,9 @@ class ProxyLogging:
             request_data["metadata"].update(user_api_key_logged_metadata)
 
         if litellm_logging_obj is not None:
+            provider_call_logged: Final = (
+                isinstance(litellm_logging_obj, Logging) and litellm_logging_obj.stream_success_refused
+            )
             ## UPDATE LOGGING INPUT
             _optional_params: Final[dict[str, object]] = {}  # mutable-ok: filled below, then handed to the logger
             _litellm_params: Final[dict[str, object]] = {}  # mutable-ok: filled below, then handed to the logger
@@ -4256,11 +4259,12 @@ class ProxyLogging:
             # fabricate an LLM-call span for a call that did not happen (and, since
             # this runs inside the live ``auth`` phase span, would otherwise nest it
             # under auth). The marker tells them to skip span creation.
-            litellm_logging_obj.model_call_details[LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL] = True
-            litellm_logging_obj.pre_call(
-                input=input,
-                api_key="",
-            )
+            if not provider_call_logged:
+                litellm_logging_obj.model_call_details[LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL] = True
+                litellm_logging_obj.pre_call(
+                    input=input,
+                    api_key="",
+                )
 
             await self._dispatch_proxy_only_failure_handlers(
                 litellm_logging_obj=litellm_logging_obj,
@@ -5191,6 +5195,8 @@ class ProxyLogging:
         if not isinstance(logging_obj, Logging):
             return False
         match getattr(logging_obj, "_deferred_stream_complete_args", None):
+            case (ModelResponse() as assembled, True, *_):
+                logging_obj.record_assembled_response_for_failure(assembled, cache_hit=True)
             case (ModelResponse() as assembled, *_):
                 logging_obj.record_assembled_response_for_failure(assembled)
             case _:

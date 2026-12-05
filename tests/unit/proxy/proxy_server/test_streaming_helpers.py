@@ -796,6 +796,10 @@ class _LoggedEvents(CustomLogger):
         self.successes: tuple[StandardLoggingPayload, ...] = ()
         self.failures: tuple[StandardLoggingPayload, ...] = ()
         self.failed: Final = asyncio.Event()
+        self.provider_calls_started = 0
+
+    def log_pre_api_call(self, model: str, messages: object, kwargs: Mapping[str, object]) -> None:
+        self.provider_calls_started += 1
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         self.successes = (*self.successes, kwargs["standard_logging_object"])
@@ -877,7 +881,11 @@ async def _stream_past_a_chunk_hook_crash(
         request=Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []}),
         fastapi_response=Response(),
         user_api_key_dict=UserAPIKeyAuth(
-            api_key="sk-test-key", token="hashed-key", user_id="u", request_route="/v1/chat/completions"
+            api_key="sk-test-key",
+            token="hashed-key",
+            user_id="u",
+            team_id="team-luna",
+            request_route="/v1/chat/completions",
         ),
         route_type="acompletion",
         proxy_logging_obj=proxy_logging,
@@ -936,6 +944,78 @@ async def test_a_chunk_hook_error_after_a_guardrail_held_the_whole_stream_bills_
     )
     assert failure["completion_tokens"] > 0
     assert failure["response_cost"] > 0
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_chunk_hook_crash_after_the_stream_ended_logs_the_provider_call_it_made_once_on_its_deployment(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _serve_the_full_reply_as_text_completion_events(respx_mock)
+    logged: Final = _LoggedEvents()
+
+    *_, rows = await _stream_past_a_chunk_hook_crash(
+        monkeypatch, ValueError("chunk hook crashed"), logged, _TEXT_COMPLETION_DEPLOYMENT
+    )
+
+    assert (logged.provider_calls_started, len(logged.failures), len(rows)) == (1, 1, 1)
+    failure: Final = logged.failures[0]
+    assert (failure["api_base"], failure["model"]) == (
+        _TEXT_COMPLETION_DEPLOYMENT["api_base"],
+        _TEXT_COMPLETION_DEPLOYMENT["model"],
+    )
+    assert (rows[0]["api_key"], rows[0]["team_id"], rows[0]["user"]) == (
+        hashlib.sha256(b"sk-test-key").hexdigest(),
+        "team-luna",
+        "u",
+    )
+
+
+@pytest.mark.parametrize("served_from_the_cache", [True, False], ids=["cache-hit", "provider-call"])
+@pytest.mark.asyncio
+async def test_a_chunk_hook_crash_after_the_stream_ended_bills_a_cache_hit_at_no_cost(
+    monkeypatch: pytest.MonkeyPatch, served_from_the_cache: bool
+) -> None:
+    error: Final = ValueError("chunk hook crashed")
+    logged: Final = _LoggedEvents()
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    monkeypatch.setattr(litellm, "callbacks", [_CrashesOnCedar(error), logged])
+    monkeypatch.setattr(ps, "proxy_logging_obj", proxy_logging)
+    stream: Final = await litellm.acompletion(
+        model="openai/gpt-6-luna",
+        messages=[{"role": "user", "content": "name four trees"}],
+        stream=True,
+        mock_response=_FULL_REPLY,
+    )
+    assert isinstance(stream, CustomStreamWrapper)
+    if served_from_the_cache:
+        stream.custom_llm_provider = "cached_response"
+
+    async def _dispatch_success(*_args: object) -> None:
+        return None
+
+    stream.logging_obj._on_deferred_stream_complete = _dispatch_success
+    assert [chunk async for chunk in stream]
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-test-key", user_id="u", request_route="/v1/chat/completions")
+    request_data: Final[dict[str, object]] = {"litellm_logging_obj": stream.logging_obj, "model": "openai/gpt-6-luna"}
+
+    with pytest.raises(ValueError, match="chunk hook crashed"):
+        await _apply_streaming_chunk_hooks(
+            chunk=_simple_chunk(content="cedar "),
+            user_api_key_dict=user_api_key_dict,
+            request_data=request_data,
+            str_so_far="amber birch ",
+            stream=stream,
+        )
+    await proxy_logging.post_call_failure_hook(
+        request_data=request_data, original_exception=error, user_api_key_dict=user_api_key_dict
+    )
+    await asyncio.wait_for(logged.failed.wait(), timeout=5)
+
+    assert (len(logged.successes), len(logged.failures)) == (0, 1)
+    failure: Final = logged.failures[0]
+    assert failure["completion_tokens"] > 0
+    assert (failure["response_cost"] == 0) is served_from_the_cache
 
 
 @pytest.mark.asyncio
