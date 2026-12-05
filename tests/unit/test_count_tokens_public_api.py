@@ -226,3 +226,31 @@ def test_acount_tokens_counts_mistral_on_the_mistral_count_endpoint(httpx_transp
         "model": "mistral-large-4",
         "input": [{"role": "user", "content": "Hello Mistral!"}],
     }
+
+
+@pytest.mark.parametrize("api_base", ("https://bedrock-mantle.us-east-1.api.aws", None))
+def test_acount_tokens_counts_a_bedrock_mantle_route_model_on_mantle_in_one_request(
+    httpx_transport_clients, monkeypatch, api_base
+):
+    for name in ("AWS_BEARER_TOKEN_BEDROCK", "BEDROCK_MANTLE_API_BASE", "AWS_BEDROCK_RUNTIME_ENDPOINT", "AWS_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIATESTACCESSKEY")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "test-session-token")
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    with respx.mock(assert_all_called=True) as router:
+        route = router.post("https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens").mock(
+            return_value=httpx.Response(200, json={"input_tokens": 20})
+        )
+        result = asyncio.run(
+            litellm.acount_tokens(
+                model="bedrock/mantle/anthropic.claude-opus-5-5",
+                messages=[{"role": "user", "content": "Hello, how many tokens is this?"}],
+                api_base=api_base,
+            )
+        )
+        sent_urls = [str(call.request.url) for call in router.calls]
+
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 20, "bedrock_mantle_api")
+    assert sent_urls == ["https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens"]
+    assert json.loads(route.calls.last.request.content)["model"] == "anthropic.claude-opus-5-5"

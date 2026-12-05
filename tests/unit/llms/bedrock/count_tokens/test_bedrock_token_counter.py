@@ -1899,6 +1899,8 @@ async def test_claude_chat_tool_use_counted_on_mantle_metadata_route_is_translat
     ("model", "host", "tokenizer", "expected_tokens"),
     (
         ("bedrock_mantle/anthropic.claude-opus-5-5", MANTLE_HOST, "bedrock_mantle_api", 271),
+        ("mantle/anthropic.claude-opus-5-5", MANTLE_HOST, "bedrock_mantle_api", 271),
+        ("bedrock/mantle/anthropic.claude-opus-5-5", MANTLE_HOST, "bedrock_mantle_api", 271),
         ("bedrock/anthropic.claude-3-haiku-20240307-v1:0", RUNTIME_HOST, "bedrock_api", 193),
     ),
 )
@@ -1920,7 +1922,7 @@ async def test_qualified_counting_model_uses_its_endpoint_without_a_failed_probe
     assert result.tokenizer_type == tokenizer
     assert bedrock.posted_hosts() == (host,)
     if host == MANTLE_HOST:
-        assert _JSON_BODY.validate_json(bedrock.requests[0].content)["model"] == model.split("/", 1)[1]
+        assert _JSON_BODY.validate_json(bedrock.requests[0].content)["model"] == "anthropic.claude-opus-5-5"
 
 
 @pytest.mark.asyncio
