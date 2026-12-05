@@ -263,22 +263,25 @@ class TeamRouteWrite:
 
 
 def _team_route_after(
-    llm_router: "Router", team_id: str, regex: str, model: str, write: TeamRouteWrite
+    llm_router: "Router", team_id: str, pattern: str, model: str, write: TeamRouteWrite
 ) -> Sequence[Mapping[str, object]]:
     written: Final = () if write.model_info is None else ({"model_info": write.model_info},)
+    kept: Final = tuple(
+        deployment
+        for deployment in llm_router.registry().deployments(pattern, source="all", team_id=team_id)
+        if _is_team_deployment(deployment) and _deployment_id(deployment) != write.replaced_id
+    )
     team_router: Final = llm_router.registry().patterns(team=True).get(team_id)
-    if team_router is None:
-        return written
-    registered: Final[Sequence[Mapping[str, object]]] = tuple(team_router.patterns.get(regex, ()))
-    kept: Final = tuple(deployment for deployment in registered if _deployment_id(deployment) != write.replaced_id)
-    return (*kept, *written) or tuple(deployment for deployment, _ in team_router.get_routed_deployments(model))
+    if kept or written or team_router is None:
+        return (*kept, *written)
+    return tuple(deployment for deployment, _ in team_router.get_routed_deployments(model))
 
 
 def _proxy_wide_pattern_serves_instead(
-    llm_router: "Router", team_id: str, regex: str, model: str, write: TeamRouteWrite
+    llm_router: "Router", team_id: str, pattern: str, model: str, write: TeamRouteWrite
 ) -> bool:
     routes: Final = (
-        _team_route_after(llm_router, team_id, regex, model, write),
+        _team_route_after(llm_router, team_id, pattern, model, write),
         tuple(
             deployment
             for deployment, _ in llm_router.registry().patterns().get_routed_deployments(model)
@@ -294,7 +297,7 @@ def _team_pattern_serves(llm_router: "Router", team_id: str, pattern: str, model
     regex: Final = _ROUTER_PATTERNS.pattern_to_regex(pattern)
     if re.match(regex, model) is None or _named_deployments(llm_router, model, team_id):
         return False
-    if _proxy_wide_pattern_serves_instead(llm_router, team_id, regex, model, write):
+    if _proxy_wide_pattern_serves_instead(llm_router, team_id, pattern, model, write):
         return False
     team_router: Final = llm_router.registry().patterns(team=True).get(team_id)
     patterns: Final = () if team_router is None else tuple(team_router.patterns)
