@@ -475,6 +475,57 @@ fn worker_output(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn the_worker_program_refuses_a_repeated_value_flag_before_reading_anything() {
+    for args in [
+        ["--max-pages", "1000", "--max-pages", "1", "--max-chars", "1"],
+        ["--max-chars", "1000", "--max-pages", "1", "--max-chars", "1"],
+        ["--sandbox", "best_effort", "--max-pages", "1", "--sandbox", "required"],
+    ] {
+        let out = worker_output(&args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+    let out = worker_output(&[
+        "--check-sandbox",
+        "--sandbox",
+        "best_effort",
+        "--sandbox",
+        "required",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+}
+
+/// `PdfWorker::args` go ahead of the flags the parent derives from the call's limits and the
+/// sandbox mode; an argument that names a limit or the sandbox again fails the parse instead of
+/// loosening it.
+#[tokio::test]
+async fn worker_args_that_repeat_a_fixed_flag_fail_the_parse_instead_of_loosening_it() {
+    bounded(async {
+        let tight = PdfLimits {
+            max_pages: 2,
+            max_chars: 5,
+            ..limits(None, Duration::from_secs(30))
+        };
+        for args in [
+            ["--max-pages", "1000"],
+            ["--max-chars", "100000000"],
+            ["--sandbox", "best_effort"],
+        ] {
+            let mut worker = real_worker();
+            worker.args = args.map(str::to_owned).to_vec();
+            let extractor = PdfTextExtractor::new(2, 2).with_worker(worker);
+            assert_eq!(
+                run(&extractor, pdf(&["a long line", "b", "c"]), tight).await,
+                Err(DocError::Failed),
+                "{args:?}"
+            );
+        }
+    })
+    .await;
+}
+
+#[test]
 fn the_worker_program_refuses_an_unknown_sandbox_flag_before_reading_anything() {
     let out = worker_output(&["--max-pages", "1", "--max-chars", "1", "--sandbox", "off"]);
     assert_eq!(out.status.code(), Some(1));
