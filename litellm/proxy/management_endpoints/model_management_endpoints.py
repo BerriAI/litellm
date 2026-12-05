@@ -1733,6 +1733,10 @@ def _param_keys_to_remove(patch: updateDeployment) -> tuple[str, ...]:
     return patch.litellm_params_to_remove if isinstance(patch, PatchModelRequest) else ()
 
 
+def _model_info_keys_to_remove(patch: updateDeployment) -> tuple[str, ...]:
+    return patch.model_info_to_remove if isinstance(patch, PatchModelRequest) else ()
+
+
 def update_db_model(
     db_model: Deployment,
     updated_patch: updateDeployment,
@@ -1818,6 +1822,8 @@ def update_db_model(
         merged_litellm_params.pop(field, None)
         if is_server_derived_pricing_key(field):
             merged_model_info.pop(field, None)
+    for field in _model_info_keys_to_remove(updated_patch):
+        merged_model_info.pop(field, None)
 
     _validate_ptu_model_info(merged_model_info)
     ptu_pricing, ptu_released = _ptu_pricing_delta(

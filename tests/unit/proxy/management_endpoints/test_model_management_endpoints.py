@@ -4260,6 +4260,105 @@ def test_model_param_removal_rejects_required_and_conflicting_fields(payload: Ma
         PatchModelRequest.model_validate(payload)
 
 
+@pytest.mark.parametrize(
+    "field",
+    (
+        "id",
+        "team_id",
+        "team_public_model_name",
+        "access_groups",
+        "blocked",
+        "member_auto_router",
+        "db_model",
+        "created_at",
+        "created_by",
+        "updated_at",
+        "updated_by",
+        "direct_access",
+        "access_via_team_ids",
+        "key",
+        "pricing_overrides",
+        "input_cost_per_token",
+        "input_cost_per_token_above_128k_tokens",
+        "ptu_count",
+        "cost_per_ptu_per_hour",
+        "ptu_effective_from",
+        "ptu_effective_to",
+        "ptu_shares",
+    ),
+)
+def test_model_info_key_removal_rejects_managed_fields(field: str) -> None:
+    from pydantic import ValidationError
+
+    from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+    with pytest.raises(ValidationError):
+        PatchModelRequest.model_validate({"model_info_to_remove": [field]})
+
+
+@pytest.mark.parametrize(
+    "model_info",
+    (
+        {"base_model": "openai/new-model"},
+        {"custom_tag": None},
+    ),
+)
+def test_model_info_key_removal_rejects_fields_also_sent(model_info: Mapping[str, object]) -> None:
+    from pydantic import ValidationError
+
+    from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+    field: Final = next(iter(model_info))
+    with pytest.raises(ValidationError):
+        PatchModelRequest.model_validate({"model_info": model_info, "model_info_to_remove": [field]})
+
+
+def test_model_info_key_removal_rejects_empty_key() -> None:
+    from pydantic import ValidationError
+
+    from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+    with pytest.raises(ValidationError):
+        PatchModelRequest.model_validate({"model_info_to_remove": [""]})
+
+
+def test_update_db_model_removes_requested_model_info_keys_only() -> None:
+    from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+    from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+    db_model: Final = Deployment(
+        model_name="model-group",
+        litellm_params=LiteLLM_Params(model="openai/test-model", temperature=0),
+        model_info=ModelInfo.model_validate(
+            {
+                "id": "deployment-0",
+                "base_model": "openai/old-model",
+                "supports_reasoning": False,
+                "custom_tag": "old-value",
+                "team_id": "team-0",
+                "access_groups": ["private"],
+            }
+        ),
+    )
+    patch: Final = PatchModelRequest(
+        litellm_params=updateLiteLLMParams(temperature=0.5),
+        model_info_to_remove=("base_model", "custom_tag", "not-stored", "custom_tag"),
+    )
+
+    result: Final = update_db_model(db_model=db_model, updated_patch=patch)
+    info: Final = json.loads(result["model_info"])
+    params: Final = json.loads(result["litellm_params"])
+
+    assert "base_model" not in info
+    assert "custom_tag" not in info
+    assert info["id"] == "deployment-0"
+    assert info["supports_reasoning"] is False
+    assert info["team_id"] == "team-0"
+    assert info["access_groups"] == ["private"]
+    assert params["model"] == "openai/test-model"
+    assert params["temperature"] == 0.5
+
+
 def _build_db_model_with_pricing():
     """Wildcard deployment with custom pricing in litellm_params; Deployment.__init__
     mirrors SPECIAL_MODEL_INFO_PARAMS into model_info, so both blobs hold the rate."""
@@ -9417,6 +9516,38 @@ class TestTeamMemberAutoRouterWrites:
 
         assert (denied.value.code, denied.value.param) == ("403", "dataSources")
         database.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_proxy_admin_can_remove_model_info_metadata_with_patch(self) -> None:
+        from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+        original: Final = self._plain_row({})
+        row: Final = original.model_copy(
+            update={
+                "model_info": {
+                    **original.model_info,
+                    "base_model": "openai/old-model",
+                    "custom_tag": "old-value",
+                }
+            }
+        )
+        database: Final = self._database(self._team(), row)
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+        with self._environment(database, row):
+            await patch_model(
+                row.model_id,
+                PatchModelRequest(model_info_to_remove=("base_model", "custom_tag")),
+                actor,
+            )
+
+        written: Final = database.db.litellm_proxymodeltable.update.await_args.kwargs["data"]
+        saved: Final = json.loads(written["model_info"])
+        assert "base_model" not in saved
+        assert "custom_tag" not in saved
+        assert saved["id"] == row.model_id
+        assert saved["team_id"] == original.model_info["team_id"]
+        assert saved["access_groups"] == original.model_info["access_groups"]
 
     @pytest.mark.asyncio
     async def test_team_admin_can_save_a_value_that_only_mentions_the_reference_prefix(self) -> None:
