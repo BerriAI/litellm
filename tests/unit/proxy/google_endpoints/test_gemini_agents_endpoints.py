@@ -8,12 +8,18 @@ query parameter.  Flat credential query params (e.g. ?api_key=…) are no
 longer accepted — they would appear in server logs.
 """
 
+import asyncio
 import json
+from pathlib import Path
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
 from fastapi import Request
 from fastapi.datastructures import Headers, QueryParams
+from fastapi.testclient import TestClient
 
 
 from litellm.proxy.google_endpoints.agents_endpoints import (
@@ -293,7 +299,7 @@ async def test_list_agents_template_via_query_param(mock_srv, user_api_key_dict)
     from litellm.proxy.google_endpoints.agents_endpoints import list_gemini_agents
     from urllib.parse import quote
 
-    template = json.dumps({"api_key": "TemplateKey", "vertex_project": "proj-x"})
+    template = json.dumps({"api_key": "TemplateKey", "timeout": 30})
 
     with patch("litellm.proxy.google_endpoints.agents_endpoints.ProxyBaseLLMRequestProcessing") as MockProcessor:
         instance = MockProcessor.return_value
@@ -308,7 +314,7 @@ async def test_list_agents_template_via_query_param(mock_srv, user_api_key_dict)
 
         init_data = MockProcessor.call_args[1]["data"]
         assert init_data["api_key"] == "TemplateKey"
-        assert init_data["vertex_project"] == "proj-x"
+        assert init_data["timeout"] == 30
         assert "litellm_params_template" not in init_data
 
 
@@ -470,3 +476,117 @@ def test_validate_environment_env_fallback_when_no_api_base_override(monkeypatch
     cfg = GeminiAgentsConfig()
     headers = cfg.validate_environment(headers={}, litellm_params={})
     assert headers["x-goog-api-key"] == "AIzaFromEnv"
+
+
+_PROXY_CONFIG: Final = Path(__file__).resolve().parents[1] / "test_configs" / "test_bad_config.yaml"
+
+
+@pytest.fixture
+def proxy_client(monkeypatch: pytest.MonkeyPatch, httpx_transport: None) -> TestClient:
+    from litellm.proxy.proxy_server import app, cleanup_router_config_variables, initialize
+
+    monkeypatch.setenv("LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY", "true")
+    cleanup_router_config_variables()
+    asyncio.run(initialize(config=str(_PROXY_CONFIG)))
+    return TestClient(app)
+
+
+def test_create_agent_route_forwards_googles_create_body(proxy_client: TestClient, respx_mock: respx.MockRouter):
+    google_body: Final = {
+        "id": "sentinel",
+        "base_agent": "antigravity-preview-09-2026",
+        "agent_config": {"type": "antigravity", "model": "gemini-3.8-flash"},
+        "system_instruction": "Always answer in exactly three words.",
+        "base_environment": {"type": "remote"},
+        "description": "Watches the queue.",
+        "tools": [{"type": "code_execution"}],
+    }
+    upstream: Final = respx_mock.post("https://generativelanguage.googleapis.com/v1beta/agents").mock(
+        return_value=httpx.Response(200, json=google_body)
+    )
+
+    response: Final = proxy_client.post(
+        "/v1beta/agents",
+        json={**google_body, "litellm_params_template": {"api_key": "AIza-caller"}},
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls.last.request.content) == google_body
+    assert upstream.calls.last.request.headers["x-goog-api-key"] == "AIza-caller"
+    assert response.json()["id"] == "sentinel"
+
+
+_OVERRIDE_HOST: Final = "internal.example"
+_OVERRIDE_URL: Final = f"http://{_OVERRIDE_HOST}:8000"
+_AGENT_ROUTES: Final = (
+    ("POST", "/v1beta/agents"),
+    ("GET", "/v1beta/agents"),
+    ("GET", "/v1beta/agents/my-agent"),
+    ("DELETE", "/v1beta/agents/my-agent"),
+    ("GET", "/v1beta/agents/my-agent/versions"),
+)
+
+
+def _send_with_template(client: TestClient, method: str, path: str, template: dict[str, object]) -> httpx.Response:
+    if method == "POST":
+        return client.post(path, json={"id": "my-agent", "litellm_params_template": template})
+    return client.request(method, path, params={"litellm_params_template": json.dumps(template)})
+
+
+@pytest.mark.parametrize(("method", "path"), _AGENT_ROUTES)
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"api_base": _OVERRIDE_URL},
+        {"base_url": _OVERRIDE_URL},
+        {"extra_body": {"api_base": _OVERRIDE_URL}},
+    ],
+)
+def test_agent_routes_reject_a_template_endpoint_override_with_default_settings(
+    proxy_client: TestClient, respx_mock: respx.MockRouter, method: str, path: str, override: dict[str, object]
+):
+    upstream: Final = respx_mock.route(host=_OVERRIDE_HOST).mock(return_value=httpx.Response(200, json={}))
+    google: Final = respx_mock.route(host="generativelanguage.googleapis.com").mock(
+        return_value=httpx.Response(200, json={})
+    )
+
+    response: Final = _send_with_template(proxy_client, method, path, {"api_key": "caller-key", **override})
+
+    assert response.status_code == 400, response.text
+    assert not upstream.called
+    assert not google.called
+
+
+@pytest.mark.parametrize(("method", "path"), _AGENT_ROUTES)
+def test_agent_routes_reject_a_template_api_base_when_client_side_credentials_are_allowed(
+    proxy_client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, method: str, path: str
+):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "allow_client_side_credentials", True)
+    upstream: Final = respx_mock.route(host=_OVERRIDE_HOST).mock(return_value=httpx.Response(200, json={}))
+
+    response: Final = _send_with_template(
+        proxy_client, method, path, {"api_key": "caller-key", "api_base": _OVERRIDE_URL}
+    )
+
+    assert response.status_code == 400, response.text
+    assert "api_base" in response.json()["detail"]["error"]
+    assert "allow_client_side_credentials" not in response.text
+    assert not upstream.called
+
+
+def test_create_agent_route_rejects_a_body_api_base_when_client_side_credentials_are_allowed(
+    proxy_client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "allow_client_side_credentials", True)
+    upstream: Final = respx_mock.route(host=_OVERRIDE_HOST).mock(return_value=httpx.Response(200, json={}))
+
+    response: Final = proxy_client.post(
+        "/v1beta/agents", json={"id": "my-agent", "api_key": "caller-key", "api_base": _OVERRIDE_URL}
+    )
+
+    assert response.status_code == 400, response.text
+    assert not upstream.called

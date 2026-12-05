@@ -13,7 +13,10 @@ from litellm.google_genai.streaming_iterator import (
 )
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
+from tests.unit.litellm_core_utils.weakly_parked_logger import weakly_parked_logger
 
 
 class _SuccessRecorder(CustomLogger):
@@ -28,7 +31,7 @@ class _SuccessRecorder(CustomLogger):
 
 
 def _logging_obj(
-    start_time: datetime = datetime(2026, 10, 9, 12, 0, 0), recorder: _SuccessRecorder | None = None
+    start_time: datetime = datetime(2026, 10, 9, 12, 0, 0), recorder: CustomLogger | None = None
 ) -> LiteLLMLoggingObj:
     logging_obj: Final = LiteLLMLoggingObj(
         model="gemini-3.1-flash",
@@ -62,7 +65,9 @@ def _logging_obj(
     ],
 )
 def test_streaming_logging_targets_the_provider_that_served_the_request(
-    iterator_cls: type,
+    iterator_cls: (
+        type[AsyncGoogleGenAIGenerateContentStreamingIterator] | type[GoogleGenAIGenerateContentStreamingIterator]
+    ),
     custom_llm_provider: str,
     expected_endpoint_type: EndpointType,
 ):
@@ -99,18 +104,15 @@ def _large_inline_data_event() -> str:
     return f"data: {json.dumps(payload)}"
 
 
+def _sse_response(body: str) -> httpx.Response:
+    return httpx.Response(200, stream=httpx.ByteStream(body.encode()))
+
+
 @pytest.mark.asyncio
 async def test_async_streaming_iterator_yields_complete_sse_events():
     """Large inlineData must not be split across byte-chunk boundaries."""
-    mock_response = MagicMock()
-
-    async def _aiter_lines():
-        yield _large_inline_data_event()
-
-    mock_response.aiter_lines = _aiter_lines
-
     iterator = AsyncGoogleGenAIGenerateContentStreamingIterator(
-        response=mock_response,
+        response=_sse_response(_large_inline_data_event() + "\n\n"),
         model="gemini-3.1-flash-image-preview",
         logging_obj=_logging_obj(),
         generate_content_provider_config=MagicMock(),
@@ -128,11 +130,8 @@ async def test_async_streaming_iterator_yields_complete_sse_events():
 
 
 def test_sync_streaming_iterator_yields_complete_sse_events():
-    mock_response = MagicMock()
-    mock_response.iter_lines.return_value = iter([_large_inline_data_event()])
-
     iterator = GoogleGenAIGenerateContentStreamingIterator(
-        response=mock_response,
+        response=_sse_response(_large_inline_data_event() + "\n\n"),
         model="gemini-3.1-flash-image-preview",
         logging_obj=_logging_obj(),
         generate_content_provider_config=MagicMock(),
@@ -150,17 +149,8 @@ def test_sync_streaming_iterator_yields_complete_sse_events():
 
 @pytest.mark.asyncio
 async def test_async_streaming_iterator_preserves_multi_field_sse_event():
-    mock_response = MagicMock()
-
-    async def _aiter_lines():
-        yield "event: message"
-        yield 'data: {"text":"hi"}'
-        yield ""
-
-    mock_response.aiter_lines = _aiter_lines
-
     iterator = AsyncGoogleGenAIGenerateContentStreamingIterator(
-        response=mock_response,
+        response=_sse_response('event: message\ndata: {"text":"hi"}\n\n'),
         model="gemini-test",
         logging_obj=_logging_obj(),
         generate_content_provider_config=MagicMock(),
@@ -174,16 +164,8 @@ async def test_async_streaming_iterator_preserves_multi_field_sse_event():
 
 @pytest.mark.asyncio
 async def test_async_streaming_iterator_forwards_sse_comment_events():
-    mock_response = MagicMock()
-
-    async def _aiter_lines():
-        yield ": keepalive"
-        yield ""
-
-    mock_response.aiter_lines = _aiter_lines
-
     iterator = AsyncGoogleGenAIGenerateContentStreamingIterator(
-        response=mock_response,
+        response=_sse_response(": keepalive\n\n"),
         model="gemini-test",
         logging_obj=_logging_obj(),
         generate_content_provider_config=MagicMock(),
@@ -193,6 +175,46 @@ async def test_async_streaming_iterator_forwards_sse_comment_events():
 
     chunk = await iterator.__anext__()
     assert chunk == b": keepalive\n\n"
+
+
+_LINE_SEPARATED_TEXT: Final = "before\u2028between\u2029after"
+
+
+async def _first_chunk(
+    iterator: GoogleGenAIGenerateContentStreamingIterator | AsyncGoogleGenAIGenerateContentStreamingIterator,
+) -> bytes:
+    if isinstance(iterator, AsyncGoogleGenAIGenerateContentStreamingIterator):
+        return await iterator.__anext__()
+    return next(iterator)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "iterator_cls",
+    [AsyncGoogleGenAIGenerateContentStreamingIterator, GoogleGenAIGenerateContentStreamingIterator],
+)
+async def test_streaming_iterator_keeps_unicode_line_separators_inside_the_event(
+    iterator_cls: (
+        type[AsyncGoogleGenAIGenerateContentStreamingIterator] | type[GoogleGenAIGenerateContentStreamingIterator]
+    ),
+) -> None:
+    payload: Final = {"candidates": [{"content": {"parts": [{"text": _LINE_SEPARATED_TEXT}]}}]}
+    event: Final = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    iterator: Final = iterator_cls(
+        response=_sse_response(event),
+        model="gemini-3.8-flash",
+        logging_obj=_logging_obj(),
+        generate_content_provider_config=MagicMock(),
+        litellm_metadata={},
+        custom_llm_provider="gemini",
+    )
+
+    chunk: Final = await _first_chunk(iterator)
+
+    assert chunk == event.encode()
+    assert (
+        json.loads(chunk[len(b"data: ") : -2])["candidates"][0]["content"]["parts"][0]["text"] == _LINE_SEPARATED_TEXT
+    )
 
 
 def _gemini_event(text: str, finish_reason: str | None = None) -> str:
@@ -228,3 +250,129 @@ async def test_async_stream_logs_its_first_chunk_time_measured_from_the_call_sta
 
     assert first_chunk_at is not None
     assert recorder.logged == [(call_start, first_chunk_at)]
+
+
+@pytest.mark.asyncio
+async def test_async_stream_success_log_survives_garbage_collection_while_its_callback_is_pending():
+    async with weakly_parked_logger() as logger:
+        response: Final = httpx.Response(200, content=(_gemini_event("Hel") + _gemini_event("lo", "STOP")).encode())
+        iterator: Final = AsyncGoogleGenAIGenerateContentStreamingIterator(
+            response=response,
+            model="gemini-3.1-flash",
+            logging_obj=_logging_obj(recorder=logger),
+            generate_content_provider_config=MagicMock(),
+            litellm_metadata={},
+            custom_llm_provider="gemini",
+        )
+
+        yielded: Final = len([chunk async for chunk in iterator])
+        survived: Final = await logger.survives_collection()
+        await drain_logging_tasks()
+
+        assert (yielded, survived, logger.parks, logger.finished.is_set()) == (2, True, 1, True)
+
+
+@pytest.mark.parametrize("chunks_read_before_disconnect, expected_success_logs", [(0, 0), (1, 1), (2, 1)])
+@pytest.mark.asyncio
+async def test_a_client_that_disconnects_mid_stream_is_logged_once_for_what_it_received(
+    chunks_read_before_disconnect: int, expected_success_logs: int
+):
+    recorder: Final = _SuccessRecorder()
+    logging_obj: Final = _logging_obj(recorder=recorder)
+    response: Final = httpx.Response(200, content=(_gemini_event("Hel") + _gemini_event("lo", "STOP")).encode())
+    iterator: Final = AsyncGoogleGenAIGenerateContentStreamingIterator(
+        response=response,
+        model="gemini-3.1-flash",
+        logging_obj=logging_obj,
+        generate_content_provider_config=MagicMock(),
+        litellm_metadata={},
+        custom_llm_provider="gemini",
+    )
+
+    received: Final = [await iterator.__anext__() for _ in range(chunks_read_before_disconnect)]
+    await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
+        request=None,
+        request_data={"litellm_logging_obj": logging_obj},
+        response=iterator,
+        client_disconnected=True,
+    )
+    await drain_logging_tasks()
+
+    assert (len(received), len(recorder.logged)) == (chunks_read_before_disconnect, expected_success_logs)
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_disconnects_after_the_stream_ended_is_not_logged_twice():
+    recorder: Final = _SuccessRecorder()
+    logging_obj: Final = _logging_obj(recorder=recorder)
+    response: Final = httpx.Response(200, content=(_gemini_event("Hel") + _gemini_event("lo", "STOP")).encode())
+    iterator: Final = AsyncGoogleGenAIGenerateContentStreamingIterator(
+        response=response,
+        model="gemini-3.1-flash",
+        logging_obj=logging_obj,
+        generate_content_provider_config=MagicMock(),
+        litellm_metadata={},
+        custom_llm_provider="gemini",
+    )
+
+    yielded: Final = len([chunk async for chunk in iterator])
+    await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
+        request=None,
+        request_data={"litellm_logging_obj": logging_obj},
+        response=iterator,
+        client_disconnected=True,
+    )
+    await drain_logging_tasks()
+
+    assert (yielded, len(recorder.logged)) == (2, 1)
+
+
+@pytest.mark.parametrize(
+    "stream_body, success_event_dispatched",
+    [
+        (_gemini_event("Hel") + _gemini_event("lo", "STOP"), True),
+        ('data: {"error": {"code": 500, "message": "boom", "status": "INTERNAL"}}\n\n', False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_logging_a_collected_stream_reports_whether_a_success_event_was_dispatched(
+    stream_body: str, success_event_dispatched: bool
+):
+    recorder: Final = _SuccessRecorder()
+    iterator: Final = AsyncGoogleGenAIGenerateContentStreamingIterator(
+        response=httpx.Response(200, content=stream_body.encode()),
+        model="gemini-3.1-flash",
+        logging_obj=_logging_obj(recorder=recorder),
+        generate_content_provider_config=MagicMock(),
+        litellm_metadata={},
+        custom_llm_provider="gemini",
+    )
+    _ = await anext(iterator, None)
+
+    reported: Final = (await iterator.log_collected_stream(), await iterator.log_collected_stream())
+    await drain_logging_tasks()
+
+    assert (reported, len(recorder.logged)) == (
+        (success_event_dispatched, success_event_dispatched),
+        int(success_event_dispatched),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_while_the_end_of_stream_log_is_in_flight_waits_for_its_success_event():
+    recorder: Final = _SuccessRecorder()
+    iterator: Final = AsyncGoogleGenAIGenerateContentStreamingIterator(
+        response=httpx.Response(200, content=(_gemini_event("Hel") + _gemini_event("lo", "STOP")).encode()),
+        model="gemini-3.1-flash",
+        logging_obj=_logging_obj(recorder=recorder),
+        generate_content_provider_config=MagicMock(),
+        litellm_metadata={},
+        custom_llm_provider="gemini",
+    )
+    _ = [chunk async for chunk in iterator]
+    await asyncio.sleep(0)
+
+    success_event_dispatched: Final = await iterator.log_collected_stream()
+    await drain_logging_tasks()
+
+    assert (success_event_dispatched, len(recorder.logged)) == (True, 1)
