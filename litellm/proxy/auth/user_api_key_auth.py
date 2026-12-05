@@ -1964,13 +1964,8 @@ def _preflight_failure_trace_metadata(
         _caller_session_beside_trace_header,  # pyright: ignore[reportPrivateUsage]  # share the post-body caller session rule
     )
 
-    caller_metadata: Final = next(
-        (
-            cast("Mapping[str, object]", metadata)  # cast-ok: isinstance below, free-form JSON values
-            for key in ("metadata", "litellm_metadata")
-            if isinstance(metadata := body.get(key), Mapping) and metadata
-        ),
-        MappingProxyType({}),
+    caller_metadata: Final[Mapping[str, object]] = (
+        as_str_mapping(body.get("metadata")) or as_str_mapping(body.get("litellm_metadata")) or {}
     )
     headers: Final = {key.lower(): value for key, value in request.headers.items()}
     caller_session: Final = (
