@@ -11823,6 +11823,16 @@ class ProxyStartupEvent:
                     replace_existing=True,
                     misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
                 )
+                await sync_upstream_proxy_registry(ConfigRepository(prisma_client))
+                scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler ships no type stubs
+                    traced_background_job("upstream_proxies_reload", sync_upstream_proxy_registry),
+                    "interval",
+                    seconds=config_reload_interval_seconds,
+                    args=[ConfigRepository(prisma_client)],
+                    id="reload_upstream_proxies_job",
+                    replace_existing=True,
+                    misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+                )
                 # DB-backed MCP servers are live objects in every mode, so the registry refresh that
                 # store_model_in_db=True deployments get via the add_deployment job must run here
                 # too; without it, a server whose OAuth discovery failed at startup is rebuilt only

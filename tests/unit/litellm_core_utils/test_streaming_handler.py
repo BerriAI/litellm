@@ -1575,6 +1575,30 @@ async def test_a_lazy_stream_opens_through_the_deployment_proxy(logging_obj: Log
     assert current_upstream_proxy() is None
 
 
+async def test_stream_reads_after_the_open_still_use_the_deployment_proxy(logging_obj: Logging) -> None:
+    """Gemini and Vertex can open a continuation request while the stream is read, long after the open."""
+    seen: list[str | None] = []
+
+    async def provider_stream() -> AsyncIterator[ModelResponseStream]:
+        seen.append(current_upstream_proxy())
+        yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(content="hi"))])
+        seen.append(current_upstream_proxy())
+
+    with upstream_proxy_scope("http://egress.jp:3128", lambda: True):
+        stream: Final = CustomStreamWrapper(
+            completion_stream=provider_stream(),
+            model="gemini-2.5-flash",
+            logging_obj=logging_obj,
+            custom_llm_provider="cached_response",
+        )
+
+    async for _ in stream:
+        pass
+
+    assert seen == ["http://egress.jp:3128", "http://egress.jp:3128"]
+    assert current_upstream_proxy() is None
+
+
 def _bedrock_error_event(exception_type: str):
     """A mocked botocore event-stream error event: status_code is botocore's
     hard-coded 400, with the real type in the :exception-type header."""

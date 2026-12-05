@@ -1509,6 +1509,70 @@ class TestNonAdminCannotTouchAStoredWifCredential:
         assert litellm.credential_list[0].credential_name == "ordinary-cred"
 
 
+def _credential_routed_through(upstream_proxy: str) -> CredentialItem:
+    return CredentialItem(
+        credential_name="ordinary-cred",
+        credential_values={"upstream_proxy": upstream_proxy},
+        credential_info={"custom_llm_provider": "openai"},
+    )
+
+
+class TestNonAdminCannotAttachANamedUpstreamProxyToACredential:
+    """A named proxy sends the request with the username and password a proxy admin stored on it,
+    and a credential hands its proxy to every deployment that references it."""
+
+    def test_non_admin_cannot_create_a_credential_naming_a_proxy(self, restore_credential_list):
+        with _repository_holding(None) as repository:
+            response = _post_credential(
+                {
+                    "credential_name": "ordinary-cred",
+                    "credential_values": {"upstream_proxy": "tokyo-egress"},
+                    "credential_info": {"custom_llm_provider": "openai"},
+                },
+                auth=_as_non_admin,
+            )
+
+        assert response.status_code == 403, response.text
+        assert response.json()["error"]["param"] == "upstream_proxy"
+        repository.create.assert_not_awaited()
+
+    def test_non_admin_can_create_a_credential_with_a_proxy_url(self, restore_credential_list):
+        with _repository_holding(None) as repository:
+            response = _post_credential(
+                {
+                    "credential_name": "ordinary-cred",
+                    "credential_values": {"upstream_proxy": "http://egress.jp:3128"},
+                    "credential_info": {"custom_llm_provider": "openai"},
+                },
+                auth=_as_non_admin,
+            )
+
+        assert response.status_code == 200, response.text
+        repository.create.assert_awaited_once()
+
+    def test_non_admin_cannot_swap_the_named_proxy_on_a_stored_credential(self, restore_credential_list):
+        with _repository_holding(_credential_routed_through("tokyo-egress")) as repository:
+            response = _patch_credential(
+                "ordinary-cred",
+                {"credential_values": {"upstream_proxy": "frankfurt-egress"}, "credential_info": {}},
+                auth=_as_non_admin,
+            )
+
+        assert response.status_code == 403, response.text
+        repository.update_by_name.assert_not_awaited()
+
+    def test_non_admin_edit_can_resend_the_named_proxy_already_stored(self, restore_credential_list):
+        with _repository_holding(_credential_routed_through("tokyo-egress")) as repository:
+            response = _patch_credential(
+                "ordinary-cred",
+                {"credential_values": {"upstream_proxy": "tokyo-egress"}, "credential_info": {}},
+                auth=_as_non_admin,
+            )
+
+        assert response.status_code == 200, response.text
+        repository.update_by_name.assert_awaited_once()
+
+
 class TestManagementReadsTheStoredCredential:
     """Serving a request reads memory first, which is right. A management operation cannot: on a
     pod whose in-memory copy predates another pod's update it would act on superseded values."""

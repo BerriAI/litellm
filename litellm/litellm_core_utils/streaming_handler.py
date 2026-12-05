@@ -3011,7 +3011,8 @@ class CustomStreamWrapper:
 
             if is_async_iterable(self.completion_stream):
                 while True:
-                    chunk = await self._anext_upstream_chunk()
+                    with applied_upstream_proxy(self._upstream_proxy):
+                        chunk = await self._anext_upstream_chunk()
                     if chunk == "None" or chunk is None:
                         continue  # skip None chunks
 

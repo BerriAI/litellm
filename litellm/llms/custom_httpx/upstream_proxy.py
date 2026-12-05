@@ -1,4 +1,5 @@
 import ipaddress
+import os
 import re
 from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
@@ -108,7 +109,17 @@ def validate_configured_upstream_proxy(value: str | None) -> str | None:
     return validate_upstream_proxy_name(value)
 
 
+def _proxy_url_from_environment(reference: str) -> str:
+    variable: Final = reference.removeprefix(_ENV_REFERENCE_PREFIX)
+    value: Final = os.environ.get(variable)
+    if not value:
+        raise ValueError(f"{UPSTREAM_PROXY_PARAM}={reference!r} reads an environment variable that is not set")
+    return parse_upstream_proxy_url(value)
+
+
 def resolve_upstream_proxy(configured: str, registry: UpstreamProxyRegistry) -> str:
+    if configured.startswith(_ENV_REFERENCE_PREFIX):
+        return _proxy_url_from_environment(configured)
     if _SCHEME_SEPARATOR in configured:
         return parse_upstream_proxy_url(configured)
     named: Final = registry.get(configured)
@@ -153,7 +164,8 @@ def upstream_proxy_scope(
         raise TypeError(f"{UPSTREAM_PROXY_PARAM} must be a string, got {type(configured).__name__}")
     if not transport_honors_it():
         raise ValueError(
-            f"{UPSTREAM_PROXY_PARAM} only applies to async calls on the aiohttp transport, which this call does not use"
+            f"{UPSTREAM_PROXY_PARAM} only applies to async calls on the aiohttp transport without a client of the "
+            "caller's own, which this call is not"
         )
     token: Final = _UPSTREAM_PROXY.set(resolve_upstream_proxy(configured, registry))
     try:

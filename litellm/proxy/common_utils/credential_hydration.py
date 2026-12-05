@@ -42,6 +42,10 @@ _FEDERATION_SURFACE_FIELDS: Final = frozenset(
 _CONNECTION_INTEGRITY_FIELD: Final = "ssl_verify"
 
 
+def _turns_verification_off(ssl_verify: object) -> bool:
+    return ssl_verify is False or (isinstance(ssl_verify, str) and ssl_verify.strip().lower() == "false")
+
+
 def write_touches_federation_surface(incoming: Mapping[str, object] | None) -> bool:
     """Whether this write can move or re-scope a deployment's delegated token.
 
@@ -62,7 +66,7 @@ def write_touches_federation_surface(incoming: Mapping[str, object] | None) -> b
     """
     if incoming is None:
         return False
-    if incoming.get(_CONNECTION_INTEGRITY_FIELD) is False:
+    if _turns_verification_off(incoming.get(_CONNECTION_INTEGRITY_FIELD)):
         return True
     return not _FEDERATION_SURFACE_FIELDS.isdisjoint(incoming.keys())
 

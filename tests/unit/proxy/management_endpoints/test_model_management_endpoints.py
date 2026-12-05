@@ -11861,8 +11861,17 @@ class TestWifBoundaryReadsTheResultingDeployment:
         with pytest.raises(Exception, match="Only proxy admins can change 'ssl_verify'"):
             await self._patch_as_team_admin(updateLiteLLMParams.model_validate({"ssl_verify": False}))
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("spelling", ["false", "False", " FALSE "])
+    async def test_non_admin_cannot_turn_off_tls_verification_with_a_string(self, spelling: str):
+        """The HTTP client reads these strings as verification off, so the gate must too."""
+        with pytest.raises(Exception, match="Only proxy admins can change 'ssl_verify'"):
+            await self._patch_as_team_admin(updateLiteLLMParams.model_validate({"ssl_verify": spelling}))
+
     @staticmethod
-    async def _patch_proxy_on_a_team_owned_model(upstream_proxy: str, *, stored_upstream_proxy: str | None = None):
+    async def _patch_proxy_on_a_team_owned_model(
+        upstream_proxy: str | None, *, stored_upstream_proxy: str | None = None
+    ):
         from litellm.proxy.management_endpoints.model_management_endpoints import patch_model
 
         team_admin, mock_prisma, existing_row = TestNonAdminCannotPersistWifFieldsOnModel._team_admin_patch_fixtures(
@@ -11909,6 +11918,17 @@ class TestWifBoundaryReadsTheResultingDeployment:
 
         assert result is existing_row
         assert self._saved_upstream_proxy(mock_prisma) == "http://egress.jp:3128"
+
+    @pytest.mark.asyncio
+    async def test_choosing_the_environment_default_removes_the_saved_proxy(self):
+        _, _, mock_prisma = await self._patch_proxy_on_a_team_owned_model(
+            None, stored_upstream_proxy="http://egress.jp:3128"
+        )
+
+        saved: Final = json.loads(
+            mock_prisma.db.litellm_proxymodeltable.update.await_args.kwargs["data"]["litellm_params"]
+        )
+        assert "upstream_proxy" not in saved
 
     @pytest.mark.asyncio
     async def test_team_admin_cannot_attach_a_named_proxy(self):

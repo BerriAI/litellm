@@ -214,6 +214,32 @@ def test_sync_call_with_upstream_proxy_fails_instead_of_silently_using_the_envir
         _complete("http://upstream.invalid", upstream_proxy="http://10.80.0.64:3128")
 
 
+def test_environment_reference_routes_through_the_proxy_url_in_that_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TOKYO_EGRESS", "http://jp.invalid:3128")
+    with upstream_proxy_scope("os.environ/TOKYO_EGRESS", lambda: True):
+        assert current_upstream_proxy() == "http://jp.invalid:3128"
+
+
+def test_environment_reference_to_an_unset_variable_fails_the_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TOKYO_EGRESS", raising=False)
+    with pytest.raises(ValueError, match="environment variable that is not set"):
+        with upstream_proxy_scope("os.environ/TOKYO_EGRESS", lambda: True):
+            pass
+
+
+def test_environment_reference_cannot_borrow_a_named_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TOKYO_EGRESS", "tokyo-egress")
+    with pytest.raises(ValueError, match="must be an http:// or https:// proxy URL"):
+        with upstream_proxy_scope("os.environ/TOKYO_EGRESS", lambda: True):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_call_bringing_its_own_client_fails_instead_of_silently_skipping_the_proxy() -> None:
+    with pytest.raises(ValueError, match="without a client of the caller's own"):
+        await _acomplete("http://upstream.invalid", upstream_proxy="http://10.80.0.64:3128", client=object())
+
+
 def test_nested_scope_without_a_proxy_keeps_the_enclosing_one() -> None:
     with upstream_proxy_scope("http://jp.invalid:3128", lambda: True):
         with upstream_proxy_scope(None, lambda: True):

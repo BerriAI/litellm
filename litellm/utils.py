@@ -2502,10 +2502,10 @@ def clamp_max_tokens(
             print_verbose(f"Error while checking max token limit: {e}")
 
 
-def _aiohttp_transport_in_use() -> bool:
+def _aiohttp_transport_in_use(caller_client: object) -> bool:
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
-    return AsyncHTTPHandler.should_use_aiohttp_transport()
+    return caller_client is None and AsyncHTTPHandler.should_use_aiohttp_transport()
 
 
 def client(original_function):
@@ -2950,7 +2950,10 @@ def client(original_function):
                 else kwargs
             )
             try:
-                with upstream_proxy_scope(call_kwargs.get(UPSTREAM_PROXY_PARAM), _aiohttp_transport_in_use):  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # kwargs is the untyped request dict
+                with upstream_proxy_scope(
+                    call_kwargs.get(UPSTREAM_PROXY_PARAM),  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # kwargs is the untyped request dict
+                    partial(_aiohttp_transport_in_use, call_kwargs.get("client")),  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # kwargs is the untyped request dict
+                ):
                     async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                         result = await original_function(*args, **call_kwargs)
             except Exception as deployment_error:
