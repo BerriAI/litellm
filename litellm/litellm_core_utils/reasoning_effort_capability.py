@@ -132,7 +132,7 @@ _LOGGABLE_REQUESTED_LEVELS: Final = frozenset((*REASONING_EFFORT_ADVERTISEMENT_O
 _UNRECOGNIZED_LEVEL: Final = "unrecognized"
 _PROVIDERS_SENDING_THINKING_AS_EFFORT: Final = frozenset(("hosted_vllm",))
 _ROUTES_SENDING_ANTHROPIC_THINKING: Final = frozenset(
-    ("anthropic", "azure_ai", "bedrock", "bedrock_mantle", "databricks", "vertex_ai")
+    ("anthropic", "azure_ai", "bedrock", "bedrock_mantle", "databricks", "snowflake", "vertex_ai")
 )
 
 
