@@ -218,7 +218,10 @@ class SpendCounterReseed:
     @staticmethod
     async def _team_member_row(prisma_client: "PrismaClient", counter_key: str) -> object | None:
         """Ids that join to the same key share one counter, so every member who has a row must seed it with the same
-        value whoever asks first."""
+        value whoever asks first. With no last-colon row they had no seed before, so they still get none unless fail
+        closed is on, where no seed is a 503 and the highest spend is used."""
+        from litellm.proxy.proxy_server import fail_closed_budget_enforcement_enabled
+
         table: Final = TeamMembershipRepository(prisma_client).table
         suffix: Final = counter_key[len("spend:team_member:") :]
         last_colon_ids: Final = suffix.rsplit(":", 1)
@@ -241,7 +244,9 @@ class SpendCounterReseed:
             return None
         return next(
             (row for row in rows if [row.user_id, row.team_id] == last_colon_ids),
-            max(rows, key=lambda row: row.spend),
+            max(rows, key=lambda row: row.spend)
+            if len(rows) == 1 or fail_closed_budget_enforcement_enabled()
+            else None,
         )
 
     @staticmethod

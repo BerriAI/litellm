@@ -591,19 +591,24 @@ async def test_from_db_never_seeds_a_team_member_counter_for_a_member_with_no_ro
 
 
 @pytest.mark.parametrize(
-    ("rows", "expected"),
+    ("rows", "fail_closed", "expected"),
     [
-        (_COLLIDING_MEMBERSHIPS, 4.0),
-        (_SHARED_COUNTER_WITH_A_LAST_COLON_ROW, 60.0),
-        (tuple(reversed(_SHARED_COUNTER_WITH_A_LAST_COLON_ROW)), 60.0),
-        (_SHARED_COUNTER_WITHOUT_A_LAST_COLON_ROW, 60.0),
-        (tuple(reversed(_SHARED_COUNTER_WITHOUT_A_LAST_COLON_ROW)), 60.0),
+        (_COLLIDING_MEMBERSHIPS, False, 4.0),
+        (_SHARED_COUNTER_WITH_A_LAST_COLON_ROW, False, 60.0),
+        (tuple(reversed(_SHARED_COUNTER_WITH_A_LAST_COLON_ROW)), True, 60.0),
+        (_SHARED_COUNTER_WITHOUT_A_LAST_COLON_ROW, True, 60.0),
+        (tuple(reversed(_SHARED_COUNTER_WITHOUT_A_LAST_COLON_ROW)), True, 60.0),
+        (_SHARED_COUNTER_WITHOUT_A_LAST_COLON_ROW, False, None),
+        (tuple(reversed(_SHARED_COUNTER_WITHOUT_A_LAST_COLON_ROW)), False, None),
     ],
 )
 @pytest.mark.asyncio
 async def test_from_db_seeds_a_counter_shared_by_colliding_memberships_with_the_same_spend_whoever_asks(
-    rows: tuple[SimpleNamespace, ...], expected: float
+    monkeypatch: pytest.MonkeyPatch, rows: tuple[SimpleNamespace, ...], fail_closed: bool, expected: float | None
 ) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "fail_closed_budget_enforcement", fail_closed)
     prisma: Final = SimpleNamespace(db=SimpleNamespace(litellm_teammembership=_FakeMembershipTable(rows)))
 
     seeds: Final = [
