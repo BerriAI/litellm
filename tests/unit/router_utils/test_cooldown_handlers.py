@@ -1650,7 +1650,12 @@ async def test_role_less_requests_do_not_count_toward_the_deployments_failure_ra
     send: Callable[[Router, list[object]], Awaitable[object]],
 ):
     """A caller's role-less message is not the deployment failing, so it must not push a healthy one into cooldown."""
-    litellm_params: Final = {"model": "house-model", "custom_llm_provider": "openai", "mock_response": "ok"}
+    litellm_params: Final = {
+        "model": "house-model",
+        "custom_llm_provider": "openai",
+        "api_key": "sk-unused",
+        "api_base": "http://127.0.0.1:9",
+    }
     router: Final = Router(
         model_list=[
             {"model_name": "house", "litellm_params": litellm_params, "model_info": {"id": "d1"}},
