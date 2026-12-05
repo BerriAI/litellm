@@ -1,6 +1,7 @@
-//! The parsers of the providers that report token counts: Anthropic, OpenAI, Cohere and the
-//! Google family (Gemini, Vertex AI, Vertex AI Live). The wire shapes are those the legacy
-//! handlers of `llm_provider_handlers/` read.
+//! The parsers of the providers that report token counts: Anthropic, OpenAI (and the providers
+//! that answer in its shapes), Cohere, the Google family (Gemini, Vertex AI, Vertex AI Live),
+//! Bedrock and watsonx. The wire shapes are those the legacy handlers of `llm_provider_handlers/`
+//! and the provider transformations read.
 
 use serde_json::{Map, Value};
 
@@ -12,9 +13,11 @@ use super::{
 use crate::decisions::ir::{IrUsage, usage_of};
 use crate::decisions::systemone;
 use crate::money::Quantity;
+use crate::passthrough::provider::{azure_deployment, bedrock_model, nvidia_nim_group};
 use crate::passthrough::route::HttpMethod;
 use crate::usage::normalize::{
-    AnthropicUsage, CohereBilledUnits, GeminiUsageMetadata, OpenAiChatUsage, OpenAiResponsesUsage,
+    AnthropicUsage, BedrockConverseUsage, CacheWriteTtl, CohereBilledUnits, GeminiUsageMetadata,
+    OpenAiChatUsage, OpenAiResponsesUsage,
 };
 use crate::usage::{ImageQuality, ImageSize, ServiceUnit, Usage, UsageSource};
 
@@ -203,7 +206,10 @@ impl UsageParser for Anthropic {
     }
 }
 
-pub(super) struct Openai;
+/// OpenAI and the providers whose responses carry the OpenAI shapes (azure, azure_ai, mistral,
+/// nvidia_nim, openrouter, vllm): the routes and the usage fields are the same, the handler names
+/// the catalog provider.
+pub(super) struct Openai(pub(super) Handler);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpenaiRoute {
@@ -389,11 +395,21 @@ impl StreamUsage for OpenaiStream {
 
 impl UsageParser for Openai {
     fn handler(&self) -> Handler {
-        Handler::Openai
+        self.0
     }
 
+    /// The body's `model`; on an Azure route the `openai/deployments/{name}` segment first, as
+    /// the legacy relay reads it (`AZURE_DEPLOYMENT_SEGMENT`); on an NVIDIA NIM route only the
+    /// group the path names (`/nvidia_nim/{model_group}/...`), whatever the body says.
     fn request_model(&self, ex: &Exchange<'_>) -> Option<String> {
-        request_model(ex).filter(|model| !model.is_empty())
+        let in_path = match self.0 {
+            Handler::Azure | Handler::AzureAi => azure_deployment(ex.path),
+            Handler::NvidiaNim => return nvidia_nim_group(ex.path),
+            _ => None,
+        };
+        in_path
+            .or_else(|| request_model(ex))
+            .filter(|model| !model.is_empty())
     }
 
     fn applies(&self, ex: &Exchange<'_>) -> bool {
@@ -978,4 +994,351 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
+}
+
+/// Bedrock runtime (`/model/{modelId}/{action}`, the legacy `bedrock_proxy_route`): Converse
+/// reports `usage` in Bedrock's own shape, InvokeModel answers in the model family's shape (the
+/// Anthropic messages shape is read, any other is unknown), count-tokens is free. The event-stream
+/// actions answer in AWS's binary event stream, which no parser reads: they settle at the
+/// declared bound. The model is the one the upstream path names.
+pub(super) struct Bedrock;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BedrockRoute {
+    Converse,
+    Invoke,
+    CountTokens,
+    EventStream,
+}
+
+fn bedrock_route(path: &str) -> Option<BedrockRoute> {
+    let action = path.trim_end_matches('/').rsplit('/').next()?;
+    match action {
+        "converse" => Some(BedrockRoute::Converse),
+        "invoke" => Some(BedrockRoute::Invoke),
+        "count-tokens" | "count_tokens" => Some(BedrockRoute::CountTokens),
+        "converse-stream" | "invoke-with-response-stream" => Some(BedrockRoute::EventStream),
+        _ => None,
+    }
+}
+
+/// The Converse usage. `cacheWriteInputTokens` carries no TTL: a request that asks for a one hour
+/// cache point is billed at the one hour write price, and a request that was not kept cannot say.
+fn converse_usage(ex: &Exchange<'_>, raw: Option<&Value>) -> Result<Usage, Unparsed> {
+    let usage: BedrockConverseUsage = wire(raw)?;
+    let five_minutes = normalized(usage.normalize(CacheWriteTtl::FiveMinutes))?;
+    if five_minutes.cache_write_5m == 0 {
+        return Ok(five_minutes);
+    }
+    if ex.request_truncated {
+        return Err(Unparsed::RequestUnreadable);
+    }
+    if contains(ex.request_body, b"\"1h\"") {
+        normalized(usage.normalize(CacheWriteTtl::OneHour))
+    } else {
+        Ok(five_minutes)
+    }
+}
+
+fn bedrock_facts(route: BedrockRoute, ex: &Exchange<'_>, body: &[u8]) -> Result<Facts, Unparsed> {
+    let model = bedrock_model(ex.path);
+    let doc = parse_json(body)?;
+    match route {
+        BedrockRoute::Converse => {
+            if doc.get("output").is_none() {
+                return Err(Unparsed::UnknownShape);
+            }
+            Ok(Facts::priced(model, converse_usage(ex, doc.get("usage"))?))
+        }
+        BedrockRoute::Invoke => {
+            match text(&doc, "type") {
+                Some("message") => {}
+                Some("error") => return Err(Unparsed::UpstreamFailed),
+                _ => return Err(Unparsed::UnknownShape),
+            }
+            let usage = anthropic_usage(doc.get("usage").ok_or(Unparsed::UsageAbsent)?)?;
+            Ok(Facts::priced(model, usage))
+        }
+        BedrockRoute::CountTokens => {
+            doc.get("inputTokens")
+                .and_then(Value::as_u64)
+                .ok_or(Unparsed::UnknownShape)?;
+            Ok(Facts::free(model))
+        }
+        BedrockRoute::EventStream => Err(Unparsed::UnknownShape),
+    }
+}
+
+impl UsageParser for Bedrock {
+    fn handler(&self) -> Handler {
+        Handler::Bedrock
+    }
+
+    fn applies(&self, ex: &Exchange<'_>) -> bool {
+        is_post(ex) && bedrock_route(ex.path).is_some() && bedrock_model(ex.path).is_some()
+    }
+
+    fn parse(&self, ex: &Exchange<'_>, body: &[u8]) -> ParseResult {
+        match bedrock_route(ex.path) {
+            Some(route) => authoritative(bedrock_facts(route, ex, body)),
+            None => ParseResult::Unparseable(Unparsed::UnknownShape),
+        }
+    }
+
+    fn stream(&self, _ex: &Exchange<'_>) -> Box<dyn StreamUsage> {
+        Box::new(NoStream)
+    }
+
+    fn request_model(&self, ex: &Exchange<'_>) -> Option<String> {
+        bedrock_model(ex.path).filter(|model| !model.is_empty())
+    }
+
+    /// A Converse request bounds its output with `inferenceConfig.maxTokens`, unless it asks for
+    /// what that does not bound or prices differently (a cache point, a guardrail, a latency or
+    /// service tier).
+    fn request_limits(&self, ex: &Exchange<'_>) -> Option<RequestLimits> {
+        if !is_post(ex) || bedrock_route(ex.path) != Some(BedrockRoute::Converse) {
+            return None;
+        }
+        let priced_differently = [
+            &b"cachePoint"[..],
+            b"guardrailConfig",
+            b"performanceConfig",
+            b"serviceTier",
+        ]
+        .iter()
+        .any(|needle| contains(ex.request_body, needle));
+        if priced_differently {
+            return None;
+        }
+        let doc = ex.request_json()?;
+        let max_output_tokens = doc
+            .pointer("/inferenceConfig/maxTokens")
+            .and_then(Value::as_u64)?;
+        let model = bedrock_model(ex.path).filter(|model| !model.is_empty())?;
+        (max_output_tokens > 0).then_some(RequestLimits {
+            model,
+            max_output_tokens,
+        })
+    }
+}
+
+/// watsonx.ai (`/ml/v1/text/*`, the legacy `watsonx_proxy_route`): generation reports
+/// `input_token_count` and `generated_token_count` per result (a stream event carries the counts
+/// so far, as the legacy stream iterator reads them), chat the OpenAI `usage`, embeddings
+/// `input_token_count`; tokenization is free. The model is the body's `model_id`.
+pub(super) struct Watsonx;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatsonxRoute {
+    Generation,
+    GenerationStream,
+    Chat,
+    ChatStream,
+    Embeddings,
+    Tokenization,
+}
+
+fn watsonx_route(path: &str) -> Option<WatsonxRoute> {
+    let path = path.trim_end_matches('/');
+    [
+        ("/text/generation", WatsonxRoute::Generation),
+        ("/text/generation_stream", WatsonxRoute::GenerationStream),
+        ("/text/chat", WatsonxRoute::Chat),
+        ("/text/chat_stream", WatsonxRoute::ChatStream),
+        ("/text/embeddings", WatsonxRoute::Embeddings),
+        ("/text/tokenization", WatsonxRoute::Tokenization),
+    ]
+    .into_iter()
+    .find(|(suffix, _)| path.ends_with(suffix))
+    .map(|(_, route)| route)
+}
+
+fn watsonx_model(ex: &Exchange<'_>) -> Option<String> {
+    ex.request_json()
+        .and_then(|request| owned_text(&request, "model_id"))
+}
+
+fn watsonx_failed(doc: &Value) -> bool {
+    doc.get("errors").is_some_and(|errors| !errors.is_null())
+}
+
+fn generation_usage(results: Option<&Value>) -> Result<Usage, Unparsed> {
+    let results = results
+        .and_then(Value::as_array)
+        .filter(|results| !results.is_empty())
+        .ok_or(Unparsed::UsageAbsent)?;
+    let (mut input, mut output) = (0u64, 0u64);
+    for result in results {
+        let count = |key: &str| {
+            result
+                .get(key)
+                .and_then(Value::as_u64)
+                .ok_or(Unparsed::UsageInvalid)
+        };
+        input = input
+            .checked_add(count("input_token_count")?)
+            .ok_or(Unparsed::UsageInvalid)?;
+        output = output
+            .checked_add(count("generated_token_count")?)
+            .ok_or(Unparsed::UsageInvalid)?;
+    }
+    Ok(upstream_usage(|u| {
+        u.input_uncached = input;
+        u.output_text = output;
+    }))
+}
+
+fn watsonx_chat_usage(raw: Option<&Value>) -> Result<Usage, Unparsed> {
+    let usage: OpenAiChatUsage = wire(raw)?;
+    normalized(usage.normalize(None))
+}
+
+fn watsonx_facts(route: WatsonxRoute, ex: &Exchange<'_>, body: &[u8]) -> Result<Facts, Unparsed> {
+    let doc = parse_json(body)?;
+    if watsonx_failed(&doc) {
+        return Err(Unparsed::UpstreamFailed);
+    }
+    let model = owned_text(&doc, "model_id").or_else(|| watsonx_model(ex));
+    let usage = match route {
+        WatsonxRoute::Generation => generation_usage(doc.get("results"))?,
+        WatsonxRoute::Chat => watsonx_chat_usage(doc.get("usage"))?,
+        WatsonxRoute::Embeddings => {
+            let tokens = doc
+                .get("input_token_count")
+                .and_then(Value::as_u64)
+                .ok_or(Unparsed::UsageAbsent)?;
+            upstream_usage(|u| u.input_uncached = tokens)
+        }
+        WatsonxRoute::Tokenization => {
+            doc.pointer("/result/token_count")
+                .and_then(Value::as_u64)
+                .ok_or(Unparsed::UnknownShape)?;
+            return Ok(Facts::free(model));
+        }
+        WatsonxRoute::GenerationStream | WatsonxRoute::ChatStream => {
+            return Err(Unparsed::UnknownShape);
+        }
+    };
+    Ok(Facts::priced(model, usage))
+}
+
+struct WatsonxStream {
+    route: WatsonxRoute,
+    model: Option<String>,
+    input: Option<u64>,
+    output: Option<u64>,
+    usage: Option<Value>,
+    failed: bool,
+}
+
+impl WatsonxStream {
+    fn counted(&self) -> Result<Usage, Unparsed> {
+        match self.route {
+            WatsonxRoute::GenerationStream => {
+                let (Some(input), Some(output)) = (self.input, self.output) else {
+                    return Err(Unparsed::UsageAbsent);
+                };
+                Ok(upstream_usage(|u| {
+                    u.input_uncached = input;
+                    u.output_text = output;
+                }))
+            }
+            WatsonxRoute::ChatStream => watsonx_chat_usage(self.usage.as_ref()),
+            WatsonxRoute::Generation
+            | WatsonxRoute::Chat
+            | WatsonxRoute::Embeddings
+            | WatsonxRoute::Tokenization => Err(Unparsed::UnknownShape),
+        }
+    }
+}
+
+fn largest(held: Option<u64>, seen: Option<u64>) -> Option<u64> {
+    match (held, seen) {
+        (Some(held), Some(seen)) => Some(held.max(seen)),
+        (held, seen) => held.or(seen),
+    }
+}
+
+impl StreamUsage for WatsonxStream {
+    fn frame(&mut self, data: &[u8]) {
+        let Some(event) = json_stream(data) else {
+            return;
+        };
+        if watsonx_failed(&event) {
+            self.failed = true;
+            return;
+        }
+        if let Some(model) = text(&event, "model_id") {
+            self.model = Some(model.to_owned());
+        }
+        match self.route {
+            WatsonxRoute::GenerationStream => {
+                let results = event.get("results").and_then(Value::as_array);
+                for result in results.into_iter().flatten() {
+                    let count = |key: &str| result.get(key).and_then(Value::as_u64);
+                    self.input = largest(self.input, count("input_token_count"));
+                    self.output = largest(self.output, count("generated_token_count"));
+                }
+            }
+            WatsonxRoute::ChatStream => {
+                if let Some(usage) = event.get("usage").filter(|u| u.is_object()) {
+                    self.usage = Some(usage.clone());
+                }
+            }
+            WatsonxRoute::Generation
+            | WatsonxRoute::Chat
+            | WatsonxRoute::Embeddings
+            | WatsonxRoute::Tokenization => {}
+        }
+    }
+
+    fn finish(self: Box<Self>) -> ParseResult {
+        if self.failed {
+            return ParseResult::Unparseable(Unparsed::UpstreamFailed);
+        }
+        let usage = self.counted();
+        authoritative(usage.map(|usage| Facts::priced(self.model, usage)))
+    }
+
+    fn partial(&self) -> Option<Usage> {
+        self.counted().ok()
+    }
+}
+
+impl UsageParser for Watsonx {
+    fn handler(&self) -> Handler {
+        Handler::Watsonx
+    }
+
+    fn applies(&self, ex: &Exchange<'_>) -> bool {
+        is_post(ex) && watsonx_route(ex.path).is_some()
+    }
+
+    fn parse(&self, ex: &Exchange<'_>, body: &[u8]) -> ParseResult {
+        match watsonx_route(ex.path) {
+            Some(route) => authoritative(watsonx_facts(route, ex, body)),
+            None => ParseResult::Unparseable(Unparsed::UnknownShape),
+        }
+    }
+
+    fn stream(&self, ex: &Exchange<'_>) -> Box<dyn StreamUsage> {
+        match watsonx_route(ex.path) {
+            Some(route @ (WatsonxRoute::GenerationStream | WatsonxRoute::ChatStream)) => {
+                Box::new(WatsonxStream {
+                    route,
+                    model: watsonx_model(ex),
+                    input: None,
+                    output: None,
+                    usage: None,
+                    failed: false,
+                })
+            }
+            _ => Box::new(NoStream),
+        }
+    }
+
+    fn request_model(&self, ex: &Exchange<'_>) -> Option<String> {
+        watsonx_model(ex).filter(|model| !model.is_empty())
+    }
 }

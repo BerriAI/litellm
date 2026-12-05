@@ -111,6 +111,9 @@ pub(super) struct Rater {
     /// The instant the admission priced the call at, which the cost adjustment is resolved at.
     priced_at: jiff::Timestamp,
     provider: &'static str,
+    /// The model a response that names none, or one the catalog does not price, is priced under:
+    /// the upstream model of a cloud provider route's deployment, which the admission found priced.
+    fallback: Option<String>,
     bound: Money,
     max: Option<Decimal>,
 }
@@ -123,6 +126,7 @@ impl Rater {
         spec: &UsageSpec,
         bound: Decimal,
         max: Option<Decimal>,
+        fallback: Option<&str>,
     ) -> Rater {
         let provider = match spec {
             UsageSpec::Provider(handler) => handler.catalog_provider(),
@@ -134,6 +138,7 @@ impl Rater {
             at: op.event_at,
             priced_at: op.pricing_instant(),
             provider,
+            fallback: fallback.map(str::to_owned),
             bound: Money::new(bound),
             max,
         }
@@ -189,23 +194,30 @@ impl Rater {
         let unpriced = |reason: &str, model: Option<&str>| {
             self.declared(json!({ "usage_parse": "unpriced", "reason": reason, "model": model }))
         };
-        let Some(model) = model else {
-            return unpriced("model_unknown", None);
-        };
         let snapshot = self.snapshot.load();
         let current = snapshot
             .global
             .active_catalog
             .as_ref()
             .is_some_and(|meta| meta.id == self.version.catalog);
-        let entry = current
-            .then(|| {
-                let markup = snapshot.adjustment_for(self.provider, None, self.priced_at);
-                snapshot.entry_for(None, self.provider, &model, markup)
-            })
-            .flatten();
-        let Some(entry) = entry else {
-            return unpriced("model_not_in_catalog", Some(&model));
+        let priced = |model: &str| {
+            current
+                .then(|| {
+                    let markup = snapshot.adjustment_for(self.provider, None, self.priced_at);
+                    snapshot.entry_for(None, self.provider, model, markup)
+                })
+                .flatten()
+                .map(|entry| (model.to_owned(), entry))
+        };
+        let found = model
+            .as_deref()
+            .and_then(priced)
+            .or_else(|| self.fallback.as_deref().and_then(priced));
+        let Some((model, entry)) = found else {
+            return match model {
+                None => unpriced("model_unknown", None),
+                Some(model) => unpriced("model_not_in_catalog", Some(&model)),
+            };
         };
         let ctx = PricingContext {
             at: self.at,
