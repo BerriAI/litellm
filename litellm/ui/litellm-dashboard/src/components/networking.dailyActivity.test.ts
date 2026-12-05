@@ -68,7 +68,7 @@ describe("dailyActivityAggregatedCall", () => {
     expect(url.searchParams.get("start_date")).toBe("2025-01-05");
     expect(url.searchParams.get("end_date")).toBe("2025-01-31");
     expect(url.searchParams.has("timezone")).toBe(true);
-    expect(url.searchParams.has("page")).toBe(false);
+    expect(url.searchParams.get("page")).toBe("1");
     expect(url.searchParams.has("page_size")).toBe(false);
   });
 
@@ -113,6 +113,16 @@ describe("dailyActivityAggregatedCall", () => {
     await dailyActivityAggregatedCall("user", req({ apiKey: "" }));
 
     expect(requestedUrl(mockFetch).searchParams.get("api_key")).toBe("");
+  });
+
+  it("fetches a single unpaginated aggregate for key detail", async () => {
+    const mockFetch = captureFetch();
+    await dailyActivityAggregatedCall("team", req({ apiKey: "key-detail", apiKeyLimit: 1 }));
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const url = requestedUrl(mockFetch);
+    expect(url.searchParams.get("api_key")).toBe("key-detail");
+    expect(url.searchParams.has("page")).toBe(false);
   });
 
   it("omits api_key entirely when none is given", async () => {

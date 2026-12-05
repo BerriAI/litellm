@@ -297,6 +297,7 @@ class _FakeRepository:
         *,
         include_entity_breakdown: bool = False,
         api_key_limit: int = constants.USAGE_TOP_API_KEYS_DEFAULT,
+        page_dates: tuple[str, str] | tuple[()] | None = None,
     ) -> AggregatedRows:
         rows: Final = self._matching_rows(scope)
         key_spend: Final = tuple(
@@ -307,7 +308,15 @@ class _FakeRepository:
         )
         distinct_keys: Final = len(key_spend)
         top_keys: Final = tuple(key for key, _ in key_spend[:api_key_limit])
-        dates: Final = tuple(sorted({row.date for row in rows}))
+        dates: Final = tuple(
+            sorted(
+                {
+                    row.date
+                    for row in rows
+                    if page_dates is None or (page_dates and page_dates[0] <= row.date <= page_dates[1])
+                }
+            )
+        )
         grouping_rows: Final = (
             _grouping_row(rows, date=None, api_key=None, group_level=127, distinct_api_keys=distinct_keys),
         ) + tuple(
@@ -668,6 +677,26 @@ def test_aggregated_routes_return_scoped_results(
     assert body["metadata"]["total_spend"] == pytest.approx(14.5), response.text
     assert body["metadata"]["total_api_keys"] == 5, response.text
     assert len(body["results"]) == 2, response.text
+
+
+@pytest.mark.parametrize(("prefix", "query_name", "entity_id"), _ENTITY_CASES)
+def test_aggregate_page_keeps_range_totals_and_returns_only_the_newest_day(
+    daily_activity_client: tuple[TestClient, _FakeRepository],
+    prefix: str,
+    query_name: str,
+    entity_id: str,
+) -> None:
+    client, _ = daily_activity_client
+    response: Final = client.get(
+        f"{prefix}/daily/activity/aggregated",
+        params={**_entity_params(query_name, entity_id), "page": 1, "page_size": 1, "api_key_limit": 1},
+    )
+    assert response.status_code == 200, response.text
+    body: Final = response.json()
+    assert [day["date"] for day in body["results"]] == ["2025-01-02"], response.text
+    assert body["results"][0]["breakdown"]["api_keys"] == {}, response.text
+    assert (body["metadata"]["page"], body["metadata"]["total_pages"], body["metadata"]["has_more"]) == (1, 2, True)
+    assert (body["metadata"]["total_spend"], body["metadata"]["total_api_keys"]) == (14.5, 5)
 
 
 @pytest.mark.parametrize("model", (None, "popular"))

@@ -631,6 +631,38 @@ async def test_aggregated_response_matches_base_golden(
 
 
 @pytest.mark.asyncio
+async def test_aggregated_pages_merge_to_the_full_range_including_entity_key_counts() -> None:
+    async with _daily_activity_database(include_team_exclusion_activity=True) as database:
+        repository: Final = _repository(database)
+        scope: Final = replace(
+            _scope(DailyActivityTable.TEAM, "team_id", "team-1"), entity_ids=None, end_date="2026-06-04"
+        )
+        whole: Final = await get_daily_activity_aggregated(
+            repository, scope, include_entity_breakdown=True, api_key_limit=1
+        )
+        newest: Final = await get_daily_activity_aggregated(
+            repository, scope, include_entity_breakdown=True, api_key_limit=1, page=1, page_size=2
+        )
+        oldest: Final = await get_daily_activity_aggregated(
+            repository, scope, include_entity_breakdown=True, api_key_limit=1, page=2, page_size=2
+        )
+        assert [day.date.isoformat() for day in newest.results] == ["2026-06-04"]
+        assert [day.date.isoformat() for day in oldest.results] == ["2026-06-01"]
+        assert (newest.metadata.page, newest.metadata.total_pages, newest.metadata.has_more) == (1, 2, True)
+        assert (oldest.metadata.page, oldest.metadata.total_pages, oldest.metadata.has_more) == (2, 2, False)
+        assert newest.results + oldest.results == whole.results
+        for page in (newest, oldest):
+            assert page.metadata.model_dump(exclude={"page", "total_pages", "has_more", "entity_total_api_keys"}) == (
+                whole.metadata.model_dump(exclude={"page", "total_pages", "has_more", "entity_total_api_keys"})
+            )
+        counts: Final = {
+            **(newest.metadata.entity_total_api_keys or {}),
+            **(oldest.metadata.entity_total_api_keys or {}),
+        }
+        assert counts == whole.metadata.entity_total_api_keys
+
+
+@pytest.mark.asyncio
 async def test_team_entity_rollups_merge_null_and_empty_entity_ids() -> None:
     async with _daily_activity_database(include_team_unassigned_activity=True) as database:
         scope: Final = DailyActivityScope(

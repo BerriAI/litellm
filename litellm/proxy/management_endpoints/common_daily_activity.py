@@ -32,6 +32,7 @@ from litellm.repositories.daily_activity_buckets import (
     raw_api_key_filter,
 )
 from litellm.repositories.daily_activity_repository import DailyActivityRepository
+from litellm.repositories.daily_activity_sql import adjust_dates_for_timezone
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     BreakdownMetrics,
     DailySpendData,
@@ -949,12 +950,19 @@ async def unless_database_fails(lookup: Awaitable[_T], fallback: _T, left_out: s
 async def _key_metadata_unless_database_fails(
     repository: DailyActivityRepository,
     rows: Sequence[GroupingSetsRow] | Sequence[EntityRollupRow] | Sequence[DailySpendRecord],
+    *,
+    whole_range_dates: AbstractSet[str | None] | None = None,
 ) -> Mapping[str, KeyMetadataRow] | None:
     api_keys: Final = frozenset(row.api_key for row in rows if row.api_key and row.api_key != PTU_SENTINEL_API_KEY)
     if not api_keys:
         return MappingProxyType({})
     return await unless_database_fails(
-        repository.key_metadata(api_keys, spend_logs_window(frozenset(row.date for row in rows))),
+        repository.key_metadata(
+            api_keys,
+            spend_logs_window(
+                whole_range_dates if whole_range_dates is not None else frozenset(row.date for row in rows)
+            ),
+        ),
         None,
         "its key metadata",
     )
@@ -964,12 +972,15 @@ async def _aggregate_grouping_sets_records(
     *,
     repository: DailyActivityRepository,
     records: Sequence[GroupingSetsRow],
+    whole_range_dates: AbstractSet[str | None] | None = None,
 ) -> _AggregatedSpendData:
     """Async wrapper: fetch api_key_metadata, then dispatch on a worker thread."""
     return await asyncio.to_thread(
         _aggregate_grouping_sets_records_sync,
         records=records,
-        api_key_metadata=await _key_metadata_unless_database_fails(repository, records),
+        api_key_metadata=await _key_metadata_unless_database_fails(
+            repository, records, whole_range_dates=whole_range_dates
+        ),
     )
 
 
@@ -1210,6 +1221,25 @@ def _with_customer_teams(
     )
 
 
+def _aggregate_page_dates(
+    scope: DailyActivityScope, page: int | None, page_size: int
+) -> tuple[tuple[str, str] | tuple[()] | None, int]:
+    if page is None:
+        return None, 1
+    start, end = adjust_dates_for_timezone(
+        scope.start_date, scope.end_date, scope.timezone_offset_minutes, scope.include_current_utc_day
+    )
+    start_date, end_date = date.fromisoformat(start), date.fromisoformat(end)
+    total_pages: Final = -(-((end_date - start_date).days + 1) // page_size)
+    if page > total_pages:
+        return (), total_pages
+    if total_pages == 1:
+        return None, total_pages
+    page_end: Final = end_date - timedelta(days=(page - 1) * page_size)
+    page_start: Final = page_end - timedelta(days=min(page_size - 1, (page_end - start_date).days))
+    return (page_start.isoformat(), page_end.isoformat()), total_pages
+
+
 async def get_daily_activity_aggregated(
     repository: DailyActivityRepository,
     scope: DailyActivityScope,
@@ -1218,20 +1248,37 @@ async def get_daily_activity_aggregated(
     include_entity_breakdown: bool = False,
     include_guardrail_breakdown: bool = False,
     api_key_limit: int = constants.USAGE_TOP_API_KEYS_DEFAULT,
+    page: int | None = None,
+    page_size: int = constants.USAGE_AGGREGATE_PAGE_DAYS,
 ) -> SpendAnalyticsPaginatedResponse:
     try:
+        page_dates, total_pages = _aggregate_page_dates(scope, page, page_size)
+        page_scope: Final = (
+            scope
+            if not page_dates
+            else replace(scope, start_date=page_dates[0], end_date=page_dates[1], include_current_utc_day=False)
+        )
         aggregated_rows, guardrail_rows = await asyncio.gather(
             repository.aggregated(
-                scope, include_entity_breakdown=include_entity_breakdown, api_key_limit=api_key_limit
+                scope,
+                include_entity_breakdown=include_entity_breakdown,
+                api_key_limit=api_key_limit,
+                page_dates=page_dates,
             ),
-            _guardrail_spend_or_empty(repository, scope)
-            if include_guardrail_breakdown and not scope.model
+            _guardrail_spend_or_empty(repository, page_scope)
+            if page_dates != () and include_guardrail_breakdown and not scope.model
             else asyncio.sleep(0, result=()),
         )
         records: Final = aggregated_rows.grouping_rows
+        whole_range_dates: Final = (
+            next((frozenset((row.first_date, row.last_date)) for row in records if row.first_date is not None), None)
+            if page_dates is not None
+            else None
+        )
         aggregated: Final = await _aggregate_grouping_sets_records(
             repository=repository,
             records=records,
+            whole_range_dates=whole_range_dates,
         )
         entity_total_api_keys: Final[dict[str, int] | None] = (
             {
@@ -1244,7 +1291,9 @@ async def get_daily_activity_aggregated(
         )
         if aggregated_rows.entity_rows:
             entity_records: Final = aggregated_rows.entity_rows
-            entity_key_metadata: Final = await _key_metadata_unless_database_fails(repository, entity_records)
+            entity_key_metadata: Final = await _key_metadata_unless_database_fails(
+                repository, entity_records, whole_range_dates=whole_range_dates
+            )
             user_entity_metadata: Final[Mapping[str, Mapping[str, object]]] = (
                 await _user_entity_metadata(repository, entity_records)
                 if scope.table is DailyActivityTable.USER
@@ -1265,9 +1314,11 @@ async def get_daily_activity_aggregated(
         results: Final = (
             _with_customer_teams(
                 base_results,
-                await unless_database_fails(repository.customer_team_spend(scope), (), "its customer team breakdown"),
+                await unless_database_fails(
+                    repository.customer_team_spend(page_scope), (), "its customer team breakdown"
+                ),
             )
-            if scope.table is DailyActivityTable.CUSTOMER
+            if page_dates != () and scope.table is DailyActivityTable.CUSTOMER
             else base_results
         )
         return SpendAnalyticsPaginatedResponse(
@@ -1295,9 +1346,9 @@ async def get_daily_activity_aggregated(
                 total_customer_margin_spend=aggregated["totals"].customer_margin_spend,
                 total_response_time_ms=aggregated["totals"].total_response_time_ms,
                 total_timed_requests=aggregated["totals"].timed_requests,
-                page=1,
-                total_pages=1,
-                has_more=False,
+                page=page if page is not None else 1,
+                total_pages=total_pages,
+                has_more=page is not None and page < total_pages,
                 api_key_limit=api_key_limit,
                 total_api_keys=aggregated_rows.distinct_api_keys,
                 entity_total_api_keys=entity_total_api_keys,
