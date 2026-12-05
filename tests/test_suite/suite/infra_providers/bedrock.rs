@@ -53,6 +53,7 @@ use url::Url;
 
 mod agentcore;
 mod decider;
+mod listing;
 mod nova_sonic;
 mod p5_aws_services;
 mod p5_s4a;
@@ -681,6 +682,7 @@ fn double_encode(path: &str) -> String {
 fn expected_signature(
     method: &str,
     path: &str,
+    query: &str,
     headers: &BTreeMap<String, String>,
     body: &[u8],
     secret: &str,
@@ -694,7 +696,7 @@ fn expected_signature(
         .map(|name| format!("{name}:{}\n", headers[name].trim()))
         .collect();
     let canonical = format!(
-        "{method}\n{}\n\n{canonical_headers}\n{}\n{}",
+        "{method}\n{}\n{query}\n{canonical_headers}\n{}\n{}",
         double_encode(path),
         authorization.signed.join(";"),
         hex::encode(Sha256::digest(body))
@@ -716,6 +718,7 @@ fn expected_for(recorded: &Recorded, authorization: &Authorization) -> String {
     expected_signature(
         "POST",
         &recorded.path,
+        "",
         &recorded.headers,
         &recorded.body,
         SECRET_KEY,
@@ -737,7 +740,7 @@ fn sigv4_reference_verifier_matches_the_aws_vector() {
         ("x-amz-date".to_owned(), "20150830T123600Z".to_owned()),
     ]);
     assert_eq!(
-        expected_signature("GET", "/", &headers, b"", SECRET_KEY, &authorization),
+        expected_signature("GET", "/", "", &headers, b"", SECRET_KEY, &authorization),
         authorization.signature
     );
 }
