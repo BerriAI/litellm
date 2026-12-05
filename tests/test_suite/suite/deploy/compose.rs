@@ -232,11 +232,18 @@ fn secret_files_are_generated_by_the_operator_and_never_checked_in() {
         let file = at(secret, "file")
             .as_str()
             .unwrap_or_else(|| panic!("{name} is not a file"));
-        assert_eq!(
-            file,
-            format!("${{LITELLM_SECRETS_DIR:-./secrets}}/{name}"),
-            "{name}"
-        );
+        assert_eq!(file, format!("./secrets/{name}"), "{name}");
+    }
+    // The secret files sit at a fixed path next to the compose file: no environment variable
+    // chooses where a secret comes from.
+    for line in read_text(COMPOSE).lines() {
+        if line.contains("secrets/") || line.contains("secret://") || line.contains("_FILE:") {
+            assert!(
+                !line.contains("${"),
+                "a secret path is interpolated: `{}`",
+                line.trim()
+            );
+        }
     }
     assert!(
         read_text(".gitignore")
@@ -319,18 +326,23 @@ fn bootstrap_config_in_compose_passes_check_config() {
     check_config_passes("deploy_compose_bootstrap", bootstrap);
 }
 
+/// A copy of `deploy/compose` in a dist directory, with its `secrets/` written by the test, so the
+/// fixed `./secrets` path of the compose file resolves without touching the repository.
 struct ComposeProject {
+    dir: PathBuf,
     env_file: PathBuf,
 }
 
 impl ComposeProject {
     fn docker(&self, args: &[&str]) -> std::process::Output {
         Command::new("docker")
-            .args(["compose", "--project-directory", "deploy/compose"])
+            .args(["compose", "-f"])
+            .arg(self.dir.join("compose.yaml"))
+            .arg("--project-directory")
+            .arg(&self.dir)
             .args(["-p", "litellm_rust_test", "--env-file"])
             .arg(&self.env_file)
             .args(args)
-            .current_dir(super::repo_path("."))
             .stdin(Stdio::null())
             .output()
             .unwrap()
@@ -375,6 +387,13 @@ fn real_compose_up_serves_ready() {
     };
     let dir = std::fs::canonicalize(litellm_test_suite::dist_dir("deploy_compose_live").unwrap())
         .unwrap();
+    for name in ["compose.yaml", "otel-collector.yaml"] {
+        std::fs::copy(
+            super::repo_path(&format!("deploy/compose/{name}")),
+            dir.join(name),
+        )
+        .unwrap();
+    }
     let secrets_dir = dir.join("secrets");
     std::fs::create_dir(&secrets_dir).unwrap();
     let password = hex::encode([5u8; 16]);
@@ -397,14 +416,10 @@ fn real_compose_up_serves_ready() {
     let env_file = dir.join("compose.env");
     std::fs::write(
         &env_file,
-        format!(
-            "LITELLM_IMAGE={}\nLITELLM_SECRETS_DIR={}\n",
-            vars["LITELLM_TEST_SERVER_IMAGE"],
-            secrets_dir.display(),
-        ),
+        format!("LITELLM_IMAGE={}\n", vars["LITELLM_TEST_SERVER_IMAGE"]),
     )
     .unwrap();
-    let project = ComposeProject { env_file };
+    let project = ComposeProject { dir, env_file };
     let rendered = project.docker(&["config"]);
     assert!(rendered.status.success(), "compose config failed");
     let rendered = String::from_utf8_lossy(&rendered.stdout);

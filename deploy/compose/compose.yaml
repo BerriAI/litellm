@@ -128,15 +128,15 @@ configs:
 # each one read-only at /run/secrets/<name>, and the bootstrap reads it as secret://file/run/secrets/<name>.
 secrets:
   litellm_pg_url:
-    file: ${LITELLM_SECRETS_DIR:-./secrets}/litellm_pg_url
+    file: ./secrets/litellm_pg_url
   litellm_kek_k1:
-    file: ${LITELLM_SECRETS_DIR:-./secrets}/litellm_kek_k1
+    file: ./secrets/litellm_kek_k1
   litellm_master_key:
-    file: ${LITELLM_SECRETS_DIR:-./secrets}/litellm_master_key
+    file: ./secrets/litellm_master_key
   litellm_drain_token:
-    file: ${LITELLM_SECRETS_DIR:-./secrets}/litellm_drain_token
+    file: ./secrets/litellm_drain_token
   postgres_password:
-    file: ${LITELLM_SECRETS_DIR:-./secrets}/postgres_password
+    file: ./secrets/postgres_password
 
 volumes:
   pgdata:

@@ -3,20 +3,15 @@
 //! path or the content.
 
 use std::io::ErrorKind;
-use std::path::Path;
 
 use litellm_ports::secrets::SecretError;
 use litellm_util::secret::SecretValue;
 
-/// Reads the file at the absolute `path` and removes one trailing line break (`\n` or
-/// `\r\n`). A relative path, an empty value or non-UTF-8 content is `Malformed`, a missing
-/// file `NotFound`, a permission error `Denied`, any other I/O error `Transport`.
+/// Reads the file at `path` and removes one trailing line break (`\n` or `\r\n`). `path` is the
+/// path of a `SecretRef::File`, which only `SecretRef::from_str` builds and which is always
+/// absolute without `.` or `..` segments. An empty value or non-UTF-8 content is `Malformed`, a
+/// missing file `NotFound`, a permission error `Denied`, any other I/O error `Transport`.
 pub fn read(path: &str) -> Result<SecretValue, SecretError> {
-    if !Path::new(path).is_absolute() {
-        return Err(SecretError::Malformed(
-            "secret file path is not absolute".to_owned(),
-        ));
-    }
     let bytes = std::fs::read(path).map_err(|error| match error.kind() {
         ErrorKind::NotFound => SecretError::NotFound,
         ErrorKind::PermissionDenied => SecretError::Denied,

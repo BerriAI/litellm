@@ -16,7 +16,7 @@ printf 'postgres://litellm:%s@postgres:5432/litellm\n' "$(cat secrets/postgres_p
 chmod 444 secrets/*
 ```
 
-`docker compose` refuses to start while a secret file is missing, and the gateway exits at startup when one is empty. To keep the files somewhere else, set `LITELLM_SECRETS_DIR` to that directory. `LITELLM_IMAGE` must be a digest-pinned `litellm-server` image; set it in the shell that runs `docker compose`:
+`docker compose` refuses to start while a secret file is missing, and the gateway exits at startup when one is empty. `LITELLM_IMAGE` must be a digest-pinned `litellm-server` image; set it in the shell that runs `docker compose`:
 
 ```sh
 export LITELLM_IMAGE=registry.example.com/litellm-server@sha256:<digest>
