@@ -290,8 +290,12 @@ async def reserve_budget_for_request(
     model: Final = get_model_from_request(request_body, route, llm_router=llm_router, path_params=path_params)
     if model is None:
         return None
-    if isinstance(model, str) and await _forwards_subscription_oauth(
-        request, model, route, llm_router, valid_token, _WINDOW_OBJECT.validate_python(request_body)
+    if (
+        not litellm.price_subscriptions_at_api_rates
+        and isinstance(model, str)
+        and await _forwards_subscription_oauth(
+            request, model, route, llm_router, valid_token, _WINDOW_OBJECT.validate_python(request_body)
+        )
     ):
         return None
 
