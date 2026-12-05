@@ -241,9 +241,7 @@ class _LoggedCallTypes(CustomLogger):
         start_time: datetime.datetime,
         end_time: datetime.datetime,
     ) -> None:
-        self.seen_by_caller["acompletion"].put(
-            self._logged(kwargs, response_obj, "async_complete_streaming_response")
-        )
+        self.seen_by_caller["acompletion"].put(self._logged(kwargs, response_obj, "async_complete_streaming_response"))
 
 
 _GET_WEATHER_TOOL: Final = {
@@ -297,7 +295,10 @@ def _searched_responses_body(model: str) -> Mapping[str, object]:
 
 def _responses_sse(response_body: Mapping[str, object]) -> str:
     events: Final = (
-        {"type": "response.created", "response": {**response_body, "status": "in_progress", "output": [], "usage": None}},
+        {
+            "type": "response.created",
+            "response": {**response_body, "status": "in_progress", "output": [], "usage": None},
+        },
         {
             "type": "response.output_text.delta",
             "item_id": "msg_logged_call_type",
@@ -997,7 +998,9 @@ async def test_bridged_structured_output_call_is_logged_with_the_json_document_t
         router.post(url__startswith="https://api.openai.com/v1/responses").mock(
             return_value=httpx.Response(200, json=response_body)
         )
-        served: Final = await litellm.acompletion(**request) if caller == "acompletion" else litellm.completion(**request)
+        served: Final = (
+            await litellm.acompletion(**request) if caller == "acompletion" else litellm.completion(**request)
+        )
         logged: Final = await asyncio.to_thread(recorder.seen_by_caller[caller].get, timeout=10)
 
     assert isinstance(served, ModelResponse)
@@ -1035,7 +1038,9 @@ async def _logged_text_completion(
     return served, logged, response_body
 
 
-@pytest.mark.parametrize(("caller", "call_type"), [("completion", "text_completion"), ("acompletion", "atext_completion")])
+@pytest.mark.parametrize(
+    ("caller", "call_type"), [("completion", "text_completion"), ("acompletion", "atext_completion")]
+)
 @pytest.mark.asyncio
 async def test_bridged_text_completion_is_logged_and_priced_under_the_callers_call_type(
     monkeypatch: pytest.MonkeyPatch, caller: str, call_type: str
@@ -1065,7 +1070,9 @@ async def test_bridged_text_completion_is_logged_as_the_text_completion_it_serve
 def _served_message_start_id(events: Sequence[bytes]) -> object:
     lines: Final = b"".join(events).decode().splitlines()
     starts: Final = tuple(
-        json.loads(line.removeprefix("data:")) for line in lines if line.startswith("data:") and '"message_start"' in line
+        json.loads(line.removeprefix("data:"))
+        for line in lines
+        if line.startswith("data:") and '"message_start"' in line
     )
     assert len(starts) == 1
     return starts[0]["message"]["id"]
@@ -2996,11 +3003,17 @@ def test_streamed_tool_call_arguments_match_upstream_whichever_event_carries_the
         itertools.chain.from_iterable(chunk.choices[0].delta.tool_calls or [] for chunk in chunks)
     )
 
+    custom_stream: Final = any(event.get("item", {}).get("type") == "custom_tool_call" for event in events)
     assembled: Final = {
-        index: "".join(tc.function.arguments or "" for tc in tool_call_deltas if tc.index == index)
+        index: "".join(
+            (tc.custom.input if custom_stream else tc.function.arguments) or ""
+            for tc in tool_call_deltas
+            if tc.index == index
+        )
         for index in {tc.index for tc in tool_call_deltas}
     }
     assert assembled == expected_arguments
+    assert {tc.type for tc in tool_call_deltas} == {"custom" if custom_stream else "function"}
 
 
 def test_text_plus_tool_calls_sequence():
@@ -4741,9 +4754,13 @@ async def test_streamed_reasoning_signature_reaches_messages_clients_and_never_c
         )
         sse: Final = b"".join([chunk async for chunk in messages_stream]).decode()
 
-    assert [getattr(delta, "thinking_blocks", None) for delta in chat_deltas if getattr(delta, "thinking_blocks", None)] == []
+    assert [
+        getattr(delta, "thinking_blocks", None) for delta in chat_deltas if getattr(delta, "thinking_blocks", None)
+    ] == []
     assert "".join(delta.content or "" for delta in chat_deltas) == "pong"
-    messages_events: Final = [json.loads(line[len("data: ") :]) for line in sse.splitlines() if line.startswith("data: ")]
+    messages_events: Final = [
+        json.loads(line[len("data: ") :]) for line in sse.splitlines() if line.startswith("data: ")
+    ]
     started: Final = [event["content_block"] for event in messages_events if event.get("type") == "content_block_start"]
     assert [block["type"] for block in started] == ["redacted_thinking", "text"]
     assert started[0]["data"] == encrypted_reasoning_signature("gAAAA_consumer")
@@ -5142,8 +5159,8 @@ async def test_acompletion_bridge_normalizes_stream_options_on_the_wire(stream_o
 def test_chunk_parser_custom_tool_call_stream_sequence():
     """Cursor agent mode drives grammar/freeform ``custom_tool_call`` items (e.g. its
     ApplyPatch tool). The stream converter must surface them as chat-completions
-    tool_call deltas: the added event opens the call (id from ``call_id``, name, empty
-    arguments), each ``custom_tool_call_input.delta`` streams arguments, the done event
+    custom tool_call deltas: the added event opens the call (id from ``call_id``, name,
+    empty input), each ``custom_tool_call_input.delta`` streams ``custom.input``, the done event
     must NOT finish the stream, and ``response.completed`` must report
     finish_reason="tool_calls". Before the fix every one of these events fell through
     to an empty-content chunk and the completed event said "stop", so Cursor never saw
@@ -5169,10 +5186,12 @@ def test_chunk_parser_custom_tool_call_stream_sequence():
     )
     tool_call = added.choices[0].delta.tool_calls[0]
     assert tool_call.id == "call_patch1"
-    assert tool_call.type == "function"
-    assert tool_call.function.name == "ApplyPatch"
-    assert tool_call.function.arguments == ""
-    assert tool_call.index == 0
+    assert tool_call.model_dump() == {
+        "id": "call_patch1",
+        "type": "custom",
+        "custom": {"name": "ApplyPatch", "input": ""},
+        "index": 0,
+    }
     assert added.choices[0].finish_reason is None
 
     delta = iterator.chunk_parser(
@@ -5183,8 +5202,12 @@ def test_chunk_parser_custom_tool_call_stream_sequence():
         }
     )
     delta_tool_call = delta.choices[0].delta.tool_calls[0]
-    assert delta_tool_call.function.arguments == "*** Begin Patch"
-    assert delta_tool_call.index == 0
+    assert delta_tool_call.model_dump() == {
+        "id": None,
+        "type": "custom",
+        "custom": {"name": None, "input": "*** Begin Patch"},
+        "index": 0,
+    }
     assert delta.choices[0].finish_reason is None
 
     done = iterator.chunk_parser(
@@ -5283,7 +5306,7 @@ def test_chunk_parser_remaps_tool_call_indices_sequentially():
 
 def test_convert_response_output_custom_tool_call_to_tool_calls_choice():
     """Non-streaming twin of the custom_tool_call fix: a typed ResponseCustomToolCall
-    output item must become a chat tool_call (arguments = the raw custom input string,
+    output item must become a chat custom tool_call (custom.input = the raw input string,
     id = call_id) in a finish_reason="tool_calls" choice instead of being silently
     dropped, which left Cursor agent mode with an empty assistant message."""
     from openai.types.responses import ResponseCustomToolCall
@@ -5306,9 +5329,11 @@ def test_convert_response_output_custom_tool_call_to_tool_calls_choice():
     choice = choices[0]
     assert choice.finish_reason == "tool_calls"
     tool_call = choice.message.tool_calls[0]
-    assert tool_call.id == "call_custom9"
-    assert tool_call.function.name == "ApplyPatch"
-    assert tool_call.function.arguments == "*** Begin Patch\n*** End Patch"
+    assert tool_call.model_dump() == {
+        "id": "call_custom9",
+        "type": "custom",
+        "custom": {"name": "ApplyPatch", "input": "*** Begin Patch\n*** End Patch"},
+    }
 
 
 def test_convert_response_output_accumulates_raw_tool_calls_into_one_choice():
@@ -5352,9 +5377,11 @@ def test_convert_response_output_accumulates_raw_tool_calls_into_one_choice():
     assert tool_calls[0].id == "call_read42"
     assert tool_calls[0].function.name == "read_file"
     assert tool_calls[0].function.arguments == '{"path": "a.py"}'
-    assert tool_calls[1].id == "call_patch42"
-    assert tool_calls[1].function.name == "ApplyPatch"
-    assert tool_calls[1].function.arguments == "*** Begin Patch"
+    assert tool_calls[1].model_dump() == {
+        "id": "call_patch42",
+        "type": "custom",
+        "custom": {"name": "ApplyPatch", "input": "*** Begin Patch"},
+    }
 
 
 def test_convert_response_output_generic_pydantic_message_item():
@@ -7503,10 +7530,18 @@ def test_transform_request_leaves_cache_control_off_the_wire_for_bedrock_mantle(
 @pytest.mark.parametrize("location", ["optional", "extra_body", "litellm", "litellm_extra_body"])
 def test_auto_truncation_keeps_system_prompt_in_instructions(location: str) -> None:
     truncation: Final = {"truncation": "auto"}
-    optional: Final = truncation if location == "optional" else {"extra_body": truncation} if location == "extra_body" else {}
+    optional: Final = (
+        truncation if location == "optional" else {"extra_body": truncation} if location == "extra_body" else {}
+    )
     params: Final = {
         "custom_llm_provider": "openai",
-        **(truncation if location == "litellm" else {"extra_body": truncation} if location == "litellm_extra_body" else {}),
+        **(
+            truncation
+            if location == "litellm"
+            else {"extra_body": truncation}
+            if location == "litellm_extra_body"
+            else {}
+        ),
     }
     request: Final = _bridged_transform_request(
         "gpt-6.2-sol",
@@ -8459,9 +8494,7 @@ def test_transform_request_forwards_vertex_credentials_only_for_vertex_muse_mode
         litellm_logging_obj=Mock(),
     )
 
-    assert {key: request.get(key) for key in credentials} == (
-        credentials if forwards else dict.fromkeys(credentials)
-    )
+    assert {key: request.get(key) for key in credentials} == (credentials if forwards else dict.fromkeys(credentials))
 
 
 _USER_HI: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
@@ -8514,7 +8547,6 @@ async def test_truncation_auto_sends_a_system_prompt_too_long_for_instructions_a
     sent: Final = json.loads(call_sent.request.content)
     expected: Final = (None, [_system_input_item(prompt), _USER_HI]) if moves_to_input else (prompt, [_USER_HI])
     assert (sent.get("instructions"), sent["input"]) == expected
-
 
 
 def _tool_call(call_id: object, kind: Literal["function", "custom"]) -> dict[str, object]:
