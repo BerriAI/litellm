@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import chain, groupby, takewhile
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Optional, Protocol, TypeAlias, TypedDict, TypeVar, Union, cast
+from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, TypedDict, TypeVar, Union, cast
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, Required
@@ -13,10 +13,12 @@ from typing_extensions import TypedDict as ExtraItemsTypedDict
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import VLLM_CHOICE_FIELDS
+from litellm.constants import VLLM_CHOICE_FIELDS, VLLM_STREAM_PROMPT_FIELDS
+from litellm.cost.shared.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
 from litellm.litellm_core_utils.core_helpers import (
     PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
     UPSTREAM_USAGE_COST,
+    as_str_mapping,
     chunk_usage,
     finite_cost,
     provider_reported_usage_cost,
@@ -29,8 +31,8 @@ from litellm.litellm_core_utils.hidden_params import (
     set_hidden_param,
     set_hidden_params,
 )
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import partition_annotations
+from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,  # pyright: ignore[reportUnknownVariableType]  # response param accepts an untyped dict
 )
@@ -72,8 +74,6 @@ from litellm.types.utils import (
 from litellm.utils import get_base_model_from_metadata, print_verbose, token_counter
 
 if TYPE_CHECKING:
-    from openai.types.completion_usage import CompletionUsage
-
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.types.litellm_core_utils.streaming_chunk_builder_utils import (
         UsagePerChunk,
@@ -81,6 +81,127 @@ if TYPE_CHECKING:
     from litellm.types.llms.openai import (
         ChatCompletionRedactedThinkingBlock,
         ChatCompletionThinkingBlock,
+    )
+
+
+_NON_TOKEN_MODEL_COST_FIELDS: Final = (
+    "cost_per_second",
+    "input_cost_per_second",
+    "output_cost_per_second",
+    "input_cost_per_character",
+    "output_cost_per_character",
+)
+
+
+def _is_positive_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def _model_info_bills_without_tokens(model_info: object) -> bool:
+    fields: Final = as_str_mapping(model_info)
+    return (
+        fields is not None
+        and fields.get("tiered_pricing") is None
+        and not any(map(_is_positive_number, (fields.get("input_cost_per_token"), fields.get("output_cost_per_token"))))
+        and any(fields.get(field) is not None for field in _NON_TOKEN_MODEL_COST_FIELDS)
+    )
+
+
+def _logging_uses_non_token_model_pricing(logging_obj: "Logging") -> bool:
+    if logging_obj.custom_model_info is not None:
+        return _model_info_bills_without_tokens(logging_obj.custom_model_info)
+    catalog: Final = published()
+    deployment: Final = logging_obj.get_router_model_id()
+    if deployment is not None and _model_info_bills_without_tokens(catalog.get(deployment)):
+        return True
+    model: Final = get_base_model_from_metadata(logging_obj.model_call_details) or logging_obj.model
+    if not model:
+        return False
+    provider_value: Final[object] = logging_obj.get_router_pricing_provider() or logging_obj.model_call_details.get(
+        "custom_llm_provider"
+    )
+    provider: Final = provider_value if isinstance(provider_value, str) else None
+    key: Final = litellm.utils.cached_cost_map_key(model, provider)
+    entry: Final = catalog.get(key) if key is not None else None
+    if entry is not None and not litellm.utils.looks_up_model_info_at_runtime(model, provider):
+        return _model_info_bills_without_tokens(entry)
+    try:
+        return _model_info_bills_without_tokens(
+            litellm.utils.cached_get_model_info_helper(model=model, custom_llm_provider=provider)
+        )
+    except Exception:  # noqa: BLE001  # unmapped models raise plain Exception
+        return False
+
+
+def has_stream_cost_without_token_usage(logging_obj: "Logging") -> bool:
+    options: Final = as_str_mapping(getattr(logging_obj, "optional_params", None))
+    return (
+        logging_obj.custom_cost_per_second is not None
+        or logging_obj.a2a_agent_cost_per_query is not None
+        or logging_obj.model_call_details.get("additional_response_cost") is not None
+        or getattr(logging_obj, "_provider_reported_cost", None) is not None
+        or logging_obj.route_priced_cost is not None
+        or any(value is not None for value in logging_obj.standard_built_in_tools_params.values())
+        or (options is not None and options.get("web_search_options") is not None)
+        or _logging_uses_non_token_model_pricing(logging_obj)
+    )
+
+
+def _reported_usage_from_chunk(chunk: object) -> object:
+    reported: Final = chunk_usage(chunk)
+    if reported is not None and not isinstance(reported, UnreportedUsage):
+        return reported
+    hidden: Final = get_hidden_params(chunk)
+    usage: Final[object] = hidden.get("usage") if hidden is not None else None
+    return None if isinstance(usage, UnreportedUsage) else usage
+
+
+def chunk_has_reported_usage(chunk: object) -> bool:
+    return _reported_usage_from_chunk(chunk) is not None
+
+
+def _choice_has_annotations(choice: object) -> bool:
+    choice_map: Final = as_str_mapping(choice)
+    delta: Final[object] = choice_map.get("delta") if choice_map is not None else getattr(choice, "delta", None)
+    if delta is None:
+        return False
+    delta_map: Final = as_str_mapping(delta)
+    annotations: Final[object] = (
+        delta_map.get("annotations") if delta_map is not None else getattr(delta, "annotations", None)
+    )
+    return bool(annotations)
+
+
+def _chunk_has_annotations(chunk: object, as_mapping: Mapping[str, object] | None) -> bool:
+    choices: Final[object] = as_mapping.get("choices") if as_mapping is not None else getattr(chunk, "choices", None)
+    if not isinstance(choices, (list, tuple)):
+        return False
+    typed_choices: Final = cast("Sequence[object]", choices)  # cast-ok: runtime-checked list or tuple
+    return any(map(_choice_has_annotations, typed_choices))
+
+
+def chunk_has_reported_spend(chunk: object) -> bool:
+    if chunk_has_reported_usage(chunk):
+        return True
+    hidden: Final = get_hidden_params(chunk)
+    if hidden is not None and (hidden.get(UPSTREAM_USAGE_COST) is not None or hidden.get("response_cost") is not None):
+        return True
+    as_mapping: Final = as_str_mapping(chunk)
+    if _chunk_has_annotations(chunk, as_mapping):
+        return True
+    fields: Final = as_str_mapping(
+        as_mapping.get("provider_specific_fields")
+        if as_mapping is not None
+        else getattr(chunk, "provider_specific_fields", None)
+    )
+    return fields is not None and any(field in fields for field in BEDROCK_TRACE_FIELDS)
+
+
+def should_skip_partial_stream_rebuild(chunks: Iterable[object], logging_obj: "Logging") -> bool:
+    return (
+        litellm.disable_token_counter is True
+        and not any(map(chunk_has_reported_spend, chunks))
+        and not has_stream_cost_without_token_usage(logging_obj)
     )
 
 
@@ -205,6 +326,14 @@ class _ToolCallAccumulator:
 
 class _ToolCallChunk(TypedDict):
     choices: ReadOnly[Sequence[_ToolCallChoice]]
+
+
+class _CacheTokenFields(Protocol):
+    def get(self, key: Literal["cache_creation_input_tokens", "cache_read_input_tokens"], /) -> int | None: ...
+
+
+class _SystemFingerprintField(Protocol):
+    def get(self, key: Literal["system_fingerprint"], default: None, /) -> str | None: ...
 
 
 class _UsageBearingChunk(TypedDict, total=False):
@@ -520,6 +649,7 @@ class ChunkProcessor:
                     if service_tier is not None
                     else MappingProxyType({})
                 ),
+                **streamed_prompt_fields(chunks),
                 "choices": (
                     [ChunkProcessor.build_base_choice(index, choice_chunks) for index, choice_chunks in choice_streams]
                     if len(choice_streams) > 1
@@ -908,15 +1038,16 @@ class ChunkProcessor:
         cost: float | None = None
 
         if "prompt_tokens" in usage_chunk:
-            prompt_tokens = usage_chunk.get("prompt_tokens", 0) or 0
+            prompt_tokens = usage_chunk.prompt_tokens or 0
         if "completion_tokens" in usage_chunk:
-            completion_tokens = usage_chunk.get("completion_tokens", 0) or 0
+            completion_tokens = usage_chunk.completion_tokens or 0
+        cache_token_fields: Final = require_attributes(usage_chunk, _CacheTokenFields, "get")
         if "cache_creation_input_tokens" in usage_chunk:
-            cache_creation_input_tokens = usage_chunk.get("cache_creation_input_tokens")
+            cache_creation_input_tokens = cache_token_fields.get("cache_creation_input_tokens")
         if "cache_read_input_tokens" in usage_chunk:
-            cache_read_input_tokens = usage_chunk.get("cache_read_input_tokens")
+            cache_read_input_tokens = cache_token_fields.get("cache_read_input_tokens")
         if "cost" in usage_chunk:
-            cost = usage_chunk.get("cost")
+            cost = usage_chunk.cost
         if hasattr(usage_chunk, "completion_tokens_details"):
             if isinstance(usage_chunk.completion_tokens_details, dict):
                 completion_tokens_details = CompletionTokensDetails(**usage_chunk.completion_tokens_details)
@@ -958,20 +1089,10 @@ class ChunkProcessor:
     def extract_usage_chunk(
         chunk: "_UsageBearingChunk | ModelResponse | ModelResponseStream | TextCompletionResponse",
     ) -> Usage | None:
-        usage_chunk: Usage | CompletionUsage | None = None
-        if hasattr(chunk, "usage") and chunk.usage is not None:
-            usage_chunk = chunk.usage
-        elif "usage" in chunk:
-            usage_chunk = chunk["usage"]
-        elif (isinstance(chunk, ModelResponse) or isinstance(chunk, ModelResponseStream)) and hasattr(
-            chunk, "_hidden_params"
-        ):
-            usage_chunk = chunk.hidden_params.get("usage", None)
+        usage_chunk: Final = _reported_usage_from_chunk(chunk)
 
         if isinstance(usage_chunk, dict):
             return Usage(**_usage_fields(usage_chunk))
-        if isinstance(usage_chunk, UnreportedUsage):
-            return None
         if usage_chunk is None or isinstance(usage_chunk, Usage):
             return usage_chunk
         return Usage(**_usage_fields(require_attributes(usage_chunk, _SupportsModelDump, "model_dump").model_dump()))
@@ -1101,6 +1222,14 @@ class ChunkProcessor:
             cost=cost,
             inference_geo=self._last_provider_pricing_field(usage_chunks, "inference_geo"),
             speed=self._last_provider_pricing_field(usage_chunks, "speed"),
+            iterations=next(
+                (
+                    attempts
+                    for usage_chunk in reversed(usage_chunks)
+                    if (attempts := _iterations_of(usage_chunk)) is not None
+                ),
+                None,
+            ),
         )
 
     @staticmethod
@@ -1302,6 +1431,7 @@ class ChunkProcessor:
             for field, value in (
                 ("inference_geo", calculated_usage_per_chunk["inference_geo"]),
                 ("speed", calculated_usage_per_chunk["speed"]),
+                ("iterations", calculated_usage_per_chunk["iterations"]),
             )
             if value is not None
         }
@@ -1326,6 +1456,16 @@ def concatenate_base64_list(base64_strings: Sequence[str]) -> str:
 
     # Encode the concatenated bytes back to base64
     return base64.b64encode(combined_bytes).decode("utf-8")
+
+
+_ITERATIONS: Final[TypeAdapter[tuple[object, ...] | None]] = TypeAdapter(tuple[object, ...] | None)
+
+
+def _iterations_of(usage_chunk: object) -> tuple[object, ...] | None:
+    try:
+        return _ITERATIONS.validate_python(getattr(usage_chunk, "iterations", None))
+    except ValidationError:
+        return None
 
 
 _CHOICE_DICTS: Final = TypeAdapter(list[dict[str, object]])
@@ -1425,7 +1565,9 @@ def stream_chunk_builder_text_completion(
     object: Final = text_chunks[0].object
     created: Final = text_chunks[0].created
     model: Final = text_chunks[0].model
-    system_fingerprint: Final = text_chunks[0].get("system_fingerprint", None)
+    system_fingerprint: Final = require_attributes(text_chunks[0], _SystemFingerprintField, "get").get(
+        "system_fingerprint", None
+    )
     all_choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in text_chunks))
     choices: Final = [
         _rebuilt_text_choice(index, tuple(group))
@@ -1521,7 +1663,7 @@ def _carry_upstream_usage_cost(response: ModelResponse, chunks: Sequence[object]
         return
 
 
-def _stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_obj: Optional["Logging"]) -> None:
+def stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_obj: Optional["Logging"]) -> None:
     if logging_obj is None:
         return
     if _logged_provider(logging_obj) in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS and (
@@ -1543,6 +1685,20 @@ def _field_of(value: object, name: str) -> object:
     if isinstance(value, dict):
         return cast(Mapping[str, object], value).get(name)  # cast-ok: chunk dicts are untyped JSON
     return getattr(value, name, None)
+
+
+def _first_streamed_value(chunks: Sequence[object], field: str) -> object:
+    return next((value for chunk in chunks if (value := _field_of(chunk, field)) is not None), None)
+
+
+def streamed_prompt_fields(chunks: Sequence[object]) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            field: value
+            for field in VLLM_STREAM_PROMPT_FIELDS
+            if (value := _first_streamed_value(chunks, field)) is not None
+        }
+    )
 
 
 def _first_choices(chunks: Iterable[object]) -> tuple[object, ...]:
@@ -1936,7 +2092,7 @@ def _assembled_stream_response(
                 logging_obj,
             )
             _carry_upstream_usage_cost(response, chunks)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
-            _stamp_streaming_usage_cost(usage, response, logging_obj)
+            stamp_streaming_usage_cost(usage, response, logging_obj)
             _set_stream_builder_response_cost(
                 response,
                 logging_obj,
@@ -1979,7 +2135,7 @@ def _assembled_stream_response(
                 break
 
         _carry_upstream_usage_cost(response, chunks)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
-        _stamp_streaming_usage_cost(usage, response, logging_obj)
+        stamp_streaming_usage_cost(usage, response, logging_obj)
         _set_stream_builder_response_cost(
             response,
             logging_obj,

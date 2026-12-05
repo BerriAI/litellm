@@ -41,6 +41,7 @@ from litellm.llms.bedrock.common_utils import (
     apply_bedrock_invoke_structured_output,
     bedrock_capability_model,
     bedrock_supports_per_turn_control,
+    bedrock_supports_per_turn_effort,
     bedrock_supports_tool_search,
     ensure_bedrock_anthropic_messages_tool_names,
     get_anthropic_beta_from_headers,
@@ -122,15 +123,15 @@ class AmazonAnthropicClaudeMessagesConfig(
     ) -> BedrockError:
         return BedrockError(status_code=status_code, message=error_message, headers=headers)
 
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs: object):
         BaseAnthropicMessagesConfig.__init__(self, **kwargs)
         AmazonInvokeConfig.__init__(self, **kwargs)
 
     def sign_request(
         self,
-        headers: dict,
+        headers: dict[str, object],
         optional_params: dict,
-        request_data: dict,
+        request_data: dict[str, object],
         api_base: str,
         api_key: str | None = None,
         model: str | None = None,
@@ -262,7 +263,7 @@ class AmazonAnthropicClaudeMessagesConfig(
 
     def _ensure_thinking_for_clear_thinking_context_management(
         self,
-        anthropic_messages_request: dict,
+        anthropic_messages_request: dict[str, object],
         model: str,
         drop_params: bool,
     ) -> bool:
@@ -355,7 +356,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         return "low"
 
     def _inject_adaptive_thinking_for_clear_thinking(
-        self, anthropic_messages_request: dict, budget_tokens: int, model: str, drop_params: bool
+        self, anthropic_messages_request: dict[str, object], budget_tokens: int, model: str, drop_params: bool
     ) -> None:
         """Adaptive-thinking models (Opus 4.7/4.8, Fable 5) reject
         ``thinking.type=enabled`` on Bedrock. Use ``thinking.type=adaptive`` plus
@@ -525,9 +526,9 @@ class AmazonAnthropicClaudeMessagesConfig(
     def _get_bedrock_invoke_anthropic_beta_headers(
         self,
         model: str,
-        messages: list[dict],
+        messages: list[dict[str, object]],
         anthropic_messages_optional_request_params: dict,
-        headers: dict,
+        headers: Mapping[str, object],
         anthropic_messages_request: dict,
         injected_thinking_for_clear_thinking: bool,
         litellm_params: GenericLiteLLMParams,
@@ -711,10 +712,10 @@ class AmazonAnthropicClaudeMessagesConfig(
         self,
         model: str,
         messages: list[dict],
-        anthropic_messages_optional_request_params: dict,
+        anthropic_messages_optional_request_params: dict[str, object],
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> dict:
+        headers: dict[str, str],
+    ) -> dict[str, object]:
         requested_thinking: Final = anthropic_messages_optional_request_params.get("thinking")
         requested_display_updates: Final = AnthropicModelInfo().is_thinking_display_updates_used(requested_thinking)
         drop_params: Final = getattr(litellm_params, "drop_params", None) is True
@@ -830,6 +831,7 @@ class AmazonAnthropicClaudeMessagesConfig(
             final_request.get("messages"),
             body_betas=filtered_betas,
             drop_params=getattr(litellm_params, "drop_params", None),
+            supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
         )
         log_beta_gated_strips(gated.stripped, model=model, provider="bedrock_invoke")
         if gated.thinking_stripped:

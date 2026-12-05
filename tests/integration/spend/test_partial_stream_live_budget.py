@@ -4,11 +4,14 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from pathlib import Path
 from typing import Final
 
 import httpx
 import pytest
+import yaml
 from integration._support.client import Gateway, eventually, held
+from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, wire_server
 from integration.spend._partial_stream import (
     BACKEND,
@@ -358,3 +361,44 @@ def test_a_broken_messages_stream_counts_toward_the_budget(gateway: Gateway) -> 
             },
         }, after.text
         assert _rows(gateway, key, 2) == (metered, StatusRow(status="failure", spend=0.0))
+
+
+@pytest.mark.timeout(240)
+def test_a_client_leaving_an_unlogged_stream_mid_answer_does_not_block_the_keys_next_request(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    max_tokens: Final = 100
+    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config["litellm_settings"] = {**config["litellm_settings"], "disable_streaming_logging": True}
+    path: Final = tmp_path / "unlogged_streams.yaml"
+    path.write_text(yaml.safe_dump(config))
+    with (
+        wire_server(peer(None, pause=1.0)) as wire,
+        owned_proxy(gateway, tmp_path, {}, config=path) as candidate,
+        candidate.scenario() as scenario,
+    ):
+        model: Final = priced_model(scenario, wire)
+        key: Final = scenario.key(models=[model], max_budget=max_tokens * 0.002 / 2)
+        with candidate.client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={
+                "model": model,
+                "max_tokens": max_tokens,
+                "stream": True,
+                "messages": [{"role": "user", "content": "partial stream"}],
+            },
+            headers={"Authorization": f"Bearer {key}"},
+        ) as response:
+            assert response.status_code == 200, response.read().decode()
+            first: Final = next(line for line in response.iter_lines() if line.startswith("data: "))
+            assert PIECE in first, first
+
+        after: Final = eventually(
+            lambda: chat(candidate, model, key, max_tokens=max_tokens),
+            lambda served: served.status_code == 200,
+            seconds=20,
+            return_last_on_timeout=True,
+        )
+
+        assert after.status_code == 200, after.text

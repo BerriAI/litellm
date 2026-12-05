@@ -462,6 +462,10 @@ def get_original_file_id(encoded_id: str) -> str:
         return encoded_id
 
 
+def provider_upload_model_id(custom_llm_provider: str) -> str:
+    return f"_provider_upload_{custom_llm_provider}"
+
+
 _GEMINI_FILES_HOST: Final = "generativelanguage.googleapis.com"
 
 
@@ -1253,7 +1257,7 @@ async def handle_model_based_routing(
     file_id: str,
     request: "Request",  # FastAPI Request object
     llm_router: Optional["Router"],  # Router instance
-    data: dict,
+    data: dict[str, object],
     user_api_key_dict: "UserAPIKeyAuth",
     check_file_id_encoding: bool = True,
     resolves_managed_file_ids: bool = False,
@@ -1539,7 +1543,7 @@ class FileCreationParams:
 
 async def extract_file_creation_params(
     request: "Request",
-    request_body: dict | None = None,
+    request_body: dict[str, object] | None = None,
     target_model_names_form: str | None = None,
     target_storage_form: str | None = None,
 ) -> FileCreationParams:
@@ -1632,7 +1636,7 @@ async def _extract_target_model_names_from_form(request: "Request") -> list[str]
         if _is_target_model_names_key(key) and isinstance(value, str):
             names.extend(_extract_target_model_names_simple(value))
 
-    seen: Final = set()
+    seen: Final[set[str]] = set()
     result: Final[list[str]] = []
     for name in names:
         if name and name not in seen:
@@ -1830,7 +1834,7 @@ def _batch_owner_auth_from_db_object(db_batch_object: object) -> "UserAPIKeyAuth
     return UserAPIKeyAuth(user_id=created_by, team_id=raw_team_id if isinstance(raw_team_id, str) else None)
 
 
-async def resolve_input_file_id_to_unified(response, prisma_client: "PrismaClient | None") -> None:
+async def resolve_input_file_id_to_unified(response: "LiteLLMBatch", prisma_client: "PrismaClient | None") -> None:
     """
     If the batch response contains a raw provider input_file_id (not already a
     unified ID), look up the corresponding unified file ID from the managed file
@@ -1852,7 +1856,7 @@ async def resolve_input_file_id_to_unified(response, prisma_client: "PrismaClien
             pass
 
 
-async def resolve_output_file_ids_to_unified(response, prisma_client: "PrismaClient | None") -> None:
+async def resolve_output_file_ids_to_unified(response: "LiteLLMBatch", prisma_client: "PrismaClient | None") -> None:
     """
     If the batch response contains raw provider output_file_id or error_file_id
     (not already unified IDs), look up the corresponding unified file IDs from
@@ -2050,23 +2054,58 @@ def batch_cost_poller_is_active() -> bool:
     invisible to it. Defaulting to False until the poller confirms support keeps the
     retrieve path accounting in exactly the cases the poller would drop the batch.
     """
+    return _active_batch_cost_poller() is not None
+
+
+def _active_batch_cost_poller() -> object | None:
     from litellm.constants import PROXY_BATCH_POLLING_ENABLED
 
     if not PROXY_BATCH_POLLING_ENABLED:
-        return False
+        return None
     try:
         import litellm.proxy.proxy_server as proxy_server_module
 
         scheduler: Final[_BatchCostJobScheduler | None] = getattr(proxy_server_module, "scheduler", None)
         if scheduler is None:
-            return False
+            return None
         job: Final = scheduler.get_job("check_batch_cost_job")
         if job is None:
-            return False
-        poller = getattr(getattr(job, "func", None), "__self__", None)
-        return getattr(poller, "batch_processed_support_confirmed", False) is True
+            return None
+        poller: Final[object] = getattr(getattr(job, "func", None), "__self__", None)
+        return poller if getattr(poller, "batch_processed_support_confirmed", False) is True else None
     except Exception:  # noqa: BLE001  # scheduler backends raise varied types from get_job; an unreadable scheduler means the poller cannot be relied on
+        return None
+
+
+@runtime_checkable
+class _UnmanagedBatchCostPoller(Protocol):
+    @property
+    def tracks_unmanaged_batch_cost(self) -> bool: ...
+
+    def owns_unmanaged_batch_cost(self, job: "LiteLLM_ManagedObjectTable", /) -> bool: ...
+
+
+async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "PrismaClient | None") -> bool:
+    poller: Final = _active_batch_cost_poller()
+    if prisma_client is None or not isinstance(poller, _UnmanagedBatchCostPoller):
         return False
+    if not poller.tracks_unmanaged_batch_cost:
+        return False
+    try:
+        batch_row: Final = await ManagedObjectRepository(prisma_client).table.find_first(
+            where={"unified_object_id": batch_id, "file_purpose": "batch"}
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
+        verbose_proxy_logger.warning("Could not read unmanaged batch %s, so its retrieve bills it: %s", batch_id, e)
+        return False
+    return batch_row is not None and poller.owns_unmanaged_batch_cost(batch_row)
+
+
+def created_batch_endpoint(provider_batch: "LiteLLMBatch", stored_batch: "LiteLLMBatch | None") -> str:
+    if stored_batch is None or not stored_batch.endpoint:
+        return provider_batch.endpoint
+    provider_named_the_endpoint: Final = provider_batch.endpoint not in ("", "/v1/chat/completions")
+    return provider_batch.endpoint if provider_named_the_endpoint else stored_batch.endpoint
 
 
 def _completed_batch_safe_to_retire(response: "LiteLLMBatch") -> bool:
@@ -2088,7 +2127,7 @@ def _completed_batch_safe_to_retire(response: "LiteLLMBatch") -> bool:
 async def update_batch_in_database(
     batch_id: str,
     unified_batch_id: str | Literal[False],
-    response,
+    response: "LiteLLMBatch",
     managed_files_obj: object | None,
     prisma_client: "PrismaClient | None",
     verbose_proxy_logger: logging.Logger,

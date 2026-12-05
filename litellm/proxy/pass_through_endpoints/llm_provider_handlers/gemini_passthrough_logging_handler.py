@@ -8,6 +8,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.gemini.videos.transformation import GeminiVideoConfig
 from litellm.llms.vertex_ai.common_utils import get_vertex_model_id_from_url
@@ -114,17 +115,8 @@ class GeminiPassthroughLoggingHandler:
 
             # Use Gemini config for transformation
             instance_of_gemini_llm: Final = litellm.GoogleAIStudioGeminiConfig()
-            litellm_model_response: Final[ModelResponse] = instance_of_gemini_llm.transform_response(
-                model=model,
-                messages=[{"role": "user", "content": "no-message-pass-through-endpoint"}],
-                raw_response=httpx_response,
-                model_response=litellm.ModelResponse(),
-                logging_obj=logging_obj,
-                optional_params={},
-                litellm_params={},
-                api_key="",
-                request_data={},
-                encoding=getattr(litellm, "encoding", None),
+            litellm_model_response: Final[ModelResponse] = instance_of_gemini_llm.transform_pass_through_response(
+                model=model, raw_response=httpx_response, logging_obj=logging_obj
             )
             kwargs = GeminiPassthroughLoggingHandler._create_gemini_response_logging_payload_for_generate_content(
                 litellm_model_response=litellm_model_response,
@@ -303,6 +295,7 @@ class GeminiPassthroughLoggingHandler:
                 streaming_response=None,
                 sync_stream=False,
                 logging_obj=litellm_logging_obj,
+                returns_provider_audio=True,
             )
             parsed_chunks: Final = [gemini_iterator.parse_sse_chunk(chunk) for chunk in all_chunks]
         else:
@@ -348,6 +341,7 @@ class GeminiPassthroughLoggingHandler:
         # pretty print standard logging object
         verbose_proxy_logger.debug("kwargs= %s", kwargs)
 
+        set_hidden_param(litellm_model_response, "provider_response_id", litellm_model_response.id)
         # set litellm_call_id to logging response object
         litellm_model_response.id = logging_obj.litellm_call_id
         logging_obj.model = litellm_model_response.model or model

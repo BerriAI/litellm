@@ -2,7 +2,8 @@ import importlib.util
 import os
 import re
 import sys
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache, lru_cache, partial
 from itertools import accumulate, chain, repeat
@@ -18,6 +19,7 @@ from litellm import Router, constants, provider_list
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     ADMIN_ONLY_BATCH_LIMIT_METADATA_KEYS,
+    AUTHENTICATION_FAILURE_MARKER,
     EMPTY_MAPPING,
     INVALID_VIRTUAL_KEY_ERROR_MARKER,
     MINIMUM_CUSTOM_KEY_LENGTH,
@@ -93,6 +95,25 @@ def is_invalid_virtual_key_error(exception: BaseException | None) -> bool:
     return is_unauthorized_error(exception) and getattr(exception, INVALID_VIRTUAL_KEY_ERROR_MARKER, False) is True
 
 
+def mark_authentication_failure(exception: BaseException) -> None:
+    """Stamp a refusal made before the caller's credential authenticated, so it leaves no spend log row."""
+    setattr(exception, AUTHENTICATION_FAILURE_MARKER, True)
+
+
+def is_authentication_failure(exception: BaseException) -> bool:
+    return getattr(exception, AUTHENTICATION_FAILURE_MARKER, False) is True
+
+
+@contextmanager
+def refusals_fail_authentication() -> Generator[None, None, None]:
+    """Marks whatever the block raises, for code that runs before the caller's credential authenticates."""
+    try:
+        yield
+    except Exception as e:
+        mark_authentication_failure(e)
+        raise
+
+
 def log_model_access_denial(exc: BaseException) -> None:
     if not isinstance(exc, ModelAccessDeniedProxyException):
         return
@@ -119,7 +140,7 @@ def mark_invalid_virtual_key_error(exception: ProxyException, is_invalid_virtual
 def bearer_credential(authorization: str) -> str | None:
     scheme, _, credential = authorization.partition(" ")
     token: Final = credential.strip()
-    return token if scheme.lower() == "bearer" and token else None
+    return token if scheme.lower() in ("bearer", "dpop") and token else None
 
 
 def get_request_ip_address(request: Request, use_x_forwarded_for: bool | None = False) -> str | None:
@@ -964,6 +985,10 @@ def router_fallback_model_names(
     return reached - {model}
 
 
+def model_name_holds_a_newline(name: object) -> bool:
+    return isinstance(name, str) and "\n" in name
+
+
 def request_fallback_model_names(request_body: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(
         dict.fromkeys(
@@ -1686,7 +1711,7 @@ def _get_deployment_default_limit(model_name: str, field: str) -> int | None:
     deployments: Final = llm_router.registry().deployments(model_name)
     if not deployments:
         return None
-    limits: Final = []
+    limits: Final[list[int]] = []
     for deployment in deployments:
         raw = deployment.get("litellm_params", {}).get(field)
         if raw is not None:
@@ -1794,7 +1819,7 @@ ESTIMATED_OUTPUT_TOKENS_METADATA_FIELDS: Final = frozenset(
     {ESTIMATED_OUTPUT_TOKENS_FIELD, ESTIMATED_OUTPUT_TOKENS_PER_MODEL_FIELD}
 )
 
-_ESTIMATED_OUTPUT_TOKENS_ADAPTER: Final = TypeAdapter(PositiveInt)
+_ESTIMATED_OUTPUT_TOKENS_ADAPTER: Final[TypeAdapter[int]] = TypeAdapter(PositiveInt)
 _ESTIMATED_OUTPUT_TOKENS_PER_MODEL_ADAPTER: Final = TypeAdapter(Mapping[str, PositiveInt])
 
 
@@ -1980,6 +2005,16 @@ _ADMIN_ONLY_METADATA_REASONS: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
+def _admin_only_metadata_keys(entity: Literal["key", "team", "project"]) -> tuple[str, ...]:
+    match entity:
+        case "project":
+            return (MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY,)
+        case "team":
+            return (*_ADMIN_ONLY_METADATA_KEYS, MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY)
+        case "key":
+            return _ADMIN_ONLY_METADATA_KEYS
+
+
 def enforce_batch_limits_are_admin_only(
     data: BatchLimitRequest,
     existing_metadata: Mapping[str, object] | None,
@@ -1992,8 +2027,9 @@ def enforce_batch_limits_are_admin_only(
     may do with batches, so a holder-writable copy would let a caller lift their
     own quota, and the S3 bucket list grants access to buckets with the proxy's
     own credentials. A project only enforces ``model_batch_enqueued_token_limit``,
-    so that is the one key gated there. Gated on the resulting value rather than
-    on presence, so a form resending the stored value stays a no-op.
+    so that is the one key gated there, and a team also gates it next to the rest.
+    Gated on the resulting value rather than on presence, so a form resending the
+    stored value stays a no-op.
     """
     if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
         return
@@ -2001,9 +2037,7 @@ def enforce_batch_limits_are_admin_only(
     requested: Final[Mapping[str, object]] = (
         (data.metadata or EMPTY_MAPPING) if "metadata" in data.model_fields_set else stored
     )
-    admin_only_keys: Final[tuple[str, ...]] = (
-        (MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY,) if entity == "project" else _ADMIN_ONLY_METADATA_KEYS
-    )
+    admin_only_keys: Final[tuple[str, ...]] = _admin_only_metadata_keys(entity)
     changed: Final = next(
         (key for key in admin_only_keys if requested.get(key) != stored.get(key)),
         None,
@@ -2017,6 +2051,40 @@ def enforce_batch_limits_are_admin_only(
         status_code=403,
         detail={"error": f"Only proxy admins can set {changed} on a {entity}. {reason}"},
     )
+
+
+class BudgetThrottleRequest(BatchLimitRequest, Protocol):
+    @property
+    def throttle_on_budget_exceeded(self) -> bool | None: ...
+
+
+BUDGET_THROTTLE_METADATA_KEY: Final = "throttle_on_budget_exceeded"
+
+
+def enforce_budget_throttle_is_admin_only(
+    data: BudgetThrottleRequest,
+    stored_throttle: object,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    """Only a proxy admin may turn on throttle_on_budget_exceeded, as a request field or inside metadata.
+
+    The flag keeps an over-budget key serving at a reduced rate instead of blocking it, so a
+    holder-writable copy would let a caller spend past the key's budget.
+    """
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
+        return
+    if stored_throttle is True:
+        return
+    in_metadata: Final = (
+        (data.metadata or EMPTY_MAPPING).get(BUDGET_THROTTLE_METADATA_KEY)
+        if "metadata" in data.model_fields_set
+        else None
+    )
+    if data.throttle_on_budget_exceeded is True or in_metadata is True:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."},
+        )
 
 
 VECTOR_STORE_INDEX_GRANTS_METADATA_KEY: Final = "allowed_vector_store_indexes"
@@ -2918,6 +2986,19 @@ _HANDLER_MODEL_ROUTES: Final[tuple[tuple[re.Pattern[str], str, _HandlerModelKind
 )
 
 
+GOOGLE_NATIVE_MODEL_PATH_PARAM: Final = "model_name"
+_GOOGLE_NATIVE_MODEL_ROUTE: Final = re.compile(
+    r"^(?:/v1beta)?/models/.*:(?:generateContent|streamGenerateContent|countTokens)$"
+)
+
+
+def google_native_path_model(request: Request, route: str) -> str | None:
+    if _GOOGLE_NATIVE_MODEL_ROUTE.match(route) is None:
+        return None
+    model: Final = (read_request_path_params(request) or {}).get(GOOGLE_NATIVE_MODEL_PATH_PARAM)
+    return model if isinstance(model, str) and model else None
+
+
 def _handler_selected_model(
     route: str, request_data: Mapping[str, object], path_params: Mapping[str, object] | None
 ) -> str | None:
@@ -2996,3 +3077,18 @@ def abbreviate_api_key(api_key: str) -> str:
     if len(api_key) < MINIMUM_CUSTOM_KEY_LENGTH:
         return "sk-..."
     return f"sk-...{api_key[-4:]}"
+
+
+_TEAM_METADATA: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_MODELS_COUNTING_CACHED_TOKENS: Final[TypeAdapter[Mapping[str, bool]]] = TypeAdapter(Mapping[str, bool])
+
+
+def team_models_counting_cached_tokens(team_metadata: object) -> Mapping[str, bool]:
+    """The team's ``model_tpm_limit_counts_cached_tokens`` setting, empty when unset or malformed."""
+    try:
+        metadata: Final = _TEAM_METADATA.validate_python(team_metadata or {})
+        return _MODELS_COUNTING_CACHED_TOKENS.validate_python(
+            metadata.get("model_tpm_limit_counts_cached_tokens") or {}, strict=True
+        )
+    except ValidationError:
+        return MappingProxyType({})

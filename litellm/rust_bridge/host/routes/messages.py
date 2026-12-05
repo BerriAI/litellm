@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass, replace
 from types import MappingProxyType
 from typing import (
     Final,
+    NoReturn,
     TypeAlias,
     TypeVar,
     cast,  # noqa: TID251  # narrows native payloads to public TypedDicts
@@ -69,6 +70,12 @@ from litellm.llms.anthropic.common_utils import (
     anthropic_pass_through_api_base,
     strip_provider_specific_fields_from_anthropic_messages,
 )
+from litellm.llms.anthropic.messages.convertible_blocks import reject_non_string_system_text
+from litellm.llms.anthropic.messages.deferred_tools import (
+    native_messages_deferred_tools_refusal,
+    refusal_unless_dropped,
+    unknown_deferred_tools_refusal,
+)
 from litellm.llms.anthropic.messages.native import handler
 from litellm.llms.anthropic.messages.native import utils as native_utils
 from litellm.llms.anthropic.messages.native.handler import (
@@ -91,6 +98,7 @@ from litellm.llms.anthropic.messages.native.handler import (
 )
 from litellm.llms.anthropic.messages.native.interceptors import MessagesInterceptor, get_messages_interceptors
 from litellm.llms.anthropic.messages.native.utils import (
+    cleaned_native_messages,
     continues_message_thread,
     diagnostics_refusal,
     message_thread_not_found_body,
@@ -107,6 +115,7 @@ from litellm.llms.anthropic.messages.safeguards import (
 from litellm.llms.anthropic.messages.utils import is_reasoning_auto_summary_enabled
 from litellm.llms.anthropic.wif import get_anthropic_wif_token
 from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
+from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.common_utils import (
     ensure_bedrock_anthropic_messages_tool_names,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
@@ -123,7 +132,7 @@ from litellm.llms.custom_httpx.llm_http_handler import (
     _merge_messages_header_sources as _merged_headers,  # pyright: ignore[reportPrivateUsage]  # the handler's own header merge
 )
 from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
-from litellm.rust_bridge import _native, detectors, execution, failures
+from litellm.rust_bridge import _rust, detectors, execution, failures
 from litellm.rust_bridge.execution import AsyncStream
 from litellm.rust_bridge.host import cache, callbacks_legacy_python, http_transport
 from litellm.rust_bridge.messages.entrypoints import MessagesStreamHead
@@ -132,14 +141,20 @@ from litellm.secret_managers.main import get_secret_str
 from litellm.types.integrations.custom_logger import WEBSEARCH_CONVERTED_STREAM_KEY
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import CallTypes, ProviderSpecificHeader, anthropic_wif_litellm_params
+from litellm.types.utils import (
+    CallTypes,
+    ProviderSpecificHeader,
+    anthropic_wif_litellm_params,
+    provider_oauth_litellm_params,
+)
 from litellm.utils import clamp_max_tokens, get_base_model_from_metadata
 
 _RaisedT = TypeVar("_RaisedT", bound=Exception)
 _METADATA: Final = TypeAdapter(dict[str, object])
-_BODY_FIELDS: Final = frozenset(_native.messages_optional_params())
+_BODY_FIELDS: Final = frozenset(_rust.messages_optional_params())
 
 WORKLOAD_IDENTITY_FIELDS: Final = anthropic_wif_litellm_params
+ANTHROPIC_AUTH_FIELDS: Final = (*WORKLOAD_IDENTITY_FIELDS, *provider_oauth_litellm_params)
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +320,28 @@ def _refuse_unsupported_thread(request: Mapping[str, object], asynchronous: bool
     if refusal is None:
         return
     _flag_messages_call(request.get("litellm_logging_obj"), asynchronous)
+    _raise_provider_refusal(refusal, request, provider)
+
+
+def _refuse_unusable_deferred_tools(request: Mapping[str, object], asynchronous: bool) -> None:
+    """Python's handler refuses a model_info.deferred_tools it cannot apply, or ignores it under drop_params."""
+    model_info: Final = request.get("model_info")
+    if (as_str_mapping(model_info) or {}).get("deferred_tools") is None:
+        return
+    drop_params: Final = drops_unsupported_params(request.get("drop_params"))
+    provider, config = _messages_config(request)
+    refusal: Final = refusal_unless_dropped(
+        unknown_deferred_tools_refusal(model_info)
+        or (None if config is None else native_messages_deferred_tools_refusal(model_info, provider)),
+        drop_params,
+    )
+    if refusal is None:
+        return
+    _flag_messages_call(request.get("litellm_logging_obj"), asynchronous)
+    _raise_provider_refusal(AnthropicError(status_code=400, message=refusal), request, provider)
+
+
+def _raise_provider_refusal(refusal: AnthropicError, request: Mapping[str, object], provider: str) -> NoReturn:
     try:
         raise refusal
     except AnthropicError as provider_error:
@@ -606,7 +643,7 @@ def short_circuit(request: Mapping[str, object], stream: bool, hooked: bool) -> 
     )
 
 
-def answer(owner: MessagesInterceptor, request: Mapping[str, object], stream: bool, hooked: bool) -> Awaitable[object]:
+def respond(owner: MessagesInterceptor, request: Mapping[str, object], stream: bool, hooked: bool) -> Awaitable[object]:
     model: Final = str(request["model"])
     tools: Final = cast(_JsonBlocks | None, request.get("tools"))  # cast-ok: handed on unchecked, as the handler does
     kwargs: Final = {name: value for name, value in request.items() if name not in _ENTRY_PARAMS}
@@ -684,6 +721,7 @@ def python_stream_types(head: object, kwargs: dict[str, object]) -> None:  # mut
     head.python_types = True  # rebind-ok: the head carries it back
     if not isinstance(logger, LiteLLMLoggingObj):
         return
+    head.logger = logger  # rebind-ok: the head carries it back
     hit: Final = cache.stream_hit(logger)
     if hit is None:
         head.cache_writer = functools.partial(cache.stream_writer, logger)  # rebind-ok: the head carries it back
@@ -749,6 +787,10 @@ _MISSING_KEY: Final = (
 
 def _rejection(error: Exception, request: Mapping[str, object], request_provider: str, asynchronous: bool) -> Exception:
     """The error Python's handler raises for a request it refuses before sending it."""
+    if getattr(error, "messages_unresolved_rejection", False):
+        return _raised(
+            litellm.BadRequestError(message=str(error), model=str(request["model"]), llm_provider=request_provider)
+        )
     metadata: Final = request.get("metadata")
     if isinstance(metadata, dict):
         try:
@@ -908,9 +950,6 @@ def _signing_failure(kind: str, profile: str | None) -> Exception | None:
     return None
 
 
-_STS_FAILURE: Final = TypeAdapter(tuple[str, str, str, str])
-
-
 def _sts_failure(failure: object) -> Exception | None:
     """The exception Python's AWS credential code lets through for an STS call that failed, which the
     Bedrock Mantle signer does not wrap: botocore's own class, or `AwsAuthError` for a refused web identity token."""
@@ -918,15 +957,13 @@ def _sts_failure(failure: object) -> Exception | None:
 
     from litellm.llms.bedrock.base_aws_llm import AwsAuthError
 
-    try:
-        kind, operation, code, message = _STS_FAILURE.validate_python(failure)
-    except ValidationError:
+    if not isinstance(failure, _rust.StsFailure):
         return None
-    if kind == "invalid_web_identity_token":
-        return AwsAuthError(status_code=401, message=f"AWS STS rejected the web identity token: {message}")
-    if kind == "rejected":
-        return ClientError({"Error": {"Code": code, "Message": message}}, operation)
-    return EndpointConnectionError(endpoint_url="AWS STS") if kind == "unreachable" else None
+    if failure.kind == "invalid_web_identity_token":
+        return AwsAuthError(status_code=401, message=f"AWS STS rejected the web identity token: {failure.message}")
+    if failure.kind == "rejected":
+        return ClientError({"Error": {"Code": failure.code, "Message": failure.message}}, failure.operation)
+    return EndpointConnectionError(endpoint_url="AWS STS") if failure.kind == "unreachable" else None
 
 
 def _python_signing_failure(request: Mapping[str, object]) -> Exception | None:
@@ -1502,6 +1539,7 @@ def settings(
     if call_settings.mock_response is None and not call_settings.mcp_gateway:
         _refuse_unsupported_thread(request, asynchronous)
         _refuse_unsupported_diagnostics(request, asynchronous)
+        _refuse_unusable_deferred_tools(request, asynchronous)
     return asdict(call_settings)
 
 
@@ -1512,7 +1550,7 @@ def _flag_messages_call(logger: object, asynchronous: bool) -> None:
 
 
 @dataclass(frozen=True, slots=True)
-class _Answered:
+class _Completed:
     value: object
 
     def send(self, _value: object) -> execution.Complete:
@@ -1525,14 +1563,26 @@ class _Answered:
         return None
 
 
-def sync_answer(request: Mapping[str, object]) -> _Answered | None:
+def sync_respond(request: Mapping[str, object]) -> _Completed | None:
+    _ = cleaned_native_messages(
+        optional_sequence(request.get("messages")) or (),
+        request.get("drop_params"),
+        model=str(request["model"]),
+        custom_llm_provider=optional_str(request.get("custom_llm_provider")),
+    )
+    reject_non_string_system_text(
+        request.get("system"),
+        request.get("drop_params"),
+        str(request["model"]),
+        optional_str(request.get("custom_llm_provider")),
+    )
     logger: Final = request.get("litellm_logging_obj")
     mock: Final = _mock(request, logger, asynchronous=False)
     if mock is not None:
         _flag_messages_call(logger, asynchronous=False)
-        return _Answered(response(mock))
+        return _Completed(response(mock))
     served: Final = gateway(request, asynchronous=False)
-    return None if served is None else _Answered(served)
+    return None if served is None else _Completed(served)
 
 
 def _handler_params(request: Mapping[str, object]) -> GenericLiteLLMParams:
@@ -1782,11 +1832,11 @@ def _gateway(
 
 
 def inject_stream_cost(frames: bytes, model: str, request: Mapping[str, object]) -> object:
-    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.litellm_core_utils.stream_cost_injection import process_chunk_with_cost_injection
 
     logger: Final = request.get("litellm_logging_obj")
     logging_obj: Final = logger if isinstance(logger, LiteLLMLoggingObj) else None
-    return ProxyBaseLLMRequestProcessing.process_chunk_with_cost_injection(
+    return process_chunk_with_cost_injection(
         frames,
         model,
         logging_obj,
@@ -1934,6 +1984,10 @@ _ENTRA_SCOPE: Final = "https://cognitiveservices.azure.com/.default"
 def workload_identity_token(params: Mapping[str, object], api_base: str | None) -> str | None:
     litellm_params: Final = GenericLiteLLMParams(**params)
     return get_anthropic_wif_token(dict(litellm_params), api_base, "")
+
+
+def client_credentials_token(params: Mapping[str, object], api_base: str | None, model: str) -> str | None:
+    return provider_oauth_token(params, api_base=api_base, provider="anthropic", model=model)
 
 
 class RawTransportFailure(Exception):
@@ -2172,6 +2226,7 @@ def _agentic_params(
     params: Final = {
         **{name: value for name, value in sent.items() if name not in _AGENTIC_UNSENT_PARAMS},
         **({"system": requested_system} if "system" in sent and requested_system is not None else {}),
+        **({"max_tokens": requested["max_tokens"]} if "max_tokens" in requested else {}),
     }
     if "tools" not in params:
         return params
@@ -2277,6 +2332,7 @@ def _agentic_stream(stream: AsyncStream, call: _AgenticCall, held: frozenset[str
             AnthropicMessagesStreamHiddenParams,
             stream._hidden_params,  # pyright: ignore[reportPrivateUsage]  # the native stream's own hidden params
         ),
+        litellm_logging_obj=call.logger,
     )
 
 
