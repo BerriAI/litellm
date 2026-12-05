@@ -2656,6 +2656,7 @@ def test_normalize_timeout_value_coerces_numeric_strings():
     assert _normalize_timeout_value("300") == 300.0
     assert isinstance(_normalize_timeout_value("300"), float)
     assert _normalize_timeout_value("  300  ") == 300.0
+    assert _normalize_timeout_value("0") == 0.0
 
 
 @pytest.mark.parametrize("blank", ["", "   "])
@@ -2663,9 +2664,25 @@ def test_normalize_timeout_value_treats_blank_string_as_unset(blank):
     assert _normalize_timeout_value(blank) is USE_CLIENT_DEFAULT
 
 
-def test_normalize_timeout_value_keeps_non_numeric_string():
-    # e.g. an "os.environ/..." reference handled further upstream
-    assert _normalize_timeout_value("os.environ/TIMEOUT") == "os.environ/TIMEOUT"
+@pytest.mark.parametrize("value", ["os.environ/TIMEOUT", "abc", "1e", "--5"])
+def test_normalize_timeout_value_rejects_non_numeric_string(value):
+    # The proxy expands os.environ/ references at config load, so anything
+    # non-numeric here is a config error -- report it instead of letting
+    # httpcore raise a TypeError from settimeout().
+    with pytest.raises(ValueError, match="expected a number of seconds"):
+        _normalize_timeout_value(value)
+
+
+@pytest.mark.parametrize("value", ["-5", "  -0.5  "])
+def test_normalize_timeout_value_rejects_negative(value):
+    with pytest.raises(ValueError, match="timeout cannot be negative"):
+        _normalize_timeout_value(value)
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_normalize_timeout_value_rejects_non_finite(value):
+    with pytest.raises(ValueError, match="must be a finite number of seconds"):
+        _normalize_timeout_value(value)
 
 
 def _build_request_extensions(timeout: object) -> dict:
@@ -2704,3 +2721,16 @@ def test_build_request_blank_timeout_falls_back_to_client_default():
             timeout="",  # pyright: ignore[reportArgumentType]
         )
     assert blank_request.extensions.get("timeout") == default_request.extensions.get("timeout")
+
+
+def test_build_request_rejects_negative_timeout_before_httpcore():
+    with httpx.Client() as client, pytest.raises(ValueError, match="timeout cannot be negative"):
+        _build_request(
+            client,
+            "POST",
+            "https://example.org/v1/images/generations",
+            params=None,
+            headers=None,
+            json={"prompt": "a red dot"},
+            timeout="-5",  # pyright: ignore[reportArgumentType]
+        )

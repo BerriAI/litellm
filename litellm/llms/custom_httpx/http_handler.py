@@ -1,6 +1,7 @@
 import asyncio
 import concurrent.futures
 import inspect
+import math
 import os
 import re
 import socket
@@ -95,13 +96,18 @@ def _normalize_timeout_value(
     """
     A deployment's Timeout is edited as free text in the UI, so it can arrive
     as a numeric string ("300") or an empty string (""), and the SDK forwards
-    whatever it is given. httpx's Timeout(value) accepts numeric strings but
+    whatever it is given. httpx's Timeout(value) accepts a numeric string but
     stores the raw string in the request's timeout extensions via as_dict(),
     and httpcore then fails with: TypeError: 'str' object cannot be
     interpreted as an integer (seen on /v1/images/generations and
-    /v1/images/edits, #56252). Coerce numeric strings to float, treat "" as
-    unset (fall back to the client's default timeout), and leave every other
-    value untouched.
+    /v1/images/edits, #56252). Coerce numeric strings to float and treat "" as
+    unset (fall back to the client's default timeout).
+
+    A negative, non-finite, or non-numeric value is a configuration error, so
+    it is reported against the value itself instead of surfacing later from
+    httpcore/socket. "os.environ/..." references are expanded when the proxy
+    config is loaded, so one reaching this point is unresolved and just as
+    invalid as any other non-numeric string.
     """
     if not isinstance(timeout, str):
         return timeout
@@ -109,9 +115,18 @@ def _normalize_timeout_value(
     if not stripped:
         return USE_CLIENT_DEFAULT
     try:
-        return float(stripped)
+        seconds = float(stripped)
     except ValueError:
-        return timeout
+        raise ValueError(
+            f"Invalid timeout value {timeout!r}: expected a number of seconds. "
+            "The 'os.environ/...' form is expanded when the proxy config is loaded, "
+            "so a value reaching the HTTP handler must already be numeric."
+        ) from None
+    if not math.isfinite(seconds):
+        raise ValueError(f"Invalid timeout value {timeout!r}: timeout must be a finite number of seconds.")
+    if seconds < 0:
+        raise ValueError(f"Invalid timeout value {timeout!r}: timeout cannot be negative.")
+    return seconds
 
 
 def _build_request(
