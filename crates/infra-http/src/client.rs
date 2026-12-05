@@ -23,7 +23,7 @@ use crate::policy::UrlPolicy;
 use crate::record::{
     AttemptRecording, AttemptTag, ExchangeRecorder, FrameRecorder, record_failure, tee_frames,
 };
-use crate::resolver::{NameResolver, PolicyResolver, SystemResolver};
+use crate::resolver::{NameResolver, PolicyLookup, PolicyResolver, SystemResolver};
 use crate::upload::UploadBody;
 
 /// Settings shared by every pooled client.
@@ -387,6 +387,13 @@ impl HttpClients {
         self.recorder
             .as_ref()
             .map(|recorder| recorder.attach(attempt))
+    }
+
+    /// Name resolution under `policy` with these clients' resolver, for a connector the gateway
+    /// does not build (the AWS SDK's): every address it dials passes `policy`, as for every
+    /// pooled client. It resolves every name itself and never goes through the proxy.
+    pub fn policy_lookup(&self, policy: UrlPolicy) -> PolicyLookup {
+        PolicyLookup::new(policy, Arc::clone(&self.resolver))
     }
 
     /// Pod discovery and selection of K8s Service endpoints.
