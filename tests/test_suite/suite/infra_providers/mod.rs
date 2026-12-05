@@ -6,6 +6,7 @@ mod assemblyai;
 mod azure_ai;
 mod azure_ai_agents;
 mod azure_ai_doc_intelligence;
+mod azure_ai_vector_stores;
 mod bedrock;
 mod bigmodel;
 mod codestral_fim;
