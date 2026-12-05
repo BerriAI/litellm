@@ -1,24 +1,31 @@
-use std::path::Path;
+use std::fs;
 
-use litellm_db_testing::{MigratedPostgres, PRISMA_MIGRATIONS_DIR, prisma_migrations};
+use litellm_db_migrate::SqlxConnector;
+use litellm_db_migrate::{Connector, Session};
+use litellm_db_testing::{MigratedPostgres, PRISMA_MIGRATIONS_DIR};
 use rstest::rstest;
 
 #[rstest]
 #[tokio::test]
-async fn real_prisma_migrations_apply_to_a_fresh_postgres() {
+async fn every_shipped_migration_is_recorded_as_finished() {
     let postgres = MigratedPostgres::start().await.unwrap();
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the test schema has no offline query data"
-    )]
-    let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE success")
-        .fetch_one(postgres.pool())
+    let mut session = SqlxConnector::new(postgres.url().parse().unwrap())
+        .coordinator()
         .await
         .unwrap();
 
-    let expected = prisma_migrations(Path::new(PRISMA_MIGRATIONS_DIR))
+    let finished = session
+        .query(
+            "SELECT count(DISTINCT migration_name)::text FROM _prisma_migrations
+            WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let shipped = fs::read_dir(PRISMA_MIGRATIONS_DIR)
         .unwrap()
-        .len();
-    assert_eq!(applied as usize, expected);
+        .filter(|entry| entry.as_ref().unwrap().file_type().unwrap().is_dir())
+        .count();
+    assert_eq!(finished, [[Some(shipped.to_string())]]);
 }
