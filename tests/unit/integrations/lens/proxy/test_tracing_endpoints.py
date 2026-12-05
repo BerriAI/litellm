@@ -244,8 +244,9 @@ def _forward_agent_spans(
 
 
 @pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
+@pytest.mark.parametrize("has_owner_labels", (True, False))
 def test_agent_telemetry_reaches_lens_unchanged_under_the_owner_of_the_key_that_sent_it(
-    client: TestClient, path: str
+    client: TestClient, path: str, has_owner_labels: bool
 ) -> None:
     received: Final = Queue[httpx.Request]()
 
@@ -254,7 +255,12 @@ def test_agent_telemetry_reaches_lens_unchanged_under_the_owner_of_the_key_that_
         return httpx.Response(200, content=b"stored")
 
     client.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
-        api_key="hashed-key", team_id="team-a", org_id="org-a", user_id="user-a"
+        api_key="hashed-key",
+        team_id="team-a",
+        org_id="org-a",
+        user_id="user-a",
+        key_alias="工程 key%" if has_owner_labels else None,
+        user_email="user+test@example.com" if has_owner_labels else None,
     )
     response: Final = _forward_agent_spans(
         client,
@@ -264,6 +270,8 @@ def test_agent_telemetry_reaches_lens_unchanged_under_the_owner_of_the_key_that_
             "content-encoding": "gzip",
             "x-litellm-api-key-hash": "another-key",
             "x-litellm-team-id": "another-team",
+            "x-litellm-key-alias": "another-alias",
+            "x-litellm-user-email": "another-user",
         },
         path,
     )
@@ -285,6 +293,14 @@ def test_agent_telemetry_reaches_lens_unchanged_under_the_owner_of_the_key_that_
         "x-litellm-team-id": "team-a",
         "x-litellm-org-id": "org-a",
         "x-litellm-user-id": "user-a",
+        **(
+            {
+                "x-litellm-key-alias": "%E5%B7%A5%E7%A8%8B%20key%25",
+                "x-litellm-user-email": "user%2Btest%40example.com",
+            }
+            if has_owner_labels
+            else {}
+        ),
     }
 
 
@@ -551,6 +567,22 @@ def test_list_trace_agents_maps_storage_outage_to_503(client: TestClient, receiv
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("filters", "wire_filters"),
+    (
+        pytest.param({}, {}, id="unfiltered"),
+        pytest.param(
+            {"team_id": "managed-team"},
+            {"filter_team_id": "managed-team"},
+            id="team-filter",
+        ),
+        pytest.param(
+            {"api_key_hash": "selected-key"},
+            {"filter_api_key_hash": "selected-key"},
+            id="key-filter",
+        ),
+    ),
+)
+@pytest.mark.parametrize(
     ("role", "expected_scope"),
     (
         pytest.param(
@@ -566,7 +598,11 @@ def test_list_trace_agents_maps_storage_outage_to_503(client: TestClient, receiv
     ),
 )
 async def test_agent_picker_reads_through_worker_with_authenticated_scope(
-    client: TestClient, role: LitellmUserRoles, expected_scope: TraceScope
+    client: TestClient,
+    role: LitellmUserRoles,
+    expected_scope: TraceScope,
+    filters: Mapping[str, str],
+    wire_filters: Mapping[str, str],
 ) -> None:
     requests: Final = asyncio.Queue[httpx.Request]()
     secret: Final = "test-only-lens-service-secret-32-characters"
@@ -605,7 +641,7 @@ async def test_agent_picker_reads_through_worker_with_authenticated_scope(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=client.app), base_url="http://gateway"
         ) as gateway:
-            response: Final = await gateway.get("/v1/traces/agents", params={"start_ms": 123, "end_ms": 456})
+            response: Final = await gateway.get("/v1/traces/agents", params={"start_ms": 123, "end_ms": 456, **filters})
     assert response.status_code == 200, response.text
     assert response.json() == {
         "agents": [
@@ -629,8 +665,7 @@ async def test_agent_picker_reads_through_worker_with_authenticated_scope(
         "parameters": {
             **expected_scope,
             "team_ids": list(expected_scope["team_ids"]),
-            "filter_team_id": "",
-            "filter_api_key_hash": "",
+            **wire_filters,
             "start_ms": 123,
             "end_ms": 456,
             "limit": AGENT_TRACING_AGENT_LIST_LIMIT,

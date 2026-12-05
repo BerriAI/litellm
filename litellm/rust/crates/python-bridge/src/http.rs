@@ -1,9 +1,10 @@
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, PoisonError},
+    sync::{Arc, LazyLock},
 };
 
+use litellm_core_utils::first_seen::FirstSeen;
 use litellm_env::ProcessEnvironment;
 use litellm_http::{
     Client, ClientVariant, HttpClientConfig, HttpClientPool, HttpSettings, HttpSettingsLayer,
@@ -77,9 +78,11 @@ fn decode_ssl_verify(field: &Field<'_>) -> Result<Option<SslVerify>, ProjectionE
     }
     let context = value.py().import("ssl")?.getattr("SSLContext")?;
     if value.is_instance(&context)? {
-        return Err(ProjectionError::UnsupportedLiveObject(field.expected(
-            "a Boolean, Boolean string, CA path, or None; live SSLContext is unsupported",
-        )?));
+        return Err(ProjectionError::UnsupportedLiveObject(
+            field.mismatch_detail(
+                "a Boolean, Boolean string, CA path, or None; live SSLContext is unsupported",
+            )?,
+        ));
     }
     Err(field.invalid("a Boolean, Boolean string, CA path, or None"))
 }
@@ -87,17 +90,11 @@ fn decode_ssl_verify(field: &Field<'_>) -> Result<Option<SslVerify>, ProjectionE
 static RESOURCES: LazyLock<litellm_inference::resources::CoreResources> = LazyLock::new(|| {
     // Bedrock and Claude on Vertex's explicit AWS keys resolve an `oidc/` web identity token
     // through the same host secrets.
-    let aws = litellm_auth_aws::AwsAuthService::with_web_identity_tokens(Arc::new(
-        crate::secrets::HostWebIdentityTokens,
-    ));
     litellm_inference::resources::CoreResources {
         pool: Arc::new(HttpClientPool::new(Arc::new(PublicDnsResolver))),
-        auth: Arc::new(litellm_auth::AuthServices {
-            vertex_login: litellm_auth_gcp::vertex::VertexLoginService::default()
-                .with_aws(aws.clone()),
-            aws,
-            ..litellm_auth::AuthServices::default()
-        }),
+        auth: Arc::new(litellm_auth::AuthServices::with_web_identity_tokens(
+            Arc::new(crate::secrets::HostWebIdentityTokens),
+        )),
     }
 });
 
@@ -105,7 +102,7 @@ pub(crate) fn resources() -> &'static litellm_inference::resources::CoreResource
     &RESOURCES
 }
 
-static REPORTED_UNSUPPORTED: LazyLock<Mutex<HashSet<Unsupported>>> = LazyLock::new(Mutex::default);
+static REPORTED_UNSUPPORTED: FirstSeen<Unsupported> = FirstSeen::new();
 
 pub(crate) fn pool() -> &'static HttpClientPool {
     &resources().pool
@@ -116,7 +113,10 @@ pub(crate) fn call_config(
     kwargs: &Bound<'_, PyDict>,
     asynchronous: bool,
 ) -> PyResult<HttpClientConfig> {
-    Ok(resolved(py, call_settings(py, kwargs, asynchronous)?))
+    Ok(resolve_client_config(
+        py,
+        call_settings(py, kwargs, asynchronous)?,
+    ))
 }
 
 fn call_settings(
@@ -128,7 +128,7 @@ fn call_settings(
         for_call(call_ssl_verify(kwargs)?, asynchronous),
         HttpSettingsLayer::from_environment(&ProcessEnvironment),
         match PythonSettings::Http.read_or_unset(py)? {
-            Some(snapshot) => configured(&snapshot)?,
+            Some(snapshot) => read_settings_layer(&snapshot)?,
             None => HttpSettingsLayer::default(),
         },
     ]))
@@ -144,14 +144,14 @@ pub(crate) fn settings_config(
         None
     };
     let layer = match snapshot {
-        Some(snapshot) => configured(&snapshot)?,
+        Some(snapshot) => read_settings_layer(&snapshot)?,
         None => HttpSettingsLayer::default(),
     };
     let settings = HttpSettings::from_layers([
         HttpSettingsLayer::from_environment(&ProcessEnvironment),
         layer,
     ]);
-    Ok(resolved(py, settings))
+    Ok(resolve_client_config(py, settings))
 }
 
 #[pyfunction]
@@ -177,12 +177,16 @@ fn resolution(settings: HttpSettings) -> Resolution {
 }
 
 /// The client config `settings` resolve to, warning once per process about each setting the client cannot apply
-fn resolved(py: Python<'_>, settings: HttpSettings) -> HttpClientConfig {
+fn resolve_client_config(py: Python<'_>, settings: HttpSettings) -> HttpClientConfig {
     let resolution = resolution(settings);
-    for unsupported in unreported(&REPORTED_UNSUPPORTED, resolution.unsupported) {
-        crate::logger::capture(py).scope(|| tracing::warn!("{unsupported}"));
-    }
+    report_unsupported_tls_settings(py, &resolution.unsupported);
     resolution.config
+}
+
+fn report_unsupported_tls_settings(py: Python<'_>, unsupported: &[Unsupported]) {
+    for setting in unreported(&REPORTED_UNSUPPORTED, unsupported) {
+        crate::logger::capture(py).scope(|| tracing::warn!("{setting}"));
+    }
 }
 
 pub(crate) fn provider_client(
@@ -220,15 +224,13 @@ pub(crate) fn client_error(error: litellm_http::Error) -> PyErr {
     }
 }
 
-fn unreported(
-    reported: &Mutex<HashSet<Unsupported>>,
-    unsupported: Vec<Unsupported>,
-) -> Vec<Unsupported> {
-    let mut reported = reported.lock().unwrap_or_else(PoisonError::into_inner);
+fn unreported<'a>(
+    reported: &'a FirstSeen<Unsupported>,
+    unsupported: &'a [Unsupported],
+) -> impl Iterator<Item = &'a Unsupported> {
     unsupported
-        .into_iter()
-        .filter(|unsupported| reported.insert(unsupported.clone()))
-        .collect()
+        .iter()
+        .filter(|setting| reported.is_first(setting))
 }
 
 pub(crate) fn url_policy(py: Python<'_>) -> PyResult<UrlPolicy> {
@@ -264,7 +266,7 @@ fn for_call(call_ssl_verify: Option<SslVerify>, asynchronous: bool) -> HttpSetti
     }
 }
 
-fn configured(snapshot: &Snapshot<'_>) -> PyResult<HttpSettingsLayer> {
+fn read_settings_layer(snapshot: &Snapshot<'_>) -> PyResult<HttpSettingsLayer> {
     Ok(HttpSettingsLayer {
         ssl_verify: snapshot.read(&SSL_VERIFY)?,
         ssl_certificate: snapshot.read(&SSL_CERTIFICATE)?.map(PathBuf::from),
@@ -325,7 +327,7 @@ settings = types.SimpleNamespace(**defaults)
     fn default_python_settings_resolve_to_default_settings_with_verification_on() {
         Python::initialize();
         Python::attach(|py| {
-            let layer = configured(&python_settings(py, "")).unwrap();
+            let layer = read_settings_layer(&python_settings(py, "")).unwrap();
             assert_eq!(
                 HttpSettings::from_layers([layer]),
                 HttpSettings {
@@ -403,7 +405,7 @@ settings = types.SimpleNamespace(**defaults)
     fn python_settings_flow_into_the_configured_layer() {
         Python::initialize();
         Python::attach(|py| {
-            let layer = configured(&python_settings(
+            let layer = read_settings_layer(&python_settings(
                 py,
                 "
 ssl_verify='/etc/ssl/corp.pem',
@@ -448,7 +450,7 @@ user_agent='litellm/9.9.9',
                 HttpSettingsLayer::from_environment(&|name: &str| {
                     (name == "LITELLM_USER_AGENT").then(|| "operator/1".to_string())
                 }),
-                configured(&python_settings(py, "")).unwrap(),
+                read_settings_layer(&python_settings(py, "")).unwrap(),
             ]);
             assert_eq!(settings.user_agent.as_deref(), Some("operator/1"));
         });
@@ -465,7 +467,7 @@ user_agent='litellm/9.9.9',
     ) {
         Python::initialize();
         Python::attach(|py| {
-            let layer = configured(&python_settings(py, overrides)).unwrap();
+            let layer = read_settings_layer(&python_settings(py, overrides)).unwrap();
             let config = Resolution::from(&HttpSettings::from_layers([layer])).config;
             assert_eq!(config.verify, expected);
         });
@@ -478,7 +480,7 @@ user_agent='litellm/9.9.9',
     fn invalid_http_configuration_is_terminal(#[case] overrides: &str) {
         Python::initialize();
         Python::attach(|py| {
-            let error = configured(&python_settings(py, overrides)).unwrap_err();
+            let error = read_settings_layer(&python_settings(py, overrides)).unwrap_err();
             assert!(error.is_instance_of::<PyValueError>(py));
             assert!(error.to_string().contains("http_settings.ssl_"));
         });
@@ -486,21 +488,22 @@ user_agent='litellm/9.9.9',
 
     #[test]
     fn unsupported_settings_are_reported_once_per_process() {
-        let reported = Mutex::default();
+        let reported = FirstSeen::default();
         let curve = Unsupported::EcdhCurve("secp521r1".into());
         let level = Unsupported::SecurityLevel("@SECLEVEL=1".into());
+        let first = [curve.clone(), level.clone()];
         assert_eq!(
-            unreported(&reported, vec![curve.clone(), level.clone()]),
-            [curve.clone(), level]
+            unreported(&reported, &first).collect::<Vec<_>>(),
+            [&curve, &level]
         );
-        assert_eq!(unreported(&reported, vec![curve]), []);
+        assert_eq!(unreported(&reported, &[curve]).count(), 0);
     }
 
     #[test]
     fn mutable_globals_use_their_consumer_operations() {
         Python::initialize();
         Python::attach(|py| {
-            let layer = configured(&python_settings(py,
+            let layer = read_settings_layer(&python_settings(py,
                 "force_ipv4='yes', http2=1, disable_aiohttp_transport=1, aiohttp_trust_env=[1], disable_aiohttp_trust_env=[], ssl_security_level=1, ssl_ecdh_curve=[]"
             )).unwrap();
             assert_eq!(layer.force_ipv4, Some(true));
@@ -510,7 +513,7 @@ user_agent='litellm/9.9.9',
             assert_eq!(layer.disable_aiohttp_trust_env, Some(false));
             assert_eq!(layer.ssl_security_level, None);
             assert_eq!(layer.ssl_ecdh_curve, None);
-            let error = configured(&python_settings(py, "user_agent=1")).unwrap_err();
+            let error = read_settings_layer(&python_settings(py, "user_agent=1")).unwrap_err();
             assert!(error.is_instance_of::<PyRuntimeError>(py));
         });
     }

@@ -153,7 +153,7 @@ fn is_label_character(character: char) -> bool {
     matches!(character, '_' | '-') || LABEL_CHARACTER_CATEGORIES.contains(&category(character))
 }
 
-fn normalized(text: &str) -> String {
+fn normalize_label(text: &str) -> String {
     text.to_lowercase()
         .chars()
         .map(|character| match is_label_character(character) {
@@ -165,12 +165,12 @@ fn normalized(text: &str) -> String {
 }
 
 fn normalized_label(key: &str, value: &str) -> Option<Label> {
-    let key = normalized(key);
+    let key = normalize_label(key);
     let starts_with_a_letter = key
         .chars()
         .next()
         .is_some_and(|first| KEY_START_CATEGORIES.contains(&category(first)));
-    starts_with_a_letter.then(|| (key, normalized(value)))
+    starts_with_a_letter.then(|| (key, normalize_label(value)))
 }
 
 fn is_reserved(key: &str) -> bool {

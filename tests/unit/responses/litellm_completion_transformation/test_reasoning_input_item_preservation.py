@@ -14,10 +14,15 @@ JSON array of thinking blocks on the response side.
 """
 
 import json
+from collections.abc import Mapping, Sequence
 from itertools import chain
+from typing import Final
 
+import httpx
 import pytest
 
+import litellm
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
@@ -235,9 +240,8 @@ class TestEncryptedReasoningRoundTrip:
         ]
         assert len(messages[0]["tool_calls"]) == 1
 
-    def test_merge_keeps_only_the_newest_block(self):
-        """Blocks from separate turns would otherwise sit side by side on one message."""
-        messages = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
+    def test_merge_keeps_only_the_newest_block(self) -> None:
+        messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
             [
                 {
                     "role": "assistant",
@@ -255,21 +259,20 @@ class TestEncryptedReasoningRoundTrip:
         assert [block["thinking"] for block in messages[0]["thinking_blocks"]] == ["newer"]
 
     @pytest.mark.parametrize("answer_first", [True, False], ids=["answer_before_searches", "searches_before_answer"])
-    def test_web_search_turn_replays_only_its_last_thinking_block(self, answer_first):
-        """Claude rejects a follow-up whose replay puts blocks it wrote apart side by side."""
-        blocks = [
+    def test_web_search_turn_replays_only_its_last_thinking_block(self, answer_first: bool) -> None:
+        blocks: Final = [
             {"type": "thinking", "thinking": "", "signature": "sig-before-search-1"},
             {"type": "thinking", "thinking": "", "signature": "sig-before-search-2"},
             {"type": "thinking", "thinking": "", "signature": "sig-before-answer"},
         ]
-        answer = {
+        answer: Final = {
             "type": "message",
             "id": "msg_1",
             "role": "assistant",
             "status": "completed",
             "content": [{"type": "output_text", "text": "Paul Haggis.", "annotations": []}],
         }
-        searches = [
+        searches: Final = [
             {
                 "type": "web_search_call",
                 "id": "ws_1",
@@ -283,7 +286,7 @@ class TestEncryptedReasoningRoundTrip:
                 "action": {"type": "search", "query": "Crash 2004 film director"},
             },
         ]
-        messages = _transform_input(
+        messages: Final = _transform_input(
             [
                 {"role": "user", "content": "Who directed the 2006 Best Picture winner?"},
                 {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
@@ -291,14 +294,13 @@ class TestEncryptedReasoningRoundTrip:
                 {"role": "user", "content": "Summarize that in one sentence."},
             ]
         )
-        assistants = [message for message in messages if message["role"] == "assistant"]
+        assistants: Final = [message for message in messages if message["role"] == "assistant"]
         assert list(chain.from_iterable(message.get("thinking_blocks") or [] for message in assistants)) == [blocks[-1]]
         assert "Paul Haggis." in json.dumps([message["content"] for message in assistants])
         assert messages[-1]["role"] == "user"
 
-    def test_reasoning_before_a_user_turn_replays_one_block_in_one_message(self):
-        """A stateless replay must not leave blocks side by side either."""
-        messages = _transform_input(
+    def test_reasoning_before_a_user_turn_replays_one_block_in_one_message(self) -> None:
+        messages: Final = _transform_input(
             [
                 {
                     "type": "reasoning",
@@ -453,3 +455,119 @@ class TestNonReasoningInputItemUnchanged:
         assert len(out) == 1
         assert out[0]["role"] == "assistant"
         assert out[0]["content"] == "hi"
+
+
+class _RecordingChatServer:
+    def __init__(self) -> None:
+        self.request_body: Mapping[str, object] | None = None
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.request_body = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "qwen3",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Four"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
+            },
+            request=request,
+        )
+
+
+_QUESTION: Final = {"role": "user", "content": "What is 2+2?"}
+_FOLLOW_UP: Final = {"role": "user", "content": "Answer in one word."}
+_REASONING: Final = {
+    "type": "reasoning",
+    "id": "rs_1",
+    "summary": [{"type": "summary_text", "text": "The user asks a simple sum."}],
+}
+_SECOND_REASONING: Final = {
+    "type": "reasoning",
+    "id": "rs_2",
+    "summary": [{"type": "summary_text", "text": "Keep it short."}],
+}
+_ANSWER: Final = {"role": "assistant", "content": "4"}
+
+
+class TestBridgedReasoningReachesStrictChatServers:
+    """llama.cpp answers 400 to an assistant message with neither content nor tool_calls (#54504)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("input_items", "expected_assistant_contents"),
+        [
+            pytest.param((_QUESTION, _REASONING, _FOLLOW_UP), ("",), id="reasoning-then-user"),
+            pytest.param((_QUESTION, _REASONING), ("",), id="trailing-reasoning"),
+            pytest.param((_QUESTION, _REASONING, _SECOND_REASONING, _FOLLOW_UP), ("",), id="two-reasoning-items"),
+            pytest.param((_QUESTION, _REASONING, _ANSWER, _FOLLOW_UP), ("4",), id="reasoning-then-answer"),
+        ],
+    )
+    async def test_every_assistant_message_on_the_wire_carries_content(
+        self, input_items: Sequence[Mapping[str, object]], expected_assistant_contents: tuple[str, ...]
+    ) -> None:
+        server: Final = _RecordingChatServer()
+        client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(server))
+
+        await litellm.aresponses(
+            model="hosted_vllm/qwen3",
+            api_base="http://llama.invalid/v1",
+            api_key="none",
+            input=list(input_items),
+            use_chat_completions_api=True,
+            client=client,
+        )
+
+        assert server.request_body is not None, "the bridged turn never reached the provider"
+        wire_messages: Final = server.request_body["messages"]
+        assert isinstance(wire_messages, list)
+        assistant_messages: Final = tuple(m for m in wire_messages if m["role"] == "assistant")
+        assert tuple(m.get("content") for m in assistant_messages) == expected_assistant_contents
+        assert any("The user asks a simple sum." in (m.get("reasoning_content") or "") for m in assistant_messages)
+
+
+class _RecordingAnthropicServer:
+    def __init__(self) -> None:
+        self.request_body: Mapping[str, object] | None = None
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.request_body = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": "4"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            },
+            request=request,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_signed_dangling_reasoning_item_reaches_anthropic_as_thinking_alone() -> None:
+    signed_thinking: Final = {"type": "thinking", "thinking": "The user asks a simple sum.", "signature": "sig-one"}
+    server: Final = _RecordingAnthropicServer()
+
+    await litellm.aresponses(
+        model="anthropic/claude-sonnet-5-5",
+        api_key="sk-ant-test",
+        input=[
+            _QUESTION,
+            {"type": "reasoning", "id": "rs_1", "encrypted_content": json.dumps([signed_thinking])},
+            _FOLLOW_UP,
+        ],
+        reasoning={"effort": "high"},
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+    )
+
+    assert server.request_body is not None, "the bridged turn never reached Anthropic"
+    wire_messages: Final = server.request_body["messages"]
+    assert isinstance(wire_messages, list)
+    assert [m["content"] for m in wire_messages if m["role"] == "assistant"] == [[signed_thinking]]

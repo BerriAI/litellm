@@ -14,7 +14,7 @@ use super::live::LiveDict;
 /// Lowerings kept at once. Past it the cache starts over, so rows no table holds any more are not kept forever
 const LOWERED_ROWS: usize = 4096;
 
-/// What a snapshot's table and rules are valid for: main's `ModelCostVersion` and the version of the host's
+/// What a snapshot's table and rules are valid for: Python's `ModelCostVersion` and the version of the host's
 /// `fallback_generalizations` rules, which moves each time the host installs a rule list
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Generation {
@@ -57,7 +57,7 @@ pub(crate) struct Snapshots {
 }
 
 impl Snapshots {
-    /// The snapshot for `generation` and `config`, built from `read` only when either moved. Main reads the discount
+    /// The snapshot for `generation` and `config`, built from `read` only when either moved. Python reads the discount
     /// and margin dicts live on every call, so `config` is what the host read on this call and is compared by value,
     /// whether the dicts were replaced or edited in place. `read` runs with no lock held
     pub(crate) fn at<E>(
@@ -95,7 +95,7 @@ impl Snapshots {
 struct LoweredRows(Mutex<HashMap<(String, String), Arc<LoweredRow>>>);
 
 impl LoweredRows {
-    fn lowered(&self, key: &str, provider: &str, fields: Arc<Fields>) -> Arc<LoweredRow> {
+    fn get_or_lower(&self, key: &str, provider: &str, fields: Arc<Fields>) -> Arc<LoweredRow> {
         let at = (key.to_owned(), provider.to_owned());
         if let Some(kept) = lock(&self.0).get(&at).filter(|kept| kept.fields == fields) {
             return Arc::clone(kept);
@@ -144,8 +144,8 @@ impl CatalogView for CallView<'_> {
             .unwrap_or_default()
     }
 
-    fn lowered(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
-        Some(self.lowered.lowered(key, provider, self.fields(key)?))
+    fn lower_row(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
+        Some(self.lowered.get_or_lower(key, provider, self.fields(key)?))
     }
 }
 
@@ -180,7 +180,7 @@ mod tests {
 
     /// Asks one `Snapshots` for each `(generation, config)` in turn over an empty table, and gives back each snapshot
     /// it handed out with how many times it read the table, rules and names
-    fn snapshots_at(asked: &[(Generation, CostConfig)]) -> (Vec<Arc<CostSnapshot>>, usize) {
+    fn snapshots_at(configs: &[(Generation, CostConfig)]) -> (Vec<Arc<CostSnapshot>>, usize) {
         Python::initialize();
         Python::attach(|py| {
             let table = Arc::new(Store::new(LiveDict::new(&PyDict::new(py))));
@@ -196,7 +196,7 @@ mod tests {
                     },
                 ))
             };
-            let handed: Vec<Arc<CostSnapshot>> = asked
+            let handed: Vec<Arc<CostSnapshot>> = configs
                 .iter()
                 .map(|(generation, config)| {
                     snapshots.at(*generation, config.clone(), read).unwrap()
@@ -232,7 +232,7 @@ mod tests {
         assert_eq!(reads, 2);
     }
 
-    /// Main reads the config dicts live on every call, so a snapshot answers with the config the host read on this
+    /// Python reads the config dicts live on every call, so a snapshot answers with the config the host read on this
     /// call however the dict changed: replaced (even by a new dict at the old one's address) or edited in place
     #[rstest]
     fn a_snapshot_prices_with_the_config_read_on_this_call() {
@@ -240,12 +240,12 @@ mod tests {
             provider: Some("anthropic"),
             ..AdjustmentKey::default()
         };
-        let asked: Vec<(Generation, CostConfig)> = [0.1, 0.1, 0.5, 0.1]
+        let configs: Vec<(Generation, CostConfig)> = [0.1, 0.1, 0.5, 0.1]
             .into_iter()
             .map(|fraction| (GENERATION, discount(fraction)))
             .collect();
 
-        let (handed, reads) = snapshots_at(&asked);
+        let (handed, reads) = snapshots_at(&configs);
 
         let applied: Vec<Option<f64>> = handed
             .iter()
