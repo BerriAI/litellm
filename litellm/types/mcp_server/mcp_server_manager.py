@@ -291,6 +291,7 @@ class MCPServer(LiteLLMBaseModel):
     # forwarded; see ``client_meta_for_upstream``.
     forward_client_meta: bool = False
     dcr_bridge: bool | None = None
+    forward_authorized_token: bool = False
     accepted_audiences: list[str] | None = None  # mutable-ok: Pydantic JSON list field matching Prisma String[]
     required_scopes: list[str] | None = None  # mutable-ok: Pydantic JSON list field matching Prisma String[]
     scopes_jwt_field: str = "scp"

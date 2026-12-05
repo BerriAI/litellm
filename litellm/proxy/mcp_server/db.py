@@ -1312,17 +1312,33 @@ async def _update_mcp_server_row(
     data_dict: Mapping[str, object],
     expected_updated_at: datetime | None = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | McpIdentifierConflict | None":
+    from litellm.proxy._types import is_forward_authorized_token_eligible
+
     identifier_write: Final = any(field in data_dict for field in ("server_name", "alias"))
     protocol_write: Final = bool({"transport", "mcp_info"}.intersection(data_dict))
+    forward_token_write: Final = bool(data_dict.get("forward_authorized_token")) and "auth_type" not in data_dict
+    row_lock_write: Final = protocol_write or forward_token_write
 
     async def _update(
         table: "TableActions[prisma_db_models.LiteLLM_MCPServerTable]",
     ) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
-        if protocol_write:
+        if protocol_write or forward_token_write:
             stored: Final = await table.find_unique(where={"server_id": server_id})
             if stored is None:
                 return None
-            _validate_mcp_protocol_write(stored, data_dict)
+            if protocol_write:
+                _validate_mcp_protocol_write(stored, data_dict)
+            stored_auth_type: Final[object] = getattr(stored, "auth_type", None)
+            if forward_token_write and not is_forward_authorized_token_eligible(stored_auth_type):
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "error": (
+                            "forward_authorized_token is only supported for auth_type oauth_delegate "
+                            f"(effective auth_type: {stored_auth_type!r})."
+                        )
+                    },
+                )
         if expected_updated_at is not None:
             changed: Final = await table.update_many(
                 where={"server_id": server_id, "updated_at": expected_updated_at}, data=data_dict
@@ -1333,7 +1349,7 @@ async def _update_mcp_server_row(
             data=data_dict,
         )
 
-    if not identifier_write and not protocol_write:
+    if not identifier_write and not row_lock_write:
         return await _update(_mcp_server_table_actions(prisma_client))
     if "alias" in data_dict and not data_dict["alias"] and "server_name" not in data_dict:
         # Clearing the alias drops the prefix to the stored server_name, which
@@ -1347,7 +1363,7 @@ async def _update_mcp_server_row(
             alias=None,
             exclude_server_id=server_id,
             write=_update,
-            lock_server_id=server_id if protocol_write else None,
+            lock_server_id=server_id if row_lock_write else None,
         )
     return await _mcp_server_write_if_identifier_free(
         prisma_client,
@@ -1355,7 +1371,7 @@ async def _update_mcp_server_row(
         alias=_identifier_field(data_dict, "alias"),
         exclude_server_id=server_id,
         write=_update,
-        lock_server_id=server_id if protocol_write else None,
+        lock_server_id=server_id if row_lock_write else None,
     )
 
 

@@ -1423,6 +1423,14 @@ def _per_server_oauth_discovery_error() -> ValueError:
     )
 
 
+def _forward_authorized_token_error(auth_type: object) -> ValueError:
+    return ValueError(f"forward_authorized_token is only supported for auth_type oauth_delegate (got {auth_type!r}).")
+
+
+def is_forward_authorized_token_eligible(auth_type: object) -> bool:
+    return auth_type == MCPAuth.oauth_delegate
+
+
 _NON_EMPTY_STR_LIST_ADAPTER: Final = TypeAdapter(list[str])
 
 
@@ -1450,6 +1458,16 @@ def _normalize_jwt_validation_fields(values: object) -> object:
         {"scopes_jwt_field": raw_scopes_field.strip() or "scp"} if isinstance(raw_scopes_field, str) else {}
     )
     return {**values, **list_updates, **scopes_update}
+
+
+def _normalize_forward_authorized_token_fields(values: object, require_auth_type: bool) -> object:
+    normalized: Final = _normalize_jwt_validation_fields(values)
+    if not isinstance(normalized, Mapping) or not normalized.get("forward_authorized_token"):
+        return normalized
+    auth_type: Final[object] = normalized.get("auth_type")
+    if is_forward_authorized_token_eligible(auth_type) or (not require_auth_type and "auth_type" not in normalized):
+        return normalized
+    raise _forward_authorized_token_error(auth_type)
 
 
 def is_per_server_oauth_discovery_eligible(
@@ -1539,6 +1557,7 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     delegate_auth_to_upstream: bool = False
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
+    forward_authorized_token: bool = False
     accepted_audiences: list[str] | None = None  # mutable-ok: Pydantic JSON list field
     required_scopes: list[str] | None = None  # mutable-ok: Pydantic JSON list field
     scopes_jwt_field: str = "scp"
@@ -1612,8 +1631,8 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
 
     @model_validator(mode="before")
     @classmethod
-    def validate_jwt_validation_fields(cls, values: object) -> object:
-        return _normalize_jwt_validation_fields(values)
+    def validate_forward_authorized_token_auth_type(cls, values: object) -> object:
+        return _normalize_forward_authorized_token_fields(values, require_auth_type=True)
 
 
 class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
@@ -1665,6 +1684,7 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     delegate_auth_to_upstream: bool = False
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
+    forward_authorized_token: bool = False
     accepted_audiences: list[str] | None = None  # mutable-ok: Pydantic JSON list field
     required_scopes: list[str] | None = None  # mutable-ok: Pydantic JSON list field
     scopes_jwt_field: str = "scp"
@@ -1720,8 +1740,8 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
 
     @model_validator(mode="before")
     @classmethod
-    def validate_jwt_validation_fields(cls, values: object) -> object:
-        return _normalize_jwt_validation_fields(values)
+    def validate_forward_authorized_token_auth_type(cls, values: object) -> object:
+        return _normalize_forward_authorized_token_fields(values, require_auth_type=False)
 
 
 from litellm.models.mcp_server import (  # noqa: E402

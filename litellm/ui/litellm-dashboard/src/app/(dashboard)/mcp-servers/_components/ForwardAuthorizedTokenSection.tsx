@@ -3,25 +3,49 @@ import React from "react";
 import { useTranslation } from "react-i18next";
 
 import { MountedFormField } from "@/components/common_components/MountedFormField";
-import { AUTH_TYPE } from "@/components/mcp_tools/types";
+import { AUTH_TYPE, isClientForwardedTokenMode } from "@/components/mcp_tools/types";
 import { MultiSelect } from "@/components/shared/MultiSelect";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { SimpleTooltip } from "@/components/ui/tooltip";
-import { tagsControl, textControl } from "./mcpFieldRules";
+import { switchControl, tagsControl, textControl } from "./mcpFieldRules";
 
 const DEFAULT_SCOPES_JWT_FIELD = "scp";
 
-export default function JwtValidationSection({ authType }: { authType?: string | null }) {
+export default function ForwardAuthorizedTokenSection({
+  authType,
+  initialChecked = false,
+}: {
+  authType?: string | null;
+  initialChecked?: boolean;
+}) {
   const { t } = useTranslation();
-  if (authType !== AUTH_TYPE.TRUE_PASSTHROUGH) return null;
+  if (!isClientForwardedTokenMode(authType)) return null;
 
   return (
     <div className="space-y-4">
+      {authType === AUTH_TYPE.OAUTH_DELEGATE && (
+        <MountedFormField
+          label={
+            <span className="text-sm font-medium text-foreground flex items-center">
+              {t("mcpServers.forwardAuthorizedToken.toggle.label")}
+              <SimpleTooltip content={t("mcpServers.forwardAuthorizedToken.toggle.tooltip")}>
+                <Info className="ml-2 size-4 text-info hover:text-info/80 cursor-help" />
+              </SimpleTooltip>
+            </span>
+          }
+          name="forward_authorized_token"
+          defaultValue={initialChecked}
+        >
+          {(control) => <Switch {...switchControl(control)} />}
+        </MountedFormField>
+      )}
+
       <MountedFormField
         label={
           <span className="text-sm font-medium text-foreground flex items-center">
-            {t("mcpServers.jwtValidation.acceptedAudiences.label")}
-            <SimpleTooltip content={t("mcpServers.jwtValidation.acceptedAudiences.tooltip")}>
+            {t("mcpServers.forwardAuthorizedToken.acceptedAudiences.label")}
+            <SimpleTooltip content={t("mcpServers.forwardAuthorizedToken.acceptedAudiences.tooltip")}>
               <Info className="ml-2 size-4 text-info hover:text-info/80 cursor-help" />
             </SimpleTooltip>
           </span>
@@ -31,7 +55,7 @@ export default function JwtValidationSection({ authType }: { authType?: string |
         {(control) => (
           <MultiSelect
             {...tagsControl(control, t)}
-            placeholder={t("mcpServers.jwtValidation.acceptedAudiences.placeholder")}
+            placeholder={t("mcpServers.forwardAuthorizedToken.acceptedAudiences.placeholder")}
             className="rounded-lg"
           />
         )}
@@ -40,8 +64,8 @@ export default function JwtValidationSection({ authType }: { authType?: string |
       <MountedFormField
         label={
           <span className="text-sm font-medium text-foreground flex items-center">
-            {t("mcpServers.jwtValidation.requiredScopes.label")}
-            <SimpleTooltip content={t("mcpServers.jwtValidation.requiredScopes.tooltip")}>
+            {t("mcpServers.forwardAuthorizedToken.requiredScopes.label")}
+            <SimpleTooltip content={t("mcpServers.forwardAuthorizedToken.requiredScopes.tooltip")}>
               <Info className="ml-2 size-4 text-info hover:text-info/80 cursor-help" />
             </SimpleTooltip>
           </span>
@@ -51,7 +75,7 @@ export default function JwtValidationSection({ authType }: { authType?: string |
         {(control) => (
           <MultiSelect
             {...tagsControl(control, t)}
-            placeholder={t("mcpServers.jwtValidation.requiredScopes.placeholder")}
+            placeholder={t("mcpServers.forwardAuthorizedToken.requiredScopes.placeholder")}
             className="rounded-lg"
           />
         )}
@@ -60,8 +84,8 @@ export default function JwtValidationSection({ authType }: { authType?: string |
       <MountedFormField
         label={
           <span className="text-sm font-medium text-foreground flex items-center">
-            {t("mcpServers.jwtValidation.scopesJwtField.label")}
-            <SimpleTooltip content={t("mcpServers.jwtValidation.scopesJwtField.tooltip")}>
+            {t("mcpServers.forwardAuthorizedToken.scopesJwtField.label")}
+            <SimpleTooltip content={t("mcpServers.forwardAuthorizedToken.scopesJwtField.tooltip")}>
               <Info className="ml-2 size-4 text-info hover:text-info/80 cursor-help" />
             </SimpleTooltip>
           </span>

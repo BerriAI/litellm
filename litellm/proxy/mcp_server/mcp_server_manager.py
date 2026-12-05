@@ -92,6 +92,7 @@ from litellm.proxy._types import (
     MCPTransportType,
     SpecialMCPServerNames,
     UserAPIKeyAuth,
+    is_forward_authorized_token_eligible,
     is_per_server_oauth_discovery_eligible,
 )
 from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
@@ -464,6 +465,7 @@ class MCPServerConfig(TypedDict, total=False):
     delegate_auth_to_upstream: bool
     oauth_passthrough: bool
     forward_client_meta: ReadOnly[object]
+    forward_authorized_token: ReadOnly[object]
     accepted_audiences: ReadOnly[object]
     required_scopes: ReadOnly[object]
     scopes_jwt_field: ReadOnly[object]
@@ -545,6 +547,27 @@ def _config_per_server_oauth_discovery(
         raise ValueError(
             f"Invalid config for MCP server '{server_ref}': per_server_oauth_discovery is only supported for "
             "auth_type oauth2 with oauth2_flow authorization_code and without delegate_auth_to_upstream."
+        )
+    return enabled
+
+
+def _config_forward_authorized_token(
+    server_config: MCPServerConfig,
+    server_ref: str,
+    auth_type: MCPAuthType | None,
+) -> bool:
+    match server_config.get("forward_authorized_token", False):
+        case bool() as enabled:
+            pass
+        case other:
+            raise ValueError(
+                f"Invalid config for MCP server '{server_ref}': forward_authorized_token must be a boolean "
+                f"(got {other!r})."
+            )
+    if enabled and not is_forward_authorized_token_eligible(auth_type):
+        raise ValueError(
+            f"Invalid config for MCP server '{server_ref}': forward_authorized_token is only supported for "
+            f"auth_type oauth_delegate (got {auth_type!r})."
         )
     return enabled
 
@@ -1266,6 +1289,25 @@ def _write_user_env_vars_cache(user_id: str, server_id: str, values: dict[str, s
     _user_env_vars_cache[cache_key] = (values, time.monotonic())
 
 
+def _forward_authorized_caller_strip_decision(
+    mcp_server: MCPServer,
+    raw_headers: Mapping[str, str] | None,
+    user_api_key_auth: UserAPIKeyAuth | None,
+) -> bool | None:
+    if user_api_key_auth is None or not user_api_key_auth.mcp_forwards_caller_authorization:
+        return None
+    if is_legacy_upstream_delegate(mcp_server) and not user_api_key_auth.mcp_authorized_forward_server_ids:
+        return False
+    if (
+        is_forward_authorized_token_server(mcp_server)
+        and mcp_server.server_id in user_api_key_auth.mcp_authorized_forward_server_ids
+    ):
+        # Defense in depth: never forward a LiteLLM virtual key (sk-...) upstream.
+        auth_header: Final = _raw_header_value(raw_headers, "authorization")
+        return bool(auth_header and strip_auth_scheme(auth_header, "Bearer").startswith(LITELLM_VIRTUAL_KEY_PREFIX))
+    return None
+
+
 def should_strip_caller_authorization(
     mcp_server: MCPServer,
     raw_headers: dict[str, str] | None,
@@ -1309,12 +1351,9 @@ def should_strip_caller_authorization(
     - **Every other mode**: forward. The caller's ``Authorization`` only reaches
       the upstream because the admin listed it in ``extra_headers``.
     """
-    if (
-        user_api_key_auth is not None
-        and user_api_key_auth.mcp_forwards_caller_authorization
-        and is_legacy_upstream_delegate(mcp_server)
-    ):
-        return False
+    forward_decision: Final = _forward_authorized_caller_strip_decision(mcp_server, raw_headers, user_api_key_auth)
+    if forward_decision is not None:
+        return forward_decision
     if _authorization_is_admission_jwt(raw_headers, user_api_key_auth):
         return True
     if mcp_server.auth_type == MCPAuth.oauth2_token_exchange:
@@ -1368,12 +1407,23 @@ LITELLM_VIRTUAL_KEY_PREFIX: Final = "sk-"
 
 
 def _raw_header_value(raw_headers: Mapping[str, str] | None, name: str) -> str | None:
-    return next((v for k, v in (raw_headers or {}).items() if isinstance(k, str) and k.lower() == name), None)
+    return next((v for k, v in (raw_headers or {}).items() if k.lower() == name), None)
 
 
 def _has_explicit_litellm_admission_header(raw_headers: Mapping[str, str] | None) -> bool:
-    """Admission only consumes a non-empty ``x-litellm-api-key``; an empty one falls back to ``Authorization``."""
-    return bool(_raw_header_value(raw_headers, "x-litellm-api-key"))
+    """Admission consumes a non-empty ``x-litellm-api-key`` or configured ``litellm_key_header_name``."""
+    if _raw_header_value(raw_headers, "x-litellm-api-key"):
+        return True
+    from litellm.proxy.mcp_server.utils import (  # noqa: PLC0415  # lazy import avoids circular dependency
+        _custom_litellm_key_header_name,  # pyright: ignore[reportPrivateUsage]  # reuse shared credential-header setting
+    )
+
+    custom_name: Final = _custom_litellm_key_header_name()
+    return bool(
+        custom_name is not None
+        and custom_name.lower() != "authorization"
+        and _raw_header_value(raw_headers, custom_name.lower())
+    )
 
 
 _GENERAL_SETTINGS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
@@ -1725,6 +1775,11 @@ async def _materialize_auth_headers(auth: httpx2.Auth | None) -> dict[str, str] 
         await flow.aclose()
     header_value: Final = first_request.headers.get(header_name)
     return {header_name: header_value} if header_value else None
+
+
+def is_forward_authorized_token_server(server: MCPServer) -> bool:
+    """True for an ``oauth_delegate`` server opted into single-token verified JWT forwarding."""
+    return server.is_oauth_delegate and server.forward_authorized_token is True
 
 
 def is_legacy_upstream_delegate(server: MCPServer) -> bool:
@@ -3042,6 +3097,9 @@ class MCPServerManager:
             config_per_server_oauth_discovery = _config_per_server_oauth_discovery(
                 server_config, server_name or server_id, auth_type, config_oauth2_flow
             )
+            config_forward_authorized_token: Final = _config_forward_authorized_token(
+                server_config, server_name or server_id, auth_type
+            )
             config_accepted_audiences: Final = _config_optional_str_list(
                 server_config, server_name or server_id, "accepted_audiences"
             )
@@ -3145,6 +3203,7 @@ class MCPServerManager:
                 oauth_passthrough=bool(server_config.get("oauth_passthrough", False)),
                 forward_client_meta=_config_forward_client_meta(server_config, server_name or server_id),
                 dcr_bridge=config_dcr_bridge,
+                forward_authorized_token=config_forward_authorized_token,
                 accepted_audiences=config_accepted_audiences,
                 required_scopes=config_required_scopes,
                 scopes_jwt_field=config_scopes_jwt_field,
@@ -3720,6 +3779,7 @@ class MCPServerManager:
             delegate_auth_to_upstream=bool(getattr(mcp_server, "delegate_auth_to_upstream", False)),
             oauth_passthrough=bool(getattr(mcp_server, "oauth_passthrough", False)),
             dcr_bridge=getattr(mcp_server, "dcr_bridge", None),
+            forward_authorized_token=getattr(mcp_server, "forward_authorized_token", False) is True,
             accepted_audiences=_extract_optional_str_list_attr(mcp_server, "accepted_audiences"),
             required_scopes=_extract_optional_str_list_attr(mcp_server, "required_scopes"),
             scopes_jwt_field=(
@@ -4017,6 +4077,16 @@ class MCPServerManager:
         resource_server_ids: Final = user_api_key_auth.mcp_session_resource_server_ids
         return None if resource_server_ids is None else frozenset(resource_server_ids)
 
+    @staticmethod
+    def _authorized_forward_server_scope(user_api_key_auth: UserAPIKeyAuth | None) -> frozenset[str] | None:
+        if (
+            user_api_key_auth is not None
+            and user_api_key_auth.mcp_forwards_caller_authorization
+            and user_api_key_auth.mcp_authorized_forward_server_ids
+        ):
+            return frozenset(user_api_key_auth.mcp_authorized_forward_server_ids)
+        return None
+
     async def get_allowed_mcp_servers(
         self,
         user_api_key_auth: UserAPIKeyAuth | None = None,
@@ -4032,9 +4102,15 @@ class MCPServerManager:
         2. If admin, not bound to a real team, and no object_permission, return all servers
         3. Otherwise, use standard permission checks
         """
+        forward_scope: Final = MCPServerManager._authorized_forward_server_scope(user_api_key_auth)
         if managed_agent_policy(user_api_key_auth) is not None:
             managed: Final = await MCPRequestHandler.get_allowed_mcp_servers(user_api_key_auth)
-            return managed if access is None else [server for server in managed if server in access.server_ids]
+            return [
+                server
+                for server in managed
+                if (access is None or server in access.server_ids)
+                and (forward_scope is None or server in forward_scope)
+            ]
 
         from litellm.proxy.proxy_server import general_settings as proxy_general_settings
 
@@ -4130,7 +4206,11 @@ class MCPServerManager:
             if len(combined_servers) == 0:
                 verbose_logger.debug("No allowed MCP Servers found for user api key auth.")
             scope = MCPServerManager._admitted_session_resource_scope(user_api_key_auth)
-            return [server_id for server_id in combined_servers if scope is None or server_id in scope]
+            return [
+                server_id
+                for server_id in combined_servers
+                if (scope is None or server_id in scope) and (forward_scope is None or server_id in forward_scope)
+            ]
         except Exception:  # noqa: BLE001
             verbose_logger.exception(
                 "Failed to get allowed MCP servers; team-level object_permission "
@@ -4140,7 +4220,9 @@ class MCPServerManager:
             return [
                 server_id
                 for server_id in dict.fromkeys(allow_all_server_ids + submitted_server_ids)
-                if not explicit_grants_only and (scope is None or server_id in scope)
+                if not explicit_grants_only
+                and (scope is None or server_id in scope)
+                and (forward_scope is None or server_id in forward_scope)
             ]
 
     @with_service_target(MCP_SERVERS_TARGET)
@@ -7532,9 +7614,7 @@ class MCPServerManager:
             if mcp_server.auth_type == MCPAuth.true_passthrough and (
                 mcp_server.accepted_audiences or mcp_server.required_scopes
             ):
-                from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
-                    MCPRequestHandler,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
-                )
+                from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
                 candidate_token: Final = (
                     passthrough_token_from_mcp_auth_header(mcp_auth_header)
@@ -7544,7 +7624,7 @@ class MCPServerManager:
                         None,
                     )
                 )
-                await MCPRequestHandler.validate_single_true_passthrough_server(
+                await MCPRequestHandler._validate_single_true_passthrough_server(
                     mcp_server,
                     raw_credential=candidate_token,
                 )
@@ -7560,16 +7640,22 @@ class MCPServerManager:
             )
         elif isinstance(spec.config, PassthroughConfig):
             inbound_token, forwarded_headers = take_forwarded_authorization(forwarded_headers)
-            per_server_token: Final = passthrough_token_from_mcp_auth_header(mcp_auth_header)
+            locked_to_verified_inbound: Final = (
+                mcp_server.forward_authorized_token
+                and user_api_key_auth is not None
+                and user_api_key_auth.mcp_forwards_caller_authorization
+                and mcp_server.server_id in user_api_key_auth.mcp_authorized_forward_server_ids
+            )
+            per_server_token: Final = (
+                None if locked_to_verified_inbound else passthrough_token_from_mcp_auth_header(mcp_auth_header)
+            )
             subject_token = per_server_token if per_server_token is not None else inbound_token
             if mcp_server.auth_type == MCPAuth.true_passthrough and (
                 mcp_server.accepted_audiences or mcp_server.required_scopes
             ):
-                from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
-                    MCPRequestHandler,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
-                )
+                from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
-                await MCPRequestHandler.validate_single_true_passthrough_server(
+                await MCPRequestHandler._validate_single_true_passthrough_server(
                     mcp_server,
                     raw_credential=subject_token,
                 )
@@ -8262,6 +8348,7 @@ class MCPServerManager:
             registration_url=server.configured_registration_url or server.registration_url,
             oauth2_flow=server.oauth2_flow,
             dcr_bridge=server.dcr_bridge,
+            forward_authorized_token=server.forward_authorized_token,
             accepted_audiences=list(server.accepted_audiences or []),
             required_scopes=list(server.required_scopes or []),
             scopes_jwt_field=server.scopes_jwt_field,
@@ -8392,6 +8479,7 @@ class MCPServerManager:
             delegate_auth_to_upstream=server.delegate_auth_to_upstream,
             oauth_passthrough=getattr(server, "oauth_passthrough", False),
             dcr_bridge=server.dcr_bridge,
+            forward_authorized_token=server.forward_authorized_token,
             accepted_audiences=list(server.accepted_audiences or []),
             required_scopes=list(server.required_scopes or []),
             scopes_jwt_field=server.scopes_jwt_field,

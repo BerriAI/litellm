@@ -38942,6 +38942,11 @@ export interface components {
             /** Extra Headers */
             extra_headers?: string[];
             /**
+             * Forward Authorized Token
+             * @default false
+             */
+            forward_authorized_token: boolean;
+            /**
              * Forward Client Meta
              * @default false
              */
@@ -43524,6 +43529,11 @@ export interface components {
             events?: components["schemas"]["MCPServerEventsConfig"] | null;
             /** Extra Headers */
             extra_headers?: string[] | null;
+            /**
+             * Forward Authorized Token
+             * @default false
+             */
+            forward_authorized_token: boolean;
             /**
              * Forward Client Meta
              * @default false
@@ -54901,6 +54911,11 @@ export interface components {
             events?: components["schemas"]["MCPServerEventsConfig"] | null;
             /** Extra Headers */
             extra_headers?: string[] | null;
+            /**
+             * Forward Authorized Token
+             * @default false
+             */
+            forward_authorized_token: boolean;
             /**
              * Forward Client Meta
              * @default false
