@@ -4129,6 +4129,7 @@ async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_han
             yield
 
     failure_hooks: Final[list[str]] = []
+    reservation_settled_before_the_failure_report: Final[list[bool]] = []
 
     class FailureHookRecorder(CustomLogger):
         async def async_post_call_failure_hook(
@@ -4139,6 +4140,9 @@ async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_han
             traceback_str: str | None = None,
         ) -> None:
             failure_hooks.append(type(original_exception).__name__)
+            reservation_settled_before_the_failure_report.append(
+                user_api_key_dict.budget_reservation.get("finalized") is True
+            )
 
     monkeypatch.setattr(litellm, "callbacks", [RefusingHook(), FailureHookRecorder()])
     spend_rows: Final = _SpendRows()
@@ -4149,7 +4153,11 @@ async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_han
 
     logging_obj._on_deferred_stream_complete = run_parked
     request_data: Final = {"model": "litellm-qa-msgstream", "litellm_logging_obj": logging_obj}
-    user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages")
+    user_api_key_dict: Final = UserAPIKeyAuth(
+        api_key="sk-1",
+        request_route="/v1/messages",
+        budget_reservation={"reserved_cost": 0.01, "input_cost": 0.0001, "entries": []},
+    )
     proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
     client: Final[list[asyncio.Task[object]]] = []
 
@@ -4186,3 +4194,6 @@ async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_han
     assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
     assert spend_rows.rows[0][3] > 0
     assert spend_rows.failure_errors == [("400", "BlockedPiiEntityError")]
+    assert reservation_settled_before_the_failure_report == [False], (
+        "the failure report settles the reservation at the row's cost, so a hangup must not settle it at input cost first"
+    )
