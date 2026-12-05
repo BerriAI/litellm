@@ -126,6 +126,7 @@ def test_settings_as_dict_of_a_default_router(make_core: MakeCore) -> None:
         "model_group_alias": {},
         "enable_weighted_failover": False,
         "enable_mid_stream_fallback_continuation": False,
+        "never_resend_delivered": False,
         "enable_tag_filtering": False,
         "tag_routing_prefix": "",
         "fallback_on_unsupported_params": True,

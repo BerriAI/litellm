@@ -434,6 +434,7 @@ def test_settings_as_dict_lists_the_runtime_updatable_settings(make_core: MakeCo
         "model_group_alias",
         "enable_weighted_failover",
         "enable_mid_stream_fallback_continuation",
+        "never_resend_delivered",
         "enable_tag_filtering",
         "tag_routing_prefix",
         "fallback_on_unsupported_params",
