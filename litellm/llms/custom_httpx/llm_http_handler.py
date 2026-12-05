@@ -1783,8 +1783,10 @@ class BaseLLMHTTPHandler:
         api_key: str | None,
     ) -> TranscriptionResponse:
         """Shared logic for transforming audio transcription responses."""
-        transformed: Final = provider_config.transform_audio_transcription_response(
+        transformed: Final = provider_config.transform_audio_transcription_response_for_request(
+            model=model,
             raw_response=response,
+            optional_params=optional_params,
         )
         set_provider_response_headers_in_hidden_params(transformed, response.headers)
         if not provider_config.supports_subtitle_synthesis:

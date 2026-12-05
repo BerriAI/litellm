@@ -1206,6 +1206,11 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
         self.fallback_headers_adopted = True
         self._serving_stream = fallback_response
 
+    def adopt_final_response_cost(self, served_stream: object) -> None:
+        served_hidden_params: Final = get_hidden_params(served_stream) or {}
+        if "response_cost" in served_hidden_params:
+            self._hidden_params["response_cost"] = served_hidden_params["response_cost"]
+
 
 def as_output_cap(value: object) -> int | None:
     """A client-sent output cap coerced to an int: ints, floats and numeric strings, never bools
@@ -3412,6 +3417,15 @@ class Router:
         return prepared
 
     @staticmethod
+    def _adopt_final_response_cost(
+        wrapper_ref: "weakref.ref[FallbackAwareStreamWrapper]",
+        served_stream: object,
+    ) -> None:
+        adopting_wrapper: Final = wrapper_ref()
+        if adopting_wrapper is not None:
+            adopting_wrapper.adopt_final_response_cost(served_stream)
+
+    @staticmethod
     def _apply_fallback_hidden_params_to_item(
         fallback_item: object,
         prepared_fallback_hidden_params: tuple[dict[str, object], dict[str, object]],
@@ -3498,6 +3512,7 @@ class Router:
             try:
                 async for item in _achunks_with_first(model_response, first_chunk):
                     yield item
+                Router._adopt_final_response_cost(wrapper_ref, model_response)
             except MidStreamFallbackError as e:
                 with anyio.CancelScope(shield=True):
                     await close_model_response()
@@ -3562,6 +3577,7 @@ class Router:
                             ):
                                 self._combine_fallback_usage(fallback_item, complete_response_object_usage)
                             yield fallback_item
+                        Router._adopt_final_response_cost(wrapper_ref, fallback_response)
                     else:
                         # If fallback returns a non-streaming response, yield None
                         yield None
@@ -4168,6 +4184,7 @@ class Router:
             try:
                 for item in _chunks_with_first(model_response, first_chunk):
                     yield item
+                Router._adopt_final_response_cost(wrapper_ref, model_response)
             except MidStreamFallbackError as e:
                 if fallbacks_disabled_for_request(initial_kwargs) or (
                     not e.is_pre_first_chunk
@@ -4231,6 +4248,10 @@ class Router:
                             ):
                                 router_self._combine_fallback_usage(fallback_item, complete_response_object_usage)
                             yield fallback_item
+                        Router._adopt_final_response_cost(
+                            wrapper_ref,
+                            cast(object, fallback_response),  # cast-ok: run_async_function is untyped
+                        )
                     else:
                         yield None
 

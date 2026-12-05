@@ -8,6 +8,8 @@ resolution (get_model_info) including the shipped rules in the bundled cost map.
 """
 
 import logging
+import re
+from typing import Final
 
 import pytest
 
@@ -22,6 +24,7 @@ from litellm.litellm_core_utils.fallback_generalizations import (
     match_routing_generalization,
     set_fallback_generalizations,
 )
+from litellm.router_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
 
 
 @pytest.fixture
@@ -607,6 +610,62 @@ def test_shipped_rules_refuse_none_on_an_unmapped_always_thinking_opus(shipped_c
     assert "claude-opus-5-7" not in litellm.model_cost
     with pytest.raises(BadRequestError, match="cannot disable thinking"):
         AnthropicConfig.map_reasoning_effort("none", "claude-opus-5-7", "anthropic")
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "xhigh"),
+    [
+        ("claude-newfamily-7", "anthropic", True),
+        ("claude-newfamily-7.1", "anthropic", True),
+        ("us.anthropic.claude-newfamily-7-v1:0", "bedrock", True),
+        ("claude-newfamily-7@20270101", "vertex_ai", True),
+        ("claude-newfamily-4-6", "anthropic", None),
+        ("claude-newfamily-41", "anthropic", None),
+    ],
+)
+def test_shipped_rules_let_unmapped_claude_5_and_later_accept_xhigh_effort(
+    shipped_cost_map: None, model: str, provider: str, xhigh: bool | None
+) -> None:
+    assert model not in litellm.model_cost
+    info: Final = litellm.get_model_info(model, custom_llm_provider=provider)
+    assert info.get("supports_xhigh_reasoning_effort") is xhigh
+
+
+def test_shipped_claude_rows_that_declare_xhigh_agree_with_the_xhigh_rule(shipped_cost_map: None) -> None:
+    rule: Final = next(rule for rule in get_fallback_generalization_rules() if rule["name"] == "claude-xhigh-effort")
+    pattern: Final = re.compile(rule["pattern"], re.IGNORECASE)
+    flag: Final = "supports_xhigh_reasoning_effort"
+    granted: Final = rule["model_info"][flag]
+    declared: Final = {
+        key: row[flag]
+        for key, row in litellm.model_cost.items()
+        if isinstance(row, dict) and flag in row and pattern.search(key)
+    }
+    assert declared
+    assert {key: value for key, value in declared.items() if value != granted} == {}
+
+
+@pytest.mark.parametrize(
+    ("model", "provider"),
+    [
+        ("claude-newfamily-7", "anthropic"),
+        ("us.anthropic.claude-newfamily-7-v1:0", "bedrock"),
+    ],
+)
+def test_shipped_rules_leave_none_out_of_the_effort_levels_of_unmapped_claude_5_and_later(
+    shipped_cost_map: None, model: str, provider: str
+) -> None:
+    """Opus and Sonnet 5.5 refuse thinking.type.disabled, the request ``none`` maps to, and an unmapped id
+    cannot show whether its model can turn thinking off, so /model_group/info must not list ``none`` for it."""
+    assert model not in litellm.model_cost
+    info: Final = litellm.get_model_info(model, custom_llm_provider=provider)
+    assert resolve_supported_reasoning_efforts(info, deployment_is_mapped=False) == (
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    )
 
 
 @pytest.mark.parametrize(
