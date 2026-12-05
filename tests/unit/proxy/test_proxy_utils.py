@@ -3525,18 +3525,27 @@ def _reads_cut_inside_each_frame(frames: tuple[bytes, ...]) -> tuple[bytes, ...]
     )
 
 
+class _LoggedError(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    error_code: str | None = None
+    error_class: str | None = None
+
+
 class _LoggedSpend(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     prompt_tokens: int
     completion_tokens: int
     response_cost: float
+    error_information: _LoggedError | None = None
 
 
 class _SpendRows(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.rows: list[tuple[str, int, int, float]] = []
+        self.failure_errors: list[tuple[str | None, str | None]] = []
 
     def _row(self, status: str, kwargs: Mapping[str, object]) -> tuple[str, int, int, float]:
         payload: Final = _LoggedSpend.model_validate(kwargs["standard_logging_object"])
@@ -3551,6 +3560,8 @@ class _SpendRows(CustomLogger):
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         self.rows.append(self._row("failure", kwargs))
+        error: Final = _LoggedSpend.model_validate(kwargs["standard_logging_object"]).error_information or _LoggedError()
+        self.failure_errors.append((error.error_code, error.error_class))
 
 
 def _refused_stream_logging_obj(spend_rows: _SpendRows) -> Logging:
@@ -4091,3 +4102,87 @@ async def test_refused_messages_stream_closes_the_provider_stream_still_sending(
     assert provider_closed
     assert [row[:2] for row in rows] == [("failure", 30)]
     assert rows[0][3] > 0
+
+
+@pytest.mark.asyncio
+async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_hangs_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.litellm_core_utils import logging_worker
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+
+    worker: Final = logging_worker.LoggingWorker()
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
+
+    class RefusingHook(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            read = 0
+            async for _ in response:
+                read += 1
+                if read == 4:
+                    break
+            raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+            yield
+
+    failure_hooks: Final[list[str]] = []
+
+    class FailureHookRecorder(CustomLogger):
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            failure_hooks.append(type(original_exception).__name__)
+
+    monkeypatch.setattr(litellm, "callbacks", [RefusingHook(), FailureHookRecorder()])
+    spend_rows: Final = _SpendRows()
+    logging_obj: Final = _refused_stream_logging_obj(spend_rows)
+
+    async def run_parked(parked: Awaitable[None]) -> None:
+        await parked
+
+    logging_obj._on_deferred_stream_complete = run_parked
+    request_data: Final = {"model": "litellm-qa-msgstream", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages")
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    client: Final[list[asyncio.Task[object]]] = []
+
+    async def provider() -> AsyncIterator[bytes]:
+        try:
+            for sent, frame in enumerate(_native_messages_sse(input_tokens=30, output_tokens=20)):
+                if sent == 4:
+                    await asyncio.Event().wait()
+                yield frame
+        finally:
+            client[0].cancel()
+            await asyncio.sleep(0.2)
+
+    relayed: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+        response=provider(),
+        user_api_key_dict=user_api_key_dict,
+        request_data=request_data,
+        proxy_logging_obj=proxy_logging,
+    )
+
+    async def read_all() -> list[object]:
+        return [chunk async for chunk in relayed]
+
+    client.append(asyncio.ensure_future(read_all()))
+    with pytest.raises(asyncio.CancelledError):
+        await client[0]
+    for _ in range(100):
+        if "BlockedPiiEntityError" in failure_hooks and spend_rows.rows:
+            break
+        await asyncio.sleep(0.05)
+    await worker.stop()
+
+    assert failure_hooks == ["BlockedPiiEntityError"]
+    assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
+    assert spend_rows.rows[0][3] > 0
+    assert spend_rows.failure_errors == [("400", "BlockedPiiEntityError")]
