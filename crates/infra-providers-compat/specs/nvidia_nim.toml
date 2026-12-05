@@ -11,6 +11,7 @@ base_url_override = "deployment"
 
 [endpoint.paths]
 chat = "/chat/completions"
+rerank = "/retrieval"
 
 [auth]
 kind = "header"
@@ -47,6 +48,11 @@ tool_schema_overhead = "context_window"
 reasoning_in_cap = false
 server_tools = "unbounded"
 file_input = "unbounded"
+
+# Rerank (write-back 2026-12-05 from litellm/llms/nvidia_nim/rerank): served on the deployment's host at /v1/retrieval/{model}/reranking, or at /v1/ranking for a model named ranking/{model} (the native builds the whole path, the rerank path above is nominal). The reference sends rerank to https://ai.api.nvidia.com, not to the chat base: a rerank deployment names that base itself (the key goes only to the deployment's host). The body takes the query and the documents as {text}, top_n as top_k (refused on the ranking route), truncate NONE or END; return_documents true, image passages and every other field are refused before sending. One query is billed per call, the catalog prices the NIM rerank models at 0.0 per query explicitly; a model without a price is refused at admission.
+[services.rerank]
+units = "queries"
+native = "nvidia_nim_rerank"
 
 [capabilities]
 tools = true

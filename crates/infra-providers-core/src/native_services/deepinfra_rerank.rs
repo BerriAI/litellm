@@ -11,7 +11,7 @@ use litellm_protocol::{Extra, rerank};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::rerank_wire::{text_of, unsupported};
+use super::rerank_wire::{is_model_path, text_of, unsupported};
 use crate::exchange::malformed;
 use crate::services::ServiceImpl;
 use crate::spec::SpecService;
@@ -27,17 +27,6 @@ struct Wire {
     scores: Vec<f64>,
     input_tokens: Option<u64>,
     request_id: Option<String>,
-}
-
-/// A model path of plain `owner/name` segments: letters, digits, `-`, `_` and `.`, none of them
-/// `.` or `..`.
-fn is_model_path(model: &str) -> bool {
-    model.split('/').all(|segment| {
-        !matches!(segment, "" | "." | "..")
-            && segment
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    })
 }
 
 impl ServiceImpl for DeepinfraRerank {

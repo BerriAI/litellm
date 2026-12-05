@@ -20,7 +20,9 @@ mod elevenlabs_transcription;
 mod fal_ai_images;
 mod fireworks_rerank;
 mod google_pse_search;
+mod hosted_vllm_video;
 mod huggingface_rerank;
+mod image_fields;
 mod json_search;
 mod list_rerank;
 mod minimax_tts;
@@ -28,6 +30,7 @@ mod minimax_video;
 mod mistral_batches;
 mod mistral_moderations;
 mod mistral_tts;
+mod nvidia_nim_rerank;
 mod openrouter_images;
 mod rerank_wire;
 mod runwayml_images;
@@ -38,9 +41,11 @@ mod tencent_images;
 mod topaz_variations;
 mod typesafe_decisions;
 mod video_wire;
+mod volcengine_video;
 mod xai_batches;
 mod xai_video;
 
+use image_fields::ImageFields;
 use json_search::{GetSearch, JsonSearch};
 
 use crate::services::ServiceRegistry;
@@ -103,6 +108,40 @@ static TENCENT_IMAGES: tencent_images::TencentImages = tencent_images::TencentIm
 static TENCENT_IMAGE_EDIT: tencent_images::TencentImageEdit = tencent_images::TencentImageEdit;
 static MINIMAX_VIDEO: minimax_video::MinimaxVideo = minimax_video::MinimaxVideo;
 static DASHSCOPE_VIDEO: dashscope_video::DashscopeVideo = dashscope_video::DashscopeVideo;
+static VOLCENGINE_VIDEO: volcengine_video::VolcengineVideo = volcengine_video::VolcengineVideo;
+static HOSTED_VLLM_VIDEO: hosted_vllm_video::HostedVllmVideo = hosted_vllm_video::HostedVllmVideo;
+static NVIDIA_NIM_RERANK: nvidia_nim_rerank::NvidiaNimRerank = nvidia_nim_rerank::NvidiaNimRerank;
+
+/// The OpenAI image fields each vendor takes besides `model` and `prompt`, as its reference
+/// declares them.
+static COMETAPI_IMAGES: ImageFields = ImageFields {
+    service: SpecService::ImagesGenerate,
+    fields: &["n", "quality", "response_format", "size", "style"],
+};
+static MODELSCOPE_IMAGES: ImageFields = ImageFields {
+    service: SpecService::ImagesGenerate,
+    fields: &["n", "size", "response_format", "user"],
+};
+static EDENAI_IMAGES: ImageFields = ImageFields {
+    service: SpecService::ImagesGenerate,
+    fields: &[
+        "background",
+        "moderation",
+        "n",
+        "output_compression",
+        "output_format",
+        "quality",
+        "response_format",
+        "size",
+        "style",
+        "user",
+    ],
+};
+/// vLLM-Omni takes the OpenAI edit fields but `mask`, `quality` and `input_fidelity`.
+static HOSTED_VLLM_IMAGE_EDIT: ImageFields = ImageFields {
+    service: SpecService::ImagesEdit,
+    fields: &["background", "n", "response_format", "size", "user"],
+};
 
 /// `search_depth` is fixed to the basic tier, the vendor prices the advanced one higher; the answer
 /// and raw content options are not passed either.
@@ -344,6 +383,13 @@ pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "tencent_images" => &TENCENT_IMAGES,
     "tencent_image_edit" => &TENCENT_IMAGE_EDIT,
     "minimax_video" => &MINIMAX_VIDEO,
+    "volcengine_video" => &VOLCENGINE_VIDEO,
+    "hosted_vllm_video" => &HOSTED_VLLM_VIDEO,
+    "hosted_vllm_image_edit" => &HOSTED_VLLM_IMAGE_EDIT,
+    "nvidia_nim_rerank" => &NVIDIA_NIM_RERANK,
+    "cometapi_images" => &COMETAPI_IMAGES,
+    "modelscope_images" => &MODELSCOPE_IMAGES,
+    "edenai_images" => &EDENAI_IMAGES,
     "tavily_search" => &TAVILY_SEARCH,
     "exa_ai_search" => &EXA_AI_SEARCH,
     "firecrawl_search" => &FIRECRAWL_SEARCH,

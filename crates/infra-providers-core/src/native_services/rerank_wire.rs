@@ -1,4 +1,5 @@
-//! The parts of a rerank wire that Fireworks, DeepInfra and Hugging Face read the same way.
+//! The parts of a rerank wire that Fireworks, DeepInfra, Hugging Face and NVIDIA NIM read the same
+//! way.
 
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_ports::provider::UpstreamError;
@@ -20,4 +21,15 @@ pub(super) fn text_of(document: &Value) -> Result<Value, UpstreamError> {
         },
         _ => Err(unsupported()),
     }
+}
+
+/// A model path of plain `owner/name` segments: letters, digits, `-`, `_` and `.`, none of them
+/// `.` or `..`.
+pub(super) fn is_model_path(model: &str) -> bool {
+    model.split('/').all(|segment| {
+        !matches!(segment, "" | "." | "..")
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    })
 }
