@@ -10,17 +10,17 @@ _FAILED_RESPONSE_ATTRIBUTE: Final = "_litellm_failed_response"
 
 
 @dataclass(frozen=True, slots=True)
-class _FollowUpMark:
+class _ServedRoundsMark:
     served_rounds: tuple[ServedRound, ...]
 
 
-def _mark_of(error: BaseException) -> _FollowUpMark | None:
-    mark: Final[object] = getattr(error, _MARK_ATTRIBUTE, None)
-    return mark if isinstance(mark, _FollowUpMark) else None
+def _mark_of(error: BaseException, attribute: str = _MARK_ATTRIBUTE) -> _ServedRoundsMark | None:
+    mark: Final[object] = getattr(error, attribute, None)
+    return mark if isinstance(mark, _ServedRoundsMark) else None
 
 
 def mark_agentic_followup_failure(error: BaseException, served_rounds: tuple[ServedRound, ...]) -> None:
-    setattr(error, _MARK_ATTRIBUTE, _FollowUpMark(served_rounds))
+    setattr(error, _MARK_ATTRIBUTE, _ServedRoundsMark(served_rounds))
 
 
 def is_agentic_followup_failure(error: BaseException) -> bool:
@@ -28,16 +28,20 @@ def is_agentic_followup_failure(error: BaseException) -> bool:
 
 
 def rounds_served_before(error: BaseException) -> tuple[ServedRound, ...]:
-    mark: Final = _mark_of(error)
+    mark: Final = _mark_of(error) or _mark_of(error, _FAILED_RESPONSE_ATTRIBUTE)
     return () if mark is None else mark.served_rounds
 
 
-def mark_failed_response(error: BaseException) -> None:
-    setattr(error, _FAILED_RESPONSE_ATTRIBUTE, True)
+def bills_served_rounds(error: BaseException) -> bool:
+    return is_agentic_followup_failure(error) or bool(rounds_served_before(error))
+
+
+def mark_failed_response(error: BaseException, served_rounds: tuple[ServedRound, ...]) -> None:
+    setattr(error, _FAILED_RESPONSE_ATTRIBUTE, _ServedRoundsMark(served_rounds))
 
 
 def is_failed_response(error: BaseException) -> bool:
-    return getattr(error, _FAILED_RESPONSE_ATTRIBUTE, False) is True
+    return _mark_of(error, _FAILED_RESPONSE_ATTRIBUTE) is not None
 
 
 def carry_agentic_followup_mark(source: BaseException, mapped: BaseException) -> None:

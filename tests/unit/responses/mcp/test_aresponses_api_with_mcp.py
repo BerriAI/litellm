@@ -2436,6 +2436,40 @@ async def test_non_stream_auto_execute_whose_follow_up_answers_http_500_is_retri
 
 
 @pytest.mark.asyncio
+async def test_non_stream_auto_execute_whose_every_follow_up_answers_http_500_bills_each_served_round_once(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    provider: Final = _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (
+            _ok(_ROUND_ONE_BODY),
+            _server_error(),
+            _ok(_RETRIED_ROUND_ONE),
+            _server_error(),
+            _ok(_RETRIED_ROUND_ONE),
+            _server_error(),
+        ),
+    )
+    logging_obj: Final = _rounds_logging_obj(_RoundRecorder(), "mcp-rounds-every-follow-up-http-500")
+
+    with _echo_tool_served("PING") as tool_executions, pytest.raises(litellm.InternalServerError):
+        await _router_retrying_twice().aresponses(
+            model="gpt-5.6", input="Call echo with PING", tools=[dict(_ECHO_MCP_TOOL)], litellm_logging_obj=logging_obj
+        )
+
+    failure_row: Final = _failure_fields_to_lift(MappingProxyType({"litellm_logging_obj": logging_obj}))
+    billed_usage: Final = failure_row["combined_usage_object"]
+    assert isinstance(billed_usage, Usage)
+    assert provider.call_count == 6
+    assert tool_executions.await_count == 3
+    assert (billed_usage.prompt_tokens, billed_usage.completion_tokens) == (71 + 500 + 500, 19 + 40 + 40)
+    assert failure_row["response_cost"] == pytest.approx(
+        _round_cost(_ROUND_ONE_BODY) + 2 * _round_cost(_RETRIED_ROUND_ONE)
+    )
+
+
+@pytest.mark.asyncio
 async def test_non_stream_auto_execute_falling_back_after_a_status_failed_follow_up_bills_its_rounds_on_the_success_row(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):

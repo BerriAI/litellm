@@ -194,25 +194,27 @@ def billed_for_every_round(
 
 @dataclass(frozen=True, slots=True)
 class _FailureSpend:
-    usage: object
-    cost: object
+    usage: Usage | None
+    cost: float
     cost_breakdown: CostBreakdown | None
 
 
 def _failure_spend(logging_obj: LiteLLMLoggingObj) -> _FailureSpend:
+    usage: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
+    cost: Final[object] = logging_obj.model_call_details.get("response_cost")
     return _FailureSpend(
-        logging_obj.model_call_details.get("combined_usage_object"),
-        logging_obj.model_call_details.get("response_cost"),
+        usage if isinstance(usage, Usage) else None,
+        float(cost) if isinstance(cost, (int, float)) else 0.0,
         logging_obj.cost_breakdown,
     )
 
 
 def _spend_the_failed_round_recorded(recorded: _FailureSpend, before: _FailureSpend) -> BilledRoundsSpend | None:
-    if recorded.usage is before.usage or not isinstance(recorded.usage, Usage):
+    if recorded.usage is None or recorded.usage is before.usage:
         return None
     return BilledRoundsSpend(
         recorded.usage,
-        float(recorded.cost) if isinstance(recorded.cost, (int, float)) else 0.0,
+        recorded.cost,
         None if recorded.cost_breakdown is before.cost_breakdown else recorded.cost_breakdown,
     )
 
