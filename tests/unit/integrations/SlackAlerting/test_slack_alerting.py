@@ -6,7 +6,7 @@ import json
 import os
 import time
 import unittest
-from typing import TYPE_CHECKING, Final, Literal
+from typing import Final, Literal
 from collections.abc import AsyncIterator, Mapping
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,8 +21,8 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._internal_context import current_service_target
 from litellm.caching.caching import DualCache
-from litellm.caching.redis_cache import RedisCache
 from litellm.integrations.SlackAlerting.budget_alert_types import get_budget_alert_type
+from litellm.integrations.SlackAlerting.budget_delivery import MemoryDigestQueue
 from litellm.integrations.SlackAlerting.slack_alerting import DeploymentMetrics, SlackAlerting
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.empty_image_response import ImageRefusalError, UnservedImageError
@@ -37,9 +37,6 @@ from litellm.proxy._types import WebhookEvent
 from litellm.integrations.lens.proxy.model_gateway import key_request
 from litellm.types.integrations.slack_alerting import VirtualKeyEvent
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
-
-if TYPE_CHECKING:
-    from tests.unit.conftest import RouterRedis
 
 
 class _BudgetIO:
@@ -68,10 +65,9 @@ class _BudgetIO:
             await self.release.wait()
         return await self.recipients(event)
 
-    def alerts(self, transports: list[str], redis: RedisCache | None = None) -> SlackAlerting:
+    def alerts(self, transports: list[str]) -> SlackAlerting:
         alerts: Final = SlackAlerting(
             alerting=transports,
-            internal_usage_cache=DualCache(redis_cache=redis),
             async_http_handler=self.handler,
             budget_email_recipient_resolver=self.resolve,
             budget_recipient_cache_timer=time.time,
@@ -192,42 +188,52 @@ async def test_budget_delivery_preserves_endpoint_entity_and_event_identity(budg
             assert sum(f"*{field}:* `{name}`" in text and message in text for text in texts) == 1
 
 
-@pytest.mark.parametrize("shared", [False, True])
-async def test_a_queued_digest_is_posted_once_by_whichever_worker_flushes_it(
-    budget_io: _BudgetIO, router_redis: "RouterRedis", shared: bool
+@pytest.mark.parametrize("interval,posted", [(0, [0, 24, 48, 72]), (3600, [1, 25, 49]), (86400, [24, 49])])
+async def test_a_key_refused_every_hour_gets_one_digest_per_reminder_window(
+    budget_io: _BudgetIO, time_machine: TimeMachineFixture, interval: int, posted: list[int]
 ) -> None:
-    queued: Final = budget_io.alerts(["slack"], router_redis[0] if shared else None)
-    flushing: Final = budget_io.alerts(["slack"], router_redis[0]) if shared else queued
-    for alerts in (queued, flushing):
-        alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
-    for _ in range(2):
-        await queued.budget_alerts("team_budget", _TEAM)
-        await queued.budget_alerts("team_budget", _TEAM.model_copy(update={"spend": 3}))
-        await flushing._flush_budget_digests()
-        await flushing._flush_budget_digests()
-    assert [json.loads(post.content)["text"].count("Count: `1`") for post in budget_io.requests] == [1]
+    time_machine.move_to("2026-12-01T12:00:00Z", tick=False)
+    alerts: Final = budget_io.alerts(["slack"])
+    alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=interval)
+    hours: Final[list[int]] = []  # mutable-ok: the hour each digest was posted
+    for hour in range(73):
+        await alerts.budget_alerts("team_budget", _TEAM.model_copy(update={"spend": 2 + hour}))
+        await alerts._flush_budget_digests()
+        hours.extend([hour] * (len(budget_io.requests) - len(hours)))
+        time_machine.shift(3600)
+    assert hours == posted
+    assert all("Count: `1`" in json.loads(post.content)["text"] for post in budget_io.requests)
 
 
-@pytest.mark.parametrize("shared", [False, True])
-@pytest.mark.parametrize("ending,posts", [("recovers", 15), ("expires", 12)])
+async def test_a_slow_webhook_does_not_hold_up_another_webhooks_digest(budget_io: _BudgetIO) -> None:
+    budget_io.blocked = "slack"
+    alerts: Final = budget_io.alerts(["slack"])
+    alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
+    alerts.alert_to_webhook_url = {
+        AlertType.budget_alerts: ["https://alerts.example.test/slack", "https://alerts.example.test/other"]
+    }
+    for index in range(130):
+        await alerts.budget_alerts("team_budget", _TEAM.model_copy(update={"team_id": f"team-{index}"}))
+    flushes: Final = alerts._start_budget_digest_flushes()
+    assert {(await budget_io.posts.get()).url.path for _ in range(128)} == {"/other"}
+    budget_io.release.set()
+    await asyncio.gather(*flushes)
+    assert len(budget_io.requests) == 2 * 128
+
+
+@pytest.mark.parametrize("ending,posts", [("recovers", 15), ("expires", 15)])
 async def test_a_rejected_digest_is_retried_with_backoff_until_its_reminder_window_ends(
-    budget_io: _BudgetIO,
-    router_redis: "RouterRedis",
-    shared: bool,
-    ending: str,
-    posts: int,
-    time_machine: TimeMachineFixture,
-    caplog: pytest.LogCaptureFixture,
+    budget_io: _BudgetIO, ending: str, posts: int, time_machine: TimeMachineFixture, caplog: pytest.LogCaptureFixture
 ) -> None:
     time_machine.move_to("2026-12-01T12:00:00Z", tick=False)
     budget_io.status = 500
-    alerts: Final = budget_io.alerts(["slack"], router_redis[0] if shared else None)
+    alerts: Final = budget_io.alerts(["slack"])
     alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
     for index in range(3):
         await alerts.budget_alerts("team_budget", _TEAM.model_copy(update={"team_id": f"team-{index}"}))
     for wait, sent in ((0, 3), (0, 3), (5, 6), (5, 9), (5, 9), (5, 12), (20, posts), (0, posts)):
         if wait == 20:
-            budget_io.status = 200
+            budget_io.status = 200 if ending == "recovers" else 500
             time_machine.shift(alerts.alerting_args.budget_alert_ttl * (ending == "expires"))
         time_machine.shift(wait)
         await alerts._flush_budget_digests()
@@ -235,11 +241,37 @@ async def test_a_rejected_digest_is_retried_with_backoff_until_its_reminder_wind
     assert caplog.text.count("its webhook never accepted") == 3 * (ending == "expires")
 
 
-@pytest.mark.parametrize("shared", [False, True])
-async def test_digests_beyond_the_delivery_bound_wait_for_the_next_flush(
-    budget_io: _BudgetIO, router_redis: "RouterRedis", shared: bool
+@pytest.mark.parametrize("change", ["queue write failed", "webhook replaced", "digest mode off", "no reminder window"])
+async def test_a_queued_digest_survives_a_failed_queue_write_and_config_changes(
+    budget_io: _BudgetIO, change: str, monkeypatch: pytest.MonkeyPatch, time_machine: TimeMachineFixture
 ) -> None:
-    alerts: Final = budget_io.alerts(["slack"], router_redis[0] if shared else None)
+    time_machine.move_to("2026-12-01T12:00:00Z", tick=False)
+    queued: Final = MemoryDigestQueue.put
+    alerts: Final = budget_io.alerts(["slack"])
+    alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
+    alerts.alerting_args.budget_alert_ttl = 0 if change == "no reminder window" else 86400
+    with monkeypatch.context() as outage:
+        if change == "queue write failed":
+            outage.setattr(MemoryDigestQueue, "put", AsyncMock(return_value=False))
+        await alerts.budget_alerts("team_budget", _TEAM)
+        await alerts.budget_alerts("team_budget", _TEAM)
+        assert MemoryDigestQueue.put is queued or MemoryDigestQueue.put.await_count == 1
+    time_machine.shift(5)
+    await alerts.budget_alerts("team_budget", _TEAM)
+    if change == "webhook replaced":
+        alerts.alert_to_webhook_url = {AlertType.budget_alerts: "https://alerts.example.test/moved"}
+        await alerts._flush_budget_digests()
+        alerts.alert_to_webhook_url = None
+    if change == "digest mode off":
+        alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=False)
+    assert budget_io.requests == []
+    await alerts._flush_budget_digests()
+    await alerts._flush_budget_digests()
+    assert [post.url.path for post in budget_io.requests] == ["/slack"]
+
+
+async def test_digests_beyond_the_delivery_bound_wait_for_the_next_flush(budget_io: _BudgetIO) -> None:
+    alerts: Final = budget_io.alerts(["slack"])
     alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
     for index in range(130):
         await alerts.budget_alerts("team_budget", _TEAM.model_copy(update={"team_id": f"team-{index}"}))

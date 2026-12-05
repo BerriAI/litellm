@@ -3,8 +3,7 @@
 import asyncio
 import hashlib
 import time
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Final, Literal, Protocol, TypeAlias
 from uuid import uuid4
@@ -23,7 +22,6 @@ RenewalOutcome: TypeAlias = Literal["renewed", "lost", "unavailable"]
 _MARKER: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
 _ACQUIRED: Final[TypeAdapter[Literal[0, 1]]] = TypeAdapter(Literal[0, 1])
 _DUE_DIGESTS: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
-_QUEUED_ALERTS: Final[TypeAdapter[tuple[str | None, ...]]] = TypeAdapter(tuple[str | None, ...])
 _LEASE_SECONDS: Final = 120
 _RENEW_SECONDS: Final = 30
 _MAX_PENDING: Final = 128
@@ -42,69 +40,61 @@ return 0
 """
 
 
-class _DigestCommands(Protocol):
-    def zadd(self, name: str, mapping: Mapping[str, float], nx: bool = False, xx: bool = False) -> Awaitable[int]: ...
-
-    def zrangebyscore(self, name: str, min: str, max: float, start: int, num: int) -> Awaitable[object]: ...
-
-    def zrem(self, name: str, *values: str) -> Awaitable[int]: ...
-
-    def hsetnx(self, name: str, key: str, value: str) -> Awaitable[int]: ...
-
-    def hmget(self, name: str, keys: Sequence[str]) -> Awaitable[object]: ...
-
-    def hdel(self, name: str, *keys: str) -> Awaitable[int]: ...
-
-
-@contextmanager
-def _digest_queue_outage() -> Generator[None, None, None]:
-    try:
-        with service_target(_TARGET):
-            yield
-    except Exception:  # noqa: BLE001  # a Redis outage delays the digest without logging credentials
-        verbose_proxy_logger.warning("Budget digest queue unavailable; the digest waits for the next attempt")
+_PUT_DIGEST: Final = """
+if redis.call('zadd', KEYS[1], 'NX', ARGV[1], ARGV[2]) == 1 then redis.call('hset', KEYS[2], ARGV[2], ARGV[3]) end
+if redis.call('ttl', KEYS[1]) < tonumber(ARGV[4]) then
+  redis.call('expire', KEYS[1], ARGV[4])
+  redis.call('expire', KEYS[2], ARGV[4])
+end
+return 1
+"""
+_DUE_DIGESTS_SCRIPT: Final = """
+local alerts = {}
+for index, receipt in ipairs(redis.call('zrangebyscore', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])) do
+  alerts[2 * index - 1] = receipt
+  alerts[2 * index] = redis.call('hget', KEYS[2], receipt) or ''
+end
+return alerts
+"""
+_DEFER_DIGEST: Final = "return redis.call('zadd', KEYS[1], 'XX', ARGV[1], ARGV[2])"
+_REMOVE_DIGEST: Final = "redis.call('hdel', KEYS[2], ARGV[1]) return redis.call('zrem', KEYS[1], ARGV[1])"
 
 
 @dataclass(frozen=True, slots=True)
 class RedisDigestQueue:
-    """Digest alerts waiting for Slack, in Redis so any worker can deliver one and a restart keeps them.
+    """One webhook's digest alerts waiting for Slack, in Redis so any worker can deliver one and a restart keeps them.
 
-    A sorted set orders receipts by when each is next due and a hash holds each alert's text.
+    A sorted set orders receipts by when each is next due and a hash holds each alert's text. Every change
+    runs as one script, so a receipt is always in both or in neither.
     """
 
     redis: RedisCache
+    webhook: str
 
-    def _store(self) -> tuple[_DigestCommands, str, str]:
-        client: Final[_DigestCommands] = self.redis.init_async_client()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportAssignmentType]  # litellm redis wrapper is untyped
-        namespaced: Final = self.redis.check_and_fix_namespace
-        return client, namespaced(key="budget_alert_digests:due"), namespaced(key="budget_alert_digests:alerts")
+    async def _run(self, script: str, *args: str | float) -> object:
+        keys: Final = tuple(f"{{budget_alert_digests:{self.webhook}}}:{part}" for part in ("due", "alerts"))
+        try:
+            with service_target(_TARGET):
+                return await self.redis.async_register_script(script)(keys=keys, args=args)
+        except Exception:  # noqa: BLE001  # a Redis outage delays the digest without logging credentials
+            verbose_proxy_logger.debug("Budget digest queue unavailable; the digest waits for the next attempt")
+            return None
 
-    async def put(self, receipt: str, due: float, alert: str) -> None:
-        with _digest_queue_outage():
-            client, due_key, alerts_key = self._store()
-            await client.hsetnx(alerts_key, receipt, alert)  # text first, so an interrupted put is finished by the next
-            await client.zadd(due_key, {receipt: due}, nx=True)
+    async def put(self, receipt: str, due: float, alert: str, lifetime: int) -> bool:
+        queued: Final = await self._run(_PUT_DIGEST, due, receipt, alert, lifetime) is not None
+        if not queued:
+            verbose_proxy_logger.warning("Budget digest could not be queued; the next refused request queues it")
+        return queued
 
     async def due(self, now: float) -> tuple[tuple[str, str], ...]:
-        with _digest_queue_outage():
-            client, due_key, alerts_key = self._store()
-            receipts: Final = _DUE_DIGESTS.validate_python(
-                await client.zrangebyscore(due_key, "-inf", now, 0, _MAX_PENDING)
-            )
-            alerts: Final = _QUEUED_ALERTS.validate_python(await client.hmget(alerts_key, receipts) if receipts else ())
-            return tuple((receipt, alert or "") for receipt, alert in zip(receipts, alerts, strict=True))
-        return ()
+        alerts: Final = _DUE_DIGESTS.validate_python(await self._run(_DUE_DIGESTS_SCRIPT, now, _MAX_PENDING) or ())
+        return tuple(zip(alerts[::2], alerts[1::2], strict=True))
 
     async def defer(self, receipt: str, due: float) -> None:
-        with _digest_queue_outage():
-            client, due_key, _ = self._store()
-            await client.zadd(due_key, {receipt: due}, xx=True)
+        await self._run(_DEFER_DIGEST, due, receipt)
 
     async def remove(self, receipt: str) -> None:
-        with _digest_queue_outage():
-            client, due_key, alerts_key = self._store()
-            await client.hdel(alerts_key, receipt)
-            await client.zrem(due_key, receipt)
+        await self._run(_REMOVE_DIGEST, receipt)
 
 
 class MemoryDigestQueue:
@@ -113,11 +103,13 @@ class MemoryDigestQueue:
     def __init__(self) -> None:
         self._alerts: Final[dict[str, tuple[float, str]]] = {}  # mutable-ok: pending digests, removed when delivered
 
-    async def put(self, receipt: str, due: float, alert: str) -> None:
+    async def put(self, receipt: str, due: float, alert: str, lifetime: int) -> bool:
         self._alerts.setdefault(receipt, (due, alert))
+        return True
 
     async def due(self, now: float) -> tuple[tuple[str, str], ...]:
-        return tuple((receipt, alert) for receipt, (due, alert) in self._alerts.items() if due <= now)[:_MAX_PENDING]
+        waiting: Final = sorted((due, receipt, alert) for receipt, (due, alert) in self._alerts.items() if due <= now)
+        return tuple((receipt, alert) for _, receipt, alert in waiting[:_MAX_PENDING])
 
     async def defer(self, receipt: str, due: float) -> None:
         if receipt in self._alerts:
@@ -269,16 +261,20 @@ class BudgetDelivery:
             except Exception:  # noqa: BLE001  # renewal failures must neither cancel the send nor expose secrets
                 verbose_proxy_logger.warning("Budget alert lease renewal failed; delivery remains best effort")
 
-    async def already_sent(self, key: str) -> bool:
+    async def sent_until(self, key: str) -> float:
+        """When this key's sent marker expires, or 0 when nothing was sent in the reminder window."""
         try:
             with service_target(_TARGET):
                 expiry: Final = _MARKER.validate_python(
                     await self._cache.async_get_cache(key=key, _accept_entry=self._unexpired)
                 )
-            return self._unexpired(expiry)
+            return expiry if expiry is not None and self._unexpired(expiry) else 0.0
         except Exception:  # noqa: BLE001  # a broken marker cache must not prevent a best-effort alert
             verbose_proxy_logger.warning("Budget alert marker read failed")
-            return False
+            return 0.0
+
+    async def already_sent(self, key: str) -> bool:
+        return await self.sent_until(key) > 0
 
     @staticmethod
     def _unexpired(expiry: float | None) -> bool:
