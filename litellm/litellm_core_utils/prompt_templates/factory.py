@@ -7060,7 +7060,7 @@ def custom_prompt(
             case list() as parts:
                 text_str = ""
                 for content in parts:
-                    if content.get("text", None) is not None and isinstance(content["text"], str):
+                    if "text" in content and isinstance(content["text"], str):
                         text_str += content["text"]
                 prompt += pre_message_str + text_str + post_message_str
             case _:
