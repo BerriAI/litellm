@@ -42,7 +42,7 @@ from litellm.integrations.otel.runtime import (
     phase_span,
     seed_request_identity,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, attribute_or_none
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.models.end_user import LiteLLM_EndUserTable
@@ -3482,23 +3482,12 @@ async def _authorize_authenticated_request(
         from litellm.proxy.proxy_server import mcp_state_cache
 
         await require_dpop_proof(request, route, get_bearer_token(api_key), dpop_jkt, mcp_state_cache)
-    has_resource_consent: Final = dpop_jkt is not None and LiteLLMRoutes.moyai_skill_routes.name in (
-        as_object_list(attribute_or_none(user_api_key_auth_obj, "allowed_routes")) or ()
-    )
-    resource_request: Final = route.startswith(
-        ("/skill-hub/", "/mcp/", "/mcp-rest/", "/a2a/", "/v1/a2a/")
-    ) or route in {
-        "/mcp",
-        "/v1/mcp/tools",
-        "/agents",
-    }
-    if has_resource_consent and resource_request:
-        from litellm.proxy.mcp_server.proxy_api_credentials import hosted_resource_caller
+    await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
+    resource_caller = user_api_key_auth_obj
+    if dpop_jkt is not None and user_api_key_auth_obj.is_session_token is True:
+        from litellm.proxy.mcp_server.proxy_api_credentials import authorize_hosted_request
 
-        resource_caller = await hosted_resource_caller(user_api_key_auth_obj)
-    else:
-        resource_caller = user_api_key_auth_obj
-    await normalize_model_for_auth(request_data, resource_caller, request, route)
+        resource_caller = await authorize_hosted_request(user_api_key_auth_obj, request.method, route, request_data)
 
     from litellm.proxy.auth.auth_checks import dashboard_model_billing_auth
     from litellm.proxy.proxy_server import llm_router as billing_router

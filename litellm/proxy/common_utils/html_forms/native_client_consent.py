@@ -3,6 +3,7 @@ from html import escape
 from typing import Final
 
 from litellm.constants import CLI_JWT_EXPIRATION_HOURS
+from litellm.proxy.auth.hosted_grant import HostedGrant
 
 
 def render_native_client_consent_page(
@@ -12,19 +13,26 @@ def render_native_client_consent_page(
     teams: Sequence[tuple[str, str]],
     flow_handle: str,
     complete_url: str,
-    moyai_resources: bool = False,
+    hosted_grant: HostedGrant | None = None,
 ) -> str:
     """The consent page a native client's sign-in lands on: who is signed in, which
     loopback client asked, which team the credential is attributed to, and an explicit
     Approve or Deny that POSTs back to ``complete_url``. Every value is client- or
     user-influenced and HTML-escaped; the flow handle travels only in the form body."""
-    title = "Authorize Moyai access" if moyai_resources else "Authorize CLI access"
-    client = "Moyai" if moyai_resources else "A command-line client"
-    access = (
-        "Moyai can use your team's models, call permitted MCP tools, read accessible skills, upload skills under your Gateway role, and send messages to permitted agents. Sign out of Moyai to end this grant."
-        if moyai_resources
-        else f"Approving issues it a personal credential that expires within {CLI_JWT_EXPIRATION_HOURS} hours. <code>lite logout</code> stops it from being renewed."
-    )
+    title = "Authorize CLI access" if hosted_grant is None else "Authorize Moyai access"
+    client = "A command-line client" if hosted_grant is None else "Moyai"
+    if hosted_grant is HostedGrant.RESOURCES:
+        access = (
+            "Moyai can use your team's models, call permitted MCP tools, read and upload skills under your "
+            "Gateway role, and message permitted A2A agents. Signing out stops the credential from being renewed."
+        )
+    elif hosted_grant is HostedGrant.MODELS:
+        access = "Moyai can use your team's models. Signing out stops the credential from being renewed."
+    else:
+        access = (
+            f"Approving issues it a personal credential that expires within {CLI_JWT_EXPIRATION_HOURS} hours. "
+            "<code>lite logout</code> stops it from being renewed."
+        )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>

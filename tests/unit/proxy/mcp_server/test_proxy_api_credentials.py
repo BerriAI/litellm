@@ -7,7 +7,6 @@ import pytest
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
-from litellm.redis.stores.auth_cache import AuthObject
 from litellm.constants import CLI_JWT_EXPIRATION_HOURS
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LiteLLM_TeamTable, LitellmUserRoles, UserAPIKeyAuth
@@ -17,11 +16,12 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.ui_sso import CliSsoTeamDetail
 from litellm.proxy.mcp_server.gateway_dcr_flow import ConsentTeam, MintedProxyCredential
 from litellm.proxy.mcp_server.proxy_api_credentials import (
-    hosted_resource_caller,
+    authorize_hosted_request,
     lookup_consent_teams,
     lookup_consent_teams_from_database,
     mint_proxy_credential,
 )
+from litellm.redis.stores.auth_cache import AuthObject
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 _LOAD_USER = "litellm.proxy.mcp_server.proxy_api_credentials.load_active_user_by_id"
@@ -355,15 +355,21 @@ async def test_an_llm_only_credential_keeps_the_llm_api_carve_outs_except_mcp_di
 async def test_resource_grant_reloads_the_selected_team_user_and_role(load_user, fetch_teams, monkeypatch):
     own = LiteLLM_ObjectPermissionTable(object_permission_id="own", skills=["personal"])
     team = LiteLLM_TeamTable(
-        team_id="team-a", members_with_roles=[{"user_id": "u1", "role": "user"}],
+        team_id="team-a",
+        members_with_roles=[{"user_id": "u1", "role": "user"}],
         object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="team-policy", agents=["agent-a"]),
     )
     load_user.return_value = _user(object_permission_id="own")
     get_team, get_own = AsyncMock(return_value=team), AsyncMock(return_value=own)
     monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_team_object", get_team)
     monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_object_permission", get_own)
-    token = UserAPIKeyAuth(user_id="u1", team_id="team-a", user_role=LitellmUserRoles.PROXY_ADMIN)
-    fresh = await hosted_resource_caller(token)
+    token = UserAPIKeyAuth(
+        user_id="u1",
+        team_id="team-a",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+        allowed_routes=["moyai.resources"],
+    )
+    fresh = await authorize_hosted_request(token, "GET", "/agents", {})
     assert fresh.user_role == LitellmUserRoles.INTERNAL_USER
     assert fresh.object_permission == own and fresh.team_object_permission == team.object_permission
     assert fresh.requires_fresh_policy and fresh.team_id == "team-a"
@@ -371,5 +377,21 @@ async def test_resource_grant_reloads_the_selected_team_user_and_role(load_user,
     assert get_team.await_args.kwargs["team_id"] == "team-a"
     load_user.return_value = _user(teams=["team-b"])
     with pytest.raises(HTTPException) as denied:
-        await hosted_resource_caller(token)
+        await authorize_hosted_request(token, "GET", "/agents", {})
     assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routes", [["llm_api_routes"], ["hosted_model_routes"], ["moyai.resources"]])
+async def test_hosted_model_requests_allow_local_function_tools_and_require_separate_gateway_calls(routes):
+    caller = UserAPIKeyAuth(user_id="member", allowed_routes=routes)
+    local_function = {"type": "function", "name": "read_workspace"}
+    assert await authorize_hosted_request(caller, "POST", "/v1/responses", {"tools": [local_function]}) is caller
+    for body in ({"model": "a2a/team-agent"}, {"tools": [{"type": "mcp", "server_url": "litellm_proxy"}]}):
+        with pytest.raises(HTTPException) as denied:
+            await authorize_hosted_request(caller, "POST", "/v1/responses", body)
+        assert denied.value.status_code == 403
+    if "moyai.resources" not in routes:
+        with pytest.raises(HTTPException) as denied:
+            await authorize_hosted_request(caller, "GET", "/agents", {})
+        assert denied.value.status_code == 403

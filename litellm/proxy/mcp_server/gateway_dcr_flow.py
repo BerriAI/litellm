@@ -59,6 +59,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
+from litellm.proxy.auth.hosted_grant import HostedGrant
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
@@ -178,8 +179,6 @@ _DB_FAULTED_DESCRIPTION: Final = (
 )
 
 PROXY_API_AUDIENCE: Final[SessionAudience] = "proxy_api"
-MOYAI_RESOURCE_SCOPE: Final = "moyai.resources"
-HOSTED_CLIENT_ROUTES: Final = ("llm_api_routes",)
 HOSTED_CREDENTIAL_TTL_SECONDS: Final = 600
 """What a proxy-API credential delivered to a hosted callback may call, and for how long: it lives on
 a server rather than the user's machine, so it gets the inference routes, never the management ones,
@@ -430,6 +429,7 @@ class _ConnectFlow(_ServerScopedSealedModel):
     jti: str = Field(min_length=1)
     exp: int
     audience: SessionAudience | None = None
+    hosted_grant: HostedGrant | None = None
     requested_scopes: tuple[str, ...] = ()
     upstream_scopes: tuple[UpstreamScope, ...] = ()
     unresolved_resource: Literal[True] | None = None
@@ -450,7 +450,7 @@ class _GatewayAuthCode(_ServerScopedSealedModel):
     exp: int
     audience: SessionAudience | None = None
     team_id: str | None = None
-    moyai_resources: Literal[True] | None = None
+    hosted_grant: HostedGrant | None = None
 
 
 def is_gateway_dcr_client_id(client_id: str | None) -> bool:
@@ -802,6 +802,33 @@ async def _no_hosted_redirect_origin() -> str | None:
     return None
 
 
+async def _hosted_grant_for_redirect(
+    redirect_uri: str, scope: str | None, lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]]
+) -> HostedGrant | Response | None:
+    parsed: Final = urlparse(redirect_uri)
+    loopback: Final = is_loopback_redirect_host(parsed)
+    requested: Final = frozenset((scope or "").split())
+    resources: Final = HostedGrant.RESOURCES.value in requested
+    callback_path: Final = "/auth/litellm/callback"
+    if loopback and not resources and not parsed.path.endswith(callback_path):
+        return None
+    connected: Final = (await lookup_hosted_redirect_origin() or "").rstrip("/")
+    callback_matches: Final = bool(connected) and redirect_uri == connected + callback_path
+    if loopback and not resources and not callback_matches:
+        return None
+    if requested - {HostedGrant.RESOURCES.value}:
+        return _oauth_error(400, "invalid_scope", "unsupported scopes for a Moyai grant")
+    if callback_matches:
+        return HostedGrant.RESOURCES if resources else HostedGrant.MODELS
+    if not resources and connected and _origin_only(redirect_uri) == _origin_only(connected):
+        return HostedGrant.MODELS
+    return _oauth_error(
+        400,
+        "invalid_request",
+        "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected",
+    )
+
+
 async def native_client_authorize(
     request: Request,
     client_id: str,
@@ -820,7 +847,7 @@ async def native_client_authorize(
     aggregate verb plus a redirect confined to loopback (the credential this grant mints is the
     user's personal proxy key, which belongs on their own machine) or to the origin
     ``lookup_hosted_redirect_origin`` answers, the one hosted app an admin connected, whose
-    credential is limited to :data:`HOSTED_CLIENT_ROUTES`. Then the consent page rendered right here (no
+    credential is limited to the hosted model operations. Then the consent page rendered right here (no
     connect-page interlude, since there is no per-server vaulting to do) with the flow sealed
     into the per-flow cookie and its handle carried only in the form, never in a URL."""
     rejected: Final = _rejected_authorize_request(
@@ -828,22 +855,9 @@ async def native_client_authorize(
     )
     if rejected is not None:
         return rejected
-    resource_access: Final = MOYAI_RESOURCE_SCOPE in (scope or "").split()
-    if resource_access and scope != MOYAI_RESOURCE_SCOPE:
-        return _oauth_error(400, "invalid_scope", "unsupported scopes for a Moyai grant")
-    if resource_access or not is_loopback_redirect_host(urlparse(redirect_uri)):
-        connected: Final = (await lookup_hosted_redirect_origin() or "").rstrip("/")
-        matches: Final = (
-            redirect_uri == f"{connected}/auth/litellm/callback"
-            if resource_access
-            else _origin_only(redirect_uri) == _origin_only(connected)
-        )
-        if not connected or not matches:
-            return _oauth_error(
-                400,
-                "invalid_request",
-                "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected",
-            )
+    grant: Final = await _hosted_grant_for_redirect(redirect_uri, scope, lookup_hosted_redirect_origin)
+    if isinstance(grant, Response):
+        return grant
     base_url: Final = get_request_base_url(request)
     if session_user_id is None:
         return _login_redirect(base_url, request)
@@ -859,7 +873,7 @@ async def native_client_authorize(
         code_challenge=code_challenge or "",
         resource_server_ids=None,
         audience=PROXY_API_AUDIENCE,
-        requested_scopes=(MOYAI_RESOURCE_SCOPE,) if resource_access else (),
+        hosted_grant=grant,
     )
     page: Final = render_native_client_consent_page(
         client_origin=_origin_only(redirect_uri),
@@ -867,7 +881,7 @@ async def native_client_authorize(
         teams=tuple((team.team_id, team.team_alias or team.team_id) for team in teams),
         flow_handle=handle,
         complete_url=f"{base_url}/authorize/complete",
-        moyai_resources=resource_access,
+        hosted_grant=grant,
     )
     response: Final = HTMLResponse(page, headers=_CONSENT_PAGE_HEADERS)
     _set_flow_cookie(response, request, handle, flow)
@@ -914,7 +928,7 @@ def native_client_auth_contract(
     base_url: Final = get_request_base_url(request)
     contract: Final[NativeClientAuthContract] = {
         "contract_version": NATIVE_CLIENT_AUTH_CONTRACT_VERSION,
-        "scopes_supported": (MOYAI_RESOURCE_SCOPE,),
+        "scopes_supported": (HostedGrant.RESOURCES.value,),
         "issuer": base_url,
         "authorization_endpoint": f"{base_url}/authorize",
         "token_endpoint": f"{base_url}/token",
@@ -979,6 +993,7 @@ def _new_connect_flow(
     code_challenge: str,
     resource_server_ids: tuple[str, ...] | None,
     audience: SessionAudience | None,
+    hosted_grant: HostedGrant | None = None,
     requested_scopes: tuple[str, ...] = (),
     upstream_scopes: tuple[UpstreamScope, ...] = (),
     unresolved_resource: Literal[True] | None = None,
@@ -994,6 +1009,7 @@ def _new_connect_flow(
         exp=int(now.timestamp()) + CONNECT_FLOW_TTL_SECONDS,
         resource_server_ids=resource_server_ids,
         audience=audience,
+        hosted_grant=hosted_grant,
         requested_scopes=requested_scopes,
         upstream_scopes=upstream_scopes,
         unresolved_resource=unresolved_resource,
@@ -1401,9 +1417,7 @@ def _approved_flow_response(flow: _ConnectFlow, delivery: str | None, team_id: s
             resource_server_ids=flow.resource_server_ids,
             audience=flow.audience,
             team_id=(team_id or None) if flow.audience == PROXY_API_AUDIENCE else None,
-            moyai_resources=True
-            if flow.audience == PROXY_API_AUDIENCE and MOYAI_RESOURCE_SCOPE in flow.requested_scopes
-            else None,
+            hosted_grant=flow.hosted_grant,
         ),
     )
     callback_url: Final = _append_query_params(flow.redirect_uri, (("code", code), *_state_param(flow.state)))
@@ -1725,6 +1739,7 @@ async def aggregate_token(
     assertion: str | None = None,
     client_secret: str | None = None,
     redeem_assertion: RedeemAssertion = _refuse_assertion,
+    scope: str | None = None,
 ) -> Response:
     """The aggregate token verb: authorization_code and refresh_token grants for the
     identity-only session pair, or for the proxy-API credential when the grant was issued
@@ -1759,6 +1774,7 @@ async def aggregate_token(
             refresh_token=refresh_token,
             client_id=client_id,
             resource=resource,
+            scope=scope,
             signing=signing,
             issue=issue,
         )
@@ -1817,9 +1833,7 @@ class _ProxyCredentialIssuer:
             self._mint_proxy_credential(
                 principal.user_id,
                 principal.team_id,
-                allowed_routes=(*HOSTED_CLIENT_ROUTES, "moyai_skill_routes")
-                if principal.moyai_resources
-                else HOSTED_CLIENT_ROUTES,
+                allowed_routes=((principal.hosted_grant or HostedGrant.MODELS).value,),
                 expires_in=HOSTED_CREDENTIAL_TTL_SECONDS,
                 dpop_jkt=principal.dpop_jkt,
             )
@@ -1839,7 +1853,7 @@ class _ProxyCredentialIssuer:
             principal,
             self._signing,
             family=family,
-            scope=MOYAI_RESOURCE_SCOPE if principal.moyai_resources else None,
+            scope=principal.hosted_grant.oauth_scope if principal.hosted_grant else None,
         )
 
 
@@ -2010,7 +2024,7 @@ async def _authorization_code_grant(
         return _oauth_error(400, "invalid_target", "resource does not match the scope this code was issued for")
     if not _pkce_verifier_matches(code_verifier, parsed.code_challenge):
         return _oauth_error(400, "invalid_grant", "PKCE verification failed")
-    hosted: Final = parsed.moyai_resources or (
+    hosted: Final = parsed.hosted_grant is not None or (
         parsed.audience is not None and not is_loopback_redirect_host(urlparse(parsed.redirect_uri))
     )
     proof: Final = await issue.token_endpoint_proof() if hosted else None
@@ -2026,7 +2040,7 @@ async def _authorization_code_grant(
             audience=parsed.audience,
             team_id=parsed.team_id,
             dpop_jkt=None if proof is None else proof.jkt,
-            moyai_resources=parsed.moyai_resources,
+            hosted_grant=parsed.hosted_grant,
         ),
         claim_key=f"{_USED_CODE_CACHE_PREFIX}{parsed.jti}",
         claim_ttl_seconds=parsed.exp - int(now.timestamp()) + _CLAIM_TTL_BUFFER_SECONDS,
@@ -2088,6 +2102,7 @@ async def _refresh_token_grant(
     refresh_token: str | None,
     client_id: str,
     resource: str | None,
+    scope: str | None,
     signing: SessionSigning,
     issue: _GrantIssuer,
 ) -> Response:
@@ -2100,6 +2115,10 @@ async def _refresh_token_grant(
     unproven: Final = await issue.token_endpoint_proof(bound_key) if bound_key is not None else None
     if isinstance(unproven, Response):
         return unproven
+    if bound_key is not None and scope is not None:
+        granted: Final = (opened.principal.hosted_grant or HostedGrant.MODELS).oauth_scope or ""
+        if frozenset(scope.split()) != frozenset(granted.split()):
+            return _oauth_error(400, "invalid_scope", "refresh must retain the consented scope")
     # Refresh-token rotation (OAuth 2.0 Security BCP section 4.13): the presented refresh token is
     # single-use, so a captured or replayed refresh token cannot mint a second pair after the
     # legitimate holder rotated. A replay refuses only itself, never the chain (section 4.13.2's

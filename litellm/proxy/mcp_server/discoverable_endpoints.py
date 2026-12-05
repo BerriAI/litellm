@@ -2597,6 +2597,7 @@ async def token_endpoint(
             assertion=assertion,
             client_secret=client_secret,
             redeem_assertion=redeem_id_jag_assertion,
+            scope=scope,
         )
 
     lookup_name: Final = mcp_server_name or presented_client_id

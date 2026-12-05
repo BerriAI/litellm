@@ -629,6 +629,17 @@ class TestAgentRBACProxyAdminViewOnly:
             )
             return test_client.get("/v1/agents", headers={"Authorization": "Bearer k"})
 
+    def test_directory_shows_only_enabled_visible_agents_and_public_card_fields(self):
+        self.agents[1].enabled = False
+        assert self.viewer_client.get("/agents").json() == []
+        self.allowed_agents_spy.return_value = RestrictedAgentAccess(frozenset({"agent-1", "agent-2"}))
+        response = self.viewer_client.get("/agents")
+        assert response.status_code == 200
+        assert response.json() == [{
+            "agent_id": "agent-1", "agent_name": "Agent 1",
+            "description": self.agents[0].agent_card_params["description"],
+        }]
+
     def test_should_scope_view_only_admin_to_allowed_agents(self):
         """The key/team allowlist here excludes every registered agent; a viewer
         on the admin fast path would see everything, so an empty response pins

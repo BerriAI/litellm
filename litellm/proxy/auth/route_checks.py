@@ -3,7 +3,6 @@ from collections.abc import Collection, Iterable, Mapping
 from typing import Final, cast
 
 from fastapi import HTTPException, Request, status
-from starlette.routing import compile_path
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import (
@@ -18,6 +17,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.hosted_grant import HostedGrant
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
@@ -80,12 +80,6 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_ROUTES: Final = frozenset(
 # enum templates with `{key_id}`. The blocklist above can't match templated
 # paths directly because the request route carries the resolved key id.
 _PROXY_ADMIN_VIEW_ONLY_BLOCKED_KEY_SUFFIXES: Final = ("/regenerate", "/reset_spend")
-
-# This hosted grant admits only the documented method on each concrete skill route.
-_MOYAI_SKILL_ENDPOINTS: Final = tuple(
-    ("POST" if path.endswith("/upload") else "GET", compile_path(path)[0])
-    for path in LiteLLMRoutes.moyai_skill_routes.value
-)
 
 _LLM_API_ROUTE_GROUPS: Final = frozenset(("llm_api_routes", "llm_api_routes_without_mcp"))
 _EU_JEV_DECISION_ROUTE: Final = "/eu_jev/v1/systemone"
@@ -172,7 +166,11 @@ class RouteChecks:
         """
         Raises Exception if Virtual Key is not allowed to call the route
         """
-        if route in LiteLLMRoutes.own_spend_log_routes.value and not RouteChecks.password_reset_required(valid_token):
+        if (
+            route in LiteLLMRoutes.own_spend_log_routes.value
+            and HostedGrant.from_credential(valid_token) is None
+            and not RouteChecks.password_reset_required(valid_token)
+        ):
             return True
         return RouteChecks.assert_key_allowed_routes_grant(route=route, valid_token=valid_token, request=request)
 
@@ -202,6 +200,11 @@ class RouteChecks:
         if len(valid_token.allowed_routes) == 0:
             return True
 
+        hosted: Final = HostedGrant.from_credential(valid_token)
+        if hosted is not None:
+            hosted.require_operation(RouteChecks.get_request_method(request), route)
+            return True
+
         denied_auth_enforced_pass_through_route = False
 
         # explicit check for allowed routes (exact match or prefix match)
@@ -209,14 +212,9 @@ class RouteChecks:
             if RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route):
                 return True
 
-        method: Final = RouteChecks.get_request_method(request)
         ## check if 'allowed_route' is a field name in LiteLLMRoutes
         if any(allowed_route in LiteLLMRoutes._member_names_ for allowed_route in valid_token.allowed_routes):
             for allowed_route in valid_token.allowed_routes:
-                if allowed_route == "moyai_skill_routes":
-                    if any(verb == method and path.fullmatch(route) for verb, path in _MOYAI_SKILL_ENDPOINTS):
-                        return True
-                    continue
                 if allowed_route in LiteLLMRoutes._member_names_:
                     if RouteChecks.check_route_access(
                         route=route,

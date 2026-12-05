@@ -4,7 +4,7 @@ the browser flow is accepted on every proxy route with user and team attribution
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
@@ -13,6 +13,7 @@ from fastapi import HTTPException
 from litellm.constants import CLI_JWT_EXPIRATION_HOURS
 from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken, effective_user_role
+from litellm.proxy.auth.hosted_grant import HostedGrant, require_hosted_model_request
 from litellm.proxy.management_endpoints.ui_sso import (
     CliSsoTeamDetail,
     fetch_cli_sso_team_details,
@@ -75,16 +76,12 @@ async def mint_proxy_credential(
     for a grant whose scope asked for less than the full credential. ``expires_in`` shortens the
     credential's lifetime and ``dpop_jkt`` binds it to a client key every request must prove, for one
     that will live on a server instead of the user's machine."""
-    user: Final = await load_active_user_by_id(user_id, source="database")
+    user: Final = await _active_grant_user(user_id, team_id)
     if isinstance(user, str):
         return user
-    if team_id is not None and team_id not in user.teams:
-        return "not_a_member"
-    details: Final = await _team_details(user.teams) if user.teams else ()
+    details: Final = await _team_details((team_id,)) if team_id is not None else ()
     if details is None:
         return "unavailable"
-    if team_id is None and any(detail.team_id is not None for detail in details):
-        return "team_required"
     selected: Final = selected_cli_sso_team_detail(details, team_id)
     if selected is None:
         return "not_a_member"
@@ -108,36 +105,60 @@ async def mint_proxy_credential(
     )
 
 
-async def hosted_resource_caller(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+async def _active_grant_user(user_id: str, team_id: str | None) -> LiteLLM_UserTable | ProxyCredentialMintFailure:
+    user: Final = await load_active_user_by_id(user_id, source="database")
+    if isinstance(user, str):
+        return user
+    if team_id is not None and team_id not in user.teams:
+        return "not_a_member"
+    if team_id is None and user.teams:
+        details: Final = await _team_details(user.teams)
+        if details is None:
+            return "unavailable"
+        if any(team.team_id is not None for team in details):
+            return "team_required"
+    return user
+
+
+async def authorize_hosted_request(
+    caller: UserAPIKeyAuth, method: str, route: str, body: Mapping[str, object]
+) -> UserAPIKeyAuth:
+    # Previously issued DPoP sessions carry only the legacy inference route group.
+    grant: Final = HostedGrant.from_credential(caller) or HostedGrant.MODELS
+    if grant.require_operation(method, route) == "model":
+        require_hosted_model_request(body)
+        return caller
+    return await _current_resource_caller(caller)
+
+
+async def _current_resource_caller(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
     from litellm.proxy.auth.auth_checks import get_object_permission, get_team_object
     from litellm.proxy.management.teams.authz import is_team_member
     from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
     if not caller.user_id or prisma_client is None:
         raise HTTPException(503, "Gateway identity is unavailable")
-    user: Final = await load_active_user_by_id(caller.user_id, source="database")
+    user: Final = await _active_grant_user(caller.user_id, caller.team_id)
     if isinstance(user, str):
-        raise HTTPException(503 if user in {"unavailable", "unresolvable"} else 401, "Gateway identity is unavailable")
-    if caller.team_id is None and user.teams:
-        teams: Final = await _team_details(user.teams)
-        if teams is None:
-            raise HTTPException(503, "Gateway teams are unavailable")
-        if any(team.team_id is not None for team in teams):
+        if user in {"not_a_member", "team_required"}:
             raise HTTPException(403, "Sign in again to select a current team")
-    if caller.team_id is not None and caller.team_id not in user.teams:
-        raise HTTPException(403, "Sign in again to select a current team")
+        raise HTTPException(401 if user == "no_active_key" else 503, "Gateway identity is unavailable")
     team: Final = (
         await get_team_object(
             team_id=caller.team_id,
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             check_db_only=True,
+            for_auth=True,
+            auth_user_id=caller.user_id,
         )
         if caller.team_id
         else None
     )
     if team is not None and (team.blocked or not is_team_member(caller, team)):
         raise HTTPException(403, "The selected team is unavailable")
+    if team is not None and team.object_permission_id and team.object_permission is None:
+        raise HTTPException(503, "Team permissions are unavailable")
     own: Final = (
         await get_object_permission(
             object_permission_id=user.object_permission_id,

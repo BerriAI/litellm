@@ -5420,24 +5420,39 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
 
 
 @pytest.mark.parametrize("role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
+@pytest.mark.parametrize("resource_consent", [False, True], ids=["models", "models-and-resources"])
 @pytest.mark.parametrize(
-    "method,path,allowed",
+    "method,path,operation",
     [
-        ("GET", "/skill-hub/skills", True),
-        ("GET", "/skill-hub/skills/example", True),
-        ("GET", "/skill-hub/skills/example/archive", True),
-        ("POST", "/skill-hub/skills/upload", True),
-        ("DELETE", "/skill-hub/skills/example", False),
-        ("POST", "/skill-hub/skills/example/publish", False),
-        ("GET", "/skill-hub/skills/example/downloads", False),
-        ("GET", "/skill-hub/submissions", False),
+        ("GET", "/v1/models", "model"),
+        ("POST", "/v1/chat/completions", "model"),
+        ("POST", "/responses", "model"),
+        ("POST", "/v1/responses/compact", "model"),
+        ("GET", "/mcp-rest/tools/list", "resource"),
+        ("POST", "/mcp-rest/tools/call", "resource"),
+        ("GET", "/skill-hub/skills", "resource"),
+        ("GET", "/skill-hub/skills/example", "resource"),
+        ("GET", "/skill-hub/skills/example/archive", "resource"),
+        ("POST", "/skill-hub/skills/upload", "resource"),
+        ("GET", "/agents", "resource"),
+        ("POST", "/a2a/example/message/send", "resource"),
+        ("DELETE", "/skill-hub/skills/example", "denied"),
+        ("POST", "/skill-hub/skills/example/publish", "denied"),
+        ("GET", "/skill-hub/submissions", "denied"),
+        ("GET", "/v1/agents", "denied"),
+        ("POST", "/v1/agents", "denied"),
+        ("POST", "/mcp", "denied"),
+        ("POST", "/mcp-rest/tools/list", "denied"),
+        ("GET", "/spend/logs", "denied"),
     ],
 )
-def test_moyai_resource_consent_limits_skill_methods_and_paths(role, method, path, allowed):
-    token = UserAPIKeyAuth(user_role=role, allowed_routes=["llm_api_routes", "moyai_skill_routes"])
+def test_hosted_login_only_permits_the_consented_operations(role, resource_consent, method, path, operation):
+    scopes = ["moyai.resources"] if resource_consent else ["hosted_model_routes"]
+    token = UserAPIKeyAuth(user_role=role, allowed_routes=scopes)
     request = Request({"type": "http", "method": method, "path": path, "headers": []})
-    if allowed:
-        assert RouteChecks.assert_key_allowed_routes_grant(path, token, request)
+    if operation == "model" or (operation == "resource" and resource_consent):
+        assert RouteChecks.is_virtual_key_allowed_to_call_route(path, token, request)
     else:
-        with pytest.raises(HTTPException):
-            RouteChecks.assert_key_allowed_routes_grant(path, token, request)
+        with pytest.raises(HTTPException) as denied:
+            RouteChecks.is_virtual_key_allowed_to_call_route(path, token, request)
+        assert denied.value.status_code == 403

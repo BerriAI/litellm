@@ -48,6 +48,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from pydantic import ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
 
+from litellm.proxy.auth.hosted_grant import HostedGrant
 from litellm.types.llms.base import LiteLLMBaseModel
 
 SESSION_TOKEN_PREFIX: Final = "llm_session_"
@@ -127,7 +128,7 @@ class SessionPrincipal(LiteLLMBaseModel):
     audience: SessionAudience | None = None
     team_id: str | None = None
     dpop_jkt: str | None = None
-    moyai_resources: Literal[True] | None = None
+    hosted_grant: HostedGrant | None = None
 
     @field_validator("resource_server_ids")
     @classmethod
@@ -323,8 +324,14 @@ class _SessionClaims(LiteLLMBaseModel):
     audience: SessionAudience | None = None
     team_id: str | None = None
     dpop_jkt: str | None = None
-    moyai_resources: Literal[True] | None = None
+    hosted_grant: HostedGrant | None = Field(default=None, strict=False)  # JWT decoders return the enum value as text.
     family: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _hosted_grant_requires_bound_proxy_session(self) -> _SessionClaims:
+        if self.hosted_grant is not None and (self.audience != "proxy_api" or not self.dpop_jkt):
+            raise ValueError("A hosted grant requires a key-bound proxy API session")
+        return self
 
 
 def is_session_token(candidate: str) -> bool:
@@ -442,7 +449,7 @@ def _mint(
         audience=principal.audience,
         team_id=principal.team_id,
         dpop_jkt=principal.dpop_jkt,
-        moyai_resources=principal.moyai_resources,
+        hosted_grant=principal.hosted_grant,
         family=family,
     )
     token: Final = prefix + _sign_claims(claims, keys)
@@ -509,7 +516,7 @@ def _open(
             audience=claims.audience,
             team_id=claims.team_id,
             dpop_jkt=claims.dpop_jkt,
-            moyai_resources=claims.moyai_resources,
+            hosted_grant=claims.hosted_grant,
         ),
         jti=claims.jti,
         family=claims.family or claims.jti,
