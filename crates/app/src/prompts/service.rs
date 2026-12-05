@@ -15,9 +15,7 @@ use litellm_domain::ids::{
 };
 use litellm_domain::platform::prompt::dotprompt::{split_roles, variables_forge_roles};
 use litellm_domain::platform::prompt::merge::Params;
-use litellm_domain::platform::prompt::source::{
-    SourceConfig, SourceInvalid, TRACKED_REFS_MAX, valid_ref,
-};
+use litellm_domain::platform::prompt::source::{SourceConfig, SourceInvalid, TRACKED_REFS_MAX};
 use litellm_domain::platform::prompt::template::{
     PromptTemplate, SourceKind, TemplateInvalid, valid_environment, valid_name,
 };
@@ -473,7 +471,7 @@ where
             && request
                 .tracked_refs
                 .iter()
-                .all(|reference| valid_ref(reference));
+                .all(|reference| config.accepts_ref(reference));
         if !refs_valid {
             return Err(PromptError::InvalidSource(SourceInvalid::Ref));
         }
