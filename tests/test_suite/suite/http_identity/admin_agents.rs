@@ -18,12 +18,12 @@ use litellm_app::agents::{
 };
 use litellm_app::auth::Principal;
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
-use litellm_domain::ids::{AgentId, CredentialId, GrantId, UserId};
+use litellm_domain::ids::{AgentId, CredentialId, GrantId, McpServerId, ModelGroupId, TeamId, UserId};
 use litellm_domain::platform::agent::kill_switch::{
     KillMethod, KillOutcome, KillSwitchConfig, outcome,
 };
 use litellm_domain::platform::agent::record::{
-    Agent, AgentSpec, CardVersion, ExecutionMode, Publicity,
+    Agent, AgentMcpTool, AgentSpec, CardVersion, ExecutionMode, ModelGroupRef, Publicity,
 };
 use litellm_ports::platform::AgentGrant;
 use litellm_ports::tenancy::Actor;
@@ -59,6 +59,8 @@ struct Stub {
     forced: Mutex<Option<AgentError>>,
     updates: Mutex<Vec<Asked>>,
     keys: Mutex<Vec<Option<IdempotencyRequest>>>,
+    /// The specs the create route handed over, in order.
+    created: Mutex<Vec<AgentSpec>>,
     replay: Mutex<bool>,
 }
 
@@ -114,6 +116,7 @@ impl Stub {
             forced: Mutex::new(None),
             updates: Mutex::new(Vec::new()),
             keys: Mutex::new(Vec::new()),
+            created: Mutex::new(Vec::new()),
             replay: Mutex::new(false),
         })
     }
@@ -142,10 +145,15 @@ impl AgentFlows for Shared {
     async fn create_idempotent(
         &self,
         _: &Actor,
-        _: AgentSpec,
+        spec: AgentSpec,
         idempotency: Option<IdempotencyRequest>,
     ) -> Result<Created, AgentError> {
         self.0.forced()?;
+        self.0
+            .created
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(spec.clone());
         self.0
             .keys
             .lock()
@@ -153,7 +161,10 @@ impl AgentFlows for Shared {
             .push(idempotency);
         let replayed = *self.0.replay.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(Created {
-            agent: self.0.agent.clone(),
+            agent: Agent {
+                spec,
+                ..self.0.agent.clone()
+            },
             replayed,
         })
     }
@@ -537,6 +548,122 @@ async fn make_public_needs_if_match_delete_answers_no_content_and_refusals_keep_
             .send(&app)
             .await;
         assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+    })
+    .await;
+}
+
+/// A create body of a stored agent definition (§8.23.7.1) with `definition` as sent.
+fn definition_body(definition: Value) -> Value {
+    json!({
+        "name": "helper",
+        "card": {"name": "helper"},
+        "backend_kind": "model_group",
+        "definition": definition,
+    })
+}
+
+#[tokio::test]
+async fn a_definition_body_is_parsed_shown_and_refused_with_stable_codes() {
+    bounded(async {
+        let stub = Stub::new();
+        let app = app(&stub);
+        let post = |body: Value| Req::post("/admin/v1/agents").json(&body);
+        let group = ModelGroupId::new(Ulid::new());
+        let server = McpServerId::new(Ulid::new());
+        let team = TeamId::new(Ulid::new());
+        let user = UserId::new(Ulid::new());
+
+        let pinned = definition_body(json!({
+            "model_group_id": group,
+            "system_prompt": "be brief",
+            "mcp_tools": [{"server_id": server, "allowed_tools": ["search"], "auto_execute": true}],
+            "owner_team_id": team,
+            "owner_user_id": user,
+        }));
+        let reply = post(pinned).send(&app).await;
+        assert_eq!(reply.status(), StatusCode::CREATED);
+        let shown = body_json(reply).await;
+        assert_eq!(shown["backend_kind"], "model_group");
+        let view = &shown["definition"];
+        assert_eq!(view["model_group_id"], json!(group.to_string()), "{shown}");
+        assert_eq!(view["system_prompt"], "be brief");
+        assert_eq!(view["mcp_tools"][0]["server_id"], json!(server.to_string()));
+        assert_eq!(view["mcp_tools"][0]["allowed_tools"], json!(["search"]));
+        assert_eq!(view["mcp_tools"][0]["auto_execute"], json!(true));
+        assert_eq!(view["owner_team_id"], json!(team.to_string()));
+        assert_eq!(view["owner_user_id"], json!(user.to_string()));
+
+        let named = definition_body(json!({"model_group": "gpt-4o"}));
+        let reply = post(named.clone()).send(&app).await;
+        assert_eq!(reply.status(), StatusCode::CREATED);
+        let shown = body_json(reply).await;
+        assert!(
+            shown["definition"]["model_group_id"].is_null(),
+            "a group given by name has no pinned id until the service pins it: {shown}"
+        );
+        assert_eq!(shown["definition"]["mcp_tools"], json!([]));
+        {
+            let asked = stub.created.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(asked.len(), 2);
+            assert_eq!(asked[0].backend_kind, "model_group");
+            let first = asked[0].definition.as_ref().unwrap();
+            assert_eq!(first.model_group, ModelGroupRef::Pinned(group));
+            assert_eq!(first.system_prompt.as_deref(), Some("be brief"));
+            assert_eq!(
+                first.mcp_tools,
+                vec![AgentMcpTool {
+                    server_id: server,
+                    allowed_tools: Some(vec!["search".to_owned()]),
+                    auto_execute: true,
+                }]
+            );
+            assert_eq!((first.owner_team, first.owner_user), (Some(team), Some(user)));
+            let second = asked[1].definition.as_ref().unwrap();
+            assert_eq!(second.model_group, ModelGroupRef::Named("gpt-4o".to_owned()));
+            assert_eq!((second.owner_team, second.owner_user), (None, None));
+        }
+
+        for (case, definition) in [
+            (
+                "both group fields",
+                json!({"model_group": "gpt-4o", "model_group_id": group}),
+            ),
+            ("no group", json!({"system_prompt": "be brief"})),
+            (
+                "an unknown definition field",
+                json!({"model_group": "gpt-4o", "tools": [{"type": "function"}]}),
+            ),
+            (
+                "an unknown tool field",
+                json!({"model_group": "gpt-4o",
+                       "mcp_tools": [{"server_id": server, "require_approval": "never"}]}),
+            ),
+        ] {
+            let reply = post(definition_body(definition)).send(&app).await;
+            assert_eq!(reply.status(), StatusCode::BAD_REQUEST, "{case}");
+        }
+        assert_eq!(
+            stub.created
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            2,
+            "nothing the edge refused reached the service"
+        );
+
+        for (error, status, code) in [
+            (
+                AgentError::DanglingReference,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_reference",
+            ),
+            (AgentError::Forbidden, StatusCode::FORBIDDEN, "forbidden"),
+        ] {
+            *stub.forced.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+            let reply = post(named.clone()).send(&app).await;
+            assert_eq!(reply.status(), status, "{code}");
+            assert_eq!(body_json(reply).await["error"]["code"], code);
+        }
     })
     .await;
 }
