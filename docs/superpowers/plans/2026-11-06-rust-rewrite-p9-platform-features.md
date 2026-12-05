@@ -1272,6 +1272,7 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | §8.23.6 | harness 与 sandbox-runner（profile、回调凭证、网关 API、会话与 resume、计费、失败处理、code interpreter） | 2、20、21、22、23、24、25、26 |
 | §8.23.7 | A2A 与 agent registry（数据模型、服务端、客户端、托管身份、kill switch、make_public、计费、discover、语义搜索） | 2、27、28、29、30、31 |
 | §8.23.8 | RAG ingest 与 query（PDF 缓冲上限 `[rag] pdf_buffer_limit`，超限 413，OD-18 已回写设计） | 33、34 |
+| §8.23.8 PDF worker 参数（2026-12-05 审计 C5 回写） | 固定的 `--max-pages`、`--max-chars`、`--sandbox` 为准，worker 拒绝重复的取值参数，网关 `args` 不再重复限额 | 16（final lane authz-and-worker-fixes） |
 | §8.23.9 | search tools（含免费额度，免费额度计数在 P5 Task 4；名称在 `(owner_org, name)` 内唯一，E-P9T1-1，取代"同名多工具按 weighted_random 选择"） | 1、32 |
 | §8.23.10 | 压缩（1 compression_interception、2 router compaction、3 `/v1/responses/compact` 在 P4） | 35、41b |
 | §8.23.11 | Response polling | 不在 P9（P4 Task 9） |

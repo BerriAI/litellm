@@ -45,6 +45,9 @@ const CHECK_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone)]
 pub struct PdfWorker {
     pub program: PathBuf,
+    /// Given to `program` ahead of the fixed `--max-pages`, `--max-chars` and `--sandbox` flags,
+    /// which come from the call's limits and the sandbox mode. The worker program fails on a
+    /// value flag given twice, so these never stand in for the fixed ones.
     pub args: Vec<String>,
     /// `ulimit -v`, in KiB.
     pub memory_limit_kib: u64,
