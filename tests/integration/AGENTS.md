@@ -4,20 +4,12 @@ Real proxy, Postgres, Redis, scripted upstream. `README.md` has shards and CI wi
 
 ## What good looks like
 
-The root example is from here. The spend row lands async: poll, never sleep
+New or changed CI integration tests must wait for explicit readiness and completion events from the
+system or test harness before asserting on test-owned state. Use timeouts only to fail when an event
+is missing
 
-```python
-rows = eventually(
-    lambda: read_rows('SELECT spend FROM "LiteLLM_SpendLogs" WHERE request_id=%s', (body["id"],)),
-    lambda values: len(values) == 1,
-    seconds=70,
-)
-assert float(rows[0]["spend"]) == pytest.approx(10 * 0.001 + 5 * 0.0001 + 7 * 0.002 + 4 * 0.002)
-```
-
-`sleep(3)` fails on a slow runner and taxes every fast one. Assert the outbound body in the upstream
-handler. A leaked field is invisible from the response. `monkeypatch.setenv` is fine. Patching our own
-function in a full stack is not
+Assert the outbound body in the upstream handler. A leaked field is invisible from the response.
+`monkeypatch.setenv` is fine. Patching our own function in a full stack is not
 
 ## Where it goes
 
