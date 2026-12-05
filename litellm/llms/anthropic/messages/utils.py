@@ -8,7 +8,7 @@ from itertools import chain, starmap
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, get_args
 
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly
 
 import litellm
@@ -716,8 +716,12 @@ def _not_an_object(index: int) -> _MalformedMessage:
     return _MalformedMessage(f"messages.{index}", f"messages.{index}: Input does not match the expected shape.")
 
 
+def message_fields(message: object) -> Mapping[str, object] | None:
+    return as_str_mapping(message.model_dump() if isinstance(message, BaseModel) else message)
+
+
 def _malformed_message(index: int, message: object) -> _MalformedMessage | None:
-    match as_str_mapping(message):
+    match message_fields(message):
         case None:
             return _not_an_object(index)
         case {"role": str() as role} if role in _MESSAGE_ROLES:
@@ -750,7 +754,7 @@ def _rejection(error: _MalformedMessage, model: str, custom_llm_provider: str | 
 
 
 def reject_messages_that_are_not_objects(messages: Sequence[object], model: str) -> None:
-    index: Final = next((index for index, message in enumerate(messages) if as_str_mapping(message) is None), None)
+    index: Final = next((index for index, message in enumerate(messages) if message_fields(message) is None), None)
     if index is not None:
         raise _rejection(_not_an_object(index), model, None)
 

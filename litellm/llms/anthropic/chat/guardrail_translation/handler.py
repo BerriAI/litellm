@@ -56,7 +56,11 @@ from litellm.llms.anthropic.messages.stream_assembly import (
     build_complete_streaming_response,
     build_usage_only_response_from_chunks,
 )
-from litellm.llms.anthropic.messages.utils import has_valid_role, reject_messages_that_are_not_objects
+from litellm.llms.anthropic.messages.utils import (
+    has_valid_role,
+    message_fields,
+    reject_messages_that_are_not_objects,
+)
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
@@ -826,7 +830,7 @@ def _with_valid_roles_only(request: Mapping[str, object]) -> Mapping[str, object
 
 
 def _without_content(message: object) -> object:
-    mapping: Final = as_str_mapping(message)
+    mapping: Final = message_fields(message)
     return message if mapping is None else {**mapping, "content": ""}
 
 
