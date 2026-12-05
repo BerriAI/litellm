@@ -317,6 +317,7 @@ def _chat(
     metadata: Mapping[str, object] | None = None,
     headers: Mapping[str, str] | None = None,
     guardrails: Sequence[str] = (),
+    stream: bool = False,
 ) -> str:
     response: Final = rig.proxy.request(
         "POST",
@@ -324,6 +325,7 @@ def _chat(
         {
             "model": rig.openai_model,
             "messages": [{"role": "user", "content": content}],
+            **({"stream": True} if stream else {}),
             **({"metadata": dict(metadata)} if metadata is not None else {}),
             **({"guardrails": list(guardrails)} if guardrails else {}),
         },
@@ -556,6 +558,57 @@ def test_otel_v2_inbound_traceparent_leaves_the_trace_name_to_the_caller(v2: Rig
     assert not set(_trace_fields(spans)), spans
 
 
+@pytest.mark.parametrize("surface", SURFACES)
+def test_otel_v2_message_redaction_header_keeps_the_prompt_and_reply_off_the_root_observation(
+    v2: Rig, surface: str
+) -> None:
+    marker: Final = f"v2-redacted-{surface}-{uuid.uuid4().hex}"
+    _, call_id = call_surface(
+        v2.proxy,
+        surface,
+        v2.openai_model,
+        v2.anthropic_model,
+        v2.key,
+        marker,
+        extra_headers={"x-litellm-enable-message-redaction": "true"},
+    )
+    generation: Final = v2.sink.one(call_id or marker)
+    assert marker not in str(generation.attributes.get("langfuse.observation.input")), generation.attributes
+    root: Final = v2.sink.root_of(generation)
+    assert not {"langfuse.observation.input", "langfuse.observation.output"} & set(root.attributes), root.attributes
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("metadata", "headers", "masked"),
+    [
+        pytest.param({"mask_input": True, "mask_output": True}, None, True, id="body"),
+        pytest.param(None, {"langfuse_mask_input": "true", "langfuse_mask_output": "true"}, True, id="headers"),
+        pytest.param(
+            {"mask_input": True, "mask_output": True},
+            {"langfuse_mask_input": "false", "langfuse_mask_output": "false"},
+            True,
+            id="false-headers-cannot-unmask-body",
+        ),
+    ],
+)
+def test_otel_v2_mask_flags_redact_the_root_and_generation_io(
+    v2: Rig, metadata: Mapping[str, object] | None, headers: Mapping[str, str] | None, masked: bool, stream: bool
+) -> None:
+    marker: Final = "v2-mask-" + uuid.uuid4().hex
+    _chat(v2, marker, metadata=metadata, headers=headers, stream=stream)
+    generation: Final = v2.sink.one(marker)
+    observations: Final = (v2.sink.root_of(generation), generation)
+    io: Final = tuple(
+        (span.attributes.get("langfuse.observation.input"), span.attributes.get("langfuse.observation.output"))
+        for span in observations
+    )
+    assert all((pair == (REDACTED, REDACTED)) is masked for pair in io), observations
+    assert all((marker in str(pair[0])) is not masked for pair in io), observations
+    raw_copies: Final = {"gen_ai.input.messages", "gen_ai.output.messages"} & set(generation.attributes)
+    assert not (masked and raw_copies), generation.attributes
+
+
 @pytest.mark.parametrize(
     ("metadata", "headers"),
     [({"trace_name": "caller-trace"}, None), (None, {"langfuse_trace_name": "caller-trace"})],
@@ -581,6 +634,13 @@ def test_otel_v2_generic_otel_root_gets_no_derived_langfuse_trace_name(v2_after_
     assert "langfuse.trace.name" not in root.attributes, root.attributes
     caller_root: Final = v2_after_otel.otel.root_of_request(caller)
     assert caller_root.attributes.get("langfuse.trace.name") == "caller-trace", caller_root.attributes
+
+
+def test_otel_v2_generic_otel_root_gets_no_langfuse_root_observation_io(v2_after_otel: SharedRig) -> None:
+    marker: Final = "v2-after-otel-io-" + uuid.uuid4().hex
+    _chat(v2_after_otel.rig, marker)
+    root: Final = v2_after_otel.otel.root_of_request(marker)
+    assert not {"langfuse.observation.input", "langfuse.observation.output"} & set(root.attributes), root.attributes
 
 
 def test_otel_v2_llm_only_root_generation_keeps_its_span_name_as_the_trace_name(v2_llm_only: Rig) -> None:

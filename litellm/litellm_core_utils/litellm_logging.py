@@ -68,17 +68,43 @@ from litellm.constants import (
     REALTIME_METERED_USAGE_KEY,
     REDACTED_BY_LITELLM,
 )
-from litellm.cost_calculator import (
+from litellm.cost.entry import get_response_cost_from_hidden_params
+from litellm.cost.realtime.calculator import (
     BaseTokenUsageProcessor,
     RealtimeAPITokenUsageProcessor,
     ResponsesWebSocketTokenUsageProcessor,
+)
+from litellm.cost.shared.finalization import FinalizedCost, PreparedCost
+from litellm.cost.shared.guardrail_cost import (
+    bedrock_guardrail_trace,
+    cost_breakdown_with_guardrail,
+    guardrail_information_cost,
+    is_str_keyed_dict,
+    native_bedrock_guardrail_information,
+    object_mapping,
+    with_guardrail_entry,
+)
+from litellm.cost.shared.model_resolution import (
     bedrock_arn_without_rates,
-    billed_flat_cost,
     declared_cost_map_pricing,
-    get_response_cost_from_hidden_params,
-    get_usage_object,
+    foreign_deployment_model_info,
     pricing_entry_for_cost_calc,
     select_model_name_for_cost_calc,
+)
+from litellm.cost.shared.response_costs import billed_flat_cost
+from litellm.cost.shared.response_usage import get_usage_object
+from litellm.cost.shared.tool_call_cost_tracking import (
+    StandardBuiltInToolCostTracking,
+)
+from litellm.cost.shared.usage import (
+    InteractionsUsageObjectTransformation,
+)
+from litellm.cost.shared.zero_cost_diagnostic import (
+    diagnose_unpriced_bedrock_arn,
+    diagnose_zero_cost,
+    is_explicitly_free_usage,
+    is_priced_zero_token_usage,
+    zero_cost_warning,
 )
 from litellm.exceptions import (
     BudgetExceededError,
@@ -133,6 +159,7 @@ from litellm.litellm_core_utils.classifier_logging import (
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
+    claude_subscription_covers_cost,
     claude_subscription_usage,
     decoded_json_object,
     finite_cost,
@@ -164,28 +191,6 @@ from litellm.litellm_core_utils.hidden_params import (
 from litellm.litellm_core_utils.internal_call_metadata import (
     MODEL_ACCESS_GROUP_METADATA_KEY,
     is_unbilled_non_inference_call,
-)
-from litellm.litellm_core_utils.llm_cost_calc.finalization import FinalizedCost, PreparedCost
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
-    bedrock_guardrail_trace,
-    cost_breakdown_with_guardrail,
-    guardrail_information_cost,
-    is_str_keyed_dict,
-    native_bedrock_guardrail_information,
-    object_mapping,
-    with_guardrail_entry,
-)
-from litellm.litellm_core_utils.llm_cost_calc.tool_call_cost_tracking import (
-    StandardBuiltInToolCostTracking,
-)
-from litellm.litellm_core_utils.llm_cost_calc.usage_object_transformation import (
-    InteractionsUsageObjectTransformation,
-)
-from litellm.litellm_core_utils.llm_cost_calc.zero_cost_diagnostic import (
-    diagnose_unpriced_bedrock_arn,
-    diagnose_zero_cost,
-    is_explicitly_free_usage,
-    zero_cost_warning,
 )
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
 from litellm.litellm_core_utils.logging_utils import (
@@ -349,10 +354,10 @@ from .specialty_caches.service_trace_id_cache import in_memory_trace_id_cache
 if TYPE_CHECKING:
     from mcp.types import CallToolResult, EmbeddedResource, ImageContent, TextContent
 
+    from litellm.cost.shared.utils import BilledTokenRates
     from litellm.integrations.otel.logger import OpenTelemetryV2
     from litellm.integrations.otel.model.config import ExporterSpec, OpenTelemetryV2Config
     from litellm.integrations.shadow_eval_logger import GuardrailRequestSnapshot
-    from litellm.litellm_core_utils.llm_cost_calc.utils import BilledTokenRates
     from litellm.llms.anthropic.chat.transformation import AnthropicConfig
     from litellm.llms.base_llm.passthrough.transformation import PassthroughStreamCollector
     from litellm.proxy.hooks.autorouter_baseline_cache import BaselineCacheContext, CapturedBaselineObservation
@@ -1701,13 +1706,12 @@ class Logging(LiteLLMLoggingBaseClass):
                 "start_time": self.start_time,
                 "stream": self.stream,
                 "user": user,
-                "call_type": str(self.call_type),
                 "litellm_call_id": self.litellm_call_id,
                 "completion_start_time": self.completion_start_time,
                 "standard_callback_dynamic_params": self.standard_callback_dynamic_params,
-                **_without_logging_owned_billing_fields(
-                    {**_LITELLM_PARAMS.validate_python(optional_params), **additional_params}
-                ),
+                **_without_logging_owned_billing_fields(_LITELLM_PARAMS.validate_python(optional_params)),
+                "call_type": str(self.call_type),
+                **_without_logging_owned_billing_fields(additional_params),
             }
         )
         self._copy_logged_provider_to_litellm_params(logged_provider)
@@ -1763,6 +1767,12 @@ class Logging(LiteLLMLoggingBaseClass):
         self.applied_timeout = timeout
         self.litellm_params["timeout"] = timeout
         self.model_call_details["litellm_params"] = self.litellm_params
+
+    def record_dropped_service_tier(self) -> None:
+        params: Final[object] = getattr(self, "optional_params", None)
+        if is_str_keyed_dict(params):
+            params.pop("service_tier", None)
+            params.pop("serviceTier", None)
 
     def record_client_disconnect(self) -> None:
         litellm_params: Final[object] = self.model_call_details.get("litellm_params")
@@ -2792,7 +2802,7 @@ class Logging(LiteLLMLoggingBaseClass):
             return 0.0
 
         subscription_usage: Final = claude_subscription_usage(self.model_call_details, result)
-        if subscription_usage is not None and not subscription_usage["is_overage"]:
+        if claude_subscription_covers_cost(subscription_usage):
             self.cost_breakdown = None
             subscription_additional_cost: Final[object] = self.model_call_details.get("additional_response_cost")
             return (
@@ -3130,16 +3140,25 @@ class Logging(LiteLLMLoggingBaseClass):
         return None if arn_source is None else strip_to_bedrock_arn(arn_source)
 
     def is_usage_explicitly_free(self, result: object) -> bool:
+        return self._usage_matches_pricing(result, is_explicitly_free_usage, self.model)
+
+    def prices_zero_token_usage(self, result: object) -> bool:
+        model: Final = self.routed_deployment_model() or self.model
+        return self._usage_matches_pricing(result, is_priced_zero_token_usage, model)
+
+    def _usage_matches_pricing(
+        self, result: object, matches: Callable[[Usage, Mapping[str, object]], bool], model: str | None
+    ) -> bool:
         usage: Final = get_usage_object(completion_response=result)
         if usage is None or self.model_call_details.get("response_cost_failure_debug_information") is not None:
             return False
         custom_pricing: Final = self.custom_pricing_for(result)
         per_call_pricing: Final = self._per_call_pricing(custom_pricing)
         if per_call_pricing is not None:
-            return is_explicitly_free_usage(usage, per_call_pricing)
+            return matches(usage, per_call_pricing)
         custom_llm_provider: Final = self.model_call_details.get("custom_llm_provider")
         pricing: Final = pricing_entry_for_cost_calc(
-            model=self.model,
+            model=model,
             completion_response=result,
             custom_llm_provider=self.get_router_pricing_provider() or custom_llm_provider,
             custom_pricing=custom_pricing,
@@ -3148,13 +3167,13 @@ class Logging(LiteLLMLoggingBaseClass):
             region_name=_resolve_mantle_region_for_cost(
                 custom_llm_provider=custom_llm_provider,
                 litellm_params=self.model_call_details.get("litellm_params"),
-                model=self.model,
+                model=model,
             ),
             litellm_logging_obj=self,
         )
         if pricing is None:
             return False
-        return is_explicitly_free_usage(usage, pricing[1])
+        return matches(usage, pricing[1])
 
     def spilled_over_ptu_for(self, result: object) -> bool:
         result_hidden_params: Final = getattr(result, HIDDEN_PARAMS_ATTR, None) or MappingProxyType({})
@@ -4223,7 +4242,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     )
                 standard_logging_payload["response"] = response_dict  # rebind-ok: mirrors the transformed usage
         elif isinstance(result, TranscriptionResponse):
-            from litellm.litellm_core_utils.llm_cost_calc.usage_object_transformation import (
+            from litellm.cost.shared.usage import (
                 TranscriptionUsageObjectTransformation,
             )
 
@@ -8663,8 +8682,11 @@ class StandardLoggingPayloadSetup:
             if router_model_id is not None
             else model_cost_name
         )
-        if model_cost_name is not None and custom_model_info is not None:
-            return StandardLoggingModelInformation(model_map_key=model_cost_name, model_map_value=custom_model_info)
+        priced_model_info: Final = custom_model_info or foreign_deployment_model_info(
+            router_model_id, custom_pricing, custom_llm_provider
+        )
+        if model_cost_name is not None and priced_model_info is not None:
+            return StandardLoggingModelInformation(model_map_key=model_cost_name, model_map_value=priced_model_info)
         if model_cost_name is None:
             model_cost_information = StandardLoggingModelInformation(model_map_key="", model_map_value=None)
         else:
