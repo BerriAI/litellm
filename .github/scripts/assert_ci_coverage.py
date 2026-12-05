@@ -28,7 +28,9 @@ DOCKERFILE_INPUT_KEYS = frozenset({"file", "dockerfile"})
 TEST_RUNNER_RE = re.compile(r"\bpytest\b|\bhelm unittest\b|\bplaywright test\b|\bpython[0-9.]*\s")
 IMAGE_BUILD_RE = re.compile(r"\bdocker\s+(?:buildx\s+)?build\b")
 TEST_TOKEN_RE = re.compile(r"tests/[A-Za-z0-9_./*?\[\]-]+")
-IGNORE_ARG_RE: Final = re.compile(r"--(?:ignore(?:-glob)?|deselect)[= ](\S+)")
+IGNORE_ARG_RE: Final = re.compile(
+    r"""--(?P<option>ignore(?:-glob)?|deselect)(?:=|[ \t]+)(?P<argument>"[^"\n]*"|'[^'\n]*'|\S+)"""
+)
 DOCKERFILE_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]*Dockerfile[A-Za-z0-9_.-]*")
 COMMENT_RE = re.compile(r"^\s*#.*$", re.MULTILINE)
 GLOB_CHARS = frozenset("*?[")
@@ -138,8 +140,9 @@ def _selection_for_scalar(scalar: Scalar) -> Selection:
     text: Final = _uncommented(scalar.value)
     ignored: Final = frozenset().union(
         *(
-            frozenset(token.rstrip("/") for token in TEST_TOKEN_RE.findall(ignored_argument))
-            for ignored_argument in IGNORE_ARG_RE.findall(text)
+            frozenset(token.rstrip("/") for token in TEST_TOKEN_RE.findall(exclusion["argument"]))
+            for exclusion in IGNORE_ARG_RE.finditer(text)
+            if exclusion["option"] != "deselect" or not exclusion["argument"].strip("\"'").partition("::")[2]
         )
     )
     included: Final = frozenset(
