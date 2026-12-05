@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
 import httpx
 from fastapi import FastAPI, HTTPException
 from pydantic import ConfigDict, TypeAdapter, ValidationError
+from starlette.datastructures import Headers
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
@@ -569,6 +570,7 @@ if MCP_AVAILABLE:
         METHOD_NOT_FOUND,
         CallToolRequest,
         GetPromptRequest,
+        JSONRPCError,
         JSONRPCRequest,
         ListPromptsRequest,
         ListResourcesRequest,
@@ -2524,6 +2526,44 @@ if MCP_AVAILABLE:
         )
         return mcp_servers[0] if reauthorizes else None
 
+    class _SDKEnvelopeErrorResponder:
+        """Normalize the SDK's HTTP 400 envelope-validation response (python-sdk#3557)."""
+
+        def __init__(self, send: Send) -> None:
+            self.send: Final = send
+            self.pending_start: Message | None = None
+
+        async def __call__(self, message: Message) -> None:
+            if message["type"] == "http.response.start" and message.get("status") == 400:
+                self.pending_start = message
+                return
+            start: Final = self.pending_start
+            if start is None:
+                await self.send(message)
+                return
+            self.pending_start = None
+            start_frame, body_frame = self._normalize_error(start, message)
+            await self.send(start_frame)
+            await self.send(body_frame)
+
+        @staticmethod
+        def _normalize_error(start: Message, message: Message) -> tuple[Message, Message]:
+            # The SDK emits transport errors as a single JSON response.
+            if message["type"] != "http.response.body" or message.get("more_body", False):
+                return start, message
+            try:
+                error: Final = JSONRPCError.model_validate_json(message.get("body", b""))
+            except ValidationError:
+                return start, message
+            if error.error.code != INVALID_PARAMS or not error.error.message.startswith("Validation error: "):
+                return start, message
+            body: Final = JSONResponse(
+                {"jsonrpc": "2.0", "id": error.id, "error": {"code": INVALID_REQUEST, "message": "Invalid Request"}}
+            ).body
+            headers: Final = Headers(raw=start.get("headers", [])).mutablecopy()
+            headers["content-length"] = str(len(body))
+            return {**start, "headers": headers.raw}, {**message, "body": body}
+
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
         try:
@@ -2855,7 +2895,7 @@ if MCP_AVAILABLE:
                         is_initialize=is_initialize,
                     )
                 ):
-                    await target_manager.handle_request(scope, receive, local_send)
+                    await target_manager.handle_request(scope, receive, _SDKEnvelopeErrorResponder(local_send))
                     if use_stateful and session_id and scope.get("method") == "DELETE":
                         _remove_stateful_session_tracking(session_id)
 

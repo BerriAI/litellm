@@ -11,7 +11,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import pytest
 from mcp.types import CallToolResult, ListToolsResult, TextContent
 from mcp.types import Tool as MCPTool
-from starlette.types import Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable
 from litellm.proxy.mcp_server.mcp_server_manager import (
@@ -3496,3 +3496,41 @@ async def test_bare_options_skips_litellm_auth(path: str):
     assert start["status"] == 204
     headers = {k.decode().lower(): v.decode() for k, v in start["headers"]}
     assert headers["allow"] == "GET, POST, DELETE, OPTIONS"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "detail", "expected_code", "expected_message"),
+    [
+        (-32602, "Validation error: internal detail", -32600, "Invalid Request"),
+        (-32602, "Invalid method parameters", -32602, "Invalid method parameters"),
+        (-32700, "Parse error", -32700, "Parse error"),
+    ],
+)
+async def test_sdk_error_response(code: int, detail: str, expected_code: int, expected_message: str) -> None:
+    from http import HTTPStatus
+
+    from mcp.server.streamable_http import StreamableHTTPServerTransport
+
+    from litellm.proxy.mcp_server.server import _SDKEnvelopeErrorResponder
+
+    transport: Final = StreamableHTTPServerTransport(mcp_session_id="example")
+    response: Final = transport._create_error_response(detail, HTTPStatus.BAD_REQUEST, code)
+    events: Final[asyncio.Queue[Message]] = asyncio.Queue()
+
+    async def receive() -> Message:
+        raise AssertionError("Response should not read the request")
+
+    await response({"type": "http"}, receive, _SDKEnvelopeErrorResponder(events.put))
+    start: Final = events.get_nowait()
+    body: Final = events.get_nowait()
+    assert events.empty()
+    assert start["status"] == 400
+    headers: Final = dict(start["headers"])
+    assert headers[b"mcp-session-id"] == b"example"
+    assert int(headers[b"content-length"]) == len(body["body"])
+    assert json.loads(body["body"]) == {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": expected_code, "message": expected_message},
+    }
