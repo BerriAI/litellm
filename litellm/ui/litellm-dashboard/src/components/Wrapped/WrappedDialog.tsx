@@ -16,6 +16,7 @@ import monogram from "../../../public/assets/logos/litellm_monogram_dark.svg";
 import { WrappedInsights } from "./WrappedInsights";
 
 export type WrappedSummary = components["schemas"]["WrappedSummary"];
+export type WrappedScope = "gateway" | "personal";
 type WrappedMetric = "tokens" | "spend";
 
 const palette = ["#d4ff3f", "#ff52b4", "#cbb8ff", "#ff6b1f", "#8190ff", "#77e5ff", "#f3f1ea"] as const;
@@ -37,11 +38,13 @@ function WrappedCard({
   version,
   metric,
   metricValue,
+  scope,
 }: {
   summary: WrappedSummary;
-  version: string;
+  version?: string;
   metric: WrappedMetric;
   metricValue: string;
+  scope: WrappedScope;
 }) {
   const { t, i18n } = useTranslation();
   const compact = new Intl.NumberFormat(i18n.language, { notation: "compact", maximumFractionDigits: 1 });
@@ -59,17 +62,18 @@ function WrappedCard({
   const topProvider = summary.providers[0]?.name;
   const tile = "min-w-0 rounded-2xl p-3.5 text-[#0b0b0b]";
   const label = "font-mono text-[11px] font-bold tracking-wider uppercase";
+  const title = t(scope === "personal" ? "usage.wrapped.cardTitle" : "usage.wrapped.gatewayCardTitle", {
+    year: String(summary.year),
+  });
 
   return (
     <article
-      aria-label={t("usage.wrapped.cardTitle", { year: String(summary.year) })}
+      aria-label={title}
       className="w-full rounded-[22px] border border-[#282828] bg-[#0b0b0b] p-4 text-[#f3f1ea] sm:p-5"
     >
       <div className="mb-3.5">
         <Image src={wordmark} alt={productNames.liteLLM} unoptimized loading="eager" className="mb-3 h-7 w-auto" />
-        <p className="text-4xl leading-none font-black tracking-tight">
-          {t("usage.wrapped.cardTitle", { year: String(summary.year) })}
-        </p>
+        <p className="text-4xl leading-none font-black tracking-tight">{title}</p>
       </div>
       {summary.partial && <p className="mb-2 text-xs text-[#c5c2b9]">{t("usage.wrapped.partial")}</p>}
       <div className="grid grid-cols-[1.25fr_1fr] gap-2.5">
@@ -150,10 +154,12 @@ function WrappedCard({
         })}
       </ul>
       <WrappedInsights summary={summary} metric={metric} />
-      <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-[#f3f1ea] px-3 py-2">
-        <span className={label}>{t("usage.wrapped.gatewayLevel")}</span>
-        <strong className="text-right text-base font-black">{t(levelLabels[summary.gateway_level])}</strong>
-      </div>
+      {scope === "gateway" && (
+        <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-[#f3f1ea] px-3 py-2">
+          <span className={label}>{t("usage.wrapped.gatewayLevel")}</span>
+          <strong className="text-right text-base font-black">{t(levelLabels[summary.gateway_level])}</strong>
+        </div>
+      )}
       <div
         role="img"
         aria-label={t("usage.wrapped.dailyRequests")}
@@ -180,10 +186,38 @@ function WrappedCard({
           {t("usage.wrapped.open")}
         </span>
         <span className="text-[#aaa8a1]">
-          {t("usage.wrapped.version", { version })} · {summary.year}
+          {version ? `${t("usage.wrapped.version", { version })} · ${summary.year}` : summary.year}
         </span>
       </footer>
     </article>
+  );
+}
+
+export function WrappedScopeSelector({
+  scope,
+  onScopeChange,
+}: {
+  scope: WrappedScope;
+  onScopeChange: (scope: WrappedScope) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div role="group" aria-label={t("usage.wrapped.scope.label")} className="flex w-full flex-wrap gap-2">
+      <Button
+        variant={scope === "gateway" ? "secondary" : "outline"}
+        aria-pressed={scope === "gateway"}
+        onClick={() => onScopeChange("gateway")}
+      >
+        {t("usage.wrapped.scope.gateway")}
+      </Button>
+      <Button
+        variant={scope === "personal" ? "secondary" : "outline"}
+        aria-pressed={scope === "personal"}
+        onClick={() => onScopeChange("personal")}
+      >
+        {t("usage.wrapped.scope.personal")}
+      </Button>
+    </div>
   );
 }
 
@@ -193,12 +227,16 @@ export function WrappedDialog({
   summary,
   version,
   releaseUrl,
+  scope,
+  onScopeChange,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   summary: WrappedSummary;
-  version: string;
+  version?: string;
   releaseUrl?: string;
+  scope: WrappedScope;
+  onScopeChange?: (scope: WrappedScope) => void;
 }) {
   const { t, i18n } = useTranslation();
   const card = useRef<HTMLDivElement>(null);
@@ -208,7 +246,12 @@ export function WrappedDialog({
   const compact = new Intl.NumberFormat(i18n.language, { notation: "compact", maximumFractionDigits: 1 });
   const money = new Intl.NumberFormat(i18n.language, { style: "currency", currency: "USD", notation: "compact" });
   const metricValue = metric === "tokens" ? compact.format(summary.total_tokens) : money.format(summary.total_spend);
-  const shareText = t(metric === "tokens" ? "usage.wrapped.share.tokensText" : "usage.wrapped.share.spendText", {
+  const shareKeys = {
+    gateway: { tokens: "usage.wrapped.share.gatewayTokensText", spend: "usage.wrapped.share.gatewaySpendText" },
+    personal: { tokens: "usage.wrapped.share.tokensText", spend: "usage.wrapped.share.spendText" },
+  } as const;
+  const shareKey = shareKeys[scope][metric];
+  const shareText = t(shareKey, {
     year: String(summary.year),
     requests: compact.format(summary.total_requests),
     value: metricValue,
@@ -243,16 +286,23 @@ export function WrappedDialog({
         className="max-h-[calc(100dvh-2rem)] max-w-[min(100%-2rem,52rem)] gap-5 overflow-y-auto rounded-[28px] bg-[#121212] p-4 text-[#f3f1ea] ring-[#353535] sm:max-w-[min(100%-2rem,52rem)] sm:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] sm:p-6"
       >
         <div ref={card} className="self-start">
-          <WrappedCard summary={summary} version={version} metric={metric} metricValue={metricValue} />
+          <WrappedCard summary={summary} version={version} metric={metric} metricValue={metricValue} scope={scope} />
         </div>
         <div className="flex flex-col items-start gap-3 sm:py-2">
-          <span className="rounded-full bg-[#d4ff3f] px-3 py-1 font-mono text-xs font-bold text-[#0b0b0b] uppercase">
-            {t("usage.wrapped.release", { version })}
-          </span>
+          {version && (
+            <span className="rounded-full bg-[#d4ff3f] px-3 py-1 font-mono text-xs font-bold text-[#0b0b0b] uppercase">
+              {t("usage.wrapped.release", { version })}
+            </span>
+          )}
           <DialogTitle className="text-3xl leading-tight font-black tracking-tight">
-            {t("usage.wrapped.title", { year: String(summary.year) })}
+            {t(scope === "personal" ? "usage.wrapped.personalTitle" : "usage.wrapped.title", {
+              year: String(summary.year),
+            })}
           </DialogTitle>
-          <DialogDescription className="text-[#c5c2b9]">{t("usage.wrapped.description")}</DialogDescription>
+          <DialogDescription className="text-[#c5c2b9]">
+            {t(scope === "personal" ? "usage.wrapped.personalDescription" : "usage.wrapped.description")}
+          </DialogDescription>
+          {onScopeChange && <WrappedScopeSelector scope={scope} onScopeChange={onScopeChange} />}
           <ToggleGroup
             aria-label={t("usage.wrapped.metric.label")}
             className="mt-1 w-full rounded-lg border border-[#383838] bg-[#0b0b0b] p-1"

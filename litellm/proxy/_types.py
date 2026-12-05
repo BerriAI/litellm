@@ -643,6 +643,7 @@ class LiteLLMRoutes(enum.Enum):
         "/sso/get/ui_settings",
         "/get/user_banner",
         "/get/latest_release_info",
+        "/wrapped/summary",
         "/get/reference_exchange_rates",
     ]
 

@@ -15897,13 +15897,14 @@
       "announcement": "查看你的 {{year}} 年度回顾",
       "homeBadge": "新",
       "banner": {
-        "description": "回顾你的网关这一年的请求、模型和更多使用数据。",
+        "description": "回顾你这一年的请求、模型和更多使用数据。",
         "open": "打开年度回顾",
         "dismiss": "关闭提示"
       },
       "release": "已安装 v{{version}}",
       "version": "v{{version}}",
       "cardTitle": "我的 {{year}}",
+      "gatewayCardTitle": "网关 {{year}}",
       "insights": {
         "growth": "请求增长",
         "growthMonths": "{{first}}至{{last}}",
@@ -15912,12 +15913,21 @@
         "cacheBaseline": "占预计未使用缓存时支出的比例"
       },
       "title": "你的网关 {{year}} 年度回顾",
-      "description": "查看团队今年通过此 LiteLLM 网关处理的用量。你可以分享统计数据或下载年度回顾。",
+      "description": "查看今年所有人通过此 LiteLLM 网关处理的用量。你可以分享或下载年度回顾。",
+      "personalTitle": "你的 {{year}} 年度回顾",
+      "personalDescription": "查看今年归属于你账号的用量。你可以分享或下载年度回顾。",
+      "scope": {
+        "label": "回顾范围",
+        "gateway": "网关",
+        "personal": "个人"
+      },
       "share": {
         "linkedIn": "分享到 LinkedIn",
         "x": "分享到 X",
         "tokensText": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，{{value}} 个令牌。",
-        "spendText": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，总费用 {{value}}。"
+        "spendText": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，总费用 {{value}}。",
+        "gatewayTokensText": "网关 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，{{value}} 个令牌。",
+        "gatewaySpendText": "网关 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，总费用 {{value}}。"
       },
       "releaseNotes": "阅读发行说明",
       "download": "下载 PNG",
