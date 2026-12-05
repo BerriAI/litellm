@@ -595,10 +595,12 @@ if MCP_AVAILABLE:
         INVALID_REQUEST,
         CallToolRequestParams,
         CallToolResult,
+        ErrorData,
         GetPromptRequestParams,
         Implementation,
         InitializeRequest,
         InputRequiredResult,
+        JSONRPCError,
         ListPromptsResult,
         ListResourcesResult,
         ListResourceTemplatesResult,
@@ -2857,13 +2859,15 @@ if MCP_AVAILABLE:
                         and initialize_envelope.get("jsonrpc") == "2.0"
                         and "id" not in initialize_envelope
                     ):
-                        await JSONResponse(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": None,
-                                "error": {"code": INVALID_REQUEST, "message": "The initialize request requires an id."},
-                            },
+                        error: Final = JSONRPCError(
+                            jsonrpc="2.0",
+                            id=None,
+                            error=ErrorData(code=INVALID_REQUEST, message="The initialize request requires an id."),
+                        )
+                        await Response(
+                            error.model_dump_json(by_alias=True, exclude_unset=True),
                             status_code=400,
+                            media_type="application/json",
                         )(scope, receive, send)
                         return
                     await target_manager.handle_request(scope, receive, local_send)
