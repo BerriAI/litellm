@@ -738,6 +738,17 @@ export const PARTNER_GUARDRAIL_CARDS: GuardrailCardInfo[] = [
     tags: ["Security", "Prompt Injection", "Data Protection", "Policy"],
     providerKey: "Reco",
   },
+  {
+    id: "realmlabs",
+    name: "Realm Labs",
+    description:
+      "RealmGuard checks every prompt and reply against your Realm Labs policies, and blocks or redacts what they don't allow.",
+    descriptionKey: "guardrails.gardenCatalog.partner.realmlabs.description",
+    category: "partner",
+    logo: guardrailLogoMap["Realm Labs"],
+    tags: ["Security", "Policy"],
+    providerKey: "Realmlabs",
+  },
 ];
 
 export const ALL_CARDS = [...LITELLM_CONTENT_FILTER_CARDS, ...DECISION_MODEL_CARDS, ...PARTNER_GUARDRAIL_CARDS];

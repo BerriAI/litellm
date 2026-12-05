@@ -11932,6 +11932,9 @@
         },
         "reco": {
           "description": "Reco AI 智能体安全服务。在调用模型前，按您的 Reco 策略检查每条提示词，拦截提示词注入并防止敏感数据泄露。"
+        },
+        "realmlabs": {
+          "description": "RealmGuard 按您的 Realm Labs 策略检查每条提示词和回复，并拦截或脱敏不允许的内容。"
         }
       },
       "subcategories": {
