@@ -1,6 +1,5 @@
 import asyncio
 import json
-import subprocess
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -210,26 +209,15 @@ def test_collection_model_metadata_is_not_replayed_into_a_test_catalog(monkeypat
     assert "unit-test-catalog-model" in litellm.model_cost
 
 
-def test_a_mistyped_path_among_real_ones_fails_the_xdist_run_with_a_usage_error() -> None:
-    mistyped: Final = Path(__file__).with_name("no_such_test_directory")
-    result: Final = subprocess.run(
-        (
-            sys.executable,
-            "-I",
-            "-m",
-            "pytest",
-            f"{__file__}::test_register_model_ledger_entry_is_scoped_to_this_test",
-            str(mistyped),
-            "-n",
-            "1",
-            "-p",
-            "no:cacheprovider",
-            "-q",
-        ),
-        capture_output=True,
-        text=True,
-        timeout=110,
-        check=False,
+def test_every_argument_that_names_no_path_is_missing_without_pyargs(tmp_path: Path) -> None:
+    (tmp_path / "test_real.py").touch()
+    arguments: Final = ("test_real.py::test_case", "litellm.router", "no_such_test_directory")
+    assert unit_harness.missing_test_locations(arguments, tmp_path, pyargs=False) == (
+        "litellm.router",
+        "no_such_test_directory",
     )
-    assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout
-    assert f"file or directory not found: {mistyped}" in result.stderr
+
+
+def test_a_module_name_is_a_test_location_under_pyargs(tmp_path: Path) -> None:
+    arguments: Final = ("litellm.router::test_case", "litellm.no_such_module")
+    assert unit_harness.missing_test_locations(arguments, tmp_path, pyargs=True) == ("litellm.no_such_module",)
