@@ -4719,7 +4719,13 @@ def base_fields_replaced_by(value: Mapping[str, object]) -> frozenset[str]:
         if value.get("output_cost_per_video") is None and _sets_video_price_per_second(value)
         else frozenset()
     )
-    return explicit_cache_read | flat_video_price
+    web_search_tool_price: Final[frozenset[str]] = (
+        frozenset({"web_search_tool_cost_per_query"})
+        if value.get("search_context_cost_per_query") is not None
+        and value.get("web_search_tool_cost_per_query") is None
+        else frozenset()
+    )
+    return explicit_cache_read | flat_video_price | web_search_tool_price
 
 
 def model_cost_registration_write(
