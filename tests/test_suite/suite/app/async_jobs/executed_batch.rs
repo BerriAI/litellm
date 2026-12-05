@@ -318,7 +318,7 @@ impl Exec {
         let request_id = RequestId::from_ulid(Ulid::new());
         let made = self
             .service
-            .create(owner, request_id, self.request(file, url), None)
+            .create(owner, request_id, self.request(file, url))
             .await;
         (made, request_id)
     }
@@ -386,7 +386,7 @@ impl Exec {
     }
 
     async fn status(&self, owner: &Principal, id: &str) -> batches::Batch {
-        self.service.get(owner, id, None).await.unwrap()
+        self.service.get(owner, id).await.unwrap()
     }
 }
 
@@ -433,7 +433,7 @@ async fn fifty_thousand_lines_admit_in_bounded_shards() {
         let owner = e.w.owner().await;
         let (made, _) = e.submit(&owner, &numbered(LINE_MODEL, 50_000)).await;
         let made = made.unwrap();
-        e.service.cancel(&owner, &made.id, None).await.unwrap();
+        e.service.cancel(&owner, &made.id).await.unwrap();
         let plans = e.shard_plans();
         assert_eq!(plans.len(), 50_000usize.div_ceil(1000));
         assert!(plans.iter().all(|plan| plan.ops.len() <= 1000));
@@ -813,7 +813,7 @@ async fn cancel_stops_remaining_lines_and_releases_their_reservations() {
         let (made, request) = e.submit(&owner, &numbered(LINE_MODEL, 4)).await;
         let made = made.unwrap();
         e.w.rig.call_entered().await;
-        e.service.cancel(&owner, &made.id, None).await.unwrap();
+        e.service.cancel(&owner, &made.id).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         e.w.rig.release_call();
         e.drain().await;
@@ -873,7 +873,7 @@ async fn every_end_of_an_executed_batch_releases_its_enqueued_tokens() {
         let (made, _) = e.submit(&owner, &numbered(LINE_MODEL, 3)).await;
         let cancelled = made.unwrap();
         e.w.rig.call_entered().await;
-        e.service.cancel(&owner, &cancelled.id, None).await.unwrap();
+        e.service.cancel(&owner, &cancelled.id).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         e.w.rig.release_call();
         e.drain().await;
@@ -933,14 +933,14 @@ async fn executed_batch_belongs_to_its_creator_alone() {
         let peer = e.w.peer().await;
         let other = e.w.other_team().await;
         for who in [&peer, &other] {
-            let get = e.service.get(who, &made.id, None).await;
+            let get = e.service.get(who, &made.id).await;
             assert!(matches!(get, Err(AppError::NotFound)), "get: {get:?}");
-            let cancel = e.service.cancel(who, &made.id, None).await;
+            let cancel = e.service.cancel(who, &made.id).await;
             assert!(
                 matches!(cancel, Err(AppError::NotFound)),
                 "cancel: {cancel:?}"
             );
-            let listed = e.service.list(who, None, None, None).await.unwrap();
+            let listed = e.service.list(who, None, None).await.unwrap();
             assert!(
                 listed.data.is_empty(),
                 "list shows nothing of the creator's"
@@ -954,7 +954,7 @@ async fn executed_batch_belongs_to_its_creator_alone() {
         }
         let ghost = e
             .service
-            .get(&owner, "batch-lgw_01ARZ3NDEKTSV4RRFFQ69G5FAV", None)
+            .get(&owner, "batch-lgw_01ARZ3NDEKTSV4RRFFQ69G5FAV")
             .await;
         assert!(matches!(ghost, Err(AppError::NotFound)));
         let row = e.w.row(&ManagedId::parse(&made.id).unwrap()).await;

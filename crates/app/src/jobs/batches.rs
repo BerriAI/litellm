@@ -350,15 +350,12 @@ impl BatchesService {
         }
     }
 
-    /// Creates a batch (`POST /v1/batches`). `provider` (`POST /{provider}/v1/batches`) narrows
-    /// the deployments that may run it to those of that provider; the gateway then never runs it
-    /// itself.
+    /// Creates a batch (`POST /v1/batches`).
     pub async fn create(
         &self,
         principal: &Principal,
         request_id: RequestId,
         req: batches::CreateRequest,
-        provider: Option<&str>,
     ) -> Result<batches::Batch, AppError> {
         let endpoint = BatchEndpoint::from_url(&req.endpoint)
             .ok_or_else(|| invalid("the endpoint is not one a batch serves"))?;
@@ -401,18 +398,9 @@ impl BatchesService {
         }
         let Some(deployment) = candidates
             .iter()
-            .find(|d| {
-                refs.allows(d.id)
-                    && self.endpoint.port(d).is_some()
-                    && provider.is_none_or(|named| d.provider == named)
-            })
+            .find(|d| refs.allows(d.id) && self.endpoint.port(d).is_some())
             .cloned()
         else {
-            if provider.is_some() {
-                return Err(invalid(
-                    "no deployment of the named provider holds the input file for batches",
-                ));
-            }
             return self
                 .create_executed(principal, request_id, &req, endpoint, &row, &refs)
                 .await;
@@ -680,54 +668,8 @@ impl BatchesService {
         priced_upper_bound(prices, adjustments, &usage, &ctx)
     }
 
-    /// Whether the batch `raw` runs on a deployment of `provider` that the caller's organization
-    /// sees (always, with no provider named). A batch the gateway runs itself, an id the caller
-    /// cannot see and an unknown id run on no provider's deployment: the prefixed routes answer
-    /// each with the one `NotFound` of the unprefixed routes.
-    async fn on_provider(
-        &self,
-        principal: &Principal,
-        raw: &str,
-        provider: Option<&str>,
-    ) -> Result<bool, AppError> {
-        let Some(named) = provider else {
-            return Ok(true);
-        };
-        let row = match self.jobs.visible(raw, JobKind::Batch, principal).await {
-            Ok(row) => row,
-            Err(AppError::NotFound) => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        Ok(self
-            .snapshot
-            .load()
-            .deployment(principal.org, row.deployment)
-            .is_some_and(|(deployment, _)| deployment.provider == named))
-    }
-
-    /// `NotFound` unless the batch `raw` runs on a deployment of `provider`.
-    async fn require_provider(
-        &self,
-        principal: &Principal,
-        raw: &str,
-        provider: Option<&str>,
-    ) -> Result<(), AppError> {
-        if self.on_provider(principal, raw, provider).await? {
-            Ok(())
-        } else {
-            Err(AppError::NotFound)
-        }
-    }
-
-    /// One batch (`GET /v1/batches/{id}`; `GET /{provider}/v1/batches/{id}` answers only a batch
-    /// on a deployment of that provider).
-    pub async fn get(
-        &self,
-        principal: &Principal,
-        raw: &str,
-        provider: Option<&str>,
-    ) -> Result<batches::Batch, AppError> {
-        self.require_provider(principal, raw, provider).await?;
+    /// One batch (`GET /v1/batches/{id}`).
+    pub async fn get(&self, principal: &Principal, raw: &str) -> Result<batches::Batch, AppError> {
         let found = match self.jobs.get(&*self.endpoint, raw, principal).await {
             Err(AppError::NotFound) => match &self.executed {
                 Some(runner) => self.jobs.get(&*runner.endpoint(), raw, principal).await?,
@@ -738,50 +680,30 @@ impl BatchesService {
         self.view(principal, &found.row, found.live.as_ref()).await
     }
 
-    /// The caller's batches (`GET /v1/batches`); with a provider named (`GET
-    /// /{provider}/v1/batches`) only those on a deployment of that provider, the page filled from
-    /// as many listing pages as it takes.
+    /// The caller's batches (`GET /v1/batches`).
     pub async fn list(
         &self,
         principal: &Principal,
         after: Option<&str>,
         limit: Option<u32>,
-        provider: Option<&str>,
     ) -> Result<batches::BatchPage, AppError> {
         let limit = limit.unwrap_or(20).clamp(1, LIST_MAX);
-        let wanted = usize::try_from(limit).unwrap_or(usize::MAX);
-        let mut picked = Vec::new();
-        let mut cursor = after.map(str::to_owned);
-        loop {
-            let rows = self
-                .resources
-                .list(
-                    principal,
-                    JobKind::Batch.name(),
-                    cursor.as_deref(),
-                    limit.saturating_add(1),
-                )
-                .await?;
-            for row in &rows {
-                if picked.len() > wanted {
-                    break;
-                }
-                if self
-                    .on_provider(principal, row.id.as_str(), provider)
-                    .await?
-                {
-                    picked.push(row.id.to_string());
-                }
-            }
-            if picked.len() > wanted || rows.len() <= wanted {
-                break;
-            }
-            cursor = rows.last().map(|row| row.id.to_string());
-        }
-        let has_more = picked.len() > wanted;
+        let rows = self
+            .resources
+            .list(
+                principal,
+                JobKind::Batch.name(),
+                after,
+                limit.saturating_add(1),
+            )
+            .await?;
+        let has_more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
         let mut data = Vec::new();
-        for id in picked.iter().take(wanted) {
-            data.push(self.get(principal, id, None).await?);
+        for row in rows
+            .iter()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+        {
+            data.push(self.get(principal, row.id.as_str()).await?);
         }
         Ok(batches::BatchPage {
             object: Some("list".to_owned()),
@@ -797,16 +719,12 @@ impl BatchesService {
         })
     }
 
-    /// Records the cancel and answers `cancelling` at once (`POST /v1/batches/{id}/cancel`;
-    /// `POST /{provider}/v1/batches/{id}/cancel` cancels only a batch on a deployment of that
-    /// provider and records nothing for any other).
+    /// Records the cancel and answers `cancelling` at once (`POST /v1/batches/{id}/cancel`).
     pub async fn cancel(
         &self,
         principal: &Principal,
         raw: &str,
-        provider: Option<&str>,
     ) -> Result<batches::Batch, AppError> {
-        self.require_provider(principal, raw, provider).await?;
         let row = match self.jobs.cancel(JobKind::Batch, raw, principal).await {
             Err(AppError::NotFound) if self.executed.is_some() => {
                 self.jobs
