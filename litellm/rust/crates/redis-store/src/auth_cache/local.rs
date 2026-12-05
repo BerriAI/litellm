@@ -56,10 +56,6 @@ impl IntoValue for LocalValue {
 }
 
 impl LocalValue {
-    pub(super) fn is_pending_read(&self, slot: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &slot.0) && matches!(*self.0.value.lock(), Value::None)
-    }
-
     pub(super) fn team_roster(&self) -> Option<TeamRoster> {
         let value = self.0.value.lock();
         let Value::Dict(row) = &*value else {

@@ -489,10 +489,7 @@ impl PyAuthCache {
     ) -> PyResult<Option<RustPending>> {
         let keys: Vec<AuthObject> = keys.into_iter().map(|key| key.0).collect();
         let read = match ttl(bool_ttl_seconds)? {
-            Some(ttl) => self
-                .0
-                .get_many_cached_bools(send.send(), &keys, ttl)
-                .map_err(kind_error)?,
+            Some(ttl) => self.0.get_many_cached_bools(send.send(), &keys, ttl),
             None => self.0.get_many(send.send(), &keys),
         };
         Ok(read.map(|read| pending("async_batch_get_cache", kind_error, read, values)))

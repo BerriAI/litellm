@@ -1,10 +1,15 @@
 mod keys;
 mod local;
+mod pending_bools;
 mod types;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
-use self::local::LocalValue;
+use self::{local::LocalValue, pending_bools::PendingBoolRead};
 use litellm_python_compat::{Value, json};
 use litellm_redis_client::{Declared, RedisBatch, commands};
 use parking_lot::Mutex;
@@ -54,6 +59,7 @@ pub struct AuthCache {
     objects: DualCache<LocalValue>,
     redis: Arc<RemoteSlot>,
     settings: Mutex<Settings>,
+    pending_bools: Mutex<HashMap<uuid::Uuid, HashSet<String>>>,
 }
 
 impl AuthCache {
@@ -69,6 +75,7 @@ impl AuthCache {
             objects: partition(),
             redis,
             settings: Mutex::new(settings),
+            pending_bools: Mutex::default(),
         }
     }
 
@@ -200,11 +207,25 @@ impl AuthCache {
 
     /// Drops this pod's copy of a wire key from both partitions, as an eviction broadcast does.
     pub fn delete_local(&self, key: &str) -> Result<(), Error> {
+        self.evict_local(key, || Ok(self.objects.memory().delete(key)?))
+    }
+
+    fn evict_local<T>(
+        &self,
+        key: &str,
+        delete_object: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut pending = self.pending_bools.lock();
+        for keys in pending.values_mut() {
+            keys.remove(key);
+        }
         self.key_objects.memory().delete(key)?;
-        Ok(self.objects.memory().delete(key)?)
+        delete_object()
     }
 
     pub fn flush_local(&self) -> Result<(), Error> {
+        let mut pending = self.pending_bools.lock();
+        pending.clear();
         self.key_objects.memory().flush()?;
         Ok(self.objects.memory().flush()?)
     }
@@ -281,8 +302,7 @@ impl AuthCache {
             .client()
             .and_then(|client| Some((client, client.sibling_key(key, GENERATION_LABEL)?)))
         else {
-            self.key_objects.memory().delete(key)?;
-            return self.objects.declare_delete(send, key);
+            return self.evict_local(key, || self.objects.declare_delete(send, key));
         };
         self.delete_local(key)?;
         if let Some(misses) = send.misses(client) {
@@ -497,54 +517,16 @@ impl AuthCache {
         }))
     }
 
-    /// A local slot identifies each in-flight read. An eviction removes the slot, so a later
-    /// Redis reply cannot put a stale decision back into this worker's memory.
+    /// Backfill only boolean decisions that have not been evicted since the MGET was declared.
     pub fn get_many_cached_bools(
         self: &Arc<Self>,
         send: Send<'_>,
         objects: &[AuthObject],
         ttl: Duration,
-    ) -> Result<Option<BatchRead>, Error> {
-        if !self.has_redis() {
-            return Ok(None);
-        }
-        let slots = objects
-            .iter()
-            .map(|object| {
-                let key = object.key();
-                let slot = self
-                    .partition(object)
-                    .memory()
-                    .update(&key, Some(ttl), |held| {
-                        Ok(held.unwrap_or_else(|| Value::None.into()))
-                    })?;
-                Ok::<_, Error>((object.clone(), key, slot))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let Some(read) = self.get_many(send, objects) else {
-            return Ok(None);
-        };
-        let store = self.clone();
-        Ok(Some(Box::pin(async move {
-            slots
-                .into_iter()
-                .zip(read.await?)
-                .map(|((object, key, slot), reply)| {
-                    let Some(Value::Bool(flag)) = reply else {
-                        return Ok(None);
-                    };
-                    let current = store.partition(&object).memory().replace_if_present(
-                        &key,
-                        Value::Bool(flag).into(),
-                        ttl,
-                        |held| held.is_pending_read(&slot),
-                    )?;
-                    Ok(current
-                        .map(LocalValue::into_value)
-                        .filter(|value| matches!(value, Value::Bool(_))))
-                })
-                .collect()
-        })))
+    ) -> Option<BatchRead> {
+        let batch = PendingBoolRead::new(self.clone(), objects);
+        let read = self.get_many(send, objects)?;
+        Some(Box::pin(async move { batch.resolve(read.await?, ttl) }))
     }
 
     /// `RedisCache.async_increment_if_present`: `INCRBYFLOAT` only an entry Redis still holds.

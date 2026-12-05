@@ -102,22 +102,6 @@ impl<V: Clone> Memory<V> {
         })
     }
 
-    pub fn replace_if_present(
-        &self,
-        key: &str,
-        value: V,
-        ttl: Duration,
-        matches: impl FnOnce(&V) -> bool,
-    ) -> Result<Option<V>, Error> {
-        self.cache.update(key, Expiry::Refresh(Some(ttl)), |held| {
-            if held.is_some_and(matches) {
-                Ok((Some(value.clone()), Some(value)))
-            } else {
-                Ok((None, held.cloned()))
-            }
-        })
-    }
-
     pub fn delete(&self, key: &str) -> Result<(), Error> {
         self.cache.delete_cache(key)
     }

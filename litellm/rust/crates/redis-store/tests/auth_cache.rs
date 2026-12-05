@@ -558,6 +558,72 @@ async fn a_write_back_value_json_refuses_fails_after_memory_and_before_redis() {
 }
 
 #[rstest]
+#[tokio::test]
+async fn a_redis_batch_larger_than_local_capacity_returns_every_decision(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let peer = Arc::new(AuthCache::new(
+        Some(remote(connect(&deployment))),
+        Settings {
+            memory_entries: 1,
+            ..settings(Some(60))
+        },
+    ));
+    let writer = store(Some(connect(&deployment)));
+    let allow = AuthObject::LensUserPrivacy("allow".into());
+    let deny = AuthObject::LensUserPrivacy("deny".into());
+    writer
+        .set_many(
+            None,
+            vec![
+                (allow.clone(), Value::Bool(false)),
+                (deny.clone(), Value::Bool(true)),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let decisions = peer
+        .get_many_cached_bools(RedisSend::Now, &[allow, deny], LONG_DEADLINE)
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(
+        decisions,
+        vec![Some(Value::Bool(false)), Some(Value::Bool(true))]
+    );
+    assert_eq!(peer.len_local().unwrap().0, 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn cancelling_a_privacy_read_keeps_a_cached_management_object(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let peer = Arc::new(AuthCache::new(
+        Some(remote(connect(&deployment))),
+        Settings {
+            memory_entries: 1,
+            ..settings(Some(60))
+        },
+    ));
+    let cached = team_id("warm");
+    peer.set_local(&cached, team("warm"), None).unwrap();
+    let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
+    let read = peer
+        .get_many_cached_bools(
+            RedisSend::PreCall(&request),
+            &[AuthObject::LensUserPrivacy("owner".into())],
+            LONG_DEADLINE,
+        )
+        .unwrap();
+    drop(read);
+    assert_eq!(peer.get_local(&cached).unwrap(), Some(team("warm")));
+}
+
+#[rstest]
 #[case::evicted(None)]
 #[case::reloaded(Some(Value::Bool(true)))]
 #[tokio::test]
@@ -589,7 +655,6 @@ async fn a_late_redis_reply_respects_a_local_privacy_eviction(
             &[owner.clone(), other.clone()],
             LONG_DEADLINE,
         )
-        .unwrap()
         .unwrap();
     request.flush_pre().await;
     peer.delete_local(&owner.key()).unwrap();
@@ -600,7 +665,6 @@ async fn a_late_redis_reply_respects_a_local_privacy_eviction(
     if replacement.is_some() {
         let newer = peer
             .get_many_cached_bools(RedisSend::Now, std::slice::from_ref(&owner), LONG_DEADLINE)
-            .unwrap()
             .unwrap()
             .await
             .unwrap();
