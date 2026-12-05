@@ -23,7 +23,7 @@ use crate::policy::UrlPolicy;
 use crate::record::{
     AttemptRecording, AttemptTag, ExchangeRecorder, FrameRecorder, record_failure, tee_frames,
 };
-use crate::resolver::{NameResolver, PolicyResolver, SystemResolver};
+use crate::resolver::{NameResolver, PolicyLookup, PolicyResolver, SystemResolver};
 use crate::upload::UploadBody;
 
 /// Settings shared by every pooled client.
@@ -389,6 +389,13 @@ impl HttpClients {
             .map(|recorder| recorder.attach(attempt))
     }
 
+    /// Name resolution under `policy` with these clients' resolver, for a connector the gateway
+    /// does not build (the AWS SDK's): every address it dials passes `policy`, as for every
+    /// pooled client. It resolves every name itself and never goes through the proxy.
+    pub fn policy_lookup(&self, policy: UrlPolicy) -> PolicyLookup {
+        PolicyLookup::new(policy, Arc::clone(&self.resolver))
+    }
+
     /// Pod discovery and selection of K8s Service endpoints.
     pub fn k8s(&self) -> &K8sDiscovery {
         &self.k8s
@@ -522,6 +529,12 @@ impl HttpClients {
         self.cache
             .try_get_with_by_ref(&cache_key, || self.build(&cache_key))
             .map_err(|e| (*e).clone())
+    }
+
+    /// Whether the gateway's egress has an outbound proxy (`HttpConfig.proxy`). A connector the
+    /// gateway does not build cannot go through it, so its caller refuses while one is set.
+    pub fn proxy_configured(&self) -> bool {
+        self.cfg.proxy.is_some()
     }
 
     /// The egress of an organization deployment targeting `url`: `Direct`, unless a proxy is

@@ -69,6 +69,8 @@ pub(crate) struct StubRealtimeProvider {
     pub(crate) helpers: Mutex<Vec<HelperRequest>>,
     /// The body the next helper calls answer with.
     pub(crate) helper_body: Mutex<Bytes>,
+    /// The audio this provider declares it sends itself for a response before client audio.
+    pub(crate) injected_audio_seconds: AtomicU64,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +92,7 @@ impl Default for StubRealtimeProvider {
             opened: Mutex::new(None),
             helpers: Mutex::new(Vec::new()),
             helper_body: Mutex::new(Bytes::new()),
+            injected_audio_seconds: AtomicU64::new(0),
         }
     }
 }
@@ -230,6 +233,10 @@ impl CostBoundProvider for StubRealtimeProvider {
 }
 
 impl RealtimeProvider for StubRealtimeProvider {
+    fn injected_response_audio_seconds(&self) -> u64 {
+        self.injected_audio_seconds.load(Ordering::SeqCst)
+    }
+
     fn helper<'a>(
         &'a self,
         _: &'a DeploymentView<'a>,
