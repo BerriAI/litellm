@@ -85,8 +85,10 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     get_team_object,
 )
 from litellm.proxy.auth.auth_utils import (
+    BUDGET_THROTTLE_METADATA_KEY,
     abbreviate_api_key,
     enforce_batch_limits_are_admin_only,
+    enforce_budget_throttle_is_admin_only,
     enforce_output_token_estimates_are_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
 )
@@ -1724,11 +1726,7 @@ async def _common_key_generation_helper(
     raise_on_invalid_key_metadata(data.metadata)
     raise_on_logging_credential_change(data.metadata, None, user_api_key_dict)
 
-    if data.throttle_on_budget_exceeded is True and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value:
-        raise HTTPException(
-            status_code=403,
-            detail={"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."},
-        )
+    enforce_budget_throttle_is_admin_only(data=data, stored_throttle=None, user_api_key_dict=user_api_key_dict)
 
     await _validate_end_user_budget_id_change(
         requested_budget_id=_requested_end_user_budget_id(data),
@@ -4148,6 +4146,11 @@ async def _owner_may_change_key_budget(
             return True
 
 
+def _stored_budget_throttle(key_row: object) -> object:
+    metadata: Final[object] = getattr(key_row, "metadata", None)
+    return metadata.get(BUDGET_THROTTLE_METADATA_KEY) if isinstance(metadata, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # stored metadata is a bare dict
+
+
 async def _validate_update_key_data(
     data: UpdateKeyRequest,
     existing_key_row: LiteLLM_VerificationToken,
@@ -4251,14 +4254,9 @@ async def _validate_update_key_data(
     _is_budget_change: Final = not isinstance(budget_change, KeyBudgetUnchanged)
 
     _existing_metadata: Final = getattr(existing_key_row, "metadata", None)
-    _existing_throttle: Final = (
-        _existing_metadata.get("throttle_on_budget_exceeded") if isinstance(_existing_metadata, dict) else None
+    enforce_budget_throttle_is_admin_only(
+        data=data, stored_throttle=_stored_budget_throttle(existing_key_row), user_api_key_dict=user_api_key_dict
     )
-    if data.throttle_on_budget_exceeded is True and _existing_throttle is not True and not _is_proxy_admin:
-        raise HTTPException(
-            status_code=403,
-            detail={"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."},
-        )
 
     await _validate_end_user_budget_id_change(
         requested_budget_id=_requested_end_user_budget_id(data),
@@ -7037,6 +7035,9 @@ async def _execute_virtual_key_regeneration(
 
     if data is not None:
         _existing_key_metadata: Final = getattr(key_in_db, "metadata", None)
+        enforce_budget_throttle_is_admin_only(
+            data=data, stored_throttle=_stored_budget_throttle(key_in_db), user_api_key_dict=user_api_key_dict
+        )
         enforce_output_token_estimates_are_admin_only(
             data=data,
             existing_metadata=_existing_key_metadata if isinstance(_existing_key_metadata, dict) else None,
