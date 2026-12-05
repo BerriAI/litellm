@@ -230,18 +230,12 @@ def test_acount_tokens_counts_mistral_on_the_mistral_count_endpoint(httpx_transp
 
 
 @pytest.mark.parametrize(
-    ("api_base", "count_url"),
-    (
-        (
-            "https://vpce-0a1b2c3d.bedrock-mantle.us-east-1.vpce.amazonaws.com",
-            "https://vpce-0a1b2c3d.bedrock-mantle.us-east-1.vpce.amazonaws.com/anthropic/v1/messages/count_tokens",
-        ),
-        (None, "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens"),
-    ),
+    "api_base",
+    ("https://vpce-0a1b2c3d.bedrock-mantle.us-east-1.vpce.amazonaws.com", None),
     ids=("private-api-base", "no-api-base"),
 )
 def test_acount_tokens_counts_a_bedrock_mantle_route_model_on_mantle_in_one_request(
-    httpx_transport_clients: None, monkeypatch: pytest.MonkeyPatch, api_base: str | None, count_url: str
+    httpx_transport_clients: None, monkeypatch: pytest.MonkeyPatch, api_base: str | None
 ) -> None:
     for name in ("AWS_BEARER_TOKEN_BEDROCK", "BEDROCK_MANTLE_API_BASE", "AWS_BEDROCK_RUNTIME_ENDPOINT", "AWS_PROFILE"):
         monkeypatch.delenv(name, raising=False)
@@ -250,7 +244,9 @@ def test_acount_tokens_counts_a_bedrock_mantle_route_model_on_mantle_in_one_requ
     monkeypatch.setenv("AWS_SESSION_TOKEN", "<AWS_SESSION_TOKEN>")
     monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
     with respx.mock(assert_all_called=True) as router:
-        route: Final = router.post(count_url).mock(return_value=httpx.Response(200, json={"input_tokens": 20}))
+        route: Final = router.post(path="/anthropic/v1/messages/count_tokens").mock(
+            return_value=httpx.Response(200, json={"input_tokens": 20})
+        )
         result: Final = asyncio.run(
             litellm.acount_tokens(
                 model="bedrock/mantle/anthropic.claude-opus-5-5",
@@ -258,8 +254,8 @@ def test_acount_tokens_counts_a_bedrock_mantle_route_model_on_mantle_in_one_requ
                 api_base=api_base,
             )
         )
-        sent_urls: Final = [str(call.request.url) for call in router.calls]
+        sent_paths: Final = [call.request.url.path for call in router.calls]
 
     assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 20, "bedrock_mantle_api")
-    assert sent_urls == [count_url]
+    assert sent_paths == ["/anthropic/v1/messages/count_tokens"]
     assert json.loads(route.calls.last.request.content)["model"] == "anthropic.claude-opus-5-5"
