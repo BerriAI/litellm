@@ -34,7 +34,9 @@ use litellm_domain::ids::{
 use litellm_domain::managed::ManagedId;
 use litellm_domain::money::{Money, Quantity};
 use litellm_domain::passthrough::acl::{PassthroughRouteAcl, permits};
-use litellm_domain::passthrough::headers::{ProviderHeaderDecl, request_headers, response_headers};
+use litellm_domain::passthrough::headers::{
+    AUTHORIZATION, ProviderHeaderDecl, UpstreamHeaders, request_headers, response_headers,
+};
 use litellm_domain::passthrough::route::{HttpMethod, PassthroughRoute, suffix_of};
 use litellm_domain::passthrough::usage::{
     BatchCreated, Exchange, MAX_BODY_BYTES, UsageParser, parser,
@@ -46,12 +48,13 @@ use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::Usage;
 use litellm_ports::billing::OperationKey;
 use litellm_ports::clock::{Clock, IdGen};
+use litellm_ports::config::DeploymentRow;
 use litellm_ports::limits::{AuthFailureScope, RateLimiter};
 use litellm_ports::passthrough::{
     EndpointAuth, FaultKind, PassthroughCredentials, PassthroughRepo, PassthroughUpstream,
     UpstreamFault, UpstreamRequest, UpstreamResponse, UpstreamScope,
 };
-use litellm_ports::provider::{ProviderJobRef, ResolvedCredentials, UpstreamError};
+use litellm_ports::provider::{AwsCredentials, ProviderJobRef, ResolvedCredentials, UpstreamError};
 use litellm_ports::telemetry::ShapeLabel;
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
@@ -88,6 +91,8 @@ const MAX_PREFIX: usize = 16;
 const MAX_REFERENCED_IDS: usize = 100;
 const COST_HEADER: &str = "x-litellm-response-cost";
 const TOKENS_HEADER: &str = "x-litellm-total-tokens";
+/// The SigV4 service name of the Bedrock runtime.
+const BEDROCK_SIGNING_SERVICE: &str = "bedrock";
 const UNBOUNDABLE: Unboundable = Unboundable {
     unit: "passthrough_request",
     reason: "max_cost_per_request_missing",
@@ -141,6 +146,20 @@ pub struct PassthroughTarget {
     pub group: Option<ModelGroupId>,
     /// The response fields that carry a resource id; one that is not of the request is withheld.
     pub response_id_fields: Vec<String>,
+    /// What a cloud provider route adds (user ruling 45 of 2026-12-05); `None` for a configured
+    /// endpoint and the other provider routes.
+    pub cloud: Option<Arc<CloudRoute>>,
+}
+
+/// The deployment of a cloud provider route whose own credential is resolved by its provider's
+/// rules, the model the call is priced under, and the SigV4 region of a Bedrock deployment.
+#[derive(Debug, Clone)]
+pub struct CloudRoute {
+    pub deployment: DeploymentRow,
+    /// The deployment's upstream model; the catalog prices it (an unpriced one is refused before
+    /// the target exists).
+    pub model: String,
+    pub region: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,10 +273,19 @@ pub struct PassthroughService {
     acls: moka::future::Cache<ApiKeyId, Arc<PassthroughRouteAcl>>,
 }
 
+/// The credential of an upstream request: headers, a query parameter, or a SigV4 identity and
+/// region that sign the finished request.
+#[derive(Default)]
+pub(super) struct Injected {
+    pub(super) headers: Vec<(String, SecretValue)>,
+    pub(super) query: Option<(String, SecretValue)>,
+    pub(super) signer: Option<(Arc<dyn AwsCredentials>, String)>,
+}
+
 struct Prepared {
     url: Url,
     body: Bytes,
-    headers: litellm_domain::passthrough::headers::UpstreamHeaders,
+    headers: UpstreamHeaders,
     credential_query: Option<(String, SecretValue)>,
     rewriter: Option<IdRewriter>,
 }
@@ -542,12 +570,12 @@ impl PassthroughService {
         }
     }
 
-    async fn injected(
-        &self,
-        target: &PassthroughTarget,
-    ) -> Result<(Vec<(String, SecretValue)>, Option<(String, SecretValue)>), AppError> {
+    async fn injected(&self, target: &PassthroughTarget) -> Result<Injected, AppError> {
+        if let Some(cloud) = &target.cloud {
+            return self.deployment_injected(target, cloud).await;
+        }
         let Some(credential) = target.credential else {
-            return Ok((Vec::new(), None));
+            return Ok(Injected::default());
         };
         let resolved = self
             .p
@@ -559,14 +587,114 @@ impl PassthroughService {
                 AppError::Internal("the endpoint credential is unavailable")
             })?;
         match resolved {
-            ResolvedCredentials::Header { name, value } => {
-                Ok((vec![(name.as_str().to_owned(), value)], None))
-            }
-            ResolvedCredentials::Query { name, value } => Ok((Vec::new(), Some((name, value)))),
+            ResolvedCredentials::Header { name, value } => Ok(Injected {
+                headers: vec![(name.as_str().to_owned(), value)],
+                ..Injected::default()
+            }),
+            ResolvedCredentials::Query { name, value } => Ok(Injected {
+                query: Some((name, value)),
+                ..Injected::default()
+            }),
             _ => Err(AppError::Internal(
                 "the endpoint credential cannot be injected",
             )),
         }
+    }
+
+    /// The credential of a cloud provider route: the deployment's own, resolved by its provider's
+    /// rules. An Azure AD token is the bearer token; a SigV4 identity signs the finished request
+    /// (only a Bedrock deployment with a signing region has one).
+    async fn deployment_injected(
+        &self,
+        target: &PassthroughTarget,
+        cloud: &CloudRoute,
+    ) -> Result<Injected, AppError> {
+        let resolved = self
+            .p
+            .credentials
+            .resolve_deployment(&cloud.deployment, &origin_of(&target.base))
+            .await
+            .map_err(|refusal| {
+                tracing::error!(event = "passthrough_credential_refused", endpoint = %target.id, %refusal);
+                AppError::Internal("the endpoint credential is unavailable")
+            })?;
+        match resolved {
+            ResolvedCredentials::Header { name, value } => Ok(Injected {
+                headers: vec![(name.as_str().to_owned(), value)],
+                ..Injected::default()
+            }),
+            ResolvedCredentials::Query { name, value } => Ok(Injected {
+                query: Some((name, value)),
+                ..Injected::default()
+            }),
+            ResolvedCredentials::AzureAd(token) => Ok(Injected {
+                headers: vec![(
+                    AUTHORIZATION.to_owned(),
+                    SecretValue::new(format!("Bearer {}", token.expose())),
+                )],
+                ..Injected::default()
+            }),
+            ResolvedCredentials::AwsSigV4(signer) => match &cloud.region {
+                Some(region) => Ok(Injected {
+                    signer: Some((signer, region.clone())),
+                    ..Injected::default()
+                }),
+                None => Err(AppError::Internal(
+                    "the endpoint credential cannot be injected",
+                )),
+            },
+            ResolvedCredentials::OciSignature(_)
+            | ResolvedCredentials::GcpToken(_)
+            | ResolvedCredentials::None => Err(AppError::Internal(
+                "the endpoint credential cannot be injected",
+            )),
+        }
+    }
+
+    /// The SigV4 headers of the finished request: what the signer adds to the method, URL, body
+    /// and the content headers that go upstream.
+    async fn signed(
+        &self,
+        (signer, region): &(Arc<dyn AwsCredentials>, String),
+        method: HttpMethod,
+        url: &Url,
+        body: &Bytes,
+        headers: &UpstreamHeaders,
+    ) -> Result<Vec<(String, SecretValue)>, AppError> {
+        let unsignable = || AppError::Internal("the endpoint credential cannot be injected");
+        let mut builder = http::Request::builder()
+            .method(http::Method::from_bytes(method.name().as_bytes()).map_err(|_| unsignable())?)
+            .uri(url.as_str());
+        for (name, value) in headers
+            .forwarded
+            .iter()
+            .filter(|(name, _)| name != "content-length")
+        {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        let mut request = builder.body(body.clone()).map_err(|_| unsignable())?;
+        let before: BTreeSet<String> = request
+            .headers()
+            .keys()
+            .map(|name| name.as_str().to_owned())
+            .collect();
+        let at = std::time::SystemTime::from(self.p.clock.now());
+        signer
+            .sign(&mut request, BEDROCK_SIGNING_SERVICE, region, at)
+            .await
+            .map_err(|error| {
+                tracing::error!(event = "passthrough_signing_failed", %error);
+                unsignable()
+            })?;
+        request
+            .headers()
+            .iter()
+            .filter(|(name, _)| !before.contains(name.as_str()))
+            .map(|(name, value)| {
+                let value = value.to_str().map_err(|_| unsignable())?;
+                Ok((name.as_str().to_owned(), SecretValue::new(value)))
+            })
+            .collect()
     }
 
     /// The managed resources the request names, judged for the caller, and the request text with
@@ -647,16 +775,26 @@ impl PassthroughService {
             return Err(invalid("streaming is not enabled for this endpoint"));
         }
         let (path, query, body, rewriter) = self.translate(caller, target, req, suffix).await?;
-        let (injected, credential_query) = self.injected(target).await?;
+        let Injected {
+            headers: injected,
+            query: credential_query,
+            signer,
+        } = self.injected(target).await?;
         let skip = credential_query.as_ref().map(|(name, _)| name.as_str());
         let url = upstream_url(&target.base, &path, query.as_deref(), skip)?;
-        let headers = request_headers(
+        let mut headers = request_headers(
             &req.headers,
             &target.provider_headers,
             &target.allowed_headers,
             &injected,
             body.len(),
         );
+        if let Some(signer) = &signer {
+            let signed = self
+                .signed(signer, req.method, &url, &body, &headers)
+                .await?;
+            headers.injected.extend(signed);
+        }
         Ok(Prepared {
             url,
             body,
@@ -967,6 +1105,7 @@ impl PassthroughService {
                 &target.usage,
                 l.derived.unwrap_or_else(|| target.cost.bound()),
                 l.derived.or(target.cost.max_per_request),
+                target.cloud.as_deref().map(|cloud| cloud.model.as_str()),
             )
         });
         let max = ledger
