@@ -857,7 +857,6 @@ class DBSpendUpdateWriter:
                     savings_estimate if isinstance(savings_estimate, Mapping) else None
                 ),
                 billed_at=payload.get("endTime"),
-                started_at=payload["startTime"],
             )
             transaction: Final = build_autorouter_turn_transaction(
                 payload=payload,
@@ -2868,7 +2867,6 @@ class DBSpendUpdateWriter:
                 recorded_autorouter_savings=_metadata.get("autorouter_savings"),
                 recorded_autorouter_savings_estimate=_metadata.get("autorouter_savings_estimate"),
                 billed_at=payload.get("endTime"),
-                started_at=payload["startTime"],
             )
             timed_duration_ms: Final = _timed_request_duration_ms(payload, request_status, is_internal_call)
 

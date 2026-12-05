@@ -117,9 +117,10 @@ class PassThroughStreamingHandler:
         stream_context: PassThroughStreamContext | None,
     ) -> None:
         if endpoint_type == EndpointType.ANTHROPIC:
-            AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
-                litellm_logging_obj=litellm_logging_obj, request_body=request_body, all_chunks=raw_bytes
-            )
+            with billed_at_call_start(stream_context.start_time if stream_context is not None else None):
+                AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
+                    litellm_logging_obj=litellm_logging_obj, request_body=request_body, all_chunks=raw_bytes
+                )
             return
         if stream_context is None or not raw_bytes:
             return
@@ -300,6 +301,7 @@ class PassThroughStreamingHandler:
                                 request_body=resolved_request_body,
                                 all_chunks=tuple(raw_bytes),
                                 error_event=superseded_error_event,
+                                start_time=start_time,
                             )
                         )
                     )

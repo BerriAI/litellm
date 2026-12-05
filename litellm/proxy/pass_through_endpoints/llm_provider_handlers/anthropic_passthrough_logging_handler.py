@@ -17,7 +17,7 @@ from litellm.litellm_core_utils.core_helpers import (
     set_provider_response_headers_in_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
+from litellm.litellm_core_utils.litellm_logging import billed_at_call_start, use_custom_pricing_for_model
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,
 )
@@ -296,18 +296,31 @@ class AnthropicPassthroughLoggingHandler:
         )
 
     @staticmethod
+    def _record_partial_usage_from_start(
+        litellm_logging_obj: LiteLLMLoggingObj,
+        request_body: Mapping[str, object],
+        all_chunks: Sequence[str | bytes],
+        start_time: datetime | None,
+    ) -> None:
+        with billed_at_call_start(start_time):
+            AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
+                litellm_logging_obj=litellm_logging_obj, request_body=request_body, all_chunks=all_chunks
+            )
+
+    @staticmethod
     async def log_error_frame_as_failure(
         attempt_logging_obj: LiteLLMLoggingObj,
         request_body: Mapping[str, object],
         all_chunks: Sequence[str | bytes],
         error_event: tuple[str, str, int],
+        start_time: datetime | None,
     ) -> None:
         """A stream closed at the provider's `event: error` frame is one failed attempt of the request: it logs
         through the attempt-scoped copy its caller took at the close, so the usage it consumed never reaches
         the success log of the attempt the router opens in its place."""
         error_type, message, status_code = error_event
-        await asyncify(AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure)(
-            litellm_logging_obj=attempt_logging_obj, request_body=request_body, all_chunks=all_chunks
+        await asyncify(AnthropicPassthroughLoggingHandler._record_partial_usage_from_start)(
+            attempt_logging_obj, request_body, all_chunks, start_time
         )
         await attempt_logging_obj.dispatch_failure_handlers(
             anthropic_error_frame_exception(error_type, message, status_code, str(attempt_logging_obj.model)),

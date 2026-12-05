@@ -17,6 +17,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrou
     VertexPassthroughLoggingHandler,
 )
 from litellm.proxy.pass_through_endpoints.streaming_handler import (
+    PassThroughStreamContext,
     PassThroughStreamingHandler,
 )
 from litellm.proxy.pass_through_endpoints.success_handler import (
@@ -458,3 +459,62 @@ async def test_a_streamed_pass_through_call_prices_at_its_start_when_its_row_ask
         )
 
     assert logging_obj.dispatch_success_handlers.await_args.kwargs["response_cost"] == pytest.approx(expected_cost)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("started", "finished", "rate_share"),
+    (
+        (_OFF_PEAK_OPENS - timedelta(seconds=1), _OFF_PEAK_OPENS + timedelta(seconds=30), 1.0),
+        (_OFF_PEAK_OPENS + timedelta(minutes=30), _OFF_PEAK_OPENS + timedelta(minutes=90), 0.5),
+    ),
+    ids=("started before the window", "started in the window"),
+)
+async def test_a_failed_anthropic_stream_prices_its_partial_usage_at_its_start_when_its_row_asks(
+    monkeypatch: pytest.MonkeyPatch, started: datetime, finished: datetime, rate_share: float
+) -> None:
+    from litellm._internal_context import pinned_billing_time
+
+    model: Final = "claude-off-peak-partial-usage-probe"
+    input_rate: Final = 3e-06
+    output_rate: Final = 1.5e-05
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_token": input_rate,
+            "output_cost_per_token": output_rate,
+            "litellm_provider": "anthropic",
+            "mode": "chat",
+            "off_peak_pricing": {
+                "hours_utc": "23:00-00:00",
+                "priced_at": "request_start",
+                "input_cost_per_token": input_rate / 2,
+                "output_cost_per_token": output_rate / 2,
+            },
+        },
+    )
+    logging_obj: Final = _logging_obj()
+    logging_obj.model_call_details = {"model": model, "stream": True, "custom_llm_provider": "anthropic"}
+    logging_obj.litellm_params = {}
+    logging_obj.get_router_model_id.return_value = None
+    logging_obj.dispatch_failure_handlers = AsyncMock()
+
+    with pinned_billing_time(finished):
+        await PassThroughStreamingHandler.schedule_stream_failure_logging(
+            litellm_logging_obj=logging_obj,
+            endpoint_type=EndpointType.ANTHROPIC,
+            request_body={"model": model, "stream": True},
+            raw_bytes=_interrupted_anthropic_stream(model, "Hello there"),
+            exception=RuntimeError("upstream closed the stream"),
+            stream_context=PassThroughStreamContext(
+                PassThroughEndpointLogging(), "/anthropic/v1/messages", started.astimezone().replace(tzinfo=None)
+            ),
+        )
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    recorded: Final = logging_obj.record_partial_usage_for_failure.call_args.kwargs
+    assert recorded["response_cost"] == pytest.approx(
+        rate_share * (recorded["usage"].prompt_tokens * input_rate + recorded["usage"].completion_tokens * output_rate)
+    )
+    assert recorded["usage"].completion_tokens > 0

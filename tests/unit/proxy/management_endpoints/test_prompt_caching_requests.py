@@ -103,3 +103,58 @@ async def test_a_cancelled_requests_read_is_a_503_with_a_date_range_hint(monkeyp
     assert response.json() == {
         "detail": {"error": "Prompt caching requests took longer than 30s. Pick a shorter date range"}
     }
+
+
+@pytest.mark.asyncio
+async def test_a_row_with_no_priced_start_reads_its_savings_at_the_finish_it_was_billed_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+
+    model: Final = "off-peak-requests-route-savings-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_token": 0.01,
+            "output_cost_per_token": 0.02,
+            "cache_read_input_token_cost": 0.001,
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "off_peak_pricing": {
+                "hours_utc": "23:00-00:00",
+                "priced_at": "request_start",
+                "input_cost_per_token": 0.002,
+                "cache_read_input_token_cost": 0.0002,
+            },
+        },
+    )
+    row: Final = {
+        "request_id": "written-before-priced-start",
+        "start_time": "2026-12-02T22:59:55+00:00",
+        "end_time": "2026-12-02T23:00:05+00:00",
+        "model": model,
+        "model_id": None,
+        "custom_llm_provider": "openai",
+        "spend": 0.5,
+        "usage_object": {
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "total_tokens": 110,
+            "prompt_tokens_details": {"text_tokens": 40, "cached_tokens": 60, "cache_creation_tokens": 0},
+        },
+        "cost_breakdown": {"total_cost": 0.5},
+        "gateway_marker": None,
+    }
+    prisma: Final = MagicMock()
+    statement_timeout_reads(prisma, AsyncMock(return_value=[row]))
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_app(LitellmUserRoles.PROXY_ADMIN)), base_url="http://test"
+    ) as client:
+        response: Final = await client.get(_URL, params={"start_date": _START, "end_date": "2026-12-03T00:00:00Z"})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["requests"][0]["net_savings"] == pytest.approx(60 * (0.002 - 0.0002))

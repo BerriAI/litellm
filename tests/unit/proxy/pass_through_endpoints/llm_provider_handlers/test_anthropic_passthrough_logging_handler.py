@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from itertools import chain
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -2764,6 +2764,7 @@ class TestLogErrorFrameAsFailure:
             request_body={"model": "claude-sonnet-5", "stream": True},
             all_chunks=chunks,
             error_event=("overloaded_error", "Overloaded", 529),
+            start_time=logging_obj.start_time,
         )
 
         assert len(recorder.failure_kwargs) == 1
@@ -2775,6 +2776,73 @@ class TestLogErrorFrameAsFailure:
         assert "combined_usage_object" not in logging_obj.model_call_details
         assert "response_cost" not in logging_obj.model_call_details
         assert logging_obj.should_run_logging("async_failure")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("started", "rate_share"),
+        (
+            (datetime(2026, 12, 2, 22, 59, 59, tzinfo=timezone.utc), 1.0),
+            (datetime(2026, 12, 2, 23, 30, tzinfo=timezone.utc), 0.5),
+        ),
+        ids=("started before the window", "started in the window"),
+    )
+    async def test_prices_the_usage_streamed_before_the_frame_at_the_call_start_when_its_row_asks(
+        self, monkeypatch: pytest.MonkeyPatch, started: datetime, rate_share: float
+    ):
+        from litellm._internal_context import pinned_billing_time
+
+        model: Final = "claude-off-peak-error-frame-probe"
+        input_rate: Final = 3e-06
+        output_rate: Final = 1.5e-05
+        monkeypatch.setitem(
+            litellm.model_cost,
+            model,
+            {
+                "input_cost_per_token": input_rate,
+                "output_cost_per_token": output_rate,
+                "litellm_provider": "anthropic",
+                "mode": "chat",
+                "off_peak_pricing": {
+                    "hours_utc": "23:00-00:00",
+                    "priced_at": "request_start",
+                    "input_cost_per_token": input_rate / 2,
+                    "output_cost_per_token": output_rate / 2,
+                },
+            },
+        )
+        recorder: Final = _FailureRecorder()
+        logging_obj: Final = LiteLLMLoggingObj(
+            model=model,
+            messages=[{"role": "user", "content": "hello"}],
+            stream=True,
+            call_type="anthropic_messages",
+            start_time=started.astimezone().replace(tzinfo=None),
+            litellm_call_id="test-error-frame-off-peak",
+            function_id="test-error-frame-off-peak",
+            dynamic_async_failure_callbacks=[recorder],
+        )
+        logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+        chunks: Final = [
+            *TestRecordPartialUsageForFailure()._interrupted_chunks(model=model)[:1],
+            TestRecordPartialUsageForFailure._sse(
+                "error", {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
+            ),
+        ]
+
+        with pinned_billing_time(datetime(2026, 12, 2, 23, 59, 30, tzinfo=timezone.utc)):
+            await AnthropicPassthroughLoggingHandler.log_error_frame_as_failure(
+                attempt_logging_obj=logging_obj.attempt_scoped_copy(),
+                request_body={"model": model, "stream": True},
+                all_chunks=chunks,
+                error_event=("overloaded_error", "Overloaded", 529),
+                start_time=logging_obj.start_time,
+            )
+
+        failure_payload: Final = recorder.failure_kwargs[0]["standard_logging_object"]
+        assert failure_payload["response_cost"] == pytest.approx(
+            rate_share
+            * (failure_payload["prompt_tokens"] * input_rate + failure_payload["completion_tokens"] * output_rate)
+        )
 
 
 @pytest.mark.parametrize(
