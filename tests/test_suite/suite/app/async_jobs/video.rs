@@ -1331,3 +1331,24 @@ async fn a_derived_job_is_judged_against_what_the_caller_may_use_now() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_video_list_limit_of_zero_or_above_one_hundred_is_a_bad_request_not_clamped() {
+    bounded(async {
+        let c = clips_world("video_list_limit", Some(FailedJobBilling::Charged)).await;
+        let owner = c.w.owner().await;
+        for limit in [0, 101] {
+            let refused = c.service.list(&owner, None, Some(limit)).await.unwrap_err();
+            assert!(
+                matches!(refused, AppError::InvalidRequest { .. }),
+                "limit {limit}: {refused:?}"
+            );
+        }
+        assert!(
+            c.service.list(&owner, None, Some(100)).await.is_ok(),
+            "the cap is served"
+        );
+        c.w.close().await;
+    })
+    .await;
+}

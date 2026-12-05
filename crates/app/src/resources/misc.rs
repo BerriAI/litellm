@@ -49,7 +49,7 @@ use super::{BindingTarget, Deleters, IdRewriter, ResolvedRef, ResourceEndpoint, 
 use crate::admission::{AdmissionShape, CallPlan, PlannedOp, SettleError};
 use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::{Pricing, settle_item_for_end};
-use crate::error::AppError;
+use crate::error::{AppError, bounded_count};
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::CredentialResolver;
 use crate::inference::PipelineServices;
@@ -2822,10 +2822,12 @@ impl<A: ApiAuthentication + 'static> MiscResources<A> {
         E: ResourceEndpoint,
         E::View: Serialize,
     {
-        let limit = query
-            .limit
-            .unwrap_or(self.cfg.default_page)
-            .clamp(1, self.cfg.max_page);
+        let limit = bounded_count(
+            query.limit,
+            self.cfg.default_page,
+            self.cfg.max_page,
+            "limit",
+        )?;
         let after = query.after.as_deref();
         let resources = &self.svc.resources;
         let mut rows = match parent {

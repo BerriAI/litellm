@@ -22,9 +22,9 @@ use jiff::Timestamp;
 use litellm_app::auth::AuthError;
 use litellm_app::error::AppError;
 use litellm_app::integrations::{
-    Actor, AdminError, AdminStore, Consent, CursorState, DLQ_PAGE_MAX, ExportCursor, ExportRun,
-    IntegrationAdmin, IntegrationPatch, IntegrationRecord, IntegrationStatus, KindInfo,
-    NewIntegration, PolicyRef, ScopeRef, TestVerdict,
+    Actor, AdminError, AdminStore, Consent, CursorState, ExportCursor, ExportRun, IntegrationAdmin,
+    IntegrationPatch, IntegrationRecord, IntegrationStatus, KindInfo, NewIntegration, PolicyRef,
+    ScopeRef, TestVerdict,
 };
 use litellm_domain::ids::{ApiKeyId, CredentialId, IntegrationId, OrgId, TeamId};
 use litellm_domain::integrations::IntegrationScope;
@@ -760,10 +760,9 @@ where
 {
     run(&api, req, |call| async move {
         let query = ListQuery::parse(&call.parts)?;
-        let limit = query.limit.map(|limit| limit.min(DLQ_PAGE_MAX));
         let entries = call
             .admin
-            .dead_letters(&call.actor, parse_id(&id)?, limit)
+            .dead_letters(&call.actor, parse_id(&id)?, query.limit)
             .await?;
         let data: Vec<Value> = entries
             .iter()

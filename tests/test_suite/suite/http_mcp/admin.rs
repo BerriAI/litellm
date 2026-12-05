@@ -362,6 +362,26 @@ mod sessions {
     }
 
     #[tokio::test]
+    async fn a_sessions_list_limit_of_zero_or_above_two_hundred_is_a_bad_request_not_clamped() {
+        let w = world("http_mcp_sessions_limit").await;
+        w.open(w.org_a).await;
+        for limit in [0, 201] {
+            let (status, body) = w
+                .call(
+                    "GET",
+                    &format!("org_id={}&limit={limit}", w.org_a),
+                    "platform",
+                )
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "limit {limit}: {body}");
+        }
+        let (status, body) = w
+            .call("GET", &format!("org_id={}&limit=200", w.org_a), "platform")
+            .await;
+        assert_eq!(status, StatusCode::OK, "the cap is served: {body}");
+    }
+
+    #[tokio::test]
     async fn sessions_delete_requires_a_selector_and_resolves_a_unique_prefix() {
         let w = world("http_mcp_sessions_delete").await;
         let first = w.open(w.org_a).await;
