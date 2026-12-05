@@ -10174,6 +10174,28 @@ def test_responses_bridge_rejects_web_search_options_without_drop_params_where_w
     assert route.called is False
 
 
+def test_responses_bridge_sends_web_search_options_once_web_search_interception_is_switched_off(
+    monkeypatch: pytest.MonkeyPatch,
+    web_search_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    for copied_list in ("success_callback", "_async_success_callback", "failure_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, copied_list, [])
+    model, kwargs, route = web_search_responses_bridge("openai")
+    litellm.completion(model=model, messages=[{"role": "user", "content": "hello"}], **kwargs)
+    litellm.logging_callback_manager.remove_callbacks_by_type(litellm.callbacks, WebSearchInterceptionLogger)
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        web_search_options={"search_context_size": "low"},
+        **kwargs,
+    )
+
+    assert route.call_count == 2
+    assert [tool["type"] for tool in json.loads(route.calls[1].request.content)["tools"]] == ["web_search"]
+
+
 @pytest.fixture
 def openai_chat_route(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> respx.Route:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)

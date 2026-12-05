@@ -90,7 +90,7 @@ def _intercepts_web_search(custom_llm_provider: str) -> bool:
 
     return any(
         isinstance(callback, WebSearchInterceptionLogger) and custom_llm_provider in callback.enabled_providers
-        for callback in litellm.logging_callback_manager.get_all_callbacks()
+        for callback in litellm.callbacks
     )
 
 
