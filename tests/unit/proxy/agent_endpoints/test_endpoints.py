@@ -221,7 +221,94 @@ def test_identity_settings_edit_preserves_runtime_configuration_on_readback(
     )
     preserved: Final = {*runtime, "agent_name", "enabled", "agent_id"}
     assert stored.model_dump(include=preserved) == expected.model_dump(include=preserved)
-    assert {key: readback.json()[key] for key in preserved} == expected.model_dump(mode="json", include=preserved)
+    shown: Final = expected.model_copy(update={"static_headers": {"X-Runtime": REDACTED_BY_LITELM_STRING}})
+    assert {key: readback.json()[key] for key in preserved} == shown.model_dump(mode="json", include=preserved)
+
+
+_STORED_STATIC_HEADERS: Final = {"Authorization": "Bearer static-secret-do-not-leak", "X-Region": "eu"}
+
+
+def _static_headers_table(monkeypatch: pytest.MonkeyPatch) -> _AgentPersistence:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.agent_endpoints import agent_registry
+    from tests.unit.proxy.agent_endpoints.test_agent_registry import _stored_agent_row
+
+    table: Final = _AgentPersistence(
+        _stored_agent_row({"agent_card_params": _sample_agent_card_params(), "static_headers": _STORED_STATIC_HEADERS})
+    )
+    database: Final = SimpleNamespace(
+        litellm_agentstable=table,
+        litellm_verificationtoken=SimpleNamespace(find_many=AsyncMock(return_value=[])),
+    )
+    registry: Final = agent_registry.AgentRegistry()
+    registry.register_agent(AgentResponse.model_validate(table.row.model_dump()))
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
+    monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", registry)
+    monkeypatch.setattr(agent_registry, "global_agent_registry", registry)
+    return table
+
+
+@pytest.mark.parametrize("path", ["/v1/agents", "/v1/agents/agent-123"])
+def test_proxy_admin_reads_static_header_names_but_not_their_values(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    table: Final = _static_headers_table(monkeypatch)
+    table.find_many = AsyncMock(return_value=[])
+
+    response: Final = client.get(path)
+
+    assert response.status_code == 200, response.text
+    assert "static-secret-do-not-leak" not in response.text
+    payload: Final = response.json()[0] if path == "/v1/agents" else response.json()
+    assert payload["static_headers"] == {"Authorization": REDACTED_BY_LITELM_STRING, "X-Region": REDACTED_BY_LITELM_STRING}
+
+
+@pytest.mark.parametrize("method", ["PUT", "PATCH"])
+def test_saving_the_masked_static_headers_back_keeps_the_stored_values(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    table: Final = _static_headers_table(monkeypatch)
+    shown: Final = client.get("/v1/agents/agent-123").json()["static_headers"]
+
+    response: Final = client.request(
+        method,
+        "/v1/agents/agent-123",
+        json={
+            "agent_name": "Test Agent",
+            "agent_card_params": _sample_agent_card_params(),
+            "static_headers": {**shown, "X-Region": "us", "X-Trace": "on"},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert "static-secret-do-not-leak" not in response.text
+    assert AgentResponse.model_validate(table.row.model_dump()).static_headers == {
+        "Authorization": _STORED_STATIC_HEADERS["Authorization"],
+        "X-Region": "us",
+        "X-Trace": "on",
+    }
+
+
+@pytest.mark.parametrize("method", ["PUT", "PATCH"])
+def test_a_masked_static_header_with_nothing_stored_under_its_name_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    table: Final = _static_headers_table(monkeypatch)
+    before: Final = table.row
+
+    response: Final = client.request(
+        method,
+        "/v1/agents/agent-123",
+        json={
+            "agent_name": "Test Agent",
+            "agent_card_params": _sample_agent_card_params(),
+            "static_headers": {"X-Api-Key": REDACTED_BY_LITELM_STRING, "X-Region": "eu"},
+        },
+    )
+
+    assert response.status_code == 400, response.text
+    assert "X-Api-Key" in response.json()["detail"]
+    assert table.row is before
 
 
 def test_get_agent_by_id_not_found(
