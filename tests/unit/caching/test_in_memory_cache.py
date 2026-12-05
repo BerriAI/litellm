@@ -449,3 +449,14 @@ async def test_counter_writes_keep_the_live_window_expiry(write: str) -> None:
     assert cache.get_cache("window") is not None
     now["t"] += 2
     assert cache.get_cache("window") is None
+
+
+@pytest.mark.parametrize("character", ("Ā", "界", "😀"))
+def test_cache_rejects_unicode_strings_exceeding_the_byte_limit(character: str) -> None:
+    cache: Final = InMemoryCache(max_size_per_item=1, clock=lambda: 100.0)
+    oversized: Final = character * 700
+    assert sys.getsizeof(oversized) > 1024
+    cache.set_cache("large", oversized)
+    assert cache.get_cache("large") is None
+    cache.set_cache("small", character * 10)
+    assert cache.get_cache("small") == character * 10
