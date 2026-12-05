@@ -1065,3 +1065,50 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
     expected: Final = [{"role": "system", "content": "Answer in one short sentence"}, *client_input]
     assert data["input"] == expected
     assert logging_obj.model_call_details["messages"] == expected
+
+
+@pytest.mark.asyncio
+async def test_a_400_after_a_proxy_prompt_template_names_the_callers_message_index(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
+    from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
+
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "IN_MEMORY_PROMPTS", {})
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "prompt_id_to_custom_prompt", {})
+    IN_MEMORY_PROMPT_REGISTRY.initialize_prompt(
+        PromptSpec(
+            prompt_id="one-word",
+            litellm_params=PromptLiteLLMParams(
+                prompt_id="one-word",
+                prompt_integration="dotprompt",
+                dotprompt_content="---\n---\nSystem: Answer in one word.",
+            ),
+        )
+    )
+    client_messages: Final = [{"role": "user", "content": "Hi"}, {"role": ["user"], "content": "Go on"}]
+    data: Final = {"model": "anthropic/claude-sonnet-5-5", "api_key": "<API_KEY>", "messages": list(client_messages)}
+    logging_obj: Final = Logging(
+        model="anthropic/claude-sonnet-5-5",
+        messages=list(client_messages),
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-id",
+        function_id="function-id",
+    )
+    await proxy_logging._process_prompt_template(
+        data=data,
+        litellm_logging_obj=logging_obj,
+        prompt_id="one-word",
+        prompt_version=None,
+        call_type="acompletion",
+    )
+
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await litellm.acompletion(**data)
+
+    assert "Invalid type for 'messages[1].role': expected a string, got list" in str(raised.value)

@@ -9903,9 +9903,10 @@ def test_validate_tool_choice_without_model_is_still_a_400():
         ([{"content": "Say hi in two words."}], 0),
         ([{"role": "user", "content": "hi"}, {"role": None, "content": "hello"}], 1),
         ([{"role": "user", "content": "hi"}, {"role": "", "content": "hello"}], 1),
+        ([{"content": "ok", "tool_calls": []}, {"content": "bad"}], 1),
     ],
 )
-def test_completion_message_without_role_is_a_400(messages: list[dict[str, str | None]], index: int):
+def test_completion_message_without_role_is_a_400(messages: list[dict[str, object]], index: int):
     """A message with no role is the caller's mistake, rejected before any provider sees it, never sent as assistant."""
     with pytest.raises(
         litellm.MissingMessageRoleError, match=re.escape(f"Missing required parameter: 'messages[{index}].role'.")

@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from typing import Final
 
 from litellm.litellm_core_utils.core_helpers import prompt_management_callback_names, without
+from litellm.litellm_core_utils.prompt_templates.message_field_fault import CALLER_MESSAGES_KWARG, caller_messages_or
 from litellm.router_rust.invoke.cache_controls import report_ignored_cache_controls, with_model_cache_controls
 from litellm.router_rust.invoke.endpoints import PLANS, EndpointCore
 from litellm.router_rust.invoke.shaping import as_dict, update_kwargs_with_deployment
@@ -108,6 +109,7 @@ async def prompt_management_acompletion(
     final: Final[dict[str, object]] = {**filtered_data, **cache_kwargs, **optional_params}  # pyright: ignore[reportUnknownVariableType]  # mutable-ok: the call's kwargs
     final["model"] = rendered_model
     final["messages"] = rendered_messages
+    final[CALLER_MESSAGES_KWARG] = caller_messages_or(kwargs.get(CALLER_MESSAGES_KWARG), messages)
     final["litellm_logging_obj"] = logging_obj
     final["prompt_id"] = prompt_id
     final["prompt_variables"] = prompt_variables
