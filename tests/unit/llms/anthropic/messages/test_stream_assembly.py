@@ -460,6 +460,19 @@ def test_line_break_in_an_error_message_keeps_the_json_whole_for_every_reader(li
     assert json.loads(data_line.removeprefix("data: ")) == error
 
 
+def test_error_json_split_over_data_lines_comes_back_whole_on_one_line():
+    error: Final = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
+    frame: Final = (
+        b'event: error\ndata: {"type": "error",\n'
+        b'data: "error": {"type": "overloaded_error", "message": "Overloaded"}}\n\n'
+    )
+
+    name_line, data_line = anthropic_sse_error_events((frame,))[0].splitlines()
+
+    assert name_line == "event: error"
+    assert json.loads(data_line.removeprefix("data: ")) == error
+
+
 def test_error_frame_data_that_is_not_json_stops_at_the_first_line_any_reader_sees():
     assert anthropic_sse_error_events(("event: error\ndata: Overloaded\u2028data: hidden\n\n".encode(),)) == (
         "event: error\ndata: Overloaded",
