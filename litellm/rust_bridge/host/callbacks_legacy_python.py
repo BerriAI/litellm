@@ -79,6 +79,7 @@ def setup(
     }
     supplied: Final = arguments.get("litellm_logging_obj")
     if isinstance(supplied, Logging):
+        supplied.set_priced_start(start_time)
         return _begin_call(CallSetup(supplied, arguments, call_type, asynchronous), asynchronous)
     logger, prepared = function_setup(call_type, Rules(), start_time, *args, is_async_call=asynchronous, **arguments)
     return _begin_call(CallSetup(logger, prepared, call_type, asynchronous), asynchronous)

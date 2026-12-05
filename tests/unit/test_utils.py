@@ -9432,6 +9432,9 @@ def test_register_model_without_a_provider_never_inherits_another_providers_entr
         ),
         ({"weekday_timezone": " "}, None),
         ({"weekday_timezone": "Europe/Amsterdm"}, "weekday_timezone"),
+        ({"weekday_timezone": "pacific/honolulu"}, None),
+        ({"weekday_timezone": "America"}, "weekday_timezone"),
+        ({"weekday_timezone": "A" * 300}, "weekday_timezone"),
         (
             {"windows": [{"hours_utc": "00:00-00:00", "weekdays": [0, 8]}]},
             "windows.0.weekdays.0, windows.0.weekdays.1",
@@ -9439,6 +9442,7 @@ def test_register_model_without_a_provider_never_inherits_another_providers_entr
         ({"windows": [{"hours_utc": "00:00-00:00", "weekdays": ["Samstag"]}]}, "windows.0.weekdays.0"),
         ({"windows": [{"hours_utc": "00:00-00:00", "weekdays": [True]}]}, "windows.0.weekdays.0"),
         ({"hours_utc": "25:00-26:00"}, "hours_utc"),
+        ({"hours_utc": "+8:00-+9:+5"}, None),
         ({"windows": [{"hours_utc": ["00:00-06:00", "9:00-10:00"]}]}, "windows.0.hours_utc"),
     ),
     ids=(
@@ -9451,10 +9455,14 @@ def test_register_model_without_a_provider_never_inherits_another_providers_entr
         "valid_weekend_schedule",
         "blank_timezone",
         "unknown_timezone",
+        "timezone_in_lowercase",
+        "timezone_folder",
+        "timezone_longer_than_a_file_name",
         "weekdays_out_of_range",
         "weekday_not_in_english",
         "weekday_not_a_number",
         "hour_past_midnight",
+        "clock_parts_with_plus_signs",
         "hour_without_two_digits",
     ),
 )

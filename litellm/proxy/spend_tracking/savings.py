@@ -14,11 +14,12 @@ from math import isclose, isfinite
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple
 
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
+from litellm.cost.shared.model_resolution import raw_cost_map_entry
 from litellm.cost.shared.utils import (
     calculate_prompt_caching_savings,
     generic_cost_per_token,
@@ -33,7 +34,8 @@ from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from litellm.router import Router
-from litellm.types.utils import ModelInfo, Usage
+from litellm.types.utils import ModelInfo, OffPeakPricing, Usage
+from litellm.utils import model_cost_registration_key
 
 
 class SavingsSpend(NamedTuple):
@@ -93,10 +95,27 @@ def _effective_model_info(router: "Router | None", deployment_id: str | None, mo
     if router is None or deployment_id is None:
         return None
     try:
-        return router.registry().deployment_model_info(deployment_id, model, cached=True)
+        merged: Final = router.registry().deployment_model_info(deployment_id, model, cached=True)
     except Exception as e:  # noqa: BLE001  # a dashboard metric must not fail the spend write
         verbose_proxy_logger.debug("savings: no deployment pricing for %s (%s)", model, e)
         return None
+    return _with_billed_off_peak_block(merged, deployment_id)
+
+
+_OFF_PEAK_BLOCK: Final[TypeAdapter[OffPeakPricing | None]] = TypeAdapter(OffPeakPricing | None)
+
+
+def _with_billed_off_peak_block(info: ModelInfo | None, deployment_id: str) -> ModelInfo | None:
+    """``info`` with the off-peak block the deployment's spend is billed with: its own block whole when it sets one,
+    where the router's merge would fill the block's missing keys, ``priced_at`` among them, from the cost map row."""
+    row: Final = raw_cost_map_entry(model_cost_registration_key(deployment_id))
+    if info is None or row is None or "off_peak_pricing" not in row:
+        return info
+    try:
+        billed_block: Final = _OFF_PEAK_BLOCK.validate_python(row["off_peak_pricing"])
+    except ValidationError:
+        return info
+    return {**info, "off_peak_pricing": billed_block}
 
 
 def _model_info(model: _ModelIdentity) -> ModelInfo | None:

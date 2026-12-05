@@ -40,7 +40,7 @@ from io import StringIO
 from os.path import abspath, dirname, join
 from pathlib import PurePath
 from types import MappingProxyType
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import available_timezones
 
 import dotenv
 import httpx
@@ -4726,7 +4726,8 @@ def _prices_tokens_without_cache_read_price(value: Mapping[str, object]) -> bool
     )
 
 
-_OFF_PEAK_HOURS: Final = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]")
+_OFF_PEAK_CLOCK: Final = r"(?:[01][0-9]|2[0-3]|\+[0-9]):(?:[0-5][0-9]|\+[0-9])"
+_OFF_PEAK_HOURS: Final = re.compile(rf"{_OFF_PEAK_CLOCK}-{_OFF_PEAK_CLOCK}")
 _OFF_PEAK_DAY_NAMES: Final = frozenset(
     {
         "mon",
@@ -4758,14 +4759,13 @@ def _reads_as_weekday(day: int | str) -> bool:
     return 1 <= day <= 7 if isinstance(day, int) else day.strip().lower() in _OFF_PEAK_DAY_NAMES
 
 
+@lru_cache(maxsize=1)
+def _timezone_names() -> frozenset[str]:
+    return frozenset(name.lower() for name in available_timezones())
+
+
 def _reads_as_timezone(name: str) -> bool:
-    if not name.strip():
-        return True
-    try:
-        ZoneInfo(name.strip())
-    except (ZoneInfoNotFoundError, ValueError):
-        return False
-    return True
+    return not name.strip() or name.strip().lower() in _timezone_names()
 
 
 _OffPeakHours: TypeAlias = Annotated[str | Sequence[str], Predicate(_reads_as_off_peak_hours)]

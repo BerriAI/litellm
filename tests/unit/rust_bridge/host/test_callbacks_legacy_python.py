@@ -15,6 +15,7 @@ from litellm._internal_context import is_internal_call
 from litellm.cost.shared.pricing_bridge import AdjustFacts, CallFacts, price, priced_usage
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging, billed_at_call_start
+from litellm.rust_bridge._rust import RustReceipt
 from litellm.rust_bridge.host import callbacks_legacy_python as legacy
 from litellm.rust_bridge.host.callbacks_legacy_python import failure_handler, setup
 from litellm.types.utils import ModelResponse, Usage
@@ -588,10 +589,7 @@ def _routed_messages_logger() -> Logging:
     return logger
 
 
-def test_a_route_priced_messages_call_is_logged_as_main_prices_it_and_never_repriced(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    usage: Final = _route_usage()
+def _route_receipt() -> RustReceipt:
     receipt: Final = price(
         CallFacts(
             by="call",
@@ -606,11 +604,18 @@ def test_a_route_priced_messages_call_is_logged_as_main_prices_it_and_never_repr
             provider_response_model=None,
             hidden_model=None,
         ),
-        priced_usage(usage, web_search=None),
+        priced_usage(_route_usage(), web_search=None),
         requested_model="claude-opus-5-5",
         adjust=AdjustFacts(provider="anthropic", model=None, region=None),
     )
     assert receipt is not None
+    return receipt
+
+
+def test_a_route_priced_messages_call_is_logged_as_main_prices_it_and_never_repriced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    receipt: Final = _route_receipt()
     logger: Final = _routed_messages_logger()
     priced_by_python: Final = _routed_messages_logger()
     with billed_at_call_start(logger.priced_start_time):
@@ -633,3 +638,31 @@ def test_a_route_priced_messages_call_is_logged_as_main_prices_it_and_never_repr
     assert logger.model_call_details["response_cost"] == expected_cost
     assert logger.cost_breakdown == priced_by_python.cost_breakdown
     assert logger.billed_token_rates == priced_by_python.billed_token_rates
+
+
+def test_a_messages_fallback_attempt_is_priced_and_recorded_at_its_own_start() -> None:
+    received: Final = datetime.datetime(2026, 12, 2, 22, 59, 50, tzinfo=datetime.timezone.utc)
+    attempt_started: Final = datetime.datetime(2026, 12, 2, 23, 0, 5, tzinfo=datetime.timezone.utc)
+    proxy_logger: Final = Logging(
+        model="claude-opus-5-5",
+        messages=[],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=received,
+        litellm_call_id="messages",
+        function_id="messages",
+    )
+
+    attempt: Final = setup(
+        "anthropic_messages",
+        (),
+        {"model": "claude-opus-5-5", "messages": [], "litellm_logging_obj": proxy_logger},
+        attempt_started,
+        asynchronous=True,
+    )
+    legacy.record_route_cost(attempt.logger, _route_receipt(), None, None, None)
+
+    assert attempt.logger.priced_start_time == attempt_started
+    breakdown: Final = attempt.logger.cost_breakdown
+    assert breakdown is not None
+    assert breakdown.get("priced_start") == attempt_started.isoformat()
