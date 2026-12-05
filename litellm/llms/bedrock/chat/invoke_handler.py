@@ -133,9 +133,51 @@ class _MistralInvokeChatEvent(BaseModel):
     usage: Annotated[_MistralInvokeChatUsage | object, Field(union_mode="left_to_right")] = None
 
 
-_MISTRAL_INVOKE_CHAT_EVENT_OR_OTHER: Final[TypeAdapter[_MistralInvokeChatEvent | Mapping[str, object]]] = TypeAdapter(
-    Annotated[_MistralInvokeChatEvent | Mapping[str, object], Field(union_mode="left_to_right")]
+class _OpenAIDeltaChoice(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    delta: Mapping[str, object]
+
+
+class _OpenAIDeltaEvent(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    choices: Annotated[tuple[_OpenAIDeltaChoice, ...], Field(min_length=1)]
+
+
+_MISTRAL_INVOKE_EVENT: Final[TypeAdapter[_MistralInvokeChatEvent | _OpenAIDeltaEvent | Mapping[str, object]]] = (
+    TypeAdapter(
+        Annotated[_MistralInvokeChatEvent | _OpenAIDeltaEvent | Mapping[str, object], Field(union_mode="left_to_right")]
+    )
 )
+
+
+class _InvocationTokenCounts(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    input_tokens: int = Field(alias="inputTokenCount")
+    output_tokens: int = Field(alias="outputTokenCount")
+
+
+_INVOCATION_TOKEN_COUNTS_OR_OTHER: Final[TypeAdapter[_InvocationTokenCounts | object]] = TypeAdapter(
+    Annotated[_InvocationTokenCounts | object, Field(union_mode="left_to_right")]
+)
+
+
+def _with_invocation_metrics_usage(
+    event: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: OpenAIChatCompletionStreamingHandler.chunk_parser takes a dict
+    counts: Final = _INVOCATION_TOKEN_COUNTS_OR_OTHER.validate_python(event.get("amazon-bedrock-invocationMetrics"))
+    if not isinstance(counts, _InvocationTokenCounts):
+        return dict(event)
+    return {
+        **event,
+        "usage": Usage(
+            prompt_tokens=counts.input_tokens,
+            completion_tokens=counts.output_tokens,
+            total_tokens=counts.input_tokens + counts.output_tokens,
+        ),
+    }
 
 
 def _mistral_invoke_tool_call_chunk(
@@ -332,6 +374,8 @@ def _stream_decoder(
         return AmazonDeepSeekR1StreamDecoder(model=model, sync_stream=sync_stream)
     if bedrock_invoke_provider == "moonshot":
         return AmazonOpenAICompatibleStreamDecoder(model=model, sync_stream=sync_stream)
+    if bedrock_invoke_provider == "mistral":
+        return AmazonMistralStreamDecoder(model=model, sync_stream=sync_stream, json_mode=json_mode)
     return AWSEventStreamDecoder(model=model, json_mode=json_mode)
 
 
@@ -827,11 +871,6 @@ class AWSEventStreamDecoder:
             raise Exception(f"Received streaming error - {e}")
 
     def _chunk_parser(self, chunk_data: dict) -> GChunk | ModelResponseStream | dict:
-        mistral_chat_event: Final = (
-            _MISTRAL_INVOKE_CHAT_EVENT_OR_OTHER.validate_python(chunk_data) if "choices" in chunk_data else None
-        )
-        if isinstance(mistral_chat_event, _MistralInvokeChatEvent):
-            return _mistral_invoke_chat_chunk(mistral_chat_event)
         text = ""
         is_finished = False
         finish_reason = ""
@@ -1146,3 +1185,25 @@ class MockResponseIterator:  # for returning ai21 streaming responses
             raise StopAsyncIteration
         self.is_done = True
         return self._chunk_parser(self.model_response)
+
+
+class AmazonMistralStreamDecoder(AWSEventStreamDecoder):
+    def __init__(self, model: str, sync_stream: bool, json_mode: bool | None = False) -> None:
+        super().__init__(model=model, json_mode=json_mode)
+        from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
+
+        self._openai_chunks: Final = OpenAIChatCompletionStreamingHandler(
+            streaming_response=None, sync_stream=sync_stream
+        )
+
+    def _chunk_parser(
+        self,
+        chunk_data: dict[str, object],  # mutable-ok: mirrors override contract
+    ) -> GChunk | ModelResponseStream | dict[str, object]:  # mutable-ok: mirrors override contract
+        match _MISTRAL_INVOKE_EVENT.validate_python(chunk_data):
+            case _MistralInvokeChatEvent() as event:
+                return _mistral_invoke_chat_chunk(event)
+            case _OpenAIDeltaEvent():
+                return self._openai_chunks.chunk_parser(chunk=_with_invocation_metrics_usage(chunk_data))
+            case _:
+                return super()._chunk_parser(chunk_data)

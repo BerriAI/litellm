@@ -981,6 +981,67 @@ def test_mistral_chat_invoke_stream_collector_logs_parallel_tool_calls_and_bedro
     assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (79, 44)
 
 
+def _large_3_delta_chunk(delta: dict[str, object], finish_reason: str | None = None, **extra: object) -> bytes:
+    return _invoke_chunk(
+        {
+            "object": "chat.completion.chunk",
+            "id": "chatcmpl-e01cf9f1",
+            "model": "mistral.mistral-large-3-675b-instruct",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+            **extra,
+        }
+    )
+
+
+def test_mistral_delta_invoke_stream_collector_logs_tool_calls_and_invocation_metrics_usage():
+    model: Final = "mistral.mistral-large-3-675b-instruct"
+    endpoint: Final = f"/model/{model}/invoke-with-response-stream"
+    collector: Final = BedrockPassthroughConfig().create_stream_collector(
+        model=model, custom_llm_provider="bedrock", endpoint=endpoint
+    )
+    _feed(
+        collector,
+        _large_3_delta_chunk({"role": "assistant", "content": ""})
+        + _large_3_delta_chunk({})
+        + _large_3_delta_chunk(
+            {
+                "tool_calls": [
+                    {
+                        "id": "iNM5gzMlb",
+                        "index": 0,
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                    }
+                ]
+            }
+        )
+        + _large_3_delta_chunk(
+            {
+                "tool_calls": [
+                    {
+                        "id": "srmxWy2tj",
+                        "index": 1,
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city": "Tokyo"}'},
+                    }
+                ]
+            },
+            "tool_calls",
+            **{"amazon-bedrock-invocationMetrics": {"inputTokenCount": 79, "outputTokenCount": 23}},
+        ),
+    )
+
+    response: Final = collector.build_logged_response(_stream_logging_obj(endpoint, model=model))
+
+    assert isinstance(response, ModelResponse)
+    assert [
+        (call.id, call.function.name, json.loads(call.function.arguments))
+        for call in response.choices[0].message.tool_calls or ()
+    ] == [("iNM5gzMlb", "get_weather", {"city": "Paris"}), ("srmxWy2tj", "get_weather", {"city": "Tokyo"})]
+    assert response.choices[0].finish_reason == "tool_calls"
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (79, 23)
+
+
 def test_stream_collector_logs_nothing_for_an_unrecognized_endpoint():
     collector = BedrockPassthroughConfig().create_stream_collector(
         model=CONVERSE_MODEL, custom_llm_provider="bedrock", endpoint=f"/model/{CONVERSE_MODEL}/rerank"
