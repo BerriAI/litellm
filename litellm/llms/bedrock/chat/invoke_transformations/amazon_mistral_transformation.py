@@ -1,5 +1,6 @@
 import types
 from collections.abc import Mapping, Sequence
+from itertools import pairwise
 from typing import TYPE_CHECKING, Final
 
 import litellm
@@ -25,6 +26,15 @@ _PROMPT_ONLY_MODELS: Final = frozenset(
         "mistral.mistral-large-2402-v1:0",
         "mistral.mistral-small-2402-v1:0",
     )
+)
+_PROMPT_FALLBACK_MODELS: Final = frozenset(("mistral.mistral-large-2407-v1:0", "mistral.pixtral-large-2502-v1:0"))
+_ROLES_ALLOWED_AFTER: Final = types.MappingProxyType(
+    {
+        "system": frozenset(("system", "user", "assistant")),
+        "user": frozenset(("system", "user", "assistant")),
+        "assistant": frozenset(("user", "assistant", "tool")),
+        "tool": frozenset(("assistant", "tool")),
+    }
 )
 
 
@@ -122,11 +132,20 @@ class AmazonMistralConfig(AmazonInvokeConfig, BaseConfig):
                 return False
 
     @staticmethod
+    def _has_role_order_messages_body_rejects(messages: Sequence[Mapping[str, object]]) -> bool:
+        roles: Final = tuple("system" if m.get("role") == "developer" else m.get("role") for m in messages)
+        return any(
+            current not in _ROLES_ALLOWED_AFTER.get(str(previous), frozenset()) for previous, current in pairwise(roles)
+        )
+
+    @staticmethod
     def sends_messages(model: str, messages: Sequence[Mapping[str, object]], has_custom_prompt: bool) -> bool:
-        return (
-            not has_custom_prompt
-            and get_bedrock_base_model(model) not in _PROMPT_ONLY_MODELS
-            and not AmazonMistralConfig._ends_with_unprefixed_assistant_turn(messages)
+        base_model: Final = get_bedrock_base_model(model)
+        if has_custom_prompt or base_model in _PROMPT_ONLY_MODELS:
+            return False
+        return base_model not in _PROMPT_FALLBACK_MODELS or not (
+            AmazonMistralConfig._ends_with_unprefixed_assistant_turn(messages)
+            or AmazonMistralConfig._has_role_order_messages_body_rejects(messages)
         )
 
     @staticmethod

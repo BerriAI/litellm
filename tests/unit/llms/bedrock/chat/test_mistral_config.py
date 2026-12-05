@@ -269,6 +269,101 @@ def test_chat_era_mistral_invoke_sends_a_tool_call_history_as_messages(respx_moc
     assert response.choices[0].message.content == "Sunny"
 
 
+_ASK: Final = {"role": "user", "content": "Weather in Paris?"}
+_FOLLOW_UP: Final = {"role": "user", "content": "In one word?"}
+_SYSTEM: Final = {"role": "system", "content": "Answer briefly."}
+_REPLY: Final = {"role": "assistant", "content": "Let me check."}
+_CALL: Final = {
+    "role": "assistant",
+    "content": None,
+    "tool_calls": [
+        {"id": "a1b2c3d4e", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
+    ],
+}
+_RESULT: Final = {"role": "tool", "tool_call_id": "a1b2c3d4e", "content": "18C and sunny"}
+
+
+@pytest.mark.parametrize(
+    ("messages", "body_key"),
+    [
+        ([_ASK, _REPLY, _SYSTEM, _FOLLOW_UP], "prompt"),
+        ([_ASK, _CALL, _RESULT, _SYSTEM, _FOLLOW_UP], "prompt"),
+        ([_ASK, _CALL, _RESULT, _FOLLOW_UP], "prompt"),
+        ([_ASK, _RESULT], "prompt"),
+        ([_SYSTEM, _RESULT], "prompt"),
+        ([_SYSTEM, _ASK, _REPLY, _FOLLOW_UP], "messages"),
+        ([_ASK, {"role": "developer", "content": "Answer briefly."}, _FOLLOW_UP], "messages"),
+        ([_ASK, _REPLY, _REPLY, _FOLLOW_UP], "messages"),
+        ([_ASK, _CALL, _RESULT], "messages"),
+    ],
+    ids=[
+        "system-after-assistant",
+        "system-after-tool",
+        "user-after-tool",
+        "tool-after-user",
+        "tool-after-system",
+        "system-first",
+        "developer-after-user",
+        "assistant-after-assistant",
+        "tool-result-last",
+    ],
+)
+@pytest.mark.parametrize("model_id", ["mistral.mistral-large-2407-v1:0", "us.mistral.pixtral-large-2502-v1:0"])
+@pytest.mark.respx(assert_all_called=True)
+def test_mistral_invoke_keeps_the_prompt_for_role_orders_the_messages_body_rejects(
+    respx_mock: respx.Router, model_id: str, messages: list[dict[str, object]], body_key: str
+) -> None:
+    reply: Final = (
+        {"outputs": [{"text": "Sunny.", "stop_reason": "stop"}]}
+        if body_key == "prompt"
+        else {"choices": [{"message": {"role": "assistant", "content": "Sunny."}, "finish_reason": "stop"}]}
+    )
+    route: Final = respx_mock.post(
+        f"https://bedrock-runtime.us-west-2.amazonaws.com/model/{model_id.replace(':', '%3A')}/invoke"
+    ).mock(return_value=httpx.Response(200, json=reply))
+
+    litellm.completion(
+        model=f"bedrock/invoke/{model_id}",
+        messages=messages,
+        max_tokens=10,
+        aws_access_key_id="AKIAMISTRALKEY",
+        aws_secret_access_key="mistral-secret",
+        aws_region_name="us-west-2",
+        client=HTTPHandler(),
+    )
+
+    assert set(json.loads(route.calls[0].request.content)) == {body_key, "max_tokens"}
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [[_ASK, {"role": "assistant", "content": "The weather is"}], [_ASK, _REPLY, _SYSTEM, _FOLLOW_UP]],
+    ids=["trailing-assistant", "system-after-assistant"],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_messages_only_mistral_invoke_models_get_the_messages_body_whatever_the_role_order(
+    respx_mock: respx.Router, messages: list[dict[str, object]]
+) -> None:
+    route: Final = respx_mock.post(
+        "https://bedrock-runtime.us-west-2.amazonaws.com/model/mistral.mistral-large-3-675b-instruct/invoke"
+    ).mock(
+        return_value=httpx.Response(
+            200, json={"choices": [{"message": {"role": "assistant", "content": "Sunny."}, "finish_reason": "stop"}]}
+        )
+    )
+
+    litellm.completion(
+        model="bedrock/invoke/mistral.mistral-large-3-675b-instruct",
+        messages=messages,
+        max_tokens=10,
+        aws_access_key_id="AKIAMISTRALKEY",
+        aws_secret_access_key="mistral-secret",
+        aws_region_name="us-west-2",
+        client=HTTPHandler(),
+    )
+
+    assert set(json.loads(route.calls[0].request.content)) == {"messages", "max_tokens"}
+
 
 _PIXTRAL_INVOKE_URL: Final = (
     "https://bedrock-runtime.us-west-2.amazonaws.com/model/us.mistral.pixtral-large-2502-v1%3A0/invoke"

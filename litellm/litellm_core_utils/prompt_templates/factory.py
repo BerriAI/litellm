@@ -6124,14 +6124,17 @@ def custom_prompt(
         post_message_str = (
             role_dict[role]["post_message"] if role in role_dict and "post_message" in role_dict[role] else ""
         )
-        if isinstance(message["content"], str):
-            prompt += pre_message_str + message["content"] + post_message_str
-        elif isinstance(message["content"], list):
-            text_str = ""
-            for content in message["content"]:
-                if content.get("text", None) is not None and isinstance(content["text"], str):
-                    text_str += content["text"]
-            prompt += pre_message_str + text_str + post_message_str
+        match message.get("content"):
+            case str() as text:
+                prompt += pre_message_str + text + post_message_str
+            case list() as parts:
+                text_str = ""
+                for content in parts:
+                    if content.get("text", None) is not None and isinstance(content["text"], str):
+                        text_str += content["text"]
+                prompt += pre_message_str + text_str + post_message_str
+            case _:
+                pass
 
         if role == "assistant":
             prompt += eos_token
