@@ -7,7 +7,7 @@ import types
 import uuid
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial, reduce
@@ -240,6 +240,19 @@ async def _invalidate_byok_cred_cache(user_id: str, server_id: str) -> None:
     cache_key: Final = byok_credential_cache_key(user_id, server_id)
     byok_credential_cache.delete_cache(cache_key)
     await publish_cache_invalidation(cache_key=cache_key)
+
+
+_mcp_message_session_id: Final[ContextVar[str | None]] = ContextVar(
+    "litellm_mcp_message_session_id", default=None
+)
+
+
+def set_mcp_message_session_id(session_id: str | None) -> Token[str | None]:
+    return _mcp_message_session_id.set(session_id)
+
+
+def reset_mcp_message_session_id(token: Token[str | None]) -> None:
+    _mcp_message_session_id.reset(token)
 
 
 def _mcp_session_id_from_headers(
@@ -2401,7 +2414,7 @@ async def _execute_mcp_tool(
         name=original_tool_name,  # Use original name for logging
         arguments=arguments,
         server_name=server_name,
-        session_id=_mcp_session_id_from_headers(raw_headers),
+        session_id=_mcp_session_id_from_headers(raw_headers) or _mcp_message_session_id.get(),
     )
     litellm_logging_obj: Final[LiteLLMLoggingObj | None] = kwargs.get("litellm_logging_obj", None)
     if litellm_logging_obj:
