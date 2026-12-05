@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Final
@@ -1166,7 +1166,13 @@ async def test_update_project_clears_only_the_explicit_budget_cap(monkeypatch):
     assert "max_budget" not in _written_project_data(mock_prisma)
 
 
-def _shared_budget_mocks(monkeypatch: pytest.MonkeyPatch, *, other_holders: bool, named_outside_relations: bool) -> mock.MagicMock:
+def _shared_budget_mocks(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    other_holders: bool,
+    named_outside_relations: bool,
+    budget_limits: Sequence[Mapping[str, object]] | None = None,
+) -> mock.MagicMock:
     mock_prisma = _project_update_mocks(monkeypatch, {})
     mock_prisma.db.litellm_projecttable.find_unique.return_value.budget_id = "budget-tier"
     mock_prisma.db.litellm_budgettable.count = mock.AsyncMock(return_value=0 if other_holders else 1)
@@ -1185,6 +1191,7 @@ def _shared_budget_mocks(monkeypatch: pytest.MonkeyPatch, *, other_holders: bool
             "budget_duration": "30d",
             "model_max_budget": {"gpt-5.5": {"max_budget": 5.0, "budget_duration": "1d"}},
             "budget_reset_count": 3,
+            "budget_limits": budget_limits,
             "created_by": "tier-author",
             "updated_by": "tier-author",
             "projects": None,
@@ -1219,6 +1226,29 @@ async def test_update_project_copies_a_budget_row_that_something_else_uses(
             "updated_by": "1234",
         }
     )
+    assert _written_project_data(mock_prisma)["budget_id"] == "budget-own"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored_limits",
+    [[], [{"budget_duration": "1d", "max_budget": 5.0, "reset_at": "2026-01-02T00:00:00+00:00"}]],
+    ids=["no windows", "one window"],
+)
+async def test_update_project_copies_a_shared_budget_row_whose_budget_limits_is_a_list(
+    monkeypatch: pytest.MonkeyPatch, stored_limits: Sequence[Mapping[str, object]]
+) -> None:
+    from prisma import Json
+
+    mock_prisma: Final = _shared_budget_mocks(
+        monkeypatch, other_holders=True, named_outside_relations=False, budget_limits=stored_limits
+    )
+
+    await _run_project_update("project-shared-budget", max_budget=9)
+
+    written: Final = mock_prisma.db.litellm_budgettable.create.await_args.kwargs["data"]["budget_limits"]
+    assert isinstance(written, Json)
+    assert written.data == stored_limits
     assert _written_project_data(mock_prisma)["budget_id"] == "budget-own"
 
 

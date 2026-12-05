@@ -1239,17 +1239,15 @@ def test_image_generation_null_prompt_reaches_upstream(gateway: Gateway) -> None
         assert "prompt" in outbound and outbound["prompt"] is None, provider_requests
 
 
-def test_valid_agent_creation_reaches_upstream(gateway: Gateway) -> None:
+def test_valid_agent_creation_reaches_upstream(gateway: Gateway, tmp_path: Path) -> None:
     body: Final = _ROUTES["acreate_agent"][3]
     with gateway.scenario() as scenario:
         identity: Final = f"audit-acreate_agent-{uuid.uuid4().hex}"
         handle: Final = register_scenario(identity, _response("acreate_agent"))
         scenario.cleanups.callback(delete_scenario, handle)
-        request_body: Final = {
-            **body,
-            "litellm_params_template": {"api_base": handle.api_base(), "api_key": identity},
-        }
-        response: Final = gateway.request("POST", "/v1beta/agents", request_body)
+        request_body: Final = {**body, "litellm_params_template": {"api_key": identity}}
+        with owned_proxy_process(gateway, tmp_path, {"GEMINI_API_BASE": handle.api_base()}) as owned:
+            response: Final = owned.gateway.request("POST", "/v1beta/agents", request_body)
         assert response.status_code == 200, response.text
         caller: Final = JSON_OBJECT.validate_python(response.json())
         _assert_scripted_response("acreate_agent", caller)
