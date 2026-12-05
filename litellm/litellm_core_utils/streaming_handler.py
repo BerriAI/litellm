@@ -3098,7 +3098,7 @@ class CustomStreamWrapper:
                     complete_streaming_response,
                     cache_hit,
                 )
-            else:
+            elif self.logging_obj.claim_stream_success():
                 # prefer_async_handlers routes CustomLogger to async_success_handler
                 # when consumers use ``async for`` on sync-SDK streams. Legacy string
                 # callbacks still run via executor.submit inside dispatch_success_handlers.

@@ -14,6 +14,7 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy.utils import get_docs_url, get_openapi_url
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.utils import GenericStreamingChunk
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -4395,6 +4396,126 @@ async def test_chat_stream_blocked_partway_logs_only_its_failure_when_the_client
     _, _, streamed_tokens, streamed_cost = spend_rows.rows[0]
     assert streamed_tokens > 0
     assert streamed_cost > 0
+
+
+class _PricedChatProvider(litellm.CustomLLM):
+    def __init__(self) -> None:
+        super().__init__()
+        self.closed: Final = asyncio.Event()
+
+    async def astreaming(self, *args: object, **kwargs: object) -> AsyncIterator[GenericStreamingChunk]:
+        try:
+            for text in ("Call ", "212-", "555-", "0187"):
+                yield {
+                    "text": text,
+                    "is_finished": False,
+                    "finish_reason": None,
+                    "usage": None,
+                    "index": 0,
+                    "tool_use": None,
+                }
+            yield {
+                "text": "",
+                "is_finished": True,
+                "finish_reason": "stop",
+                "usage": {"prompt_tokens": 40, "completion_tokens": 300, "total_tokens": 340},
+                "index": 0,
+                "tool_use": None,
+            }
+        finally:
+            self.closed.set()
+
+
+async def _priced_chat_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: _PricedChatProvider,
+    callbacks: list[CustomLogger],
+    drained_on_disconnect: bool,
+) -> AsyncIterator[object]:
+    from litellm.proxy import common_request_processing, proxy_server
+
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "priced", "custom_handler": provider}])
+    monkeypatch.setattr(litellm, "callbacks", callbacks)
+    if drained_on_disconnect:
+        monkeypatch.setattr(
+            common_request_processing, "CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS", frozenset({"priced"})
+        )
+    response: Final = await litellm.acompletion(
+        model="priced/m",
+        messages=[{"role": "user", "content": "Repeat my phone number"}],
+        stream=True,
+        input_cost_per_token=1e-6,
+        output_cost_per_token=4e-6,
+    )
+
+    async def client_gone() -> dict[str, str]:
+        return {"type": "http.disconnect"}
+
+    return proxy_server.async_data_generator(
+        response,
+        UserAPIKeyAuth(api_key="sk-1", request_route="/chat/completions"),
+        {"model": "priced/m", "litellm_logging_obj": response.logging_obj},
+        Request({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}, client_gone),
+    )
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_a_callback_blocks_after_its_last_chunk_is_billed_once(monkeypatch):
+    class BlockingAtTheEnd(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+            async for chunk in response:
+                yield chunk
+            raise HTTPException(status_code=400, detail={"error": "Violated content safety policy"})
+
+    spend_rows: Final = _SpendRows()
+    relayed: Final = await _priced_chat_stream(
+        monkeypatch, _PricedChatProvider(), [BlockingAtTheEnd(), spend_rows], drained_on_disconnect=False
+    )
+    await _read_all(relayed)
+    await _eventually(lambda: len(spend_rows.rows) == 2)
+
+    assert sorted(row[0] for row in spend_rows.rows) == ["failure", "success"]
+    billed: Final = {status: cost for status, _, _, cost in spend_rows.rows}
+    assert billed["success"] > 0
+    assert billed["failure"] == 0
+
+
+@pytest.mark.asyncio
+async def test_drained_chat_stream_blocked_partway_logs_only_its_failure_when_the_client_disconnects_while_it_is_logged(
+    monkeypatch,
+):
+    class BlockingHook(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+            async for chunk in response:
+                yield chunk
+                raise HTTPException(status_code=400, detail={"error": "Violated content safety policy"})
+
+    failure_started: Final = asyncio.Event()
+    failure_released: Final = asyncio.Event()
+
+    class SlowSpendRows(_SpendRows):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            failure_started.set()
+            await failure_released.wait()
+            await super().async_log_failure_event(kwargs, response_obj, start_time, end_time)
+
+    provider: Final = _PricedChatProvider()
+    spend_rows: Final = SlowSpendRows()
+    relayed: Final = await _priced_chat_stream(
+        monkeypatch, provider, [BlockingHook(), spend_rows], drained_on_disconnect=True
+    )
+    client: Final = asyncio.ensure_future(_read_all(relayed))
+    await asyncio.wait_for(failure_started.wait(), timeout=10)
+    client.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await client
+    failure_released.set()
+    await _eventually(lambda: any(row[0] == "failure" for row in spend_rows.rows))
+    await _eventually(provider.closed.is_set)
+    await asyncio.sleep(0.2)
+
+    assert [row[0] for row in spend_rows.rows] == ["failure"]
+    assert spend_rows.failure_errors == [("400", "HTTPException")]
 
 
 @pytest.mark.asyncio
