@@ -3850,6 +3850,57 @@ mod draft_relay {
         env.close().await;
     }
 
+    /// The console page the draft flow sends (user ruling 2026-12-05): the code exchange sends the
+    /// very redirect the authorization sent, which the flow parked with its state and verifier.
+    #[tokio::test]
+    async fn the_code_exchange_sends_the_console_callback_the_authorization_sent() {
+        let env = CodeEnv::new("oauth_draft_console_callback").await;
+        env.fake.configure(|c| c.require_client_auth = false);
+        let relay = relay(&env).await;
+        let def = draft(&env, UpstreamAuth::OauthDelegate { dcr_bridge: false });
+        let console = Url::parse("https://gateway.example/ui/mcp/oauth/callback").unwrap();
+        let mut request = registration();
+        request.redirect_uris = vec![console.to_string()];
+        let registered = relay.register(&def, &request).await.unwrap();
+        let alice = env.user(ALICE).await;
+        let target = FlowTarget {
+            draft: McpServerId::new(Ulid::new()),
+            user: alice.id,
+            org: alice.org,
+            email: alice.email.as_deref(),
+            def: &def,
+        };
+        let client = FlowClient {
+            issuer: &registered.issuer,
+            client_id: &registered.client_id,
+            secret: None,
+            auth_method: Some("none"),
+        };
+        let url = relay
+            .authorize(&target, &client, &console, &["mcp.read".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(
+            param(&query_of(&url), "redirect_uri"),
+            Some(console.as_str())
+        );
+        let callback = env.visit(&url).await;
+        relay
+            .redeem(
+                &target,
+                &client,
+                &callback.code,
+                &callback.state,
+                callback.iss.as_deref(),
+            )
+            .await
+            .unwrap();
+        let exchange = env.fake.requests().pop().unwrap();
+        assert_eq!(exchange.field("redirect_uri"), Some(console.as_str()));
+        assert_eq!(exchange.field("code"), Some(callback.code.as_str()));
+        env.close().await;
+    }
+
     #[tokio::test]
     async fn a_missing_issuer_on_the_callback_is_refused_and_s256_is_required() {
         let env = CodeEnv::new("oauth_draft_issuer").await;

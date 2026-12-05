@@ -60,6 +60,9 @@ pub struct OAuthConfig {
     /// `/authorize/flow` may redirect to. Only a configured value ever is a target; nothing a
     /// request carries is.
     console_url: Option<Url>,
+    /// Whether the gateway serves its own console under `/ui` of `public_base` (`console.enabled`):
+    /// the page a draft's upstream authorization comes back to lives there.
+    console_served: bool,
 }
 
 impl OAuthConfig {
@@ -73,6 +76,7 @@ impl OAuthConfig {
             cimd_ttl: Duration::from_secs(24 * 3_600),
             device_interval: Duration::from_secs(5),
             console_url: None,
+            console_served: false,
         }
     }
 
@@ -88,6 +92,12 @@ impl OAuthConfig {
                 && url.query().is_none()
                 && url.fragment().is_none()
         });
+        self
+    }
+
+    /// Records whether the gateway serves its console under `/ui`; only configuration says so.
+    pub fn with_console_served(mut self, served: bool) -> OAuthConfig {
+        self.console_served = served;
         self
     }
 
@@ -114,6 +124,15 @@ impl OAuthConfig {
     /// The upstream redirect URI the gateway registers with upstream authorization servers.
     pub fn callback_url(&self) -> String {
         self.url("callback")
+    }
+
+    /// The console page an upstream sends a server draft's authorization back to (user ruling
+    /// 2026-12-05): `ui/mcp/oauth/callback` under the external base. It is built from configuration
+    /// only, never from a request's `Host` or forwarded headers; `None` when the gateway does not
+    /// serve its console, and the draft flow then does not start.
+    pub fn draft_callback_url(&self) -> Option<String> {
+        self.console_served
+            .then(|| self.url("ui/mcp/oauth/callback"))
     }
 }
 
