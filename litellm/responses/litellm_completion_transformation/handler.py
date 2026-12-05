@@ -43,6 +43,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     previous_response_not_found,
     previous_response_refusal,
     with_compaction_items_as_params,
+    with_unpaired_tool_outputs_after_answered_ones,
 )
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.types.llms.openai import (
@@ -53,6 +54,7 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import ModelResponse
 
 _REQUEST_KWARGS_ADAPTER: Final = TypeAdapter(dict[str, object])
+_OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _NO_REQUEST_KWARGS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
@@ -84,6 +86,11 @@ def _chat_completion_request(
         ),
         **_chat_verbosity(explicit["responses_api_request"]),
     }
+
+
+def _with_unpaired_tool_outputs_after_answered_ones(chat_request: Mapping[str, object]) -> Mapping[str, object]:
+    messages: Final = _OBJECT_LIST_ADAPTER.validate_python(chat_request.get("messages") or [])
+    return {**chat_request, "messages": list(with_unpaired_tool_outputs_after_answered_ones(messages))}
 
 
 def _proxy_database_connected() -> bool:
@@ -303,11 +310,16 @@ class LiteLLMCompletionTransformationHandler:
                 previous_response_client_ids or (previous_response_id,), model, custom_llm_provider
             )
         _log_full_tool_names(request_kwargs, echoed_request, bridged_input)
+        sent_request: Final = (
+            _with_unpaired_tool_outputs_after_answered_ones(litellm_completion_request)
+            if previous_response_id
+            else litellm_completion_request
+        )
         with error_param_named_as_a_responses_field(request_kwargs, bridged_request):
             litellm_completion_response: Final[ModelResponse | litellm.CustomStreamWrapper] = litellm.completion(
                 **{
                     **request_kwargs,
-                    **litellm_completion_request,
+                    **sent_request,
                     **with_caller_message_count(request_kwargs, responses_input_message_count(input)),
                     "_skip_responses_api_bridge": True,
                 },

@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, cast
 
@@ -35,6 +36,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     ChatCompletionSession,
     LiteLLMCompletionResponsesConfig,
     _tool_call_status,
+    without_repeated_tool_call_turns,
 )
 from litellm.types.llms.base import HiddenParams
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams, ResponsesAPIResponse
@@ -1766,7 +1768,6 @@ class TestFunctionCallTransformation:
         try:
             fixed_messages = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
                 messages=messages_missing_tool_calls,
-                tools=None,
             )
         finally:
             TOOL_CALLS_CACHE.delete_cache(key=tool_call_id)
@@ -1822,7 +1823,6 @@ class TestFunctionCallTransformation:
         try:
             fixed_messages = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
                 messages=messages_missing_tool_calls,
-                tools=None,
             )
         finally:
             TOOL_CALLS_CACHE.delete_cache(key=tool_call_id)
@@ -9514,3 +9514,347 @@ def test_a_tool_output_keeps_its_call_when_reasoning_sits_between_them(
         if message_field(message, "role") in ("tool", "user") and message_field(message, "content") != "list the files"
     ]
     assert outputs == expected
+
+
+@pytest.mark.parametrize(
+    ("input_items", "expected_outputs"),
+    (
+        pytest.param(
+            [_LIST_FILES, _shell_call("a"), _shell_output("stale"), _shell_output("a")],
+            [("tool", "output of a"), ("user", "output of stale")],
+            id="stale_output_before_the_answer",
+        ),
+        pytest.param(
+            [_LIST_FILES, _shell_call("a"), _heartbeat_output(None), _shell_output("a")],
+            [("tool", "output of a"), ("user", _HEARTBEAT)],
+            id="heartbeat_before_the_answer",
+        ),
+        pytest.param(
+            [_LIST_FILES, _shell_call("a"), _shell_call("b"), _shell_output("a"), _heartbeat_output(None)]
+            + [_shell_output("stale"), _shell_output("b")],
+            [("tool", "output of a"), ("tool", "output of b"), ("user", _HEARTBEAT), ("user", "output of stale")],
+            id="unpaired_outputs_between_two_answers_keep_their_order",
+        ),
+        pytest.param(
+            [_LIST_FILES, _shell_call("a"), _shell_output("a"), _shell_output("a")],
+            [("tool", "output of a"), ("user", "output of a")],
+            id="the_same_output_twice",
+        ),
+    ),
+)
+def test_an_unpaired_tool_output_reaches_the_model_after_the_tool_results_of_its_turn(
+    input_items: list[dict[str, object]], expected_outputs: list[tuple[str, str]]
+) -> None:
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5",
+        input=cast(ResponseInputParam, input_items),
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    assert _roles_and_texts(chat_request["messages"]) == [
+        ("user", "list the files"),
+        ("assistant", ""),
+        *expected_outputs,
+    ]
+
+
+_SHELL_TOOL: Final = {
+    "type": "function",
+    "name": "shell",
+    "parameters": {"type": "object", "properties": {"command": {"type": "string"}}},
+}
+_STORED_SHELL_CALL: Final = {"id": "a", "type": "function", "function": {"name": "shell", "arguments": "{}"}}
+_STORED_SHELL_TURN: Final = {"role": "assistant", "content": None, "tool_calls": [_STORED_SHELL_CALL]}
+
+
+def _stored_tool_output(call_id: str, content: str) -> dict[str, object]:
+    return {"role": "tool", "tool_call_id": call_id, "content": content}
+
+
+@pytest.mark.parametrize("worker_cached_the_call", (False, True), ids=("another_worker", "same_worker"))
+@pytest.mark.parametrize(
+    ("unpaired_item", "unpaired_message", "unpaired_text"),
+    (
+        pytest.param(
+            _shell_output("stale"), _stored_tool_output("stale", "output of stale"), "output of stale", id="stale"
+        ),
+        pytest.param(_heartbeat_output(None), _stored_tool_output("", _HEARTBEAT), _HEARTBEAT, id="heartbeat"),
+    ),
+)
+@pytest.mark.parametrize("unpaired_turn", ("new_input", "replayed_history"))
+def test_an_unpaired_tool_output_on_a_stored_follow_up_reaches_the_model_after_the_answered_call(
+    worker_cached_the_call: bool,
+    unpaired_item: dict[str, object],
+    unpaired_message: dict[str, object],
+    unpaired_text: str,
+    unpaired_turn: str,
+) -> None:
+    cached_call_turn: Final = (
+        ({"role": "assistant", "tool_calls": [_STORED_SHELL_CALL]},) if worker_cached_the_call else ()
+    )
+    replayed: Final = unpaired_turn == "replayed_history"
+    answered_turn: Final = (
+        (
+            unpaired_message,
+            *cached_call_turn,
+            _stored_tool_output("a", "output of a"),
+            {"role": "assistant", "content": "Done."},
+        )
+        if replayed
+        else ()
+    )
+
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[{"role": "user", "content": "list the files"}, _STORED_SHELL_TURN, *answered_turn],
+            litellm_session_id=None,
+        )
+
+    input_items: Final = cast(
+        ResponseInputParam,
+        [{"type": "message", "role": "user", "content": "and now?"}]
+        if replayed
+        else [unpaired_item, _shell_output("a")],
+    )
+    if worker_cached_the_call:
+        TOOL_CALLS_CACHE.set_cache(key="a", value=_STORED_SHELL_CALL)
+    try:
+        chat_request: Final = (
+            LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+                model="anthropic/claude-opus-5-5",
+                input=input_items,
+                responses_api_request={"previous_response_id": "resp_stored", "tools": [_SHELL_TOOL]},
+                custom_llm_provider="anthropic",
+            )
+        )
+        request: Final = asyncio.run(
+            LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+                previous_response_id="resp_stored",
+                litellm_completion_request=chat_request,
+                instructions=None,
+                session_lookup=session_lookup,
+                request_input=input_items,
+            )
+        )
+    finally:
+        TOOL_CALLS_CACHE.delete_cache(key="a")
+
+    later_turns: Final = [("assistant", "Done."), ("user", "and now?")] if replayed else []
+    assert _roles_and_texts(request["messages"]) == [
+        ("user", "list the files"),
+        ("assistant", ""),
+        ("tool", "output of a"),
+        ("user", unpaired_text),
+        *later_turns,
+    ]
+    assert [
+        [message_field(call, "id") for call in message_field(message, "tool_calls") or ()]
+        for message in request["messages"]
+        if message_field(message, "role") == "assistant"
+    ][0] == ["a"]
+
+
+def _call_turn(*call_ids: str | None, content: str | None = None) -> dict[str, object]:
+    return {
+        "role": "assistant",
+        "content": content,
+        "tool_calls": [
+            {"id": call_id, "type": "function", "function": {"name": "shell", "arguments": "{}"}} for call_id in call_ids
+        ],
+    }
+
+
+_STALE_OUTPUT: Final = {"role": "tool", "tool_call_id": "stale", "content": "output of stale"}
+
+
+@pytest.mark.parametrize(
+    ("between", "later_turn", "kept"),
+    (
+        pytest.param((_STALE_OUTPUT,), _call_turn("a"), False, id="repeats_a_call_still_waiting_for_its_output"),
+        pytest.param((), _call_turn("a"), False, id="repeats_the_call_right_before_it"),
+        pytest.param((_STALE_OUTPUT,), _call_turn("a", "b"), True, id="adds_a_new_call"),
+        pytest.param((_STALE_OUTPUT,), _call_turn("a", content="Checking again."), True, id="carries_text"),
+        pytest.param((_STALE_OUTPUT,), _call_turn(None), True, id="call_without_an_id"),
+        pytest.param((_STALE_OUTPUT,), _call_turn(""), True, id="call_with_an_empty_id"),
+        pytest.param(
+            (_STALE_OUTPUT, {"role": "assistant", "content": "Still waiting on the listing."}),
+            _call_turn("a"),
+            True,
+            id="repeats_a_call_after_a_new_assistant_turn",
+        ),
+        pytest.param(
+            ({"role": "tool", "tool_call_id": "a", "content": "output of a"},),
+            _call_turn("a"),
+            False,
+            id="repeats_a_call_already_answered",
+        ),
+        pytest.param(
+            ({"role": "user", "content": "also check hidden files"},),
+            _call_turn("a"),
+            True,
+            id="repeats_a_call_after_a_user_turn",
+        ),
+    ),
+)
+def test_only_an_assistant_turn_that_repeats_tool_calls_still_waiting_for_their_output_is_dropped(
+    between: tuple[dict[str, object], ...], later_turn: dict[str, object], kept: bool
+) -> None:
+    history: Final = (
+        {"role": "user", "content": "list the files"},
+        _call_turn("a", None, ""),
+        *between,
+        later_turn,
+        {"role": "tool", "tool_call_id": "a", "content": "output of a"},
+    )
+    expected: Final = history if kept else (*history[:-2], history[-1])
+    assert without_repeated_tool_call_turns(history) == expected
+
+
+def test_every_repeat_of_parallel_calls_still_waiting_for_their_outputs_is_dropped() -> None:
+    history: Final = (
+        {"role": "user", "content": "list the files"},
+        _call_turn("a", "b"),
+        _STALE_OUTPUT,
+        _call_turn("a"),
+        {"role": "tool", "tool_call_id": "a", "content": "output of a"},
+        _call_turn("b"),
+        {"role": "tool", "tool_call_id": "b", "content": "output of b"},
+    )
+    assert without_repeated_tool_call_turns(history) == (*history[:3], history[4], history[6])
+
+
+def test_a_resent_output_replayed_from_the_stored_history_reaches_the_model_as_user_text() -> None:
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[
+                {"role": "user", "content": "list the files"},
+                _STORED_SHELL_TURN,
+                _stored_tool_output("a", "output of a"),
+                {"role": "assistant", "content": "Done."},
+                {"role": "assistant", "tool_calls": [_STORED_SHELL_CALL]},
+                _stored_tool_output("a", "output of a"),
+                {"role": "assistant", "content": "Already listed."},
+            ],
+            litellm_session_id=None,
+        )
+
+    input_items: Final = cast(ResponseInputParam, [{"type": "message", "role": "user", "content": "and now?"}])
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5",
+        input=input_items,
+        responses_api_request={"previous_response_id": "resp_stored", "tools": [_SHELL_TOOL]},
+        custom_llm_provider="anthropic",
+    )
+    request: Final = asyncio.run(
+        LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="resp_stored",
+            litellm_completion_request=chat_request,
+            instructions=None,
+            session_lookup=session_lookup,
+            request_input=input_items,
+        )
+    )
+
+    assert _roles_and_texts(request["messages"]) == [
+        ("user", "list the files"),
+        ("assistant", ""),
+        ("tool", "output of a"),
+        ("assistant", "Done."),
+        ("user", "output of a"),
+        ("assistant", "Already listed."),
+        ("user", "and now?"),
+    ]
+
+
+def test_a_stale_tool_output_after_a_text_answer_reaches_the_model_as_user_text_without_a_made_up_call() -> None:
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[{"role": "user", "content": "list the files"}, {"role": "assistant", "content": "Which folder?"}],
+            litellm_session_id=None,
+        )
+
+    input_items: Final = cast(ResponseInputParam, [_shell_output("stale")])
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5",
+        input=input_items,
+        responses_api_request={"previous_response_id": "resp_stored", "tools": [_SHELL_TOOL]},
+        custom_llm_provider="anthropic",
+    )
+    request: Final = asyncio.run(
+        LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="resp_stored",
+            litellm_completion_request=chat_request,
+            instructions=None,
+            session_lookup=session_lookup,
+            request_input=input_items,
+        )
+    )
+
+    assert _roles_and_texts(request["messages"]) == [
+        ("user", "list the files"),
+        ("assistant", "Which folder?"),
+        ("user", "output of stale"),
+    ]
+    assert not any(message_field(message, "tool_calls") for message in request["messages"])
+
+
+_ANSWERED_SHELL_HISTORY: Final = (
+    {"role": "user", "content": "list the files"},
+    _STORED_SHELL_TURN,
+    _stored_tool_output("a", "output of a"),
+)
+
+
+@pytest.mark.parametrize("worker_cached_the_call", (False, True), ids=("another_worker", "same_worker"))
+@pytest.mark.parametrize(
+    ("history", "input_items"),
+    (
+        pytest.param(
+            (*_ANSWERED_SHELL_HISTORY, {"role": "assistant", "content": "Done."}),
+            [_shell_output("a")],
+            id="resent_after_the_text_answer",
+        ),
+        pytest.param(_ANSWERED_SHELL_HISTORY, [_shell_output("a")], id="resent_right_after_the_answered_output"),
+        pytest.param(_ANSWERED_SHELL_HISTORY[:2], [_shell_output("a"), _shell_output("a")], id="sent_twice_at_once"),
+    ),
+)
+def test_a_tool_output_for_a_call_already_answered_reaches_the_model_as_user_text_on_every_worker(
+    worker_cached_the_call: bool, history: tuple[dict[str, object], ...], input_items: list[dict[str, object]]
+) -> None:
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(messages=list(history), litellm_session_id=None)
+
+    request_input: Final = cast(ResponseInputParam, input_items)
+    if worker_cached_the_call:
+        TOOL_CALLS_CACHE.set_cache(key="a", value=_STORED_SHELL_CALL)
+    try:
+        chat_request: Final = (
+            LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+                model="anthropic/claude-opus-5-5",
+                input=request_input,
+                responses_api_request={"previous_response_id": "resp_stored", "tools": [_SHELL_TOOL]},
+                custom_llm_provider="anthropic",
+            )
+        )
+        request: Final = asyncio.run(
+            LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+                previous_response_id="resp_stored",
+                litellm_completion_request=chat_request,
+                instructions=None,
+                session_lookup=session_lookup,
+                request_input=request_input,
+            )
+        )
+    finally:
+        TOOL_CALLS_CACHE.delete_cache(key="a")
+
+    messages: Final = request["messages"]
+    assert _roles_and_texts(messages)[-1] == ("user", "output of a")
+    calls_per_turn: Final = (
+        [message_field(call, "id") for call in cast(list[object], message_field(message, "tool_calls") or [])]
+        for message in messages
+    )
+    tool_outputs: Final = [message for message in messages if message_field(message, "role") == "tool"]
+    assert list(chain.from_iterable(calls_per_turn)) == ["a"]
+    assert [message_field(message, "tool_call_id") for message in tool_outputs] == ["a"]
