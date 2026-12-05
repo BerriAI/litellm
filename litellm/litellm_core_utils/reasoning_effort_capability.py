@@ -187,12 +187,15 @@ def provider_reads_thinking(thinking: object, *, model: str, custom_llm_provider
     return "thinking" in (get_supported_openai_params(model=model, custom_llm_provider=custom_llm_provider) or ())
 
 
-def _is_in_model_cost_map(model: str, custom_llm_provider: str) -> bool:
+def _cost_map_says_how_model_thinks(model: str, custom_llm_provider: str) -> bool:
     try:
-        _ = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+        info: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
     except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for unmapped models
         return False
-    return True
+    return any(
+        flag is not None
+        for flag in (info.get("supports_reasoning"), info.get("thinking_on_by_default"), info.get("thinking_always_on"))
+    )
 
 
 def _false_leaves_thinking_on(
@@ -206,7 +209,7 @@ def _false_leaves_thinking_on(
     if thinking is not False or _requested_level(reasoning_effort) not in (None, "none"):
         return False
     deciding_model: Final = (
-        model if base_model is None or _is_in_model_cost_map(model, custom_llm_provider) else base_model
+        model if base_model is None or _cost_map_says_how_model_thinks(model, custom_llm_provider) else base_model
     )
     return AnthropicModelInfo.thinks_unless_disabled(deciding_model, custom_llm_provider)
 
