@@ -15575,3 +15575,178 @@ def test_video_call_bills_the_base_models_price_and_the_requested_models_input_i
     )
 
     assert cost == pytest.approx(_VIDEO_SECONDS * base_price + 2 * image_price)
+
+
+_REALTIME_INPUT_PRICE: Final = 4e-6
+_REALTIME_OUTPUT_PRICE: Final = 16e-6
+_REALTIME_INPUT_TOKENS: Final = 1000
+_REALTIME_OUTPUT_TOKENS: Final = 200
+_REALTIME_SESSION_COST: Final = (
+    _REALTIME_INPUT_TOKENS * _REALTIME_INPUT_PRICE + _REALTIME_OUTPUT_TOKENS * _REALTIME_OUTPUT_PRICE
+)
+
+
+def _register_realtime_model(
+    monkeypatch: pytest.MonkeyPatch, model: str, input_price: float, output_price: float
+) -> str:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "mode": "chat",
+            "litellm_provider": "openai",
+            "input_cost_per_token": input_price,
+            "output_cost_per_token": output_price,
+        },
+    )
+    return model
+
+
+@pytest.fixture
+def _token_priced_realtime_model(_local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> str:
+    return _register_realtime_model(
+        monkeypatch, "unit-test-token-priced-realtime-model", _REALTIME_INPUT_PRICE, _REALTIME_OUTPUT_PRICE
+    )
+
+
+def _realtime_session(session_model: str, usage: Usage | None = None) -> LiteLLMRealtimeStreamLoggingObject:
+    return LiteLLMRealtimeStreamLoggingObject(
+        usage=usage
+        or Usage(
+            prompt_tokens=_REALTIME_INPUT_TOKENS,
+            completion_tokens=_REALTIME_OUTPUT_TOKENS,
+            total_tokens=_REALTIME_INPUT_TOKENS + _REALTIME_OUTPUT_TOKENS,
+        ),
+        results=[
+            {"type": "session.created", "session": {"model": session_model}},
+            {
+                "type": "response.done",
+                "response": {
+                    "usage": {
+                        "input_tokens": _REALTIME_INPUT_TOKENS,
+                        "output_tokens": _REALTIME_OUTPUT_TOKENS,
+                        "total_tokens": _REALTIME_INPUT_TOKENS + _REALTIME_OUTPUT_TOKENS,
+                    }
+                },
+            },
+        ],
+    )
+
+
+def test_realtime_session_bills_the_tokens_its_responses_report_at_the_models_token_prices(
+    _token_priced_realtime_model: str,
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=_realtime_session(_token_priced_realtime_model),
+        model=_token_priced_realtime_model,
+        custom_llm_provider="openai",
+        call_type=CallTypes.arealtime.value,
+    )
+
+    assert cost == pytest.approx(_REALTIME_SESSION_COST)
+
+
+def test_realtime_session_is_billed_by_its_tokens_even_when_the_usage_states_a_cost(
+    _token_priced_realtime_model: str,
+) -> None:
+    usage: Final = Usage(
+        prompt_tokens=_REALTIME_INPUT_TOKENS,
+        completion_tokens=_REALTIME_OUTPUT_TOKENS,
+        total_tokens=_REALTIME_INPUT_TOKENS + _REALTIME_OUTPUT_TOKENS,
+        cost=0.77,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=_realtime_session(_token_priced_realtime_model, usage),
+        model=_token_priced_realtime_model,
+        custom_llm_provider="openai",
+        call_type=CallTypes.arealtime.value,
+    )
+
+    assert cost == pytest.approx(_REALTIME_SESSION_COST)
+
+
+def test_realtime_session_bills_the_base_models_prices_over_the_requested_models(
+    _token_priced_realtime_model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_model: Final = _register_realtime_model(monkeypatch, "unit-test-realtime-base-model", 7e-6, 9e-6)
+
+    cost: Final = completion_cost(
+        completion_response=_realtime_session(_token_priced_realtime_model),
+        model=_token_priced_realtime_model,
+        base_model=base_model,
+        custom_llm_provider="openai",
+        call_type=CallTypes.arealtime.value,
+    )
+
+    assert cost == pytest.approx(_REALTIME_INPUT_TOKENS * 7e-6 + _REALTIME_OUTPUT_TOKENS * 9e-6)
+
+
+def test_realtime_session_that_never_named_its_model_bills_the_base_models_prices(
+    _token_priced_realtime_model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_model: Final = _register_realtime_model(monkeypatch, "unit-test-realtime-base-model", 7e-6, 9e-6)
+    named_session: Final = _realtime_session(_token_priced_realtime_model)
+    unnamed_session: Final = LiteLLMRealtimeStreamLoggingObject(
+        usage=named_session.usage, results=named_session.results[1:]
+    )
+
+    cost: Final = completion_cost(
+        completion_response=unnamed_session,
+        model=_token_priced_realtime_model,
+        base_model=base_model,
+        custom_llm_provider="openai",
+        call_type=CallTypes.arealtime.value,
+    )
+
+    assert cost == pytest.approx(_REALTIME_INPUT_TOKENS * 7e-6 + _REALTIME_OUTPUT_TOKENS * 9e-6)
+
+
+def test_realtime_session_falls_back_to_the_requested_model_when_the_base_model_has_no_price(
+    _token_priced_realtime_model: str,
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=_realtime_session(_token_priced_realtime_model),
+        model=_token_priced_realtime_model,
+        base_model="unit-test-unpriced-realtime-base-model",
+        custom_llm_provider="openai",
+        call_type=CallTypes.arealtime.value,
+    )
+
+    assert cost == pytest.approx(_REALTIME_SESSION_COST)
+
+
+def test_realtime_session_bills_the_prices_the_caller_overrode_for_the_requested_model(
+    _token_priced_realtime_model: str,
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=_realtime_session(_token_priced_realtime_model),
+        model=_token_priced_realtime_model,
+        custom_llm_provider="openai",
+        call_type=CallTypes.arealtime.value,
+        requested_model_info_override={"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+    )
+
+    assert cost == pytest.approx(_REALTIME_INPUT_TOKENS * 1e-6 + _REALTIME_OUTPUT_TOKENS * 2e-6)
+
+
+def test_cache_hit_and_header_stated_cost_still_win_over_the_realtime_route(_token_priced_realtime_model: str) -> None:
+    stated: Final = 0.123
+    session: Final = _realtime_session(_token_priced_realtime_model)
+    session._hidden_params = {"additional_headers": {"llm_provider-x-litellm-response-cost": str(stated)}}
+
+    from_header: Final = completion_cost(
+        completion_response=session,
+        model=_token_priced_realtime_model,
+        custom_llm_provider="openai",
+        call_type=CallTypes.arealtime.value,
+    )
+    from_cache: Final = completion_cost(
+        completion_response=session,
+        model=_token_priced_realtime_model,
+        custom_llm_provider="openai",
+        call_type=CallTypes.arealtime.value,
+        cache_hit=True,
+    )
+
+    assert (from_header, from_cache) == (pytest.approx(stated), 0.0)
