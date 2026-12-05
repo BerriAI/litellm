@@ -2732,6 +2732,84 @@ class TestRetrieveBatchCostPassesModelIdentity:
         assert captured, "handle_completed_batch was never called"
         assert captured["vertex_location"] == "us-central1"
 
+    @pytest.mark.asyncio
+    async def test_a_finished_vertex_batch_retrieved_without_a_model_is_billed(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> None:
+        monkeypatch.setenv("VERTEXAI_PROJECT", "mock-project")
+        monkeypatch.setenv("VERTEXAI_LOCATION", "us-central1")
+        monkeypatch.setenv("GCS_BUCKET_NAME", "qa-bucket")
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        monkeypatch.setattr(
+            "google.auth.default",
+            lambda *args, **kwargs: (MagicMock(token="mock-token", valid=True, expiry=None), "mock-project"),
+        )
+        recorder: Final = _BatchSpendRecorder()
+        monkeypatch.setattr(litellm, "callbacks", [])
+        monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+        respx_mock.get(
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/mock-project/locations/us-central1"
+            "/batchPredictionJobs/4813534165486010368"
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "name": "projects/mock-project/locations/us-central1/batchPredictionJobs/4813534165486010368",
+                    "model": "publishers/google/models/gemini-2.5-flash-lite",
+                    "inputConfig": {
+                        "gcsSource": {
+                            "uris": ["gs://qa-bucket/litellm-vertex-files/in.jsonl"]
+                        },
+                        "instancesFormat": "jsonl",
+                    },
+                    "outputInfo": {"gcsOutputDirectory": "gs://qa-bucket/litellm-vertex-files/prediction-model-1"},
+                    "state": "JOB_STATE_SUCCEEDED",
+                    "createTime": "2026-12-05T01:16:13.000Z",
+                },
+            )
+        )
+        respx_mock.get(
+            "https://storage.googleapis.com/storage/v1/b/qa-bucket/o"
+            "/litellm-vertex-files%2Fprediction-model-1%2Fpredictions.jsonl",
+            params={"alt": "media"},
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                content=json.dumps(
+                    {
+                        "request": {"contents": [{"role": "user", "parts": [{"text": "Say hello in one word."}]}]},
+                        "response": {
+                            "candidates": [{"content": {"role": "model", "parts": [{"text": "Hello"}]}}],
+                            "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 1, "totalTokenCount": 8},
+                            "modelVersion": "gemini-2.5-flash-lite",
+                        },
+                    }
+                ).encode(),
+            )
+        )
+
+        await litellm.aretrieve_batch(batch_id="4813534165486010368", custom_llm_provider="vertex_ai")
+
+        logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        response_cost: Final = logged["response_cost"]
+        assert isinstance(response_cost, float) and response_cost > 0
+        assert cast(StandardLoggingPayload, logged["standard_logging_object"])["total_tokens"] == 8
+
+
+class _BatchSpendRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: asyncio.Queue[Mapping[str, object]] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
+        self.logged.put_nowait(kwargs)
+
 
 class TestRetrieveBatchPricesOnlyFinalBatches:
     """Regression (LIT-7048): retrieving a provider-id batch priced it on every poll.

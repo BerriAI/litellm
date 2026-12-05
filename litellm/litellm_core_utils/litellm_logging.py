@@ -697,7 +697,7 @@ def resolve_vertex_location_for_cost(
     custom_llm_provider: str | None,
     litellm_params: Mapping[str, object] | None,
     optional_params: Mapping[str, object] | None,
-    model: str,
+    model: str | None,
 ) -> str | None:
     """
     The Vertex AI location a request was served from, resolved the same way
@@ -5327,7 +5327,7 @@ class Logging(LiteLLMLoggingBaseClass):
                             self.litellm_params  # pyright: ignore[reportUnknownMemberType]  # Logging.litellm_params is untyped
                         ),
                         optional_params=None,
-                        model=self.get_deployment_model_for_cost() or self.model,
+                        model=self.get_deployment_model_for_cost(),
                     ),
                 )
 
