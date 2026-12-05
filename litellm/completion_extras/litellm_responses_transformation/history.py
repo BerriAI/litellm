@@ -85,9 +85,15 @@ class _ToolFunction(_Frozen):
     provider_specific_fields: _Namespaced | None = None
 
 
+class _ToolCustom(_Frozen):
+    name: str = ""
+    input: str = ""
+
+
 class _ToolCall(_Frozen):
     id: str
-    function: _ToolFunction
+    function: _ToolFunction | None = None
+    custom: _ToolCustom | None = None
     provider_specific_fields: _Namespaced | None = None
 
 
@@ -225,11 +231,18 @@ def _tool_search_entries(message: _ChatMessage) -> tuple[Mapping[str, object], .
     return tuple(item for item in items if item.get("type") in ("tool_search_call", "tool_search_output"))
 
 
+def _call_name_arguments(call: _ToolCall) -> tuple[str, str]:
+    if call.custom is not None:
+        return call.custom.name, call.custom.input
+    function: Final = call.function or _ToolFunction()
+    return function.name, function.arguments
+
+
 def _checksum(message: _ChatMessage, entries: Sequence[_MessageEntry | _IndexedEntry]) -> str:
     fields: Final = message.provider_specific_fields
     bound: Final = {
         "content": message.content or "",
-        "tool_calls": [[call.id, call.function.name, call.function.arguments] for call in message.tool_calls or ()],
+        "tool_calls": [[call.id, *_call_name_arguments(call)] for call in message.tool_calls or ()],
         "reasoning": [
             [item.id, item.encrypted_content, [part.text for part in item.summary or ()]]
             for item in message.reasoning_items or ()
@@ -360,23 +373,27 @@ def _message_item(texts: Sequence[str], phase: Phase | None) -> Mapping[str, obj
 
 
 def _function_call_item(call: _ToolCall) -> Mapping[str, object]:
-    namespaced: Final = call.provider_specific_fields or call.function.provider_specific_fields
+    namespaced: Final = call.provider_specific_fields or (
+        call.function.provider_specific_fields if call.function is not None else None
+    )
     namespace: Final = namespaced.namespace if namespaced else None
+    name, arguments = _call_name_arguments(call)
     return {
         "type": "function_call",
         "call_id": call.id,
-        "name": call.function.name,
-        "arguments": call.function.arguments,
+        "name": name,
+        "arguments": arguments,
         **({"namespace": namespace} if namespace else {}),
     }
 
 
 def _custom_tool_call_item(call: _ToolCall) -> Mapping[str, object]:
+    name, payload = _call_name_arguments(call)
     return {
         "type": "custom_tool_call",
         "call_id": call.id,
-        "name": call.function.name,
-        "input": call.function.arguments,
+        "name": name,
+        "input": payload,
     }
 
 
