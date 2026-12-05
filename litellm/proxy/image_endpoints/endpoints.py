@@ -14,7 +14,7 @@ from fastapi.responses import ORJSONResponse
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.constants import MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY
+from litellm.constants import MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY, UNSAFE_PROXY_RESPONSE_HEADERS
 from litellm.images.streaming import (
     AsyncImageStream,
     completed_image_events,
@@ -27,7 +27,6 @@ from litellm.images.streaming import (
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
 )
-from litellm.llms.gemini.empty_image_response import ImageRefusalError
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import (
@@ -35,6 +34,7 @@ from litellm.proxy.common_request_processing import (
     create_response,
     hierarchical_router_settings_updates,
     log_llm_api_exception,
+    proxy_exception_from_http_exception,
     resolve_litellm_call_id,
     response_cost_with_failed_attempts,
     stream_response_cost_header_value,
@@ -342,7 +342,7 @@ async def image_generation(
 
         return response
     except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
+        replacement: Final = await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data=data,
@@ -352,6 +352,11 @@ async def image_generation(
         failure_headers: Final = failed_call_headers(
             litellm_call_id, failure_row_response_cost(_REQUEST_FIELDS.validate_python(data))
         )
+        if replacement is not None:
+            hook_headers: Final = {
+                k: v for k, v in (replacement.headers or {}).items() if k.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS
+            }
+            raise proxy_exception_from_http_exception(replacement, {**hook_headers, **failure_headers})
         if isinstance(e, HTTPException):
             raise ProxyException(
                 message=getattr(e, "message", str(e)),
@@ -369,9 +374,7 @@ async def image_generation(
                 headers=failure_headers,
                 openai_code=getattr(e, "code", None),
                 code=error_status_code(e, 500),
-                provider_specific_fields=relayed_provider_specific_fields(e)
-                if isinstance(e, ImageRefusalError)
-                else None,
+                provider_specific_fields=relayed_provider_specific_fields(e),
             )
 
 

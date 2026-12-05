@@ -30,6 +30,7 @@ _EVENT_PAYLOAD: Final = TypeAdapter(dict[str, object])
 _EXTRA_BODY: Final = TypeAdapter(Mapping[str, object])
 _COMPLETED_SUFFIX: Final = ".completed"
 _EVENT_STREAM_CONTENT_TYPE: Final = "text/event-stream"
+_REQUEST_ERROR_EVENT_TYPES: Final = frozenset({"invalid_request_error", "image_generation_user_error"})
 _KNOWN_EVENTS: Final[Mapping[str, type[BaseModel]]] = {
     "image_generation.partial_image": ImageGenPartialImageEvent,
     "image_generation.completed": ImageGenCompletedEvent,
@@ -104,6 +105,11 @@ def completed_image_events(response: ImageResponse, *, event_prefix: str) -> tup
     ) or (openai.BaseModel.model_validate({**shared, **usage}),)
 
 
+def _error_event_status(error: object) -> int:
+    error_type: Final = _EXTRA_BODY.validate_python(error).get("type") if isinstance(error, Mapping) else None
+    return 400 if error_type in _REQUEST_ERROR_EVENT_TYPES else 500
+
+
 def _event_from_sse_data(line: str) -> BaseModel | None:
     if not line.startswith("data:"):
         return None
@@ -113,7 +119,9 @@ def _event_from_sse_data(line: str) -> BaseModel | None:
     payload: Final = _EVENT_PAYLOAD.validate_python(json.loads(data))
     error: Final = payload.get("error")
     if error is not None or payload.get("type") == "error":
-        raise OpenAIError(status_code=500, message=json.dumps(payload if error is None else error))
+        raise OpenAIError(
+            status_code=_error_event_status(error), message=json.dumps(payload if error is None else error)
+        )
     event_type: Final = payload.get("type")
     known_event: Final = _KNOWN_EVENTS.get(event_type) if isinstance(event_type, str) else None
     if known_event is None:
@@ -201,6 +209,7 @@ class ImageStream:
         self._logging_obj: Final = logging_obj
         self._map_exception: Final = map_exception
         self._settled = False
+        self._held: BaseModel | None = None
 
     @property
     def logging_obj(self) -> ImageStreamLogging:
@@ -209,7 +218,18 @@ class ImageStream:
     def __iter__(self) -> ImageStream:
         return self
 
+    def read_first_event(self) -> None:
+        try:
+            self._held = next(self)
+        except Exception:
+            self.close()
+            raise
+
     def __next__(self) -> BaseModel:
+        held: Final = self._held
+        if held is not None:
+            self._held = None
+            return held
         try:
             event: Final = next(self._events)
         except StopIteration:
@@ -270,6 +290,7 @@ class AsyncImageStream:
         self._map_exception: Final = map_exception
         self._settled = False
         self._pending: asyncio.Future[BaseModel] | None = None
+        self._held: BaseModel | None = None
 
     @property
     def logging_obj(self) -> ImageStreamLogging:
@@ -278,7 +299,18 @@ class AsyncImageStream:
     def __aiter__(self) -> AsyncImageStream:
         return self
 
+    async def read_first_event(self) -> None:
+        try:
+            self._held = await self.__anext__()
+        except BaseException:
+            await self.aclose()
+            raise
+
     async def __anext__(self) -> BaseModel:
+        held: Final = self._held
+        if held is not None:
+            self._held = None
+            return held
         try:
             event: Final = await self._read()
         except StopAsyncIteration:

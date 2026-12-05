@@ -4,8 +4,8 @@ The stream wrappers of the Rust router core: host-side objects around a streamed
 Every attempt the Rust core runs that returns a stream is wrapped here before the core sees the
 outcome, the way the Python router wraps each attempt's stream:
 
-- a chat stream (``CustomStreamWrapper``) has its first chunk read inside the attempt, so a stream
-  that fails before any token fails the attempt and the core retries or falls back as for any error
+- a chat or image stream has its first chunk read inside the attempt, so a stream that fails before
+  any token fails the attempt and the core retries or falls back as for any error
 - a chat, ``/v1/messages`` or Responses stream that fails later, before the caller received content,
   hands the failure back to the core: the core decides whether a same-group retry or a fallback takes
   over (``RouterCoreHandle.stream_policy`` / ``retry_stream`` / ``fallback_stream``), and the wrapper
@@ -63,6 +63,7 @@ import litellm
 import litellm.exceptions as litellm_exceptions
 from litellm._logging import verbose_router_logger
 from litellm.exceptions import MidStreamFallbackError
+from litellm.images.streaming import AsyncImageStream, ImageStream
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
     get_hidden_params_dict,
@@ -2545,14 +2546,17 @@ def _reported_speech_stream(attempt: StreamAttempt, response: object) -> object:
 
 
 async def open_attempt_stream(attempt: StreamAttempt, response: object) -> object:
-    """What an attempt returns once its stream is wrapped: a chat stream's first chunk is read here, so
-    a stream that fails before any token raises inside the attempt."""
+    """What an attempt returns once its stream is wrapped: a chat or image stream's first chunk is read
+    here, so a stream that fails before any token raises inside the attempt."""
     if attempt.op == "acompletion" and isinstance(response, CustomStreamWrapper):
         if response.completion_stream is None and response.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
             await response.fetch_stream()
         first_chunk: Final = await _aread_first_chunk(response)
         held_slot: Final = attempt.slot.pop_all() if attempt.slot is not None else contextlib.ExitStack()
         return wrap_chat_stream(attempt, response, first_chunk, held_slot)
+    if isinstance(response, AsyncImageStream):
+        await response.read_first_event()
+        return response
     if attempt.op == "aspeech":
         return _reported_speech_stream(attempt, response)
     if not attempt.kwargs.get("stream"):
@@ -2593,6 +2597,8 @@ def open_attempt_stream_sync(attempt: StreamAttempt, response: object) -> object
         if response.completion_stream is None and response.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
             response.fetch_sync_stream()
         return wrap_chat_stream_sync(attempt, response, _read_first_chunk(response))
+    if isinstance(response, ImageStream):
+        response.read_first_event()
     return response
 
 
