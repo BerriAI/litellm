@@ -80,6 +80,7 @@ impl From<PolicyAdminError> for PolicyError {
             PolicyAdminError::NotDraft => PolicyError::NotDraft,
             PolicyAdminError::Transition(illegal) => PolicyError::Transition(illegal),
             PolicyAdminError::ProductionDelete => PolicyError::ProductionDelete,
+            PolicyAdminError::SeedManaged => PolicyError::SeedManaged,
             PolicyAdminError::Corrupt | PolicyAdminError::Db(_) => {
                 tracing::error!(event = "policy_store_failed", detail = %error);
                 PolicyError::Unavailable
@@ -354,7 +355,13 @@ impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
         Ok(warnings)
     }
 
-    pub async fn create(&self, actor: &Actor, request: CreatePolicy) -> Result<Saved, PolicyError> {
+    /// Every check a create of `request` runs, in its order, with nothing stored: the warnings the
+    /// create would give, or its refusal. A caller that may not write the policy is `Forbidden`.
+    pub async fn validate_create(
+        &self,
+        actor: &Actor,
+        request: &CreatePolicy,
+    ) -> Result<Vec<String>, PolicyError> {
         if !decision(
             actor,
             Action::Write(AdminResource::Policies),
@@ -370,17 +377,20 @@ impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
         }) {
             return Err(PolicyError::SeedManaged);
         }
-        let warnings = self
-            .validate(Parts {
-                owner: request.owner_org,
-                name: &request.name,
-                inherit: request.inherit.as_deref(),
-                add: &request.add,
-                remove: &request.remove,
-                condition: request.condition.as_ref(),
-                pipeline: request.pipeline.as_ref(),
-            })
-            .await?;
+        self.validate(Parts {
+            owner: request.owner_org,
+            name: &request.name,
+            inherit: request.inherit.as_deref(),
+            add: &request.add,
+            remove: &request.remove,
+            condition: request.condition.as_ref(),
+            pipeline: request.pipeline.as_ref(),
+        })
+        .await
+    }
+
+    pub async fn create(&self, actor: &Actor, request: CreatePolicy) -> Result<Saved, PolicyError> {
+        let warnings = self.validate_create(actor, &request).await?;
         let new = NewPolicyVersion {
             id: PolicyId::new(self.ids.ulid()),
             owner_org: request.owner_org,
@@ -462,6 +472,15 @@ impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
         self.load_for_write(actor, id).await?;
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         Ok(self.repo.delete(&audit, id).await?)
+    }
+
+    /// Deletes every version of the policy `id` belongs to, under the rules of a one-version
+    /// delete: the caller must be able to write `id`, and none of the versions may be in
+    /// production. Returns how many versions went.
+    pub async fn delete_versions(&self, actor: &Actor, id: PolicyId) -> Result<u32, PolicyError> {
+        self.load_for_write(actor, id).await?;
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        Ok(self.repo.delete_versions(&audit, id).await?)
     }
 
     /// How two versions of one policy differ.
@@ -896,6 +915,12 @@ pub trait PolicyFlows: Send + Sync + 'static {
         request: CreatePolicy,
     ) -> impl std::future::Future<Output = Result<Saved, PolicyError>> + Send;
 
+    fn validate_create(
+        &self,
+        actor: &Actor,
+        request: &CreatePolicy,
+    ) -> impl std::future::Future<Output = Result<Vec<String>, PolicyError>> + Send;
+
     fn patch(
         &self,
         actor: &Actor,
@@ -917,6 +942,12 @@ pub trait PolicyFlows: Send + Sync + 'static {
         actor: &Actor,
         id: PolicyId,
     ) -> impl std::future::Future<Output = Result<(), PolicyError>> + Send;
+
+    fn delete_versions(
+        &self,
+        actor: &Actor,
+        id: PolicyId,
+    ) -> impl std::future::Future<Output = Result<u32, PolicyError>> + Send;
 
     fn attachments(
         &self,
@@ -1000,6 +1031,14 @@ where
         PolicyAdmin::create(self, actor, request).await
     }
 
+    async fn validate_create(
+        &self,
+        actor: &Actor,
+        request: &CreatePolicy,
+    ) -> Result<Vec<String>, PolicyError> {
+        PolicyAdmin::validate_create(self, actor, request).await
+    }
+
     async fn patch(
         &self,
         actor: &Actor,
@@ -1022,6 +1061,10 @@ where
 
     async fn delete(&self, actor: &Actor, id: PolicyId) -> Result<(), PolicyError> {
         PolicyAdmin::delete(self, actor, id).await
+    }
+
+    async fn delete_versions(&self, actor: &Actor, id: PolicyId) -> Result<u32, PolicyError> {
+        PolicyAdmin::delete_versions(self, actor, id).await
     }
 
     async fn attachments(&self, actor: &Actor) -> Result<Vec<AttachmentRecord>, PolicyError> {
