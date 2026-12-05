@@ -9,7 +9,7 @@ Both layouts run the same image. The image entrypoint dispatches on the first co
 
 ## Requirements
 
-Kubernetes 1.25+ and Helm 3.8+. Bring your own PostgreSQL (`database.writer.*`) and, optionally, Redis (`redis.*`). The proxy also needs a master key, either an existing Secret named by `masterKey.secretName` or one the chart generates with `masterKey.generate: true` and `masterKey.secretName: ""`
+Kubernetes 1.25+ and Helm 3.8+. For the data plane, bring your own PostgreSQL (`database.writer.*`) and, optionally, Redis (`redis.*`). The proxy and Global Control Plane need a master key, either an existing Secret named by `masterKey.secretName` or one the chart generates with `masterKey.generate: true` and `masterKey.secretName: ""`.
 
 ## Install
 
@@ -66,6 +66,47 @@ ui:
 backend:
   gatewayUrl: https://gateway.example.com
 ```
+
+## Global Control Plane
+
+Set `controlPlane.enabled: true` to deploy the enterprise Global Control Plane. It runs one worker per pod on port 4000. Scale it with `controlPlane.replicaCount`.
+
+For a standalone install with a static registry, first create a Secret named `control-plane-dataplanes` with a `dataplanes.yaml` key and a Secret named `control-plane-license` with a `LITELLM_LICENSE` key. The [configuration guide](https://docs.litellm.ai/docs/proxy/global_control_plane/configuration#data-plane-registry) shows the registry format. The master key must be at least 32 bytes.
+
+```yaml
+image:
+  tag: "1.112.0"
+controlPlane:
+  enabled: true
+  dataplanesSecretName: control-plane-dataplanes
+  envSecrets:
+    - control-plane-license
+masterKey:
+  secretName: ""
+  generate: true
+gateway:
+  enabled: false
+  config:
+    create: false
+backend:
+  enabled: false
+ui:
+  enabled: false
+monolith:
+  enabled: false
+migrationJob:
+  enabled: false
+```
+
+Use a LiteLLM image that supports `--control-plane`. The example pins a compatible tag because the chart's default image predates this flag. Save these values to `control-plane-values.yaml`, then install and check the Service:
+
+```bash
+helm install litellm litellm/deploy/helm/litellm -f control-plane-values.yaml
+kubectl port-forward svc/litellm-litellm-control-plane 4000:4000
+curl http://localhost:4000/healthz
+```
+
+Restart the pods after changing the static registry. Static mode needs no PostgreSQL or Redis. For runtime configuration, pass the dedicated database and Redis URLs and the salt key through `controlPlane.envSecrets` or `controlPlane.extraEnv` and enable the control-plane migration Job below.
 
 ## Control plane migrations
 

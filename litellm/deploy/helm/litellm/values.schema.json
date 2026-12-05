@@ -61,6 +61,21 @@
         }
       }
     },
+    "controlPlane": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "dataplanesSecretName": {
+          "type": "string"
+        },
+        "replicaCount": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
     "gateway": {
       "type": "object",
       "additionalProperties": true,
