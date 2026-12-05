@@ -3,10 +3,13 @@ import socket
 import struct
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
-from unittest.mock import Mock, patch
+from unittest import TestCase
+from unittest.mock import Mock
 
 import h11
 import pytest
+from uvicorn.config import Config
+from uvicorn.server import ServerState
 
 from litellm.proxy import pipelined_request_guard as guard
 
@@ -49,12 +52,20 @@ def test_known_pending_response_aborts_before_feeding_parser() -> None:
     transport.write.assert_not_called()
 
 
-def test_selector_preserves_defaults_and_gives_reset_priority() -> None:
+@pytest.mark.asyncio
+async def test_selector_preserves_defaults_and_gives_reset_priority() -> None:
     assert guard.http_protocol(recycle_workers=False, reset_pipelined_requests=False) is None
-    assert (
-        guard.http_protocol(recycle_workers=False, reset_pipelined_requests=True, log_pipelined_requests=True)
-        is guard.PipelinedRequestResetHTTPProtocol
+    selected: Final = guard.http_protocol(
+        recycle_workers=False, reset_pipelined_requests=True, log_pipelined_requests=True
     )
+    assert selected is not None
+    protocol: Final = selected(Config(Mock(), log_config=None), ServerState(), {})
+    transport: Final = Mock(spec=asyncio.Transport)
+    protocol.connection_made(transport)
+    protocol.cycle = Mock(more_body=False, response_complete=False, scope={"method": "GET", "path": "/", "headers": []})
+    protocol.data_received(b"fragment")
+    transport.abort.assert_called_once_with()
+    transport.write.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -86,14 +97,14 @@ def test_httptools_logging_waits_for_parsed_headers_and_skips_repeat_notificatio
         state.cycle = parsed
         state.pipeline.append(parsed)
 
-    with patch.object(guard.verbose_proxy_logger, "warning") as warning:
+    with TestCase().assertLogs(guard.verbose_proxy_logger, "WARNING") as captured:
         guard._receive(protocol, b"fragment", lambda _: None, reset=False)
-        warning.assert_not_called()
+        assert not captured.records
         guard._receive(protocol, b"headers", finish_headers, reset=False)
         guard._receive(protocol, b"body", lambda _: None, reset=False)
-        warning.assert_called_once()
-        assert warning.call_args.args[-4:] == ("GET", "/", "Root=pending", "Root=id")
-        transport.abort.assert_not_called()
+    assert len(captured.records) == 1
+    assert captured.records[0].getMessage().endswith("pending=GET / pending_trace=Root=pending new_trace=Root=id")
+    transport.abort.assert_not_called()
 
 
 @pytest.mark.parametrize(
