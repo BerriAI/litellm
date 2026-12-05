@@ -1,14 +1,15 @@
 //! The agent registry record (§8.23.7) and the rules a write must meet before it is stored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
 use super::bridge::BridgeConfig;
 use super::kill_switch::{KillAuth, KillSwitchConfig};
 use super::price::AgentPrice;
-use crate::ids::{AgentId, CredentialId, OrgId, UserId};
+use crate::ids::{AgentId, CredentialId, McpServerId, ModelGroupId, OrgId, TeamId, UserId};
 
 pub const NAME_MAX_CHARS: usize = 128;
 pub const CARD_MAX_BYTES: usize = 256 * 1024;
@@ -16,6 +17,100 @@ pub const HEADERS_MAX: usize = 64;
 pub const HEADER_VALUE_MAX_BYTES: usize = 8 * 1024;
 const GATEWAY_HEADER_PREFIX: &str = "x-litellm-";
 pub const A2A_BACKEND: &str = "a2a";
+/// The `backend_kind` of a stored agent definition: an agent backed by a model group (§8.23.7.1).
+pub const MODEL_GROUP_BACKEND: &str = "model_group";
+pub const SYSTEM_PROMPT_MAX_BYTES: usize = 64 * 1024;
+pub const DEFINITION_TOOLS_MAX: usize = 32;
+pub const ALLOWED_TOOLS_MAX: usize = 256;
+const GROUP_NAME_MAX_CHARS: usize = 256;
+
+/// One MCP server a stored agent definition offers its model, by id (§8.23.7.1). The server is
+/// not a foreign key: a server that was deleted or left the owner's scope makes the definition
+/// fail when it is called, never quietly offer fewer tools.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentMcpTool {
+    pub server_id: McpServerId,
+    /// `None`: every tool of the server the caller may reach; otherwise only these names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tools: Option<Vec<String>>,
+    /// The gateway runs the server's tools without asking the client (`require_approval: never`).
+    #[serde(default)]
+    pub auto_execute: bool,
+}
+
+/// How a definition names its model group: by the name a write sends, or by the id it is stored
+/// under. A write is resolved to the id before it is stored, so a stored definition never follows
+/// a renamed group or a new group that took a deleted one's name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelGroupRef {
+    Named(String),
+    Pinned(ModelGroupId),
+}
+
+/// A stored agent definition (§8.23.7.1): the model group it calls, the system prompt it puts
+/// first and the MCP servers it offers, owned by an organization, one of its teams, or a user in
+/// one of its teams.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AgentDefinition {
+    pub owner_team: Option<TeamId>,
+    pub owner_user: Option<UserId>,
+    pub model_group: ModelGroupRef,
+    pub system_prompt: Option<String>,
+    pub mcp_tools: Vec<AgentMcpTool>,
+}
+
+impl AgentDefinition {
+    /// The ids of the servers the definition offers, in order.
+    pub fn server_ids(&self) -> Vec<McpServerId> {
+        self.mcp_tools.iter().map(|tool| tool.server_id).collect()
+    }
+
+    fn validate(&self) -> Result<(), SpecInvalid> {
+        if let ModelGroupRef::Named(name) = &self.model_group
+            && (name.chars().count() > GROUP_NAME_MAX_CHARS || !printable(name))
+        {
+            return Err(SpecInvalid::Definition);
+        }
+        if let Some(prompt) = &self.system_prompt
+            && (prompt.trim().is_empty()
+                || prompt.len() > SYSTEM_PROMPT_MAX_BYTES
+                || prompt.contains('\0'))
+        {
+            return Err(SpecInvalid::Definition);
+        }
+        if self.mcp_tools.len() > DEFINITION_TOOLS_MAX {
+            return Err(SpecInvalid::Definition);
+        }
+        let mut servers = BTreeSet::new();
+        for tool in &self.mcp_tools {
+            if !servers.insert(tool.server_id) {
+                return Err(SpecInvalid::Definition);
+            }
+            if let Some(names) = &tool.allowed_tools
+                && (names.is_empty()
+                    || names.len() > ALLOWED_TOOLS_MAX
+                    || names.iter().any(|name| !printable(name)))
+            {
+                return Err(SpecInvalid::Definition);
+            }
+        }
+        Ok(())
+    }
+}
+
+// Manual: the system prompt is the author's text and stays out of logs.
+impl std::fmt::Debug for AgentDefinition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentDefinition")
+            .field("owner_team", &self.owner_team)
+            .field("owner_user", &self.owner_user)
+            .field("model_group", &self.model_group)
+            .field("has_system_prompt", &self.system_prompt.is_some())
+            .field("mcp_tools", &self.mcp_tools)
+            .finish()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardVersion {
@@ -72,6 +167,8 @@ pub struct AgentSpec {
     /// The platform parameters of a bridged agent ([`super::bridge::BridgeConfig`]); `None` for an
     /// `a2a` agent.
     pub bridge_config: Option<Value>,
+    /// The stored definition of a `model_group` agent (§8.23.7.1); `None` for every other kind.
+    pub definition: Option<AgentDefinition>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -113,6 +210,12 @@ pub enum SpecInvalid {
     BridgeConfig,
     #[error("the limit policy must be a JSON object")]
     LimitPolicy,
+    #[error("the definition is missing for a model group agent, set on another kind or not valid")]
+    Definition,
+    #[error("a model group agent holds no backend address, credential, headers, kill switch, price, guardrails, limit policy or bridge configuration")]
+    DefinitionField,
+    #[error("a team owner needs an organization owner and a user owner needs a team owner")]
+    OwnerScope,
 }
 
 fn printable(text: &str) -> bool {
@@ -205,6 +308,9 @@ fn check_kill_switch(config: &KillSwitchConfig) -> Result<(), SpecInvalid> {
 impl AgentSpec {
     /// An `a2a` agent has no bridge configuration; any other kind needs the one of its bridge.
     fn check_bridge_config(&self) -> Result<(), SpecInvalid> {
+        if self.backend_kind == MODEL_GROUP_BACKEND {
+            return Ok(());
+        }
         match (self.backend_kind == A2A_BACKEND, &self.bridge_config) {
             (true, None) => Ok(()),
             (true, Some(_)) | (false, None) => Err(SpecInvalid::BridgeConfig),
@@ -212,6 +318,40 @@ impl AgentSpec {
                 .map(|_| ())
                 .map_err(|_| SpecInvalid::BridgeConfig),
         }
+    }
+
+    /// A `model_group` agent has a definition and nothing that reaches another backend or prices
+    /// the call a second time; every other kind has no definition (§8.23.7.1).
+    fn check_definition(&self) -> Result<(), SpecInvalid> {
+        let is_definition = self.backend_kind == MODEL_GROUP_BACKEND;
+        let Some(definition) = &self.definition else {
+            return if is_definition {
+                Err(SpecInvalid::Definition)
+            } else {
+                Ok(())
+            };
+        };
+        if !is_definition {
+            return Err(SpecInvalid::Definition);
+        }
+        let reaches_elsewhere = self.backend_url.is_some()
+            || self.credential_id.is_some()
+            || !self.static_headers.is_empty()
+            || !self.passthrough_headers.is_empty()
+            || self.kill_switch.is_some()
+            || self.price.is_some()
+            || !self.guardrails.is_empty()
+            || self.limit_policy.is_some()
+            || self.bridge_config.is_some();
+        if reaches_elsewhere {
+            return Err(SpecInvalid::DefinitionField);
+        }
+        if (definition.owner_team.is_some() && self.owner_org.is_none())
+            || (definition.owner_user.is_some() && definition.owner_team.is_none())
+        {
+            return Err(SpecInvalid::OwnerScope);
+        }
+        definition.validate()
     }
 
     pub fn validate(&self) -> Result<(), SpecInvalid> {
@@ -233,6 +373,7 @@ impl AgentSpec {
             _ => {}
         }
         self.check_bridge_config()?;
+        self.check_definition()?;
         if self.static_headers.len() + self.passthrough_headers.len() > HEADERS_MAX {
             return Err(SpecInvalid::HeaderCount);
         }
@@ -254,6 +395,18 @@ impl AgentSpec {
             return Err(SpecInvalid::LimitPolicy);
         }
         Ok(())
+    }
+
+    /// What the agent is authorized against: its organization (none for a global agent) and, for a
+    /// definition owned by a team or a user, that team and user (§8.23.7.1).
+    pub fn target(&self) -> crate::authz::Target {
+        let definition = self.definition.as_ref();
+        crate::authz::Target {
+            org: self.owner_org,
+            team: definition.and_then(|d| d.owner_team),
+            owner_user: definition.and_then(|d| d.owner_user),
+            ..crate::authz::Target::default()
+        }
     }
 
     /// The hosts of the backend and kill switch addresses that are internal literals: a write
