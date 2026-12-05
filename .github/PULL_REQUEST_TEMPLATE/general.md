@@ -6,14 +6,14 @@
 
 ## Description
 
-<!-- AI agents may write this section. In 2-3 sentences of plain English, explain what the PR does for users and why,
+<!-- AI agents may write this section. In 1-3 sentences of plain English, explain what the PR does for users and why,
      as if explaining the change to a teammate. When updating an existing PR, keep whatever the author wrote. Keep this heading
      No bullets, tables, or code names here. Caveats come right below this section, and everything else goes inside the Details block
      When the PR breaks a supported public contract (see the conventional commits rule in AGENTS.md),
      add one sentence here, on its own line with a blank line before it, starting "Breaking change:" naming who is affected and what to change before upgrading, and put `!`
      after the type or scope in the title, e.g. `refactor(proxy)!: ...`. Never add either one to a PR that does not meet that bar -->
 
-[insert 2-3 sentence description here]
+[insert 1-3 sentence description here]
 
 ## Caveats
 
