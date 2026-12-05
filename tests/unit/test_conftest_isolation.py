@@ -1,7 +1,6 @@
 import asyncio
 import json
 import os
-import subprocess
 import sys
 import time
 from collections.abc import Iterator
@@ -199,29 +198,22 @@ def registered_collection_models() -> Iterator[None]:
     unit_harness.live_router_registries.update(original_routers)
 
 
+@pytest.fixture
+def los_angeles_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
 def test_the_session_clock_reads_utc() -> None:
-    assert time.localtime().tm_gmtoff == 0
+    assert (os.environ.get("TZ"), time.timezone, time.localtime(0).tm_gmtoff) == ("UTC", 0, 0)
 
 
-def test_a_host_in_another_time_zone_still_runs_unit_tests_in_utc() -> None:
-    result: Final = subprocess.run(
-        (
-            sys.executable,
-            "-I",
-            "-m",
-            "pytest",
-            f"{__file__}::test_the_session_clock_reads_utc",
-            "-p",
-            "no:cacheprovider",
-            "-q",
-        ),
-        env={**os.environ, "TZ": "America/Los_Angeles"},
-        capture_output=True,
-        text=True,
-        timeout=110,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout
+def test_a_host_in_another_time_zone_still_runs_unit_tests_in_utc(los_angeles_host: None) -> None:
+    unit_harness.run_in_utc()
+    assert (time.timezone, time.localtime(0).tm_gmtoff) == (0, 0)
 
 
 def test_collection_model_metadata_is_not_replayed_into_a_test_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
