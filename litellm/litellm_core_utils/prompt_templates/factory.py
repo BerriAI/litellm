@@ -1917,9 +1917,11 @@ def _hash_suffixed_tool_call_id(kept: str, original: str) -> str:
 
 
 def cap_tool_call_id_length(tool_call_id: str) -> str:
-    if len(tool_call_id) <= _TOOL_CALL_ID_MAX_LEN:
+    """Caps only the part before a Gemini thought signature, which a LiteLLM upstream serving Gemini needs whole."""
+    call_id, separator, thought_signature = tool_call_id.partition(THOUGHT_SIGNATURE_SEPARATOR)
+    if len(call_id) <= _TOOL_CALL_ID_MAX_LEN:
         return tool_call_id
-    return _hash_suffixed_tool_call_id(tool_call_id, tool_call_id)
+    return f"{_hash_suffixed_tool_call_id(call_id, call_id)}{separator}{thought_signature}"
 
 
 _ANTHROPIC_DOCUMENT_BASE64_MEDIA_TYPES: Final = {"application/pdf", "text/plain"}
