@@ -61,7 +61,12 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.request_metadata import bedrock_request_metadata_is_owned
 from litellm.secret_managers.main import get_secret, get_secret_str
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
-from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, AwsAuthParams
+from litellm.types.llms.bedrock import (
+    AWS_AUTH_PARAM_KEYS,
+    AwsAuthParams,
+    BedrockConverseReasoningSigner,
+    BedrockConverseReasoningTarget,
+)
 
 if TYPE_CHECKING:
     from litellm.caching.in_memory_cache import InMemoryCache
@@ -1317,6 +1322,11 @@ def _bedrock_price_map_flag(model: str, flag: str) -> bool:
     return any(entry is not None and entry.get(flag) is True for entry in _bedrock_price_map_entries(model))
 
 
+def _bedrock_price_map_str(model: str, field: str) -> str | None:
+    values: Final = (None if entry is None else entry.get(field) for entry in _bedrock_price_map_entries(model))
+    return next((value for value in values if isinstance(value, str)), None)
+
+
 def _price_map_entry_lists_endpoint(entry: Mapping[str, object] | None, endpoint: str) -> bool:
     endpoints: Final = None if entry is None else entry.get("supported_endpoints")
     return isinstance(endpoints, (list, tuple)) and endpoint in endpoints
@@ -1674,16 +1684,32 @@ def bedrock_model_name_without_provider(model: str) -> str:
     return name if separator and provider.isalnum() else base
 
 
-def bedrock_converse_accepts_redacted_thinking(model: str, base_model: str | None) -> bool:
+def bedrock_converse_reasoning_target(model: str, base_model: str | None) -> BedrockConverseReasoningTarget:
     """
-    Whether ``reasoningContent.redactedContent`` may be replayed to this Converse target.
+    Whose rules a Converse request follows for replayed signed reasoning.
 
-    Only Claude takes it back. Nova, Llama, DeepSeek and gpt-oss 400 on it (checked live in us-west-2 on
-    2026-10-14), so every other target keeps dropping the block. A model id that names its model decides on
-    its own. An ARN that hides its model, like an application inference profile, falls back to the
-    deployment's ``base_model`` and counts as non-Claude without one.
+    Claude takes back base64 of its own ``data``. A model whose cost map entry sets ``bedrock_converse_reasoning_signer``
+    takes back only the ``redactedContent`` and ``reasoningText.signature`` that signer signed, since GPT, Ergo, Grok and
+    Claude 400 on each other's (us-east-1, 2026-12-03 and 2026-12-04). Nova, Llama, DeepSeek and gpt-oss 400 on
+    ``redactedContent`` (checked live in us-west-2 on 2026-10-14), so every other target drops the block. A model id or
+    an inference profile ARN that names its model decides on its own. An ARN that hides its model, like an application
+    inference profile, falls back to the deployment's ``base_model`` and is ``"other"`` without one. A bare id
+    such as ``xai.grok-4.6``, which Bedrock serves only through cross-region profiles, takes its profiles' signer.
     """
-    return _is_claude(_converse_target_model(model, base_model))
+    target: Final = _converse_target_model(model, base_model)
+    if _is_claude(target):
+        return "claude"
+    signer: Final = _converse_reasoning_signer(extract_model_name_from_bedrock_arn(target))
+    return "other" if signer is None else BedrockConverseReasoningSigner(name=signer)
+
+
+def _converse_reasoning_signer(model: str) -> str | None:
+    model_id: Final = split_bedrock_region_path(model)[1]
+    candidates: Final = (model, *(f"{region}.{model_id}" for region in get_bedrock_cross_region_inference_regions()))
+    signers: Final = (
+        _bedrock_price_map_str(candidate, "bedrock_converse_reasoning_signer") for candidate in candidates
+    )
+    return next((signer for signer in signers if signer is not None), None)
 
 
 def bedrock_converse_rejects_signed_thinking(model: str, base_model: str | None) -> bool:
