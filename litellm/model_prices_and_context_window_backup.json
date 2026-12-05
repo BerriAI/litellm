@@ -25229,7 +25229,7 @@
             ]
         },
         "output_cost_per_token": 0.0,
-        "source": "https://nodecode.ai/docs/pricing",
+        "source": "https://nodecode.ai/pricing",
         "supported_modalities": [
             "text"
         ],
