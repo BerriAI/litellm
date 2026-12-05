@@ -153,7 +153,8 @@ pub enum JobCharge {
     /// partial evidence.
     Amount(Money),
     /// The bound the operation holds: a batch with an answered row whose usage could not be read
-    /// settles at what it was admitted with.
+    /// settles at what it was admitted with, through the ledger's one settlement at the
+    /// reservation (`SettleItem::settle_at_reservation`, user ruling 2026-12-05).
     Reserved,
 }
 

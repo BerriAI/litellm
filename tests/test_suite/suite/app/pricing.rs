@@ -21,8 +21,8 @@ use litellm_infra_postgres::ids::{from_uuid, to_uuid, ts_from_micros};
 use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
 use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_ports::billing::{
-    AdjustmentItem, AppliedAdjustments, BillingRepo, Lease, PricingError, PricingRepo, SettleItem,
-    SettleOutcome,
+    AdjustmentItem, AppliedAdjustments, BillingRepo, Lease, PricingError, PricingRepo,
+    ReservationReason, SettleItem, SettleOutcome,
 };
 use litellm_ports::jobs::{JobError, JobName, LeaderEpoch, LeaderLease};
 use litellm_test_suite::billing::{LEGACY_PRICE_MISSING_BOUND, as_legacy_zero_settled};
@@ -219,6 +219,7 @@ impl Rig {
             evidence: None,
             meta: Default::default(),
             free_quota: None,
+            settle_at_reservation: None,
         }
     }
 
@@ -1129,8 +1130,9 @@ async fn backfill_charges_what_settlement_would_with_an_org_override_and_the_mar
     .await;
 }
 
-/// Ruling 41: an event settled at its reservation (ruling 39) is never backfilled, while a legacy
-/// zero-settled event of the same model next to it still is.
+/// Ruling 41: an event settled at its reservation is never backfilled, for an unpriced meter (ruling
+/// 39) or for unreadable usage that also carries unpriced meters (user ruling 2026-12-05), while a
+/// legacy zero-settled event of the same model next to them still is.
 #[tokio::test]
 async fn backfill_skips_an_event_settled_at_the_reservation_and_writes_no_adjustment() {
     bounded(async {
@@ -1152,9 +1154,26 @@ async fn backfill_skips_an_event_settled_at_the_reservation_and_writes_no_adjust
                 amount: Money::new(dec("1"))
             }
         );
+        let (unreadable, lease, at) = rig.dispatched(rig.deployment, &scopes).await;
+        let mut item = rig.unpriced_item(
+            unreadable,
+            rig.deployment,
+            chat_usage(),
+            at,
+            false,
+            SettlementBasis::Authoritative,
+        );
+        item.settle_at_reservation = Some(ReservationReason::UnreadableUsage);
+        assert_eq!(
+            settle_item(&rig.l, Some(lease), item).await.unwrap(),
+            SettleOutcome::Applied {
+                state: BillingOpState::Settled,
+                amount: Money::new(dec("1"))
+            }
+        );
         let legacy = rig.standard_call().await;
         let events_before = rig.usage_events().await;
-        assert_eq!(events_before.len(), 2);
+        assert_eq!(events_before.len(), 3);
         assert!(events_before.iter().all(|event| event.price_missing));
 
         rig.publish(1, both_priced()).await;
@@ -1165,14 +1184,15 @@ async fn backfill_skips_an_event_settled_at_the_reservation_and_writes_no_adjust
         assert_eq!(adjustments.len(), 1, "only the legacy event is backfilled");
         assert_eq!(adjustments[0].operation_id, to_uuid(legacy.ulid()));
         assert_ne!(adjustments[0].operation_id, to_uuid(reserved.ulid()));
+        assert_ne!(adjustments[0].operation_id, to_uuid(unreadable.ulid()));
         assert_eq!(adjustments[0].cost, full_cost());
         assert_eq!(rig.usage_events().await, events_before);
         assert!(
             rig.accounts()
                 .await
                 .iter()
-                .all(|(_, settled, _)| *settled == dec("1") + full_cost()),
-            "the reservation and the legacy adjustment, nothing on top of the reservation"
+                .all(|(_, settled, _)| *settled == dec("2") + full_cost()),
+            "the two reservations and the legacy adjustment, nothing on top of a reservation"
         );
         assert_eq!(rig.applied().await, 1);
         rig.close().await;

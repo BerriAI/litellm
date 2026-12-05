@@ -9,7 +9,9 @@ use litellm_domain::limits::ScopeKind;
 use litellm_domain::money::{Quantity, UnitPrice};
 use litellm_domain::usage::SearchTier;
 use litellm_infra_postgres::ids::to_uuid;
-use litellm_ports::billing::{BillingRepo, SettleItem, SettleOutcome, SettlementBatch};
+use litellm_ports::billing::{
+    BillingRepo, ReservationReason, SettleItem, SettleOutcome, SettlementBatch,
+};
 use rust_decimal::Decimal;
 use ulid::Ulid;
 
@@ -259,6 +261,35 @@ async fn reserved_settlement_takes_no_free_quota_count_or_discount_and_stays_at_
         assert_eq!(freed_and_cost(&l).await, vec![(0, dec("5.00"))]);
         let team = l.scope(ScopeKind::Team).id;
         assert_eq!(l.accounts(ScopeKind::Team, &team).await[0].2, dec("5.00"));
+        l.close().await;
+    })
+    .await;
+}
+
+/// User ruling 2026-12-05: a fully priced settlement that asks for the reservation (unreadable usage)
+/// settles there through the same path, so its free quota claim neither counts nor discounts.
+#[tokio::test]
+async fn unreadable_usage_settlement_takes_no_free_quota_count_or_discount() {
+    bounded(async {
+        let l = Ledger::open("p5_quota_unreadable_reserved", POOL).await;
+        let credential = credential(&l).await;
+        let (op, lease) = dispatched(&l).await;
+        let mut item = searched(
+            &l,
+            op,
+            Some(claim(credential, "2026-11-01T00:00:00Z", 10, 3)),
+        );
+        item.settle_at_reservation = Some(ReservationReason::UnreadableUsage);
+        let outcome = settle_item(&l, Some(lease), item).await.unwrap();
+        let SettleOutcome::Applied { amount, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(amount, money("5.00"));
+        assert!(
+            used(&l, credential).await.is_empty(),
+            "no counter row: the claim counted nothing"
+        );
+        assert_eq!(freed_and_cost(&l).await, vec![(0, dec("5.00"))]);
         l.close().await;
     })
     .await;
