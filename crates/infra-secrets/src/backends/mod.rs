@@ -8,6 +8,7 @@ pub mod aws_sm;
 pub mod azure_kv;
 pub mod cyberark;
 pub mod env;
+pub mod file;
 pub mod gcp_kms;
 pub mod gcp_sm;
 pub mod vault;
