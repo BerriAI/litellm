@@ -7,8 +7,10 @@ use std::time::Duration;
 use litellm_domain::admin::VisibleScope;
 use litellm_ports::request_log::{
     AnalyticsQuery, CacheRate, ClientActivity, ClientUser, DailyCacheTokens, DailyCount, DayWindow,
-    ErrorReport, GuardrailStat, Insight, LeakyKey, RequestGrouping, RequestLogError, StatusCount,
-    TagActivity, ToolStat, TopEntry,
+    DeploymentDay, DeploymentErrors, DeploymentQuery, DeploymentReport, ErrorReport, GuardrailStat,
+    Insight, KeyBreakdown, KeyOwner, KeySpend, LeakyKey, Paging, Ranked, RequestGrouping,
+    RequestLogError, Requester, RequesterKind, SlowCount, StatusCount, TagActivity, ToolStat,
+    TopEntry, UserOwner, UserSpend,
 };
 use sqlx::PgPool;
 
@@ -653,4 +655,446 @@ impl AnalyticsQuery for PgAnalytics {
             })
             .collect())
     }
+
+    async fn key_spend(
+        &self,
+        scope: &VisibleScope,
+        w: DayWindow,
+        q: &KeyBreakdown,
+    ) -> Result<Ranked<KeySpend>, RequestLogError> {
+        let Some(s) = scope_params(scope) else {
+            return Ok(empty_ranking());
+        };
+        let (org, team, user) = match q.owner {
+            KeyOwner::Any => (None, None, None),
+            KeyOwner::Org(id) => (Some(to_uuid(id)), None, None),
+            KeyOwner::Team(id) => (None, Some(to_uuid(id)), None),
+            KeyOwner::User(id) => (None, None, Some(to_uuid(id))),
+        };
+        let pattern = q.search.as_deref().map(like_contains);
+        let mut tx = self.begin().await?;
+        let keys = sqlx::query!(
+            r#"SELECT id, name, key_prefix, team_id, owner_user_id
+                 FROM api_keys
+                WHERE ($1 OR org_id = ANY($2) OR team_id = ANY($3) OR project_id = ANY($4)
+                       OR (owner_user_id = $5 AND team_id = ANY($6)))
+                  AND ($7::uuid IS NULL OR org_id = $7)
+                  AND ($8::uuid IS NULL OR team_id = $8)
+                  AND ($9::uuid IS NULL OR owner_user_id = $9)
+                  AND ($10::text IS NULL OR name ILIKE $10 ESCAPE '\' OR key_prefix ILIKE $10 ESCAPE '\')"#,
+            s.platform,
+            &s.orgs,
+            &s.teams,
+            &s.projects,
+            s.own_user,
+            &s.own_teams,
+            org,
+            team,
+            user,
+            pattern
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(query_error)?;
+        if keys.is_empty() {
+            return Ok(empty_ranking());
+        }
+        let ids: Vec<String> = keys.iter().map(|k| from_uuid(k.id).to_string()).collect();
+        let rows = sqlx::query!(
+            r#"WITH g AS (
+                 SELECT scope_id, sum(requests)::bigint AS requests,
+                        sum(input_tokens)::bigint AS input, sum(output_tokens)::bigint AS output,
+                        sum(cache_read_tokens)::bigint AS reads, sum(cache_write_tokens)::bigint AS writes,
+                        COALESCE(sum(cost), 0) AS cost
+                   FROM spend_rollups
+                  WHERE scope_type = 'key' AND scope_id = ANY($1) AND period_type = 'day'
+                    AND period_start >= $2::text::date AND period_start < $3::text::date
+                    AND ($4::uuid IS NULL OR (resource_kind = 'model_group' AND resource_id = $4))
+                  GROUP BY scope_id),
+               page AS (SELECT * FROM g ORDER BY cost DESC, scope_id LIMIT $5 OFFSET $6)
+               SELECT (SELECT count(*) FROM g)::bigint AS "total!",
+                      page.scope_id AS "scope_id?", page.requests AS "requests?",
+                      page.input AS "input?", page.output AS "output?", page.reads AS "reads?",
+                      page.writes AS "writes?", page.cost AS "cost?"
+                 FROM (SELECT 1) AS one LEFT JOIN page ON true
+                ORDER BY page.cost DESC, page.scope_id"#,
+            &ids,
+            day(w.from),
+            day(w.to),
+            q.model_group.map(to_uuid),
+            i64::from(q.page.limit),
+            i64::from(q.page.offset)
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(query_error)?;
+        let total = rows.first().map_or(0, |r| r.total);
+        let items = rows
+            .into_iter()
+            .filter_map(|r| {
+                let scope_id = r.scope_id?;
+                let key = keys
+                    .iter()
+                    .find(|k| from_uuid(k.id).to_string() == scope_id)?;
+                Some(KeySpend {
+                    key_id: from_uuid(key.id),
+                    name: key.name.clone(),
+                    key_prefix: key.key_prefix.clone(),
+                    team_id: from_uuid(key.team_id),
+                    owner_user_id: key.owner_user_id.map(from_uuid),
+                    requests: r.requests.unwrap_or(0),
+                    prompt_tokens: r.input.unwrap_or(0),
+                    completion_tokens: r.output.unwrap_or(0),
+                    cache_read_tokens: r.reads.unwrap_or(0),
+                    cache_write_tokens: r.writes.unwrap_or(0),
+                    spend: r.cost.unwrap_or_default(),
+                })
+            })
+            .collect();
+        Ok(Ranked { items, total })
+    }
+
+    async fn user_spend(
+        &self,
+        scope: &VisibleScope,
+        w: DayWindow,
+        owner: UserOwner,
+        page: Paging,
+    ) -> Result<Ranked<UserSpend>, RequestLogError> {
+        let Some(s) = scope_params(scope) else {
+            return Ok(empty_ranking());
+        };
+        let (org, team) = match owner {
+            UserOwner::Any => (None, None),
+            UserOwner::Org(id) => (Some(to_uuid(id)), None),
+            UserOwner::Team(id) => (None, Some(to_uuid(id))),
+        };
+        let mut tx = self.begin().await?;
+        let memberships = sqlx::query!(
+            r#"SELECT id, user_id
+                 FROM memberships
+                WHERE ($1 OR org_id = ANY($2) OR team_id = ANY($3) OR project_id = ANY($4)
+                       OR (user_id = $5 AND team_id = ANY($6)))
+                  AND ($7::uuid IS NULL OR org_id = $7)
+                  AND ($8::uuid IS NULL OR team_id = $8)"#,
+            s.platform,
+            &s.orgs,
+            &s.teams,
+            &s.projects,
+            s.own_user,
+            &s.own_teams,
+            org,
+            team
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(query_error)?;
+        if memberships.is_empty() {
+            return Ok(empty_ranking());
+        }
+        let scope_ids: Vec<String> = memberships
+            .iter()
+            .map(|m| from_uuid(m.id).to_string())
+            .collect();
+        let users: Vec<uuid::Uuid> = memberships.iter().map(|m| m.user_id).collect();
+        let rows = sqlx::query!(
+            r#"WITH g AS (
+                 SELECT m.user_id, sum(r.requests)::bigint AS requests,
+                        sum(r.input_tokens)::bigint AS input, sum(r.output_tokens)::bigint AS output,
+                        sum(r.cache_read_tokens)::bigint AS reads, sum(r.cache_write_tokens)::bigint AS writes,
+                        COALESCE(sum(r.cost), 0) AS cost
+                   FROM spend_rollups r
+                   JOIN unnest($1::text[], $2::uuid[]) AS m(scope_id, user_id) ON m.scope_id = r.scope_id
+                  WHERE r.scope_type = 'membership' AND r.period_type = 'day'
+                    AND r.period_start >= $3::text::date AND r.period_start < $4::text::date
+                  GROUP BY m.user_id),
+               page AS (SELECT * FROM g ORDER BY cost DESC, user_id LIMIT $5 OFFSET $6)
+               SELECT (SELECT count(*) FROM g)::bigint AS "total!",
+                      page.user_id AS "user_id?", page.requests AS "requests?",
+                      page.input AS "input?", page.output AS "output?", page.reads AS "reads?",
+                      page.writes AS "writes?", page.cost AS "cost?"
+                 FROM (SELECT 1) AS one LEFT JOIN page ON true
+                ORDER BY page.cost DESC, page.user_id"#,
+            &scope_ids,
+            &users,
+            day(w.from),
+            day(w.to),
+            i64::from(page.limit),
+            i64::from(page.offset)
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(query_error)?;
+        let total = rows.first().map_or(0, |r| r.total);
+        let items = rows
+            .into_iter()
+            .filter_map(|r| {
+                Some(UserSpend {
+                    user_id: from_uuid(r.user_id?),
+                    requests: r.requests.unwrap_or(0),
+                    prompt_tokens: r.input.unwrap_or(0),
+                    completion_tokens: r.output.unwrap_or(0),
+                    cache_read_tokens: r.reads.unwrap_or(0),
+                    cache_write_tokens: r.writes.unwrap_or(0),
+                    spend: r.cost.unwrap_or_default(),
+                })
+            })
+            .collect();
+        Ok(Ranked { items, total })
+    }
+
+    async fn requesters(
+        &self,
+        scope: &VisibleScope,
+        w: DayWindow,
+        kind: RequesterKind,
+        search: Option<&str>,
+        page: Paging,
+    ) -> Result<Ranked<Requester>, RequestLogError> {
+        let Some(s) = scope_params(scope) else {
+            return Ok(empty_ranking());
+        };
+        let pattern = search.map(like_contains);
+        let mut tx = self.begin().await?;
+        let rows: Vec<(i64, Option<uuid::Uuid>, Option<String>, Option<i64>)> = match kind {
+            RequesterKind::User => sqlx::query!(
+                r#"WITH g AS (
+                     SELECT r.user_id AS id, u.email AS label, sum(r.requests)::bigint AS requests
+                       FROM request_rollups r LEFT JOIN users u ON u.id = r.user_id
+                      WHERE r.day >= $1::text::date AND r.day < $2::text::date AND r.user_id IS NOT NULL
+                        AND ($3 OR r.org_id = ANY($4) OR r.team_id = ANY($5) OR r.project_id = ANY($6)
+                             OR (r.user_id = $7 AND r.team_id = ANY($8)))
+                        AND ($9::text IS NULL OR u.email ILIKE $9 ESCAPE '\')
+                      GROUP BY r.user_id, u.email),
+                   page AS (SELECT * FROM g ORDER BY requests DESC, id LIMIT $10 OFFSET $11)
+                   SELECT (SELECT count(*) FROM g)::bigint AS "total!", page.id AS "id?",
+                          page.label AS "label?", page.requests AS "requests?"
+                     FROM (SELECT 1) AS one LEFT JOIN page ON true
+                    ORDER BY page.requests DESC, page.id"#,
+                day(w.from),
+                day(w.to),
+                s.platform,
+                &s.orgs,
+                &s.teams,
+                &s.projects,
+                s.own_user,
+                &s.own_teams,
+                pattern,
+                i64::from(page.limit),
+                i64::from(page.offset)
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(query_error)?
+            .into_iter()
+            .map(|r| (r.total, r.id, r.label, r.requests))
+            .collect(),
+            RequesterKind::EndUser => sqlx::query!(
+                r#"WITH g AS (
+                     SELECT r.end_user_id AS id, e.external_id AS label, sum(r.requests)::bigint AS requests
+                       FROM request_rollups r LEFT JOIN end_users e ON e.id = r.end_user_id
+                      WHERE r.day >= $1::text::date AND r.day < $2::text::date AND r.end_user_id IS NOT NULL
+                        AND ($3 OR r.org_id = ANY($4) OR r.team_id = ANY($5) OR r.project_id = ANY($6)
+                             OR (r.user_id = $7 AND r.team_id = ANY($8)))
+                        AND ($9::text IS NULL OR e.external_id ILIKE $9 ESCAPE '\')
+                      GROUP BY r.end_user_id, e.external_id),
+                   page AS (SELECT * FROM g ORDER BY requests DESC, id LIMIT $10 OFFSET $11)
+                   SELECT (SELECT count(*) FROM g)::bigint AS "total!", page.id AS "id?",
+                          page.label AS "label?", page.requests AS "requests?"
+                     FROM (SELECT 1) AS one LEFT JOIN page ON true
+                    ORDER BY page.requests DESC, page.id"#,
+                day(w.from),
+                day(w.to),
+                s.platform,
+                &s.orgs,
+                &s.teams,
+                &s.projects,
+                s.own_user,
+                &s.own_teams,
+                pattern,
+                i64::from(page.limit),
+                i64::from(page.offset)
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(query_error)?
+            .into_iter()
+            .map(|r| (r.total, r.id, r.label, r.requests))
+            .collect(),
+        };
+        let total = rows.first().map_or(0, |r| r.0);
+        let items = rows
+            .into_iter()
+            .filter_map(|(_, id, label, requests)| {
+                Some(Requester {
+                    id: from_uuid(id?),
+                    label,
+                    requests: requests.unwrap_or(0),
+                })
+            })
+            .collect();
+        Ok(Ranked { items, total })
+    }
+
+    async fn deployments(
+        &self,
+        scope: &VisibleScope,
+        w: DayWindow,
+        q: DeploymentQuery,
+    ) -> Result<DeploymentReport, RequestLogError> {
+        let Some(s) = scope_params(scope) else {
+            return Ok(DeploymentReport {
+                daily: Vec::new(),
+                errors_by_status: Vec::new(),
+                slow: Vec::new(),
+            });
+        };
+        let group = to_uuid(q.model_group);
+        let key = q.key.map(to_uuid);
+        let end_user = q.end_user.map(to_uuid);
+        let mut tx = self.begin().await?;
+        let daily = sqlx::query!(
+            r#"SELECT day::text AS "day!", deployment_id, provider,
+                      sum(requests)::bigint AS "requests!", sum(errors)::bigint AS "errors!",
+                      sum(duration_ms_sum)::bigint AS "duration!", sum(ttft_ms_sum)::bigint AS "ttft!",
+                      sum(ttft_count)::bigint AS "ttft_count!", sum(output_tokens)::bigint AS "output!"
+                 FROM request_rollups
+                WHERE day >= $1::text::date AND day < $2::text::date
+                  AND served_group_id = $9 AND cache_hit IS NOT TRUE
+                  AND ($10::uuid IS NULL OR key_id = $10)
+                  AND ($11::uuid IS NULL OR end_user_id = $11)
+                  AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)
+                       OR (user_id = $7 AND team_id = ANY($8)))
+                GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"#,
+            day(w.from),
+            day(w.to),
+            s.platform,
+            &s.orgs,
+            &s.teams,
+            &s.projects,
+            s.own_user,
+            &s.own_teams,
+            group,
+            key,
+            end_user
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(query_error)?;
+        let errors = sqlx::query!(
+            r#"SELECT deployment_id, http_status, sum(errors)::bigint AS "errors!"
+                 FROM request_rollups
+                WHERE day >= $1::text::date AND day < $2::text::date
+                  AND served_group_id = $9 AND errors > 0
+                  AND ($10::uuid IS NULL OR key_id = $10)
+                  AND ($11::uuid IS NULL OR end_user_id = $11)
+                  AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)
+                       OR (user_id = $7 AND team_id = ANY($8)))
+                GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2"#,
+            day(w.from),
+            day(w.to),
+            s.platform,
+            &s.orgs,
+            &s.teams,
+            &s.projects,
+            s.own_user,
+            &s.own_teams,
+            group,
+            key,
+            end_user
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(query_error)?;
+        let slow = match q.slow_ms {
+            None => Vec::new(),
+            Some(ms) => {
+                let threshold = i32::try_from(ms).map_err(|_| {
+                    RequestLogError::Storage("the slow threshold is out of range".to_owned())
+                })?;
+                sqlx::query!(
+                    r#"SELECT deployment_id, sum(sample_weight)::bigint AS "requests!",
+                              COALESCE(sum(sample_weight) FILTER (WHERE duration_ms >= $12), 0)::bigint AS "slow!"
+                         FROM request_logs
+                        WHERE started_at >= ($1::text || ' 00:00:00+00')::timestamptz
+                          AND started_at < ($2::text || ' 00:00:00+00')::timestamptz
+                          AND served_group_id = $9 AND cache_hit IS NOT TRUE
+                          AND ($10::uuid IS NULL OR key_id = $10)
+                          AND ($11::uuid IS NULL OR end_user_id = $11)
+                          AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)
+                               OR (user_id = $7 AND team_id = ANY($8)))
+                        GROUP BY deployment_id ORDER BY 3 DESC, 1"#,
+                    day(w.from),
+                    day(w.to),
+                    s.platform,
+                    &s.orgs,
+                    &s.teams,
+                    &s.projects,
+                    s.own_user,
+                    &s.own_teams,
+                    group,
+                    key,
+                    end_user,
+                    threshold
+                )
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(query_error)?
+                .into_iter()
+                .map(|r| SlowCount {
+                    deployment_id: r.deployment_id.map(from_uuid),
+                    requests: r.requests,
+                    slow: r.slow,
+                })
+                .collect()
+            }
+        };
+        Ok(DeploymentReport {
+            daily: daily
+                .into_iter()
+                .map(|r| DeploymentDay {
+                    day: r.day,
+                    deployment_id: r.deployment_id.map(from_uuid),
+                    provider: r.provider,
+                    requests: r.requests,
+                    errors: r.errors,
+                    duration_ms_sum: r.duration,
+                    ttft_ms_sum: r.ttft,
+                    ttft_count: r.ttft_count,
+                    output_tokens: r.output,
+                })
+                .collect(),
+            errors_by_status: errors
+                .into_iter()
+                .map(|r| DeploymentErrors {
+                    deployment_id: r.deployment_id.map(from_uuid),
+                    http_status: r.http_status,
+                    errors: r.errors,
+                })
+                .collect(),
+            slow,
+        })
+    }
+}
+
+fn empty_ranking<T>() -> Ranked<T> {
+    Ranked {
+        items: Vec::new(),
+        total: 0,
+    }
+}
+
+/// A case-insensitive "contains" pattern for `ILIKE … ESCAPE '\'`: the text's own wildcards match
+/// themselves.
+fn like_contains(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len() + 2);
+    pattern.push('%');
+    for ch in text.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
 }

@@ -432,6 +432,142 @@ pub struct DailyCacheTokens {
     pub cache_write_tokens: i64,
 }
 
+/// One page of a ranked report: `offset` rows skipped, at most `limit` rows taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Paging {
+    pub limit: u32,
+    pub offset: u32,
+}
+
+/// A ranked page and how many rows the whole ranking holds.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Ranked<T> {
+    pub items: Vec<T>,
+    pub total: i64,
+}
+
+/// The owner a key breakdown narrows to, inside the caller's visible scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyOwner {
+    Any,
+    Org(ulid::Ulid),
+    Team(ulid::Ulid),
+    User(ulid::Ulid),
+}
+
+/// What `/analytics/keys` ranks: the keys of an owner, optionally only their spend on one model
+/// group, optionally only keys whose name or prefix matches `search`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyBreakdown {
+    pub owner: KeyOwner,
+    pub model_group: Option<ulid::Ulid>,
+    pub search: Option<String>,
+    pub page: Paging,
+}
+
+/// One key's use over a window, from the ledger's `key` rollups.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct KeySpend {
+    pub key_id: ulid::Ulid,
+    pub name: Option<String>,
+    pub key_prefix: Option<String>,
+    pub team_id: ulid::Ulid,
+    pub owner_user_id: Option<ulid::Ulid>,
+    pub requests: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub spend: Decimal,
+}
+
+/// The owner a user breakdown narrows to, inside the caller's visible scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserOwner {
+    Any,
+    Org(ulid::Ulid),
+    Team(ulid::Ulid),
+}
+
+/// One user's use over a window: the sum of the ledger's `membership` rollups of the memberships
+/// the caller may see.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct UserSpend {
+    pub user_id: ulid::Ulid,
+    pub requests: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub spend: Decimal,
+}
+
+/// Which requester column `/analytics/requesters` lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequesterKind {
+    User,
+    EndUser,
+}
+
+/// A user or end user that made requests in the window. `label` is the user's email or the end
+/// user's external id; `search` matches it, case-insensitively, anywhere in it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Requester {
+    pub id: ulid::Ulid,
+    pub label: Option<String>,
+    pub requests: i64,
+}
+
+/// What `/analytics/deployments` reads: the deployments of one model group, optionally only the
+/// requests of one key or one end user, and the slow-request count above `slow_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeploymentQuery {
+    pub model_group: ulid::Ulid,
+    pub key: Option<ulid::Ulid>,
+    pub end_user: Option<ulid::Ulid>,
+    pub slow_ms: Option<u32>,
+}
+
+/// One day of one deployment of the group, from `request_rollups`: the latency sums let a reader
+/// derive the mean latency, the latency per output token and the mean time to first token.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeploymentDay {
+    pub day: String,
+    pub deployment_id: Option<ulid::Ulid>,
+    pub provider: Option<String>,
+    pub requests: i64,
+    pub errors: i64,
+    pub duration_ms_sum: i64,
+    pub ttft_ms_sum: i64,
+    pub ttft_count: i64,
+    pub output_tokens: i64,
+}
+
+/// The failed requests of one deployment with one HTTP status.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeploymentErrors {
+    pub deployment_id: Option<ulid::Ulid>,
+    pub http_status: Option<i16>,
+    pub errors: i64,
+}
+
+/// The requests of one deployment, and how many of them took `slow_ms` or longer. Detail rows are
+/// sampled on success, so both counts are weighted by `sample_weight`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SlowCount {
+    pub deployment_id: Option<ulid::Ulid>,
+    pub requests: i64,
+    pub slow: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeploymentReport {
+    pub daily: Vec<DeploymentDay>,
+    pub errors_by_status: Vec<DeploymentErrors>,
+    /// Empty unless the query asked for `slow_ms`.
+    pub slow: Vec<SlowCount>,
+}
+
 pub trait AnalyticsQuery: Send + Sync {
     fn requests(
         &self,
@@ -499,6 +635,41 @@ pub trait AnalyticsQuery: Send + Sync {
         scope: &VisibleScope,
         w: DayWindow,
     ) -> impl Future<Output = Result<Vec<DailyCacheTokens>, RequestLogError>> + Send;
+
+    /// The visible keys ranked by their spend in the window, highest first.
+    fn key_spend(
+        &self,
+        scope: &VisibleScope,
+        w: DayWindow,
+        q: &KeyBreakdown,
+    ) -> impl Future<Output = Result<Ranked<KeySpend>, RequestLogError>> + Send;
+
+    /// The users of the visible memberships ranked by their spend in the window, highest first.
+    fn user_spend(
+        &self,
+        scope: &VisibleScope,
+        w: DayWindow,
+        owner: UserOwner,
+        page: Paging,
+    ) -> impl Future<Output = Result<Ranked<UserSpend>, RequestLogError>> + Send;
+
+    /// The users or end users of the visible request rollups, most requests first.
+    fn requesters(
+        &self,
+        scope: &VisibleScope,
+        w: DayWindow,
+        kind: RequesterKind,
+        search: Option<&str>,
+        page: Paging,
+    ) -> impl Future<Output = Result<Ranked<Requester>, RequestLogError>> + Send;
+
+    /// Per day and deployment of one model group, the visible request counts and latency sums.
+    fn deployments(
+        &self,
+        scope: &VisibleScope,
+        w: DayWindow,
+        q: DeploymentQuery,
+    ) -> impl Future<Output = Result<DeploymentReport, RequestLogError>> + Send;
 }
 
 /// An erasure request that still has work to do.
