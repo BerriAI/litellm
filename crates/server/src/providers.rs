@@ -42,6 +42,7 @@ use litellm_infra_providers_media::riva::RivaDeps;
 use litellm_infra_providers_media::soniox_realtime;
 use litellm_infra_providers_native::cohere::CohereDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
+use litellm_infra_providers_native::ragflow;
 use litellm_infra_providers_native::rest::RestDeps;
 use litellm_infra_providers_openai::{AZURE_ID, BuildError, OpenAiDeps, azure};
 use litellm_infra_providers_vector::{OPENSEARCH_ID, VectorDeps};
@@ -225,7 +226,7 @@ pub(crate) fn build(
     let google = google_deps(deps, &ollama);
     let bedrock = bedrock_deps(deps, &ollama);
     let ports = [
-        litellm_infra_providers_native::all(ollama, cohere_deps(deps), rest_deps),
+        litellm_infra_providers_native::all(ollama, cohere_deps(deps), rest_deps.clone()),
         litellm_infra_providers_media::all(media),
         litellm_infra_providers_agents::all(agents),
         litellm_infra_providers_vector::all(vector_deps(deps)),
@@ -238,7 +239,10 @@ pub(crate) fn build(
         ),
         litellm_infra_providers_aws::all(bedrock, Arc::clone(&hosted_betas))?,
         litellm_infra_providers_azure_ai::all(deps, hosted_betas)?,
-        soniox_realtime::joined(litellm_infra_providers_compat::all(deps, specs)?, &sockets),
+        ragflow::joined(
+            soniox_realtime::joined(litellm_infra_providers_compat::all(deps, specs)?, &sockets),
+            &rest_deps,
+        ),
         litellm_infra_providers_compat::appended(deps, &appended.loaded())?,
     ]
     .concat();
