@@ -64,6 +64,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     tool_call_dict_from_output_item,
 )
 from litellm.litellm_core_utils.core_helpers import as_object_list, has_attributes
+from litellm.litellm_core_utils.served_output_texts import keeps_original_output
 from litellm.litellm_core_utils.tool_fields import qualified_member_name
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
@@ -741,6 +742,17 @@ def _stream_part_texts(events: Sequence[object]) -> Mapping[_StreamPartKey, str]
 
 def _events_of_types(events: Sequence[object], event_types: frozenset[str]) -> tuple[object, ...]:
     return tuple(event for event in events if stream_item_field(event, "type") in event_types)
+
+
+def _streamed_message_texts(events: Sequence[object]) -> Mapping[_MessageContentPosition, str]:
+    part_texts: Final = _stream_part_texts(_events_of_types(events, _OUTPUT_TEXT_EVENT_TYPES))
+    return MappingProxyType(
+        {
+            _MessageContentPosition(key.output_index, key.content_index): text
+            for key, text in part_texts.items()
+            if isinstance(key.output_index, int) and isinstance(key.content_index, int)
+        }
+    )
 
 
 def _indexed_text_parts(texts_by_index: Mapping[object, str], part_type: str) -> tuple[Mapping[str, str], ...]:
@@ -2242,10 +2254,18 @@ class OpenAIResponsesHandler(BaseTranslation):
             setattr(event, field, value)
 
     @staticmethod
+    def _drop_stream_event_logprobs(event: object) -> None:
+        if stream_item_field(event, "logprobs"):
+            OpenAIResponsesHandler._write_event_field(event, "logprobs", [])
+
+    @staticmethod
     def _write_content_part_text(part: object, text: str) -> None:
         field: Final = _content_part_text_field(part)
+        hides_original: Final = not keeps_original_output(stream_item_field(part, field), text)
         if _has_writable_field(part, field):
             OpenAIResponsesHandler._write_event_field(part, field, text)
+        if hides_original and stream_item_field(part, "logprobs"):
+            OpenAIResponsesHandler._write_event_field(part, "logprobs", None)
 
     @staticmethod
     def _write_compaction_summary(item: object, summary: str) -> None:
@@ -2331,6 +2351,13 @@ class OpenAIResponsesHandler(BaseTranslation):
         rule."""
         delta_replacements: Final = _delta_replacements(rewrites_by_position)
         reasoning_rewrites: Final = _reasoning_stream_rewrites(rewrites_by_position)
+        original_texts: Final = _streamed_message_texts(stream_events)
+        hidden_positions: Final = frozenset(
+            position
+            for position, rewritten in rewrites_by_position.items()
+            if isinstance(position, _MessageContentPosition)
+            and not keeps_original_output(original_texts.get(position), rewritten)
+        )
         for event in stream_events:
             if not has_attributes(event, _StreamEventFields, "get"):
                 continue
@@ -2347,6 +2374,8 @@ class OpenAIResponsesHandler(BaseTranslation):
             if not isinstance(output_index, int) or not isinstance(content_index, int):
                 continue
             position = _MessageContentPosition(output_index, content_index)
+            if position in hidden_positions and event_type in _OUTPUT_TEXT_EVENT_TYPES:
+                self._drop_stream_event_logprobs(event)
             if event_type in _TEXT_DELTA_EVENT_TYPES and position in delta_replacements:
                 self._write_event_field(event, "delta", next(delta_replacements[position]))
             elif event_type == "response.output_text.done" and position in rewrites_by_position:

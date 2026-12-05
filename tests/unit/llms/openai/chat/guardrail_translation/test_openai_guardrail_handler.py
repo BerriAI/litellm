@@ -7,6 +7,7 @@ with guardrail transformations, including tool calls.
 
 import json
 from collections.abc import Iterable, Mapping
+from itertools import chain
 from typing import Any, Final, Literal, Optional
 
 import pytest
@@ -24,6 +25,7 @@ from litellm.types.llms.openai import ChatCompletionToolCallChunk
 from litellm.types.responses.main import build_web_search_call
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
+    ChoiceLogprobs,
     Choices,
     Delta,
     Function,
@@ -2989,3 +2991,96 @@ class TestRefusalText:
         )
 
         assert chunk.choices[0].delta.refusal == "write to <EMAIL>"
+
+
+class _DisclaimerAppendingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[LiteLLMLoggingObj] = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "texts": [f"{text} [checked]" for text in inputs.get("texts", [])]}
+
+
+class TestStreamedLogprobsAfterRewrite:
+    @staticmethod
+    def _chunk(index: int, token: str, finish_reason: Optional[str] = None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-123",
+            created=1234567890,
+            model="gpt-4.1-mini",
+            object="chat.completion.chunk",
+            choices=[
+                StreamingChoices(
+                    index=index,
+                    delta=Delta(content=token),
+                    finish_reason=finish_reason,
+                    logprobs={"content": [{"token": token, "logprob": -0.1, "bytes": None, "top_logprobs": []}]},
+                )
+            ],
+        )
+
+    @staticmethod
+    def _choices(chunks: Iterable[ModelResponseStream], index: int) -> tuple[StreamingChoices, ...]:
+        streamed: Final = tuple(chain.from_iterable(chunk.choices for chunk in chunks))
+        return tuple(choice for choice in streamed if choice.index == index)
+
+    @classmethod
+    def _logprob_text(cls, chunks: Iterable[ModelResponseStream], index: int) -> str:
+        logprobs: Final = tuple(
+            choice.logprobs for choice in cls._choices(chunks, index) if isinstance(choice.logprobs, ChoiceLogprobs)
+        )
+        return "".join(entry.token for entry in chain.from_iterable(entries.content or () for entries in logprobs))
+
+    @classmethod
+    def _content_text(cls, chunks: Iterable[ModelResponseStream], index: int) -> str:
+        return "".join(choice.delta.content or "" for choice in cls._choices(chunks, index))
+
+    @pytest.mark.asyncio
+    async def test_a_masked_choice_loses_its_logprobs_while_an_untouched_choice_keeps_them(self):
+        chunks: Final = [
+            self._chunk(0, "Nothing "),
+            self._chunk(1, "Mail "),
+            self._chunk(0, "here", "stop"),
+            self._chunk(1, "alice@example.com", "stop"),
+        ]
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert self._content_text(chunks, 1) == "Mail <EMAIL>"
+        assert "alice@example.com" not in "".join(chunk.model_dump_json() for chunk in chunks)
+        assert self._logprob_text(chunks, 0) == self._content_text(chunks, 0) == "Nothing here"
+
+    @pytest.mark.asyncio
+    async def test_a_mid_stream_mask_drops_the_logprobs_of_the_chunk_it_rewrote(self):
+        chunk: Final = self._chunk(0, "Mail alice@example.com")
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=[chunk],
+            guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+        )
+
+        assert chunk.choices[0].delta.content == "Mail <EMAIL>"
+        assert chunk.choices[0].logprobs is None
+
+    @pytest.mark.asyncio
+    async def test_appended_text_keeps_the_logprobs_of_the_original_answer(self):
+        chunks: Final = [self._chunk(0, "Hello "), self._chunk(0, "there", "stop")]
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_DisclaimerAppendingGuardrail(guardrail_name="disclaimer"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert self._content_text(chunks, 0) == "Hello there [checked]"
+        assert self._logprob_text(chunks, 0) == "Hello there"

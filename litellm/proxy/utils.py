@@ -224,6 +224,7 @@ from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
     TokenDataCheckedFields,
+    drop_logprobs,
     drop_token_ids,
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
     without_hidden_token_data,
@@ -806,6 +807,28 @@ def _pipeline_step_streams_live(step: "PipelineStep") -> bool:
 def _drop_stream_chunk_token_ids(chunk: object) -> None:
     for choice in stream_item_items(chunk, "choices"):
         drop_token_ids(choice)
+
+
+def _drop_stream_chunk_token_data(chunk: object) -> None:
+    for choice in stream_item_items(chunk, "choices"):
+        drop_token_ids(choice)
+        drop_logprobs(choice)
+
+
+def _stream_hook_kind(callback: CustomLogger, kind: str, stream_needs_translation: bool) -> str:
+    routes_through_translation: Final = (
+        kind == "override"
+        and stream_needs_translation
+        and isinstance(callback, CustomGuardrail)
+        and callback.uses_apply_guardrail_interface()
+        and getattr(callback, "use_native_lifecycle_hooks", False) is not True
+        and not callback.mask_response_content
+    )
+    return "apply_guardrail" if routes_through_translation else kind
+
+
+def _native_guardrail_hook_runs(layers: tuple[tuple[CustomLogger, str, str], ...]) -> bool:
+    return any(isinstance(callback, CustomGuardrail) and hook_kind == "override" for callback, _, hook_kind in layers)
 
 
 def _drop_built_stream_token_ids(request_data: Mapping[str, object]) -> None:
@@ -5722,24 +5745,19 @@ class ProxyLogging:
         )
         if drops_token_ids:
             _drop_built_stream_token_ids(request_data)
+        layers: Final = tuple(
+            (callback, kind, _stream_hook_kind(callback, kind, stream_needs_translation))
+            for callback, kind in running_overrides
+        )
+        drop_served_token_data: Final = (
+            _drop_stream_chunk_token_data if _native_guardrail_hook_runs(layers) else _drop_stream_chunk_token_ids
+        )
         upstream: Final = cast(AsyncIterable[object], response)  # cast-ok: the hook's response parameter is untyped
         read_tap: Final = _ReadBytesTap(upstream) if _is_messages_route(user_api_key_dict) else None
         source: Final = upstream if read_tap is None else read_tap
         current_response = _without_token_id_only_chunks(source) if drops_token_ids else source
         guarded_layers: Final[list[AsyncGenerator[object, None]]] = []  # mutable-ok: closed on disconnect
-        for resolved_callback, kind in running_overrides:
-            effective_kind = (
-                "apply_guardrail"
-                if (
-                    kind == "override"
-                    and stream_needs_translation
-                    and isinstance(resolved_callback, CustomGuardrail)
-                    and resolved_callback.uses_apply_guardrail_interface()
-                    and getattr(resolved_callback, "use_native_lifecycle_hooks", False) is not True
-                    and not resolved_callback.mask_response_content
-                )
-                else kind
-            )
+        for resolved_callback, kind, effective_kind in layers:
             hook: _StreamIteratorHook[object] = (
                 partial(
                     resolved_callback.async_post_call_streaming_iterator_hook,
@@ -5787,7 +5805,7 @@ class ProxyLogging:
             async for chunk in current_response:
                 served_chunks.append(chunk)
                 if drops_token_ids:
-                    _drop_stream_chunk_token_ids(served_chunks[-1])
+                    drop_served_token_data(served_chunks[-1])
                 yield chunk
         except (GeneratorExit, asyncio.CancelledError):
             await ProxyLogging._close_guarded_layers(guarded_layers)
