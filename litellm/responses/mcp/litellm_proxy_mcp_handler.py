@@ -1,3 +1,4 @@
+import json
 import traceback
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -53,6 +54,8 @@ from litellm.types.llms.openai import ToolParam as ResponsesToolParam
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.utils import (
     CallTypes,
+    ChatCompletionMessageCustomToolCall,
+    ChatCompletionMessageToolCall,
     Choices,
     ModelResponse,
     StandardLoggingMCPToolCall,
@@ -807,12 +810,33 @@ class LiteLLM_Proxy_MCP_Handler:
         return next((choice for choice in choices if choice.message.tool_calls), next(iter(choices), None))
 
     @staticmethod
+    def _arguments_stop_partway(
+        tool_call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall, finish_reason: str | None
+    ) -> bool:
+        if not isinstance(tool_call, ChatCompletionMessageToolCall):
+            return False
+        arguments: Final = tool_call.function.arguments
+        if arguments == "" and finish_reason not in ("length", "content_filter"):
+            return False
+        try:
+            json.loads(arguments)
+        except json.JSONDecodeError:
+            return True
+        return False
+
+    @staticmethod
     def extract_tool_calls_from_chat_response(response: ModelResponse) -> list[object]:
-        """Extract the tool calls of the first choice that made any, since the follow-up turn continues it alone."""
+        """Extract the tool calls of the first choice that made any, since the follow-up turn continues it alone,
+        and none from a choice where a call's arguments stop partway, whatever finish reason it reports."""
         continued_choice: Final = LiteLLM_Proxy_MCP_Handler._continued_choice(response)
         if continued_choice is None:
             return []
-        return [tool_call.model_dump() for tool_call in continued_choice.message.tool_calls or ()]
+        tool_calls: Final = continued_choice.message.tool_calls or ()
+        cut_off: Final = any(
+            LiteLLM_Proxy_MCP_Handler._arguments_stop_partway(tool_call, continued_choice.finish_reason)
+            for tool_call in tool_calls
+        )
+        return [] if cut_off else [tool_call.model_dump() for tool_call in tool_calls]
 
     _extract_tool_calls_from_chat_response = extract_tool_calls_from_chat_response
 

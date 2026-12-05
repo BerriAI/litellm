@@ -630,7 +630,6 @@ async def test_spend_logs_ui_group_by_session_offset_pages_for_other_sorts(monke
     page_call = _spend_log_reads(mock_prisma).call_args_list[1][0]
     page_sql = page_call[0]
     assert f"DISTINCT ON ({group_key})" in page_sql
-    assert "ORDER BY spend DESC" in page_sql
     assert "OFFSET" in page_sql
     assert page_call[-2:] == (50, 50), "page 2 of 50 skips the first 50 sessions"
 

@@ -9,53 +9,53 @@ use rstest::rstest;
 use tokio::time::timeout;
 
 #[derive(Debug)]
-enum Ask {
+enum HostCall {
     Name(Reply<&'static str>),
     Count(Reply<u32>),
 }
 
-type Test<C> = Coroutine<Ask, C>;
+type Test<C> = Coroutine<HostCall, C>;
 
-fn yielded<C>(state: Result<CoroutineState<Ask, C>, ResumeError>) -> Ask {
+fn yielded<C>(state: Result<CoroutineState<HostCall, C>, ResumeError>) -> HostCall {
     match state {
-        Ok(CoroutineState::Yielded(ask)) => ask,
+        Ok(CoroutineState::Yielded(call)) => call,
         Ok(CoroutineState::Complete(_)) => panic!("expected a yield, the body returned"),
         Err(error) => panic!("expected a yield, resume failed: {error}"),
     }
 }
 
-fn complete<C>(state: Result<CoroutineState<Ask, C>, ResumeError>) -> C {
+fn complete<C>(state: Result<CoroutineState<HostCall, C>, ResumeError>) -> C {
     match state {
         Ok(CoroutineState::Complete(output)) => output,
-        Ok(CoroutineState::Yielded(ask)) => panic!("expected completion, got {ask:?}"),
+        Ok(CoroutineState::Yielded(call)) => panic!("expected completion, got {call:?}"),
         Err(error) => panic!("expected completion, resume failed: {error}"),
     }
 }
 
-fn name(ask: Ask) -> Reply<&'static str> {
-    match ask {
-        Ask::Name(reply) => reply,
-        other => panic!("expected a name ask, got {other:?}"),
+fn name(call: HostCall) -> Reply<&'static str> {
+    match call {
+        HostCall::Name(reply) => reply,
+        other => panic!("expected a name call, got {other:?}"),
     }
 }
 
-fn count(ask: Ask) -> Reply<u32> {
-    match ask {
-        Ask::Count(reply) => reply,
-        other => panic!("expected a count ask, got {other:?}"),
+fn count(call: HostCall) -> Reply<u32> {
+    match call {
+        HostCall::Count(reply) => reply,
+        other => panic!("expected a count call, got {other:?}"),
     }
 }
 
-/// A body parked at one name ask, with nothing else going on.
+/// A body parked at one name call, with nothing else going on.
 fn suspended_once() -> Test<Result<&'static str, Abandoned>> {
-    Coroutine::new(|co| async move { co.yield_(Ask::Name).await })
+    Coroutine::new(|co| async move { co.yield_(HostCall::Name).await })
 }
 
 #[tokio::test]
 async fn each_typed_answer_resumes_the_yield_that_asked_for_it() {
     let mut coroutine: Test<String> = Coroutine::new(|co| async move {
-        let first = co.yield_(Ask::Name).await.unwrap();
-        let second = co.yield_(Ask::Count).await.unwrap();
+        let first = co.yield_(HostCall::Name).await.unwrap();
+        let second = co.yield_(HostCall::Count).await.unwrap();
         format!("{first}+{second}")
     });
 
@@ -70,8 +70,8 @@ async fn each_typed_answer_resumes_the_yield_that_asked_for_it() {
 #[test]
 fn a_yield_made_while_resuming_is_returned_by_that_same_poll() {
     let mut coroutine: Test<u32> = Coroutine::new(|co| async move {
-        let first = co.yield_(Ask::Count).await.unwrap();
-        let second = co.yield_(Ask::Count).await.unwrap();
+        let first = co.yield_(HostCall::Count).await.unwrap();
+        let second = co.yield_(HostCall::Count).await.unwrap();
         first + second
     });
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
@@ -91,7 +91,7 @@ fn a_yield_made_while_resuming_is_returned_by_that_same_poll() {
 async fn the_body_awaits_real_futures_between_yields() {
     let mut coroutine: Test<u32> = Coroutine::new(|co| async move {
         tokio::time::sleep(Duration::from_millis(5)).await;
-        co.yield_(Ask::Count).await.unwrap()
+        co.yield_(HostCall::Count).await.unwrap()
     });
 
     count(yielded(coroutine.resume().await)).send(7);
@@ -102,7 +102,7 @@ async fn the_body_awaits_real_futures_between_yields() {
 #[tokio::test]
 async fn concurrent_yields_come_out_in_order_and_are_answered_separately() {
     let mut coroutine: Test<(&str, u32)> = Coroutine::new(|co| async move {
-        let (first, second) = tokio::join!(co.yield_(Ask::Name), co.yield_(Ask::Count));
+        let (first, second) = tokio::join!(co.yield_(HostCall::Name), co.yield_(HostCall::Count));
         (first.unwrap(), second.unwrap())
     });
 
@@ -119,7 +119,7 @@ async fn resuming_before_the_reply_is_settled_is_refused_and_keeps_the_yield_wai
 
     assert_eq!(
         coroutine.resume().await.unwrap_err(),
-        ResumeError::Unanswered
+        ResumeError::NoResponse
     );
 
     reply.send("real");
@@ -139,10 +139,10 @@ async fn an_answer_the_yield_no_longer_awaits_is_discarded() {
     let mut coroutine: Test<&str> = Coroutine::new(|co| async move {
         tokio::select! {
             biased;
-            _ = co.yield_(Ask::Name) => unreachable!("the answer comes after the body moved on"),
+            _ = co.yield_(HostCall::Name) => unreachable!("the answer comes after the body moved on"),
             () = std::future::ready(()) => {}
         }
-        co.yield_(Ask::Name).await.unwrap()
+        co.yield_(HostCall::Name).await.unwrap()
     });
     let stale = name(yielded(coroutine.resume().await));
     stale.send("stale");
@@ -173,7 +173,7 @@ async fn a_finished_coroutine_refuses_to_resume(#[case] cancel: bool) {
 async fn a_dropped_resume_leaves_the_coroutine_resumable() {
     let mut coroutine: Test<u32> = Coroutine::new(|co| async move {
         tokio::time::sleep(Duration::from_millis(20)).await;
-        co.yield_(Ask::Count).await.unwrap()
+        co.yield_(HostCall::Count).await.unwrap()
     });
     assert!(
         timeout(Duration::from_millis(1), coroutine.resume())
@@ -200,7 +200,7 @@ async fn cancel_drops_the_body() {
     let guard = Dropped(Arc::clone(&dropped));
     let mut coroutine: Test<()> = Coroutine::new(|co| async move {
         let _guard = guard;
-        co.yield_(Ask::Count).await.unwrap();
+        co.yield_(HostCall::Count).await.unwrap();
     });
     let _reply = yielded(coroutine.resume().await);
 
@@ -214,17 +214,17 @@ async fn cancel_drops_the_body() {
 #[case::dropped(false)]
 #[tokio::test]
 async fn a_co_that_escaped_the_body_is_abandoned_once_the_coroutine_ends(#[case] cancel: bool) {
-    let escaped: Arc<Mutex<Option<Co<Ask>>>> = Arc::default();
+    let escaped: Arc<Mutex<Option<Co<HostCall>>>> = Arc::default();
     let slot = Arc::clone(&escaped);
     let mut coroutine: Test<()> = Coroutine::new(move |co| {
         *slot.lock().unwrap() = Some(co.clone());
         async move {
-            co.yield_(Ask::Count).await.unwrap();
+            co.yield_(HostCall::Count).await.unwrap();
         }
     });
     let _reply = yielded(coroutine.resume().await);
     let co = escaped.lock().unwrap().take().unwrap();
-    let waiting = tokio::spawn(async move { co.yield_(Ask::Name).await });
+    let waiting = tokio::spawn(async move { co.yield_(HostCall::Name).await });
     tokio::task::yield_now().await;
 
     if cancel {
@@ -245,12 +245,12 @@ async fn a_co_that_escaped_the_body_is_abandoned_once_the_coroutine_ends(#[case]
 #[case::dropped(false)]
 #[tokio::test]
 async fn a_detached_reply_settles_its_answer(#[case] send: bool) {
-    let (reply, answer) = reply::<u32>();
+    let (reply, pending) = reply::<u32>();
     if send {
         reply.send(5);
     } else {
         drop(reply);
     }
 
-    assert_eq!(answer.await, if send { Ok(5) } else { Err(Abandoned) });
+    assert_eq!(pending.await, if send { Ok(5) } else { Err(Abandoned) });
 }

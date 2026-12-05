@@ -1,9 +1,9 @@
 //! The proxy's spend log callback (`_ProxyDBLogger`) over the engine in
-//! `litellm-callbacks-spend-logger`, writing each served call's row to the gateway's database,
+//! `litellm-callbacks-spend-log`, writing each served call's row to the gateway's database,
 //! with `RustSpendLogHost` answering its host calls.
 //!
 //! The Python proxy's spend log monitor decides when the writer flushes, so the gateway runs its
-//! own: a pass every `PROXY_BATCH_WRITE_AT` seconds and its jitter, or at once when a row asks for
+//! own: a pass every batch write interval and its jitter, or at once when a row asks for
 //! it, and a last drain at shutdown. A pass that fails keeps its rows at the head of the queue for
 //! the next one. Python parks a failed pass in its Redis transaction buffer, which only a config
 //! `admit` leaves to Python turns on.
@@ -15,10 +15,10 @@ use std::{
 
 use litellm_callbacks::ErasedCallback;
 use litellm_callbacks_budgets::{Budgets, SpendReader};
-use litellm_callbacks_spend_logger::{SpendLogCallback, SpendLogParts};
+use litellm_callbacks_spend_log::{SpendLogCallback, SpendLogParts};
 use litellm_config::Environment;
 use litellm_redaction::TokenRedactor;
-use litellm_redis_store::{Remote, spend_counters::SpendCounters};
+use litellm_redis_store::{Remote, auth_cache::AuthCache, spend_counters::SpendCounters};
 use litellm_repositories::{Database, SpendLogRepository};
 use litellm_spend_log_writer::{
     LedgerStore, PgLedgerStore, SpendLogFlusher, SpendLogWriter, WriterSettings,
@@ -30,12 +30,13 @@ use super::{Registered, budget_check::BudgetCheck, parallel_request_limiter::RED
 use crate::{
     RedisClients,
     host::{FreeModels, Rows, RustSpendLogHost},
+    periodic,
 };
 
-/// `PROXY_BATCH_WRITE_AT` when unset.
-const BATCH_WRITE_AT: Duration = Duration::from_secs(10);
 /// `_BATCH_WRITE_JITTER_MAX_SECONDS`.
 const JITTER_MAX_SECONDS: u64 = 5;
+/// `SPEND_LOG_QUEUE_MAX_BACKOFF_SECONDS`.
+const QUEUE_MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// `MAX_LOGS_PER_INTERVAL`.
 const PASS_ROWS: usize = 10_000;
 /// How long shutdown waits for the queue to drain before it gives the rest up.
@@ -87,21 +88,32 @@ pub struct SpendLog {
 
 impl SpendLog {
     /// The callback over `database`, charging spend counters in `redis`'s coordination client
-    /// when there is one, and the writer it queues to, whose flush loop runs from here on.
-    pub fn start(database: &Database, redis: &RedisClients, environment: &Environment) -> Self {
+    /// when there is one, and the writer it queues to, whose flush loop runs every
+    /// `batch_write_at` and its jitter from here on. A cold counter with no row starts from the
+    /// spend `auth_cache` holds.
+    pub fn start(
+        database: &Database,
+        redis: &RedisClients,
+        environment: &Environment,
+        batch_write_at: Duration,
+        auth_cache: Arc<AuthCache>,
+    ) -> Self {
         let settings = settings(environment);
         let store = PgLedgerStore::new(
             SpendLogRepository::new(database.clone()),
             settings.transaction_timeout,
         );
-        let interval = environment
-            .proxy_batch_write_at
-            .map_or(BATCH_WRITE_AT, Duration::from_secs);
-        let logs = SpendLogs::flushed(store, settings, interval);
+        let logs = SpendLogs::flushed(store, settings, batch_write_at);
         let counters = SpendCounters::new(redis.coordination.clone().map(|client| Remote {
             client,
             default_ttl: REDIS_DEFAULT_TTL,
         }));
+        counters.set_committed_ttl(
+            QUEUE_MAX_BACKOFF
+                .saturating_add(batch_write_at)
+                .saturating_add(Duration::from_secs(JITTER_MAX_SECONDS))
+                .saturating_mul(2),
+        );
         let budgets = Arc::new(Budgets::new(Arc::new(counters)));
         let rows = Arc::new(Rows::new(database.clone()));
         let callback = SpendLogCallback::new(SpendLogParts {
@@ -112,7 +124,7 @@ impl SpendLog {
         Self {
             logs,
             callback: Arc::new(callback),
-            host: Arc::new(RustSpendLogHost::new(Some(rows.clone()))),
+            host: Arc::new(RustSpendLogHost::new(Some(rows.clone()), Some(auth_cache))),
             budgets,
             rows,
         }
@@ -134,8 +146,8 @@ impl SpendLog {
     }
 
     /// The callback as one config's callback stage runs it.
-    pub(crate) fn registered(&self) -> Registered {
-        Registered::hosted(self.callback.clone(), self.host.clone())
+    pub(crate) fn to_registered(&self) -> Registered {
+        Registered::with_host(self.callback.clone(), self.host.clone())
     }
 
     /// Writes what is still queued, for up to [`DRAIN_DEADLINE`], once the gateway stops serving.
@@ -202,9 +214,9 @@ async fn spend_logs_write_loop<S: LedgerStore + 'static>(logs: Weak<SpendLogs<S>
         else {
             return;
         };
-        let jitter = Duration::from_secs(rand::thread_rng().gen_range(0..=JITTER_MAX_SECONDS));
+        let jitter = rand::thread_rng().gen_range(0..=JITTER_MAX_SECONDS);
         tokio::select! {
-            () = tokio::time::sleep(interval + jitter) => {}
+            () = tokio::time::sleep(periodic::interval(interval, jitter)) => {}
             () = wake.notified() => {}
         }
         let Some(logs) = logs.upgrade() else {
