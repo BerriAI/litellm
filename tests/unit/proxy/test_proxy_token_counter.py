@@ -1890,6 +1890,114 @@ async def test_google_count_tokens_estimates_a_thought_signed_call_id_the_way_co
     assert (signed.total_tokens > unsigned.total_tokens) is signature_counted
 
 
+async def _google_counts_with_and_without_a_thought_signature(model_group: str) -> tuple[int, int]:
+    signed: Final = await count_request_tokens(
+        request=_google_count_tokens_request(model_group, {"contents": _weather_tool_loop(_SIGNED_WEATHER_CALL_ID)})
+    )
+    unsigned: Final = await count_request_tokens(
+        request=_google_count_tokens_request(model_group, {"contents": _weather_tool_loop("call_get_weather")})
+    )
+    return signed.total_tokens, unsigned.total_tokens
+
+
+@pytest.mark.asyncio
+async def test_google_count_tokens_keeps_the_thought_signature_for_a_gemini_provider_serving_a_non_gemini_model_name(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {"model_name": "agent", "litellm_params": {"model": "gemma-3-27b-it", "custom_llm_provider": "gemini"}}
+            ]
+        ),
+    )
+
+    signed, unsigned = await _google_counts_with_and_without_a_thought_signature("agent")
+
+    assert signed > unsigned
+
+
+@pytest.mark.asyncio
+async def test_google_count_tokens_keeps_the_thought_signature_while_the_gemini_deployment_is_cooling_down(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "agent",
+                "litellm_params": {"model": "gemini/gemini-3-pro-preview"},
+                "model_info": {"id": "gemini-agent"},
+            }
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    router.cooldown_cache.add_deployment_to_cooldown(
+        model_id="gemini-agent",
+        original_exception=Exception("rate limited"),
+        exception_status=429,
+        cooldown_time=60,
+    )
+
+    signed, unsigned = await _google_counts_with_and_without_a_thought_signature("agent")
+
+    assert signed > unsigned
+
+
+def _openai_weather_tool_loop(
+    call_id: str, answered_call_id: str, assistant_extras: Mapping[str, object]
+) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "Weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            **assistant_extras,
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": answered_call_id, "content": '{"forecast": "Sun"}'},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_id", "answered_call_id", "assistant_extras"),
+    [
+        pytest.param("call_get_weather", _SIGNED_WEATHER_CALL_ID, {}, id="only_the_tool_result_is_signed"),
+    ],
+)
+async def test_count_tokens_drops_every_thought_signature_completion_drops_for_a_non_gemini_target(
+    monkeypatch: pytest.MonkeyPatch, call_id: str, answered_call_id: str, assistant_extras: Mapping[str, object]
+):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(model_list=[{"model_name": "agent", "litellm_params": {"model": "openai/gpt-5.5"}}]),
+    )
+
+    signed: Final = await count_request_tokens(
+        request=TokenCountRequest(
+            model="agent", messages=_openai_weather_tool_loop(call_id, answered_call_id, assistant_extras)
+        )
+    )
+    unsigned: Final = await count_request_tokens(
+        request=TokenCountRequest(
+            model="agent",
+            messages=_openai_weather_tool_loop("call_get_weather", "call_get_weather", assistant_extras),
+        )
+    )
+
+    assert signed.count_source == unsigned.count_source == "local_estimate"
+    assert signed.total_tokens == unsigned.total_tokens
+
+
 @pytest.mark.asyncio
 async def test_framed_deployment_whose_custom_tokenizer_cannot_load_answers_the_provider_error(
     monkeypatch: pytest.MonkeyPatch,
