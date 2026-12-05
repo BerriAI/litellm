@@ -12731,3 +12731,39 @@ async def test_an_image_served_after_a_billed_failure_sums_the_tokens_of_both_at
     logged: Final = logging_obj.model_call_details["standard_logging_object"]
     assert (combined.prompt_tokens, combined.completion_tokens, combined.total_tokens) == (1009, 514, 1523)
     assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (1009, 514, 1523)
+
+
+@pytest.mark.asyncio
+async def test_a_round_logged_after_a_later_round_failed_keeps_its_own_usage_on_the_success_row() -> None:
+    logging_obj: Final = LitellmLogging(
+        model="gpt-5.6",
+        messages=[],
+        stream=False,
+        call_type="aresponses",
+        start_time=time.time(),
+        litellm_call_id="mcp-rounds",
+        function_id="mcp-rounds",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6", user="", optional_params={}, litellm_params={"metadata": {}}, custom_llm_provider="openai"
+    )
+    first_round: Final = ResponsesAPIResponse(
+        id="resp_round_one",
+        created_at=1,
+        model="gpt-5.6",
+        output=[],
+        usage={"input_tokens": 71, "output_tokens": 19, "total_tokens": 90},
+    )
+    now: Final = datetime.datetime.now()
+
+    logging_obj.record_partial_usage_for_failure(
+        litellm.Usage(prompt_tokens=149, completion_tokens=5, total_tokens=154), 0.159
+    )
+    await logging_obj.async_failure_handler(Exception("The model stopped mid-answer"), "", now, now)
+    failed: Final = logging_obj.model_call_details["standard_logging_object"]
+    await logging_obj.async_success_handler(first_round, now, now)
+    succeeded: Final = logging_obj.model_call_details["standard_logging_object"]
+
+    assert (succeeded["status"], succeeded["prompt_tokens"], succeeded["completion_tokens"]) == ("success", 71, 19)
+    assert (failed["status"], failed["prompt_tokens"], failed["completion_tokens"]) == ("failure", 149, 5)
+    assert failed["response_cost"] == pytest.approx(0.159)

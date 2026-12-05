@@ -828,6 +828,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.billed_token_rates: BilledTokenRates | None = None
         self._provider_reported_cost: float | None = None
         self._failed_attempts_owed_on_success: tuple[tuple[Usage, float], ...] = ()
+        self._usage_billed_on_failure: Usage | None = None
         self._image_answers_billed_on_failure: float = 0.0
         self._image_answer_tokens_counted_on_failure: int = 0
         self._last_failure_counted_for_image_answers: object = None
@@ -2521,8 +2522,13 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def record_partial_usage_for_failure(self, usage: Usage, response_cost: float) -> None:
         """Stash what an interrupted stream already consumed so the failure log bills it instead of zero."""
+        self._usage_billed_on_failure = usage
         self.model_call_details["combined_usage_object"] = usage
         self.model_call_details["response_cost"] = response_cost
+
+    @property
+    def usage_billed_on_failure(self) -> Usage | None:
+        return self._usage_billed_on_failure
 
     def owe_failed_attempt_on_success(self, usage: Usage, response_cost: float) -> None:
         """A failed attempt the router falls back from stays owed by the attempt that serves the request."""
@@ -7277,10 +7283,13 @@ def get_standard_logging_object_payload(
         completion_start_time: Final = kwargs.get("completion_start_time", end_time)
         call_type: Final = kwargs.get("call_type")
         cache_hit: Final = kwargs.get("cache_hit", False)
+        stashed_usage: Final = cast(Usage | None, kwargs.get("combined_usage_object"))
         # Extract usage as a plain dict, avoiding Pydantic round-trip
         raw_usage_dict: Final = StandardLoggingPayloadSetup.get_usage_as_dict(
             response_obj=None if is_unbilled_non_inference_call(call_type, metadata, response_obj) else response_obj,
-            combined_usage_object=cast(Usage | None, kwargs.get("combined_usage_object")),
+            combined_usage_object=None
+            if status == "success" and stashed_usage is logging_obj.usage_billed_on_failure
+            else stashed_usage,
         )
         usage_dict: Final = (
             {**raw_usage_dict, "output_image_count": len(init_response_obj.data)}

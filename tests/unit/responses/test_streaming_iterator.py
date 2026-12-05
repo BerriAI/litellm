@@ -2173,16 +2173,11 @@ async def test_mock_responses_streaming_iterator_async_iteration_logs_completion
         fake_update_metadata,
     )
 
-    class _MockTransformConfig:
-        def transform_response_api_response(self, **kwargs):
-            return _make_completed_response("resp_mock").response
-
     logging_obj = _FakeLoggingObj()
 
     iterator = MockResponsesAPIStreamingIterator(
-        response=httpx.Response(200),
+        transformed=_make_completed_response("resp_mock").response,
         model="test-model",
-        responses_api_provider_config=_MockTransformConfig(),
         logging_obj=logging_obj,
         request_data={"model": "test-model", "stream": True},
         call_type=CallTypes.responses.value,
@@ -2220,15 +2215,10 @@ def test_mock_responses_streaming_iterator_sync_iteration_logs_completion(monkey
         fake_update_metadata,
     )
 
-    class _MockTransformConfig:
-        def transform_response_api_response(self, **kwargs):
-            return _make_completed_response("resp_mock_sync").response
-
     logging_obj = _FakeLoggingObj()
     iterator = MockResponsesAPIStreamingIterator(
-        response=httpx.Response(200),
+        transformed=_make_completed_response("resp_mock_sync").response,
         model="test-model",
-        responses_api_provider_config=_MockTransformConfig(),
         logging_obj=logging_obj,
         request_data={"model": "test-model", "stream": True},
         call_type=CallTypes.responses.value,
@@ -2282,11 +2272,13 @@ def _item_record(item: object) -> dict[str, object]:
 def _faked_reasoning_stream(
     response: Mapping[str, object], litellm_metadata: dict[str, object]
 ) -> MockResponsesAPIStreamingIterator:
+    logging_obj: Final = _logging_obj_stub()
     return MockResponsesAPIStreamingIterator(
-        response=httpx.Response(200, json=response),
+        transformed=OpenAIResponsesAPIConfig().transform_response_api_response(
+            model="gpt-5-mini", raw_response=httpx.Response(200, json=response), logging_obj=logging_obj
+        ),
         model="gpt-5-mini",
-        responses_api_provider_config=OpenAIResponsesAPIConfig(),
-        logging_obj=_logging_obj_stub(),
+        logging_obj=logging_obj,
         litellm_metadata=litellm_metadata,
         custom_llm_provider="openai",
     )
