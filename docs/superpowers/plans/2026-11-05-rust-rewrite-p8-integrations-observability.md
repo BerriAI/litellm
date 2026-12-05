@@ -1937,7 +1937,7 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 
 ## 推迟项与研究更正（用户裁定 2026-11-16「按照推荐处理」，依据 research/p8 的 2026-11-15 调研）
 
-**推迟，不实现，不删除（用户要求时可恢复）**：Task 52 的 `pangea`、Task 55 的 `crowdstrike_aidr`、Task 54 的 `alice`、Task 51 的 `agent_365`、Task 52 的 `lakera`、`lasso`、`pillar`，Task 53 的 `zscaler_ai_guard`、`javelin`、`xecguard`、`prompt_security`、`ovalix`，Task 54 的 `onyx`、`vigil_guard`、`singulr`、`straiker`、`airia`，Task 55 的 `noma`、`noma_v2`、`hiddenlayer`，Task 55b 的 `aim`、`cato_networks`，Task 56 的 `rubrik`，Task 57 的 `llm_shield_proxy`，Task 58 的 `decision_model`，Task 59 的 `semantic_guard`（后加，见下表）。对应的清单条目、驱动名与测试名保留在上文，这些驱动在 P8 不实现，也不进入 manifest。
+**推迟，不实现，不删除（用户要求时可恢复）**：Task 52 的 `pangea`、Task 55 的 `crowdstrike_aidr`、Task 54 的 `alice`、Task 51 的 `agent_365`、Task 52 的 `lakera`、`lasso`、`pillar`，Task 53 的 `zscaler_ai_guard`、`javelin`、`xecguard`、`prompt_security`、`ovalix`，Task 54 的 `onyx`、`vigil_guard`、`singulr`、`straiker`、`airia`，Task 55 的 `noma`、`noma_v2`、`hiddenlayer`，Task 55b 的 `aim`、`cato_networks`，Task 56 的 `rubrik`，Task 57 的 `llm_shield_proxy`，Task 58 的 `decision_model`，Task 59 的 `semantic_guard`（后加，见下表）。对应的清单条目、驱动名与测试名保留在上文，这些驱动在 P8 不实现，也不进入 manifest。 **[收尾核对 2026-12-05]**：本段与下表的推迟后来按用户裁定 2026-12-01（厂商仍运营的名字按 Python 参考实现驱动，参考即契约，实机核对记 live 债务）基本全部关闭：表内驱动除 `agent_365`、`lakera`、`noma` 外都已在 `crates/infra-guardrails-core/manifest.toml`；`lakera`、`noma` 退役并指向已实现的 `lakera_v2`、`noma_v2`；`agent_365` 按用户裁定 2026-12-05 第 49 条不适用并记豁免（`not_implemented.toml` 的 blocked 条目保留）。
 
 | 驱动 | 推迟原因 | 来源 | 调研日期 |
 |---|---|---|---|
@@ -1968,6 +1968,8 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 | `lasso` | 厂商文档在访问码登录墙后，没有公开线格式（只有第三方目录列出路径） | https://docs.lasso.security/ | 2026-11-21 |
 | `pillar` | 厂商文档在访问码登录墙后，没有 `/api/v1/protect` 的公开页 | https://docs.pillar.security/ | 2026-11-21 |
 
+**[收尾核对 2026-12-05]**：上表各行的"推迟"已关闭，现状见本节首段的收尾核对。
+
 **实现这些驱动时必须遵守的研究更正**（出处同 `scratchpad/research/p8/*.SOURCE.toml`，2026-11-15）：
 - `enkryptai`：参考实现用的 `POST /guardrails/policy/detect` 已被厂商归档并标 deprecated，以 Detect with Guardrail 端点（`X-Enkrypt-Mode: input|output`）为准，实现前读取该端点文档再写夹具。
 - `cisco_ai_defense`：厂商的请求与响应没有 `action` 字段，参考实现读 `action` 并做 sanitise 改写，二者都不在厂商 schema 内；判定只用 `is_safe`、`classifications`、`severity`、`rules`。
@@ -1981,8 +1983,8 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 | 项 | 状态 | 依赖 | 影响 |
 |---|---|---|---|
 | `decision_model` 驱动 | done（E-T58-2） | 已落地：`ModelCaller::decide` 与 `RequestCaller` 经 `DecisionsEndpoint` 的子操作 | 已知限制见 E-T58-2 |
-| retrieve 工具注入（headroom `ccr` 与 `/v1/retrieve`、compresr `compresr_retrieve`） | **已落地 2026-12-04**（见设计 §8.20 末尾回写与本计划账本 2026-12-04 一节，待编译与测试） | `GuardrailEdits` 的受限 tool-append、manifest 的 `adds_tools` 声明、冻结前改写阶段与 `rebound` | Task 57 的压缩有损且不可取回，作为已知限制记录 |
+| retrieve 工具注入（headroom `ccr` 与 `/v1/retrieve`、compresr `compresr_retrieve`） | **已落地 2026-12-04**（见设计 §8.20 末尾回写与本计划账本 2026-12-04 一节，已编译并在 merge-all 全量运行中通过，2026-12-05 收尾核对） | `GuardrailEdits` 的受限 tool-append、manifest 的 `adds_tools` 声明、冻结前改写阶段与 `rebound` | Task 57 的压缩有损且不可取回，作为已知限制记录 |
 | `GuardrailTranscriptionCheck` | done（E-T61-2） | 已落地：引擎在转写完成后才发 `response.create` | 已知限制：会话必须开启 `input_audio_transcription`，无 `on_violation` 与 `end_session_after_n_fails`，编辑请求与计量型驱动拒绝 |
-| `GuardrailMcpHooks` | done（E-T61-3），服务端装配 deferred | 钩子与三模式已落地，本分支的 `startup.rs` 没有 MCP 网关装配（`CatalogService`、`ToolCallPipeline` 只在测试里构造），所以没有 `NoMcpHooks` 可替换 | 装配随 P7 的服务端接线做；MCP 三模式端到端验收保持"实现中" |
+| `GuardrailMcpHooks` | done（E-T61-3），服务端装配 deferred | 钩子与三模式已落地，本分支的 `startup.rs` 没有 MCP 网关装配（`CatalogService`、`ToolCallPipeline` 只在测试里构造），所以没有 `NoMcpHooks` 可替换 | 装配随 P7 的服务端接线做；MCP 三模式端到端验收保持"实现中" **[收尾核对 2026-12-05]**：服务端装配已完成（`crates/server/src/mcp_gateway.rs`，用例 `e2e::p8_exit::mcp_guardrail_modes_through_the_tool_call_pipeline`）。 |
 | presidio 可逆脱敏（`output_parse_pii`） | done（E-T56-2） | 已落地：请求级 `PiiVault`，post_call 还原与流式还原阶段 | 工具调用参数不还原，无截断 token 回退 |
 - **E-T56-2（presidio 可逆脱敏，Track B 2026-11-27，按推荐）**：`output_parse_pii: true` 的实例在 pre_call 把命中替换成 `<ENTITY_N>` 并把原文放进请求级 `PiiVault`（`ports::guardrail`，`Arc<Mutex>`，只在内存，`Debug` 只打印个数，不进日志、verdict 行或指标，不跨请求与租户：binder 每个请求新建一个，`apply` 与管理试跑各用新的空 vault），post_call 不调用 analyzer，直接把响应文本里本请求 vault 的 token 还原成 `Modify` 编辑；during_call 保持不可逆 `<ENTITY>` 且不写 vault。同一实体下同一原文得到同一 token，vault 上限 10000 条，token 不超过 `MAX_TOKEN_CHARS = 72`，超限为 `DriverFailure::Error`（有 BLOCK 实体时 `ForcedClosed`），不放行未脱敏文本。`GuardrailDriver::restores(cfg)` 让 binder 知道实例可逆：实例必须同时挂 pre_call 与 post_call，否则绑定时拒绝（`InvalidInstance`）；流式时该实例不进检查阶段，而是加一个 `StageSpec::Reversible`（holdback 为 `MAX_TOKEN_CHARS`，覆盖跨 chunk 切开的 token，vault 为空时直接放行文本）。`TokenMap` 与 `InvalidTokens` 随之删除（`ReversibleNeedsVault`）。已知限制：工具调用参数不还原，无 Python 的截断 token 回退，还原后的响应是否进日志由内容模式决定，还原阶段在检查阶段之后运行（检查阶段看到的是 token）。`llm_shield_proxy` 仍为 not_implemented：vault 与流式还原的门槛已满足，但没有厂商线格式文档。
