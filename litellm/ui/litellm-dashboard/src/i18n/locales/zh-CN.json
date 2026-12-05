@@ -8416,6 +8416,7 @@
       },
       "selectAtLeastOne": "请至少选择一个要公开的智能体。",
       "success": "已成功公开 {{total}} 个智能体！",
+      "allPrivate": "所有智能体现已设为私有",
       "failed": "智能体公开失败，请重试。",
       "step1Title": "选择要公开的智能体",
       "selectAll": "全选",
@@ -8427,12 +8428,14 @@
       "step2Title": "确认公开智能体",
       "warning": "<strong>警告：</strong>公开这些智能体后，任何能访问 <code>/ui/model_hub_table</code> 的人都能知道它们存在于该代理上。",
       "toBeMadePublic": "即将公开的智能体：",
+      "noneSelected": "不会公开任何智能体。所有智能体都将从公开模型中心移除。",
       "total_one": "总计：将公开 <strong>{{count}}</strong> 个智能体",
       "total_other": "总计：将公开 <strong>{{count}}</strong> 个智能体",
       "cancel": "取消",
       "previous": "上一步",
       "next": "下一步",
-      "makePublic": "公开"
+      "makePublic": "公开",
+      "makeAllPrivate": "全部设为私有"
     },
     "makeModelPublic": {
       "title": "公开模型",
@@ -8442,6 +8445,7 @@
       },
       "selectAtLeastOne": "请至少选择一个要公开的模型。",
       "success": "已成功公开 {{total}} 个模型组！",
+      "allPrivate": "所有模型组现已设为私有",
       "failed": "模型组公开失败，请重试。",
       "step1Title": "选择要公开的模型",
       "selectAll": "全选",
@@ -8452,12 +8456,14 @@
       "step2Title": "确认公开模型",
       "warning": "<strong>警告：</strong>公开这些模型后，任何能访问 <code>/ui/model_hub_table</code> 的人都能知道它们存在于该代理上。",
       "toBeMadePublic": "即将公开的模型：",
+      "noneSelected": "不会公开任何模型。所有模型都将从公开模型中心移除。",
       "total_one": "总计：将公开 <strong>{{count}}</strong> 个模型",
       "total_other": "总计：将公开 <strong>{{count}}</strong> 个模型",
       "cancel": "取消",
       "previous": "上一步",
       "next": "下一步",
-      "makePublic": "公开"
+      "makePublic": "公开",
+      "makeAllPrivate": "全部设为私有"
     }
   },
   "publicModelHub": {
