@@ -11,6 +11,9 @@ google-sdk = []
 # network. Enable it only from `[dev-dependencies]` or another crate's own `test-support`
 # feature, never for a build that ships. The workspace AGENTS.md describes the pattern.
 test-support = []
+# Signs an AWS `credential_source`'s request through reqsign with AWS-LC, the FIPS module, instead
+# of Google's Rust SDK, which signs it with RustCrypto.
+fips = ["dep:reqsign-aws-v4", "dep:reqsign-core", "rustls/fips"]
 
 [dependencies]
 litellm-secret-value.workspace = true
@@ -42,6 +45,8 @@ rsa = "0.9.10"
 shlex = "2.0.1"
 google-cloud-auth.workspace = true
 http.workspace = true
+reqsign-aws-v4 = { version = "4.0.0", optional = true }
+reqsign-core = { version = "4.0.0", optional = true }
 rustls.workspace = true
 
 [dev-dependencies]

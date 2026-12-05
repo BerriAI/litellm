@@ -326,6 +326,36 @@ async fn load_application_credentials(path: &str) -> Result<Arc<dyn GcpTokenSour
     load_credentials_json(&contents)
 }
 
+#[cfg(feature = "fips")]
+struct NamedProject {
+    source: Arc<dyn GcpTokenSource>,
+    project_id: Option<String>,
+}
+
+#[cfg(feature = "fips")]
+impl GcpTokenSource for NamedProject {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
+        Box::pin(async {
+            self.project_id
+                .clone()
+                .ok_or(Error::CredentialAcquisition(ErrorDetail::Unresolved {
+                    subject: "GCP resource project",
+                }))
+        })
+    }
+
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
+        Box::pin(async {
+            self.source.fetch_token().await.map_err(|error| {
+                match litellm_error::find::<crate::google::GoogleLoginFailure>(&error) {
+                    Some(failure) => auth_acquisition_error(failure.clone()),
+                    None => error,
+                }
+            })
+        })
+    }
+}
+
 fn load_credentials_json(contents: &str) -> Result<Arc<dyn GcpTokenSource>, Error> {
     let configured: Value = serde_json::from_str(contents).map_err(auth_acquisition_error)?;
     let kind = configured.get("type").and_then(Value::as_str);
@@ -333,6 +363,15 @@ fn load_credentials_json(contents: &str) -> Result<Arc<dyn GcpTokenSource>, Erro
         .get("project_id")
         .and_then(Value::as_str)
         .map(str::to_string);
+    #[cfg(feature = "fips")]
+    if let Some(login) = crate::google::legacy::aws_source_shared(
+        &configured,
+        Arc::new(crate::google::SystemGoogleEnvironment),
+    ) {
+        return login
+            .map(|source| Arc::new(NamedProject { source, project_id }) as Arc<dyn GcpTokenSource>)
+            .map_err(auth_acquisition_error);
+    }
     let credentials = match kind {
         Some("authorized_user") => {
             google_cloud_auth::credentials::user_account::Builder::new(configured)
@@ -620,6 +659,89 @@ mod tests {
                 .await
                 .contains("is base64-encoded JSON, not the JSON itself")
         );
+    }
+
+    async fn aws_and_google() -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        let posts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = posts.clone();
+        let app = axum::Router::new()
+            .route("/region", axum::routing::get(|| async { "us-east-1a" }))
+            .route("/credentials", axum::routing::get(|| async { "role" }))
+            .route(
+                "/credentials/role",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "AccessKeyId": "AKIDMETADATA", "SecretAccessKey": "secret", "Token": "session"
+                    }))
+                }),
+            )
+            .fallback(move |uri: axum::http::Uri, body: String| async move {
+                recorded.lock().unwrap().push((uri.path().to_owned(), body));
+                let expire = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+                axum::Json(serde_json::json!({
+                    "access_token": "granted", "expires_in": 3600, "token_type": "Bearer",
+                    "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                    "accessToken": "impersonated",
+                    "expireTime": expire.format(&time::format_description::well_known::Rfc3339).unwrap(),
+                }))
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, posts)
+    }
+
+    fn served_aws_account(url: &str) -> Value {
+        serde_json::json!({
+            "type": "external_account",
+            "audience": "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/pool/providers/aws",
+            "subject_token_type": "urn:ietf:params:aws:token-type:aws4_request",
+            "token_url": format!("{url}/token"),
+            "credential_source": {
+                "environment_id": "aws1",
+                "region_url": format!("{url}/region"),
+                "url": format!("{url}/credentials"),
+                "regional_cred_verification_url": "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"
+            }
+        })
+    }
+
+    #[rstest::rstest]
+    #[case::external_account(served_aws_account, "granted")]
+    #[case::external_account_with_a_project(|url: &str| {
+        let mut account = served_aws_account(url);
+        account["project_id"] = "named".into();
+        account
+    }, "granted")]
+    #[case::impersonated_external_account(|url: &str| serde_json::json!({
+        "type": "impersonated_service_account",
+        "service_account_impersonation_url": format!("{url}/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken"),
+        "source_credentials": served_aws_account(url),
+    }), "impersonated")]
+    #[tokio::test]
+    async fn a_shared_file_with_an_aws_source_logs_in_in_both_builds(
+        #[case] configured: fn(&str) -> Value,
+        #[case] token: &str,
+    ) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (url, posts) = aws_and_google().await;
+        let configured = configured(&url);
+
+        let loaded = NativeProviderLoader
+            .load(CredentialSource::Trusted(SecretValue::new(
+                configured.to_string(),
+            )))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            loaded.fetch_project_id().await.ok(),
+            configured["project_id"].as_str().map(str::to_owned)
+        );
+        assert_eq!(loaded.fetch_token().await.unwrap().expose(), token);
+        let exchange = posts.lock().unwrap()[0].clone();
+        assert_eq!(exchange.0, "/token");
+        assert!(exchange.1.contains("subject_token=%257B"), "{}", exchange.1);
     }
 
     async fn trusted_load_error(configured: &str) -> String {

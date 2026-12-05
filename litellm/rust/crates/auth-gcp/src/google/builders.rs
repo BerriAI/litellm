@@ -164,7 +164,8 @@ fn with_pkcs8_private_key(info: &ServiceAccountInfo) -> SdkJson {
 
 /// An external account as Python's `_credentials_from_json` builds it from `vertex_credentials`
 /// (`explicit`) or google-auth's `default()` builds it from a file: the backwards-compat
-/// certificate and executable sources, a file source read bounded, else Google's Rust SDK.
+/// certificate and executable sources, a file source read bounded, an AWS source whose request
+/// reqsign signs in the fips build, else Google's Rust SDK.
 /// LiteLLM's explicit AWS login is [`explicit_aws`].
 pub(crate) fn external_account(
     info: &ExternalAccountInfo,
@@ -189,6 +190,11 @@ pub(crate) fn external_account(
     }
     if let (None, Some(executable)) = (&source.environment_id, &source.executable) {
         return legacy::executable_source(info, executable, environment, explicit);
+    }
+    #[cfg(feature = "fips")]
+    if let Some(subject) = legacy::aws_subject_token(&info.sdk, environment) {
+        let builder = programmatic(info, subject, unusable)?;
+        return build_sts_exchange(info, builder, environment, unusable);
     }
     match bounded_file_source::subject_file(info) {
         Some(path) => bounded_file_source::load(info, path, environment, unusable),

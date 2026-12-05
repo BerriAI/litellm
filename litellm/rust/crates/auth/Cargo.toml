@@ -10,6 +10,7 @@ default = []
 aws = ["dep:litellm-auth-aws"]
 azure = ["dep:litellm-auth-azure"]
 gcp = ["dep:litellm-auth-gcp"]
+fips = ["litellm-auth-gcp?/fips"]
 
 [dependencies]
 litellm-auth-types.workspace = true
