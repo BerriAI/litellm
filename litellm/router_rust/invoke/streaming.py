@@ -514,9 +514,15 @@ def _chat_chunk_is_output(chunk: object) -> bool:
     return (
         _delta_has_any(delta, _FIRST_OUTPUT_DELTA_KEYS)
         or any(is_signed_or_visible_thinking_block(block) for block in attribute_items(delta, "thinking_blocks"))
+        or any(_is_visible_or_signed_reasoning_detail(detail) for detail in attribute_items(delta, "reasoning_details"))
         or bool(anthropic_server_call_fields(delta))
         or openai_chat_refusal_text(delta) is not None
     )
+
+
+def _is_visible_or_signed_reasoning_detail(detail: object) -> bool:
+    fields: Final = as_str_mapping(detail)
+    return fields is not None and bool(fields.get("text") or fields.get("summary") or fields.get("signature"))
 
 
 async def _aread_until(
@@ -601,7 +607,9 @@ _CONTENT_DELTA_KEYS: Final = (
 )
 
 
-_FIRST_OUTPUT_DELTA_KEYS: Final = tuple(key for key in _CONTENT_DELTA_KEYS if key != "thinking_blocks")
+_FIRST_OUTPUT_DELTA_KEYS: Final = tuple(
+    key for key in _CONTENT_DELTA_KEYS if key not in ("thinking_blocks", "reasoning_details")
+)
 
 
 def _delta_has_any(delta: object, keys: tuple[str, ...]) -> bool:
