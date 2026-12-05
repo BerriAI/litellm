@@ -943,6 +943,41 @@ async def test_buffered_user_report_matches_the_full_aggregate() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored_cost", ["NaN", "Infinity", "-Infinity", "-1.25"])
+async def test_buffered_report_matches_numeric_fields_across_range_cutoff(stored_cost: str) -> None:
+    async with _daily_activity_database() as database:
+        await database.execute_raw(
+            """UPDATE "LiteLLM_DailyUserSpend" SET spend = $1::text::float8,
+                compression_savings_spend = $1::text::float8 WHERE api_key = 'key-a'""",
+            stored_cost,
+        )
+        repository: Final = _repository(database)
+        app: Final = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[get_daily_activity_repository] = lambda: repository
+        app.dependency_overrides[get_daily_activity_prisma_client] = lambda: _PrismaDatabase(database)
+        app.dependency_overrides[get_daily_activity_llm_router] = lambda: None
+        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+            user_role=LitellmUserRoles.INTERNAL_USER, user_id="user-1"
+        )
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+
+            async def report(end_date: str) -> SpendAnalyticsPaginatedResponse:
+                response: Final = await client.get(
+                    "/user/daily/activity/aggregated", params={"start_date": "2026-06-01", "end_date": end_date}
+                )
+                response.raise_for_status()
+                return SpendAnalyticsPaginatedResponse.model_validate_json(response.content)
+
+            reference: Final = await report("2026-06-30")
+            buffered: Final = await report("2026-07-01")
+            assert buffered == reference
+            assert buffered.results[0].breakdown.api_keys["key-a"].metrics.spend == (
+                -1.25 if stored_cost == "-1.25" else 0.0
+            )
+
+
+@pytest.mark.asyncio
 async def test_user_exports_prefer_recorded_user_over_nonempty_token_owner(monkeypatch: pytest.MonkeyPatch) -> None:
     async with _daily_activity_database() as database:
         await database.execute_raw(
