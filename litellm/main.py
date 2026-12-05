@@ -29,7 +29,7 @@ from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, Union, cast, get_args
 
-from litellm._internal_context import is_resent_failure
+from litellm._internal_context import is_delivered_suppressed, is_resent_failure, never_resend_delivered_scope
 from litellm._logging import redact_string
 from litellm._uuid import uuid
 
@@ -7195,7 +7195,9 @@ _COMPLETION_PARAMETERS: Final = frozenset(inspect.signature(completion).paramete
 
 
 def _is_not_resent_failure(error: BaseException) -> bool:
-    return isinstance(error, Exception) and not is_resent_failure(error)
+    return (
+        isinstance(error, Exception) and not is_resent_failure(error) and not is_delivered_suppressed(error)
+    )
 
 
 class _RetryCallState(Protocol):
@@ -7223,6 +7225,8 @@ def completion_with_retries(*args: object, **kwargs):
     kwargs["num_retries"] = 0
     retry_strategy: Final[RetryStrategy] = kwargs.pop("retry_strategy", "constant_retry")
     original_function: Final = kwargs.pop("original_function", completion)
+    delivered_given: Final = kwargs.pop("never_resend_delivered", None)
+    delivered_opt: Final = litellm.never_resend_delivered if delivered_given is None else delivered_given
     if retry_strategy == "exponential_backoff_retry":
         retryer = tenacity.Retrying(
             wait=tenacity.wait_exponential(multiplier=1, max=10),
@@ -7238,7 +7242,8 @@ def completion_with_retries(*args: object, **kwargs):
             retry=tenacity.retry_if_exception(_is_not_resent_failure),
             reraise=True,
         )
-    return retryer(original_function, *args, **kwargs)
+    with never_resend_delivered_scope(delivered_opt, getattr(original_function, "__name__", "completion")):
+        return retryer(original_function, *args, **kwargs)
 
 
 async def acompletion_with_retries(*args: object, **kwargs):
@@ -7256,6 +7261,8 @@ async def acompletion_with_retries(*args: object, **kwargs):
     kwargs["num_retries"] = 0
     retry_strategy: Final[RetryStrategy] = kwargs.pop("retry_strategy", "constant_retry")
     original_function: Final = kwargs.pop("original_function", completion)
+    delivered_given: Final = kwargs.pop("never_resend_delivered", None)
+    delivered_opt: Final = litellm.never_resend_delivered if delivered_given is None else delivered_given
     if retry_strategy == "exponential_backoff_retry":
         retryer = tenacity.AsyncRetrying(
             wait=tenacity.wait_exponential(multiplier=1, max=10),
@@ -7271,7 +7278,8 @@ async def acompletion_with_retries(*args: object, **kwargs):
             retry=tenacity.retry_if_exception(_is_not_resent_failure),
             reraise=True,
         )
-    return await retryer(original_function, *args, **kwargs)
+    with never_resend_delivered_scope(delivered_opt, getattr(original_function, "__name__", "acompletion")):
+        return await retryer(original_function, *args, **kwargs)
 
 
 def responses_with_retries(*args: object, **kwargs):
@@ -7291,6 +7299,8 @@ def responses_with_retries(*args: object, **kwargs):
     kwargs["num_retries"] = 0
     retry_strategy: Final[RetryStrategy] = kwargs.pop("retry_strategy", "constant_retry")
     original_function: Final = kwargs.pop("original_function", responses)
+    delivered_given: Final = kwargs.pop("never_resend_delivered", None)
+    delivered_opt: Final = litellm.never_resend_delivered if delivered_given is None else delivered_given
     if retry_strategy == "exponential_backoff_retry":
         retryer = tenacity.Retrying(
             wait=tenacity.wait_exponential(multiplier=1, max=10),
@@ -7306,7 +7316,8 @@ def responses_with_retries(*args: object, **kwargs):
             retry=tenacity.retry_if_exception(_is_not_resent_failure),
             reraise=True,
         )
-    return retryer(original_function, *args, **kwargs)
+    with never_resend_delivered_scope(delivered_opt, getattr(original_function, "__name__", "responses")):
+        return retryer(original_function, *args, **kwargs)
 
 
 async def aresponses_with_retries(*args: object, **kwargs):
@@ -7325,6 +7336,8 @@ async def aresponses_with_retries(*args: object, **kwargs):
     kwargs["num_retries"] = 0
     retry_strategy: Final[RetryStrategy] = kwargs.pop("retry_strategy", "constant_retry")
     original_function: Final = kwargs.pop("original_function", aresponses)
+    delivered_given: Final = kwargs.pop("never_resend_delivered", None)
+    delivered_opt: Final = litellm.never_resend_delivered if delivered_given is None else delivered_given
     if retry_strategy == "exponential_backoff_retry":
         retryer = tenacity.AsyncRetrying(
             wait=tenacity.wait_exponential(multiplier=1, max=10),
@@ -7340,7 +7353,8 @@ async def aresponses_with_retries(*args: object, **kwargs):
             retry=tenacity.retry_if_exception(_is_not_resent_failure),
             reraise=True,
         )
-    return await retryer(original_function, *args, **kwargs)
+    with never_resend_delivered_scope(delivered_opt, getattr(original_function, "__name__", "aresponses")):
+        return await retryer(original_function, *args, **kwargs)
 
 
 ### EMBEDDING ENDPOINTS ####################

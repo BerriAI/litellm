@@ -1157,7 +1157,9 @@ class AsyncHTTPHandler:
             response.raise_for_status()
             return response
         except (httpx.RemoteProtocolError, httpx.ConnectError):
-            # Retry the request with a new session if there is a connection error
+            # Retry the request with a new session if there is a connection error.
+            # I11 exception (#55036): PUT is idempotent, so resending after a
+            # mid-request loss cannot duplicate non-idempotent work.
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
             try:
                 retry_data, retry_content = _prepare_request_data_and_content(data, content)
@@ -1279,7 +1281,9 @@ class AsyncHTTPHandler:
             response.raise_for_status()
             return response
         except (httpx.RemoteProtocolError, httpx.ConnectError):
-            # Retry the request with a new session if there is a connection error
+            # Retry the request with a new session if there is a connection error.
+            # I11 exception (#55036): DELETE is idempotent, so resending after a
+            # mid-request loss cannot duplicate non-idempotent work.
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
             try:
                 return await self.single_connection_request(

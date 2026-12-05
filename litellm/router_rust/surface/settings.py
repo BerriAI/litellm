@@ -28,6 +28,7 @@ MISSING: Final = object()
 # `update_settings` casts these with `int(value)`.
 _INT_SETTINGS: Final = frozenset({"timeout", "num_retries", "retry_after", "allowed_fails", "cooldown_time"})
 CONTINUATION_SETTING: Final = "enable_mid_stream_fallback_continuation"
+NEVER_RESEND_SETTING: Final = "never_resend_delivered"
 
 # Settings the Python core keeps as plain router attributes and `update_settings` sets as given,
 # with their constructor defaults. ``max_retries`` has none: it exists once a changeset sets it.
@@ -56,6 +57,7 @@ _VIEW_ORDER: Final = (
     "model_group_alias",
     "enable_weighted_failover",
     "enable_mid_stream_fallback_continuation",
+    "never_resend_delivered",
     "enable_tag_filtering",
     "tag_routing_prefix",
     "fallback_on_unsupported_params",
@@ -91,6 +93,7 @@ class SettingsUpdate:
     values: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))  # fields and plain settings
     plain: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))  # plain attributes, as stored
     continuation: object = MISSING  # the continuation flag, when given
+    never_resend: object = MISSING  # the never-resend-delivered flag, when given
     routing_groups: object = MISSING  # the routing groups input, when given
     optional_pre_call_checks: object = MISSING  # the optional pre-call checks, when given
     failure: Exception | None = None  # what stopped the reading; the settings before it stay applied
@@ -105,6 +108,7 @@ def read_settings_update(settings: Mapping[str, object], routing_strategy: objec
     values: Final[dict[str, object]] = {}  # mutable-ok: built here, then frozen into the update
     plain: Final[dict[str, object]] = {}  # mutable-ok: same
     continuation: object = MISSING  # rebind-ok: set when the flag is given
+    never_resend: object = MISSING  # rebind-ok: set when the flag is given
     routing_groups: object = MISSING  # rebind-ok: set when routing groups are given
     optional_checks: object = MISSING  # rebind-ok: set when the optional pre-call checks are given
     failure: Exception | None = None  # rebind-ok: set when a setting raises
@@ -122,6 +126,8 @@ def read_settings_update(settings: Mapping[str, object], routing_strategy: objec
                 optional_checks = value
             elif name == CONTINUATION_SETTING:
                 continuation = value
+            elif name == NEVER_RESEND_SETTING:
+                never_resend = value
             elif name == "retry_policy":
                 policy = RetryPolicy.model_validate(value) if isinstance(value, dict) else value
                 if policy is None or isinstance(policy, RetryPolicy):
@@ -138,6 +144,7 @@ def read_settings_update(settings: Mapping[str, object], routing_strategy: objec
         values=MappingProxyType(values),
         plain=MappingProxyType(plain),
         continuation=continuation,
+        never_resend=never_resend,
         routing_groups=routing_groups,
         optional_pre_call_checks=optional_checks,
         failure=failure,
@@ -224,6 +231,7 @@ def apply_construction_effects(config: "RouterConfig", host: "PythonHost") -> No
 __all__ = [
     "CONTINUATION_SETTING",
     "MISSING",
+    "NEVER_RESEND_SETTING",
     "PLAIN_DEFAULTS",
     "SettingsUpdate",
     "apply_construction_effects",

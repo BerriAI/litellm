@@ -1801,3 +1801,14 @@ async def test_messages_request_not_served_from_cache_sends_no_cache_key(
     assert len(cached_proxy.provider.calls) == 2, "a bypassed cache must reach the provider every time"
     assert first[0].get("x-litellm-cache-key") is None
     assert repeat[0].get("x-litellm-cache-key") is None
+
+
+def test_suppressed_resend_headers_copies_allowlisted_header() -> None:
+    from litellm.proxy.anthropic_endpoints.endpoints import suppressed_resend_headers
+
+    err = litellm.InternalServerError(message="m", llm_provider="x", model="y")
+    assert suppressed_resend_headers(err) == {}
+    err.headers = {"x-litellm-suppressed-resend": "possibly-delivered", "other": "1"}
+    assert suppressed_resend_headers(err) == {"x-litellm-suppressed-resend": "possibly-delivered"}
+    err.headers = ["not-a-mapping"]
+    assert suppressed_resend_headers(err) == {}

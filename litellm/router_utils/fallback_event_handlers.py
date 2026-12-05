@@ -14,9 +14,10 @@ from litellm.integrations.custom_logger_v2.enums import Field, Hook
 from litellm.integrations.custom_logger_v2.legacy import Admit, hook_subscribers, kwargs_after, run_subscribers
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
+from litellm.litellm_core_utils.exception_mapping_utils import provider_origin_status
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.llms.openai.common_utils import create_may_already_exist
+from litellm.llms.openai.common_utils import create_may_already_exist, request_may_be_delivered
 from litellm.types.integrations.custom_logger_v2 import Outcome
 from litellm.types.router import (
     FallbackSkipReason,
@@ -355,9 +356,34 @@ def is_create_that_may_already_exist(function_name: str, error: BaseException) -
     return function_name in NON_IDEMPOTENT_CREATE_FUNCTION_NAMES and create_may_already_exist(error)
 
 
+def should_suppress_resend(never_resend_delivered: bool, function_name: str, error: BaseException) -> bool:
+    """True when the router must not send this request again.
+
+    Non-idempotent creates keep their existing rule; when the opt-in flag is
+    on, a failure the provider may already have received also suppresses.
+    A real provider response (a known outcome) always resends.
+    Cooldown behavior is unchanged: suppression decides resends only, and
+    connection-class failures keep their existing no-cooldown path.
+    """
+    if is_create_that_may_already_exist(function_name, error):
+        return True
+    if not never_resend_delivered:
+        return False
+    if provider_origin_status(error) is not None:
+        return False
+    return request_may_be_delivered(error)
+
+
 def log_create_not_resent(model_group: str | None) -> None:
     verbose_router_logger.info(
         "Model group '%s' does not resend a failed create, because the provider may already have created it",
+        model_group,
+    )
+
+
+def log_delivered_not_resent(model_group: str | None) -> None:
+    verbose_router_logger.info(
+        "Model group '%s' does not resend a failed request, because the provider may already have received it",
         model_group,
     )
 
