@@ -27167,7 +27167,7 @@ export interface paths {
         };
         /**
          * Get Wrapped Summary
-         * @description Summarize one calendar year of usage across this gateway for a proxy admin.
+         * @description Summarize one calendar year of gateway or personal usage.
          */
         get: operations["get_wrapped_summary_wrapped_summary_get"];
         put?: never;
@@ -98150,6 +98150,8 @@ export interface operations {
             query?: {
                 /** @description Calendar year, defaults to the current UTC year */
                 year?: number | null;
+                /** @description Gateway totals (proxy admins) or the caller's own usage */
+                scope?: "gateway" | "personal";
             };
             header?: never;
             path?: never;

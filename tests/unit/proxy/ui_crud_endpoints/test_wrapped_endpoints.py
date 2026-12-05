@@ -63,12 +63,14 @@ class _UsageDatabase:
         )
 
 
-async def _request(role: LitellmUserRoles, query: str = "2026") -> httpx.Response:
+async def _request(
+    role: LitellmUserRoles, query: str = "2026", *, caller_id: str | None = None, **params: str
+) -> httpx.Response:
     app: Final = FastAPI()
     app.include_router(router)
-    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=role)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=role, user_id=caller_id)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        return await client.get("/wrapped/summary", params={"year": query})
+        return await client.get("/wrapped/summary", params={"year": query, **params})
 
 
 async def _prepared(year: str = "2026") -> httpx.Response:
@@ -285,6 +287,60 @@ async def test_wrapped_denies_non_proxy_admins(role: LitellmUserRoles, monkeypat
     assert (response.status_code, response.json()) == (
         403,
         {"detail": "Only proxy admins can view LiteLLM Wrapped"},
+    )
+
+
+class _PersonalUsageDatabase(_UsageDatabase):
+    async def query_raw(
+        self, sql: str, start: str, end: str, limit: int, *user_ids: str
+    ) -> tuple[dict[str, object], ...]:
+        if not user_ids:
+            return await super().query_raw(sql, start, end, limit)
+        if start == "2026-01-01" and user_ids == ("ada",):
+            return (_row("day", "2026-01-23", 11), _row("model", "ada-model", 11))
+        if start == "2026-01-01" and user_ids == ("sam",):
+            return (_row("day", "2026-01-23", 4), _row("model", "sam-model", 4))
+        return ()
+
+
+@pytest.mark.asyncio
+async def test_wrapped_personal_cache_is_separate_for_each_caller_and_from_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database: Final = _PersonalUsageDatabase((_row("day", "2026-01-23", 15), _row("client", "Codex", 12)))
+    monkeypatch.setattr(proxy_server, "prisma_client", _Gateway(read_db=database))
+    gateway: Final = await _prepared()
+    refresh: Final = wrapped_endpoints._PERSONAL_REFRESH
+
+    for role, owner, other, model, requests in (
+        (LitellmUserRoles.INTERNAL_USER, "ada", "sam", "ada-model", 11),
+        (LitellmUserRoles.PROXY_ADMIN, "sam", "ada", "sam-model", 4),
+    ):
+        first = await _request(role, caller_id=owner, scope="personal", user_id=other)
+        assert (first.status_code, first.json()) == (200, {"status": "preparing"})
+        task = refresh.task
+        assert task is not None
+        await task
+        result = await _request(role, caller_id=owner, scope="personal", user_id=other)
+        assert result.status_code == 200, result.text
+        assert (result.json()["top_model"], result.json()["total_requests"], result.json()["top_clients"]) == (
+            model,
+            requests,
+            [],
+        )
+
+    assert gateway.json()["total_requests"] == 15
+    cached: Final = await _request(LitellmUserRoles.INTERNAL_USER, caller_id="ada", scope="personal")
+    assert cached.json()["top_model"] == "ada-model"
+
+
+@pytest.mark.asyncio
+async def test_wrapped_requires_a_user_identity_for_personal_usage() -> None:
+    response: Final = await _request(LitellmUserRoles.PROXY_ADMIN, scope="personal")
+
+    assert (response.status_code, response.json()) == (
+        403,
+        {"detail": "Personal LiteLLM Wrapped requires an authenticated user"},
     )
 
 
