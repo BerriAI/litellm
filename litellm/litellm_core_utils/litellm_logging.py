@@ -3779,11 +3779,13 @@ class Logging(LiteLLMLoggingBaseClass):
             sum(cost for _, cost in served_rounds),
         )
 
-    def record_assembled_response_for_failure(self, assembled: ModelResponse) -> None:
+    def record_assembled_response_for_failure(self, assembled: ModelResponse, cache_hit: bool | None = None) -> None:
         """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
         usage: Final = getattr(assembled, "usage", None)
         if isinstance(usage, Usage):
-            self.record_partial_usage_for_failure(usage, self.response_cost_calculator(result=assembled) or 0.0)
+            self.record_partial_usage_for_failure(
+                usage, self.response_cost_calculator(result=assembled, cache_hit=cache_hit) or 0.0
+            )
 
     async def dispatch_failure_handlers(
         self,

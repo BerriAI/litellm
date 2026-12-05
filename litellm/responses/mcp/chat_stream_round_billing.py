@@ -7,7 +7,7 @@ from typing import Final, TypeAlias
 
 from litellm.litellm_core_utils.asyncify import asyncify, is_event_loop_running
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
-from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend, UncachedPrice
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, BilledRoundsSpend, UncachedPrice
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.responses.mcp.parked_stream_dispatch import (
     DISPATCH_RELEASE,
@@ -99,6 +99,16 @@ def _assembled_round(parked: Parked | None) -> _AssembledRound | None:
             return None
 
 
+def _close_unassembled_dispatch(parked: Parked | None) -> None:
+    match parked:
+        case (BilledRoundsDispatch() as billed,):
+            billed.dispatch.close()
+        case (dispatch,) if asyncio.iscoroutine(dispatch):
+            dispatch.close()
+        case _:
+            pass
+
+
 def engaged_round_billing(logging_obj: object) -> "ChatStreamRoundBilling | None":
     return ChatStreamRoundBilling(logging_obj) if isinstance(logging_obj, LiteLLMLoggingObj) else None
 
@@ -160,13 +170,14 @@ class ChatStreamRoundBilling:
 
     async def bill_in_flight_round(self) -> None:
         partial_follow_up: Final = self._partial_follow_up
-        if partial_follow_up is None or self._first_round_held_alone() is None:
+        if partial_follow_up is None or self._first_round_held_through_the_follow_up() is None:
             return
         final_round: Final = _assembled_round((await asyncify(partial_follow_up)(), False))
-        first: Final = self._first_round_held_alone()
+        first: Final = self._first_round_held_through_the_follow_up()
         if final_round is None or first is None:
             return
         self._first = None
+        _close_unassembled_dispatch(self._peek_parked())
         setattr(
             self._logging_obj, PARKED_DISPATCH, self._billed_for_both_rounds(first.priced, self._priced(final_round))
         )
@@ -249,6 +260,16 @@ class ChatStreamRoundBilling:
     def _first_round_held_alone(self) -> _FirstRound | None:
         first: Final = self._first
         return first if first is not None and self._holds_round_one_alone(first) else None
+
+    def _first_round_held_through_the_follow_up(self) -> _FirstRound | None:
+        first: Final = self._first
+        if first is None:
+            return None
+        match self._peek_parked():
+            case (_,):
+                return first
+            case _:
+                return first if self._holds_round_one_alone(first) else None
 
     def _held_round_one_spend(self) -> BilledRoundsSpend | None:
         first: Final = self._first_round_held_alone()
