@@ -18,7 +18,9 @@ use litellm_app::agents::{
 };
 use litellm_app::auth::Principal;
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
-use litellm_domain::ids::{AgentId, CredentialId, GrantId, McpServerId, ModelGroupId, TeamId, UserId};
+use litellm_domain::ids::{
+    AgentId, CredentialId, GrantId, McpServerId, ModelGroupId, TeamId, UserId,
+};
 use litellm_domain::platform::agent::kill_switch::{
     KillMethod, KillOutcome, KillSwitchConfig, outcome,
 };
@@ -617,9 +619,15 @@ async fn a_definition_body_is_parsed_shown_and_refused_with_stable_codes() {
                     auto_execute: true,
                 }]
             );
-            assert_eq!((first.owner_team, first.owner_user), (Some(team), Some(user)));
+            assert_eq!(
+                (first.owner_team, first.owner_user),
+                (Some(team), Some(user))
+            );
             let second = asked[1].definition.as_ref().unwrap();
-            assert_eq!(second.model_group, ModelGroupRef::Named("gpt-4o".to_owned()));
+            assert_eq!(
+                second.model_group,
+                ModelGroupRef::Named("gpt-4o".to_owned())
+            );
             assert_eq!((second.owner_team, second.owner_user), (None, None));
         }
 

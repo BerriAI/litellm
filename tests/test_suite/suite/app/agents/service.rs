@@ -32,8 +32,8 @@ use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::router::smart::Embedder;
 use litellm_app::secrets::TeamSealer;
 use litellm_app::subcall::{EmbedReply, SubCallError, SubCallParent};
-use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::admission::models::ModelGroupKind;
+use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{
     AgentId, CredentialId, EventId, GrantId, McpServerId, ModelGroupId, OrgId, TeamId, UserId,
 };
@@ -49,11 +49,11 @@ use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
 use litellm_infra_secrets::KeyRing;
-use litellm_test_suite::tenant::GroupPolicy;
 use litellm_ports::config::Grantee;
 use litellm_ports::platform::{AgentRepo, AgentScope};
 use litellm_ports::secrets::KekId;
 use litellm_ports::tenancy::{Actor, AuditActorKind, AuditEntry};
+use litellm_test_suite::tenant::GroupPolicy;
 use litellm_util::secret::SecretValue;
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -2277,8 +2277,7 @@ fn definition_spec_rules_refuse_backend_fields_and_inconsistent_owners() {
         ..valid.clone()
     };
     assert_eq!(priced.validate(), Err(SpecInvalid::DefinitionField));
-    let user_without_team =
-        definition_spec(Some(org), "def", group.clone(), (None, Some(user)));
+    let user_without_team = definition_spec(Some(org), "def", group.clone(), (None, Some(user)));
     assert_eq!(user_without_team.validate(), Err(SpecInvalid::OwnerScope));
     let team_without_org = definition_spec(None, "def", group.clone(), (Some(team), None));
     assert_eq!(team_without_org.validate(), Err(SpecInvalid::OwnerScope));
@@ -2376,9 +2375,8 @@ async fn definition_naming_a_group_or_server_outside_the_owner_scope_is_refused(
             .group("def-open", ModelGroupKind::Exact, GroupPolicy::default())
             .await;
         env.rig.publish().await;
-        let refused = |group: ModelGroupRef| {
-            definition_spec(Some(env.org), "scoped", group, (None, None))
-        };
+        let refused =
+            |group: ModelGroupRef| definition_spec(Some(env.org), "scoped", group, (None, None));
         for group in [
             ModelGroupRef::Named("def-hidden".to_owned()),
             ModelGroupRef::Named("def-foreign".to_owned()),
@@ -2400,7 +2398,10 @@ async fn definition_naming_a_group_or_server_outside_the_owner_scope_is_refused(
             }];
         }
         let result = env.svc.create(&env.org_admin, unknown_server).await;
-        assert!(matches!(result, Err(AgentError::DanglingReference)), "{result:?}");
+        assert!(
+            matches!(result, Err(AgentError::DanglingReference)),
+            "{result:?}"
+        );
         let foreign_team = definition_spec(
             Some(env.org),
             "foreign-team",
@@ -2408,7 +2409,10 @@ async fn definition_naming_a_group_or_server_outside_the_owner_scope_is_refused(
             (Some(TeamId::new(Ulid::new())), None),
         );
         let result = env.svc.create(&env.org_admin, foreign_team).await;
-        assert!(matches!(result, Err(AgentError::DanglingReference)), "{result:?}");
+        assert!(
+            matches!(result, Err(AgentError::DanglingReference)),
+            "{result:?}"
+        );
         assert!(audit_rows(&env.pool, "agent.create").await.is_empty());
         env.rig.close().await;
     })
@@ -2432,7 +2436,12 @@ async fn definition_owner_scope_follows_the_authz_matrix_and_never_moves() {
             .svc
             .create(
                 &member,
-                definition_spec(Some(env.org), "mine", pinned.clone(), (Some(team), Some(me))),
+                definition_spec(
+                    Some(env.org),
+                    "mine",
+                    pinned.clone(),
+                    (Some(team), Some(me)),
+                ),
             )
             .await
             .unwrap();
@@ -2443,15 +2452,26 @@ async fn definition_owner_scope_follows_the_authz_matrix_and_never_moves() {
         ] {
             let result = env
                 .svc
-                .create(&member, definition_spec(Some(env.org), name, pinned.clone(), owners))
+                .create(
+                    &member,
+                    definition_spec(Some(env.org), name, pinned.clone(), owners),
+                )
                 .await;
-            assert!(matches!(result, Err(AgentError::Forbidden)), "{name}: {result:?}");
+            assert!(
+                matches!(result, Err(AgentError::Forbidden)),
+                "{name}: {result:?}"
+            );
         }
         let team_owned = env
             .svc
             .create(
                 &team_admin,
-                definition_spec(Some(env.org), "team-helper", pinned.clone(), (Some(team), None)),
+                definition_spec(
+                    Some(env.org),
+                    "team-helper",
+                    pinned.clone(),
+                    (Some(team), None),
+                ),
             )
             .await
             .unwrap();
@@ -2471,11 +2491,20 @@ async fn definition_owner_scope_follows_the_authz_matrix_and_never_moves() {
             .into_iter()
             .map(|agent| agent.id)
             .collect();
-        assert!(listed.contains(&own.id) && listed.contains(&team_owned.id), "{listed:?}");
+        assert!(
+            listed.contains(&own.id) && listed.contains(&team_owned.id),
+            "{listed:?}"
+        );
         let moved = definition_spec(Some(env.org), "team-helper", pinned.clone(), (None, None));
         let result = env
             .svc
-            .update(&env.org_admin, team_owned.id, team_owned.version, moved, keep())
+            .update(
+                &env.org_admin,
+                team_owned.id,
+                team_owned.version,
+                moved,
+                keep(),
+            )
             .await;
         assert!(
             matches!(result, Err(AgentError::Invalid(SpecInvalid::OwnerScope))),
@@ -2487,7 +2516,13 @@ async fn definition_owner_scope_follows_the_authz_matrix_and_never_moves() {
         };
         let result = env
             .svc
-            .update(&env.org_admin, team_owned.id, team_owned.version, rekinded, keep())
+            .update(
+                &env.org_admin,
+                team_owned.id,
+                team_owned.version,
+                rekinded,
+                keep(),
+            )
             .await;
         assert!(
             matches!(result, Err(AgentError::Invalid(SpecInvalid::Definition))),
@@ -2507,7 +2542,11 @@ async fn definition_of_a_team_takes_the_team_organization_when_the_write_leaves_
         let mut env = env("agent_definition_team_org").await;
         let group = env
             .rig
-            .group("def-team-org", ModelGroupKind::Exact, GroupPolicy::default())
+            .group(
+                "def-team-org",
+                ModelGroupKind::Exact,
+                GroupPolicy::default(),
+            )
             .await;
         env.rig.publish().await;
         let (team, me) = (env.rig.stack.fx.team, env.rig.stack.fx.owner);
@@ -2516,7 +2555,12 @@ async fn definition_of_a_team_takes_the_team_organization_when_the_write_leaves_
             .svc
             .create(
                 &member,
-                definition_spec(None, "orgless", ModelGroupRef::Pinned(group), (Some(team), Some(me))),
+                definition_spec(
+                    None,
+                    "orgless",
+                    ModelGroupRef::Pinned(group),
+                    (Some(team), Some(me)),
+                ),
             )
             .await
             .unwrap();

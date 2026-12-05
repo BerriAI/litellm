@@ -44,7 +44,8 @@ pub const PARAM_PROJECT_ID: &str = litellm_domain::passthrough::provider::PARAM_
 pub const PARAM_SPACE_ID: &str = litellm_domain::passthrough::provider::PARAM_SPACE_ID;
 /// Deployment parameter: the API `version` query value.
 pub const PARAM_API_VERSION: &str = litellm_domain::passthrough::provider::PARAM_API_VERSION;
-const DEFAULT_API_VERSION: &str = litellm_domain::passthrough::provider::WATSONX_DEFAULT_API_VERSION;
+const DEFAULT_API_VERSION: &str =
+    litellm_domain::passthrough::provider::WATSONX_DEFAULT_API_VERSION;
 const DEPLOYMENT_PREFIX: &str = "deployment/";
 const JSON: &str = "application/json";
 const ROLES: [&str; 3] = ["system", "user", "assistant"];
@@ -101,8 +102,10 @@ fn target(attempt: &Attempt<'_>, model: &str, operation: Operation) -> Result<Ur
         )?,
         None => model_url(attempt.deployment.base_url, &["ml", "v1", "text", leaf])?,
     };
-    url.query_pairs_mut()
-        .append_pair(litellm_domain::passthrough::provider::WATSONX_VERSION_QUERY, version);
+    url.query_pairs_mut().append_pair(
+        litellm_domain::passthrough::provider::WATSONX_VERSION_QUERY,
+        version,
+    );
     Ok(url)
 }
 

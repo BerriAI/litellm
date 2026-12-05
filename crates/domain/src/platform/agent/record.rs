@@ -212,7 +212,9 @@ pub enum SpecInvalid {
     LimitPolicy,
     #[error("the definition is missing for a model group agent, set on another kind or not valid")]
     Definition,
-    #[error("a model group agent holds no backend address, credential, headers, kill switch, price, guardrails, limit policy or bridge configuration")]
+    #[error(
+        "a model group agent holds no backend address, credential, headers, kill switch, price, guardrails, limit policy or bridge configuration"
+    )]
     DefinitionField,
     #[error("a team owner needs an organization owner and a user owner needs a team owner")]
     OwnerScope,

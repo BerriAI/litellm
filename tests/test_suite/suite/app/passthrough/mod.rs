@@ -37,10 +37,10 @@ use litellm_domain::ids::{CredentialId, DeploymentId, OrgId, RequestId};
 use litellm_domain::passthrough::route::HttpMethod;
 use litellm_infra_http::{ClientTimeouts, HttpClients, HttpConfig};
 use litellm_infra_postgres::passthrough::PgPassthroughRepo;
+use litellm_ports::config::DeploymentRow;
 use litellm_ports::passthrough::{
     CredentialRefusal, EndpointAuth, EndpointDraft, PassthroughCredentials, PassthroughRepo,
 };
-use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{AwsCredentials, AwsSessionKeys, ResolvedCredentials, SigningError};
 use litellm_test_suite::http_fixture::StaticResolver;
 use litellm_util::secret::SecretValue;
@@ -238,14 +238,18 @@ impl AwsCredentials for Signer {
                     service: service.to_owned(),
                     region: region.to_owned(),
                     uri: req.uri().to_string(),
-                    headers: req.headers().keys().map(|n| n.as_str().to_owned()).collect(),
+                    headers: req
+                        .headers()
+                        .keys()
+                        .map(|n| n.as_str().to_owned())
+                        .collect(),
                 });
-            req.headers_mut().insert(
-                "authorization",
-                http::HeaderValue::from_static(SIGNATURE),
-            );
             req.headers_mut()
-                .insert("x-amz-date", http::HeaderValue::from_static("20261205T000000Z"));
+                .insert("authorization", http::HeaderValue::from_static(SIGNATURE));
+            req.headers_mut().insert(
+                "x-amz-date",
+                http::HeaderValue::from_static("20261205T000000Z"),
+            );
             Ok(())
         })
     }

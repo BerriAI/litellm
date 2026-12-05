@@ -62,10 +62,7 @@ const THINKING_OFF: &str = "none";
 #[derive(Clone, Copy)]
 pub(crate) enum Host<'a> {
     Gemini,
-    Vertex {
-        project: &'a str,
-        location: &'a str,
-    },
+    Vertex { project: &'a str, location: &'a str },
 }
 
 impl<'a> Host<'a> {
@@ -521,7 +518,11 @@ impl Sender {
 
 /// The authoritative usage of a terminal interaction: the usage its last poll reported.
 fn finalized(status: &interactions::Response) -> Result<Usage, UpstreamError> {
-    status.usage.as_ref().ok_or_else(malformed).and_then(usage_of)
+    status
+        .usage
+        .as_ref()
+        .ok_or_else(malformed)
+        .and_then(usage_of)
 }
 
 const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {

@@ -104,13 +104,21 @@ async fn gemini_create_sends_the_deployment_model_with_the_api_key_and_the_revis
     );
     let seen = upstream.only_request();
     assert_eq!(
-        (seen.method.as_str(), seen.path.as_str(), seen.query.as_deref()),
+        (
+            seen.method.as_str(),
+            seen.path.as_str(),
+            seen.query.as_deref()
+        ),
         ("POST", "/v1beta/interactions", None)
     );
     assert_eq!(header(&seen, "x-goog-api-key"), Some(API_KEY));
     assert_eq!(header(&seen, "api-revision"), Some("2026-05-20"));
     assert_eq!(header(&seen, "authorization"), None);
-    assert_eq!(seen.body["model"], json!(GEMINI_MODEL), "never the client's name");
+    assert_eq!(
+        seen.body["model"],
+        json!(GEMINI_MODEL),
+        "never the client's name"
+    );
     assert_eq!(seen.body["store"], json!(false));
     assert_eq!(
         seen.body["response_format"],
@@ -118,7 +126,10 @@ async fn gemini_create_sends_the_deployment_model_with_the_api_key_and_the_revis
         "response_mime_type is folded into response_format"
     );
     assert!(seen.body.get("response_mime_type").is_none());
-    assert_eq!(seen.body["generation_config"], json!({"max_output_tokens": 64}));
+    assert_eq!(
+        seen.body["generation_config"],
+        json!({"max_output_tokens": 64})
+    );
 }
 
 #[tokio::test]
@@ -277,7 +288,10 @@ async fn a_background_agent_run_is_submitted_polled_cancelled_and_deleted_by_its
             method: "POST",
             path: format!("/v1beta/interactions/{id}/cancel"),
             query: None,
-            reply: Reply::json(409, &json!({"error": {"code": 409, "status": "FAILED_PRECONDITION"}})),
+            reply: Reply::json(
+                409,
+                &json!({"error": {"code": 409, "status": "FAILED_PRECONDITION"}}),
+            ),
         },
         Route {
             method: "DELETE",
@@ -309,7 +323,10 @@ async fn a_background_agent_run_is_submitted_polled_cancelled_and_deleted_by_its
     else {
         panic!("a completed interaction is terminal");
     };
-    let usage = adapter.finalize(&view, &creds, &job, &status).await.unwrap();
+    let usage = adapter
+        .finalize(&view, &creds, &job, &status)
+        .await
+        .unwrap();
     assert_eq!(
         completed_usage(&usage),
         (70, 20, 10, 30, 5, UsageSource::Upstream)

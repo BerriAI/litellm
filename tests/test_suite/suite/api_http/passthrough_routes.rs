@@ -976,10 +976,7 @@ async fn cloud_provider_routes_serve_the_deployment_after_authentication_and_nev
             })
             .to_string();
             let call = |key: Option<&str>| {
-                with_headers(
-                    request("POST", &path, key, Body::from(body.clone())),
-                    &json,
-                )
+                with_headers(request("POST", &path, key, Body::from(body.clone())), &json)
             };
             for presented in [None, Some("sk-not-a-key")] {
                 let (status, _, _) = send(&s.app, call(presented)).await;

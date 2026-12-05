@@ -564,7 +564,7 @@ fn sent_json(seen: &Seen) -> serde_json::Value {
 
 #[tokio::test]
 async fn azure_route_sends_the_deployment_name_its_api_version_and_its_ad_token_never_the_clients_key()
-{
+ {
     bounded(async {
         let mut w = world("ptp_azure").await;
         let dep = cloud_group(
@@ -617,7 +617,10 @@ async fn azure_route_sends_the_deployment_name_its_api_version_and_its_ad_token_
                 format!("http://127.0.0.1:{}", w.capture.addr.port())
             )]
         );
-        assert!(owners(&w).is_empty(), "only the deployment's credential is asked for");
+        assert!(
+            owners(&w).is_empty(),
+            "only the deployment's credential is asked for"
+        );
         w.close().await;
     })
     .await;
@@ -631,7 +634,15 @@ async fn azure_client_api_version_is_kept_only_when_the_deployment_lists_it() {
             client_api_versions: ["2024-06-01".to_owned()].into(),
             ..params(&[("api_version", "2024-10-21")])
         };
-        cloud_group(&w, "ptp-azure-v", "azure", at(&w.capture, ""), "gpt-4o", &listed).await;
+        cloud_group(
+            &w,
+            "ptp-azure-v",
+            "azure",
+            at(&w.capture, ""),
+            "gpt-4o",
+            &listed,
+        )
+        .await;
         republish(&mut w).await;
         let path = "/azure/openai/deployments/ptp-azure-v/chat/completions";
         let body = br#"{"messages":[]}"#;
@@ -742,7 +753,7 @@ async fn bedrock_route_signs_the_rewritten_model_path_for_the_deployment_region_
 
 #[tokio::test]
 async fn an_organization_bedrock_deployment_off_its_official_runtime_host_is_unavailable_and_signs_nothing()
-{
+ {
     bounded(async {
         let mut w = world("ptp_bedrock_org").await;
         let org = w.rig.org();
@@ -840,15 +851,39 @@ async fn a_cloud_route_the_gateway_cannot_price_or_meter_is_refused_before_anyth
         republish(&mut w).await;
 
         for (handler, method, path, model) in [
-            (Handler::Vllm, Post, "/vllm/v1/chat/completions", "ptp-vllm-unpriced"),
+            (
+                Handler::Vllm,
+                Post,
+                "/vllm/v1/chat/completions",
+                "ptp-vllm-unpriced",
+            ),
             (Handler::Mistral, Post, "/mistral/v1/ocr", "ptp-mistral"),
-            (Handler::Mistral, Delete, "/mistral/v1/files/f1", "ptp-mistral"),
-            (Handler::Mistral, Put, "/mistral/v1/chat/completions", "ptp-mistral"),
-            (Handler::NvidiaNim, Post, "/nvidia_nim/ptp-nim/v1/infer", "ptp-nim"),
+            (
+                Handler::Mistral,
+                Delete,
+                "/mistral/v1/files/f1",
+                "ptp-mistral",
+            ),
+            (
+                Handler::Mistral,
+                Put,
+                "/mistral/v1/chat/completions",
+                "ptp-mistral",
+            ),
+            (
+                Handler::NvidiaNim,
+                Post,
+                "/nvidia_nim/ptp-nim/v1/infer",
+                "ptp-nim",
+            ),
         ] {
             let error = w
                 .service
-                .call_provider(&w.principal, handler, request(method, path, &body_of(model)))
+                .call_provider(
+                    &w.principal,
+                    handler,
+                    request(method, path, &body_of(model)),
+                )
                 .await
                 .unwrap_err();
             assert!(price_refused(&error), "{path}: {error:?}");
@@ -1012,7 +1047,10 @@ async fn watsonx_route_forces_the_deployments_project_and_model_over_the_clients
             )
             .await
             .unwrap_err();
-        assert!(matches!(error, AppError::ModelUnavailable { .. }), "{error:?}");
+        assert!(
+            matches!(error, AppError::ModelUnavailable { .. }),
+            "{error:?}"
+        );
         assert_eq!(w.capture.seen().len(), 2);
         w.close().await;
     })
@@ -1044,11 +1082,18 @@ async fn a_refused_deployment_credential_fails_closed_and_reaches_nothing() {
                 .call_provider(
                     &w.principal,
                     Handler::Mistral,
-                    request(Post, "/mistral/v1/chat/completions", &body_of("ptp-mistral")),
+                    request(
+                        Post,
+                        "/mistral/v1/chat/completions",
+                        &body_of("ptp-mistral"),
+                    ),
                 )
                 .await
                 .unwrap_err();
-            assert!(matches!(error, AppError::Internal(_)), "{refusal}: {error:?}");
+            assert!(
+                matches!(error, AppError::Internal(_)),
+                "{refusal}: {error:?}"
+            );
         }
         assert!(w.capture.seen().is_empty());
         w.close().await;
@@ -1072,7 +1117,12 @@ async fn a_cloud_route_to_a_group_the_caller_cannot_use_does_not_exist_and_asks_
         let cred = credential(&w.rig, None).await;
         let dep = w
             .rig
-            .deployment(ungranted, "mistral", at(&w.capture, "/v1"), "mistral-large-latest")
+            .deployment(
+                ungranted,
+                "mistral",
+                at(&w.capture, "/v1"),
+                "mistral-large-latest",
+            )
             .await;
         equip(&w.rig, dep, Some(cred), 1).await;
         w.rig.bump_org(other).await;
@@ -1101,7 +1151,10 @@ async fn a_cloud_route_to_a_group_the_caller_cannot_use_does_not_exist_and_asks_
                 .call_provider(&w.principal, handler, request(Post, path, &body_of(model)))
                 .await
                 .unwrap_err();
-            assert!(matches!(error, AppError::ModelNotFound), "{path}: {error:?}");
+            assert!(
+                matches!(error, AppError::ModelNotFound),
+                "{path}: {error:?}"
+            );
         }
         assert!(w.capture.seen().is_empty());
         assert!(cloud_asked(&w).is_empty());

@@ -1807,7 +1807,10 @@ async fn definition_chat_runs_the_callers_pipeline_with_the_prompt_first() {
         assert!(sent.get("tools").is_none_or(Value::is_null), "{sent}");
         let settled = w.settled_count(1).await;
         assert_eq!(settled.len(), 1, "one settlement, the caller's chat call");
-        assert!(w.server.requests().is_empty(), "no agent backend was called");
+        assert!(
+            w.server.requests().is_empty(),
+            "no agent backend was called"
+        );
         w.close().await;
     })
     .await;
@@ -1834,7 +1837,11 @@ async fn definition_refuses_client_tools_and_instructions_before_any_call() {
             );
         }
         assert_eq!(
-            w.env.rig.stub.calls.load(std::sync::atomic::Ordering::SeqCst),
+            w.env
+                .rig
+                .stub
+                .calls
+                .load(std::sync::atomic::Ordering::SeqCst),
             0,
             "nothing reached the model"
         );
@@ -1875,7 +1882,11 @@ async fn definition_whose_group_left_the_callers_reach_fails_closed() {
         let (status, value) = json_body(response);
         assert_eq!(status, 409, "{value}");
         assert_eq!(
-            w.env.rig.stub.calls.load(std::sync::atomic::Ordering::SeqCst),
+            w.env
+                .rig
+                .stub
+                .calls
+                .load(std::sync::atomic::Ordering::SeqCst),
             0
         );
         assert!(w.settled().is_empty());
@@ -1891,12 +1902,19 @@ async fn definition_a2a_send_and_stream_answer_through_the_callers_pipeline() {
         w.served_definition("speaker").await;
         let mut send = request(&message("message/send"), &[], CancellationToken::new());
         send.caller = Some(w.caller_call());
-        let (status, value) = json_body(w.caller.call(&w.principal, "speaker", send).await.unwrap());
+        let (status, value) =
+            json_body(w.caller.call(&w.principal, "speaker", send).await.unwrap());
         assert_eq!(status, 200, "{value}");
         assert_eq!(value["result"]["kind"], json!("message"));
         let mut stream = request(&message("message/stream"), &[], CancellationToken::new());
         stream.caller = Some(w.caller_call());
-        let events = frames(w.caller.call(&w.principal, "speaker", stream).await.unwrap()).await;
+        let events = frames(
+            w.caller
+                .call(&w.principal, "speaker", stream)
+                .await
+                .unwrap(),
+        )
+        .await;
         assert_eq!(events.len(), 4, "{events:?}");
         assert_eq!(events[3]["result"]["status"]["state"], json!("completed"));
         let mut tasks = request(
@@ -1905,8 +1923,12 @@ async fn definition_a2a_send_and_stream_answer_through_the_callers_pipeline() {
             CancellationToken::new(),
         );
         tasks.caller = Some(w.caller_call());
-        let (status, value) = json_body(w.caller.call(&w.principal, "speaker", tasks).await.unwrap());
-        assert_eq!((status, value["error"]["code"].clone()), (404, json!(-32601)));
+        let (status, value) =
+            json_body(w.caller.call(&w.principal, "speaker", tasks).await.unwrap());
+        assert_eq!(
+            (status, value["error"]["code"].clone()),
+            (404, json!(-32601))
+        );
         assert_eq!(w.settled_count(2).await.len(), 2);
         w.close().await;
     })
@@ -1920,7 +1942,11 @@ async fn definition_without_a_model_runner_or_caller_credentials_is_not_served()
         let group = w
             .env
             .rig
-            .group("def-unserved", ModelGroupKind::Exact, GroupPolicy::default())
+            .group(
+                "def-unserved",
+                ModelGroupKind::Exact,
+                GroupPolicy::default(),
+            )
             .await;
         w.env.rig.publish().await;
         insert_direct(
@@ -1936,7 +1962,10 @@ async fn definition_without_a_model_runner_or_caller_credentials_is_not_served()
         let body = json!({"model": "a2a/idle", "messages": [{"role": "user", "content": "hi"}]});
         let result = w.definition_chat(body.clone(), Some(w.caller_call())).await;
         assert!(
-            matches!(result, Err(AppError::Platform(PlatformError::AgentBackendNotServed))),
+            matches!(
+                result,
+                Err(AppError::Platform(PlatformError::AgentBackendNotServed))
+            ),
             "{result:?}"
         );
         w.close().await;
@@ -1945,7 +1974,10 @@ async fn definition_without_a_model_runner_or_caller_credentials_is_not_served()
         served.served_definition("idle").await;
         let result = served.definition_chat(body, None).await;
         assert!(
-            matches!(result, Err(AppError::Platform(PlatformError::AgentBackendNotServed))),
+            matches!(
+                result,
+                Err(AppError::Platform(PlatformError::AgentBackendNotServed))
+            ),
             "{result:?}"
         );
         assert!(served.settled().is_empty());
@@ -2039,19 +2071,31 @@ async fn definition_tool_waiting_for_approval_never_runs_and_hands_the_call_to_t
             json!("tool_calls")
         );
 
-        let model_calls = w.env.rig.stub.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let model_calls = w
+            .env
+            .rig
+            .stub
+            .calls
+            .load(std::sync::atomic::Ordering::SeqCst);
         let mut a2a = request(&message("message/send"), &[], CancellationToken::new());
         a2a.caller = Some(w.caller_call());
         let (status, value) = json_body(w.caller.call(&w.principal, "careful", a2a).await.unwrap());
         assert_eq!(status, 501, "an A2A message cannot approve a tool: {value}");
         assert_eq!(
-            w.env.rig.stub.calls.load(std::sync::atomic::Ordering::SeqCst),
+            w.env
+                .rig
+                .stub
+                .calls
+                .load(std::sync::atomic::Ordering::SeqCst),
             model_calls,
             "the refused A2A message reached no model"
         );
 
         assert!(
-            mcp.calls.lock().unwrap_or_else(PoisonError::into_inner).is_empty(),
+            mcp.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
             "the gateway never ran a tool that waits for approval"
         );
         w.close().await;
@@ -2066,7 +2110,9 @@ async fn definition_call_spend_event_names_the_definition_and_the_callers_key_pa
         let agent = w.served_definition("attributed").await;
         let body =
             json!({"model": "a2a/attributed", "messages": [{"role": "user", "content": "hi"}]});
-        w.definition_chat(body, Some(w.caller_call())).await.unwrap();
+        w.definition_chat(body, Some(w.caller_call()))
+            .await
+            .unwrap();
         let settled = w.settled_count(1).await;
         assert_eq!(settled.len(), 1, "one settlement, the caller's model call");
         assert_eq!(
@@ -2092,7 +2138,11 @@ async fn definition_call_spend_event_names_the_definition_and_the_callers_key_pa
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(rows.len(), 1, "the call's one spend event names the definition");
+        assert_eq!(
+            rows.len(),
+            1,
+            "the call's one spend event names the definition"
+        );
         let row = &rows[0];
         assert_eq!(
             row.key_id,

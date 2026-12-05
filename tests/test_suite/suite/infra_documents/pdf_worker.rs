@@ -477,9 +477,30 @@ fn worker_output(args: &[&str]) -> std::process::Output {
 #[test]
 fn the_worker_program_refuses_a_repeated_value_flag_before_reading_anything() {
     for args in [
-        ["--max-pages", "1000", "--max-pages", "1", "--max-chars", "1"],
-        ["--max-chars", "1000", "--max-pages", "1", "--max-chars", "1"],
-        ["--sandbox", "best_effort", "--max-pages", "1", "--sandbox", "required"],
+        [
+            "--max-pages",
+            "1000",
+            "--max-pages",
+            "1",
+            "--max-chars",
+            "1",
+        ],
+        [
+            "--max-chars",
+            "1000",
+            "--max-pages",
+            "1",
+            "--max-chars",
+            "1",
+        ],
+        [
+            "--sandbox",
+            "best_effort",
+            "--max-pages",
+            "1",
+            "--sandbox",
+            "required",
+        ],
     ] {
         let out = worker_output(&args);
         assert_eq!(out.status.code(), Some(1), "{args:?}");

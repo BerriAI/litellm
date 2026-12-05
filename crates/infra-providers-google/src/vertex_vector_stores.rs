@@ -187,11 +187,16 @@ pub fn corpus_of(bytes: &[u8]) -> Result<String, UpstreamError> {
     let parts: Vec<&str> = answer.name.split('/').collect();
     match parts.as_slice() {
         ["projects", _, "locations", _, "ragCorpora", id]
-        | ["projects", _, "locations", _, "ragCorpora", id, "operations", _]
-            if is_plain_id(id) =>
-        {
-            Ok((*id).to_owned())
-        }
+        | [
+            "projects",
+            _,
+            "locations",
+            _,
+            "ragCorpora",
+            id,
+            "operations",
+            _,
+        ] if is_plain_id(id) => Ok((*id).to_owned()),
         _ => Err(malformed()),
     }
 }
@@ -238,7 +243,10 @@ struct RagContext {
 /// The gateway file object `uri` names when it is an object of `bucket` the gateway keeps files
 /// in, so the gateway can answer with its own file id.
 fn gateway_object<'a>(uri: &'a str, bucket: &str) -> Option<&'a str> {
-    let object = uri.strip_prefix("gs://")?.strip_prefix(bucket)?.strip_prefix('/')?;
+    let object = uri
+        .strip_prefix("gs://")?
+        .strip_prefix(bucket)?
+        .strip_prefix('/')?;
     crate::files::object_of(object).ok()
 }
 
@@ -261,7 +269,12 @@ fn attributes(pairs: impl IntoIterator<Item = (&'static str, Value)>) -> Map<Str
 }
 
 fn titled(title: &str) -> String {
-    if title.is_empty() { UNKNOWN_DOCUMENT } else { title }.to_owned()
+    if title.is_empty() {
+        UNKNOWN_DOCUMENT
+    } else {
+        title
+    }
+    .to_owned()
 }
 
 /// The results of a `:retrieveContexts` answer, at most `limit` of them. A source in the
@@ -392,7 +405,12 @@ fn document_text(derived: &Derived) -> String {
     let snippets = derived
         .snippets
         .iter()
-        .map(|s| s.snippet.as_deref().or(s.html.as_deref()).unwrap_or_default())
+        .map(|s| {
+            s.snippet
+                .as_deref()
+                .or(s.html.as_deref())
+                .unwrap_or_default()
+        })
         .collect::<Vec<_>>()
         .join(" ");
     [
@@ -443,7 +461,10 @@ fn document_result(id: String, document: Document, score: f64) -> SearchResult {
         ("title", json!(derived.title)),
         ("displayLink", json!(derived.display_link)),
         ("formattedUrl", json!(derived.formatted_url)),
-        ("structData", document.struct_data.clone().unwrap_or(Value::Null)),
+        (
+            "structData",
+            document.struct_data.clone().unwrap_or(Value::Null),
+        ),
     ]));
     hit(
         or_id(&derived.link, &id),
@@ -586,11 +607,16 @@ fn not_found() -> UpstreamError {
 /// The id of a RAG file the upstream listed, which must be a file of `corpus`.
 fn rag_file_id<'a>(name: &'a str, corpus: &str) -> Result<&'a str, UpstreamError> {
     match name.split('/').collect::<Vec<_>>().as_slice() {
-        ["projects", _, "locations", _, "ragCorpora", found, "ragFiles", id]
-            if *found == corpus && is_plain_id(id) =>
-        {
-            Ok(*id)
-        }
+        [
+            "projects",
+            _,
+            "locations",
+            _,
+            "ragCorpora",
+            found,
+            "ragFiles",
+            id,
+        ] if *found == corpus && is_plain_id(id) => Ok(*id),
         _ => Err(malformed()),
     }
 }
@@ -607,7 +633,11 @@ impl VertexAdapter {
         }
         let body = corpus_body(&call.request)?;
         let body = serde_json::to_vec(&body).map_err(|_| refused(UpstreamErrorClass::Server))?;
-        let url = endpoint(d.base_url, &format!("{}/ragCorpora", locations_path(d)?), None);
+        let url = endpoint(
+            d.base_url,
+            &format!("{}/ragCorpora", locations_path(d)?),
+            None,
+        );
         let attempt = Attempt::of(&call);
         let out = self.sender.post(&attempt, &url, Bytes::from(body), JSON)?;
         let bytes = self
@@ -734,7 +764,11 @@ impl VertexAdapter {
         corpus: &str,
         gcs_uri: &str,
     ) -> Result<Option<RagFile>, UpstreamError> {
-        let base = endpoint(d.base_url, &format!("{}/ragFiles", corpus_path(d, corpus)?), None);
+        let base = endpoint(
+            d.base_url,
+            &format!("{}/ragFiles", corpus_path(d, corpus)?),
+            None,
+        );
         let mut token: Option<String> = None;
         for _ in 0..MAX_RAG_FILE_PAGES {
             let mut url = base.clone();
@@ -812,7 +846,8 @@ impl VertexAdapter {
         };
         let id = rag_file_id(&found.name, corpus)?;
         let path = format!("{}/ragFiles/{id}", corpus_path(d, corpus)?);
-        self.delete_at(&attempt, &endpoint(d.base_url, &path, None)).await
+        self.delete_at(&attempt, &endpoint(d.base_url, &path, None))
+            .await
     }
 }
 

@@ -19,8 +19,8 @@ use litellm_domain::usage::Usage;
 use litellm_infra_providers_core::form::{FilePart, bcp47_language, read_parts};
 use litellm_ports::clock::Clock;
 use litellm_ports::provider::{
-    AudioProvider, Call, CallResult, DeploymentView, Outcome, PriceLookup, ProviderId,
-    UnaryResult, Upload, UpstreamError, upstream_model_of,
+    AudioProvider, Call, CallResult, DeploymentView, Outcome, PriceLookup, ProviderId, UnaryResult,
+    Upload, UpstreamError, upstream_model_of,
 };
 use litellm_protocol::{Extra, audio, interactions};
 use serde::Deserialize;
@@ -32,7 +32,12 @@ use crate::interactions::{API_REVISION, API_REVISION_HEADER, Host, usage_of};
 use crate::{Attempt, JSON, MAX_RESPONSE_BYTES, malformed, refused, set_names, unexpressible};
 
 const MODEL_MARK: &str = "transcribe";
-const SUPPORTED: [&str; 4] = ["model", "language", "response_format", "timestamp_granularities"];
+const SUPPORTED: [&str; 4] = [
+    "model",
+    "language",
+    "response_format",
+    "timestamp_granularities",
+];
 const FORMATS: [&str; 2] = ["json", "verbose_json"];
 const FILE_FIELD: &str = "file";
 const WORD: &str = "word";
@@ -72,7 +77,12 @@ fn media_type(part: &FilePart) -> Result<&'static str, UpstreamError> {
             .map(|(_, media)| *media)
     });
     let by_extension = || {
-        let extension = part.filename.as_deref()?.rsplit_once('.')?.1.to_ascii_lowercase();
+        let extension = part
+            .filename
+            .as_deref()?
+            .rsplit_once('.')?
+            .1
+            .to_ascii_lowercase();
         MEDIA_TYPES
             .iter()
             .find(|(known, _)| *known == extension)
@@ -90,8 +100,15 @@ pub fn transcription_body(
     audio: &[u8],
 ) -> Value {
     let mut config = Map::new();
-    if let Some(language) = fields.language.as_deref().filter(|language| !language.is_empty()) {
-        config.insert("language_codes".to_owned(), json!([bcp47_language(language)]));
+    if let Some(language) = fields
+        .language
+        .as_deref()
+        .filter(|language| !language.is_empty())
+    {
+        config.insert(
+            "language_codes".to_owned(),
+            json!([bcp47_language(language)]),
+        );
     }
     let words = fields
         .timestamp_granularities
@@ -193,7 +210,10 @@ pub fn transcription(bytes: &[u8]) -> Result<(audio::TranscriptionResponse, Usag
         .flat_map(|content| &content.annotations)
         .filter_map(word_of)
         .collect();
-    let duration = words.last().and_then(|word| word.get("end")).and_then(Value::as_f64);
+    let duration = words
+        .last()
+        .and_then(|word| word.get("end"))
+        .and_then(Value::as_f64);
     let words = if words.is_empty() {
         None
     } else {
@@ -372,10 +392,7 @@ impl AudioProvider for GeminiAdapter {
         Box::pin(std::future::ready(Err(unexpressible("gemini_translation"))))
     }
 
-    fn speech<'a>(
-        &'a self,
-        _: Call<'a, audio::SpeechRequest>,
-    ) -> CallResult<'a, Bytes, Bytes> {
+    fn speech<'a>(&'a self, _: Call<'a, audio::SpeechRequest>) -> CallResult<'a, Bytes, Bytes> {
         Box::pin(std::future::ready(Err(unexpressible("gemini_speech"))))
     }
 }

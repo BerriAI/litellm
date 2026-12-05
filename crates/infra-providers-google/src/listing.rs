@@ -62,7 +62,10 @@ pub fn listed(bytes: &[u8]) -> Result<(Vec<ListedModel>, Option<String>), Upstre
         })
         .collect::<Result<Vec<_>, _>>()?;
     let token = page.next_page_token.filter(|token| !token.is_empty());
-    if token.as_ref().is_some_and(|token| token.len() > MAX_TOKEN_BYTES) {
+    if token
+        .as_ref()
+        .is_some_and(|token| token.len() > MAX_TOKEN_BYTES)
+    {
         return Err(malformed());
     }
     Ok((models, token))
@@ -97,7 +100,10 @@ impl GeminiAdapter {
                 return Ok(models);
             }
         }
-        tracing::warn!(pages = MAX_PAGES, "gemini_model_listing_stopped_at_the_page_limit");
+        tracing::warn!(
+            pages = MAX_PAGES,
+            "gemini_model_listing_stopped_at_the_page_limit"
+        );
         Ok(models)
     }
 }

@@ -43,7 +43,8 @@ fn grounded() -> Value {
 
 #[tokio::test]
 async fn creating_a_store_posts_its_display_name_and_keeps_the_resource_name_as_reference() {
-    let answer = json!({"name": STORE, "displayName": "docs", "createTime": "2026-12-05T00:00:00Z"});
+    let answer =
+        json!({"name": STORE, "displayName": "docs", "createTime": "2026-12-05T00:00:00Z"});
     let upstream = Upstream::start(Reply::json(200, &answer)).await;
     let target = Target::gemini(&upstream.base());
     let (view, span, creds) = (target.view(), tracing::Span::none(), api_key());
@@ -66,7 +67,8 @@ async fn creating_a_store_posts_its_display_name_and_keeps_the_resource_name_as_
 
 #[tokio::test]
 async fn a_create_that_asks_for_an_ingest_or_answers_an_unaddressable_name_fails() {
-    let upstream = Upstream::start(Reply::json(200, &json!({"name": "fileSearchStores/../x"}))).await;
+    let upstream =
+        Upstream::start(Reply::json(200, &json!({"name": "fileSearchStores/../x"}))).await;
     let target = Target::gemini(&upstream.base());
     let (view, span, creds) = (target.view(), tracing::Span::none(), api_key());
     let adapter = GeminiAdapter::new(deps());
@@ -107,7 +109,12 @@ async fn a_search_asks_the_deployment_model_with_the_file_search_tool_and_reads_
     let (response, usage) = GeminiAdapter::new(deps())
         .search_on(
             &ProviderResourceRef::new(STORE),
-            call(search_request(json!({"max_num_results": 3})), &view, &creds, &span),
+            call(
+                search_request(json!({"max_num_results": 3})),
+                &view,
+                &creds,
+                &span,
+            ),
         )
         .await
         .unwrap();

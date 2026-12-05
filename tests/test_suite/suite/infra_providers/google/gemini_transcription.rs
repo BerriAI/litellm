@@ -100,13 +100,25 @@ async fn a_transcription_is_an_interaction_with_the_audio_inline_and_the_languag
     assert_eq!(response.extra["task"], json!("transcribe"));
     let reported = response.usage.unwrap();
     assert_eq!(
-        (reported.input_tokens, reported.output_tokens, reported.total_tokens),
+        (
+            reported.input_tokens,
+            reported.output_tokens,
+            reported.total_tokens
+        ),
         (Some(40), Some(3), Some(43))
     );
     let details = reported.input_token_details.unwrap();
-    assert_eq!((details.audio_tokens, details.text_tokens), (Some(32), Some(8)));
     assert_eq!(
-        (usage.audio_in, usage.input_uncached, usage.output_text, usage.usage_source),
+        (details.audio_tokens, details.text_tokens),
+        (Some(32), Some(8))
+    );
+    assert_eq!(
+        (
+            usage.audio_in,
+            usage.input_uncached,
+            usage.output_text,
+            usage.usage_source
+        ),
         (32, 8, 3, UsageSource::Upstream),
         "audio input is billed at the audio rate"
     );

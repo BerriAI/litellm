@@ -972,7 +972,9 @@ where
             .list_visible(scope)
             .await?
             .into_iter()
-            .filter(|agent| agent.spec.enabled && agent.spec.admits_caller(caller.team, caller.user))
+            .filter(|agent| {
+                agent.spec.enabled && agent.spec.admits_caller(caller.team, caller.user)
+            })
             .collect();
         let healthy = if query.health_check {
             self.healthy(visible).await

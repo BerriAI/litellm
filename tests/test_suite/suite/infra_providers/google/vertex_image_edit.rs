@@ -13,8 +13,7 @@ use super::p5_s5a::{InlinePrices, media_bound};
 use super::*;
 
 const IMAGEN_EDIT: &str = "imagen-3.0-capability-001";
-const EDIT_PATH: &str =
-    "/v1/projects/proj-1/locations/us-central1/publishers/google/models/imagen-3.0-capability-001:predict";
+const EDIT_PATH: &str = "/v1/projects/proj-1/locations/us-central1/publishers/google/models/imagen-3.0-capability-001:predict";
 
 fn file(field: &str, data: &'static [u8]) -> StagedFile {
     StagedFile {
@@ -119,7 +118,10 @@ async fn an_imagen_edit_refuses_what_it_cannot_express_before_sending() {
     let target = Target::vertex(&upstream.base(), IMAGEN_EDIT, &[]);
     let image = || file("image", b"img");
     let cases = [
-        staged(json!({}), vec![image(), file("mask", b"a"), file("mask", b"b")]),
+        staged(
+            json!({}),
+            vec![image(), file("mask", b"a"), file("mask", b"b")],
+        ),
         staged(json!({}), vec![file("mask", b"a")]),
         staged(json!({}), vec![image(), file("reference", b"x")]),
         staged(json!({"response_format": "url"}), vec![image()]),

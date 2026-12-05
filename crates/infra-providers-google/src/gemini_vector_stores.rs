@@ -180,7 +180,12 @@ pub fn search_results(bytes: &[u8], limit: u32) -> Result<Vec<SearchResult>, Ups
     let answer: Answer = serde_json::from_slice(bytes).map_err(|_| malformed())?;
     let mut results: Vec<SearchResult> = Vec::new();
     for candidate in &answer.candidates {
-        for retrieved in candidate.grounding.chunks.iter().filter_map(|c| c.retrieved.as_ref()) {
+        for retrieved in candidate
+            .grounding
+            .chunks
+            .iter()
+            .filter_map(|c| c.retrieved.as_ref())
+        {
             let uri = retrieved.uri.clone().unwrap_or_default();
             let title = retrieved.title.clone().unwrap_or_default();
             results.push(hit(
@@ -200,7 +205,10 @@ pub fn search_results(bytes: &[u8], limit: u32) -> Result<Vec<SearchResult>, Ups
             else {
                 continue;
             };
-            if results.iter().any(|result| first_text(result) == Some(&text)) {
+            if results
+                .iter()
+                .any(|result| first_text(result) == Some(&text))
+            {
                 continue;
             }
             results.push(hit(
@@ -244,7 +252,11 @@ impl GeminiAdapter {
         let out = self
             .sender
             .request(&attempt, Method::DELETE, &url, Bytes::new(), None, JSON)?;
-        match self.sender.exchange(out, &attempt, MAX_RESPONSE_BYTES).await {
+        match self
+            .sender
+            .exchange(out, &attempt, MAX_RESPONSE_BYTES)
+            .await
+        {
             Ok(_) => Ok(DeleteOutcome::Deleted),
             Err(error) if error.status == Some(404) => Ok(DeleteOutcome::AlreadyGone),
             Err(error) => Err(error),
@@ -267,7 +279,11 @@ impl GeminiAdapter {
         if !crate::is_path_token(&model) {
             return Err(misconfigured("gemini_model"));
         }
-        let url = endpoint(d.base_url, &format!("/v1beta/models/{model}:generateContent"), None);
+        let url = endpoint(
+            d.base_url,
+            &format!("/v1beta/models/{model}:generateContent"),
+            None,
+        );
         let body = serde_json::to_vec(&search_body(store.expose(), &query))
             .map_err(|_| refused(UpstreamErrorClass::Server))?;
         let out = self.sender.post(&attempt, &url, Bytes::from(body), JSON)?;
