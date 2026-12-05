@@ -9,6 +9,8 @@ import pytest
 from fastapi import HTTPException, Request
 from starlette.routing import compile_path
 
+import litellm
+from litellm.llms.custom_llm import CustomLLM
 from litellm.proxy._types import (
     LiteLLM_JWTAuth,
     LiteLLM_OrganizationMembershipTable,
@@ -22,6 +24,7 @@ from litellm.proxy.auth.auth_checks_organization import user_is_org_admin
 from litellm.proxy.auth.login_utils import PASSWORD_RESET_ALLOWED_ROUTES
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
+from litellm.utils import custom_llm_setup
 
 DAILY_ACTIVITY_ROUTE_PAIRS: Final[tuple[tuple[str, str], ...]] = (
     ("/user/daily/activity", "/user/daily/activity/aggregated"),
@@ -5411,6 +5414,50 @@ def test_a_route_group_key_can_call_provider_prefixed_batch_and_file_routes(
     assert RouteChecks.is_virtual_key_allowed_to_call_route(
         route=route, valid_token=valid_token, request=_mock_request(method)
     )
+
+
+@pytest.mark.parametrize(
+    ("method", "route"),
+    [("POST", "/openai/v1/files"), ("POST", "/anthropic/v1/batches"), ("GET", "/vllm/v1/files/file-qa")],
+)
+def test_a_pass_through_wildcard_key_keeps_its_provider_batch_and_file_routes(method: str, route: str) -> None:
+    valid_token: Final = UserAPIKeyAuth(token="wildcard-key", allowed_routes=["passthrough_routes_wildcard"])
+
+    assert RouteChecks.is_virtual_key_allowed_to_call_route(
+        route=route, valid_token=valid_token, request=_mock_request(method)
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "route"),
+    [
+        ("PATCH", "/openai/v1/batches"),
+        ("DELETE", "/openai/v1/batches/batch-x"),
+        ("POST", "/openai/v1/files/file-x"),
+        ("PATCH", "/anthropic/v1/files/file-x"),
+    ],
+)
+def test_a_route_group_key_gets_no_pass_through_call_the_batch_and_file_handlers_do_not_serve(
+    method: str, route: str
+) -> None:
+    valid_token: Final = UserAPIKeyAuth(token="route-group-key", allowed_routes=["openai_routes"])
+
+    with pytest.raises(HTTPException) as denied:
+        RouteChecks.is_virtual_key_allowed_to_call_route(route=route, valid_token=valid_token, request=_mock_request(method))
+
+    assert denied.value.status_code == 403
+
+
+def test_a_custom_providers_batch_and_file_paths_count_as_known_provider_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "provider_list", list(litellm.provider_list))
+    monkeypatch.setattr(litellm, "_custom_providers", list(litellm._custom_providers))
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "qa-custom-llm", "custom_handler": CustomLLM()}])
+    custom_llm_setup()
+
+    RouteChecks.require_known_provider(provider="qa-custom-llm")
+    assert RouteChecks.is_llm_api_route(route="/qa-custom-llm/v1/files")
 
 
 def _role_route_answer(user_role: LitellmUserRoles, method: str, route: str) -> bool | int:

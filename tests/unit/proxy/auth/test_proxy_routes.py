@@ -13,13 +13,20 @@ from typing import Final
 
 import pytest
 from fastapi import Request
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from starlette.datastructures import URL, Headers, QueryParams
 from starlette.routing import Match
 
 import litellm
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
-from litellm.proxy._types import PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES, LiteLLMRoutes, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import (
+    PROVIDER_PREFIXED_BATCH_AND_FILE_METHODS,
+    PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES,
+    LiteLLMRoutes,
+    LitellmUserRoles,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -65,6 +72,20 @@ def test_every_known_providers_batch_and_file_paths_are_llm_routes_served_by_bat
 
     assert all(RouteChecks.is_llm_api_route(route=path) for _, path in calls)
     assert served_elsewhere == ()
+
+
+def _methods_the_app_serves_on(template: str) -> frozenset[str]:
+    return frozenset(
+        itertools.chain.from_iterable(
+            route.methods for route in app.router.routes if isinstance(route, APIRoute) and route.path == template
+        )
+    )
+
+
+def test_the_provider_prefixed_batch_and_file_methods_are_the_ones_their_handlers_serve():
+    assert {
+        template: _methods_the_app_serves_on(template) for template in PROVIDER_PREFIXED_BATCH_AND_FILE_METHODS
+    } == dict(PROVIDER_PREFIXED_BATCH_AND_FILE_METHODS)
 
 
 @pytest.mark.parametrize(("method", "suffix"), _PROVIDER_BATCH_AND_FILE_CALL_SUFFIXES)

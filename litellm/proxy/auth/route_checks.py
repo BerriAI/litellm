@@ -4,10 +4,12 @@ from typing import Final, cast
 
 from fastapi import HTTPException, Request, status
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.proxy._types import (
     MODEL_LIST_ROUTES,
+    PROVIDER_PREFIXED_BATCH_AND_FILE_METHODS,
     PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES,
     UI_TEAM_ID,
     CommonProxyErrors,
@@ -27,16 +29,13 @@ from litellm.rust_bridge._rust import (
     auth_route_matches_prefix,
     auth_route_matches_wildcard,
 )
-from litellm.types.utils import LlmProviders
 
 from .auth_checks_organization import (  # noqa: F401  # legacy module exports
     _user_is_org_admin,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     user_is_org_admin,
 )
 
-_KNOWN_PROVIDERS: Final = frozenset(
-    (*(provider.value for provider in LlmProviders), *JSONProviderRegistry.list_providers())
-)
+_JSON_PROVIDERS: Final = frozenset(JSONProviderRegistry.list_providers())
 
 # Management write routes denied to PROXY_ADMIN_VIEW_ONLY. Adding a new write
 # endpoint to a management router REQUIRES adding it here too — the surrounding
@@ -211,12 +210,20 @@ class RouteChecks:
 
         ## check if 'allowed_route' is a field name in LiteLLMRoutes
         if any(allowed_route in LiteLLMRoutes._member_names_ for allowed_route in valid_token.allowed_routes):
-            route_in_groups: Final = RouteChecks._route_without_known_provider_prefix(route=route)
+            routes_in_groups: Final = (
+                route,
+                RouteChecks._route_without_known_provider_prefix(
+                    route=route, method=RouteChecks.get_request_method(request=request)
+                ),
+            )
             for allowed_route in valid_token.allowed_routes:
                 if allowed_route in LiteLLMRoutes._member_names_:
-                    if RouteChecks.check_route_access(
-                        route=route_in_groups,
-                        allowed_routes=LiteLLMRoutes[allowed_route].value,
+                    if any(
+                        RouteChecks.check_route_access(
+                            route=route_in_groups,
+                            allowed_routes=LiteLLMRoutes[allowed_route].value,
+                        )
+                        for route_in_groups in routes_in_groups
                     ):
                         if (
                             allowed_route in _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS
@@ -516,22 +523,30 @@ class RouteChecks:
         return route in _QUEUED_INFERENCE_ROUTES or RouteChecks.is_llm_api_route(route=route)
 
     @staticmethod
+    def _is_known_provider(provider: str) -> bool:
+        return provider in _JSON_PROVIDERS or provider in litellm.provider_list
+
+    @staticmethod
     def _is_known_provider_batch_or_file_route(route: str) -> bool:
-        provider: Final = route.removeprefix("/").partition("/")[0]
-        return provider in _KNOWN_PROVIDERS and any(
+        return RouteChecks._is_known_provider(provider=route.removeprefix("/").partition("/")[0]) and any(
             RouteChecks._route_matches_pattern(route=route, pattern=template)
             for template in PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES
         )
 
     @staticmethod
-    def _route_without_known_provider_prefix(route: str) -> str:
-        if not RouteChecks._is_known_provider_batch_or_file_route(route=route):
+    def _route_without_known_provider_prefix(route: str, method: str | None) -> str:
+        provider, _, route_after_provider = route.removeprefix("/").partition("/")
+        served_by_batch_or_file_handler: Final = any(
+            method in methods and RouteChecks._route_matches_pattern(route=route, pattern=template)
+            for template, methods in PROVIDER_PREFIXED_BATCH_AND_FILE_METHODS.items()
+        )
+        if not served_by_batch_or_file_handler or not RouteChecks._is_known_provider(provider=provider):
             return route
-        return "/" + route.removeprefix("/").partition("/")[2]
+        return f"/{route_after_provider}"
 
     @staticmethod
     def require_known_provider(provider: str) -> None:
-        if provider not in _KNOWN_PROVIDERS:
+        if not RouteChecks._is_known_provider(provider=provider):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unknown provider: {provider}")
 
     @staticmethod
