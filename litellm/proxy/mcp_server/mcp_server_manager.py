@@ -3345,10 +3345,8 @@ class MCPServerManager:
     def remove_server_tool_routing(self, server: MCPServer) -> None:
         from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 
-        prefix_root: Final = normalize_server_name(get_server_prefix(server))
-        if server.spec_path and prefix_root:
-            openapi_key_prefix: Final = prefix_root + MCP_TOOL_PREFIX_SEPARATOR
-            global_mcp_tool_registry.unregister_tools_with_prefix(openapi_key_prefix)
+        if server.spec_path:
+            global_mcp_tool_registry.unregister_server_tools(server.server_id)
 
         owned_normalized: Final = self.owned_mapping_values(server)
 

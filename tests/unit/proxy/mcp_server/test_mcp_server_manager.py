@@ -20649,10 +20649,10 @@ async def test_catalog_cancelled_registration_does_not_publish_partial_handlers(
     assert manager.registry == {}
 
 
-def _revision_row(revision):
+def _revision_row(revision, *, overrides=None):
     from types import SimpleNamespace
 
-    return SimpleNamespace(reload_revision=revision)
+    return SimpleNamespace(reload_revision=revision, param_value=overrides)
 
 
 @pytest.mark.asyncio
@@ -20711,6 +20711,40 @@ async def test_scheduled_catalog_fetches_when_revision_changes_or_is_missing(mon
 
     assert manager.registry["catalog-server"].name == "updated"
     assert read_rows.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_disabling_config_openapi_server_preserves_tools_of_longer_alias(monkeypatch, tmp_path):
+    from litellm.proxy.mcp_server import tool_registry
+
+    registry = tool_registry.MCPToolRegistry()
+    monkeypatch.setattr(tool_registry, "global_mcp_tool_registry", registry)
+    revisions = AsyncMock(return_value=_revision_row(7))
+    _catalog_database(monkeypatch, AsyncMock(return_value=[]), revisions)
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({"openapi": "3.0.0", "paths": {"/list": {"get": {"operationId": "list"}}}}))
+    manager = MCPServerManager()
+    await manager.load_servers_from_config(
+        {
+            "billing": {
+                "server_id": "billing",
+                "alias": "billing",
+                "url": "https://example.com",
+                "spec_path": str(spec),
+            },
+            "admin": {
+                "server_id": "admin",
+                "alias": "billing-admin",
+                "url": "https://example.com",
+                "spec_path": str(spec),
+            },
+        }
+    )
+    assert {tool.name for tool in registry.list_tools()} == {"billing-list", "billing-admin-list"}
+
+    revisions.return_value = _revision_row(8, overrides={"billing": True})
+    assert (await manager.catalog.list())["billing"].disabled
+    assert {tool.name for tool in registry.list_tools()} == {"billing-admin-list"}
 
 
 @pytest.mark.asyncio
