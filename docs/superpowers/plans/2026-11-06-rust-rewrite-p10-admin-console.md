@@ -1755,7 +1755,7 @@
 | §8.18.3 C | Gemini 托管 agents（`/v1beta/agents`）与 body allowlist、`base_environment` 出网 fail closed | admin-routes-leftovers 车道 | 两条实现期回写在同一段 |
 | §8.26.5 | analytics 余项（keys、users、requesters、deployments） | admin-routes-leftovers 车道 | agent/customer/end_user 拆分原记 DESIGN-GAP，已由裁定 67 定案（下两行） |
 | §8.26.5（裁定 67） | end_user 与 customer 的 key 拆分：`GET /admin/v1/analytics/keys?end_user_id=`（含 `model_group_id`、`search`），金额与用量取自 `spend_events`，可见范围复用 `scope_params` 谓词 | admin-routes-leftovers 车道（不编号，2026-12-05） | 用例 `http_identity::admin_request_logs::end_user_key_breakdown_sums_to_the_unsplit_end_user_spend_of_the_same_window`（各拆分之和等于同窗口 `scope_type=end_user` 合计）、`http_identity::admin_request_logs::another_organizations_end_user_never_appears_in_a_key_breakdown`；A.2 六行转实现中，g33-spend 六行转 route |
-| §8.26.5（裁定 67，agent） | agent 的 key 拆分 | 不在本车道内 | 等裁定 63（agent 定义入库，lane agent-definitions）；A.2 三行标实现中并指向裁定 63 |
+| §8.26.5（裁定 67，agent） | agent 的 key 拆分：`GET /admin/v1/analytics/keys?agent_id=`（含 `model_group_id`、`search`），按 `spend_events.agent_billing_id` 求和，口径与可见范围同 end_user（`KeyOwner::Agent`、`agent_key_totals` 与 end_user 并列） | agent-definitions 车道（不编号，2026-12-05，裁定 63 之后） | 用例 `http_identity::admin_request_logs::agent_key_breakdown_sums_to_the_unsplit_key_spend_of_the_same_window`（各 agent 拆分加未归属费用等于同窗口不拆分 key 合计）、`http_identity::admin_request_logs::another_organizations_agent_never_appears_in_a_key_breakdown`；A.2 三行改指用例，g33-spend 三行转 route |
 | 附录 A.2 余项 | policies（删全部版本、validate）、evals cancel、provider 前缀 batches | admin-routes-leftovers 车道 | 语义待用户确认项见进度台账本车道一节 |
 
 **反向（任务 → 设计条目）。** 无超范围任务。

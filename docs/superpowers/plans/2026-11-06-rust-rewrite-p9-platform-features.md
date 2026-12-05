@@ -1272,6 +1272,21 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | §8.23.5 | memory | 1、18 |
 | §8.23.6 | harness 与 sandbox-runner（profile、回调凭证、网关 API、会话与 resume、计费、失败处理、code interpreter） | 2、20、21、22、23、24、25、26 |
 | §8.23.7 | A2A 与 agent registry（数据模型、服务端、客户端、托管身份、kill switch、make_public、计费、discover、语义搜索） | 2、27、28、29、30、31 |
+| §8.23.7.1 数据模型 | `agents` 加 `model_group_id`（FK）、`system_prompt`（≤64KiB）、`mcp_tools`、`owner_team`、`owner_user` 与 CHECK；领域 `AgentDefinition`、`ModelGroupRef`、`AgentMcpTool`、`check_definition` | lane agent-definitions（用户裁定 2026-12-05，commit 0ff06999a6、19a726f269） |
+| §8.23.7.1 授权 | `AgentSpec::target()`（org、team、owner_user）；team_admin、member 的 Agents 读写规则；矩阵行 | lane agent-definitions（19a726f269，`authz_matrix.toml`） |
+| §8.23.7.1 可见范围 SSOT | `auth::reachable_exact_group`、`reachable_global_group`；`mcp::authz::reachable_server`、`reachable_global_server`（与 key 可见性同一 `scope_servers`） | lane agent-definitions（0144cbabeb） |
+| §8.23.7.1 写入 | 组按名或 id 解析后按 id 存；server 与 owner team 校验（422）；owner_user 只能是本人（403）；所有者与 kind 不可改（400）；省略 owner_org 时取 team 所在组织；审计 details 不含 prompt | lane agent-definitions（457bc84072、763c32f5ad） |
+| §8.23.7.1 计费 | 调用方 key 经 chat 管道或工具循环准入与结算，定义无 agent 价格与准入 | lane agent-definitions（dde4993d31，`PipelineAgentModels`） |
+| §8.23.7.1 计费：spend 归因 | 定义调用的 spend 事件 `agent_target_id`/`agent_billing_id` 为定义、`agent_actor_id` 为调用方 key 的 agent、`key_id` 为调用方；`Principal.agent_target`、`CallPipeline::run_for_agent`、`Principal::agent_attribution` | lane agent-definitions（1168e16e47，用例 `app::agents::call::definition_call_spend_event_names_the_definition_and_the_callers_key_pays`） |
+| §8.23.7.1 调用解析：须确认的工具 | `require_approval = "always"` 已核实：工具循环以 ClientAction 结束、不执行工具，整段与流式回答都带回 `tool_calls`；A2A 对含 `auto_execute = false` 的定义 501 | lane agent-definitions（eae471d0f4，用例 `app::agents::call::definition_tool_waiting_for_approval_never_runs_and_hands_the_call_to_the_client`） |
+| §8.23.7.1 调用解析 | `reachable` 加 `admits_caller` 收窄；trace id；组与 server 按调用方重判（409）；客户端 tools 与 system/developer 消息 400；改写；未装配或无调用方凭证 501 | lane agent-definitions（dde4993d31） |
+| §8.23.7.1 错误路径 | 404、400、409 `agent_backend_unavailable`、501 `agent_backend_not_served`、A2A `-32601`/`-32602`/`-32000` | lane agent-definitions（dde4993d31，`PlatformError`） |
+| §8.23.7.1 审计 | `agent.create`、`agent.update`、`agent.delete` 的 details 与 team | lane agent-definitions（457bc84072） |
+| §8.23.7.1 呈现：管理面 | `/admin/v1/agents` 的 `definition` 请求体与视图（utoipa 登记 `AgentDefinitionBody`、`AgentDefinitionView`、`AgentMcpToolBody`） | lane agent-definitions（457bc84072；路由层用例 888744ee4e `http_identity::admin_agents::a_definition_body_is_parsed_shown_and_refused_with_stable_codes`；openapi json 与生成客户端待编译槽重生成） |
+| §8.23.7.1 呈现：数据面 | `model=a2a/<agent>` 与 `/a2a/{agent}` 的 message/send、message/stream；`GET /v1/agents` 收窄 | lane agent-definitions（dde4993d31） |
+| §8.23.7.1 呈现：控制台 | playground agent builder（`AgentBuilder.tsx`） | lane agent-definitions（0223c3858f；vitest 用例 60e0ef03a8 `pages_platform::playground_agent_builder_saves_a_definition_the_gateway_judges_and_chats_with_it`，替换 console-pages 的 `playground_agent_builder_names_the_stored_agent_route_it_lacks`） |
+| §8.23.7.1 DESIGN-GAP | A2A 任务存储与多轮历史、定义上的 guardrails/limit_policy/价格/kill switch（spend 的 `agent_target_id` 已由 1168e16e47 补上） | 不在计划内：设计明确不实现，写入时拒绝（fail closed） |
+| §8.26.5（裁定 67，agent，裁定 63 之后） | `GET /admin/v1/analytics/keys?agent_id=` 的 agent key 拆分（`KeyOwner::Agent`、`agent_key_totals`） | 不在本计划内：P10 计划 §8.26.5 行承接，由 lane agent-definitions 交付（8d61335ae8，合入 admin-routes-leftovers 5efda18fb8 之后） |
 | §8.23.8 | RAG ingest 与 query（PDF 缓冲上限 `[rag] pdf_buffer_limit`，超限 413，OD-18 已回写设计） | 33、34 |
 | §8.23.8 PDF worker 参数（2026-12-05 审计 C5 回写） | 固定的 `--max-pages`、`--max-chars`、`--sandbox` 为准，worker 拒绝重复的取值参数，网关 `args` 不再重复限额 | 16（final lane authz-and-worker-fixes） |
 | §8.23.9 | search tools（含免费额度，免费额度计数在 P5 Task 4；名称在 `(owner_org, name)` 内唯一，E-P9T1-1，取代"同名多工具按 weighted_random 选择"） | 1、32 |
@@ -1338,6 +1353,50 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | P5 OD-2、OD-3 | `/v1/search` 路由与资源归 P9，dec、a2a、agent、RAG、skills 端点归 P9 | 15b、15c、28 至 30、32 至 34、17 |
 | P7 接口点 | agent search 与 skill search 虚拟工具 | 28b（依赖 P7 Task 24b） |
 | P8 OD-1 | `PolicySource` 真实实现与 pipeline 步骤语义 | 11、12 |
+| §1 | 意图与背景 | 不在计划内：背景说明，无实现条目 |
+| §2 | 目标、非目标、反目标 | 不在计划内：总纲，平台功能的目标落在 §8.23、§8.24 各行 |
+| §2.1 | 目标（V1 全量能力对等） | 不在计划内：由各阶段计划按附录 A 分摊，P9 部分见 A.2、A.3 各行 |
+| §2.2 | 非目标 | 不在计划内：无实现条目 |
+| §2.3 | 反目标 | 不在计划内：约束性条目，由各任务的验收用例体现 |
+| §2.4 | 零 Python 范围与许可证约束 | 不在计划内：全局约束（P0、P12 守门），本计划只遵守 |
+| §3 | 约束 | 不在计划内：全局约束，本计划只遵守 |
+| §4.2 | 一次推理请求的生命周期 | 不在计划内：P2、P3 管道计划；P9 只接入其扩展点 |
+| §4.3 | 请求标识与响应头 | 不在计划内：P2 计划 |
+| §5 | Workspace 与分层 | 不在计划内：P0 计划 |
+| §5.1 | 最终目录结构 | 不在计划内：P0 计划 |
+| §5.2 | 依赖规则 | 不在计划内：P0、P12 计划（`cargo deny` 与自定义检查） |
+| §5.3 | 运行时并发模型 | 不在计划内：P0、P2 计划 |
+| §6.1 | 租户与身份 | 不在计划内：P1 计划；P9 只读 `Principal` 与授权 |
+| §6.3 | 模型与路由域 | 不在计划内：P2 计划；§8.23.7.1 复用其名称解析（lane agent-definitions） |
+| §6.6 | 状态机 | 不在计划内：P2、P3 计划 |
+| §7.1 | 协议族与显式桥接 | 不在计划内：P5 计划 |
+| §7.2 | Provider 端口 | 不在计划内：P3 计划 |
+| §7.3 | Provider 覆盖策略 | 不在计划内：P3 计划 |
+| §7.4 | 声明式 provider spec | 不在计划内：P3 计划 |
+| §8.1 | 认证 | 不在计划内：P1 计划 |
+| §8.2 | 准入控制 | 不在计划内：P2 计划；P9 的子调用与 agent 准入复用它 |
+| §8.3 | Router | 不在计划内：P2 计划；智能路由归本计划 §8.24 行 |
+| §8.4 | 推理管道 | 不在计划内：P2 计划；§8.23.7.1 定义调用经它执行（lane agent-definitions） |
+| §8.6 | 插件扩展点 | 不在计划内：P4 计划 |
+| §8.7 | Spend 账本 | 不在计划内：P2 计划 |
+| §8.8 | 成本与模型目录 | 不在计划内：P3 计划 |
+| §8.9 | 可观测性 | 不在计划内：P8 计划 |
+| §8.13 | 凭证与 Secret | 不在计划内：P6 计划 |
+| §8.14 | 出站 HTTP | 不在计划内：P3 计划 |
+| §8.15 | Responses 状态存储 | 不在计划内：P5 计划 |
+| §8.19 | callback 集成 | 不在计划内：P8 计划 |
+| §8.20 | guardrail 框架 | 不在计划内：P8 计划 |
+| §8.21 | 身份与单点登录 | 不在计划内：P6 计划 |
+| §8.22 | 告警 | 不在计划内：P8 计划 |
+| §8.25 | 管理控制台 | 不在计划内：P10 计划；§8.23.7.1 的 playground agent builder 由 lane agent-definitions 交付 |
+| §8.27 | 交付物 | 不在计划内：P12 计划 |
+| §10 | 非功能需求 | 不在计划内：P11、P12 计划 |
+| §11 | 测试策略 | 不在计划内：全局约束，本计划只遵守 |
+| §13 | 一刀切上线 | 不在计划内：P12 计划 |
+| §13.1 | 灾备 | 不在计划内：P12 计划 |
+| §14 | ADR 清单 | 不在计划内：各 ADR 随其阶段写入 |
+| §15 | 风险 | 不在计划内：无实现条目 |
+| §17 | 留给实现者的事项 | 不在计划内：逐项归入各阶段计划 |
 
 ### 反向（任务 -> 设计条目）
 
@@ -1373,6 +1432,12 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | 54 | §8.12、§8.16 P9 任务行、§4.1 |
 | 55 | 路线图 Review Focus 与全局安全约束汇总（不新增设计条目，只回归） |
 | 56 | 路线图 ADR 归属、设计回写纪律 |
+
+### 双向审查结论
+
+- 正向：设计 §8.23、§8.24 及上表其余行均有任务或 lane 承接；§8.23.7.1（用户裁定 2026-12-05，存储的 agent 定义）按小节逐条登记到 lane agent-definitions 的提交；全局与其他阶段的小节逐节列为"不在计划内"并写明归属。
+- 反向：lane agent-definitions 的每个提交都能追溯到 §8.23.7.1 的条目（数据模型、授权、可见范围 SSOT、写入、计费、调用解析、错误路径、审计、呈现），没有超范围的改动；实现期裁定（收窄放在领域函数而非 `list_visible` SQL、A2A 走文本契约、整段流、省略 owner_org 时取 team 所在组织）已回写设计 §8.23.7.1。2026-12-05 跟进项（`require_approval = "always"` 核实与 A2A 501、定义调用的 spend 归因、管理面路由层用例、控制台替换用例、agent analytics 拆分）各有对应行与用例，设计回写带 `[用户裁定 2026-12-05：…]` 标记。
+- 不匹配项：无未处理项。原有任务的结论见下节"核对范围与结论"。
 
 ## 核对范围与结论
 

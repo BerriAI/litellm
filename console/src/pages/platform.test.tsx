@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { runtime } from '../api/request';
-import { clearBrowserCookies, connectGateway } from '../test/gateway';
+import { clearBrowserCookies, connectGateway, seed } from '../test/gateway';
 import { FakeModel, wireModel } from '../test/fakeModel';
 import { renderApp, signIn, strictI18n } from '../test/harness';
 import { definePageCases, entryOf, openAs, say, sectionOf, settled } from '../test/pages';
@@ -153,11 +153,68 @@ describe('platform', () => {
     }
   });
 
-  it('pages_platform::playground_agent_builder_names_the_stored_agent_route_it_lacks', async () => {
-    await openPlayground();
+  it('pages_platform::playground_agent_builder_saves_a_definition_the_gateway_judges_and_chats_with_it', async () => {
+    const user = await openPlayground();
+    // Every save is recorded with the gateway's status; once `stored` is set, the save is answered
+    // with it instead (the stand-in data plane serves no model group the gateway could pin).
+    const saves: { body: Record<string, unknown>; status: number }[] = [];
+    let stored: object | undefined;
+    const live = runtime.fetch;
+    runtime.fetch = async (input, init) => {
+      if (new URL(String(input)).pathname !== '/admin/v1/agents' || init?.method !== 'POST') return live(input, init);
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      const resp =
+        stored === undefined
+          ? await live(input, init)
+          : new Response(JSON.stringify(stored), { status: 201, headers: { 'content-type': 'application/json' } });
+      saves.push({ body, status: resp.status });
+      return resp;
+    };
     const section = await sectionOf('playground', 'chat_compare_agent_builder_compliance_systemone');
-    expect(within(section).getByText(say('kit.unavailable'))).toBeInTheDocument();
-    expect(within(section).getByText(/stored agent definition/)).toBeInTheDocument();
+    expect(within(section).queryByText(say('kit.unavailable'))).not.toBeInTheDocument();
+    const builder = await within(section).findByRole('group', { name: say('pages.playground.agent_builder') });
+    await waitFor(() => expect(within(builder).getByLabelText(say('fields.model'))).toHaveValue('model-a'));
+    await user.type(within(builder).getByLabelText(say('fields.name')), 'helper');
+    await user.type(within(builder).getByLabelText(say('fields.system_prompt')), 'You answer briefly.');
+    const saveForm = within(builder).getByRole('form', { name: say('actions.save') });
+
+    // The real gateway pins no group it does not serve to the caller: the save fails closed and the
+    // builder shows the gateway's refusal.
+    await user.click(within(saveForm).getByRole('button', { name: say('actions.save') }));
+    await within(builder).findByText(/^invalid_reference: /);
+    expect(saves).toHaveLength(1);
+    expect(saves[0]?.status).toBe(422);
+    expect(saves[0]?.body).toEqual({
+      name: 'helper',
+      card: { name: 'helper', description: 'helper' },
+      backend_kind: 'model_group',
+      definition: {
+        model_group: 'model-a',
+        system_prompt: 'You answer briefly.',
+        mcp_tools: [],
+        owner_team_id: seed().member.team_id,
+        owner_user_id: seed().member.user_id,
+      },
+    });
+    expect(within(builder).queryByRole('form', { name: say('actions.send') })).not.toBeInTheDocument();
+
+    // Once stored, the builder chats with it as `a2a/<name>` through the data plane, with the
+    // playground key and never the session cookie, sending no tools and no system prompt of its own.
+    stored = { id: '01JAGENTDEFINITION0000000000', name: 'helper' };
+    await user.click(within(saveForm).getByRole('button', { name: say('actions.save') }));
+    await within(builder).findByText(/a2a\/helper/);
+    model.replies.push({ content: 'agent pong' });
+    const chatForm = within(builder).getByRole('form', { name: say('actions.send') });
+    await user.type(within(chatForm).getByLabelText(say('fields.message')), 'ping agent');
+    await user.click(within(chatForm).getByRole('button', { name: say('actions.send') }));
+    await within(builder).findByText('agent pong');
+    const sent = model.completions().filter((entry) => entry.body?.model === 'a2a/helper');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.body?.messages).toEqual([{ role: 'user', content: 'ping agent' }]);
+    expect(sent[0]?.body?.tools).toBeUndefined();
+    expect(sent[0]?.body?.stream).toBe(false);
+    expect(sent[0]?.authorization).toMatch(/^Bearer \S+/);
+    expect(sent[0]?.cookie).toBeUndefined();
   });
 
   it('pages_platform::playground_realtime_carries_the_key_as_a_subprotocol_and_never_in_the_url', async () => {

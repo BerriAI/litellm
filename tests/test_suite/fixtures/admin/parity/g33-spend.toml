@@ -4,9 +4,9 @@
 rows = [
   ["GET", "/agent/daily/activity", "route", "GET /admin/v1/spend?group_by=resource (design 8.23, agent spend is read by resource; scope_type=agent is 422 until an agent rollup exists)"],
   ["GET", "/agent/daily/activity/aggregated", "route", "GET /admin/v1/spend?group_by=resource (design 8.23, agent spend is read by resource; scope_type=agent is 422 until an agent rollup exists)"],
-  ["GET", "/agent/daily/activity/aggregated/keys", "other_phase", "usage analytics (analytics resources, not the spend rollups)"],
-  ["GET", "/agent/daily/activity/aggregated/model_top_keys", "other_phase", "usage analytics (analytics resources, not the spend rollups)"],
-  ["GET", "/agent/daily/activity/aggregated/search", "other_phase", "usage analytics (analytics resources, not the spend rollups)"],
+  ["GET", "/agent/daily/activity/aggregated/keys", "route", "GET /admin/v1/analytics/keys?agent_id= (the keys whose spend was billed to the agent, from the ledger's spend events, design 8.26.5)"],
+  ["GET", "/agent/daily/activity/aggregated/model_top_keys", "route", "GET /admin/v1/analytics/keys?agent_id=&model_group_id= (the agent's spend on one model group by key, design 8.26.5)"],
+  ["GET", "/agent/daily/activity/aggregated/search", "route", "GET /admin/v1/analytics/keys?agent_id=&search= (the agent's keys whose name or prefix matches, design 8.26.5)"],
   ["GET", "/agent/daily/activity/export", "route", "POST /admin/v1/spend/exports"],
   ["GET", "/customer/daily/activity", "route", "GET /admin/v1/spend?scope_type=end_user&granularity=day"],
   ["GET", "/customer/daily/activity/aggregated", "route", "GET /admin/v1/spend?scope_type=end_user&granularity=day"],

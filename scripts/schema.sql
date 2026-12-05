@@ -218,6 +218,18 @@ CREATE TABLE agents (
   price jsonb, require_trace_id boolean NOT NULL DEFAULT false, guardrails text[] NOT NULL DEFAULT '{}', limit_policy jsonb,
   bridge_config jsonb,   -- the platform parameters of a bridged agent, typed per backend_kind (§8.23.7); NULL for a2a
   CHECK (backend_kind <> 'a2a' OR bridge_config IS NULL),
+  -- [用户裁定 2026-12-05：存储的 agent 定义，设计并实现]（§8.23.7.1）：backend_kind = 'model_group' 的行是存储的 agent 定义；
+  -- model_group_id 的外键在 model_groups 之后补加；mcp_tools 只经 domain AgentMcpTool 读写，失效在调用时判定，不存外键
+  model_group_id uuid, system_prompt text CHECK (octet_length(system_prompt) <= 65536),
+  mcp_tools jsonb NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(mcp_tools) = 'array'),
+  owner_team uuid REFERENCES teams (id), owner_user uuid REFERENCES users (id),
+  CHECK (owner_team IS NULL OR owner_org IS NOT NULL), CHECK (owner_user IS NULL OR owner_team IS NOT NULL),
+  CHECK ((backend_kind = 'model_group') = (model_group_id IS NOT NULL)),
+  CHECK (backend_kind = 'model_group'
+         OR (system_prompt IS NULL AND mcp_tools = '[]'::jsonb AND owner_team IS NULL AND owner_user IS NULL)),
+  CHECK (backend_kind <> 'model_group'
+         OR (backend_url IS NULL AND credential_id IS NULL AND bridge_config IS NULL AND secrets IS NULL
+             AND price IS NULL AND limit_policy IS NULL AND guardrails = '{}' AND passthrough_headers = '{}')),
   visibility text NOT NULL DEFAULT 'private' CHECK (visibility IN ('private','public')), public boolean NOT NULL DEFAULT false,
   identity_managed boolean NOT NULL DEFAULT false, created_by_user_id uuid REFERENCES users (id),
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
@@ -280,6 +292,7 @@ CREATE TABLE model_groups (
 );
 -- 软删除（R4）：名称只在未删除的行中唯一
 CREATE UNIQUE INDEX model_groups_owner_name ON model_groups (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+ALTER TABLE agents ADD FOREIGN KEY (model_group_id) REFERENCES model_groups (id);   -- §8.23.7.1
 CREATE TABLE deployments (
   id uuid PRIMARY KEY, model_group_id uuid NOT NULL REFERENCES model_groups (id), owner_org uuid REFERENCES organizations (id),
   provider text NOT NULL, endpoint jsonb NOT NULL, credential_id uuid REFERENCES credentials (id),

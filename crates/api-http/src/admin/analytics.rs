@@ -12,7 +12,7 @@ use litellm_app::admin::analytics::{
     AnalyticsAdmin, AnalyticsQuery, Days, DeploymentQuery, KeyBreakdown, KeyOwner, RequestGrouping,
     RequesterKind, UserOwner, paging, search_text,
 };
-use litellm_domain::ids::{ApiKeyId, EndUserId, ModelGroupId, OrgId, TeamId, UserId};
+use litellm_domain::ids::{AgentId, ApiKeyId, EndUserId, ModelGroupId, OrgId, TeamId, UserId};
 use serde_json::{Value, json};
 
 use super::error::AdminError;
@@ -246,7 +246,8 @@ async fn guardrail<Au: AdminAuthority, A: AnalyticsQuery + 'static>(
     Ok(ok(&series(&rows)))
 }
 
-/// At most one owner parameter (`org_id`, `team_id`, `user_id`, `end_user_id`) narrows a breakdown.
+/// At most one owner parameter (`org_id`, `team_id`, `user_id`, `end_user_id`, `agent_id`) narrows a
+/// breakdown.
 fn one_owner(query: &Option<String>, names: &[&str]) -> Result<(), AdminError> {
     let named = names
         .iter()
@@ -265,6 +266,7 @@ fn one_owner(query: &Option<String>, names: &[&str]) -> Result<(), AdminError> {
     params(("from" = String, Query, description = "first UTC day"), ("to" = String, Query, description = "last UTC day, included"),
            ("org_id" = Option<String>, Query), ("team_id" = Option<String>, Query), ("user_id" = Option<String>, Query, description = "the keys this user owns"),
            ("end_user_id" = Option<String>, Query, description = "the keys that served this end user, by its spend only"),
+           ("agent_id" = Option<String>, Query, description = "the keys whose calls were billed to this agent, by that spend only"),
            ("model_group_id" = Option<String>, Query, description = "only the spend on this model group"),
            ("search" = Option<String>, Query, description = "part of the key name or prefix, at most 64 characters"),
            ("limit" = Option<u32>, Query, description = "1 to 200, default 50"), ("offset" = Option<u32>, Query, description = "at most 10000")),
@@ -275,7 +277,10 @@ async fn keys<Au: AdminAuthority, A: AnalyticsQuery + 'static>(
     caller: AdminCaller,
     RawQuery(query): RawQuery,
 ) -> Result<Response, AdminError> {
-    one_owner(&query, &["org_id", "team_id", "user_id", "end_user_id"])?;
+    one_owner(
+        &query,
+        &["org_id", "team_id", "user_id", "end_user_id", "agent_id"],
+    )?;
     let owner = if let Some(org) = query_param::<OrgId>(&query, "org_id")? {
         KeyOwner::Org(org.ulid())
     } else if let Some(team) = query_param::<TeamId>(&query, "team_id")? {
@@ -284,6 +289,8 @@ async fn keys<Au: AdminAuthority, A: AnalyticsQuery + 'static>(
         KeyOwner::User(user.ulid())
     } else if let Some(end_user) = query_param::<EndUserId>(&query, "end_user_id")? {
         KeyOwner::EndUser(end_user.ulid())
+    } else if let Some(agent) = query_param::<AgentId>(&query, "agent_id")? {
+        KeyOwner::Agent(agent.ulid())
     } else {
         KeyOwner::Any
     };
