@@ -3644,10 +3644,10 @@ class TestWebSocketTurnAdmission:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "minute_tokens, forwarded, refusals",
-        [(999, ["one", "two", "three"], []), (1000, ["one"], [(429, "rate_limit_exceeded")] * 2)],
+        [(999, ["one", "two", "three"], []), (1000, [], [(429, "rate_limit_exceeded")] * 3)],
         ids=["below-the-key-tpm-limit", "at-the-key-tpm-limit"],
     )
-    async def test_native_socket_refuses_later_turns_once_the_legacy_limiter_sees_the_key_minute_at_its_tpm_limit(
+    async def test_native_socket_refuses_every_turn_once_the_legacy_limiter_sees_the_key_minute_at_its_tpm_limit(
         self,
         monkeypatch: pytest.MonkeyPatch,
         minute_tokens: int,
