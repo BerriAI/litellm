@@ -195,7 +195,7 @@ from litellm.integrations.custom_logger_v2.outcomes import (
 from litellm.integrations.custom_logger_v2.patches import LiveFields, apply_patch
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
-from litellm.integrations.SlackAlerting.utils import add_langfuse_trace_id_to_alert
+from litellm.integrations.SlackAlerting.utils import add_langfuse_trace_id_to_alert, is_llm_exception_alert_suppressed
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
@@ -4821,14 +4821,17 @@ class ProxyLogging:
             if litellm_debug_info is not None:
                 exception_str += litellm_debug_info
 
-            asyncio.create_task(
-                self.alerting_handler(
-                    message=redact_string(f"LLM API call failed: `{exception_str}`"),
-                    level="High",
-                    alert_type=AlertType.llm_exceptions,
-                    request_data=request_data,
+            if not is_llm_exception_alert_suppressed(
+                self.slack_alerting_instance.alerting_args.llm_exception_filters, original_exception, exception_str
+            ):
+                asyncio.create_task(
+                    self.alerting_handler(
+                        message=redact_string(f"LLM API call failed: `{exception_str}`"),
+                        level="High",
+                        alert_type=AlertType.llm_exceptions,
+                        request_data=request_data,
+                    )
                 )
-            )
 
         # Auth and pass-through failure bodies are unstripped client input, and
         # the logging handler below flattens body keys into model_call_details,
