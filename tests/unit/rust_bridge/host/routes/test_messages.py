@@ -29,6 +29,7 @@ from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.constants import (
     ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS,
     ANTHROPIC_MESSAGES_MAX_DETACHED_STREAM_DRAINS,
+    COMPLETION_HTTP_FALLBACK_SECONDS,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
 )
 from litellm.integrations.custom_logger import CustomLogger
@@ -537,11 +538,29 @@ def _marked(phase: str | None = None, *args: object) -> ValueError:
     return error
 
 
+def _chunk_read_timeout_text(seconds: float) -> str:
+    return (
+        f"No stream chunk arrived within the per-chunk read timeout of {seconds} seconds. "
+        "That limit is stream_timeout when set, otherwise the request timeout. "
+        "The connection was still open."
+    )
+
+
+@pytest.mark.parametrize("disabled", (None, "true"), ids=("aiohttp", "httpx"))
 @pytest.mark.parametrize(
-    ("disabled", "text"), ((None, "Timeout on reading data from socket"), ("true", "")), ids=("aiohttp", "httpx")
+    ("fields", "seconds"),
+    (
+        ({}, COMPLETION_HTTP_FALLBACK_SECONDS),
+        ({"timeout": 12.0}, 12.0),
+        ({"timeout": 12.0, "stream_timeout": 50.0}, 50.0),
+        ({"timeout": 12.0, "stream_timeout": 0}, 12.0),
+        ({"timeout": httpx.Timeout(5.0, read=20.0)}, 20.0),
+        ({"timeout": 12.0, "stream_timeout": httpx.Timeout(5.0, read=8.0)}, 8.0),
+        ({"timeout": 12.0, "stream_timeout": "50"}, 50.0),
+    ),
 )
-def test_a_stalled_stream_body_reaches_the_caller_as_the_transport_timeout(
-    monkeypatch: pytest.MonkeyPatch, disabled: str | None, text: str
+def test_a_stalled_stream_body_names_the_per_chunk_read_timeout(
+    monkeypatch: pytest.MonkeyPatch, disabled: str | None, fields: Mapping[str, object], seconds: float
 ) -> None:
     import httpx
 
@@ -551,10 +570,31 @@ def test_a_stalled_stream_body_reaches_the_caller_as_the_transport_timeout(
     else:
         monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", disabled)
 
-    mapped: Final = messages_host.map_failure(_marked("Body"), {"model": _ADAPTIVE_OPUS}, "anthropic")
+    mapped: Final = messages_host.map_failure(_marked("Body"), {"model": _ADAPTIVE_OPUS, **fields}, "anthropic")
 
     assert isinstance(mapped, httpx.ReadTimeout)
-    assert str(mapped) == text
+    assert str(mapped) == _chunk_read_timeout_text(seconds)
+
+
+def test_a_stalled_stream_body_stays_a_read_timeout_in_the_public_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from litellm.litellm_core_utils.exception_mapping_utils import exception_type
+
+    monkeypatch.setattr(litellm, "suppress_debug_info", True)
+    mapped: Final = messages_host.map_failure(
+        _marked("Body"), {"model": _ADAPTIVE_OPUS, "timeout": 12.0, "stream_timeout": 50.0}, "anthropic"
+    )
+
+    with pytest.raises(litellm.Timeout) as caught:
+        exception_type(model=_ADAPTIVE_OPUS, original_exception=mapped, custom_llm_provider="anthropic")
+
+    assert "per-chunk read timeout of 50.0 seconds" in str(caught.value)
+    assert isinstance(mapped, httpx.ReadTimeout)
+    assert isinstance(caught.value, litellm.Timeout)
+    assert "socket" not in str(caught.value).lower()
 
 
 @pytest.mark.parametrize(

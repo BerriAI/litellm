@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
 from enum import Enum
 from functools import partial
@@ -155,3 +156,43 @@ class CompletionTimeout:
         return CompletionTimeout.for_stream(
             stream_kind, request_timeout, None if stream_timeout is None else coerce(stream_timeout)
         )
+
+
+def _finite_read_seconds(limit: float | None) -> float | None:
+    if limit is None or not math.isfinite(limit) or limit <= 0:
+        return None
+    return limit
+
+
+def _positive_read_seconds(timeout: object) -> float | None:
+    """The per-read limit of a timeout, or None when it does not bound a read."""
+    if isinstance(timeout, bool) or timeout is None:
+        return None
+    if isinstance(timeout, httpx.Timeout):
+        return _finite_read_seconds(timeout.read)
+    if isinstance(timeout, (int, float)):
+        return _finite_read_seconds(float(timeout))
+    if not isinstance(timeout, str):
+        return None
+    try:
+        parsed: Final = float(timeout)
+    except ValueError:
+        return None
+    return _finite_read_seconds(parsed)
+
+
+def chunk_read_timeout_message(timeout: object, stream_timeout: object) -> str:
+    """Text for a live stream that went quiet between chunks.
+
+    The deadline is ``stream_timeout`` when the caller set one, otherwise the request timeout, and the
+    completion fallback when neither is set. The same deadline is what the HTTP client's read timeout and
+    the messages route's per-chunk timer enforce.
+    """
+    seconds: Final = (
+        _positive_read_seconds(stream_timeout) or _positive_read_seconds(timeout) or COMPLETION_HTTP_FALLBACK_SECONDS
+    )
+    return (
+        f"No stream chunk arrived within the per-chunk read timeout of {seconds} seconds. "
+        "That limit is stream_timeout when set, otherwise the request timeout. "
+        "The connection was still open."
+    )
