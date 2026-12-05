@@ -6,11 +6,17 @@ from openai import AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
 
 from litellm._logging import verbose_logger
 from litellm.llms.azure.common_utils import BaseAzureLLM
+from litellm.llms.openai.common_utils import asend_create_without_duplicates, send_create_without_duplicates
 from litellm.llms.openai.fine_tuning.handler import (
     OpenAIFineTuningAPI,
+    acreate_job_once,
+    create_job_once,
     litellm_fine_tuning_job_from_response,
 )
+from litellm.types.llms.openai import CreateFineTuningJobRequest
 from litellm.types.utils import LiteLLMFineTuningJob
+
+_SUPERVISED_TRAINING: Final = 1
 
 
 class AzureOpenAIFineTuningAPI(OpenAIFineTuningAPI, BaseAzureLLM):
@@ -19,24 +25,24 @@ class AzureOpenAIFineTuningAPI(OpenAIFineTuningAPI, BaseAzureLLM):
     """
 
     @staticmethod
-    def _ensure_training_type(create_fine_tuning_job_data: dict[str, object]) -> None:
+    def _with_training_type(create_fine_tuning_job_data: CreateFineTuningJobRequest) -> CreateFineTuningJobRequest:
         """
         Azure requires trainingType in extra_body. Default to 1 (supervised) if omitted.
         """
-        extra_body = create_fine_tuning_job_data.get("extra_body") or {}
-        if not isinstance(extra_body, dict):
-            extra_body = {}
-        if extra_body.get("trainingType") is None:
-            extra_body["trainingType"] = 1
-            create_fine_tuning_job_data["extra_body"] = extra_body
-            verbose_logger.debug("Azure fine-tuning: defaulting trainingType=1 (supervised)")
+        extra_body: Final = create_fine_tuning_job_data.get("extra_body") or {}
+        if extra_body.get("trainingType") is not None:
+            return create_fine_tuning_job_data
+        verbose_logger.debug("Azure fine-tuning: defaulting trainingType=1 (supervised)")
+        return {**create_fine_tuning_job_data, "extra_body": {**extra_body, "trainingType": _SUPERVISED_TRAINING}}
 
     async def acreate_fine_tuning_job(
         self,
-        create_fine_tuning_job_data: dict,
+        create_fine_tuning_job_data: CreateFineTuningJobRequest,
         openai_client: AsyncOpenAI | AsyncAzureOpenAI,
     ) -> LiteLLMFineTuningJob:
-        response: Final = await openai_client.fine_tuning.jobs.create(**create_fine_tuning_job_data)
+        response: Final = await asend_create_without_duplicates(
+            openai_client, create_fine_tuning_job_data, acreate_job_once
+        )
         return litellm_fine_tuning_job_from_response(response, is_azure=True)
 
     async def acancel_fine_tuning_job(
@@ -58,7 +64,7 @@ class AzureOpenAIFineTuningAPI(OpenAIFineTuningAPI, BaseAzureLLM):
     def create_fine_tuning_job(
         self,
         _is_async: bool,
-        create_fine_tuning_job_data: dict,
+        create_fine_tuning_job_data: CreateFineTuningJobRequest,
         api_key: str | None,
         api_base: str | None,
         api_version: str | None,
@@ -68,8 +74,7 @@ class AzureOpenAIFineTuningAPI(OpenAIFineTuningAPI, BaseAzureLLM):
         client: OpenAI | AsyncOpenAI | AzureOpenAI | AsyncAzureOpenAI | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> LiteLLMFineTuningJob | Coroutine[object, object, LiteLLMFineTuningJob]:
-        self._ensure_training_type(create_fine_tuning_job_data)
-
+        request: Final = self._with_training_type(create_fine_tuning_job_data)
         openai_client: Final[OpenAI | AsyncOpenAI | AzureOpenAI | AsyncAzureOpenAI | None] = self.get_openai_client(
             api_key=api_key,
             api_base=api_base,
@@ -91,13 +96,10 @@ class AzureOpenAIFineTuningAPI(OpenAIFineTuningAPI, BaseAzureLLM):
                 raise ValueError(
                     "OpenAI client is not an instance of AsyncOpenAI. Make sure you passed an AsyncOpenAI client."
                 )
-            return self.acreate_fine_tuning_job(
-                create_fine_tuning_job_data=create_fine_tuning_job_data,
-                openai_client=openai_client,
-            )
+            return self.acreate_fine_tuning_job(create_fine_tuning_job_data=request, openai_client=openai_client)
 
-        verbose_logger.debug("creating fine tuning job, args= %s", create_fine_tuning_job_data)
-        response: Final = cast(OpenAI, openai_client).fine_tuning.jobs.create(**create_fine_tuning_job_data)
+        verbose_logger.debug("creating fine tuning job, args= %s", request)
+        response: Final = send_create_without_duplicates(cast(OpenAI, openai_client), request, create_job_once)
         return litellm_fine_tuning_job_from_response(response, is_azure=True)
 
     def cancel_fine_tuning_job(

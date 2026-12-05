@@ -2,7 +2,9 @@ import json
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
+import respx
 from openai import AsyncAzureOpenAI
 
 import litellm
@@ -54,28 +56,36 @@ def _mock_azure_client(
     return client
 
 
+_AZURE_ENDPOINT = "https://exampleopenaiendpoint-production.up.railway.app"
+
+
+@pytest.fixture
+def azure_create_route(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> respx.Route:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    return respx_mock.post(url__startswith=f"{_AZURE_ENDPOINT}/openai/fine_tuning/jobs").mock(
+        return_value=httpx.Response(200, json=_load_json("azure_create_raw_response.json"))
+    )
+
+
 @pytest.mark.asyncio
-async def test_azure_acreate_fine_tuning_job_request_and_output_match_expected_json():
+async def test_azure_acreate_fine_tuning_job_request_and_output_match_expected_json(azure_create_route: respx.Route):
     expected_request = _load_json("azure_create_request.json")
-    raw_response = _load_json("azure_create_raw_response.json")
     expected_output = _load_json("azure_create_expected_output.json")
 
-    mock_client = _mock_azure_client(create_payload=raw_response)
+    response = await litellm.acreate_fine_tuning_job(
+        model="gpt-35-turbo-1106",
+        training_file="file-5e4b20ecbd724182b9964f3cd2ab7212",
+        custom_llm_provider="azure",
+        api_base=_AZURE_ENDPOINT,
+        api_key="test-key",
+        api_version="2024-10-21",
+    )
 
-    with patch.object(
-        AzureOpenAIFineTuningAPI, "get_openai_client", return_value=mock_client
-    ):
-        response = await litellm.acreate_fine_tuning_job(
-            model="gpt-35-turbo-1106",
-            training_file="file-5e4b20ecbd724182b9964f3cd2ab7212",
-            custom_llm_provider="azure",
-            api_base="https://exampleopenaiendpoint-production.up.railway.app",
-            api_key="test-key",
-            api_version="2024-10-21",
-        )
-
-    request_kwargs = mock_client.fine_tuning.jobs.create.call_args.kwargs
-    assert request_kwargs == expected_request
+    sent_body = json.loads(azure_create_route.calls.last.request.content)
+    assert sent_body == {
+        **{key: value for key, value in expected_request.items() if key != "extra_body"},
+        **expected_request["extra_body"],
+    }
 
     response_dict = response.model_dump(exclude={"_hidden_params"})
     for key, expected_value in expected_output.items():
@@ -140,11 +150,28 @@ async def test_azure_acancel_fine_tuning_job_request_and_output_match_expected_j
     assert response.status == "cancelled"
 
 
-def test_azure_trainingtype_defaults_to_one():
-    handler = AzureOpenAIFineTuningAPI()
-    create_data = {"model": "gpt-4o-mini", "training_file": "file-test"}
+@pytest.mark.parametrize(
+    ("caller_training_type", "sent_training_type"),
+    [(None, 1), (2, 2)],
+    ids=["omitted-defaults-to-supervised", "caller-value-kept"],
+)
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+async def test_azure_fine_tuning_create_sends_the_callers_training_type_or_defaults_to_supervised(
+    azure_create_route: respx.Route, caller_training_type: int | None, sent_training_type: int, is_async: bool
+):
+    create = litellm.acreate_fine_tuning_job if is_async else litellm.create_fine_tuning_job
+    request = {
+        "model": "gpt-4o-mini",
+        "training_file": "file-test",
+        "custom_llm_provider": "azure",
+        "api_base": _AZURE_ENDPOINT,
+        "api_key": "test-key",
+        "api_version": "2024-10-21",
+        **({"trainingType": caller_training_type} if caller_training_type is not None else {}),
+    }
 
-    handler._ensure_training_type(create_data)
+    result = create(**request)
+    if is_async:
+        await result
 
-    assert "extra_body" in create_data
-    assert create_data["extra_body"]["trainingType"] == 1
+    assert json.loads(azure_create_route.calls.last.request.content)["trainingType"] == sent_training_type

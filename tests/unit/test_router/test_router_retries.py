@@ -806,6 +806,18 @@ _CREATED_OBJECTS: Final = {
         "purpose": "batch",
         "status": "processed",
     },
+    "fine-tuning-job": {
+        "id": "ftjob-abc123",
+        "object": "fine_tuning.job",
+        "created_at": 1,
+        "hyperparameters": {"n_epochs": 3},
+        "model": "gpt-batch",
+        "organization_id": "org-test",
+        "result_files": [],
+        "seed": 42,
+        "status": "validating_files",
+        "training_file": "file-abc123",
+    },
 }
 
 
@@ -841,6 +853,8 @@ async def _create(router: Router, create: str) -> object:
             endpoint="/v1/chat/completions",
             input_file_id="file-abc123",
         )
+    if create == "fine-tuning-job":
+        return await router.acreate_fine_tuning_job(model="batch-primary", training_file="file-abc123")
     return await router.acreate_file(
         model="batch-primary",
         file=("batch.jsonl", b'{"custom_id": "1", "body": {"model": "gpt-batch"}}\n', "application/jsonl"),
@@ -850,10 +864,10 @@ async def _create(router: Router, create: str) -> object:
 
 @pytest.mark.parametrize(
     "num_retries, orders",
-    [(2, 1), (0, 2)],
-    ids=["retries", "order-fallback"],
+    [(2, 1), (0, 2), (2, 2)],
+    ids=["retries", "order-fallback", "retries-and-order-fallback"],
 )
-@pytest.mark.parametrize("create", ["batch", "file"])
+@pytest.mark.parametrize("create", ["batch", "file", "fine-tuning-job"])
 async def test_a_create_that_times_out_is_neither_retried_nor_sent_to_a_fallback(
     create: str,
     num_retries: int,
@@ -879,7 +893,7 @@ async def test_a_create_that_times_out_is_neither_retried_nor_sent_to_a_fallback
     ]
 
 
-@pytest.mark.parametrize("create", ["batch", "file"])
+@pytest.mark.parametrize("create", ["batch", "file", "fine-tuning-job"])
 async def test_a_create_that_times_out_on_a_retry_is_not_retried_again(
     create: str,
     respx_mock: respx.MockRouter,
@@ -901,7 +915,7 @@ async def test_a_create_that_times_out_on_a_retry_is_not_retried_again(
     assert create_route.call_count == 2
 
 
-@pytest.mark.parametrize("create", ["batch", "file"])
+@pytest.mark.parametrize("create", ["batch", "file", "fine-tuning-job"])
 async def test_a_create_that_times_out_on_a_fallback_is_not_sent_to_the_next_fallback(
     create: str,
     respx_mock: respx.MockRouter,
@@ -965,18 +979,18 @@ async def test_a_batch_create_that_times_out_on_a_fallback_raises_the_fallbacks_
     assert "No fallback was attempted" not in raised.value.message
 
 
-@pytest.mark.parametrize("unsent_timeout", [httpx.ConnectTimeout, httpx.PoolTimeout])
+@pytest.mark.parametrize("unsent_failure", [httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout])
 @pytest.mark.parametrize(
     "num_retries, orders",
     [(1, 1), (0, 2)],
     ids=["retries", "order-fallback"],
 )
-@pytest.mark.parametrize("create", ["batch", "file"])
+@pytest.mark.parametrize("create", ["batch", "file", "fine-tuning-job"])
 async def test_a_create_that_timed_out_before_it_was_sent_is_still_retried_and_sent_to_a_fallback(
     create: str,
     num_retries: int,
     orders: int,
-    unsent_timeout: type[httpx.TimeoutException],
+    unsent_failure: type[httpx.TransportError],
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -984,7 +998,7 @@ async def test_a_create_that_timed_out_before_it_was_sent_is_still_retried_and_s
     api_base: Final = f"https://router-{create}-{orders}-unsent.test"
     create_route: Final = respx_mock.post(url__startswith=api_base).mock(
         side_effect=[
-            unsent_timeout("no connection to the provider before the caller's timeout"),
+            unsent_failure("no connection to the provider before the caller's timeout"),
             httpx.Response(200, json=_CREATED_OBJECTS[create]),
         ]
     )
@@ -1034,7 +1048,7 @@ async def test_a_mistral_batch_create_is_retried_only_when_the_failed_post_canno
     assert create_route.call_count == expected_posts
 
 
-@pytest.mark.parametrize("create", ["batch", "file"])
+@pytest.mark.parametrize("create", ["batch", "file", "fine-tuning-job"])
 async def test_a_create_whose_connection_dropped_after_it_was_sent_is_neither_retried_nor_sent_to_a_fallback(
     create: str,
     respx_mock: respx.MockRouter,
@@ -1088,7 +1102,7 @@ async def test_a_create_whose_answer_says_it_may_exist_is_sent_once(
     assert create_route.call_count == 1
 
 
-@pytest.mark.parametrize("create", ["batch", "file"])
+@pytest.mark.parametrize("create", ["batch", "file", "fine-tuning-job"])
 async def test_a_create_the_provider_rejected_with_should_retry_false_still_falls_back(
     create: str,
     respx_mock: respx.MockRouter,

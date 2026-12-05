@@ -44,7 +44,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_ssl_configuration,
     http2_enabled,
 )
-from litellm.types.llms.openai import CreateBatchRequest, CreateFileRequest
+from litellm.types.llms.openai import CreateBatchRequest, CreateFileRequest, CreateFineTuningJobRequest
 
 
 def _is_plain_dict(value: object) -> bool:
@@ -100,7 +100,7 @@ _AZURE_OPENAI_INIT_PARAMS: Final[tuple[str, ...]] = _get_client_init_params(Azur
 _OPENAI_API_HOST: Final[str] = "api.openai.com"
 
 _CreatedT = TypeVar("_CreatedT")
-_CreateRequestT = TypeVar("_CreateRequestT", CreateFileRequest, CreateBatchRequest)
+_CreateRequestT = TypeVar("_CreateRequestT", CreateFileRequest, CreateBatchRequest, CreateFineTuningJobRequest)
 _RETRY_COUNT_HEADER: Final = "x-stainless-retry-count"
 _CAUSES_THAT_CANNOT_HAVE_CREATED_ANYTHING: Final = (
     httpx.ConnectError,
@@ -230,7 +230,9 @@ def _seconds_before_resend(error: openai.APIError, max_retries: int, retries_lef
     )
 
 
-def _headers_to_number(request: CreateFileRequest | CreateBatchRequest) -> Mapping[str, str] | None:
+def _headers_to_number(
+    request: CreateFileRequest | CreateBatchRequest | CreateFineTuningJobRequest,
+) -> Mapping[str, str] | None:
     match request.get("extra_headers"):
         case None:
             return {}

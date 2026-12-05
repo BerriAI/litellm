@@ -25,6 +25,7 @@ from fastapi import Response
 
 import litellm
 import litellm.proxy.fine_tuning_endpoints.endpoints as endpoints
+from litellm.fine_tuning.main import acreate_fine_tuning_job
 import litellm.proxy.proxy_server as proxy_server
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -377,3 +378,54 @@ async def test_list__returns_the_jobs_the_configured_provider_lists(seams):
 
     assert [job.id for job in page.data] == [RAW_JOB_ID]
     assert page.has_more is False
+
+
+async def _request_data_unchanged(processing: ProxyBaseLLMRequestProcessing, **_: object):
+    return processing.data, MagicMock()
+
+
+_FINE_TUNING_JOB_MAY_EXIST_NOTICE: Final = (
+    "\n\nThe provider may already have created this fine-tuning job, "
+    "so check your newest fine-tuning jobs before you send it again"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer, should_retry, notice",
+    [
+        pytest.param(lambda: httpx.ReadTimeout("no answer in time"), "false", _FINE_TUNING_JOB_MAY_EXIST_NOTICE, id="read-timeout"),
+        pytest.param(
+            lambda: httpx.Response(504, json={"error": {"message": "the gateway gave up waiting"}}),
+            "false",
+            _FINE_TUNING_JOB_MAY_EXIST_NOTICE,
+            id="504",
+        ),
+        pytest.param(
+            lambda: httpx.Response(400, json={"error": {"message": "invalid training file"}}), None, "", id="400"
+        ),
+    ],
+)
+async def test_create__tells_the_caller_not_to_resend_only_a_job_the_provider_may_have_created(
+    seams, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, answer, should_retry, notice
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    seams.litellm_calls["acreate_fine_tuning_job"].side_effect = acreate_fine_tuning_job
+    create_route: Final = respx_mock.post(f"{FINE_TUNING_API_BASE}/fine_tuning/jobs").mock(side_effect=[answer()])
+    provider_config: Final = {
+        "custom_llm_provider": "openai",
+        "api_key": "sk-provider",
+        "api_base": FINE_TUNING_API_BASE,
+    }
+
+    with (
+        patch.object(endpoints, "fine_tuning_config", [provider_config]),
+        patch.object(ProxyBaseLLMRequestProcessing, "common_processing_pre_call_logic", _request_data_unchanged),
+        pytest.raises(ProxyException) as raised,
+    ):
+        await _create(RAW_FILE_ID)
+
+    assert create_route.call_count == 1
+    assert raised.value.headers.get("x-should-retry") == should_retry
+    assert raised.value.message.endswith(notice)
+    assert raised.value.message.count("The provider may already have created") == (1 if notice else 0)
