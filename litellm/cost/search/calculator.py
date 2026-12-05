@@ -252,7 +252,7 @@ def search_cost(
                 provider = pricing_provider or require_attributes(hidden_params, SupportsGetWithDefault, "get").get(
                     "custom_llm_provider", provider or None
                 )
-            candidate_region: str | None = (
+            candidate_region: Final[str | None] = (
                 _hidden_region_name(hidden_params, region_name) if hidden_params is not None else region_name
             )
             if candidate is None:

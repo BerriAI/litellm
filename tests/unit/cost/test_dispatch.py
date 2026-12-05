@@ -15103,7 +15103,7 @@ def test_search_call_applies_the_provider_discount_to_the_query_price(
 
 @pytest.mark.parametrize("model", [None, "search-tool-with-no-price"])
 def test_search_call_with_no_priced_model_raises(_local_model_cost_map: None, model: str | None) -> None:
-    with pytest.raises(Exception, match="Model is None|isn't mapped"):
+    with pytest.raises(Exception, match=r"Model is None|isn't mapped"):
         completion_cost(completion_response=None, model=model, call_type="asearch", optional_params={"query": "a"})
 
 
