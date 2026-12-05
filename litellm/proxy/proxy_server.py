@@ -408,6 +408,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
 from litellm.integrations.lens.proxy.adapter import router as lens_router
 from litellm.integrations.lens.proxy.pages import router as lens_pages_router
+from litellm.integrations.lens.proxy.privacy_endpoints import router as lens_privacy_router
 from litellm.integrations.otel.runtime import background_job_span, traced_background_job
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.litellm_core_utils.agentic_loop_settings import (
@@ -1741,6 +1742,11 @@ async def _install_rust_spend_log_writer(resources: AsyncExitStack, database: da
         resources.push_async_callback(uninstall_rust_spend_log_writer, database.prisma)
 
 
+def _bind_lens_callback_loop(resources: AsyncExitStack, loop: asyncio.AbstractEventLoop) -> None:
+    app.state.lens_callback_loop = loop
+    resources.callback(delattr, app.state, "lens_callback_loop")
+
+
 def _forget_prisma_client() -> None:
     global prisma_client  # noqa: PLW0603  # routes still read this global until they move to DatabaseDep
     prisma_client = None  # rebind-ok: a closed client must not survive into the next lifespan entry
@@ -1804,6 +1810,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     init_verbose_loggers()
 
     running_loop: Final = asyncio.get_running_loop()
+    _bind_lens_callback_loop(resources, running_loop)
     if isinstance(running_loop, asyncio.BaseEventLoop) and running_loop.get_debug():
         log_slow_gc_passes(threshold_seconds=running_loop.slow_callback_duration, log=verbose_proxy_logger.warning)
 
@@ -23484,6 +23491,7 @@ app.include_router(auto_router_management_router)
 app.include_router(tag_management_router)
 app.include_router(workflow_management_router)
 app.include_router(memory_router)
+app.include_router(lens_privacy_router)
 app.include_router(lens_router)
 app.include_router(lens_pages_router)
 app.include_router(plugin_router)

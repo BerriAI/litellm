@@ -20,6 +20,40 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
 client = TestClient(app)
 
 
+def _ui_settings_prisma() -> MagicMock:
+    prisma: Final = MagicMock()
+    prisma.tx.return_value.__aenter__.return_value = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
+    return prisma
+
+
+@pytest.mark.asyncio
+async def test_unrelated_settings_patch_keeps_the_admins_latest_privacy_choice(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import update_ui_settings
+
+    prisma: Final = _ui_settings_prisma()
+    writer: Final = prisma.db
+    replica: Final = MagicMock()
+    prisma.db = replica
+    writer.litellm_uisettings.find_unique = AsyncMock(
+        return_value=SimpleNamespace(ui_settings={"allow_lens_self_opt_out": False})
+    )
+    replica.litellm_uisettings.find_unique = AsyncMock(
+        return_value=SimpleNamespace(ui_settings={"allow_lens_self_opt_out": True})
+    )
+    writer.litellm_uisettings.upsert = AsyncMock()
+    replica.litellm_uisettings.upsert = writer.litellm_uisettings.upsert
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    response: Final = await update_ui_settings({"disable_aria": True}, actor)
+    assert response["settings"] == {"allow_lens_self_opt_out": False, "disable_aria": True}
+
+
 @pytest.mark.asyncio
 async def test_sso_settings_without_prisma_reports_database_not_connected(monkeypatch: pytest.MonkeyPatch) -> None:
     import runpy
@@ -104,7 +138,7 @@ async def test_model_creation_policy_patch_applies_after_successful_persistence(
     monkeypatch: pytest.MonkeyPatch, disabled: bool,
 ) -> None:
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
@@ -113,7 +147,7 @@ async def test_model_creation_policy_patch_applies_after_successful_persistence(
 
     setting: Final = "disable_model_add_for_internal_users"
     apply_runtime_general_settings_flags({setting: not disabled})
-    prisma: Final = MagicMock()
+    prisma: Final = _ui_settings_prisma()
     prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=SimpleNamespace(ui_settings={setting: not disabled}))
     prisma.db.litellm_uisettings.upsert = AsyncMock(side_effect=[RuntimeError("write failed"), None])
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
@@ -1678,7 +1712,8 @@ class TestProxySettingEndpoints:
             where={"id": "ui_settings"}
         )
 
-    def test_get_ui_settings_reports_sources(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("stored_opt_out", [None, False, True])
+    def test_get_ui_settings_reports_sources(self, monkeypatch: pytest.MonkeyPatch, stored_opt_out: bool | None) -> None:
         from unittest.mock import AsyncMock, MagicMock
 
         from litellm.proxy import proxy_server
@@ -1689,6 +1724,7 @@ class TestProxySettingEndpoints:
         mock_db_record.ui_settings = {
             "disable_model_add_for_internal_users": True,
             "require_auth_for_public_ai_hub": True,
+            **({"allow_lens_self_opt_out": stored_opt_out} if stored_opt_out is not None else {}),
         }
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(
             return_value=mock_db_record
@@ -1700,6 +1736,7 @@ class TestProxySettingEndpoints:
             {
                 "disable_model_add_for_internal_users": False,
                 "forward_client_headers_to_llm_api": True,
+                "allow_lens_self_opt_out": not stored_opt_out,
             }
         )
         store.apply_db_row(
@@ -1719,6 +1756,8 @@ class TestProxySettingEndpoints:
         assert data["source"]["disable_model_add_for_internal_users"] == "config"
         assert data["source"]["forward_client_headers_to_llm_api"] == "config"
         assert data["source"]["require_auth_for_public_ai_hub"] == "db"
+        assert data["values"]["allow_lens_self_opt_out"] is bool(stored_opt_out)
+        assert data["source"]["allow_lens_self_opt_out"] == ("default" if stored_opt_out is None else "db")
 
     def test_get_ui_settings_schema_description_preserved_with_extensions(
         self, mock_auth, monkeypatch
@@ -1830,7 +1869,7 @@ class TestProxySettingEndpoints:
 
     def test_update_ui_settings_allowlisted_value(self, mock_auth, monkeypatch):
         """Test updating UI settings with an allowlisted field"""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -1843,7 +1882,7 @@ class TestProxySettingEndpoints:
         app.dependency_overrides[user_api_key_auth] = lambda: mock_user_auth
 
         monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -1872,7 +1911,7 @@ class TestProxySettingEndpoints:
         self, mock_auth, monkeypatch
     ):
         """Test non-allowlisted UI settings are ignored on update"""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -1885,7 +1924,7 @@ class TestProxySettingEndpoints:
         app.dependency_overrides[user_api_key_auth] = lambda: mock_user_auth
 
         monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -1917,7 +1956,7 @@ class TestProxySettingEndpoints:
         self, mock_auth, monkeypatch
     ):
         """Public AI Hub auth is an existing UI setting and must remain writable."""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -1929,7 +1968,7 @@ class TestProxySettingEndpoints:
         app.dependency_overrides[user_api_key_auth] = lambda: mock_user_auth
 
         monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -1954,7 +1993,7 @@ class TestProxySettingEndpoints:
         self, mock_auth, monkeypatch
     ):
         """BYOK flag must be allowlisted and persisted to litellm_uisettings."""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -1966,7 +2005,7 @@ class TestProxySettingEndpoints:
         app.dependency_overrides[user_api_key_auth] = lambda: mock_user_auth
 
         monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -1993,7 +2032,7 @@ class TestProxySettingEndpoints:
         self, mock_auth, monkeypatch
     ):
         """BYOK flag must be synced into general_settings dict so the request path sees it."""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -2012,7 +2051,7 @@ class TestProxySettingEndpoints:
             "litellm.proxy.proxy_server.general_settings", general_settings
         )
 
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -2031,7 +2070,7 @@ class TestProxySettingEndpoints:
         self, mock_auth, monkeypatch
     ):
         """Public readiness details flag must be synced so the health route sees it."""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -2049,7 +2088,7 @@ class TestProxySettingEndpoints:
             "litellm.proxy.proxy_server.general_settings", general_settings
         )
 
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -2068,7 +2107,7 @@ class TestProxySettingEndpoints:
         self, mock_auth, monkeypatch
     ):
         """disable_key_generate_for_org_admin must be allowlisted, persisted, and synced to general_settings."""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -2086,7 +2125,7 @@ class TestProxySettingEndpoints:
             "litellm.proxy.proxy_server.general_settings", general_settings
         )
 
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -3244,7 +3283,7 @@ def test_update_ui_theme_settings_writes_audit_log(mock_proxy_config, monkeypatc
 
 def test_update_ui_settings_writes_audit_log(monkeypatch):
     """Updating UI settings must be audited under the UI settings table."""
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
 
     import litellm
     import litellm.proxy.proxy_server as proxy_server_module
@@ -3252,7 +3291,7 @@ def test_update_ui_settings_writes_audit_log(monkeypatch):
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
     audit_create = AsyncMock()
-    fake_prisma = MagicMock()
+    fake_prisma = _ui_settings_prisma()
     fake_prisma.db.litellm_auditlog.create = audit_create
     fake_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
     fake_prisma.db.litellm_uisettings.upsert = AsyncMock()
@@ -4042,7 +4081,7 @@ class TestPtuCostAttributionUISetting:
     def _mock_prisma(monkeypatch, stored=None):
         from unittest.mock import AsyncMock, MagicMock
 
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_record = None
         if stored is not None:
             mock_record = MagicMock()
@@ -4306,7 +4345,7 @@ class TestApplyUserBudgetToTeamKeysUISetting:
     def _mock_prisma(monkeypatch, stored=None):
         from unittest.mock import AsyncMock, MagicMock
 
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_record = None
         if stored is not None:
             mock_record = MagicMock()
@@ -4382,7 +4421,7 @@ class TestTeamAdminEditableTeamFieldsSetting:
     """team_admin_editable_team_fields: the proxy-wide allow-list update_team applies to team admins."""
 
     def _as_proxy_admin(self, monkeypatch):
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -4392,7 +4431,7 @@ class TestTeamAdminEditableTeamFieldsSetting:
             user_role=LitellmUserRoles.PROXY_ADMIN,
         )
         monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -4793,12 +4832,12 @@ class TestMoyaiUrlSetting:
     @pytest.mark.asyncio
     async def test_moyai_url_patch_sets_and_clears(self, monkeypatch):
         from types import SimpleNamespace
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
         from litellm.proxy import proxy_server
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import update_ui_settings
 
-        prisma = MagicMock()
+        prisma = _ui_settings_prisma()
         prisma.db.litellm_uisettings.find_unique = AsyncMock(
             return_value=SimpleNamespace(ui_settings={"moyai_url": "https://old.example.com"})
         )
@@ -4838,13 +4877,13 @@ def test_ui_setting_round_trips_without_overwriting_other_settings(
     initial_value: str | bool | None, submitted: str | bool, default: str | bool,
 ) -> None:
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
     from litellm.proxy.config_resolvers import SettingsStore
 
-    prisma: Final = MagicMock()
+    prisma: Final = _ui_settings_prisma()
     prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=SimpleNamespace(
         ui_settings={"disable_custom_api_keys": True, **({} if initial_value is None else {setting: initial_value})},
     ))
@@ -4879,12 +4918,12 @@ def test_ui_setting_round_trips_without_overwriting_other_settings(
 def test_ui_setting_rejects_invalid_values_without_writing(
     mock_auth: None, monkeypatch: pytest.MonkeyPatch, submitted: object, setting: str,
 ) -> None:
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
-    prisma: Final = MagicMock()
+    prisma: Final = _ui_settings_prisma()
     prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
     prisma.db.litellm_uisettings.upsert = AsyncMock()
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
@@ -4904,12 +4943,12 @@ def test_ui_setting_rejects_invalid_values_without_writing(
 def test_ui_setting_cannot_be_changed_by_non_admins(
     mock_auth: None, monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, setting: str, value: str | bool,
 ) -> None:
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
-    prisma: Final = MagicMock()
+    prisma: Final = _ui_settings_prisma()
     prisma.db.litellm_uisettings.upsert = AsyncMock()
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     monkeypatch.setattr(proxy_server, "store_model_in_db", True)

@@ -254,7 +254,7 @@ def test_agent_telemetry_reaches_lens_unchanged_under_the_owner_of_the_key_that_
         received.put_nowait(request)
         return httpx.Response(200, content=b"stored")
 
-    client.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+    auth: Final = UserAPIKeyAuth(
         api_key="hashed-key",
         team_id="team-a",
         org_id="org-a",
@@ -262,6 +262,7 @@ def test_agent_telemetry_reaches_lens_unchanged_under_the_owner_of_the_key_that_
         key_alias="工程 key%" if has_owner_labels else None,
         user_email="user+test@example.com" if has_owner_labels else None,
     )
+    client.app.dependency_overrides[user_api_key_auth] = lambda: auth
     response: Final = _forward_agent_spans(
         client,
         httpx.MockTransport(accept),
@@ -364,6 +365,26 @@ def test_agent_otlp_forwarding_respects_key_and_team_policy(
     )
     assert (None if received.empty() else received.get_nowait()) == ((path, AGENT_SPANS) if enabled else None)
     assert received.empty()
+
+
+@pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
+def test_agent_exports_are_discarded_when_the_owner_policy_is_unavailable(
+    client: TestClient, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.database_url_configured", True)
+    client.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="owner", metadata={"lens_enabled": True}
+    )
+
+    def reject_unexpected_forward(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"Export reached Lens: {request.url.path}")
+
+    response: Final = _forward_agent_spans(
+        client, httpx.MockTransport(reject_unexpected_forward), {"content-type": "application/json"}, path
+    )
+
+    assert (response.status_code, response.content) == (200, b"{}")
 
 
 def test_agent_spans_larger_than_the_forwarding_limit_are_refused_before_lens_sees_them(client: TestClient) -> None:
