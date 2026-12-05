@@ -1144,8 +1144,19 @@ def _prepare_mcp_server_headers(
     # x-mcp-{alias}-authorization. The decision is computed once so BOTH the forwarding branch and
     # the extra_headers copy loop below honor it — otherwise a server that lists Authorization in
     # extra_headers would re-copy the withheld bearer from raw_headers and replay it anyway.
-    withhold_forwarded_authorization: Final = is_client_forwarded_mode and caller_authorization_fans_out(
-        server, None if scope_servers is None else (*scope_servers, *_mcp_listing_credential_scope.get())
+    authorized_forward: Final = (
+        user_api_key_auth is not None
+        and user_api_key_auth.mcp_forwards_caller_authorization
+        and server.is_oauth_delegate
+        and server.forward_authorized_token
+        and server.server_id in user_api_key_auth.mcp_authorized_forward_server_ids
+    )
+    withhold_forwarded_authorization: Final = (
+        is_client_forwarded_mode
+        and not authorized_forward
+        and caller_authorization_fans_out(
+            server, None if scope_servers is None else (*scope_servers, *_mcp_listing_credential_scope.get())
+        )
     )
     if server.auth_type == MCPAuth.oauth2:
         # For OAuth2 M2M servers, upstream Authorization must come from
