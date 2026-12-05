@@ -456,6 +456,11 @@ pub enum KeyOwner {
     Team(ulid::Ulid),
     User(ulid::Ulid),
     EndUser(ulid::Ulid),
+    /// The keys whose calls were billed to one agent (`spend_events.agent_billing_id`, §8.23.7): the
+    /// calls of its own agent keys, and the calls made to it by a key that acts as no agent. Ranked
+    /// by that attributed spend only, read from the ledger's `spend_events` like `EndUser`: the
+    /// rollups carry no key x agent cut.
+    Agent(ulid::Ulid),
 }
 
 /// What `/analytics/keys` ranks: the keys of an owner, optionally only their spend on one model

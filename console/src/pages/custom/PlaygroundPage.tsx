@@ -5,7 +5,8 @@ import { useTranslation } from 'react-i18next';
 import { Text } from '../../components/Text';
 import { Failure } from '../kit/Failure';
 import { PanelView } from '../kit/Panels';
-import { form, body, id, list, num, text, unavailable } from '../specs/helpers';
+import { form, body, id, list, num, text } from '../specs/helpers';
+import { AgentBuilder } from './AgentBuilder';
 import { McpAttach } from './Chat';
 import { ChatPane, usePlayground } from './playgroundState';
 import type { Playground as Session } from './playgroundState';
@@ -203,12 +204,9 @@ export function Playground() {
               <ChatPane pg={pg} label={t('pages.playground.left')} mcpServers={attached} />
               <ChatPane pg={pg} label={t('pages.playground.right')} mcpServers={attached} />
               <EndpointRunner pg={pg} endpoints={MODES} />
+              <AgentBuilder pg={pg} />
             </>
           ))}
-          {/* A saved agent of the reference builder is a model deployment `litellm_agent/<model>`
-              carrying a system prompt and MCP tools; the gateway strips the prefix and stores no
-              such definition, so there is no route to save or load one. */}
-          <PanelView panel={unavailable('stored agent definition (litellm_agent/<model> with system prompt and MCP tools)')} />
         </>,
       )}
       {section(

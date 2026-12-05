@@ -33,18 +33,23 @@ use litellm_app::router::smart::Embedder;
 use litellm_app::secrets::TeamSealer;
 use litellm_app::subcall::{EmbedReply, SubCallError, SubCallParent};
 use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
-use litellm_domain::ids::{AgentId, CredentialId, EventId, GrantId, OrgId, TeamId, UserId};
+use litellm_domain::admission::models::ModelGroupKind;
+use litellm_domain::ids::{
+    AgentId, CredentialId, EventId, GrantId, McpServerId, ModelGroupId, OrgId, TeamId, UserId,
+};
 use litellm_domain::platform::agent::kill_switch::{
     KillAuth, KillMethod, KillOutcome, KillSwitchConfig,
 };
 use litellm_domain::platform::agent::record::{
-    AgentSpec, CardVersion, ExecutionMode, Publicity, SpecInvalid,
+    AgentDefinition, AgentMcpTool, AgentSpec, CardVersion, ExecutionMode, MODEL_GROUP_BACKEND,
+    ModelGroupRef, Publicity, SpecInvalid,
 };
 use litellm_infra_http::{HttpAgentOutbound, HttpClients, HttpConfig};
 use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
 use litellm_infra_secrets::KeyRing;
+use litellm_test_suite::tenant::GroupPolicy;
 use litellm_ports::config::Grantee;
 use litellm_ports::platform::{AgentRepo, AgentScope};
 use litellm_ports::secrets::KekId;
@@ -401,6 +406,7 @@ pub(super) fn spec(owner: Option<OrgId>, name: &str) -> AgentSpec {
         guardrails: Vec::new(),
         limit_policy: None,
         bridge_config: None,
+        definition: None,
     }
 }
 
@@ -2203,6 +2209,329 @@ async fn an_agent_search_top_k_of_zero_or_above_one_hundred_is_refused_before_an
             );
         }
         assert!(env.asked.calls().is_empty(), "nothing was embedded");
+        env.rig.close().await;
+    })
+    .await;
+}
+
+/// A stored agent definition of `owner` (§8.23.7.1) naming `group`, with a system prompt.
+pub(super) fn definition_spec(
+    owner: Option<OrgId>,
+    name: &str,
+    group: ModelGroupRef,
+    owners: (Option<TeamId>, Option<UserId>),
+) -> AgentSpec {
+    AgentSpec {
+        backend_kind: MODEL_GROUP_BACKEND.to_owned(),
+        backend_url: None,
+        definition: Some(AgentDefinition {
+            owner_team: owners.0,
+            owner_user: owners.1,
+            model_group: group,
+            system_prompt: Some(DEFINITION_PROMPT.to_owned()),
+            mcp_tools: Vec::new(),
+        }),
+        ..spec(owner, name)
+    }
+}
+
+pub(super) const DEFINITION_PROMPT: &str = "You answer as the definition-canary-91 assistant.";
+
+fn team_actor(env: &Env, role: Role) -> Actor {
+    actor(
+        env.rig.stack.fx.owner,
+        RoleGrant {
+            role,
+            scope: RoleScope::Team(env.rig.stack.fx.team),
+        },
+        "team-actor",
+    )
+}
+
+#[test]
+fn definition_spec_rules_refuse_backend_fields_and_inconsistent_owners() {
+    let org = OrgId::new(Ulid::new());
+    let team = TeamId::new(Ulid::new());
+    let user = UserId::new(Ulid::new());
+    let group = ModelGroupRef::Pinned(ModelGroupId::new(Ulid::new()));
+    let valid = definition_spec(Some(org), "def", group.clone(), (Some(team), Some(user)));
+    assert_eq!(valid.validate(), Ok(()));
+    let missing = AgentSpec {
+        definition: None,
+        ..valid.clone()
+    };
+    assert_eq!(missing.validate(), Err(SpecInvalid::Definition));
+    let on_a2a = AgentSpec {
+        backend_kind: "a2a".to_owned(),
+        backend_url: Some("https://agent.example.com/".to_owned()),
+        ..valid.clone()
+    };
+    assert_eq!(on_a2a.validate(), Err(SpecInvalid::Definition));
+    let with_url = AgentSpec {
+        backend_url: Some("https://agent.example.com/".to_owned()),
+        ..valid.clone()
+    };
+    assert_eq!(with_url.validate(), Err(SpecInvalid::DefinitionField));
+    let priced = AgentSpec {
+        guardrails: vec!["pii".to_owned()],
+        ..valid.clone()
+    };
+    assert_eq!(priced.validate(), Err(SpecInvalid::DefinitionField));
+    let user_without_team =
+        definition_spec(Some(org), "def", group.clone(), (None, Some(user)));
+    assert_eq!(user_without_team.validate(), Err(SpecInvalid::OwnerScope));
+    let team_without_org = definition_spec(None, "def", group.clone(), (Some(team), None));
+    assert_eq!(team_without_org.validate(), Err(SpecInvalid::OwnerScope));
+    let server = McpServerId::new(Ulid::new());
+    let mut twice = valid.clone();
+    if let Some(definition) = twice.definition.as_mut() {
+        let tool = AgentMcpTool {
+            server_id: server,
+            allowed_tools: None,
+            auto_execute: false,
+        };
+        definition.mcp_tools = vec![tool.clone(), tool];
+    }
+    assert_eq!(twice.validate(), Err(SpecInvalid::Definition));
+    let mut blank = valid.clone();
+    if let Some(definition) = blank.definition.as_mut() {
+        definition.system_prompt = Some("   ".to_owned());
+    }
+    assert_eq!(blank.validate(), Err(SpecInvalid::Definition));
+}
+
+#[test]
+fn definition_owner_scope_narrows_callers_and_the_authz_target() {
+    let org = OrgId::new(Ulid::new());
+    let (team, other_team) = (TeamId::new(Ulid::new()), TeamId::new(Ulid::new()));
+    let (user, other_user) = (UserId::new(Ulid::new()), UserId::new(Ulid::new()));
+    let group = ModelGroupRef::Pinned(ModelGroupId::new(Ulid::new()));
+    let org_owned = definition_spec(Some(org), "def", group.clone(), (None, None));
+    assert!(org_owned.admits_caller(other_team, None));
+    let team_owned = definition_spec(Some(org), "def", group.clone(), (Some(team), None));
+    assert!(team_owned.admits_caller(team, Some(other_user)));
+    assert!(!team_owned.admits_caller(other_team, Some(user)));
+    let user_owned = definition_spec(Some(org), "def", group, (Some(team), Some(user)));
+    assert!(user_owned.admits_caller(team, Some(user)));
+    assert!(!user_owned.admits_caller(team, Some(other_user)));
+    assert!(!user_owned.admits_caller(team, None));
+    assert!(!user_owned.admits_caller(other_team, Some(user)));
+    let target = user_owned.target();
+    assert_eq!(
+        (target.org, target.team, target.owner_user),
+        (Some(org), Some(team), Some(user))
+    );
+    assert!(spec(Some(org), "a2a").admits_caller(other_team, None));
+}
+
+#[tokio::test]
+async fn definition_pins_the_group_its_owner_reaches_and_audits_without_the_prompt() {
+    bounded(async {
+        let mut env = env("agent_definition_pinned").await;
+        let group = env
+            .rig
+            .group("def-shared", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        env.rig.publish().await;
+        let created = env
+            .svc
+            .create(
+                &env.org_admin,
+                definition_spec(
+                    Some(env.org),
+                    "shared-helper",
+                    ModelGroupRef::Named("def-shared".to_owned()),
+                    (None, None),
+                ),
+            )
+            .await
+            .unwrap();
+        let stored = created.spec.definition.clone().unwrap();
+        assert_eq!(stored.model_group, ModelGroupRef::Pinned(group));
+        assert_eq!(stored.system_prompt.as_deref(), Some(DEFINITION_PROMPT));
+        let read = env.svc.get(&env.org_admin, created.id).await.unwrap();
+        assert_eq!(read.spec.definition, Some(stored));
+        let audits = audit_rows(&env.pool, "agent.create").await;
+        let last = audits.last().unwrap();
+        assert_eq!(last["model_group_id"], json!(group.to_string()));
+        assert_eq!(last["backend_kind"], json!(MODEL_GROUP_BACKEND));
+        assert!(
+            !last.to_string().contains("definition-canary-91"),
+            "the audit row never carries the system prompt: {last}"
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn definition_naming_a_group_or_server_outside_the_owner_scope_is_refused() {
+    bounded(async {
+        let mut env = env("agent_definition_scope").await;
+        env.rig.ungranted_group("def-hidden").await;
+        let foreign = env.rig.private_group(env.other, "def-foreign").await;
+        env.rig.bump_org(env.other).await;
+        let shared = env
+            .rig
+            .group("def-open", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        env.rig.publish().await;
+        let refused = |group: ModelGroupRef| {
+            definition_spec(Some(env.org), "scoped", group, (None, None))
+        };
+        for group in [
+            ModelGroupRef::Named("def-hidden".to_owned()),
+            ModelGroupRef::Named("def-foreign".to_owned()),
+            ModelGroupRef::Pinned(foreign),
+            ModelGroupRef::Named("no-such-group".to_owned()),
+        ] {
+            let result = env.svc.create(&env.org_admin, refused(group.clone())).await;
+            assert!(
+                matches!(result, Err(AgentError::DanglingReference)),
+                "{group:?}: {result:?}"
+            );
+        }
+        let mut unknown_server = refused(ModelGroupRef::Pinned(shared));
+        if let Some(definition) = unknown_server.definition.as_mut() {
+            definition.mcp_tools = vec![AgentMcpTool {
+                server_id: McpServerId::new(Ulid::new()),
+                allowed_tools: None,
+                auto_execute: true,
+            }];
+        }
+        let result = env.svc.create(&env.org_admin, unknown_server).await;
+        assert!(matches!(result, Err(AgentError::DanglingReference)), "{result:?}");
+        let foreign_team = definition_spec(
+            Some(env.org),
+            "foreign-team",
+            ModelGroupRef::Pinned(shared),
+            (Some(TeamId::new(Ulid::new())), None),
+        );
+        let result = env.svc.create(&env.org_admin, foreign_team).await;
+        assert!(matches!(result, Err(AgentError::DanglingReference)), "{result:?}");
+        assert!(audit_rows(&env.pool, "agent.create").await.is_empty());
+        env.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn definition_owner_scope_follows_the_authz_matrix_and_never_moves() {
+    bounded(async {
+        let mut env = env("agent_definition_owners").await;
+        let group = env
+            .rig
+            .group("def-owned", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        env.rig.publish().await;
+        let (team, me) = (env.rig.stack.fx.team, env.rig.stack.fx.owner);
+        let member = team_actor(&env, Role::Member);
+        let team_admin = team_actor(&env, Role::TeamAdmin);
+        let pinned = ModelGroupRef::Pinned(group);
+        let own = env
+            .svc
+            .create(
+                &member,
+                definition_spec(Some(env.org), "mine", pinned.clone(), (Some(team), Some(me))),
+            )
+            .await
+            .unwrap();
+        for (name, owners) in [
+            ("org-wide", (None, None)),
+            ("team-wide", (Some(team), None)),
+            ("someone-else", (Some(team), Some(UserId::new(Ulid::new())))),
+        ] {
+            let result = env
+                .svc
+                .create(&member, definition_spec(Some(env.org), name, pinned.clone(), owners))
+                .await;
+            assert!(matches!(result, Err(AgentError::Forbidden)), "{name}: {result:?}");
+        }
+        let team_owned = env
+            .svc
+            .create(
+                &team_admin,
+                definition_spec(Some(env.org), "team-helper", pinned.clone(), (Some(team), None)),
+            )
+            .await
+            .unwrap();
+        let result = env
+            .svc
+            .create(
+                &team_admin,
+                definition_spec(Some(env.org), "org-helper", pinned.clone(), (None, None)),
+            )
+            .await;
+        assert!(matches!(result, Err(AgentError::Forbidden)), "{result:?}");
+        let listed: Vec<AgentId> = env
+            .svc
+            .list(&team_admin)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|agent| agent.id)
+            .collect();
+        assert!(listed.contains(&own.id) && listed.contains(&team_owned.id), "{listed:?}");
+        let moved = definition_spec(Some(env.org), "team-helper", pinned.clone(), (None, None));
+        let result = env
+            .svc
+            .update(&env.org_admin, team_owned.id, team_owned.version, moved, keep())
+            .await;
+        assert!(
+            matches!(result, Err(AgentError::Invalid(SpecInvalid::OwnerScope))),
+            "{result:?}"
+        );
+        let rekinded = AgentSpec {
+            definition: None,
+            ..spec(Some(env.org), "team-helper")
+        };
+        let result = env
+            .svc
+            .update(&env.org_admin, team_owned.id, team_owned.version, rekinded, keep())
+            .await;
+        assert!(
+            matches!(result, Err(AgentError::Invalid(SpecInvalid::Definition))),
+            "{result:?}"
+        );
+        let audits = audit_rows(&env.pool, "agent.create").await;
+        assert_eq!(audits.len(), 2);
+        assert_eq!(audits[1]["owner_team"], json!(team.to_string()));
+        env.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn definition_of_a_team_takes_the_team_organization_when_the_write_leaves_it_out() {
+    bounded(async {
+        let mut env = env("agent_definition_team_org").await;
+        let group = env
+            .rig
+            .group("def-team-org", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        env.rig.publish().await;
+        let (team, me) = (env.rig.stack.fx.team, env.rig.stack.fx.owner);
+        let member = team_actor(&env, Role::Member);
+        let created = env
+            .svc
+            .create(
+                &member,
+                definition_spec(None, "orgless", ModelGroupRef::Pinned(group), (Some(team), Some(me))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.spec.owner_org, Some(env.org));
+        let unknown = definition_spec(
+            None,
+            "unknown-team",
+            ModelGroupRef::Pinned(group),
+            (Some(TeamId::new(Ulid::new())), None),
+        );
+        let result = env.svc.create(&env.platform, unknown).await;
+        assert!(
+            matches!(result, Err(AgentError::Invalid(SpecInvalid::OwnerScope))),
+            "{result:?}"
+        );
         env.rig.close().await;
     })
     .await;

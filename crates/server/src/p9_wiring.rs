@@ -15,7 +15,7 @@ use litellm_api_http::admin::{
 };
 use litellm_api_http::claude_code::{self, MarketplaceApi};
 use litellm_api_http::claude_code_gateway::{self, TelemetryApi};
-use litellm_api_http::inference::AgentChatEntry;
+use litellm_api_http::inference::{AgentChatEntry, PipelineAgentModels};
 use litellm_api_http::inference::Edge;
 use litellm_api_http::inference::compliance::{self, ComplianceApi};
 use litellm_api_http::inference::harness::{self, HarnessApi};
@@ -390,7 +390,7 @@ pub(crate) struct A2aParts<'a, A: ApiAuthentication, S> {
     pub(crate) cfg: &'a BootstrapConfig,
     pub(crate) pools: &'a PgPools,
     pub(crate) http: &'a HttpClients,
-    pub(crate) services: &'a PipelineServices<A>,
+    pub(crate) services: &'a Arc<PipelineServices<A>>,
     pub(crate) edge: &'a Edge,
     pub(crate) sealer: Arc<S>,
     pub(crate) credentials: Arc<dyn PassthroughCredentials>,
@@ -449,6 +449,10 @@ where
         snapshot: services.snapshot.clone(),
         tasks: services.tasks.clone(),
         cfg: cfg.a2a.call_config(),
+        models: Some(Arc::new(PipelineAgentModels::new(
+            Arc::clone(services),
+            edge.tool_loop.clone(),
+        ))),
     });
     let caller = Arc::new(caller);
     let router = a2a::router(A2aApi {

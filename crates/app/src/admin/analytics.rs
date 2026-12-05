@@ -240,7 +240,7 @@ impl<A: AnalyticsQuery> AnalyticsAdmin<A> {
     }
 
     /// The visible keys of an owner ranked by their spend in the window; the money is the
-    /// ledger's `key` rollups, or for an end user its `spend_events`.
+    /// ledger's `key` rollups, or for an end user or an agent its `spend_events`.
     pub async fn key_spend(
         &self,
         actor: &Actor,

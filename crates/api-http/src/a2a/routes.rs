@@ -4,7 +4,7 @@ use std::sync::Arc;
 use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::response::Response;
 use http::StatusCode;
-use litellm_app::agents::{AgentCalls, AgentRequest};
+use litellm_app::agents::{AgentCalls, AgentRequest, CallerCall};
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
@@ -23,7 +23,7 @@ use crate::error::ErrorProtocol;
 use crate::inference::{detached, fail};
 use crate::ops::json_response;
 
-use super::ROUTE;
+use super::{MODEL_ROUTE, ROUTE};
 
 fn refused(error: AppError) -> Response {
     fail(&error, ErrorProtocol::OpenAi)
@@ -77,6 +77,35 @@ where
         log.set_principal(&principal);
     }
     Ok(principal)
+}
+
+/// The caller's credentials for the model call of a stored agent definition (§8.23.7.1), under the
+/// chat completions route: the agent route allowed the call to the agent, and the model call is
+/// judged as the caller's own chat completion.
+fn model_caller<A, S>(
+    api: &A2aApi<A, S>,
+    parts: &http::request::Parts,
+) -> Result<CallerCall, AppError>
+where
+    A: ApiAuthentication + 'static,
+{
+    let peer = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|connected| connected.0)
+        .ok_or(AppError::Internal("the peer address is not available"))?;
+    Ok(CallerCall {
+        creds: credentials(&parts.headers)?,
+        ctx: request_context(
+            parts,
+            peer,
+            &api.trusted_proxies,
+            MODEL_ROUTE,
+            &api.identity_header_names,
+            &api.webhook_header_names,
+        ),
+        trace: None,
+    })
 }
 
 pub(super) async fn card<A, S>(
@@ -134,6 +163,10 @@ where
         Ok(url) => url,
         Err(error) => return refused(error),
     };
+    let caller = match model_caller(&api, &parts) {
+        Ok(caller) => caller,
+        Err(error) => return refused(error),
+    };
     let cancel = api.shutdown.child_token();
     let client_gone = cancel.clone().drop_guard();
     let request = AgentRequest {
@@ -142,6 +175,7 @@ where
         gateway_url: gateway,
         request_id: RequestId::from_ulid(Ulid::new()),
         cancel,
+        caller: Some(caller),
     };
     let service = Arc::clone(&api.service);
     let keepalive = api.sse_keepalive;

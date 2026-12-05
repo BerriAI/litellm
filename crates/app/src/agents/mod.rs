@@ -14,7 +14,7 @@ pub mod session;
 pub use call::{
     AGENT_FORWARD_SHAPE, AGENT_MODEL_PREFIX, AGENT_SHAPE, AgentBody, AgentCallConfig,
     AgentCallParts, AgentCaller, AgentCalls, AgentChatBody, AgentChatRequest, AgentChatResponse,
-    AgentRequest, AgentResponse,
+    AgentModelCalls, AgentRequest, AgentResponse, CallerCall,
 };
 pub use flows::AgentFlows;
 pub use guardrails::{AgentGuardrails, GuardrailAnswer, SnapshotAgentGuardrails};

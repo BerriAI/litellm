@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
@@ -33,7 +34,9 @@ use litellm_domain::platform::agent::headers::{AgentCfg, CallerFacts, outbound};
 use litellm_domain::platform::agent::price::{
     AgentPrice, Estimate, cost, estimate_tokens, upper_bound,
 };
-use litellm_domain::platform::agent::record::{A2A_BACKEND, Agent, CardVersion};
+use litellm_domain::platform::agent::record::{
+    A2A_BACKEND, Agent, AgentMcpTool, CardVersion, MODEL_GROUP_BACKEND, ModelGroupRef,
+};
 use litellm_domain::platform::agent::rpc::{
     ErrorCode, Method, RpcRequest, error_body, parse_request,
 };
@@ -41,7 +44,7 @@ use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::{ResourceRef, TargetRef};
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
-use litellm_domain::usage::event::AgentAttribution;
+use litellm_domain::usage::event::{AgentAttribution, TraceRef};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::a2a::{
     A2aClient, A2aError, AgentBackend, AgentBridge, BridgeBackend, BridgeCredential, BridgeReply,
@@ -70,10 +73,11 @@ use url::Url;
 use super::guardrails::{AgentGuardrails, GuardrailAnswer};
 use super::session;
 use crate::admission::{AdmissionShape, CallPlan, PlannedOp, Ticket};
-use crate::auth::Principal;
+use crate::auth::{Credentials, Principal, RequestContext};
 use crate::config::SnapshotHandle;
 use crate::error::AppError;
-use crate::inference::{CallAdmission, settle_with_retries};
+use crate::inference::{CallAdmission, Inbound, settle_with_retries};
+use crate::platform::error::PlatformError;
 
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(60);
 const TRACE_HEADER: &str = "x-litellm-trace-id";
@@ -150,6 +154,8 @@ pub struct AgentCallParts<R> {
     pub snapshot: SnapshotHandle,
     pub tasks: TaskTracker,
     pub cfg: AgentCallConfig,
+    /// The model calls of stored agent definitions (§8.23.7.1); `None` answers a definition 501.
+    pub models: Option<Arc<dyn AgentModelCalls>>,
 }
 
 /// One request to `/a2a/{agent}`.
@@ -159,6 +165,8 @@ pub struct AgentRequest {
     pub gateway_url: String,
     pub request_id: RequestId,
     pub cancel: CancellationToken,
+    /// The caller's credentials for the model call of a stored agent definition (§8.23.7.1).
+    pub caller: Option<CallerCall>,
 }
 
 pub enum AgentBody {
@@ -490,9 +498,12 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             unavailable()
         })?;
         let by_id = key.parse::<AgentId>().ok();
-        let named = |agent: &&Agent| match by_id {
-            Some(id) => agent.id == id,
-            None => agent.spec.name == key,
+        let named = |agent: &&Agent| {
+            let named = match by_id {
+                Some(id) => agent.id == id,
+                None => agent.spec.name == key,
+            };
+            named && agent.spec.admits_caller(principal.team, principal.user)
         };
         let found = visible
             .iter()
@@ -566,6 +577,11 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 return Ok(plain(rpc(400, &failure.id, failure.code, &failure.message)));
             }
         };
+        if agent.spec.backend_kind == MODEL_GROUP_BACKEND {
+            return self
+                .call_defined(principal, &agent, request, &rpc_request)
+                .await;
+        }
         let id = rpc_request.id.clone();
         if let Some(refusal) = self.refusal(&agent, &request, &id) {
             return Ok(plain(refusal));
@@ -1903,6 +1919,8 @@ pub struct AgentChatRequest {
     pub headers: Vec<(String, String)>,
     pub request_id: RequestId,
     pub cancel: CancellationToken,
+    /// The caller's credentials for the model call of a stored agent definition (§8.23.7.1).
+    pub caller: Option<CallerCall>,
 }
 
 /// What a chat to an agent answers with.
@@ -1975,18 +1993,24 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         principal: &Principal,
         request: AgentChatRequest,
     ) -> Result<AgentChatResponse, AppError> {
-        let AgentChatRequest {
-            request: chat,
-            headers,
-            request_id,
-            cancel,
-        } = request;
-        let name = chat
+        let name = request
+            .request
             .model
             .strip_prefix(AGENT_MODEL_PREFIX)
             .filter(|name| !name.is_empty())
             .ok_or(AppError::ModelNotFound)?
             .to_owned();
+        let (agent, _) = self.reachable(principal, &name).await?;
+        if agent.spec.backend_kind == MODEL_GROUP_BACKEND {
+            return self.chat_defined(principal, &agent, request).await;
+        }
+        let AgentChatRequest {
+            request: chat,
+            headers,
+            request_id,
+            cancel,
+            caller,
+        } = request;
         if !unsent_params(&chat).is_empty() {
             return Err(invalid(
                 "an agent takes the conversation only, the request names a parameter it cannot carry",
@@ -2006,6 +2030,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                     gateway_url: String::new(),
                     request_id,
                     cancel,
+                    caller,
                 },
             )
             .await?;
@@ -2096,4 +2121,440 @@ impl<R: AgentRepo + 'static> AgentCalls for AgentCaller<R> {
     ) -> impl Future<Output = Result<AgentChatResponse, AppError>> + Send {
         AgentCaller::chat(self, principal, request)
     }
+}
+
+/// The caller's own credentials and chat-route context, which the model call of a stored agent
+/// definition is made with (§8.23.7.1): the call is authenticated, admitted, limited and billed
+/// as the caller's own chat completion, never as the agent's. An entry without them serves no
+/// definition.
+pub struct CallerCall {
+    pub creds: Option<Credentials>,
+    /// The context of the chat completions route: the key's route allowlist is judged against it
+    /// for the model call, after the agent route allowed the call to the agent.
+    pub ctx: RequestContext,
+    pub trace: Option<TraceRef>,
+}
+
+/// Runs the chat completion a stored agent definition makes, through the caller's normal pipeline
+/// (and its tool loop when the definition offers MCP servers): the caller's key is authenticated,
+/// admitted, rate limited and billed for it like any chat call (§8.23.7.1). The answer is the
+/// whole chat completion object; a definition asks for no stream. The principal names the
+/// definition as its `agent_target`, which the usage events of the call keep as their agent
+/// target; the caller's key still pays.
+pub trait AgentModelCalls: Send + Sync {
+    fn complete(
+        &self,
+        principal: Arc<Principal>,
+        inbound: Inbound,
+    ) -> BoxFuture<'static, Result<Value, AppError>>;
+}
+
+/// The chat request fields a client may not send to a definition: the definition alone decides
+/// the tools its model is offered (§8.23.7.1).
+const CLIENT_TOOL_FIELDS: [&str; 4] = ["tools", "tool_choice", "functions", "function_call"];
+
+/// Why a definition is not called: refused before anything is admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefinitionRefusal {
+    /// The client tried to set what the definition fixes (tools, or the system prompt).
+    Overrides(&'static str),
+    /// The trace header the agent requires is missing.
+    TraceMissing,
+    /// The pinned group or a server is deleted or out of the caller's reach (409).
+    BackendUnavailable,
+    /// No model runner is wired, or the entry did not carry the caller's credentials (501).
+    NotServed,
+    /// An A2A message to a definition with a tool that waits for the client's approval, which a
+    /// text message cannot give (501): refused before the model is called.
+    ApprovalUnservable,
+}
+
+impl DefinitionRefusal {
+    fn status(self) -> u16 {
+        match self {
+            DefinitionRefusal::Overrides(_) | DefinitionRefusal::TraceMissing => 400,
+            DefinitionRefusal::BackendUnavailable => 409,
+            DefinitionRefusal::NotServed | DefinitionRefusal::ApprovalUnservable => 501,
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            DefinitionRefusal::Overrides(message) => message,
+            DefinitionRefusal::TraceMissing => {
+                "this agent requires the x-litellm-trace-id header on all requests"
+            }
+            DefinitionRefusal::BackendUnavailable => {
+                "the model group or an MCP server of this agent is not available to the caller"
+            }
+            DefinitionRefusal::NotServed => "this agent backend is not served by the gateway",
+            DefinitionRefusal::ApprovalUnservable => {
+                "a tool of this agent waits for the client's approval, which an A2A message cannot give"
+            }
+        }
+    }
+
+    fn app_error(self) -> AppError {
+        match self {
+            DefinitionRefusal::Overrides(_) | DefinitionRefusal::TraceMissing => {
+                invalid(self.message())
+            }
+            DefinitionRefusal::BackendUnavailable => {
+                AppError::Platform(PlatformError::AgentBackendUnavailable)
+            }
+            DefinitionRefusal::NotServed | DefinitionRefusal::ApprovalUnservable => {
+                AppError::Platform(PlatformError::AgentBackendNotServed)
+            }
+        }
+    }
+
+    fn rpc(self, id: &Value) -> AgentBody {
+        let code = match self {
+            DefinitionRefusal::Overrides(_) | DefinitionRefusal::TraceMissing => {
+                ErrorCode::InvalidRequest
+            }
+            DefinitionRefusal::BackendUnavailable
+            | DefinitionRefusal::NotServed
+            | DefinitionRefusal::ApprovalUnservable => ErrorCode::Server,
+        };
+        rpc(self.status(), id, code, self.message())
+    }
+}
+
+/// Whether the client sent a value for `field` (an explicit `null` sends none).
+fn sent(chat: &Map<String, Value>, field: &str) -> bool {
+    chat.get(field).is_some_and(|value| !value.is_null())
+}
+
+/// The client's part of a chat to a definition, refused when it sets what the definition fixes:
+/// any tool field, and a system or developer message when the definition has a system prompt.
+fn client_overrides(chat: &Map<String, Value>, has_prompt: bool) -> Option<DefinitionRefusal> {
+    if CLIENT_TOOL_FIELDS.iter().any(|field| sent(chat, field)) {
+        return Some(DefinitionRefusal::Overrides(
+            "the tools of this agent are set by its definition; the request may not name tools",
+        ));
+    }
+    let instructs = chat
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                matches!(
+                    message.get("role").and_then(Value::as_str),
+                    Some("system" | "developer")
+                )
+            })
+        });
+    (has_prompt && instructs).then_some(DefinitionRefusal::Overrides(
+        "the system prompt of this agent is set by its definition; the request may not send one",
+    ))
+}
+
+/// The tool entry of one MCP server for the caller's tool loop (`litellm_proxy/mcp/<name>`).
+fn tool_entry(server: &str, tool: &AgentMcpTool) -> Value {
+    let mut entry = json!({
+        "type": "mcp",
+        "server_label": server,
+        "server_url": format!("litellm_proxy/mcp/{server}"),
+        "require_approval": if tool.auto_execute { "never" } else { "always" },
+    });
+    if let Some(names) = &tool.allowed_tools {
+        entry["allowed_tools"] = json!(names);
+    }
+    entry
+}
+
+impl<R: AgentRepo + 'static> AgentCaller<R> {
+    /// The chat request a definition makes of `chat` for `principal` (§8.23.7.1): the pinned group
+    /// by its current name, the system prompt first, the definition's MCP servers as the only
+    /// tools and no stream. The group and every server are judged again under the caller, with
+    /// the same predicates keys are judged by, so a deleted, renamed-away, shadowed or ungranted
+    /// one fails closed instead of reaching another group or offering fewer tools.
+    fn defined_chat(
+        &self,
+        principal: &Principal,
+        agent: &Agent,
+        headers: &[(String, String)],
+        mut chat: Map<String, Value>,
+    ) -> Result<Value, DefinitionRefusal> {
+        let definition = agent
+            .spec
+            .definition
+            .as_ref()
+            .ok_or(DefinitionRefusal::BackendUnavailable)?;
+        if agent.spec.require_trace_id && header(headers, TRACE_HEADER).is_none() {
+            return Err(DefinitionRefusal::TraceMissing);
+        }
+        if let Some(refusal) = client_overrides(&chat, definition.system_prompt.is_some()) {
+            return Err(refusal);
+        }
+        let snapshot = self.p.snapshot.load();
+        let ModelGroupRef::Pinned(pinned) = definition.model_group else {
+            return Err(DefinitionRefusal::BackendUnavailable);
+        };
+        let reached = crate::auth::reachable_exact_group(
+            &snapshot,
+            principal.org,
+            Some(principal.team),
+            &ModelGroupRef::Pinned(pinned),
+        );
+        let same_group = |(_, name): &(ModelGroupId, String)| {
+            crate::auth::resolve_requested_model(&snapshot, principal, name).group() == Some(pinned)
+        };
+        let Some((_, group)) = reached.filter(same_group) else {
+            tracing::warn!(
+                event = "agent_definition_backend_unavailable",
+                agent = %agent.id,
+                part = "model_group"
+            );
+            return Err(DefinitionRefusal::BackendUnavailable);
+        };
+        let mut tools = Vec::with_capacity(definition.mcp_tools.len());
+        for tool in &definition.mcp_tools {
+            let Some(server) = crate::mcp::authz::reachable_server(
+                &snapshot,
+                principal.org,
+                Some(principal.team),
+                principal.project,
+                tool.server_id,
+            ) else {
+                tracing::warn!(
+                    event = "agent_definition_backend_unavailable",
+                    agent = %agent.id,
+                    part = "mcp_server"
+                );
+                return Err(DefinitionRefusal::BackendUnavailable);
+            };
+            tools.push(tool_entry(&server.def.name, tool));
+        }
+        let mut messages = Vec::new();
+        if let Some(prompt) = &definition.system_prompt {
+            messages.push(json!({"role": "system", "content": prompt}));
+        }
+        if let Some(Value::Array(sent)) = chat.remove("messages") {
+            messages.extend(sent);
+        }
+        chat.insert("model".to_owned(), Value::String(group));
+        chat.insert("messages".to_owned(), Value::Array(messages));
+        chat.insert("stream".to_owned(), Value::Bool(false));
+        chat.remove("stream_options");
+        for field in CLIENT_TOOL_FIELDS {
+            chat.remove(field);
+        }
+        if !tools.is_empty() {
+            chat.insert("tools".to_owned(), Value::Array(tools));
+        }
+        Ok(Value::Object(chat))
+    }
+
+    /// Runs the chat a definition made under the caller's own credentials, the caller paying and
+    /// the definition named as the agent target of its usage events.
+    async fn run_defined(
+        &self,
+        principal: &Principal,
+        agent: AgentId,
+        caller: Option<CallerCall>,
+        (headers, request_id, cancel): (Vec<(String, String)>, RequestId, CancellationToken),
+        body: Value,
+    ) -> Result<Value, AppError> {
+        let (Some(models), Some(caller)) = (self.p.models.as_ref(), caller) else {
+            return Err(DefinitionRefusal::NotServed.app_error());
+        };
+        let inbound = Inbound {
+            creds: caller.creds,
+            ctx: caller.ctx,
+            headers,
+            api_version: None,
+            body: Bytes::from(body.to_string()),
+            request_id,
+            trace: caller.trace,
+            cancel,
+        };
+        let mut principal = principal.clone();
+        principal.agent_target = Some(agent);
+        models.complete(Arc::new(principal), inbound).await
+    }
+
+    /// A chat completion to a definition (`model = a2a/<agent>`): the client's conversation and
+    /// parameters, the definition's group, prompt and tools, billed to the caller (§8.23.7.1). A
+    /// stream is asked of the model whole and sent as one chunk, like any agent chat.
+    async fn chat_defined(
+        &self,
+        principal: &Principal,
+        agent: &Agent,
+        request: AgentChatRequest,
+    ) -> Result<AgentChatResponse, AppError> {
+        let streamed = request.request.stream == Some(true);
+        let model = request.request.model.clone();
+        let Value::Object(chat) = serde_json::to_value(&request.request)
+            .map_err(|_| AppError::Internal("request encoding"))?
+        else {
+            return Err(AppError::Internal("request encoding"));
+        };
+        let body = self
+            .defined_chat(principal, agent, &request.headers, chat)
+            .map_err(DefinitionRefusal::app_error)?;
+        let mut completion = self
+            .run_defined(
+                principal,
+                agent.id,
+                request.caller,
+                (request.headers, request.request_id, request.cancel),
+                body,
+            )
+            .await?;
+        if let Some(object) = completion.as_object_mut() {
+            object.insert("model".to_owned(), Value::String(model.clone()));
+        }
+        let body = if streamed {
+            let (delta, finish) = completion_delta(&completion);
+            let id = completion
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let created = completion
+                .get("created")
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            AgentChatBody::Frames(vec![
+                chat_frame(&chat_chunk(&id, created, &model, delta, Value::Null)),
+                chat_frame(&chat_chunk(&id, created, &model, json!({}), finish)),
+                Bytes::from_static(b"data: [DONE]\n\n"),
+            ])
+        } else {
+            AgentChatBody::Complete(completion)
+        };
+        Ok(AgentChatResponse {
+            agent: agent.id,
+            ratelimit: None,
+            body,
+        })
+    }
+
+    /// An A2A call to a definition: `message/send` and `message/stream` of a text message become
+    /// the definition's chat with that message, answered as a message or as the four events of a
+    /// whole answer; the definition keeps no tasks, so every other method is not found.
+    async fn call_defined(
+        &self,
+        principal: &Principal,
+        agent: &Agent,
+        request: AgentRequest,
+        rpc_request: &RpcRequest,
+    ) -> Result<AgentResponse, AppError> {
+        let id = rpc_request.id.clone();
+        let plain = |body| AgentResponse {
+            agent: agent.id,
+            ratelimit: None,
+            body,
+        };
+        let stream = match rpc_request.method {
+            Method::MessageSend => false,
+            Method::MessageStream => true,
+            _ => {
+                return Ok(plain(rpc(
+                    404,
+                    &id,
+                    ErrorCode::MethodNotFound,
+                    "this agent keeps no tasks; it answers message/send and message/stream",
+                )));
+            }
+        };
+        let Some(text) = message_text(&rpc_request.params) else {
+            return Ok(plain(rpc(
+                400,
+                &id,
+                ErrorCode::InvalidParams,
+                "this agent takes a message of text parts only",
+            )));
+        };
+        let mut chat = Map::new();
+        chat.insert(
+            "messages".to_owned(),
+            json!([{"role": "user", "content": text}]),
+        );
+        let body = match self.defined_chat(principal, agent, &request.headers, chat) {
+            Ok(body) => body,
+            Err(refusal) => return Ok(plain(refusal.rpc(&id))),
+        };
+        let waits_for_approval = agent
+            .spec
+            .definition
+            .as_ref()
+            .is_some_and(|definition| definition.mcp_tools.iter().any(|tool| !tool.auto_execute));
+        if waits_for_approval {
+            return Ok(plain(DefinitionRefusal::ApprovalUnservable.rpc(&id)));
+        }
+        if self.p.models.is_none() || request.caller.is_none() {
+            return Ok(plain(DefinitionRefusal::NotServed.rpc(&id)));
+        }
+        let completion = self
+            .run_defined(
+                principal,
+                agent.id,
+                request.caller,
+                (request.headers, request.request_id, request.cancel),
+                body,
+            )
+            .await?;
+        let answer = completion_text(&completion);
+        let message_id = Ulid::new().to_string();
+        if !stream {
+            return Ok(plain(AgentBody::Json {
+                status: 200,
+                value: message_answer(&id, &answer, &message_id),
+            }));
+        }
+        let context = rpc_request
+            .params
+            .get("message")
+            .and_then(|message| message.get("contextId"))
+            .and_then(Value::as_str)
+            .filter(|context| !context.is_empty())
+            .map_or_else(|| Ulid::new().to_string(), str::to_owned);
+        let frames: Vec<Result<Bytes, io::Error>> =
+            answer_events(&id, &answer, &message_id, &context)
+                .into_iter()
+                .map(|event| Ok(frame(&event.data)))
+                .collect();
+        Ok(plain(AgentBody::Sse(
+            futures_util::stream::iter(frames).boxed(),
+        )))
+    }
+}
+
+/// The first choice of a chat completion as one stream delta and its finish reason. A tool call
+/// the loop handed back for the client's approval stays in the delta, each call with its stream
+/// `index`, so a streamed answer asks for the same approval the whole one does.
+fn completion_delta(completion: &Value) -> (Value, Value) {
+    let mut delta = json!({"role": "assistant", "content": completion_text(completion)});
+    if let Some(Value::Array(calls)) = completion.pointer("/choices/0/message/tool_calls") {
+        let indexed: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, call)| {
+                let mut call = call.clone();
+                if let Some(object) = call.as_object_mut() {
+                    object.insert("index".to_owned(), json!(index));
+                }
+                call
+            })
+            .collect();
+        delta["tool_calls"] = Value::Array(indexed);
+    }
+    let finish = completion
+        .pointer("/choices/0/finish_reason")
+        .filter(|reason| reason.is_string())
+        .cloned()
+        .unwrap_or_else(|| json!("stop"));
+    (delta, finish)
+}
+
+/// The text of the first choice of a chat completion object.
+fn completion_text(completion: &Value) -> String {
+    completion
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }

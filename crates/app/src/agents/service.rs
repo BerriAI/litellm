@@ -14,10 +14,11 @@ use litellm_domain::authz::{
     Action, AdminResource, Caller, Decision, RoleScope, Target, authorize,
 };
 use litellm_domain::billing::UsageOrigin;
-use litellm_domain::ids::{AgentId, CredentialId, EventId, GrantId, OrgId, UserId};
+use litellm_domain::ids::{AgentId, CredentialId, EventId, GrantId, OrgId, TeamId, UserId};
 use litellm_domain::platform::agent::kill_switch::KillSwitchConfig;
 use litellm_domain::platform::agent::record::{
-    Agent, AgentSpec, CARD_MAX_BYTES, Publicity, SpecInvalid, parse_http_url, search_text,
+    Agent, AgentSpec, CARD_MAX_BYTES, MODEL_GROUP_BACKEND, ModelGroupRef, Publicity, SpecInvalid,
+    parse_http_url, search_text,
 };
 use litellm_domain::platform::similarity::top_k;
 use litellm_ports::clock::IdGen;
@@ -232,6 +233,15 @@ fn allowed(actor: &Actor, action: Action, owner: Option<OrgId>) -> bool {
     )
 }
 
+/// As [`allowed`] against the agent itself: its organization and, for a definition owned by a team or
+/// a user, that team and user (§8.23.7.1).
+fn allowed_spec(actor: &Actor, action: Action, spec: &AgentSpec) -> bool {
+    matches!(
+        authorize(&actor.subject, &action, &spec.target()),
+        Decision::Allow
+    )
+}
+
 fn is_platform_admin(actor: &Actor) -> bool {
     allowed(actor, Action::Write(AdminResource::Agents), None)
 }
@@ -262,6 +272,20 @@ fn actor_orgs(actor: &Actor) -> Vec<OrgId> {
         .filter_map(|grant| match grant.scope {
             RoleScope::Org(org) => Some(org),
             RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => None,
+        })
+        .collect()
+}
+
+/// The teams `actor` holds a team-level role in: the scopes a team administrator or a member reads the
+/// definitions of (§8.23.7.1).
+fn actor_teams(actor: &Actor) -> Vec<TeamId> {
+    actor
+        .subject
+        .grants
+        .iter()
+        .filter_map(|grant| match grant.scope {
+            RoleScope::Team(team) => Some(team),
+            RoleScope::Platform | RoleScope::Org(_) | RoleScope::Project(_) => None,
         })
         .collect()
 }
@@ -339,11 +363,30 @@ fn credential_after(
     Ok(edit.apply(stored))
 }
 
+/// The kind of an agent and the owner scope of a definition never change (§8.23.7.1): an update that
+/// moves either is refused, never applied to the stored owner.
+fn owner_scope_kept(existing: &AgentSpec, incoming: &AgentSpec) -> Result<(), AgentError> {
+    let definition_kind = |spec: &AgentSpec| spec.backend_kind == MODEL_GROUP_BACKEND;
+    if definition_kind(existing) != definition_kind(incoming) {
+        return Err(AgentError::Invalid(SpecInvalid::Definition));
+    }
+    let owners = |spec: &AgentSpec| {
+        spec.definition
+            .as_ref()
+            .map(|definition| (definition.owner_team, definition.owner_user))
+    };
+    if definition_kind(existing) && owners(existing) != owners(incoming) {
+        return Err(AgentError::Invalid(SpecInvalid::OwnerScope));
+    }
+    Ok(())
+}
+
 fn merged(
     existing: &AgentSpec,
     incoming: AgentSpec,
     edits: CredentialEdits,
 ) -> Result<AgentSpec, AgentError> {
+    owner_scope_kept(existing, &incoming)?;
     let backend_bound = same_origin(
         existing.backend_url.as_deref(),
         incoming.backend_url.as_deref(),
@@ -453,7 +496,7 @@ where
     /// own private agents and the global ones granted to the organization.
     async fn can_read(&self, actor: &Actor, agent: &Agent) -> Result<bool, AgentError> {
         let read = Action::Read(AdminResource::Agents);
-        if allowed(actor, read, agent.spec.owner_org) {
+        if allowed_spec(actor, read, &agent.spec) {
             return Ok(true);
         }
         if agent.spec.owner_org.is_some() {
@@ -492,11 +535,7 @@ where
 
     async fn load_for_write(&self, actor: &Actor, id: AgentId) -> Result<Agent, AgentError> {
         let agent = self.load(actor, id).await?;
-        if allowed(
-            actor,
-            Action::Write(AdminResource::Agents),
-            agent.spec.owner_org,
-        ) {
+        if allowed_spec(actor, Action::Write(AdminResource::Agents), &agent.spec) {
             Ok(agent)
         } else {
             Err(AgentError::Forbidden)
@@ -527,6 +566,71 @@ where
         Ok(())
     }
 
+    /// A definition owned by a team names its organization by that team (§8.23.7.1): a write that
+    /// leaves `owner_org` out gets the team's organization from the snapshot, before it is
+    /// authorized. A team the snapshot does not know leaves the spec as sent, which `validate`
+    /// refuses.
+    fn with_team_org(&self, mut spec: AgentSpec) -> AgentSpec {
+        let team = spec.definition.as_ref().and_then(|d| d.owner_team);
+        if let (None, Some(team)) = (spec.owner_org, team) {
+            spec.owner_org = self
+                .snapshot
+                .load()
+                .orgs
+                .values()
+                .find(|config| config.teams.iter().any(|row| row.id == team))
+                .map(|config| config.org.id);
+        }
+        spec
+    }
+
+    /// A definition's model group and servers, checked against the owner's visible scope and its
+    /// group pinned by id (§8.23.7.1). The scope is the one keys see: the organization's own
+    /// groups and servers and the gateway-wide ones granted to the organization or the owner team.
+    /// A group or server outside it, and a team of another organization, is a dangling reference.
+    fn pin_definition(&self, mut spec: AgentSpec) -> Result<AgentSpec, AgentError> {
+        spec.validate().map_err(AgentError::Invalid)?;
+        if spec.definition.is_none() {
+            return Ok(spec);
+        }
+        let owner_org = spec.owner_org;
+        let Some(definition) = spec.definition.as_mut() else {
+            return Err(AgentError::Invalid(SpecInvalid::Definition));
+        };
+        let snapshot = self.snapshot.load();
+        let team = definition.owner_team;
+        if let (Some(org), Some(team)) = (owner_org, team) {
+            let in_org = snapshot
+                .orgs
+                .get(&org)
+                .is_some_and(|config| config.teams.iter().any(|row| row.id == team));
+            if !in_org {
+                return Err(AgentError::DanglingReference);
+            }
+        }
+        let group = match owner_org {
+            Some(org) => {
+                crate::auth::reachable_exact_group(&snapshot, org, team, &definition.model_group)
+            }
+            None => crate::auth::reachable_global_group(&snapshot, &definition.model_group),
+        };
+        let (group, _name) = group.ok_or(AgentError::DanglingReference)?;
+        definition.model_group = ModelGroupRef::Pinned(group);
+        for server in definition.server_ids() {
+            let reachable = match owner_org {
+                Some(org) => {
+                    crate::mcp::authz::reachable_server(&snapshot, org, team, None, server)
+                        .is_some()
+                }
+                None => crate::mcp::authz::reachable_global_server(&snapshot, server).is_some(),
+            };
+            if !reachable {
+                return Err(AgentError::DanglingReference);
+            }
+        }
+        Ok(spec)
+    }
+
     pub async fn create(&self, actor: &Actor, spec: AgentSpec) -> Result<Agent, AgentError> {
         Ok(self.create_idempotent(actor, spec, None).await?.agent)
     }
@@ -539,9 +643,17 @@ where
         spec: AgentSpec,
         idempotency: Option<IdempotencyRequest>,
     ) -> Result<Created, AgentError> {
-        if !allowed(actor, Action::Write(AdminResource::Agents), spec.owner_org) {
+        let spec = self.with_team_org(spec);
+        if !allowed_spec(actor, Action::Write(AdminResource::Agents), &spec) {
             return Err(AgentError::Forbidden);
         }
+        if let Some(definition) = &spec.definition
+            && definition.owner_user.is_some()
+            && definition.owner_user != acting_user(actor)
+        {
+            return Err(AgentError::Forbidden);
+        }
+        let spec = self.pin_definition(spec)?;
         self.check_spec(actor, &spec).await?;
         let key = idempotency.map(|request| IdempotencyKey {
             principal_id: idempotency_principal(actor),
@@ -583,6 +695,28 @@ where
                 found.insert(agent.id, agent);
             }
         }
+        let read = Action::Read(AdminResource::Agents);
+        let snapshot = self.snapshot.load();
+        for team in actor_teams(actor) {
+            let Some(org) = snapshot
+                .orgs
+                .values()
+                .find(|config| config.teams.iter().any(|row| row.id == team))
+                .map(|config| config.org.id)
+            else {
+                continue;
+            };
+            let scope = AgentScope {
+                org,
+                team: Some(team),
+                project: None,
+            };
+            for agent in self.repo.list_visible(scope).await? {
+                if allowed_spec(actor, read, &agent.spec) {
+                    found.insert(agent.id, agent);
+                }
+            }
+        }
         Ok(found.into_values().collect())
     }
 
@@ -595,7 +729,7 @@ where
         edits: CredentialEdits,
     ) -> Result<u64, AgentError> {
         let existing = self.load_for_write(actor, id).await?;
-        let spec = merged(&existing.spec, spec, edits)?;
+        let spec = self.pin_definition(merged(&existing.spec, spec, edits)?)?;
         self.check_spec(actor, &spec).await?;
         Ok(self
             .repo
@@ -838,7 +972,7 @@ where
             .list_visible(scope)
             .await?
             .into_iter()
-            .filter(|agent| agent.spec.enabled)
+            .filter(|agent| agent.spec.enabled && agent.spec.admits_caller(caller.team, caller.user))
             .collect();
         let healthy = if query.health_check {
             self.healthy(visible).await
