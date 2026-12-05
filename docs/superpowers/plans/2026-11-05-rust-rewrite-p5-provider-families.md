@@ -1284,6 +1284,12 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | §8.7 与 §8.16 FOCUS 导出的团队列（用户裁定 2026-11-09） | `spend_rollups` 的 `org_team` 范围，`scope_id = <org_id>:<team_id>`，每个 operation 一行 | 4b |
 | §8.8 价格覆盖版本在准入时叠加（用户裁定 2026-11-09） | 叠加进快照的目录文档，Task 5 目录拒绝训练价键的收尾 | 5b |
 | §7.5 与 §8.4 桥接响应方向的接线（用户裁定 2026-11-09） | Messages 与 Responses 经 Chat deployment，非流式与流式 | 5c（设计 §7.5.1 管道接线条目） |
+| §7.5.2 矩阵可达性：B1、B2（chat） | chat 经 messages / responses deployment，B1 强制 JSON 工具还原（`json_answer`） | bridges-wiring 2026-12-05（d1ebf0983d） |
+| §7.5.2 矩阵可达性：B4（messages） | messages 经 responses deployment | bridges-wiring 2026-12-05（0c67867a4d） |
+| §7.5.2 矩阵可达性：B6（responses） | responses 经 messages deployment | bridges-wiring 2026-12-05（9ea3bd63e9） |
+| §7.5.2 矩阵可达性：B7b、B7c（completions） | completions 经 messages / responses deployment，数组 prompt 仍逐条拆分 | bridges-wiring 2026-12-05（54cc49da8d） |
+| §7.5.2 矩阵可达性：B9a–c（interactions，`background=false`） | interactions 经 chat / messages / responses deployment，入口闸门先于桥接 | bridges-wiring 2026-12-05（f46a6c4475） |
+| §7.5.2 矩阵可达性：B10a–c（a2a） | 不在计划内：A2A 只进 `AgentCaller`，无以模型组为后端的 agent，DESIGN-GAP 待用户裁定 | 无 |
 | §6.4 `training_cost_per_token` | 覆盖价 | 5（键解析），P4 Task 19（端点），S3、S5（azure、vertex 的 ft） |
 | §6.4 目录字段到计量单位映射（余项） | 价格目录价格键的覆盖 | 2、5 |
 | §7.3.1 盘点口径 | 215 个 provider 与 17 个非 provider | 7（台账 215 行）、附录 B、44 |

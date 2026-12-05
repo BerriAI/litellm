@@ -28,16 +28,15 @@ use std::sync::Arc;
 
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
-use litellm_protocol::chat;
+use litellm_protocol::{chat, messages};
 
 use super::mock_stream::pieces;
 use super::pipeline::count_texts;
 use super::services::PipelineServices;
 use super::{CallEndpoint, MOCK_TEXT};
 use crate::auth::Principal;
-use crate::bridge::b5;
 use crate::bridge::b7::{ReplyCx, ResponseError, StreamFault, Streamed};
-use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport};
+use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport, b5, b6};
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::resources::ResourceRefSet;
@@ -771,7 +770,7 @@ impl CallEndpoint for ResponsesEndpoint {
     }
 
     fn serves_bridge(bridge: Bridge) -> bool {
-        bridge == Bridge::B5
+        matches!(bridge, Bridge::B5 | Bridge::B6)
     }
 
     fn to_chat(
@@ -793,6 +792,27 @@ impl CallEndpoint for ResponsesEndpoint {
         cx: &ReplyCx<'_>,
     ) -> Option<BoxStream<'static, Result<Streamed<StreamEvent>, StreamFault>>> {
         Some(b5::stream(stream, cx).boxed())
+    }
+
+    fn to_messages(
+        req: &Request,
+        cx: &BridgeCx<'_>,
+    ) -> Option<Result<(messages::Request, LossyReport), BridgeError>> {
+        Some(b6::request(req, cx))
+    }
+
+    fn from_messages_response(
+        resp: messages::Response,
+        cx: &ReplyCx<'_>,
+    ) -> Option<Result<(Response, LossyReport), ResponseError>> {
+        Some(b6::response(resp, cx))
+    }
+
+    fn from_messages_stream(
+        stream: BoxStream<'static, Result<messages::StreamEvent, StreamFault>>,
+        cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<StreamEvent>, StreamFault>>> {
+        Some(b6::stream(stream, cx).boxed())
     }
 
     fn max_tokens(req: &Request) -> Option<u64> {
