@@ -10,11 +10,13 @@
 
 mod affiliation;
 mod carried;
+mod customer;
 mod end_user;
 mod jwt_io;
 mod key;
 mod metadata;
 mod models;
+mod object_permission;
 mod sign_in;
 mod store;
 
@@ -40,7 +42,10 @@ use litellm_gateway_auth_core::{
         },
         key::{KeyTeam, Owner},
     },
-    record::{EndUserRecord, MembershipRecord, OrgRecord, ProjectRecord, TeamRecord},
+    record::{
+        EndUserRecord, MembershipRecord, ObjectPermissionRecord, OrgRecord, ProjectRecord,
+        TeamRecord,
+    },
 };
 use litellm_gateway_inference::routing;
 use litellm_redis_store::auth_cache::KeyEntry;
@@ -48,6 +53,7 @@ use litellm_repositories::SignIn;
 use litellm_router_core::{Router, resolve};
 use serde_json::Value;
 
+use affiliation::ReadTeam;
 pub(crate) use affiliation::{
     unserved_membership, unserved_org, unserved_project, unserved_team, unserved_user,
 };
@@ -75,7 +81,7 @@ impl Rows for RustRows {
     type User = UserRow;
     type Team = TeamRecord;
     type EndUser = EndUserRecord;
-    type ObjectPermission = Infallible;
+    type ObjectPermission = Box<ObjectPermissionRecord>;
     type Project = ProjectRecord;
     type Membership = MembershipRecord;
     type Org = OrgRecord;
@@ -148,6 +154,13 @@ pub(crate) fn resolved_by_team(router: &Router, team_id: &str, model: &str) -> b
             != resolve::model_access_groups(&registry, model, None)
 }
 
+fn without_default_member_budget(read: ReadTeam) -> Result<ReadTeam, &'static str> {
+    match read.member_budget_id {
+        Some(_) => Err("team_member_budget_id"),
+        None => Ok(read),
+    }
+}
+
 /// The request needs `step`, which this host does not answer yet.
 fn decline<T>(step: &'static str) -> Result<T, Error> {
     tracing::debug!(
@@ -170,6 +183,15 @@ fn unless_failed<T>(
         );
         decline(step)
     })
+}
+
+async fn member_default_budget(
+    store: &AuthStore,
+    budget_id: &str,
+) -> Result<affiliation::BudgetRow, Error> {
+    let read = store.team_member_default_budget(budget_id).await;
+    let budget = unless_failed(read, "team_member_default_budget")?;
+    affiliation::budget_row_or_spend(budget.as_ref(), 0.0).or_else(decline)
 }
 
 fn read_key_or_decline(key: &KeyEntry) -> Result<Option<Keyed<Key>>, Error> {
@@ -446,14 +468,18 @@ impl AuthHost for RustAuthHost {
     /// A user id with no row is no owner, like the key path's `get_user_object`, which swallows
     /// `UserNotFoundError`.
     async fn find_key_owner(&self, user_id: &str) -> Result<Option<Owner<UserRow>>, Error> {
-        let read = self
-            .store("key_owner")?
-            .find_sign_in_user(&SignIn::by_id(user_id))
-            .await;
-        let user = match unless_failed(read, "key_owner")? {
+        let store = self.store("key_owner")?;
+        let read = store.find_sign_in_user(&SignIn::by_id(user_id)).await;
+        let mut user = match unless_failed(read, "key_owner")? {
             Found::Settled(user) | Found::Owing(user) => user,
             Found::Absent => return Ok(None),
         };
+        let read = Box::pin(store.fill_object_permission(
+            user.object_permission_id.as_deref(),
+            &mut user.object_permission,
+        ))
+        .await;
+        unless_failed(read, "object_permission")?;
         affiliation::user(&user)
             .map(|user| {
                 let user = sign_in::carrying(user, None);
@@ -526,28 +552,39 @@ impl AuthHost for RustAuthHost {
     }
 
     /// A team with no row declines, since the key is then judged by its own copy of the team's
-    /// values, which this host does not read.
+    /// values, which this host does not read. A team that names a default member budget has it
+    /// read here, whether or not the key's owner has a membership that sets its own.
     async fn find_key_team(&self, team_id: &str) -> Result<Option<KeyTeam<TeamRecord>>, Error> {
-        let read = self.store("key_team")?.find_team(team_id).await;
-        match unless_failed(read, "key_team")? {
-            Some(team) => affiliation::team(&team)
-                .map(|team| {
-                    Some(KeyTeam {
-                        organization_id: team.row.organization_id.clone(),
-                        row: team.row,
-                    })
-                })
-                .or_else(decline),
-            None => decline("team_id"),
-        }
+        let store = self.store("key_team")?;
+        let read = store.find_team(team_id).await;
+        let Some(team) = unless_failed(read, "key_team")? else {
+            return decline("team_id");
+        };
+        let ReadTeam {
+            team,
+            member_budget_id,
+        } = affiliation::team(&team).or_else(decline)?;
+        let default_budget = match member_budget_id {
+            Some(budget_id) => Box::pin(member_default_budget(store, &budget_id)).await?,
+            None => affiliation::BudgetRow::default(),
+        };
+        Ok(Some(KeyTeam {
+            organization_id: team.row.organization_id.clone(),
+            row: TeamRecord {
+                member_max_budget: default_budget.budget.max,
+                member_budget_extras: default_budget.budget_extras,
+                ..team.row
+            },
+        }))
     }
 
     /// This host creates no team, so a missing team the request would create declines.
     async fn team(&self, team_id: &str, upsert: bool) -> Result<TeamRead<TeamRecord>, Error> {
-        let read = self.store("team")?.find_team(team_id).await;
+        let read = Box::pin(self.store("team")?.find_team(team_id)).await;
         match unless_failed(read, "team")? {
             Some(team) => affiliation::team(&team)
-                .map(TeamRead::Found)
+                .and_then(without_default_member_budget)
+                .map(|read| TeamRead::Found(read.team))
                 .or_else(decline),
             None if upsert => decline("team_id_upsert"),
             None => Ok(TeamRead::Absent),
@@ -562,7 +599,8 @@ impl AuthHost for RustAuthHost {
         let read = self.store("team_by_alias")?.find_team_by_alias(alias).await;
         match unless_failed(read, "team_by_alias")? {
             AliasMatch::Found(team) => affiliation::team(&team)
-                .map(AliasRead::Found)
+                .and_then(without_default_member_budget)
+                .map(|read| AliasRead::Found(read.team))
                 .or_else(decline),
             AliasMatch::Absent => Ok(AliasRead::Absent),
             AliasMatch::Ambiguous => Ok(AliasRead::Ambiguous),
@@ -593,10 +631,18 @@ impl AuthHost for RustAuthHost {
         if read == AffiliationRead::Jwt {
             return decline("org");
         }
-        let read = Box::pin(self.store("org")?.find_org(id)).await;
-        unless_failed(read, "org")?
-            .map(|row| affiliation::org(&row).or_else(decline))
-            .transpose()
+        let store = self.store("org")?;
+        let read = Box::pin(store.find_org(id)).await;
+        let Some(mut org) = unless_failed(read, "org")? else {
+            return Ok(None);
+        };
+        let read = Box::pin(store.fill_object_permission(
+            org.object_permission_id.as_deref(),
+            &mut org.object_permission,
+        ))
+        .await;
+        unless_failed(read, "object_permission")?;
+        affiliation::org(&org).map(Some).or_else(decline)
     }
 
     async fn find_org_by_alias(&self, _: &str) -> Result<Option<Org<OrgRecord>>, Error> {
@@ -621,18 +667,33 @@ impl AuthHost for RustAuthHost {
         decline("validated_end_user_id")
     }
 
-    async fn find_object_permission(&self, _: &str) -> Result<Option<Infallible>, Error> {
-        decline("object_permission")
+    async fn find_object_permission(
+        &self,
+        id: &str,
+    ) -> Result<Option<Box<ObjectPermissionRecord>>, Error> {
+        let read = Box::pin(self.store("object_permission")?.object_permission(id)).await;
+        unless_failed(read, "object_permission")?
+            .as_ref()
+            .map_or(Ok(None), |row| {
+                object_permission::record(Some(id), Some(row)).or_else(decline)
+            })
     }
 
     /// A project with no row declines, since a key can name one only once its row is deleted,
     /// which this host does not judge the key after.
     async fn find_project(&self, project_id: &str) -> Result<Option<ProjectRecord>, Error> {
-        let read = self.store("project")?.find_project(project_id).await;
-        match unless_failed(read, "project")? {
-            Some(project) => affiliation::project(&project).map(Some).or_else(decline),
-            None => decline("project_id"),
-        }
+        let store = self.store("project")?;
+        let read = store.find_project(project_id).await;
+        let Some(mut project) = unless_failed(read, "project")? else {
+            return decline("project_id");
+        };
+        let read = Box::pin(store.fill_object_permission(
+            project.object_permission_id.as_deref(),
+            &mut project.object_permission,
+        ))
+        .await;
+        unless_failed(read, "object_permission")?;
+        affiliation::project(&project).map(Some).or_else(decline)
     }
 
     /// The gateway reads each object when the core asks for it, with nothing to warm.
@@ -1278,15 +1339,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::object_permission_id(json!({"object_permission_id": "permission"}))]
-    #[case::model_aliases(json!({"model_id": 7}))]
-    #[case::metadata(json!({"metadata": {"guardrails": ["pii"]}}))]
     #[case::metadata_beside_a_model_limit(json!({"metadata": {"model_rpm_limit": {"claude": 2}, "tags": ["a"]}}))]
     #[case::a_priority_that_is_no_text(json!({"metadata": {"priority": 5}}))]
-    #[case::budget_reset_at(json!({"budget_reset_at": "1970-01-01T00:00:09"}))]
+    #[case::a_member_budget_that_is_no_text(json!({"metadata": {"team_member_budget_id": 5}}))]
     #[case::budget_limits(json!({"budget_limits": [{"a": 1}]}))]
-    #[case::model_max_budget(json!({"model_max_budget": {"claude": 1}}))]
-    #[case::router_settings(json!({"router_settings": {"a": 1}}))]
     #[case::a_model_pattern(json!({"models": ["claude", "anthropic/*"]}))]
     #[case::the_team_models(json!({"models": ["all-team-models"]}))]
     #[tokio::test(flavor = "multi_thread")]
@@ -1305,9 +1361,13 @@ mod tests {
     }
 
     #[rstest]
+    #[case::object_permission_id(json!({"object_permission_id": "permission"}), "object_permission")]
     #[case::max_budget(json!({"max_budget": 5.0}), "max_budget")]
     #[case::soft_budget(json!({"soft_budget": 1.0}), "soft_budget")]
     #[case::budget_duration(json!({"budget_duration": "30d"}), "budget_duration")]
+    #[case::model_max_budget(json!({"model_max_budget": {"claude": 1}}), "model_max_budget")]
+    #[case::model_aliases(json!({"model_id": 7}), "model_id")]
+    #[case::router_settings(json!({"router_settings": {"a": 1}}), "router_settings")]
     #[case::tpm_limit(json!({"tpm_limit": 100}), "tpm_limit")]
     #[case::rpm_limit(json!({"rpm_limit": 10}), "rpm_limit")]
     #[case::a_limit_of_zero(json!({"rpm_limit": 0}), "rpm_limit")]
@@ -1327,6 +1387,7 @@ mod tests {
     #[case::model_rpm_limit(json!({"metadata": {"model_rpm_limit": {"claude": 2}}}), "model_rpm_limit")]
     #[case::model_tpm_limit(json!({"metadata": {"model_tpm_limit": {"claude": 100}}}), "model_tpm_limit")]
     #[case::priority(json!({"metadata": {"priority": "prod"}}), "priority")]
+    #[case::guardrails(json!({"metadata": {"guardrails": ["pii"]}}), "metadata")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_key_in_a_team_copies_each_plain_column_its_team_holds_and_names_it_unserved(
         #[case] team: Columns,
@@ -1358,6 +1419,7 @@ mod tests {
     #[rstest]
     #[case::team_id(json!({"team_id": "squad"}), "team_id")]
     #[case::organization_id(json!({"organization_id": "org"}), "organization_id")]
+    #[case::object_permission_id(json!({"object_permission_id": "permission"}), "object_permission")]
     #[case::models(json!({"models": ["claude"]}), "models")]
     #[case::tpm_limit(json!({"tpm_limit": 100}), "tpm_limit")]
     #[case::rpm_limit(json!({"rpm_limit": 10}), "rpm_limit")]
@@ -1472,9 +1534,12 @@ mod tests {
     }
 
     #[rstest]
+    #[case::object_permission_id(json!({"object_permission_id": "permission"}), "object_permission")]
     #[case::team_id(json!({"team_id": "team"}), "team_id")]
     #[case::models(json!({"models": ["claude"]}), "models")]
     #[case::blocked(json!({"blocked": true}), "blocked")]
+    #[case::model_rpm_limit(json!({"model_rpm_limit": {"claude": 1}}), "model_rpm_limit")]
+    #[case::model_tpm_limit(json!({"model_tpm_limit": {"claude": 1}}), "model_tpm_limit")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_key_in_a_project_copies_each_plain_column_its_project_holds_and_names_it_unserved(
         #[case] project: Columns,
@@ -1491,11 +1556,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::budget_id(json!({"budget_id": "budget"}))]
     #[case::metadata(json!({"metadata": {"tags": ["a"]}}))]
-    #[case::model_rpm_limit(json!({"model_rpm_limit": {"claude": 1}}))]
-    #[case::model_tpm_limit(json!({"model_tpm_limit": {"claude": 1}}))]
-    #[case::object_permission_id(json!({"object_permission_id": "permission"}))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_key_whose_project_holds_what_no_record_field_has_a_type_for_needs_python(
         #[case] project: Columns,
@@ -2225,6 +2286,69 @@ general_settings:
   litellm_jwtauth:
     team_ids_jwt_field: groups
 ";
+
+    async fn jwt_team_with_default_member_budget(claims: Value) -> Result<(), Rejected> {
+        let held = Held::start().await;
+        held.insert_named(
+            "LiteLLM_TeamTable",
+            &json!({
+                "team_id": "team-capped",
+                "team_alias": "capped",
+                "models": ["claude"],
+                "metadata": {"team_member_budget_id": "member-budget"}
+            }),
+        )
+        .await;
+        held.insert_named(
+            "LiteLLM_BudgetTable",
+            &json!({
+                "budget_id": "member-budget",
+                "max_budget": 10,
+                "created_by": "test",
+                "updated_by": "test"
+            }),
+        )
+        .await;
+        let config = Config::from_yaml(&ROUTED.replace(
+            "team_ids_jwt_field: groups",
+            "team_ids_jwt_field: groups\n    team_id_jwt_field: team_id\n    team_alias_jwt_field: team_alias",
+        ))
+        .unwrap();
+        let jwks = jwt::serve_jwks().await;
+        let jwks_url = jwks.url.clone();
+        let environment =
+            move |name: &str| (name == "JWT_PUBLIC_KEY_URL").then(|| jwks_url.clone());
+        let store = AuthStore::new(keys::memory_cache(), held.database());
+        let gateway = auth_over(
+            &config,
+            Some(Arc::new(store)),
+            false,
+            Some(Arc::new(JwtIo::new(litellm_http::Client::for_test()))),
+            true,
+            &environment,
+            Some(crate::boot::router_without_host(&config)),
+        );
+        let token = jwt::issue(claims.as_object().unwrap(), 3600);
+        let bearer = format!("Bearer {token}");
+
+        gateway
+            .authenticate_parts(
+                &parts(("authorization", &bearer)),
+                Model::Named(Some("claude")),
+            )
+            .await
+            .map(drop)
+    }
+
+    #[rstest]
+    #[case::by_team_id(json!({"team_id": "team-capped"}))]
+    #[case::by_team_alias(json!({"team_alias": "capped"}))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn jwt_team_reads_with_default_member_budgets_are_left_to_python(#[case] claims: Value) {
+        let result = jwt_team_with_default_member_budget(claims).await;
+
+        assert!(matches!(result, Err(Rejected::NeedsPython)), "{result:?}");
+    }
 
     /// The team the core picks for a JWT that lists every one of `teams`, an object of each
     /// team's id and model list, on a request for `model` to a gateway serving `config`.

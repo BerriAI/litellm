@@ -201,6 +201,7 @@ mod tests {
             },
             affiliation: Affiliation::nobody(),
             end_user: None,
+            customer_hierarchy: None,
         })
     }
 
@@ -253,6 +254,7 @@ mod tests {
                 org: None,
                 project: project.map(|id| Named::Unstored(id.to_owned())),
             },
+            customer_hierarchy: None,
             end_user: None,
         })
     }

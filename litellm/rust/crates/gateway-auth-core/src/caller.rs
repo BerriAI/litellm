@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 use crate::{
     Affiliation, KeyHash, Rows,
     authn::key::KeyRecord,
+    customer::CustomerHierarchy,
     identity::{
         jwt::{JwtIdentity, ManagedAgent},
         key::{KeyContext, KeyIdentity},
@@ -42,6 +43,7 @@ pub struct Caller<R: Rows> {
     pub credential: Credential<R>,
     pub affiliation: Affiliation<R>,
     pub end_user: Option<R::EndUser>,
+    pub customer_hierarchy: Option<Box<CustomerHierarchy>>,
 }
 
 /// What a caller presented and the core verified.
@@ -125,6 +127,7 @@ impl<R: Rows> TryFrom<Identity<R>> for Caller<R> {
                     },
                     affiliation,
                     end_user: Some(end_user),
+                    customer_hierarchy: None,
                 })
             }
             Identity::MappedJwtKey(mapped, context) => {
@@ -143,6 +146,7 @@ impl<R: Rows> TryFrom<Identity<R>> for Caller<R> {
                     },
                     affiliation,
                     end_user: Some(end_user),
+                    customer_hierarchy: None,
                 })
             }
             Identity::Jwt(identity) => {
@@ -175,6 +179,7 @@ impl<R: Rows> TryFrom<Identity<R>> for Caller<R> {
                     },
                     affiliation,
                     end_user,
+                    customer_hierarchy: None,
                 })
             }
             Identity::Key(KeyIdentity::NoMasterKey { .. }) => Err(NotACaller::NoMasterKey),
@@ -192,6 +197,7 @@ impl<R: Rows> Caller<R> {
             credential: Credential::MasterKey,
             affiliation: Affiliation::nobody(),
             end_user,
+            customer_hierarchy: None,
         }
     }
 }
