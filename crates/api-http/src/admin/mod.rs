@@ -60,6 +60,7 @@ pub mod prompts;
 pub mod provider_budgets;
 pub mod provider_connections;
 pub mod provider_specs;
+pub mod release_check;
 pub mod request_logs;
 pub mod router_insight;
 pub mod router_profiles;

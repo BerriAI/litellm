@@ -438,6 +438,14 @@ impl AdminRig {
             UlidGen,
             SystemClock,
         ));
+        let release_check_routes = litellm_api_http::admin::release_check::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::release_check::ReleaseCheck::new(
+                litellm_infra_postgres::settings::PgSettingsRepo::new(&base.pools),
+                Some(super::admin_release_check::canned_sources()),
+            )),
+            public_edge.clone(),
+        );
         let request_log_routes = litellm_api_http::admin::request_logs::router(
             admin_auth.clone(),
             request_logs,
@@ -742,6 +750,7 @@ impl AdminRig {
             ))
             .merge(settings_routes)
             .merge(request_log_routes)
+            .merge(release_check_routes)
             .merge(budget_routes)
             .merge(spend_routes)
             .merge(billing_import_routes)

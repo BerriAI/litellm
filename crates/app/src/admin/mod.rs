@@ -50,6 +50,7 @@ pub mod provider_budgets;
 pub mod provider_connections;
 pub mod provider_specs;
 pub mod public_catalog;
+pub mod release_check;
 pub mod request_logs;
 pub mod routing;
 pub mod scope;

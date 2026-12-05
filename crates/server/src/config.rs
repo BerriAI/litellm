@@ -2319,6 +2319,12 @@ pub(crate) struct PublicCatalogSection {
     pub(crate) blog_posts_url: String,
     /// The auto-router preset catalog, fetched once per process; empty serves the bundled one.
     pub(crate) autorouter_presets_url: String,
+    /// The release-notes RSS feed the latest-release check reads the newest version from; empty
+    /// turns the check off.
+    pub(crate) release_feed_url: String,
+    /// The release list (GitHub releases JSON) the latest-release check counts the minor line
+    /// from; empty turns the check off.
+    pub(crate) release_notes_url: String,
     /// The longest one remote document fetch may take.
     #[serde(deserialize_with = "de_duration")]
     pub(crate) remote_timeout: Duration,
@@ -2337,6 +2343,9 @@ impl Default for PublicCatalogSection {
             offline: false,
             blog_posts_url: "https://docs.litellm.ai/blog/rss.xml".to_owned(),
             autorouter_presets_url: "https://raw.githubusercontent.com/BerriAI/litellm/main/litellm/proxy/public_endpoints/autorouter_presets.json".to_owned(),
+            release_feed_url: "https://docs.litellm.ai/release_notes/rss.xml".to_owned(),
+            release_notes_url: "https://api.github.com/repos/BerriAI/litellm/releases?per_page=100"
+                .to_owned(),
             remote_timeout: Duration::from_secs(5),
             remote_max_bytes: 4 << 20,
             cost_map_max_bytes: 16 << 20,
@@ -2388,6 +2397,8 @@ impl PublicCatalogSection {
                 "public_catalog.autorouter_presets_url",
                 &self.autorouter_presets_url,
             ),
+            ("public_catalog.release_feed_url", &self.release_feed_url),
+            ("public_catalog.release_notes_url", &self.release_notes_url),
         ] {
             Self::checked_url(key, url)?;
         }
@@ -2407,6 +2418,29 @@ impl PublicCatalogSection {
         Ok(Some(url))
     }
 
+    /// The remote document at `raw`; `None` when offline or when the URL is empty.
+    fn document(
+        &self,
+        http: &litellm_infra_http::HttpClients,
+        key: &str,
+        raw: &str,
+    ) -> Result<Option<litellm_infra_catalog::public_documents::HttpDocument>, ConfigError> {
+        if self.offline {
+            return Ok(None);
+        }
+        match Self::checked_url(key, raw)? {
+            None => Ok(None),
+            Some(url) => litellm_infra_catalog::public_documents::HttpDocument::new(
+                http,
+                url,
+                self.remote_timeout,
+                self.remote_max_bytes,
+            )
+            .map(Some)
+            .map_err(|error| invalid(key, error)),
+        }
+    }
+
     /// The remote documents the catalog may fetch: the blog feed and the preset catalog, none when
     /// offline or when the URL is empty.
     pub(crate) fn remote_documents(
@@ -2419,33 +2453,49 @@ impl PublicCatalogSection {
         ),
         ConfigError,
     > {
-        let source = |key: &str,
-                      raw: &str|
-         -> Result<
-            Option<litellm_infra_catalog::public_documents::HttpDocument>,
-            ConfigError,
-        > {
-            if self.offline {
-                return Ok(None);
-            }
-            match Self::checked_url(key, raw)? {
-                None => Ok(None),
-                Some(url) => litellm_infra_catalog::public_documents::HttpDocument::new(
-                    http,
-                    url,
-                    self.remote_timeout,
-                    self.remote_max_bytes,
-                )
-                .map(Some)
-                .map_err(|error| invalid(key, error)),
-            }
-        };
         Ok((
-            source("public_catalog.blog_posts_url", &self.blog_posts_url)?,
-            source(
+            self.document(http, "public_catalog.blog_posts_url", &self.blog_posts_url)?,
+            self.document(
+                http,
                 "public_catalog.autorouter_presets_url",
                 &self.autorouter_presets_url,
             )?,
+        ))
+    }
+
+    /// The two documents of the latest-release check (design §8.23.17), the release feed and the
+    /// release list; `None` when offline or when either URL is empty, which turns the check off.
+    pub(crate) fn release_documents(
+        &self,
+        http: &litellm_infra_http::HttpClients,
+    ) -> Result<
+        Option<
+            litellm_app::admin::release_check::ReleaseSources<
+                litellm_infra_catalog::public_documents::HttpDocument,
+            >,
+        >,
+        ConfigError,
+    > {
+        let feed = self.document(
+            http,
+            "public_catalog.release_feed_url",
+            &self.release_feed_url,
+        )?;
+        let notes = self.document(
+            http,
+            "public_catalog.release_notes_url",
+            &self.release_notes_url,
+        )?;
+        Ok(feed.zip(notes).map(
+            |(feed, notes)| litellm_app::admin::release_check::ReleaseSources {
+                feed_base: self
+                    .release_feed_url
+                    .strip_suffix("rss.xml")
+                    .unwrap_or(&self.release_feed_url)
+                    .to_owned(),
+                feed,
+                notes,
+            },
         ))
     }
 
