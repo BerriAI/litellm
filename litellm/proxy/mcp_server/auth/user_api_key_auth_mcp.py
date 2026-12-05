@@ -1450,7 +1450,7 @@ class MCPRequestHandler:
         ``_raise_503_if_db_unavailable`` walks the cause chain so an outage stays a retryable 503 whichever
         shape it arrives in, while any other failure fails closed as 401, not an opaque 500; the
         object-permission load shares that boundary."""
-        from litellm.proxy.auth.auth_checks import get_object_permission, get_user_object, lens_owner_allows_collection
+        from litellm.proxy.auth.auth_checks import get_object_permission, get_user_object
         from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
         if prisma_client is None:
@@ -1499,9 +1499,6 @@ class MCPRequestHandler:
         # Server-only marker, set AFTER construction: the before-validator strips it from any validated
         # input, so caller-supplied data (key metadata, JWT claims) can never forge it.
         admitted.mcp_admitted_user_subject = True
-        admitted.set_lens_user_collection_allowed(
-            await lens_owner_allows_collection(user_object.user_id, prisma_client)
-        )
         admitted.requires_fresh_policy = requires_fresh_policy
         # Carry each granting team's per-server mcp_rpm_limit: this subject reaches servers through
         # several teams under its own identity, so without this a cross-team user outruns every team's
@@ -1583,7 +1580,6 @@ class MCPRequestHandler:
             refreshed.access_group_ids = current.access_group_ids
         else:
             return refreshed
-        refreshed.set_lens_user_collection_allowed(current.lens_user_collection_allowed)
         if refreshed.mcp_toolset_id is not None:
             from litellm.proxy.mcp_server.server import apply_toolset_scope
 
@@ -1607,7 +1603,7 @@ class MCPRequestHandler:
         project, org, and budget state are NOT re-checked here; the caller runs the admitted
         identity through ``_enforce_admitted_live_policy`` for those.
         """
-        from litellm.proxy.auth.auth_checks import get_key_object, lens_owner_allows_collection
+        from litellm.proxy.auth.auth_checks import get_key_object
         from litellm.proxy.mcp_server.bridge_token_flow import (
             master_key_admin_auth,  # noqa: PLC0415  # inline import avoids a module-load circular import
         )
@@ -1633,14 +1629,9 @@ class MCPRequestHandler:
         if not MCPRequestHandler._admitted_key_is_active(key_object):
             raise HTTPException(status_code=401, detail="Invalid or expired credential")
         await MCPRequestHandler._reject_if_admitted_owner_scim_deactivated(key_object)
-        admitted: Final = key_object.model_copy()
-        admitted.api_key = key_hash
-        admitted.via_virtual_key = True
-        if admitted.user_id:
-            admitted.set_lens_user_collection_allowed(
-                await lens_owner_allows_collection(admitted.user_id, prisma_client)
-            )
-        return admitted
+        key_object.api_key = key_hash
+        key_object.via_virtual_key = True
+        return key_object
 
     @staticmethod
     def _raise_503_if_db_unavailable(e: Exception) -> None:

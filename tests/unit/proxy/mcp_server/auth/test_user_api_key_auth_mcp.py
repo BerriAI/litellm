@@ -7316,22 +7316,6 @@ class TestMCPDcrBridgeDelegateAdmission:
         assert admitted.api_key == key_hash
         assert admitted.via_virtual_key is True
 
-    async def test_bridge_key_collection_tracks_the_current_owner_preference(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from litellm.integrations.lens.policy import lens_logging_enabled
-        from litellm.proxy import proxy_server
-
-        key_hash = self._KEY_HASH
-        record = UserAPIKeyAuth(token=key_hash, user_id="owner", metadata={"lens_enabled": True})
-        monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example.test")
-        with self._patch_key_reload(return_value=record, owner=SimpleNamespace(metadata={})):
-            proxy_server.prisma_client.writer_db.query_raw = AsyncMock(
-                side_effect=([{"allowed": True}], [{"allowed": False}])
-            )
-            admitted = await MCPRequestHandler._reload_admitted_key(key_hash)
-            excluded = await MCPRequestHandler.refresh_catalog_authority(admitted)
-        assert lens_logging_enabled(admitted)
-        assert excluded is not None and not lens_logging_enabled(excluded)
-
     async def test_reload_admitted_key_returns_admin_for_master_key_hash(self):
         """An envelope sealed under the master key has no DB row to reload; the reload resolves it
         to the PROXY_ADMIN auth context (api_key is the alias, never the hash) rather than failing.

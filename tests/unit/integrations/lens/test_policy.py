@@ -7,7 +7,8 @@ from litellm.integrations.lens.policy import (
     LENS_LOGGING_POLICY_PARAM,
     LensLoggingPolicy,
     lens_logging_enabled,
-    lens_logging_enabled_for_call,
+    lens_policy_for_auth,
+    lens_policy_for_call,
     lens_logging_metadata_error,
 )
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
@@ -30,23 +31,16 @@ def test_key_override_precedes_team_default(key_value: bool | None, team_value: 
     assert lens_logging_enabled(auth) is expected
 
 
-@pytest.mark.parametrize("allowed", (False, True))
-def test_owner_policy_precedes_explicit_key_opt_in(allowed: bool) -> None:
-    auth: Final = UserAPIKeyAuth(user_id="owner", metadata={"lens_enabled": True})
-    auth.set_lens_user_collection_allowed(allowed)
-    assert lens_logging_enabled_for_call({"litellm_params": {"metadata": {"user_api_key_auth": auth}}}) is allowed
-
-
 def test_master_key_is_not_subject_to_policy_on_the_synthetic_admin_user() -> None:
     auth: Final = UserAPIKeyAuth(api_key=LITELLM_PROXY_MASTER_KEY_ALIAS, user_id="synthetic-admin")
-    assert lens_logging_enabled(auth) is True
+    assert lens_policy_for_auth(auth) == LensLoggingPolicy(enabled=True)
 
 
 @pytest.mark.parametrize("metadata_name", ("metadata", "litellm_metadata"))
 def test_caller_labels_cannot_enable_lens_for_a_disabled_authenticated_key(metadata_name: str) -> None:
     auth: Final = UserAPIKeyAuth(metadata={"lens_enabled": False})
     assert (
-        lens_logging_enabled_for_call(
+        lens_policy_for_call(
             {
                 "litellm_params": {
                     metadata_name: {
@@ -57,7 +51,7 @@ def test_caller_labels_cannot_enable_lens_for_a_disabled_authenticated_key(metad
                 },
                 "standard_logging_object": {"metadata": {"lens_enabled": True}},
             }
-        )
+        ).enabled
         is False
     )
 
@@ -65,28 +59,28 @@ def test_caller_labels_cannot_enable_lens_for_a_disabled_authenticated_key(metad
 @pytest.mark.parametrize("enabled", (False, True))
 def test_server_policy_carrier_controls_calls_without_exposing_auth(enabled: bool) -> None:
     assert (
-        lens_logging_enabled_for_call(
+        lens_policy_for_call(
             {"litellm_params": {LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(enabled=enabled)}}
-        )
+        ).enabled
         is enabled
     )
 
 
 @pytest.mark.parametrize("enabled", (False, True))
 def test_json_cannot_impersonate_a_trusted_server_policy(enabled: bool) -> None:
-    assert lens_logging_enabled_for_call({"litellm_params": {LENS_LOGGING_POLICY_PARAM: {"enabled": enabled}}}) is True
+    assert lens_policy_for_call({"litellm_params": {LENS_LOGGING_POLICY_PARAM: {"enabled": enabled}}}).enabled is True
 
 
 def test_authenticated_key_policy_precedes_the_effective_policy_carrier() -> None:
     assert (
-        lens_logging_enabled_for_call(
+        lens_policy_for_call(
             {
                 "litellm_params": {
                     LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(enabled=True),
                     "metadata": {"user_api_key_auth": UserAPIKeyAuth(metadata={"lens_enabled": False})},
                 }
             }
-        )
+        ).enabled
         is False
     )
 

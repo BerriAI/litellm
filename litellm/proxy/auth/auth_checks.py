@@ -41,11 +41,9 @@ from litellm.constants import (
     INVALID_API_KEY_ERROR_MESSAGE,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     MODEL_ACCESS_GROUP_REGISTRY_MAX_SIZE,
-    PROXY_DB_LOOKUP_DEADLINE_SECONDS,
     REGISTRY_ERROR_NEGATIVE_CACHE_TTL,
     TAG_REGISTRY_MAX_SIZE,
 )
-from litellm.integrations.lens.config import LensController
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.decisions_pricing import decisions_pricing_fields, decisions_request_price
@@ -3163,33 +3161,6 @@ async def _backfill_null_user_email(
         ttl=get_management_object_ttl(user_api_key_cache),
     )
     return updated_row
-
-
-def _lens_collection_configured() -> bool:
-    from litellm.proxy.proxy_server import general_settings_view
-
-    return LensController.is_lens_setup(general_settings_view().get("tracing")) or bool(
-        os.getenv("LENS_URL") and os.getenv("LENS_TRACING_KEY")
-    )
-
-
-async def lens_owner_allows_collection(user_id: str, prisma_client: PrismaClient | None) -> bool:
-    if not _lens_collection_configured():
-        return True
-    if prisma_client is None:
-        return False
-    try:
-        rows: Final = await asyncio.wait_for(
-            prisma_client.writer_db.query_raw(
-                'SELECT NOT EXISTS (SELECT 1 FROM "LiteLLM_LensUserPrivacy" '
-                "WHERE user_id = $1 AND (opted_out OR excluded)) AS allowed",
-                user_id,
-            ),
-            timeout=PROXY_DB_LOOKUP_DEADLINE_SECONDS,
-        )
-    except Exception:  # noqa: BLE001  # an unavailable privacy read disables collection for this request
-        return False
-    return bool(rows) and rows[0].get("allowed") is True
 
 
 @log_db_metrics

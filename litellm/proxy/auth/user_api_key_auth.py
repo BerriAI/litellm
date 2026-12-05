@@ -34,7 +34,6 @@ from litellm.constants import (
     BODY_READ_AHEAD_NS,
     CLIENT_REQUESTED_MODEL_SCOPE_KEY,
     LITELLM_PROXY_BUDGET_NAME,
-    LITELLM_PROXY_MASTER_KEY_ALIAS,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
 )
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
@@ -97,7 +96,6 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     is_video_retrieval_request,
     key_access_group_grants_model,
     key_model_aliases_for_auth_check,
-    lens_owner_allows_collection,
     model_max_budget_of,
     personal_key_team_model_access_applies,
     request_skips_budget_checks,
@@ -3799,15 +3797,10 @@ async def user_api_key_auth(
             raise
         from litellm.proxy.proxy_server import (
             general_settings,  # pyright: ignore[reportUnknownVariableType]  # proxy global is validated below
-            prisma_client,
         )
 
         settings: Final = _GENERAL_SETTINGS_ADAPTER.validate_python(general_settings)
-        request_auth: Final = (
-            authenticated.model_copy()
-            if settings.get("access_group_rules") or (authenticated.user_id and body_parse_exception is None)
-            else authenticated
-        )
+        request_auth: Final = authenticated.model_copy() if settings.get("access_group_rules") else authenticated
         request_auth.budget_reservation = None
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)
         _seed_request_destinations(request_auth, request)
@@ -3834,18 +3827,7 @@ async def user_api_key_auth(
             else None
         )
 
-        admitted: Final = authorized_auth or request_auth
-        user_api_key_auth_obj: Final = (
-            admitted.model_copy() if admitted is not request_auth and admitted.user_id else admitted
-        )
-        if (
-            body_parse_exception is None
-            and user_api_key_auth_obj.user_id
-            and user_api_key_auth_obj.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS
-        ):
-            user_api_key_auth_obj.set_lens_user_collection_allowed(
-                await lens_owner_allows_collection(user_api_key_auth_obj.user_id, prisma_client)
-            )
+    user_api_key_auth_obj: Final = authorized_auth or request_auth
 
     # Identity is now resolved. Seed it AFTER the auth span closes so the Baggage
     # persists on the request task (detaching the span's context token inside the

@@ -48,18 +48,15 @@ class _PrivacyClient(Protocol):
 _PRIVACY_ROWS: Final = TypeAdapter(tuple[LensUserPrivacy, ...])
 _PRIVACY_USER_IDS: Final = TypeAdapter(tuple[dict[str, str], ...])
 _GET_LENS_PRIVACY_SQL: Final = """
-SELECT COALESCE(p.opted_out, false) AS opted_out, COALESCE(p.excluded, false) AS excluded
-FROM "LiteLLM_UserTable" u LEFT JOIN "LiteLLM_LensUserPrivacy" p USING (user_id)
-WHERE u.user_id = $1
+SELECT lens_self_opted_out AS opted_out, lens_admin_excluded AS excluded
+FROM "LiteLLM_UserTable" WHERE user_id = $1
 """
 _SET_LENS_PRIVACY_SQL: Final = """
-INSERT INTO "LiteLLM_LensUserPrivacy" (user_id, opted_out, excluded)
-SELECT user_id, COALESCE($2::boolean, false), COALESCE($3::boolean, false)
-FROM "LiteLLM_UserTable" WHERE user_id = $1
-ON CONFLICT (user_id) DO UPDATE SET
-    opted_out = COALESCE($2::boolean, "LiteLLM_LensUserPrivacy".opted_out),
-    excluded = COALESCE($3::boolean, "LiteLLM_LensUserPrivacy".excluded)
-RETURNING opted_out, excluded
+UPDATE "LiteLLM_UserTable"
+SET lens_self_opted_out = COALESCE($2::boolean, lens_self_opted_out),
+    lens_admin_excluded = COALESCE($3::boolean, lens_admin_excluded)
+WHERE user_id = $1
+RETURNING lens_self_opted_out AS opted_out, lens_admin_excluded AS excluded
 """
 
 _SHADOWING_PLACEHOLDERS_SQL: Final = """
@@ -195,13 +192,24 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
     async def list_lens_exclusions(self, cursor: str | None, limit: int) -> tuple[str, ...]:
         rows: Final = _PRIVACY_USER_IDS.validate_python(
             await self._privacy_writer.query_raw(
-                'SELECT user_id FROM "LiteLLM_LensUserPrivacy" WHERE excluded AND ($1::text IS NULL OR user_id > $1) '
+                'SELECT user_id FROM "LiteLLM_UserTable" WHERE lens_admin_excluded '
+                "AND ($1::text IS NULL OR user_id > $1) "
                 "ORDER BY user_id LIMIT $2",
                 cursor,
                 limit,
             )
         )
         return tuple(row["user_id"] for row in rows)
+
+    async def blocked_lens_owners(self, user_ids: frozenset[str]) -> frozenset[str]:
+        rows: Final = _PRIVACY_USER_IDS.validate_python(
+            await self._privacy_writer.query_raw(
+                'SELECT user_id FROM "LiteLLM_UserTable" WHERE (lens_self_opted_out OR lens_admin_excluded) '
+                "AND user_id IN (SELECT jsonb_array_elements_text($1::jsonb))",
+                json.dumps(tuple(user_ids)),
+            )
+        )
+        return frozenset(row["user_id"] for row in rows)
 
     async def lens_privacy(self, user_id: str) -> LensUserPrivacy | None:
         rows: Final = _PRIVACY_ROWS.validate_python(

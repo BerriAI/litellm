@@ -144,17 +144,9 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
 
     api_key: str | None = None
     _access_group_rule_grants: frozenset[str] = PrivateAttr(default=frozenset())
-    _lens_user_collection_allowed: bool = PrivateAttr(default=False)
     _dashboard_session_origin: "UserAPIKeyAuth | None" = PrivateAttr(default=None)
     _dashboard_session_billing_team_id: str | None = PrivateAttr(default=None)
     _dashboard_session_model: str | None = PrivateAttr(default=None)
-
-    @property
-    def lens_user_collection_allowed(self) -> bool:
-        return self._lens_user_collection_allowed
-
-    def set_lens_user_collection_allowed(self, allowed: bool) -> None:
-        self._lens_user_collection_allowed = allowed
 
     @property
     def dashboard_session_origin(self) -> "UserAPIKeyAuth | None":
