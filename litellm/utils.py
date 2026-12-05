@@ -106,6 +106,7 @@ from litellm.litellm_core_utils.tool_fields import (
     resolve_deployment_tool_fields,
     tools_without_hosted_mcp,
 )
+from litellm.router_utils.add_retry_fallback_headers import HiddenParamsAsyncIteratorWrapper
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
 from litellm.rust_bridge.catalog import decision
 from litellm.rust_bridge.configuration import Decision
@@ -8090,6 +8091,11 @@ def _text_choice(chat_choice: StreamingChoices) -> TextChoices:
 @runtime_checkable
 class RecordsPartialStreamUsage(Protocol):
     def record_streamed_usage_for_failure(self) -> None: ...
+
+
+def partial_usage_recorder(stream: object) -> RecordsPartialStreamUsage | None:
+    unwrapped: Final = stream.inner if isinstance(stream, HiddenParamsAsyncIteratorWrapper) else stream
+    return unwrapped if isinstance(unwrapped, RecordsPartialStreamUsage) else None
 
 
 class TextCompletionStreamWrapper:

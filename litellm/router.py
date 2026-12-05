@@ -401,7 +401,6 @@ from litellm.utils import (
     ModelInfoLookupMiss,
     ModelResponse,
     ProviderConfigManager,
-    RecordsPartialStreamUsage,
     Rules,
     cost_map_key_declared_prices,
     function_setup,
@@ -412,6 +411,7 @@ from litellm.utils import (
     is_generalized_model_info,
     is_region_allowed,
     lookup_model_info_for_registration,
+    partial_usage_recorder,
     pricing_with_overrides,
     provider_rejectable_params,
     set_live_deployment_replay,
@@ -1176,9 +1176,11 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
     _serving_stream: object = None
 
     def record_streamed_usage_for_failure(self) -> None:
-        serving: Final = self._source_stream if self._serving_stream is None else self._serving_stream
-        if isinstance(serving, RecordsPartialStreamUsage):
-            serving.record_streamed_usage_for_failure()
+        recorder: Final = partial_usage_recorder(
+            self._source_stream if self._serving_stream is None else self._serving_stream
+        )
+        if recorder is not None:
+            recorder.record_streamed_usage_for_failure()
 
     def adopt_fallback_response_headers(
         self,

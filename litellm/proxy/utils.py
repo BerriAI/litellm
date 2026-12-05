@@ -278,7 +278,6 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
-from litellm.router_utils.add_retry_fallback_headers import HiddenParamsAsyncIteratorWrapper
 from litellm.router_utils.common_utils import resolve_model_group_alias
 from litellm.router_utils.deployment_pricing import pricing_models
 from litellm.router_utils.pattern_match_deployments import PatternMatchRouter
@@ -294,9 +293,9 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointT
 from litellm.types.proxy.policy_engine.pipeline_types import PipelineExecutionResult
 from litellm.types.utils import LLMResponseTypes, LoggedLiteLLMParams
 from litellm.utils import (
-    RecordsPartialStreamUsage,
     add_configured_callback_to_specific_event,
     get_base_model_from_metadata,
+    partial_usage_recorder,
 )
 
 if TYPE_CHECKING:
@@ -5157,20 +5156,10 @@ class ProxyLogging:
             return
         if getattr(logging_obj, "_deferred_stream_complete_args", None) is not None:
             return
-        recorder: Final = ProxyLogging._partial_usage_recorder(stream)
+        recorder: Final = partial_usage_recorder(stream)
         if recorder is None:
             return
         await offload_token_count(recorder.record_streamed_usage_for_failure)()
-
-    @staticmethod
-    def _partial_usage_recorder(stream: object) -> RecordsPartialStreamUsage | None:
-        match stream:
-            case HiddenParamsAsyncIteratorWrapper(inner=inner):
-                return ProxyLogging._partial_usage_recorder(inner)
-            case RecordsPartialStreamUsage():
-                return stream
-            case _:
-                return None
 
     @staticmethod
     def _discard_deferred_stream_logging_for_failure(request_data: Mapping[str, object], error: Exception) -> bool:

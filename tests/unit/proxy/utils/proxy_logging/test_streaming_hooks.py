@@ -1010,6 +1010,7 @@ async def test_billing_a_blocked_stream_leaves_the_event_loop_serving_other_requ
 
 
 _FALLBACK_MODEL: Final = "gpt-6-sol"
+_FALLBACK_TEXT_MODEL: Final = "gpt-3.5-turbo-instruct"
 
 
 def _chat_sse(model: str, *deltas: Mapping[str, str], error: Mapping[str, str] | None = None) -> str:
@@ -1029,8 +1030,24 @@ def _chat_sse(model: str, *deltas: Mapping[str, str], error: Mapping[str, str] |
     return "".join(f"data: {chunk}\n\n" for chunk in chunks) + ending
 
 
-def _provider_streams(api_base: str, body: str) -> respx.Route:
-    return respx.post(f"{api_base}/chat/completions").mock(
+def _text_sse(model: str, *texts: str) -> str:
+    chunks: Final = tuple(
+        json.dumps(
+            {
+                "id": f"cmpl-{model}",
+                "object": "text_completion",
+                "created": 1677652288,
+                "model": model,
+                "choices": [{"index": 0, "text": text, "logprobs": None, "finish_reason": None}],
+            }
+        )
+        for text in texts
+    )
+    return "".join(f"data: {chunk}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+
+
+def _provider_streams(api_base: str, body: str, path: str = "chat/completions") -> respx.Route:
+    return respx.post(f"{api_base}/{path}").mock(
         return_value=Response(200, text=body, headers={"content-type": "text/event-stream"})
     )
 
@@ -1049,8 +1066,32 @@ def _request_logging_obj() -> LiteLLMLoggingObj:
 
 @pytest.mark.asyncio
 @respx.mock
+@pytest.mark.parametrize(
+    ("fallback_provider", "fallback_model", "fallback_path", "fallback_body"),
+    [
+        (
+            "openai",
+            _FALLBACK_MODEL,
+            "chat/completions",
+            _chat_sse(_FALLBACK_MODEL, {"role": "assistant", "content": _CUT_REPLY}, {"content": "!"}),
+        ),
+        (
+            "text-completion-openai",
+            _FALLBACK_TEXT_MODEL,
+            "completions",
+            _text_sse(_FALLBACK_TEXT_MODEL, _CUT_REPLY, "!"),
+        ),
+    ],
+    ids=["chat_model", "text_completion_model"],
+)
 async def test_stream_blocked_after_a_mid_stream_fallback_bills_the_fallbacks_tokens_at_its_price(
-    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth,
+    monkeypatch: pytest.MonkeyPatch,
+    fallback_provider: str,
+    fallback_model: str,
+    fallback_path: str,
+    fallback_body: str,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     events: Final[list[str]] = []
@@ -1058,10 +1099,7 @@ async def test_stream_blocked_after_a_mid_stream_fallback_bills_the_fallbacks_to
         "https://primary.test/v1",
         _chat_sse(_CUT_MODEL, {"role": "assistant", "content": ""}, error={"message": "overloaded", "type": "server_error"}),
     )
-    fallback: Final = _provider_streams(
-        "https://fallback.test/v1",
-        _chat_sse(_FALLBACK_MODEL, {"role": "assistant", "content": _CUT_REPLY}, {"content": "!"}),
-    )
+    fallback: Final = _provider_streams("https://fallback.test/v1", fallback_body, fallback_path)
     router: Final = litellm.Router(
         model_list=[
             {
@@ -1075,7 +1113,7 @@ async def test_stream_blocked_after_a_mid_stream_fallback_bills_the_fallbacks_to
             {
                 "model_name": "b",
                 "litellm_params": {
-                    "model": f"openai/{_FALLBACK_MODEL}",
+                    "model": f"{fallback_provider}/{fallback_model}",
                     "api_key": "sk-test",
                     "api_base": "https://fallback.test/v1",
                 },
@@ -1099,9 +1137,9 @@ async def test_stream_blocked_after_a_mid_stream_fallback_bills_the_fallbacks_to
 
     failure_row: Final = _failure_fields_to_lift({"litellm_logging_obj": request_logging_obj})
     usage: Final = failure_row["combined_usage_object"]
-    rates: Final = litellm.model_cost[_FALLBACK_MODEL]
+    rates: Final = litellm.model_cost[fallback_model]
     assert ((primary.called, fallback.called), events) == ((True, True), [])
-    assert usage.completion_tokens == litellm.token_counter(model=_FALLBACK_MODEL, text=_CUT_REPLY)
+    assert usage.completion_tokens == litellm.token_counter(model=fallback_model, text=_CUT_REPLY)
     assert failure_row["response_cost"] == pytest.approx(
         usage.prompt_tokens * rates["input_cost_per_token"] + usage.completion_tokens * rates["output_cost_per_token"]
     )
