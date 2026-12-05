@@ -6102,7 +6102,7 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 
 #### 8.23.12 Telemetry
 
-是否实现见附录 A.4"产品遥测"一行（待用户决定，§16.1）；下文是实现时的设计。
+是否实现见附录 A.4"产品遥测"一行（已决定不适用，见 §16.1；2026-12-05 收尾核对）；下文是实现时的设计。
 
 **旧系统行为（已核实）**
 - 指标分组与依赖关系（`litellm/telemetry/records.py:6`、`consent.py:21`）：`heartbeat` → `request_success` → {`token_info`, `request_taxonomy` → `event_details`}；`instance_configuration` 与 `page_navigation` 依赖 `heartbeat`。
@@ -6121,7 +6121,7 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 
 #### 8.23.13 Lens 与 agent traces
 
-Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户决定，§16.1）；agent traces 读取路由依赖 Lens，随之决定。下文是实现时的设计。
+Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（已决定不适用，见 §16.1；2026-12-05 收尾核对）；agent traces 读取路由依赖 Lens，随之决定。下文是实现时的设计。
 
 **旧系统行为（已核实）**
 - Lens 是**外部分析与追踪服务**（存储为 ClickHouse），LiteLLM 只是它的认证反向代理与数据出口：
@@ -6420,7 +6420,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 
 #### 8.23.24 Moyai
 
-是否实现见附录 A.4"Moyai quick-connect"一行（待用户决定，§16.1）；下文是实现时的设计。
+是否实现见附录 A.4"Moyai quick-connect"一行（已决定不适用，见 §16.1；2026-12-05 收尾核对）；下文是实现时的设计。
 
 **旧系统行为（已核实）**
 - Moyai 是一个外部的聊天/agent 产品部署，UI 导航项链接到它（`ui_settings.moyai_url`）。`moyai_endpoints.py` 实现了"快速连接"握手，用来给 Moyai 签发一个 virtual key：
@@ -6494,7 +6494,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 | `harness`（数据面 `/v1/harness/*`） | 会话、turn、审批 | key 加 `allowed_harnesses` | 无（旧为 SDK） |
 | `agents`（含 identity、kill-switch、make-public、discover）、`verified-subjects` | CRUD 与动作 | platform_admin / org_admin；make-public 只允许 platform_admin | `/v1/agents*`、`/v1/a2a/discover`、`/agent/daily/activity` |
 | `search-tools`（含 test-connection、providers） | CRUD | platform_admin / org_admin；列表允许成员（对等） | `/search_tools/*` |
-| `telemetry/settings`、`telemetry/reports`（附录 A.4 待定项） | 读写 | platform_admin；读允许 platform_viewer | `/telemetry/*` |
+| `telemetry/settings`、`telemetry/reports`（附录 A.4：不适用，§16.1） | 读写 | platform_admin；读允许 platform_viewer | `/telemetry/*` |
 | `workflows/runs`（含 events、messages） | CRUD | `workflows:write` scope；读见 8.23.14 | `/v1/workflows/*` |
 | `claude-code-plugins` | CRUD、enable、disable | platform_admin / org_admin | `/claude-code/*` |
 | `model-groups/{id}/fallbacks` | GET/PUT/DELETE | platform_admin / org_admin | `/fallback*` |
@@ -6503,7 +6503,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 | `ui-plugins`；数据面 `/api/plugins*`、`/plugin-proxy/*` | CRUD 与代理 | platform_admin | 同路径 |
 | `compliance/{regulation}` | 检查 | spend 明细的 RBAC | `/compliance/*`（无状态，任何 key） |
 | `invitations` | 创建、吊销 | org_admin / platform_admin | `/onboarding/*`（领取流程） |
-| `connected-apps`（含 moyai start、exchange；附录 A.4 待定项） | 动作 | org_admin / platform_admin；exchange 无鉴权（凭 code） | `/moyai/connect/*` |
+| `connected-apps`（含 moyai start、exchange；附录 A.4：不适用，§16.1） | 动作 | org_admin / platform_admin；exchange 无鉴权（凭 code） | `/moyai/connect/*` |
 | `router-profiles`（含 validate、test-routing、session、adaptive-state、benchmarks、availability） | CRUD 与动作 | platform_admin / org_admin；读允许 viewer | `/auto_router/*`、`/adaptive_router/state` |
 | `shadow-evals` | start、list、get、stop | platform_admin / org_admin | `/auto_router/shadow_eval*` |
 | `provider-budgets` | CRUD | platform_admin / org_admin | 旧为配置 `provider_budget_config` |
@@ -6511,7 +6511,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 | `cache/{ping,keys:delete,info,flush}` | 动作 | platform_admin；info 允许 platform_viewer | `/cache/*` |
 | `integration-kinds`（§8.22.6） | 读 | 已登录 | `/callbacks/list`、`/callbacks/configs` |
 | 公共目录 `/public/*` | 读 | 无鉴权，按 IP 限流 | 同路径 |
-| lens 代理 `/lens/*`、trace 读取 `/v1/traces*`（附录 A.4 待定项） | 代理 | 8.23.13 | 同路径 |
+| lens 代理 `/lens/*`、trace 读取 `/v1/traces*`（附录 A.4：不适用，§16.1） | 代理 | 8.23.13 | 同路径 |
 | 数据面工具端点 `/v1/utils/*`（附录 A.4.1） | 读与计算 | 任何 key（只对可见模型生效；`transform_request` 需 `Capability(transform_debug)`） | `/utils/{supported_openai_params,token_counter,transform_request}` |
 
 **不适用（附录 A 记为"不适用，附理由"）**：`POST /lazy/warm/{name}`（没有懒加载，返回 410）、`POST /log-event`（企业示例）、`cleanup_expired_keys`、`update_spend`、`update_daily_tag_spend`、`reset_budget`、`add_deployment`、`reload_search_tools_from_db`、`monitor_spend_logs_queue`。
@@ -6942,7 +6942,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 | `/connect` | MCP 接入流程：选择 server，逐个完成 OAuth 或填写个人凭证，生成客户端连接配置（控制台本地生成，无服务端路由，见本节写回） | `me/mcp-credentials`、`me/mcp-servers/{id}/{credential,oauth-credential,variables}`、`me/mcp-variables/status`（§8.10.23）；上游授权经 §8.10.12 的 `/authorize/flow` | — | `/authorize/flow`、`/v1/mcp/server/{x}/oauth-user-credential(/status)` |
 | `/model_hub` | 公开模型目录（平台开启后无需登录）：模型、agent、MCP server、skill 的卡片与说明 | §8.23.17 的 `/public/model_hub(/info)`、`/public/v1/model_hub*`、`/public/{agent,mcp,skill}_hub` | — | `/public/model_hub(/info)`、`/public/agent_hub`、`/public/mcp_hub`、`/public/skill_hub` |
 | `/model_hub_table` | 公开目录的表格视图 | 同上 | — | 同上 |
-| `/moyai` | Moyai（BerriAI 外部产品）一次性连接码换 virtual key | 是否实现见附录 A.4（§16.1）；实现时为 §8.23.24 的 `connected-apps` | — | `/moyai/connect/start` |
+| `/moyai` | Moyai（BerriAI 外部产品）一次性连接码换 virtual key | 不适用（附录 A.4、§16.1）；实现时为 §8.23.24 的 `connected-apps` | — | `/moyai/connect/start` |
 
 **实现期回写（console-mcp-pages，2026-12-02，协调方裁定，取推荐项）**
 - **`/mcp/oauth/callback` 页面取消**：每用户的上游 OAuth 流在服务端 §8.10.12 的 `/callback` 完成，落点是 `/authorize/flow`，或草稿的 `return_to` 加 `mcp_draft_oauth=<outcome>`；console 永远收不到 `code` 与 `state`，也没有授权码交换的管理路由，所以没有回调落地页。A.3.11 表、`pages.json`、页面规格与 `p10_closure` 的页面矩阵同步去掉该页（顶层页 13 个，控制台页 39 个，共 52 个；A.3.11 为 54 项）。
@@ -6966,7 +6966,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 | `cost-tracking` | 计价设置：按 provider 或模型的 margin（加价）与 discount；"无价格模型拒绝调用"开关；成本估算器；价格覆盖；价格目录版本（查看、重载、激活、回退） | `cost-adjustments`、`settings/pricing`、`POST pricing/estimate`、`price-overrides`、`catalog-versions`（含 `refresh`） | — | `/config/cost_margin_config`、`/config/cost_discount_config`、`/config/block_requests_for_models_without_pricing`、`/cost/estimate`、`/reload/model_cost_map`、`/schedule/model_cost_map_reload` |
 | `guardrails` | guardrail 实例：增删改；provider 参数 schema；测试（apply）；CEL 规则测试；违禁词文件校验；team 提交的 guardrail 审批；realtime 测试 | `guardrails`（含 `approve`、`reject`）、`guardrails/test`、`guardrail-drivers`、`content-filter-lists`（含 `validate`）（§8.22.6） | scoped guardrail：`scoped_guardrails` | `/guardrails`、`/guardrails/{x}/info`、`/guardrails/apply_guardrail`、`/guardrails/test_custom_code`、`/guardrails/validate_blocked_words_file`、`/guardrails/submissions*`、`/guardrails/ui/*` |
 | `guardrails-monitor` | guardrail 效果：总览（触发率、拦截率、时延、费用）、单个 guardrail 详情与分布、日志钻取、评估设置 **[用户裁定 2026-12-04：评估设置只在前端，评审提示、响应 schema 与评审模型（取自参考 `EvaluationSettingsModal`）存在本浏览器 localStorage，读写失败回落到默认值，不发往网关，无管理路由]**、合规检查（EU AI Act、GDPR） | `analytics/guardrails`、`analytics/guardrails/{id}`、`request-logs?guardrail_id=`、`compliance-checks` | — | `/guardrails/usage/overview`、`/guardrails/usage/detail/{id}`、`/guardrails/usage/logs`、`/compliance/eu-ai-act`、`/compliance/gdpr` |
-| `lens` | 日志与 trace 分析工作台。旧实现嵌入外部 npm 包 `@litellm/lens-ui`，并通过 `/lens/*` 反代到远程 Lens 服务 | 远程 Lens 适配是否实现见附录 A.4（§16.1），实现时为 §8.23.13 的 `/lens/*` 代理；不实现时能力由 `logs` 页的 trace 跳转取代：request-logs 带 `trace_id`，按 `settings/observability.trace_url_template` 跳转到用户自己的 OTel 后端。**[设计方决定，经用户授权代决 2026-11-01]** 控制台内置基础 trace 浏览：按 `trace_id`/session 聚合 request-logs 与 agent span 摘要（§8.26），深度分析仍按 `trace_url_template` 跳转到用户自己的 OTel 后端 | — | `components/lens/EmbeddedLens.tsx`、`litellm/proxy/lens/adapter.py`、`/v1/traces*` |
+| `lens` | 日志与 trace 分析工作台。旧实现嵌入外部 npm 包 `@litellm/lens-ui`，并通过 `/lens/*` 反代到远程 Lens 服务 | 远程 Lens 适配不适用（附录 A.4、§16.1），实现时为 §8.23.13 的 `/lens/*` 代理；不实现时能力由 `logs` 页的 trace 跳转取代：request-logs 带 `trace_id`，按 `settings/observability.trace_url_template` 跳转到用户自己的 OTel 后端。**[设计方决定，经用户授权代决 2026-11-01]** 控制台内置基础 trace 浏览：按 `trace_id`/session 聚合 request-logs 与 agent span 摘要（§8.26），深度分析仍按 `trace_url_template` 跳转到用户自己的 OTel 后端 | — | `components/lens/EmbeddedLens.tsx`、`litellm/proxy/lens/adapter.py`、`/v1/traces*` |
 | `logging-and-alerts` | 集成与告警。tab：日志 callback 实例（增删改、测试、删除）；CloudZero/Vantage 导出（init、dry-run、export）；告警类型路由；告警设置（阈值、去重、静默）；邮件事件设置与模板；MS Teams；服务连通性测试 | `integrations`（含 `test`、`status`、`dlq`）、`exports`、`alert-channels`（含 `test`）、`alert-routes`、`alert-silences`、`alert-detectors`、`email-event-settings`（§8.22.6） | team 级 callback：`scoped_callbacks`；受控 sink：`callback.gcs_bucket`、`callback.azure_blob`、`callback.gcs_pubsub`；PagerDuty：`alert.pagerduty`；SendGrid、Resend 邮件：`alert.email_sendgrid`、`alert.email_resend`；邮件 logo 与支持联系人：`email_branding`；SMTP 邮件、Slack、MS Teams、webhook 与 region outage 告警：—（核心；旧 UI 对 `region_outage_alerts` 的 premium 开关在服务端无判定，`components/settings.tsx:631`） | `/get/config/callbacks`、`/callbacks/configs`、`/config/callback/delete`、`/cloudzero/*`、`/alerting/settings`、`/email/event_settings*`、`/health/services` |
 | `logs` | tab：请求日志（筛选、详情抽屉、会话视图、正文按权限查看）；审计日志；已删除 key；已删除 team | `request-logs`、`request-logs/{id}`、`request-logs/{id}/body`、`sessions/{id}/request-logs`、`audit-logs`、`keys?state=deleted`、`teams?state=deleted` | 审计日志：—（核心，§8.17.2）；已删除实体：—（核心，旧 UI 只显示预告横幅，`components/DeletedKeysPage/DeletedKeysPage.tsx:19`） | `/spend/logs/ui`、`/spend/logs/ui/{id}`、`/spend/logs/session/ui`、`/audit`、DeletedKeysPage、DeletedTeamsPage |
 | `mcp-servers` | MCP server：增删改；批量导入；从注册表发现；OpenAPI→MCP 注册；健康状态；提交与审批；toolset；会话列表与终止；用户凭证（OAuth/BYOK）与用户环境变量；语义过滤与工具搜索设置；工具测试（tools/list、call）；网关出站 IP 展示；公开到 hub | §8.10.23 的 `mcp-servers`（含 `:import`、`:test-connection`、`:test-list-tools`、`health`、`pin`、`user-credentials`）、`mcp-catalog/{discover,openapi}`、`mcp-server-submissions`、`mcp-toolsets`、`mcp-sessions`、`mcp-settings`、`network/client-ip`、`system/egress-ips`；数据面 `/mcp-rest/tools/{list,call}` | BYOK：—（核心，旧服务端无授权判定） | `/v1/mcp/server*`、`/v1/mcp/toolset*`、`/v1/mcp/sessions`、`/v1/mcp/discover`、`/v1/mcp/openapi-registry`、`/v1/mcp/network/client-ip`、`/get(update)/mcp_semantic_filter_settings`、`/get(update)/mcp_tool_search_settings`、`/mcp-rest/test/tools/list` |
@@ -6984,7 +6984,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 | `skills` | Claude Code 插件市场：注册、启停、删除；托管 skills | `claude-code-plugins`（§8.23.26）；数据面 `/claude-code/marketplace.json`（§8.23.16）；`skills`（§8.23.4） | — | `/claude-code/plugins*`、`/claude-code/marketplace.json` |
 | `tag-management` | tag：增删改（LimitPolicy、允许的模型、路由用途）；tag 用量 | `tags`、`spend?scope_type=tag` | — | `/tag/new`、`/tag/update`、`/tag/delete`、`/tag/list`、`/tag/info` |
 | `teams` | team：增删改；成员（含批量添加）；成员权限；成员级限额与重置；team 模型与别名；team 级 callback；team 元数据 schema；默认 team 设置；可自助加入的 team；team key；按成员拆分的 spend | `teams`、`teams/{id}/members`（含 `bulk`）、`teams/{id}/member-permissions`、`budget-adjustments`、`tenant-defaults/team`、`teams?joinable=true`、`spend?scope_type=team&group_by=user` | team callback：`scoped_callbacks`；成员预算：**核心**（旧 `team_endpoints.py` 无成员预算的 premium 判定，§8.17.4 表 A 未列；预算属 §8.17.2 核心） | `/team/*`、`/team/{t}/member/{u}/reset_spend`、`/team/{t}/member/{u}/reset_budget`、`/team/permissions_*`、`/team/metadata_schema`、`/get(update)/default_team_settings`、`/team/available`、`/team/spend/by_user` |
-| `telemetry` | 产品遥测的开关和报告预览 | 是否实现见附录 A.4（§16.1）；实现时为 §8.23.12 的 `telemetry/settings`、`telemetry/reports` | — | `/telemetry/settings`、`/telemetry/ui_events*`、`/telemetry/reports` |
+| `telemetry` | 产品遥测的开关和报告预览 | 不适用（附录 A.4、§16.1）；实现时为 §8.23.12 的 `telemetry/settings`、`telemetry/reports` | — | `/telemetry/settings`、`/telemetry/ui_events*`、`/telemetry/reports` |
 | `tool-policies` | 工具注册表（MCP 工具与函数工具）：列表、默认策略（允许、拒绝、需审批）；按 key/team 覆盖；工具详情；调用日志；工具 spend | `tools`、`tools/{id}/policy`、`tools/{id}/overrides`、`request-logs?tool=`、`analytics/tools` | — | `/v1/tool/list`、`/v1/tool/policy(/options)`、`/v1/tool/{x}/detail`、`/v1/tool/{x}/logs`、`/v1/tool/{x}/overrides`、`/v1/tool/spend` |
 | `transform-request` | 请求转换预览：输入 OpenAI 格式请求与目标模型，展示发往上游的实际请求（URL、头、体，凭证已脱敏），不发送 | 数据面 `POST /v1/utils/transform_request`（附录 A.4.1，用 playground key，需 `transform_debug` 能力） | — | `/utils/transform_request` |
 | `ui-theme` | 主题色、logo、favicon | `ui-settings`（`theme`）、`PUT ui-settings/logo`、`PUT ui-settings/favicon` | `ui_customization` | `/get(update)/ui_theme_settings`、`/upload/logo`、`/get_logo_url`、`/get_favicon` |
@@ -7936,7 +7936,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | 未授权时的受控管理面（控制台草案："只读"） | 采用授权草案：只允许收窄、禁用、删除（§8.17.5、§8.25.1） |
 | request_id 格式 | `req_` + ULID，响应头仍为 `x-request-id`（§4.3） |
 | Rust SDK 的表述（控制台草案：只发布 `litellm-client`；provider 草案：Rust crate 不承诺 semver） | §2.2：唯一稳定契约是 HTTP API，`litellm-client` 作为 HTTP 客户端发布，是否承诺 semver 待用户决定 |
-| 产品遥测、Lens、Moyai（控制台草案记为不适用，平台草案给出实现设计） | 保留平台草案的实现设计，是否实现列为待用户决定（附录 A.4、§16.1） |
+| 产品遥测、Lens、Moyai（控制台草案记为不适用，平台草案给出实现设计） | 保留平台草案的实现设计，原列为待用户决定，§16.1 已决定三项均不适用（附录 A.4） |
 | Prometheus 租户标签（集成草案可选开启，§8.9 原文禁止） | 默认禁止，引导配置可显式开启并受序列上限折叠（§8.9、§8.19.7） |
 | §5.2 的 provider 白名单仍写 `misc` | 改为 §5.1 的全部具体 crate，并加入集成、guardrail 的 core/族依赖边与 client、cli、sandbox-runner、license-signer 的依赖规则 |
 | generateContent 的无前缀路径别名 | 删除，遵守 §2.1"不提供路径别名" |
@@ -10041,7 +10041,7 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | anthropic beta 头重载（搭在 add_deployment 上） | §8.16"Anthropic beta header 目录刷新"（8.23.19） | 已验收（用例 `app::platform::beta_headers::refresh_fetches_only_once_the_interval_has_elapsed_and_keeps_the_old_version_on_failure`） |
 | prompt、policy 同步（搭在 add_deployment 上） | policy 不需要任务（配置快照）。prompt 外部源同步为§8.16"外部配置同步"（8.23.1） | 未开始 |
 | config sync 与 auth cache 失效的 Redis 订阅 | §8.12 LISTEN/NOTIFY | 已验收（用例 `app::config_reload::listen_reconnect_resubscribes_then_full_reloads`） |
-| `LensExporter` 批量推送 | `event_log` 的目的地投递（§8.19.3，8.23.13；是否实现见附录 A.4） | 未开始 |
+| `LensExporter` 批量推送 | `event_log` 的目的地投递（§8.19.3，8.23.13；附录 A.4 记不适用） | 不适用（Lens 远程适配不适用，§16.1 第 2 项） **[设计方决定，经用户授权代决 2026-11-01]** |
 
 #### A.3.11 管理 UI
 
@@ -10142,7 +10142,7 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 | decisions / SystemOne 测试界面 | playground、guardrails | `/v1/decisions`、`/v1/systemone`（数据面，任何 key）、`/model_group/info` | 已补（§8.23.3）；console 为纯客户端，无专用后端 | 实现中（用例 `api_http::decisions::every_path_serves_its_endpoint_and_answers_in_the_callers_format` 覆盖部分行为） |
 | workflow run | workflows | `workflow_management_endpoints.py` | 已补（表与数据面 API） | 已验收（用例 `api_http::workflows_routes::runs_events_and_messages_round_trip_over_http`） |
 | memory 管理视图 | memory | `/v1/memory*` | 已补（管理视图；数据面已在 §8.23） | 已验收（用例 `api_http::memory_routes::memory_is_created_read_listed_changed_and_deleted_over_http`） |
-| Lens、产品遥测、Moyai | lens、telemetry、/moyai | 见附录 A.4 | 是否实现待用户决定（附录 A.4，§16.1），实现时的设计见 §8.23.12、§8.23.13、§8.23.24 | 不适用（见附录 A.4：三项均记不适用）**[设计方决定，经用户授权代决 2026-11-01]** |
+| Lens、产品遥测、Moyai | lens、telemetry、/moyai | 见附录 A.4 | §16.1 已决定不适用，原实现设计见 §8.23.12、§8.23.13、§8.23.24 | 不适用（见附录 A.4：三项均记不适用）**[设计方决定，经用户授权代决 2026-11-01]** |
 | agent 身份提供方、agent spend | agents | `/v1/agents/identity/providers`、`LiteLLM_DailyAgentSpend` | 已补（`agent` spend 作用域） | 未开始 |
 | K8s pod 发现展示 | models-and-endpoints | `/model/{id}/kubernetes_pods` | 接口已补；用途已核实（§8.14.1：headless Service 的客户端负载均衡） | 已验收（用例 `http_identity::admin_models::legacy_routes::kubernetes_pods_are_read_by_platform_callers_only`） |
 
