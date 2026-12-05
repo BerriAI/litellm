@@ -18,7 +18,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use bytes::Bytes;
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, X_FORWARDED_FOR};
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderName};
 use http::request::Parts;
 use http::{HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -50,6 +50,8 @@ pub const PATH: &str = "/admin/v1/mcp";
 /// Operations that never become tools: the server itself and the document it is built from.
 const EXCLUDED_PATHS: [&str; 2] = [PATH, "/admin/v1/openapi.json"];
 const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
+/// Copied from the outer request so the inner one derives the same client address.
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 /// The members a tool call's arguments may have.
 const ARGUMENTS: [&str; 5] = ["path", "query", "body", "if_match", "idempotency_key"];
 /// The longest tool name MCP allows.

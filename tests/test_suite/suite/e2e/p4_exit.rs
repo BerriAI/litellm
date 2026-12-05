@@ -415,6 +415,7 @@ fn realtime_window_bound() -> Money {
             audio_tokens_per_second: SessionConfig::default().audio_tokens_per_second,
             max_output_tokens: Some(u64::from(REALTIME_OUTPUT_CAP)),
             transcription: false,
+            injected_audio_seconds: 0,
         },
         &price,
     )

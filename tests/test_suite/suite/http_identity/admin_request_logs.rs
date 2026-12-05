@@ -2053,7 +2053,7 @@ async fn deployment_report_reads_the_group_rollups_and_counts_slow_requests_from
             r#"INSERT INTO request_rollups (day, org_id, team_id, served_group_id, deployment_id, provider, route_family,
                                             http_status, cache_hit, client_kind, requests, errors, duration_ms_sum,
                                             ttft_ms_sum, ttft_count, output_tokens)
-               VALUES (current_date, $1, $2, $3, $4, 'openai', 'chat', $5, $6, 'curl', $7, $8, $7 * 100, $7 * 10, $7, $7 * 20)"#,
+               VALUES (current_date, $1, $2, $3, $4, 'openai', 'chat', $5, $6, 'curl', $7::bigint, $8, $7::bigint * 100, $7::bigint * 10, $7::bigint, $7::bigint * 20)"#,
             to_uuid(org.ulid()),
             to_uuid(team.ulid()),
             to_uuid(group),

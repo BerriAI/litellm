@@ -243,7 +243,8 @@ impl RealtimeProvider for MetaRealtime {
         open: SessionOpen,
     ) -> BoxFuture<'a, Result<UpstreamSession, UpstreamError>> {
         Box::pin(async move {
-            let model = normalized_model(&upstream_model_of(d.row, d.captured_model));
+            let upstream = upstream_model_of(d.row, d.captured_model);
+            let model = normalized_model(&upstream);
             if model != MUSE_MODEL {
                 tracing::debug!(event = "meta_realtime_model_refused");
                 return Err(refused(UpstreamErrorClass::BadRequest));

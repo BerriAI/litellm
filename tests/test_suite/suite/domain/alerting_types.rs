@@ -234,7 +234,7 @@ fn key_lifecycle_rows_stand_for_the_four_key_alerts() {
 
 #[test]
 fn a_key_lifecycle_alert_names_its_key_and_no_other_alert_names_one() {
-    let key = ApiKeyId::from_ulid(Ulid::new());
+    let key = ApiKeyId::new(Ulid::new());
     let named = json!({"event": "create", "key_id": key.to_string()});
     let alert = alert_of(&row(EventKind::KeyLifecycle, named.clone())).unwrap();
     assert_eq!(alert.key, Some(key));
