@@ -22,6 +22,9 @@ pub enum Error {
     #[error("operation is not permitted")]
     #[strum(serialize = "forbidden")]
     Forbidden,
+    #[error(transparent)]
+    #[strum(serialize = "project_required")]
+    ProjectRequired(KeyDenial),
     /// The credential is held, with something this server does not serve.
     #[error("credential is not served by this server")]
     #[strum(serialize = "needs_python")]
@@ -41,7 +44,7 @@ impl Error {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::InvalidToken | Self::InvalidApiKey | Self::Expired => StatusCode::UNAUTHORIZED,
-            Self::Forbidden | Self::NeedsPython => StatusCode::FORBIDDEN,
+            Self::Forbidden | Self::NeedsPython | Self::ProjectRequired(_) => StatusCode::FORBIDDEN,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Unconfigured | Self::MissingIdentity => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -53,6 +56,7 @@ impl Error {
             | Self::InvalidApiKey
             | Self::Expired
             | Self::Forbidden
+            | Self::ProjectRequired(_)
             | Self::NeedsPython => true,
             Self::Unavailable(_) | Self::Unconfigured | Self::MissingIdentity => false,
         }
@@ -67,6 +71,9 @@ impl From<auth_core::Error> for Error {
             auth_core::Error::NeedsPython => Self::NeedsPython,
             auth_core::Error::HostFailed => Self::Unavailable(Source::new(error)),
             auth_core::Error::Key(KeyDenial::Expired { .. }) => Self::Expired,
+            auth_core::Error::Key(denial @ KeyDenial::ProjectRequired) => {
+                Self::ProjectRequired(denial)
+            }
             auth_core::Error::Key(
                 KeyDenial::MasterKeyOnlyRoute { .. }
                 | KeyDenial::UserAuthDisabled

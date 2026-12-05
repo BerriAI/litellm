@@ -276,6 +276,7 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         enable_jwt_auth: _,
         litellm_jwtauth: _,
         allow_user_auth: _,
+        require_project_for_virtual_keys: _,
         token_rate_limit_type: _,
         user_api_key_cache_ttl: _,
         user_api_key_cache_max_size: _,

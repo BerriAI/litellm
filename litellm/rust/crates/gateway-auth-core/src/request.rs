@@ -69,6 +69,7 @@ impl<'a> Request<'a> {
             end_user_id: self.end_user_id,
             now: self.now,
             runs_inference_checks: self.runs_inference_checks,
+            auth_enforced_pass_through: self.auth_enforced_pass_through,
         }
     }
 

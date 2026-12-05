@@ -123,7 +123,7 @@ impl KeyDenial {
             | Self::NoDbConfigured
             | Self::Blocked
             | Self::UserDeactivated { .. } => auth(self),
-            Self::UserAuthDisabled => http(403, self),
+            Self::UserAuthDisabled | Self::ProjectRequired => http(403, self),
             Self::Expired { key, .. } => proxy(401, self, ErrorType::ExpiredKey, Some(key)),
             Self::NoDb => proxy(400, self, ErrorType::NoDbConnection, None),
             Self::NotVirtualKey { .. } => PublicDenial::InvalidVirtualKey {
