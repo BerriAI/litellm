@@ -61,13 +61,14 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost_calculator import (
+from litellm.cost.shared.model_resolution import (
     base_model_declares_rates,
     base_model_for_pricing,
     bedrock_profile_pricing,
     cost_map_entry_prices_anything,
     cost_map_key_declared_prices,
 )
+from litellm.cost.shared.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
@@ -85,7 +86,6 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     is_registered_custom_provider,
     resolve_model_and_provider_for_metadata,
 )
-from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.ptu_pricing import (
     PTU_COST_ATTRIBUTION_ENV_VAR,

@@ -66,18 +66,43 @@ from litellm.constants import (
     REALTIME_METERED_USAGE_KEY,
     REDACTED_BY_LITELLM,
 )
-from litellm.cost_calculator import (
+from litellm.cost.entry import get_response_cost_from_hidden_params
+from litellm.cost.realtime.calculator import (
     BaseTokenUsageProcessor,
     RealtimeAPITokenUsageProcessor,
     ResponsesWebSocketTokenUsageProcessor,
+)
+from litellm.cost.shared.finalization import FinalizedCost, PreparedCost
+from litellm.cost.shared.guardrail_cost import (
+    bedrock_guardrail_trace,
+    cost_breakdown_with_guardrail,
+    guardrail_information_cost,
+    is_str_keyed_dict,
+    native_bedrock_guardrail_information,
+    object_mapping,
+    with_guardrail_entry,
+)
+from litellm.cost.shared.model_resolution import (
     bedrock_arn_without_rates,
-    billed_flat_cost,
     declared_cost_map_pricing,
     foreign_deployment_model_info,
-    get_response_cost_from_hidden_params,
-    get_usage_object,
     pricing_entry_for_cost_calc,
     select_model_name_for_cost_calc,
+)
+from litellm.cost.shared.response_costs import billed_flat_cost
+from litellm.cost.shared.response_usage import get_usage_object
+from litellm.cost.shared.tool_call_cost_tracking import (
+    StandardBuiltInToolCostTracking,
+)
+from litellm.cost.shared.usage import (
+    InteractionsUsageObjectTransformation,
+)
+from litellm.cost.shared.zero_cost_diagnostic import (
+    diagnose_unpriced_bedrock_arn,
+    diagnose_zero_cost,
+    is_explicitly_free_usage,
+    is_priced_zero_token_usage,
+    zero_cost_warning,
 )
 from litellm.exceptions import (
     BudgetExceededError,
@@ -164,29 +189,6 @@ from litellm.litellm_core_utils.hidden_params import (
 from litellm.litellm_core_utils.internal_call_metadata import (
     MODEL_ACCESS_GROUP_METADATA_KEY,
     is_unbilled_non_inference_call,
-)
-from litellm.litellm_core_utils.llm_cost_calc.finalization import FinalizedCost, PreparedCost
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
-    bedrock_guardrail_trace,
-    cost_breakdown_with_guardrail,
-    guardrail_information_cost,
-    is_str_keyed_dict,
-    native_bedrock_guardrail_information,
-    object_mapping,
-    with_guardrail_entry,
-)
-from litellm.litellm_core_utils.llm_cost_calc.tool_call_cost_tracking import (
-    StandardBuiltInToolCostTracking,
-)
-from litellm.litellm_core_utils.llm_cost_calc.usage_object_transformation import (
-    InteractionsUsageObjectTransformation,
-)
-from litellm.litellm_core_utils.llm_cost_calc.zero_cost_diagnostic import (
-    diagnose_unpriced_bedrock_arn,
-    diagnose_zero_cost,
-    is_explicitly_free_usage,
-    is_priced_zero_token_usage,
-    zero_cost_warning,
 )
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
 from litellm.litellm_core_utils.logging_utils import (
@@ -351,10 +353,10 @@ from .specialty_caches.service_trace_id_cache import in_memory_trace_id_cache
 if TYPE_CHECKING:
     from mcp.types import CallToolResult, EmbeddedResource, ImageContent, TextContent
 
+    from litellm.cost.shared.utils import BilledTokenRates
     from litellm.integrations.otel.logger import OpenTelemetryV2
     from litellm.integrations.otel.model.config import ExporterSpec, OpenTelemetryV2Config
     from litellm.integrations.shadow_eval_logger import GuardrailRequestSnapshot
-    from litellm.litellm_core_utils.llm_cost_calc.utils import BilledTokenRates
     from litellm.llms.anthropic.chat.transformation import AnthropicConfig
     from litellm.llms.base_llm.passthrough.transformation import PassthroughStreamCollector
     from litellm.proxy.hooks.autorouter_baseline_cache import BaselineCacheContext, CapturedBaselineObservation
@@ -4222,7 +4224,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     )
                 standard_logging_payload["response"] = response_dict  # rebind-ok: mirrors the transformed usage
         elif isinstance(result, TranscriptionResponse):
-            from litellm.litellm_core_utils.llm_cost_calc.usage_object_transformation import (
+            from litellm.cost.shared.usage import (
                 TranscriptionUsageObjectTransformation,
             )
 
