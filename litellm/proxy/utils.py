@@ -5029,6 +5029,9 @@ class ProxyLogging:
             )
 
         if litellm_logging_obj is not None:
+            provider_call_logged: Final = (
+                isinstance(litellm_logging_obj, Logging) and litellm_logging_obj.stream_success_refused
+            )
             ## UPDATE LOGGING INPUT
             _optional_params: Final[dict[str, object]] = {}  # mutable-ok: filled below, then handed to the logger
             _litellm_params: Final[dict[str, object]] = {}  # mutable-ok: filled below, then handed to the logger
@@ -5117,16 +5120,17 @@ class ProxyLogging:
             # fabricate an LLM-call span for a call that did not happen (and, since
             # this runs inside the live ``auth`` phase span, would otherwise nest it
             # under auth). The marker tells them to skip span creation.
-            litellm_logging_obj.model_call_details[LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL] = True
-            responses_text: Final = (
-                _log_rejected_caller_input(litellm_logging_obj, request_fields)
-                if isinstance(litellm_logging_obj, Logging)
-                else None
-            )
-            litellm_logging_obj.pre_call(
-                input=input if responses_text is None else responses_text,
-                api_key="",
-            )
+            if not provider_call_logged:
+                litellm_logging_obj.model_call_details[LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL] = True
+                responses_text: Final = (
+                    _log_rejected_caller_input(litellm_logging_obj, request_fields)
+                    if isinstance(litellm_logging_obj, Logging)
+                    else None
+                )
+                litellm_logging_obj.pre_call(
+                    input=input if responses_text is None else responses_text,
+                    api_key="",
+                )
             if isinstance(litellm_logging_obj, Logging) and _is_refused_stream(litellm_logging_obj):
                 await litellm_logging_obj.mask_refused_stream_failure_log()
 
@@ -6186,6 +6190,8 @@ class ProxyLogging:
         match _args:
             case (ModelResponse(), *_) if (held := held_round_spend(logging_obj)) is not None:
                 logging_obj.record_billed_rounds_for_failure(held)
+            case (ModelResponse() as assembled, True, *_):
+                logging_obj.record_assembled_response_for_failure(assembled, cache_hit=True)
             case (ModelResponse() as assembled, *_):
                 logging_obj.record_assembled_response_for_failure(assembled)
             case (BilledRoundsDispatch() as billed,):
