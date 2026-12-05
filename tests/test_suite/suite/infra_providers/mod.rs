@@ -49,6 +49,7 @@ mod reducto;
 mod rerank_services;
 mod scaledown;
 mod soniox;
+mod soniox_realtime;
 mod spec;
 mod vector_store_search;
 mod vendor_media_services;

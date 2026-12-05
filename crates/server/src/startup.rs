@@ -1739,6 +1739,7 @@ fn provider_services(
             clock: Arc::clone(&clock),
             ids: Arc::new(UlidGen),
         },
+        sockets: Arc::clone(&sockets),
         media: RivaDeps {
             resolver: Arc::new(SystemResolver),
             global_policy: cfg.http.global_url_policy(),

@@ -109,7 +109,9 @@ impl PricingRepo for PgPricingRepo {
         after: Option<EventCursor>,
         limit: u32,
     ) -> Result<Vec<BackfillCandidate>, PricingError> {
-        // A resolved event has no price lines (`row_cost`), so none of them is price_missing.
+        // A resolved event has no price lines (`row_cost`), so none of them is price_missing. An
+        // event settled at its reservation for an unpriced meter is not backfilled: the
+        // reservation already charged that meter, and nothing settles above it (ruling 2026-12-05).
         let rows = sqlx::query!(
             r#"SELECT (extract(epoch FROM s.event_at) * 1000000)::bigint AS "event_at_us!",
                       s.event_id, s.detail, s.cost_breakdown, s.catalog_version_id,
@@ -123,6 +125,7 @@ impl PricingRepo for PgPricingRepo {
                  LEFT JOIN deployments d ON d.id = s.deployment_id
                  LEFT JOIN billing_operations o ON o.id = s.operation_id
                 WHERE s.kind = 'usage' AND s.price_missing
+                  AND (s.evidence ->> 'settled_by') IS DISTINCT FROM 'price_missing_reserved'
                   AND s.event_at >= now() - $1::bigint * interval '1 microsecond'
                   AND ($2::bigint IS NULL
                        OR (s.event_at, s.event_id)

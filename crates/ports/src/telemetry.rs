@@ -596,7 +596,8 @@ pub trait JobRunStats: Send + Sync {
 /// Ledger transaction and configuration propagation measurements (design §8.9). Kept apart from
 /// [`ServiceMetrics`] so that its implementers do not change.
 pub trait PlatformMetrics: Send + Sync {
-    /// `count` operations settled for the first time with a meter that had no price.
+    /// `count` operations settled for the first time with a meter that had no price; each settled at
+    /// its reservation (user ruling 2026-12-05).
     fn price_missing(&self, count: u64);
 
     fn admission_took(&self, took: Duration);

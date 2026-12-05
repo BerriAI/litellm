@@ -5043,6 +5043,7 @@ dependencies = [
 name = "litellm-infra-providers-media"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "http 1.5.0",
@@ -5066,6 +5067,7 @@ dependencies = [
  "tonic-prost-build",
  "tower-service",
  "tracing",
+ "ulid",
  "url",
 ]
 
