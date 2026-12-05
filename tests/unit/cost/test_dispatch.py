@@ -12,7 +12,7 @@ import httpx
 import pytest
 import respx
 from openai.types.completion_usage import CompletionUsage
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
 from litellm import TranscriptionResponse, model_cost
@@ -15752,12 +15752,14 @@ def test_cache_hit_and_header_stated_cost_still_win_over_the_realtime_route(_tok
     assert (from_header, from_cache) == (pytest.approx(stated), 0.0)
 
 
-class _ProviderSpecificResponse(BaseModel):
+class _ProviderSpecificResponse(BaseModel):  # frozen-ok: pricing replaces an unknown usage model on the response
     model: str = "gpt-4o"
     usage: object = None
 
 
 class _ProviderSpecificUsage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     prompt_tokens: int
     completion_tokens: int
 
