@@ -19,6 +19,7 @@ mod decisions_b;
 mod decisions_hosted_providers;
 mod google;
 mod manus;
+mod manus_files;
 mod media_gate;
 mod microsoft_365_copilot;
 mod nvidia_riva;
