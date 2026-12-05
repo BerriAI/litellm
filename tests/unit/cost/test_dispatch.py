@@ -12221,6 +12221,29 @@ def test_predictive_cost_prices_all_gemini_input_audio_at_the_audio_token_rate(
     )
 
 
+def test_predictive_cost_prices_input_audio_the_same_when_messages_are_a_tuple(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model: Final = "gemini/gemini-cc-spoken-question"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": "gemini",
+            "mode": "chat",
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "input_cost_per_audio_token": 1e-4,
+        },
+    )
+    clip: Final = {"type": "input_audio", "input_audio": {"data": _silent_wav_base64(2), "format": "wav"}}
+    spoken: Final = [{"role": "user", "content": [{"type": "text", "text": "What does the audio say?"}, clip]}]
+
+    assert completion_cost(model=model, messages=tuple(spoken)) == pytest.approx(
+        completion_cost(model=model, messages=spoken)
+    )
+
+
 def test_predictive_cost_leaves_input_audio_uncounted_when_the_token_counter_is_disabled(
     _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

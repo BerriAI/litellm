@@ -2038,7 +2038,7 @@ def _inline_pdf_data_urls(messages: object) -> Iterator[str]:
 
 def _counted_blocks(messages: object) -> Iterator[Mapping[str, object]]:
     pending: Final[list[tuple[object, frozenset[int]]]] = list(  # mutable-ok: traversal stack, recursion is banned
-        chain.from_iterable(map(_message_parts, as_object_list(messages) or ()))
+        chain.from_iterable(map(_message_parts, _message_sequence(messages)))
     )
     while pending:
         node, ancestors = pending.pop()
@@ -2046,6 +2046,10 @@ def _counted_blocks(messages: object) -> Iterator[Mapping[str, object]]:
         if block is not None:
             yield block
         pending.extend(children)
+
+
+def _message_sequence(messages: object) -> Sequence[object]:
+    return _OBJECT_LIST.validate_python(messages) if isinstance(messages, (list, tuple)) else ()
 
 
 def _counted_visit(
