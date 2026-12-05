@@ -166,6 +166,7 @@ def _logged_spend(gateway: Gateway, call_id: str) -> float:
 
 
 def test_vertex_passthrough_spend_carries_the_regional_uplift_whether_or_not_the_call_streams(rig: _Rig) -> None:
+    rig.tunnel.drain()
     with rig.proxy.scenario() as scenario:
         key: Final = scenario.key()
         spend: Final = {cell: _spend(rig, key, *cell) for cell in itertools.product(_LOCATIONS, _ACTIONS)}
