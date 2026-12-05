@@ -3697,6 +3697,15 @@ def base_fields_replaced_by(value: Mapping[str, object]) -> frozenset[str]:
     )
 
 
+def _kept_registration(previous: Mapping[str, object] | None, registration: Mapping[str, object]) -> dict[str, object]:
+    replaced: Final = base_fields_replaced_by(registration)
+    return {
+        name: value
+        for name, value in update_dictionary(dict(previous or {}), registration).items()
+        if name not in replaced
+    }
+
+
 def _registration_write(
     key: str, value: Mapping[str, object], custom_llm_provider: str | None, warning_display_name: str | None
 ) -> _RegistrationWrite:
@@ -3889,8 +3898,8 @@ def register_model(
     if persist_across_reloads:
         _registrations: Final[Mapping[str, Mapping[str, object]]] = loaded_model_cost
         for _registered_key, _registered_value in _registrations.items():
-            _runtime_registered_model_cost[_registered_key] = update_dictionary(
-                dict(_runtime_registered_model_cost.get(_registered_key, {})),
+            _runtime_registered_model_cost[_registered_key] = _kept_registration(
+                _runtime_registered_model_cost.get(_registered_key),
                 _RATE_TABLE.validate_python(_registered_value),
             )
 
