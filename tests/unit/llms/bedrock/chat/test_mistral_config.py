@@ -1,3 +1,4 @@
+import base64
 import json
 from typing import Final
 
@@ -6,11 +7,12 @@ import pytest
 import respx
 
 import litellm
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.bedrock.chat.invoke_transformations.amazon_mistral_transformation import (
     AmazonMistralConfig,
 )
 from litellm.types.utils import ModelResponse
+from tests.unit.conftest import AsyncOnlyImageFetch
 
 
 def test_mistral_get_outputText():
@@ -108,3 +110,159 @@ def test_mixtral_invoke_system_prompt_variants_render_into_the_prompt(
         "max_tokens": 100,
     }
     assert response.choices[0].message.content == "Hi there"
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "mistral.mistral-large-2407-v1:0",
+        "us.mistral.pixtral-large-2502-v1:0",
+        "mistral.mistral-large-3-675b-instruct",
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_chat_era_mistral_invoke_models_get_a_messages_body(respx_mock: respx.Router, model_id: str) -> None:
+    route: Final = respx_mock.post(
+        f"https://bedrock-runtime.us-west-2.amazonaws.com/model/{model_id.replace(':', '%3A')}/invoke"
+    ).mock(
+        return_value=httpx.Response(
+            200, json={"choices": [{"message": {"role": "assistant", "content": "Hi!"}, "finish_reason": "stop"}]}
+        )
+    )
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+
+    response: Final = litellm.completion(
+        model=f"bedrock/invoke/{model_id}",
+        messages=[
+            {"role": "system", "content": "Be brief"},
+            {"role": "user", "content": [{"type": "text", "text": "Say hi"}, image]},
+        ],
+        max_tokens=10,
+        temperature=0.2,
+        stop=["\n"],
+        aws_access_key_id="AKIAMISTRALKEY",
+        aws_secret_access_key="mistral-secret",
+        aws_region_name="us-west-2",
+        client=HTTPHandler(),
+    )
+
+    assert json.loads(route.calls[0].request.content) == {
+        "messages": [
+            {"role": "system", "content": "Be brief"},
+            {"role": "user", "content": [{"type": "text", "text": "Say hi"}, image]},
+        ],
+        "max_tokens": 10,
+        "temperature": 0.2,
+        "stop": ["\n"],
+    }
+    assert response.choices[0].message.content == "Hi!"
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "mistral.mistral-7b-instruct-v0:2",
+        "mistral.mixtral-8x7b-instruct-v0:1",
+        "mistral.mistral-large-2402-v1:0",
+        "mistral.mistral-small-2402-v1:0",
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_text_completion_mistral_invoke_models_keep_the_instruct_prompt(
+    respx_mock: respx.Router, model_id: str
+) -> None:
+    route: Final = respx_mock.post(
+        f"https://bedrock-runtime.us-west-2.amazonaws.com/model/{model_id.replace(':', '%3A')}/invoke"
+    ).mock(return_value=httpx.Response(200, json={"outputs": [{"text": "Hi!", "stop_reason": "stop"}]}))
+
+    litellm.completion(
+        model=f"bedrock/invoke/{model_id}",
+        messages=[{"role": "user", "content": "Say hi"}],
+        max_tokens=10,
+        aws_access_key_id="AKIAMISTRALKEY",
+        aws_secret_access_key="mistral-secret",
+        aws_region_name="us-west-2",
+        client=HTTPHandler(),
+    )
+
+    assert json.loads(route.calls[0].request.content) == {
+        "prompt": "<s>[INST] Say hi [/INST]\n",
+        "max_tokens": 10,
+    }
+
+
+
+_PIXTRAL_INVOKE_URL: Final = (
+    "https://bedrock-runtime.us-west-2.amazonaws.com/model/us.mistral.pixtral-large-2502-v1%3A0/invoke"
+)
+_PIXTRAL_REPLY: Final = {"choices": [{"message": {"role": "assistant", "content": "Red"}, "finish_reason": "stop"}]}
+
+
+def _image_request(model: str, image_url: str) -> dict[str, object]:
+    return {
+        "model": model,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What color?"},
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ],
+            }
+        ],
+        "aws_access_key_id": "AKIAPIXTRALKEY",
+        "aws_secret_access_key": "pixtral-secret",
+        "aws_region_name": "us-west-2",
+    }
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_pixtral_invoke_inlines_a_remote_image_url_as_base64(respx_mock: respx.Router) -> None:
+    png: Final = b"\x89PNG\r\n\x1a\nred-pixel"
+    respx_mock.get("https://93.184.215.14/red.png").mock(
+        return_value=httpx.Response(200, content=png, headers={"content-type": "image/png"})
+    )
+    route: Final = respx_mock.post(_PIXTRAL_INVOKE_URL).mock(return_value=httpx.Response(200, json=_PIXTRAL_REPLY))
+
+    response: Final = litellm.completion(
+        **_image_request("bedrock/invoke/us.mistral.pixtral-large-2502-v1:0", "https://93.184.215.14/red.png"),
+        client=HTTPHandler(),
+    )
+
+    sent_parts: Final = json.loads(route.calls[0].request.content)["messages"][0]["content"]
+    assert sent_parts[1]["image_url"]["url"] == "data:image/png;base64," + base64.b64encode(png).decode()
+    assert response.choices[0].message.content == "Red"
+
+
+@pytest.mark.respx(assert_all_called=True)
+async def test_async_pixtral_invoke_fetches_a_remote_image_off_the_event_loop(
+    respx_mock: respx.Router, async_only_image_fetch: AsyncOnlyImageFetch
+) -> None:
+    route: Final = respx_mock.post(_PIXTRAL_INVOKE_URL).mock(return_value=httpx.Response(200, json=_PIXTRAL_REPLY))
+
+    response: Final = await litellm.acompletion(
+        **_image_request("bedrock/invoke/us.mistral.pixtral-large-2502-v1:0", "https://images.example.com/red.png"),
+        client=AsyncHTTPHandler(client=httpx.AsyncClient()),
+    )
+
+    sent_parts: Final = json.loads(route.calls[0].request.content)["messages"][0]["content"]
+    assert sent_parts[1]["image_url"]["url"] == async_only_image_fetch.data_url
+    assert async_only_image_fetch.fetched == ["https://images.example.com/red.png"]
+    assert response.choices[0].message.content == "Red"
+
+
+@pytest.mark.respx(assert_all_called=True)
+async def test_async_prompt_only_mistral_invoke_model_never_fetches_a_remote_image(
+    respx_mock: respx.Router, async_only_image_fetch: AsyncOnlyImageFetch
+) -> None:
+    route: Final = respx_mock.post(
+        "https://bedrock-runtime.us-west-2.amazonaws.com/model/mistral.mistral-7b-instruct-v0%3A2/invoke"
+    ).mock(return_value=httpx.Response(200, json={"outputs": [{"text": "Hi!", "stop_reason": "stop"}]}))
+
+    await litellm.acompletion(
+        **_image_request("bedrock/invoke/mistral.mistral-7b-instruct-v0:2", "https://images.example.com/red.png"),
+        client=AsyncHTTPHandler(client=httpx.AsyncClient()),
+    )
+
+    assert json.loads(route.calls[0].request.content) == {"prompt": "<s>[INST] What color? [/INST]\n"}
+    assert async_only_image_fetch.fetched == []

@@ -1939,7 +1939,7 @@ def test_transform_request_mistral(bedrock_transformer):
     """Test request transformation for Mistral"""
     messages = [{"role": "user", "content": "Hello"}]
     result = bedrock_transformer.transform_request(
-        model="mistral.mistral-7b",
+        model="mistral.mistral-7b-instruct-v0:2",
         messages=messages,
         optional_params={"max_tokens": 2048},
         litellm_params={},
