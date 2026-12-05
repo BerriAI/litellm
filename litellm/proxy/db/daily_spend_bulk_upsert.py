@@ -107,7 +107,15 @@ def daily_spend_entity_ids(payload: Mapping[str, object], entity: DailySpendEnti
 # The unique constraint's columns after the entity id, in constraint order. A NULL can
 # never match itself in a unique index, so every one of these is normalized to '': the
 # conflict target has to be NULL-free or the row is re-inserted on every single flush.
-_KEY_COLUMNS: Final = ("date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint")
+_KEY_COLUMNS: Final = (
+    "date",
+    "api_key",
+    "model",
+    "model_group",
+    "custom_llm_provider",
+    "mcp_namespaced_tool_name",
+    "endpoint",
+)
 
 _COUNTER_COLUMNS: Final = (
     "prompt_tokens",
@@ -162,7 +170,6 @@ def _identity_columns(table: DailySpendTable) -> tuple[str, ...]:
         table.entity_id_column,
         *table.parent_id_columns,
         *_KEY_COLUMNS,
-        *(("model_group",) if table.hashed_identity else ()),
     )
 
 
@@ -223,11 +230,9 @@ def _row_params(
     transaction: SpendRow,
 ) -> tuple[SqlValue, ...]:
     request_id: Final = transaction.get("request_id")
-    model_group: Final = transaction.get("model_group")
     return (
         hashed_row_id(table, key) if table.hashed_identity else str(uuid.uuid4()),
-        *key[: len(key) - 1 if table.hashed_identity else len(key)],
-        _as_text(model_group) if table.hashed_identity or model_group is not None else None,
+        *key,
         *(_as_int(transaction.get(column)) for column in _COUNTER_COLUMNS),
         *(_as_float(transaction.get(column)) for column in _SPEND_COLUMNS),
         *(
@@ -245,7 +250,6 @@ def _insert_columns(table: DailySpendTable) -> tuple[str, ...]:
         table.entity_id_column,
         *table.parent_id_columns,
         *_KEY_COLUMNS,
-        "model_group",
         *_COUNTER_COLUMNS,
         *_SPEND_COLUMNS,
         *(("cache_cost", "priced_cache_tokens") if table.records_cache_cost else ()),

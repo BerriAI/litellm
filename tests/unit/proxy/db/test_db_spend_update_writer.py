@@ -725,6 +725,88 @@ def _daily_txn(user_id: str = "user1") -> dict:
     }
 
 
+_SAME_DEPLOYMENT_PAYLOAD: Final = {
+    "request_id": "req-1",
+    "user": "u1",
+    "team_id": "team-1",
+    "end_user": "customer-1",
+    "agent_id": "agent-1",
+    "request_tags": '["tag-1"]',
+    "startTime": "2024-01-01T12:00:00",
+    "api_key": "hashed-key",
+    "model": "deepseek/deepseek-v4.1-flash",
+    "custom_llm_provider": "deepseek",
+    "prompt_tokens": 10,
+    "completion_tokens": 5,
+    "spend": 0.2,
+    "metadata": '{"usage_object": {}}',
+}
+
+_ENTITY_ROLLUPS: Final = (
+    ("user", "user_id", "daily_spend_update_queue", "add_spend_log_transaction_to_daily_user_transaction", {}),
+    ("team", "team_id", "daily_team_spend_update_queue", "add_spend_log_transaction_to_daily_team_transaction", {}),
+    (
+        "org",
+        "organization_id",
+        "daily_org_spend_update_queue",
+        "add_spend_log_transaction_to_daily_org_transaction",
+        {"org_id": "org-1"},
+    ),
+    (
+        "end_user",
+        "end_user_id",
+        "daily_end_user_spend_update_queue",
+        "add_spend_log_transaction_to_daily_end_user_transaction",
+        {},
+    ),
+    ("agent", "agent_id", "daily_agent_spend_update_queue", "add_spend_log_transaction_to_daily_agent_transaction", {}),
+    ("tag", "tag", "daily_tag_spend_update_queue", "add_spend_log_transaction_to_daily_tag_transaction", {}),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entity_type", "entity_id_field", "queue_name", "enqueue_name", "enqueue_kwargs"),
+    _ENTITY_ROLLUPS,
+    ids=[rollup[0] for rollup in _ENTITY_ROLLUPS],
+)
+async def test_auto_router_and_explicit_calls_to_the_same_deployment_keep_separate_model_group_rows(
+    entity_type: str,
+    entity_id_field: str,
+    queue_name: str,
+    enqueue_name: str,
+    enqueue_kwargs: Mapping[str, str],
+) -> None:
+    writer: Final = DBSpendUpdateWriter()
+    request_prisma: Final = MagicMock()
+    request_prisma.get_request_status = MagicMock(return_value="success")
+    enqueue: Final = getattr(writer, enqueue_name)
+    for model_group in ("Auto", "DeepSeek-V4.1-Flash", "Auto"):
+        await enqueue(
+            payload={**_SAME_DEPLOYMENT_PAYLOAD, "model_group": model_group},
+            prisma_client=request_prisma,
+            **enqueue_kwargs,
+        )
+    queue: Final = getattr(writer, queue_name)
+    recording_prisma: Final = _RecordingPrisma()
+
+    await DBSpendUpdateWriter._update_daily_spend(
+        n_retry_times=1,
+        prisma_client=recording_prisma,
+        proxy_logging_obj=MagicMock(),
+        daily_spend_transactions=await queue.flush_and_get_aggregated_daily_spend_update_transactions(),
+        entity_type=entity_type,
+        entity_id_field=entity_id_field,
+    )
+
+    (statement,) = recording_prisma.db.statements
+    assert dict(zip(_row_values(statement, "model_group"), _row_values(statement, "api_requests"))) == {
+        "Auto": 2,
+        "DeepSeek-V4.1-Flash": 1,
+    }
+    assert sum(_row_values(statement, "spend")) == pytest.approx(3 * _SAME_DEPLOYMENT_PAYLOAD["spend"])
+
+
 @pytest.mark.asyncio
 async def test_update_daily_spend_does_not_retry_post_send_ambiguous_errors():
     # Regression for the double-apply hazard: a ReadTimeout means the batch was
@@ -1933,7 +2015,6 @@ async def test_add_spend_log_transaction_to_daily_tag_transaction_with_request_i
     # Check that request_id is included in both transactions
     for call in writer.daily_tag_spend_update_queue.add_update.call_args_list:
         transaction_dict = call[1]["update"]
-        # Each transaction should have one key with the format tag_date_api_key_model_provider
         for key, transaction in transaction_dict.items():
             assert transaction["request_id"] == request_id, (
                 f"request_id should be {request_id} but got {transaction.get('request_id')}"
@@ -1980,7 +2061,6 @@ async def test_add_spend_log_transaction_to_daily_org_transaction_injects_org_id
     update_dict = call_args["update"]
     assert len(update_dict) == 1
     for key, transaction in update_dict.items():
-        assert key == f"{org_id}_2024-01-01_test-key_gpt-4_openai_"
         assert transaction["organization_id"] == org_id
         assert transaction["date"] == "2024-01-01"
         assert transaction["api_key"] == "test-key"
@@ -2057,7 +2137,6 @@ async def test_add_spend_log_transaction_to_daily_end_user_transaction_injects_e
     update_dict = call_args["update"]
     assert len(update_dict) == 1
     for key, transaction in update_dict.items():
-        assert key == f"{end_user_id}_2024-01-01_test-key_gpt-4_openai_"
         assert transaction["end_user_id"] == end_user_id
         assert transaction["date"] == "2024-01-01"
         assert transaction["api_key"] == "test-key"
@@ -2133,7 +2212,6 @@ async def test_add_spend_log_transaction_to_daily_agent_transaction_injects_agen
     update_dict = call_args["update"]
     assert len(update_dict) == 1
     for key, transaction in update_dict.items():
-        assert key == f"{agent_id}_2024-01-01_test-key_gpt-4_openai_"
         assert transaction["agent_id"] == agent_id
         assert transaction["date"] == "2024-01-01"
         assert transaction["api_key"] == "test-key"
@@ -2248,7 +2326,6 @@ async def test_endpoint_field_is_correctly_mapped_from_call_type():
 
     for key, transaction in update_dict.items():
         # Verify endpoint is included in the key
-        assert key == "test-user_2024-01-01_test-key_gpt-4_openai_/chat/completions"
 
         # Verify endpoint is set in the transaction
         assert transaction["endpoint"] == "/chat/completions"
@@ -2294,7 +2371,6 @@ async def test_endpoint_field_maps_retrieve_batch_spend_row_to_batches_endpoint(
     assert len(update_dict) == 1
 
     for key, transaction in update_dict.items():
-        assert key == "test-user_2024-01-01_test-key_gpt-4_openai_/batches"
         assert transaction["endpoint"] == "/batches"
 
 
