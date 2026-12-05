@@ -27,17 +27,20 @@ use litellm_app::platform::error::PlatformError;
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::billing::{BillingEvent, SettlementBasis};
 use litellm_domain::ids::{
-    AgentId, ApiKeyId, CredentialId, GrantId, ModelGroupId, OrgId, RequestId, TeamId, UserId,
+    AgentId, ApiKeyId, CredentialId, GrantId, McpServerId, OrgId, RequestId, TeamId, UserId,
 };
 use litellm_domain::limits::{Budget, BudgetPeriod};
 use litellm_domain::money::{Money, UnitPrice};
 use litellm_domain::platform::agent::price::AgentPrice;
-use litellm_domain::platform::agent::record::{Agent, AgentSpec, CardVersion, ModelGroupRef};
+use litellm_domain::platform::agent::record::{
+    Agent, AgentMcpTool, AgentSpec, CardVersion, ModelGroupRef,
+};
 use litellm_domain::resource::TargetRef;
 use litellm_domain::usage::UsageSource;
 use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_infra_a2a::{A2aLimits, HttpA2aClient};
 use litellm_infra_http::{HttpClients, HttpConfig};
+use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::billing::SettleItem;
 use litellm_ports::config::Grantee;
 use litellm_ports::idempotency::IdempotencyKey;
@@ -62,6 +65,7 @@ use super::service::{
 };
 use crate::app::admission::e2e::{Setup, policy};
 use crate::app::inference::rig::{STUB, closed_base};
+use crate::app::mcp::round::{ScriptedMcp, calling_message, service as tool_loop_service};
 use crate::support::bounded;
 
 pub(super) const AGENT_SECRET: &str = "agent-held-credential-91c4";
@@ -1670,13 +1674,18 @@ async fn a_stream_of_an_agent_with_an_output_check_is_held_whole_and_sent_only_w
 /// A world whose caller serves stored agent definitions through the rig's own chat pipeline
 /// (§8.23.7.1), so the model call is authenticated, admitted and billed as the caller's.
 async fn definition_world(case: &str) -> World {
+    definition_world_with(case, ToolLoopSlot::default()).await
+}
+
+/// [`definition_world`] whose model runner finds the tool loop in `tool_loop`.
+async fn definition_world_with(case: &str, tool_loop: ToolLoopSlot) -> World {
     let env = env_with(case, Setup::default()).await;
     let server = RecordingServer::start().await.unwrap();
     let (mut parts, creds) = parts_of(&env, A2aLimits::default(), Duration::from_secs(60));
-    parts.models = Some(Arc::new(PipelineAgentModels::new(
-        env.rig.services(),
-        ToolLoopSlot::default(),
-    )) as Arc<dyn AgentModelCalls>);
+    parts.models = Some(
+        Arc::new(PipelineAgentModels::new(env.rig.services(), tool_loop))
+            as Arc<dyn AgentModelCalls>,
+    );
     let caller = AgentCaller::new(parts);
     let principal = principal(&env).await;
     World {
@@ -1720,7 +1729,12 @@ impl World {
     }
 
     /// A served group of the caller's organization and a definition pinned to it.
-    async fn served_definition(&mut self, name: &str) -> ModelGroupId {
+    async fn served_definition(&mut self, name: &str) -> AgentId {
+        self.served_definition_with(name, Vec::new()).await
+    }
+
+    /// [`World::served_definition`] offering `tools`.
+    async fn served_definition_with(&mut self, name: &str, tools: Vec<AgentMcpTool>) -> AgentId {
         let group = self
             .env
             .rig
@@ -1731,17 +1745,35 @@ impl World {
             .deployment(group, STUB, closed_base(), "gpt-4o")
             .await;
         self.env.rig.publish().await;
-        insert_direct(
-            &self.env,
-            &definition_spec(
-                Some(self.env.org),
-                name,
-                ModelGroupRef::Pinned(group),
-                (None, None),
-            ),
+        let mut spec = definition_spec(
+            Some(self.env.org),
+            name,
+            ModelGroupRef::Pinned(group),
+            (None, None),
+        );
+        if let Some(definition) = spec.definition.as_mut() {
+            definition.mcp_tools = tools;
+        }
+        insert_direct(&self.env, &spec).await
+    }
+
+    /// An MCP server of the caller's organization, which the next
+    /// [`World::served_definition_with`] publishes to the snapshot.
+    async fn org_mcp_server(&self, name: &str) -> McpServerId {
+        let server = McpServerId::new(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO mcp_servers (id, owner_org, name, transport, url, auth)
+             VALUES ($1, $2, $3, 'http', 'https://mcp.example.test/definition',
+                     '{\"kind\":\"none\"}'::jsonb)",
+            to_uuid(server.ulid()),
+            to_uuid(self.env.org.ulid()),
+            name
         )
-        .await;
-        group
+        .execute(self.env.rig.pg())
+        .await
+        .unwrap();
+        self.env.rig.bump_org(self.env.org).await;
+        server
     }
 }
 
@@ -1917,6 +1949,111 @@ async fn definition_without_a_model_runner_or_caller_credentials_is_not_served()
         );
         assert!(served.settled().is_empty());
         served.close().await;
+    })
+    .await;
+}
+
+/// The JSON of one `data:` frame of a chat stream.
+fn chunk_of(frame: &Bytes) -> Value {
+    let text = String::from_utf8(frame.to_vec()).unwrap();
+    serde_json::from_str(text.strip_prefix("data: ").unwrap().trim_end()).unwrap()
+}
+
+#[tokio::test]
+async fn definition_tool_waiting_for_approval_never_runs_and_hands_the_call_to_the_client() {
+    bounded(async {
+        let tool_loop = ToolLoopSlot::default();
+        let mut w = definition_world_with("agent_definition_approval", tool_loop.clone()).await;
+        let mcp = ScriptedMcp::new("tool-answer");
+        tool_loop.set(tool_loop_service(&w.env.rig, &mcp));
+        let server = w.org_mcp_server("def_tools").await;
+        let tool = AgentMcpTool {
+            server_id: server,
+            allowed_tools: None,
+            auto_execute: false,
+        };
+        w.served_definition_with("careful", vec![tool]).await;
+        let ask_for_the_tool = |w: &World| {
+            w.env
+                .rig
+                .stub
+                .answers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_back(calling_message(&["c1"]));
+        };
+        let body =
+            json!({"model": "a2a/careful", "messages": [{"role": "user", "content": "search"}]});
+
+        ask_for_the_tool(&w);
+        let answered = w
+            .definition_chat(body.clone(), Some(w.caller_call()))
+            .await
+            .unwrap();
+        let AgentChatBody::Complete(completion) = answered.body else {
+            panic!("a whole completion was expected");
+        };
+        let choice = &completion["choices"][0];
+        assert_eq!(
+            choice["message"]["tool_calls"][0]["function"]["name"],
+            json!("srv-search"),
+            "{completion}"
+        );
+        assert_eq!(choice["finish_reason"], json!("tool_calls"), "{completion}");
+        let sent = w
+            .env
+            .rig
+            .stub
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let sent = serde_json::to_value(sent.last().unwrap()).unwrap();
+        assert_eq!(
+            sent["tools"][0]["function"]["name"],
+            json!("srv-search"),
+            "the definition's server is the model's only tool: {sent}"
+        );
+
+        ask_for_the_tool(&w);
+        let mut streamed = body.clone();
+        streamed["stream"] = json!(true);
+        let answered = w
+            .definition_chat(streamed, Some(w.caller_call()))
+            .await
+            .unwrap();
+        let AgentChatBody::Frames(frames) = answered.body else {
+            panic!("frames were expected");
+        };
+        assert_eq!(frames.len(), 3);
+        let delta = chunk_of(&frames[0])["choices"][0]["delta"].clone();
+        assert_eq!(delta["tool_calls"][0]["index"], json!(0), "{delta}");
+        assert_eq!(
+            delta["tool_calls"][0]["function"]["name"],
+            json!("srv-search"),
+            "{delta}"
+        );
+        assert_eq!(
+            chunk_of(&frames[1])["choices"][0]["finish_reason"],
+            json!("tool_calls")
+        );
+
+        let model_calls = w.env.rig.stub.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let mut a2a = request(&message("message/send"), &[], CancellationToken::new());
+        a2a.caller = Some(w.caller_call());
+        let (status, value) = json_body(w.caller.call(&w.principal, "careful", a2a).await.unwrap());
+        assert_eq!(status, 501, "an A2A message cannot approve a tool: {value}");
+        assert_eq!(
+            w.env.rig.stub.calls.load(std::sync::atomic::Ordering::SeqCst),
+            model_calls,
+            "the refused A2A message reached no model"
+        );
+
+        assert!(
+            mcp.calls.lock().unwrap_or_else(PoisonError::into_inner).is_empty(),
+            "the gateway never ran a tool that waits for approval"
+        );
+        w.close().await;
     })
     .await;
 }

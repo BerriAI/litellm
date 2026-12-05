@@ -2162,6 +2162,9 @@ enum DefinitionRefusal {
     BackendUnavailable,
     /// No model runner is wired, or the entry did not carry the caller's credentials (501).
     NotServed,
+    /// An A2A message to a definition with a tool that waits for the client's approval, which a
+    /// text message cannot give (501): refused before the model is called.
+    ApprovalUnservable,
 }
 
 impl DefinitionRefusal {
@@ -2169,7 +2172,7 @@ impl DefinitionRefusal {
         match self {
             DefinitionRefusal::Overrides(_) | DefinitionRefusal::TraceMissing => 400,
             DefinitionRefusal::BackendUnavailable => 409,
-            DefinitionRefusal::NotServed => 501,
+            DefinitionRefusal::NotServed | DefinitionRefusal::ApprovalUnservable => 501,
         }
     }
 
@@ -2183,6 +2186,9 @@ impl DefinitionRefusal {
                 "the model group or an MCP server of this agent is not available to the caller"
             }
             DefinitionRefusal::NotServed => "this agent backend is not served by the gateway",
+            DefinitionRefusal::ApprovalUnservable => {
+                "a tool of this agent waits for the client's approval, which an A2A message cannot give"
+            }
         }
     }
 
@@ -2194,7 +2200,9 @@ impl DefinitionRefusal {
             DefinitionRefusal::BackendUnavailable => {
                 AppError::Platform(PlatformError::AgentBackendUnavailable)
             }
-            DefinitionRefusal::NotServed => AppError::Platform(PlatformError::AgentBackendNotServed),
+            DefinitionRefusal::NotServed | DefinitionRefusal::ApprovalUnservable => {
+                AppError::Platform(PlatformError::AgentBackendNotServed)
+            }
         }
     }
 
@@ -2203,9 +2211,9 @@ impl DefinitionRefusal {
             DefinitionRefusal::Overrides(_) | DefinitionRefusal::TraceMissing => {
                 ErrorCode::InvalidRequest
             }
-            DefinitionRefusal::BackendUnavailable | DefinitionRefusal::NotServed => {
-                ErrorCode::Server
-            }
+            DefinitionRefusal::BackendUnavailable
+            | DefinitionRefusal::NotServed
+            | DefinitionRefusal::ApprovalUnservable => ErrorCode::Server,
         };
         rpc(self.status(), id, code, self.message())
     }
@@ -2394,7 +2402,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             object.insert("model".to_owned(), Value::String(model.clone()));
         }
         let body = if streamed {
-            let text = completion_text(&completion);
+            let (delta, finish) = completion_delta(&completion);
             let id = completion
                 .get("id")
                 .and_then(Value::as_str)
@@ -2405,14 +2413,8 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 .and_then(Value::as_u64)
                 .unwrap_or_default();
             AgentChatBody::Frames(vec![
-                chat_frame(&chat_chunk(
-                    &id,
-                    created,
-                    &model,
-                    json!({"role": "assistant", "content": text}),
-                    Value::Null,
-                )),
-                chat_frame(&chat_chunk(&id, created, &model, json!({}), json!("stop"))),
+                chat_frame(&chat_chunk(&id, created, &model, delta, Value::Null)),
+                chat_frame(&chat_chunk(&id, created, &model, json!({}), finish)),
                 Bytes::from_static(b"data: [DONE]\n\n"),
             ])
         } else {
@@ -2470,6 +2472,14 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             Ok(body) => body,
             Err(refusal) => return Ok(plain(refusal.rpc(&id))),
         };
+        let waits_for_approval = agent
+            .spec
+            .definition
+            .as_ref()
+            .is_some_and(|definition| definition.mcp_tools.iter().any(|tool| !tool.auto_execute));
+        if waits_for_approval {
+            return Ok(plain(DefinitionRefusal::ApprovalUnservable.rpc(&id)));
+        }
         if self.p.models.is_none() || request.caller.is_none() {
             return Ok(plain(DefinitionRefusal::NotServed.rpc(&id)));
         }
@@ -2505,6 +2515,33 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             futures_util::stream::iter(frames).boxed(),
         )))
     }
+}
+
+/// The first choice of a chat completion as one stream delta and its finish reason. A tool call
+/// the loop handed back for the client's approval stays in the delta, each call with its stream
+/// `index`, so a streamed answer asks for the same approval the whole one does.
+fn completion_delta(completion: &Value) -> (Value, Value) {
+    let mut delta = json!({"role": "assistant", "content": completion_text(completion)});
+    if let Some(Value::Array(calls)) = completion.pointer("/choices/0/message/tool_calls") {
+        let indexed: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, call)| {
+                let mut call = call.clone();
+                if let Some(object) = call.as_object_mut() {
+                    object.insert("index".to_owned(), json!(index));
+                }
+                call
+            })
+            .collect();
+        delta["tool_calls"] = Value::Array(indexed);
+    }
+    let finish = completion
+        .pointer("/choices/0/finish_reason")
+        .filter(|reason| reason.is_string())
+        .cloned()
+        .unwrap_or_else(|| json!("stop"));
+    (delta, finish)
 }
 
 /// The text of the first choice of a chat completion object.
