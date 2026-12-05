@@ -112,6 +112,42 @@ def test_every_setup_is_a_column_and_an_unknown_setup_is_kept() -> None:
     assert columns == (*declared, "zz_new_setup")
 
 
+def test_rows_are_sorted_by_the_name_the_table_shows() -> None:
+    results: Final = (
+        CellResult(
+            nodeid="a", row="real_model_name", row_name="Under the real model name", setup="openai", outcome=Passed()
+        ),
+        CellResult(nodeid="b", row="reasoning_effort", row_name="Reasoning effort", setup="openai", outcome=Passed()),
+    )
+
+    matrix: Final = build_matrix(
+        results, columns=("openai",), litellm_version="1.0.0", codex_version="0.1.0", generated_at=GENERATED_AT
+    )
+
+    assert tuple(row.name for row in matrix.features) == ("Reasoning effort", "Under the real model name")
+
+
+def test_cli_build_keeps_the_last_attempt_across_the_results_files_of_a_build(tmp_path: Path) -> None:
+    first_run: Final = tmp_path / "attempt-0.jsonl"
+    retry: Final = tmp_path / "attempt-1.jsonl"
+    append_result(first_run, _result("vision[openai]", Failed(error="429")))
+    append_result(first_run, _result("vision[vertex_ai]", Passed(), setup="vertex_ai"))
+    append_result(retry, _result("vision[openai]", Passed()))
+    out: Final = tmp_path / "matrix.json"
+
+    built: Final = main(
+        (
+            "build",
+            *("--results", str(first_run), str(retry), "--out", str(out)),
+            *("--litellm-version", "1.2.3", "--codex-version", "0.166.0"),
+        )
+    )
+
+    cells: Final = Matrix.model_validate_json(out.read_bytes()).features[0].providers
+    assert built == 0
+    assert (cells["openai"], cells["vertex_ai"]) == (Passed(first_attempt_error="429"), Passed())
+
+
 def test_regressions_are_cells_that_were_green_and_are_not_anymore() -> None:
     old: Final = _matrix(
         MappingProxyType(
@@ -225,7 +261,9 @@ def test_cli_refuses_a_baseline_table_that_does_not_exist(tmp_path: Path) -> Non
 def test_publish_replaces_the_published_table_when_no_green_cell_turned_red(tmp_path: Path) -> None:
     published: Final = tmp_path / "published.json"
     new: Final = tmp_path / "new.json"
-    _ = published.write_text(_matrix(MappingProxyType({("vision", "openai"): Failed(error="no image")})).model_dump_json())
+    _ = published.write_text(
+        _matrix(MappingProxyType({("vision", "openai"): Failed(error="no image")})).model_dump_json()
+    )
     newer: Final = _matrix(MappingProxyType({("vision", "openai"): Passed(), ("vision", "vertex_ai"): Passed()}))
     _ = new.write_text(newer.model_dump_json())
 

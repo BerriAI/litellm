@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 from argparse import ArgumentParser
 from collections.abc import Iterator, Mapping
+from itertools import chain
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
@@ -48,7 +49,7 @@ class Regression(_Frozen):
 
 class BuildArgs(_Frozen):
     command: Literal["build"]
-    results: FilePath
+    results: tuple[FilePath, ...]
     out: Path
     litellm_version: str
     codex_version: str
@@ -137,7 +138,7 @@ def build_matrix(
                 name=names[row],
                 providers=MappingProxyType({column: _cell(attempts, row, column) for column in columns}),
             )
-            for row in sorted(names)
+            for row in sorted(names, key=lambda row: names[row])
         ),
     )
 
@@ -183,7 +184,7 @@ def _detail(outcome: Outcome | None) -> str:
 
 
 def _build(args: BuildArgs) -> int:
-    results: Final = read_results(args.results)
+    results: Final = tuple(chain.from_iterable(read_results(path) for path in args.results))
     matrix: Final = build_matrix(
         results,
         columns=setup_columns(results),
@@ -226,7 +227,7 @@ def main(argv: tuple[str, ...]) -> int:
     parser: Final = ArgumentParser(prog="python -m codex.matrix_builder")
     commands: Final = parser.add_subparsers(dest="command", required=True)
     build: Final = commands.add_parser("build")
-    _ = build.add_argument("--results", required=True)
+    _ = build.add_argument("--results", nargs="+", required=True)
     _ = build.add_argument("--out", required=True)
     _ = build.add_argument("--litellm-version", dest="litellm_version", required=True)
     _ = build.add_argument("--codex-version", dest="codex_version", required=True)

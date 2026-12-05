@@ -88,7 +88,9 @@ SETUPS: Final = (
         id="bedrock_runtime",
         marks=(
             _drives(Provider.BEDROCK, GPT_ON_BEDROCK_RUNTIME),
-            pytest.mark.skip(reason="Stage IAM lacks bedrock:InvokeModel on the default Bedrock Runtime project"),
+            pytest.mark.skip(
+                reason="LiteLLM's stage test account lacks the bedrock:InvokeModel permission on Bedrock Runtime"
+            ),
         ),
     ),
     pytest.param(
