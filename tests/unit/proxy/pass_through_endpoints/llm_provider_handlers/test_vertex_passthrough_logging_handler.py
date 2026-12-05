@@ -860,3 +860,61 @@ def test_lyria_interaction_on_the_gemini_api_keeps_token_pricing(lyria_rate_card
 
     assert result["kwargs"]["response_cost"] == pytest.approx((9 + 533) * _LYRIA_TOKEN_RATE)
     assert result["kwargs"]["custom_llm_provider"] == "gemini"
+
+
+@pytest.mark.parametrize("clips", [0, 2])
+def test_vertex_lyria_stream_generate_content_bills_audio_parts_across_events(
+    lyria_rate_card: None, clips: int
+) -> None:
+    cost: Final = _cost_the_logger_records_for(
+        _LYRIA_GENERATE_CONTENT_ROUTE.replace(":generateContent", ":streamGenerateContent"),
+        stream=True,
+        reply={},
+        stream_events=[_lyria_generate_content_reply(0), *[_lyria_generate_content_reply(1)] * clips],
+    )
+    assert cost == pytest.approx(clips * _LYRIA_CLIP_PRICE)
+
+
+@pytest.mark.parametrize("with_usage", [False, True])
+def test_vertex_lyria_stream_interactions_bills_audio_outputs_once_across_deltas(
+    lyria_rate_card: None, with_usage: bool
+) -> None:
+    now: Final = datetime(2026, 1, 1)
+    logging_obj: Final = Logging(
+        model=_LYRIA_MODEL,
+        messages=[],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=now,
+        litellm_call_id="lyria-stream",
+        function_id="fn",
+    )
+    logging_obj.update_environment_variables(litellm_params={}, optional_params={})
+    audio: Final = _interactions_sse("content.start", {"content": {"type": "audio"}})
+    delta: Final = _interactions_sse("content.delta", {"delta": {"type": "audio", "data": _LYRIA_CLIP}})
+    interaction: Final = {"model": _LYRIA_MODEL, **({"usage": _LYRIA_USAGE} if with_usage else {})}
+    result, kwargs = PassThroughStreamingHandler._build_passthrough_logging_result(
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route=_INTERACTIONS_ROUTE,
+        request_body={"model": _LYRIA_MODEL, "stream": True},
+        endpoint_type=HttpPassThroughEndpointHelpers.get_endpoint_type(_INTERACTIONS_ROUTE, "vertex_ai"),
+        start_time=now,
+        end_time=now,
+        model=_LYRIA_MODEL,
+        raw_bytes=[
+            _interactions_sse("content.start", {"content": {"type": "text"}}),
+            audio,
+            delta,
+            delta,
+            audio,
+            delta,
+            _interactions_sse("interaction.complete", {"interaction": interaction}),
+        ],
+    )
+    assert kwargs["response_cost"] == pytest.approx(2 * _LYRIA_CLIP_PRICE)
+    assert kwargs["custom_llm_provider"] == "vertex_ai"
+    if with_usage:
+        assert isinstance(result, ModelResponse)
+        assert result.usage.total_tokens == _LYRIA_USAGE["total_tokens"]
+        assert logging_obj.response_cost_calculator(result=result) == pytest.approx(2 * _LYRIA_CLIP_PRICE)
