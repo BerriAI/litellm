@@ -9,7 +9,7 @@ import time
 import types
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain, takewhile
-from typing import TYPE_CHECKING, Final, Literal, cast, overload
+from typing import TYPE_CHECKING, Final, Literal, cast, get_args, overload
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -24,6 +24,7 @@ from litellm.constants import (
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     drops_unsupported_params,
     filter_exceptions_from_params,
     filter_internal_params,
@@ -51,6 +52,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     message_field,
     parts_of,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_from_thinking_budget
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.anthropic.chat.transformation import (
     DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING,
@@ -83,6 +85,7 @@ from litellm.llms.bedrock.request_metadata import (
 from litellm.types.llms.anthropic import ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER
 from litellm.types.llms.bedrock import *
 from litellm.types.llms.openai import (
+    REASONING_EFFORT,
     AllMessageValues,
     ChatCompletionAnnotation,
     ChatCompletionAssistantMessage,
@@ -128,9 +131,11 @@ from ..common_utils import (
     bedrock_cache_point_ttl_supported,
     bedrock_capability_model,
     bedrock_converse_supports_parallel_tool_use_config,
+    bedrock_converse_takes_reasoning_effort_block,
     bedrock_model_accepts_cache_points,
     bedrock_reasoning_effort_disabled,
     bedrock_rejects_stop_sequences,
+    bedrock_row_rejects_stop_sequences,
     get_anthropic_beta_from_headers,
     get_bedrock_tool_name,
     is_bedrock_application_inference_profile_arn,
@@ -174,6 +179,7 @@ UNSUPPORTED_BEDROCK_CONVERSE_BETA_PATTERNS: Final = [
 ]
 
 
+_REASONING_EFFORT_LEVELS: Final = get_args(REASONING_EFFORT)
 _TOOLS_AS_SENT: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _JSON_VALUE: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
@@ -475,6 +481,16 @@ def _invalid_system_part(part: object, model: str | None) -> BadRequestError:
     )
 
 
+def _effort_from_thinking_budget(thinking: object) -> str | None:
+    fields: Final = as_str_mapping(thinking)
+    if fields is not None and fields.get("type") == "disabled":
+        return "none"
+    budget: Final = None if fields is None or fields.get("type") != "enabled" else fields.get("budget_tokens", 0)
+    if isinstance(budget, (int, float)) and not isinstance(budget, bool):
+        return reasoning_effort_from_thinking_budget(budget)
+    return None
+
+
 class AmazonConverseConfig(BaseConfig):
     """
     Reference - https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html
@@ -747,6 +763,12 @@ class AmazonConverseConfig(BaseConfig):
     def _is_openai_gpt_reasoning_model(model: str) -> bool:
         return re.search(r"openai\.gpt-\d", model) is not None
 
+    @classmethod
+    def _takes_reasoning_effort_block(cls, model: str) -> bool:
+        """Whether ``reasoning_effort`` goes to ``additionalModelRequestFields.reasoning.effort``: the price-map flag
+        first, then the OpenAI GPT name check for models the map does not flag."""
+        return bedrock_converse_takes_reasoning_effort_block(model) or cls._is_openai_gpt_reasoning_model(model)
+
     @staticmethod
     def _requires_min_max_tokens(model: str) -> bool:
         return re.search(r"openai\.gpt-\d|xai\.grok-", model) is not None
@@ -883,14 +905,16 @@ class AmazonConverseConfig(BaseConfig):
         Handle the reasoning_effort parameter based on the model type.
 
         - GPT-OSS and DeepSeek V3 models: passed through unchanged via additionalModelRequestFields.
-        - OpenAI GPT-5.x and GPT-6 models: mapped to ``reasoning.effort`` via additionalModelRequestFields.
+        - OpenAI GPT-5.x and GPT-6 models, and models whose price-map row sets
+          ``supports_bedrock_converse_reasoning_effort_block`` (Amazon Ergo): mapped to ``reasoning.effort`` via
+          additionalModelRequestFields.
         - Nova 2 models: transformed to reasoningConfig.
         - Anthropic models: mapped to ``thinking`` (and ``output_config.effort`` on
           adaptive Claude 4.6 / 4.7).
         """
         if "gpt-oss" in model or "deepseek" in model:
             optional_params["reasoning_effort"] = reasoning_effort
-        elif self._is_openai_gpt_reasoning_model(model):
+        elif self._takes_reasoning_effort_block(model):
             reasoning: Final[BedrockConverseGptReasoningEffortBlock] = {"effort": reasoning_effort}
             optional_params["reasoning"] = reasoning
         elif self._is_nova_2_model(model):
@@ -1029,7 +1053,7 @@ class AmazonConverseConfig(BaseConfig):
             "max_completion_tokens",
             "stream",
             "stream_options",
-            "stop",
+            *(() if bedrock_row_rejects_stop_sequences(model) else ("stop",)),
             *(("temperature", "top_p") if supports_sampling else ()),
             "extra_headers",
             "response_format",
@@ -1077,7 +1101,7 @@ class AmazonConverseConfig(BaseConfig):
 
         if (
             "gpt-oss" in model
-            or self._is_openai_gpt_reasoning_model(model)
+            or self._takes_reasoning_effort_block(model)
             or self._is_openai_gpt_reasoning_model(base_model)
         ):
             supported_params.append("reasoning_effort")
@@ -1093,6 +1117,8 @@ class AmazonConverseConfig(BaseConfig):
             supported_params.append("reasoning_effort")
             supported_params.append("output_config")
 
+        if bedrock_converse_takes_reasoning_effort_block(model):
+            supported_params.extend(("thinking", "output_config"))
         if base_model.startswith("anthropic"):
             supported_params.append("context_management")
         return supported_params
@@ -1433,6 +1459,7 @@ class AmazonConverseConfig(BaseConfig):
         drop_reasoning_effort_param: Final = self._model_rejects_reasoning_effort_param(
             model=model, base_model=base_model
         )
+        takes_effort_block_row: Final = bedrock_converse_takes_reasoning_effort_block(model)
 
         for param, value in request_params.items():
             if param == "response_format" and isinstance(value, dict):
@@ -1452,6 +1479,18 @@ class AmazonConverseConfig(BaseConfig):
                 )
             if param == "stream":
                 optional_params["stream"] = value
+            if (
+                param == "stop"
+                and bedrock_row_rejects_stop_sequences(model)
+                and not (litellm.drop_params or drop_params)
+            ):
+                raise litellm.utils.UnsupportedParamsError(
+                    message=(
+                        f"{model} does not support stop={value}. "
+                        "To drop unsupported params, set `litellm.drop_params = True`."
+                    ),
+                    status_code=400,
+                )
             if param == "stop" and not bedrock_rejects_stop_sequences(model):
                 if isinstance(value, str):
                     if len(value) == 0:  # converse raises error for empty strings
@@ -1514,7 +1553,15 @@ class AmazonConverseConfig(BaseConfig):
                     "Dropping unsupported `thinking` param for Bedrock model=%s; it reasons natively.",
                     model,
                 )
-            elif param == "thinking" and not self._is_openai_gpt_reasoning_model(model):
+            elif (
+                param == "thinking"
+                and takes_effort_block_row
+                and "reasoning_effort" not in request_params
+                and (thinking_effort := _effort_from_thinking_budget(_JSON_VALUE.validate_python(value))) is not None
+            ):
+                if (thinking_block := self._reasoning_effort_block(model, thinking_effort, drop_params)) is not None:
+                    optional_params["reasoning"] = thinking_block  # rebind-ok: out-param store like siblings
+            elif param == "thinking" and not self._takes_reasoning_effort_block(model):
                 if (
                     isinstance(value, dict)
                     and value.get("type") == "adaptive"
@@ -1550,25 +1597,9 @@ class AmazonConverseConfig(BaseConfig):
                     "Dropping unsupported `reasoning_effort` param for Bedrock model=%s; it always reasons and rejects it.",
                     model,
                 )
-            elif (
-                param == "reasoning_effort"
-                and isinstance(value, str)
-                and self._is_openai_gpt_reasoning_model(model)
-                and bedrock_reasoning_effort_disabled(model=model, effort=value)
-            ):
-                if not (litellm.drop_params or drop_params):
-                    raise litellm.utils.UnsupportedParamsError(
-                        message=(
-                            f"{model} does not support reasoning_effort={value}. "
-                            "To drop unsupported params, set `litellm.drop_params = True`."
-                        ),
-                        status_code=400,
-                    )
-                verbose_logger.debug(
-                    "Dropping unsupported `reasoning_effort=%s` for Bedrock model=%s.",
-                    value,
-                    model,
-                )
+            elif param == "reasoning_effort" and isinstance(value, str) and self._takes_reasoning_effort_block(model):
+                if (effort_block := self._reasoning_effort_block(model, value, drop_params)) is not None:
+                    optional_params["reasoning"] = effort_block  # rebind-ok: out-param store like siblings
             elif param == "reasoning_effort" and isinstance(value, str):
                 self._handle_reasoning_effort_parameter(
                     model=model, reasoning_effort=value, optional_params=optional_params, drop_params=drop_params
@@ -1612,6 +1643,39 @@ class AmazonConverseConfig(BaseConfig):
                     optional_params["tool_choice"] = ToolChoiceValuesBlock(auto={})
 
         return optional_params
+
+    def _reasoning_effort_block(
+        self, model: str, effort: str, drop_params: bool
+    ) -> BedrockConverseGptReasoningEffortBlock | None:
+        if bedrock_converse_takes_reasoning_effort_block(model) and effort not in _REASONING_EFFORT_LEVELS:
+            levels_taken: Final = (
+                level for level in _REASONING_EFFORT_LEVELS if not bedrock_reasoning_effort_disabled(model, level)
+            )
+            raise litellm.utils.UnsupportedParamsError(
+                message=f"{model} does not take reasoning_effort={effort!r}. Send one of {', '.join(levels_taken)}.",
+                status_code=400,
+            )
+        if not bedrock_reasoning_effort_disabled(model=model, effort=effort):
+            return {"effort": effort}
+        if not (litellm.drop_params or drop_params):
+            raise litellm.utils.UnsupportedParamsError(
+                message=(
+                    f"{model} does not support reasoning_effort={effort}. "
+                    "To drop unsupported params, set `litellm.drop_params = True`."
+                ),
+                status_code=400,
+            )
+        verbose_logger.debug("Dropping unsupported `reasoning_effort=%s` for Bedrock model=%s.", effort, model)
+        return None
+
+    def _output_config_effort_block(
+        self, model: str, output_config: object, drop_params: bool
+    ) -> BedrockConverseGptReasoningEffortBlock | None:
+        fields: Final = as_str_mapping(output_config)
+        effort: Final = None if fields is None else fields.get("effort")
+        if not isinstance(effort, str) or not bedrock_converse_takes_reasoning_effort_block(model):
+            return None
+        return self._reasoning_effort_block(model, effort, drop_params)
 
     def _map_request_metadata_param(self, value: object, optional_params: dict) -> None:
         if value is not None and isinstance(value, dict):
@@ -2225,6 +2289,12 @@ class AmazonConverseConfig(BaseConfig):
         # This filters: Exception objects, callable objects (functions), Logging objects, etc.
         additional_request_params = filter_exceptions_from_params(additional_request_params)
 
+        if "reasoning" not in additional_request_params and (
+            output_config_block := self._output_config_effort_block(
+                model, _JSON_VALUE.validate_python(anthropic_output_config), drop_params
+            )
+        ):
+            additional_request_params["reasoning"] = output_config_block
         if anthropic_output_config is not None and isinstance(anthropic_output_config, dict):
             # Application inference profile ARNs hide the underlying model, so the
             # effort ceiling and capability gates below cannot run; forward
