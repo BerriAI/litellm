@@ -92,18 +92,23 @@ def chat_completions_params_refused_for(model: str) -> frozenset[str]:
 def chat_completions_params_refused_while_reasoning(model: str, params: Mapping[str, object]) -> frozenset[str]:
     """The params of this request that AWS ties to ``reasoning_effort: "none"``.
 
-    On the GPT-5.x and GPT-6.x families AWS answers ``temperature``, ``top_p``, the penalties, and logprobs with a 400
-    while the model reasons, which is every effort but ``"none"`` and the default when none is set, and accepts all of
-    them under ``"none"``. Any other model whose Converse row sets ``supports_sampling_params: false`` gets the same
-    treatment for ``temperature`` and ``top_p``.
+    On the GPT-5.x, GPT-6.x, and Daybreak families AWS answers ``temperature``, ``top_p``, the penalties, and logprobs
+    with a 400 while the model reasons, which is every effort but ``"none"`` and the default when none is set, and
+    accepts all of them under ``"none"``. Any other model whose Converse row sets ``supports_sampling_params: false``
+    gets the same treatment for ``temperature`` and ``top_p``, under ``"none"`` too unless that row sets
+    ``supports_none_reasoning_effort``.
     """
-    if params.get("reasoning_effort") == "none":
-        return frozenset()
+    effort_is_none: Final = params.get("reasoning_effort") == "none"
     if bedrock_model_is_openai_gpt(model):
-        return GPT_CHAT_COMPLETIONS_PARAMS_REFUSED_WHILE_REASONING & frozenset(params)
-    if not AmazonConverseConfig.supports_sampling_params(split_bedrock_region_path(model)[1]):
-        return SAMPLING_PARAMS & frozenset(params)
-    return frozenset()
+        return (
+            frozenset() if effort_is_none else GPT_CHAT_COMPLETIONS_PARAMS_REFUSED_WHILE_REASONING & frozenset(params)
+        )
+    model_id: Final = split_bedrock_region_path(model)[1]
+    if AmazonConverseConfig.supports_sampling_params(model_id) or (
+        effort_is_none and litellm.utils.supports_none_reasoning_effort(model=model_id, custom_llm_provider=None)
+    ):
+        return frozenset()
+    return SAMPLING_PARAMS & frozenset(params)
 
 
 def _without_params(params: Mapping[str, object], dropped: frozenset[str]) -> Mapping[str, object]:
@@ -471,11 +476,17 @@ class AmazonBedrockRuntimeChatCompletionsConfig(OpenAILikeChatConfig):
                 status_code=400,
             )
         if refused_while_reasoning and not (litellm.drop_params or drop_params):
+            effort_none_sends_them: Final = not chat_completions_params_refused_while_reasoning(
+                model, {**raw_params, "reasoning_effort": "none"}
+            )
             raise litellm.utils.UnsupportedParamsError(
                 message=(
                     f"{model} doesn't support {sorted(refused_while_reasoning)} while reasoning is active on "
                     "Bedrock's Chat Completions endpoint. Set reasoning_effort to 'none' to send them, or set "
                     "`litellm.drop_params = True` to drop them"
+                    if effort_none_sends_them
+                    else f"{model} doesn't support {sorted(refused_while_reasoning)} on Bedrock's Chat Completions "
+                    "endpoint. Set `litellm.drop_params = True` to drop them"
                 ),
                 status_code=400,
             )

@@ -553,7 +553,7 @@ class TestBedrockMantleSamplingParams:
             "top_p": 0.9,
             "reasoning": {"effort": effort},
         }
-        with pytest.raises(litellm.UnsupportedParamsError, match="supports_sampling_params: false"):
+        with pytest.raises(litellm.UnsupportedParamsError, match="doesn't support temperature"):
             BedrockMantleResponsesAPIConfig().map_openai_params(
                 response_api_optional_params=request, model=model, drop_params=False
             )
@@ -563,6 +563,28 @@ class TestBedrockMantleSamplingParams:
         )
 
         assert mapped == {"reasoning": {"effort": effort}}, mapped
+
+    @pytest.mark.parametrize(
+        "model",
+        ["openai.gpt-daybreak-blue-6-sol", "openai.gpt-daybreak-blue-99-example"],
+        ids=["listed-daybreak-row", "unlisted-daybreak-name"],
+    )
+    def test_daybreak_follows_the_gpt_5_sampling_rule(self, local_cost_map: None, model: str) -> None:
+        with pytest.raises(litellm.UnsupportedParamsError, match="doesn't support top_p"):
+            BedrockMantleResponsesAPIConfig().map_openai_params(
+                response_api_optional_params={"top_p": 1}, model=model, drop_params=False
+            )
+
+        dropped: Final = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"temperature": 0.0, "top_p": 0.9, "stream": True},
+            model=model,
+            drop_params=True,
+        )
+        kept: Final = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"temperature": 1}, model=model, drop_params=False
+        )
+
+        assert (dropped, kept) == ({"stream": True}, {"temperature": 1})
 
     @pytest.mark.parametrize(
         "row_key",

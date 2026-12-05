@@ -1279,7 +1279,20 @@ def test_sampling_flagged_row_refuses_or_drops_temperature_and_top_p_while_reaso
     assert mapped == {"max_completion_tokens": 64}
 
 
-def test_sampling_flagged_row_keeps_temperature_and_top_p_at_reasoning_effort_none(no_sampling_row: None) -> None:
+def test_sampling_flagged_row_keeps_temperature_and_top_p_at_an_effort_none_it_allows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        model_cost_table.published(),
+        _NO_SAMPLING_MODEL,
+        {
+            "litellm_provider": "bedrock_converse",
+            "mode": "chat",
+            "supports_sampling_params": False,
+            "supports_none_reasoning_effort": True,
+        },
+    )
+    monkeypatch.setattr(litellm, "bedrock_converse_models", {*litellm.bedrock_converse_models, _NO_SAMPLING_MODEL})
     mapped: Final = AmazonBedrockRuntimeChatCompletionsConfig().map_openai_params(
         non_default_params={"temperature": 0.2, "top_p": 0.9, "reasoning_effort": "none"},
         optional_params={},
@@ -1288,6 +1301,36 @@ def test_sampling_flagged_row_keeps_temperature_and_top_p_at_reasoning_effort_no
     )
 
     assert {key: mapped.get(key) for key in ("temperature", "top_p")} == {"temperature": 0.2, "top_p": 0.9}
+
+
+def test_sampling_flagged_row_refuses_temperature_at_an_effort_none_it_does_not_allow(no_sampling_row: None) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match="temperature") as refused:
+        AmazonBedrockRuntimeChatCompletionsConfig().map_openai_params(
+            non_default_params={"temperature": 0.2, "reasoning_effort": "none"},
+            optional_params={},
+            model=_NO_SAMPLING_MODEL,
+            drop_params=False,
+        )
+
+    assert "reasoning_effort to 'none'" not in str(refused.value)
+
+
+def test_daybreak_name_without_a_row_ties_sampling_to_reasoning_effort_none() -> None:
+    model: Final = "us.openai.gpt-daybreak-blue-99-example"
+    dropped: Final = AmazonBedrockRuntimeChatCompletionsConfig().map_openai_params(
+        non_default_params={"temperature": 0.2, "top_p": 0.9, "max_tokens": 64},
+        optional_params={},
+        model=model,
+        drop_params=True,
+    )
+    kept: Final = AmazonBedrockRuntimeChatCompletionsConfig().map_openai_params(
+        non_default_params={"temperature": 0.2, "reasoning_effort": "none"},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert (dropped, kept.get("temperature")) == ({"max_completion_tokens": 64}, 0.2)
 
 
 def test_split_reasoning_tag_splits_leading_tag():

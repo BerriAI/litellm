@@ -483,40 +483,6 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             return self._supports_reasoning_effort_none(model=self._model_map_lookup_name(model))
         return row.get("supports_none_reasoning_effort") is True
 
-    def _keeps_sampling_at_effort_none(self, params: Mapping[str, object], model: str) -> bool:
-        requested_effort: Final = self._requested_effort(params.get("reasoning"))
-        return self._allows_effort_none(model) and self._effort_resolves_to_none(
-            self._model_map_lookup_name(model), requested_effort if isinstance(requested_effort, str) else None
-        )
-
-    def _refused_sampling_params(self, params: Mapping[str, object], model: str, drop_params: bool) -> frozenset[str]:
-        if (
-            self._follows_gpt_5_sampling_rule(model)
-            or not self._declares_no_sampling(model)
-            or self._keeps_sampling_at_effort_none(params, model)
-        ):
-            return frozenset()
-        defaults: Final = frozenset(name for name in ("temperature", "top_p") if params.get(name) == 1)
-        sent: Final = tuple(name for name in ("temperature", "top_p") if params.get(name) not in (None, 1))
-        if not sent:
-            return self._dropped_defaults(defaults, model)
-        if not drop_params:
-            raise litellm.UnsupportedParamsError(
-                status_code=400,
-                message=(
-                    f"{model} doesn't support {', '.join(sent)}: its model map entry sets "
-                    f"`supports_sampling_params: false`. {DROP_UNSUPPORTED_PARAMS_HINT}"
-                ),
-            )
-        verbose_logger.debug("Responses API: dropping %s, which %s doesn't support.", list(sent), model)
-        return self._dropped_defaults(defaults, model) | frozenset(sent)
-
-    @staticmethod
-    def _dropped_defaults(defaults: frozenset[str], model: str) -> frozenset[str]:
-        if defaults:
-            verbose_logger.debug("Responses API: dropping %s at their default value 1 for %s.", sorted(defaults), model)
-        return defaults
-
     @staticmethod
     def _supports_reasoning_effort_none(model: str) -> bool:
         """Return True if the model supports reasoning.effort='none'."""
@@ -657,13 +623,10 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             and response_api_optional_params["temperature"] not in (None, 1)
             and litellm.openaiOSeriesConfig.is_model_o_series_model(model=model)
         )
-        refused_sampling: Final = self._refused_sampling_params(
-            response_api_optional_params, model, drop_params or litellm.drop_params
-        )
         params: Final = {
             key: value
             for key, value in response_api_optional_params.items()
-            if key not in refused_sampling and (key != "temperature" or not drops_o_series_temperature)
+            if key != "temperature" or not drops_o_series_temperature
         }
 
         if "max_output_tokens" in params:
@@ -689,7 +652,8 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
                 )
 
         lookup_name: Final = self._model_map_lookup_name(model)
-        if self._follows_gpt_5_sampling_rule(model):
+        follows_gpt_5_rule: Final = self._follows_gpt_5_sampling_rule(model)
+        if follows_gpt_5_rule:
             reasoning: Final = params.get("reasoning") or {}
             requested_effort: Final = reasoning.get("effort") if isinstance(reasoning, dict) else None
             if (
@@ -718,10 +682,21 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
                     params["reasoning"] = remaining
                 else:
                     params.pop("reasoning", None)
+        if follows_gpt_5_rule or self._declares_no_sampling(model):
             forwarded_reasoning: Final = params.get("reasoning")
             effort: Final = forwarded_reasoning.get("effort") if isinstance(forwarded_reasoning, dict) else None
-            supports_none: Final = self._supports_reasoning_effort_none(model=lookup_name)
+            supports_none: Final = (
+                self._supports_reasoning_effort_none(model=lookup_name)
+                if follows_gpt_5_rule
+                else self._allows_effort_none(model)
+            )
             effort_is_none: Final = supports_none and self._effort_resolves_to_none(lookup_name, effort)
+            effort_none_hint: Final = (
+                " unless reasoning.effort resolves to 'none', either set explicitly on the request or declared as "
+                "the model's default_reasoning_effort"
+                if supports_none
+                else ""
+            )
 
             temperature: Final = params.get("temperature")
             if temperature is not None and temperature != 1:
@@ -732,11 +707,8 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
                 else:
                     raise litellm.UnsupportedParamsError(
                         message=(
-                            f"{model} doesn't support temperature={temperature} while reasoning is "
-                            "active. Only temperature=1 is supported unless reasoning.effort resolves "
-                            "to 'none', either set explicitly on the request or declared as the "
-                            "model's default_reasoning_effort. "
-                            "To drop unsupported params set `litellm.drop_params = True`"
+                            f"{model} doesn't support temperature={temperature} while reasoning is active. "
+                            f"Only temperature=1 is supported{effort_none_hint}. {DROP_UNSUPPORTED_PARAMS_HINT}"
                         ),
                         status_code=400,
                     )
@@ -747,10 +719,8 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
                 else:
                     raise litellm.UnsupportedParamsError(
                         message=(
-                            f"{model} only supports top_p when reasoning.effort resolves to 'none', "
-                            "either set explicitly on the request or declared as the model's "
-                            "default_reasoning_effort. "
-                            "To drop unsupported params set `litellm.drop_params = True`"
+                            f"{model} doesn't support top_p while reasoning is active{effort_none_hint}. "
+                            f"{DROP_UNSUPPORTED_PARAMS_HINT}"
                         ),
                         status_code=400,
                     )

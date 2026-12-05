@@ -5568,22 +5568,28 @@ def test_a_row_without_sampling_support_refuses_each_sampling_param_without_drop
 ) -> None:
     model: Final = _openai_responses_row(monkeypatch, _NO_SAMPLING)
 
-    with pytest.raises(litellm.UnsupportedParamsError, match=f"support {sent}: .*supports_sampling_params: false"):
+    with pytest.raises(litellm.UnsupportedParamsError, match=f"doesn't support {sent}") as refused:
         OpenAIResponsesAPIConfig().map_openai_params(
             response_api_optional_params=request_params, model=model, drop_params=False
         )
 
+    assert "'none'" not in str(refused.value)
 
-def test_a_row_without_sampling_support_drops_default_sampling_values_without_drop_params(
+
+def test_a_row_without_sampling_support_keeps_temperature_1_and_refuses_top_p_1_without_drop_params(
     local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     model: Final = _openai_responses_row(monkeypatch, _NO_SAMPLING)
+    with pytest.raises(litellm.UnsupportedParamsError, match="doesn't support top_p"):
+        OpenAIResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"top_p": 1}, model=model, drop_params=False
+        )
 
     mapped: Final = OpenAIResponsesAPIConfig().map_openai_params(
-        response_api_optional_params={"temperature": 1, "top_p": 1, "stream": True}, model=model, drop_params=False
+        response_api_optional_params={"temperature": 1, "stream": True}, model=model, drop_params=False
     )
 
-    assert mapped == {"stream": True}, mapped
+    assert mapped == {"temperature": 1, "stream": True}, mapped
 
 
 def test_global_drop_params_drops_sampling_for_a_row_without_sampling_support(
