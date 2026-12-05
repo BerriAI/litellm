@@ -1,5 +1,6 @@
 import asyncio
 import gc
+import inspect
 import json
 import queue
 import sys
@@ -34,6 +35,7 @@ from litellm.responses.mcp.chat_completions_handler import (
 from litellm.responses.mcp.litellm_proxy_mcp_handler import (
     LiteLLM_Proxy_MCP_Handler,
 )
+from litellm.responses.mcp.parked_stream_dispatch import PARKED_DISPATCH
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.utils import Choices, ModelResponse, ModelResponseStream, StandardLoggingPayload, Usage
@@ -2148,8 +2150,14 @@ class _ReleasesEachAnswerOnceItFinishes(CustomLogger):
 
 
 class _CrashesOnPing(CustomLogger):
+    def __init__(self, logging_obj: Logging) -> None:
+        super().__init__()
+        self._logging_obj: Final = logging_obj
+        self.parked_when_it_crashed: tuple[object, ...] = ()
+
     async def async_post_call_streaming_hook(self, user_api_key_dict: object, response: str) -> None:
         if "PING" in response:
+            self.parked_when_it_crashed = getattr(self._logging_obj, PARKED_DISPATCH, None) or ()
             raise ValueError("chunk hook crashed on PING")
 
 
@@ -2186,9 +2194,10 @@ async def test_stream_auto_execute_bridged_to_responses_whose_chunk_hook_crashes
         model_list=[{"model_name": "bridged", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "sk-bridged"}}]
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
-    monkeypatch.setattr(litellm, "callbacks", [_ReleasesEachAnswerOnceItFinishes(), _CrashesOnPing()])
     recorder: Final = _ChatRoundRecorder()
     logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-bridged-chunk-hook-crash", stream=True)
+    crash: Final = _CrashesOnPing(logging_obj)
+    monkeypatch.setattr(litellm, "callbacks", [_ReleasesEachAnswerOnceItFinishes(), crash])
 
     with _echo_tool_served():
         stream: Final = await router.acompletion(
@@ -2216,6 +2225,12 @@ async def test_stream_auto_execute_bridged_to_responses_whose_chunk_hook_crashes
     failed: Final = recorder.failed[0]
     assert (failed["prompt_tokens"], failed["completion_tokens"]) == (71 + 149, 19 + 5)
     assert failed["response_cost"] == pytest.approx(_priced_on_gpt_5_6(71, 19) + _priced_on_gpt_5_6(149, 5))
+    follow_up_success_logs: Final = tuple(
+        log
+        for parked in crash.parked_when_it_crashed
+        if inspect.iscoroutine(log := getattr(parked, "dispatch", parked))
+    )
+    assert [inspect.getcoroutinestate(log) for log in follow_up_success_logs] == [inspect.CORO_CLOSED]
 
 
 @pytest.mark.asyncio
