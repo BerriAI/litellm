@@ -597,6 +597,29 @@ def _proxy_server_attrs_for_custom_auth(*, user_custom_auth):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ("/v1/models", "/key/info", "/v1/traces"))
+async def test_authenticating_a_custom_owner_does_not_read_lens_privacy(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    owner: Final = UserAPIKeyAuth(user_id="custom-owner", user_role=LitellmUserRoles.INTERNAL_USER)
+    database: Final = prisma_with_empty_config()
+    query: Final = AsyncMock(side_effect=AssertionError("Unexpected writer read during authentication"))
+    database.writer_db.query_raw = query
+    server: Final = litellm.proxy.proxy_server
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "user_custom_auth", AsyncMock(return_value=owner))
+    monkeypatch.setattr(server, "prisma_client", database)
+    monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example.test")
+    request: Final = Request(
+        {"type": "http", "method": "GET", "path": path, "headers": []},
+        receive=AsyncMock(return_value={"type": "http.request", "body": b"", "more_body": False}),
+    )
+    admitted: Final = await user_api_key_auth(request, api_key=" ".join(("Bearer", "example")))
+    assert admitted.user_id == owner.user_id
+    query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_user_custom_auth_skips_post_custom_auth_checks_by_default():
     """
     Regression test: after v1.82.6, _run_post_custom_auth_checks was unconditionally
