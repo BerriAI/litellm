@@ -494,10 +494,11 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             effort: Final = forwarded_reasoning.get("effort") if isinstance(forwarded_reasoning, dict) else None
             supports_none: Final = self._allows_effort_none(model, follows_gpt_5_rule)
             effort_is_none: Final = supports_none and self._effort_resolves_to_none(lookup_name, effort)
+            names_effort_none: Final = follows_gpt_5_rule or supports_none
             effort_none_hint: Final = (
                 " unless reasoning.effort resolves to 'none', either set explicitly on the request or declared as "
                 "the model's default_reasoning_effort"
-                if supports_none
+                if names_effort_none
                 else ""
             )
 
@@ -523,7 +524,11 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
                 else:
                     raise litellm.UnsupportedParamsError(
                         message=(
-                            f"{model} doesn't support top_p while reasoning is active{effort_none_hint}. "
+                            f"{model} only supports top_p when reasoning.effort resolves to 'none', either set "
+                            "explicitly on the request or declared as the model's default_reasoning_effort. "
+                            "To drop unsupported params set `litellm.drop_params = True`"
+                            if names_effort_none
+                            else f"{model} doesn't support top_p while reasoning is active. "
                             "To drop unsupported params set `litellm.drop_params = True`"
                         ),
                         status_code=400,
