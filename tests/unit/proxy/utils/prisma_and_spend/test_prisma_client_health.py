@@ -256,6 +256,21 @@ async def test_get_health_check_history_filters_by_model_and_status(
 
 
 @pytest.mark.asyncio
+async def test_get_health_check_history_filters_by_model_id(
+    prisma_client: PrismaClient,
+) -> None:
+    prisma_client.db.litellm_healthchecktable.find_many = AsyncMock(return_value=[])
+    await prisma_client.get_health_check_history(
+        model_name="gpt-4o", model_id="deployment-abc", limit=5
+    )
+    kwargs = prisma_client.db.litellm_healthchecktable.find_many.await_args.kwargs
+    assert kwargs["where"] == {
+        "model_name": "gpt-4o",
+        "model_id": "deployment-abc",
+    }
+
+
+@pytest.mark.asyncio
 async def test_get_health_check_history_db_error_returns_empty_list(
     prisma_client: PrismaClient,
 ) -> None:

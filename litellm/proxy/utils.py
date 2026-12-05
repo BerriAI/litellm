@@ -9052,6 +9052,7 @@ class PrismaClient:
     async def get_health_check_history(
         self,
         model_name: str | None = None,
+        model_id: str | None = None,
         limit: int = 100,
         offset: int = 0,
         status_filter: str | None = None,
@@ -9063,6 +9064,8 @@ class PrismaClient:
             where_clause: Final[dict[str, str]] = {}
             if model_name:
                 where_clause["model_name"] = model_name
+            if model_id:
+                where_clause["model_id"] = model_id
             if status_filter:
                 where_clause["status"] = status_filter
 
