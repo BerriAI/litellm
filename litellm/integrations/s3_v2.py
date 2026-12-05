@@ -42,7 +42,7 @@ from litellm.types.integrations.s3_v2 import S3LoggerSettings, S3PartitionGranul
 from litellm.types.utils import StandardAuditLogPayload, StandardBatchLineItemsPayload, StandardLoggingPayload
 
 if TYPE_CHECKING:
-    from litellm.rust_bridge._native import NativeS3Log
+    from litellm.rust_bridge._rust import S3Log
 
 CALLBACK_NAME: Final = "s3_v2"
 STRIP_CALLBACK_NAME: Final = "s3_v2_strip_base64_files"
@@ -291,7 +291,7 @@ class S3StripBase64Files(CustomLoggerV2):
         return Patch().merge(Field.standard_logging_payload, {"messages": _STRIPPER.stripped(messages)})
 
 
-async def _periodic_flush(sink: "NativeS3Log", interval: float) -> None:
+async def _periodic_flush(sink: "S3Log", interval: float) -> None:
     while True:
         await asyncio.sleep(interval)
         try:
@@ -366,11 +366,11 @@ class S3Logger(RustLogger):
         s3_callback_params_override: Mapping[str, object] | None = None,
         **settings: Unpack[S3LoggerSettings],  # kwargs-ok: the S3Logger constructor keywords
     ) -> None:
-        from litellm.rust_bridge._native import NativeS3Log
+        from litellm.rust_bridge._rust import S3Log
 
         host: Final = _Host()
         params: Final = _constructed_params(s3_callback_params_override, settings)
-        sink: Final = NativeS3Log(
+        sink: Final = S3Log(
             params,
             _constants(settings.get("s3_batch_size", DEFAULT_S3_BATCH_SIZE)),
             host,

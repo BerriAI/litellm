@@ -12,11 +12,12 @@ import pytest
 from pydantic import ValidationError
 
 import litellm
-from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.litellm_logging import Logging, resolve_vertex_location_for_cost
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
 )
+from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
 from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamingHandler
 from litellm.proxy.pass_through_endpoints.success_handler import PassThroughEndpointLogging
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
@@ -628,3 +629,68 @@ def test_gemini_batch_embed_contents_passthrough_bills_image_tokens_from_usage_m
     assert result["kwargs"]["response_cost"] == pytest.approx(
         258 * litellm.model_cost["gemini/gemini-embedding-2"]["input_cost_per_image_token"]
     )
+
+
+def _interactions_sse(event_type: str, data: dict[str, object]) -> bytes:
+    return f"event: {event_type}\ndata: {json.dumps({**data, 'event_type': event_type})}\n\n".encode()
+
+
+@pytest.mark.parametrize(
+    ("url_route", "provider"),
+    [
+        (_INTERACTIONS_ROUTE, "vertex_ai"),
+        ("https://generativelanguage.googleapis.com/v1beta/interactions", "gemini"),
+    ],
+)
+def test_streamed_interaction_is_billed_from_the_usage_on_its_completed_event(url_route: str, provider: str):
+    model: Final = "gemini-omni-flash-preview"
+    logging_obj: Final = Logging(
+        model="unknown",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-1",
+        function_id="fn-1",
+    )
+    logging_obj.optional_params = {}
+    logging_obj.model_call_details["custom_llm_provider"] = provider
+    usage: Final = {
+        "total_tokens": 41,
+        "total_input_tokens": 12,
+        "input_tokens_by_modality": [{"modality": "text", "tokens": 12}],
+        "total_output_tokens": 9,
+        "output_tokens_by_modality": [{"modality": "text", "tokens": 9}],
+        "total_thought_tokens": 20,
+    }
+
+    response, kwargs = PassThroughStreamingHandler._build_passthrough_logging_result(
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route=url_route,
+        request_body={"model": model, "input": "hi", "stream": True},
+        endpoint_type=HttpPassThroughEndpointHelpers.get_endpoint_type(url_route, provider),
+        start_time=datetime(2026, 1, 1),
+        raw_bytes=[
+            _interactions_sse("interaction.created", {"interaction": {"id": "abc", "status": "in_progress"}}),
+            _interactions_sse("step.delta", {"index": 0, "delta": {"type": "text", "text": "hello"}}),
+            _interactions_sse(
+                "interaction.completed",
+                {"interaction": {"id": "abc", "status": "completed", "model": model, "usage": usage}},
+            ),
+            b"event: done\ndata: [DONE]\n\n",
+        ],
+        end_time=datetime(2026, 1, 1),
+        model=model,
+    )
+
+    rates: Final = litellm.get_model_info(model=model, custom_llm_provider=provider)
+    assert isinstance(response, ModelResponse), response
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens, response.usage.total_tokens) == (12, 29, 41)
+    assert kwargs["custom_llm_provider"] == provider
+    assert kwargs["response_cost"] == pytest.approx(
+        12 * rates["input_cost_per_token"] + 29 * rates["output_cost_per_token"]
+    )
+    assert kwargs["response_cost"] > 0
+    if provider == "vertex_ai":
+        assert resolve_vertex_location_for_cost(provider, {}, logging_obj.optional_params, model) == "global"

@@ -7,6 +7,7 @@ import pytest
 
 from litellm.proxy.guardrails.anthropic_sse import (
     anthropic_sse_chunks_from_response,
+    anthropic_sse_chunks_with_calls_replaced,
     assemble_anthropic_sse_stream,
     is_raw_sse_stream,
 )
@@ -448,3 +449,16 @@ _PARSED_CHUNK: Final = ModelResponseStream(choices=[StreamingChoices(index=0, de
 )
 def test_a_stream_is_raw_sse_only_when_every_chunk_is_a_frame(chunks: list[object], is_raw: bool):
     assert is_raw_sse_stream(chunks) is is_raw
+
+
+@pytest.mark.parametrize(
+    "replacement_texts",
+    [{"toolu_missing": "denied"}, {"toolu_bash": "denied", "toolu_missing": "denied"}],
+    ids=["only-a-missing-call", "a-present-and-a-missing-call"],
+)
+def test_replacing_a_call_the_stream_does_not_carry_is_declined(replacement_texts: dict[str, str]):
+    upstream: Final = _upstream_stream(
+        {"stop_reason": "tool_use", "stop_sequence": None}, tool_uses=(("toolu_bash", "Bash"),)
+    )
+
+    assert anthropic_sse_chunks_with_calls_replaced(upstream, replacement_texts) is None

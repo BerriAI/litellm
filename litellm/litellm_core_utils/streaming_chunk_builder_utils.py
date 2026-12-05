@@ -14,6 +14,7 @@ from typing_extensions import TypedDict as ExtraItemsTypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import VLLM_CHOICE_FIELDS, VLLM_STREAM_PROMPT_FIELDS
+from litellm.cost.shared.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
 from litellm.litellm_core_utils.core_helpers import (
     PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
     UPSTREAM_USAGE_COST,
@@ -29,7 +30,6 @@ from litellm.litellm_core_utils.hidden_params import (
     set_hidden_param,
     set_hidden_params,
 )
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import partition_annotations
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,  # pyright: ignore[reportUnknownVariableType]  # response param accepts an untyped dict
@@ -1111,6 +1111,14 @@ class ChunkProcessor:
             cost=cost,
             inference_geo=self._last_provider_pricing_field(usage_chunks, "inference_geo"),
             speed=self._last_provider_pricing_field(usage_chunks, "speed"),
+            iterations=next(
+                (
+                    attempts
+                    for usage_chunk in reversed(usage_chunks)
+                    if (attempts := _iterations_of(usage_chunk)) is not None
+                ),
+                None,
+            ),
         )
 
     @staticmethod
@@ -1312,6 +1320,7 @@ class ChunkProcessor:
             for field, value in (
                 ("inference_geo", calculated_usage_per_chunk["inference_geo"]),
                 ("speed", calculated_usage_per_chunk["speed"]),
+                ("iterations", calculated_usage_per_chunk["iterations"]),
             )
             if value is not None
         }
@@ -1336,6 +1345,16 @@ def concatenate_base64_list(base64_strings: Sequence[str]) -> str:
 
     # Encode the concatenated bytes back to base64
     return base64.b64encode(combined_bytes).decode("utf-8")
+
+
+_ITERATIONS: Final[TypeAdapter[tuple[object, ...] | None]] = TypeAdapter(tuple[object, ...] | None)
+
+
+def _iterations_of(usage_chunk: object) -> tuple[object, ...] | None:
+    try:
+        return _ITERATIONS.validate_python(getattr(usage_chunk, "iterations", None))
+    except ValidationError:
+        return None
 
 
 _CHOICE_DICTS: Final = TypeAdapter(list[dict[str, object]])

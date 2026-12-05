@@ -1,5 +1,5 @@
 # The auth cache's TTL and size are read as Python reads them, so a config that sets them, as the
-# customer's config does, is served natively for the master key and for a virtual key.
+# customer's config does, is served in Rust for the master key and for a virtual key.
 config:
   model_list:
     - model_name: claude
@@ -12,7 +12,7 @@ config:
     user_api_key_cache_max_size: 500
 
 keys:
-  sk-claude: [claude]
+  sk-claude: {models: [claude]}
 
 requests:
   - name: the master key

@@ -4327,6 +4327,55 @@ class TestUsageTransformation:
         assert getattr(response_usage.input_tokens_details, "cache_write_tokens", None) == 800
         assert response_usage.input_tokens_details.model_dump()["cache_write_tokens"] == 800
 
+    @pytest.mark.parametrize("as_dict", [True, False])
+    def test_transform_usage_keeps_fast_speed_pricing_through_the_responses_roundtrip(
+        self, monkeypatch: pytest.MonkeyPatch, as_dict: bool
+    ):
+        """Regression for #53540: the Responses bridge dropped usage.speed, so fast mode priced at the standard rate."""
+        from litellm.responses.utils import ResponseAPILoggingUtils
+
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "fast-speed-roundtrip-model",
+            {
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "litellm_provider": "anthropic",
+                "mode": "chat",
+                "provider_specific_entry": {"fast": 3.0},
+            },
+        )
+        response_usage: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(
+            chat_completion_response=Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500, speed="fast")
+        )
+
+        back: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
+            response_usage.model_dump() if as_dict else response_usage
+        )
+        prompt_cost, completion_cost = litellm.cost_per_token(
+            model="fast-speed-roundtrip-model", custom_llm_provider="anthropic", usage_object=back
+        )
+
+        assert response_usage.model_dump()["speed"] == "fast"
+        assert prompt_cost == pytest.approx(3.0 * 1000 * 1e-6)
+        assert completion_cost == pytest.approx(3.0 * 500 * 2e-6)
+
+    @pytest.mark.parametrize("speed", ["standard", 2.0])
+    def test_transform_usage_passes_other_speed_values_through_unchanged(self, speed: str | float):
+        response_usage: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(
+            chat_completion_response=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, speed=speed)
+        )
+
+        assert response_usage.model_dump()["speed"] == speed
+
+    @pytest.mark.parametrize("speed_field", [{}, {"speed": None}], ids=["absent", "none"])
+    def test_transform_usage_without_speed_adds_no_speed_key(self, speed_field: dict[str, None]):
+        response_usage: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(
+            chat_completion_response=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, **speed_field)
+        )
+
+        assert "speed" not in response_usage.model_dump()
+
     def test_transform_usage_preserves_input_modality_tokens(self):
         """Regression: the bridge dropped image and video input tokens.
 
@@ -9254,3 +9303,192 @@ def test_tool_call_status_passes_the_stored_value_through(function: object, expe
 def test_tool_call_status_rejects_a_receiver_without_get() -> None:
     with pytest.raises(AttributeError):
         _tool_call_status(object())
+
+
+_HEARTBEAT: Final = "<heartbeat>Check my open PRs and report anything new.</heartbeat>"
+_WATCH_TURN: Final = (
+    {"type": "message", "role": "user", "content": "watch my PRs"},
+    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]},
+)
+
+
+def _heartbeat_output(call_id: object) -> dict[str, object]:
+    return {"type": "function_call_output", "call_id": call_id, "output": _HEARTBEAT}
+
+
+def _roles_and_texts(messages: Sequence[object]) -> list[tuple[object, str]]:
+    def text(content: object) -> str:
+        if isinstance(content, str):
+            return content
+        return "".join(str(message_field(part, "text") or "") for part in content or ())
+
+    return [
+        (message_field(message, "role"), text(message_field(message, "content")))
+        for message in messages
+        if message_field(message, "role") != "system"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    (
+        ("azure_ai/claude-opus-5-5", "azure_ai"),
+        ("bedrock/us.anthropic.claude-sonnet-5-5", "bedrock"),
+        ("anthropic/claude-opus-5-5", "anthropic"),
+    ),
+)
+@pytest.mark.parametrize(
+    ("input_items", "expected"),
+    (
+        pytest.param(
+            [*_WATCH_TURN, _heartbeat_output(None)],
+            [("user", "watch my PRs"), ("assistant", "Done."), ("user", _HEARTBEAT)],
+            id="null_call_id_after_an_assistant_reply",
+        ),
+        pytest.param(
+            [*_WATCH_TURN, _heartbeat_output("")],
+            [("user", "watch my PRs"), ("assistant", "Done."), ("user", _HEARTBEAT)],
+            id="empty_call_id_after_an_assistant_reply",
+        ),
+        pytest.param(
+            [*_WATCH_TURN, _heartbeat_output("call_from_an_earlier_session")],
+            [("user", "watch my PRs"), ("assistant", "Done."), ("user", _HEARTBEAT)],
+            id="call_id_no_call_in_the_request_made",
+        ),
+        pytest.param([_heartbeat_output(None)], [("user", _HEARTBEAT)], id="only_the_tool_output"),
+        pytest.param(
+            [
+                {"type": "message", "role": "user", "content": "list the files"},
+                {"type": "function_call", "call_id": "call_ls", "name": "shell", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_ls", "output": "notes.txt"},
+                _heartbeat_output(None),
+            ],
+            [("user", "list the files"), ("assistant", ""), ("tool", "notes.txt"), ("user", _HEARTBEAT)],
+            id="null_call_id_after_an_answered_call",
+        ),
+    ),
+)
+def test_a_tool_output_that_answers_no_call_reaches_the_model_as_a_user_turn(
+    model: str, custom_llm_provider: str, input_items: list[dict[str, object]], expected: list[tuple[str, str]]
+) -> None:
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=cast(ResponseInputParam, input_items),
+        responses_api_request={"tools": [{"type": "function", "name": "shell", "parameters": {"type": "object"}}]},
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    assert _roles_and_texts(chat_request["messages"]) == expected
+
+
+def test_a_tool_output_with_no_call_id_on_a_stored_follow_up_reaches_the_model_as_a_user_turn() -> None:
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[{"role": "user", "content": "watch my PRs"}, {"role": "assistant", "content": "Done."}],
+            litellm_session_id=None,
+        )
+
+    input_items: Final = cast(ResponseInputParam, [_heartbeat_output(None)])
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="bedrock/us.anthropic.claude-sonnet-5-5",
+        input=input_items,
+        responses_api_request={"previous_response_id": "resp_stored"},
+        custom_llm_provider="bedrock",
+    )
+
+    request: Final = asyncio.run(
+        LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="resp_stored",
+            litellm_completion_request=chat_request,
+            instructions=None,
+            session_lookup=session_lookup,
+            request_input=input_items,
+        )
+    )
+
+    assert _roles_and_texts(request["messages"]) == [
+        ("user", "watch my PRs"),
+        ("assistant", "Done."),
+        ("user", _HEARTBEAT),
+    ]
+
+
+def test_an_unpaired_tool_output_with_a_tool_reference_passes_the_user_message_check_with_the_tool_name_kept() -> None:
+    from litellm.utils import validate_chat_completion_user_messages
+
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5",
+        input=cast(
+            ResponseInputParam,
+            [
+                *_WATCH_TURN,
+                {
+                    "type": "function_call_output",
+                    "call_id": None,
+                    "output": [
+                        {"type": "input_text", "text": "Loaded tools:"},
+                        {"type": "tool_reference", "tool_name": "get_weather"},
+                    ],
+                },
+            ],
+        ),
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    validate_chat_completion_user_messages(chat_request["messages"])
+    assert _roles_and_texts(chat_request["messages"])[-1] == ("user", "Loaded tools:[tool reference: get_weather]")
+
+
+def _shell_call(call_id: str) -> dict[str, object]:
+    return {"type": "function_call", "call_id": call_id, "name": "shell", "arguments": '{"command":"ls"}'}
+
+
+def _shell_output(call_id: str) -> dict[str, object]:
+    return {"type": "function_call_output", "call_id": call_id, "output": f"output of {call_id}"}
+
+
+def _reasoning(item_id: str) -> dict[str, object]:
+    return {"type": "reasoning", "id": item_id, "summary": [{"type": "summary_text", "text": "thinking"}]}
+
+
+_LIST_FILES: Final = {"type": "message", "role": "user", "content": "list the files"}
+
+
+@pytest.mark.parametrize(
+    ("input_items", "expected"),
+    (
+        pytest.param(
+            [_LIST_FILES, _reasoning("rs_1"), _shell_call("a"), _reasoning("rs_2"), _shell_call("b")]
+            + [_shell_output("a"), _shell_output("b")],
+            [("tool", "a"), ("tool", "b")],
+            id="reasoning_between_two_calls",
+        ),
+        pytest.param(
+            [_LIST_FILES, _shell_call("a"), _reasoning("rs_1"), _shell_output("a")],
+            [("tool", "a")],
+            id="reasoning_between_a_call_and_its_output",
+        ),
+        pytest.param(
+            [_LIST_FILES, _shell_call("a"), _shell_output("a"), *_WATCH_TURN[1:], _shell_output("a")],
+            [("tool", "a"), ("user", None)],
+            id="a_second_output_for_a_call_answered_before_a_plain_reply",
+        ),
+    ),
+)
+def test_a_tool_output_keeps_its_call_when_reasoning_sits_between_them(
+    input_items: list[dict[str, object]], expected: list[tuple[str, str | None]]
+) -> None:
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5",
+        input=cast(ResponseInputParam, input_items),
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    outputs: Final = [
+        (message_field(message, "role"), message_field(message, "tool_call_id"))
+        for message in chat_request["messages"]
+        if message_field(message, "role") in ("tool", "user") and message_field(message, "content") != "list the files"
+    ]
+    assert outputs == expected

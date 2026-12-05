@@ -93,9 +93,10 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import get_spend_logs_id
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.rate_limits import RateLimitScope
+from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
 from litellm.types import utils as types_utils
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.utils import CallTypes
+from litellm.types.utils import CallTypes, StandardLoggingPayload
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
@@ -6582,8 +6583,11 @@ async def test_pass_through_request_propagates_active_trace_context(span_source:
     assert propagated.get_span_context().span_id == span.get_span_context().span_id
 
 
-async def _relay_with_trace_headers(inbound_headers: dict[str, str], forward_headers: bool):
+async def _relay_with_trace_headers(
+    inbound_headers: dict[str, str] | Headers, forward_headers: bool, *, preserve_trace_context: bool = False
+):
     from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
     captured: dict[str, httpx.Headers] = {}
 
@@ -6596,16 +6600,17 @@ async def _relay_with_trace_headers(inbound_headers: dict[str, str], forward_hea
     try:
         with ExitStack() as stack:
             _enter_relay_logging_mocks(stack, {})
-            span = tracer.start_span("litellm_request")
+            span = tracer.start_span("litellm_request", context=TraceContextTextMapPropagator().extract(inbound_headers))
             stack.callback(span.end)
             request = _relay_client_request(method="POST")
-            request.headers = Headers(inbound_headers)
+            request.headers = inbound_headers if isinstance(inbound_headers, Headers) else Headers(inbound_headers)
             response = await pass_through_request(
                 request=request,
                 target="http://internal-api.test/v1/generate",
                 custom_headers={},
                 user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", parent_otel_span=span),
                 forward_headers=forward_headers,
+                preserve_trace_context=preserve_trace_context,
             )
     finally:
         cleanup()
@@ -6627,6 +6632,44 @@ async def test_pass_through_request_keeps_x_pass_trace_headers_when_otel_span_is
     assert upstream_headers["traceparent"] == caller_traceparent
     assert upstream_headers["tracestate"] == "vendor=caller"
     assert format(span.get_span_context().trace_id, "032x") not in upstream_headers["traceparent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forward_headers", [False, True])
+async def test_pass_through_request_preserves_caller_trace_context_when_enabled(forward_headers: bool):
+    caller_traceparent = "00-11111111111111111111111111111111-2222222222222222-01"
+    upstream_headers, _ = await _relay_with_trace_headers(
+        {"traceparent": caller_traceparent, "tracestate": "vendor=caller", "baggage": "key=value"},
+        forward_headers=forward_headers,
+        preserve_trace_context=True,
+    )
+
+    assert upstream_headers["traceparent"] == caller_traceparent
+    assert upstream_headers["tracestate"] == "vendor=caller"
+    assert upstream_headers.get("baggage") == ("key=value" if forward_headers else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forward_headers", [False, True])
+async def test_pass_through_request_preserves_multiple_tracestate_values(forward_headers: bool):
+    upstream_headers, _ = await _relay_with_trace_headers(
+        Headers(raw=[(b"tracestate", b"first=value"), (b"tracestate", b"second=value")]),
+        forward_headers=forward_headers,
+        preserve_trace_context=True,
+    )
+
+    assert upstream_headers["tracestate"] == "first=value,second=value"
+
+
+@pytest.mark.asyncio
+async def test_pass_through_request_does_not_inject_proxy_trace_context_when_preserving():
+    upstream_headers, _ = await _relay_with_trace_headers(
+        {"x-pass-anthropic-beta": "beta-1"}, forward_headers=False, preserve_trace_context=True
+    )
+
+    assert "traceparent" not in upstream_headers
+    assert "tracestate" not in upstream_headers
+    assert upstream_headers["anthropic-beta"] == "beta-1"
 
 
 @pytest.mark.asyncio
@@ -10444,6 +10487,156 @@ async def test_websocket_passthrough_vertex_live_setup_ack_names_the_model_but_i
     assert success_call["logging_obj"].model_call_details["custom_llm_provider"] == "vertex_ai_language_models"
 
 
+def _vertex_live_audio_frame(mime_type: str, byte_count: int) -> str:
+    return json.dumps(
+        {"realtimeInput": {"audio": {"mimeType": mime_type, "data": base64.b64encode(bytes(byte_count)).decode()}}}
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _LegacyCallbackRead:
+    response_type: type
+    response: object
+    kwargs: Mapping[str, object]
+    start_time: datetime
+    end_time: datetime
+
+
+class _LegacyResponseCallback(CustomLogger):
+    """A custom callback written against the generic pass-through body, which reads ``response_obj["response"]``"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final = asyncio.Event()
+        self.reads: tuple[_LegacyCallbackRead, ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        try:
+            read: Final = _LegacyCallbackRead(
+                response_type=type(response_obj),
+                response=cast(Mapping[str, object], response_obj)["response"],
+                kwargs=dict(kwargs),
+                start_time=start_time,
+                end_time=end_time,
+            )
+            self.reads = (*self.reads, read)
+        finally:
+            self.logged.set()
+
+
+async def _vertex_live_transcription_session(
+    monkeypatch: pytest.MonkeyPatch, binary_audio_mime_type: str
+) -> _LegacyCallbackRead:
+    model: Final = f"transcribe-live-test-{uuid.uuid4().hex}"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"vertex_ai/{model}",
+        {
+            "litellm_provider": "vertex_ai",
+            "mode": "audio_transcription",
+            "input_cost_per_second": 0.25,
+            "output_cost_per_token": 1e-05,
+        },
+    )
+    callback: Final = _LegacyResponseCallback()
+    monkeypatch.setattr(litellm, "_async_success_callback", [callback])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    client_frames: Final = (
+        json.dumps({"setup": {"model": f"projects/p/locations/us-central1/publishers/google/models/{model}"}}),
+        _vertex_live_audio_frame("audio/pcm;rate=16000", 32000),
+        _vertex_live_audio_frame(binary_audio_mime_type, 6000).encode(),
+    )
+    websocket: Final = _client_websocket(
+        AsyncMock(
+            side_effect=[
+                {"type": "websocket.receive", "text": client_frames[0]},
+                {"type": "websocket.receive", "text": client_frames[1]},
+                {"type": "websocket.receive", "bytes": client_frames[2]},
+                {"type": "websocket.disconnect"},
+            ]
+        )
+    )
+    upstream_ws: Final = RecordingUpstreamWebSocket()
+    queued: Final[list[Coroutine[object, object, None]]] = []  # mutable-ok: collects the enqueued logging work
+
+    with (
+        _patched_websocket_passthrough_environment(upstream_ws),
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as logging_worker,
+    ):
+        logging_worker.ensure_initialized_and_enqueue = MagicMock(
+            side_effect=lambda async_coroutine: queued.append(async_coroutine)
+        )
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target="wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent",
+            custom_headers={"Authorization": "Bearer token"},
+            user_api_key_dict=UserAPIKeyAuth(),
+            forward_headers=False,
+            endpoint="/vertex_ai/live",
+            accept_websocket=False,
+        )
+        assert len(queued) == 1
+        await queued[0]
+        await asyncio.wait_for(callback.logged.wait(), 30)
+
+    assert [call.args[0] for call in upstream_ws.send.await_args_list] == list(client_frames)
+    assert len(callback.reads) == 1
+    return callback.reads[0]
+
+
+def _spend_log_row(read: _LegacyCallbackRead) -> Mapping[str, object]:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    row: Final = get_logging_payload(
+        kwargs=dict(read.kwargs),
+        response_obj={"response": read.response},
+        start_time=read.start_time,
+        end_time=read.end_time,
+    )
+    return {**row, "metadata": json.loads(row["metadata"])}
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_vertex_live_transcription_without_usage_bills_forwarded_pcm(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    read: Final = await _vertex_live_transcription_session(monkeypatch, "audio/pcm;rate=24000")
+
+    assert read.response_type is dict
+    assert read.response == "WebSocket connection successful"
+    logged: Final = cast(StandardLoggingPayload, read.kwargs["standard_logging_object"])
+    assert logged["response_cost"] == 1.125 * 0.25
+    assert logged["prompt_tokens"] == 0
+    assert logged["completion_tokens"] == 0
+    row: Final = _spend_log_row(read)
+    assert row["spend"] == 1.125 * 0.25
+    assert row["prompt_tokens"] == 0
+    assert row["completion_tokens"] == 0
+    assert row["metadata"]["spend_logs_metadata"] == {
+        "vertex_ai_live_transcription_usage_status": "forwarded_audio_duration",
+        "vertex_ai_live_transcription_forwarded_audio_seconds": 1.125,
+    }
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_vertex_live_transcription_with_unmeasurable_audio_is_marked_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    read: Final = await _vertex_live_transcription_session(monkeypatch, "audio/pcm")
+
+    assert read.response_type is dict
+    assert read.response == "WebSocket connection successful"
+    assert not cast(StandardLoggingPayload, read.kwargs["standard_logging_object"])["response_cost"]
+    row: Final = _spend_log_row(read)
+    assert not row["spend"]
+    assert row["metadata"]["spend_logs_metadata"] == {
+        "vertex_ai_live_transcription_usage_status": "unavailable",
+        "vertex_ai_live_transcription_usage_unavailable_reason": "unmeasurable_audio",
+    }
+
+
 def _passthrough_kwargs_for_reservation(
     user_api_key_dict: UserAPIKeyAuth,
     parsed_body: dict | None = None,
@@ -10944,6 +11137,39 @@ def test_builtin_passthrough_pins_model_group_to_the_resolved_model(metadata_slo
         _parsed_body={"contents": [], metadata_slot: {"model_group": "unbounded-client-choice"}},
     )
     assert kwargs["litellm_params"]["metadata"]["model_group"] == "gemini-2.5-flash"
+
+
+@pytest.mark.parametrize("metadata_slot", ["metadata", "litellm_metadata"])
+def test_a_passthrough_body_cannot_choose_the_least_busy_group_its_call_counts_under(metadata_slot: str) -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/gemini/v1beta/models/gemini-2.5-flash:generateContent",
+            "headers": [],
+            "query_string": b"",
+        }
+    )
+    kwargs: Final = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(token="hash", user_id="u-1"),
+        passthrough_logging_payload=MagicMock(),
+        logging_obj=MagicMock(),
+        _parsed_body={
+            "contents": [],
+            metadata_slot: {"model_info": {"id": "dep-a"}, "deployment_model_name": "another-team-group"},
+        },
+        litellm_call_id="steering-call",
+    )
+    least_busy: Final = LeastBusyLoggingHandler(router_cache=DualCache())
+    deployment_a: Final = {"model_info": {"id": "dep-a"}}
+
+    least_busy.log_pre_api_call(model="gemini-2.5-flash", messages=[], kwargs=kwargs)
+
+    assert (
+        least_busy.get_available_deployments("another-team-group", [deployment_a, {"model_info": {"id": "dep-b"}}])
+        is deployment_a
+    )
 
 
 @pytest.mark.parametrize(
@@ -13937,6 +14163,32 @@ def test_init_kwargs_client_metadata_cannot_mark_a_pass_through_call_as_a_silent
     )
     assert "is_silent_experiment" not in json.loads(row["metadata"])
     assert result["litellm_params"]["metadata"]["client_key"] == "kept"
+
+
+@pytest.mark.parametrize("client_metadata_key", ["litellm_metadata", "metadata"])
+def test_init_kwargs_client_metadata_cannot_set_the_routing_decision_of_a_pass_through_call(
+    client_metadata_key: str, mock_user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    result: Final = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
+        request=Request({"type": "http", "method": "POST", "path": "/test", "headers": [], "query_string": b""}),
+        user_api_key_dict=mock_user_api_key_dict,
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(url="https://test.com", request_body={}),
+        litellm_call_id="test-call-id",
+        logging_obj=LiteLLMLoggingObj(
+            model="test-model",
+            messages=[],
+            stream=False,
+            call_type="test-call-type",
+            start_time=datetime(2026, 1, 15, 12, 0, 0),
+            litellm_call_id="test-call-id",
+            function_id="test-function-id",
+        ),
+        _parsed_body={client_metadata_key: {"routing_decision": {"tier": "CALLER"}, "client_key": "kept"}},
+    )
+
+    metadata: Final = result["litellm_params"]["metadata"]
+    assert "routing_decision" not in metadata
+    assert metadata["client_key"] == "kept"
 
 
 @pytest.mark.asyncio

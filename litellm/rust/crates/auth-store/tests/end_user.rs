@@ -44,7 +44,7 @@ const FULL_ROW: &str = concat!(
     r#""mcp_access_groups":["group"],"mcp_tool_permissions":{"server": ["tool"]},"#,
     r#""vector_stores":["store"],"agents":["agent"],"agent_access_groups":["agents"],"#,
     r#""models":["claude"],"blocked_tools":["shell"],"mcp_toolsets":["toolset"],"#,
-    r#""search_tools":["search"],"mcp_tool_search_enabled":true,"skills":["skill"]},"#,
+    r#""search_tools":["search"],"mcp_tool_search_enabled":true,"skills":["skill"],"mcp_auth_profiles":null},"#,
     r#""blocked":true}"#,
 );
 const FULL_ENTRY: &str = concat!(
@@ -71,7 +71,7 @@ const BARE_PERMISSION_ROW: &str = concat!(
     r#""object_permission_id":"bare","object_permission":{"object_permission_id":"bare","#,
     r#""mcp_servers":[],"mcp_access_groups":[],"mcp_tool_permissions":null,"vector_stores":[],"#,
     r#""agents":[],"agent_access_groups":[],"models":[],"blocked_tools":[],"mcp_toolsets":[],"#,
-    r#""search_tools":[],"mcp_tool_search_enabled":null,"skills":[]},"blocked":false}"#,
+    r#""search_tools":[],"mcp_tool_search_enabled":null,"skills":[],"mcp_auth_profiles":null},"blocked":false}"#,
 );
 const BARE_PERMISSION_ENTRY: &str = concat!(
     r#"{"user_id": "bare_permission", "blocked": false, "alias": null, "spend": 0.0,"#,
@@ -174,7 +174,7 @@ async fn an_end_user_read_from_the_database_is_the_entry_python_caches(
         .unwrap();
     let read = end_users
         .database
-        .end_user(end_user_id)
+        .find_end_user(end_user_id)
         .await
         .unwrap()
         .unwrap();
@@ -191,7 +191,7 @@ async fn an_end_user_read_from_the_database_is_the_entry_python_caches(
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_end_user_no_row_has_is_not_found(#[future(awt)] end_users: EndUsers) {
-    let read = end_users.database.end_user("gone").await.unwrap();
+    let read = end_users.database.find_end_user("gone").await.unwrap();
 
     assert_eq!(read, None);
 }
@@ -221,7 +221,7 @@ async fn an_end_user_row_the_model_refuses_fails_the_read(
 ) {
     execute(end_users.postgres.pool(), corrupt).await;
 
-    let refused = end_users.database.end_user("full").await;
+    let refused = end_users.database.find_end_user("full").await;
 
     assert!(
         matches!(&refused, Err(Error::Row { column: named, within: under }) if *named == column && *under == within),
