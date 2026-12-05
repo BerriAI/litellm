@@ -28,7 +28,7 @@ from litellm.exceptions import ModifyResponseException
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.constants import BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS
+from litellm.constants import BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS, STREAM_SSE_KEEPALIVE_PING_BYTES
 from litellm.proxy.guardrails.anthropic_sse import anthropic_sse_error_frames
 from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
     BedrockContentChunkResult,
@@ -3357,17 +3357,43 @@ _ANTHROPIC_SSE_CUT_IN_A_TOOL_CALL: Final = (
 )
 
 
+def _sse_guardrail_on(bedrock: AsyncHTTPHandler, **kwargs: object) -> BedrockGuardrail:
+    return _sse_guardrail(
+        aws_region_name="us-east-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=bedrock,
+        **kwargs,
+    )
+
+
+def _bedrock_blocking_every_scan(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "action": "GUARDRAIL_INTERVENED",
+            "outputs": [{"text": "Blocked"}],
+            "assessments": [
+                {
+                    "sensitiveInformationPolicy": {
+                        "piiEntities": [{"type": "US_SOCIAL_SECURITY_NUMBER", "action": "BLOCKED"}]
+                    }
+                }
+            ],
+        },
+    )
+
+
 @pytest.mark.asyncio
 async def test_streaming_hook_scans_a_stream_an_upstream_error_cut_and_passes_the_error_on():
-    guardrail = _sse_guardrail()
+    recorder: Final = _ApplyGuardrailRecorder()
 
-    with patch.object(guardrail, "make_bedrock_api_request", new_callable=AsyncMock) as mock_api:
-        mock_api.return_value = {"action": "NONE"}
-        delivered = await _drain_streaming_hook(guardrail, chunks=_ANTHROPIC_SSE_CUT_IN_A_TOOL_CALL)
+    delivered: Final = await _drain_streaming_hook(
+        _sse_guardrail_on(recorder.handler), chunks=_ANTHROPIC_SSE_CUT_IN_A_TOOL_CALL
+    )
 
-    mock_api.assert_called_once()
-    assert "my ssn is 123-45-6789" in str(mock_api.call_args.kwargs["response"].choices[0].message.content)
-    body = b"".join(delivered)
+    assert recorder.scans == (("my ssn is 123-45-6789",),)
+    body: Final = b"".join(delivered)
     assert b"my ssn is 123-45-6789" in body
     assert body.endswith(_UPSTREAM_OVERLOAD)
     assert b"toolu_1" not in body
@@ -3376,13 +3402,13 @@ async def test_streaming_hook_scans_a_stream_an_upstream_error_cut_and_passes_th
 
 @pytest.mark.asyncio
 async def test_streaming_hook_masks_a_stream_an_upstream_error_cut_and_passes_the_error_on():
-    guardrail = _sse_guardrail(mask_response_content=True)
+    recorder: Final = _ApplyGuardrailRecorder(redactions=MappingProxyType({"my ssn is 123-45-6789": "my ssn is {SSN}"}))
 
-    with patch.object(guardrail, "make_bedrock_api_request", new_callable=AsyncMock) as mock_api:
-        mock_api.return_value = {"action": "GUARDRAIL_INTERVENED", "outputs": [{"text": "my ssn is {SSN}"}]}
-        delivered = await _drain_streaming_hook(guardrail, chunks=_ANTHROPIC_SSE_CUT_IN_A_TOOL_CALL)
+    delivered: Final = await _drain_streaming_hook(
+        _sse_guardrail_on(recorder.handler, mask_response_content=True), chunks=_ANTHROPIC_SSE_CUT_IN_A_TOOL_CALL
+    )
 
-    body = b"".join(delivered)
+    body: Final = b"".join(delivered)
     assert b"my ssn is {SSN}" in body
     assert b"123-45-6789" not in body
     assert body.endswith(_UPSTREAM_OVERLOAD)
@@ -3390,26 +3416,50 @@ async def test_streaming_hook_masks_a_stream_an_upstream_error_cut_and_passes_th
 
 @pytest.mark.asyncio
 async def test_streaming_hook_still_blocks_a_violating_stream_an_upstream_error_cut():
-    guardrail = _sse_guardrail()
+    bedrock: Final = AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_blocking_every_scan))
 
-    with patch.object(guardrail, "make_bedrock_api_request", new_callable=AsyncMock) as mock_api:
-        mock_api.side_effect = HTTPException(status_code=400, detail={"error": "Violated guardrail policy"})
-        delivered = await _drain_streaming_hook(guardrail, chunks=_ANTHROPIC_SSE_CUT_IN_A_TOOL_CALL)
+    delivered: Final = await _drain_streaming_hook(_sse_guardrail_on(bedrock), chunks=_ANTHROPIC_SSE_CUT_IN_A_TOOL_CALL)
 
-    body = b"".join(delivered)
+    body: Final = b"".join(delivered)
     assert b"Violated guardrail policy" in body
     assert b"123-45-6789" not in body
 
 
 @pytest.mark.asyncio
+async def test_streaming_hook_passes_on_an_upstream_error_that_follows_a_keepalive_ping():
+    recorder: Final = _ApplyGuardrailRecorder()
+    chunks: Final = (STREAM_SSE_KEEPALIVE_PING_BYTES, _UPSTREAM_OVERLOAD)
+
+    delivered: Final = await _drain_streaming_hook(
+        _sse_guardrail_on(recorder.handler, mask_response_content=True), chunks=chunks
+    )
+
+    assert recorder.scans == ()
+    assert tuple(delivered) == chunks
+
+
+@pytest.mark.asyncio
+async def test_streaming_hook_sends_a_finished_message_then_the_upstream_error_after_it():
+    recorder: Final = _ApplyGuardrailRecorder()
+
+    delivered: Final = await _drain_streaming_hook(
+        _sse_guardrail_on(recorder.handler), chunks=(*_ANTHROPIC_SSE_CHUNKS, _UPSTREAM_OVERLOAD)
+    )
+
+    assert recorder.scans == (("my ssn is 123-45-6789",),)
+    body: Final = b"".join(delivered)
+    assert b"message_stop" in body
+    assert body.endswith(_UPSTREAM_OVERLOAD)
+
+
+@pytest.mark.asyncio
 async def test_streaming_hook_passes_on_the_refusal_an_earlier_guardrail_streamed():
-    guardrail = _sse_guardrail()
+    recorder: Final = _ApplyGuardrailRecorder()
     refusal: Final = anthropic_sse_error_frames("earlier-guardrail: blocked")
 
-    with patch.object(guardrail, "make_bedrock_api_request", new_callable=AsyncMock) as mock_api:
-        delivered = await _drain_streaming_hook(guardrail, chunks=refusal)
+    delivered: Final = await _drain_streaming_hook(_sse_guardrail_on(recorder.handler), chunks=refusal)
 
-    mock_api.assert_not_called()
+    assert recorder.scans == ()
     assert tuple(delivered) == refusal
 
 

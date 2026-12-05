@@ -16,6 +16,7 @@ import litellm.types.utils
 from litellm._logging import verbose_proxy_logger
 from litellm.caching import DualCache
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.constants import STREAM_SSE_KEEPALIVE_PING_BYTES
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, MaskedHTTPStatusError
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.anthropic_sse import anthropic_sse_error_frames
@@ -4645,9 +4646,9 @@ async def test_streaming_responses_tool_call_output_is_scanned():
 
 @pytest.mark.asyncio
 async def test_streaming_hook_refuses_a_content_stream_that_ends_with_an_error_frame():
-    """The chain-aware passthrough must stay narrow. A stream carrying real content plus a
-    trailing error frame is not a bare refusal to forward: the assembler cannot read it, and
-    releasing it would ship the buffered content unscanned."""
+    """The chain-aware passthrough must stay narrow. A finished message followed by an error frame
+    is not a bare refusal to forward, and clients read it differently, some stopping at
+    ``message_stop`` and others raising on the error, so it is refused rather than released."""
     guardrail = _surface_guardrail()
     post = _armor_post_mock(_MODEL_ARMOR_CLEAN)
     chunks = (*_ANTHROPIC_SSE_CHUNKS, *anthropic_sse_error_frames("upstream gave up"))
@@ -4721,6 +4722,26 @@ async def test_streaming_masking_masks_a_stream_an_upstream_error_cut_and_passes
     assert b"my card is [REDACTED]" in body
     assert b"4111-1111-1111-1111" not in body
     assert body.endswith(_UPSTREAM_OVERLOAD)
+
+
+@pytest.mark.asyncio
+async def test_streaming_hook_passes_on_an_upstream_error_that_follows_a_keepalive_ping():
+    def block_every_scan(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_MODEL_ARMOR_BLOCK)
+
+    guardrail: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(block_every_scan)),
+        access_token_provider=_async_token_provider,
+    )
+    chunks: Final = (STREAM_SSE_KEEPALIVE_PING_BYTES, _UPSTREAM_OVERLOAD)
+
+    delivered: Final = await _drain_surface_hook(guardrail, chunks)
+
+    assert tuple(delivered) == chunks
 
 
 @pytest.mark.parametrize(

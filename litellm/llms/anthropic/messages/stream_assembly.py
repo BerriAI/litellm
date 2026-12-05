@@ -1,5 +1,6 @@
 import codecs
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, groupby
@@ -672,7 +673,13 @@ def _is_named_error_event(event: str) -> bool:
     return names[-1:] == ("error",)
 
 
+# How a frame can spell ``error``, as an SSE name or in JSON with any letter \u-escaped; a frame without it is no error
+_ERROR_SPELLINGS: Final = re.compile(r"error|\\u00(?:65|72|6[fF])")
+
+
 def _is_error_event(event: str) -> bool:
+    if _ERROR_SPELLINGS.search(event) is None:
+        return False
     event_type: Final = anthropic_sse_event_type(event)
     return event_type == "error" or (_is_named_error_event(event) and not _is_anthropic_event_type(event_type))
 
@@ -682,6 +689,8 @@ def _frames_a_client_dispatches(sse_stream: str) -> Sequence[str]:
 
 
 def _error_events(sse_stream: str) -> tuple[str, ...]:
+    if _ERROR_SPELLINGS.search(sse_stream) is None:
+        return ()
     return tuple(event for event in _frames_a_client_dispatches(sse_stream) if _is_error_event(event))
 
 
@@ -1211,6 +1220,14 @@ def _is_error_payload(payload: str) -> bool:
     return event.get("type") == "error" or ("type" not in event and isinstance(event.get("error"), Mapping))
 
 
+def _is_ping_frame(fields: Sequence[tuple[str, str]]) -> bool:
+    match fields:
+        case (("data", payload),) | (("event", "ping"), ("data", payload)):
+            return loads_json_object(payload) == {"type": "ping"}
+        case _:
+            return False
+
+
 def _is_error_frame(fields: Sequence[tuple[str, str]]) -> bool:
     match fields:
         case (("data", payload),) | (("event", "error"), ("data", payload)):
@@ -1225,7 +1242,8 @@ def is_sse_error_stream(all_chunks: Sequence[object]) -> bool:
     post_call guardrails run in a chain, so a hook can be handed the terminal error frames an
     earlier guardrail emitted when it blocked. Those carry no message to assemble, and replacing
     them would hide the refusal the client is owed. Covers both wire forms a guardrail emits: the
-    Anthropic ``error`` event and the chat-completions ``{"error": ...}`` payload.
+    Anthropic ``error`` event and the chat-completions ``{"error": ...}`` payload. A ``ping`` carries
+    nothing either, like the keepalive a LiteLLM proxy upstream sends before its error.
     """
     if not all(isinstance(chunk, (str, bytes)) for chunk in all_chunks):
         # A stream mixing typed chunks with an error frame still carries content to scan, and the
@@ -1235,5 +1253,5 @@ def is_sse_error_stream(all_chunks: Sequence[object]) -> bool:
     if sse_stream is None:
         return False
     frames: Final = tuple(_sse_fields(frame) for frame in _frames_of_the_widest_reader(sse_stream))
-    with_data: Final = tuple(fields for fields in frames if not _carries_no_data(fields))
+    with_data: Final = tuple(fields for fields in frames if not _carries_no_data(fields) and not _is_ping_frame(fields))
     return len(with_data) > 0 and all(_is_error_frame(fields) for fields in with_data)
