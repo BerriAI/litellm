@@ -34,7 +34,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 import litellm
 from litellm._logging import LevelRoutingStreamHandler
 from litellm.caching.caching import DualCache
-from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+from litellm.constants import GNANI_BATCH_MAX_REQUEST_SIZE_MB, LITELLM_PROXY_MASTER_KEY_ALIAS
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException, ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -10829,6 +10829,308 @@ class TestAzureSpeechRawBodyThroughRealAuth:
 
         assert response.status_code == 400
         assert "Invalid JSON payload" in response.text
+
+
+GNANI_BATCH_URL: Final = "https://api.vachana.ai/stt/v3/batch"
+GNANI_JOB_ID: Final = "0f8c3a52-7d1e-4b6a-9c2f-5e4d3b2a1f09"
+GNANI_BOUNDARY: Final = "gnanibatchboundary"
+GNANI_MULTIPART_BODY: Final = (
+    f'--{GNANI_BOUNDARY}\r\nContent-Disposition: form-data; name="config"\r\n'
+    "Content-Type: application/json\r\n\r\n".encode()
+    + json.dumps({"model": "prisma-v3.0", "language_code": "en-IN"}).encode()
+    + f'\r\n--{GNANI_BOUNDARY}\r\nContent-Disposition: form-data; name="files"; filename="eagle.wav"\r\n'
+    "Content-Type: audio/wav\r\n\r\n".encode()
+    + AZURE_SPEECH_NON_UTF8_WAV_BYTES
+    + f"\r\n--{GNANI_BOUNDARY}--\r\n".encode()
+)
+
+
+def _gnani_test_client(monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth | None) -> TestClient:
+    from litellm.proxy.proxy_server import app
+
+    monkeypatch.setenv("GNANI_API_KEY", "server-gnani-key")
+    monkeypatch.delenv("GNANI_API_BASE", raising=False)
+    monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    if caller is None:
+        monkeypatch.delitem(app.dependency_overrides, user_api_key_auth, raising=False)
+    else:
+        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: caller)
+    return TestClient(app)
+
+
+class _PreCallRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: tuple[Mapping[str, object], ...] = ()
+
+    def log_pre_api_call(self, model: object, messages: object, kwargs: Mapping[str, object]) -> None:
+        self.logged = (*self.logged, kwargs)
+
+
+class TestGnaniBatchProxyRoute:
+    """Drives the real FastAPI route with respx standing in for the Gnani host only."""
+
+    def test_master_key_multipart_job_upload_reaches_gnani_byte_for_byte(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: Final = _gnani_test_client(monkeypatch, caller=None)
+        with (
+            respx.mock(assert_all_called=True) as upstream,
+            patch.multiple(  # test-quality-ok: the real user_api_key_auth reads proxy_server module globals (master_key, caches) that have no injection seam
+                "litellm.proxy.proxy_server", **_azure_speech_real_auth_attrs()
+            ),
+        ):
+            route = upstream.post(f"{GNANI_BATCH_URL}/jobs").mock(
+                return_value=httpx.Response(201, json={"job_id": GNANI_JOB_ID, "status": "created"})
+            )
+
+            response = client.post(
+                "/gnani/stt/v3/batch/jobs",
+                content=GNANI_MULTIPART_BODY,
+                headers={
+                    "Content-Type": f"multipart/form-data; boundary={GNANI_BOUNDARY}",
+                    "Authorization": "Bearer sk-master-key",
+                    "X-API-Key-ID": "caller-supplied-key",
+                    "x-pass-X-API-Key-ID": "caller-supplied-key",
+                    "x-pass-x-org-override": "caller-value",
+                },
+            )
+
+        assert (response.status_code, response.json()) == (201, {"job_id": GNANI_JOB_ID, "status": "created"})
+        sent = route.calls.last.request
+        assert sent.content == GNANI_MULTIPART_BODY
+        assert sent.headers["content-type"] == f"multipart/form-data; boundary={GNANI_BOUNDARY}"
+        assert sent.headers.get_list("x-api-key-id") == ["server-gnani-key"]
+        assert "authorization" not in sent.headers
+        assert "caller-supplied-key" not in repr(sent.headers)
+        assert "x-org-override" not in sent.headers
+
+    @pytest.mark.parametrize(
+        "method,path,params,body",
+        [
+            ("GET", "/jobs", {"limit": "5"}, None),
+            ("GET", f"/jobs/{GNANI_JOB_ID}", {}, None),
+            ("GET", f"/jobs/{GNANI_JOB_ID}/files", {}, None),
+            ("POST", f"/jobs/{GNANI_JOB_ID}/start", {}, None),
+            ("POST", f"/jobs/{GNANI_JOB_ID}/cancel", {}, {"reason": "duplicate upload"}),
+            ("POST", "/v2/jobs", {}, {"config": {"model": "prisma-v3.0"}, "source": {"type": "direct_upload_url"}}),
+        ],
+    )
+    def test_admin_job_calls_reach_the_same_gnani_batch_path(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        method: str,
+        path: str,
+        params: Mapping[str, str],
+        body: Mapping[str, object] | None,
+    ) -> None:
+        client: Final = _gnani_test_client(
+            monkeypatch, UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        )
+        with respx.mock(assert_all_called=True) as upstream:
+            route = upstream.route(method=method, url__startswith=f"{GNANI_BATCH_URL}{path}").mock(
+                return_value=httpx.Response(200, json={"job_id": GNANI_JOB_ID})
+            )
+
+            response = client.request(
+                method,
+                f"/gnani/stt/v3/batch{path}",
+                params=params,
+                json=body,
+                headers={"Authorization": "Bearer sk-admin"},
+            )
+
+        assert (response.status_code, response.json()) == (200, {"job_id": GNANI_JOB_ID})
+        sent = route.calls.last.request
+        assert (sent.url.path, dict(sent.url.params)) == (f"/stt/v3/batch{path}", params)
+        assert sent.headers["x-api-key-id"] == "server-gnani-key"
+        assert (json.loads(sent.content) if sent.content else None) == body
+
+    def test_logging_callbacks_get_the_gnani_key_masked(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        recorder: Final = _PreCallRecorder()
+        monkeypatch.setattr(litellm, "input_callback", [recorder])
+        client: Final = _gnani_test_client(
+            monkeypatch, UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        )
+        with respx.mock(assert_all_called=True) as upstream:
+            upstream.get(f"{GNANI_BATCH_URL}/jobs").mock(return_value=httpx.Response(200, json={"data": []}))
+
+            response = client.get("/gnani/stt/v3/batch/jobs", headers={"Authorization": "Bearer sk-admin"})
+
+        logged: Final = json.dumps(recorder.logged, default=str)
+        assert response.status_code == 200, response.text
+        assert (bool(recorder.logged), "server-gnani-key" in logged) == (True, False)
+        assert '"X-API-Key-ID": "***REDACTED***"' in logged
+
+    @pytest.mark.parametrize(
+        "api_base",
+        [
+            "https://gnani.example.internal/edge/",
+            "wss://gnani.example.internal/edge",
+            "https://gnani.example.internal/edge/stt/v3/stream/",
+        ],
+    )
+    def test_configured_api_base_with_a_path_prefix_is_kept(
+        self, monkeypatch: pytest.MonkeyPatch, api_base: str
+    ) -> None:
+        client: Final = _gnani_test_client(
+            monkeypatch, UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        )
+        monkeypatch.setenv("GNANI_API_BASE", api_base)
+        with respx.mock(assert_all_called=True) as upstream:
+            route = upstream.get("https://gnani.example.internal/edge/stt/v3/batch/jobs").mock(
+                return_value=httpx.Response(200, json={"data": []})
+            )
+
+            response = client.get("/gnani/stt/v3/batch/jobs", headers={"Authorization": "Bearer sk-admin"})
+
+        assert (response.status_code, route.call_count) == (200, 1)
+
+    def test_dot_segments_stay_inside_the_batch_api(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: Final = _gnani_test_client(
+            monkeypatch, UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        )
+        with respx.mock(assert_all_called=False) as upstream:
+            inside = upstream.get(f"{GNANI_BATCH_URL}/v3/stream").mock(return_value=httpx.Response(404))
+            outside = upstream.route().mock(return_value=httpx.Response(200))
+
+            response = client.get(
+                "/gnani/stt/v3/batch/jobs/%2E%2E/%2E%2E/%2E%2E/v3/stream",
+                headers={"Authorization": "Bearer sk-admin"},
+            )
+
+        assert (response.status_code, inside.call_count, outside.called) == (404, 1, False)
+
+    @pytest.mark.parametrize(
+        "method,path",
+        [
+            ("POST", "/jobs"),
+            ("GET", "/jobs"),
+            ("POST", f"/jobs/{GNANI_JOB_ID}/start"),
+            ("GET", f"/jobs/{GNANI_JOB_ID}/files"),
+            ("POST", f"/jobs/{GNANI_JOB_ID}/cancel"),
+        ],
+    )
+    def test_non_admin_key_is_refused_before_gnani_is_called(
+        self, monkeypatch: pytest.MonkeyPatch, method: str, path: str
+    ) -> None:
+        client: Final = _gnani_test_client(monkeypatch, UserAPIKeyAuth(api_key="sk-virtual"))
+        with respx.mock(assert_all_called=False) as upstream:
+            catch_all = upstream.route().mock(return_value=httpx.Response(200, json={}))
+
+            response = client.request(
+                method, f"/gnani/stt/v3/batch{path}", json={}, headers={"Authorization": "Bearer sk-virtual"}
+            )
+
+        assert response.status_code == 403, response.text
+        assert "/v1/audio/transcriptions" in response.text
+        assert not catch_all.called
+
+    def test_missing_gnani_key_is_a_503_without_an_upstream_call(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: Final = _gnani_test_client(
+            monkeypatch, UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        )
+        monkeypatch.delenv("GNANI_API_KEY")
+        with respx.mock(assert_all_called=False) as upstream:
+            catch_all = upstream.route().mock(return_value=httpx.Response(200))
+
+            response = client.get("/gnani/stt/v3/batch/jobs", headers={"Authorization": "Bearer sk-admin"})
+
+        assert (response.status_code, catch_all.called) == (503, False)
+        assert "GNANI_API_KEY" in response.text
+
+    def test_upload_larger_than_any_gnani_job_is_refused_before_it_is_buffered(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client: Final = _gnani_test_client(
+            monkeypatch, UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        )
+        declared_bytes: Final = (GNANI_BATCH_MAX_REQUEST_SIZE_MB + 1) * 1024 * 1024
+        with respx.mock(assert_all_called=False) as upstream:
+            catch_all = upstream.route().mock(return_value=httpx.Response(201, json={}))
+
+            response = client.post(
+                "/gnani/stt/v3/batch/jobs",
+                content=GNANI_MULTIPART_BODY,
+                headers={
+                    "Content-Type": f"multipart/form-data; boundary={GNANI_BOUNDARY}",
+                    "Content-Length": str(declared_bytes),
+                    "Authorization": "Bearer sk-admin",
+                },
+            )
+
+        assert (response.status_code, catch_all.called) == (413, False)
+
+    @pytest.fixture
+    def operator_gnani_app(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[UserAPIKeyAuth], FastAPI]]:
+        from litellm.proxy._lazy_features import LAZY_FEATURES, attach_lazy_features, reserve_lazy_slot
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+            InitPassThroughEndpointHelpers,
+            _registered_pass_through_routes,
+        )
+
+        monkeypatch.setenv("GNANI_API_KEY", "server-gnani-key")
+        monkeypatch.delenv("GNANI_API_BASE", raising=False)
+        monkeypatch.delenv("LITELLM_DISABLE_LAZY_ROUTES", raising=False)
+        monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        features: Final = tuple(feature for feature in LAZY_FEATURES if feature.name == "llm_passthrough")
+
+        def build(caller: UserAPIKeyAuth) -> FastAPI:
+            app: Final = FastAPI()
+            reserve_lazy_slot(app, "llm_passthrough", features=features)
+            attach_lazy_features(app, features)
+            monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: caller)
+            for add_route in (
+                InitPassThroughEndpointHelpers.add_exact_path_route,
+                InitPassThroughEndpointHelpers.add_subpath_route,
+            ):
+                add_route(
+                    app=app,
+                    path="/gnani",
+                    target="https://operator.example/gnani-edge",
+                    custom_headers={"x-operator-key": "operator-key"},
+                    forward_headers=None,
+                    merge_query_params=None,
+                    dependencies=None,
+                    cost_per_request=None,
+                    endpoint_id="operator-gnani",
+                )
+            return app
+
+        saved_registry: Final = dict(_registered_pass_through_routes)
+        try:
+            yield build
+        finally:
+            _registered_pass_through_routes.clear()
+            _registered_pass_through_routes.update(saved_registry)
+
+    @pytest.mark.parametrize(
+        "caller",
+        [
+            UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+            UserAPIKeyAuth(api_key="sk-granted", metadata={"allowed_passthrough_routes": ["/gnani"]}),
+        ],
+        ids=["proxy-admin", "pass-through-grant"],
+    )
+    def test_a_pass_through_configured_at_gnani_keeps_serving_the_batch_paths(
+        self, operator_gnani_app: Callable[[UserAPIKeyAuth], FastAPI], caller: UserAPIKeyAuth
+    ) -> None:
+        with (
+            respx.mock(assert_all_called=False) as upstream,
+            TestClient(operator_gnani_app(caller)) as client,
+        ):
+            operator: Final = upstream.get("https://operator.example/gnani-edge/stt/v3/batch/jobs").respond(
+                200, json={"operator": True}
+            )
+            gnani: Final = upstream.route(host="api.vachana.ai").respond(200, json={"operator": False})
+            response: Final = client.get("/gnani/stt/v3/batch/jobs", headers={"Authorization": "Bearer sk-caller"})
+
+        assert (response.status_code, response.json(), gnani.called) == (200, {"operator": True}, False)
+        sent: Final = operator.calls.last.request
+        assert sent.headers["x-operator-key"] == "operator-key"
+        assert "server-gnani-key" not in repr(sent.headers)
 
 
 class _CountingCustomAuth:

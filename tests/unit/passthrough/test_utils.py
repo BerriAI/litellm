@@ -19,6 +19,7 @@ def test_pass_through_prefixed_headers_keeps_only_the_x_pass_headers_forwarded_u
         "x-pass-x-amzn-bedrock-trace": "DISABLED",
         "X-Pass-X-Amzn-Bedrock-GuardrailIdentifier": "caller-guardrail",
         "X-PASS-ANTHROPIC-BETA": "beta-1",
+        "x-pass-X-API-Key-ID": "caller-own-key",
     }
 
     selected: Final = BasePassthroughUtils.pass_through_prefixed_headers(inbound)
@@ -27,6 +28,7 @@ def test_pass_through_prefixed_headers_keeps_only_the_x_pass_headers_forwarded_u
         "x-pass-x-amzn-bedrock-trace": "DISABLED",
         "X-Pass-X-Amzn-Bedrock-GuardrailIdentifier": "caller-guardrail",
         "X-PASS-ANTHROPIC-BETA": "beta-1",
+        "x-pass-X-API-Key-ID": "caller-own-key",
     }
 
 
