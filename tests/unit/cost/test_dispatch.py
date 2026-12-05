@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
 )
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
+from litellm.llms.base_llm.search.transformation import SearchResponse, SearchResult
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.cost.chat.providers.fireworks_ai import get_base_model_for_pricing
 from litellm.cost.chat.providers.together_ai import get_model_params_and_category
@@ -15037,3 +15038,86 @@ def test_call_type_without_a_route_is_still_priced_by_tokens() -> None:
 
     assert cost == completion_cost(completion_response=response, model="gpt-4o", call_type="completion")
     assert cost > 0
+
+
+def _search_response(**hidden_params: object) -> SearchResponse:
+    response: Final = SearchResponse(results=[SearchResult(title="t", url="https://example.com", snippet="s")])
+    response._hidden_params = dict(hidden_params)
+    return response
+
+
+@pytest.mark.parametrize("call_type", ["search", "asearch"])
+@pytest.mark.parametrize(
+    ("model", "provider", "response", "priced_as"),
+    [
+        ("perplexity/search", "perplexity", None, "perplexity/search"),
+        ("perplexity-search", "perplexity", None, "perplexity/search"),
+        ("perplexity/search", None, None, "perplexity/search"),
+        ("perplexity/search", None, _search_response(), "perplexity/search"),
+        ("search", "serper", _search_response(custom_llm_provider="perplexity"), "perplexity/search"),
+        ("search", None, _search_response(custom_llm_provider="serper"), "serper/search"),
+    ],
+)
+def test_search_call_is_priced_per_query_from_the_provider_search_entry(
+    _local_model_cost_map: None,
+    call_type: Literal["search", "asearch"],
+    model: str,
+    provider: str | None,
+    response: SearchResponse | None,
+    priced_as: str,
+) -> None:
+    logging_obj: Final = _agent_or_tool_logging(call_type)
+    per_query: Final = litellm.model_cost[priced_as]["input_cost_per_query"]
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model=model,
+        custom_llm_provider=provider,
+        call_type=call_type,
+        optional_params={"query": ["a", "b", "c"]},
+        litellm_logging_obj=logging_obj,
+    )
+
+    assert per_query > 0
+    assert cost == pytest.approx(3 * per_query)
+    assert logging_obj.cost_breakdown["input_cost"] == pytest.approx(3 * per_query)
+    assert logging_obj.cost_breakdown["output_cost"] == 0.0
+    assert logging_obj.cost_breakdown["total_cost"] == pytest.approx(3 * per_query)
+
+
+def test_search_call_applies_the_provider_discount_to_the_query_price(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cost_discount_config", {"perplexity": 0.25})
+    per_query: Final = litellm.model_cost["perplexity/search"]["input_cost_per_query"]
+
+    cost: Final = completion_cost(
+        completion_response=_search_response(custom_llm_provider="perplexity"),
+        model="perplexity/search",
+        call_type="asearch",
+        optional_params={"query": "a"},
+    )
+
+    assert cost == pytest.approx(per_query * 0.75)
+
+
+@pytest.mark.parametrize("model", [None, "search-tool-with-no-price"])
+def test_search_call_with_no_priced_model_raises(_local_model_cost_map: None, model: str | None) -> None:
+    with pytest.raises(Exception, match="Model is None|isn't mapped"):
+        completion_cost(completion_response=None, model=model, call_type="asearch", optional_params={"query": "a"})
+
+
+def test_cache_hit_and_header_stated_cost_come_before_the_search_route(_local_model_cost_map: None) -> None:
+    response: Final = _search_response(additional_headers={"llm_provider-x-litellm-response-cost": "0.9"})
+
+    def cost(*, cache_hit: bool) -> float:
+        return completion_cost(
+            completion_response=response,
+            model="perplexity/search",
+            custom_llm_provider="perplexity",
+            call_type="asearch",
+            cache_hit=cache_hit,
+        )
+
+    assert cost(cache_hit=False) == 0.9
+    assert cost(cache_hit=True) == 0.0
