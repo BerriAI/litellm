@@ -3798,6 +3798,32 @@ async def test_bridged_message_with_an_invalid_role_answers_400_instead_of_being
 
 
 @pytest.mark.asyncio
+async def test_chat_bridged_messages_accept_litellm_message_objects(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    completion: Final = {
+        "id": "chatcmpl-message-objects",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "kimi-k3",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+    with respx.mock(assert_all_called=True) as upstream:
+        provider: Final = upstream.route().mock(return_value=httpx.Response(200, json=completion))
+        result: Final = await litellm.anthropic.messages.acreate(
+            model="fireworks_ai/accounts/fireworks/models/kimi-k3",
+            max_tokens=8,
+            messages=[litellm.Message(role="user", content="hi")],
+            api_key="test-key",
+        )
+
+    assert result["content"] == [{"type": "text", "text": "ok"}]
+    assert [
+        (message["role"], message["content"]) for message in json.loads(provider.calls.last.request.content)["messages"]
+    ] == [("user", "hi")]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("request_drop_params", "global_drop_params"), [(True, False), (None, True)], ids=["per_request", "global"]
@@ -3882,9 +3908,10 @@ async def test_bridged_messages_with_drop_params_answer_400_when_no_message_has_
     [
         ({"content": "no role"}, "messages.2.role: Field required"),
         ({"role": None, "content": "hi"}, "messages.2.role: Input should be 'user', 'assistant', 'system'"),
+        ({"role": "", "content": "hi"}, "messages.2.role: Input should be 'user', 'assistant', 'system'"),
         ("hi", "messages.2: Input does not match the expected shape."),
     ],
-    ids=["no_role", "null_role", "not_an_object"],
+    ids=["no_role", "null_role", "empty_role", "not_an_object"],
 )
 async def test_bridged_messages_with_drop_params_still_answer_400_for_a_message_without_a_role(
     monkeypatch: pytest.MonkeyPatch, model: str, message: object, error: str

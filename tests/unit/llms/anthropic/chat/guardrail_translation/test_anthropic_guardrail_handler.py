@@ -805,6 +805,23 @@ class TestAnthropicMessagesHandlerInputProcessing:
         ]
 
     @pytest.mark.asyncio
+    async def test_a_structured_rewrite_empties_a_message_object_whose_role_messages_does_not_accept(self):
+        data: Final = {
+            "model": "anthropic/claude-opus-5-5",
+            "messages": [
+                {"role": "user", "content": "mail bob@example.com"},
+                litellm.Message(role="tool", content="tool output bob@example.com"),
+            ],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(
+            data=data, guardrail_to_apply=MockStructuredMaskingGuardrail()
+        )
+
+        restored: Final = data["messages"][1]
+        assert (restored["role"], restored["content"]) == ("tool", "")
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("guardrail", [MockMaskingGuardrail(), MockStructuredMaskingGuardrail()])
     @pytest.mark.parametrize("not_an_object", ["hi bob@example.com", None, 5, [{"type": "text", "text": "bob@example.com"}]])
     async def test_a_message_that_is_not_an_object_is_rejected_with_a_400_before_the_guardrail_reads_the_request(
