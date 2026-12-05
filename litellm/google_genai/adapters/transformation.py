@@ -427,7 +427,6 @@ def _genai_content_entries(content: object) -> Iterator[_ContentEntry]:
 
 class _PendingQueueKind(Enum):
     EXPLICIT = "explicit"
-    OMITTED = "omitted"
     DEFAULT = "default"
 
 
@@ -443,8 +442,8 @@ class _PendingToolCalls:
     def add(self, call_id: str, explicit_id: str | None, default_id: str) -> None:
         self._unmatched.add(call_id)
         self._queues[_PendingQueueKind.DEFAULT, default_id].append(call_id)
-        bucket: Final = _PendingQueueKind.EXPLICIT if explicit_id is not None else _PendingQueueKind.OMITTED
-        self._queues[bucket, explicit_id if explicit_id is not None else default_id].append(call_id)
+        if explicit_id is not None:
+            self._queues[_PendingQueueKind.EXPLICIT, explicit_id].append(call_id)
 
     def _claim(self, call_id: str) -> str | None:
         if call_id not in self._unmatched:
@@ -467,12 +466,7 @@ class _PendingToolCalls:
 
     def match_name(self, response: _GenAIFunctionResponse) -> str:
         default_id: Final = _default_tool_call_id(response.get("name"))
-        return (
-            self._pop(_PendingQueueKind.OMITTED, default_id)
-            or self._pop(_PendingQueueKind.DEFAULT, default_id)
-            or _client_id(response.get("id"))
-            or default_id
-        )
+        return self._pop(_PendingQueueKind.DEFAULT, default_id) or _client_id(response.get("id")) or default_id
 
 
 def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageValues]:
@@ -547,7 +541,7 @@ def _genai_content_messages(content: object) -> tuple[AllMessageValues, ...]:
             else ()
         )
         responses: Final = tuple(response for part in parts if (response := _genai_tool_response(part)) is not None)
-        return (*user_message, *responses)
+        return (*responses, *user_message)
     if role != "model":
         return ()
     text: Final = "".join(part["text"] for part in converted if part["type"] == "text")
