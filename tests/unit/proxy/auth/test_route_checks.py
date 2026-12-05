@@ -15,6 +15,7 @@ from litellm.proxy._types import (
     LiteLLM_UserTable,
     LiteLLMRoutes,
     LitellmUserRoles,
+    ProxyException,
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_checks import _is_api_route_allowed
@@ -5417,3 +5418,132 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
         )
     except HTTPException as exc:
         pytest.fail(f"History visibility could not run: {exc.detail}")
+
+
+def _membership_user(role: LitellmUserRoles, user_id: str, org_id: str | None = None) -> LiteLLM_UserTable:
+    memberships: Final = (
+        [
+            LiteLLM_OrganizationMembershipTable(
+                user_id=user_id,
+                organization_id=org_id,
+                user_role=LitellmUserRoles.ORG_ADMIN.value,
+                created_at=datetime(2024, 1, 1),
+                updated_at=datetime(2024, 1, 1),
+            )
+        ]
+        if org_id is not None
+        else None
+    )
+    return LiteLLM_UserTable(user_id=user_id, user_role=role.value, organization_memberships=memberships)
+
+
+def _read_route_outcome(route: str, user_obj: LiteLLM_UserTable, request_data: Mapping[str, object]) -> str:
+    request: Final = MagicMock(spec=Request)
+    request.method = "GET"
+    request.query_params = {}
+    try:
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=user_obj,
+            _user_role=user_obj.user_role,
+            route=route,
+            request=request,
+            valid_token=UserAPIKeyAuth(user_id=user_obj.user_id, user_role=LitellmUserRoles(user_obj.user_role)),
+            request_data=request_data,
+        )
+    except ProxyException as exc:
+        return f"denied:{exc.code}"
+    return "allowed"
+
+
+ORG_ADMIN_OWN_ORG: Final = _membership_user(LitellmUserRoles.INTERNAL_USER, "org-admin-user", "org-a")
+INTERNAL_USER_WITHOUT_ORG: Final = _membership_user(LitellmUserRoles.INTERNAL_USER, "member-user")
+ADMIN_VIEWER_USER: Final = _membership_user(LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, "viewer-user")
+INTERNAL_VIEWER_USER: Final = _membership_user(LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, "readonly-user")
+AUDIT_LOG_ID: Final = "3f2b8c1e-5d4a-4e7b-9a60-1c2d3e4f5a6b"
+
+
+@pytest.mark.parametrize(
+    ("route", "user_obj", "request_data", "expected"),
+    [
+        pytest.param("/policies/attachments/list", ADMIN_VIEWER_USER, {}, "allowed", id="admin-viewer-keeps-attachment-list"),
+        pytest.param(
+            "/policies/attachments/list",
+            ORG_ADMIN_OWN_ORG,
+            {"organization_id": "org-a"},
+            "denied:401",
+            id="org-admin-attachment-list-is-outside-the-org-scope",
+        ),
+        pytest.param(
+            "/policies/list",
+            ORG_ADMIN_OWN_ORG,
+            {"organization_id": "org-a"},
+            "denied:401",
+            id="org-admin-other-proxy-wide-read-is-denied-the-same-way",
+        ),
+        pytest.param(
+            "/policies/attachments/list", ORG_ADMIN_OWN_ORG, {}, "denied:401", id="org-admin-without-organization-id"
+        ),
+        pytest.param(
+            "/policies/attachments/list",
+            ORG_ADMIN_OWN_ORG,
+            {"organization_id": "org-b"},
+            "denied:401",
+            id="org-admin-of-a-different-organization",
+        ),
+        pytest.param("/policies/attachments/list", INTERNAL_USER_WITHOUT_ORG, {}, "denied:401", id="internal-user"),
+        pytest.param("/policies/attachments/list", INTERNAL_VIEWER_USER, {}, "denied:401", id="internal-user-viewer"),
+        pytest.param("/audit", ADMIN_VIEWER_USER, {}, "allowed", id="admin-viewer-keeps-audit-list"),
+        pytest.param(f"/audit/{AUDIT_LOG_ID}", ADMIN_VIEWER_USER, {}, "allowed", id="admin-viewer-keeps-audit-entry"),
+        pytest.param(
+            "/audit",
+            ORG_ADMIN_OWN_ORG,
+            {"organization_id": "org-a"},
+            "denied:401",
+            id="org-admin-audit-list-is-outside-the-org-scope",
+        ),
+        pytest.param(
+            f"/audit/{AUDIT_LOG_ID}",
+            ORG_ADMIN_OWN_ORG,
+            {"organization_id": "org-a"},
+            "denied:401",
+            id="org-admin-audit-entry-is-outside-the-org-scope",
+        ),
+        pytest.param("/audit", INTERNAL_USER_WITHOUT_ORG, {}, "denied:401", id="internal-user-audit-list"),
+        pytest.param("/user/list", ORG_ADMIN_OWN_ORG, {"organization_id": "org-a"}, "allowed", id="org-admin-user-list"),
+        pytest.param(
+            "/guardrails/list", ORG_ADMIN_OWN_ORG, {"organization_id": "org-a"}, "allowed", id="org-admin-guardrail-list"
+        ),
+        pytest.param("/tag/list", ORG_ADMIN_OWN_ORG, {"organization_id": "org-a"}, "allowed", id="org-admin-tag-list"),
+        pytest.param(
+            "/spend/logs/ui", ORG_ADMIN_OWN_ORG, {"organization_id": "org-a"}, "allowed", id="org-admin-spend-logs"
+        ),
+    ],
+)
+def test_cross_organization_reads_are_listed_for_admin_viewers_and_not_for_org_admins(
+    route: str, user_obj: LiteLLM_UserTable, request_data: Mapping[str, object], expected: str
+) -> None:
+    assert _read_route_outcome(route, user_obj, request_data) == expected
+
+
+def _key_route_status(route: str, valid_token: UserAPIKeyAuth) -> int | None:
+    try:
+        RouteChecks.is_virtual_key_allowed_to_call_route(route=route, valid_token=valid_token)
+    except HTTPException as exc:
+        return exc.status_code
+    return None
+
+
+@pytest.mark.parametrize(
+    ("route", "expected_status"),
+    [
+        pytest.param("/policies/attachments/list", 403, id="attachment-list"),
+        pytest.param("/audit", 403, id="audit-list"),
+        pytest.param(f"/audit/{AUDIT_LOG_ID}", 403, id="audit-entry"),
+        pytest.param("/user/list", None, id="user-list"),
+    ],
+)
+def test_key_scoped_to_the_org_admin_group_follows_the_org_admin_route_list(
+    route: str, expected_status: int | None
+) -> None:
+    valid_token: Final = UserAPIKeyAuth(user_id="group-key-user", allowed_routes=["org_admin_allowed_routes"])
+    assert _key_route_status(route, valid_token) == expected_status
