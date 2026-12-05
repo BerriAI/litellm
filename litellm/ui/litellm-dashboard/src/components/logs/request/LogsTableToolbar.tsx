@@ -11,6 +11,8 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/cva.config";
 
+import { useRequestLogTimeZone } from "./RequestLogTimeZone";
+import type { DateCellTimeZone } from "@/components/shared/table_cells/date_cell";
 import { QUICK_SELECT_OPTIONS } from "../constants";
 import { getTimeRangeDisplay } from "./timeRange";
 
@@ -39,14 +41,15 @@ export function LogsToolbar({ className, ...props }: ComponentProps<"div">) {
 }
 
 interface LogsTimeRangePickerProps {
+  onTimeZoneChange: (zone: DateCellTimeZone) => void;
   value: LogsTimeRange;
   onValueChange: (value: LogsTimeRange) => void;
 }
 
-export function LogsTimeRangePicker({ value, onValueChange }: LogsTimeRangePickerProps) {
+export function LogsTimeRangePicker({ value, onValueChange, onTimeZoneChange }: LogsTimeRangePickerProps) {
   const { t, i18n } = useTranslation();
   const [open, setOpen] = useState(false);
-  const [utc, setUtc] = useState(false);
+  const utc = useRequestLogTimeZone() === "UTC";
   const zoneLabel = utc ? "UTC" : t("logs.request.toolbar.browserLocal");
   const inputValue = (instant: string) => {
     if (!instant) return "";
@@ -102,17 +105,17 @@ export function LogsTimeRangePicker({ value, onValueChange }: LogsTimeRangePicke
         </PopoverContent>
       </Popover>
 
+      <select
+        aria-label={t("logs.request.toolbar.timeZone")}
+        value={utc ? "UTC" : "local"}
+        onChange={(event) => onTimeZoneChange(event.target.value === "UTC" ? "UTC" : "local")}
+        className="rounded-md border bg-background px-2 py-1 text-sm"
+      >
+        <option value="local">{t("logs.request.toolbar.browserLocal")}</option>
+        <option value="UTC">UTC</option>
+      </select>
       {value.isCustomDate && (
         <div className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label={t("logs.request.toolbar.inputTimeZone")}
-            value={utc ? "UTC" : "local"}
-            onChange={(event) => setUtc(event.target.value === "UTC")}
-            className="rounded-md border bg-background px-2 py-1 text-sm"
-          >
-            <option value="local">{t("logs.request.toolbar.browserLocal")}</option>
-            <option value="UTC">UTC</option>
-          </select>
           <Input
             type="datetime-local"
             className="w-auto"

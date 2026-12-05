@@ -15557,7 +15557,7 @@
         "exportEmpty": "No matching logs to export.",
         "customRange": "Custom Range",
         "browserLocal": "Browser local",
-        "inputTimeZone": "Input time zone",
+        "timeZone": "Time zone",
         "rangeSeparator": "to"
       },
       "timeRange": {

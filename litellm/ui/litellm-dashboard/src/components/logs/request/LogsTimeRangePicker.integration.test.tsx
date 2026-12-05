@@ -3,6 +3,8 @@ import { useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { LogsTimeRangePicker, type LogsTimeRange } from "./LogsTableToolbar";
+import { RequestLogTimeZone } from "./RequestLogTimeZone";
+import type { DateCellTimeZone } from "@/components/shared/table_cells/date_cell";
 import { formatLogsWindow } from "./useLogFilterLogic";
 
 afterEach(() => vi.unstubAllEnvs());
@@ -17,19 +19,23 @@ it("submits UTC wall times and preserves the query when switching the input zone
     isCustomDate: true,
   };
   function Picker() {
+    const [zone, setZone] = useState<DateCellTimeZone>("local");
     const [range, setRange] = useState(initialRange);
     return (
-      <LogsTimeRangePicker
-        value={range}
-        onValueChange={(next) => {
-          onQuery(formatLogsWindow(next.startTime, next.endTime, true));
-          setRange(next);
-        }}
-      />
+      <RequestLogTimeZone.Provider value={zone}>
+        <LogsTimeRangePicker
+          onTimeZoneChange={setZone}
+          value={range}
+          onValueChange={(next) => {
+            onQuery(formatLogsWindow(next.startTime, next.endTime, true));
+            setRange(next);
+          }}
+        />
+      </RequestLogTimeZone.Provider>
     );
   }
   render(<Picker />);
-  const zone = screen.getByRole("combobox", { name: "Input time zone" });
+  const zone = screen.getByRole("combobox", { name: "Time zone" });
   expect(zone).toHaveValue("local");
   fireEvent.change(zone, { target: { value: "UTC" } });
   expect(screen.getByLabelText("Start Time (UTC)")).toHaveValue("2026-12-05T10:00");
