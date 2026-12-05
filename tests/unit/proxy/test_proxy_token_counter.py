@@ -4051,6 +4051,8 @@ _DEPLOYMENT_TOOLS: Final = (
 _WEATHER_SYSTEM: Final = "You are a helpful assistant that answers weather questions briefly."
 _AZURE_GROK_4_1: Final = "azure_ai/grok-4-1-fast-reasoning"
 _FIREWORKS_DEEPSEEK_V4_1: Final = "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash"
+_BASETEN_DEEPSEEK_V4_1: Final = "baseten/deepseek-ai/DeepSeek-V4.1-Flash"
+_TOGETHER_DEEPSEEK_V4_1: Final = "together_ai/deepseek-ai/DeepSeek-V4.1-Flash"
 _XAI_GROK_4_3: Final = "xai/grok-4.3"
 _AZURE_GROK_4_1_NON_REASONING: Final = "azure_ai/grok-4-1-fast-non-reasoning"
 _AZURE_GROK_4_3: Final = "azure_ai/grok-4.3"
@@ -4096,7 +4098,8 @@ def checked_in_cost_map() -> None:
 # xAI grok-4.3 on 2026-10-29, usage.prompt_tokens that POST /v1/chat/completions billed through DeepSeek's API on
 # 2026-10-30, and usage.input_tokens that POST /v1/messages billed through xAI grok-4.3-latest, Kyma grok-4.3, Azure AI
 # Foundry grok-4-1-fast-non-reasoning and grok-4.3, Vertex AI xai/grok-4.3 and Bedrock Mantle xai.grok-4.3 on 2026-11-17,
-# except the request with no tools through Azure AI Foundry grok-4.3, billed on 2026-11-21
+# except the request with no tools through Azure AI Foundry grok-4.3, billed on 2026-11-21, and usage.prompt_tokens that
+# POST /v1/chat/completions billed through Baseten and Together for each DeepSeek-V4.1-Flash name on 2026-12-04
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -4112,6 +4115,21 @@ def checked_in_cost_map() -> None:
         (_FIREWORKS_DEEPSEEK_V4_1, None, _THREE_TOOLS, 430),
         (_FIREWORKS_DEEPSEEK_V4_1, None, (_FILL_FORM,), 550),
         (_FIREWORKS_DEEPSEEK_V4_1, _WEATHER_SYSTEM, (_GET_WEATHER,), 315),
+        (_BASETEN_DEEPSEEK_V4_1, None, (), 38),
+        (_BASETEN_DEEPSEEK_V4_1, None, (_GET_WEATHER,), 305),
+        (_BASETEN_DEEPSEEK_V4_1, None, _THREE_TOOLS, 431),
+        (_BASETEN_DEEPSEEK_V4_1, None, (_FILL_FORM,), 551),
+        (_BASETEN_DEEPSEEK_V4_1, _WEATHER_SYSTEM, (_GET_WEATHER,), 317),
+        ("baseten/deepseek-ai/DeepSeek-V4.1-Flash-Fast", None, (_GET_WEATHER,), 305),
+        ("baseten/deepseek-ai/DeepSeek-V4.1-Flash-1017", None, (_GET_WEATHER,), 305),
+        ("baseten/deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast", None, (_GET_WEATHER,), 305),
+        (_TOGETHER_DEEPSEEK_V4_1, None, (), 37),
+        (_TOGETHER_DEEPSEEK_V4_1, None, (_GET_WEATHER,), 304),
+        (_TOGETHER_DEEPSEEK_V4_1, None, _THREE_TOOLS, 430),
+        (_TOGETHER_DEEPSEEK_V4_1, None, (_FILL_FORM,), 550),
+        (_TOGETHER_DEEPSEEK_V4_1, _WEATHER_SYSTEM, (_GET_WEATHER,), 315),
+        ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017", None, (_GET_WEATHER,), 304),
+        ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017-fast", None, (_GET_WEATHER,), 304),
         (_XAI_GROK_4_3, None, (), 199),
         (_XAI_GROK_4_3, None, (_GET_WEATHER,), 283),
         (_XAI_GROK_4_3, None, _THREE_TOOLS, 402),
