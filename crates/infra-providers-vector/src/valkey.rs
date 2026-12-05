@@ -416,7 +416,10 @@ fn answer_of(
         found.push((score, result));
     }
     found.sort_by(|(a, _), (b, _)| b.total_cmp(a));
-    Ok(page(query, found.into_iter().map(|(_, result)| result).collect()))
+    Ok(page(
+        query,
+        found.into_iter().map(|(_, result)| result).collect(),
+    ))
 }
 
 impl ValkeyAdapter {
@@ -441,11 +444,16 @@ impl ValkeyAdapter {
         if let Some(password) = password {
             settings = settings.set_password(password.expose());
         }
-        let packed: Vec<u8> = vector.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let packed: Vec<u8> = vector
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
         let mut search = command(SEARCH_COMMAND)?;
         search
             .arg(index)
-            .arg(format!("*=>[KNN {k} @{embedding_field} $vec AS {DISTANCE_FIELD}]"))
+            .arg(format!(
+                "*=>[KNN {k} @{embedding_field} $vec AS {DISTANCE_FIELD}]"
+            ))
             .arg("PARAMS")
             .arg(2)
             .arg("vec")

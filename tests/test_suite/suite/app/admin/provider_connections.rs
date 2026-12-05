@@ -227,8 +227,8 @@ impl PersonalTokenExchange for CopilotExchange {
                 UrlPolicy::with_allowed(vec![loopback]),
                 Egress::Direct,
             );
-            let url = Url::parse(&format!("http://{}/copilot_internal/v2/token", self.addr))
-                .unwrap();
+            let url =
+                Url::parse(&format!("http://{}/copilot_internal/v2/token", self.addr)).unwrap();
             match CopilotTokenExchange::new(egress, url)
                 .unwrap()
                 .exchange(token)
@@ -861,10 +861,22 @@ async fn a_call_gets_the_callers_own_exchanged_copilot_token_and_the_cache_serve
         let rig = rig("pc_call_token").await;
         connect(&rig, &rig.fx.member).await;
         let checks = rig.server.up.seat_checks.load(Ordering::SeqCst);
-        let token = rig.tokens.token(rig.fx.owner, rig.credential).await.unwrap();
-        assert_eq!(token.expose(), "tid=x", "the Copilot token, never the GitHub token");
+        let token = rig
+            .tokens
+            .token(rig.fx.owner, rig.credential)
+            .await
+            .unwrap();
+        assert_eq!(
+            token.expose(),
+            "tid=x",
+            "the Copilot token, never the GitHub token"
+        );
         assert_eq!(rig.server.up.seat_checks.load(Ordering::SeqCst), checks + 1);
-        let again = rig.tokens.token(rig.fx.owner, rig.credential).await.unwrap();
+        let again = rig
+            .tokens
+            .token(rig.fx.owner, rig.credential)
+            .await
+            .unwrap();
         assert_eq!(again.expose(), "tid=x");
         assert_eq!(
             rig.server.up.seat_checks.load(Ordering::SeqCst),
@@ -886,7 +898,10 @@ async fn a_user_without_a_connection_is_refused_and_never_gets_another_users_tok
     bounded(async {
         let rig = rig("pc_call_other").await;
         connect(&rig, &rig.fx.member).await;
-        rig.tokens.token(rig.fx.owner, rig.credential).await.unwrap();
+        rig.tokens
+            .token(rig.fx.owner, rig.credential)
+            .await
+            .unwrap();
         let (_, stranger) = second_member(&rig, "stranger@example.test").await;
         let checks = rig.server.up.seat_checks.load(Ordering::SeqCst);
         assert_eq!(
@@ -934,7 +949,10 @@ async fn a_credential_of_an_organization_the_user_is_not_in_serves_none_of_their
     bounded(async {
         let rig = rig("pc_call_other_org").await;
         connect(&rig, &rig.fx.member).await;
-        rig.tokens.token(rig.fx.owner, rig.credential).await.unwrap();
+        rig.tokens
+            .token(rig.fx.owner, rig.credential)
+            .await
+            .unwrap();
         rig.cache.stored.lock().unwrap().clear();
         let elsewhere = rig.fx.h.org("elsewhere").await;
         sqlx::query!(
@@ -1014,12 +1032,22 @@ async fn a_cached_token_does_not_open_after_the_user_connects_again() {
     bounded(async {
         let rig = rig("pc_call_version").await;
         connect(&rig, &rig.fx.member).await;
-        rig.tokens.token(rig.fx.owner, rig.credential).await.unwrap();
+        rig.tokens
+            .token(rig.fx.owner, rig.credential)
+            .await
+            .unwrap();
         let before = rig.server.up.seat_checks.load(Ordering::SeqCst);
         connect(&rig, &rig.fx.member).await;
         let after_connect = rig.server.up.seat_checks.load(Ordering::SeqCst);
-        assert_eq!(after_connect, before + 1, "the new device flow checks the seat");
-        rig.tokens.token(rig.fx.owner, rig.credential).await.unwrap();
+        assert_eq!(
+            after_connect,
+            before + 1,
+            "the new device flow checks the seat"
+        );
+        rig.tokens
+            .token(rig.fx.owner, rig.credential)
+            .await
+            .unwrap();
         assert_eq!(
             rig.server.up.seat_checks.load(Ordering::SeqCst),
             after_connect + 1,
@@ -1055,7 +1083,10 @@ async fn a_connection_whose_credential_changed_provider_is_refused_even_with_a_c
     bounded(async {
         let rig = rig("pc_call_rebound").await;
         connect(&rig, &rig.fx.member).await;
-        rig.tokens.token(rig.fx.owner, rig.credential).await.unwrap();
+        rig.tokens
+            .token(rig.fx.owner, rig.credential)
+            .await
+            .unwrap();
         let checks = rig.server.up.seat_checks.load(Ordering::SeqCst);
         sqlx::query!(
             "UPDATE credentials SET allowed_provider = 'chatgpt' WHERE id = $1",
@@ -1071,7 +1102,10 @@ async fn a_connection_whose_credential_changed_provider_is_refused_even_with_a_c
         );
         assert_eq!(rig.server.up.seat_checks.load(Ordering::SeqCst), checks);
         assert_eq!(state(&rig).await, ["reauth_required"]);
-        assert!(rig.cache.stored.lock().unwrap().is_empty(), "the cached token is evicted");
+        assert!(
+            rig.cache.stored.lock().unwrap().is_empty(),
+            "the cached token is evicted"
+        );
     })
     .await;
 }

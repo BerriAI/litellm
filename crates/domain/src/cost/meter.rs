@@ -43,12 +43,16 @@ pub enum InputUnit {
     Character,
     Image,
     Pixel,
-    Query { over_results: Option<NonZeroU64> },
+    Query {
+        over_results: Option<NonZeroU64>,
+    },
     Request,
     Second,
     TextMessage,
     AudioSecond,
-    VideoSecond { over_seconds: Option<NonZeroU64> },
+    VideoSecond {
+        over_seconds: Option<NonZeroU64>,
+    },
     /// `input_cost_per_task`: one agent task a call starts (manus, [用户裁定 2026-12-04：ruling 28]).
     Task,
 }

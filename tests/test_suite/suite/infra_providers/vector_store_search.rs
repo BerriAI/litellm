@@ -20,8 +20,9 @@ use litellm_infra_providers_vector::mongodb::MongoDbAdapter;
 use litellm_infra_providers_vector::opensearch::{OpenSearchAdapter, aws_target};
 use litellm_infra_providers_vector::valkey::ValkeyAdapter;
 use litellm_ports::provider::{
-    AwsCredentials, DeleteOutcome, PARAM_EMBEDDING_MODEL, Provider, ProviderResourceRef,
-    ResolvedCredentials, SigningError, UpstreamError, VectorQuery, VectorStoresProvider,
+    AwsCredentials, AwsSessionKeys, DeleteOutcome, PARAM_EMBEDDING_MODEL, Provider,
+    ProviderResourceRef, ResolvedCredentials, SigningError, UpstreamError, VectorQuery,
+    VectorStoresProvider,
 };
 use litellm_protocol::vector_stores::{SearchRequest, SearchResponse};
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
@@ -64,7 +65,10 @@ fn target(provider: &str, base: &str, pairs: &[(&str, &str)]) -> Target {
     Target::owned(provider, base, "registered-index", None, params)
 }
 
-fn with(pairs: &[(&'static str, &'static str)], more: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+fn with(
+    pairs: &[(&'static str, &'static str)],
+    more: &[(&'static str, &'static str)],
+) -> Vec<(&'static str, &'static str)> {
     pairs.iter().chain(more).copied().collect()
 }
 
@@ -142,7 +146,10 @@ async fn registering_a_search_only_store_names_the_deployment_index_and_sends_no
     let adapter = MongoDbAdapter::new(&deps());
     let full = with(
         &MONGO,
-        &[(PARAM_VECTOR_STORE_ID, STORE), (PARAM_EMBEDDING_MODEL, "query-embedder")],
+        &[
+            (PARAM_VECTOR_STORE_ID, STORE),
+            (PARAM_EMBEDDING_MODEL, "query-embedder"),
+        ],
     );
     let t = target("mongodb", &server.base_url(), &full);
     let (reference, view) = register(
@@ -153,7 +160,10 @@ async fn registering_a_search_only_store_names_the_deployment_index_and_sends_no
     .await
     .unwrap();
     assert_eq!(reference, STORE);
-    assert_eq!((view["id"].clone(), view["name"].clone()), (json!(STORE), json!("Docs")));
+    assert_eq!(
+        (view["id"].clone(), view["name"].clone()),
+        (json!(STORE), json!("Docs"))
+    );
     assert!(server.requests().is_empty());
 }
 
@@ -162,7 +172,10 @@ async fn registering_with_files_chunking_expiry_or_an_unknown_field_is_refused()
     let adapter = MongoDbAdapter::new(&deps());
     let full = with(
         &MONGO,
-        &[(PARAM_VECTOR_STORE_ID, STORE), (PARAM_EMBEDDING_MODEL, "query-embedder")],
+        &[
+            (PARAM_VECTOR_STORE_ID, STORE),
+            (PARAM_EMBEDDING_MODEL, "query-embedder"),
+        ],
     );
     let t = target("mongodb", "https://sidecar.example.com", &full);
     for body in [
@@ -172,25 +185,50 @@ async fn registering_with_files_chunking_expiry_or_an_unknown_field_is_refused()
         json!({"vector_store_id": "other_index"}),
     ] {
         let error = register(&adapter, &t, body.clone()).await.unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::BadRequest, false), "{body}");
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{body}"
+        );
     }
 }
 
 #[tokio::test]
 async fn registering_without_the_index_the_embedding_model_or_a_required_parameter_is_misconfigured()
-{
+ {
     let adapter = MongoDbAdapter::new(&deps());
     let cases: [Vec<(&str, &str)>; 5] = [
         with(&MONGO, &[(PARAM_EMBEDDING_MODEL, "query-embedder")]),
         with(&MONGO, &[(PARAM_VECTOR_STORE_ID, STORE)]),
-        with(&MONGO, &[(PARAM_VECTOR_STORE_ID, STORE), (PARAM_EMBEDDING_MODEL, "  ")]),
-        with(&MONGO[..1], &[(PARAM_VECTOR_STORE_ID, STORE), (PARAM_EMBEDDING_MODEL, "e")]),
-        with(&MONGO, &[(PARAM_VECTOR_STORE_ID, "../admin"), (PARAM_EMBEDDING_MODEL, "e")]),
+        with(
+            &MONGO,
+            &[
+                (PARAM_VECTOR_STORE_ID, STORE),
+                (PARAM_EMBEDDING_MODEL, "  "),
+            ],
+        ),
+        with(
+            &MONGO[..1],
+            &[(PARAM_VECTOR_STORE_ID, STORE), (PARAM_EMBEDDING_MODEL, "e")],
+        ),
+        with(
+            &MONGO,
+            &[
+                (PARAM_VECTOR_STORE_ID, "../admin"),
+                (PARAM_EMBEDDING_MODEL, "e"),
+            ],
+        ),
     ];
     for pairs in cases {
         let t = target("mongodb", "https://sidecar.example.com", &pairs);
-        let error = register(&adapter, &t, json!({"name": "Docs"})).await.unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::Server, false), "{pairs:?}");
+        let error = register(&adapter, &t, json!({"name": "Docs"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::Server, false),
+            "{pairs:?}"
+        );
     }
 }
 
@@ -211,14 +249,18 @@ async fn a_registered_store_is_read_renamed_and_unregistered_without_an_upstream
         .await
         .unwrap();
     assert_eq!(renamed.name.as_deref(), Some("Renamed"));
-    let expiry = serde_json::from_value(json!({"expires_after": {"anchor": "last_active_at", "days": 1}}))
-        .unwrap();
+    let expiry =
+        serde_json::from_value(json!({"expires_after": {"anchor": "last_active_at", "days": 1}}))
+            .unwrap();
     let error = adapter
         .update_on(&view, &credentials, &store, &expiry)
         .await
         .unwrap_err();
     assert_eq!(unsent(&error), (UpstreamErrorClass::BadRequest, false));
-    let deleted = adapter.delete_on(&view, &credentials, &store).await.unwrap();
+    let deleted = adapter
+        .delete_on(&view, &credentials, &store)
+        .await
+        .unwrap();
     assert!(matches!(deleted, DeleteOutcome::Deleted));
     let span = tracing::Span::none();
     let file = serde_json::from_value(json!({"file_id": "file-1"})).unwrap();
@@ -262,7 +304,7 @@ fn sidecar_page(data: Value) -> Reply {
 
 #[tokio::test]
 async fn mongodb_search_posts_the_query_vector_to_the_sidecar_with_the_bearer_key_and_reads_its_page()
-{
+ {
     let server = RecordingServer::start().await.unwrap();
     server.queue(sidecar_page(json!([{
         "score": 0.9,
@@ -303,34 +345,56 @@ async fn mongodb_search_posts_the_query_vector_to_the_sidecar_with_the_bearer_ke
     assert_eq!(page["data"].as_array().map(Vec::len), Some(1));
     let found = &page["data"][0];
     assert_eq!(
-        (found["file_id"].clone(), found["filename"].clone(), found["score"].clone()),
+        (
+            found["file_id"].clone(),
+            found["filename"].clone(),
+            found["score"].clone()
+        ),
         (json!("file-1"), json!("rust.md"), json!(0.9))
     );
-    assert_eq!(found["content"], json!([{"type": "text", "text": "Rust is a language"}]));
+    assert_eq!(
+        found["content"],
+        json!([{"type": "text", "text": "Rust is a language"}])
+    );
 }
 
 #[tokio::test]
 async fn mongodb_answer_outside_the_page_shape_fails_closed_after_sending() {
     let hit = json!({"score": 0.9, "content": [{"type": "text", "text": "x"}], "file_id": null, "filename": null});
     for reply in [
-        sidecar_page(json!([{"score": 0.9, "content": [{"type": "image", "text": "x"}], "file_id": null, "filename": null}])),
+        sidecar_page(
+            json!([{"score": 0.9, "content": [{"type": "image", "text": "x"}], "file_id": null, "filename": null}]),
+        ),
         Reply::json(200, &json!({"search_query": "q", "data": [hit.clone()]})),
-        Reply::json(200, &json!({"object": "list", "search_query": "q", "data": [hit]})),
-        Reply::json(200, &json!({"object": "vector_store.search_results.page", "search_query": "q"})),
+        Reply::json(
+            200,
+            &json!({"object": "list", "search_query": "q", "data": [hit]}),
+        ),
+        Reply::json(
+            200,
+            &json!({"object": "vector_store.search_results.page", "search_query": "q"}),
+        ),
     ] {
         let server = RecordingServer::start().await.unwrap();
         server.queue(reply);
         let t = target("mongodb", &server.base_url(), &MONGO);
-        let error = search(&MongoDbAdapter::new(&deps()), &t, STORE, json!({"query": "q"}), &bearer())
-            .await
-            .unwrap_err();
+        let error = search(
+            &MongoDbAdapter::new(&deps()),
+            &t,
+            STORE,
+            json!({"query": "q"}),
+            &bearer(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(unsent(&error), (UpstreamErrorClass::Server, true));
         assert_eq!(server.requests().len(), 1);
     }
 }
 
 #[tokio::test]
-async fn mongodb_sidecar_over_plain_http_off_loopback_or_with_userinfo_query_or_fragment_is_refused() {
+async fn mongodb_sidecar_over_plain_http_off_loopback_or_with_userinfo_query_or_fragment_is_refused()
+ {
     for base in [
         "http://sidecar.example.com",
         "http://10.0.0.5:8080",
@@ -339,10 +403,20 @@ async fn mongodb_sidecar_over_plain_http_off_loopback_or_with_userinfo_query_or_
         "https://sidecar.example.com/#frag",
     ] {
         let t = target("mongodb", base, &MONGO);
-        let error = search(&MongoDbAdapter::new(&deps()), &t, STORE, json!({"query": "q"}), &bearer())
-            .await
-            .unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::Server, false), "{base}");
+        let error = search(
+            &MongoDbAdapter::new(&deps()),
+            &t,
+            STORE,
+            json!({"query": "q"}),
+            &bearer(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::Server, false),
+            "{base}"
+        );
     }
 }
 
@@ -355,8 +429,14 @@ async fn mongodb_num_candidates_below_the_result_count_or_over_ten_thousand_is_r
         let pairs = with(&MONGO, &[("mongodb_num_candidates", configured)]);
         let t = target("mongodb", &server.base_url(), &pairs);
         let body = json!({"query": "q", "max_num_results": 3});
-        let error = search(&adapter, &t, STORE, body, &bearer()).await.unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::Server, false), "{configured}");
+        let error = search(&adapter, &t, STORE, body, &bearer())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::Server, false),
+            "{configured}"
+        );
     }
     assert!(server.requests().is_empty());
     let pairs = with(&MONGO, &[("mongodb_num_candidates", "3")]);
@@ -376,10 +456,20 @@ async fn a_search_carrying_filters_ranking_rewrite_or_an_extra_field_is_refused_
         json!({"query": "q", "rewrite_query": true}),
         json!({"query": "q", "mongodb_collection": "other"}),
     ] {
-        let error = search(&MongoDbAdapter::new(&deps()), &t, STORE, body.clone(), &bearer())
-            .await
-            .unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::BadRequest, false), "{body}");
+        let error = search(
+            &MongoDbAdapter::new(&deps()),
+            &t,
+            STORE,
+            body.clone(),
+            &bearer(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{body}"
+        );
     }
     assert!(server.requests().is_empty());
 }
@@ -393,7 +483,11 @@ async fn a_result_count_outside_one_to_fifty_is_refused_not_clamped() {
         let error = search(&MongoDbAdapter::new(&deps()), &t, STORE, body, &bearer())
             .await
             .unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::BadRequest, false), "{count}");
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{count}"
+        );
     }
     assert!(server.requests().is_empty());
 }
@@ -403,10 +497,20 @@ async fn a_stored_reference_that_is_not_a_plain_name_is_refused_before_sending()
     let server = RecordingServer::start().await.unwrap();
     let t = target("mongodb", &server.base_url(), &MONGO);
     for store in ["../admin", "a/b", "", "-x", "a b", "."] {
-        let error = search(&MongoDbAdapter::new(&deps()), &t, store, json!({"query": "q"}), &bearer())
-            .await
-            .unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::Server, false), "{store:?}");
+        let error = search(
+            &MongoDbAdapter::new(&deps()),
+            &t,
+            store,
+            json!({"query": "q"}),
+            &bearer(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::Server, false),
+            "{store:?}"
+        );
     }
     assert!(server.requests().is_empty());
 }
@@ -420,9 +524,15 @@ async fn a_bearer_store_called_without_a_header_credential_is_refused_before_sen
         value: SecretValue::new("pw"),
     };
     for credentials in [ResolvedCredentials::None, password] {
-        let error = search(&MongoDbAdapter::new(&deps()), &t, STORE, json!({"query": "q"}), &credentials)
-            .await
-            .unwrap_err();
+        let error = search(
+            &MongoDbAdapter::new(&deps()),
+            &t,
+            STORE,
+            json!({"query": "q"}),
+            &credentials,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(unsent(&error), (UpstreamErrorClass::Auth, false));
     }
     assert!(server.requests().is_empty());
@@ -441,7 +551,10 @@ impl Signer {
     }
 
     fn seen(&self) -> Vec<(String, String, Option<String>)> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -459,10 +572,11 @@ impl AwsCredentials for Signer {
                 .get("x-amz-content-sha256")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((service.to_owned(), region.to_owned(), digest));
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).push((
+                service.to_owned(),
+                region.to_owned(),
+                digest,
+            ));
             req.headers_mut().insert(
                 "authorization",
                 http::HeaderValue::from_static("AWS4-HMAC-SHA256 test-signature"),
@@ -470,18 +584,39 @@ impl AwsCredentials for Signer {
             Ok(())
         })
     }
+
+    fn session_keys(&self) -> BoxFuture<'_, Result<AwsSessionKeys, SigningError>> {
+        Box::pin(std::future::ready(Err(SigningError(
+            "the test signer only signs".to_owned(),
+        ))))
+    }
 }
 
 #[test]
 fn opensearch_aws_hosts_name_their_signing_service_and_region() {
     for (host, expected) in [
-        ("search-docs-abc.us-east-1.es.amazonaws.com", Some(("es", "us-east-1"))),
-        ("abc123.us-west-2.aoss.amazonaws.com", Some(("aoss", "us-west-2"))),
-        ("abc123.us-gov-west-1.aoss-fips.amazonaws.com", Some(("aoss", "us-gov-west-1"))),
-        ("search-docs.cn-north-1.es.amazonaws.com.cn", Some(("es", "cn-north-1"))),
+        (
+            "search-docs-abc.us-east-1.es.amazonaws.com",
+            Some(("es", "us-east-1")),
+        ),
+        (
+            "abc123.us-west-2.aoss.amazonaws.com",
+            Some(("aoss", "us-west-2")),
+        ),
+        (
+            "abc123.us-gov-west-1.aoss-fips.amazonaws.com",
+            Some(("aoss", "us-gov-west-1")),
+        ),
+        (
+            "search-docs.cn-north-1.es.amazonaws.com.cn",
+            Some(("es", "cn-north-1")),
+        ),
         ("abc123.aoss.eu-west-1.on.aws", Some(("aoss", "eu-west-1"))),
         ("docs.aos.ap-south-1.on.aws", Some(("es", "ap-south-1"))),
-        ("search-docs-abc.us-east-1.es.amazonaws.com.", Some(("es", "us-east-1"))),
+        (
+            "search-docs-abc.us-east-1.es.amazonaws.com.",
+            Some(("es", "us-east-1")),
+        ),
         ("us-east-1.es.amazonaws.com", None),
         ("docs.US-EAST-1.es.amazonaws.com", None),
         ("docs.us-east-1.s3.amazonaws.com", None),
@@ -514,9 +649,15 @@ async fn opensearch_search_signs_the_knn_body_with_its_payload_digest_and_maps_s
     let t = target("opensearch", &server.base_url(), &[REGION]);
     let (signer, credentials) = Signer::new();
     let body = json!({"query": "knn", "max_num_results": 4});
-    let page = search(&OpenSearchAdapter::new(&deps()), &t, STORE, body, &credentials)
-        .await
-        .unwrap();
+    let page = search(
+        &OpenSearchAdapter::new(&deps()),
+        &t,
+        STORE,
+        body,
+        &credentials,
+    )
+    .await
+    .unwrap();
     let sent = server.requests();
     assert_eq!(sent.len(), 1);
     assert_eq!(
@@ -532,7 +673,10 @@ async fn opensearch_search_signs_the_knn_body_with_its_payload_digest_and_maps_s
         })
     );
     let digest = hex::encode(Sha256::digest(&sent[0].body));
-    assert_eq!(sent[0].header("x-amz-content-sha256"), Some(digest.as_str()));
+    assert_eq!(
+        sent[0].header("x-amz-content-sha256"),
+        Some(digest.as_str())
+    );
     assert_eq!(
         sent[0].header("authorization"),
         Some("AWS4-HMAC-SHA256 test-signature")
@@ -543,11 +687,21 @@ async fn opensearch_search_signs_the_knn_body_with_its_payload_digest_and_maps_s
     );
     let found = &page["data"][0];
     assert_eq!(
-        (found["file_id"].clone(), found["filename"].clone(), found["score"].clone()),
+        (
+            found["file_id"].clone(),
+            found["filename"].clone(),
+            found["score"].clone()
+        ),
         (json!("doc-1"), json!("knn.md"), json!(0.82))
     );
-    assert_eq!(found["content"], json!([{"type": "text", "text": "OpenSearch k-NN"}]));
-    assert_eq!(found["attributes"], json!({"filename": "knn.md", "year": 2024}));
+    assert_eq!(
+        found["content"],
+        json!([{"type": "text", "text": "OpenSearch k-NN"}])
+    );
+    assert_eq!(
+        found["attributes"],
+        json!({"filename": "knn.md", "year": 2024})
+    );
 }
 
 #[tokio::test]
@@ -556,14 +710,27 @@ async fn opensearch_without_a_region_or_on_a_serverless_per_account_endpoint_is_
     for (base, pairs) in [
         ("https://search.example.com", vec![]),
         ("https://search.example.com", vec![("region", "US-EAST-1")]),
-        ("https://123456789012.us-east-1.aoss.amazonaws.com", vec![REGION]),
+        (
+            "https://123456789012.us-east-1.aoss.amazonaws.com",
+            vec![REGION],
+        ),
     ] {
         let t = target("opensearch", base, &pairs);
         let (signer, credentials) = Signer::new();
-        let error = search(&OpenSearchAdapter::new(&deps()), &t, STORE, json!({"query": "q"}), &credentials)
-            .await
-            .unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::Server, false), "{base}");
+        let error = search(
+            &OpenSearchAdapter::new(&deps()),
+            &t,
+            STORE,
+            json!({"query": "q"}),
+            &credentials,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::Server, false),
+            "{base}"
+        );
         assert!(signer.seen().is_empty(), "{base}");
     }
 }
@@ -688,17 +855,29 @@ async fn valkey_search_issues_one_ft_search_with_the_packed_vector_and_orders_hi
     let resp = Resp::start(SEARCH_REPLY).await;
     let t = target("valkey", &resp.base(), &[]);
     let body = json!({"query": "nearest", "max_num_results": 2});
-    let page = search(&ValkeyAdapter::new(&deps()), &t, STORE, body, &password("valkey-pw"))
-        .await
-        .unwrap();
+    let page = search(
+        &ValkeyAdapter::new(&deps()),
+        &t,
+        STORE,
+        body,
+        &password("valkey-pw"),
+    )
+    .await
+    .unwrap();
     let commands = resp.commands();
     let auth: Vec<&Vec<Vec<u8>>> = commands
         .iter()
         .filter(|command| command[0].eq_ignore_ascii_case(b"AUTH"))
         .collect();
     assert_eq!(auth.len(), 1);
-    assert_eq!(auth[0].last().map(Vec::as_slice), Some(b"valkey-pw".as_slice()));
-    let packed: Vec<u8> = VECTOR.iter().flat_map(|value| value.to_le_bytes()).collect();
+    assert_eq!(
+        auth[0].last().map(Vec::as_slice),
+        Some(b"valkey-pw".as_slice())
+    );
+    let packed: Vec<u8> = VECTOR
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
     let args: [&[u8]; 16] = [
         b"FT.SEARCH",
         b"idx_1",
@@ -726,10 +905,17 @@ async fn valkey_search_issues_one_ft_search_with_the_packed_vector_and_orders_hi
     let data = page["data"].as_array().unwrap();
     assert_eq!(data.len(), 2);
     assert_eq!(
-        (data[0]["file_id"].clone(), data[0]["filename"].clone(), data[0]["score"].clone()),
+        (
+            data[0]["file_id"].clone(),
+            data[0]["filename"].clone(),
+            data[0]["score"].clone()
+        ),
         (json!("doc:2"), json!("doc:2"), json!(0.75))
     );
-    assert_eq!(data[0]["content"], json!([{"type": "text", "text": "second"}]));
+    assert_eq!(
+        data[0]["content"],
+        json!([{"type": "text", "text": "second"}])
+    );
     assert_eq!(
         (data[1]["file_id"].clone(), data[1]["score"].clone()),
         (json!("doc:1"), json!(0.5))
@@ -740,9 +926,15 @@ async fn valkey_search_issues_one_ft_search_with_the_packed_vector_and_orders_hi
 async fn valkey_reply_that_is_not_a_search_result_fails_closed_after_sending() {
     let resp = Resp::start(b"*2\r\n$5\r\ndoc:1\r\n$1\r\nx\r\n").await;
     let t = target("valkey", &resp.base(), &[]);
-    let error = search(&ValkeyAdapter::new(&deps()), &t, STORE, json!({"query": "q"}), &ResolvedCredentials::None)
-        .await
-        .unwrap_err();
+    let error = search(
+        &ValkeyAdapter::new(&deps()),
+        &t,
+        STORE,
+        json!({"query": "q"}),
+        &ResolvedCredentials::None,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(unsent(&error), (UpstreamErrorClass::Server, true));
 }
 
@@ -756,9 +948,15 @@ async fn valkey_address_outside_the_deployment_policy_is_refused_before_connecti
     spelled_org.row.owner_org = Some(OrgId::new(Ulid::new()));
     let private = target("valkey", "redis://10.0.0.5:6379", &[]);
     for t in [organization, spelled_org, private] {
-        let error = search(&ValkeyAdapter::new(&deps()), &t, STORE, json!({"query": "q"}), &password("pw"))
-            .await
-            .unwrap_err();
+        let error = search(
+            &ValkeyAdapter::new(&deps()),
+            &t,
+            STORE,
+            json!({"query": "q"}),
+            &password("pw"),
+        )
+        .await
+        .unwrap_err();
         assert!(!error.sent);
     }
     assert_eq!(resp.connections.load(Ordering::SeqCst), 0);
@@ -774,10 +972,20 @@ async fn valkey_userinfo_database_path_query_or_other_scheme_endpoints_are_misco
         "http://127.0.0.1:6379",
     ] {
         let t = target("valkey", base, &[]);
-        let error = search(&ValkeyAdapter::new(&deps()), &t, STORE, json!({"query": "q"}), &password("pw"))
-            .await
-            .unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::Server, false), "{base}");
+        let error = search(
+            &ValkeyAdapter::new(&deps()),
+            &t,
+            STORE,
+            json!({"query": "q"}),
+            &password("pw"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::Server, false),
+            "{base}"
+        );
     }
 }
 
@@ -790,10 +998,20 @@ async fn valkey_field_names_outside_letters_digits_and_underscore_are_refused() 
         [("valkey_embedding_field", "x-y")],
     ] {
         let t = target("valkey", &resp.base(), &pairs);
-        let error = search(&ValkeyAdapter::new(&deps()), &t, STORE, json!({"query": "q"}), &password("pw"))
-            .await
-            .unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::Server, false), "{pairs:?}");
+        let error = search(
+            &ValkeyAdapter::new(&deps()),
+            &t,
+            STORE,
+            json!({"query": "q"}),
+            &password("pw"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::Server, false),
+            "{pairs:?}"
+        );
     }
     assert_eq!(resp.connections.load(Ordering::SeqCst), 0);
 }
@@ -822,16 +1040,23 @@ async fn valkey_plain_tcp_is_refused_for_a_public_address_and_for_every_organiza
     let mut organization_public = target("valkey", "redis://8.8.8.8:6379", &[]);
     organization_public.row.owner_org = Some(OrgId::new(Ulid::new()));
     for t in [platform_public, organization_public] {
-        let error = search(&ValkeyAdapter::new(&deps()), &t, STORE, json!({"query": "q"}), &password("pw"))
-            .await
-            .unwrap_err();
+        let error = search(
+            &ValkeyAdapter::new(&deps()),
+            &t,
+            STORE,
+            json!({"query": "q"}),
+            &password("pw"),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(unsent(&error), (UpstreamErrorClass::Server, false));
     }
     assert_eq!(resp.connections.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
-async fn valkey_rediss_dials_tls_to_the_checked_address_and_fails_closed_without_a_valid_certificate() {
+async fn valkey_rediss_dials_tls_to_the_checked_address_and_fails_closed_without_a_valid_certificate()
+ {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let first = tokio::spawn(async move {
@@ -841,9 +1066,15 @@ async fn valkey_rediss_dials_tls_to_the_checked_address_and_fails_closed_without
         byte[0]
     });
     let t = target("valkey", &format!("rediss://127.0.0.1:{port}"), &[]);
-    let error = search(&ValkeyAdapter::new(&deps()), &t, STORE, json!({"query": "q"}), &password("pw"))
-        .await
-        .unwrap_err();
+    let error = search(
+        &ValkeyAdapter::new(&deps()),
+        &t,
+        STORE,
+        json!({"query": "q"}),
+        &password("pw"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(unsent(&error), (UpstreamErrorClass::Connection, false));
     // 0x16 opens a TLS handshake record: the password never went out in the clear.
     assert_eq!(first.await.unwrap(), 0x16);
@@ -855,9 +1086,15 @@ async fn valkey_reply_over_the_size_cap_fails_closed_while_it_is_read() {
     huge.resize(huge.len() + 20 * 1024 * 1024, b'x');
     let resp = Resp::start(&huge).await;
     let t = target("valkey", &resp.base(), &[]);
-    let error = search(&ValkeyAdapter::new(&deps()), &t, STORE, json!({"query": "q"}), &ResolvedCredentials::None)
-        .await
-        .unwrap_err();
+    let error = search(
+        &ValkeyAdapter::new(&deps()),
+        &t,
+        STORE,
+        json!({"query": "q"}),
+        &ResolvedCredentials::None,
+    )
+    .await
+    .unwrap_err();
     // Buffering the declared 100 MB would outlast the attempt and end as a timeout instead.
     assert_eq!(unsent(&error), (UpstreamErrorClass::Server, true));
 }
@@ -867,9 +1104,15 @@ async fn valkey_reply_with_more_documents_than_asked_for_is_refused() {
     let resp = Resp::start(SEARCH_REPLY).await;
     let t = target("valkey", &resp.base(), &[]);
     let body = json!({"query": "q", "max_num_results": 1});
-    let error = search(&ValkeyAdapter::new(&deps()), &t, STORE, body, &ResolvedCredentials::None)
-        .await
-        .unwrap_err();
+    let error = search(
+        &ValkeyAdapter::new(&deps()),
+        &t,
+        STORE,
+        body,
+        &ResolvedCredentials::None,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(unsent(&error), (UpstreamErrorClass::Server, true));
 }
 
@@ -881,9 +1124,15 @@ $15\r\nvector_distance\r\n$3\r\n0.5\r\n$5\r\nextra\r\n$1\r\nb\r\n",
     )
     .await;
     let t = target("valkey", &resp.base(), &[]);
-    let error = search(&ValkeyAdapter::new(&deps()), &t, STORE, json!({"query": "q"}), &ResolvedCredentials::None)
-        .await
-        .unwrap_err();
+    let error = search(
+        &ValkeyAdapter::new(&deps()),
+        &t,
+        STORE,
+        json!({"query": "q"}),
+        &ResolvedCredentials::None,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(unsent(&error), (UpstreamErrorClass::Server, true));
 }
 
@@ -938,7 +1187,10 @@ async fn milvus_search_posts_the_collection_vector_and_allowed_fields_with_the_b
         (found["file_id"].clone(), found["score"].clone()),
         (Value::Null, json!(0.8))
     );
-    assert_eq!(found["content"], json!([{"type": "text", "text": "Milvus text"}]));
+    assert_eq!(
+        found["content"],
+        json!([{"type": "text", "text": "Milvus text"}])
+    );
     assert_eq!(found["attributes"], json!({"title": "T"}));
 }
 
@@ -958,10 +1210,20 @@ async fn milvus_client_fields_outside_the_allowlist_or_their_bounds_are_refused_
         json!({"query": "q", "searchParams": "nprobe"}),
         json!({"query": "q", "filters": {"key": "a", "type": "eq", "value": 1}}),
     ] {
-        let error = search(&MilvusAdapter::new(&deps()), &t, "coll", body.clone(), &bearer())
-            .await
-            .unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::BadRequest, false), "{body}");
+        let error = search(
+            &MilvusAdapter::new(&deps()),
+            &t,
+            "coll",
+            body.clone(),
+            &bearer(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{body}"
+        );
     }
     assert!(server.requests().is_empty());
 }
@@ -969,11 +1231,20 @@ async fn milvus_client_fields_outside_the_allowlist_or_their_bounds_are_refused_
 #[tokio::test]
 async fn milvus_answer_with_a_nonzero_code_fails_with_that_provider_code() {
     let server = RecordingServer::start().await.unwrap();
-    server.queue(Reply::json(200, &json!({"code": 1100, "message": "invalid parameter"})));
+    server.queue(Reply::json(
+        200,
+        &json!({"code": 1100, "message": "invalid parameter"}),
+    ));
     let t = target("milvus", &server.base_url(), &MILVUS);
-    let error = search(&MilvusAdapter::new(&deps()), &t, "coll", json!({"query": "q"}), &bearer())
-        .await
-        .unwrap_err();
+    let error = search(
+        &MilvusAdapter::new(&deps()),
+        &t,
+        "coll",
+        json!({"query": "q"}),
+        &bearer(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(unsent(&error), (UpstreamErrorClass::Server, true));
     assert_eq!(error.provider_code.as_deref(), Some("1100"));
 }
@@ -981,12 +1252,26 @@ async fn milvus_answer_with_a_nonzero_code_fails_with_that_provider_code() {
 #[tokio::test]
 async fn milvus_without_its_vector_or_text_field_is_misconfigured_before_sending() {
     let server = RecordingServer::start().await.unwrap();
-    for pairs in [&MILVUS[1..], &[MILVUS[0]][..], &[("milvus_anns_field", "v/x"), MILVUS[1]][..]] {
+    for pairs in [
+        &MILVUS[1..],
+        &[MILVUS[0]][..],
+        &[("milvus_anns_field", "v/x"), MILVUS[1]][..],
+    ] {
         let t = target("milvus", &server.base_url(), pairs);
-        let error = search(&MilvusAdapter::new(&deps()), &t, "coll", json!({"query": "q"}), &bearer())
-            .await
-            .unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::Server, false), "{pairs:?}");
+        let error = search(
+            &MilvusAdapter::new(&deps()),
+            &t,
+            "coll",
+            json!({"query": "q"}),
+            &bearer(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::Server, false),
+            "{pairs:?}"
+        );
     }
     assert!(server.requests().is_empty());
 }

@@ -223,7 +223,12 @@ impl AzureAiAgentsAdapter {
         let base = exchange.d.base_url;
         let thread = created_id(
             &self
-                .send(exchange, Method::POST, &with_segments(base, &["threads"])?, Some(json!({})))
+                .send(
+                    exchange,
+                    Method::POST,
+                    &with_segments(base, &["threads"])?,
+                    Some(json!({})),
+                )
                 .await?,
         )?;
         let messages_url = with_segments(base, &["threads", &thread, "messages"])?;
@@ -254,7 +259,11 @@ impl AzureAiAgentsAdapter {
         answer_of(&listed)
     }
 
-    async fn await_run(&self, exchange: &Exchange<'_>, status_url: &Url) -> Result<(), UpstreamError> {
+    async fn await_run(
+        &self,
+        exchange: &Exchange<'_>,
+        status_url: &Url,
+    ) -> Result<(), UpstreamError> {
         for poll in 0..MAX_POLLS {
             if poll > 0 {
                 tokio::time::sleep(POLL_PERIOD).await;

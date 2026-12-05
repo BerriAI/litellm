@@ -207,7 +207,10 @@ impl ProviderCredentials {
         if request_key.is_some() {
             tracing::warn!(provider = %d.provider, "a client key is refused for a provider that takes the caller's own token");
             return Err(AppError::InvalidRequest {
-                reason: format!("{} takes no client key; connect your own account", d.provider),
+                reason: format!(
+                    "{} takes no client key; connect your own account",
+                    d.provider
+                ),
             });
         }
         let Some(user) = user else {

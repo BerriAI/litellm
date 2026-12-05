@@ -178,7 +178,10 @@ impl MilvusAdapter {
                 _ => None,
             })
             .unwrap_or_default();
-        if !output.iter().any(|field| field.as_str() == Some(text_field)) {
+        if !output
+            .iter()
+            .any(|field| field.as_str() == Some(text_field))
+        {
             output.push(Value::String(text_field.to_owned()));
         }
         body.insert("collectionName".to_owned(), json!(collection));
@@ -197,7 +200,10 @@ impl MilvusAdapter {
         authorized(&mut headers, call.credentials)?;
         let request = json_post(&url, headers, &Value::Object(body))?;
         let bytes = exchange(&self.sender, &call, request).await?;
-        Ok((answer_of(&bytes, &call.request.text, text_field)?, search_usage()))
+        Ok((
+            answer_of(&bytes, &call.request.text, text_field)?,
+            search_usage(),
+        ))
     }
 }
 

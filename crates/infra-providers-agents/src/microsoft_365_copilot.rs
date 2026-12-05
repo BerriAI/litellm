@@ -291,9 +291,9 @@ fn graph_chat_request(messages: &[chat::Message], time_zone: &str) -> Result<Val
         .enumerate()
         .filter(|(index, _)| *index != last_user)
         .map(|(_, message)| {
-            message_text(message).map(|text| {
-                json!({"text": text, "description": format!("{} message", message.role)})
-            })
+            message_text(message).map(
+                |text| json!({"text": text, "description": format!("{} message", message.role)}),
+            )
         })
         .collect::<Result<Vec<Value>, UpstreamError>>()?;
     let mut body = json!({

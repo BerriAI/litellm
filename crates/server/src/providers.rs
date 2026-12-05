@@ -16,7 +16,7 @@ use litellm_app::providers::aliases::{AliasError, AliasTable, Declared, builtin_
 use litellm_app::providers::{CredentialStore, ProviderCredentials, TokenSources};
 use litellm_app::secrets::CredentialService;
 use litellm_domain::credential::{CredentialKind, CredentialPayload, DatabricksOauthPayload};
-use litellm_domain::ids::{CredentialId, OrgId};
+use litellm_domain::ids::{CredentialId, OrgId, UserId};
 use litellm_domain::router::policy::Endpoint;
 use litellm_domain::secret_ref::SecretField;
 use litellm_infra_cloud_auth::CloudIdentities;
@@ -1079,7 +1079,9 @@ impl ServerCallerTokens {
             Ok(None) => Err(not_connected(&d.provider)),
             Err(error) => {
                 tracing::warn!(%error, provider = %d.provider, "a delegated token could not be read");
-                Err(AppError::Internal("the caller's delegated token is unavailable"))
+                Err(AppError::Internal(
+                    "the caller's delegated token is unavailable",
+                ))
             }
         }
     }

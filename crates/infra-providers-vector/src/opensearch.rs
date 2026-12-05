@@ -104,9 +104,7 @@ pub fn aws_target(host: &str) -> Option<(&'static str, &str)> {
 
 /// The signing service and region of a deployment: the endpoint host's, else `es` in the
 /// deployment's `region`. A Serverless per-account endpoint (a 12-digit first label) is refused.
-fn signing_target<'a>(
-    d: &'a DeploymentView<'_>,
-) -> Result<(&'static str, &'a str), UpstreamError> {
+fn signing_target<'a>(d: &'a DeploymentView<'_>) -> Result<(&'static str, &'a str), UpstreamError> {
     let host = d
         .base_url
         .host_str()

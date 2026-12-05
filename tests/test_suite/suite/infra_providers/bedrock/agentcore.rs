@@ -408,8 +408,10 @@ async fn a_gateway_error_a_tool_error_or_no_result_is_a_sent_server_failure() {
     let fake = Fake::start(vec![
         json_reply(&json!({"jsonrpc": "2.0", "id": 1,
             "error": {"code": -32602, "message": "unknown tool"}})),
-        json_reply(&json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": true,
-            "content": [{"type": "text", "text": "[]"}]}})),
+        json_reply(
+            &json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": true,
+            "content": [{"type": "text", "text": "[]"}]}}),
+        ),
         json_reply(&json!({"jsonrpc": "2.0", "id": 1})),
     ])
     .await;

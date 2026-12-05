@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use litellm_domain::cost::bound::{PRICE_REQUIRED, Unboundable, UpperBound};
 use litellm_domain::cost::meter::{InputUnit, Meter};
-use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::ids::OrgId;
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::policy::{DeploymentParams, UnsupportedPolicy};
 use litellm_domain::usage::Usage;
 use litellm_infra_providers_azure_ai::ad_scope;
@@ -108,7 +108,10 @@ async fn run(
 
 /// The replies of a run that completes after `polls` statuses, then the thread listing.
 fn queue_flow(server: &RecordingServer, messages: usize, statuses: &[&str], listing: Value) {
-    server.queue(Reply::json(200, &json!({"id": "thread_1", "object": "thread"})));
+    server.queue(Reply::json(
+        200,
+        &json!({"id": "thread_1", "object": "thread"}),
+    ));
     for index in 0..messages {
         server.queue(Reply::json(
             200,
@@ -229,7 +232,10 @@ async fn the_deployment_api_version_replaces_the_default_on_every_call() {
         panic!("a complete answer was expected");
     };
     assert!(
-        !response.choices[0].message.extra.contains_key("annotations"),
+        !response.choices[0]
+            .message
+            .extra
+            .contains_key("annotations"),
         "no annotations, no field"
     );
     for recorded in server.requests() {
@@ -333,17 +339,11 @@ async fn an_azure_ad_token_is_never_sent_outside_an_azure_ai_host() {
     let error = run_with(&base, &[], &token, conversation())
         .await
         .unwrap_err();
-    assert_eq!(
-        (error.class, error.sent),
-        (UpstreamErrorClass::Auth, false)
-    );
+    assert_eq!((error.class, error.sent), (UpstreamErrorClass::Auth, false));
     let error = run_with(&base, &[], &ResolvedCredentials::None, conversation())
         .await
         .unwrap_err();
-    assert_eq!(
-        (error.class, error.sent),
-        (UpstreamErrorClass::Auth, false)
-    );
+    assert_eq!((error.class, error.sent), (UpstreamErrorClass::Auth, false));
     assert!(server.requests().is_empty());
 }
 
@@ -354,7 +354,12 @@ async fn an_organizations_deployment_never_borrows_the_hosts_identity() {
         error.to_string(),
         "credentials: an organization's azure ai agents deployment has no azure identity of its own"
     );
-    let mut row = deployment_row(PROVIDER_ID, "https://r.services.ai.azure.com", AGENT, params(&[]));
+    let mut row = deployment_row(
+        PROVIDER_ID,
+        "https://r.services.ai.azure.com",
+        AGENT,
+        params(&[]),
+    );
     row.owner_org = Some(OrgId::new(ulid::Ulid::new()));
     let adapter = adapter();
     let pending = Provider::host_credentials(&adapter, &row).expect("a host source exists");

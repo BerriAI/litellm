@@ -221,7 +221,11 @@ fn task_body(
             tracing::debug!(param = %unsupported.name, "manus_parameter_refused");
             refused(UpstreamErrorClass::BadRequest)
         })?;
-    for name in dropped.iter().map(String::as_str).chain(["stream", "stream_options"]) {
+    for name in dropped
+        .iter()
+        .map(String::as_str)
+        .chain(["stream", "stream_options"])
+    {
         body.remove(name);
     }
     let profile = agent_profile(model).to_owned();
@@ -338,21 +342,19 @@ fn relay(
 ) -> BoxStream<'static, Result<StreamItem<responses::StreamEvent>, UpstreamError>> {
     let whole = serde_json::to_value(&response).unwrap_or_else(|_| raw.clone());
     let mut events = vec![event("response.created", json!({"response": whole}))];
-    events.extend(
-        output_texts(raw)
-            .into_iter()
-            .map(|(item_id, output_index, content_index, delta)| {
-                event(
-                    "response.output_text.delta",
-                    json!({
-                        "item_id": item_id,
-                        "output_index": output_index,
-                        "content_index": content_index,
-                        "delta": delta,
-                    }),
-                )
-            }),
-    );
+    events.extend(output_texts(raw).into_iter().map(
+        |(item_id, output_index, content_index, delta)| {
+            event(
+                "response.output_text.delta",
+                json!({
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "content_index": content_index,
+                    "delta": delta,
+                }),
+            )
+        },
+    ));
     events.push(event(terminal_kind(raw), json!({"response": whole})));
     stream::iter(
         events

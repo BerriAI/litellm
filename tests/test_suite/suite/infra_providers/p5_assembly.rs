@@ -186,6 +186,7 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
         litellm_infra_providers_native::oci::PROVIDER_ID,
         litellm_infra_providers_native::sagemaker::PROVIDER_ID,
         litellm_infra_providers_native::sap::PROVIDER_ID,
+        litellm_infra_providers_native::scaledown::PROVIDER_ID,
         litellm_infra_providers_native::watsonx::PROVIDER_ID,
         litellm_infra_providers_native::watsonx::TEXT_PROVIDER_ID,
         litellm_infra_providers_native::gigachat::PROVIDER_ID,
@@ -204,6 +205,7 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
         litellm_infra_providers_aws::TEXTRACT_ID,
         litellm_infra_providers_aws::SAGEMAKER_CHAT_ID,
         litellm_infra_providers_aws::SAGEMAKER_NOVA_ID,
+        litellm_infra_providers_aws::S3_VECTORS_ID,
         litellm_infra_providers_azure_ai::PROVIDER_ID,
         litellm_infra_providers_azure_ai::agents::PROVIDER_ID,
     ];
@@ -334,6 +336,7 @@ fn a_second_native_adapter_registers_without_touching_server_providers() {
             litellm_infra_providers_native::oci::PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::sagemaker::PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::sap::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::scaledown::PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::watsonx::PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::watsonx::TEXT_PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::gigachat::PROVIDER_ID.to_owned(),

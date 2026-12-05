@@ -55,7 +55,10 @@ async fn retrieve(
     let store = ProviderResourceRef::new(KNOWLEDGE_BASE);
     let (page, _) = target
         .adapter
-        .search_on(&store, call(search_request(body), &view, credentials, &span))
+        .search_on(
+            &store,
+            call(search_request(body), &view, credentials, &span),
+        )
         .await?;
     Ok(serde_json::to_value(&page).unwrap())
 }
@@ -98,13 +101,28 @@ async fn s3_vectors_posts_the_signed_query_vector_and_keeps_only_hits_with_sourc
     let data = page["data"].as_array().unwrap();
     assert_eq!(data.len(), 2);
     assert_eq!(
-        (data[0]["file_id"].clone(), data[0]["filename"].clone(), data[0]["score"].clone()),
+        (
+            data[0]["file_id"].clone(),
+            data[0]["filename"].clone(),
+            data[0]["score"].clone()
+        ),
         (json!("s3-vectors-chunk-3"), json!("a.pdf"), json!(0.75))
     );
-    assert_eq!(data[0]["content"], json!([{"type": "text", "text": "alpha chunk"}]));
     assert_eq!(
-        (data[1]["file_id"].clone(), data[1]["filename"].clone(), data[1]["score"].clone()),
-        (json!("s3-vectors-chunk-c9"), json!("document-c9"), json!(0.0))
+        data[0]["content"],
+        json!([{"type": "text", "text": "alpha chunk"}])
+    );
+    assert_eq!(
+        (
+            data[1]["file_id"].clone(),
+            data[1]["filename"].clone(),
+            data[1]["score"].clone()
+        ),
+        (
+            json!("s3-vectors-chunk-c9"),
+            json!("document-c9"),
+            json!(0.0)
+        )
     );
 }
 
@@ -118,14 +136,22 @@ async fn s3_vectors_store_may_name_its_bucket_and_otherwise_needs_the_deployment
         .unwrap();
     let sent = fake.only().json();
     assert_eq!(
-        (sent["vectorBucketName"].clone(), sent["indexName"].clone(), sent["topK"].clone()),
+        (
+            sent["vectorBucketName"].clone(),
+            sent["indexName"].clone(),
+            sent["topK"].clone()
+        ),
         (json!("bucket-2"), json!("idx-2"), json!(7))
     );
     for store in ["idx-2", "bucket-2:idx:extra", "bucket/2:idx-2", ":idx-2"] {
         let error = query_vectors(&target, store, json!({"query": "q"}), &sigv4())
             .await
             .unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::Server, false), "{store}");
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::Server, false),
+            "{store}"
+        );
     }
     assert_eq!(fake.requests().len(), 1);
 }
@@ -138,7 +164,11 @@ async fn s3_vectors_without_a_valid_region_or_with_a_result_count_over_the_cap_i
         let error = query_vectors(&target, "idx-1", json!({"query": "q"}), &sigv4())
             .await
             .unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::Server, false), "{pairs:?}");
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::Server, false),
+            "{pairs:?}"
+        );
     }
     let target = Target::new(&fake.base, "titan-embed", &[REGION, BUCKET]);
     for body in [
@@ -148,7 +178,11 @@ async fn s3_vectors_without_a_valid_region_or_with_a_result_count_over_the_cap_i
         let error = query_vectors(&target, "idx-1", body.clone(), &sigv4())
             .await
             .unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::BadRequest, false), "{body}");
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{body}"
+        );
     }
     assert!(fake.requests().is_empty());
 }
@@ -169,7 +203,11 @@ async fn s3_vectors_organization_endpoint_must_be_exactly_the_official_regional_
         let error = query_vectors(&target, "idx-1", json!({"query": "q"}), &credentials)
             .await
             .unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::Server, false), "{base}");
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::Server, false),
+            "{base}"
+        );
         assert!(signer.seen().is_empty(), "{base}");
     }
     let mut target = Target::new(
@@ -201,8 +239,21 @@ async fn s3_vectors_registration_needs_the_region_and_the_embedding_model_and_te
     let credentials = ResolvedCredentials::None;
     let span = tracing::Span::none();
     let cases = [
-        (vec![("vector_store_id", "idx-1"), (PARAM_EMBEDDING_MODEL, "embedder"), REGION], true),
-        (vec![("vector_store_id", "idx-1"), (PARAM_EMBEDDING_MODEL, "embedder")], false),
+        (
+            vec![
+                ("vector_store_id", "idx-1"),
+                (PARAM_EMBEDDING_MODEL, "embedder"),
+                REGION,
+            ],
+            true,
+        ),
+        (
+            vec![
+                ("vector_store_id", "idx-1"),
+                (PARAM_EMBEDDING_MODEL, "embedder"),
+            ],
+            false,
+        ),
         (vec![("vector_store_id", "idx-1"), REGION], false),
     ];
     for (pairs, registers) in cases {
@@ -223,7 +274,11 @@ async fn s3_vectors_registration_needs_the_region_and_the_embedding_model_and_te
             }
         }
     }
-    let target = Target::new("https://s3vectors.us-east-1.api.aws", "titan-embed", &[REGION]);
+    let target = Target::new(
+        "https://s3vectors.us-east-1.api.aws",
+        "titan-embed",
+        &[REGION],
+    );
     let view = target.view();
     let store = ProviderResourceRef::new("idx-1");
     let request = search_request(json!({"query": "q"}));
@@ -275,10 +330,17 @@ async fn knowledge_base_retrieve_posts_the_query_to_its_path_and_maps_the_result
     let data = page["data"].as_array().unwrap();
     assert_eq!(data.len(), 2);
     assert_eq!(
-        (data[0]["file_id"].clone(), data[0]["filename"].clone(), data[0]["score"].clone()),
+        (
+            data[0]["file_id"].clone(),
+            data[0]["filename"].clone(),
+            data[0]["score"].clone()
+        ),
         (json!("s3://bucket/docs/a.pdf"), json!("a.pdf"), json!(0.7))
     );
-    assert_eq!(data[0]["content"], json!([{"type": "text", "text": "chunk one"}]));
+    assert_eq!(
+        data[0]["content"],
+        json!([{"type": "text", "text": "chunk one"}])
+    );
     assert_eq!(
         data[0]["attributes"],
         json!({"x-amz-bedrock-kb-source-uri": "s3://bucket/docs/a.pdf", "x-amz-bedrock-kb-chunk-id": "c1"})
@@ -314,9 +376,10 @@ async fn knowledge_base_of_an_organization_is_signed_for_the_agent_runtime_host_
 
 /// A Bedrock-form filter nesting `andAll` `depth` times.
 fn nested(depth: usize) -> Value {
-    (0..depth).fold(json!({"equals": {"key": "k", "value": 1}}), |inner, _| {
-        json!({"andAll": [inner, {"equals": {"key": "k", "value": 2}}]})
-    })
+    (0..depth).fold(
+        json!({"equals": {"key": "k", "value": 1}}),
+        |inner, _| json!({"andAll": [inner, {"equals": {"key": "k", "value": 2}}]}),
+    )
 }
 
 #[tokio::test]
@@ -387,7 +450,11 @@ async fn knowledge_base_unknown_operators_malformed_filters_and_unpriced_options
     ] {
         let body = json!({"query": "q", "filters": filters.clone()});
         let error = retrieve(&target, body, &sigv4()).await.unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::BadRequest, false), "{filters}");
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{filters}"
+        );
     }
     for body in [
         json!({"query": "q", "ranking_options": {"ranker": "auto"}}),
@@ -398,7 +465,11 @@ async fn knowledge_base_unknown_operators_malformed_filters_and_unpriced_options
         json!({"query": "  "}),
     ] {
         let error = retrieve(&target, body.clone(), &sigv4()).await.unwrap_err();
-        assert_eq!(unsent(&error), (UpstreamErrorClass::BadRequest, false), "{body}");
+        assert_eq!(
+            unsent(&error),
+            (UpstreamErrorClass::BadRequest, false),
+            "{body}"
+        );
     }
     assert!(fake.requests().is_empty());
 }

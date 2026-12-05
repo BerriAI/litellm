@@ -27,7 +27,7 @@ kind = "header"
 header = "Authorization"
 format = "Bearer {key}"
 personal_connection = true
-static_headers = { "copilot-integration-id" = "vscode-chat", "editor-version" = "vscode/1.95.0", "editor-plugin-version" = "copilot-chat/0.26.7", "user-agent" = "GitHubCopilotChat/0.26.7", "openai-intent" = "conversation-panel", "x-github-api-version" = "2025-04-01" }
+static_headers = { "copilot-integration-id" = "vscode-chat", "editor-version" = "vscode/1.95.0", "editor-plugin-version" = "copilot-chat/0.26.7", "openai-intent" = "conversation-panel", "x-github-api-version" = "2025-04-01" }
 
 # Streamed usage is not documented: estimated until recorded.
 [protocols.chat]

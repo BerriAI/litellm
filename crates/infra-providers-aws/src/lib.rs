@@ -51,15 +51,14 @@ pub use litellm_infra_providers_core::adapter::BuildError;
 use litellm_infra_providers_core::adapter::CompatAdapter;
 use litellm_infra_providers_core::vector_search::ports_of;
 use litellm_ports::clock::{Clock, IdGen};
+use litellm_ports::provider::Outcome;
 use litellm_ports::provider::{
     AudioProvider, BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
     CountTokensProvider, DeploymentView, FamilyPorts, FilesProvider, ImagesProvider,
     MessagesProvider, NoBetaPlacements, ParamMatrix, PriceLookup, Protocol, ProtocolSet, Provider,
-    ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider,
-    UnaryResult, Upload, UpstreamError, VectorStoresProvider, signature_family,
-    upstream_model_of,
+    ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider, UnaryResult,
+    Upload, UpstreamError, VectorStoresProvider, signature_family, upstream_model_of,
 };
-use litellm_ports::provider::Outcome;
 use litellm_ports::session::RealtimeProvider;
 use litellm_protocol::{audio, chat, messages};
 use litellm_util::secret::SecretValue;
@@ -67,9 +66,9 @@ use litellm_util::secret::SecretValue;
 use crate::sigv4::SigV4Signer;
 
 pub use crate::agentcore::{AgentCoreAdapter, PROVIDER_ID as AGENTCORE_ID};
-pub use crate::bidi::{BidiEvents, BidiTarget, BidiTransport, SdkBidiTransport};
 pub use crate::batches::PARAM_ROLE_ARN;
 pub use crate::batches::control_url as control_url_of;
+pub use crate::bidi::{BidiEvents, BidiTarget, BidiTransport, SdkBidiTransport};
 pub use crate::decider::{
     DeciderAdapter, PARAM_RUNTIME_ARN, PARAM_SESSION_ID, PROVIDER_ID as DECIDER_ID,
 };
@@ -348,9 +347,7 @@ fn family_usage_source(protocol: Protocol) -> UsageSource {
         Protocol::Rerank
         | Protocol::ImageGeneration
         | Protocol::ImageEdit
-        | Protocol::Transcription => {
-            UsageSource::Estimated
-        }
+        | Protocol::Transcription => UsageSource::Estimated,
         _ => UsageSource::Upstream,
     }
 }
@@ -454,14 +451,18 @@ impl AudioProvider for BedrockAdapter {
         &'a self,
         _: Call<'a, Upload<audio::TranslationRequest>>,
     ) -> UnaryResult<'a, audio::TranscriptionResponse> {
-        Box::pin(std::future::ready(Err(refused(UpstreamErrorClass::BadRequest))))
+        Box::pin(std::future::ready(Err(refused(
+            UpstreamErrorClass::BadRequest,
+        ))))
     }
 
     fn speech<'a>(
         &'a self,
         _: Call<'a, audio::SpeechRequest>,
     ) -> CallResult<'a, bytes::Bytes, bytes::Bytes> {
-        Box::pin(std::future::ready(Err(refused(UpstreamErrorClass::BadRequest))))
+        Box::pin(std::future::ready(Err(refused(
+            UpstreamErrorClass::BadRequest,
+        ))))
     }
 }
 

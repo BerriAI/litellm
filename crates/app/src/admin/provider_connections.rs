@@ -431,8 +431,7 @@ where
             FlowPoll::Denied => Ok(PollState::Denied),
             FlowPoll::NoCopilotSeat => Ok(PollState::NoCopilotSeat),
             FlowPoll::Granted { token, login } => {
-                let payload =
-                    TokenPayload::bound(&token, login, &credential.provider, flow.host());
+                let payload = TokenPayload::bound(&token, login, &credential.provider, flow.host());
                 self.store(actor, user, &credential, team, &payload, now)
                     .await?;
                 Ok(PollState::Connected)
