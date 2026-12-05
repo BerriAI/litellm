@@ -1745,6 +1745,14 @@
 | P2 转来 | tag 删除、deployment 校验、key 编辑 bump revision、来源 IP、默认 EndUser 策略 version、EndUser 删除计数 | 9、16、13、6（来源 IP 经 P6 `RequestContext`）、8、9 | |
 | P3 转来 | team 别名校验、SSRF、`CapabilitySource`、补价覆盖写入 | 8、16、3 与 46、19 | |
 | P4、P5、P6、P7、P8 转来 | `store_policy`、passthrough、spec 证明、`platform_settings` 自锁、`ctx.route`、邀请接受与重投、`access-groups` 模型成员、工具日志、plugins、action 名 | 8、20、20、6、6、15、10、30、20、5b | |
+| §8.17.4（裁定 53） | 托管 admin MCP（P7 OD-8）：`[admin_mcp]` 配置、license 先于认证、只收凭证头、工具目录、进程内执行、结果上限 | admin-routes-leftovers 车道（不编号，2026-12-05） | 入口回写为 `POST /admin/v1/mcp`；用例 `http_identity::admin_mcp::*`，closure 样例 `admin-mcp.toml` |
+| §8.19.5（裁定 53） | 外部日志回放（旧 `/v1/rust_control_plane/logs`） | admin-routes-leftovers 车道 | 入口回写为 `POST /admin/v1/external-logs`；authz 矩阵 `ingest_external_logs` 7 行 |
+| §8.23.17（裁定 53） | 版本更新检查与 blog feed（固定来源，不取任意 URL） | admin-routes-leftovers 车道 | `GET /admin/v1/system/latest-release` |
+| §8.18.3 C | Gemini 托管 agents（`/v1beta/agents`）与 body allowlist、`base_environment` 出网 fail closed | admin-routes-leftovers 车道 | 两条实现期回写在同一段 |
+| §8.26.5 | analytics 余项（keys、users、requesters、deployments） | admin-routes-leftovers 车道 | agent/customer/end_user 拆分原记 DESIGN-GAP，已由裁定 67 定案（下两行） |
+| §8.26.5（裁定 67） | end_user 与 customer 的 key 拆分：`GET /admin/v1/analytics/keys?end_user_id=`（含 `model_group_id`、`search`），金额与用量取自 `spend_events`，可见范围复用 `scope_params` 谓词 | admin-routes-leftovers 车道（不编号，2026-12-05） | 用例 `http_identity::admin_request_logs::end_user_key_breakdown_sums_to_the_unsplit_end_user_spend_of_the_same_window`（各拆分之和等于同窗口 `scope_type=end_user` 合计）、`http_identity::admin_request_logs::another_organizations_end_user_never_appears_in_a_key_breakdown`；A.2 六行转实现中，g33-spend 六行转 route |
+| §8.26.5（裁定 67，agent） | agent 的 key 拆分 | 不在本车道内 | 等裁定 63（agent 定义入库，lane agent-definitions）；A.2 三行标实现中并指向裁定 63 |
+| 附录 A.2 余项 | policies（删全部版本、validate）、evals cancel、provider 前缀 batches | admin-routes-leftovers 车道 | 语义待用户确认项见进度台账本车道一节 |
 
 **反向（任务 → 设计条目）。** 无超范围任务。
 
@@ -1761,6 +1769,60 @@
 | 27 至 33 | §8.26.1 至 §8.26.7、§8.11.9，A.2-g33、g42、g48 |
 | 34 至 45 | §8.25.1 至 §8.25.3，A.3.11，A.2-g48、g50 |
 | 46、47、48 | §8.12、§4.1、路线图"阶段收尾"，设计 ADR-040 |
+| admin-routes-leftovers 车道（2026-12-05） | §8.17.4、§8.19.5、§8.23.17（裁定 53），§8.18.3 C，§8.26.5（含裁定 67 的 end_user/customer 拆分），附录 A.2 对应行 |
+
+**不在本计划内的设计小节（2026-12-05 admin-routes-leftovers 车道补列，供机械校验逐节核对）。** 下列小节不属于 P10 管理面，本计划没有任务；归属见路线图各阶段分工。
+
+| 设计条目 | 标题或内容 | 任务 | 备注 |
+|---|---|---|---|
+| §1 | 意图与背景 | 不在计划内 | 非 P10 范围 |
+| §2 | 目标 / 非目标 / 反目标 | 不在计划内 | 非 P10 范围 |
+| §2.1 | 目标 | 不在计划内 | 非 P10 范围 |
+| §2.2 | 非目标 | 不在计划内 | 非 P10 范围 |
+| §2.3 | 反目标 | 不在计划内 | 非 P10 范围 |
+| §2.4 | 零 Python 范围与许可证约束 | 不在计划内 | 非 P10 范围 |
+| §3 | 约束 | 不在计划内 | 非 P10 范围 |
+| §4.2 | 一次推理请求的生命周期 | 不在计划内 | 非 P10 范围 |
+| §4.3 | 请求标识与响应头 | 不在计划内 | 非 P10 范围 |
+| §5 | Workspace 与分层 | 不在计划内 | 非 P10 范围 |
+| §5.1 | 最终目录结构 | 不在计划内 | 非 P10 范围 |
+| §5.2 | 依赖规则 | 不在计划内 | 非 P10 范围 |
+| §5.3 | 运行时并发模型 | 不在计划内 | 非 P10 范围 |
+| §6.4 | 用量与成本 | 不在计划内 | 非 P10 范围 |
+| §6.5 | 领域错误 | 不在计划内 | 非 P10 范围 |
+| §6.6 | 状态机 | 不在计划内 | 非 P10 范围 |
+| §7 | Provider 层 | 不在计划内 | 非 P10 范围 |
+| §7.1 | 协议族与显式桥接 | 不在计划内 | 非 P10 范围 |
+| §7.2 | Provider 端口 | 不在计划内 | 非 P10 范围 |
+| §7.3 | Provider 覆盖策略 | 不在计划内 | 非 P10 范围 |
+| §7.4 | 声明式 provider spec | 不在计划内 | 非 P10 范围 |
+| §7.5 | 网关级桥接矩阵 | 不在计划内 | 非 P10 范围 |
+| §8.2 | 准入控制 | 不在计划内 | 非 P10 范围 |
+| §8.3 | Router | 不在计划内 | 非 P10 范围 |
+| §8.4 | 推理管道 | 不在计划内 | 非 P10 范围 |
+| §8.5 | 响应缓存 | 不在计划内 | 非 P10 范围 |
+| §8.6 | 插件扩展点 | 不在计划内 | 非 P10 范围 |
+| §8.8 | 成本与模型目录 | 不在计划内 | 非 P10 范围 |
+| §8.10 | MCP 网关 | 不在计划内 | P7 |
+| §8.13 | 凭证与 Secret | 不在计划内 | 非 P10 范围 |
+| §8.15 | Responses 状态存储 | 不在计划内 | 非 P10 范围 |
+| §8.20 | guardrail 框架 | 不在计划内 | 非 P10 范围 |
+| §8.22 | 告警 | 不在计划内 | 非 P10 范围 |
+| §8.24 | 智能路由 | 不在计划内 | 非 P10 范围 |
+| §8.27 | 交付物（CLI、部署、扩展） | 不在计划内 | 非 P10 范围 |
+| §10 | 非功能需求 | 不在计划内 | 非 P10 范围 |
+| §11 | 测试策略 | 不在计划内 | 非 P10 范围 |
+| §12 | 移植矩阵 | 不在计划内 | 非 P10 范围 |
+| §13 | 一刀切上线 | 不在计划内 | 非 P10 范围 |
+| §13.1 | 灾备 | 不在计划内 | 非 P10 范围 |
+| §15 | 风险 | 不在计划内 | 非 P10 范围 |
+| §16 | 设计 Review 记录 | 不在计划内 | 非 P10 范围 |
+| §16.1 | 原待定事项及其决定 | 不在计划内 | 非 P10 范围 |
+| §17 | 留给实现者的事项 | 不在计划内 | 非 P10 范围 |
+
+### 双向审查结论
+
+（2026-12-05 admin-routes-leftovers 车道）核对范围：本车道新增的六行正向条目（§8.17.4、§8.19.5、§8.23.17、§8.18.3 C、§8.26.5、附录 A.2 余项）与一行反向条目。正向：每个条目都有本车道的提交与用例（见进度台账"admin-routes-leftovers"一节）。反向：本车道的每个提交都能追溯到上述条目，无超范围改动；越出管理面文件的改动（schema.sql 的 outbox kind、domain authz、server 配置与启动、alerting dedup、integration 端口、mcp 公共函数可见性、resources/misc.rs）均由上述条目要求，逐项列在台账。不匹配：无未处理项。上表"不在本计划内"各行是本计划原有范围的补列，不改变 P10 任务。
 
 **页面到任务（A.3.11 与 §8.25.2，每页一项验收）。** 顶层：`/login`、`/onboarding`、`/chat`、`/chat/api-keys`、`/chat/usage`、`/chat/models`、`/chat/integrations`、`/chat/logs`、`/chat/credentials`、`/connect`、`/model_hub`、`/model_hub_table`、`/moyai` 在 Task 37，A.3.11 列出的 `dashboard` 是 `(dashboard)` 路由组的外壳，在 Task 36。控制台 39 页：`change-password` 在 37，`api-keys`、`access-groups`、`budgets`、`organizations`、`projects`、`tag-management`、`teams`、`users` 在 38，`admin-panel` 在 39，`models-and-endpoints`、`router-settings`、`cost-tracking`、`caching`、`api-reference`、`transform-request` 在 40，`home`、`usage`、`model-insights`、`logs`、`cost-optimization`、`guardrails-monitor`、`tool-policies`、`lens` 在 41，`logging-and-alerts`、`guardrails`、`policies`、`prompts`、`mcp-servers`、`vector-stores` 在 42，`agents`、`memory`、`skills`、`workflows`、`search-tools`、`model-hub-table`、`telemetry`、`ui-theme`、`playground` 在 43。合计 1 + 8 + 1 + 6 + 8 + 6 + 9 = 39。
 

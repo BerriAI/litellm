@@ -75,6 +75,9 @@ const SESSION_COOKIE: &str = "__Host-litellm_session";
 pub(super) struct AdminRig {
     pub(super) base: Base,
     pub(super) app: Router,
+    /// The management routes with the hosted admin MCP mounted under another configuration
+    /// (`app` mounts it with `admin_mcp::config()`).
+    pub(super) admin_mcp: super::admin_mcp::Mount,
     pub(super) delivery: Recording,
     pub(super) plugins: super::admin_ui_plugins::Handles,
     /// The gateway authorization server's grants and keys; its admission is attached to the
@@ -393,6 +396,14 @@ impl AdminRig {
             budgets,
             public_edge.clone(),
         );
+        let external_log_routes = litellm_api_http::admin::external_logs::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::external_logs::ExternalLogs::new(
+                litellm_infra_postgres::integrations::PgExternalLogRepo::new(&base.pools),
+                UlidGen,
+            )),
+            public_edge.clone(),
+        );
         let billing_import_routes = litellm_api_http::admin::billing_import::router(
             admin_auth.clone(),
             Arc::new(litellm_app::admin::billing_import::BillingImport::new(
@@ -438,6 +449,14 @@ impl AdminRig {
             UlidGen,
             SystemClock,
         ));
+        let release_check_routes = litellm_api_http::admin::release_check::router(
+            admin_auth.clone(),
+            Arc::new(litellm_app::admin::release_check::ReleaseCheck::new(
+                litellm_infra_postgres::settings::PgSettingsRepo::new(&base.pools),
+                Some(super::admin_release_check::canned_sources()),
+            )),
+            public_edge.clone(),
+        );
         let request_log_routes = litellm_api_http::admin::request_logs::router(
             admin_auth.clone(),
             request_logs,
@@ -742,9 +761,11 @@ impl AdminRig {
             ))
             .merge(settings_routes)
             .merge(request_log_routes)
+            .merge(release_check_routes)
             .merge(budget_routes)
             .merge(spend_routes)
             .merge(billing_import_routes)
+            .merge(external_log_routes)
             .merge(key_view_routes)
             .merge(team_routes)
             .merge(audit_routes)
@@ -845,7 +866,23 @@ impl AdminRig {
                 public_edge.clone(),
             ))
             .merge(public);
+        let admin_mcp: super::admin_mcp::Mount = {
+            let auth = admin_auth.clone();
+            let gate: Arc<dyn litellm_app::license::RuntimeGate> = Arc::new(gate());
+            let management = app.clone();
+            Arc::new(move |config| {
+                litellm_api_http::admin_mcp::router(
+                    auth.clone(),
+                    Arc::clone(&gate),
+                    management.clone(),
+                    config,
+                )
+                .map(|mounted| mounted.merge(management.clone()))
+            })
+        };
+        let app = admin_mcp(super::admin_mcp::config()).unwrap();
         AdminRig {
+            admin_mcp,
             base,
             app,
             delivery,

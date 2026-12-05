@@ -8,7 +8,11 @@ use axum::Router;
 use axum::extract::{Path, RawQuery, State};
 use axum::response::Response;
 use axum::routing::get;
-use litellm_app::admin::analytics::{AnalyticsAdmin, AnalyticsQuery, Days, RequestGrouping};
+use litellm_app::admin::analytics::{
+    AnalyticsAdmin, AnalyticsQuery, Days, DeploymentQuery, KeyBreakdown, KeyOwner, RequestGrouping,
+    RequesterKind, UserOwner, paging, search_text,
+};
+use litellm_domain::ids::{ApiKeyId, EndUserId, ModelGroupId, OrgId, TeamId, UserId};
 use serde_json::{Value, json};
 
 use super::error::AdminError;
@@ -43,6 +47,10 @@ where
             "/admin/v1/analytics/prompt-caching/leaky-keys",
             get(leaky_keys::<Au, A>),
         )
+        .route("/admin/v1/analytics/keys", get(keys::<Au, A>))
+        .route("/admin/v1/analytics/users", get(users::<Au, A>))
+        .route("/admin/v1/analytics/requesters", get(requesters::<Au, A>))
+        .route("/admin/v1/analytics/deployments", get(deployments::<Au, A>))
         .with_state(Group {
             auth,
             service,
@@ -236,4 +244,150 @@ async fn guardrail<Au: AdminAuthority, A: AnalyticsQuery + 'static>(
         .guardrails(&caller.actor, days(&query)?, Some(id.ulid()))
         .await?;
     Ok(ok(&series(&rows)))
+}
+
+/// At most one owner parameter (`org_id`, `team_id`, `user_id`, `end_user_id`) narrows a breakdown.
+fn one_owner(query: &Option<String>, names: &[&str]) -> Result<(), AdminError> {
+    let named = names
+        .iter()
+        .filter(|name| query_param::<String>(query, name).is_ok_and(|v| v.is_some()))
+        .count();
+    if named > 1 {
+        return Err(AdminError::bad_request(&format!(
+            "at most one of {} may be given",
+            names.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+#[utoipa::path(get, path = "/admin/v1/analytics/keys", tag = "analytics", operation_id = "analytics_keys",
+    params(("from" = String, Query, description = "first UTC day"), ("to" = String, Query, description = "last UTC day, included"),
+           ("org_id" = Option<String>, Query), ("team_id" = Option<String>, Query), ("user_id" = Option<String>, Query, description = "the keys this user owns"),
+           ("end_user_id" = Option<String>, Query, description = "the keys that served this end user, by its spend only"),
+           ("model_group_id" = Option<String>, Query, description = "only the spend on this model group"),
+           ("search" = Option<String>, Query, description = "part of the key name or prefix, at most 64 characters"),
+           ("limit" = Option<u32>, Query, description = "1 to 200, default 50"), ("offset" = Option<u32>, Query, description = "at most 10000")),
+    responses((status = 200, body = Object), (status = 400, body = crate::admin::openapi::ErrorEnvelope),
+              (status = 403, body = crate::admin::openapi::ErrorEnvelope), (status = 422, body = crate::admin::openapi::ErrorEnvelope)))]
+async fn keys<Au: AdminAuthority, A: AnalyticsQuery + 'static>(
+    State(st): AnalyticsState<Au, A>,
+    caller: AdminCaller,
+    RawQuery(query): RawQuery,
+) -> Result<Response, AdminError> {
+    one_owner(&query, &["org_id", "team_id", "user_id", "end_user_id"])?;
+    let owner = if let Some(org) = query_param::<OrgId>(&query, "org_id")? {
+        KeyOwner::Org(org.ulid())
+    } else if let Some(team) = query_param::<TeamId>(&query, "team_id")? {
+        KeyOwner::Team(team.ulid())
+    } else if let Some(user) = query_param::<UserId>(&query, "user_id")? {
+        KeyOwner::User(user.ulid())
+    } else if let Some(end_user) = query_param::<EndUserId>(&query, "end_user_id")? {
+        KeyOwner::EndUser(end_user.ulid())
+    } else {
+        KeyOwner::Any
+    };
+    let breakdown = KeyBreakdown {
+        owner,
+        model_group: query_param::<ModelGroupId>(&query, "model_group_id")?.map(|g| g.ulid()),
+        search: search_text(query_param(&query, "search")?)?,
+        page: paging(
+            query_param(&query, "limit")?,
+            query_param(&query, "offset")?,
+        )?,
+    };
+    let ranked = st
+        .service
+        .key_spend(&caller.actor, days(&query)?, breakdown)
+        .await?;
+    Ok(ok(&json!(ranked)))
+}
+
+#[utoipa::path(get, path = "/admin/v1/analytics/users", tag = "analytics", operation_id = "analytics_users",
+    params(("from" = String, Query, description = "first UTC day"), ("to" = String, Query, description = "last UTC day, included"),
+           ("org_id" = Option<String>, Query), ("team_id" = Option<String>, Query),
+           ("limit" = Option<u32>, Query, description = "1 to 200, default 50"), ("offset" = Option<u32>, Query, description = "at most 10000")),
+    responses((status = 200, body = Object), (status = 400, body = crate::admin::openapi::ErrorEnvelope),
+              (status = 403, body = crate::admin::openapi::ErrorEnvelope), (status = 422, body = crate::admin::openapi::ErrorEnvelope)))]
+async fn users<Au: AdminAuthority, A: AnalyticsQuery + 'static>(
+    State(st): AnalyticsState<Au, A>,
+    caller: AdminCaller,
+    RawQuery(query): RawQuery,
+) -> Result<Response, AdminError> {
+    one_owner(&query, &["org_id", "team_id"])?;
+    let owner = if let Some(org) = query_param::<OrgId>(&query, "org_id")? {
+        UserOwner::Org(org.ulid())
+    } else if let Some(team) = query_param::<TeamId>(&query, "team_id")? {
+        UserOwner::Team(team.ulid())
+    } else {
+        UserOwner::Any
+    };
+    let page = paging(
+        query_param(&query, "limit")?,
+        query_param(&query, "offset")?,
+    )?;
+    let ranked = st
+        .service
+        .user_spend(&caller.actor, days(&query)?, owner, page)
+        .await?;
+    Ok(ok(&json!(ranked)))
+}
+
+#[utoipa::path(get, path = "/admin/v1/analytics/requesters", tag = "analytics", operation_id = "analytics_requesters",
+    params(("from" = String, Query, description = "first UTC day"), ("to" = String, Query, description = "last UTC day, included"),
+           ("kind" = String, Query, description = "user or end_user"),
+           ("search" = Option<String>, Query, description = "part of the user's email or the end user's external id, at most 64 characters"),
+           ("limit" = Option<u32>, Query, description = "1 to 200, default 50"), ("offset" = Option<u32>, Query, description = "at most 10000")),
+    responses((status = 200, body = Object), (status = 400, body = crate::admin::openapi::ErrorEnvelope),
+              (status = 403, body = crate::admin::openapi::ErrorEnvelope), (status = 422, body = crate::admin::openapi::ErrorEnvelope)))]
+async fn requesters<Au: AdminAuthority, A: AnalyticsQuery + 'static>(
+    State(st): AnalyticsState<Au, A>,
+    caller: AdminCaller,
+    RawQuery(query): RawQuery,
+) -> Result<Response, AdminError> {
+    let kind = match query_param::<String>(&query, "kind")?.as_deref() {
+        Some("user") => RequesterKind::User,
+        Some("end_user") => RequesterKind::EndUser,
+        _ => return Err(AdminError::bad_request("`kind` is user or end_user")),
+    };
+    let search = search_text(query_param(&query, "search")?)?;
+    let page = paging(
+        query_param(&query, "limit")?,
+        query_param(&query, "offset")?,
+    )?;
+    let ranked = st
+        .service
+        .requesters(&caller.actor, days(&query)?, kind, search.as_deref(), page)
+        .await?;
+    Ok(ok(&json!(ranked)))
+}
+
+#[utoipa::path(get, path = "/admin/v1/analytics/deployments", tag = "analytics", operation_id = "analytics_deployments",
+    params(("from" = String, Query, description = "first UTC day"), ("to" = String, Query, description = "last UTC day, included"),
+           ("model_group_id" = String, Query), ("key_id" = Option<String>, Query), ("end_user_id" = Option<String>, Query),
+           ("slow_ms" = Option<u32>, Query, description = "count the requests that took this long or longer, 1 to 3600000; the window is then at most 31 days")),
+    responses((status = 200, body = Object), (status = 400, body = crate::admin::openapi::ErrorEnvelope),
+              (status = 403, body = crate::admin::openapi::ErrorEnvelope), (status = 422, body = crate::admin::openapi::ErrorEnvelope)))]
+async fn deployments<Au: AdminAuthority, A: AnalyticsQuery + 'static>(
+    State(st): AnalyticsState<Au, A>,
+    caller: AdminCaller,
+    RawQuery(query): RawQuery,
+) -> Result<Response, AdminError> {
+    let group = query_param::<ModelGroupId>(&query, "model_group_id")?
+        .ok_or_else(|| AdminError::bad_request("`model_group_id` is required"))?;
+    let q = DeploymentQuery {
+        model_group: group.ulid(),
+        key: query_param::<ApiKeyId>(&query, "key_id")?.map(|k| k.ulid()),
+        end_user: query_param::<EndUserId>(&query, "end_user_id")?.map(|e| e.ulid()),
+        slow_ms: query_param(&query, "slow_ms")?,
+    };
+    let report = st
+        .service
+        .deployments(&caller.actor, days(&query)?, q)
+        .await?;
+    Ok(ok(&json!({
+        "daily": series(&report.daily),
+        "errors_by_status": series(&report.errors_by_status),
+        "slow": series(&report.slow),
+    })))
 }

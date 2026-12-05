@@ -15,7 +15,7 @@ rows = [
   ["PATCH", "/update/default_team_settings", "route", "PUT /admin/v1/tenant-defaults/{kind}"],
   ["GET", "/get/internal_user_settings", "route", "GET /admin/v1/tenant-defaults/{kind}"],
   ["PATCH", "/update/internal_user_settings", "route", "PUT /admin/v1/tenant-defaults/{kind}"],
-  ["GET", "/get/latest_release_info", "route", "GET /admin/v1/settings/{namespace}"],
+  ["GET", "/get/latest_release_info", "route", "GET /admin/v1/system/latest-release"],
   ["GET", "/get/ui_theme_settings", "route", "GET /admin/v1/ui-settings"],
   ["PATCH", "/update/ui_theme_settings", "route", "PUT /admin/v1/ui-settings"],
   ["GET", "/get/user_banner", "route", "GET /admin/v1/ui-settings"],

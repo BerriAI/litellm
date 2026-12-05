@@ -28,6 +28,9 @@ pub enum EventKind {
     /// The end of a request whose attempts all failed upstream (design §8.19.4): no usage, only
     /// what a trace needs to close the request's root span.
     RequestEnd,
+    /// A record an outside producer replayed through `POST /v1/rust_control_plane/logs` (design
+    /// §8.19.5): allowlisted fields only, never billed.
+    ExternalLog,
 }
 
 persisted_names!(EventKind, as_str, {
@@ -47,10 +50,11 @@ persisted_names!(EventKind, as_str, {
     Identity => "identity",
     Mcp => "mcp",
     RequestEnd => "request_end",
+    ExternalLog => "external_log",
 });
 
 impl EventKind {
-    pub const ALL: [EventKind; 16] = [
+    pub const ALL: [EventKind; 17] = [
         EventKind::Usage,
         EventKind::UsageFailed,
         EventKind::BudgetAlert,
@@ -67,6 +71,7 @@ impl EventKind {
         EventKind::Identity,
         EventKind::Mcp,
         EventKind::RequestEnd,
+        EventKind::ExternalLog,
     ];
 }
 

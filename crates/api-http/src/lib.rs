@@ -4,6 +4,7 @@
 
 pub mod a2a;
 pub mod admin;
+pub mod admin_mcp;
 pub mod agents_list;
 pub mod alerting;
 pub mod apply_guardrail;

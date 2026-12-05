@@ -112,7 +112,7 @@ pub enum JsonRpcBody {
     Batch(Vec<JsonRpcEnvelope>),
 }
 
-pub(super) fn refusal(status: StatusCode, code: &str) -> Response {
+pub(crate) fn refusal(status: StatusCode, code: &str) -> Response {
     let mut response = Response::new(Body::from(
         crate::admin::shape(&McpRefusal {
             error: code.to_owned(),
@@ -300,7 +300,7 @@ fn access_refusal(config: &McpHttpConfig, parts: &Parts, error: &McpAccessError)
 /// `ProtocolPolicy::transport_allows`, plan P7 OD-9): the `MCP-Protocol-Version` header, and for an
 /// `initialize` the version it announces. `2024-11-05` has no streamable HTTP, `2026-07-28` has no
 /// session and no `initialize`; neither is served nor silently downgraded.
-fn version_fits_transport(
+pub(crate) fn version_fits_transport(
     protocol: &super::policy::ProtocolPolicy,
     headers: &http::HeaderMap,
     body: &[u8],

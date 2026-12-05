@@ -630,6 +630,14 @@ pub(crate) async fn build(
     ));
     let billing_import_routes =
         admin::billing_import::router(admin_auth.clone(), billing_imports, edge.clone());
+    let external_log_routes = admin::external_logs::router(
+        admin_auth.clone(),
+        Arc::new(litellm_app::admin::external_logs::ExternalLogs::new(
+            litellm_infra_postgres::integrations::PgExternalLogRepo::new(parts.pools),
+            UlidGen,
+        )),
+        edge.clone(),
+    );
     let settings = Arc::new(
         SettingsAdmin::new(
             PgSettingsRepo::new(parts.pools),
@@ -742,6 +750,7 @@ pub(crate) async fn build(
     .merge(spend_routes)
     .merge(billing_ops_routes)
     .merge(billing_import_routes)
+    .merge(external_log_routes)
     .merge(key_view_routes)
     .merge(tenancy_a_routes)
     .merge(tenancy_b_routes)

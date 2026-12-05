@@ -3,7 +3,8 @@
 # policy draft -> published -> production, attaches it to the whole organization and to a team and a
 # project, and the platform scope attaches it to a user; then it takes everything away. Every write
 # is one audit row (`policy.create`, `.status`, `policy_attachment.*`, `policy.bind`, and the
-# policy edit and delete). The previews and the impact estimate write none. `If-Match` is the
+# policy edit, delete and all-versions delete). The previews, the validation and the impact estimate
+# write none. `If-Match` is the
 # `version` of the row the previous step answered. Binding a policy directly to a team, a project or
 # a user is the `scoped_policies` license feature, so the rig grants it.
 #
@@ -31,6 +32,13 @@ method = "POST"
 path = "/admin/v1/policies/test-pipeline"
 body = { org_id = "${org}", pipeline = { mode = "pre_call", steps = [{ guardrail = "policies-guard" }] }, text = "hello" }
 status = 422
+audit_rows = 0
+
+[[step]]
+method = "POST"
+path = "/admin/v1/policies/validate"
+body = { owner_org_id = "${org}", name = "policies-policy", guardrails_add = ["policies-guard"] }
+status = 200
 audit_rows = 0
 
 [[step]]
@@ -148,4 +156,18 @@ audit_rows = 1
 method = "DELETE"
 path = "/admin/v1/policies/${policies_policy}"
 status = 204
+audit_rows = 1
+
+[[step]]
+method = "POST"
+path = "/admin/v1/policies"
+body = { owner_org_id = "${org}", name = "policies-sweep", guardrails_add = ["policies-guard"] }
+status = 201
+audit_rows = 1
+capture = { policies_sweep = "policy.id" }
+
+[[step]]
+method = "DELETE"
+path = "/admin/v1/policies/${policies_sweep}/versions"
+status = 200
 audit_rows = 1

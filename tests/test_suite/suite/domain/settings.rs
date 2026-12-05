@@ -26,7 +26,7 @@ fn each_namespace_rejects_unknown_fields_and_validates_bounds() {
     );
     assert!(
         serde_json::from_value::<ReleaseCheckSettings>(
-            json!({"enabled": false, "url": null, "z": 1})
+            json!({"enabled": false, "url": "https://releases.example.test/latest"})
         )
         .is_err()
     );
@@ -55,21 +55,9 @@ fn each_namespace_rejects_unknown_fields_and_validates_bounds() {
     ] {
         assert!(obs(Some(bad)).validate().is_err(), "{bad}");
     }
-    let release = |enabled, url: Option<&str>| ReleaseCheckSettings {
-        enabled,
-        url: url.map(str::to_owned),
-    };
-    assert!(release(false, None).validate().is_ok());
-    assert!(release(true, None).validate().is_err());
-    assert!(
-        release(true, Some("http://x.example.test"))
-            .validate()
-            .is_err()
-    );
-    assert!(
-        release(true, Some("https://x.example.test/latest"))
-            .validate()
-            .is_ok()
+    assert_eq!(
+        serde_json::from_value::<ReleaseCheckSettings>(json!({"enabled": true})).unwrap(),
+        ReleaseCheckSettings { enabled: true }
     );
     let ui = |lang: &str, banner: Option<String>| UiSettings {
         theme: None,
