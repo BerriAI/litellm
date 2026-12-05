@@ -39898,7 +39898,7 @@
         "input_cost_per_second": 0.000165,
         "litellm_provider": "gradium",
         "metadata": {
-            "calculation": "3 credits per second Gradium processes, rounded up to the second; $5.5 per 100k add-on credits (XS plan) = $0.000165/s. Gradium confirmed 3 and its meter charged 3 on 2026-12-04, though the pricing page still lists 4. Larger plans are cheaper.",
+            "calculation": "3 credits per second Gradium processes, rounded up to the second; $5.5 per 100k add-on credits (XS plan) = $0.000165/s. Gradium confirmed 3 and its meter charged 3 on 2026-12-04. Larger plans are cheaper.",
             "notes": "Gradium translating STT model. It transcribes into the target_language set in json_config."
         },
         "mode": "audio_transcription",
