@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, renderWithProviders, screen, waitFor, within } from "@/../tests/test-utils";
+import { fireEvent, renderWithProviders, screen, testQueryClient, waitFor, within } from "@/../tests/test-utils";
+import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
+import type { MCPServer } from "@/components/mcp_tools/types";
 import {
   fetchMCPAccessRequests,
+  fetchMCPServers,
   reviewMCPAccessRequest,
   type MCPAccessRequest,
   type MCPAccessRequestList,
@@ -10,6 +13,7 @@ import { MCPAccessRequestsTab } from "./MCPAccessRequestsTab";
 
 vi.mock("@/components/networking", () => ({
   fetchMCPAccessRequests: vi.fn(),
+  fetchMCPServers: vi.fn(),
   reviewMCPAccessRequest: vi.fn(),
 }));
 
@@ -33,8 +37,16 @@ const pending: MCPAccessRequest = {
   updated_at: "2026-01-01T00:00:00Z",
 };
 
+function ServerNames() {
+  const { data } = useMCPServers();
+  return <p>{data?.map((server) => server.server_name).join(", ") || "No servers"}</p>;
+}
+
 describe("MCPAccessRequestsTab", () => {
-  beforeEach(() => vi.resetAllMocks());
+  beforeEach(() => {
+    testQueryClient.clear();
+    vi.resetAllMocks();
+  });
 
   it("only offers review actions on reviewable pending requests", async () => {
     const requestList: MCPAccessRequestList = {
@@ -78,7 +90,27 @@ describe("MCPAccessRequestsTab", () => {
       denied_count: 0,
     };
     vi.mocked(fetchMCPAccessRequests).mockResolvedValue(pendingList);
-    renderWithProviders(<MCPAccessRequestsTab accessToken={action} />);
+    const existingServer: MCPServer = {
+      server_id: "existing",
+      server_name: "Existing server",
+      created_at: pending.created_at,
+      created_by: "owner",
+      updated_at: pending.updated_at,
+      updated_by: "owner",
+    };
+    const grantedServer: MCPServer = {
+      ...existingServer,
+      server_id: pending.server_id,
+      server_name: "Newly granted server",
+    };
+    vi.mocked(fetchMCPServers).mockResolvedValue([existingServer]);
+    renderWithProviders(
+      <>
+        <ServerNames />
+        <MCPAccessRequestsTab accessToken={action} />
+      </>,
+    );
+    expect(await screen.findByText("Existing server")).toBeInTheDocument();
     fireEvent.click(await screen.findByRole("button", { name: label }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.change(within(dialog).getByLabelText("Review notes (optional)"), {
@@ -92,10 +124,16 @@ describe("MCPAccessRequestsTab", () => {
       denied_count: Number(status === "denied"),
     };
     vi.mocked(fetchMCPAccessRequests).mockResolvedValue(decidedList);
+    if (action === "approve") {
+      vi.mocked(fetchMCPServers).mockResolvedValue([existingServer, grantedServer]);
+    }
     fireEvent.click(within(dialog).getByRole("button", { name: label }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(await screen.findByText("Reviewed policy", { selector: "p" })).toBeInTheDocument();
     expect(reviewMCPAccessRequest).toHaveBeenCalledWith(action, "request", action, "Reviewed policy");
     expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
+    if (action === "approve") {
+      expect(await screen.findByText("Existing server, Newly granted server")).toBeInTheDocument();
+    }
   });
 });
