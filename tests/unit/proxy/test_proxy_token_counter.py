@@ -42,6 +42,7 @@ from starlette.types import Message
 import litellm
 from litellm import Router
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.llms.anthropic.count_tokens import handler as anthropic_count_tokens_handler
 from litellm.llms.anthropic.pass_through.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.llms.anthropic.pass_through.responses_adapters.transformation import (
@@ -1743,6 +1744,91 @@ async def test_framed_estimate_counts_google_contents_like_the_same_conversation
 
     assert from_google.count_source == "local_estimate"
     assert from_google.total_tokens == from_messages.total_tokens
+
+
+def _weather_tool_loop(call_id: str) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "parts": [{"text": "Weather in Paris?"}]},
+        {
+            "role": "model",
+            "parts": [{"functionCall": {"id": call_id, "name": "get_weather", "args": {"city": "Paris"}}}],
+        },
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {"id": call_id, "name": "get_weather", "response": {"forecast": "Sun"}}}],
+        },
+    ]
+
+
+_SIGNED_WEATHER_CALL_ID: Final = f"call_get_weather{THOUGHT_SIGNATURE_SEPARATOR}{'CiQBjz1rX' * 30}"
+
+
+@pytest.mark.asyncio
+async def test_google_count_tokens_sends_openai_the_call_id_without_its_gemini_thought_signature(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "gpt",
+                    "litellm_params": {
+                        "model": "openai/gpt-5.5",
+                        "api_key": "sk-count",
+                        "api_base": "https://count.test/v1",
+                    },
+                }
+            ]
+        ),
+    )
+    sent_call_ids: Final[list[object]] = []  # mutable-ok: collects what the mock peer receives
+
+    def count_peer(request: httpx.Request) -> httpx.Response:
+        sent_call_ids.extend(item.get("call_id") for item in json.loads(request.content)["input"] if "call_id" in item)
+        return httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 9}, request=request)
+
+    with patch.object(
+        openai_count_tokens_handler,
+        "get_async_httpx_client",
+        return_value=AsyncHTTPHandler(transport=httpx.MockTransport(count_peer)),
+    ):
+        result: Final = await count_request_tokens(
+            request=_google_count_tokens_request("gpt", {"contents": _weather_tool_loop(_SIGNED_WEATHER_CALL_ID)}),
+            call_endpoint=True,
+        )
+
+    assert (result.error, result.total_tokens) == (False, 9)
+    assert sent_call_ids == ["call_get_weather", "call_get_weather"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "signature_counted"),
+    [
+        pytest.param("openai/gpt-5.5", False, id="openai_drops_it"),
+        pytest.param("gemini/gemini-3-pro-preview", True, id="gemini_keeps_it"),
+    ],
+)
+async def test_google_count_tokens_estimates_a_thought_signed_call_id_the_way_completion_sends_it(
+    monkeypatch: pytest.MonkeyPatch, model: str, signature_counted: bool
+):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(model_list=[{"model_name": "agent", "litellm_params": {"model": model}}]),
+    )
+
+    signed: Final = await count_request_tokens(
+        request=_google_count_tokens_request("agent", {"contents": _weather_tool_loop(_SIGNED_WEATHER_CALL_ID)})
+    )
+    unsigned: Final = await count_request_tokens(
+        request=_google_count_tokens_request("agent", {"contents": _weather_tool_loop("call_get_weather")})
+    )
+
+    assert signed.count_source == unsigned.count_source == "local_estimate"
+    assert (signed.total_tokens > unsigned.total_tokens) is signature_counted
 
 
 @pytest.mark.asyncio

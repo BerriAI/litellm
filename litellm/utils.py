@@ -873,7 +873,7 @@ def _process_tool_message_id(msg_copy: dict, thought_signature_separator: str) -
     return msg_copy
 
 
-def _remove_thought_signatures_from_messages(messages: list, thought_signature_separator: str) -> list:
+def _remove_thought_signatures_from_messages(messages: list, thought_signature_separator: str) -> list[object]:
     """
     Remove thought signatures from tool call IDs in all messages.
     """
@@ -899,6 +899,19 @@ def _remove_thought_signatures_from_messages(messages: list, thought_signature_s
         processed_messages.append(msg_dict)
 
     return processed_messages
+
+
+def messages_without_foreign_thought_signatures(
+    model: str, messages: Sequence[Mapping[str, object]], custom_llm_provider: object
+) -> Sequence[object] | None:
+    """Messages with Gemini thought signatures cut from tool call ids, or None when the target keeps them."""
+    from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+    from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
+
+    declared: Final = custom_llm_provider if isinstance(custom_llm_provider, str) and custom_llm_provider else None
+    if _is_gemini_model(model, declared or inferred_provider(model)):
+        return None
+    return _remove_thought_signatures_from_messages(list(messages), THOUGHT_SIGNATURE_SEPARATOR)
 
 
 _THOUGHT_SIGNED_RESPONSES_ITEM_KEYS: Final = frozenset({"id", "call_id"})
