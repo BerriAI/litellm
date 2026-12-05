@@ -46,6 +46,7 @@ mod p5_services_media;
 mod p5_services_text;
 mod p5_spec_loader;
 mod personal_connection_specs;
+mod ragflow_vector_stores;
 mod reducto;
 mod rerank_services;
 mod scaledown;
