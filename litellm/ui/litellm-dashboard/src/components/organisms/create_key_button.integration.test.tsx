@@ -29,6 +29,7 @@ const state = vi.hoisted(() => ({
   projects: [] as { project_id: string; project_alias: string; team_id?: string | null; models?: string[] }[],
   lensServiceError: false,
   mcpServers: [] as { server_id: string; server_name: string; alias: string }[],
+  mcpServersByTeam: {} as Record<string, { server_id: string; server_name: string; alias: string }[]>,
   includeAdvancedJsonFields: false,
   requiredAdvancedFields: [] as string[],
 }));
@@ -77,7 +78,10 @@ vi.mock("@/app/(dashboard)/hooks/accessGroups/useAccessGroups", () => ({
   useAccessGroups: () => ({ data: state.accessGroups, isLoading: false, isError: false }),
 }));
 vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPServers", () => ({
-  useMCPServers: () => ({ data: state.mcpServers, isLoading: false }),
+  useMCPServers: (teamId?: string) => ({
+    data: (teamId && state.mcpServersByTeam[teamId]) || state.mcpServers,
+    isLoading: false,
+  }),
 }));
 vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPAccessGroups", () => ({
   useMCPAccessGroups: () => ({ data: [], isLoading: false }),
@@ -267,6 +271,26 @@ describe("CreateKey", () => {
     expect(payload.mcp_rpm_limit).toEqual({ "docs-api": 0 });
     expect(payload).not.toHaveProperty("mcp_rate_limits");
   });
+
+  it("offers MCP servers for the new team after switching teams", async () => {
+    const firstTeam = { team_id: "team-1", team_alias: "Team One", models: [] };
+    const secondTeam = { team_id: "team-2", team_alias: "Team Two", models: [] };
+    state.teams = [firstTeam, secondTeam];
+    state.mcpServersByTeam = {
+      "team-1": [{ server_id: "docs-id", server_name: "Documentation", alias: "docs-api" }],
+      "team-2": [{ server_id: "search-id", server_name: "Search", alias: "search-api" }],
+    };
+    await openModal({ team: firstTeam as Team, teams: state.teams as Team[] });
+    await userEvent.click(await screen.findByLabelText("Team"));
+    await userEvent.click(await screen.findByRole("option", { name: /Team Two/ }));
+    await openSection(/Optional Settings/i);
+    await userEvent.click(screen.getByRole("button", { name: "Add MCP server limit" }));
+    await userEvent.click(screen.getByRole("combobox", { name: "MCP server for limit 1" }));
+
+    expect(await screen.findByRole("option", { name: /Search/ })).toBeVisible();
+    expect(screen.queryByRole("option", { name: /Documentation/ })).not.toBeInTheDocument();
+  });
+
   beforeEach(() => {
     testQueryClient.clear();
     state.authorized = { accessToken: "test-token", userId: "test-user-id", userRole: "Admin", premiumUser: false };
@@ -279,6 +303,7 @@ describe("CreateKey", () => {
     state.accessGroups = [];
     state.lensServiceError = false;
     state.mcpServers = [];
+    state.mcpServersByTeam = {};
     state.includeAdvancedJsonFields = false;
     state.requiredAdvancedFields = [];
     vi.mocked(keyCreateCall).mockClear().mockResolvedValue({ key: "sk-created", soft_budget: null });

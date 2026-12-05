@@ -1446,7 +1446,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                               value={control.value as McpRateLimitRow[] | undefined}
                               onChange={control.onChange}
                               onBlur={control.onBlur}
-                              teamId={team?.team_id}
+                              teamId={selectedCreateKeyTeam?.team_id}
                             />
                           )}
                         </MountedFormField>
