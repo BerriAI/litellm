@@ -19,8 +19,9 @@ def render_native_client_consent_page(
     loopback client asked, which team the credential is attributed to, and an explicit
     Approve or Deny that POSTs back to ``complete_url``. Every value is client- or
     user-influenced and HTML-escaped; the flow handle travels only in the form body."""
-    title = "Authorize CLI access" if hosted_grant is None else "Authorize Moyai access"
-    client = "A command-line client" if hosted_grant is None else "Moyai"
+    title: Final = "Authorize CLI access" if hosted_grant is None else "Authorize Moyai access"
+    client: Final = "A command-line client" if hosted_grant is None else "Moyai"
+    access: Final[str]
     if hosted_grant is HostedGrant.RESOURCES:
         access = (
             "Moyai can use your team's models, call permitted MCP tools, read and upload skills under your "

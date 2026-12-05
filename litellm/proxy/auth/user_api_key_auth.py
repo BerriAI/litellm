@@ -3483,11 +3483,13 @@ async def _authorize_authenticated_request(
 
         await require_dpop_proof(request, route, get_bearer_token(api_key), dpop_jkt, mcp_state_cache)
     await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
-    resource_caller = user_api_key_auth_obj
+    resource_caller: Final[UserAPIKeyAuth]
     if dpop_jkt is not None and user_api_key_auth_obj.is_session_token is True:
         from litellm.proxy.mcp_server.proxy_api_credentials import authorize_hosted_request
 
         resource_caller = await authorize_hosted_request(user_api_key_auth_obj, request.method, route, request_data)
+    else:
+        resource_caller = user_api_key_auth_obj
 
     from litellm.proxy.auth.auth_checks import dashboard_model_billing_auth
     from litellm.proxy.proxy_server import llm_router as billing_router

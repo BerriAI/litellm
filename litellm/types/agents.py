@@ -306,6 +306,8 @@ class AgentCaller(LiteLLMBaseModel):
 
 
 class AgentDirectoryEntry(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
     agent_id: str
     agent_name: str
     description: str

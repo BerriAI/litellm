@@ -16,14 +16,12 @@ if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
 
 _MODEL_OPERATIONS: Final = frozenset(
-    (method, prefix + path)
-    for prefix in ("", "/v1")
-    for method, path in (
+    {
         ("GET", "/models"),
         ("POST", "/chat/completions"),
         ("POST", "/responses"),
         ("POST", "/responses/compact"),
-    )
+    }
 )
 _RESOURCE_OPERATIONS: Final = tuple(
     (method, compile_path(path)[0])
@@ -56,7 +54,7 @@ class HostedGrant(str, Enum):
         return cls.MODELS if cls.MODELS.value in groups else None
 
     def require_operation(self, method: str | None, route: str) -> Literal["model", "resource"]:
-        if (method, route) in _MODEL_OPERATIONS:
+        if (method, route.removeprefix("/v1")) in _MODEL_OPERATIONS:
             return "model"
         if self is HostedGrant.RESOURCES and any(
             verb == method and path.fullmatch(route) for verb, path in _RESOURCE_OPERATIONS
