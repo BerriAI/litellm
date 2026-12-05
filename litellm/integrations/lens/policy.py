@@ -144,7 +144,7 @@ async def lens_owner_restrictions(owners: frozenset[str]) -> Mapping[str, bool]:
         else {}
     )
     found: Final[Mapping[AuthObject, object]] = shared or {}
-    cached: Final = {owner: value for owner, key in pending.items() if isinstance(value := found.get(key), bool)}
+    cached: Final = {owner: decision for owner, key in pending.items() if isinstance(decision := found.get(key), bool)}
     known: Final = local | cached
     missing: Final = {owner: keys[owner] for owner in owners - known.keys()}
     if not missing:
