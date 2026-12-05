@@ -5564,8 +5564,12 @@
         "fallback": "{{name}} SSO"
       },
       "form": {
+        "oidcSetup": "In {{provider}}, register a confidential OAuth client with this strict callback URL: {{callback}}",
+        "oidcReachability": "The LiteLLM proxy needs HTTPS access to the token and UserInfo endpoints.",
+        "oidcSecurity": "Set GENERIC_USER_ID_ATTRIBUTE=sub and GENERIC_CLIENT_USE_PKCE=true on the proxy to use stable user IDs and PKCE. Assign users in the identity provider and use role mappings to grant LiteLLM roles.",
         "fields": {
           "ssoProvider": "SSO Provider",
+          "oidcOrigin": "Identity Provider URL",
           "proxyAdminEmail": "Proxy Admin Email",
           "proxyBaseUrl": "Proxy Base URL",
           "useRoleMappings": "Use Role Mappings",
@@ -5611,6 +5615,8 @@
           "groupClaimRequired": "Please enter the group claim",
           "teamIdsJwtFieldRequired": "Please enter the team IDs JWT field",
           "fieldRequired": "Please enter the {{field}}",
+          "oidcOrigin": "Enter an HTTPS origin without a path, query, fragment, or credentials",
+          "oidcClientSecret": "Enter the client secret for this connection",
           "urlScheme": "URL must start with http:// or https://",
           "urlTrailingSlash": "URL must not end with a trailing slash"
         }

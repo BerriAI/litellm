@@ -61,6 +61,23 @@ describe("BaseSSOSettingsForm", () => {
     });
   });
 
+  it("offers Authentik in the picker and previews its endpoints", async () => {
+    const Form = () => {
+      const form = useSSOSettingsForm("sso-settings");
+      return <BaseSSOSettingsForm form={form} onFormSubmit={vi.fn()} />;
+    };
+
+    renderWithProviders(<Form />);
+    await openProviderDropdown();
+    await user().click(await screen.findByText("Authentik", { exact: true }));
+
+    const origin = await screen.findByLabelText("Identity Provider URL");
+    fireEvent.change(origin, { target: { value: "https://identity.example.com/" } });
+
+    expect(screen.getByText("https://identity.example.com/application/o/authorize/")).toBeInTheDocument();
+    expect(screen.getByText("Use Role Mappings")).toBeInTheDocument();
+  });
+
   it("should show role mappings fields for okta provider", async () => {
     const TestWrapper = () => {
       const form = useSSOSettingsForm("sso-settings");

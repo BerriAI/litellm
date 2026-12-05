@@ -1,4 +1,5 @@
 import type { ParseKeys, TFunction } from "i18next";
+import { productNames } from "@/i18n/untranslated/productNames";
 import googleLogo from "../../../../../public/assets/logos/google.svg";
 import microsoftAzureLogo from "../../../../../public/assets/logos/microsoft_azure.svg";
 
@@ -7,6 +8,7 @@ export const ssoProviderLogoMap: Record<string, string> = {
   google: googleLogo.src,
   microsoft: microsoftAzureLogo.src,
   okta: "https://www.okta.com/sites/default/files/Okta_Logo_BrightBlue_Medium.png",
+  authentik: "",
   generic: "",
   saml: "",
 };
@@ -16,6 +18,7 @@ export const ssoProviderDisplayNames: Record<string, (t: TFunction) => string> =
   google: () => "Google SSO",
   microsoft: () => "Microsoft SSO",
   okta: () => "Okta / Auth0 SSO",
+  authentik: () => productNames.authentik,
   generic: (t) => t("adminPanel.ssoSettings.providers.generic"),
   saml: () => "SAML SSO",
 };
