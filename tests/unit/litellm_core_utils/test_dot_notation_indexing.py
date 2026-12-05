@@ -141,6 +141,25 @@ class TestDeleteNestedValue:
         payload: Final = MappingProxyType({"tags": ["a"], "secret": ["s"]})
         assert delete_nested_value(payload, "secret") == {"tags": ["a"]}
 
+    def test_delete_escaped_dotted_key(self):
+        """Escaped dots name one key, the same way get_nested_value reads it."""
+        data = {"config.v1": {"optional": 1, "keep": 2}, "plain": {"optional": 3, "keep": 4}}
+        result = delete_nested_value(data, r"config\.v1.optional")
+        assert result == {"config.v1": {"keep": 2}, "plain": {"optional": 3, "keep": 4}}
+        assert data["config.v1"] == {"optional": 1, "keep": 2}
+
+    def test_delete_nested_escaped_dots(self):
+        data = {"config.v1": {"settings": {"feature.enabled": True, "other": 1}}}
+        result = delete_nested_value(data, r"config\.v1.settings.feature\.enabled")
+        assert result == {"config.v1": {"settings": {"other": 1}}}
+
+    def test_delete_escaped_key_with_wildcard_and_index(self):
+        data = {"config.v1": [{"optional": 1, "keep": 2}, {"optional": 3, "keep": 4}]}
+        wildcard = delete_nested_value(data, r"config\.v1[*].optional")
+        indexed = delete_nested_value(data, r"config\.v1[0].optional")
+        assert wildcard == {"config.v1": [{"keep": 2}, {"keep": 4}]}
+        assert indexed == {"config.v1": [{"keep": 2}, {"optional": 3, "keep": 4}]}
+
 
 def test_delete_nested_values_removes_every_path_and_leaves_the_input_untouched():
     payload: Final = MappingProxyType(
@@ -156,3 +175,10 @@ def test_delete_nested_values_removes_every_path_and_leaves_the_input_untouched(
     assert result == {"tools": [{"name": "t1"}, {"name": "t2"}], "meta": {"keep": 1}}
     assert payload["tools"] == [{"name": "t1", "secret": "s1"}, {"name": "t2", "secret": "s2"}]
     assert payload["meta"] == {"keep": 1, "drop": 2}
+
+
+def test_delete_nested_values_honors_escaped_dots():
+    payload = {"config.v1": {"optional": 1, "keep": 2}, "plain": {"optional": 3, "keep": 4}}
+    result = delete_nested_values(payload, [r"config\.v1.optional", "plain.optional"])
+    assert result == {"config.v1": {"keep": 2}, "plain": {"keep": 4}}
+    assert payload == {"config.v1": {"optional": 1, "keep": 2}, "plain": {"optional": 3, "keep": 4}}
