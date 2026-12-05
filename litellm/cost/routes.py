@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, TypeAlias
 
 from litellm.cost.shared.constants import A2A_CALL_TYPES, MCP_CALL_TYPE
 
@@ -21,7 +21,7 @@ class UnroutedCall:
     """A call type that has no route of its own yet, priced by the shared flow in ``completion_cost``."""
 
 
-CostRoute = A2ARoute | McpRoute | UnroutedCall
+CostRoute: TypeAlias = A2ARoute | McpRoute | UnroutedCall
 
 _A2A: Final = A2ARoute()
 _MCP: Final = McpRoute()
