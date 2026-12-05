@@ -502,6 +502,9 @@ async def _record_streaming_client_disconnect_if_needed(
             return False
 
     logging_obj: Final = request_data.get("litellm_logging_obj")
+    # A guardrail refused the stream before the client left, so its failure row keeps the refusal's error.
+    if isinstance(logging_obj, LiteLLMLoggingObj) and logging_obj.stream_success_refused:
+        return True
     if logging_obj is not None:
         _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details.setdefault("litellm_params", {}))
         _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details)

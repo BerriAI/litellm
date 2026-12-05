@@ -3907,6 +3907,7 @@ class _SpendRows(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.rows: list[tuple[str, int, int, float]] = []
+        self.failure_errors: list[tuple[str | None, str | None]] = []
 
     def _row(self, status: str, kwargs: dict) -> tuple[str, int, int, float]:
         payload: Final = kwargs["standard_logging_object"]
@@ -3917,6 +3918,8 @@ class _SpendRows(CustomLogger):
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
         self.rows.append(self._row("failure", kwargs))
+        error: Final = kwargs["standard_logging_object"].get("error_information") or {}
+        self.failure_errors.append((error.get("error_code"), error.get("error_class")))
 
 
 def _refused_stream_logging_obj(spend_rows: _SpendRows):
@@ -4416,3 +4419,79 @@ async def test_refused_messages_stream_still_bills_its_failure_when_the_client_d
     assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
     assert spend_rows.rows[0][3] > 0
     assert failure_hooks == ["BlockedPiiEntityError"]
+
+
+@pytest.mark.asyncio
+async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_hangs_up(monkeypatch):
+    from litellm.caching.caching import DualCache
+    from litellm.litellm_core_utils import logging_worker
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+
+    worker: Final = logging_worker.LoggingWorker()
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
+
+    class RefusingHook(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+            read = 0
+            async for _ in response:
+                read += 1
+                if read == 4:
+                    break
+            raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+            yield
+
+    failure_hooks: Final[list[str]] = []
+
+    class FailureHookRecorder(CustomLogger):
+        async def async_post_call_failure_hook(
+            self, request_data, original_exception, user_api_key_dict, traceback_str=None
+        ):
+            failure_hooks.append(type(original_exception).__name__)
+
+    monkeypatch.setattr(litellm, "callbacks", [RefusingHook(), FailureHookRecorder()])
+    spend_rows: Final = _SpendRows()
+    logging_obj: Final = _refused_stream_logging_obj(spend_rows)
+
+    async def run_parked(parked) -> None:
+        await parked
+
+    logging_obj._on_deferred_stream_complete = run_parked
+    request_data: Final = {"model": "litellm-qa-msgstream", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages")
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    client: Final[list[asyncio.Task[object]]] = []
+
+    async def provider():
+        try:
+            for sent, frame in enumerate(_native_messages_sse(input_tokens=30, output_tokens=20)):
+                if sent == 4:
+                    await asyncio.Event().wait()
+                yield frame
+        finally:
+            client[0].cancel()
+            await asyncio.sleep(0.2)
+
+    relayed: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+        response=provider(),
+        user_api_key_dict=user_api_key_dict,
+        request_data=request_data,
+        proxy_logging_obj=proxy_logging,
+    )
+
+    async def read_all() -> list[object]:
+        return [chunk async for chunk in relayed]
+
+    client.append(asyncio.ensure_future(read_all()))
+    with pytest.raises(asyncio.CancelledError):
+        await client[0]
+    for _ in range(100):
+        if "BlockedPiiEntityError" in failure_hooks and spend_rows.rows:
+            break
+        await asyncio.sleep(0.05)
+    await worker.stop()
+
+    assert failure_hooks == ["BlockedPiiEntityError"]
+    assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
+    assert spend_rows.rows[0][3] > 0
+    assert spend_rows.failure_errors == [("400", "BlockedPiiEntityError")]
