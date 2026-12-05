@@ -47,6 +47,7 @@ describe("edit root: transport gates", () => {
       "stdio_config",
       "env_vars",
       "allow_all_keys",
+      "discoverable",
       "available_on_public_internet",
       "mcp_access_groups",
       "extra_headers",
@@ -214,6 +215,7 @@ describe("create root: where it diverges from edit", () => {
 const ALWAYS = ["server_name", "alias", "description", "transport", "max_concurrent_requests", "rpm"];
 const PERMS = [
   "allow_all_keys",
+  "discoverable",
   "available_on_public_internet",
   "mcp_access_groups",
   "extra_headers",

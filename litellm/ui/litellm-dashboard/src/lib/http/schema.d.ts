@@ -22886,6 +22886,90 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/mcp/access_requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Mcp Access Requests
+         * @description List the requests the caller submitted, owns, or can see through team membership.
+         */
+        get: operations["list_mcp_access_requests_v1_mcp_access_requests_get"];
+        put?: never;
+        /**
+         * Create Mcp Access Request
+         * @description Request access to a discoverable MCP server for yourself or a team you administer.
+         */
+        post: operations["create_mcp_access_request_v1_mcp_access_requests_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/access_requests/{request_id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve Mcp Access Request
+         * @description Approve a pending request and grant the target user or team access to the MCP server.
+         */
+        post: operations["approve_mcp_access_request_v1_mcp_access_requests__request_id__approve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/access_requests/{request_id}/deny": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Deny Mcp Access Request
+         * @description Deny a pending request without changing any grants.
+         */
+        post: operations["deny_mcp_access_request_v1_mcp_access_requests__request_id__deny_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Mcp Catalog
+         * @description List opted-in MCP servers and their access status without granting tool access.
+         */
+        get: operations["list_mcp_catalog_v1_mcp_catalog_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/mcp/discover": {
         parameters: {
             query?: never;
@@ -34854,6 +34938,15 @@ export interface components {
             /** Token */
             token?: string | null;
         };
+        /** CreateMCPAccessRequestBody */
+        CreateMCPAccessRequestBody: {
+            /** Reason */
+            reason?: string | null;
+            /** Server Id */
+            server_id: string;
+            /** Team Id */
+            team_id?: string | null;
+        };
         /** CreateSearchToolRequest */
         CreateSearchToolRequest: {
             search_tool: components["schemas"]["SearchTool"];
@@ -38928,6 +39021,11 @@ export interface components {
             delegate_auth_to_upstream: boolean;
             /** Description */
             description?: string | null;
+            /**
+             * Discoverable
+             * @default false
+             */
+            discoverable: boolean;
             /** Env */
             env?: {
                 [key: string]: string;
@@ -41894,6 +41992,71 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** MCPAccessRequestListResponse */
+        MCPAccessRequestListResponse: {
+            /** Approved Count */
+            approved_count: number;
+            /** Denied Count */
+            denied_count: number;
+            /** Pending Count */
+            pending_count: number;
+            /** Requests */
+            requests: components["schemas"]["MCPAccessRequestRecord"][];
+            /** Total */
+            total: number;
+        };
+        /** MCPAccessRequestRecord */
+        MCPAccessRequestRecord: {
+            /**
+             * Can Review
+             * @default false
+             */
+            can_review: boolean;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Reason */
+            reason: string | null;
+            /** Request Id */
+            request_id: string;
+            /** Requested By */
+            requested_by: string;
+            /** Requested By Email */
+            requested_by_email: string | null;
+            /** Review Notes */
+            review_notes: string | null;
+            /** Reviewed At */
+            reviewed_at: string | null;
+            /** Reviewed By */
+            reviewed_by: string | null;
+            /** Server Id */
+            server_id: string;
+            /** Server Name */
+            server_name: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "approved" | "denied";
+            /**
+             * Target Type
+             * @enum {string}
+             */
+            target_type: "user" | "team";
+            /** Target User Id */
+            target_user_id: string | null;
+            /** Team Alias */
+            team_alias: string | null;
+            /** Team Id */
+            team_id: string | null;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
         /**
          * MCPAllowedClient
          * @description One entry of `general_settings.mcp_allowed_clients`.
@@ -41909,6 +42072,41 @@ export interface components {
              * @description Exact value of the JWT claim named in litellm_jwtauth.mcp_client_id_jwt_field, or of the mcp_client_id_header header, that identifies this client application. Matched case-sensitively.
              */
             value: string;
+        };
+        /** MCPCatalogResponse */
+        MCPCatalogResponse: {
+            /** Servers */
+            servers: components["schemas"]["MCPCatalogServerItem"][];
+            /** Team Id */
+            team_id: string | null;
+            /** Total */
+            total: number;
+        };
+        /** MCPCatalogServerItem */
+        MCPCatalogServerItem: {
+            /**
+             * Access Status
+             * @enum {string}
+             */
+            access_status: "granted" | "pending" | "not_granted";
+            /** Alias */
+            alias: string | null;
+            /** Auth Type */
+            auth_type: string | null;
+            /** Description */
+            description: string | null;
+            /** Owner */
+            owner: string | null;
+            /** Pending Request Id */
+            pending_request_id: string | null;
+            /** Server Id */
+            server_id: string;
+            /** Server Name */
+            server_name: string;
+            /** Tool Names */
+            tool_names: string[];
+            /** Transport */
+            transport: string;
         };
         /** MCPConnectorEntry */
         MCPConnectorEntry: {
@@ -43502,6 +43700,11 @@ export interface components {
             delegate_auth_to_upstream: boolean;
             /** Description */
             description?: string | null;
+            /**
+             * Discoverable
+             * @default false
+             */
+            discoverable: boolean;
             /** Env */
             env?: {
                 [key: string]: string;
@@ -49602,6 +49805,11 @@ export interface components {
             /** Timeouterrorretries */
             TimeoutErrorRetries?: number | null;
         };
+        /** ReviewMCPAccessRequestBody */
+        ReviewMCPAccessRequestBody: {
+            /** Review Notes */
+            review_notes?: string | null;
+        };
         /**
          * RoleMappings
          * @description Configuration for mapping SSO groups to LiteLLM roles.
@@ -54868,6 +55076,11 @@ export interface components {
             delegate_auth_to_upstream: boolean;
             /** Description */
             description?: string | null;
+            /**
+             * Discoverable
+             * @default false
+             */
+            discoverable: boolean;
             /** Env */
             env?: {
                 [key: string]: string;
@@ -91303,6 +91516,175 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    list_mcp_access_requests_v1_mcp_access_requests_get: {
+        parameters: {
+            query?: {
+                status?: ("pending" | "approved" | "denied") | null;
+                team_id?: string | null;
+                server_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPAccessRequestListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_mcp_access_request_v1_mcp_access_requests_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateMCPAccessRequestBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPAccessRequestRecord"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    approve_mcp_access_request_v1_mcp_access_requests__request_id__approve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReviewMCPAccessRequestBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPAccessRequestRecord"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    deny_mcp_access_request_v1_mcp_access_requests__request_id__deny_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReviewMCPAccessRequestBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPAccessRequestRecord"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_mcp_catalog_v1_mcp_catalog_get: {
+        parameters: {
+            query?: {
+                team_id?: string | null;
+                search?: string | null;
+                only_ungranted?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPCatalogResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -12,6 +12,8 @@ export type McpServerSortKey = (typeof MCP_SERVER_SORT_KEYS)[number];
 
 export const PAGE_TABS = [
   "servers",
+  "catalog",
+  "access-requests",
   "toolsets",
   "connect",
   "semantic-filter",
@@ -37,6 +39,8 @@ export interface McpServerAccess {
 
 const PAGE_TAB_GATES: Record<McpPageTab, (access: McpPageAccess) => boolean> = {
   servers: () => true,
+  catalog: () => true,
+  "access-requests": () => true,
   toolsets: () => true,
   connect: () => true,
   "semantic-filter": ({ isAdmin }) => isAdmin,
