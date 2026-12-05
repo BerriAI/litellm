@@ -24,6 +24,7 @@ import i18n from "@/i18n/i18n";
 import { Team } from "./key_team_helpers/key_list";
 import KeyModelUsageView from "./UsagePage/components/KeyModelUsageView";
 import { keyActivityLabel } from "./UsagePage/keyActivityLabel";
+import { useActivityChartDays } from "./UsagePage/activityChartDates";
 import type { ModelTopKeysResponse } from "./UsagePage/dailyActivityApi";
 import { DailyData, KeyMetricWithMetadata, ModelActivityData, TopModelData } from "./UsagePage/types";
 import { averageResponseTimeMs, formatResponseTime, valueFormatter } from "./UsagePage/utils/value_formatters";
@@ -270,6 +271,7 @@ export const ModelSection = ({
   fetchTopApiKeys?: (model: string) => Promise<ModelTopKeysResponse>;
 }) => {
   const { t } = useTranslation();
+  const dailyData = useActivityChartDays(metrics.daily_data);
   return (
     <div className="grid gap-3">
       <StatStrip columns={5}>
@@ -325,7 +327,7 @@ export const ModelSection = ({
       >
         <BarChart
           className={CHART_CLASS}
-          data={metrics.daily_data}
+          data={dailyData}
           index="date"
           categories={["metrics.spend"]}
           categoryLabels={{ "metrics.spend": t("activityMetrics.series.spend") }}
@@ -344,7 +346,7 @@ export const ModelSection = ({
         >
           <AreaChart
             className={CHART_CLASS}
-            data={metrics.daily_data}
+            data={dailyData}
             index="date"
             categories={TOKEN_CATEGORIES}
             colors={TOKEN_COLORS}
@@ -360,7 +362,7 @@ export const ModelSection = ({
         >
           <BarChart
             className={CHART_CLASS}
-            data={metrics.daily_data}
+            data={dailyData}
             index="date"
             categories={["metrics.api_requests"]}
             colors={[BRAND]}
@@ -379,7 +381,7 @@ export const ModelSection = ({
           >
             <LineChart
               className={CHART_CLASS}
-              data={metrics.daily_data}
+              data={dailyData}
               index="date"
               categories={["metrics.avg_response_time_ms"]}
               colors={[BRAND]}
@@ -397,7 +399,7 @@ export const ModelSection = ({
         >
           <AreaChart
             className={CHART_CLASS}
-            data={metrics.daily_data}
+            data={dailyData}
             index="date"
             categories={REQUEST_CATEGORIES}
             colors={["green", "red"]}
@@ -427,7 +429,7 @@ export const ModelSection = ({
             </div>
             <AreaChart
               className={cn(CHART_CLASS, "mt-3")}
-              data={metrics.daily_data}
+              data={dailyData}
               index="date"
               categories={CACHE_CATEGORIES}
               colors={["cyan", "purple"]}
@@ -560,11 +562,12 @@ export const ActivityMetrics: React.FC<ActivityMetricsProps> = ({
   });
 
   // Convert daily_data object to array and sort by date
-  const sortedDailyData =
+  const sortedDailyData = useActivityChartDays(
     summaryMetrics?.daily_data ??
-    Object.entries(totalMetrics.daily_data)
-      .map(([date, metrics]) => ({ date, metrics }))
-      .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+      Object.entries(totalMetrics.daily_data)
+        .map(([date, metrics]) => ({ date, metrics }))
+        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()),
+  );
   const totalRequests = summaryMetrics?.total_requests ?? totalMetrics.total_requests;
   const totalSuccessfulRequests = summaryMetrics?.total_successful_requests ?? totalMetrics.total_successful_requests;
   const totalTokens = summaryMetrics?.total_tokens ?? totalMetrics.total_tokens;
