@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from httpx import Response
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import assert_never
 
 import litellm
 from litellm import verbose_logger
@@ -22,12 +23,11 @@ from litellm.cost.realtime.calculator import (
     handle_realtime_stream_cost_calculation,
     split_responses_ws_logging_object_by_service_tier,
 )
+from litellm.cost.routes import A2ARoute, McpRoute, UnroutedCall, cost_route
 from litellm.cost.shared.constants import (
-    A2A_CALL_TYPES,
     AREALTIME_CALL_TYPE,
     ATTRIBUTE_VALUE,
     CALL_TYPES_WITH_DEDICATED_PRICING,
-    MCP_CALL_TYPE,
     NO_HIDDEN_VALUE,
     RERANK_CALL_TYPES,
     SEARCH_CALL_TYPES,
@@ -86,6 +86,8 @@ from litellm.cost.shared.rust_pricing import rust_priced_cost
 from litellm.cost.shared.tool_call_cost_tracking import StandardBuiltInToolCostTracking
 from litellm.cost.shared.usage import InteractionsUsageObjectTransformation, TranscriptionUsageObjectTransformation
 from litellm.cost.speech.calculator import speech_billed_characters
+from litellm.cost.tools.a2a import A2ACostCalculator
+from litellm.cost.tools.mcp import MCPCostCalculator
 from litellm.cost.transcription.calculator import transcription_duration_for_cost
 from litellm.cost.video.calculator import (
     ProviderVideoGenerationCostCalculator,
@@ -264,6 +266,14 @@ def _header_stated_cost(
         original_cost=stated_cost,
     )
     return stated_cost
+
+
+def _response_carries_usage(completion_response: object) -> bool:
+    return completion_response is not None and (
+        isinstance(completion_response, (BaseModel, dict))
+        or isinstance(completion_response, HttpxBinaryResponseContent)
+        and completion_response.usage is not None
+    )
 
 
 def completion_cost(
@@ -485,6 +495,21 @@ def completion_cost(
             raw_candidates if custom_pricing is True else priced_candidates_before_unpriced_rules(raw_candidates)
         )
 
+        has_model_candidate: Final = any(candidate is not None for candidate, _ in potential_model_names)
+        match cost_route(call_type):
+            case A2ARoute():
+                if not has_model_candidate and not _response_carries_usage(completion_response):
+                    raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
+                return A2ACostCalculator.calculate_a2a_cost(litellm_logging_obj=litellm_logging_obj)
+            case McpRoute():
+                if not has_model_candidate:
+                    raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
+                return MCPCostCalculator.calculate_mcp_tool_call_cost(litellm_logging_obj=litellm_logging_obj)
+            case UnroutedCall():
+                pass
+            case unreachable:  # pyright: ignore[reportUnnecessaryComparison]  # exhaustiveness check, never matches
+                assert_never(unreachable)
+
         rust_priced: Final = (
             rust_priced_cost(
                 completion_response=completion_response,
@@ -531,11 +556,7 @@ def completion_cost(
                 if verbose_logger.isEnabledFor(logging.DEBUG):
                     verbose_logger.debug("selected model name for cost calculation: %s", model)
 
-                if completion_response is not None and (
-                    isinstance(completion_response, (BaseModel, dict))
-                    or isinstance(completion_response, HttpxBinaryResponseContent)
-                    and completion_response.usage is not None
-                ):
+                if _response_carries_usage(completion_response):
                     if isinstance(completion_response, dict):
                         usage_obj: dict | Usage | None = completion_response.get("usage", {})
                     else:
@@ -607,12 +628,6 @@ def completion_cost(
                     elif len(prompt) > 0:
                         prompt_tokens = token_counter(model=model, text=prompt)
                     completion_tokens = token_counter(model=model, text=completion)
-
-                # Handle A2A calls before model check - A2A doesn't require a model
-                if call_type in A2A_CALL_TYPES:
-                    from litellm.cost.tools.a2a import A2ACostCalculator
-
-                    return A2ACostCalculator.calculate_a2a_cost(litellm_logging_obj=litellm_logging_obj)
 
                 if model is None:
                     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
@@ -756,12 +771,6 @@ def completion_cost(
                         deployment_models=(priced_base_model, requested_model),
                         token_model_info=model_info_override,
                     )
-                elif call_type == MCP_CALL_TYPE:
-                    from litellm.cost.tools.mcp import (
-                        MCPCostCalculator,
-                    )
-
-                    return MCPCostCalculator.calculate_mcp_tool_call_cost(litellm_logging_obj=litellm_logging_obj)
                 response_time_ms = response_time_ms_for_cost(
                     completion_response=completion_response,
                     litellm_logging_obj=litellm_logging_obj,
