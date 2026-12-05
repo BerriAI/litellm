@@ -5255,6 +5255,9 @@ Redis 窗口计数键（新增，hash tag 按 deployment）：`al:{deployment}:e
 
 **实现期回写（Task 63）**：SMTP 渠道只能是平台级（`owner_org` 非空的 smtp 渠道在打开时拒绝，避免组织借 SMTP 连内网），连接一律加密（465 隐式 TLS，其余 STARTTLS 且必须成功，无明文模式），渠道配置可带 `tls_ca_pem` 以信任私有中继；SMTP 渠道只投递带 `budget_scope` 的 `budget_alerts`，每个收件人单独一封并各写一行 `alert_deliveries`（只记地址 sha256 与模板名），`max_budget_alert_emails` 缺省 10；没有收件人、非预算类告警返回永久失败（`no_recipients`、`smtp_budget_alerts_only`），部分收件人失败返回 `partial_delivery` 且不重试，避免重复邮件。邀请邮件的 `user_invited` 开关读平台默认（`org = NULL`）。
 
+**[实现期回写，prompt-sources-and-callbacks 通道，2026-12-05，A.3.1 smtp_email]** SMTP 渠道除 `budget_alerts` 外还投递 key 创建邮件（参考源 `SMTPEmailLogger.send_key_created_email`）：`new_virtual_key_created` 告警（`key_lifecycle` 的 `create`）从事件的 `key_id` 取 key，收件人只有该 key 的 owner 用户（`api_keys.owner_user_id` 对应 `users.email`，用户须为 `active`）；服务账户的 key、无 owner、owner 停用或 key 不存在返回永久失败 `no_recipients`；预算收件人表 `alert_recipients` 不参与。模板名 `key_created`，主题 `LiteLLM: Virtual Key Created`，正文只写 key id；**偏差**：参考源默认把 key 明文写进邮件（`EMAIL_INCLUDE_API_KEY`），新系统事件里没有 key 材料，邮件永不含 key。其他告警类型的永久失败原因由 `smtp_budget_alerts_only` 改为 `smtp_event_not_mailed`。`email_event_settings` 的 `key_created` 开关照旧由渠道发送器判定。key 轮换邮件（参考源 `send_key_rotated_email`）**DESIGN-GAP**：新系统的轮换分 `rotation_pending` 与 `claim` 两步，都映射为 `virtual_key_updated`，没有区分"已轮换"的告警类型，也没有 `key_rotated` 事件开关，待设计方定义触发点后实现。
+
+
 **路由**（`alert_routes`）：`(alert_type 或通配, scope_type ∈ {global, org, team}, scope_id, min_level, channel_id, filters(CEL), enabled)`。
 
 - 旧 `alert_to_webhook_url` → 每个类型一条 global 路由；`default_webhook_url` / env → 通配路由；`alerting: ["slack","email","webhook","ms_teams"]` → 启用的渠道集合；`alert_types` → 启用的类型集合（未列出的类型不生成路由）。
@@ -9524,7 +9527,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | s3_v2 | Literal | 已验收（用例 `infra_integrations::aws_sinks::s3_batch_ndjson_object_contains_every_event_once`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | sendgrid_email [ENT] | Literal | 已验收（用例 `infra_alerting::gated::sendgrid_and_resend_request_shapes`） |
 | signoz | Literal | 已验收（用例 `infra_integrations::otlp_presets::signoz_key_is_required_for_tenants_only`；驱动已在 `infra-integrations-core/manifest.toml`） |
-| smtp_email [ENT] | Literal | 未开始 |
+| smtp_email [ENT] | Literal | 已实现，待编译槽位验收（§8.22.3 SMTP 渠道：预算告警邮件、邀请邮件与 key 创建邮件；用例 `infra_alerting::basic::a_new_key_mail_goes_only_to_the_active_owner_and_names_the_key_by_id`、`infra_alerting::basic::budget_email_goes_only_to_configured_recipients_up_to_the_cap`、`app::alerting::invitation::link_goes_only_to_the_invited_address`；key 轮换邮件为 DESIGN-GAP，见 §8.22.3 回写） |
 | ternary | Literal | 已验收（用例 `infra_integrations::finops_exports::ternary_two_step_upload`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | vantage | Literal | 已验收（用例 `infra_integrations::finops_exports::vantage_chunks_at_10k_rows_or_2mb`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | vector_store_pre_call_hook | Literal | 未开始 |

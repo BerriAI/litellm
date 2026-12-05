@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::alerting::route::Alert;
 use crate::alerting::types::{AlertType, Level};
+use crate::ids::ApiKeyId;
 use crate::integrations::{EventBody, EventKind, IntegrationEvent};
 
 /// The budget account an alert is about, as the settlement event names it.
@@ -20,6 +21,9 @@ pub struct BudgetScope {
 pub struct AlertEvent {
     pub alert: Alert,
     pub budget_scope: Option<BudgetScope>,
+    /// The key a key lifecycle alert is about, as the event names it; it picks the owner a key mail
+    /// goes to.
+    pub key: Option<ApiKeyId>,
     pub dedup_key: String,
     /// The one pointer to the request that raised the alert; an alert never carries its content.
     pub request_id: Option<String>,
@@ -102,8 +106,15 @@ pub fn alert_of(event: &IntegrationEvent) -> Option<AlertEvent> {
             }),
         _ => None,
     };
+    let key = match event.kind {
+        EventKind::KeyLifecycle => {
+            text(metadata, "key_id").and_then(|id| ApiKeyId::from_str(id).ok())
+        }
+        _ => None,
+    };
     Some(AlertEvent {
         budget_scope,
+        key,
         alert: Alert {
             alert_type,
             level: level_of(metadata, alert_type),

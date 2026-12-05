@@ -8,7 +8,7 @@ use litellm_domain::alerting::{
     AlertPattern, AlertRoute, AlertType, Category, DedupWindow, Level, RouteActor, RouteForbidden,
     RouteScope, alert_of, dedup_window, may_route, outbox_dedup_window,
 };
-use litellm_domain::ids::{ChannelId, EventId, OrgId, TeamId};
+use litellm_domain::ids::{ApiKeyId, ChannelId, EventId, OrgId, TeamId};
 use litellm_domain::integrations::{EventBody, EventKind, IntegrationEvent};
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -227,6 +227,25 @@ fn key_lifecycle_rows_stand_for_the_three_key_alerts() {
     for other in ["update", "rotate", "block", ""] {
         assert_eq!(of(other), Some(AlertType::VirtualKeyUpdated), "{other:?}");
     }
+}
+
+#[test]
+fn a_key_lifecycle_alert_names_its_key_and_no_other_alert_names_one() {
+    let key = ApiKeyId::from_ulid(Ulid::new());
+    let named = json!({"event": "create", "key_id": key.to_string()});
+    let alert = alert_of(&row(EventKind::KeyLifecycle, named.clone())).unwrap();
+    assert_eq!(alert.key, Some(key));
+    let unreadable = alert_of(&row(
+        EventKind::KeyLifecycle,
+        json!({"event": "create", "key_id": "x"}),
+    ));
+    assert_eq!(
+        unreadable.unwrap().key,
+        None,
+        "an id that does not parse names no key"
+    );
+    let budget = alert_of(&row(EventKind::BudgetAlert, named)).unwrap();
+    assert_eq!(budget.key, None, "only a key lifecycle row names a key");
 }
 
 #[test]

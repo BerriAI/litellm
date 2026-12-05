@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_domain::alerting::{AlertRoute, AlertType, BudgetScope, Level, Silence};
-use litellm_domain::ids::{ChannelId, CredentialId, OrgId};
+use litellm_domain::ids::{ApiKeyId, ChannelId, CredentialId, OrgId};
 use litellm_domain::integrations::DeliveryError;
 use litellm_util::secret::SecretValue;
 
@@ -74,6 +74,8 @@ pub struct RenderedAlert {
     pub resolved: bool,
     /// The budget account of a `budget_alerts` alert; it picks the recipients of a mail.
     pub budget_scope: Option<BudgetScope>,
+    /// The key of a key lifecycle alert; its owner is the one recipient of the key mail.
+    pub key: Option<ApiKeyId>,
 }
 
 pub trait AlertChannel: Send + Sync {
@@ -118,7 +120,7 @@ pub trait EmailSender: Send + Sync {
     fn send<'a>(&'a self, mail: Mail) -> BoxFuture<'a, Result<(), EmailError>>;
 }
 
-/// The addresses configured to receive the budget alert mail of one budget account.
+/// Who an event mail goes to: the addresses configured for a budget account, and the owner of a key.
 pub trait RecipientRepo: Send + Sync {
     /// At most `limit` addresses, in a stable order.
     fn recipients<'a>(
@@ -126,6 +128,10 @@ pub trait RecipientRepo: Send + Sync {
         scope: &'a BudgetScope,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<String>, RepoError>>;
+
+    /// The address of the active user who owns `key`; `None` for a key of a service account, a key
+    /// without an owner and an owner who is not active.
+    fn key_owner(&self, key: ApiKeyId) -> BoxFuture<'_, Result<Option<String>, RepoError>>;
 }
 
 /// Whether an event mail is switched on (`email_event_settings`); `org` `None` asks for the

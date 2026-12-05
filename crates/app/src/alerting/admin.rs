@@ -648,6 +648,7 @@ impl AlertAdmin {
             count: 1,
             resolved: false,
             budget_scope: None,
+            key: None,
         };
         let result = match self.tester.send_test(&row, &msg).await {
             Ok(()) => TestResult::Delivered,

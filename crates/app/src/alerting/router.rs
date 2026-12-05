@@ -115,6 +115,7 @@ fn rendered(alert: &AlertEvent) -> RenderedAlert {
         count: 1,
         resolved: alert.resolved,
         budget_scope: alert.budget_scope.clone(),
+        key: alert.key,
     }
 }
 
@@ -210,6 +211,7 @@ impl AlertRouter {
                 count: window.count,
                 resolved: false,
                 budget_scope: None,
+                key: None,
             };
             self.deliver(channel, &msg).await?;
         }
