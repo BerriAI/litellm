@@ -353,6 +353,7 @@
 - 推荐：我的判断：按文档保留，但需用户明确同意偏离。
 - 阻塞：P5 T19b 的确认（软，1 个）。
 - 依赖：无。
+- 状态：[用户裁定 2026-12-05：xAI 文件保留上传、读取、内容与删除，按 Python 增加列表（visible-scope SSOT），UD-22 作废]（裁定 48）。列表由网关资源行提供，不调上游 GET /v1/files，见设计 Task 19b 段。
 
 ### UD-23 Bedrock batch、files、vs（E-P5T21-5，三个设计裁定）
 - 问题：落地 Bedrock batch 与 files 需要三个裁定，未裁定前不写代码。
