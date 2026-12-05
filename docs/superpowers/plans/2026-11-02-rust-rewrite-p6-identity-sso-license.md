@@ -1358,7 +1358,7 @@ CREATE TABLE invitations (
 | 设计条目 | P6 负责的内容 | 任务 | 其他阶段 |
 |---|---|---|---|
 | §2.4 不读取 `enterprise/` | 授权、SSO、SCIM 全部按设计行为规范实现；R2 结论只用文件名 | Global Constraints、0 | — |
-| §3 约束 | release-fast、唯一测试入口、DDL SSOT、`query!`、lints、无测试开关 | Global Constraints、7、8、33 | — |
+| §3 约束 | release-fast（**[收尾核对 2026-12-05]** profile 口径以设计 §3 按用户裁定 2026-12-05 第 55 条改写后的文字为准）、唯一测试入口、DDL SSOT、`query!`、lints、无测试开关 | Global Constraints、7、8、33 | — |
 | §5.1 crate 清单（`infra-identity`、`infra-license`、`license-signer`） | 三个新 crate；`KeyPurpose` 在 domain（R-1）；`vendor/` 排除出 workspace（R-11） | 10、11、18、20、21 | `test-support` 不需要（D7） |
 | §5.2 依赖白名单与 ports 表 | 新 ports 与依赖边；`xtask deps` | 10、11、16–27、32（批 4）、33 | 设计 §5.2 已回写 P6 ports 与实现位置（批 4） |
 | §6.2 RBAC + §8.21.12 扩展 | 身份、会话、邀请、授权资源的角色判定；`Caller::External`（无 key 外部调用方，R-7） | 9′、4 | §8.10.7 MCP 扩展 P7；§8.11 完整表 P10 |
