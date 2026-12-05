@@ -828,6 +828,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.billed_token_rates: BilledTokenRates | None = None
         self._provider_reported_cost: float | None = None
         self._failed_attempts_owed_on_success: tuple[tuple[Usage, float], ...] = ()
+        self._stream_success_refused: bool = False
         self._image_answers_billed_on_failure: float = 0.0
         self._image_answer_tokens_counted_on_failure: int = 0
         self._last_failure_counted_for_image_answers: object = None
@@ -2593,11 +2594,20 @@ class Logging(LiteLLMLoggingBaseClass):
         attempt.model_call_details = dict(self.model_call_details)
         return attempt
 
-    def record_assembled_response_for_failure(self, assembled: ModelResponse) -> None:
+    def record_assembled_response_for_failure(self, assembled: ModelResponse, cache_hit: bool | None = None) -> None:
         """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
         usage: Final = getattr(assembled, "usage", None)
         if isinstance(usage, Usage):
-            self.record_partial_usage_for_failure(usage, self.response_cost_calculator(result=assembled) or 0.0)
+            self.record_partial_usage_for_failure(
+                usage, self.response_cost_calculator(result=assembled, cache_hit=cache_hit) or 0.0
+            )
+
+    def refuse_stream_success(self) -> None:
+        self._stream_success_refused = True
+
+    @property
+    def stream_success_refused(self) -> bool:
+        return self._stream_success_refused
 
     async def dispatch_failure_handlers(
         self,

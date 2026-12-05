@@ -411,6 +411,7 @@ from litellm.utils import (
     is_generalized_model_info,
     is_region_allowed,
     lookup_model_info_for_registration,
+    partial_usage_recorder,
     pricing_with_overrides,
     provider_rejectable_params,
     set_live_deployment_replay,
@@ -1171,6 +1172,15 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
     attempt the Router picked first and have to repoint themselves when a fallback takes over."""
 
     fallback_headers_adopted: bool = False
+    _source_stream: CustomStreamWrapper
+    _serving_stream: object = None
+
+    def record_streamed_usage_for_failure(self) -> None:
+        recorder: Final = partial_usage_recorder(
+            self._source_stream if self._serving_stream is None else self._serving_stream
+        )
+        if recorder is not None:
+            recorder.record_streamed_usage_for_failure()
 
     def adopt_fallback_response_headers(
         self,
@@ -1196,6 +1206,7 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
                 "response_cost": None,
             }
         self.fallback_headers_adopted = True
+        self._serving_stream = fallback_response
 
     def adopt_final_response_cost(self, served_stream: object) -> None:
         served_hidden_params: Final = get_hidden_params(served_stream) or {}
@@ -3434,7 +3445,7 @@ class Router:
             fallback_item,
             {
                 **item_hidden_params,
-                **fallback_hidden_params,
+                **{key: value for key, value in fallback_hidden_params.items() if key != "response_cost"},
                 "additional_headers": {**item_headers, **fallback_headers},
             },
         )
@@ -3472,6 +3483,7 @@ class Router:
                     _response_headers=getattr(model_response, "_response_headers", None),
                 )
                 self._async_generator = async_generator
+                self._source_stream = model_response
                 inner_chunks: Final[object] = getattr(model_response, "chunks", None)
                 if isinstance(inner_chunks, list):
                     self.chunks = inner_chunks
@@ -4156,6 +4168,7 @@ class Router:
                     _response_headers=getattr(model_response, "_response_headers", None),
                 )
                 self._sync_generator = sync_generator
+                self._source_stream = model_response
                 model_response_hidden_params: Final = get_hidden_params(model_response)
                 if model_response_hidden_params is not None:
                     self._hidden_params = dict(model_response_hidden_params)

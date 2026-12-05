@@ -106,6 +106,7 @@ from litellm.litellm_core_utils.tool_fields import (
     resolve_deployment_tool_fields,
     tools_without_hosted_mcp,
 )
+from litellm.router_utils.add_retry_fallback_headers import HiddenParamsAsyncIteratorWrapper
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
 from litellm.rust_bridge.catalog import decision
 from litellm.rust_bridge.configuration import Decision
@@ -8087,6 +8088,16 @@ def _text_choice(chat_choice: StreamingChoices) -> TextChoices:
     return text_choices
 
 
+@runtime_checkable
+class RecordsPartialStreamUsage(Protocol):
+    def record_streamed_usage_for_failure(self) -> None: ...
+
+
+def partial_usage_recorder(stream: object) -> RecordsPartialStreamUsage | None:
+    unwrapped: Final = stream.inner if isinstance(stream, HiddenParamsAsyncIteratorWrapper) else stream
+    return unwrapped if isinstance(unwrapped, RecordsPartialStreamUsage) else None
+
+
 class TextCompletionStreamWrapper:
     def __init__(
         self,
@@ -8094,11 +8105,18 @@ class TextCompletionStreamWrapper:
         model,
         stream_options: dict | None = None,
         custom_llm_provider: str | None = None,
+        source_stream: RecordsPartialStreamUsage | None = None,
     ):
         self.completion_stream = completion_stream
+        self.source_stream: Final = source_stream
         self.model = model
         self.stream_options = stream_options
         self.custom_llm_provider = custom_llm_provider
+
+    def record_streamed_usage_for_failure(self) -> None:
+        if self.source_stream is None:
+            return
+        self.source_stream.record_streamed_usage_for_failure()
 
     def __iter__(self):
         return self
