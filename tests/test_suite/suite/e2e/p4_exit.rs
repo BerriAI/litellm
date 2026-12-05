@@ -1,26 +1,53 @@
-//! P4 exit cases through the gateway process (plan Task 28). The cases that need a real provider
-//! are gated by E-LIVE-1: without their variables they are skipped and recorded in
-//! `skipped.tsv`; with them they are still skipped as unwritten in local mode and fail in
-//! release and record mode, so a skip is never read as a pass.
+//! P4 exit cases through the gateway process (plan Task 28). Every case runs the real server
+//! binary over real PostgreSQL and Redis.
 //!
-//! The other cases run the real server binary over real PostgreSQL and Redis. The upstream is the
-//! local OpenAI-compatible endpoint of `p3_wiring` (D2 narrow exception, plan E-T21-1: its
-//! numbers drive this repository's settlement arithmetic and imitate no provider's bytes); a
-//! Responses call reaches it through the chat bridge (design §7.5.3 B5), which is why these
-//! cases need no Responses byte stub.
+//! The chat cases use the local OpenAI-compatible endpoint of `p3_wiring` (D2 narrow exception,
+//! plan E-T21-1: its numbers drive this repository's settlement arithmetic and imitate no
+//! provider's bytes); a Responses call reaches it through the chat bridge (design §7.5.3 B5).
+//!
+//! The realtime, async job, managed file and failed Responses cases need an OpenAI deployment.
+//! Their upstream is a local protocol peer, as in `e2e::drills::rolling_sessions`: the WebSocket
+//! server of the passthrough cases and [`OpenAiPeer`], which answers the routes the OpenAI adapter
+//! calls with the documented shapes (https://platform.openai.com/docs/api-reference, files,
+//! batches, responses and realtime server events, doc example, not recorded). The usage numbers
+//! they carry are chosen by each case to check this repository's settlement arithmetic; the real
+//! provider bytes stay live debt in `e2e::p4_realtime_live`, `e2e::p4_batches_live`,
+//! `e2e::p4_openai_live` and `e2e::p4_responses_live`.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use futures_util::StreamExt;
+use litellm_app::session::SessionConfig;
+use litellm_domain::cost::catalog::parse_document;
+use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+use litellm_domain::ids::CatalogVersionId;
 use litellm_domain::keys::parse_key;
+use litellm_domain::limits::{Budget, BudgetPeriod, LimitPolicy};
+use litellm_domain::money::Money;
+use litellm_domain::session::turn_bound::{TurnCtx, bound};
+use litellm_infra_catalog::embedded::EMBEDDED_PRICE_CATALOG;
 use litellm_infra_postgres::ids::to_uuid;
-use litellm_test_suite::live;
+use litellm_test_suite::server::ServerProcess;
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use ulid::Ulid;
 
+use crate::app::passthrough::ws::WsUpstream;
 use crate::server::p3_wiring::{
-    Gateway, Live, Reply, Setup, Upstream, post_request, send, test_key,
+    Gateway, Live, Reply, Setup, UPSTREAM_KEY, Upstream, post_request, send, test_key,
 };
 use crate::server::p4_wiring::StallingUpstream;
 use crate::server::{STARTUP, set};
@@ -46,62 +73,1116 @@ async fn legacy_response_id_is_404() {
     );
 }
 
-const REALTIME_BILLING: &str = "e2e::p4_exit::realtime_turn_billing_matrix";
-const JOBS: &str = "e2e::p4_exit::async_jobs_create_poll_cancel_deadline_and_stale_poller";
-const MANAGED_FILES: &str =
-    "e2e::p4_exit::managed_files_three_deployments_partial_failure_and_delete";
+const GROUP: &str = "chat-main";
+/// A real catalog row with batch prices and the Responses and files families.
+const OPENAI_MODEL: &str = "gpt-4o-mini";
+/// A real catalog row billed by the token on the realtime wire.
+const REALTIME_MODEL: &str = "gpt-realtime";
+const REALTIME_OUTPUT_CAP: u32 = 4096;
+/// `[realtime] max_turn_window_minutes`, written into the configuration of the realtime case so
+/// the bound computed here and the gateway's agree.
+const REALTIME_TURN_WINDOW_MINUTES: u64 = 5;
+const PEER_BATCH: &str = "batch_peer_1";
+const PEER_OUTPUT_FILE: &str = "file-peer-output";
+/// How long the stalled poll of the stale-poller case holds its answer back.
+const STALLED_POLL: Duration = Duration::from_secs(8);
+/// Lease recovery and the compensation pass run on intervals of a minute or more.
+const RECOVERY_WAIT: Duration = Duration::from_secs(150);
 
-const UNWRITTEN: &str = "the live provider run (live register section 25)";
+/// A seed with the group `chat-main` served by one OpenAI deployment per base URL.
+fn openai_seed(bases: &[String], upstream_model: &str) -> String {
+    let mut seed = format!(
+        r#"
+[[credentials]]
+name = "openai-main"
+kind = "api_key"
+payload = {{ api_key = "{UPSTREAM_KEY}" }}
 
-/// With the variables present the run is still unwritten: local mode records the skip with that
-/// reason, release and record mode fail.
-fn gated(test: &str, vars: &[&str]) {
-    if live::require(test, vars).unwrap().is_none() {
-        return;
+[[model_groups]]
+name = "{GROUP}"
+"#
+    );
+    for base in bases {
+        seed.push_str(&format!(
+            r#"
+[[deployments]]
+model_group = "{GROUP}"
+provider = "openai"
+endpoint = {{ kind = "url", base_url = "{base}" }}
+upstream_model = "{upstream_model}"
+credential = "openai-main"
+"#
+        ));
     }
-    live::evaluate(
-        live::mode().unwrap(),
-        test,
-        &[UNWRITTEN],
-        live::skip_log().unwrap(),
+    seed
+}
+
+/// Merges `params` into every deployment's parameters, publishes the global change and waits until
+/// the server has reloaded after it (the seed format has no deployment parameters).
+async fn merge_deployment_params(gateway: &Gateway, params: Value) {
+    let reloaded = |line: &Value| -> Option<u64> {
+        (line["message"] == "configuration fully reloaded")
+            .then(|| line["fields"]["generation"].as_u64())
+            .flatten()
+    };
+    let seen = gateway
+        .server
+        .log_lines()
+        .iter()
+        .filter_map(reloaded)
+        .max()
+        .unwrap_or(0);
+    sqlx::query!(
+        "UPDATE deployments SET params = params || $1::jsonb",
+        params
     )
+    .execute(gateway.pool())
+    .await
+    .unwrap();
+    gateway.publish_global_config().await;
+    gateway
+        .server
+        .wait_for_log(
+            |line| reloaded(line).is_some_and(|generation| generation > seen),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+}
+
+fn hard_budget(limit: Money) -> LimitPolicy {
+    LimitPolicy {
+        budget: Some(Budget {
+            hard_limit: Some(limit),
+            soft_limit: None,
+            period: BudgetPeriod::Month,
+        }),
+        ..LimitPolicy::default()
+    }
+}
+
+/// Waits until any of `servers` has logged `event`.
+async fn wait_logged(servers: &[&ServerProcess], event: &str, within: Duration) {
+    let deadline = Instant::now() + within;
+    while !servers.iter().any(|server| {
+        server
+            .log_lines()
+            .iter()
+            .any(|line| line["fields"]["event"] == event)
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "no instance logged {event} within {within:?}:\n{}",
+            servers
+                .iter()
+                .map(|server| server.output_text())
+                .collect::<Vec<_>>()
+                .join("\n---\n")
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// What the local OpenAI peer was asked and what it answers next.
+#[derive(Default)]
+struct PeerState {
+    uploads: AtomicUsize,
+    refuse_uploads: AtomicBool,
+    deletes: AtomicUsize,
+    refuse_deletes: AtomicBool,
+    responses: AtomicUsize,
+    submitted: AtomicUsize,
+    polls: AtomicUsize,
+    stall_next_poll: AtomicBool,
+    stalled: AtomicUsize,
+    cancels: AtomicUsize,
+    /// The batch status the next poll reports and its output file.
+    batch: Mutex<(String, Option<String>)>,
+}
+
+/// A local HTTP server for the OpenAI routes the adapter calls for files, batches and Responses:
+/// a protocol peer (D2) whose answers are the documented shapes, with the usage numbers the cases
+/// choose.
+struct OpenAiPeer {
+    base: String,
+    state: Arc<PeerState>,
+    task: JoinHandle<()>,
+}
+
+fn peer_json(status: StatusCode, body: &Value) -> axum::response::Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+fn peer_server_error() -> axum::response::Response {
+    peer_json(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &json!({"error": {"message": "The server had an error while processing your request.",
+                          "type": "server_error", "param": null, "code": null}}),
+    )
+}
+
+async fn peer_upload(State(state): State<Arc<PeerState>>, body: Bytes) -> axum::response::Response {
+    let n = state.uploads.fetch_add(1, Ordering::SeqCst) + 1;
+    if state.refuse_uploads.load(Ordering::SeqCst) {
+        return peer_server_error();
+    }
+    peer_json(
+        StatusCode::OK,
+        &json!({"id": format!("file-peer{n}"), "object": "file", "bytes": body.len(),
+                "created_at": 1_700_000_000, "filename": "upload", "purpose": "batch",
+                "status": "processed"}),
+    )
+}
+
+async fn peer_delete(
+    State(state): State<Arc<PeerState>>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    state.deletes.fetch_add(1, Ordering::SeqCst);
+    if state.refuse_deletes.load(Ordering::SeqCst) {
+        return peer_server_error();
+    }
+    peer_json(
+        StatusCode::OK,
+        &json!({"id": id, "object": "file", "deleted": true}),
+    )
+}
+
+/// The output file of the batch: one answered row in the shape of the Batch API's output file.
+async fn peer_content() -> axum::response::Response {
+    let row = json!({
+        "id": "batch_req_1", "custom_id": "request-1", "error": null,
+        "response": {"status_code": 200, "request_id": "req_1", "body": {
+            "id": "chatcmpl-1", "object": "chat.completion", "created": 1_700_000_000,
+            "model": OPENAI_MODEL,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}}}
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/jsonl")],
+        format!("{row}\n"),
+    )
+        .into_response()
+}
+
+fn batch_body(status: &str, output: Option<&str>) -> Value {
+    json!({"id": PEER_BATCH, "object": "batch", "endpoint": "/v1/chat/completions",
+           "input_file_id": "file-peer1", "completion_window": "24h", "status": status,
+           "output_file_id": output, "error_file_id": null, "created_at": 1_700_000_000,
+           "request_counts": {"total": 2, "completed": 0, "failed": 0}})
+}
+
+async fn peer_submit(State(state): State<Arc<PeerState>>) -> axum::response::Response {
+    state.submitted.fetch_add(1, Ordering::SeqCst);
+    peer_json(StatusCode::OK, &batch_body("validating", None))
+}
+
+/// A poll answers the current status; a stalled poll holds its answer back and then reports
+/// `finalizing`, so a write of it shows in the job's provider status.
+async fn peer_poll(State(state): State<Arc<PeerState>>) -> axum::response::Response {
+    state.polls.fetch_add(1, Ordering::SeqCst);
+    if state.stall_next_poll.swap(false, Ordering::SeqCst) {
+        state.stalled.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(STALLED_POLL).await;
+        return peer_json(StatusCode::OK, &batch_body("finalizing", None));
+    }
+    let (status, output) = state
+        .batch
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    peer_json(StatusCode::OK, &batch_body(&status, output.as_deref()))
+}
+
+async fn peer_cancel(State(state): State<Arc<PeerState>>) -> axum::response::Response {
+    state.cancels.fetch_add(1, Ordering::SeqCst);
+    state
+        .batch
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .0 = "cancelling".to_owned();
+    peer_json(StatusCode::OK, &batch_body("cancelling", None))
+}
+
+/// A Responses answer that ended `failed`, in the shape of the documented Response object.
+async fn peer_responses(State(state): State<Arc<PeerState>>) -> axum::response::Response {
+    state.responses.fetch_add(1, Ordering::SeqCst);
+    peer_json(
+        StatusCode::OK,
+        &json!({
+            "id": "resp_peer_failed", "object": "response", "created_at": 1_741_476_542,
+            "status": "failed",
+            "error": {"code": "server_error", "message": "The model failed to generate a response."},
+            "incomplete_details": null, "instructions": null, "max_output_tokens": null,
+            "model": OPENAI_MODEL, "output": [], "parallel_tool_calls": true,
+            "previous_response_id": null, "store": false, "temperature": 1.0,
+            "text": {"format": {"type": "text"}}, "tool_choice": "auto", "tools": [],
+            "top_p": 1.0, "truncation": "disabled", "metadata": {},
+            "usage": {"input_tokens": 12, "input_tokens_details": {"cached_tokens": 0},
+                      "output_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0},
+                      "total_tokens": 12}
+        }),
+    )
+}
+
+impl OpenAiPeer {
+    async fn start() -> OpenAiPeer {
+        let state = Arc::new(PeerState::default());
+        state
+            .batch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0 = "in_progress".to_owned();
+        let app = Router::new()
+            .route("/v1/files", post(peer_upload))
+            .route("/v1/files/{id}", axum::routing::delete(peer_delete))
+            .route("/v1/files/{id}/content", get(peer_content))
+            .route("/v1/batches", post(peer_submit))
+            .route("/v1/batches/{id}", get(peer_poll))
+            .route("/v1/batches/{id}/cancel", post(peer_cancel))
+            .route("/v1/responses", post(peer_responses))
+            .with_state(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        OpenAiPeer {
+            base: format!("http://{addr}/v1"),
+            state,
+            task,
+        }
+    }
+
+    fn count(counter: &AtomicUsize) -> usize {
+        counter.load(Ordering::SeqCst)
+    }
+
+    /// The next polls report `status` with `output` as the batch's output file.
+    fn report(&self, status: &str, output: Option<&str>) {
+        *self
+            .state
+            .batch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = (status.to_owned(), output.map(str::to_owned));
+    }
+}
+
+impl Drop for OpenAiPeer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A multipart `POST /v1/files` of one file for the group `chat-main`.
+async fn upload(port: u16, key: &str, purpose: &str, file: (&str, &str, &str)) -> Reply {
+    let (filename, content_type, content) = file;
+    let boundary = "p4exitboundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\n{purpose}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"target_model_names\"\r\n\r\n{GROUP}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
+         Content-Type: {content_type}\r\n\r\n{content}\r\n--{boundary}--\r\n"
+    );
+    send(
+        port,
+        &format!(
+            "POST /v1/files HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+             Authorization: Bearer {key}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await
+}
+
+/// The bound of one realtime window of the catalog row under the case's configuration, priced
+/// by the rule the session engine applies (design §8.18.5.3).
+fn realtime_window_bound() -> Money {
+    let doc = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
+    let entry = doc.entry(REALTIME_MODEL).unwrap();
+    let price = PriceVersion {
+        catalog: CatalogVersionId::new(Ulid::new()),
+        overrides: OverridesRevision(0),
+    };
+    bound(
+        &TurnCtx {
+            prices: &entry.lowered.prices,
+            adjustments: &entry.lowered.adjustments,
+            at: jiff::Timestamp::now(),
+            context_tokens: entry.capabilities.max_input_tokens,
+            max_turn_window: Duration::from_secs(REALTIME_TURN_WINDOW_MINUTES * 60),
+            audio_tokens_per_second: SessionConfig::default().audio_tokens_per_second,
+            max_output_tokens: Some(u64::from(REALTIME_OUTPUT_CAP)),
+            transcription: false,
+        },
+        &price,
+    )
+    .unwrap()
+    .amount
+}
+
+type RealtimeClient =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+async fn realtime_client(port: u16, key: &str) -> RealtimeClient {
+    let mut request = format!("ws://127.0.0.1:{port}/v1/realtime?model={GROUP}")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {key}").parse().unwrap());
+    let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    socket
+}
+
+/// Waits until the gateway has opened `connections` upstream sockets in all.
+async fn wait_for_upstream(ws: &WsUpstream, connections: usize, gateway: &Gateway) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ws.connections() < connections {
+        assert!(
+            Instant::now() < deadline,
+            "the gateway never opened upstream socket {connections}:\n{}",
+            gateway.server.output_text()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The `n`th frame (from 0) the upstream received from the gateway, as JSON.
+async fn upstream_frame(ws: &WsUpstream, n: usize) -> Value {
+    let frames: Vec<Message> = ws.received_at_least(n + 1).await;
+    serde_json::from_str(frames[n].to_text().unwrap()).unwrap()
+}
+
+/// The next client event of type `kind`, the others skipped; the session must not end first.
+async fn next_event(socket: &mut RealtimeClient, kind: &str) -> Value {
+    let found = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let message = socket
+                .next()
+                .await
+                .unwrap_or_else(|| panic!("the session ended before {kind}"))
+                .unwrap();
+            let Ok(text) = message.to_text() else {
+                continue;
+            };
+            let Ok(event) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
+            if event["type"] == kind {
+                return event;
+            }
+        }
+    })
+    .await;
+    found.unwrap_or_else(|_| panic!("no {kind} event within 20 s"))
+}
+
+/// Whether the session's socket ends within ten seconds.
+async fn session_ends(socket: &mut RealtimeClient) -> bool {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match socket.next().await {
+                None | Some(Err(_)) => return,
+                Some(Ok(message)) if message.is_close() => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+fn audio_committed(item: &str) -> Value {
+    json!({"type": "input_audio_buffer.committed", "event_id": format!("event_{item}"),
+           "previous_item_id": null, "item_id": item})
+}
+
+fn turn_created(id: &str) -> Value {
+    json!({"type": "response.created", "response": {"id": id, "status": "in_progress"}})
+}
+
+fn turn_done(id: &str, input: u64, output: u64) -> Value {
+    json!({
+        "type": "response.done",
+        "response": {"id": id, "status": "completed", "usage": {
+            "total_tokens": input + output, "input_tokens": input, "output_tokens": output,
+            "input_token_details": {"text_tokens": input, "audio_tokens": 0},
+            "output_token_details": {"text_tokens": output, "audio_tokens": 0},
+        }}
+    })
+}
+
+#[derive(Debug)]
+struct TurnWindow {
+    part: i64,
+    state: String,
+    basis: Option<String>,
+    bound: Decimal,
+}
+
+/// The ledger operations of `key`, one per realtime window, in window order.
+async fn turn_windows(gateway: &Gateway, key: Ulid) -> Vec<TurnWindow> {
+    sqlx::query!(
+        "SELECT part_index, state, settlement_basis, upper_bound FROM billing_operations
+          WHERE key_id = $1 ORDER BY part_index",
+        to_uuid(key)
+    )
+    .fetch_all(gateway.pool())
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| TurnWindow {
+        part: row.part_index,
+        state: row.state,
+        basis: row.settlement_basis,
+        bound: row.upper_bound,
+    })
+    .collect()
+}
+
+/// The first reading of the windows of `key` that `done` accepts.
+async fn turn_windows_until(
+    gateway: &Gateway,
+    key: Ulid,
+    within: Duration,
+    done: impl Fn(&[TurnWindow]) -> bool,
+) -> Vec<TurnWindow> {
+    let deadline = Instant::now() + within;
+    loop {
+        let windows = turn_windows(gateway, key).await;
+        if done(&windows) {
+            return windows;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the windows are {windows:?} after {within:?}:\n{}",
+            gateway.server.output_text()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn window_view(windows: &[TurnWindow]) -> Vec<(i64, &str, Option<&str>)> {
+    windows
+        .iter()
+        .map(|w| (w.part, w.state.as_str(), w.basis.as_deref()))
+        .collect()
+}
+
+/// Design §11 (a realtime session with server VAD auto-reply, a hard budget used up at turn N
+/// and kill -9 during a turn) and §8.18.5:
+///
+/// - window 0 is admitted and dispatched before the upstream socket opens, and each window is
+///   armed by the transaction that settles the one before, so a turn the upstream starts on its
+///   own already has a committed intent;
+/// - the gateway disables the upstream's auto-reply and starts each response itself when the
+///   upstream commits the input;
+/// - the key's hard budget holds one window and a hundredth: turn 1 is small, so window 2 is armed;
+///   turn 2 is large, so window 3 cannot be: turn 2 settles on its usage, the upstream is closed,
+///   the client is told `insufficient_quota` and the session ends. That the upstream is closed
+///   before the client is told is asserted on the event order by
+///   `app::session::realtime::budget_exhaustion_closes_upstream_before_client_error`;
+/// - an instance killed with SIGKILL leaves an armed window of an idle session and the window of a
+///   turn in progress dispatched; once their leases lapse another instance moves both to
+///   uncertain, never to settled.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(pg_heavy)]
+async fn realtime_turn_billing_matrix() {
+    let ws = WsUpstream::start().await;
+    let one_window = realtime_window_bound();
+    let budget = one_window
+        .checked_add(Money::new(one_window.amount() / Decimal::from(100)))
+        .unwrap();
+    let mut gateway = Gateway::open_seeded_configured(
+        "e2e_p4_realtime_matrix",
+        &openai_seed(&[format!("{}/v1", ws.http_url())], REALTIME_MODEL),
+        Some(hard_budget(budget)),
+        |_, config| {
+            set(
+                config,
+                "realtime.max_turn_window_minutes",
+                toml::Value::Integer(i64::try_from(REALTIME_TURN_WINDOW_MINUTES).unwrap()),
+            );
+        },
+    )
+    .await;
+    merge_deployment_params(
+        &gateway,
+        json!({"max_response_output_tokens": REALTIME_OUTPUT_CAP}),
+    )
+    .await;
+    let key = gateway.key().to_owned();
+    let key_id = gateway.ids().key;
+
+    let mut socket = realtime_client(gateway.port(), &key).await;
+    wait_for_upstream(&ws, 1, &gateway).await;
+    let armed = turn_windows(&gateway, key_id).await;
+    assert_eq!(
+        window_view(&armed),
+        vec![(0, "dispatched", None)],
+        "window 0 is dispatched before the upstream socket opens"
+    );
+    assert_eq!(
+        armed[0].bound,
+        one_window.amount(),
+        "the window is bounded by the catalog row, the turn window and the output cap"
+    );
+    let opening = upstream_frame(&ws, 0).await;
+    assert_eq!(opening["type"], "session.update", "{opening}");
+    assert_eq!(
+        opening["session"]["turn_detection"],
+        json!({"type": "server_vad", "create_response": false}),
+        "the gateway turns the upstream's auto-reply off: {opening}"
+    );
+    assert_eq!(
+        opening["session"]["max_response_output_tokens"],
+        REALTIME_OUTPUT_CAP
+    );
+
+    ws.send_json(&audio_committed("item_1")).await;
+    assert_eq!(
+        upstream_frame(&ws, 1).await,
+        json!({"type": "response.create"}),
+        "server VAD committed the input and the gateway started the response"
+    );
+    ws.send_json(&turn_created("resp_1")).await;
+    ws.send_json(&turn_done("resp_1", 100, 20)).await;
+    next_event(&mut socket, "response.done").await;
+    let boundary = turn_windows_until(&gateway, key_id, Duration::from_secs(20), |w| {
+        w.first().is_some_and(|first| first.state == "settled")
+    })
+    .await;
+    assert_eq!(
+        window_view(&boundary),
+        vec![(0, "settled", Some("authoritative")), (1, "dispatched", None)],
+        "window 1 is armed by the transaction that settles window 0"
+    );
+
+    ws.send_json(&audio_committed("item_2")).await;
+    assert_eq!(
+        upstream_frame(&ws, 2).await,
+        json!({"type": "response.create"})
+    );
+    ws.send_json(&turn_created("resp_2")).await;
+    ws.send_json(&turn_done("resp_2", 60_000, 10)).await;
+    next_event(&mut socket, "response.done").await;
+    let refusal = next_event(&mut socket, "error").await;
+    assert_eq!(
+        refusal["error"]["code"], "insufficient_quota",
+        "{refusal}"
+    );
+    assert!(
+        ws.wait_closed().await,
+        "the gateway closed the upstream of the refused session"
+    );
+    assert!(
+        session_ends(&mut socket).await,
+        "the refused session is closed"
+    );
+    let ended = turn_windows_until(&gateway, key_id, Duration::from_secs(20), |w| {
+        w.iter().all(|window| window.state == "settled")
+    })
+    .await;
+    assert_eq!(
+        window_view(&ended),
+        vec![
+            (0, "settled", Some("authoritative")),
+            (1, "settled", Some("authoritative")),
+        ],
+        "turn 2 settles on its usage and no window 2 is armed"
+    );
+
+    let idle_key = test_key();
+    let busy_key = test_key();
+    let mut ids = Vec::new();
+    for secret in [&idle_key, &busy_key] {
+        ids.push(
+            insert_key(
+                &gateway,
+                NewKey {
+                    secret,
+                    owner_user: Some(gateway.ids().user),
+                    service_account: None,
+                    predecessor: None,
+                },
+            )
+            .await,
+        );
+    }
+    gateway.publish_org_config(GROUP).await;
+    let _idle = realtime_client(gateway.port(), &idle_key).await;
+    wait_for_upstream(&ws, 2, &gateway).await;
+    assert_eq!(upstream_frame(&ws, 3).await["type"], "session.update");
+    let mut busy = realtime_client(gateway.port(), &busy_key).await;
+    wait_for_upstream(&ws, 3, &gateway).await;
+    assert_eq!(upstream_frame(&ws, 4).await["type"], "session.update");
+    ws.send_json(&audio_committed("item_3")).await;
+    assert_eq!(
+        upstream_frame(&ws, 5).await,
+        json!({"type": "response.create"})
+    );
+    ws.send_json(&turn_created("resp_3")).await;
+    next_event(&mut busy, "response.created").await;
+    for id in &ids {
+        assert_eq!(
+            window_view(&turn_windows(&gateway, *id).await),
+            vec![(0, "dispatched", None)],
+            "each session holds its armed window"
+        );
+    }
+
+    gateway.server.sigkill().unwrap();
+    let crashed: Vec<uuid::Uuid> = ids.iter().copied().map(to_uuid).collect();
+    sqlx::query!(
+        "UPDATE billing_operations SET lease_until = now() - interval '1 minute'
+          WHERE key_id = ANY($1) AND state = 'dispatched'",
+        &crashed
+    )
+    .execute(gateway.pool())
+    .await
+    .unwrap();
+    let peer = gateway.spawn_peer("e2e_p4_realtime_matrix_peer", recovering);
+    peer.wait_ready(STARTUP).await.unwrap();
+    for id in &ids {
+        let lost = turn_windows_until(&gateway, *id, RECOVERY_WAIT, |w| {
+            !w.is_empty() && w.iter().all(|window| window.state == "uncertain")
+        })
+        .await;
+        assert_eq!(
+            window_view(&lost),
+            vec![(0, "uncertain", None)],
+            "the armed and the in-progress window are uncertain, never settled: {}",
+            peer.output_text()
+        );
+    }
+}
+
+#[derive(Debug)]
+struct JobSnapshot {
+    state: String,
+    provider_status: Option<String>,
+    generation: i64,
+    operation: String,
+    basis: Option<String>,
+    job_writer: String,
+    operation_writer: String,
+}
+
+/// The only async job of the database and its ledger operation.
+async fn job_snapshot(gateway: &Gateway) -> JobSnapshot {
+    let row = sqlx::query!(
+        r#"SELECT j.state AS "state!", j.provider_status AS "provider_status?",
+                  j.poll_generation AS "generation!", o.state AS "operation!",
+                  o.settlement_basis AS "basis?", j.xmin::text AS "job_writer!",
+                  o.xmin::text AS "operation_writer!"
+             FROM async_jobs j JOIN billing_operations o ON o.id = j.operation_id"#
+    )
+    .fetch_one(gateway.pool())
+    .await
+    .unwrap();
+    JobSnapshot {
+        state: row.state,
+        provider_status: row.provider_status,
+        generation: row.generation,
+        operation: row.operation,
+        basis: row.basis,
+        job_writer: row.job_writer,
+        operation_writer: row.operation_writer,
+    }
+}
+
+async fn job_snapshot_until(
+    gateway: &Gateway,
+    what: &str,
+    within: Duration,
+    done: impl Fn(&JobSnapshot) -> bool,
+) -> JobSnapshot {
+    let deadline = Instant::now() + within;
+    loop {
+        let job = job_snapshot(gateway).await;
+        if done(&job) {
+            return job;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the job is {job:?} after {within:?}:\n{}",
+            gateway.server.output_text()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The budget reservations of the job's operation: state, amount, settled amount.
+async fn job_reservations(gateway: &Gateway) -> Vec<(String, Decimal, Option<Decimal>)> {
+    sqlx::query!(
+        r#"SELECT r.state AS "state!", r.amount AS "amount!", r.settled_amount AS "settled?"
+             FROM budget_reservations r JOIN async_jobs j ON j.operation_id = r.operation_id"#
+    )
+    .fetch_all(gateway.pool())
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| (row.state, row.amount, row.settled))
+    .collect()
+}
+
+fn holds(reservations: &[(String, Decimal, Option<Decimal>)]) -> bool {
+    !reservations.is_empty() && reservations.iter().all(|(state, _, _)| state == "held")
+}
+
+/// Makes the job due for a poll now, with no poller holding it.
+async fn make_job_due(gateway: &Gateway) {
+    sqlx::query!(
+        "UPDATE async_jobs SET next_poll_at = now() - interval '1 second', poll_lease_until = NULL"
+    )
+    .execute(gateway.pool())
+    .await
     .unwrap();
 }
 
-#[tokio::test]
-async fn realtime_turn_billing_matrix() {
-    gated(
-        REALTIME_BILLING,
-        &[
-            "LITELLM_TEST_OPENAI_API_KEY",
-            "LITELLM_TEST_OPENAI_REALTIME_MODEL",
-        ],
-    );
+fn batch_lines(count: usize) -> String {
+    (0..count)
+        .map(|n| {
+            json!({"custom_id": format!("request-{n}"), "method": "POST",
+                   "url": "/v1/chat/completions",
+                   "body": {"model": GROUP, "messages": [{"role": "user", "content": "hi"}],
+                            "max_tokens": 16}})
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-#[tokio::test]
+/// Design §11 (async jobs: create, polls by alternating instances, cancel, the deadline passed, a
+/// stale poller's late write) and §8.18.6, on an OpenAI batch polled by two instances:
+///
+/// - the operation is `async_pending` only in the transaction that records the job
+///   (`accept_async`): both rows carry that transaction's id, and the reservation is held;
+/// - a poller whose lease was taken over while its provider call was slow cannot write: its
+///   answer is refused by the generation fence (`job_poll_superseded`) and the newer poller's
+///   status stands;
+/// - a cancel reaches the provider, the job is `cancelling` and the reservation is still held;
+/// - past the deadline the job is `timed_out`, the operation uncertain and the reservation held;
+/// - the usage the provider reports afterwards settles the operation through `submit_evidence`
+///   (authoritative), the job finishes and the reservation settles below what it held, the
+///   difference released.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(pg_heavy)]
 async fn async_jobs_create_poll_cancel_deadline_and_stale_poller() {
-    gated(
-        JOBS,
-        &[
-            "LITELLM_TEST_OPENAI_API_KEY",
-            "LITELLM_TEST_OPENAI_BATCH_MODEL",
-        ],
+    let peer = OpenAiPeer::start().await;
+    let gateway = Gateway::open_seeded_configured(
+        "e2e_p4_async_jobs",
+        &openai_seed(std::slice::from_ref(&peer.base), OPENAI_MODEL),
+        Some(hard_budget(Money::new(Decimal::from(1000)))),
+        |_, _| {},
+    )
+    .await;
+    let (port, key) = (gateway.port(), gateway.key().to_owned());
+    let second = gateway.spawn_peer("e2e_p4_async_jobs_second", |_| {});
+    second.wait_ready(STARTUP).await.unwrap();
+    gateway.wait_for_group(&second).await;
+    let instances = [&gateway.server, &second];
+
+    let file = upload(
+        port,
+        &key,
+        "batch",
+        ("input.jsonl", "application/jsonl", &batch_lines(2)),
+    )
+    .await;
+    assert_eq!(file.status, 200, "{}", file.body);
+    let file_id = file.json()["id"].as_str().unwrap().to_owned();
+    let created = send(
+        port,
+        &post_request(
+            "/v1/batches",
+            Some(&key),
+            &[],
+            &json!({"input_file_id": file_id, "endpoint": "/v1/chat/completions",
+                    "completion_window": "24h"})
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        created.status,
+        200,
+        "{}\n{}",
+        created.body,
+        gateway.server.output_text()
     );
+    let batch_id = created.json()["id"].as_str().unwrap().to_owned();
+    assert_eq!(OpenAiPeer::count(&peer.state.submitted), 1);
+    let accepted = job_snapshot(&gateway).await;
+    assert_eq!(
+        (accepted.state.as_str(), accepted.operation.as_str()),
+        ("running", "async_pending"),
+        "{accepted:?}"
+    );
+    assert_eq!(
+        accepted.job_writer, accepted.operation_writer,
+        "the job and the async_pending operation are written by one transaction"
+    );
+    assert!(holds(&job_reservations(&gateway).await));
+
+    peer.state.stall_next_poll.store(true, Ordering::SeqCst);
+    make_job_due(&gateway).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while OpenAiPeer::count(&peer.state.stalled) == 0 {
+        assert!(Instant::now() < deadline, "no instance polled the job");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let stalled = job_snapshot(&gateway).await.generation;
+    // The stalled instance is inside its pass and claims nothing until its poll returns, so the
+    // job made due again is claimed by the other instance under the next generation.
+    make_job_due(&gateway).await;
+    job_snapshot_until(
+        &gateway,
+        "the other instance polls",
+        Duration::from_secs(20),
+        |job| job.generation > stalled && job.provider_status.as_deref() == Some("in_progress"),
+    )
+    .await;
+    wait_logged(&instances, "job_poll_superseded", STALLED_POLL * 3).await;
+    assert_eq!(
+        job_snapshot(&gateway).await.provider_status.as_deref(),
+        Some("in_progress"),
+        "the stale poller's late answer was not written"
+    );
+
+    let cancel = send(
+        port,
+        &post_request(
+            &format!("/v1/batches/{batch_id}/cancel"),
+            Some(&key),
+            &[],
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(cancel.status, 200, "{}", cancel.body);
+    let cancelling = job_snapshot_until(
+        &gateway,
+        "the cancel reaches the provider",
+        Duration::from_secs(20),
+        |job| job.state == "cancelling",
+    )
+    .await;
+    assert_eq!(OpenAiPeer::count(&peer.state.cancels), 1);
+    assert_eq!(
+        cancelling.operation, "async_pending",
+        "a cancel settles nothing"
+    );
+    assert!(
+        holds(&job_reservations(&gateway).await),
+        "a cancel does not release the reservation"
+    );
+
+    sqlx::query!(
+        "UPDATE async_jobs SET deadline_at = now() - interval '1 second',
+                next_poll_at = now() - interval '1 second', poll_lease_until = NULL"
+    )
+    .execute(gateway.pool())
+    .await
+    .unwrap();
+    job_snapshot_until(
+        &gateway,
+        "the deadline passes",
+        Duration::from_secs(20),
+        |job| job.state == "timed_out" && job.operation == "uncertain",
+    )
+    .await;
+    wait_logged(&instances, "async_job_suspended", Duration::from_secs(10)).await;
+    assert!(
+        holds(&job_reservations(&gateway).await),
+        "an uncertain operation keeps its reservation"
+    );
+
+    peer.report("cancelled", Some(PEER_OUTPUT_FILE));
+    make_job_due(&gateway).await;
+    let finished = job_snapshot_until(
+        &gateway,
+        "the late usage settles",
+        Duration::from_secs(30),
+        |job| job.state == "finished" && job.operation == "settled",
+    )
+    .await;
+    assert_eq!(finished.basis.as_deref(), Some("authoritative"));
+    wait_logged(&instances, "late_usage_settled", Duration::from_secs(10)).await;
+    let reservations = job_reservations(&gateway).await;
+    assert!(!reservations.is_empty());
+    for (state, amount, settled) in &reservations {
+        assert_eq!(state, "settled", "{reservations:?}");
+        assert!(
+            settled.is_some_and(|settled| settled < *amount),
+            "the reservation settles at the usage and the difference is released: {reservations:?}"
+        );
+    }
 }
 
-#[tokio::test]
+/// The managed resources of the database, oldest first: id and state.
+async fn managed_resources(gateway: &Gateway) -> Vec<(String, String)> {
+    sqlx::query!("SELECT id, state FROM managed_resources ORDER BY created_at")
+        .fetch_all(gateway.pool())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.id, row.state))
+        .collect()
+}
+
+/// The binding states of a resource, sorted.
+async fn binding_states(gateway: &Gateway, resource: &str) -> Vec<String> {
+    sqlx::query_scalar!(
+        "SELECT state FROM managed_resource_bindings WHERE resource_id = $1 ORDER BY state",
+        resource
+    )
+    .fetch_all(gateway.pool())
+    .await
+    .unwrap()
+}
+
+/// Design §11 (a managed file placed on three deployments, one upload failing; a delete one
+/// provider answers with a 5xx) and §8.18.7:
+///
+/// - with one of the three uploads refused, `min_bindings` is not met: the resource goes to
+///   deletion, the two copies made are deleted at once and the refused binding stays `failed`;
+/// - a delete is answered at once and the file is 404 from then on, while the copy whose provider
+///   answered 500 stays `deleting`;
+/// - the compensation pass retries it, and once its retry budget is spent the resource is
+///   `orphaned` with the `managed_resource_orphaned` alert, still 404 to the client.
+///
+/// That inference is routed only to deployments with an active binding is
+/// `app::resources::router_filter::router_only_selects_deployments_with_active_binding`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(pg_heavy)]
 async fn managed_files_three_deployments_partial_failure_and_delete() {
-    gated(
-        MANAGED_FILES,
-        &[
-            "LITELLM_TEST_OPENAI_API_KEY",
-            "LITELLM_TEST_OPENAI_FILES_DEPLOYMENTS",
-        ],
+    let peers = [
+        OpenAiPeer::start().await,
+        OpenAiPeer::start().await,
+        OpenAiPeer::start().await,
+    ];
+    let bases: Vec<String> = peers.iter().map(|peer| peer.base.clone()).collect();
+    let gateway = Gateway::open_seeded_configured(
+        "e2e_p4_managed_files",
+        &openai_seed(&bases, OPENAI_MODEL),
+        None,
+        |_, config| {
+            set(
+                config,
+                "resources.reconcile_interval_minutes",
+                toml::Value::Integer(1),
+            );
+        },
+    )
+    .await;
+    let (port, key) = (gateway.port(), gateway.key().to_owned());
+    let file = ("notes.txt", "text/plain", "kept on three deployments");
+    let deletes = || {
+        peers
+            .iter()
+            .map(|peer| OpenAiPeer::count(&peer.state.deletes))
+            .collect::<Vec<_>>()
+    };
+
+    peers[2].state.refuse_uploads.store(true, Ordering::SeqCst);
+    let refused = upload(port, &key, "assistants", file).await;
+    assert!(
+        (500..600).contains(&refused.status),
+        "one refused copy fails the upload: {} {}",
+        refused.status,
+        refused.body
+    );
+    let first = managed_resources(&gateway).await;
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].1, "deleted", "{first:?}");
+    assert_eq!(
+        binding_states(&gateway, &first[0].0).await,
+        vec!["deleted", "deleted", "failed"],
+        "the copies made are deleted and the refused one stays failed"
+    );
+    assert_eq!(deletes(), vec![1, 1, 0]);
+
+    peers[2].state.refuse_uploads.store(false, Ordering::SeqCst);
+    let stored = upload(port, &key, "assistants", file).await;
+    assert_eq!(stored.status, 200, "{}", stored.body);
+    let id = stored.json()["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        binding_states(&gateway, &id).await,
+        vec!["active", "active", "active"]
+    );
+    let path = format!("/v1/files/{id}");
+    assert_eq!(send(port, &authed("GET", &path, &key)).await.status, 200);
+
+    peers[1].state.refuse_deletes.store(true, Ordering::SeqCst);
+    let removed = send(port, &authed("DELETE", &path, &key)).await;
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    assert_eq!(removed.json()["deleted"], true, "{}", removed.body);
+    for target in [path.clone(), format!("{path}/content")] {
+        let gone = send(port, &authed("GET", &target, &key)).await;
+        assert_eq!(
+            gone.status, 404,
+            "GET {target} after the delete: {}",
+            gone.body
+        );
+    }
+    assert_eq!(
+        binding_states(&gateway, &id).await,
+        vec!["deleted", "deleted", "deleting"],
+        "the copy whose provider answered 500 waits for the compensation"
+    );
+    assert_eq!(deletes(), vec![2, 2, 1]);
+
+    sqlx::query!(
+        "UPDATE managed_resource_bindings SET updated_at = now() - interval '12 hours', attempts = 23
+          WHERE resource_id = $1 AND state = 'deleting'",
+        id
+    )
+    .execute(gateway.pool())
+    .await
+    .unwrap();
+    let deadline = Instant::now() + RECOVERY_WAIT;
+    loop {
+        let state = managed_resources(&gateway)
+            .await
+            .into_iter()
+            .find(|(resource, _)| *resource == id)
+            .map(|(_, state)| state);
+        if state.as_deref() == Some("orphaned") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the resource is {state:?}:\n{}",
+            gateway.server.output_text()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        OpenAiPeer::count(&peers[1].state.deletes) >= 2,
+        "the compensation retried the failed copy"
+    );
+    wait_logged(
+        &[&gateway.server],
+        "managed_resource_orphaned",
+        Duration::from_secs(10),
+    )
+    .await;
+    assert_eq!(
+        send(port, &authed("GET", &path, &key)).await.status,
+        404,
+        "an orphaned file stays gone for the client"
     );
 }
-
-const GROUP: &str = "chat-main";
 const LENGTH_CUT_COMPLETION: &str = r#"{"id":"chatcmpl-cut","object":"chat.completion","created":1,"model":"mistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"length"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#;
 
 fn text(value: &str) -> toml::Value {
@@ -362,8 +1443,8 @@ async fn responses_cache_returns_distinct_ids() {
 /// Design §8.15: an incomplete terminal (here the upstream cut the answer at its output limit,
 /// which the chat bridge reports as `incomplete_details.reason = max_output_tokens`) is stored and
 /// readable with its reason and partial output, only a completed response can be continued, and
-/// DELETE ends all reading. The failed terminal needs a Responses answer with status `failed`,
-/// which no chat upstream produces: it stays a live debt (live register section 25).
+/// DELETE ends all reading. No chat upstream answers `failed`; that terminal is
+/// `responses_failed_is_stored_readable_and_not_continuable`.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(pg_heavy)]
 async fn responses_incomplete_is_stored_readable_and_not_continuable() {
@@ -410,6 +1491,66 @@ async fn responses_incomplete_is_stored_readable_and_not_continuable() {
     assert_eq!(
         live.upstream.calls(),
         calls,
+        "a refused continuation never reaches the upstream"
+    );
+
+    let removed = send(
+        port,
+        &authed("DELETE", &format!("/v1/responses/{id}"), &key),
+    )
+    .await;
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    assert_eq!(read(port, &key, &id).await.status, 404);
+}
+
+/// Design §8.15: a Responses answer that ended `failed` (an OpenAI deployment, whose Responses
+/// call is native) is stored and readable with its error, it cannot be continued and the refused
+/// continuation never reaches the upstream, and DELETE ends all reading.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(pg_heavy)]
+async fn responses_failed_is_stored_readable_and_not_continuable() {
+    let peer = OpenAiPeer::start().await;
+    let gateway = Gateway::open_seeded(
+        "e2e_p4_responses_failed",
+        &openai_seed(std::slice::from_ref(&peer.base), OPENAI_MODEL),
+        None,
+        |_| {},
+    )
+    .await;
+    let (port, key) = (gateway.port(), gateway.key().to_owned());
+
+    let made = create(
+        port,
+        &key,
+        &json!({"model": GROUP, "input": "hi", "store": true}),
+    )
+    .await;
+    let id = id_of(&made);
+    assert_eq!(made.json()["status"], "failed", "{}", made.body);
+    assert_eq!(made.json()["error"]["code"], "server_error", "{}", made.body);
+    assert_eq!(OpenAiPeer::count(&peer.state.responses), 1);
+
+    let got = read(port, &key, &id).await;
+    assert_eq!(got.status, 200, "{}", got.body);
+    let body = got.json();
+    assert_eq!(body["id"], id.as_str());
+    assert_eq!(body["status"], "failed");
+    assert_eq!(body["error"]["code"], "server_error", "{body}");
+
+    let follow_up = create(
+        port,
+        &key,
+        &json!({"model": GROUP, "input": "more", "previous_response_id": id}),
+    )
+    .await;
+    assert_eq!(follow_up.status, 400, "{}", follow_up.body);
+    assert_eq!(
+        follow_up.json()["error"]["code"],
+        "previous_response_not_completed"
+    );
+    assert_eq!(
+        OpenAiPeer::count(&peer.state.responses),
+        1,
         "a refused continuation never reaches the upstream"
     );
 
