@@ -339,6 +339,7 @@ fn priced_item(total: &str) -> litellm_ports::billing::SettleItem {
         evidence: None,
         meta: Default::default(),
         free_quota: None,
+        settle_at_reservation: None,
     }
 }
 

@@ -5,6 +5,7 @@ use std::time::Duration;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use jiff::Timestamp;
 use litellm_app::oauth::merge_jwks;
+use litellm_domain::ids::AgentId;
 use litellm_domain::mcp::auth::{JWT_SIGNER_MAX_TTL_SECS, UpstreamAuth};
 use litellm_domain::mcp::server::{
     ApprovalStatus, McpServerDef, NetworkExposure, ProtocolPin, ProtocolVersion, UpstreamTransport,
@@ -136,6 +137,7 @@ fn token(pem: &str, kid: &str, sub: &str) -> String {
             &server(&local(), auth(60)),
             &client_key(pem, Some(kid)),
             sub,
+            None,
         )
         .unwrap()
         .expose()
@@ -167,6 +169,37 @@ fn the_token_verifies_against_the_published_jwks_and_carries_the_configured_clai
 }
 
 #[test]
+fn inside_an_agent_session_act_names_the_agent_with_the_gateway_nested_under_it() {
+    let agent = AgentId::new(Ulid::new());
+    let signed = signer()
+        .sign(
+            &server(&local(), auth(60)),
+            &client_key(key_a(), Some("key-1")),
+            "user-42",
+            Some(agent),
+        )
+        .unwrap();
+    let jwks = json!({ "keys": [public_jwk(key_a(), "key-1")] });
+    let claims = verified_claims(signed.expose(), &jwks).unwrap();
+    assert_eq!(claims["sub"], "user-42", "the subject stays the user");
+    assert_eq!(
+        claims["act"],
+        json!({ "sub": agent.to_string(), "act": { "sub": ISSUER } }),
+        "RFC 8693: the outermost actor is the current one, the agent"
+    );
+    assert_eq!(claims.len(), 8, "the agent adds no claim beside act");
+}
+
+#[test]
+fn without_an_agent_act_has_the_gateway_layer_only() {
+    let claims = Jws::parse(&token(key_a(), "key-1", "user-42"))
+        .unwrap()
+        .claims;
+    assert_eq!(claims["act"], json!({ "sub": ISSUER }));
+    assert!(claims["act"].get("act").is_none());
+}
+
+#[test]
 fn every_token_has_its_own_jti() {
     let (first, second) = (
         token(key_a(), "key-1", "user-42"),
@@ -189,6 +222,7 @@ fn the_lifetime_comes_from_the_server_configuration() {
                 &server(&local(), auth(ttl)),
                 &client_key(key_a(), Some("key-1")),
                 "user-42",
+                None,
             )
             .unwrap();
         let claims = Jws::parse(signed.expose()).unwrap().claims;
@@ -203,16 +237,18 @@ fn a_token_does_not_verify_against_another_key_published_under_the_same_kid() {
 }
 
 #[test]
-fn after_rotation_the_new_kid_verifies_and_the_design_defines_no_overlap_for_the_old_one() {
+fn during_the_overlap_both_kids_verify_and_after_it_only_the_new_one_does() {
     let old = token(key_a(), "key-1", "user-42");
     let new = token(key_b(), "key-2", "user-42");
     let only_new = json!({ "keys": [public_jwk(key_b(), "key-2")] });
     assert!(verified_claims(&new, &only_new).is_ok());
     assert!(
         verified_claims(&old, &only_new).is_err(),
-        "the rotated-out kid is no longer published, no overlap is defined"
+        "after its overlap window the retired kid is no longer published"
     );
-    let both = json!({ "keys": [public_jwk(key_a(), "key-1"), public_jwk(key_b(), "key-2")] });
+    // Within the window the JWK Set holds the current key and the retired one (E-JWT-4): a token
+    // the retired key signed before the promotion still verifies.
+    let both = json!({ "keys": [public_jwk(key_b(), "key-2"), public_jwk(key_a(), "key-1")] });
     assert!(verified_claims(&old, &both).is_ok());
     assert!(verified_claims(&new, &both).is_ok());
 }
@@ -228,7 +264,7 @@ fn signing_refuses_what_is_not_a_complete_rsa_configuration() {
     let def = server(&local(), auth(60));
     let refused = |def: &McpServerDef, key: &ClientKey, sub: &str| {
         assert_eq!(
-            signer().sign(def, key, sub).unwrap_err(),
+            signer().sign(def, key, sub, None).unwrap_err(),
             UpstreamTokenError::Misconfigured
         );
     };
@@ -420,7 +456,7 @@ async fn the_upstream_receives_a_jwt_that_verifies_against_the_published_jwks() 
     let url = fake.url().unwrap();
     let def = server(&url, auth(60));
     let signed = signer()
-        .sign(&def, &client_key(key_a(), Some("key-1")), "user-42")
+        .sign(&def, &client_key(key_a(), Some("key-1")), "user-42", None)
         .unwrap();
     let (statics, vars) = (BTreeMap::new(), Resolved::new());
     let built = HeaderBuilder::build(

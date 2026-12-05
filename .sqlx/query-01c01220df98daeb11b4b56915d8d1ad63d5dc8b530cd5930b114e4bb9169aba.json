@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE mcp_servers SET variables_credential_id = $2, variables = $3::jsonb\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "01c01220df98daeb11b4b56915d8d1ad63d5dc8b530cd5930b114e4bb9169aba"
+}

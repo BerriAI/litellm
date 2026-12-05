@@ -496,6 +496,7 @@ impl BillingRepo for PgBillingRepo {
                 cost,
                 evidence: Some(evidence),
                 meta: litellm_ports::billing::EventMeta::default(),
+                settle_at_reservation: None,
             })),
         };
         self.transact_one(txn_span!("billing.evidence_txn"), None, item)

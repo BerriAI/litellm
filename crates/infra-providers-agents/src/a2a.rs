@@ -21,14 +21,16 @@
 
 use std::sync::Arc;
 
-use futures_util::stream::{self, BoxStream};
+use futures_util::stream;
 use futures_util::{Stream, StreamExt};
 use http::{HeaderMap, HeaderValue};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::{Usage, UsageSource};
-use litellm_infra_http::{HttpClients, UrlPolicy};
+use litellm_infra_providers_core::agent_chat::{
+    Meta, chat_response, check_params, delta_chunk, one_chunk, unexpressible,
+};
 use litellm_infra_providers_core::deadline::stream_by;
 use litellm_infra_providers_core::error::ErrorRule;
 use litellm_infra_providers_core::exchange::{malformed, refused, sent_failure, truncated};
@@ -43,13 +45,14 @@ use litellm_ports::provider::{
 };
 use litellm_protocol::a2a::{
     FAILED_STATES, TERMINAL_STATES, Unrepresentable, chat_request, message_of_chat, result_text,
-    state_of, unsent_params,
+    state_of,
 };
 use litellm_protocol::chat;
-use litellm_protocol::{Extra, Nullable};
 use litellm_util::secret::SecretValue;
 use serde_json::{Map, Value};
 use url::Url;
+
+use crate::AgentDeps;
 
 pub const PROVIDER_ID: &str = "a2a";
 /// Deployment parameter: `false` when the agent's card declares no streaming.
@@ -58,21 +61,9 @@ pub const PARAM_STREAMING: &str = "streaming";
 pub const TOKENIZER: &str = "cl100k_base";
 /// Largest agent reply read.
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-const OBJECT_COMPLETION: &str = "chat.completion";
-const OBJECT_CHUNK: &str = "chat.completion.chunk";
-const ASSISTANT: &str = "assistant";
 /// JSON-RPC codes that say the request, not the agent, was wrong: invalid request, method not
 /// found and invalid params.
 const REQUEST_ERROR_CODES: [i64; 3] = [-32600, -32601, -32602];
-
-/// What every adapter of one gateway shares.
-#[derive(Clone)]
-pub struct A2aDeps {
-    pub http: HttpClients,
-    pub global_policy: UrlPolicy,
-    pub clock: Arc<dyn Clock>,
-    pub ids: Arc<dyn IdGen>,
-}
 
 pub struct A2aAdapter {
     sender: Sender,
@@ -85,7 +76,7 @@ fn code_of(_status: u16, _headers: &HeaderMap, _body: &[u8]) -> Option<String> {
 }
 
 impl A2aAdapter {
-    pub fn new(deps: A2aDeps) -> A2aAdapter {
+    pub fn new(deps: AgentDeps) -> A2aAdapter {
         A2aAdapter {
             sender: Sender::new(
                 deps.http,
@@ -132,9 +123,9 @@ impl A2aAdapter {
         call: Call<'_, chat::Request>,
     ) -> Result<Outcome<chat::Response, chat::Chunk>, UpstreamError> {
         let d = call.deployment;
-        check_params(&call.request, d)?;
+        check_params(&call.request, d, &[])?;
         let message = message_of_chat(&call.request.messages, &self.id_text())
-            .map_err(|Unrepresentable| unexpressible())?;
+            .map_err(|Unrepresentable| unexpressible("a2a_message"))?;
         let wants_stream = call.request.stream == Some(true);
         let streams = wants_stream && card_streams(d);
         let body = chat_request(message, streams, &self.id_text());
@@ -173,20 +164,13 @@ impl A2aAdapter {
             .await?;
         let text = reply_text(&bytes)?;
         if wants_stream {
-            return Ok(Outcome::Stream(one_chunk(&text, &meta)));
+            return Ok(Outcome::Stream(one_chunk(&text, &meta, Usage::estimated())));
         }
         Ok(Outcome::Complete(
             chat_response(text, &meta),
             Usage::estimated(),
         ))
     }
-}
-
-/// Facts of one response.
-struct Meta {
-    id: String,
-    created: u64,
-    model: String,
 }
 
 /// The agent's endpoint: the deployment's URL without a trailing slash, as the reference does.
@@ -220,28 +204,10 @@ fn authorize(
     }
 }
 
-/// The parameters the request carries that this adapter does not send, refused or dropped by the
-/// deployment's policy (`n` is refused under every policy).
-fn check_params(req: &chat::Request, d: &DeploymentView<'_>) -> Result<(), UpstreamError> {
-    let present = unsent_params(req);
-    let present: Vec<&str> = present.iter().map(String::as_str).collect();
-    matrix()
-        .check(&present, d.row.params.unsupported_params)
-        .map(drop)
-        .map_err(|unsupported| {
-            tracing::debug!(param = %unsupported.name, "a2a_parameter_refused");
-            refused(UpstreamErrorClass::BadRequest)
-        })
-}
-
 fn matrix() -> ParamMatrix {
     ParamMatrix {
         supported: Default::default(),
     }
-}
-
-fn unexpressible() -> UpstreamError {
-    refused(UpstreamErrorClass::BadRequest)
 }
 
 /// An agent's JSON-RPC error: a refusal of the request is the tenant's, anything else the agent's.
@@ -278,70 +244,6 @@ fn reply_text(bytes: &[u8]) -> Result<String, UpstreamError> {
     Ok(text)
 }
 
-fn chat_response(text: String, meta: &Meta) -> chat::Response {
-    chat::Response {
-        id: meta.id.clone(),
-        object: OBJECT_COMPLETION.to_owned(),
-        created: meta.created,
-        model: meta.model.clone(),
-        choices: vec![chat::Choice {
-            index: 0,
-            message: chat::AssistantMessage {
-                role: ASSISTANT.to_owned(),
-                content: Nullable::Value(text),
-                refusal: Nullable::Absent,
-                tool_calls: None,
-                reasoning_content: None,
-                thinking_blocks: None,
-                extra: Extra::new(),
-            },
-            finish_reason: Nullable::Value("stop".to_owned()),
-            logprobs: Nullable::Absent,
-            extra: Extra::new(),
-        }],
-        usage: Nullable::Absent,
-        system_fingerprint: Nullable::Absent,
-        service_tier: Nullable::Absent,
-        extra: Extra::new(),
-    }
-}
-
-fn delta_chunk(meta: &Meta, role: bool, text: &str, finish: bool) -> chat::Chunk {
-    chat::Chunk {
-        id: Some(meta.id.clone()),
-        object: Some(OBJECT_CHUNK.to_owned()),
-        created: Some(meta.created),
-        model: Some(meta.model.clone()),
-        choices: vec![chat::ChunkChoice {
-            index: 0,
-            delta: chat::Delta {
-                role: if role {
-                    Nullable::Value(ASSISTANT.to_owned())
-                } else {
-                    Nullable::Absent
-                },
-                content: if text.is_empty() {
-                    Nullable::Absent
-                } else {
-                    Nullable::Value(text.to_owned())
-                },
-                ..chat::Delta::default()
-            },
-            finish_reason: if finish {
-                Nullable::Value("stop".to_owned())
-            } else {
-                Nullable::Absent
-            },
-            logprobs: Nullable::Absent,
-            extra: Extra::new(),
-        }],
-        usage: Nullable::Absent,
-        system_fingerprint: Nullable::Absent,
-        service_tier: Nullable::Absent,
-        extra: Extra::new(),
-    }
-}
-
 fn carries_text(chunk: &chat::Chunk) -> bool {
     chunk.choices.iter().any(|choice| {
         choice
@@ -350,19 +252,6 @@ fn carries_text(chunk: &chat::Chunk) -> bool {
             .value()
             .is_some_and(|text| !text.is_empty())
     })
-}
-
-/// A complete reply relayed as a stream: its text in one chunk, then the finish and the usage.
-fn one_chunk(
-    text: &str,
-    meta: &Meta,
-) -> BoxStream<'static, Result<StreamItem<chat::Chunk>, UpstreamError>> {
-    stream::iter([
-        Ok(StreamItem::Event(delta_chunk(meta, true, text, false))),
-        Ok(StreamItem::Event(delta_chunk(meta, false, "", true))),
-        Ok(StreamItem::Usage(Usage::estimated())),
-    ])
-    .boxed()
 }
 
 /// Whether an event of the stream is the last of the task: a final status update, or a task in a

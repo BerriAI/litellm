@@ -27,7 +27,7 @@ use litellm_domain::billing::{
     Slot, UsageOrigin,
 };
 use litellm_domain::cost::apply::CostBreakdown;
-use litellm_domain::cost::bound::UpperBound;
+use litellm_domain::cost::bound::{PRICE_REQUIRED, Unboundable, UpperBound};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::error::DomainError;
 use litellm_domain::ids::{
@@ -746,6 +746,7 @@ impl Stack {
             evidence: None,
             meta: Default::default(),
             free_quota: None,
+            settle_at_reservation: None,
         }
     }
 
@@ -2127,6 +2128,41 @@ async fn output_cap_follows_the_d_t3_chain() {
             "{failure:?}"
         );
         assert_eq!(failure.to_domain(), Some(DomainError::Unboundable));
+        s.close().await;
+    })
+    .await;
+}
+
+/// User ruling 28 of 2026-12-04: a call billed by a unit its deployment has no price for is
+/// refused under every scope, with no hard budget at all; a call whose output alone is unbounded
+/// is still admitted when no scope has a hard budget.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_missing_required_price_is_refused_without_a_hard_budget() {
+    bounded(async {
+        let s = Stack::open("adm_price_required", Setup::default()).await;
+        let p = s.principal().await;
+        let missing = Unboundable {
+            unit: "input_requests",
+            reason: PRICE_REQUIRED,
+        };
+        let mut plan = s.plan(None);
+        plan.unboundable = Some(missing);
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap_err();
+        assert_eq!(failure, AdmissionFailure::Unboundable(missing));
+        assert_eq!(failure.code(), "cost_unbounded");
+        let mut plan = s.plan(None);
+        plan.unboundable = Some(Unboundable {
+            unit: "output_text",
+            reason: "output_cap_not_enforced",
+        });
+        let admitted = s.service.admit(&p, AdmissionShape::CALL, plan).await;
+        assert!(admitted.is_ok(), "no scope has a hard budget");
+        drop(admitted);
         s.close().await;
     })
     .await;

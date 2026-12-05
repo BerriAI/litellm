@@ -32,8 +32,8 @@ use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::event::{ErrorClass, EventControls, UsageEvent, UsageEventStatus};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{
-    Accrual, BillingError, EventMeta, ExpireOutcome, Lease, SettleEffect, SettleItem,
-    SettleOutcome, Settled, SettledItem, SettlementBatch,
+    Accrual, BillingError, EventMeta, ExpireOutcome, Lease, ReservationReason, SettleEffect,
+    SettleItem, SettleOutcome, Settled, SettledItem, SettlementBatch,
 };
 use litellm_ports::billing_ops::{ResolveOutcome, ResolveRecord, resolution_body};
 use litellm_ports::clock::IdGen;
@@ -67,6 +67,8 @@ pub(super) struct Metered {
     pub(super) cost: CostBreakdown,
     pub(super) evidence: Option<Value>,
     pub(super) meta: EventMeta,
+    /// Settle at the reservation whatever `cost` is (`reserved_cost`).
+    pub(super) settle_at_reservation: Option<ReservationReason>,
 }
 
 /// A manual resolution (§8.7.1): the verified amount (`None`: not executed), its evidence and
@@ -157,6 +159,8 @@ struct Settlement {
     status: UsageEventStatus,
     /// Meters beyond the operation's bound (R8).
     overage: Vec<Meter>,
+    /// Settled at the operation's reservation (`reserved_cost`).
+    at_reservation: bool,
 }
 
 /// What an applied transition does.
@@ -328,6 +332,7 @@ fn metered(item: SettleItem) -> Item {
             cost: item.cost,
             evidence: item.evidence,
             meta: item.meta,
+            settle_at_reservation: item.settle_at_reservation,
         })),
     }
 }
@@ -650,6 +655,8 @@ fn item_op(a: &Applied) -> OperationId {
 /// locked in key order after the operations and before every budget account, so no transaction
 /// holds an account while it waits for a counter. Only an operation that settles in this
 /// transaction gets here (a final one keeps its result), so a repeated settlement counts nothing.
+/// An operation settled at its reservation (`reserved_cost`) neither counts nor discounts: the
+/// reservation is what it settles at.
 async fn deduct_free_quota(
     tx: &mut Transaction<'static, Postgres>,
     applied: &mut [Applied],
@@ -663,7 +670,7 @@ async fn deduct_free_quota(
         .filter(|(index, _)| {
             applied
                 .get(*index)
-                .is_some_and(|a| matches!(a.effect, Effect::Settle(_)))
+                .is_some_and(|a| matches!(&a.effect, Effect::Settle(s) if !s.at_reservation))
         })
         .collect();
     work.sort_by_key(|(_, claim)| {
@@ -904,17 +911,41 @@ fn admitted_version(row: &OpRow) -> Result<PriceVersion, BillingError> {
     })
 }
 
+/// The `settled_by` evidence of an operation settled at its reservation because the reported usage
+/// carried a meter the admission bound did not price.
+const PRICE_MISSING_RESERVED: &str = "price_missing_reserved";
+
+/// The `settled_by` evidence of an operation settled at its reservation because the usage the
+/// upstream answered could not all be read ([`ReservationReason::UnreadableUsage`]).
+const UNREADABLE_USAGE_RESERVED: &str = "unreadable_usage_reserved";
+
+/// The `settled_by` evidence of a settlement at the reservation, `None` when it settles at its
+/// cost: the item's [`ReservationReason`], else a cost with an unpriced meter (user rulings
+/// 2026-12-05).
+fn reservation_reason(m: &Metered) -> Option<&'static str> {
+    match m.settle_at_reservation {
+        Some(ReservationReason::UnreadableUsage) => Some(UNREADABLE_USAGE_RESERVED),
+        None if !m.cost.is_complete() => Some(PRICE_MISSING_RESERVED),
+        None => None,
+    }
+}
+
 /// A metered settlement: a proven-zero basis carries amount 0, the cost is priced under the
 /// admission's price version, a contract estimate carries estimated usage (M7). Upstream-reported
 /// usage (`Authoritative` on a metered contract) beyond the operation's bound is a contract
-/// overage of its deployment (R8); estimates and price-contract amounts are not compared.
+/// overage of its deployment (R8); estimates and price-contract amounts are not compared. A cost
+/// with any unpriced meter, or an item that asks for it, settles at the reservation
+/// (`reserved_cost`).
 fn settlement(
     row: &OpRow,
     basis: Option<SettlementBasis>,
     contract: SettlementContract,
     m: Metered,
 ) -> Result<Settlement, BillingError> {
-    if basis == Some(SettlementBasis::ProvenZero) && m.cost.total != Money::ZERO {
+    let reason = reservation_reason(&m);
+    if basis == Some(SettlementBasis::ProvenZero)
+        && (m.cost.total != Money::ZERO || reason.is_some())
+    {
         return Err(BillingError::InvalidBatch(
             "a proven-zero settlement carries a non-zero amount",
         ));
@@ -940,14 +971,55 @@ fn settlement(
             serde_json::from_value(row.bound_units.clone()).map_err(persistence)?;
         overage = exceeds(&bound, u);
     }
+    let (cost, evidence) = match reason {
+        None => (m.cost, m.evidence),
+        Some(settled_by) => reserved_cost(row, settled_by, m.cost, m.evidence)?,
+    };
     Ok(Settlement {
         detail: m.detail,
-        cost: m.cost,
-        evidence: m.evidence,
+        cost,
+        evidence,
         meta: m.meta,
         status: UsageEventStatus::Settled,
         overage,
+        at_reservation: reason.is_some(),
     })
+}
+
+/// The one settlement at the operation's reservation (`upper_bound`): a reported cost with a meter
+/// the admission bound did not price (ruling 39) or usage that could not all be read (ruling 25)
+/// settles there, never at the partial sum of the priced lines, never at zero and never above the
+/// reservation (user rulings 2026-12-05). The breakdown keeps the unpriced meters and has no lines,
+/// so its total is the reservation; the evidence records why (`settled_by`) and what was reported.
+/// Such an event is not backfilled: the reservation already charged what was not priced.
+fn reserved_cost(
+    row: &OpRow,
+    settled_by: &'static str,
+    reported: CostBreakdown,
+    evidence: Option<Value>,
+) -> Result<(CostBreakdown, Option<Value>), BillingError> {
+    let reserved = Money::new(row.upper_bound);
+    let missing = serde_json::to_value(&reported.price_missing).map_err(persistence)?;
+    tracing::warn!(
+        event = "settlement_at_reservation",
+        settled_by,
+        operation = %row.id,
+        reserved = %reserved.amount(),
+        reported = %reported.total.amount(),
+        price_missing = %missing,
+    );
+    let evidence = serde_json::json!({
+        "settled_by": settled_by,
+        "price_missing": missing,
+        "reported_amount": reported.total.amount().to_string(),
+        "reported": evidence,
+    });
+    let cost = CostBreakdown {
+        total: reserved,
+        lines: Vec::new(),
+        ..reported
+    };
+    Ok((cost, Some(evidence)))
 }
 
 /// A manual resolution at `verified`: no basis, a `resolved` event described by the operation row
@@ -960,6 +1032,7 @@ fn resolved(row: &OpRow, verified: Money) -> Result<Settlement, BillingError> {
         meta: EventMeta::default(),
         status: UsageEventStatus::Resolved,
         overage: Vec::new(),
+        at_reservation: false,
     })
 }
 
@@ -989,6 +1062,7 @@ fn contract_settlement(
             cost: row_cost(row, Money::new(row.upper_bound))?,
             evidence: Some(evidence),
             meta: EventMeta::default(),
+            settle_at_reservation: None,
         },
     )
 }
@@ -2221,6 +2295,7 @@ async fn accrue_in(
             cost: a.cost,
             evidence: None,
             meta: EventMeta::default(),
+            settle_at_reservation: None,
         },
     )?;
     let amount = settlement.cost.total;

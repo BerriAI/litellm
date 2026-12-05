@@ -50,12 +50,8 @@ const REQUEST_LABELS: [&str; 6] = [
 ];
 const GROUP_LABELS: [&str; 3] = ["model_group", "provider", "protocol"];
 /// The labels of the end-to-end request latency: the group labels and the endpoint family.
-const REQUEST_DURATION_LABELS: [&str; 4] = [
-    "model_group",
-    "provider",
-    "protocol",
-    "endpoint_family",
-];
+const REQUEST_DURATION_LABELS: [&str; 4] =
+    ["model_group", "provider", "protocol", "endpoint_family"];
 const POLL_LABELS: [&str; 2] = ["kind", "outcome"];
 const POLL_OUTCOMES: [PollOutcome; 4] = [
     PollOutcome::Running,

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE user_provider_connections\n                SET ciphertext = $4, version = version + 1\n              WHERE user_id = $1 AND credential_id = $2 AND version = $3\n                AND state = 'connected'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e46f7e7bb5c8e62d1d9a9a03a4bea0e1cb6adb0ab761af1e3f23fae707dbeccf"
+}

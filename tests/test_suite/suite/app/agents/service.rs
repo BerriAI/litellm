@@ -939,15 +939,18 @@ async fn discover_by_org_admin_is_limited_to_org_private_and_url_policy() {
             .unwrap();
         assert_eq!(card["name"], "remote");
         let rows = audit_rows(&env.pool, "agent.discover").await;
-        assert_eq!(rows.len(), 1, "a discovery that found a card writes one row");
+        assert_eq!(
+            rows.len(),
+            1,
+            "a discovery that found a card writes one row"
+        );
         assert_eq!(rows[0]["path"], "/.well-known/agent-card.json");
         assert_eq!(rows[0]["allow_private_network"], true);
-        let origin = sqlx::query_scalar!(
-            "SELECT target_id FROM audit_log WHERE action = 'agent.discover'"
-        )
-        .fetch_one(&env.pool)
-        .await
-        .unwrap();
+        let origin =
+            sqlx::query_scalar!("SELECT target_id FROM audit_log WHERE action = 'agent.discover'")
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
         let served = url::Url::parse(&peer.url("")).unwrap();
         assert_eq!(origin, served.origin().ascii_serialization());
         env.rig.close().await;

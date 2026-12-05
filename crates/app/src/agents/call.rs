@@ -1340,6 +1340,7 @@ impl Ledger {
                 ..EventMeta::default()
             },
             free_quota: None,
+            settle_at_reservation: None,
         }
     }
 

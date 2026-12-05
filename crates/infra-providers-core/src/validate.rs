@@ -376,6 +376,14 @@ fn secret_like(value: &str) -> bool {
 /// Rule 3, for the spec-wide auth and each protocol's own.
 fn auth(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
     let auth = &spec.auth;
+    if auth.personal_connection
+        && (spec.trust != Trust::Builtin
+            || auth.kind != AuthKind::Header
+            || auth.optional
+            || spec.endpoint.base_url_override != BaseUrlOverride::Never)
+    {
+        errors.push(SpecError::PersonalConnectionNotAllowed);
+    }
     static_headers(auth.header.as_deref(), &auth.static_headers, "auth", errors);
     let declared: BTreeSet<SpecProtocol> = spec.protocols.declared().collect();
     for protocol in SpecProtocol::ALL {
@@ -516,13 +524,7 @@ fn output_cap(
         .supported
         .iter()
         .chain(table.renames.keys())
-        .chain(table.model_rules.iter().flat_map(|rule| rule.add.iter()))
-        .chain(
-            table
-                .capability_rules
-                .iter()
-                .flat_map(|rule| rule.add.iter()),
-        );
+        .chain(table.model_rules.iter().flat_map(|rule| rule.add.iter()));
     for name in offered {
         if shape.cap.contains(&name.as_str()) && !aliases.contains(name.as_str()) {
             found.insert(SpecError::UnrenamedCapAlias {
@@ -535,12 +537,7 @@ fn output_cap(
         .model_rules
         .iter()
         .flat_map(|rule| rule.remove.iter())
-        .chain(
-            table
-                .capability_rules
-                .iter()
-                .flat_map(|rule| rule.remove.iter()),
-        )
+        .chain(table.requires_capability.keys())
     {
         if aliases.contains(name.as_str()) {
             found.insert(SpecError::CapRemoved {
@@ -581,12 +578,6 @@ fn param_table(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<Spec
         .chain(
             table
                 .model_rules
-                .iter()
-                .flat_map(|rule| rule.remove.iter().chain(&rule.add)),
-        )
-        .chain(
-            table
-                .capability_rules
                 .iter()
                 .flat_map(|rule| rule.remove.iter().chain(&rule.add)),
         )
@@ -667,7 +658,7 @@ fn param_table(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<Spec
                 name: name.clone(),
             }),
     );
-    capability_rules(protocol, table, errors);
+    required_capabilities(protocol, table, errors);
     extra_params(protocol, &shape, table, errors);
     allowed_values(protocol, &shape, table, errors);
 }
@@ -722,31 +713,26 @@ fn allowed_values(
     }
 }
 
-/// A capability rule changes something: it adds a name the table does not already support, and
-/// removes one it does (`extra` names count as supported).
-fn capability_rules(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<SpecError>) {
-    let supported =
-        |name: &String| table.supported.contains(name) || table.extra.contains_key(name);
-    for rule in &table.capability_rules {
-        if rule.add.is_empty() && rule.remove.is_empty() {
-            errors.push(SpecError::CapabilityRuleEmpty { protocol });
-        }
-        errors.extend(rule.add.iter().filter(|name| supported(name)).map(|name| {
-            SpecError::CapabilityRuleAddsSupported {
+/// A parameter that requires a capability is one the client can send: the support table, a
+/// rename source, an `extra` name or a name a model rule adds. The capability itself is one of the
+/// closed set `CapabilityFlag` parses.
+fn required_capabilities(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<SpecError>) {
+    let offered = |name: &String| {
+        table.supported.contains(name)
+            || table.renames.contains_key(name)
+            || table.extra.contains_key(name)
+            || table.model_rules.iter().any(|rule| rule.add.contains(name))
+    };
+    errors.extend(
+        table
+            .requires_capability
+            .keys()
+            .filter(|name| !offered(name))
+            .map(|name| SpecError::RequiredCapabilityNotOffered {
                 protocol,
                 name: name.clone(),
-            }
-        }));
-        errors.extend(
-            rule.remove
-                .iter()
-                .filter(|name| !supported(name))
-                .map(|name| SpecError::CapabilityRuleRemovesUnsupported {
-                    protocol,
-                    name: name.clone(),
-                }),
-        );
-    }
+            }),
+    );
 }
 
 fn extra_params(
@@ -916,19 +902,15 @@ fn cost_bound(
     }
 }
 
-/// A spec whose capability rules or hook read the catalog flags says what a model the catalog
-/// does not list can do.
+/// A spec whose hook reads the catalog flags says what a model the catalog does not list can do.
+/// `requires_capability` reads only what the catalog states, so it needs no profile.
 fn unknown_model_profile(spec: &ProviderSpec, quirks: &QuirkRegistry, errors: &mut Vec<SpecError>) {
-    let rules = SpecProtocol::ALL
-        .into_iter()
-        .filter_map(|protocol| spec.params.table(protocol))
-        .any(|table| !table.capability_rules.is_empty());
     let hook = spec
         .quirks
         .as_deref()
         .and_then(|id| quirks.get(id))
         .is_some_and(|hook| hook.reads_flags());
-    if (rules || hook) && spec.capabilities.unknown_model.is_none() {
+    if hook && spec.capabilities.unknown_model.is_none() {
         errors.push(SpecError::UnknownModelProfileMissing);
     }
 }

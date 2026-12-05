@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM mcp_servers WHERE credential_id = $1 AND deleted_at IS NULL)\n                   OR EXISTS (SELECT 1 FROM mcp_signing_keys WHERE credential_id = $1) AS \"taken!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "taken!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "771ea9601c1e5e328b69b791155b741b0ced704f7bec880fa8447fd64b1fbe9c"
+}

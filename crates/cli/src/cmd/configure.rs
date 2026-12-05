@@ -96,6 +96,28 @@ fn keep_original(
     Ok(Some(copy))
 }
 
+/// Saves the undo record before the settings are written: a kill between the two leaves a record
+/// that `litellm down` or `unconfigure` undoes (a key not yet written is left as it is). A
+/// refused write puts the earlier record back.
+fn write_recorded(
+    dir: &Path,
+    name: &str,
+    text: &str,
+    record: &UndoRecord,
+    earlier: Option<&UndoRecord>,
+) -> Result<(), CliError> {
+    undo::save(dir, name, record).map_err(settings_error)?;
+    if let Err(error) = undo::write_settings(&record.file, text) {
+        match earlier {
+            Some(earlier) => undo::save(dir, name, earlier),
+            None => undo::delete(dir, name),
+        }
+        .map_err(settings_error)?;
+        return Err(settings_error(error));
+    }
+    Ok(())
+}
+
 /// Writes the gateway into Claude Code's settings and records how to undo it under `record`.
 pub fn apply_claude(ctx: &Ctx, record: &str, patch: &ClaudePatch) -> Result<(), CliError> {
     let file = claude_settings_path(ctx)?;
@@ -110,18 +132,13 @@ pub fn apply_claude(ctx: &Ctx, record: &str, patch: &ClaudePatch) -> Result<(), 
     let now = now_seconds();
     undo::backup(&file, now).map_err(settings_error)?;
     let original = keep_original(dir, record, &file, earlier.as_ref())?;
-    undo::write_settings(&file, &text).map_err(settings_error)?;
-    undo::save(
-        dir,
-        record,
-        &UndoRecord {
-            file,
-            backup: original,
-            touched,
-            created_at: earlier.map_or(now, |e| e.created_at),
-        },
-    )
-    .map_err(settings_error)
+    let undo_record = UndoRecord {
+        file,
+        backup: original,
+        touched,
+        created_at: earlier.as_ref().map_or(now, |e| e.created_at),
+    };
+    write_recorded(dir, record, &text, &undo_record, earlier.as_ref())
 }
 
 /// Undoes `apply_claude`. Returns the keys left alone because they changed since.
@@ -186,18 +203,13 @@ pub async fn configure(ctx: &Ctx, args: &ConfigureArgs) -> Result<(), CliError> 
             let now = now_seconds();
             undo::backup(&file, now).map_err(settings_error)?;
             let original = keep_original(dir, "codex", &file, earlier.as_ref())?;
-            undo::write_settings(&file, &text).map_err(settings_error)?;
-            undo::save(
-                dir,
-                "codex",
-                &UndoRecord {
-                    file,
-                    backup: original,
-                    touched,
-                    created_at: earlier.map_or(now, |e| e.created_at),
-                },
-            )
-            .map_err(settings_error)?;
+            let record = UndoRecord {
+                file,
+                backup: original,
+                touched,
+                created_at: earlier.as_ref().map_or(now, |e| e.created_at),
+            };
+            write_recorded(dir, "codex", &text, &record, earlier.as_ref())?;
             eprintln!(
                 "Codex now uses the gateway. Provide the key in {CODEX_ENV_KEY} (see `litellm keys create`). Undo with `litellm unconfigure codex`."
             );

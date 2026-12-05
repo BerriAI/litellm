@@ -143,7 +143,8 @@ async fn wait_for_spend_events(gateway: &Gateway, expected: i64) {
 
 /// A realtime session (design 13, 8.18.5.4): one turn settles, then the instance is signalled.
 /// The client's socket ends, the process leaves within the worst shutdown time, the turn is
-/// settled once and no operation is reserved or dispatched afterwards.
+/// settled once on its usage, the window armed for the next turn settles at zero, and no operation
+/// is reserved or dispatched afterwards.
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn rolling_restart_ends_a_realtime_session_and_settles_its_turn_once() {
@@ -155,6 +156,17 @@ async fn rolling_restart_ends_a_realtime_session_and_settles_its_turn_once() {
         |_, _| {},
     )
     .await;
+    // A realtime window is bounded by the session's output cap, and a deployment without one is
+    // refused under every scope (user ruling 2026-12-04); the seed format has no deployment
+    // params, so the cap is written and published before the session opens.
+    let mut tx = gateway.pool().begin().await.unwrap();
+    sqlx::query!(
+        r#"UPDATE deployments SET params = params || '{"max_response_output_tokens": 4096}'::jsonb"#
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    publish_config_change(&gateway, tx, &ConfigScope::Global).await;
     let key = gateway.key().to_owned();
 
     let mut request = format!(
@@ -236,7 +248,44 @@ async fn rolling_restart_ends_a_realtime_session_and_settles_its_turn_once() {
         "an operation of the session was left open"
     );
     let totals = ledger_totals(gateway.pool()).await;
-    assert_eq!(totals.spend_events, 1, "the turn settled more than once");
+    // §8.18.5.4: the turn's window settles on its usage, and the window armed for the next turn,
+    // unused when the instance closes the upstream, settles at zero as not invoked (§8.7.1).
+    let events: Vec<(i64, Option<String>, bool, Option<String>)> = sqlx::query!(
+        r#"SELECT part_index, settlement_basis, cost, evidence->>'finding' AS finding
+             FROM spend_events ORDER BY part_index"#
+    )
+    .fetch_all(gateway.pool())
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| {
+        (
+            row.part_index,
+            row.settlement_basis,
+            row.cost > rust_decimal::Decimal::ZERO,
+            row.finding,
+        )
+    })
+    .collect();
+    assert_eq!(
+        events,
+        vec![
+            (
+                0,
+                Some("authoritative".to_owned()),
+                true,
+                Some("usage_reported".to_owned())
+            ),
+            (
+                1,
+                Some("proven_zero".to_owned()),
+                false,
+                Some("no_billing_event".to_owned())
+            ),
+        ],
+        "the turn settles once on its usage and the unused next window at zero"
+    );
+    assert_eq!(totals.spend_events, 2);
     assert_eq!(totals.reserved, rust_decimal::Decimal::ZERO);
     let counts = backlog(gateway.pool()).await.unwrap();
     assert_eq!((counts.uncertain, counts.old_non_terminal), (0, 0));

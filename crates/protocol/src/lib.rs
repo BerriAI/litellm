@@ -11,6 +11,7 @@
 //! `serde_json::Value` alike.
 
 pub mod a2a;
+pub mod agent_platforms;
 pub mod assistants;
 pub mod audio;
 pub mod batches;

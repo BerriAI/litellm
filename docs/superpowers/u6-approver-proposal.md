@@ -16,18 +16,18 @@ Counts: 79 待核实 rows (section 1), 14 不适用 rows without a marker (secti
 | `A1:azure_ai/agents` | 不适用 (waiver) | the five P9 bridges (langgraph, langflow, databricks, watsonx, agentcore) do not include it; the response shape is unconfirmed |
 | `A1:azure_ai/doc-intelligence` | 不适用 (waiver) | async analyze job answers 202 with an Operation-Location header, outside the engine job shape |
 | `A1:bing_grounding` | 不适用 (waiver) | an agent tool, no standalone search endpoint |
-| `A1:chatgpt` | 不适用 (waiver) | unofficial undocumented backend, ruled not to implement |
+| `A1:chatgpt` | 撤回 waiver（[用户裁定 2026-12-04：ruling 28] 已实现，台账为 implemented，live 待凭证） | — |
 | `A1:cursor` | 不适用 (waiver), pending design | the three cursor routes have no design text (P4 OD-2, held for the design owner); they are refused with 400 by `api_http::passthrough_routes::builtin_provider_routes_without_a_readable_model_are_refused_before_any_upstream_call` |
 | `A1:databricks_agent` | re-bind (not 不适用) | served as an A2A bridge agent, crates/infra-a2a/src/bridges/databricks_agent.rs:176 |
 | `A1:duckduckgo` | 不适用 (waiver) | no official search API |
 | `A1:e2b` | re-bind (not 不适用) | sandbox-runner backend exists, crates/sandbox-runner/src/backend/e2b.rs:1 (P7); the row says "other phase, accept when it lands" |
 | `A1:gdc` | 不适用 (waiver) | prediction paths and JSON were not read |
-| `A1:github_copilot` | 不适用 (waiver) | undocumented internal backend, ruled not to implement |
+| `A1:github_copilot` | 撤回 waiver（[用户裁定 2026-12-04：ruling 28] 已实现，台账为 implemented，live 待凭证） | — |
 | `A1:google_pse` | 不适用 (waiver) | closed to new customers and ends 2027-01-01, endpoint unconfirmed |
 | `A1:langflow` | re-bind (not 不适用) | served as an A2A bridge agent, crates/infra-a2a/src/bridges/langflow.rs:92 |
 | `A1:langgraph` | re-bind (not 不适用) | served as an A2A bridge agent, crates/infra-a2a/src/bridges/langgraph.rs:117 |
-| `A1:manus` | 不适用 (waiver) | usage is absent in the answer (the reference defaults it to 0, fail-open billing) and there is no price unit for an agent task |
-| `A1:microsoft_365_copilot` | 不适用 (waiver) | delegated-only beta Graph API, application credentials cannot call it |
+| `A1:manus` | 撤回 waiver（[用户裁定 2026-12-04：ruling 28] 已实现，台账为 implemented，live 待凭证） | — |
+| `A1:microsoft_365_copilot` | 撤回 waiver（[用户裁定 2026-12-04：ruling 28] 已实现，台账为 implemented，live 待凭证） | — |
 | `A1:milvus` | 不适用 (waiver) | vector port shape unverified, ruled not implemented |
 | `A1:mongodb` | 不适用 (waiver) | no HTTP or JSON route, the Data API is end of life |
 | `A1:nvidia_riva` | 不适用 (waiver) | no usable official documentation |

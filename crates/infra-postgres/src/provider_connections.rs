@@ -4,7 +4,8 @@
 use jiff::Timestamp;
 use litellm_domain::ids::{CredentialId, OrgId, TeamId, UserId};
 use litellm_ports::provider_connections::{
-    ConnectionRepoError, PersonalConnectionRepo, PersonalCredential, StoredConnection,
+    CallConnection, ConnectionRepoError, PersonalConnectionRepo, PersonalCredential,
+    StoredConnection,
 };
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::json;
@@ -235,5 +236,81 @@ impl PersonalConnectionRepo for PgPersonalConnections {
         )
         .await
         .map_err(db)
+    }
+
+    async fn connection(
+        &self,
+        user: UserId,
+        credential_id: CredentialId,
+    ) -> Result<Option<CallConnection>, ConnectionRepoError> {
+        let Some(r) = sqlx::query!(
+            r#"SELECT c.id, c.name, c.allowed_provider, c.owner_org,
+                      u.team_id, u.ciphertext, u.version
+                 FROM user_provider_connections u
+                 JOIN credentials c ON c.id = u.credential_id
+                WHERE u.user_id = $1 AND u.credential_id = $2
+                  AND u.state = 'connected' AND c.per_user_oauth
+                  AND (c.owner_org IS NULL
+                       OR c.owner_org IN (SELECT m.org_id FROM memberships m WHERE m.user_id = $1))"#,
+            to_uuid(user.ulid()),
+            to_uuid(credential_id.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(CallConnection {
+            credential: credential(r.id, r.name, r.allowed_provider, r.owner_org),
+            team: TeamId::new(from_uuid(r.team_id)),
+            ciphertext: r.ciphertext,
+            version: u64::try_from(r.version).map_err(db)?,
+        }))
+    }
+
+    async fn rotate(
+        &self,
+        user: UserId,
+        credential: CredentialId,
+        expected_version: u64,
+        ciphertext: &[u8],
+    ) -> Result<bool, ConnectionRepoError> {
+        let expected = i64::try_from(expected_version).map_err(db)?;
+        let updated = sqlx::query!(
+            "UPDATE user_provider_connections
+                SET ciphertext = $4, version = version + 1
+              WHERE user_id = $1 AND credential_id = $2 AND version = $3
+                AND state = 'connected'",
+            to_uuid(user.ulid()),
+            to_uuid(credential.ulid()),
+            expected,
+            ciphertext
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(updated.rows_affected() == 1)
+    }
+
+    async fn mark_reauth(
+        &self,
+        user: UserId,
+        credential: CredentialId,
+        expected_version: u64,
+    ) -> Result<bool, ConnectionRepoError> {
+        let expected = i64::try_from(expected_version).map_err(db)?;
+        let updated = sqlx::query!(
+            "UPDATE user_provider_connections
+                SET state = 'reauth_required', version = version + 1
+              WHERE user_id = $1 AND credential_id = $2 AND version = $3",
+            to_uuid(user.ulid()),
+            to_uuid(credential.ulid()),
+            expected
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(updated.rows_affected() == 1)
     }
 }

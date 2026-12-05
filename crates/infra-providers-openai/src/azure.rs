@@ -119,11 +119,13 @@ pub fn bearer(token: &SecretValue) -> ResolvedCredentials {
     }
 }
 
-/// The Azure AD credentials of a call: a token from `auth` for the Cognitive Services scope.
-pub async fn ad_credentials(auth: &AzureAuth) -> Result<ResolvedCredentials, CloudAuthError> {
-    auth.token(COGNITIVE_SERVICES_SCOPE)
-        .await
-        .map(ResolvedCredentials::AzureAd)
+/// The Azure AD credentials of a call: a token from `auth` for `scope` (the Cognitive Services
+/// scope for Azure OpenAI and Azure AI, the Agent Service scope for its agents).
+pub async fn ad_credentials(
+    auth: &AzureAuth,
+    scope: &str,
+) -> Result<ResolvedCredentials, CloudAuthError> {
+    auth.token(scope).await.map(ResolvedCredentials::AzureAd)
 }
 
 /// A dated GA version (`2024-10-21`) predates the Responses API on Azure, so a deployment pinned

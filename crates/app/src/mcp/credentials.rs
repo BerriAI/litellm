@@ -425,6 +425,60 @@ where
     }
 }
 
+/// The calling user's own delegated OAuth token for one MCP server, read through the MCP
+/// per-user credential store (`mcp_user_credentials`) for a provider whose calls carry it (design
+/// §7.3.5, user ruling 28 of 2026-12-04: microsoft_365_copilot). `None` when the user has not
+/// authorized the server or must authorize it again; the store is never bypassed.
+pub trait DelegatedTokens: Send + Sync {
+    fn delegated<'a>(
+        &'a self,
+        user: UserId,
+        server: McpServerId,
+    ) -> BoxFuture<'a, Result<Option<SecretValue>, CredError>>;
+}
+
+/// [`DelegatedTokens`] over the per-user credential service and the user directory.
+pub struct UserDelegatedTokens<S, V, A, I, U> {
+    service: Arc<UserCredentialService<S, V, A, I>>,
+    users: U,
+}
+
+impl<S, V, A, I, U> UserDelegatedTokens<S, V, A, I, U> {
+    pub fn new(service: Arc<UserCredentialService<S, V, A, I>>, users: U) -> Self {
+        UserDelegatedTokens { service, users }
+    }
+}
+
+impl<S, V, A, I, U> DelegatedTokens for UserDelegatedTokens<S, V, A, I, U>
+where
+    S: UpstreamCredentialStore,
+    V: UserVariableStore,
+    A: UserOAuth,
+    I: CredentialInvalidation,
+    U: CredentialUsers,
+{
+    fn delegated<'a>(
+        &'a self,
+        user: UserId,
+        server: McpServerId,
+    ) -> BoxFuture<'a, Result<Option<SecretValue>, CredError>> {
+        Box::pin(async move {
+            let Some(user) = self
+                .users
+                .resolve(user)
+                .await
+                .map_err(|_| CredError::Unavailable)?
+            else {
+                return Ok(None);
+            };
+            match self.service.oauth_token(&user, server).await? {
+                TokenOutcome::Token(token) => Ok(Some(token)),
+                _ => Ok(None),
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct AssertionConfig {
     pub renew_lead: Duration,
@@ -674,7 +728,10 @@ pub enum SubjectError {
     NotExchange,
     #[error("the caller logged in through SAML, which issues no refresh token")]
     SamlLogin,
-    #[error("the caller has no login identity provider, so no stored assertion can be used")]
+    #[error(
+        "an IdP login is needed: the caller has no login identity provider, so no stored \
+         assertion can be used"
+    )]
     NoLoginProvider,
 }
 

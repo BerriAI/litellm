@@ -153,9 +153,23 @@ pub struct DeploymentView<'a> {
 }
 
 /// What the price catalog says a model can do, read-only for adapters and hooks. A flag the
-/// catalog entry does not carry is `false`.
+/// catalog entry does not carry is `false`; `unsupported` tells a flag the entry states false
+/// apart from one it leaves out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModelFlags {
+    pub reasoning: bool,
+    pub thinking_always_on: bool,
+    pub adaptive_thinking: bool,
+    pub function_calling: bool,
+    pub response_schema: bool,
+    pub unsupported: UnsupportedFlags,
+}
+
+/// The flags a catalog entry states false (`supports_function_calling: false`). A flag neither
+/// set in [`ModelFlags`] nor here is unknown: the entry does not say, or the catalog does not list
+/// the model (§8.8 tri-state).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnsupportedFlags {
     pub reasoning: bool,
     pub thinking_always_on: bool,
     pub adaptive_thinking: bool,
@@ -164,15 +178,25 @@ pub struct ModelFlags {
 }
 
 impl ModelFlags {
-    /// The flags among a catalog entry's `supports` names.
-    pub fn from_supports(supports: &std::collections::BTreeSet<String>) -> ModelFlags {
-        let has = |name: &str| supports.contains(name);
+    /// The flags of a catalog entry: those it sets true, and those it states false.
+    pub fn of_catalog(capabilities: &litellm_domain::cost::catalog::Capabilities) -> ModelFlags {
+        use litellm_domain::cost::catalog::Support;
+        let is = |name: &str, wanted: Support| capabilities.support(name) == wanted;
+        let has = |name: &str| is(name, Support::Supported);
+        let lacks = |name: &str| is(name, Support::Unsupported);
         ModelFlags {
             reasoning: has("reasoning"),
             thinking_always_on: has("thinking_always_on"),
             adaptive_thinking: has("adaptive_thinking"),
             function_calling: has("function_calling"),
             response_schema: has("response_schema"),
+            unsupported: UnsupportedFlags {
+                reasoning: lacks("reasoning"),
+                thinking_always_on: lacks("thinking_always_on"),
+                adaptive_thinking: lacks("adaptive_thinking"),
+                function_calling: lacks("function_calling"),
+                response_schema: lacks("response_schema"),
+            },
         }
     }
 }
@@ -226,6 +250,28 @@ pub trait AwsCredentials: Send + Sync {
         region: &'a str,
         at: SystemTime,
     ) -> BoxFuture<'a, Result<(), SigningError>>;
+
+    /// The key material of the same identity, for a transport that signs every message of an
+    /// event stream itself (Bedrock's bidirectional stream). It is the identity `sign` uses:
+    /// static keys or the role assumed on top of them, never a fallback to another identity.
+    fn session_keys(&self) -> BoxFuture<'_, Result<AwsSessionKeys, SigningError>>;
+}
+
+/// The keys of an AWS identity at one moment, with the instant a temporary key expires.
+pub struct AwsSessionKeys {
+    pub access_key_id: String,
+    pub secret_access_key: SecretValue,
+    pub session_token: Option<SecretValue>,
+    pub expires_at: Option<SystemTime>,
+}
+
+// Manual: the keys must not reach a log.
+impl fmt::Debug for AwsSessionKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsSessionKeys")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Signs a request with an OCI API key (HTTP Signature, `rsa-sha256`).
@@ -457,6 +503,20 @@ pub enum Outcome<R, C> {
     Stream(BoxStream<'static, Result<StreamItem<C>, UpstreamError>>),
 }
 
+/// A stream is shown as `Stream(..)`: its items are not read to print it.
+impl<R: fmt::Debug, C> fmt::Debug for Outcome<R, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Outcome::Complete(response, usage) => f
+                .debug_tuple("Complete")
+                .field(response)
+                .field(usage)
+                .finish(),
+            Outcome::Stream(_) => f.write_str("Stream(..)"),
+        }
+    }
+}
+
 /// The few values a client chooses that a deployment may let through to its upstream: the Azure
 /// `api-version` and the `anthropic-beta` header, and nothing else. Empty by default, and an
 /// adapter still checks each value against the deployment's own allowlist.
@@ -507,6 +567,21 @@ pub fn recording_request() -> RequestId {
 
 pub type CallResult<'a, R, C> = BoxFuture<'a, Result<Outcome<R, C>, UpstreamError>>;
 
+/// Whose credential a call to an adapter is made with (design §7.3.5, user ruling 28 of
+/// 2026-12-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CallerCredential {
+    /// The deployment's own credential, a client key or the host identity.
+    #[default]
+    Deployment,
+    /// The calling user's own personal connection (`user_provider_connections`) to the
+    /// deployment's `per_user_oauth` credential.
+    PersonalConnection,
+    /// The calling user's own delegated OAuth token, kept by the MCP per-user credential store
+    /// for the MCP server the deployment names.
+    DelegatedOauth,
+}
+
 pub trait Provider: Send + Sync {
     fn id(&self) -> ProviderId;
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities;
@@ -523,6 +598,13 @@ pub trait Provider: Send + Sync {
     /// client key still goes through [`Provider::credentials_for`].
     fn takes_stored_api_key(&self) -> bool {
         true
+    }
+
+    /// Whose credential a call is made with. Anything but `Deployment` is served only for a call
+    /// whose principal is a user, with that user's own token; it never falls back to a client
+    /// key, the deployment's credential, another user's token or the host identity.
+    fn caller_credential(&self) -> CallerCredential {
+        CallerCredential::Deployment
     }
 
     /// The host's own cloud identity for a deployment that carries no credential. `None` when the
@@ -1001,7 +1083,9 @@ pub trait BatchesProvider: Provider {
         job: &'a ProviderJobRef,
     ) -> ProviderFuture<'a, CancelAck>;
 
-    /// Reads the output and error files and sums the rows' usage.
+    /// Reads the output and error files and sums the rows' usage. A total whose `usage_source` is
+    /// `Estimated` says the usage of at least one answered row could not be read: the job then
+    /// settles at the bound it was admitted with, never at the partial sum.
     fn finalize<'a>(
         &'a self,
         d: &'a DeploymentView<'a>,
@@ -1403,6 +1487,63 @@ pub trait VectorStoresProvider: Provider {
         store: &'a ProviderResourceRef,
         call: Call<'a, vector_stores::SearchRequest>,
     ) -> UnaryResult<'a, vector_stores::SearchResponse>;
+
+    /// Whether the provider searches by a query vector the gateway computes, with the embedding
+    /// model the deployment declares in [`PARAM_EMBEDDING_MODEL`] (user ruling 2026-12-04 #24).
+    /// Such a store is searched only through [`VectorStoresProvider::search_vector_on`].
+    fn searches_by_vector(&self) -> bool {
+        false
+    }
+
+    /// The search of a store whose provider does not embed the query. A provider that embeds it
+    /// itself refuses it before anything is sent.
+    fn search_vector_on<'a>(
+        &'a self,
+        _store: &'a ProviderResourceRef,
+        _call: Call<'a, VectorQuery>,
+    ) -> UnaryResult<'a, vector_stores::SearchResponse> {
+        Box::pin(std::future::ready(Err(UpstreamError {
+            class: UpstreamErrorClass::BadRequest,
+            status: None,
+            provider_code: None,
+            retry_after: None,
+            sent: false,
+        })))
+    }
+}
+
+/// Deployment parameter of a store searched by a gateway query vector: the model group the
+/// gateway embeds the query with, the one that produced the vectors of the store.
+pub const PARAM_EMBEDDING_MODEL: &str = "embedding_model";
+
+/// A search by a query vector: the client's request, the query text the vector was computed from
+/// (the strings of `request.query` joined by a space) and the vector. The embedding was admitted
+/// and settled as a call of the caller before the provider sees this.
+#[derive(Clone, Debug)]
+pub struct VectorQuery {
+    pub request: vector_stores::SearchRequest,
+    pub text: String,
+    pub vector: Vec<f32>,
+}
+
+impl VectorQuery {
+    /// The longest query text a store searched by vector takes, in characters.
+    pub const MAX_TEXT_CHARS: usize = 32_000;
+
+    /// The query text of `request`: a string, or the strings of an array joined by a space.
+    /// `None` for a query that is not text, is blank or is over [`Self::MAX_TEXT_CHARS`].
+    pub fn text_of(request: &vector_stores::SearchRequest) -> Option<String> {
+        let text = match &request.query {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Array(items) => items
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect::<Option<Vec<_>>>()?
+                .join(" "),
+            _ => return None,
+        };
+        (!text.trim().is_empty() && text.chars().count() <= Self::MAX_TEXT_CHARS).then_some(text)
+    }
 }
 
 pub trait SkillsProvider: Provider {
@@ -1553,6 +1694,10 @@ impl Provider for JoinedProvider {
 
     fn takes_stored_api_key(&self) -> bool {
         self.base.takes_stored_api_key()
+    }
+
+    fn caller_credential(&self) -> CallerCredential {
+        self.base.caller_credential()
     }
 
     fn host_credentials<'a>(

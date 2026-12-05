@@ -304,6 +304,13 @@ impl McpServerRepo for Servers {
             .collect())
     }
 
+    async fn credential(
+        &self,
+        _: litellm_domain::ids::CredentialId,
+    ) -> Result<Option<litellm_ports::mcp::ReferencedCredential>, ServerRepoError> {
+        Ok(None)
+    }
+
     async fn team_org(
         &self,
         _: litellm_domain::ids::TeamId,
@@ -316,6 +323,7 @@ impl McpServerRepo for Servers {
         _: &AuditEntry,
         _: McpServerId,
         _: &McpServerDef,
+        _: &litellm_ports::mcp::ServerCredentialRefs,
         _: UserId,
         _: Option<&litellm_ports::mcp_server_ops::PromotedOAuthClient>,
         _: Option<&litellm_ports::idempotency::IdempotencyKey>,
@@ -328,6 +336,7 @@ impl McpServerRepo for Servers {
         _: &AuditEntry,
         _: McpServerId,
         _: &McpServerDef,
+        _: &litellm_ports::mcp::ServerCredentialRefs,
         _: &litellm_ports::config::ServerSettings,
         _: u64,
         _: UserId,
@@ -372,6 +381,8 @@ fn server_row(name: &str, tweak: impl FnOnce(&mut McpServerRow)) -> McpServerRow
             approval_status: ApprovalStatus::Active,
         },
         credential_id: None,
+        variables_credential_id: None,
+        oauth_client: None,
         variables: Vec::new(),
         allow_caller_credential_override: false,
         filter: ServerFilter::default(),
@@ -573,7 +584,6 @@ fn rig() -> Rig {
             scope: VarScope::User,
             secret: true,
             description: Some("a token".to_owned()),
-            reference: None,
         }];
     });
     let pending_row = server_row("pending_server", |row| {
@@ -1964,6 +1974,7 @@ mod pg_adapters {
             },
             row.id,
             &row.def,
+            &litellm_ports::mcp::ServerCredentialRefs::default(),
             creator,
             None,
             None,

@@ -26,7 +26,7 @@ use litellm_ports::async_jobs::{
 };
 use litellm_ports::audit::{AuditEntry, AuditSink};
 use litellm_ports::billing::{
-    BillingError, SettleEffect, SettleOutcome, SettlementBatch, Suspension,
+    BillingError, ReservationReason, SettleEffect, SettleOutcome, SettlementBatch, Suspension,
 };
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider::{CancelAck, UpstreamError};
@@ -37,8 +37,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::async_jobs::{
-    Awaiting, DerivedSpec, DriverPoll, Finalized, JobAccess, JobDriver, JobDrivers, JobLedger,
-    JobsConfig, OpenJob, job_store_error, sanitize_status, service_detail,
+    Awaiting, DerivedSpec, DriverPoll, Finalized, JobAccess, JobCharge, JobDriver, JobDrivers,
+    JobLedger, JobsConfig, OpenJob, job_store_error, sanitize_status, service_detail,
 };
 use crate::billing::settle_item_for_job;
 use crate::config::SnapshotHandle;
@@ -640,7 +640,10 @@ impl AsyncJobPoller {
                     .await;
             }
         };
-        let charged = finalized.charge;
+        let charged = match finalized.charge {
+            Some(JobCharge::Amount(amount)) => Some(amount),
+            Some(JobCharge::Reserved) | None => None,
+        };
         let derived = self.derived(claim, open, &finalized.derived).await?;
         let batch = SettlementBatch {
             lease: None,
@@ -764,14 +767,22 @@ impl AsyncJobPoller {
             finalized.evidence.clone(),
             &owned.view(),
         )?;
-        if let Some(total) = finalized.charge {
-            item.cost = CostBreakdown {
-                total,
-                lines: Vec::new(),
-                price_missing: BTreeSet::new(),
-                price_tier_fallback: BTreeSet::new(),
-                price_version: claim.facts.price_version,
-            };
+        match finalized.charge {
+            Some(JobCharge::Amount(total)) => {
+                item.cost = CostBreakdown {
+                    total,
+                    lines: Vec::new(),
+                    price_missing: BTreeSet::new(),
+                    price_tier_fallback: BTreeSet::new(),
+                    price_version: claim.facts.price_version,
+                };
+            }
+            // The ledger settles it at the reservation and records why (`reserved_cost`, user
+            // ruling 2026-12-05); the priced usage is kept as what was reported.
+            Some(JobCharge::Reserved) => {
+                item.settle_at_reservation = Some(ReservationReason::UnreadableUsage);
+            }
+            None => {}
         }
         Ok(item)
     }

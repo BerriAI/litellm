@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE mcp_servers\n                SET alias = $3, short_prefix = $4, url = $5, protocol_version = $6, auth = $7,\n                    static_headers = $8, forward_headers = $9, visibility = $10,\n                    network_exposure = $11, timeout_ms = $13, rpm = $14,\n                    max_concurrent_requests = $15, allow_sampling = $16,\n                    allow_elicitation = $17, sampling_default_model_group_id = $18,\n                    retry_read_only = $19, credential_id = $20, variables_credential_id = $21,\n                    version = version + 1,\n                    config_version = config_version + 1, updated_by_user_id = $12,\n                    updated_at = now()\n              WHERE id = $1 AND deleted_at IS NULL AND version = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "TextArray",
+        "Text",
+        "Text",
+        "Uuid",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Bool",
+        "Bool",
+        "Uuid",
+        "Bool",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0bdf90170aaeac244f403896213b542d2c69519c5b520b52aad76ccb01816f56"
+}

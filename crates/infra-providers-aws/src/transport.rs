@@ -108,38 +108,55 @@ pub(crate) enum Host {
     Polly,
     Textract,
     AgentCore,
+    /// An AgentCore Gateway's MCP endpoint: `<gateway id>.gateway.bedrock-agentcore.<region>`.
+    AgentCoreGateway,
     SageMaker,
 }
 
 impl Host {
-    fn service_labels(self) -> [&'static str; 2] {
+    /// Reads the labels of a host name before its region; `None` when they are not this
+    /// service's.
+    fn service_prefix(self, labels: &mut std::str::Split<'_, char>) -> Option<()> {
+        let one_of = |label: &str, names: [&str; 2]| names.contains(&label).then_some(());
         match self {
-            Host::BedrockRuntime => ["bedrock-runtime", "bedrock-runtime-fips"],
-            Host::Polly => ["polly", "polly-fips"],
-            Host::Textract => ["textract", "textract-fips"],
-            Host::AgentCore => ["bedrock-agentcore", "bedrock-agentcore-fips"],
-            Host::SageMaker => ["runtime", "runtime-fips"],
+            Host::BedrockRuntime => {
+                one_of(labels.next()?, ["bedrock-runtime", "bedrock-runtime-fips"])
+            }
+            Host::Polly => one_of(labels.next()?, ["polly", "polly-fips"]),
+            Host::Textract => one_of(labels.next()?, ["textract", "textract-fips"]),
+            Host::AgentCore => one_of(
+                labels.next()?,
+                ["bedrock-agentcore", "bedrock-agentcore-fips"],
+            ),
+            Host::AgentCoreGateway => {
+                let id = labels.next()?;
+                let id_valid = !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+                (id_valid && labels.next()? == "gateway" && labels.next()? == "bedrock-agentcore")
+                    .then_some(())
+            }
+            // `runtime[-fips].sagemaker.<region>`.
+            Host::SageMaker => {
+                one_of(labels.next()?, ["runtime", "runtime-fips"])?;
+                (labels.next()? == "sagemaker").then_some(())
+            }
         }
     }
 
-    /// The region of a `<service>[-fips].<region>.amazonaws.com[.cn]` host of this service.
+    /// The region of an official host of this service, `<service>.<region>.amazonaws.com` (or
+    /// `.com.cn`; a gateway host is `.amazonaws.com` only, as the reference matches it).
     pub(crate) fn region_of(self, host: &str) -> Option<&str> {
         let mut labels = host.split('.');
-        let service = labels.next()?;
-        if !self.service_labels().contains(&service) {
-            return None;
-        }
-        if self == Host::SageMaker {
-            // The label after `runtime[-fips]` is `sagemaker`: `runtime.sagemaker.<region>`.
-            labels.next().filter(|label| *label == "sagemaker")?;
-        }
+        self.service_prefix(&mut labels)?;
         let region = labels.next().filter(|region| is_valid_region(region))?;
         let rest: Vec<&str> = labels.collect();
-        matches!(
-            rest.as_slice(),
-            ["amazonaws", "com"] | ["amazonaws", "com", "cn"]
-        )
-        .then_some(region)
+        match rest.as_slice() {
+            ["amazonaws", "com"] => Some(region),
+            ["amazonaws", "com", "cn"] if self != Host::AgentCoreGateway => Some(region),
+            _ => None,
+        }
     }
 }
 
@@ -186,7 +203,7 @@ pub(crate) fn region_in(host: Host, d: &DeploymentView<'_>, model: &str) -> Opti
         .or_else(|| match host {
             Host::AgentCore => runtime_arn_region(model),
             Host::BedrockRuntime | Host::Polly | Host::Textract => region_of_arn(model),
-            Host::SageMaker => None,
+            Host::SageMaker | Host::AgentCoreGateway => None,
         })
         .filter(|region| is_valid_region(region))
         .map(str::to_owned)

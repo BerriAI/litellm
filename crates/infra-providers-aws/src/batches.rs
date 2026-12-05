@@ -43,7 +43,8 @@ const RECORD_WIDTH: usize = 11;
 const MAX_ROLE_BYTES: usize = 512;
 const OUTPUT_SUFFIX: &str = ".jsonl.out";
 const MAX_OUTPUT_BYTES: usize = 4 * MAX_OBJECT_BYTES;
-/// Deployment parameter: the IAM role Bedrock assumes to read and write the batch objects.
+/// Deployment parameter: the IAM role Bedrock assumes to read and write the batch objects. Like
+/// the bucket, it is read only from the deployment's own parameters, never from the environment.
 pub const PARAM_ROLE_ARN: &str = "role_arn";
 
 fn bad_request() -> UpstreamError {
@@ -618,6 +619,7 @@ impl BedrockAdapter {
                 Some(usage) => sum(&mut total, &usage),
                 None => {
                     tracing::warn!("bedrock_batch_row_usage_unreadable");
+                    total.usage_source = UsageSource::Estimated;
                     sum(&mut total, &Usage::default())
                 }
             };

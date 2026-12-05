@@ -45,6 +45,13 @@ impl AdminAuthority for MasterOnly {
                     scope: RoleScope::Platform,
                 }],
             },
+            Some("platform-viewer") => Subject {
+                caller: Caller::Session { user },
+                grants: vec![RoleGrant {
+                    role: Role::PlatformViewer,
+                    scope: RoleScope::Platform,
+                }],
+            },
             Some(org) if org.starts_with("org:") => Subject {
                 caller: Caller::Session { user },
                 grants: vec![RoleGrant {

@@ -10,11 +10,11 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::credential::{CredentialKind, CredentialPayload};
-use litellm_domain::ids::CredentialId;
+use litellm_domain::ids::{CredentialId, UserId};
 use litellm_domain::secret_ref::SecretField;
 use litellm_ports::config::{CredentialRow, DeploymentRow};
 use litellm_ports::provider::{
-    Provider, ProviderId, ProviderRegistry, ResolvedCredentials, TokenSource,
+    CallerCredential, Provider, ProviderId, ProviderRegistry, ResolvedCredentials, TokenSource,
 };
 use litellm_util::secret::SecretValue;
 
@@ -32,6 +32,10 @@ const KIND_REFUSED: AppError =
     AppError::Internal("the credential kind is not served by this provider");
 const NO_OWN_CREDENTIAL: AppError =
     AppError::Internal("an organization's deployment has no credential of its own");
+const NO_CALLER_SOURCE: AppError =
+    AppError::Internal("no source of callers' own tokens is configured");
+const CALLER_PROVIDER_MISMATCH: AppError =
+    AppError::Internal("the deployment's credential is not a personal credential of its provider");
 
 /// Where stored credentials are read from and opened.
 pub trait CredentialStore: Send + Sync {
@@ -55,10 +59,25 @@ pub trait CredentialStore: Send + Sync {
 /// `TokenSource`s by the stored credential kind they serve.
 pub type TokenSources = BTreeMap<CredentialKind, Arc<dyn TokenSource>>;
 
+/// The calling user's own token for an adapter whose calls carry it (design §7.3.5, user ruling 28
+/// of 2026-12-04): the user's personal connection to `row` (the deployment's `per_user_oauth`
+/// credential), or the user's delegated OAuth token for the MCP server the deployment names. A
+/// missing token refuses the call; nothing else is tried.
+pub trait CallerTokens: Send + Sync {
+    fn token<'a>(
+        &'a self,
+        kind: CallerCredential,
+        user: UserId,
+        d: &'a DeploymentRow,
+        row: Option<&'a CredentialRow>,
+    ) -> BoxFuture<'a, Result<SecretValue, AppError>>;
+}
+
 pub struct ProviderCredentials {
     registry: Arc<ProviderRegistry>,
     store: Arc<dyn CredentialStore>,
     sources: TokenSources,
+    callers: Option<Arc<dyn CallerTokens>>,
 }
 
 impl ProviderCredentials {
@@ -71,7 +90,15 @@ impl ProviderCredentials {
             registry,
             store,
             sources,
+            callers: None,
         }
+    }
+
+    /// Serves the adapters whose calls carry the calling user's own token from `callers`; without
+    /// it every such call is refused.
+    pub fn with_callers(mut self, callers: Arc<dyn CallerTokens>) -> Self {
+        self.callers = Some(callers);
+        self
     }
 
     /// How many providers credentials can be formatted for.
@@ -130,8 +157,15 @@ impl ProviderCredentials {
         &self,
         d: &DeploymentRow,
         request_key: Option<&SecretValue>,
+        user: Option<UserId>,
     ) -> Result<ResolvedCredentials, AppError> {
         let provider = self.provider(&d.provider).ok_or(NO_ADAPTER)?;
+        let caller = provider.caller_credential();
+        if caller != CallerCredential::Deployment {
+            return self
+                .caller_call(provider, caller, d, request_key, user)
+                .await;
+        }
         if let Some(key) = request_key {
             return provider.credentials_for(key).ok_or(INVALID_FORMAT);
         }
@@ -157,6 +191,52 @@ impl ProviderCredentials {
         let payload = self.store.open(&row).await?;
         let key = self.api_key(&row, payload).await?;
         provider.credentials_for(&key).ok_or(INVALID_FORMAT)
+    }
+
+    /// A call that carries its user's own token: refused for a client key (the caller's identity
+    /// is the principal's, never one the request supplies), for a principal that is not a user and
+    /// for a deployment whose credential is not a personal credential of the same provider.
+    async fn caller_call(
+        &self,
+        provider: &dyn Provider,
+        kind: CallerCredential,
+        d: &DeploymentRow,
+        request_key: Option<&SecretValue>,
+        user: Option<UserId>,
+    ) -> Result<ResolvedCredentials, AppError> {
+        if request_key.is_some() {
+            tracing::warn!(provider = %d.provider, "a client key is refused for a provider that takes the caller's own token");
+            return Err(AppError::InvalidRequest {
+                reason: format!(
+                    "{} takes no client key; connect your own account",
+                    d.provider
+                ),
+            });
+        }
+        let Some(user) = user else {
+            tracing::warn!(provider = %d.provider, "a caller that is not a user has no token of its own for the provider");
+            return Err(AppError::InvalidRequest {
+                reason: format!("{} is served only for a user's own account", d.provider),
+            });
+        };
+        let callers = self.callers.as_ref().ok_or(NO_CALLER_SOURCE)?;
+        let row = match kind {
+            CallerCredential::PersonalConnection => {
+                let id = d.credential_id.ok_or(CALLER_PROVIDER_MISMATCH)?;
+                let row = self.store.row(d, id).ok_or(NO_CREDENTIAL_ROW)?;
+                if row.kind != CredentialKind::OauthDevice
+                    || row.owner_user_id.is_some()
+                    || row.allowed_provider.as_deref() != Some(d.provider.as_str())
+                {
+                    tracing::error!(credential = %row.id, provider = %d.provider, "the deployment's credential is not a personal credential of its provider");
+                    return Err(CALLER_PROVIDER_MISMATCH);
+                }
+                Some(row)
+            }
+            CallerCredential::DelegatedOauth | CallerCredential::Deployment => None,
+        };
+        let token = callers.token(kind, user, d, row.as_ref()).await?;
+        provider.credentials_for(&token).ok_or(INVALID_FORMAT)
     }
 
     /// A deployment with no client key and no stored credential: only a gateway-wide one may use
@@ -186,6 +266,15 @@ impl CredentialResolver for ProviderCredentials {
         deployment: &'a DeploymentRow,
         request_key: Option<&'a SecretValue>,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
-        Box::pin(self.resolve_call(deployment, request_key))
+        Box::pin(self.resolve_call(deployment, request_key, None))
+    }
+
+    fn resolve_for<'a>(
+        &'a self,
+        deployment: &'a DeploymentRow,
+        request_key: Option<&'a SecretValue>,
+        user: Option<UserId>,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
+        Box::pin(self.resolve_call(deployment, request_key, user))
     }
 }

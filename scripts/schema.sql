@@ -199,9 +199,10 @@ CREATE TABLE credentials (
   -- P5 Task 16：refresh token 轮换中途失败或 invalid_grant 之后失败关闭，直到重新授权
   reauth_required boolean NOT NULL DEFAULT false,
   -- P10 Task 14：个人 OAuth 连接（§8.11.1 me/provider-connections）：每个用户各自走一遍 device flow，令牌存 user_provider_connections
+  -- [用户裁定 2026-12-04：ruling 28] chatgpt 与 github_copilot 只走个人连接，调用只用调用者本人的令牌，不回退到他人或平台令牌
   per_user_oauth boolean NOT NULL DEFAULT false,
   CHECK (owner_user_id IS NULL OR owner_org IS NOT NULL),
-  CHECK (NOT per_user_oauth OR (credential_kind = 'oauth_device' AND owner_user_id IS NULL AND allowed_provider = 'github_copilot')),
+  CHECK (NOT per_user_oauth OR (credential_kind = 'oauth_device' AND owner_user_id IS NULL AND allowed_provider IN ('github_copilot', 'chatgpt'))),
   CHECK (credential_kind <> 'workload_identity' OR owner_org IS NULL)
 );
 CREATE UNIQUE INDEX credentials_owner_name ON credentials (owner_org, name) NULLS NOT DISTINCT;
@@ -477,6 +478,8 @@ CREATE TABLE mcp_servers (
   submitted_by_user_id uuid REFERENCES users (id), submitted_at timestamptz, reviewed_by_user_id uuid REFERENCES users (id), reviewed_at timestamptz, review_notes text,
   public_listing boolean NOT NULL DEFAULT false, source_url text,
   variables jsonb NOT NULL DEFAULT '[]', allow_caller_credential_override boolean NOT NULL DEFAULT false, retry_read_only boolean NOT NULL DEFAULT false,
+  -- 用户裁定 2026-12-04（33）：全局变量的值存在一个 integration_secret 凭证的加密 key/value 表里，与 credential_id 分开；同所有者规则与 credential_id 相同
+  variables_credential_id uuid REFERENCES credentials (id),
   core_tools text[] NOT NULL DEFAULT '{}', token_validation jsonb, identity_binding jsonb,
   discovery_mode text CHECK (discovery_mode IN ('per_server','aggregate')), dcr_mode text CHECK (dcr_mode IN ('bridge','upstream','ephemeral','none')),
   config_version bigint NOT NULL DEFAULT 1 CHECK (config_version >= 1), version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
@@ -488,6 +491,23 @@ CREATE TABLE mcp_servers (
 );
 CREATE UNIQUE INDEX mcp_servers_owner_name_live ON mcp_servers (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
 CREATE UNIQUE INDEX mcp_servers_short_prefix_live ON mcp_servers (short_prefix) WHERE deleted_at IS NULL AND short_prefix IS NOT NULL;
+-- jwt_signer 两阶段 kid 轮换（§8.10.9 E-JWT-4，用户裁定 2026-12-04）：current 是 mcp_servers.credential_id（唯一签名的 key），
+-- 本表只存 next（已发布、不签名，每个 server 至多一个）与 retired（不签名；公钥发布到 publish_until 为止，之后行保留作记录）。
+-- 晋升在一个事务内：next 的凭证成为 current，原 current 成为 retired，publish_until = 晋升时刻 + 重叠期。
+CREATE TABLE mcp_signing_keys (
+  id uuid PRIMARY KEY, server_id uuid NOT NULL REFERENCES mcp_servers (id) ON DELETE CASCADE,
+  credential_id uuid NOT NULL REFERENCES credentials (id) ON DELETE CASCADE,   -- 删除凭证即撤下该 key：next 消失，retired 的公钥提前停止发布
+  state text NOT NULL CHECK (state IN ('next','retired')),
+  created_by_user_id uuid REFERENCES users (id), created_at timestamptz NOT NULL DEFAULT now(),
+  retired_at timestamptz, publish_until timestamptz,
+  CHECK ((state = 'retired') = (retired_at IS NOT NULL)), CHECK ((state = 'retired') = (publish_until IS NOT NULL)),
+  CHECK (publish_until IS NULL OR publish_until > retired_at)
+);
+CREATE UNIQUE INDEX mcp_signing_keys_one_next ON mcp_signing_keys (server_id) WHERE state = 'next';
+CREATE INDEX mcp_signing_keys_server ON mcp_signing_keys (server_id, state);
+-- 一个凭证一生只做一次签名 key：加入 next 时它不能是任何 live server 的 current，也不能已在本表（next 或 retired）；
+-- 本唯一索引挡住并发加入，所以 retired 的私钥不会再成为任何 server 的 current。
+CREATE UNIQUE INDEX mcp_signing_keys_credential_once ON mcp_signing_keys (credential_id);
 CREATE TABLE mcp_toolsets (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL, description text,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
@@ -756,6 +776,8 @@ CREATE TABLE billing_operations (
   tags text[] NOT NULL DEFAULT '{}',
   tag_ids uuid[] NOT NULL DEFAULT '{}',      -- 与 tags 逐项对应；tag rollup 以 id 为 scope_id（名称只在组织内唯一，D22）
   resource_kind text NOT NULL, resource_id uuid NOT NULL, deployment_id uuid REFERENCES deployments (id), provider text,
+  -- 用户裁定 35（2026-12-04）：operation 的父资源，工具调用为所在的 mcp_server；资源预算覆盖自身资源与以它为父资源的 operation（§8.2 covers 规则）
+  parent_resource_kind text, parent_resource_id uuid,
   catalog_version_id uuid NOT NULL REFERENCES catalog_versions (id),
   overrides_revision bigint NOT NULL REFERENCES price_override_versions (revision),
   upper_bound numeric NOT NULL CHECK (upper_bound >= 0), bound_units jsonb NOT NULL,
@@ -775,6 +797,7 @@ CREATE TABLE billing_operations (
   UNIQUE (request_id, attempt_index, part_index, slot),
   FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id),
   CHECK ((role = 'attached') = (attached_role IS NOT NULL)),
+  CHECK ((parent_resource_kind IS NULL) = (parent_resource_id IS NULL)),
   CHECK (cardinality(tag_ids) = cardinality(tags)),
   CHECK (state <> 'settled' OR settlement_basis IS NOT NULL OR resolved_by_resolution),
   CHECK (NOT resolved_by_resolution OR state = 'settled'),
@@ -1503,7 +1526,10 @@ CREATE TABLE mcp_oauth_clients (
   id uuid PRIMARY KEY, server_id uuid NOT NULL REFERENCES mcp_servers (id) ON DELETE CASCADE, issuer text NOT NULL, client_id text NOT NULL,
   credential_id uuid REFERENCES credentials (id), redirect_uris text[] NOT NULL DEFAULT '{}', expires_at timestamptz,
   -- 注册时上游返回的 token_endpoint_auth_method；机密 client 才有 credential_id（secret 只在凭证存储里）
-  token_endpoint_auth_method text NOT NULL DEFAULT 'client_secret_basic' CHECK (token_endpoint_auth_method IN ('none','client_secret_basic','client_secret_post')),
+  -- 用户裁定 2026-12-04（32）：client_credentials 的 private_key_jwt 与 none 从 server 关联的这一行取 client_id；private_key_jwt 的私钥是本行的 oauth_private_key 凭证，none 没有凭证
+  token_endpoint_auth_method text NOT NULL DEFAULT 'client_secret_basic' CHECK (token_endpoint_auth_method IN ('none','client_secret_basic','client_secret_post','private_key_jwt')),
+  CHECK (token_endpoint_auth_method <> 'private_key_jwt' OR credential_id IS NOT NULL),
+  CHECK (token_endpoint_auth_method <> 'none' OR credential_id IS NULL),
   created_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (server_id, issuer)
 );

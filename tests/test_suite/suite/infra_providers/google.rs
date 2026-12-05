@@ -64,9 +64,11 @@ use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 use url::Url;
 
+mod agent_engine;
 mod p5_s5a;
 mod p5_s5b;
 mod p5_s5c;
+mod vertex_audio;
 
 const GEMINI_MODEL: &str = "gemini-2.5-flash";
 const CLAUDE_MODEL: &str = "claude-haiku-4-5";
@@ -799,9 +801,9 @@ impl litellm_app::providers::CredentialStore for ApiKeyStore {
         Box::pin(async move {
             match field {
                 SecretField::Inline(value) => Ok(value),
-                SecretField::Reference(_) => Err(litellm_app::error::AppError::Internal(
-                    "no references here",
-                )),
+                SecretField::Reference(_) => {
+                    Err(litellm_app::error::AppError::Internal("no references here"))
+                }
             }
         })
     }

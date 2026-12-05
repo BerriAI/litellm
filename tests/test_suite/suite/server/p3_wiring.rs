@@ -42,19 +42,27 @@ const CHAT: &str = "/v1/chat/completions";
 const GROUP: &str = "chat-main";
 pub(crate) const DEFAULT_UPSTREAM_MODEL: &str = "mistral-small-latest";
 pub(crate) const UPSTREAM_KEY: &str = "sk-upstream-test-credential";
-const NATIVE_PROVIDERS: [&str; 29] = [
+const NATIVE_PROVIDERS: [&str; 43] = [
     "a2a",
+    "langgraph",
+    "langflow",
+    "databricks_agent",
+    "microsoft_365_copilot",
     "ollama",
+    "manus",
     "anthropic",
     "openai",
     "azure",
     "gemini",
     "vertex_ai",
+    "vertex_ai_agent_engine",
     "bedrock",
     "aws_polly",
     "aws_textract",
     "strands_decider",
+    "agentcore",
     "azure_ai",
+    "azure_ai_agents",
     "cohere",
     "petals",
     "replicate",
@@ -68,10 +76,16 @@ const NATIVE_PROVIDERS: [&str; 29] = [
     "watsonx_text",
     "gigachat",
     "reducto",
+    "scaledown",
     "sagemaker_chat",
     "sagemaker_nova",
     "pg_vector",
     "nvidia_riva",
+    "s3_vectors",
+    "milvus",
+    "mongodb",
+    "opensearch",
+    "valkey",
 ];
 const COMPLETION: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"mistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#;
 const REQUEST_BODY: &str =

@@ -601,7 +601,7 @@ dependencies = [
  "bytes",
  "fastrand",
  "hex",
- "http",
+ "http 1.5.0",
  "sha1 0.10.7",
  "time",
  "tokio",
@@ -654,6 +654,7 @@ dependencies = [
  "aws-credential-types",
  "aws-sigv4",
  "aws-smithy-async",
+ "aws-smithy-eventstream",
  "aws-smithy-http",
  "aws-smithy-runtime",
  "aws-smithy-runtime-api",
@@ -662,12 +663,40 @@ dependencies = [
  "bytes",
  "bytes-utils",
  "fastrand",
- "http",
- "http-body",
+ "http 1.5.0",
+ "http-body 1.1.0",
  "percent-encoding",
  "pin-project-lite",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "aws-sdk-bedrockruntime"
+version = "1.153.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89b8aeb4b1b6d5f9d377264cff21b4e4d773e66ee3c5582b4099a8fbc702bdb3"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-sigv4",
+ "aws-smithy-async",
+ "aws-smithy-eventstream",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "bytes",
+ "fastrand",
+ "http 1.5.0",
+ "http-body-util",
+ "regex-lite",
+ "tracing",
 ]
 
 [[package]]
@@ -690,7 +719,7 @@ dependencies = [
  "aws-types",
  "bytes",
  "fastrand",
- "http",
+ "http 1.5.0",
  "regex-lite",
  "tracing",
 ]
@@ -715,7 +744,7 @@ dependencies = [
  "aws-types",
  "bytes",
  "fastrand",
- "http",
+ "http 1.5.0",
  "regex-lite",
  "tracing",
 ]
@@ -741,7 +770,7 @@ dependencies = [
  "aws-smithy-xml",
  "aws-types",
  "fastrand",
- "http",
+ "http 1.5.0",
  "regex-lite",
  "tracing",
 ]
@@ -753,6 +782,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f385da9b7757ed4c8214797ad663ff534fb622006143530aa80e21f8e06ff85c"
 dependencies = [
  "aws-credential-types",
+ "aws-smithy-eventstream",
  "aws-smithy-http",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
@@ -760,7 +790,7 @@ dependencies = [
  "form_urlencoded",
  "hex",
  "hmac 0.13.0",
- "http",
+ "http 1.5.0",
  "percent-encoding",
  "sha2 0.11.1",
  "time",
@@ -780,9 +810,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-eventstream"
-version = "0.61.4"
+version = "0.61.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80c2051c2f1016fb8e6548dd07b8bc2ac9c3fe583721444b92f515e856d31609"
+checksum = "14c8a643d0e114cae39e45415e3225793a6396698b7779a0c9e3ede731d8fc71"
 dependencies = [
  "aws-smithy-types",
  "bytes",
@@ -795,14 +825,15 @@ version = "0.64.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19af609dd5edf8b056cd0bb001c706c8b3b1458055328b334ec13d7f46f6aaa8"
 dependencies = [
+ "aws-smithy-eventstream",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "bytes",
  "bytes-utils",
  "futures-core",
  "futures-util",
- "http",
- "http-body",
+ "http 1.5.0",
+ "http-body 1.1.0",
  "http-body-util",
  "percent-encoding",
  "pin-project-lite",
@@ -818,17 +849,23 @@ dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
- "h2",
- "http",
- "hyper",
- "hyper-rustls",
+ "h2 0.3.27",
+ "h2 0.4.20",
+ "http 0.2.12",
+ "http 1.5.0",
+ "http-body 0.4.6",
+ "hyper 0.14.32",
+ "hyper 1.12.0",
+ "hyper-rustls 0.24.2",
+ "hyper-rustls 0.27.10",
  "hyper-util",
  "pin-project-lite",
- "rustls",
+ "rustls 0.21.12",
+ "rustls 0.23.46",
  "rustls-native-certs",
  "rustls-pki-types",
  "tokio",
- "tokio-rustls",
+ "tokio-rustls 0.26.6",
  "tower",
  "tracing",
 ]
@@ -881,8 +918,8 @@ dependencies = [
  "aws-smithy-types",
  "bytes",
  "fastrand",
- "http",
- "http-body",
+ "http 1.5.0",
+ "http-body 1.1.0",
  "http-body-util",
  "pin-project-lite",
  "tokio",
@@ -899,7 +936,8 @@ dependencies = [
  "aws-smithy-runtime-api-macros",
  "aws-smithy-types",
  "bytes",
- "http",
+ "http 0.2.12",
+ "http 1.5.0",
  "pin-project-lite",
  "tokio",
  "tracing",
@@ -925,7 +963,7 @@ checksum = "9543fc722ed4865ab29fb66bd7ed0bef7b029d265ba8c587144511e30006d431"
 dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
- "http",
+ "http 1.5.0",
 ]
 
 [[package]]
@@ -937,8 +975,11 @@ dependencies = [
  "base64-simd",
  "bytes",
  "bytes-utils",
- "http",
- "http-body",
+ "futures-core",
+ "http 0.2.12",
+ "http 1.5.0",
+ "http-body 0.4.6",
+ "http-body 1.1.0",
  "http-body-util",
  "itoa",
  "num-integer",
@@ -946,6 +987,8 @@ dependencies = [
  "ryu",
  "serde",
  "time",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -985,10 +1028,10 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-util",
- "http",
- "http-body",
+ "http 1.5.0",
+ "http-body 1.1.0",
  "http-body-util",
- "hyper",
+ "hyper 1.12.0",
  "hyper-util",
  "itoa",
  "matchit",
@@ -1014,8 +1057,8 @@ checksum = "08c78f31d7b1291f7ee735c1c6780ccde7785daae9a9206026862dab7d8792d1"
 dependencies = [
  "bytes",
  "futures-core",
- "http",
- "http-body",
+ "http 1.5.0",
+ "http-body 1.1.0",
  "http-body-util",
  "mime",
  "pin-project-lite",
@@ -3034,13 +3077,13 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
- "http",
+ "http 1.5.0",
  "http-body-util",
- "hyper",
- "hyper-rustls",
+ "hyper 1.12.0",
+ "hyper-rustls 0.27.10",
  "hyper-util",
  "ring",
- "rustls",
+ "rustls 0.23.46",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -3165,6 +3208,25 @@ dependencies = [
 
 [[package]]
 name = "h2"
+version = "0.3.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0beca50380b1fc32983fc1cb4587bfa4bb9e78fc259aad4a0032d2080309222d"
+dependencies = [
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "futures-util",
+ "http 0.2.12",
+ "indexmap",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "h2"
 version = "0.4.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
@@ -3174,7 +3236,7 @@ dependencies = [
  "fnv",
  "futures-core",
  "futures-sink",
- "http",
+ "http 1.5.0",
  "indexmap",
  "slab",
  "tokio",
@@ -3356,6 +3418,17 @@ dependencies = [
 
 [[package]]
 name = "http"
+version = "0.2.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "601cbb57e577e2f5ef5be8e7b83f0f63994f25aa94d673e54a92d5c516d101f1"
+dependencies = [
+ "bytes",
+ "fnv",
+ "itoa",
+]
+
+[[package]]
+name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
@@ -3366,12 +3439,23 @@ dependencies = [
 
 [[package]]
 name = "http-body"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ceab25649e9960c0311ea418d17bee82c0dcec1bd053b5f9a66e265a693bed2"
+dependencies = [
+ "bytes",
+ "http 0.2.12",
+ "pin-project-lite",
+]
+
+[[package]]
+name = "http-body"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca2a8f2913ee65f60facd6a5905613afaa448497a0230cc41ce022d93290bc2c"
 dependencies = [
  "bytes",
- "http",
+ "http 1.5.0",
 ]
 
 [[package]]
@@ -3382,8 +3466,8 @@ checksum = "23169fe34a5fbcdd3f3862e78fb9b6fccd5f02a6dc6f732547005d45631ce71c"
 dependencies = [
  "bytes",
  "futures-core",
- "http",
- "http-body",
+ "http 1.5.0",
+ "http-body 1.1.0",
  "pin-project-lite",
 ]
 
@@ -3419,6 +3503,30 @@ dependencies = [
 
 [[package]]
 name = "hyper"
+version = "0.14.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41dfc780fdec9373c01bae43289ea34c972e40ee3c9f6b3c8801a35f35586ce7"
+dependencies = [
+ "bytes",
+ "futures-channel",
+ "futures-core",
+ "futures-util",
+ "h2 0.3.27",
+ "http 0.2.12",
+ "http-body 0.4.6",
+ "httparse",
+ "httpdate",
+ "itoa",
+ "pin-project-lite",
+ "socket2 0.5.10",
+ "tokio",
+ "tower-service",
+ "tracing",
+ "want",
+]
+
+[[package]]
+name = "hyper"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c"
@@ -3427,9 +3535,9 @@ dependencies = [
  "bytes",
  "futures-channel",
  "futures-core",
- "h2",
- "http",
- "http-body",
+ "h2 0.4.20",
+ "http 1.5.0",
+ "http-body 1.1.0",
  "httparse",
  "httpdate",
  "itoa",
@@ -3441,17 +3549,32 @@ dependencies = [
 
 [[package]]
 name = "hyper-rustls"
+version = "0.24.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec3efd23720e2049821a693cbc7e65ea87c72f1c58ff2f9522ff332b1491e590"
+dependencies = [
+ "futures-util",
+ "http 0.2.12",
+ "hyper 0.14.32",
+ "log",
+ "rustls 0.21.12",
+ "tokio",
+ "tokio-rustls 0.24.1",
+]
+
+[[package]]
+name = "hyper-rustls"
 version = "0.27.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa8e654703247911e29c23fbeaa261834bd9bb74efba2f9acddc37bfb127f53"
 dependencies = [
- "http",
- "hyper",
+ "http 1.5.0",
+ "hyper 1.12.0",
  "hyper-util",
- "rustls",
+ "rustls 0.23.46",
  "rustls-native-certs",
  "tokio",
- "tokio-rustls",
+ "tokio-rustls 0.26.6",
  "tower-service",
 ]
 
@@ -3461,7 +3584,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b90d566bffbce6a75bd8b09a05aa8c2cb1fabb6cb348f8840c9e4c90a0d83b0"
 dependencies = [
- "hyper",
+ "hyper 1.12.0",
  "hyper-util",
  "pin-project-lite",
  "tokio",
@@ -3478,15 +3601,15 @@ dependencies = [
  "bytes",
  "futures-channel",
  "futures-util",
- "http",
- "http-body",
+ "http 1.5.0",
+ "http-body 1.1.0",
  "httparse",
- "hyper",
+ "hyper 1.12.0",
  "ipnet",
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2",
+ "socket2 0.6.5",
  "tokio",
  "tower-service",
  "tracing",
@@ -3687,7 +3810,7 @@ version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4d40460c0ce33d6ce4b0630ad68ff63d6661961c48b6dba35e5a4d81cfb48222"
 dependencies = [
- "socket2",
+ "socket2 0.6.5",
  "widestring",
  "windows-registry",
  "windows-result",
@@ -4024,6 +4147,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "landlock"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "affe8b77dce5b172f8e290bd801b12832a77cd1942d1ea98259916e89d5829d6"
+dependencies = [
+ "enumflags2",
+ "libc",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4051,10 +4185,10 @@ dependencies = [
  "nom 8.0.0",
  "percent-encoding",
  "quoted_printable",
- "rustls",
- "socket2",
+ "rustls 0.23.46",
+ "socket2 0.6.5",
  "tokio",
- "tokio-rustls",
+ "tokio-rustls 0.26.6",
  "url",
  "webpki-roots",
 ]
@@ -4118,8 +4252,8 @@ dependencies = [
  "bytes",
  "cookie",
  "futures-util",
- "http",
- "http-body",
+ "http 1.5.0",
+ "http-body 1.1.0",
  "http-body-util",
  "ipnet",
  "jiff",
@@ -4156,7 +4290,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac 0.12.1",
- "http",
+ "http 1.5.0",
  "im",
  "ipnet",
  "jiff",
@@ -4193,7 +4327,7 @@ dependencies = [
  "clap_complete",
  "futures-util",
  "hex",
- "http",
+ "http 1.5.0",
  "jiff",
  "keyring",
  "litellm-client",
@@ -4218,7 +4352,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
- "http",
+ "http 1.5.0",
  "litellm-protocol",
  "litellm-util",
  "rand 0.8.8",
@@ -4272,7 +4406,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
- "http",
+ "http 1.5.0",
  "ipnet",
  "litellm-domain",
  "litellm-infra-http",
@@ -4291,7 +4425,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
- "http",
+ "http 1.5.0",
  "jiff",
  "lettre",
  "litellm-domain",
@@ -4321,7 +4455,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "hex",
- "http",
+ "http 1.5.0",
  "litellm-domain",
  "litellm-infra-cloud-auth",
  "litellm-ports",
@@ -4339,7 +4473,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "hex",
- "http",
+ "http 1.5.0",
  "litellm-domain",
  "litellm-infra-redis",
  "litellm-ports",
@@ -4356,7 +4490,7 @@ name = "litellm-infra-catalog"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "http",
+ "http 1.5.0",
  "ipnet",
  "litellm-domain",
  "litellm-infra-http",
@@ -4379,7 +4513,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "gcp_auth",
- "http",
+ "http 1.5.0",
  "jiff",
  "litellm-infra-http",
  "litellm-ports",
@@ -4404,8 +4538,10 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "landlock",
  "litellm-domain",
  "litellm-ports",
+ "nix 0.32.0",
  "pdf-extract",
  "serde",
  "serde_json",
@@ -4420,7 +4556,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
- "http",
+ "http 1.5.0",
  "jiff",
  "litellm-domain",
  "litellm-infra-cloud-auth",
@@ -4437,7 +4573,7 @@ name = "litellm-infra-guardrails-core"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "http",
+ "http 1.5.0",
  "litellm-domain",
  "litellm-ports",
  "litellm-util",
@@ -4475,7 +4611,7 @@ name = "litellm-infra-guardrails-saas"
 version = "0.1.0"
 dependencies = [
  "futures-util",
- "http",
+ "http 1.5.0",
  "litellm-domain",
  "litellm-infra-guardrails-core",
  "litellm-ports",
@@ -4495,8 +4631,8 @@ dependencies = [
  "futures-util",
  "hex",
  "hickory-resolver",
- "http",
- "http-body",
+ "http 1.5.0",
+ "http-body 1.1.0",
  "ipnet",
  "litellm-domain",
  "litellm-ports",
@@ -4504,14 +4640,14 @@ dependencies = [
  "moka",
  "multer",
  "reqwest 0.12.28",
- "rustls",
+ "rustls 0.23.46",
  "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
- "tokio-rustls",
+ "tokio-rustls 0.26.6",
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
@@ -4530,7 +4666,7 @@ dependencies = [
  "der 0.7.10",
  "flate2",
  "hex",
- "http",
+ "http 1.5.0",
  "jiff",
  "litellm-domain",
  "litellm-infra-http",
@@ -4558,7 +4694,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
- "http",
+ "http 1.5.0",
  "ipnet",
  "jiff",
  "litellm-domain",
@@ -4580,7 +4716,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
- "http",
+ "http 1.5.0",
  "jiff",
  "litellm-domain",
  "litellm-infra-cloud-auth",
@@ -4608,7 +4744,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac 0.12.1",
- "http",
+ "http 1.5.0",
  "jiff",
  "litellm-domain",
  "litellm-infra-cloud-auth",
@@ -4634,7 +4770,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "hex",
- "http",
+ "http 1.5.0",
  "jiff",
  "litellm-domain",
  "litellm-infra-integrations-core",
@@ -4678,8 +4814,8 @@ dependencies = [
  "bytes",
  "futures-util",
  "hex",
- "http",
- "http-body",
+ "http 1.5.0",
+ "http-body 1.1.0",
  "http-body-util",
  "jiff",
  "litellm-domain",
@@ -4735,7 +4871,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
- "http",
+ "http 1.5.0",
  "litellm-domain",
  "litellm-ports",
  "litellm-util",
@@ -4749,7 +4885,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
- "http",
+ "http 1.5.0",
  "litellm-domain",
  "litellm-infra-http",
  "litellm-infra-providers-core",
@@ -4767,7 +4903,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
- "http",
+ "http 1.5.0",
  "jiff",
  "litellm-domain",
  "litellm-infra-http",
@@ -4786,10 +4922,11 @@ dependencies = [
 name = "litellm-infra-providers-aws"
 version = "0.1.0"
 dependencies = [
+ "aws-sdk-bedrockruntime",
  "base64 0.22.1",
  "bytes",
  "futures-util",
- "http",
+ "http 1.5.0",
  "jiff",
  "litellm-domain",
  "litellm-infra-cloud-auth",
@@ -4801,6 +4938,7 @@ dependencies = [
  "phf",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "ulid",
  "url",
@@ -4813,7 +4951,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-util",
- "http",
+ "http 1.5.0",
  "litellm-domain",
  "litellm-infra-cloud-auth",
  "litellm-infra-providers-core",
@@ -4832,7 +4970,7 @@ dependencies = [
 name = "litellm-infra-providers-compat"
 version = "0.1.0"
 dependencies = [
- "http",
+ "http 1.5.0",
  "litellm-domain",
  "litellm-infra-http",
  "litellm-infra-providers-core",
@@ -4856,7 +4994,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "globset",
- "http",
+ "http 1.5.0",
  "jiff",
  "litellm-domain",
  "litellm-infra-http",
@@ -4883,7 +5021,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-util",
- "http",
+ "http 1.5.0",
  "jiff",
  "litellm-domain",
  "litellm-infra-cloud-auth",
@@ -4905,9 +5043,10 @@ dependencies = [
 name = "litellm-infra-providers-media"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "futures-util",
- "http",
+ "http 1.5.0",
  "hyper-util",
  "litellm-domain",
  "litellm-infra-http",
@@ -4928,6 +5067,7 @@ dependencies = [
  "tonic-prost-build",
  "tower-service",
  "tracing",
+ "ulid",
  "url",
 ]
 
@@ -4938,7 +5078,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-util",
- "http",
+ "http 1.5.0",
  "jiff",
  "litellm-domain",
  "litellm-infra-http",
@@ -4960,7 +5100,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
- "http",
+ "http 1.5.0",
  "litellm-domain",
  "litellm-infra-cloud-auth",
  "litellm-infra-http",
@@ -4974,6 +5114,29 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "litellm-infra-providers-vector"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "http 1.5.0",
+ "litellm-domain",
+ "litellm-infra-http",
+ "litellm-infra-providers-core",
+ "litellm-ports",
+ "litellm-protocol",
+ "litellm-util",
+ "redis",
+ "rustls 0.23.46",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls 0.26.6",
  "tracing",
  "url",
 ]
@@ -5028,7 +5191,7 @@ dependencies = [
  "crc32c",
  "futures-util",
  "hkdf 0.12.4",
- "http",
+ "http 1.5.0",
  "jiff",
  "litellm-domain",
  "litellm-infra-cloud-auth",
@@ -5054,8 +5217,8 @@ dependencies = [
  "bytes",
  "futures-util",
  "hex",
- "http",
- "hyper",
+ "http 1.5.0",
+ "hyper 1.12.0",
  "hyper-util",
  "jiff",
  "litellm-domain",
@@ -5068,11 +5231,11 @@ dependencies = [
  "rand 0.8.8",
  "regex",
  "rust_decimal",
- "rustls",
+ "rustls 0.23.46",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "tokio-rustls",
+ "tokio-rustls 0.26.6",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
@@ -5111,7 +5274,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "hex",
- "http",
+ "http 1.5.0",
  "ipnet",
  "jiff",
  "litellm-domain",
@@ -5139,6 +5302,7 @@ dependencies = [
  "litellm-util",
  "serde",
  "serde_json",
+ "url",
 ]
 
 [[package]]
@@ -5152,14 +5316,14 @@ dependencies = [
  "der 0.7.10",
  "futures-util",
  "http-body-util",
- "hyper",
+ "hyper 1.12.0",
  "hyper-util",
  "jiff",
  "litellm-domain",
  "litellm-ports",
  "litellm-util",
  "nix 0.32.0",
- "rustls",
+ "rustls 0.23.46",
  "rustls-native-certs",
  "serde",
  "serde_json",
@@ -5168,7 +5332,7 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
- "tokio-rustls",
+ "tokio-rustls 0.26.6",
  "tokio-util",
  "toml",
  "tower",
@@ -5189,9 +5353,9 @@ dependencies = [
  "clap",
  "futures-util",
  "hex",
- "http",
+ "http 1.5.0",
  "humantime",
- "hyper",
+ "hyper 1.12.0",
  "hyper-util",
  "ipnet",
  "jiff",
@@ -5229,6 +5393,7 @@ dependencies = [
  "litellm-infra-providers-media",
  "litellm-infra-providers-native",
  "litellm-infra-providers-openai",
+ "litellm-infra-providers-vector",
  "litellm-infra-redis",
  "litellm-infra-sandbox-client",
  "litellm-infra-secrets",
@@ -5275,10 +5440,10 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac 0.12.1",
- "http",
+ "http 1.5.0",
  "http-body-util",
  "humantime",
- "hyper",
+ "hyper 1.12.0",
  "hyper-util",
  "ipnet",
  "jiff",
@@ -5319,6 +5484,7 @@ dependencies = [
  "litellm-infra-providers-media",
  "litellm-infra-providers-native",
  "litellm-infra-providers-openai",
+ "litellm-infra-providers-vector",
  "litellm-infra-redis",
  "litellm-infra-sandbox-client",
  "litellm-infra-secrets",
@@ -5345,7 +5511,7 @@ dependencies = [
  "rsa 0.9.10",
  "rstest",
  "rust_decimal",
- "rustls",
+ "rustls 0.23.46",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5354,7 +5520,7 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
- "tokio-rustls",
+ "tokio-rustls 0.26.6",
  "tokio-tungstenite",
  "tokio-util",
  "toml",
@@ -5673,7 +5839,7 @@ dependencies = [
  "bytes",
  "encoding_rs",
  "futures-util",
- "http",
+ "http 1.5.0",
  "httparse",
  "memchr",
  "mime",
@@ -6778,8 +6944,8 @@ dependencies = [
  "quinn-proto",
  "quinn-udp",
  "rustc-hash",
- "rustls",
- "socket2",
+ "rustls 0.23.46",
+ "socket2 0.6.5",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6800,7 +6966,7 @@ dependencies = [
  "rand_pcg",
  "ring",
  "rustc-hash",
- "rustls",
+ "rustls 0.23.46",
  "rustls-pki-types",
  "slab",
  "thiserror 2.0.21",
@@ -6818,7 +6984,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2",
+ "socket2 0.6.5",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -7047,7 +7213,7 @@ dependencies = [
  "rand 0.10.3",
  "ryu",
  "sha1_smol",
- "socket2",
+ "socket2 0.6.5",
  "tokio",
  "tokio-util",
  "url",
@@ -7168,19 +7334,19 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-core",
- "h2",
- "http",
- "http-body",
+ "h2 0.4.20",
+ "http 1.5.0",
+ "http-body 1.1.0",
  "http-body-util",
- "hyper",
- "hyper-rustls",
+ "hyper 1.12.0",
+ "hyper-rustls 0.27.10",
  "hyper-util",
  "js-sys",
  "log",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
- "rustls",
+ "rustls 0.23.46",
  "rustls-native-certs",
  "rustls-pki-types",
  "serde",
@@ -7188,7 +7354,7 @@ dependencies = [
  "serde_urlencoded",
  "sync_wrapper",
  "tokio",
- "tokio-rustls",
+ "tokio-rustls 0.26.6",
  "tower",
  "tower-http",
  "tower-service",
@@ -7208,23 +7374,23 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
- "http",
- "http-body",
+ "http 1.5.0",
+ "http-body 1.1.0",
  "http-body-util",
- "hyper",
- "hyper-rustls",
+ "hyper 1.12.0",
+ "hyper-rustls 0.27.10",
  "hyper-util",
  "js-sys",
  "log",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
- "rustls",
+ "rustls 0.23.46",
  "rustls-pki-types",
  "rustls-platform-verifier",
  "sync_wrapper",
  "tokio",
- "tokio-rustls",
+ "tokio-rustls 0.26.6",
  "tokio-util",
  "tower",
  "tower-http",
@@ -7296,8 +7462,8 @@ dependencies = [
  "bytes",
  "chrono",
  "futures",
- "http",
- "http-body",
+ "http 1.5.0",
+ "http-body 1.1.0",
  "http-body-util",
  "indexmap",
  "libc",
@@ -7507,6 +7673,18 @@ dependencies = [
 
 [[package]]
 name = "rustls"
+version = "0.21.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f56a14d1f48b391359b22f731fd4bd7e43c97f3c50eee276f3aa09c94784d3e"
+dependencies = [
+ "log",
+ "ring",
+ "rustls-webpki 0.101.7",
+ "sct",
+]
+
+[[package]]
+name = "rustls"
 version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
@@ -7516,7 +7694,7 @@ dependencies = [
  "once_cell",
  "ring",
  "rustls-pki-types",
- "rustls-webpki",
+ "rustls-webpki 0.103.16",
  "subtle",
  "zeroize",
 ]
@@ -7554,10 +7732,10 @@ dependencies = [
  "jni",
  "log",
  "once_cell",
- "rustls",
+ "rustls 0.23.46",
  "rustls-native-certs",
  "rustls-platform-verifier-android",
- "rustls-webpki",
+ "rustls-webpki 0.103.16",
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
@@ -7569,6 +7747,16 @@ name = "rustls-platform-verifier-android"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
+
+[[package]]
+name = "rustls-webpki"
+version = "0.101.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b6275d1ee7a1cd780b64aca7726599a1dbc893b1e64144529e55c3c2f745765"
+dependencies = [
+ "ring",
+ "untrusted",
+]
 
 [[package]]
 name = "rustls-webpki"
@@ -7718,6 +7906,16 @@ dependencies = [
  "pbkdf2 0.12.2",
  "salsa20",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "sct"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da046153aa2352493d6cb7da4b6e5c0c057d8a1d0a9aa8560baffdd945acd414"
+dependencies = [
+ "ring",
+ "untrusted",
 ]
 
 [[package]]
@@ -8236,6 +8434,16 @@ dependencies = [
 
 [[package]]
 name = "socket2"
+version = "0.5.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "socket2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
@@ -8331,7 +8539,7 @@ dependencies = [
  "once_cell",
  "percent-encoding",
  "rust_decimal",
- "rustls",
+ "rustls 0.23.46",
  "rustls-native-certs",
  "serde",
  "serde_json",
@@ -8499,7 +8707,7 @@ checksum = "c25ac7aff0abd1dbc474536e40416e1102c7dd9bfba0b9861c6d357f835dcfb4"
 dependencies = [
  "bytes",
  "futures-util",
- "http-body",
+ "http-body 1.1.0",
  "http-body-util",
  "pin-project-lite",
 ]
@@ -9016,7 +9224,7 @@ dependencies = [
  "mio",
  "pin-project-lite",
  "signal-hook-registry",
- "socket2",
+ "socket2 0.6.5",
  "tokio-macros",
  "windows-sys 0.61.2",
 ]
@@ -9034,11 +9242,21 @@ dependencies = [
 
 [[package]]
 name = "tokio-rustls"
+version = "0.24.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c28327cf380ac148141087fbfb9de9d7bd4e84ab5d2c28fbc911d753de8a7081"
+dependencies = [
+ "rustls 0.21.12",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-rustls"
 version = "0.26.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
- "rustls",
+ "rustls 0.23.46",
  "tokio",
 ]
 
@@ -9160,20 +9378,20 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
- "h2",
- "http",
- "http-body",
+ "h2 0.4.20",
+ "http 1.5.0",
+ "http-body 1.1.0",
  "http-body-util",
- "hyper",
+ "hyper 1.12.0",
  "hyper-timeout",
  "hyper-util",
  "percent-encoding",
  "pin-project",
  "rustls-native-certs",
- "socket2",
+ "socket2 0.6.5",
  "sync_wrapper",
  "tokio",
- "tokio-rustls",
+ "tokio-rustls 0.26.6",
  "tokio-stream",
  "tokio-util",
  "tower",
@@ -9251,8 +9469,8 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
- "http",
- "http-body",
+ "http 1.5.0",
+ "http-body 1.1.0",
  "http-body-util",
  "pin-project-lite",
  "tokio",
@@ -9382,7 +9600,7 @@ checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
 dependencies = [
  "bytes",
  "data-encoding",
- "http",
+ "http 1.5.0",
  "httparse",
  "log",
  "rand 0.9.5",
@@ -10385,7 +10603,7 @@ dependencies = [
  "hex",
  "http-body-util",
  "humantime",
- "hyper",
+ "hyper 1.12.0",
  "hyper-util",
  "ipnet",
  "jiff",

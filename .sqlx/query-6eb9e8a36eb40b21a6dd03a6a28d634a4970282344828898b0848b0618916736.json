@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,\n                stdio_spec_id, openapi_spec_id, auth, credential_id, variables,\n                allow_caller_credential_override, static_headers, forward_headers,\n                visibility, network_exposure, approval_status, allowed_tools,\n                disallowed_tools, allowed_params, tool_display_names, tool_descriptions,\n                disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, allow_sampling,\n                allow_elicitation, sampling_default_model_group_id, retry_read_only, version\n           FROM mcp_servers\n          WHERE deleted_at IS NULL AND id = $1",
+  "query": "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,\n                stdio_spec_id, openapi_spec_id, auth, credential_id, variables,\n                variables_credential_id,\n                (SELECT c.client_id FROM mcp_oauth_clients c WHERE c.id = oauth_client_id)\n                    AS linked_client_id,\n                (SELECT c.token_endpoint_auth_method FROM mcp_oauth_clients c\n                  WHERE c.id = oauth_client_id) AS linked_client_method,\n                (SELECT c.credential_id FROM mcp_oauth_clients c WHERE c.id = oauth_client_id)\n                    AS linked_client_credential_id,\n                allow_caller_credential_override, static_headers, forward_headers,\n                visibility, network_exposure, approval_status, allowed_tools,\n                disallowed_tools, allowed_params, tool_display_names, tool_descriptions,\n                disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, allow_sampling,\n                allow_elicitation, sampling_default_model_group_id, retry_read_only, version\n           FROM mcp_servers\n          WHERE deleted_at IS NULL AND id = $1",
   "describe": {
     "columns": [
       {
@@ -70,101 +70,121 @@
       },
       {
         "ordinal": 13,
+        "name": "variables_credential_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 14,
+        "name": "linked_client_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 15,
+        "name": "linked_client_method",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 16,
+        "name": "linked_client_credential_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 17,
         "name": "allow_caller_credential_override",
         "type_info": "Bool"
       },
       {
-        "ordinal": 14,
+        "ordinal": 18,
         "name": "static_headers",
         "type_info": "Jsonb"
       },
       {
-        "ordinal": 15,
+        "ordinal": 19,
         "name": "forward_headers",
         "type_info": "TextArray"
       },
       {
-        "ordinal": 16,
+        "ordinal": 20,
         "name": "visibility",
         "type_info": "Text"
       },
       {
-        "ordinal": 17,
+        "ordinal": 21,
         "name": "network_exposure",
         "type_info": "Text"
       },
       {
-        "ordinal": 18,
+        "ordinal": 22,
         "name": "approval_status",
         "type_info": "Text"
       },
       {
-        "ordinal": 19,
+        "ordinal": 23,
         "name": "allowed_tools",
         "type_info": "TextArray"
       },
       {
-        "ordinal": 20,
+        "ordinal": 24,
         "name": "disallowed_tools",
         "type_info": "TextArray"
       },
       {
-        "ordinal": 21,
+        "ordinal": 25,
         "name": "allowed_params",
         "type_info": "Jsonb"
       },
       {
-        "ordinal": 22,
+        "ordinal": 26,
         "name": "tool_display_names",
         "type_info": "Jsonb"
       },
       {
-        "ordinal": 23,
+        "ordinal": 27,
         "name": "tool_descriptions",
         "type_info": "Jsonb"
       },
       {
-        "ordinal": 24,
+        "ordinal": 28,
         "name": "disabled_capabilities",
         "type_info": "TextArray"
       },
       {
-        "ordinal": 25,
+        "ordinal": 29,
         "name": "timeout_ms",
         "type_info": "Int4"
       },
       {
-        "ordinal": 26,
+        "ordinal": 30,
         "name": "rpm",
         "type_info": "Int4"
       },
       {
-        "ordinal": 27,
+        "ordinal": 31,
         "name": "max_concurrent_requests",
         "type_info": "Int4"
       },
       {
-        "ordinal": 28,
+        "ordinal": 32,
         "name": "allow_sampling",
         "type_info": "Bool"
       },
       {
-        "ordinal": 29,
+        "ordinal": 33,
         "name": "allow_elicitation",
         "type_info": "Bool"
       },
       {
-        "ordinal": 30,
+        "ordinal": 34,
         "name": "sampling_default_model_group_id",
         "type_info": "Uuid"
       },
       {
-        "ordinal": 31,
+        "ordinal": 35,
         "name": "retry_read_only",
         "type_info": "Bool"
       },
       {
-        "ordinal": 32,
+        "ordinal": 36,
         "name": "version",
         "type_info": "Int8"
       }
@@ -188,6 +208,10 @@
       false,
       true,
       false,
+      true,
+      null,
+      null,
+      null,
       false,
       false,
       false,
@@ -210,5 +234,5 @@
       false
     ]
   },
-  "hash": "abf75959027bb364e8f498a38980894410b4576fe7ad855cfb813c0a5ee316b2"
+  "hash": "6eb9e8a36eb40b21a6dd03a6a28d634a4970282344828898b0848b0618916736"
 }

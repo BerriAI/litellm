@@ -1,0 +1,65 @@
+# ChatGPT subscription models (plan P5 Task 33, design §7.3.5; [用户裁定 2026-12-04：ruling 28]
+# built over the recommendation, with each user's own connection). Evidence: reference
+# litellm/llms/chatgpt/{responses/transformation.py,common_utils.py} (pre-rewrite gateway, git
+# a713ed6bab); the Codex backend is undocumented, so every vendor behaviour is a live case.
+# Every call carries the calling user's own ChatGPT access token (refreshed at call time from the
+# refresh token of the user's `/me/provider-connections` device flow); there is no platform key,
+# no client key and no base url override. The backend answers only as a stream.
+schema_version = 1
+id = "chatgpt"
+display_name = "ChatGPT"
+family = "compat_quirks"
+quirks = "chatgpt"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://chatgpt.com/backend-api/codex"
+base_url_override = "never"
+
+[endpoint.paths]
+responses = "/responses"
+
+# The reference's client identification (common_utils.py `DEFAULT_ORIGINATOR`, `DEFAULT_USER_AGENT`).
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+personal_connection = true
+static_headers = { "originator" = "codex_cli_rs", "user-agent" = "codex_cli_rs/0.0.0 (Unknown 0; unknown) unknown" }
+
+[protocols.responses]
+stream = true
+
+# The reference's allowed keys (responses/transformation.py `_ALLOWED_KEYS`), without
+# `service_tier`, whose reference mapping is not verified.
+[params.responses]
+supported = [
+  "instructions", "previous_response_id", "tools", "tool_choice", "stream", "store", "reasoning",
+  "include", "truncation",
+]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The backend takes no output cap: a hard budget refuses the request.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+reasoning = true

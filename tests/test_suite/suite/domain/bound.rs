@@ -322,6 +322,7 @@ fn declared_inputs_bound_the_remaining_units() {
     for fixed in [
         BoundUnit::CodeInterpreterSessions,
         BoundUnit::SandboxSessions,
+        BoundUnit::Tasks,
         BoundUnit::Requests,
     ] {
         assert_eq!(bound(fixed, &BoundInputs::default()), Ok(q(1)));
@@ -375,6 +376,7 @@ fn every_undeclared_unit_names_itself() {
             "code_interpreter_sessions",
         ),
         (BoundUnit::SandboxSessions, "sandbox_sessions"),
+        (BoundUnit::Tasks, "tasks"),
         (BoundUnit::Requests, "requests"),
     ] {
         assert_eq!(unit.name(), name);
@@ -825,6 +827,7 @@ fn meter_labels_are_static_per_unit_variant() {
         (Meter::Input(InputUnit::Request), "input_requests"),
         (Meter::Input(InputUnit::Second), "input_seconds"),
         (Meter::Input(InputUnit::TextMessage), "input_text_messages"),
+        (Meter::Input(InputUnit::Task), "input_tasks"),
         (Meter::Input(InputUnit::AudioSecond), "input_audio_seconds"),
         (
             Meter::Input(InputUnit::VideoSecond { over_seconds: None }),

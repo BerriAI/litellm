@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, owner_org, owner_user_id, name, allowed_provider, allowed_origins, ciphertext, wrapped_dek, kek_id, version FROM credentials WHERE credential_kind = 'oauth_device' AND NOT reauth_required ORDER BY id",
+  "query": "SELECT id, owner_org, owner_user_id, name, allowed_provider, allowed_origins, ciphertext, wrapped_dek, kek_id, version FROM credentials WHERE credential_kind = 'oauth_device' AND NOT reauth_required AND NOT per_user_oauth ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -70,5 +70,5 @@
       false
     ]
   },
-  "hash": "342c8288c1d069feb6fd761844f19e1048f4b30766afea025d09e133943f78bd"
+  "hash": "818cda2943d5423c81a4a59a2fe8ae9e6cfadb3263cebeee429d743308feefc7"
 }

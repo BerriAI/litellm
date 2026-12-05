@@ -27,6 +27,7 @@ use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
 use litellm_infra_http::{NameResolver, UrlPolicy};
 use litellm_infra_providers_core::deadline::{attempt_deadline, complete_by};
 use litellm_infra_providers_core::error::classify;
+use litellm_infra_providers_core::form::bcp47_language;
 use litellm_ports::clock::Clock;
 use litellm_ports::media::{MediaBody, bound_inputs};
 use litellm_ports::provider::{
@@ -82,20 +83,6 @@ const SUPPORTED: [&str; 12] = [
     "verbatim_transcripts",
     "profanity_filter",
     "endpointing_config",
-];
-const BARE_LANGUAGES: [(&str, &str); 12] = [
-    ("en", "en-US"),
-    ("es", "es-ES"),
-    ("de", "de-DE"),
-    ("fr", "fr-FR"),
-    ("it", "it-IT"),
-    ("pt", "pt-BR"),
-    ("ja", "ja-JP"),
-    ("ko", "ko-KR"),
-    ("zh", "zh-CN"),
-    ("ru", "ru-RU"),
-    ("hi", "hi-IN"),
-    ("ar", "ar-SA"),
 ];
 
 /// What every adapter of one gateway shares.
@@ -230,14 +217,7 @@ fn normalized_language(language: &str) -> String {
     if language.is_empty() {
         return DEFAULT_LANGUAGE.to_owned();
     }
-    if language.contains('-') {
-        return language.to_owned();
-    }
-    let lowered = language.to_ascii_lowercase();
-    BARE_LANGUAGES
-        .iter()
-        .find(|(bare, _)| *bare == lowered)
-        .map_or_else(|| language.to_owned(), |(_, full)| (*full).to_owned())
+    bcp47_language(language)
 }
 
 fn flag(value: &Value) -> Result<bool, UpstreamError> {

@@ -11137,6 +11137,137 @@
         }
       }
     },
+    "/admin/v1/mcp-servers/{id}/signing-keys": {
+      "get": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: list signing keys",
+        "operationId": "get_admin_v1_mcp_servers_id_signing_keys",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpSigningKeyList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: add signing key",
+        "operationId": "post_admin_v1_mcp_servers_id_signing_keys",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpSigningKeyBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpSigningKeyList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/mcp-servers/{id}/signing-keys/promote": {
+      "post": {
+        "tags": [
+          "mcp-servers"
+        ],
+        "summary": "mcp-servers: promote signing key",
+        "operationId": "post_admin_v1_mcp_servers_id_signing_keys_promote",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpSigningKeyList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/mcp-servers/{id}/tools": {
       "get": {
         "tags": [
@@ -33302,6 +33433,25 @@
         },
         "additionalProperties": false
       },
+      "McpLinkedClientBody": {
+        "type": "object",
+        "description": "The linked client a server body names.",
+        "required": [
+          "client_id"
+        ],
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "credential_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
       "McpListingBody": {
         "type": "object",
         "description": "Whether the server shows in the public catalog.",
@@ -33714,6 +33864,13 @@
           "auth": {
             "type": "object"
           },
+          "credential_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The credential the auth uses, by reference only: a credential of the server's owner whose\nkind the auth variant takes, which the caller may use. A create or submission sets it, an\nupdate keeps it when absent and removes it with `null`; an import or a draft refuses it."
+          },
           "forward_headers": {
             "type": "array",
             "items": {
@@ -33727,6 +33884,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "oauth_client": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpLinkedClientBody",
+                "description": "The client of a `client_credentials` server that authenticates with `private_key_jwt` or\n`none`: the server takes its client id from it, and a `private_key_jwt` client names the\n`oauth_private_key` credential holding its key. An update that leaves it out keeps the\nclient there is; one that carries it replaces that client."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "openapi_spec_id": {
@@ -33788,6 +33956,13 @@
               "null"
             ]
           },
+          "variables_credential_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `integration_secret` credential whose key/value map holds the values of the global\nvariables, by reference only and under the same rules as `credential_id`. A read shows the\nnames of the global variables, never their values."
+          },
           "visibility": {
             "type": [
               "string",
@@ -33826,6 +34001,7 @@
           "forward_headers",
           "visibility",
           "network_exposure",
+          "global_variable_names",
           "approval_status",
           "version",
           "allow_sampling",
@@ -33852,14 +34028,35 @@
           "auth": {
             "type": "object"
           },
+          "credential_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The id of the credential the auth uses; never its contents."
+          },
           "forward_headers": {
             "type": "array",
             "items": {
               "type": "string"
             }
           },
+          "global_variable_names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names of the global variables; their values are never shown."
+          },
           "id": {
             "type": "string"
+          },
+          "linked_client_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The id of the upstream OAuth client linked to the server; never its secret or key."
           },
           "max_concurrent_requests": {
             "type": [
@@ -33944,6 +34141,13 @@
               "string",
               "null"
             ]
+          },
+          "variables_credential_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The id of the credential that holds the global variables' values; never its contents."
           },
           "version": {
             "type": "integer",
@@ -34095,6 +34299,68 @@
             "items": {
               "$ref": "#/components/schemas/McpSessionView"
             }
+          }
+        }
+      },
+      "McpSigningKeyBody": {
+        "type": "object",
+        "description": "The next signing key to add: an `oauth_private_key` credential of the server's owner holding\nan RSA key of at least 2048 bits and a `key_id` the server does not use.",
+        "required": [
+          "credential_id"
+        ],
+        "properties": {
+          "credential_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpSigningKeyList": {
+        "type": "object",
+        "description": "The signing keys of a server: the current key first, then the next key, then the retired keys\nnewest first.",
+        "required": [
+          "keys"
+        ],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpSigningKeyView"
+            }
+          }
+        }
+      },
+      "McpSigningKeyView": {
+        "type": "object",
+        "description": "A signing key of a server: its role, credential and `kid`, never key material.\n`publish_until` is when a retired key leaves the JWK Set.",
+        "required": [
+          "state",
+          "credential_id"
+        ],
+        "properties": {
+          "credential_id": {
+            "type": "string"
+          },
+          "kid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "publish_until": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retired_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": "string"
           }
         }
       },

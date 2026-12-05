@@ -591,6 +591,8 @@ impl Rig {
                 id,
                 def: server_def,
                 credential_id: None,
+                variables_credential_id: None,
+                oauth_client: None,
                 variables: Vec::new(),
                 allow_caller_credential_override: false,
                 filter: spec.filter.clone(),
@@ -656,6 +658,7 @@ impl Rig {
             consumed: HashSet::new(),
             headers: HeaderMap::new(),
             client_ip: None,
+            agent: None,
         };
         Rig {
             svc,
@@ -687,6 +690,7 @@ impl Rig {
             consumed: HashSet::new(),
             headers: HeaderMap::new(),
             client_ip: None,
+            agent: None,
         }
     }
 
@@ -1719,6 +1723,8 @@ async fn semantic_filter_tool_source_only_names_tools_the_caller_reaches() {
             id,
             def: server_def,
             credential_id: None,
+            variables_credential_id: None,
+            oauth_client: None,
             variables: Vec::new(),
             allow_caller_credential_override: false,
             filter: ServerFilter::default(),

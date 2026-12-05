@@ -286,7 +286,8 @@ impl OauthCredentialRepo for PgOauthCredentialRepo {
         let rows = sqlx::query!(
             "SELECT id, owner_org, owner_user_id, name, allowed_provider, allowed_origins, \
              ciphertext, wrapped_dek, kek_id, version FROM credentials \
-             WHERE credential_kind = 'oauth_device' AND NOT reauth_required ORDER BY id"
+             WHERE credential_kind = 'oauth_device' AND NOT reauth_required \
+             AND NOT per_user_oauth ORDER BY id"
         )
         .fetch_all(&self.pool)
         .await

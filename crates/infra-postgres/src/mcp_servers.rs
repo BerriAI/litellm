@@ -1,13 +1,19 @@
 //! Management of server rows (design §8.10.15, plan P7 Task 30). Each write bumps the revision of
 //! the owner scope and writes its audit entry in the transaction of the write.
 
+use std::time::Duration;
+
+use jiff::Timestamp;
 use litellm_domain::ids::{CredentialId, McpServerId, OrgId, UserId};
 use litellm_domain::mcp::pin::ToolDef;
 use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef, ProtocolPin};
 use litellm_ports::config::{ConfigScope, McpServerRow, ServerSettings};
 use litellm_ports::credentials::CredentialRepoError;
 use litellm_ports::idempotency::IdempotencyKey;
-use litellm_ports::mcp::{McpServerRepo, ServerRepoError};
+use litellm_ports::mcp::{
+    LinkedClientChange, McpServerRepo, ReferencedCredential, ServerCredentialRefs, ServerRepoError,
+    SigningKeyRepo, SigningKeyRow, SigningKeyState,
+};
 use litellm_ports::mcp_server_ops::{
     HealthErrorClass, HealthStatus, ImportEntry, ImportFailure, PromotedCredential,
     PromotedOAuthClient, ServerHealth, ServerOpsRepo,
@@ -16,11 +22,12 @@ use litellm_ports::tenancy::AuditEntry;
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 use url::Url;
+use uuid::Uuid;
 
 use crate::credentials::{
     audit_credential, insert_row as insert_credential_row, require_active_kek,
 };
-use crate::ids::to_uuid;
+use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros};
 use crate::mcp::{McpRepoError, fetch_scope_servers, fetch_server, insert_row, scope_of};
 use crate::pools::PgPools;
 use crate::revision;
@@ -133,6 +140,31 @@ impl McpServerRepo for PgMcpServerRepo {
         fetch_server(&mut conn, id).await.map_err(db)
     }
 
+    async fn credential(
+        &self,
+        id: CredentialId,
+    ) -> Result<Option<ReferencedCredential>, ServerRepoError> {
+        let row = sqlx::query!(
+            "SELECT credential_kind, owner_org, owner_user_id FROM credentials WHERE id = $1",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        row.map(|row| {
+            Ok(ReferencedCredential {
+                kind: row.credential_kind.parse().map_err(db)?,
+                owner_org: row
+                    .owner_org
+                    .map(|org| OrgId::new(crate::ids::from_uuid(org))),
+                owner_user: row
+                    .owner_user_id
+                    .map(|user| UserId::new(crate::ids::from_uuid(user))),
+            })
+        })
+        .transpose()
+    }
+
     async fn team_org(
         &self,
         team: litellm_domain::ids::TeamId,
@@ -157,6 +189,7 @@ impl McpServerRepo for PgMcpServerRepo {
         entry: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        credentials: &ServerCredentialRefs,
         created_by: UserId,
         client: Option<&PromotedOAuthClient>,
         idempotency: Option<&IdempotencyKey>,
@@ -168,6 +201,18 @@ impl McpServerRepo for PgMcpServerRepo {
         }
         let mut tx = self.pool.begin().await.map_err(db)?;
         insert_row(&mut tx, id, def, Some(created_by)).await?;
+        if credentials.credential.is_some() || credentials.variables.is_some() {
+            sqlx::query!(
+                "UPDATE mcp_servers SET credential_id = $2, variables_credential_id = $3
+                  WHERE id = $1",
+                to_uuid(id.ulid()),
+                credentials.credential.map(|id| to_uuid(id.ulid())),
+                credentials.variables.map(|id| to_uuid(id.ulid()))
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
         if def.approval_status == ApprovalStatus::PendingReview {
             sqlx::query!(
                 "UPDATE mcp_servers SET submitted_by_user_id = $2, submitted_at = now() WHERE id = $1",
@@ -181,6 +226,7 @@ impl McpServerRepo for PgMcpServerRepo {
         if let Some(client) = client {
             link_oauth_client(&mut tx, id, client).await?;
         }
+        change_linked_client(&mut tx, id, def, &credentials.client).await?;
         revision::bump(&mut tx, &scope_of(def.owner_org))
             .await
             .map_err(db)?;
@@ -195,7 +241,14 @@ impl McpServerRepo for PgMcpServerRepo {
             action,
             id,
             def.owner_org,
-            json!({"name": def.name, "transport": def.transport.name(), "oauth_client_migrated": client.is_some()}),
+            json!({
+                "name": def.name,
+                "transport": def.transport.name(),
+                "oauth_client_migrated": client.is_some(),
+                "credential_id": credentials.credential.map(|id| id.to_string()),
+                "variables_credential_id": credentials.variables.map(|id| id.to_string()),
+                "linked_client": linked_client_audit(&credentials.client),
+            }),
         )
         .await?;
         if let Some(key) = idempotency {
@@ -230,6 +283,7 @@ impl McpServerRepo for PgMcpServerRepo {
         entry: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        credentials: &ServerCredentialRefs,
         settings: &ServerSettings,
         expected_version: u64,
         updated_by: UserId,
@@ -290,7 +344,8 @@ impl McpServerRepo for PgMcpServerRepo {
                     network_exposure = $11, timeout_ms = $13, rpm = $14,
                     max_concurrent_requests = $15, allow_sampling = $16,
                     allow_elicitation = $17, sampling_default_model_group_id = $18,
-                    retry_read_only = $19, version = version + 1,
+                    retry_read_only = $19, credential_id = $20, variables_credential_id = $21,
+                    version = version + 1,
                     config_version = config_version + 1, updated_by_user_id = $12,
                     updated_at = now()
               WHERE id = $1 AND deleted_at IS NULL AND version = $2",
@@ -312,7 +367,9 @@ impl McpServerRepo for PgMcpServerRepo {
             settings.features.allow_sampling,
             settings.features.allow_elicitation,
             default_group,
-            settings.features.retry_read_only
+            settings.features.retry_read_only,
+            credentials.credential.map(|id| to_uuid(id.ulid())),
+            credentials.variables.map(|id| to_uuid(id.ulid()))
         )
         .execute(&mut *tx)
         .await
@@ -323,6 +380,7 @@ impl McpServerRepo for PgMcpServerRepo {
                 None => ServerRepoError::NotFound,
             });
         }
+        change_linked_client(&mut tx, id, def, &credentials.client).await?;
         revision::bump(&mut tx, &scope_of(def.owner_org))
             .await
             .map_err(db)?;
@@ -332,7 +390,12 @@ impl McpServerRepo for PgMcpServerRepo {
             "mcp_server.update",
             id,
             def.owner_org,
-            json!({"name": def.name}),
+            json!({
+                "name": def.name,
+                "credential_id": credentials.credential.map(|id| id.to_string()),
+                "variables_credential_id": credentials.variables.map(|id| id.to_string()),
+                "linked_client": linked_client_audit(&credentials.client),
+            }),
         )
         .await?;
         let row = fetch_server(&mut tx, id)
@@ -453,6 +516,85 @@ async fn store_client_credential(
 /// Records the OAuth client a draft obtained and makes it the server's client, inside the
 /// caller's transaction. A confidential client's secret is stored as a credential row first and
 /// the client row points at it, so the secret is readable only through the credential store.
+/// Applies a change of a server's linked client in the write's transaction. A replaced or removed
+/// row is deleted; the credential it pointed at is kept, since it belongs to the credential store.
+/// A new row takes its method and its issuer (the token endpoint) from the server's auth.
+async fn change_linked_client(
+    tx: &mut PgConnection,
+    server: McpServerId,
+    def: &McpServerDef,
+    change: &LinkedClientChange,
+) -> Result<(), ServerRepoError> {
+    let write = match change {
+        LinkedClientChange::Keep => return Ok(()),
+        LinkedClientChange::Remove => None,
+        LinkedClientChange::Replace(write) => Some(write),
+    };
+    let old = sqlx::query_scalar!(
+        "SELECT oauth_client_id FROM mcp_servers WHERE id = $1",
+        to_uuid(server.ulid())
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    if let Some(old) = old {
+        sqlx::query!(
+            "UPDATE mcp_servers SET oauth_client_id = NULL WHERE id = $1",
+            to_uuid(server.ulid())
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        sqlx::query!("DELETE FROM mcp_oauth_clients WHERE id = $1", old)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+    }
+    let Some(write) = write else {
+        return Ok(());
+    };
+    let (method, token_url) = def
+        .auth
+        .linked_client()
+        .ok_or_else(|| db("the auth takes no linked client"))?;
+    let row = to_uuid(ulid::Ulid::new());
+    sqlx::query!(
+        "INSERT INTO mcp_oauth_clients
+           (id, server_id, issuer, client_id, credential_id, token_endpoint_auth_method)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+        row,
+        to_uuid(server.ulid()),
+        token_url.as_str(),
+        write.client_id,
+        write.credential.map(|id| to_uuid(id.ulid())),
+        method.name()
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    sqlx::query!(
+        "UPDATE mcp_servers SET oauth_client_id = $2 WHERE id = $1",
+        to_uuid(server.ulid()),
+        row
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+/// How an audit entry records a change of the linked client: the new client id, never a key.
+fn linked_client_audit(change: &LinkedClientChange) -> serde_json::Value {
+    match change {
+        LinkedClientChange::Keep => json!("kept"),
+        LinkedClientChange::Remove => json!("removed"),
+        LinkedClientChange::Replace(write) => json!({
+            "client_id": write.client_id,
+            "credential_id": write.credential.map(|id| id.to_string()),
+        }),
+    }
+}
+
 async fn link_oauth_client(
     tx: &mut PgConnection,
     server: McpServerId,
@@ -725,6 +867,254 @@ impl ServerOpsRepo for PgMcpServerRepo {
             json!({"public_listing": listed}),
         )
         .await?;
+        tx.commit().await.map_err(db)?;
+        Ok(row)
+    }
+}
+
+/// A timestamp column read as microseconds since the epoch.
+fn micros(us: i64) -> Result<Timestamp, ServerRepoError> {
+    ts_from_micros(us).map_err(db)
+}
+
+/// One `mcp_signing_keys` row as the port shows it; a state the DDL does not allow is an error.
+fn signing_key_row(
+    server: Uuid,
+    credential: Uuid,
+    state: &str,
+    created_us: i64,
+    retired_us: Option<i64>,
+    publish_until_us: Option<i64>,
+) -> Result<SigningKeyRow, ServerRepoError> {
+    Ok(SigningKeyRow {
+        server: McpServerId::new(from_uuid(server)),
+        credential: CredentialId::new(from_uuid(credential)),
+        state: SigningKeyState::parse(state)
+            .ok_or_else(|| db(format!("unknown signing key state {state}")))?,
+        created_at: micros(created_us)?,
+        retired_at: retired_us.map(micros).transpose()?,
+        publish_until: publish_until_us.map(micros).transpose()?,
+    })
+}
+
+fn signing_key_violation(error: sqlx::Error) -> ServerRepoError {
+    let constraint = error
+        .as_database_error()
+        .and_then(|d| d.constraint())
+        .unwrap_or_default();
+    match constraint {
+        "mcp_signing_keys_one_next" => ServerRepoError::NextKeyExists,
+        "mcp_signing_keys_credential_once" => ServerRepoError::SigningKeyTaken,
+        _ => db(error),
+    }
+}
+
+impl SigningKeyRepo for PgMcpServerRepo {
+    async fn signing_keys(
+        &self,
+        server: McpServerId,
+    ) -> Result<Vec<SigningKeyRow>, ServerRepoError> {
+        let rows = sqlx::query!(
+            r#"SELECT server_id, credential_id, state,
+                      (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
+                      (extract(epoch from retired_at) * 1000000)::bigint AS "retired_us",
+                      (extract(epoch from publish_until) * 1000000)::bigint AS "publish_until_us"
+                 FROM mcp_signing_keys
+                WHERE server_id = $1
+                ORDER BY state = 'retired', retired_at DESC NULLS FIRST, created_at DESC"#,
+            to_uuid(server.ulid())
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter()
+            .map(|r| {
+                signing_key_row(
+                    r.server_id,
+                    r.credential_id,
+                    &r.state,
+                    r.created_us,
+                    r.retired_us,
+                    r.publish_until_us,
+                )
+            })
+            .collect()
+    }
+
+    async fn published_signing_keys(
+        &self,
+        servers: &[McpServerId],
+    ) -> Result<Vec<SigningKeyRow>, ServerRepoError> {
+        let ids: Vec<Uuid> = servers.iter().map(|id| to_uuid(id.ulid())).collect();
+        let rows = sqlx::query!(
+            r#"SELECT server_id, credential_id, state,
+                      (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
+                      (extract(epoch from retired_at) * 1000000)::bigint AS "retired_us",
+                      (extract(epoch from publish_until) * 1000000)::bigint AS "publish_until_us"
+                 FROM mcp_signing_keys
+                WHERE server_id = ANY($1) AND (state = 'next' OR publish_until > now())
+                ORDER BY state = 'retired', created_at"#,
+            &ids
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter()
+            .map(|r| {
+                signing_key_row(
+                    r.server_id,
+                    r.credential_id,
+                    &r.state,
+                    r.created_us,
+                    r.retired_us,
+                    r.publish_until_us,
+                )
+            })
+            .collect()
+    }
+
+    async fn add_next_signing_key(
+        &self,
+        entry: &AuditEntry,
+        server: McpServerId,
+        credential: CredentialId,
+        added_by: UserId,
+    ) -> Result<SigningKeyRow, ServerRepoError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let owner = sqlx::query_scalar!(
+            "SELECT owner_org FROM mcp_servers WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            to_uuid(server.ulid())
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        .ok_or(ServerRepoError::NotFound)?
+        .map(|org| OrgId::new(from_uuid(org)));
+        let taken = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM mcp_servers WHERE credential_id = $1 AND deleted_at IS NULL)
+                   OR EXISTS (SELECT 1 FROM mcp_signing_keys WHERE credential_id = $1) AS "taken!""#,
+            to_uuid(credential.ulid())
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        if taken {
+            return Err(ServerRepoError::SigningKeyTaken);
+        }
+        let created_us = sqlx::query_scalar!(
+            r#"INSERT INTO mcp_signing_keys (id, server_id, credential_id, state, created_by_user_id)
+               VALUES ($1, $2, $3, 'next', $4)
+               RETURNING (extract(epoch from created_at) * 1000000)::bigint AS "created_us!""#,
+            to_uuid(ulid::Ulid::new()),
+            to_uuid(server.ulid()),
+            to_uuid(credential.ulid()),
+            to_uuid(added_by.ulid())
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(signing_key_violation)?;
+        audit(
+            &mut tx,
+            entry,
+            "mcp_server.signing_key_add",
+            server,
+            owner,
+            json!({"credential_id": credential.to_string()}),
+        )
+        .await?;
+        tx.commit().await.map_err(db)?;
+        Ok(SigningKeyRow {
+            server,
+            credential,
+            state: SigningKeyState::Next,
+            created_at: micros(created_us)?,
+            retired_at: None,
+            publish_until: None,
+        })
+    }
+
+    async fn promote_signing_key(
+        &self,
+        entry: &AuditEntry,
+        server: McpServerId,
+        next: CredentialId,
+        promoted_by: UserId,
+        overlap: Duration,
+    ) -> Result<McpServerRow, ServerRepoError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let locked = sqlx::query!(
+            "SELECT owner_org, credential_id FROM mcp_servers
+              WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            to_uuid(server.ulid())
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        .ok_or(ServerRepoError::NotFound)?;
+        let owner = locked.owner_org.map(|org| OrgId::new(from_uuid(org)));
+        let taken = sqlx::query_scalar!(
+            "DELETE FROM mcp_signing_keys
+              WHERE server_id = $1 AND state = 'next' AND credential_id = $2
+              RETURNING id",
+            to_uuid(server.ulid()),
+            to_uuid(next.ulid())
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        if taken.is_none() {
+            return Err(ServerRepoError::NoNextKey);
+        }
+        let replaced = locked
+            .credential_id
+            .filter(|current| *current != to_uuid(next.ulid()));
+        if let Some(current) = replaced {
+            sqlx::query!(
+                "INSERT INTO mcp_signing_keys
+                    (id, server_id, credential_id, state, created_by_user_id, retired_at, publish_until)
+                 VALUES ($1, $2, $3, 'retired', $4, now(), now() + $5::bigint * interval '1 microsecond')",
+                to_uuid(ulid::Ulid::new()),
+                to_uuid(server.ulid()),
+                current,
+                to_uuid(promoted_by.ulid()),
+                duration_to_micros(overlap).map_err(db)?
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
+        sqlx::query!(
+            "UPDATE mcp_servers
+                SET credential_id = $2, version = version + 1, config_version = config_version + 1,
+                    updated_by_user_id = $3, updated_at = now()
+              WHERE id = $1",
+            to_uuid(server.ulid()),
+            to_uuid(next.ulid()),
+            to_uuid(promoted_by.ulid())
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        revision::bump(&mut tx, &scope_of(owner))
+            .await
+            .map_err(db)?;
+        audit(
+            &mut tx,
+            entry,
+            "mcp_server.signing_key_promote",
+            server,
+            owner,
+            json!({
+                "current_credential_id": next.to_string(),
+                "retired_credential_id": replaced
+                    .map(|id| CredentialId::new(from_uuid(id)).to_string()),
+            }),
+        )
+        .await?;
+        let row = fetch_server(&mut tx, server)
+            .await
+            .map_err(db)?
+            .ok_or(ServerRepoError::NotFound)?;
         tx.commit().await.map_err(db)?;
         Ok(row)
     }

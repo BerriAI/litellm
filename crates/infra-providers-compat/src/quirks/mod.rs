@@ -9,18 +9,21 @@ use serde_json::value::RawValue;
 
 pub use litellm_infra_providers_core::quirks::*;
 
+mod chatgpt;
 mod codestral_fim;
 mod deepinfra;
 mod deepseek;
 mod fireworks_ai;
 mod flat_text;
 mod friendliai;
+mod github_copilot;
 mod groq;
 mod hosted_vllm;
 mod mistral;
 mod moonshot;
 mod ovhcloud;
 mod perplexity;
+mod snowflake;
 mod tencent;
 mod together_ai;
 mod xai;
@@ -49,7 +52,10 @@ pub static BUILTIN_QUIRKS: QuirkRegistry = phf::phf_map! {
     "bigmodel" => &zai::BIGMODEL,
     "tencent" => &tencent::TENCENT,
     "perplexity" => &perplexity::PERPLEXITY,
+    "snowflake" => &snowflake::SNOWFLAKE,
     "text-completion-codestral" => &codestral_fim::CODESTRAL_FIM,
+    "github_copilot" => &github_copilot::GITHUB_COPILOT,
+    "chatgpt" => &chatgpt::CHATGPT,
 };
 
 pub fn builtin_registry() -> &'static QuirkRegistry {

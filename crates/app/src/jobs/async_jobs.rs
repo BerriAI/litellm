@@ -142,9 +142,20 @@ pub struct Finalized {
     pub basis: SettlementBasis,
     pub evidence: Option<Value>,
     pub derived: Vec<DerivedSpec>,
-    /// An amount that replaces the priced usage: what a run that ended without reporting any was
-    /// charged at the stop. Its basis is partial evidence.
-    pub charge: Option<Money>,
+    /// An amount that replaces the priced usage.
+    pub charge: Option<JobCharge>,
+}
+
+/// What replaces the priced usage of a job that cannot be priced from its usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobCharge {
+    /// What a run that ended without reporting any usage was charged at the stop; its basis is
+    /// partial evidence.
+    Amount(Money),
+    /// The bound the operation holds: a batch with an answered row whose usage could not be read
+    /// settles at what it was admitted with, through the ledger's one settlement at the
+    /// reservation (`SettleItem::settle_at_reservation`, user ruling 2026-12-05).
+    Reserved,
 }
 
 /// What a job that stopped for input reports: when the provider expires it, and the usage it

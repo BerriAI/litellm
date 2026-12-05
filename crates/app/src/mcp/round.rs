@@ -733,6 +733,7 @@ where
                 consumed,
                 headers,
                 client_ip: None,
+                agent: None,
             })
         })
     }

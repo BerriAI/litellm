@@ -6,7 +6,7 @@ use litellm_domain::router::UpstreamErrorClass;
 use litellm_infra_providers_compat::BUILTIN_SPECS;
 use litellm_infra_providers_compat::spec::SpecProtocol;
 use litellm_ports::provider::{
-    MessagesProvider, ModelFlags, Outcome, ResponsesProvider, UpstreamError,
+    MessagesProvider, ModelFlags, Outcome, ResponsesProvider, UnsupportedFlags, UpstreamError,
 };
 use litellm_protocol::{messages, responses};
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
@@ -24,6 +24,7 @@ const ALWAYS_ON: ModelFlags = ModelFlags {
     adaptive_thinking: false,
     function_calling: true,
     response_schema: false,
+    unsupported: NOTHING_UNSUPPORTED,
 };
 
 const SWITCHABLE: ModelFlags = ModelFlags {
@@ -31,6 +32,15 @@ const SWITCHABLE: ModelFlags = ModelFlags {
     thinking_always_on: false,
     adaptive_thinking: false,
     function_calling: true,
+    response_schema: false,
+    unsupported: NOTHING_UNSUPPORTED,
+};
+
+const NOTHING_UNSUPPORTED: UnsupportedFlags = UnsupportedFlags {
+    reasoning: false,
+    thinking_always_on: false,
+    adaptive_thinking: false,
+    function_calling: false,
     response_schema: false,
 };
 

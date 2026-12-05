@@ -26,7 +26,7 @@ use litellm_domain::money::{Money, Quantity};
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::router::Timeouts;
 use litellm_domain::state::async_job::AsyncJobState;
-use litellm_domain::usage::{ServiceTier, Usage};
+use litellm_domain::usage::{ServiceTier, Usage, UsageSource};
 use litellm_ports::async_jobs::AsyncJobRow;
 use litellm_ports::billing::{AdmitEffect, EnqueuedQuota};
 use litellm_ports::clock::Clock;
@@ -41,8 +41,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::async_jobs::{
-    AsyncJobService, DerivedSpec, Finalized, JobAdmission, JobCreate, JobEndpoint, JobTarget,
-    sanitize_status,
+    AsyncJobService, DerivedSpec, Finalized, JobAdmission, JobCharge, JobCreate, JobEndpoint,
+    JobTarget, sanitize_status,
 };
 use super::executed_batch::{ExecutedBatchRunner, ExecutedCreate, recorded_counts};
 use crate::auth::{AuthError, Principal};
@@ -239,15 +239,22 @@ impl JobEndpoint for BatchesEndpoint {
             let usage = port
                 .finalize(&view, target.credentials, job, status)
                 .await?;
+            // An answered row whose usage the adapter could not read settles the batch at its
+            // admitted bound, never at the partial sum of the rows it could read.
+            let unreadable = usage.usage_source == UsageSource::Estimated;
+            if unreadable {
+                tracing::warn!(event = "batch_usage_unreadable_settles_at_bound",
+                    deployment = %target.deployment.id);
+            }
             Ok(Finalized {
                 usage: Usage {
                     service_tier: ServiceTier::Batch,
                     ..usage
                 },
                 basis: SettlementBasis::Authoritative,
-                evidence: None,
+                evidence: unreadable.then(|| json!({ "source": "batch_usage_unreadable" })),
                 derived,
-                charge: None,
+                charge: unreadable.then_some(JobCharge::Reserved),
             })
         })
     }

@@ -588,6 +588,66 @@ async fn terminal_difference_is_released_after_finalize() {
     .await;
 }
 
+/// User ruling 25 (2026-12-04): an answered row whose usage the adapter could not read settles
+/// the batch at the bound it was admitted with, not at the partial sum of the readable rows; the
+/// ledger settles it there through its one settlement at the reservation (user ruling 2026-12-05).
+#[tokio::test]
+async fn a_batch_with_unreadable_row_usage_settles_at_its_admitted_bound() {
+    bounded(async {
+        let b = batches_world("batch_unreadable_usage", hard("100"), None).await;
+        *locked(&b.stub.usage) = Usage {
+            usage_source: litellm_domain::usage::UsageSource::Estimated,
+            ..completed_usage(1000, 500).usage
+        };
+        let owner = b.w.owner().await;
+        let file = b
+            .file(&owner, "batch", vec![bound(b.w.group, 10_000, 5_000)])
+            .await;
+        let made = b.create(&owner, &file).await.unwrap();
+        let op = b.job(&made.id).await.operation;
+        let admitted = sqlx::query_scalar!(
+            "SELECT upper_bound FROM billing_operations WHERE id = $1",
+            to_uuid(op.ulid())
+        )
+        .fetch_one(&b.w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        assert!(admitted > rust_decimal::Decimal::ZERO);
+        b.finish(&made.id, JobTerminal::Completed, true).await;
+        assert_eq!(
+            b.w.settled_amount(op).await,
+            Some(admitted),
+            "the readable rows alone would settle below the bound"
+        );
+        let (state, _) = b.w.reservation(op).await;
+        assert_eq!(state.as_deref(), Some("settled"));
+        let bill_line = sqlx::query!(
+            r#"SELECT price_missing, evidence ->> 'settled_by' AS settled_by,
+                      evidence -> 'reported' ->> 'source' AS source
+                 FROM spend_events WHERE operation_id = $1 AND kind = 'usage'"#,
+            to_uuid(op.ulid())
+        )
+        .fetch_one(&b.w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                bill_line.price_missing,
+                bill_line.settled_by.as_deref(),
+                bill_line.source.as_deref()
+            ),
+            (
+                false,
+                Some("unreadable_usage_reserved"),
+                Some("batch_usage_unreadable")
+            ),
+            "the ledger settles it at the reservation and the bill line says why (user ruling 2026-12-05)"
+        );
+        b.w.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn failed_validation_batch_is_proven_zero() {
     bounded(async {

@@ -2622,7 +2622,7 @@ impl<R: litellm_ports::mcp::McpPermissionRepo + 'static> SessionSubscriber for C
                 ctx: &ctx,
                 scope: &self.scope,
                 headers: &self.captured.headers,
-                agent: None,
+                agent: self.captured.agent,
                 end_user: None,
                 jwt_client_id: None,
             };
@@ -2786,7 +2786,7 @@ where
             ctx: &ctx,
             scope: &session.scope,
             headers: &session.captured.headers,
-            agent: None,
+            agent: session.captured.agent,
             end_user: None,
             jwt_client_id: None,
         };

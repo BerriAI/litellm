@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use litellm_ports::a2a::{A2aError, AgentBridge, BridgeConfigError, BridgeReply, BridgeRequest};
+use litellm_protocol::agent_platforms::langgraph_answer_text;
 use serde_json::{Map, Value, json};
 use url::Url;
 
@@ -58,59 +59,8 @@ impl LanggraphBridge {
                 },
             )
             .await?;
-        let text = answer_text(&json_object(&answer)?).ok_or(A2aError::Malformed)?;
+        let text = langgraph_answer_text(&json_object(&answer)?).ok_or(A2aError::Malformed)?;
         Ok(BridgeReply { text, usage: None })
-    }
-}
-
-/// The content of the last assistant message of the run's `messages`, else of the last `ai`
-/// message of `values.messages`. An answer with neither is not one the gateway can read.
-fn answer_text(answer: &Map<String, Value>) -> Option<String> {
-    let last_ai = |messages: &Value, by_role: bool| -> Option<Option<String>> {
-        messages.as_array()?.iter().rev().find_map(|message| {
-            let kind = message.get("type").and_then(Value::as_str);
-            let role = message.get("role").and_then(Value::as_str);
-            let is_ai = kind == Some("ai") || (by_role && role == Some("assistant"));
-            is_ai.then(|| {
-                message
-                    .get("content")
-                    .map_or_else(|| Some(String::new()), content_text)
-            })
-        })
-    };
-    if let Some(found) = answer.get("messages").and_then(|m| last_ai(m, true)) {
-        return found;
-    }
-    answer
-        .get("values")
-        .and_then(|values| values.get("messages"))
-        .and_then(|m| last_ai(m, false))
-        .flatten()
-}
-
-/// A message's content: a string, or the text blocks of a list of content blocks.
-fn content_text(content: &Value) -> Option<String> {
-    match content {
-        Value::String(text) => Some(text.clone()),
-        Value::Array(blocks) => Some(
-            blocks
-                .iter()
-                .filter_map(|block| match block {
-                    Value::String(text) => Some(text.as_str()),
-                    Value::Object(map)
-                        if map
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .is_none_or(|t| t == "text") =>
-                    {
-                        map.get("text").and_then(Value::as_str)
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join(""),
-        ),
-        _ => None,
     }
 }
 

@@ -701,6 +701,7 @@ where
             ],
             memory_limit_kib: cfg.rag.pdf_worker_memory_mib.saturating_mul(1024),
             cpu_seconds: cfg.rag.pdf_worker_cpu_seconds,
+            sandbox: cfg.rag.pdf_worker_sandbox(),
         }),
         None => extractor,
     };

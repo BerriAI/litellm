@@ -13,7 +13,9 @@ use litellm_infra_providers_aws::{
     POLLY_ID, PollyAdapter, TEXTRACT_ID, TEXTRACT_MODEL, TextractAdapter,
 };
 use litellm_ports::media::{MediaBody, OcrCall};
-use litellm_ports::provider::{AudioProvider, AwsCredentials, OcrProvider, SigningError};
+use litellm_ports::provider::{
+    AudioProvider, AwsCredentials, AwsSessionKeys, OcrProvider, SigningError,
+};
 use litellm_protocol::{audio, ocr};
 use rust_decimal::Decimal;
 
@@ -22,7 +24,7 @@ use super::*;
 const REGION: [(&str, &str); 1] = [("region", "us-east-1")];
 const CHARACTERS: &str = "x-amzn-requestcharacters";
 
-fn deps() -> BedrockDeps {
+pub(super) fn deps() -> BedrockDeps {
     BedrockDeps {
         http: HttpClients::new(HttpConfig::default()).unwrap(),
         global_policy: loopback(),
@@ -71,6 +73,12 @@ impl AwsCredentials for Rejecting {
             ));
             Err(SigningError("test signer refuses".to_owned()))
         })
+    }
+
+    fn session_keys(&self) -> BoxFuture<'_, Result<AwsSessionKeys, SigningError>> {
+        Box::pin(std::future::ready(Err(SigningError(
+            "test signer refuses".to_owned(),
+        ))))
     }
 }
 
