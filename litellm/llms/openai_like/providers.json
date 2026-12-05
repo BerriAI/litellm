@@ -416,5 +416,10 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "hopbase": {
+    "base_url": "https://api.hop-base.com/v1",
+    "api_key_env": "HOPBASE_API_KEY",
+    "api_base_env": "HOPBASE_API_BASE"
   }
 }
