@@ -4,6 +4,7 @@ import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, cast
 
+from botocore.utils import ArnParser
 from httpx import Headers, Response
 from pydantic import TypeAdapter, ValidationError
 
@@ -13,6 +14,7 @@ from litellm.litellm_core_utils.cloud_storage_security import (
     BEDROCK_MANAGED_S3_BATCH_PREFIX,
 )
 from litellm.litellm_core_utils.core_helpers import SupportsGet, require_get
+from litellm.litellm_core_utils.llm_request_utils import is_in_cost_map
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.base_llm.batches.transformation import BaseBatchesConfig
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -35,9 +37,7 @@ from ..base_aws_llm import BaseAWSLLM
 from ..common_utils import (
     CommonBatchFilesUtils,
     bedrock_control_plane_base_url,
-    extract_model_name_from_bedrock_arn,
     get_cached_model_info,
-    is_bedrock_application_inference_profile_arn,
     merge_bedrock_aws_request_params,
     resolve_s3_bucket_owner,
     resolve_s3_encryption_key_id,
@@ -55,8 +55,11 @@ _S3_BATCH_FILE_UUID_SUFFIX_PATTERN: Final = re.compile(
     r"-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.jsonl$"
 )
 
+_MODEL_NAMING_ARN_RESOURCE_TYPES: Final = frozenset({"foundation-model", "inference-profile"})
+
 _BEDROCK_TAGS_ADAPTER: Final[TypeAdapter[list[BedrockTag]]] = TypeAdapter(list[BedrockTag])
 _DECODED_JSON: Final = TypeAdapter(object)
+_ARN_FIELDS: Final = TypeAdapter(Mapping[str, str])
 
 
 def _build_s3_input_config(s3_uri: str, s3_bucket_owner: str | None) -> BedrockS3InputDataConfig:
@@ -108,9 +111,18 @@ def bedrock_batch_job_cost_model(batch_metadata: Mapping[str, object] | None) ->
     if batch_metadata is None:
         return None
     job_model: Final = batch_metadata.get("model_arn") or batch_metadata.get("modelId")
-    if not isinstance(job_model, str) or not job_model or is_bedrock_application_inference_profile_arn(job_model):
+    if not isinstance(job_model, str) or not job_model:
         return None
-    return f"bedrock/{extract_model_name_from_bedrock_arn(job_model)}"
+    if not job_model.startswith("arn:"):
+        return f"bedrock/{job_model}"
+    if not ArnParser.is_arn(job_model):
+        return None
+    arn: Final = _ARN_FIELDS.validate_python(ArnParser().parse_arn(job_model))
+    resource_type, _, model_id = arn["resource"].partition("/")
+    if resource_type not in _MODEL_NAMING_ARN_RESOURCE_TYPES or not model_id:
+        return None
+    regional_model: Final = f"bedrock/{arn['region']}/{model_id}"
+    return regional_model if is_in_cost_map(regional_model) else f"bedrock/{model_id}"
 
 
 def titan_embedding_usage_from_batch_output(model_output: Mapping[str, object]) -> Usage | None:

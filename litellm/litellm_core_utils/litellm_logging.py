@@ -5331,6 +5331,9 @@ class Logging(LiteLLMLoggingBaseClass):
                     ),
                 )
 
+                priced_models: Final = frozenset(batch_result.models)
+                if not self.model_call_details.get("model") and len(priced_models) == 1:
+                    self.model_call_details["model"] = next(iter(priced_models))
                 set_hidden_param(result, "response_cost", batch_result.cost)
                 set_hidden_param(result, "batch_models", batch_result.models)
                 set_hidden_param(result, "batch_successful_requests", batch_result.successful_requests)
