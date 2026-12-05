@@ -78,4 +78,8 @@ class VertexAIPartnerModelsAnthropicMessagesConfig(AnthropicMessagesConfig, Vert
 
         sanitize_vertex_anthropic_output_params(anthropic_messages_request, model)
 
+        # Vertex misses its prompt cache when the growing `messages` precede the stable `system` and `tools`
+        if "messages" in anthropic_messages_request:
+            anthropic_messages_request["messages"] = anthropic_messages_request.pop("messages")
+
         return anthropic_messages_request
