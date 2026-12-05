@@ -4280,6 +4280,31 @@ def test_shared_json_signer_preserves_body_and_signs_for_the_requested_service()
     assert "/us-west-2/s3/aws4_request" in request.headers["Authorization"]
 
 
+@pytest.mark.parametrize(
+    ("api_base", "signing_region"),
+    [
+        ("https://bedrock-runtime.us-east-1.amazonaws.com/model/m/invoke", "us-east-1"),
+        ("https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com/model/m/invoke", "us-gov-west-1"),
+        ("https://vpce-0abc.bedrock-runtime.eu-west-1.vpce.amazonaws.com/model/m/invoke", "eu-west-1"),
+        ("https://bedrock-runtime.cn-north-1.amazonaws.com.cn/model/m/invoke", "cn-north-1"),
+        ("https://bedrock-gateway.internal.example/model/m/invoke", "us-west-2"),
+    ],
+)
+def test_sign_request_signs_for_the_aws_host_region_over_the_model_path_region(
+    base_aws_llm: BaseAWSLLM, api_base: str, signing_region: str
+) -> None:
+    headers, _ = base_aws_llm._sign_request(
+        service_name="bedrock",
+        headers={},
+        optional_params={"aws_access_key_id": "AKIAHOSTKEY", "aws_secret_access_key": "host-secret"},
+        request_data={"messages": []},
+        api_base=api_base,
+        model="us-west-2/us.anthropic.claude-sonnet-5-5",
+    )
+
+    assert f"/{signing_region}/bedrock/aws4_request" in headers["Authorization"]
+
+
 _CONVERSE_SIGNED_RESPONSE: Final = {
     "output": {"message": {"role": "assistant", "content": [{"text": "signed"}]}},
     "stopReason": "end_turn",

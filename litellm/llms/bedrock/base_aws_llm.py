@@ -62,6 +62,8 @@ _STS_REGION_FROM_ENDPOINT_PATTERN: Final = re.compile(
     r"(?:^|\.)sts(?:-fips)?\.([a-z0-9-]+)\.(?:amazonaws\.com(?:\.cn)?|vpce\.amazonaws\.com)"
 )
 
+_AWS_HOST_REGION_PATTERN: Final = re.compile(r"\.([a-z]{2}(?:-[a-z]+)+-\d+)\.(?:vpce\.)?amazonaws\.com(?:\.cn)?\Z")
+
 SIGV4_COMPUTED_HEADERS: Final = frozenset({"authorization", "x-amz-date", "x-amz-security-token", "date"})
 
 _AWS_SESSION_TAGS_ADAPTER: Final[TypeAdapter[tuple[AwsSessionTag, ...]]] = TypeAdapter(tuple[AwsSessionTag, ...])
@@ -840,6 +842,11 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             return None
         host: Final = urllib.parse.urlparse(aws_sts_endpoint).hostname or ""
         match: Final = _STS_REGION_FROM_ENDPOINT_PATTERN.search(host)
+        return match.group(1) if match else None
+
+    @staticmethod
+    def _parse_aws_region_from_url(url: str) -> str | None:
+        match: Final = _AWS_HOST_REGION_PATTERN.search(urllib.parse.urlparse(url).hostname or "")
         return match.group(1) if match else None
 
     @staticmethod
@@ -1739,7 +1746,9 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         from botocore.credentials import Credentials
 
         auth_params: Final = AwsAuthParams.model_validate(optional_params)
-        aws_region_name: Final = self._get_aws_region_name(optional_params=optional_params, model=model)
+        aws_region_name: Final = self._parse_aws_region_from_url(api_base) or self._get_aws_region_name(
+            optional_params=optional_params, model=model
+        )
         credentials: Final[Credentials] = self.resolve_credentials(
             auth_params,
             aws_region_name,
