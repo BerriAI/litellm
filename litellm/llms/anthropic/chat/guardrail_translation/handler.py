@@ -41,6 +41,7 @@ from litellm.llms.anthropic.pass_through.stream_assembly import (
     build_complete_streaming_response,
     build_usage_only_response_from_chunks,
 )
+from litellm.llms.anthropic.pass_through.utils import has_valid_role
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
@@ -578,6 +579,18 @@ def _mapping_type(value: object) -> object:
     return mapping.get("type") if mapping is not None else None
 
 
+def _with_valid_roles_only(request: Mapping[str, object]) -> Mapping[str, object]:
+    messages: Final = request.get("messages")
+    if not isinstance(messages, list):
+        return {**request}
+    kept: Final = [
+        message
+        for message in cast(Sequence[object], messages)  # cast-ok: untrusted client payload
+        if has_valid_role(message)
+    ]
+    return {**request, "messages": kept}
+
+
 class AnthropicMessagesHandler(BaseTranslation):
     """Process Anthropic messages with guardrails.
 
@@ -822,7 +835,10 @@ class AnthropicMessagesHandler(BaseTranslation):
             chat_completion_compatible_request,
             _tool_name_mapping,
         ) = LiteLLMAnthropicMessagesAdapter(keep_cache_control=keep_cache_control).translate_anthropic_to_openai(
-            anthropic_message_request=cast(AnthropicMessagesRequest, data.copy()),
+            anthropic_message_request=cast(
+                AnthropicMessagesRequest,
+                _with_valid_roles_only(cast(Mapping[str, object], data)),  # cast-ok: Anthropic request body
+            ),
             preserve_midturn_system=True,
         )
         return chat_completion_compatible_request

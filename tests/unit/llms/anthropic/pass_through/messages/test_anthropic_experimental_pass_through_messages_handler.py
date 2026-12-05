@@ -3803,7 +3803,11 @@ async def test_bridged_message_with_an_invalid_role_answers_400_instead_of_being
     ("request_drop_params", "global_drop_params"), [(True, False), (None, True)], ids=["per_request", "global"]
 )
 async def test_bridged_messages_with_drop_params_drop_the_malformed_messages_and_keep_the_rest(
-    monkeypatch: pytest.MonkeyPatch, is_async: bool, request_drop_params: bool | None, global_drop_params: bool
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    is_async: bool,
+    request_drop_params: bool | None,
+    global_drop_params: bool,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "drop_params", global_drop_params)
@@ -3815,7 +3819,7 @@ async def test_bridged_messages_with_drop_params_drop_the_malformed_messages_and
         "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
     }
-    with respx.mock(assert_all_called=True) as upstream:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"), respx.mock(assert_all_called=True) as upstream:
         provider: Final = upstream.route().mock(return_value=httpx.Response(200, json=completion))
         create: Final = litellm.anthropic.messages.acreate if is_async else litellm.anthropic.messages.create
         pending: Final = create(
@@ -3838,6 +3842,11 @@ async def test_bridged_messages_with_drop_params_drop_the_malformed_messages_and
     assert sent[:2] == [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
     assert {"type": "text", "text": "be brief"} in sent[2]["content"]
     assert len(sent) == 3
+    assert [record.getMessage() for record in caplog.records if record.getMessage().startswith("Dropping")] == [
+        "Dropping 2 message(s) without a valid role for model=fireworks_ai/accounts/fireworks/models/kimi-k3 "
+        "(drop_params=True), the first at messages.0.role. The provider never sees them, so the reply ignores what "
+        "they held."
+    ]
 
 
 @pytest.mark.asyncio

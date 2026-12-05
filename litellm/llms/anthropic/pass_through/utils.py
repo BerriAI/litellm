@@ -617,6 +617,10 @@ def normalize_reasoning_effort_value(
 
 
 _MESSAGE_ROLES: Final = frozenset({"user", "assistant", "system"})
+_DROP_MALFORMED_MESSAGES_WARNING: Final = (
+    "Dropping %d message(s) without a valid role for model=%s (drop_params=True), the first at %s. The provider "
+    "never sees them, so the reply ignores what they held."
+)
 _Message: Final = TypeVar("_Message")
 
 
@@ -645,6 +649,10 @@ def _malformed_message(index: int, message: object) -> _MalformedMessage | None:
             return _MalformedMessage(f"messages.{index}.role", f"messages.{index}.role: Field required")
 
 
+def has_valid_role(message: object) -> bool:
+    return _malformed_message(0, message) is None
+
+
 def messages_with_valid_roles(
     messages: Sequence[_Message], model: str, custom_llm_provider: str | None, drop_params: object
 ) -> Sequence[_Message]:
@@ -654,6 +662,9 @@ def messages_with_valid_roles(
         return messages
     kept: Final = tuple(message for message, error in zip(messages, malformed, strict=True) if error is None)
     if kept and drops_unsupported_params(drop_params):
+        litellm.verbose_logger.warning(
+            _DROP_MALFORMED_MESSAGES_WARNING, len(messages) - len(kept), model, first_malformed.param
+        )
         return kept
     raise litellm.MissingMessageRoleError(
         message=first_malformed.message,

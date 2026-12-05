@@ -725,6 +725,29 @@ class TestAnthropicMessagesHandlerInputProcessing:
         ]
 
     @pytest.mark.asyncio
+    async def test_messages_without_a_valid_role_are_still_guardrailed_and_left_for_the_bridge_to_reject(self):
+        handler = AnthropicMessagesHandler()
+        guardrail = MockMaskingGuardrail()
+        data = {
+            "model": "fireworks_ai/accounts/fireworks/models/kimi-k3",
+            "messages": [
+                {"content": "no role"},
+                {"role": "bogus", "content": "made up role"},
+                {"role": "user", "content": "prohibited correction"},
+            ],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+        assert guardrail.inputs is not None
+        assert guardrail.inputs["texts"] == ["no role", "made up role", "prohibited correction"]
+        assert data["messages"] == [
+            {"content": "no role"},
+            {"role": "bogus", "content": "made up role"},
+            {"role": "user", "content": "[MASKED]"},
+        ]
+
+    @pytest.mark.asyncio
     async def test_provider_native_tools_survive_guardrail_round_trip(self):
         handler = AnthropicMessagesHandler()
         guardrail = MockPassThroughGuardrail(guardrail_name="test")
