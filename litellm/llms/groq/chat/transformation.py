@@ -15,7 +15,6 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import strip_litel
 from litellm.llms.openai.chat.gpt_transformation import (
     OpenAIChatCompletionStreamingHandler,
 )
-from litellm.llms.openai.common_utils import OpenAIError
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
@@ -371,13 +370,9 @@ class GroqChatConfig(OpenAILikeChatConfig):
 
 class GroqChatCompletionStreamingHandler(OpenAIChatCompletionStreamingHandler):
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
-        error: Final = chunk.get("error")
-        if error:
-            raise OpenAIError(status_code=error.get("code"), message=error.get("message"), body=error)
-
         # Map Groq's 'reasoning' field to LiteLLM's 'reasoning_content' field
         # Groq returns delta.reasoning, but LiteLLM expects delta.reasoning_content
-        choices: Final = chunk.get("choices", [])
+        choices: Final = chunk.get("choices") or []
         for choice in choices:
             delta = choice.get("delta", {})
             if "reasoning" in delta:
