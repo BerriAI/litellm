@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { useTheme } from "next-themes";
+import { parseAsString, useQueryStates } from "nuqs";
 import { useTranslation } from "react-i18next";
 import { getProxyBaseUrl } from "@/components/networking";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -41,20 +42,12 @@ const workspaceParameters = [
   "span_tab",
 ] as const;
 
-function reflectWorkspaceLocation(search: string) {
-  const frame = new URLSearchParams(search);
-  const current = new URL(window.location.href);
-  for (const key of workspaceParameters) {
-    const value = frame.get(key);
-    if (value === null) current.searchParams.delete(key);
-    else current.searchParams.set(key, value);
-  }
-  if (current.href !== window.location.href) window.history.replaceState(window.history.state, "", current);
-}
+const workspaceParsers = Object.fromEntries(workspaceParameters.map((key) => [key, parseAsString]));
 
 function LensFrame({ credentials, onRetry }: { credentials: LensCredentials | null; onRetry: () => void }) {
   const { t } = useTranslation();
   const { resolvedTheme } = useTheme();
+  const [, setWorkspaceLocation] = useQueryStates(workspaceParsers);
   const [source] = useState(() => {
     const url = new URL(gatewayUrl("/lens/ui/"), window.location.href);
     url.search = window.location.search;
@@ -84,7 +77,8 @@ function LensFrame({ credentials, onRetry }: { credentials: LensCredentials | nu
     const parsed = lensFrameMessage.safeParse(event.data);
     if (!parsed.success) return;
     if (parsed.data.type === "location") {
-      reflectWorkspaceLocation(parsed.data.search);
+      const search = new URLSearchParams(parsed.data.search);
+      void setWorkspaceLocation(Object.fromEntries(workspaceParameters.map((key) => [key, search.get(key)])));
       return;
     }
     setStartup("ready");

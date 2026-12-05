@@ -1,6 +1,8 @@
-import { act, fireEvent, screen, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ThemeProvider, useTheme } from "next-themes";
+import { useQueryState } from "nuqs";
+import { NuqsAdapter } from "nuqs/adapters/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "../../../tests/test-utils";
 import { EmbeddedLens } from "./EmbeddedLens";
@@ -38,6 +40,14 @@ afterEach(() => {
 const render = (key = accessToken, headerName = "Authorization") =>
   renderWithProviders(<EmbeddedLens accessToken={key} headerName={headerName} />);
 
+const renderWithBrowserUrl = (children?: React.ReactNode) =>
+  renderWithProviders(
+    <NuqsAdapter>
+      {children}
+      <EmbeddedLens accessToken={accessToken} headerName="Authorization" />
+    </NuqsAdapter>,
+  );
+
 it("marks the connected frame for bearer auth without adding to the dashboard query", async () => {
   ready();
   render();
@@ -46,11 +56,19 @@ it("marks the connected frame for bearer auth without adding to the dashboard qu
   expect(iframe).toHaveAttribute("data-lens-auth", "bearer-v1");
 });
 
-it("restores the selected Lens audience, date and trace when reopening the gateway", async () => {
-  window.history.replaceState(null, "", "/ui/lens/?tab=traces&host_setting=kept");
+it.each([
+  ["opportunities", "skill_date=2024-04-03"],
+  ["insights", "start=2024-04-03&end=2024-04-09"],
+])("restores the selected %s scope and date when reopening the gateway", async (tab, dates) => {
+  function DashboardTab() {
+    const [selectedTab] = useQueryState("tab");
+    return <output>{selectedTab}</output>;
+  }
+  window.history.replaceState(null, "", "/ui/lens/?tab=traces&span=old&host_setting=kept#workspace");
   ready();
-  const first = render();
+  const first = renderWithBrowserUrl(<DashboardTab />);
   const frame = await screen.findByTitle<HTMLIFrameElement>("Lens");
+  expect(screen.getByRole("status")).toHaveTextContent("traces");
   const child = frame.contentWindow!;
   act(() => {
     window.dispatchEvent(
@@ -60,23 +78,26 @@ it("restores the selected Lens audience, date and trace when reopening the gatew
         data: {
           channel: "litellm-lens:v1",
           type: "location",
-          search:
-            "tab=opportunities&company_scope=team%3ADesign&skill_date=2024-04-03&trace=example-run&frame_only=private",
+          search: `tab=${tab}&company_scope=team%3ADesign&${dates}&trace=example-run&frame_only=private`,
         },
       }),
     );
   });
   const expectedLocation = {
-    tab: "opportunities",
+    tab,
     host_setting: "kept",
     company_scope: "team:Design",
-    skill_date: "2024-04-03",
+    ...Object.fromEntries(new URLSearchParams(dates)),
     trace: "example-run",
   };
-  expect(Object.fromEntries(new URLSearchParams(window.location.search))).toEqual(expectedLocation);
+  expect(screen.getByRole("status")).toHaveTextContent(tab);
+  await waitFor(() =>
+    expect(Object.fromEntries(new URLSearchParams(window.location.search))).toEqual(expectedLocation),
+  );
+  expect(window.location.hash).toBe("#workspace");
   first.unmount();
   ready();
-  render();
+  renderWithBrowserUrl();
   const reopened = await screen.findByTitle<HTMLIFrameElement>("Lens");
   expect(new URL(reopened.src).search).toBe(window.location.search);
 });
@@ -85,7 +106,7 @@ it("reopens a silent bearer frame and clears its recovery message after the new 
   vi.useFakeTimers();
   try {
     ready();
-    render();
+    renderWithBrowserUrl();
     await act(() => vi.advanceTimersByTimeAsync(0));
     const original = screen.getByTitle<HTMLIFrameElement>("Lens");
     act(() =>
@@ -103,10 +124,9 @@ it("reopens a silent bearer frame and clears its recovery message after the new 
     await act(() => vi.advanceTimersByTimeAsync(0));
     const replacement = screen.getByTitle<HTMLIFrameElement>("Lens");
     expect(replacement).not.toBe(original);
-    expect(replacement).toHaveAttribute(
-      "src",
-      `${window.location.origin}/lens/ui/?tab=work&company_scope=team%3ADesign`,
-    );
+    const restored = new URL(replacement.src);
+    expect(restored.origin + restored.pathname).toBe(`${window.location.origin}/lens/ui/`);
+    expect(Object.fromEntries(restored.searchParams)).toEqual({ tab: "work", company_scope: "team:Design" });
     act(() => {
       window.dispatchEvent(
         new MessageEvent("message", {
