@@ -10,6 +10,7 @@ from fastapi import HTTPException, Request
 from starlette.routing import compile_path
 
 from litellm.proxy._types import (
+    UI_TEAM_ID,
     LiteLLM_JWTAuth,
     LiteLLM_OrganizationMembershipTable,
     LiteLLM_UserTable,
@@ -19,7 +20,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import _is_api_route_allowed
 from litellm.proxy.auth.auth_checks_organization import user_is_org_admin
-from litellm.proxy.auth.login_utils import PASSWORD_RESET_ALLOWED_ROUTES
+from litellm.proxy.auth.login_utils import PASSWORD_RESET_ALLOWED_ROUTES, PASSWORD_SESSION_METADATA
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
 
@@ -5417,3 +5418,83 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
         )
     except HTTPException as exc:
         pytest.fail(f"History visibility could not run: {exc.detail}")
+
+
+_VIEWER_INFERENCE_ROUTES: Final[tuple[str, ...]] = (
+    "/chat/completions",
+    "/v1/chat/completions",
+    "/v1/responses",
+    "/v1/embeddings",
+    "/v1/images/generations",
+    "/v1/messages",
+    "/anthropic/v1/messages",
+)
+
+
+def _route_check_outcome(
+    route: str,
+    user_role: LitellmUserRoles,
+    valid_token: UserAPIKeyAuth,
+    method: str = "POST",
+) -> str:
+    request: Final = MagicMock(spec=Request)
+    request.method = method
+    request.query_params = {}
+    try:
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=LiteLLM_UserTable(user_id="test_user", user_email="test@example.com", user_role=user_role.value),
+            _user_role=user_role,
+            route=route,
+            request=request,
+            valid_token=valid_token,
+            request_data={},
+        )
+    except HTTPException as exc:
+        return f"denied:{exc.status_code}"
+    return "allowed"
+
+
+def _viewer_dashboard_session_key() -> UserAPIKeyAuth:
+    """The session key `/login` mints for a `proxy_admin_viewer` user (dashboard team, no model list)."""
+    return UserAPIKeyAuth(
+        user_id="viewer_user",
+        user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
+        team_id=UI_TEAM_ID,
+        metadata=dict(PASSWORD_SESSION_METADATA),
+    )
+
+
+@pytest.mark.parametrize("route", _VIEWER_INFERENCE_ROUTES)
+def test_proxy_admin_viewer_session_key_denied_on_inference_routes(route: str) -> None:
+    """A view-only admin must be denied on inference routes through the real route-check entry
+    point, not only via `_check_proxy_admin_viewer_access`: the `is_llm_api_route` allow-branch
+    used to run first, so the dashboard session key could call `/chat/completions` et al."""
+    session_key: Final = _viewer_dashboard_session_key()
+    outcome: Final = _route_check_outcome(route, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, session_key)
+    assert outcome == "denied:403"
+
+
+@pytest.mark.parametrize("route", _VIEWER_INFERENCE_ROUTES)
+def test_proxy_admin_viewer_virtual_key_denied_on_inference_routes(route: str) -> None:
+    """A virtual key owned by a view-only admin is denied the same way."""
+    valid_token: Final = UserAPIKeyAuth(user_id="viewer_user", user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+    assert _route_check_outcome(route, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, valid_token) == "denied:403"
+
+
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/responses", "/v1/messages"])
+@pytest.mark.parametrize("user_role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY])
+def test_inference_routes_still_open_to_non_viewer_roles(user_role: LitellmUserRoles, route: str) -> None:
+    """Only the view-only *admin* is excluded from inference; internal users (including the
+    view-only internal role, which keeps RAG access) are unaffected by the fix."""
+    valid_token: Final = UserAPIKeyAuth(user_id="test_user", user_role=user_role)
+    assert _route_check_outcome(route, user_role, valid_token) == "allowed"
+
+
+@pytest.mark.parametrize("read_route", ["/user/list", "/key/list", "/model/info", "/v1/models", "/claude-code/plugins"])
+def test_proxy_admin_viewer_reads_unaffected_by_inference_denial(read_route: str) -> None:
+    """Denying inference must not narrow the viewer's read parity: management reads keep working
+    and safe methods on LLM-classified routes (e.g. GET /v1/models) stay default-allowed."""
+    outcome: Final = _route_check_outcome(
+        read_route, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, _viewer_dashboard_session_key(), method="GET"
+    )
+    assert outcome == "allowed"
