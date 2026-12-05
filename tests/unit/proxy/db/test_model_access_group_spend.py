@@ -1,6 +1,7 @@
 """Spend accumulation for model access group budgets."""
 
 import asyncio
+import json
 from collections.abc import Mapping, Sequence
 
 import pytest
@@ -11,6 +12,8 @@ from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter, debitab
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
 from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
+from litellm.proxy.db.entity_spend_bulk_update import MODEL_ACCESS_GROUP_SPEND_UPDATE_SQL
+from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_request_model_access_groups
 
 
@@ -61,13 +64,15 @@ class _FakeBatchManager:
 
 
 class _FakeTransaction:
-    def __init__(self, batcher: _FakeBatcher) -> None:
+    def __init__(self, batcher: _FakeBatcher, raw_calls: list[tuple[str, tuple[object, ...]]]) -> None:
         self._batcher = batcher
+        self._raw_calls = raw_calls
 
     def batch_(self) -> _FakeBatchManager:
         return _FakeBatchManager(self._batcher)
 
     async def execute_raw(self, query: str, *args: object) -> int:
+        self._raw_calls.append((query, args))
         return 0
 
     async def __aenter__(self) -> "_FakeTransaction":
@@ -78,17 +83,19 @@ class _FakeTransaction:
 
 
 class _FakeDb:
-    def __init__(self, batcher: _FakeBatcher) -> None:
+    def __init__(self, batcher: _FakeBatcher, raw_calls: list[tuple[str, tuple[object, ...]]]) -> None:
         self._batcher = batcher
+        self._raw_calls = raw_calls
 
     def tx(self, timeout: object = None) -> _FakeTransaction:
-        return _FakeTransaction(self._batcher)
+        return _FakeTransaction(self._batcher, self._raw_calls)
 
 
 class _FakePrismaClient:
     def __init__(self) -> None:
         self.batcher = _FakeBatcher()
-        self.db = _FakeDb(self.batcher)
+        self.raw_calls: list[tuple[str, tuple[object, ...]]] = []
+        self.db = _FakeDb(self.batcher, self.raw_calls)
 
 
 def _empty_transactions(**overrides: dict[str, float]) -> DBSpendUpdateTransactions:
@@ -458,11 +465,14 @@ async def test_commit_increments_spend_on_the_model_access_group_budget_table():
         ),
     )
 
-    assert prisma_client.batcher.tables["litellm_modelaccessgroupbudgettable"].calls == [
-        ({"access_group_name": "pool-a"}, {"spend": {"increment": 0.25}}),
-        ({"access_group_name": "pool-b"}, {"spend": {"increment": 0.5}}),
+    spend_calls = [(sql, args) for sql, args in prisma_client.raw_calls if sql != ROLLUP_LOCK_TIMEOUT_SQL]
+    assert len(spend_calls) == 1
+    statement, args = spend_calls[0]
+    assert statement is MODEL_ACCESS_GROUP_SPEND_UPDATE_SQL
+    assert json.loads(str(args[0])) == [
+        {"id": "pool-a", "cost": 0.25},
+        {"id": "pool-b", "cost": 0.5},
     ]
-    assert "litellm_tagtable" not in prisma_client.batcher.tables
 
 
 # --- end-to-end through the batched fan-out --------------------------------
