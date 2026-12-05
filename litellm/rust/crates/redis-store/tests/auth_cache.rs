@@ -650,8 +650,10 @@ async fn filling_the_lens_cache_preserves_auth_entries_and_uses_the_existing_evi
 }
 
 #[rstest]
+#[case::during_resolution(0)]
+#[case::between_a_split_lookup_and_write(1)]
 #[tokio::test]
-async fn an_authoritative_local_write_survives_a_concurrent_redis_fill() {
+async fn an_authoritative_local_write_survives_a_concurrent_redis_fill(#[case] write_at: u64) {
     use std::sync::{OnceLock, Weak};
     let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
     let owner = AuthObject::LensUserPrivacy("owner".into());
@@ -670,7 +672,7 @@ async fn an_authoritative_local_write_survives_a_concurrent_redis_fill() {
             let accesses = accesses.clone();
             let owner = owner.clone();
             Arc::new(move || {
-                if accesses.fetch_add(1, Ordering::SeqCst) == 1 {
+                if accesses.fetch_add(1, Ordering::SeqCst) == write_at {
                     local_write
                         .get()
                         .unwrap()
@@ -688,7 +690,10 @@ async fn an_authoritative_local_write_survives_a_concurrent_redis_fill() {
         .get_many_cached_bools(RedisSend::Now, std::slice::from_ref(&owner), LONG_DEADLINE)
         .unwrap();
     accesses.store(0, Ordering::SeqCst);
-    pending.await.unwrap();
+    let reply = pending.await.unwrap();
+    if write_at == 0 {
+        assert_eq!(reply, vec![Some(Value::Bool(true))]);
+    }
     assert_eq!(peer.get_local(&owner).unwrap(), Some(Value::Bool(true)));
 }
 
