@@ -28,9 +28,9 @@ use litellm_ports::decisions::{DecisionsCall, DecisionsCaps, DecisionsProvider};
 use litellm_ports::provider::{
     BetaPlacements, Call, CallResult, Capabilities, ChatProvider, CostBoundProvider,
     CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenRequest,
-    ImageStreamEvent, ImagesProvider, MessagesProvider, OcrProvider, Protocol, ProtocolSet,
-    Provider, ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider,
-    UnaryResult, Upload, UpstreamError, upstream_model_of,
+    ImageStreamEvent, ImagesProvider, MessagesProvider, ModelListingProvider, OcrProvider,
+    Protocol, ProtocolSet, Provider, ProviderId, ProviderPorts, RerankProvider,
+    ResolvedCredentials, ResponsesProvider, UnaryResult, Upload, UpstreamError, upstream_model_of,
 };
 use litellm_protocol::{chat, embeddings, images, messages, ocr, rerank, responses};
 use litellm_util::secret::SecretValue;
@@ -38,6 +38,7 @@ use url::Url;
 
 pub mod agents;
 mod doc_intelligence;
+mod listing;
 
 pub const PROVIDER_ID: &str = "azure_ai";
 pub const DEFAULT_API_VERSION: &str = "2024-05-01-preview";
@@ -399,6 +400,7 @@ pub struct AzureAiAdapter {
     claude: CompatAdapter,
     services: Arc<CompatAdapter>,
     doc_intelligence: doc_intelligence::DocIntelligence,
+    listing: litellm_infra_providers_core::send::Sender,
     host: OnceLock<Arc<AzureAuth>>,
 }
 
@@ -415,6 +417,7 @@ impl AzureAiAdapter {
             claude: build_builtin(CLAUDE_SPEC, &[], deps, &NO_QUIRKS)?,
             services: Arc::new(build_builtin(SERVICES_SPEC, &[], deps, &NO_QUIRKS)?),
             doc_intelligence: doc_intelligence::DocIntelligence::new(deps),
+            listing: listing::sender(deps),
             host: OnceLock::new(),
         })
     }
@@ -462,7 +465,7 @@ impl AzureAiAdapter {
             completions: None,
             embeddings: Some(Arc::clone(&adapter) as Arc<dyn EmbeddingsProvider>),
             count_tokens: Some(Arc::clone(&adapter) as Arc<dyn CountTokensProvider>),
-            models: None,
+            models: Some(Arc::clone(&adapter) as Arc<dyn ModelListingProvider>),
             families: FamilyPorts {
                 images: Some(Arc::clone(&adapter) as Arc<dyn ImagesProvider>),
                 rerank: Some(Arc::clone(&adapter) as Arc<dyn RerankProvider>),

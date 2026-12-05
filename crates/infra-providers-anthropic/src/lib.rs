@@ -12,6 +12,7 @@ mod batches;
 mod chat;
 mod count_tokens;
 mod files;
+mod listing;
 mod messages;
 mod skills;
 
@@ -40,9 +41,9 @@ use litellm_infra_providers_core::transport::PodRoute;
 use litellm_ports::clock::Clock;
 use litellm_ports::provider::{
     BetaPlacements, Call, CallResult, Capabilities, ChatProvider, CostBoundProvider,
-    CountTokensProvider, DeploymentView, FrozenBody, FrozenRequest, MessagesProvider, ParamMatrix,
-    PriceLookup, Protocol, ProtocolSet, Provider, ProviderId, ProviderPorts, ResolvedCredentials,
-    UpstreamError, upstream_model_of,
+    CountTokensProvider, DeploymentView, FrozenBody, FrozenRequest, MessagesProvider,
+    ModelListingProvider, ParamMatrix, PriceLookup, Protocol, ProtocolSet, Provider, ProviderId,
+    ProviderPorts, ResolvedCredentials, UpstreamError, upstream_model_of,
 };
 use litellm_protocol::{chat as chat_wire, messages as messages_wire};
 use litellm_util::secret::SecretValue;
@@ -181,7 +182,7 @@ impl AnthropicAdapter {
             completions: None,
             embeddings: None,
             count_tokens: Some(Arc::clone(&adapter) as Arc<dyn CountTokensProvider>),
-            models: None,
+            models: Some(Arc::clone(&adapter) as Arc<dyn ModelListingProvider>),
             families: litellm_ports::provider::FamilyPorts::default(),
             bound: adapter,
         }
@@ -319,15 +320,9 @@ fn requested_betas(attempt: &Attempt<'_>) -> String {
 }
 
 impl AnthropicAdapter {
-    pub(crate) fn post<B: Serialize>(
-        &self,
-        attempt: &Attempt<'_>,
-        path: &str,
-        body: &B,
-        streaming: bool,
-    ) -> Result<Outbound, UpstreamError> {
-        let bytes = serde_json::to_vec(body).map_err(|_| refused(UpstreamErrorClass::Server))?;
-        let url = endpoint(attempt.deployment.base_url, path);
+    /// The headers every request of the deployment carries: its `anthropic-version`, the betas
+    /// the allowlist lets through and its credential.
+    fn headers(&self, attempt: &Attempt<'_>) -> Result<HeaderMap, UpstreamError> {
         let mut headers = HeaderMap::new();
         headers.insert(
             HeaderName::from_static(VERSION_HEADER),
@@ -339,6 +334,19 @@ impl AnthropicAdapter {
             headers.insert(HeaderName::from_static(BETA_HEADER), betas);
         }
         authorize(&mut headers, attempt.credentials)?;
+        Ok(headers)
+    }
+
+    pub(crate) fn post<B: Serialize>(
+        &self,
+        attempt: &Attempt<'_>,
+        path: &str,
+        body: &B,
+        streaming: bool,
+    ) -> Result<Outbound, UpstreamError> {
+        let bytes = serde_json::to_vec(body).map_err(|_| refused(UpstreamErrorClass::Server))?;
+        let url = endpoint(attempt.deployment.base_url, path);
+        let headers = self.headers(attempt)?;
         self.sender.post(
             attempt.deployment,
             attempt.route,
