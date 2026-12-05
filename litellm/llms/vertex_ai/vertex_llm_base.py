@@ -49,8 +49,8 @@ GOOGLE_IMPORT_ERROR_MESSAGE: Final = (
 
 
 class GoogleProjectNotResolvedError(ValueError):
-    def __init__(self) -> None:
-        super().__init__("Could not resolve project_id")
+    def __init__(self, message: str = "Could not resolve project_id") -> None:
+        super().__init__(message)
 
 
 if TYPE_CHECKING:
