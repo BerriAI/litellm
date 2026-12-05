@@ -2,8 +2,9 @@ import json
 import uuid
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal
 
+from openai.types.responses.response_reasoning_item import Content, ResponseReasoningItem, Summary
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -16,6 +17,25 @@ _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 
 def mint_reasoning_item_id() -> str:
     return f"{REASONING_ITEM_ID_PREFIX}{uuid.uuid4()}"
+
+
+def reasoning_output_item(
+    item_id: str,
+    *,
+    text: str = "",
+    is_summary: bool = False,
+    status: Literal["completed", "incomplete"] = "completed",
+    encrypted_content: str | None = None,
+) -> ResponseReasoningItem:
+    item: Final = ResponseReasoningItem(
+        id=item_id,
+        type="reasoning",
+        status=status,
+        summary=[Summary(type="summary_text", text=text)] if is_summary and text else [],
+        content=[Content(type="reasoning_text", text=text)] if text and not is_summary else [],
+        encrypted_content=encrypted_content,
+    )
+    return item.model_copy(update={"role": "assistant", "phase": None})
 
 
 def is_verifiable_thinking_block(block: Mapping[str, object]) -> bool:

@@ -1561,6 +1561,7 @@ class Message(SafeAttributeModel, OpenAIObject):
     audio: ChatCompletionAudioResponse | None = None
     images: list[ImageURLListItem] | None = None
     reasoning_content: str | None = None
+    reasoning_is_summary: bool | None = Field(default=None, exclude=True)
     thinking_blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None = None
     reasoning_items: list[ChatCompletionReasoningItem] | None = None
     provider_specific_fields: dict[str, Any] | None = Field(default=None)
@@ -1688,6 +1689,7 @@ class Delta(SafeAttributeModel, OpenAIObject):
         annotations: list[ChatCompletionAnnotation] | None
 
     reasoning_content: str | None = None
+    reasoning_is_summary: bool | None = Field(default=None, exclude=True)
     thinking_blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None = None
     reasoning_items: list[ChatCompletionReasoningItem] | None = None
     provider_specific_fields: dict[str, Any] | None = Field(default=None)
