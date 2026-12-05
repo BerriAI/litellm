@@ -5305,13 +5305,44 @@ def test_strip_advisor_blocks_when_no_advisor_tool():
             ],
         },
     ]
-    result = strip_advisor_blocks_from_messages(messages)
+    result = strip_advisor_blocks_from_messages(messages, model="claude-opus-5-5")
     assistant_content = result[1]["content"]
     types = [b["type"] for b in assistant_content]
     assert "server_tool_use" not in types
     assert "advisor_tool_result" not in types
     assert "text" in types
     assert len(assistant_content) == 2
+
+
+@pytest.mark.parametrize(
+    ("drop_params", "dropped"),
+    [(False, False), (True, True), ("true", True)],
+    ids=["kept-for-the-provider", "dropped-under-drop-params", "dropped-under-a-string-flag"],
+)
+def test_transform_request_drops_an_advisor_block_with_a_list_id_only_under_drop_params(
+    drop_params: bool | str, dropped: bool
+) -> None:
+    list_id_result: Final = {"type": "advisor_tool_result", "tool_use_id": ["srvtoolu_01"], "content": "ok"}
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-sonnet-5-5",
+        messages=[
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "server_tool_use", "id": "srvtoolu_01", "name": "advisor", "input": {}},
+                    list_id_result,
+                    {"type": "text", "text": "done"},
+                ],
+            },
+            {"role": "user", "content": "and now?"},
+        ],
+        optional_params={"max_tokens": 64},
+        litellm_params={"drop_params": drop_params},
+        headers={},
+    )
+    kept_types: Final = [block["type"] for block in result["messages"][1]["content"]]
+    assert kept_types == (["text"] if dropped else ["advisor_tool_result", "text"])
 
 
 def test_strip_advisor_blocks_no_op_when_no_advisor_blocks():
@@ -5334,7 +5365,7 @@ def test_strip_advisor_blocks_no_op_when_no_advisor_blocks():
         },
     ]
     original_content = [dict(b) for b in messages[1]["content"]]
-    result = strip_advisor_blocks_from_messages(messages)
+    result = strip_advisor_blocks_from_messages(messages, model="claude-opus-5-5")
     assert result[1]["content"] == original_content
 
 
