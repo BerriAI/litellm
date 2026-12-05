@@ -6,8 +6,9 @@ Transforms between Anthropic/OpenAI tool_use format and LiteLLM search format.
 
 import json
 from collections.abc import Mapping, Sequence
+from posixpath import normpath
 from typing import Final
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from pydantic import TypeAdapter
 from typing_extensions import assert_never
@@ -42,7 +43,8 @@ def _url_matches_domain(url: str, domain: str) -> bool:
     host: Final = (target.hostname or "").lower()
     rule_host, rule_path = _split_domain(domain)
     host_matches: Final = host == rule_host or host.endswith(f".{rule_host}")
-    path_matches: Final = not rule_path or target.path == rule_path or target.path.startswith(f"{rule_path}/")
+    path: Final = normpath(unquote(target.path) or "/")
+    path_matches: Final = not rule_path or path == rule_path or path.startswith(f"{rule_path}/")
     return host_matches and path_matches
 
 

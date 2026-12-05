@@ -1099,6 +1099,7 @@ _PATH_RULE_URLS = (
     "https://example.com/docs/intro",
     "https://example.com/docs-private/x",
     "https://example.com/other/y",
+    "https://example.com/docs/%2e%2e/other/z",
     "https://[unparseable",
 )
 
@@ -1107,10 +1108,22 @@ _PATH_RULE_URLS = (
 @pytest.mark.parametrize(
     ("domain_field", "rule", "expected_urls"),
     [
-        ("allowed_domains", "example.com/other", ["https://example.com/other/y"]),
+        (
+            "allowed_domains",
+            "example.com/other",
+            ["https://example.com/other/y", "https://example.com/docs/%2e%2e/other/z"],
+        ),
         ("allowed_domains", "example.com/docs/", ["https://example.com/docs/intro"]),
         ("allowed_domains", "example.com/docs", ["https://example.com/docs/intro"]),
-        ("blocked_domains", "example.com/docs/", ["https://example.com/docs-private/x", "https://example.com/other/y"]),
+        (
+            "blocked_domains",
+            "example.com/docs/",
+            [
+                "https://example.com/docs-private/x",
+                "https://example.com/other/y",
+                "https://example.com/docs/%2e%2e/other/z",
+            ],
+        ),
     ],
 )
 async def test_messages_web_search_domain_path_rules_match_whole_path_segments(
@@ -1210,7 +1223,14 @@ async def test_router_chat_completion_web_search_honors_the_native_tool_domain_f
     assert mock_asearch.await_args.kwargs.get("search_domain_filter") == expected_provider_filter
 
 
-_PROVIDER_DOMAIN_FIELDS = ("includeDomains", "domain", "siteSearch", "siteSearchFilter")
+_PROVIDER_DOMAIN_FIELDS = (
+    "includeDomains",
+    "include_domains",
+    "search_domain_filter",
+    "domain",
+    "siteSearch",
+    "siteSearchFilter",
+)
 
 
 def _sent_domain_fields(request: httpx.Request) -> dict[str, object]:
@@ -1248,13 +1268,31 @@ def _sent_domain_fields(request: httpx.Request) -> dict[str, object]:
             {"search_provider": "dataforseo", "api_key": "login:password"},
             ["example.org", "example.com"],
             {},
-            id="dataforseo-single-domain-gets-no-list",
+            id="dataforseo-gets-no-list",
         ),
         pytest.param(
             {"search_provider": "dataforseo", "api_key": "login:password"},
             ["example.org"],
-            {"domain": "example.org"},
-            id="dataforseo-takes-one-allowed-domain-as-a-string",
+            {},
+            id="dataforseo-domain-is-left-to-the-result-filter",
+        ),
+        pytest.param(
+            {"search_provider": "perplexity"},
+            [f"site{n}.example" for n in range(20)],
+            {"search_domain_filter": [f"site{n}.example" for n in range(20)]},
+            id="perplexity-takes-its-maximum-of-twenty-domains",
+        ),
+        pytest.param(
+            {"search_provider": "perplexity"},
+            [f"site{n}.example" for n in range(21)],
+            {},
+            id="perplexity-gets-no-list-longer-than-it-accepts",
+        ),
+        pytest.param(
+            {"search_provider": "tavily"},
+            [f"site{n}.example" for n in range(301)],
+            {},
+            id="tavily-gets-no-list-longer-than-it-accepts",
         ),
         pytest.param(
             {"search_provider": "google_pse"},

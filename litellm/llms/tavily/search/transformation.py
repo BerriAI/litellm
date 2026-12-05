@@ -62,6 +62,9 @@ class TavilySearchConfig(BaseSearchConfig):
     def domain_filter_params(self) -> frozenset[str]:
         return frozenset(("search_domain_filter", "include_domains", "exclude_domains"))
 
+    def max_search_domain_filter_entries(self) -> int | None:
+        return 300
+
     def validate_environment(
         self,
         headers: dict[str, object],

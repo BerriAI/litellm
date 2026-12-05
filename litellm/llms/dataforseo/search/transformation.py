@@ -60,8 +60,7 @@ class DataForSEOSearchConfig(BaseSearchConfig):
         return frozenset(("search_domain_filter", "domain", "target"))
 
     def max_search_domain_filter_entries(self) -> int | None:
-        # `domain` takes a single domain
-        return 1
+        return 0
 
     def get_http_method(self) -> Literal["GET", "POST"]:
         """
@@ -179,11 +178,7 @@ class DataForSEOSearchConfig(BaseSearchConfig):
 
         if "search_domain_filter" in optional_params and optional_params["search_domain_filter"]:
             # DataForSEO uses 'domain' parameter to filter by domain
-            task["domain"] = (
-                optional_params["search_domain_filter"]
-                if isinstance(optional_params["search_domain_filter"], str)
-                else optional_params["search_domain_filter"][0]
-            )
+            task["domain"] = optional_params["search_domain_filter"]
 
         # Add defaults if not specified
         if "language_code" not in task and "language_name" not in task:
