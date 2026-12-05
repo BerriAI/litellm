@@ -9078,38 +9078,50 @@ def validate_and_fix_thinking_param(
 
 
 _ROUTES_SENDING_ANTHROPIC_THINKING: Final = frozenset(
-    ("anthropic", "azure_ai", "bedrock", "bedrock_mantle", "databricks", "snowflake", "vertex_ai")
+    ("anthropic", "azure_ai", "bedrock", "bedrock_mantle", "databricks", "litellm_proxy", "snowflake", "vertex_ai")
 )
 _ROUTES_TURNING_THINKING_OFF_WITH_EFFORT_NONE: Final = frozenset(("openrouter",))
-_ROUTES_FORWARDING_THINKING_FALSE: Final = frozenset(("litellm_proxy",))
+
+
+def _is_in_model_cost_map(model: str, custom_llm_provider: str) -> bool:
+    try:
+        _ = get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for unmapped models
+        return False
+    return True
 
 
 def _false_leaves_thinking_on(
     thinking: AnthropicThinkingParam | Literal[False] | None,
     reasoning_effort: str | None,
     *,
-    models: tuple[str, ...],
+    model: str,
+    base_model: str | None,
     custom_llm_provider: str,
 ) -> bool:
-    return (
-        thinking is False
-        and reasoning_effort in (None, "none")
-        and any(litellm.AnthropicModelInfo.thinks_unless_disabled(model, custom_llm_provider) for model in models)
+    if thinking is not False or reasoning_effort not in (None, "none"):
+        return False
+    deciding_model: Final = (
+        model if base_model is None or _is_in_model_cost_map(model, custom_llm_provider) else base_model
     )
+    return litellm.AnthropicModelInfo.thinks_unless_disabled(deciding_model, custom_llm_provider)
 
 
 def thinking_with_false_resolved(
     thinking: AnthropicThinkingParam | Literal[False] | None,
     reasoning_effort: str | None,
     *,
-    models: tuple[str, ...],
+    model: str,
+    base_model: str | None,
     custom_llm_provider: str,
 ) -> AnthropicThinkingParam | Literal[False] | None:
-    if thinking is not False or custom_llm_provider in _ROUTES_FORWARDING_THINKING_FALSE:
+    if thinking is not False:
         return thinking
     disabled: Final[AnthropicThinkingParam] = {"type": "disabled"}
     omitting_thinking_keeps_it_on: Final = custom_llm_provider in _ROUTES_SENDING_ANTHROPIC_THINKING and (
-        _false_leaves_thinking_on(thinking, reasoning_effort, models=models, custom_llm_provider=custom_llm_provider)
+        _false_leaves_thinking_on(
+            thinking, reasoning_effort, model=model, base_model=base_model, custom_llm_provider=custom_llm_provider
+        )
     )
     return disabled if omitting_thinking_keeps_it_on else None
 
@@ -9118,11 +9130,14 @@ def reasoning_effort_with_false_as_none(
     thinking: AnthropicThinkingParam | Literal[False] | None,
     reasoning_effort: str | None,
     *,
-    models: tuple[str, ...],
+    model: str,
+    base_model: str | None,
     custom_llm_provider: str,
 ) -> str | None:
     effort_none_turns_thinking_off: Final = custom_llm_provider in _ROUTES_TURNING_THINKING_OFF_WITH_EFFORT_NONE and (
-        _false_leaves_thinking_on(thinking, reasoning_effort, models=models, custom_llm_provider=custom_llm_provider)
+        _false_leaves_thinking_on(
+            thinking, reasoning_effort, model=model, base_model=base_model, custom_llm_provider=custom_llm_provider
+        )
     )
     return "none" if effort_none_turns_thinking_off else reasoning_effort
 

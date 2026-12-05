@@ -5991,11 +5991,13 @@ def completion(
             if bridges_to_responses_api
             else kwargs.get("allowed_openai_params")
         )
-        thinking_models: Final = tuple(
-            name for name in ((base_model if isinstance(base_model, str) else None), model) if name
-        )
+        thinking_base_model: Final = base_model if isinstance(base_model, str) and base_model else None
         reasoning_effort_for_route: Final = reasoning_effort_with_false_as_none(
-            thinking, reasoning_effort, models=thinking_models, custom_llm_provider=custom_llm_provider
+            thinking,
+            reasoning_effort,
+            model=model,
+            base_model=thinking_base_model,
+            custom_llm_provider=custom_llm_provider,
         )
         optional_param_args: Final = {
             "functions": functions,
@@ -6031,7 +6033,11 @@ def completion(
             "reasoning_effort": reasoning_effort_for_route,
             "verbosity": verbosity,
             "thinking": thinking_with_false_resolved(
-                thinking, reasoning_effort, models=thinking_models, custom_llm_provider=custom_llm_provider
+                thinking,
+                reasoning_effort,
+                model=model,
+                base_model=thinking_base_model,
+                custom_llm_provider=custom_llm_provider,
             ),
             "web_search_options": web_search_options,
             "include_server_side_tool_invocations": (
