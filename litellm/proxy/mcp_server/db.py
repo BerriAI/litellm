@@ -25,6 +25,7 @@ from litellm.proxy._types import (
     NewMCPServerRequest,
     UpdateMCPServerRequest,
 )
+from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # legacy module exports
     SecretMapDecodeError,
     _get_salt_key,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -36,6 +37,8 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # 
     get_salt_key,
 )
 from litellm.proxy.common_utils.fips import fips_mode_active
+from litellm.proxy.config_versions import ConfigChange, VersionDatabase
+from litellm.proxy.mcp_server.config_versioning import mcp_config_snapshot
 from litellm.proxy.mcp_server.oauth_identity_binding import (
     RefreshTokenPresented,
     credential_binding_matches,
@@ -70,14 +73,12 @@ if TYPE_CHECKING:
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 
-class _UserEnvVarsTransactionClient(Protocol):
+class _UserEnvVarsTransactionClient(VersionDatabase, Protocol):
     @property
     def litellm_mcpuserenvvars(self) -> "TableActions[prisma_db_models.LiteLLM_MCPUserEnvVars]": ...
 
     @property
     def litellm_mcpservertable(self) -> "TableActions[prisma_db_models.LiteLLM_MCPServerTable]": ...
-
-    async def execute_raw(self, query: str, *args: object) -> int: ...
 
 
 class _UserEnvVarsTransaction(Protocol):
@@ -742,7 +743,7 @@ async def _mcp_server_write_if_identifier_free(
     server_name: str | None,
     alias: str | None,
     exclude_server_id: str | None,
-    write: "Callable[[TableActions[prisma_db_models.LiteLLM_MCPServerTable]], Awaitable[prisma_db_models.LiteLLM_MCPServerTable | None]]",
+    write: "Callable[[_UserEnvVarsTransactionClient], Awaitable[prisma_db_models.LiteLLM_MCPServerTable | None]]",
     lock_server_id: str | None = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | McpIdentifierConflict | None":
     """Run ``write`` only when no other live row owns ``server_name``/``alias``.
@@ -767,7 +768,7 @@ async def _mcp_server_write_if_identifier_free(
             await tx.execute_raw(
                 'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', lock_server_id
             )
-        return await write(tx.litellm_mcpservertable)
+        return await write(tx)
 
 
 async def _db_find_mcp_server_rows(
@@ -1061,6 +1062,8 @@ async def delete_mcp_server(
     prisma_client: PrismaClient,
     server_id: str,
     invalidate_token_cache: Callable[[str, str], Awaitable[None]] | None = None,
+    *,
+    config_change: ConfigChange | None = None,
 ) -> LiteLLM_MCPServerTable | None:
     """
     Delete the mcp server from the db by server_id
@@ -1080,11 +1083,19 @@ async def delete_mcp_server(
 
     Returns the deleted mcp server record if it exists, otherwise None
     """
-    deleted_server: Final = await MCPServerRepository(prisma_client).table.delete(
-        where={
-            "server_id": server_id,
-        },
-    )
+
+    async def delete_row() -> "prisma_db_models.LiteLLM_MCPServerTable | None":
+        if config_change is None:
+            return await MCPServerRepository(prisma_client).table.delete(where={"server_id": server_id})
+        async with _db_transaction_manager(prisma_client) as tx:
+            row: Final = await tx.litellm_mcpservertable.delete(where={"server_id": server_id})
+            if row is not None:
+                await config_change.record(tx, server_id, mcp_config_snapshot(row))
+        if row is not None:
+            await publish_config_change_for_object_type("litellm_mcpservertable")
+        return row
+
+    deleted_server: Final = await delete_row()
     if deleted_server is not None:
         credential_user_ids: list[str] = []
         try:
@@ -1164,9 +1175,12 @@ async def create_mcp_server_if_identifier_free(
     data_dict["updated_by"] = touched_by
 
     async def _create(
-        table: "TableActions[prisma_db_models.LiteLLM_MCPServerTable]",
+        tx: _UserEnvVarsTransactionClient,
     ) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
-        return await table.create(data=data_dict)
+        row: Final = await tx.litellm_mcpservertable.create(data=data_dict)
+        if row.approval_status == "active":
+            await ConfigChange("mcp_server", "create", touched_by).record(tx, row.server_id, mcp_config_snapshot(row))
+        return row
 
     written: Final = await _mcp_server_write_if_identifier_free(
         prisma_client,
@@ -1180,6 +1194,7 @@ async def create_mcp_server_if_identifier_free(
     if written is None:
         raise RuntimeError("inserted MCP server row missing")
 
+    await publish_config_change_for_object_type("litellm_mcpservertable")
     _decrypt_env_vars_on_returned_row(written)
     return LiteLLM_MCPServerTable.model_validate(written.model_dump())
 
@@ -1301,6 +1316,7 @@ async def _update_mcp_server_row(
     server_id: str,
     data_dict: Mapping[str, object],
     expected_updated_at: datetime | None = None,
+    config_change: ConfigChange | None = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | McpIdentifierConflict | None":
     identifier_write: Final = any(field in data_dict for field in ("server_name", "alias"))
     protocol_write: Final = bool({"transport", "mcp_info"}.intersection(data_dict))
@@ -1323,7 +1339,27 @@ async def _update_mcp_server_row(
             data=data_dict,
         )
 
-    if not identifier_write and not protocol_write:
+    async def _update_in_transaction(
+        tx: _UserEnvVarsTransactionClient,
+    ) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
+        table: Final = tx.litellm_mcpservertable
+        if config_change is None:
+            return await _update(table)
+        before: Final = await table.find_unique(where={"server_id": server_id})
+        if before is None:
+            return None
+        if config_change.change_type == "rollback" and before.approval_status != "active":
+            raise HTTPException(status_code=409, detail="Only active MCP servers can be rolled back")
+        row: Final = await _update(table)
+        if row is not None and row.approval_status == "active":
+            prior: Final = mcp_config_snapshot(before)
+            snapshot: Final = mcp_config_snapshot(row)
+            if snapshot != prior or config_change.change_type == "rollback":
+                await config_change.record(tx, server_id, prior, baseline=True)
+                await config_change.record(tx, server_id, snapshot)
+        return row
+
+    if not identifier_write and not protocol_write and config_change is None:
         return await _update(_mcp_server_table_actions(prisma_client))
     if "alias" in data_dict and not data_dict["alias"] and "server_name" not in data_dict:
         # Clearing the alias drops the prefix to the stored server_name, which
@@ -1336,16 +1372,16 @@ async def _update_mcp_server_row(
             server_name=existing.server_name,
             alias=None,
             exclude_server_id=server_id,
-            write=_update,
-            lock_server_id=server_id if protocol_write else None,
+            write=_update_in_transaction,
+            lock_server_id=server_id if protocol_write or config_change is not None else None,
         )
     return await _mcp_server_write_if_identifier_free(
         prisma_client,
         server_name=_identifier_field(data_dict, "server_name"),
         alias=_identifier_field(data_dict, "alias"),
         exclude_server_id=server_id,
-        write=_update,
-        lock_server_id=server_id if protocol_write else None,
+        write=_update_in_transaction,
+        lock_server_id=server_id if protocol_write or config_change is not None else None,
     )
 
 
@@ -1355,6 +1391,9 @@ async def update_mcp_server(
     touched_by: str,
     fields_set: set[str] | None = None,
     expected_updated_at: datetime | None = None,
+    *,
+    config_change: ConfigChange | None = None,
+    pinned_tools: Mapping[str, PinnedMCPTool] | None = None,
 ) -> LiteLLM_MCPServerTable | McpIdentifierConflict | None:
     """
     Update a new mcp server record in the db
@@ -1442,7 +1481,18 @@ async def update_mcp_server(
         if has_credentials and (data.auth_type or (existing.auth_type if existing else None)) == "oauth2"
         else {}
     )
-    data_dict: Final = {**edited_credentials, **prepared_data, **submitted_credentials, **cleared_auth_fields}
+    pinned_catalog: Final = (
+        {"pinned_tools": safe_dumps({name: tool.model_dump() for name, tool in pinned_tools.items()})}
+        if pinned_tools is not None
+        else {}
+    )
+    data_dict: Final = {
+        **edited_credentials,
+        **prepared_data,
+        **submitted_credentials,
+        **cleared_auth_fields,
+        **pinned_catalog,
+    }
 
     # Clear stale credentials when auth_type changes but no new credentials provided
     if auth_type_changed and "credentials" not in data_dict:
@@ -1510,10 +1560,13 @@ async def update_mcp_server(
         server_id=data.server_id,
         data_dict=data_dict,
         expected_updated_at=expected_updated_at,
+        config_change=config_change,
     )
 
     if isinstance(updated_mcp_server, McpIdentifierConflict):
         return updated_mcp_server
+    if config_change is not None and updated_mcp_server is not None:
+        await publish_config_change_for_object_type("litellm_mcpservertable")
     _decrypt_env_vars_on_returned_row(updated_mcp_server)
     return LiteLLM_MCPServerTable.model_validate(updated_mcp_server.model_dump()) if updated_mcp_server else None
 
@@ -2603,14 +2656,16 @@ async def set_mcp_server_pinned_tools(
     """Replace the server's pinned catalog; ``None`` unpins. Only this write path sets the pin."""
     from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 
-    if await _db_find_mcp_server_row(prisma_client, server_id) is None:
-        return None
     snapshot: Final = {name: tool.model_dump() for name, tool in (pinned_tools or {}).items()}
-    updated: Final = await _db_update_mcp_server_row(
+    updated: Final = await _update_mcp_server_row(
         prisma_client,
-        server_id,
-        {"pinned_tools": safe_dumps(snapshot), "updated_by": touched_by},
+        server_id=server_id,
+        data_dict={"pinned_tools": safe_dumps(snapshot), "updated_by": touched_by},
+        config_change=ConfigChange("mcp_server", "update", touched_by),
     )
+    if updated is None or isinstance(updated, McpIdentifierConflict):
+        return None
+    await publish_config_change_for_object_type("litellm_mcpservertable")
     table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
     decrypt_global_env_var_values(table.env_vars)
     return table

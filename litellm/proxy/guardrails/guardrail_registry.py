@@ -30,6 +30,7 @@ from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
 from litellm.proxy.common_utils.callback_utils import CALLBACK_VAR_ENCRYPTED_PREFIX, is_sensitive_callback_key
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
 from litellm.proxy.common_utils.fips import fips_mode_active
+from litellm.proxy.guardrails.config_versioning import GuardrailConfigWrite, GuardrailDatabaseOwner
 from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
     BedrockGuardrail,
 )
@@ -133,8 +134,10 @@ class _GuardrailRowLike(Protocol):
     def __iter__(self) -> Iterator[tuple[str, object]]: ...
 
 
-def _guardrail_table(prisma_client: PrismaClient) -> "TableActions[prisma_models.LiteLLM_GuardrailsTable]":
+def _guardrail_table(prisma_client: GuardrailDatabaseOwner) -> "TableActions[prisma_models.LiteLLM_GuardrailsTable]":
     """Typed view of the guardrails table actions exposed by the Prisma repository."""
+    if isinstance(prisma_client, GuardrailConfigWrite):
+        return prisma_client.table
     return GuardrailsRepository(prisma_client).table
 
 
@@ -485,7 +488,7 @@ class GuardrailRegistry:
     ###########################################################
     ########### DB management helpers for guardrails ###########
     ############################################################
-    async def add_guardrail_to_db(self, guardrail: Guardrail, prisma_client: PrismaClient):
+    async def add_guardrail_to_db(self, guardrail: Guardrail, prisma_client: GuardrailDatabaseOwner):
         """
         Add a guardrail to the database
         """
@@ -519,7 +522,7 @@ class GuardrailRegistry:
         except Exception as e:
             raise Exception(f"Error adding guardrail to DB: {e}")
 
-    async def delete_guardrail_from_db(self, guardrail_id: str, prisma_client: PrismaClient):
+    async def delete_guardrail_from_db(self, guardrail_id: str, prisma_client: GuardrailDatabaseOwner):
         """
         Delete a guardrail from the database
         """
@@ -531,7 +534,9 @@ class GuardrailRegistry:
         except Exception as e:
             raise Exception(f"Error deleting guardrail from DB: {e}")
 
-    async def update_guardrail_in_db(self, guardrail_id: str, guardrail: Guardrail, prisma_client: PrismaClient):
+    async def update_guardrail_in_db(
+        self, guardrail_id: str, guardrail: Guardrail, prisma_client: GuardrailDatabaseOwner
+    ):
         """
         Update a guardrail in the database
         """
@@ -585,7 +590,9 @@ class GuardrailRegistry:
         except Exception as e:
             raise Exception(f"Error getting guardrails from DB: {e}")
 
-    async def get_guardrail_by_id_from_db(self, guardrail_id: str, prisma_client: PrismaClient) -> Guardrail | None:
+    async def get_guardrail_by_id_from_db(
+        self, guardrail_id: str, prisma_client: GuardrailDatabaseOwner
+    ) -> Guardrail | None:
         """
         Get a guardrail by its ID from the database
         """

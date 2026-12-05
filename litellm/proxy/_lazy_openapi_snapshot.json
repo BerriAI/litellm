@@ -19013,6 +19013,104 @@
           "title": "CiscoAIDefenseRule",
           "type": "object"
         },
+        "ConfigRollbackRequest": {
+          "additionalProperties": false,
+          "description": "Optional empty body. The route identifies the entity and version.",
+          "properties": {},
+          "title": "ConfigRollbackRequest",
+          "type": "object"
+        },
+        "ConfigRollbackResponse": {
+          "properties": {
+            "restored_version": {
+              "title": "Restored Version",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "restored_version"
+          ],
+          "title": "ConfigRollbackResponse",
+          "type": "object"
+        },
+        "ConfigVersion": {
+          "properties": {
+            "change_type": {
+              "enum": [
+                "baseline",
+                "create",
+                "update",
+                "delete",
+                "rollback"
+              ],
+              "title": "Change Type",
+              "type": "string"
+            },
+            "created_at": {
+              "format": "date-time",
+              "title": "Created At",
+              "type": "string"
+            },
+            "created_by": {
+              "title": "Created By",
+              "type": "string"
+            },
+            "version": {
+              "title": "Version",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "version",
+            "change_type",
+            "created_by",
+            "created_at"
+          ],
+          "title": "ConfigVersion",
+          "type": "object"
+        },
+        "ConfigVersionDetail": {
+          "properties": {
+            "change_type": {
+              "enum": [
+                "baseline",
+                "create",
+                "update",
+                "delete",
+                "rollback"
+              ],
+              "title": "Change Type",
+              "type": "string"
+            },
+            "created_at": {
+              "format": "date-time",
+              "title": "Created At",
+              "type": "string"
+            },
+            "created_by": {
+              "title": "Created By",
+              "type": "string"
+            },
+            "snapshot": {
+              "additionalProperties": true,
+              "title": "Snapshot",
+              "type": "object"
+            },
+            "version": {
+              "title": "Version",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "version",
+            "change_type",
+            "created_by",
+            "created_at",
+            "snapshot"
+          ],
+          "title": "ConfigVersionDetail",
+          "type": "object"
+        },
         "ContentFilterAction": {
           "description": "Action to take when content filter detects a match",
           "enum": [
@@ -24187,6 +24285,207 @@
             }
           ],
           "summary": "Get Guardrail Info",
+          "tags": [
+            "guardrails"
+          ]
+        }
+      },
+      "/guardrails/{guardrail_id}/versions": {
+        "get": {
+          "description": "List the most recent saved versions for a database-backed guardrail.",
+          "operationId": "list_guardrail_versions_guardrails__guardrail_id__versions_get",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "guardrail_id",
+              "required": true,
+              "schema": {
+                "title": "Guardrail Id",
+                "type": "string"
+              }
+            },
+            {
+              "in": "query",
+              "name": "before_version",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "maximum": 2147483647,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Before Version"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "items": {
+                      "$ref": "#/components/schemas/ConfigVersion"
+                    },
+                    "title": "Response List Guardrail Versions Guardrails  Guardrail Id  Versions Get",
+                    "type": "array"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "List Guardrail Versions",
+          "tags": [
+            "guardrails"
+          ]
+        }
+      },
+      "/guardrails/{guardrail_id}/versions/{version}": {
+        "get": {
+          "description": "Show a saved guardrail version without exposing provider settings or secrets.",
+          "operationId": "get_guardrail_version_guardrails__guardrail_id__versions__version__get",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "guardrail_id",
+              "required": true,
+              "schema": {
+                "title": "Guardrail Id",
+                "type": "string"
+              }
+            },
+            {
+              "in": "path",
+              "name": "version",
+              "required": true,
+              "schema": {
+                "title": "Version",
+                "type": "integer"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ConfigVersionDetail"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Get Guardrail Version",
+          "tags": [
+            "guardrails"
+          ]
+        }
+      },
+      "/guardrails/{guardrail_id}/versions/{version}/rollback": {
+        "post": {
+          "description": "Restore a saved guardrail configuration and record a new version.",
+          "operationId": "rollback_guardrail_version_guardrails__guardrail_id__versions__version__rollback_post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "guardrail_id",
+              "required": true,
+              "schema": {
+                "title": "Guardrail Id",
+                "type": "string"
+              }
+            },
+            {
+              "in": "path",
+              "name": "version",
+              "required": true,
+              "schema": {
+                "title": "Version",
+                "type": "integer"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConfigRollbackRequest"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": " Body"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ConfigRollbackResponse"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Rollback Guardrail Version",
           "tags": [
             "guardrails"
           ]
@@ -44861,6 +45160,104 @@
   "mcp_management": {
     "components": {
       "schemas": {
+        "ConfigRollbackRequest": {
+          "additionalProperties": false,
+          "description": "Optional empty body. The route identifies the entity and version.",
+          "properties": {},
+          "title": "ConfigRollbackRequest",
+          "type": "object"
+        },
+        "ConfigRollbackResponse": {
+          "properties": {
+            "restored_version": {
+              "title": "Restored Version",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "restored_version"
+          ],
+          "title": "ConfigRollbackResponse",
+          "type": "object"
+        },
+        "ConfigVersion": {
+          "properties": {
+            "change_type": {
+              "enum": [
+                "baseline",
+                "create",
+                "update",
+                "delete",
+                "rollback"
+              ],
+              "title": "Change Type",
+              "type": "string"
+            },
+            "created_at": {
+              "format": "date-time",
+              "title": "Created At",
+              "type": "string"
+            },
+            "created_by": {
+              "title": "Created By",
+              "type": "string"
+            },
+            "version": {
+              "title": "Version",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "version",
+            "change_type",
+            "created_by",
+            "created_at"
+          ],
+          "title": "ConfigVersion",
+          "type": "object"
+        },
+        "ConfigVersionDetail": {
+          "properties": {
+            "change_type": {
+              "enum": [
+                "baseline",
+                "create",
+                "update",
+                "delete",
+                "rollback"
+              ],
+              "title": "Change Type",
+              "type": "string"
+            },
+            "created_at": {
+              "format": "date-time",
+              "title": "Created At",
+              "type": "string"
+            },
+            "created_by": {
+              "title": "Created By",
+              "type": "string"
+            },
+            "snapshot": {
+              "additionalProperties": true,
+              "title": "Snapshot",
+              "type": "object"
+            },
+            "version": {
+              "title": "Version",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "version",
+            "change_type",
+            "created_by",
+            "created_at",
+            "snapshot"
+          ],
+          "title": "ConfigVersionDetail",
+          "type": "object"
+        },
         "HTTPValidationError": {
           "properties": {
             "detail": {
@@ -49462,6 +49859,207 @@
             }
           ],
           "summary": "Store Mcp User Env Vars",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/server/{server_id}/versions": {
+        "get": {
+          "description": "List the most recent saved versions for a database-backed MCP server.",
+          "operationId": "list_mcp_server_versions_v1_mcp_server__server_id__versions_get",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "server_id",
+              "required": true,
+              "schema": {
+                "title": "Server Id",
+                "type": "string"
+              }
+            },
+            {
+              "in": "query",
+              "name": "before_version",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "maximum": 2147483647,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Before Version"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "items": {
+                      "$ref": "#/components/schemas/ConfigVersion"
+                    },
+                    "title": "Response List Mcp Server Versions V1 Mcp Server  Server Id  Versions Get",
+                    "type": "array"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "List Mcp Server Versions",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/server/{server_id}/versions/{version}": {
+        "get": {
+          "description": "Show the managed settings in a saved MCP server version.",
+          "operationId": "get_mcp_server_version_v1_mcp_server__server_id__versions__version__get",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "server_id",
+              "required": true,
+              "schema": {
+                "title": "Server Id",
+                "type": "string"
+              }
+            },
+            {
+              "in": "path",
+              "name": "version",
+              "required": true,
+              "schema": {
+                "title": "Version",
+                "type": "integer"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ConfigVersionDetail"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Get Mcp Server Version",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/server/{server_id}/versions/{version}/rollback": {
+        "post": {
+          "description": "Restore a saved set of MCP server settings and record a new version.",
+          "operationId": "rollback_mcp_server_version_v1_mcp_server__server_id__versions__version__rollback_post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "server_id",
+              "required": true,
+              "schema": {
+                "title": "Server Id",
+                "type": "string"
+              }
+            },
+            {
+              "in": "path",
+              "name": "version",
+              "required": true,
+              "schema": {
+                "title": "Version",
+                "type": "integer"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConfigRollbackRequest"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": " Body"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ConfigRollbackResponse"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Rollback Mcp Server Version",
           "tags": [
             "mcp_management"
           ]

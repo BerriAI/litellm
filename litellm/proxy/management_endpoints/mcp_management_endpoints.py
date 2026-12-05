@@ -67,12 +67,29 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
 )
+from litellm.proxy.config_versions import (
+    ChangeType,
+    ConfigChange,
+    ConfigRollbackRequest,
+    ConfigRollbackResponse,
+    ConfigVersion,
+    ConfigVersionDetail,
+    get_config_version,
+    list_config_versions,
+    require_config_version_admin,
+    version_response,
+)
 from litellm.proxy.management_endpoints.sso.id_jag_assertion_capture import (
     id_jag_assertion_capture_gap,
 )
 from litellm.proxy.management_helpers.audit_logs import (
     get_audit_log_changed_by,
     is_audit_logging_enabled,
+)
+from litellm.proxy.mcp_server.config_versioning import (
+    MCP_SNAPSHOT_FIELDS,
+    mcp_rollback_payload,
+    mcp_rollback_pinned_tools,
 )
 from litellm.proxy.mcp_server.utils import (
     LITELLM_MCP_SERVER_DESCRIPTION,
@@ -2633,7 +2650,9 @@ if MCP_AVAILABLE:
             )
 
         # try to delete the mcp server
-        mcp_server_record_deleted: Final = await delete_mcp_server(prisma_client, server_id)
+        mcp_server_record_deleted: Final = await delete_mcp_server(
+            prisma_client, server_id, config_change=ConfigChange.by_user("mcp_server", "delete", user_api_key_dict)
+        )
 
         if mcp_server_record_deleted is None:
             raise HTTPException(
@@ -3242,6 +3261,15 @@ if MCP_AVAILABLE:
         --header 'Authorization: Bearer your_api_key_here'
         ```
         """
+        return await _apply_mcp_server_update(payload, user_api_key_dict, "update")
+
+    async def _apply_mcp_server_update(
+        payload: UpdateMCPServerRequest,
+        user_api_key_dict: UserAPIKeyAuth,
+        change_type: ChangeType,
+        *,
+        pinned_tools: Mapping[str, PinnedMCPTool] | None = None,
+    ) -> LiteLLM_MCPServerTable:
         prisma_client: Final = get_prisma_client_or_throw(
             "Database not connected. Connect a database to your proxy - https://docs.litellm.ai/docs/simple_proxy#managing-auth---virtual-keys"
         )
@@ -3326,6 +3354,8 @@ if MCP_AVAILABLE:
             payload,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
+            config_change=ConfigChange.by_user("mcp_server", change_type, user_api_key_dict),
+            pinned_tools=pinned_tools,
         )
 
         if isinstance(mcp_server_record_updated, McpIdentifierConflict):
@@ -3371,6 +3401,49 @@ if MCP_AVAILABLE:
             pass
 
         return _redact_mcp_credentials(mcp_server_record_updated)
+
+    @router.get("/server/{server_id}/versions", response_model=tuple[ConfigVersion, ...])
+    @management_endpoint_wrapper
+    async def list_mcp_server_versions(
+        server_id: str,
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+        before_version: Annotated[int | None, Query(ge=1, le=2147483647)] = None,
+    ) -> tuple[ConfigVersion, ...]:
+        """List the most recent saved versions for a database-backed MCP server."""
+        require_config_version_admin(user_api_key_dict)
+        db: Final = get_prisma_client_or_throw("Database not connected").writer_db
+        return await list_config_versions(db, "mcp_server", server_id, before_version)
+
+    @router.get("/server/{server_id}/versions/{version}", response_model=ConfigVersionDetail)
+    @management_endpoint_wrapper
+    async def get_mcp_server_version(
+        server_id: str, version: int, user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+    ) -> ConfigVersionDetail:
+        """Show the managed settings in a saved MCP server version."""
+        require_config_version_admin(user_api_key_dict)
+        db: Final = get_prisma_client_or_throw("Database not connected").writer_db
+        saved: Final = await get_config_version(db, "mcp_server", server_id, version)
+        return version_response(saved, MCP_SNAPSHOT_FIELDS)
+
+    @router.post("/server/{server_id}/versions/{version}/rollback")
+    @management_endpoint_wrapper
+    async def rollback_mcp_server_version(
+        server_id: str,
+        version: int,
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+        _body: ConfigRollbackRequest | None = None,
+    ) -> ConfigRollbackResponse:
+        """Restore a saved set of MCP server settings and record a new version."""
+        require_config_version_admin(user_api_key_dict)
+        db: Final = get_prisma_client_or_throw("Database not connected").writer_db
+        saved: Final = await get_config_version(db, "mcp_server", server_id, version)
+        await _apply_mcp_server_update(
+            mcp_rollback_payload(server_id, saved),
+            user_api_key_dict,
+            "rollback",
+            pinned_tools=mcp_rollback_pinned_tools(saved),
+        )
+        return ConfigRollbackResponse(restored_version=version)
 
     @router.post(
         "/make_public",
