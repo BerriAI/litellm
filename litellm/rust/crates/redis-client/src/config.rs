@@ -470,26 +470,29 @@ mod tests {
     const SALT: &[u8] = b"redis-client-key-salt";
     const AES_IV: [u8; 16] = [7; 16];
     const DES_IV: [u8; 8] = [7; 8];
-    const OPENSSL_KEY: &str = "-----BEGIN PRIVATE KEY-----
-MC4CAQAwBQYDK2VwBCIEIPZi/sVwfl31RuldRWGBkxFUm0MRR4zS/AbJfSTz5gOw
------END PRIVATE KEY-----";
-    const OPENSSL_HMAC_WITH_SHA1_KEY: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
-MIGVMFEGCSqGSIb3DQEFDTBEMCMGCSqGSIb3DQEFDDAWBBCRvGF1153XINGkL/wD
+    const OPENSSL_KEY: &str = "MC4CAQAwBQYDK2VwBCIEIPZi/sVwfl31RuldRWGBkxFUm0MRR4zS/AbJfSTz5gOw";
+    const OPENSSL_HMAC_WITH_SHA1_KEY: &str =
+        "MIGVMFEGCSqGSIb3DQEFDTBEMCMGCSqGSIb3DQEFDDAWBBCRvGF1153XINGkL/wD
 EgY4AgIIADAdBglghkgBZQMEASoEEH9vndpePllOy6PJUhCMlAUEQLdZnvnhiZuO
 sLWSue44qzZw+jyxQrpO9O8SISliRoKVOjdLkXgrHZl5wtIPiMXhoT8MRinzg6cd
-y63XfYzSYy8=
------END ENCRYPTED PRIVATE KEY-----";
-    const OPENSSL_PBE_SHA1_3DES_KEY: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
-MFgwHAYKKoZIhvcNAQwBAzAOBAiCCdCCvCTnsAICCAAEOMVv1UPE3cHvyeVvhGCd
-zXA1SpqeOrKcBoTKZLC4qYz3gAVroajHXDfTrpKq/N+ojqtnYPwGCWpD
------END ENCRYPTED PRIVATE KEY-----";
-    const OPENSSL_PBE_SHA1_RC4_128_KEY: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
-MFAwHAYKKoZIhvcNAQwBATAOBAjTvdpgk5rFsQICCAAEMKXaF0krhnKC9g4DqR0A
-7s6f0+miF76+Nl6x6lN0KbFcxUIAju2eZsGlwWmfs8fgXA==
------END ENCRYPTED PRIVATE KEY-----";
+y63XfYzSYy8=";
+    const OPENSSL_PBE_SHA1_3DES_KEY: &str =
+        "MFgwHAYKKoZIhvcNAQwBAzAOBAiCCdCCvCTnsAICCAAEOMVv1UPE3cHvyeVvhGCd
+zXA1SpqeOrKcBoTKZLC4qYz3gAVroajHXDfTrpKq/N+ojqtnYPwGCWpD";
+    const OPENSSL_PBE_SHA1_RC4_128_KEY: &str =
+        "MFAwHAYKKoZIhvcNAQwBATAOBAjTvdpgk5rFsQICCAAEMKXaF0krhnKC9g4DqR0A
+7s6f0+miF76+Nl6x6lN0KbFcxUIAju2eZsGlwWmfs8fgXA==";
+
+    /// An OpenSSL PEM block from its label and base64 body
+    fn openssl_pem(label: &str, body: &str) -> pem::Pem {
+        pem::parse(format!(
+            "-----BEGIN {label}-----\n{body}\n-----END {label}-----"
+        ))
+        .unwrap()
+    }
 
     fn key_der() -> Vec<u8> {
-        pem::parse(OPENSSL_KEY).unwrap().into_contents()
+        openssl_pem("PRIVATE KEY", OPENSSL_KEY).into_contents()
     }
 
     fn pbkdf2(prf: pbes2::Pbkdf2Prf) -> pbes2::Kdf<'static> {
@@ -614,7 +617,7 @@ MFAwHAYKKoZIhvcNAQwBATAOBAjTvdpgk5rFsQICCAAEMKXaF0krhnKC9g4DqR0A
 
     #[rstest]
     fn an_openssl_key_whose_prf_defaults_to_hmac_with_sha1_is_refused() {
-        let key = pem::parse(OPENSSL_HMAC_WITH_SHA1_KEY).unwrap();
+        let key = openssl_pem("ENCRYPTED PRIVATE KEY", OPENSSL_HMAC_WITH_SHA1_KEY);
 
         let refused = decrypt(key.contents(), KEY_PASSWORD);
 
@@ -849,7 +852,7 @@ MFAwHAYKKoZIhvcNAQwBATAOBAjTvdpgk5rFsQICCAAEMKXaF0krhnKC9g4DqR0A
     #[case::pbe_sha1_3des(OPENSSL_PBE_SHA1_3DES_KEY)]
     #[case::pbe_sha1_rc4_128(OPENSSL_PBE_SHA1_RC4_128_KEY)]
     fn a_pkcs12_pbe_key_is_refused(#[case] key: &str) {
-        let key = pem::parse(key).unwrap();
+        let key = openssl_pem("ENCRYPTED PRIVATE KEY", key);
 
         let result = decrypt(key.contents(), KEY_PASSWORD);
 
