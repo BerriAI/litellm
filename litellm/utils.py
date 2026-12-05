@@ -9056,20 +9056,18 @@ def validate_and_fix_openai_tools(tools: list | None) -> list[dict] | None:
 
 def validate_and_fix_thinking_param(
     thinking: AnthropicThinkingParam | bool | None,
-) -> AnthropicThinkingParam | None:
+) -> AnthropicThinkingParam | Literal[False] | None:
     """
-    Coerces bool thinking values (True becomes enabled with the default medium budget, False becomes None)
-    and normalizes camelCase keys in the thinking param to snake_case.
-    Handles clients that send budgetTokens instead of budget_tokens.
+    Coerces thinking=True to enabled with the default medium budget, keeps thinking=False for
+    completion() to resolve once the provider is known, and normalizes camelCase keys in the
+    thinking param to snake_case. Handles clients that send budgetTokens instead of budget_tokens.
     """
     if thinking is True:
         return cast(
             "AnthropicThinkingParam",
             {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET},
         )
-    if thinking is False:
-        return None
-    if thinking is None or not isinstance(thinking, dict):
+    if thinking is None or thinking is False or not isinstance(thinking, dict):
         return thinking
     normalized: Final = dict(thinking)
     if "budgetTokens" in normalized and "budget_tokens" not in normalized:
@@ -9077,6 +9075,20 @@ def validate_and_fix_thinking_param(
     elif "budgetTokens" in normalized and "budget_tokens" in normalized:
         normalized.pop("budgetTokens")
     return cast("AnthropicThinkingParam", normalized)
+
+
+def thinking_with_false_as_disabled(
+    thinking: AnthropicThinkingParam | Literal[False] | None, *, model: str, custom_llm_provider: str
+) -> AnthropicThinkingParam | None:
+    from litellm.litellm_core_utils.get_supported_openai_params import supports_openai_param
+
+    if thinking is not False:
+        return thinking
+    disabled: Final[AnthropicThinkingParam] = {"type": "disabled"}
+    omitting_thinking_keeps_it_on: Final = litellm.AnthropicModelInfo.thinks_unless_disabled(
+        model, custom_llm_provider
+    ) and supports_openai_param("thinking", model=model, custom_llm_provider=custom_llm_provider)
+    return disabled if omitting_thinking_keeps_it_on else None
 
 
 def cleanup_none_field_in_message(message: AllMessageValues):

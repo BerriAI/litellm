@@ -316,3 +316,7 @@ def get_supported_openai_params(
             return None
 
     return None
+
+
+def supports_openai_param(param: str, *, model: str, custom_llm_provider: str) -> bool:
+    return param in (get_supported_openai_params(model=model, custom_llm_provider=custom_llm_provider) or ())
