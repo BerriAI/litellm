@@ -524,14 +524,14 @@ fn console_pages() -> Vec<Value> {
     registry["pages"].as_array().unwrap().clone()
 }
 
-/// Design pages that `pages.json` does not list: the dashboard is the shell of the console
-/// (not a page of its own) and `mcp` is the router group whose page is the MCP server page.
-const DESIGN_ONLY_PAGES: [&str; 2] = ["dashboard", "mcp"];
+/// Design pages that `pages.json` does not list: the dashboard is the shell of the console (not a
+/// page of its own; its root route is the landing redirect).
+const DESIGN_ONLY_PAGES: [&str; 1] = ["dashboard"];
 
 #[test]
 fn console_pages_matrix_is_complete() {
     let pages = console_pages();
-    assert_eq!(pages.len(), 52, "13 top pages and 39 console pages");
+    assert_eq!(pages.len(), 53, "14 top pages and 39 console pages");
     let ids: BTreeSet<&str> = pages.iter().map(|p| p["id"].as_str().unwrap()).collect();
     assert_eq!(ids.len(), pages.len(), "page ids are unique");
     // The page set against the design's A.3.11 table.

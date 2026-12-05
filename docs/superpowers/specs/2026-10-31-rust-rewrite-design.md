@@ -6947,6 +6947,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 
 **实现期回写（console-mcp-pages，2026-12-02，协调方裁定，取推荐项）**
 - **`/mcp/oauth/callback` 页面取消**：每用户的上游 OAuth 流在服务端 §8.10.12 的 `/callback` 完成，落点是 `/authorize/flow`，或草稿的 `return_to` 加 `mcp_draft_oauth=<outcome>`；console 永远收不到 `code` 与 `state`，也没有授权码交换的管理路由，所以没有回调落地页。A.3.11 表、`pages.json`、页面规格与 `p10_closure` 的页面矩阵同步去掉该页（顶层页 13 个，控制台页 39 个，共 52 个；A.3.11 为 54 项）。
+- **`/mcp/oauth/callback` 页面恢复** [用户裁定 2026-12-05：MCP OAuth 回调页要做]：上一条的取消作废。控制台恢复该页（`pages.json` 顶层页 14 个，共 53 页），无会话可开，避免 `code` 随登录跳转出现在 `return_to`。规则（fail closed）：控制台发起授权时（mcp-servers 页 `mcp_draft_oauth` 部件调用 `POST /admin/v1/mcp-server-drafts/{id}/oauth/authorize`）只接受 https 且带 `state` 的 `authorization_url`，把 `state` 与返回路径存入本标签页 sessionStorage（10 分钟内有效），存不下则不发起；回调页读出即删除该项，`error` 参数只显示为文本、不转发；`state` 缺失、无存项、过期或不符一律拒绝且不转发 `code`；相符时以 `code`、`state`（及 `iss`）导航到网关 `/callback`，由服务端再次核对停放的流并换取 token；页面先把地址替换为不带参数的回调路径，`code` 与 token 不写入任何浏览器存储；返回链接只取 `safeReturnTo` 认可的同源控制台路径，否则 `/mcp-servers`，回调地址里的 `return_to` 参数忽略。**DESIGN-GAP（后端）**：草稿授权与 `/callback` 换码现用网关自身的 `/callback` 作 `redirect_uri`，上游因此不会回到本页；要让本页处在 live 路径上，后端须为该流登记并发送 `<控制台源>/ui/mcp/oauth/callback` 作 `redirect_uri`，换码时用同一值。
 - **`/chat` 挂接 MCP**：选 server 来自 `GET me/mcp-servers`；工具经 `GET /mcp-rest/tools/list` 与 `POST /mcp-rest/tools/call` 取得与调用，凭证是 playground key（Bearer，无 cookie），`x-mcp-servers` 只收窄、不扩大授权集合（§8.10.7）；浏览器里没有 JSON-RPC 会话。挂接了工具时对话不流式：模型的 `tool_calls` 经上述路由执行，结果回给模型，至多 8 轮。
 - **`/connect` 客户端配置**：不新增路由，由 console 用 `GET /ui/v1/config` 的 `data_plane_base_url` 与 `GET me/mcp-servers` 的 server 列表本地生成通用 MCP 客户端 JSON：`{"mcpServers": {"<server 名>": {"url": "<data_plane_base_url>/<server 名>/mcp", "headers": {"Authorization": "Bearer <YOUR_LITELLM_KEY>"}}}}`（路径取 §8.10.5 的 `/{server}/mcp`，名字按路径段转义）。key 永远是占位符，不取、不显示任何真实密钥；页面提供复制按钮。
 
@@ -10027,7 +10028,7 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 
 共 86 项（页面 54 项，UI 能力 32 项）。
 
-页面清单（9 个顶层页、6 个顶层子页、39 个控制台页，共 54 项；`/mcp/oauth/callback` 页面已取消，见 §8.25.2 的页面取消说明）以 `legacyPageRoutes.ts` 与 `ui/litellm-dashboard/src/app/(dashboard)/` 目录（41 个子目录去掉 `components/`、`hooks/`）为准，下表逐页一行；Rust 系统的 `console/` 需覆盖全部页面的能力，页面到新 API 的映射与验收见 §8.25.2、§8.25.3。
+页面清单（9 个顶层页、6 个顶层子页、39 个控制台页，共 54 项；`/mcp/oauth/callback` 页面曾取消，现按用户裁定 59 恢复，见 §8.25.2 回写；表中键为 `mcp/oauth/callback`）以 `legacyPageRoutes.ts` 与 `ui/litellm-dashboard/src/app/(dashboard)/` 目录（41 个子目录去掉 `components/`、`hooks/`）为准，下表逐页一行；Rust 系统的 `console/` 需覆盖全部页面的能力，页面到新 API 的映射与验收见 §8.25.2、§8.25.3。
 
 | 页面 | 类别 | 状态 |
 |---|---|---|
@@ -10035,7 +10036,7 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | chat | 顶层页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
 | connect | 顶层页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
 | login | 顶层页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
-| mcp | 顶层页 | 不适用（旧顶层 `app/mcp` 只含 `/mcp/oauth/callback` 一页，该页已取消：每用户上游 OAuth 在服务端 §8.10.12 `/callback` 完成，console 收不到 `code` 与 `state`，见 §8.25.2 实现期回写 console-mcp-pages 2026-12-02）**[设计方决定，console-mcp-pages 2026-12-02 协调方裁定；console-pages 2026-12-05 核对，待用户确认]** |
+| mcp/oauth/callback | 顶层页 | 实现中（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`；vitest `mcp::state_checked_relay_to_gateway_callback`、`mcp::provider_error_shown`、`mcp::same_origin_return_only`、`pages_top::mcp_callback_without_a_state_forwards_no_code`、`pages_top::mcp_callback_with_another_state_forwards_no_code`、`pages_top::draft_authorization_keeps_the_gateway_state_that_the_callback_then_checks`；页面 `console/src/pages/custom/McpOAuthCallback.tsx`，无会话可开；只在 `state` 等于本标签页发起授权时存下的值才把 `code` 交给网关 `/callback`，缺失或不符拒绝且不转发，存下的 state 用后即删，地址栏去掉 `code`，返回链接只走本控制台路径；草稿授权由 mcp-servers 页的 `mcp_draft_oauth` 部件发起并存 state。待 slot 运行后改已验收；live 路径待后端把草稿授权的 `redirect_uri` 指向本页，见 §8.25.2 回写）[用户裁定 2026-12-05：MCP OAuth 回调页要做] |
 | model_hub | 顶层页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
 | model_hub_table | 顶层页 | 已验收（用例 `console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway`） |
 | moyai | 顶层页 | 不适用（见附录 A.4：Moyai、产品遥测、Lens 均记不适用，不向厂商回传数据，无公开契约）**[设计方决定，经用户授权代决 2026-11-01]** |
@@ -10346,7 +10347,7 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 | `lite autoroute start/stop`（本机临时 proxy） | `commands/autoroute/` | 网关侧 `router-profiles` 加 `litellm up`；本地试用用 `deploy/compose` | 不适用（附理由） | server 依赖 PG 与 Redis（§4.1），无法作为无依赖的临时进程运行；能力由网关侧智能路由提供 |
 | `lite encryption migrate` | `commands/encryption.py` | `litellm admin kek` | 实现中（`litellm admin kek`：crates/cli/src/cmd/admin.rs:50；未运行） | — |
 | `litellm` / `litellm-proxy` 入口（启动 Python proxy） | `litellm_cli/main.py` | `litellm-server` | 未开始 | — |
-| 管理 UI（Next.js） | `ui/litellm-dashboard/` | `console/`（§8.25） | 实现中（P11：用例 `console::serving::spa_fallback_serves_index_for_deep_links_but_not_for_missing_assets`、`console::serving::security_headers_are_present_on_every_console_response`、`console::supply_chain::pages_json_lists_the_13_top_and_39_dashboard_pages_exactly`，用例在未合入分支 feature/console-mcp-pages，合入后生效；页面级 vitest 与 Playwright 需 `LITELLM_TEST_NETWORK=1`，默认 skip，登记见 `docs/superpowers/live-acceptance-register.md`） | — |
+| 管理 UI（Next.js） | `ui/litellm-dashboard/` | `console/`（§8.25） | 实现中（P11：用例 `console::serving::spa_fallback_serves_index_for_deep_links_but_not_for_missing_assets`、`console::serving::security_headers_are_present_on_every_console_response`、`console::supply_chain::pages_json_lists_the_14_top_and_39_dashboard_pages_exactly`，用例在未合入分支 feature/console-mcp-pages，合入后生效；页面级 vitest 与 Playwright 需 `LITELLM_TEST_NETWORK=1`，默认 skip，登记见 `docs/superpowers/live-acceptance-register.md`） | — |
 | VS Code 扩展 | `vscode-extension/` | `clients/vscode/`（§8.27.2） | 实现中（P11：用例 `client::vscode::node_unit_tests_pass`、`client::vscode_package::package_script_builds_a_vsix_whose_manifest_matches_package_json`、`client::vscode_package::vsix_contains_no_source_maps_tests_or_node_modules_secrets`；vsix 打包登记见 register 第 92 节，登记见 `docs/superpowers/live-acceptance-register.md`） | — |
 | Terraform provider | `terraform/provider/` | `clients/terraform-provider-litellm/`（§8.27.3） | 实现中（P11：用例 `client::terraform::go_unit_tests_pass`、`client::terraform::provider_never_logs_or_prints`、`client::terraform::acceptance_against_a_containerized_gateway`，用例在未合入分支 feature/p11-terraform，合入后生效；acceptance 需要容器化或真实网关，登记见 `docs/superpowers/live-acceptance-register.md`） | — |
 | Terraform 部署模块（AWS、GCP） | `terraform/litellm/{aws,gcp}` | `deploy/terraform/{aws,gcp}` | 实现中（P11：用例 `deploy::terraform_modules::terraform_validate_passes`、`deploy::terraform_modules::aws_deploys_a_single_server_image_variable`、`deploy::terraform_modules::gcp_deploys_a_single_server_image_variable`；`terraform validate` 与云上 apply 未验收，登记见 `docs/superpowers/live-acceptance-register.md`） | — |

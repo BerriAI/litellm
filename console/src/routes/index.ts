@@ -13,8 +13,9 @@ export interface PageEntry {
 
 export const pages: readonly PageEntry[] = registry.pages as PageEntry[];
 
-/** Pages that open without a session (an invited person, the public catalog). */
-export const publicPageIds: ReadonlySet<string> = new Set(['onboarding', 'model_hub', 'model_hub_table']);
+/** Pages that open without a session (an invited person, the public catalog, the MCP OAuth callback,
+ * whose code must never ride a sign-in redirect). */
+export const publicPageIds: ReadonlySet<string> = new Set(['onboarding', 'model_hub', 'model_hub_table', 'mcp']);
 
 const publicPaths: ReadonlySet<string> = new Set(
   pages.filter((page) => publicPageIds.has(page.id)).map((page) => page.path),

@@ -1,6 +1,6 @@
 import type { PageSpec } from '../kit/types';
 import type { Field } from '../kit/types';
-import { body, form, id, integrationForm, json, list, names, num, remove, report, row, secretJson, setting, text } from './helpers';
+import { body, form, id, integrationForm, json, list, names, num, remove, report, row, secretJson, setting, text, widget } from './helpers';
 
 const INTEGRATIONS = '/admin/v1/integrations';
 const GUARDRAILS = '/admin/v1/guardrails';
@@ -214,6 +214,8 @@ export const integrationSpecs: Readonly<Record<string, PageSpec>> = {
       }),
       list(`${OPENAPI_SPECS}/{spec_id}/tools`),
       list('/admin/v1/mcp-catalog/discover', { filters: ['query', 'category'] }),
+      // The upstream authorization of a draft: its state is kept for the callback page to check.
+      widget('mcp_draft_oauth'),
     ],
     health_status: list(`${MCP}/{server_id}/health`),
     submissions_and_toolsets: [
