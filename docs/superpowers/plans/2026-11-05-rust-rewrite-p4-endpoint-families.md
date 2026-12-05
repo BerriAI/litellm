@@ -807,6 +807,7 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 - **E-FU-3**：重复挂载由唯一索引保证，冲突映射为 400 `InvalidRequest`。提交 `68568a6cb0`（DDL）、`209ab1038f`。ADR-037 决定 11。
 - **E-FU-4（用户已裁定，现在建）**：`FileCopier` 由 `FilesEndpoint` 实现，`resources::attach_file_copier` 注入，`VectorStoreResources::over(svc, copier)` 接收，`ResourceRepo::adopt_binding` 绑定副本，所有失败路径删除副本。设计 §8.18.10 后续回写、ADR-037 决定 12，报告 `.superpowers/sdd/p4-followup-filecopier-report.md`。
 - **E-FU-5（用户已裁定）**：删除 team 的级联把该 team 的 active 托管资源转 `deleting`：`retire_team`（`delete_team` 与 `delete_org` 的 system team 共用）在同一事务内调用 `retire_team_resources`，补偿任务异步删除 provider 副本，到 `deleted` 或 `orphaned` 后 DEK shred 放行。只动该 team 的 active 行，重复执行空操作，有未决 operation 的 team 在级联前已 409。设计 §8.18.6.7 与 §6.1 回写、ADR-037 决定 13，报告 `.superpowers/sdd/p4-followup-filecopier-report.md`。
+- **E-FU-6（用户裁定 45，2026-12-05）**：azure、azure_ai、bedrock、mistral、openrouter、vllm、watsonx、nvidia_nim 加入 UD-28 封闭表，codex×2、gigachat、langfuse、milvus、openai_passthrough（HTTP）、typesafe 不适用。实现与裁定见设计 §8.18.9 UD-28 第 8 步（上游模型替换、`resolve_deployment`、bedrock 官方主机与区域、api-version 白名单、watsonx 作用域、无价与不计量路由准入前拒绝、`Rater` 回退模型），lane `passthrough-cloud`（分支 `feature/passthrough-cloud`），写入未编译，待 slot 编译与 `xtask openapi` 重新生成 `console/openapi/data_plane.json`。
 
 ## 设计 ↔ 计划对照表
 
@@ -886,6 +887,14 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 | §8.18.7.5 重复挂载 | 唯一索引与 400 映射 | 后续 E-FU-3 |
 | §8.18.7.5 文件复制 | `FileCopier`、`adopt_binding`、注入 | 后续 E-FU-4 |
 | §8.18.6.7 team 删除的托管资源 | `TeamDeleted` 落地：级联内 active 资源转 `deleting`，补偿异步删除，shred 放行 | 后续 E-FU-5 |
+| §8.18.9 UD-28 第 8 步 封闭表 | 8 个云 provider 前缀与 `Handler`（`hosted_vllm` 目录 provider） | 后续 E-FU-6（用户裁定 45，lane passthrough-cloud） |
+| §8.18.9 UD-28 第 8 步 模型解析与上游模型替换 | azure 路径段、bedrock 模型段编码、nvidia_nim 组段、watsonx `model_id`、请求体 `model` | 后续 E-FU-6 |
+| §8.18.9 UD-28 第 8 步 凭证 | `resolve_deployment`（所有者与 origin 检查、AD 主机、SigV4 签名、bedrock 官方主机与区域） | 后续 E-FU-6 |
+| §8.18.9 UD-28 第 8 步 转发头与 API 版本 | 不声明协议头；`api-version` 白名单与重复拒绝、watsonx `version` | 后续 E-FU-6 |
+| §8.18.9 UD-28 第 8 步 watsonx 作用域 | 强制 deployment `project_id`/`space_id` | 后续 E-FU-6 |
+| §8.18.9 UD-28 第 8 步 计费 | 无价与不计量路由在准入前以 `price_required` 拒绝，`Rater` 回退模型，bedrock 与 watsonx 解析器 | 后续 E-FU-6 |
+| §8.18.9 UD-28 第 8 步 不适用 | codex×2、gigachat、langfuse、milvus、openai_passthrough、typesafe 逐行理由，parity 夹具 `g11-provider-passthrough` | 后续 E-FU-6 |
+| §8.18.9 UD-28 第 8 步 文档 | data-plane OpenAPI `provider-passthrough` 族 | 后续 E-FU-6 |
 
 ### 反向（任务 → 设计条目）
 

@@ -5079,6 +5079,25 @@ kind = "local"
 fresh = "hours72"
 
 [[evidence]]
+id = "g11-07"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /azure/{endpoint:path}",
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /azure_ai/{endpoint:path}",
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /bedrock/{endpoint:path}",
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /mistral/{endpoint:path}",
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /nvidia_nim/{endpoint:path}",
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /openrouter/{endpoint:path}",
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /vllm/{endpoint:path}",
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /watsonx/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+]
+kind = "local"
+fresh = "hours72"
+note = "user ruling 45 (2026-12-05); the real cloud upstreams (Azure AD, SigV4, IBM IAM) are E-LIVE-1 debt"
+
+[[evidence]]
 id = "g12-05"
 rows = [
   "A2-g12:POST /claude_code_gateway/v1/logs",
