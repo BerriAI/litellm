@@ -88,8 +88,23 @@ def team_window_counter(team_id: str, budget_duration: str) -> str:
     return f"spend:team:{team_id}:window:{budget_duration}"
 
 
-def team_member_counter(user_id: str, team_id: str) -> str:
-    return f"spend:team_member:{user_id}:{team_id}"
+class TeamMemberCounterKey(str):
+    """The counter key joins the ids with an unescaped colon, so the ids ride along for readers that need the exact
+    pair when either one holds a colon."""
+
+    __slots__ = ("team_id", "user_id")
+    user_id: str
+    team_id: str
+
+    def __new__(cls, user_id: str, team_id: str) -> TeamMemberCounterKey:
+        key: Final = super().__new__(cls, f"spend:team_member:{user_id}:{team_id}")
+        key.user_id = user_id
+        key.team_id = team_id
+        return key
+
+
+def team_member_counter(user_id: str, team_id: str) -> TeamMemberCounterKey:
+    return TeamMemberCounterKey(user_id, team_id)
 
 
 def user_counter(user_id: str) -> str:

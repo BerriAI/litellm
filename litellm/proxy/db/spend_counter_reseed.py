@@ -32,7 +32,7 @@ from litellm.proxy.spend_tracking.spend_counter_batch import (
     record_spend_counter_value,
 )
 from litellm.redis.stores.spend_counters import END_USER_COUNTER_PREFIX, SPEND_COUNTERS_TARGET, SpendCounterStore
-from litellm.redis.stores.spend_counters.types import parse_customer_window_counter
+from litellm.redis.stores.spend_counters.types import TeamMemberCounterKey, parse_customer_window_counter
 from litellm.repositories.end_user_repository import EndUserRepository
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.project_repository import ProjectRepository
@@ -216,6 +216,40 @@ class SpendCounterReseed:
         )
 
     @staticmethod
+    async def _team_member_row(prisma_client: "PrismaClient", counter_key: str) -> object | None:
+        """Ids that join to the same key share one counter, so every member who has a row must seed it with the same
+        value whoever asks first. With no last-colon row they had no seed before, so they still get none unless fail
+        closed is on, where no seed is a 503 and the highest spend is used."""
+        from litellm.proxy.proxy_server import fail_closed_budget_enforcement_enabled
+
+        table: Final = TeamMembershipRepository(prisma_client).table
+        suffix: Final = counter_key[len("spend:team_member:") :]
+        last_colon_ids: Final = suffix.rsplit(":", 1)
+        if len(last_colon_ids) != 2:
+            return None
+        if not isinstance(counter_key, TeamMemberCounterKey) or suffix.count(":") == 1:
+            return await table.find_unique(
+                where={"user_id_team_id": {"user_id": last_colon_ids[0], "team_id": last_colon_ids[1]}}
+            )
+        rows: Final = await table.find_many(
+            where={
+                "OR": [
+                    {"user_id": suffix[:index], "team_id": suffix[index + 1 :]}
+                    for index, char in enumerate(suffix)
+                    if char == ":"
+                ]
+            }
+        )
+        if not any((row.user_id, row.team_id) == (counter_key.user_id, counter_key.team_id) for row in rows):
+            return None
+        return next(
+            (row for row in rows if [row.user_id, row.team_id] == last_colon_ids),
+            max(rows, key=lambda row: row.spend)
+            if len(rows) == 1 or fail_closed_budget_enforcement_enabled()
+            else None,
+        )
+
+    @staticmethod
     async def _counter_row(prisma_client: "PrismaClient", counter_key: str) -> object | None:
         async with db_lookup_gate.current():
             customer: Final = _CUSTOMER_COUNTER.fullmatch(counter_key)
@@ -267,13 +301,7 @@ class SpendCounterReseed:
                 token: Final = counter_key[len("spend:key:") :]
                 return await VerificationTokenRepository(prisma_client).table.find_unique(where={"token": token})
             if counter_key.startswith("spend:team_member:"):
-                suffix: Final = counter_key[len("spend:team_member:") :]
-                if ":" not in suffix:
-                    return None
-                user_id, team_id = suffix.rsplit(":", 1)
-                return await TeamMembershipRepository(prisma_client).table.find_unique(
-                    where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}}
-                )
+                return await SpendCounterReseed._team_member_row(prisma_client, counter_key)
             if counter_key.startswith("spend:team:"):
                 return await TeamRepository(prisma_client).table.find_unique(
                     where={"team_id": counter_key[len("spend:team:") :]}
