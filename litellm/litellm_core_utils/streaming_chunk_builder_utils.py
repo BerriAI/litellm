@@ -246,6 +246,17 @@ def apply_grounding_request_counts(
     return counted.model_copy(update=updates)
 
 
+def _count_prompt_tokens(
+    count: Callable[[Sequence[ChatCompletionToolParam]], int], tools: Sequence[ChatCompletionToolParam]
+) -> int:
+    if tools:
+        try:
+            return count(tools)
+        except (KeyError, AttributeError, TypeError, ValueError):
+            print_verbose("token_counter could not count the request's tools, counting the messages only")
+    return count(())
+
+
 class ChunkProcessor:
     def __init__(self, chunks: list, messages: Sequence | None = None):
         self.chunks = self._sort_chunks(chunks)
@@ -1126,7 +1137,10 @@ class ChunkProcessor:
                 else (
                     count_prompt_tokens()
                     if count_prompt_tokens
-                    else token_counter(model=model, messages=messages, tools=list(tools))
+                    else _count_prompt_tokens(
+                        lambda tool_list: token_counter(model=model, messages=messages, tools=list(tool_list) or None),
+                        tools,
+                    )
                 )
             )
         except Exception:  # don't allow this failing to block a complete streaming response from being returned
