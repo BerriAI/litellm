@@ -6205,7 +6205,8 @@ class ProxyLogging:
         """
         Release an ended request's v3 concurrency acquisition independently of logging.
         The request stash serializes release with callbacks and clears the acquisition,
-        so repeated cleanup cannot release another request's slot.
+        so repeated cleanup cannot release another request's slot. A completed request's
+        legacy limiter slot is released by its success or failure callback.
         """
         await self.arelease_request_parallel_slot()
 
@@ -6225,8 +6226,17 @@ class ProxyLogging:
             case _:
                 return
 
-    arelease_max_parallel_requests_on_disconnect = arelease_max_parallel_requests
-    _arelease_max_parallel_requests_on_disconnect = arelease_max_parallel_requests
+    async def arelease_max_parallel_requests_on_disconnect(self, user_api_key_dict: UserAPIKeyAuth) -> None:
+        """Release the slot of a request that ended with no logging callback to release it: a client gone before
+        anything was billed, or a realtime session that logged nothing. Either limiter frees only a slot this request
+        recorded taking, so a refused request or a repeated cleanup releases nothing."""
+        limiter: Final = self.get_proxy_hook("parallel_request_limiter")
+        if isinstance(limiter, _PROXY_MaxParallelRequestsHandler):
+            await limiter.async_release_admitted_max_parallel_requests(user_api_key_dict)
+        else:
+            await self.arelease_request_parallel_slot()
+
+    _arelease_max_parallel_requests_on_disconnect = arelease_max_parallel_requests_on_disconnect
 
     async def arelease_responses_websocket_slot(
         self,
