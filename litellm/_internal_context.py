@@ -33,6 +33,8 @@ internal_parent_request_id: Final[ContextVar[str | None]] = ContextVar("internal
 # moment they can land on either side of a window boundary and disagree with each other.
 _billing_time: Final[ContextVar[datetime | None]] = ContextVar("billing_time", default=None)
 
+_call_start: Final[ContextVar[datetime | None]] = ContextVar("call_start", default=None)
+
 _post_response: Final[ContextVar[bool]] = ContextVar("post_response", default=False)
 
 _service_target: Final[ContextVar[str | None]] = ContextVar("service_target", default=None)
@@ -255,3 +257,16 @@ def current_billing_time() -> datetime:
     """The pinned billing moment, or now in UTC outside a pinned block."""
     pinned: Final = _billing_time.get()
     return pinned if pinned is not None else datetime.now(timezone.utc)
+
+
+@contextmanager
+def call_started_at(moment: datetime | None) -> Generator[None]:
+    token: Final = _call_start.set(moment)
+    try:
+        yield
+    finally:
+        _restore(_call_start, token)
+
+
+def current_call_start() -> datetime | None:
+    return _call_start.get()

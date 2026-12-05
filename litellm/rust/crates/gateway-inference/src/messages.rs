@@ -195,6 +195,8 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
             self.gateway.secrets.as_ref(),
         )
         .await?;
+        shaping.settings.started_at = record::read(|entries| entries.start())
+            .and_then(|start| jiff::Timestamp::try_from(start).ok());
         let call = MessagesCall {
             timeout: routing::timeout(
                 deployment,

@@ -4,16 +4,17 @@ Each helper reads the facts Python holds into the document the bridge reads, and
 API returned. ``None`` from ``price`` means Rust left the call to Python, which then prices it the old way."""
 
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime
 from types import MappingProxyType
 from typing import Final, Literal
 
 from typing_extensions import ReadOnly, TypedDict
 
-from litellm._internal_context import current_billing_time
+from litellm._internal_context import current_billing_time, current_call_start
 from litellm.cost.shared.utils import (
     BilledTokenRates,
     BilledUsage,
+    as_utc,
     billed_usage,
 )
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
@@ -73,6 +74,7 @@ class _PriceDocument(TypedDict):
     data_residency: ReadOnly[str | None]
     vertex_location: ReadOnly[str | None]
     at: ReadOnly[str]
+    started_at: ReadOnly[str | None]
     adjust: ReadOnly[AdjustFacts | None]
 
 
@@ -105,11 +107,12 @@ def _search_context(size: str | None) -> SearchContextSize | None:
 
 
 def _billed_at(current_time: datetime | None) -> str:
-    reference: Final = current_time if current_time is not None else current_billing_time()
-    aware: Final = (
-        reference.astimezone(timezone.utc) if reference.tzinfo is not None else reference.replace(tzinfo=timezone.utc)
-    )
-    return aware.isoformat()
+    return as_utc(current_time if current_time is not None else current_billing_time()).isoformat()
+
+
+def _started_at() -> str | None:
+    start: Final = current_call_start()
+    return None if start is None else as_utc(start).isoformat()
 
 
 def price(
@@ -131,6 +134,7 @@ def price(
         data_residency=data_residency,
         vertex_location=vertex_location,
         at=_billed_at(current_time),
+        started_at=_started_at(),
         adjust=adjust,
     )
     return model_cost_inputs.price(document, row)

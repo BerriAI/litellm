@@ -149,6 +149,8 @@ pub struct TokenCall {
     #[cfg_attr(feature = "serde", serde(default))]
     pub vertex_location: Option<Box<str>>,
     pub at: jiff::Timestamp,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub started_at: Option<jiff::Timestamp>,
     /// The discount and margin key, absent where Python applies neither (`cost_per_token`)
     #[cfg_attr(feature = "serde", serde(default))]
     pub adjust: Option<AdjustFacts>,
@@ -197,6 +199,7 @@ pub fn price_token_call<T: PricingTable + ?Sized>(
                 data_residency: data_residency(call.data_residency.as_deref()),
                 vertex_location: call.vertex_location,
                 at: call.at,
+                started_at: call.started_at,
             },
             adjustments: call.adjust.map_or(AdjustmentPolicy::None, |key| {
                 AdjustmentPolicy::Apply {

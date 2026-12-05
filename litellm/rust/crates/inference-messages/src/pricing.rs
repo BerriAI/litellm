@@ -57,6 +57,8 @@ pub struct PricedCall {
     pub usage: TokenUsage,
     /// The billable tier, already resolved from the served and requested tiers
     pub service_tier: Option<String>,
+    /// When the call started, for an off-peak block priced at request start
+    pub started_at: Option<jiff::Timestamp>,
 }
 
 /// Prices a finished call over the host's price table, `None` when no row prices it
@@ -92,6 +94,7 @@ impl PricedCall {
             data_residency: identity.data_residency.clone(),
             vertex_location: identity.vertex_location.as_deref().map(Into::into),
             at,
+            started_at: self.started_at,
             adjust: Some(AdjustFacts {
                 provider: Some(self.provider.as_str().into()),
                 model: None,
@@ -155,6 +158,7 @@ pub(crate) struct CallPricing {
     requested_tier: Option<String>,
     requested_fast: bool,
     inject_stream_cost: bool,
+    started_at: Option<jiff::Timestamp>,
 }
 
 impl CallPricing {
@@ -173,6 +177,7 @@ impl CallPricing {
             requested_tier: requested.service_tier,
             requested_fast: requested.fast,
             inject_stream_cost: requested.inject_stream_cost,
+            started_at: requested.started_at,
         }
     }
 
@@ -189,6 +194,7 @@ impl CallPricing {
             identity: self.identity.clone(),
             usage: metered.usage,
             service_tier: service_tier.clone(),
+            started_at: self.started_at,
         })?;
         let receipt = if free {
             Receipt {
@@ -305,6 +311,7 @@ pub(crate) struct RequestedPricing {
     pub(crate) service_tier: Option<String>,
     pub(crate) fast: bool,
     pub(crate) inject_stream_cost: bool,
+    pub(crate) started_at: Option<jiff::Timestamp>,
 }
 
 /// The service tier a call bills (`_resolve_billable_service_tier`, which Python calls): a served tier

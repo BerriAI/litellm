@@ -504,6 +504,7 @@ fn tier_price(basis: TierBasis, over: u64, flat: &FlatPrice) -> Result<Sourced, 
             flat.path.clone(),
             Repr::SuffixInsideBlock {
                 block: "tiered_pricing",
+                suffix: "band or tier",
             },
         ));
     }
@@ -573,51 +574,61 @@ fn guardrail_prices(wire: &EntryWire) -> impl Iterator<Item = Sourced> + '_ {
 }
 
 fn off_peak(block: &OffPeakBlock, problems: &mut Vec<Error>) -> Option<OffPeak> {
-    let rates = off_peak_rates(&block.prices, problems);
+    let (rates, bands) = off_peak_rates(&block.prices, problems);
     let schedule = schedule(block, problems)?;
-    let off_peak = OffPeak::new(schedule, rates);
+    let off_peak = OffPeak::banded(schedule, rates, bands);
     if off_peak.is_none() {
         problems.push(Error::from_key("off_peak_pricing", Repr::NoOffPeakPrices));
     }
-    off_peak
+    off_peak.map(|off_peak| off_peak.priced_at(block.priced_at.unwrap_or_default()))
 }
 
-fn off_peak_rates(prices: &[FlatPrice], problems: &mut Vec<Error>) -> OffPeakRates {
-    let mut rates = OffPeakRates::default();
+/// The block's flat rates and its rates by the prompt band each `_above_<n>_tokens` key names
+fn off_peak_rates(
+    prices: &[FlatPrice],
+    problems: &mut Vec<Error>,
+) -> (OffPeakRates, BTreeMap<NonZeroU64, OffPeakRates>) {
+    let mut flat_rates = OffPeakRates::default();
+    let mut bands = BTreeMap::<NonZeroU64, OffPeakRates>::new();
     for flat in prices {
-        if flat.flat.has_suffix() {
+        if flat.flat.tier.is_some() {
             problems.push(Error::new(
                 flat.path.clone(),
                 Repr::SuffixInsideBlock {
                     block: "off_peak_pricing",
+                    suffix: "tier",
                 },
             ));
             continue;
         }
-        let slot = match flat.flat.meter {
-            Meter::Input(InputUnit::Token(TokenKind::Text)) => &mut rates.input,
-            Meter::Output(OutputUnit::Token(TokenKind::Text)) => &mut rates.output,
-            Meter::Output(OutputUnit::ReasoningToken) => &mut rates.reasoning,
+        let slot: fn(&mut OffPeakRates) -> &mut Option<UnitPrice> = match flat.flat.meter {
+            Meter::Input(InputUnit::Token(TokenKind::Text)) => |rates| &mut rates.input,
+            Meter::Output(OutputUnit::Token(TokenKind::Text)) => |rates| &mut rates.output,
+            Meter::Output(OutputUnit::ReasoningToken) => |rates| &mut rates.reasoning,
             Meter::CacheRead {
                 kind: TokenKind::Text,
                 mode: CacheReadMode::Implicit,
-            } => &mut rates.cache_read,
+            } => |rates| &mut rates.cache_read,
             Meter::CacheRead {
                 kind: TokenKind::Text,
                 mode: CacheReadMode::Explicit,
-            } => &mut rates.explicit_cache_read,
+            } => |rates| &mut rates.explicit_cache_read,
             Meter::CacheWrite {
                 kind: TokenKind::Text,
                 ttl: CacheTtl::Default,
-            } => &mut rates.cache_write,
+            } => |rates| &mut rates.cache_write,
             _ => {
                 problems.push(Error::new(flat.path.clone(), Repr::NotAnOffPeakRate));
                 continue;
             }
         };
-        *slot = Some(flat.price);
+        let rates = match flat.flat.band {
+            Band::Base => &mut flat_rates,
+            Band::OverPromptTokens(floor) => bands.entry(floor).or_default(),
+        };
+        *slot(rates) = Some(flat.price);
     }
-    rates
+    (flat_rates, bands)
 }
 
 fn schedule(block: &OffPeakBlock, problems: &mut Vec<Error>) -> Option<Schedule> {
@@ -670,7 +681,7 @@ fn schedule(block: &OffPeakBlock, problems: &mut Vec<Error>) -> Option<Schedule>
 
 #[cfg(test)]
 mod tests {
-    use litellm_cost::price::{Channel, ServiceTier};
+    use litellm_cost::price::{Channel, OffPeakClock, ServiceTier};
     use litellm_cost::schedule::{UtcWindow, Weekday};
     use rstest::rstest;
     use serde_json::{Value, json};
@@ -874,9 +885,14 @@ mod tests {
         "/off_peak_pricing/output_cost_per_image",
         "not_an_off_peak_rate"
     )]
-    #[case::off_peak_band(
-        json!({"off_peak_pricing": {"hours_utc": "00:00-01:00", "input_cost_per_token_above_200k_tokens": 1}}),
-        "/off_peak_pricing/input_cost_per_token_above_200k_tokens",
+    #[case::off_peak_tier(
+        json!({"off_peak_pricing": {"hours_utc": "00:00-01:00", "input_cost_per_token_priority": 1}}),
+        "/off_peak_pricing/input_cost_per_token_priority",
+        "suffix_inside_block"
+    )]
+    #[case::off_peak_band_with_a_tier(
+        json!({"off_peak_pricing": {"hours_utc": "00:00-01:00", "input_cost_per_token_above_200k_tokens_flex": 1}}),
+        "/off_peak_pricing/input_cost_per_token_above_200k_tokens_flex",
         "suffix_inside_block"
     )]
     fn rules_across_keys_name_where_each_price_came_from(
@@ -1209,6 +1225,75 @@ mod tests {
             }
         );
         assert_eq!(prices.iter().count(), 0);
+    }
+
+    #[rstest]
+    fn off_peak_band_keys_lower_into_bands_beside_the_flat_rates() {
+        let prices = prices(json!({"off_peak_pricing": {
+            "hours_utc": "00:00-01:00",
+            "cache_read_input_token_cost": 1e-6,
+            "cache_read_input_token_cost_above_262144_tokens": 4e-6,
+            "input_cost_per_token_above_200k_tokens": 2e-6
+        }}))
+        .unwrap();
+        let off_peak = prices.off_peak().unwrap();
+        let floor = |tokens: u64| NonZeroU64::new(tokens).unwrap();
+
+        assert_eq!(
+            off_peak.rates(),
+            &OffPeakRates {
+                cache_read: UnitPrice::new(1e-6),
+                ..OffPeakRates::default()
+            }
+        );
+        assert_eq!(
+            off_peak.bands().collect::<Vec<_>>(),
+            [
+                (
+                    floor(200_000),
+                    &OffPeakRates {
+                        input: UnitPrice::new(2e-6),
+                        ..OffPeakRates::default()
+                    }
+                ),
+                (
+                    floor(262_144),
+                    &OffPeakRates {
+                        cache_read: UnitPrice::new(4e-6),
+                        ..OffPeakRates::default()
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn a_block_priced_only_by_a_band_keeps_its_prices() {
+        let prices = prices(json!({"off_peak_pricing": {
+            "hours_utc": "00:00-01:00",
+            "output_cost_per_token_above_128k_tokens": 1e-6
+        }}))
+        .unwrap();
+
+        assert_eq!(prices.off_peak().unwrap().bands().count(), 1);
+    }
+
+    #[rstest]
+    #[case::unset(None, OffPeakClock::Completion)]
+    #[case::completion(Some("completion"), OffPeakClock::Completion)]
+    #[case::request_start(Some("request_start"), OffPeakClock::RequestStart)]
+    fn priced_at_sets_the_off_peak_clock(
+        #[case] priced_at: Option<&str>,
+        #[case] expected: OffPeakClock,
+    ) {
+        let prices = prices(json!({"off_peak_pricing": {
+            "hours_utc": "00:00-01:00",
+            "priced_at": priced_at,
+            "input_cost_per_token": 1e-6
+        }}))
+        .unwrap();
+
+        assert_eq!(prices.off_peak().unwrap().clock(), expected);
     }
 
     #[rstest]

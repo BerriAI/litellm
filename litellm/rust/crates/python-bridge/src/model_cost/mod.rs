@@ -871,6 +871,7 @@ def write(key, row):
                 identity: litellm_inference_messages::PricingIdentity::default(),
                 usage,
                 service_tier: None,
+                started_at: None,
             },
         )
         .map(|receipt| receipt.total)

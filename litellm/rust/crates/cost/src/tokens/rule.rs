@@ -111,6 +111,7 @@ impl Rule {
             speed: None,
             inference_geo: None,
             at: basis.at,
+            started_at: basis.started_at,
             overlay: None,
         };
         match self {

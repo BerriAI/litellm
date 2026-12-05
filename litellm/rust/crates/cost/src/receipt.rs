@@ -114,6 +114,7 @@ impl Receipt {
                 data_residency: None,
                 vertex_location: None,
                 at: jiff::Timestamp::UNIX_EPOCH,
+                started_at: None,
             },
             total,
         }

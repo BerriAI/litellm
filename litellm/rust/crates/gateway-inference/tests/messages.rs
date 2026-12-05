@@ -1114,6 +1114,42 @@ async fn a_priced_answer_carries_its_cost(
     assert_eq!(sent, expected);
 }
 
+/// A row priced at request start bills a `/v1/messages` call at the rate open when the gateway received it, though
+/// the call finishes after that window closes.
+#[tokio::test]
+async fn a_call_priced_at_request_start_bills_the_window_it_started_in() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(message_response())
+        .mount(&upstream)
+        .await;
+    let (app, gateway) =
+        support::app_and_gateway_finishing_at("anthropic/test-model", &upstream.uri(), || {
+            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(3)
+        });
+    let minute_of_day = jiff::Timestamp::now().as_second().rem_euclid(86_400) / 60;
+    let utc = |minute: i64| format!("{:02}:{:02}", minute.rem_euclid(1_440) / 60, minute % 60);
+    gateway.install(support::cost_map(json!({"test-model": {
+        "litellm_provider": "anthropic",
+        "input_cost_per_token": 0.5,
+        "output_cost_per_token": 0.25,
+        "off_peak_pricing": {
+            "hours_utc": format!("{}-{}", utc(minute_of_day - 60), utc(minute_of_day + 60)),
+            "priced_at": "request_start",
+            "input_cost_per_token": 0.25,
+            "output_cost_per_token": 0.125,
+        },
+    }})));
+    let response = support::post(
+        app,
+        "/v1/messages",
+        json!({"model": "public/model", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(response.headers()["x-litellm-response-cost"], "0.375");
+}
+
 /// A `/v1/messages` call the provider fails carries the zero cost and the attempt's timeout the
 /// proxy's handler adds, and none of the provider's headers.
 #[tokio::test]

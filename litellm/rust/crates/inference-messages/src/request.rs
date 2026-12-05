@@ -189,6 +189,7 @@ pub(super) async fn provider_call(
         service_tier: effective.params.service_tier.clone(),
         fast: effective.params.speed == Some(Recognized::Known(Speed::Fast)),
         inject_stream_cost: false,
+        started_at: shaping.settings.started_at,
     };
     let trimmed =
         without_additional_drop_params(effective, &shaping.settings.additional_drop_params)?;

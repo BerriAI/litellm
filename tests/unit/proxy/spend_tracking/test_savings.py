@@ -1444,3 +1444,99 @@ def test_modeled_baseline_uses_recorded_prices_and_preserves_other_actual_charge
     assert result.savings == pytest.approx(-0.09)
     assert price_baseline_comparison(snapshot.model_copy(update={"prices": None}), usage, "modeled") is None
     assert marks_gateway_injection({"litellm_gateway_injected_cache": True}, "dep-a") is False
+
+
+@pytest.mark.parametrize(
+    ("started_at", "billed_at", "saved_per_read"),
+    (
+        ("2026-12-02T22:59:55+00:00", "2026-12-02T23:00:05+00:00", 0.01 - 0.001),
+        ("2026-12-02T23:59:55+00:00", "2026-12-03T00:00:05+00:00", 0.002 - 0.0002),
+    ),
+    ids=("started before the window", "started in the window"),
+)
+def test_prompt_caching_savings_read_the_off_peak_window_at_the_call_start(
+    monkeypatch: pytest.MonkeyPatch, started_at: str, billed_at: str, saved_per_read: float
+) -> None:
+    model: Final = "off-peak-savings-start-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_token": 0.01,
+            "output_cost_per_token": 0.02,
+            "cache_read_input_token_cost": 0.001,
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "off_peak_pricing": {
+                "hours_utc": "23:00-00:00",
+                "priced_at": "request_start",
+                "input_cost_per_token": 0.002,
+                "cache_read_input_token_cost": 0.0002,
+            },
+        },
+    )
+    usage: Final = Usage(
+        prompt_tokens=100,
+        completion_tokens=10,
+        total_tokens=110,
+        prompt_tokens_details={"text_tokens": 40, "cached_tokens": 60, "cache_creation_tokens": 0},
+    )
+
+    saved: Final = prompt_caching_savings_for_request(
+        model=model,
+        custom_llm_provider="openai",
+        usage_object=usage.model_dump(),
+        billed_at=billed_at,
+        started_at=started_at,
+    )
+
+    assert saved == pytest.approx(60 * saved_per_read)
+
+
+@pytest.mark.parametrize(
+    ("cost_breakdown", "saved_per_read"),
+    (
+        ({"priced_start": "2026-12-03T00:00:02+00:00"}, 0.01 - 0.001),
+        ({"priced_start": None}, 0.01 - 0.001),
+        ({}, 0.002 - 0.0002),
+    ),
+    ids=("start recorded after the window", "no start recorded for the call", "row written without the field"),
+)
+def test_prompt_caching_savings_read_the_window_at_the_start_the_spend_was_priced_at(
+    monkeypatch: pytest.MonkeyPatch, cost_breakdown: dict[str, str | None], saved_per_read: float
+) -> None:
+    model: Final = "off-peak-savings-recorded-start-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_token": 0.01,
+            "output_cost_per_token": 0.02,
+            "cache_read_input_token_cost": 0.001,
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "off_peak_pricing": {
+                "hours_utc": "23:00-00:00",
+                "priced_at": "request_start",
+                "input_cost_per_token": 0.002,
+                "cache_read_input_token_cost": 0.0002,
+            },
+        },
+    )
+    usage: Final = Usage(
+        prompt_tokens=100,
+        completion_tokens=10,
+        total_tokens=110,
+        prompt_tokens_details={"text_tokens": 40, "cached_tokens": 60, "cache_creation_tokens": 0},
+    )
+
+    saved: Final = prompt_caching_savings_for_request(
+        model=model,
+        custom_llm_provider="openai",
+        usage_object=usage.model_dump(),
+        cost_breakdown=cost_breakdown,
+        billed_at="2026-12-03T00:00:10+00:00",
+        started_at="2026-12-02T23:59:52+00:00",
+    )
+
+    assert saved == pytest.approx(60 * saved_per_read)

@@ -61,7 +61,7 @@ pub struct Price {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Prices {
     rates: BTreeMap<Price, UnitPrice>,
-    off_peak: Option<OffPeak>,
+    off_peak: Option<Box<OffPeak>>,
     billing: Billing,
 }
 
@@ -129,11 +129,28 @@ pub enum TierScope {
     WholeCall,
 }
 
-/// Rates that replace the row's token rates while a UTC window in the schedule is open
+/// Rates that replace the row's token rates while a UTC window in the schedule is open. A prompt over a band's floor
+/// reads that band's rates ahead of the flat ones
 #[derive(Clone, Debug, PartialEq)]
 pub struct OffPeak {
     schedule: Schedule,
     rates: OffPeakRates,
+    bands: BTreeMap<NonZeroU64, OffPeakRates>,
+    clock: OffPeakClock,
+}
+
+/// The moment of a call its off-peak schedule is read at, from `off_peak_pricing.priced_at`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, strum::VariantArray)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum OffPeakClock {
+    #[default]
+    Completion,
+    RequestStart,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -195,7 +212,7 @@ impl Prices {
     ) -> Self {
         Self {
             rates,
-            off_peak,
+            off_peak: off_peak.map(Box::new),
             billing,
         }
     }
@@ -209,7 +226,7 @@ impl Prices {
     }
 
     pub fn off_peak(&self) -> Option<&OffPeak> {
-        self.off_peak.as_ref()
+        self.off_peak.as_deref()
     }
 
     pub fn billing(&self) -> Billing {
@@ -219,7 +236,26 @@ impl Prices {
 
 impl OffPeak {
     pub fn new(schedule: Schedule, rates: OffPeakRates) -> Option<Self> {
-        (rates != OffPeakRates::default()).then_some(Self { schedule, rates })
+        Self::banded(schedule, rates, BTreeMap::new())
+    }
+
+    /// `None` when neither the flat rates nor any band prices a meter
+    pub fn banded(
+        schedule: Schedule,
+        rates: OffPeakRates,
+        bands: BTreeMap<NonZeroU64, OffPeakRates>,
+    ) -> Option<Self> {
+        let unpriced = OffPeakRates::default();
+        (rates != unpriced || bands.values().any(|band| *band != unpriced)).then_some(Self {
+            schedule,
+            rates,
+            bands,
+            clock: OffPeakClock::default(),
+        })
+    }
+
+    pub fn priced_at(self, clock: OffPeakClock) -> Self {
+        Self { clock, ..self }
     }
 
     pub fn schedule(&self) -> &Schedule {
@@ -228,6 +264,24 @@ impl OffPeak {
 
     pub fn rates(&self) -> &OffPeakRates {
         &self.rates
+    }
+
+    pub fn bands(&self) -> impl DoubleEndedIterator<Item = (NonZeroU64, &OffPeakRates)> {
+        self.bands.iter().map(|(floor, rates)| (*floor, rates))
+    }
+
+    pub fn clock(&self) -> OffPeakClock {
+        self.clock
+    }
+
+    /// Whether a window is open at the moment of `call` this block's clock reads, its completion unless the block
+    /// prices at request start and the call says when it started
+    pub fn is_open_for(&self, call: &CallContext) -> bool {
+        let moment = match (self.clock, call.started_at) {
+            (OffPeakClock::RequestStart, Some(started_at)) => started_at,
+            _ => call.at,
+        };
+        self.schedule.is_open(moment)
     }
 }
 
@@ -280,6 +334,29 @@ mod tests {
                     ..OffPeakRates::default()
                 }
             )
+            .is_some()
+        );
+    }
+
+    #[rstest]
+    fn off_peak_band_rates_alone_price_the_block() {
+        let schedule = Schedule {
+            windows: Vec::new(),
+            weekday_timezone: None,
+        };
+        let banded = |rates: OffPeakRates| {
+            OffPeak::banded(
+                schedule.clone(),
+                OffPeakRates::default(),
+                BTreeMap::from([(NonZeroU64::new(1_000).unwrap(), rates)]),
+            )
+        };
+        assert_eq!(banded(OffPeakRates::default()), None);
+        assert!(
+            banded(OffPeakRates {
+                cache_read: UnitPrice::new(1.0),
+                ..OffPeakRates::default()
+            })
             .is_some()
         );
     }

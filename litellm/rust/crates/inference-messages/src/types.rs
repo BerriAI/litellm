@@ -130,6 +130,10 @@ pub struct MessagesSettings {
     /// Each streamed usage event carries its cost as `usage.cost`
     #[serde(default)]
     pub inject_stream_cost: bool,
+    /// When the call's logger says it started, the moment an off-peak block priced at request start reads. A host
+    /// sets it, never Python's settings dict
+    #[serde(skip)]
+    pub started_at: Option<jiff::Timestamp>,
 }
 
 impl MessagesSettings {

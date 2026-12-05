@@ -54,6 +54,7 @@ from pydantic import (
     field_serializer,
     field_validator,
     model_serializer,
+    with_config,
 )
 from pydantic.main import IncEx
 from pydantic_core import core_schema
@@ -308,6 +309,7 @@ class OffPeakWindow(TypedDict, total=False):
     weekdays: ReadOnly[Sequence[int | str]]
 
 
+@with_config(ConfigDict(extra="allow"))
 class OffPeakPricing(TypedDict, total=False):
     """Time-windowed off-peak rates for providers that discount by time of day (e.g. DeepSeek).
 
@@ -315,12 +317,15 @@ class OffPeakPricing(TypedDict, total=False):
     applying on every day of the week; a window may wrap past midnight. windows adds
     day-of-week-qualified rules (e.g. weekend-only whole-day off-peak), matched as a union
     with hours_utc. weekday_timezone names the IANA calendar weekdays are read on, defaulting
-    to UTC. Any rate left unset falls back to the standard rate.
+    to UTC. priced_at picks the moment the windows are read at, the completion unless set to
+    request_start. A rate key may carry a prompt-token band suffix, applied like the top-level
+    bands. Any rate left unset falls back to the block's flat rate, then the standard rate.
     """
 
     hours_utc: ReadOnly[str | Sequence[str]]
     windows: ReadOnly[Sequence[OffPeakWindow]]
     weekday_timezone: ReadOnly[str]
+    priced_at: ReadOnly[Literal["completion", "request_start"]]
     input_cost_per_token: ReadOnly[float]
     output_cost_per_token: ReadOnly[float]
     output_cost_per_reasoning_token: ReadOnly[float]
@@ -3957,8 +3962,9 @@ class CostBreakdown(TypedDict, total=False):
     """
     Detailed cost breakdown for a request.
 
-    ``service_tier``, ``data_residency``, and ``vertex_location`` record the pricing
-    basis the cost was computed on, not what the caller asked for. A consumer that has
+    ``service_tier``, ``data_residency``, ``vertex_location``, and ``priced_start`` (the
+    call start an off-peak window priced at request start was read at, ISO 8601 in UTC)
+    record the pricing basis the cost was computed on, not what the caller asked for. A consumer that has
     to price a counterfactual against this request (what another model would have
     charged for it) needs the same basis to compare like with like, and re-deriving it
     from the request is not possible after the fact: the tier the biller used comes
@@ -3970,6 +3976,7 @@ class CostBreakdown(TypedDict, total=False):
     service_tier: str | None
     data_residency: str | None
     vertex_location: ReadOnly[str | None]
+    priced_start: ReadOnly[str | None]
     input_cost: float  # Cost of raw (non-cached) input tokens only
     cache_read_cost: float  # Cost of cache-read tokens (discounted rate)
     cache_creation_cost: float  # Cost of cache-write tokens (premium rate)

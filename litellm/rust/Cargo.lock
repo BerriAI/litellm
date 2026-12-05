@@ -4444,6 +4444,7 @@ dependencies = [
  "litellm-gateway",
  "litellm-gateway-auth",
  "litellm-gateway-auth-core",
+ "litellm-gateway-inference",
  "litellm-host",
  "litellm-host-http",
  "litellm-http",

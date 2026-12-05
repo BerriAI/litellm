@@ -371,6 +371,19 @@ fn global_drop_params(py: Python<'_>) -> PyResult<bool> {
     Ok(module_global(py, "drop_params")?.is_some_and(|value| value.is(PyBool::new(py, true))))
 }
 
+/// The start `Logging` records for the call, its spend log's `startTime`. A logger without a readable one leaves the
+/// call priced at its completion
+fn logged_start(arguments: &Bound<'_, PyDict>) -> Option<jiff::Timestamp> {
+    let seconds = arguments
+        .get_item("litellm_logging_obj")
+        .ok()??
+        .getattr("priced_start_time")
+        .and_then(|start| start.call_method0("timestamp"))
+        .and_then(|seconds| seconds.extract::<f64>())
+        .ok()?;
+    Some(crate::auth::convert::timestamp(seconds))
+}
+
 fn anthropic_auth_fields(py: Python<'_>) -> PyResult<&'static [String]> {
     static FIELDS: PyOnceLock<Vec<String>> = PyOnceLock::new();
     FIELDS
@@ -853,6 +866,7 @@ impl MessagesPythonHost {
                 module_api_key: azure.as_ref().and_then(|azure| azure.api_key.clone()),
                 global_drop_params: global_drop_params(py)?,
                 base_model,
+                started_at: logged_start(arguments),
                 ..settings.settings
             },
         };
@@ -1867,6 +1881,49 @@ mod tests {
                 (Err(error), Err(())) => assert!(error.is_request(), "{error:?}"),
                 (projected, expected) => panic!("got {projected:?}, expected {expected:?}"),
             }
+        });
+    }
+
+    #[rstest]
+    #[case::aware_start(
+        Some("datetime.datetime(2026, 12, 2, 23, 0, 5, tzinfo=datetime.timezone.utc)"),
+        Some("2026-12-02T23:00:05Z")
+    )]
+    #[case::shifted_start(
+        Some(
+            "datetime.datetime(2026, 12, 3, 1, 0, 5, tzinfo=datetime.timezone(datetime.timedelta(hours=2)))"
+        ),
+        Some("2026-12-02T23:00:05Z")
+    )]
+    #[case::logger_without_a_start(Some("None"), None)]
+    #[case::no_logger(None, None)]
+    fn a_call_starts_when_its_logger_says_it_started(
+        #[case] start_time: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let arguments = PyDict::new(py);
+            if let Some(start_time) = start_time {
+                let source =
+                    format!("__import__('types').SimpleNamespace(priced_start_time={start_time})");
+                let globals = PyDict::new(py);
+                globals
+                    .set_item("datetime", py.import("datetime").unwrap())
+                    .unwrap();
+                let logger = py
+                    .eval(
+                        &std::ffi::CString::new(source).unwrap(),
+                        Some(&globals),
+                        None,
+                    )
+                    .unwrap();
+                arguments.set_item("litellm_logging_obj", logger).unwrap();
+            }
+            assert_eq!(
+                logged_start(&arguments),
+                expected.map(|moment| moment.parse::<jiff::Timestamp>().unwrap())
+            );
         });
     }
 }

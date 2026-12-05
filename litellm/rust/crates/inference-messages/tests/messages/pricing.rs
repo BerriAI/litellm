@@ -114,6 +114,79 @@ async fn a_message_is_priced_before_the_host_sees_the_result(
     }
 }
 
+/// Prices over a cost map whose one row halves its rates in a window read at request start, at a completion moment
+/// after that window closed
+struct OffPeakAtRequestStart(litellm_model_catalog::CostMap);
+
+impl Pricing for OffPeakAtRequestStart {
+    fn price(&self, call: &PricedCall) -> Option<Receipt> {
+        let context = litellm_model_catalog::PricingContext::default();
+        let lookup = litellm_model_catalog::CostLookup::new(self.0.catalog(), &context);
+        litellm_inference_messages::price_call(
+            &lookup,
+            call,
+            "2026-08-26T07:00:05Z".parse().unwrap(),
+        )
+    }
+}
+
+fn off_peak_at_request_start() -> OffPeakAtRequestStart {
+    let document = json!({"claude-sonnet-4-5": {
+        "litellm_provider": "anthropic",
+        "mode": "chat",
+        "input_cost_per_token": 0.5,
+        "output_cost_per_token": 0.5,
+        "off_peak_pricing": {
+            "hours_utc": "06:00-07:00",
+            "priced_at": "request_start",
+            "input_cost_per_token": 0.25,
+            "output_cost_per_token": 0.25
+        }
+    }});
+    let limits = litellm_model_catalog::IntegrityLimits::new(0, 0.0).unwrap();
+    OffPeakAtRequestStart(
+        litellm_model_catalog::CostMap::read(document.to_string().as_bytes(), None, limits)
+            .unwrap(),
+    )
+}
+
+#[rstest]
+#[case::started_inside_the_window(Some("2026-08-26T06:59:55Z"), 0.75)]
+#[case::started_before_the_window(Some("2026-08-26T05:59:55Z"), 1.5)]
+#[case::with_no_start(None, 1.5)]
+#[tokio::test]
+async fn a_message_priced_at_request_start_bills_the_rate_open_when_it_started(
+    call: MessagesCall,
+    #[case] started_at: Option<&str>,
+    #[case] expected: f64,
+) {
+    let upstream = upstream([message_response()]).await;
+    let facts = Facts::default();
+    let call = priced(call, upstream.uri(), Some(identity()));
+    let call = MessagesCall {
+        shaping: MessagesShaping {
+            settings: MessagesSettings {
+                started_at: started_at.map(|moment| moment.parse().unwrap()),
+                ..call.shaping.settings
+            },
+            ..call.shaping
+        },
+        ..call
+    };
+
+    messages_route(no_secrets())
+        .with_pricing(Arc::new(off_peak_at_request_start()))
+        .execute(call, &facts, None)
+        .await
+        .unwrap();
+
+    let [ready]: [ExecutionFacts; 1] = facts.0.into_inner().unwrap().try_into().unwrap();
+    let Cost::Priced(priced) = ready.cost else {
+        panic!("a message the route read is priced, got {:?}", ready.cost);
+    };
+    assert_eq!(priced.receipt.total, expected);
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_stream_meter_settles_once_the_caller_read_the_stream(call: MessagesCall) {

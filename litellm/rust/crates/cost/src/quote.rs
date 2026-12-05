@@ -1,7 +1,7 @@
 use crate::call::CallContext;
 use crate::money::UnitPrice;
 use crate::price::{
-    Band, BandEdge, CacheReadFallback, CacheReadMode, CacheTtl, Channel, InputUnit, Meter,
+    Band, BandEdge, CacheReadFallback, CacheReadMode, CacheTtl, Channel, InputUnit, Meter, OffPeak,
     OffPeakRates, OutputUnit, Price, Prices, ServiceTier, TokenKind, When,
 };
 
@@ -11,8 +11,8 @@ pub struct Quote<'a> {
     prices: &'a Prices,
     tier: ServiceTier,
     prompt_tokens: u64,
-    /// The off-peak rates, only while a window is open
-    off_peak: Option<&'a OffPeakRates>,
+    /// The off-peak block, only while a window is open
+    off_peak: Option<&'a OffPeak>,
     /// Whether this crate prices the call at all
     priced_here: bool,
 }
@@ -34,8 +34,7 @@ impl Prices {
             prompt_tokens,
             off_peak: self
                 .off_peak()
-                .filter(|off_peak| off_peak.schedule().is_open(call.at))
-                .map(|off_peak| off_peak.rates()),
+                .filter(|off_peak| off_peak.is_open_for(call)),
         }
     }
 }
@@ -149,8 +148,9 @@ impl Quote<'_> {
         self.off_peak(|rates| rates.cache_read)
             .map(Rate::own)
             .or_else(|| {
-                let (off_peak, input) = self.off_peak.zip(input_to_halve)?;
-                Some(from_input(off_peak.input.unwrap_or(input)))
+                let input = input_to_halve?;
+                self.off_peak
+                    .map(|_| from_input(self.off_peak(|rates| rates.input).unwrap_or(input)))
             })
             .or_else(|| self.listed_price(&Meter::CACHE_READ).map(Rate::own))
             .or_else(|| input_to_halve.map(from_input))
@@ -179,8 +179,15 @@ impl Quote<'_> {
         .map(|(_, rate)| rate)
     }
 
+    /// The open block's rate for the highest of its bands the prompt reaches that prices it, else its flat rate
     fn off_peak(&self, rate: fn(&OffPeakRates) -> Option<UnitPrice>) -> Option<UnitPrice> {
-        self.off_peak.and_then(rate)
+        let off_peak = self.off_peak?;
+        off_peak
+            .bands()
+            .rev()
+            .filter(|(floor, _)| self.reaches(Band::OverPromptTokens(*floor)))
+            .find_map(|(_, rates)| rate(rates))
+            .or_else(|| rate(off_peak.rates()))
     }
 
     fn base(&self, meter: &Meter, tier: ServiceTier) -> Option<UnitPrice> {
@@ -250,8 +257,11 @@ impl Rate {
 mod tests {
     use rstest::rstest;
 
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU64;
+
     use super::*;
-    use crate::price::Billing;
+    use crate::price::{Billing, OffPeakClock};
     use crate::schedule::{Schedule, Window};
     use crate::testing::{
         AUDIO_INPUT, BASE, CACHE_WRITE_HOUR, IMAGE_OUTPUT, call, off_peak_all_day, over, prices,
@@ -628,6 +638,104 @@ mod tests {
             Billing::default(),
         );
         assert_eq!(quote_rate(&prices, &call(), 10, &INPUT), Some((1.0, None)));
+    }
+
+    fn off_peak_bands(window: &str, clock: OffPeakClock) -> Option<OffPeak> {
+        let cache_read = |rate: f64| OffPeakRates {
+            cache_read: UnitPrice::new(rate),
+            ..OffPeakRates::default()
+        };
+        OffPeak::banded(
+            Schedule {
+                windows: vec![Window {
+                    hours: vec![window.parse().unwrap()],
+                    weekdays: None,
+                }],
+                weekday_timezone: None,
+            },
+            OffPeakRates {
+                input: UnitPrice::new(0.5),
+                ..cache_read(0.05)
+            },
+            BTreeMap::from([
+                (NonZeroU64::new(100).unwrap(), cache_read(0.2)),
+                (NonZeroU64::new(1_000).unwrap(), cache_read(0.3)),
+            ]),
+        )
+        .map(|off_peak| off_peak.priced_at(clock))
+    }
+
+    fn banded_prices(window: &str, clock: OffPeakClock, billing: Billing) -> Prices {
+        prices_with(
+            &[
+                (INPUT, Standard, BASE, 1.0),
+                (CACHE_READ, Standard, BASE, 0.1),
+                (CACHE_READ, Standard, over(100), 0.4),
+            ],
+            off_peak_bands(window, clock),
+            billing,
+        )
+    }
+
+    #[rstest]
+    #[case::under_every_band(CACHE_READ, 50, Billing::default(), 0.05)]
+    #[case::at_a_floor(CACHE_READ, 100, Billing::default(), 0.05)]
+    #[case::at_a_floor_inclusive(CACHE_READ, 100, inclusive(), 0.2)]
+    #[case::over_a_floor(CACHE_READ, 101, Billing::default(), 0.2)]
+    #[case::over_the_highest_floor(CACHE_READ, 1_001, Billing::default(), 0.3)]
+    #[case::no_band_prices_the_meter(INPUT, 1_001, Billing::default(), 0.5)]
+    fn an_open_window_reads_the_highest_off_peak_band_the_prompt_reaches(
+        #[case] meter: Meter,
+        #[case] prompt_tokens: u64,
+        #[case] billing: Billing,
+        #[case] expected: f64,
+    ) {
+        let prices = banded_prices("00:00-00:00", OffPeakClock::Completion, billing);
+        assert_eq!(
+            quote_rate(&prices, &call(), prompt_tokens, &meter),
+            Some((expected, None))
+        );
+    }
+
+    #[rstest]
+    fn a_closed_window_leaves_the_listed_band() {
+        let prices = banded_prices("01:00-02:00", OffPeakClock::Completion, Billing::default());
+        assert_eq!(
+            quote_rate(&prices, &call(), 101, &CACHE_READ),
+            Some((0.4, None))
+        );
+    }
+
+    #[rstest]
+    #[case::completion_ignores_the_start(
+        OffPeakClock::Completion,
+        Some("2026-08-26T06:30:00Z"),
+        1.0
+    )]
+    #[case::request_start_reads_the_start(
+        OffPeakClock::RequestStart,
+        Some("2026-08-26T06:30:00Z"),
+        0.5
+    )]
+    #[case::request_start_without_a_start_reads_the_completion(
+        OffPeakClock::RequestStart,
+        None,
+        1.0
+    )]
+    fn the_block_clock_picks_the_moment_its_window_is_read_at(
+        #[case] clock: OffPeakClock,
+        #[case] started_at: Option<&str>,
+        #[case] expected: f64,
+    ) {
+        let prices = banded_prices("06:00-07:00", clock, Billing::default());
+        let call = CallContext {
+            started_at: started_at.map(|moment| moment.parse().unwrap()),
+            ..call()
+        };
+        assert_eq!(
+            quote_rate(&prices, &call, 10, &INPUT),
+            Some((expected, None))
+        );
     }
 
     #[rstest]

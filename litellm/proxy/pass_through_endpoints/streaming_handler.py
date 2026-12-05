@@ -17,6 +17,7 @@ from litellm.litellm_core_utils.core_helpers import (
     stream_cost_injection_requested,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import billed_at_call_start
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues
@@ -166,17 +167,18 @@ class PassThroughStreamingHandler:
         if stream_context is None or not raw_bytes:
             return
         try:
-            partial_response, kwargs = PassThroughStreamingHandler._build_passthrough_logging_result(
-                litellm_logging_obj=litellm_logging_obj,
-                passthrough_success_handler_obj=stream_context.passthrough_success_handler_obj,
-                url_route=stream_context.url_route,
-                request_body=request_body,
-                endpoint_type=endpoint_type,
-                start_time=stream_context.start_time,
-                raw_bytes=raw_bytes,
-                end_time=datetime.now(timezone.utc),
-                model=None,
-            )
+            with billed_at_call_start(stream_context.start_time):
+                partial_response, kwargs = PassThroughStreamingHandler._build_passthrough_logging_result(
+                    litellm_logging_obj=litellm_logging_obj,
+                    passthrough_success_handler_obj=stream_context.passthrough_success_handler_obj,
+                    url_route=stream_context.url_route,
+                    request_body=request_body,
+                    endpoint_type=endpoint_type,
+                    start_time=stream_context.start_time,
+                    raw_bytes=raw_bytes,
+                    end_time=datetime.now(timezone.utc),
+                    model=None,
+                )
         except Exception as e:
             verbose_proxy_logger.warning(
                 "Could not recover the partial usage of a failed %s pass-through stream: %s", endpoint_type.value, e
@@ -532,21 +534,22 @@ class PassThroughStreamingHandler:
             )
             if isinstance(settlement, SettlesForCreator):
                 await passthrough_success_handler_obj.settle_for_creator(settlement)
-            (
-                standard_logging_response_object,
-                kwargs,
-            ) = await asyncify(PassThroughStreamingHandler._build_passthrough_logging_result)(
-                litellm_logging_obj=litellm_logging_obj,
-                passthrough_success_handler_obj=passthrough_success_handler_obj,
-                url_route=url_route,
-                request_body=request_body,
-                endpoint_type=endpoint_type,
-                start_time=start_time,
-                raw_bytes=raw_bytes,
-                end_time=end_time,
-                model=model,
-                background_response_settled_before=leaves_the_caller_unbilled(settlement),
-            )
+            with billed_at_call_start(start_time):
+                (
+                    standard_logging_response_object,
+                    kwargs,
+                ) = await asyncify(PassThroughStreamingHandler._build_passthrough_logging_result)(
+                    litellm_logging_obj=litellm_logging_obj,
+                    passthrough_success_handler_obj=passthrough_success_handler_obj,
+                    url_route=url_route,
+                    request_body=request_body,
+                    endpoint_type=endpoint_type,
+                    start_time=start_time,
+                    raw_bytes=raw_bytes,
+                    end_time=end_time,
+                    model=model,
+                    background_response_settled_before=leaves_the_caller_unbilled(settlement),
+                )
             agents_call: Final = (
                 openai_agents_sessions_call(
                     url_route, litellm_logging_obj.model_call_details.get("custom_llm_provider")

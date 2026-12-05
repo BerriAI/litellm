@@ -12,7 +12,7 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import Buffer, ReadOnly
 
 import litellm
-from litellm._internal_context import current_billing_time
+from litellm._internal_context import current_billing_time, current_call_start
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.rust_bridge._rust import RustCallContext, RustPrices, RustQuote, RustTokenUsage
@@ -968,22 +968,27 @@ def billed_quantities(usage: Usage) -> RustTokenUsage:
     return RustTokenUsage(billed_usage(usage))
 
 
+def as_utc(moment: datetime) -> datetime:
+    """``moment`` in UTC, a naive one read as UTC."""
+    return moment.astimezone(timezone.utc) if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
+
+
 def call_context(
     service_tier: str | None,
     data_residency: str | None,
     vertex_location: str | None,
     current_time: datetime | None,
+    started_at: datetime | None = None,
 ) -> RustCallContext:
-    """The call facts that pick a price. A missing ``current_time`` is the pinned billing moment, and a
-    naive one is read as UTC."""
-    reference: Final = current_time if current_time is not None else current_billing_time()
+    """The call facts that pick a price. A missing ``current_time`` is the pinned billing moment, a missing
+    ``started_at`` the call's pinned start, which only off-peak blocks priced at request start read."""
+    start: Final = started_at if started_at is not None else current_call_start()
     return RustCallContext(
         service_tier=service_tier,
         data_residency=data_residency,
         vertex_location=vertex_location,
-        at=reference.astimezone(timezone.utc)
-        if reference.tzinfo is not None
-        else reference.replace(tzinfo=timezone.utc),
+        at=as_utc(current_time if current_time is not None else current_billing_time()),
+        started_at=None if start is None else as_utc(start),
     )
 
 
@@ -1272,17 +1277,18 @@ def calculate_prompt_caching_savings(
     data_residency: str | None = None,
     vertex_location: str | None = None,
     billed_at: datetime | None = None,
+    started_at: datetime | None = None,
 ) -> float:
     """Read discount minus write premium, using the biller's rate and TTL resolution.
 
     Missing reads and unpublished (missing/zero) writes claim no saving or premium;
     explicit zero reads remain free. An unpublished 1h price uses the ordinary write rate.
-    ``billed_at`` is the request's completion time, so off-peak windows resolve as the
-    biller saw them rather than at the later spend write.
+    ``billed_at`` is the request's completion time and ``started_at`` its start, so off-peak windows resolve
+    as the biller saw them rather than at the later spend write.
     """
     quote: Final = RustPrices(model_info, custom_llm_provider).quote(
         _count(usage.prompt_tokens),
-        call_context(service_tier, data_residency, vertex_location, billed_at),
+        call_context(service_tier, data_residency, vertex_location, billed_at, started_at),
     )
     prompt_base_cost: Final = quote.input
     effective_cache_read_cost: Final = billed_cache_read_rate(quote, usage)

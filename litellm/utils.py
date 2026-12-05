@@ -48,7 +48,18 @@ from httpx import Proxy
 from httpx._utils import get_environment_proxies
 from openai.lib import _parsing, _pydantic  # pyright: ignore[reportPrivateUsage]  # OpenAI parser module is private
 from openai.types.chat.completion_create_params import ResponseFormat
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
+from pydantic import (
+    AllowInfNan,
+    BaseModel,
+    ConfigDict,
+    JsonValue,
+    NonNegativeFloat,
+    Strict,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+    with_config,
+)
 
 import litellm
 
@@ -297,6 +308,7 @@ from litellm.types.utils import (
     ModelInfoBase,
     ModelResponse,
     ModelResponseStream,
+    OffPeakPricing,
     ProviderField,
     ProviderSpecificModelInfo,
     RawRequestTypedDict,
@@ -359,7 +371,7 @@ from collections.abc import (
     Sequence,
     Sized,
 )
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
 from typing_extensions import assert_never
 
@@ -2554,6 +2566,10 @@ def client(original_function):
                 logging_obj, kwargs = function_setup(
                     call_type, rules_obj, start_time, *args, is_async_call=False, **kwargs
                 )
+            else:
+                logging_obj.set_priced_start(  # pyright: ignore[reportUnknownMemberType]  # alias is unknown in a cycle
+                    start_time
+                )
 
             # Type assertion: logging_obj is guaranteed to be non-None after function_setup
             assert logging_obj is not None, "logging_obj should not be None after function_setup"
@@ -2844,6 +2860,10 @@ def client(original_function):
         try:
             if logging_obj is None:
                 logging_obj, kwargs = function_setup(call_type, rules_obj, start_time, *args, **kwargs)
+            else:
+                logging_obj.set_priced_start(  # pyright: ignore[reportUnknownMemberType]  # alias is unknown in a cycle
+                    start_time
+                )
 
             # Type assertion: logging_obj is guaranteed to be non-None after function_setup
             assert logging_obj is not None, "logging_obj should not be None after function_setup"
@@ -4702,6 +4722,51 @@ def _prices_tokens_without_cache_read_price(value: Mapping[str, object]) -> bool
     )
 
 
+_OFF_PEAK_PRICING: Final = TypeAdapter(OffPeakPricing)
+_OFF_PEAK_FIELDS: Final = OffPeakPricing.__required_keys__ | OffPeakPricing.__optional_keys__
+_OFF_PEAK_RATES: Final = "|".join(
+    sorted(field for field in _OFF_PEAK_FIELDS if "cost" in field and "_above_" not in field)
+)
+_OFF_PEAK_BANDS: Final = TypeAdapter(
+    dict[
+        Annotated[str, StringConstraints(pattern=rf"^({_OFF_PEAK_RATES})_above_\d+k?_tokens$")],
+        Annotated[NonNegativeFloat, Strict(), AllowInfNan(False)],
+    ]
+)
+
+
+def _off_peak_problem(registration: Mapping[str, object]) -> ValidationError | None:
+    block: Final = registration.get("off_peak_pricing")
+    if block is None:
+        return None
+    try:
+        parsed: Final = _OFF_PEAK_PRICING.validate_python(block)
+        _OFF_PEAK_BANDS.validate_python({key: value for key, value in parsed.items() if key not in _OFF_PEAK_FIELDS})
+    except ValidationError as problem:
+        return problem
+    return None
+
+
+def _warn_unreadable_off_peak_pricing(
+    entries: Mapping[str, Mapping[str, object]], warning_display_name: str | None
+) -> None:
+    for key, registration in entries.items():
+        if (problem := _off_peak_problem(registration)) is not None:
+            verbose_logger.warning(
+                "register_model: model=%s has off_peak_pricing fields LiteLLM cannot read, and pricing ignores them: %s.%s",
+                warning_display_name or key,
+                ", ".join(
+                    ".".join(str(part) for part in error["loc"] if part != "[key]") or "off_peak_pricing"
+                    for error in problem.errors()
+                ),
+                (
+                    " An unknown priced_at prices the call at its completion time."
+                    if any("priced_at" in error["loc"] for error in problem.errors())
+                    else ""
+                ),
+            )
+
+
 def _unset_cache_prices(value: Mapping[str, object]) -> str:
     return " and ".join(key for key in _CACHE_PRICE_KEYS if value.get(key) is None)
 
@@ -4975,6 +5040,7 @@ def register_model(
     }
     unmatched: Final = _register_on_current_map(entries, persist_across_reloads, custom_llm_provider)
     _warn_unpriced_cache(unmatched, warning_display_name)
+    _warn_unreadable_off_peak_pricing(entries, warning_display_name)
     if add_to_provider_model_sets:
         litellm.openrouter_models.update(
             key.split("/", 1)[-1] for key, value in entries.items() if value.get("litellm_provider") == "openrouter"

@@ -334,6 +334,7 @@ pub fn has_price(
                 ..litellm_cost::query::TokenUsage::default()
             },
             service_tier: None,
+            started_at: None,
         })
         .is_some()
 }

@@ -211,6 +211,15 @@ def _pricing_basis(cost_breakdown: Mapping[str, object] | None) -> PricingBasis:
     )
 
 
+def _priced_start(cost_breakdown: Mapping[str, object] | None, row_start: datetime | str | None) -> datetime | None:
+    """The call start the biller read an off-peak window at, falling back to the row's start for rows that never
+    recorded one (written before the field shipped, or by the Rust gateway, whose row start is its priced start)."""
+    if cost_breakdown is None or "priced_start" not in cost_breakdown:
+        return _coerce_billed_at(row_start)
+    recorded: Final = cost_breakdown["priced_start"]
+    return _coerce_billed_at(recorded) if isinstance(recorded, str) else None
+
+
 def _recorded_token_cost(cost_breakdown: Mapping[str, object] | None) -> float | None:
     """What the biller charged for this request's tokens, or ``None`` when unrecorded.
 
@@ -511,6 +520,7 @@ def _prompt_caching_savings(
     usage_object: Mapping[str, object] | None,
     cost_breakdown: Mapping[str, object] | None,
     billed_at: datetime | str | None,
+    started_at: datetime | str | None,
 ) -> float | None:
     usage: Final = _usage_from_spend_log(usage_object)
     if pricing is None or usage is None:
@@ -524,6 +534,7 @@ def _prompt_caching_savings(
         data_residency=basis.data_residency,
         vertex_location=basis.vertex_location,
         billed_at=_coerce_billed_at(billed_at),
+        started_at=_priced_start(cost_breakdown, started_at),
     )
     return result if isfinite(result) else None
 
@@ -536,9 +547,12 @@ def prompt_caching_savings_for_request(
     llm_router: "Callable[[], Router | None] | None" = None,
     cost_breakdown: Mapping[str, object] | None = None,
     billed_at: datetime | str | None = None,
+    started_at: datetime | str | None = None,
 ) -> float | None:
     request_pricing: Final = _request_savings_pricing(model, custom_llm_provider, model_id, llm_router)
-    return _prompt_caching_savings(request_pricing[1], request_pricing[0], usage_object, cost_breakdown, billed_at)
+    return _prompt_caching_savings(
+        request_pricing[1], request_pricing[0], usage_object, cost_breakdown, billed_at, started_at
+    )
 
 
 def compute_savings_spend(
@@ -554,6 +568,7 @@ def compute_savings_spend(
     recorded_autorouter_savings: object = None,
     recorded_autorouter_savings_estimate: Mapping[str, object] | None = None,
     billed_at: datetime | str | None = None,
+    started_at: datetime | str | None = None,
 ) -> SavingsSpend:
     """
     Dollar savings for one request, split by optimization driver.
@@ -607,7 +622,9 @@ def compute_savings_spend(
     pricing: Final = request_pricing[1]
     input_cost: Final = (get_cost_per_unit(pricing, "input_cost_per_token") or 0.0) if pricing else 0.0
     compression: Final = max(compression_saved_tokens, 0) * input_cost
-    prompt_caching: Final = _prompt_caching_savings(pricing, provider, usage_object, cost_breakdown, billed_at) or 0.0
+    prompt_caching: Final = (
+        _prompt_caching_savings(pricing, provider, usage_object, cost_breakdown, billed_at, started_at) or 0.0
+    )
     gateway_injected_caching: Final = prompt_caching if gateway_injected_cache else 0.0
 
     # The figure the logging path recorded wins, before the usage gate on purpose: a row

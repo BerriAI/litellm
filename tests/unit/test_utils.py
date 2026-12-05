@@ -9416,6 +9416,55 @@ def test_register_model_without_a_provider_never_inherits_another_providers_entr
 
 
 @pytest.mark.parametrize(
+    ("block_fields", "named_field"),
+    (
+        ({"priced_at": "request_start", "input_cost_per_token_above_200k_tokens": 5e-07}, None),
+        ({"priced_at": "request-start", "input_cost_per_token_above_200k_tokens": 5e-07}, "priced_at"),
+        ({"input_cost_per_token_above_200k_tokens": "invalid"}, "input_cost_per_token_above_200k_tokens"),
+        ({"input_cost_per_token_above_200k_tokens": -5e-07}, "input_cost_per_token_above_200k_tokens"),
+        ({"input_cost_per_token_above_200k_tokens_flex": 5e-07}, "input_cost_per_token_above_200k_tokens_flex"),
+        ({"input_cost_per_tokn": 5e-07}, "input_cost_per_tokn"),
+    ),
+    ids=("valid", "misspelled_priced_at", "band_not_a_number", "negative_band", "band_with_a_tier", "misspelled_rate"),
+)
+def test_register_model_warns_about_an_off_peak_block_it_cannot_read(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    block_fields: dict[str, object],
+    named_field: str | None,
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import publish
+
+    key: Final = "off-peak-registration-warning-test"
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            litellm.register_model(
+                {
+                    key: {
+                        "litellm_provider": "openai",
+                        "mode": "chat",
+                        "input_cost_per_token": 1e-06,
+                        "output_cost_per_token": 2e-06,
+                        "cache_read_input_token_cost": 1e-07,
+                        "off_peak_pricing": {"hours_utc": "23:00-00:00", **block_fields},
+                    }
+                },
+                persist_across_reloads=False,
+            )
+    finally:
+        publish(litellm.model_cost)
+
+    warnings: Final = [record.getMessage() for record in caplog.records if "off_peak_pricing" in record.getMessage()]
+    assert len(warnings) == (0 if named_field is None else 1)
+    assert all(key in warning for warning in warnings)
+    assert all(
+        re.findall(r"pricing ignores them: (.*?)\.(?: An unknown|$)", warning) == [named_field] for warning in warnings
+    )
+    assert all(("unknown priced_at" in warning) == (named_field == "priced_at") for warning in warnings)
+
+
+@pytest.mark.parametrize(
     "registered_prices, billed_cache_read_rate",
     [
         pytest.param({"input_cost_per_token": 2e-06}, 2.5e-07, id="inherits-builtin-explicit-rate"),

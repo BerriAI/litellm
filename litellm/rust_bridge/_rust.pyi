@@ -180,6 +180,7 @@ class RustCallContext:
         data_residency: str | None,
         vertex_location: str | None,
         at: datetime,
+        started_at: datetime | None,
     ) -> RustCallContext: ...
 
 @final

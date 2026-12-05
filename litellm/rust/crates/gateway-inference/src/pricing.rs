@@ -66,6 +66,8 @@ const CUSTOM_PRICING_KEYS_OUTSIDE_PRICES: [&str; 4] = [
 pub(crate) struct CostMapPricing {
     cost_map: Arc<ArcSwap<CostMap>>,
     config: Arc<CostConfig>,
+    /// The moment a call finishes, read when it is priced.
+    clock: fn() -> jiff::Timestamp,
     /// The cost map last priced over and how it is read, read again once another is installed.
     read: ArcSwapOption<Read>,
 }
@@ -80,6 +82,18 @@ impl CostMapPricing {
         Self {
             cost_map,
             config: Arc::new(config),
+            clock: jiff::Timestamp::now,
+            read: ArcSwapOption::empty(),
+        }
+    }
+
+    /// This pricing with calls finishing at `clock()`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_clock(&self, clock: fn() -> jiff::Timestamp) -> Self {
+        Self {
+            cost_map: self.cost_map.clone(),
+            config: self.config.clone(),
+            clock,
             read: ArcSwapOption::empty(),
         }
     }
@@ -124,7 +138,7 @@ impl Pricing for CostMapPricing {
     fn price(&self, call: &PricedCall) -> Option<Receipt> {
         let read = self.read();
         let lookup = CostLookup::new(read.cost_map.catalog(), &read.context);
-        price_call(&lookup, call, jiff::Timestamp::now())
+        price_call(&lookup, call, (self.clock)())
     }
 
     fn output_count(&self) -> Option<&dyn OutputCount> {
@@ -335,6 +349,7 @@ mod tests {
                 ..TokenUsage::default()
             },
             service_tier: None,
+            started_at: None,
         }
     }
 

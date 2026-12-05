@@ -219,6 +219,14 @@ fn a_bad_entry_is_reported_by_model_and_key_and_kept_raw() {
     }}}),
     r#"a.off_peak_pricing.weekday_timezone: "Not/AZone" is not an IANA time zone"#
 )]
+#[case::unknown_off_peak_clock(
+    json!({"a": {"litellm_provider": "t", "off_peak_pricing": {
+        "hours_utc": "00:00-01:00",
+        "priced_at": "sometime",
+        "input_cost_per_token": 1e-6
+    }}}),
+    "a.off_peak_pricing.priced_at: invalid value: unknown variant `sometime`, expected `completion` or `request_start`"
+)]
 fn document_level_problems_are_reported(#[case] document: Value, #[case] expected: &str) {
     assert_eq!(error_text(document), [expected]);
 }

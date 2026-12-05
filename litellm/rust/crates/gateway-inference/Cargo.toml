@@ -61,6 +61,7 @@ litellm-redis-client.workspace = true
 litellm-redis-testing.workspace = true
 litellm-callbacks.workspace = true
 litellm-gateway.workspace = true
+litellm-gateway-inference = { workspace = true, features = ["test-support"] }
 litellm-cache-memory.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 rstest.workspace = true

@@ -662,6 +662,7 @@ def register_deployment_in_model_cost(
     model_info: Mapping[str, object],
     model: str,
     custom_llm_provider: str | None,
+    deployment_name: str,
     pricing_provider: str | None = None,
 ) -> None:
     """Write a deployment's metadata into ``litellm.model_cost`` (``_register_deployment_in_model_cost``):
@@ -676,7 +677,7 @@ def register_deployment_in_model_cost(
         register_model(
             model_cost={model_id: registered},
             persist_across_reloads=False,
-            warning_display_name=model,
+            warning_display_name=f"{deployment_name} ({model})",
             custom_llm_provider=pricing_provider or custom_llm_provider,
             add_to_provider_model_sets=False,
         )
@@ -705,6 +706,7 @@ def register_deployment_pricing(host: "PythonHost", deployment: Deployment) -> N
         model_info=deployment_model_cost_payload(host, deployment),
         model=deployment.litellm_params.model,
         custom_llm_provider=deployment.litellm_params.custom_llm_provider,
+        deployment_name=deployment.model_info.team_public_model_name or deployment.model_name,
         pricing_provider=deployment.model_info.pricing_provider,
     )
 
