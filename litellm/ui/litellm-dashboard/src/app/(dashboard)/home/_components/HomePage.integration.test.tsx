@@ -146,7 +146,7 @@ describe("HomePage", () => {
     expect(screen.queryByRole("link", { name: /create new virtual key/i })).not.toBeInTheDocument();
   });
 
-  it("opens the proxy admin's Wrapped recap from the Home banner", async () => {
+  it("marks Wrapped as new and opens the recap for a proxy admin from Home", async () => {
     vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
       const path = new URL(requestUrl(input), "http://proxy.test").pathname;
       if (path === "/management/v1/users/me") {
@@ -168,9 +168,9 @@ describe("HomePage", () => {
       </QueryClientProvider>,
     );
 
-    const banner = within(await screen.findByRole("region", { name: "LiteLLM Wrapped" }));
-    expect(banner.getByText("New")).toBeVisible();
-    const open = banner.getByRole("button", { name: /^View your \d{4} Wrapped$/ });
+    const card = within(await screen.findByRole("region", { name: "LiteLLM Wrapped" }));
+    expect(card.getByText("New")).toBeVisible();
+    const open = card.getByRole("button", { name: "Open Wrapped" });
     expect(open).toBeEnabled();
     await userEvent.click(open);
     const recap = within(await screen.findByRole("dialog", { name: /^Your gateway’s \d{4}, wrapped\.$/ }));

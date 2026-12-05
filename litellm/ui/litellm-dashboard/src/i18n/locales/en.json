@@ -15895,10 +15895,7 @@
     "wrapped": {
       "open": "LiteLLM Wrapped",
       "announcement": "See your {{year}} Wrapped",
-      "home": {
-        "badge": "New",
-        "open": "View your {{year}} Wrapped"
-      },
+      "homeBadge": "New",
       "banner": {
         "description": "Revisit your gateway’s year in requests, models, and more.",
         "open": "Open Wrapped",

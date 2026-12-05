@@ -1,7 +1,6 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
-import { ArrowRight } from "lucide-react";
 import Image from "next/image";
 import { createContext, useContext, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -12,6 +11,7 @@ import { markAnnouncementRead, useAnnouncementRead } from "@/app/(dashboard)/hoo
 import { getProxyBaseUrl } from "@/components/networking";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { backgroundFetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
@@ -27,39 +27,31 @@ export function useWrappedAnnouncement() {
   return useContext(WrappedContext);
 }
 
-export function WrappedHomeBanner() {
+export function WrappedHomeCard() {
   const announcement = useWrappedAnnouncement();
   const { t } = useTranslation();
   if (!announcement) return null;
   return (
-    <section
-      aria-labelledby="home-wrapped-title"
-      className="flex w-full flex-col gap-5 rounded-xl border border-indigo-200 bg-linear-to-r from-blue-50 to-indigo-100 p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6 dark:border-indigo-700 dark:from-blue-950 dark:to-indigo-950"
-    >
-      <div className="flex items-center gap-4">
-        <span className="grid size-14 shrink-0 place-items-center rounded-xl bg-white shadow-sm">
-          <Image src={monogram} alt="" width={36} height={36} unoptimized />
-        </span>
-        <div>
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <h2 id="home-wrapped-title" className="text-xl font-semibold tracking-tight text-foreground">
-              {t("usage.wrapped.open")}
-            </h2>
-            <Badge className="bg-indigo-100 text-indigo-800 dark:bg-indigo-800 dark:text-indigo-100">
-              {t("usage.wrapped.home.badge")}
-            </Badge>
+    <section aria-labelledby="home-wrapped-title">
+      <Card size="sm" className="flex-col gap-4 px-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-center gap-3">
+          <span className="grid size-9 shrink-0 place-items-center rounded-md bg-muted">
+            <Image src={monogram} alt="" width={24} height={24} unoptimized />
+          </span>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 id="home-wrapped-title" className="text-base font-semibold">
+                {t("usage.wrapped.open")}
+              </h2>
+              <Badge>{t("usage.wrapped.homeBadge")}</Badge>
+            </div>
+            <p className="text-sm text-muted-foreground">{t("usage.wrapped.banner.description")}</p>
           </div>
-          <p className="mt-1 text-sm text-muted-foreground">{t("usage.wrapped.banner.description")}</p>
         </div>
-      </div>
-      <Button
-        size="lg"
-        className="self-start bg-indigo-700 text-white hover:bg-indigo-800 sm:self-auto"
-        onClick={announcement.open}
-      >
-        {t("usage.wrapped.home.open", { year: announcement.year })}
-        <ArrowRight aria-hidden="true" />
-      </Button>
+        <Button variant="outline" className="shrink-0 self-start sm:self-auto" onClick={announcement.open}>
+          {t("usage.wrapped.banner.open")}
+        </Button>
+      </Card>
     </section>
   );
 }
