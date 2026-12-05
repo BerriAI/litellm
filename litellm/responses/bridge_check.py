@@ -101,6 +101,7 @@ def responses_api_bridge_check(
     reasoning_summary: object | None = None,
     api_base: str | None = None,
     base_model: str | None = None,
+    declared_mode: str | None = None,
 ) -> tuple[dict[str, object], str]:
     model_info: dict[str, object] = {}
 
@@ -128,6 +129,9 @@ def responses_api_bridge_check(
             model = model.replace("responses/", "")
             mode = "responses"
             model_info["mode"] = mode
+
+    if declared_mode is not None:
+        model_info["mode"] = declared_mode
 
     if serves_only_responses(model, custom_llm_provider):
         model_info["mode"] = "responses"

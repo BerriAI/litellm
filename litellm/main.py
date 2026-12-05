@@ -1323,6 +1323,18 @@ def _get_router_deployment_id(kwargs: dict) -> str | None:
     return None
 
 
+def _foreign_deployment_mode(model_info: object, model: str, custom_llm_provider: str) -> str | None:
+    if not isinstance(model_info, Mapping):
+        return None
+    deployment_info: Final = cast(Mapping[str, object], model_info)  # cast-ok: runtime Mapping check
+    mode: Final = deployment_info.get("mode")
+    return (
+        mode
+        if isinstance(mode, str) and declares_foreign_provider(deployment_info, model, custom_llm_provider)
+        else None
+    )
+
+
 def register_custom_pricing_for_request(
     model: str,
     custom_llm_provider: str,
@@ -5857,11 +5869,17 @@ def completion(
         )
 
         ## RESPONSES API BRIDGE LOGIC ## - check early and normalize model name
+        deployment_mode: Final = _foreign_deployment_mode(
+            cast(object, model_info),  # cast-ok: read from untyped kwargs
+            model,
+            custom_llm_provider,
+        )
         responses_api_model_info, model = responses_api_bridge_check(
             model=model,
             custom_llm_provider=custom_llm_provider,
             web_search_options=web_search_options,
             api_base=api_base,
+            declared_mode=deployment_mode,
         )
 
         if not _is_claude_tool_target(custom_llm_provider=custom_llm_provider, model=model):
@@ -6233,6 +6251,7 @@ def completion(
                 reasoning_summary=_reasoning_summary_for_bridge,
                 api_base=api_base,
                 base_model=base_model if isinstance(base_model, str) else None,
+                declared_mode=deployment_mode,
             )
 
         # Use base_model (the true underlying model) for Azure model-type

@@ -2707,7 +2707,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         )
         configured_max_output_tokens: Final = (
             coerce_token_limit(deployment_info.get("max_output_tokens"))
-            if declares_foreign_provider(deployment_info, model, self._resolved_provider)
+            if self._resolved_provider == "anthropic"
+            and declares_foreign_provider(deployment_info, model, self._resolved_provider)
             else None
         )
         config: Final = litellm.AnthropicConfig.get_config(

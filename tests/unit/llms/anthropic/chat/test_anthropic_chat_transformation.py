@@ -2692,24 +2692,18 @@ def _default_max_tokens(config: AnthropicConfig, litellm_params: Mapping[str, ob
     return request["max_tokens"]
 
 
-@pytest.mark.parametrize(
-    ("config", "foreign_provider", "own_provider"),
-    [
-        pytest.param(AnthropicConfig(), "azure_ai", "anthropic", id="anthropic"),
-        pytest.param(AzureAnthropicConfig(), "anthropic", "azure_ai", id="azure_ai"),
-    ],
-)
-def test_transform_request_defaults_max_tokens_to_the_declared_max_output_tokens_of_a_deployment_naming_another_provider(
-    config: AnthropicConfig, foreign_provider: str, own_provider: str
-) -> None:
+def test_transform_request_defaults_max_tokens_to_the_declared_max_output_tokens_of_a_deployment_naming_another_provider() -> (
+    None
+):
+    config: Final = AnthropicConfig()
     catalog_default: Final = _default_max_tokens(config, {})
 
     assert catalog_default != 987
     assert _default_max_tokens(
-        config, {"model_info": {"litellm_provider": foreign_provider, "max_output_tokens": 987}}
+        config, {"model_info": {"litellm_provider": "azure_ai", "max_output_tokens": 987}}
     ) == 987
     assert (
-        _default_max_tokens(config, {"model_info": {"litellm_provider": own_provider, "max_output_tokens": 987}})
+        _default_max_tokens(config, {"model_info": {"litellm_provider": "anthropic", "max_output_tokens": 987}})
         == catalog_default
     )
     assert _default_max_tokens(config, {"model_info": {"max_output_tokens": 987}}) == catalog_default
@@ -2719,10 +2713,30 @@ def test_transform_request_defaults_max_tokens_to_the_declared_max_output_tokens
             model="claude-sonnet-4-6",
             messages=[{"role": "user", "content": "hello"}],
             optional_params={"max_tokens": 654},
-            litellm_params={"model_info": {"litellm_provider": foreign_provider, "max_output_tokens": 987}},
+            litellm_params={"model_info": {"litellm_provider": "azure_ai", "max_output_tokens": 987}},
             headers={},
         )["max_tokens"]
         == 654
+    )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param(AzureAnthropicConfig(), id="azure_ai"),
+        pytest.param(VertexAIAnthropicConfig(), id="vertex_ai"),
+        pytest.param(AmazonAnthropicClaudeConfig(), id="bedrock"),
+    ],
+)
+def test_transform_request_keeps_the_catalog_max_tokens_default_for_a_deployment_naming_another_provider_off_the_anthropic_route(
+    config: AnthropicConfig,
+) -> None:
+    catalog_default: Final = _default_max_tokens(config, {})
+
+    assert catalog_default != 987
+    assert (
+        _default_max_tokens(config, {"model_info": {"litellm_provider": "anthropic", "max_output_tokens": 987}})
+        == catalog_default
     )
 
 

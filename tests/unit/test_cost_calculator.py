@@ -1999,6 +1999,39 @@ def test_a_call_to_a_deployment_declaring_another_provider_bills_the_prices_pass
     assert call(router, {}) == pytest.approx(configured_cost)
 
 
+@pytest.mark.parametrize(
+    ("model", "call"),
+    [
+        pytest.param("openai/gpt-6.1-sol", _chat, id="chat"),
+        pytest.param("openai/text-embedding-3-small", _embedding, id="embedding"),
+    ],
+)
+@pytest.mark.parametrize(
+    "model_info", [pytest.param({}, id="same-provider"), pytest.param({"litellm_provider": "azure"}, id="foreign")]
+)
+def test_a_chat_or_embedding_call_to_a_deployment_priced_only_per_character_bills_the_catalog_price_of_its_model(
+    model: str, call: Callable[[litellm.Router, Mapping[str, float]], float], model_info: Mapping[str, str]
+) -> None:
+    def cost_on(prices: Mapping[str, float]) -> float:
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "foreign-deployment",
+                    "litellm_params": {"model": model, **prices},
+                    "model_info": dict(model_info),
+                }
+            ]
+        )
+        return call(router, {})
+
+    catalog_cost: Final = cost_on({})
+
+    assert catalog_cost > 0
+    assert cost_on({"input_cost_per_character": 1e-3, "output_cost_per_character": 1e-3}) == pytest.approx(
+        catalog_cost
+    )
+
+
 def test_a_deployment_declaring_another_provider_still_describes_a_model_the_cost_map_lacks() -> None:
     litellm.Router(
         model_list=[
@@ -9942,6 +9975,40 @@ def test_speech_cost_bills_the_deployment_per_character_rate(
     )
 
     assert cost == pytest.approx(1000 * deployment_rate)
+
+
+@pytest.mark.parametrize(
+    "declared_provider", [pytest.param({}, id="same-provider"), pytest.param({"litellm_provider": "azure"}, id="foreign")]
+)
+@pytest.mark.usefixtures("isolated_pricing_registry")
+def test_speech_cost_bills_the_catalog_rate_for_a_deployment_with_only_an_output_character_rate(
+    declared_provider: Mapping[str, str],
+) -> None:
+    deployment_id: Final = "speech-output-rate-deployment"
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "speech-alias",
+                "litellm_params": {"model": "openai/tts-1", "api_key": "<API_KEY>", "output_cost_per_character": 7e-6},
+                "model_info": {"id": deployment_id, **declared_provider},
+            }
+        ]
+    )
+
+    cost: Final = completion_cost(
+        completion_response=None,
+        model="openai/tts-1",
+        custom_llm_provider="openai",
+        call_type="speech",
+        prompt="a" * 1000,
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+    assert cost > 0
+    assert cost == pytest.approx(
+        1000 * litellm.get_model_info("tts-1", custom_llm_provider="openai")["input_cost_per_character"]
+    )
 
 
 def test_moderation_cost_uses_test_owned_token_rate() -> None:

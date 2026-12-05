@@ -442,6 +442,50 @@ def test_completion_through_the_responses_bridge_honors_a_string_allowlist(
     assert route.call_count == 1
 
 
+@pytest.mark.parametrize(
+    ("model_info", "bridged"),
+    [
+        pytest.param({"litellm_provider": "azure", "mode": "responses"}, True, id="declares-responses"),
+        pytest.param({"litellm_provider": "azure"}, False, id="declares-no-mode"),
+    ],
+)
+def test_completion_follows_the_mode_a_deployment_naming_another_provider_declares(
+    respx_mock: respx.MockRouter, openai_api_response, model_info: Mapping[str, str], bridged: bool
+):
+    responses_route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json={
+            "id": "resp_declared_mode",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "gpt-6.1-sol",
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_declared_mode",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+                }
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        }
+    )
+    chat_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=openai_api_response
+    )
+
+    litellm.completion(
+        model="openai/gpt-6.1-sol",
+        api_key="sk-test",
+        api_base="https://api.openai.com/v1",
+        messages=[{"role": "user", "content": "hi"}],
+        model_info=dict(model_info),
+    )
+
+    assert (responses_route.call_count, chat_route.call_count) == ((1, 0) if bridged else (0, 1))
+
+
 def test_completion_strips_eager_input_streaming_before_openai(respx_mock: respx.MockRouter, openai_api_response):
     api_base: Final = "http://localhost:12346/v1"
     mock_route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
