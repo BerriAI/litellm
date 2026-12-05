@@ -3225,7 +3225,11 @@ def _assistant_image_messages(url: str) -> list[dict[str, object]]:
     ]
 
 
-@pytest.mark.parametrize("image_messages", [_user_image_messages, _assistant_image_messages])
+def _user_file_data_messages(url: str) -> list[dict[str, object]]:
+    return [{"role": "user", "content": [{"type": "file", "file": {"file_data": url}}]}]
+
+
+@pytest.mark.parametrize("image_messages", [_user_image_messages, _assistant_image_messages, _user_file_data_messages])
 @pytest.mark.respx(assert_all_called=False)
 def test_lines_after_a_refused_line_are_checked_until_one_would_fetch_its_media(
     config: VertexAIFilesConfig,
