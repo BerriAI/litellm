@@ -2928,6 +2928,25 @@
       "loading": "Loading keys...",
       "empty": "No keys found",
       "searchPlaceholder": "Search by key alias or ID…",
+      "viewToggle": {
+        "label": "Group virtual keys",
+        "byKey": "By key",
+        "byOwner": "By owner"
+      },
+      "ownerRollup": {
+        "unassigned": "Unassigned",
+        "keyCount_one": "{{count}} key",
+        "keyCount_other": "{{count}} keys",
+        "collapseOwner": "Collapse {{owner}}",
+        "expandOwner": "Expand {{owner}}",
+        "shareAriaLabel": "{{owner}}: {{percent}}% of total spend",
+        "truncatedNotice": "Rolling up the top {{shown}} of {{total}} keys by spend. Use filters or search to narrow down.",
+        "columns": {
+          "owner": "Owner",
+          "share": "Spend share",
+          "spend": "Spend"
+        }
+      },
       "bulkActions": {
         "select": "Select keys",
         "cancel": "Cancel selection",

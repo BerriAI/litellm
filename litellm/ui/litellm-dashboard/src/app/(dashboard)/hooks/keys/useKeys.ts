@@ -125,6 +125,66 @@ export const useKeys = (
   });
 };
 
+export interface OwnerRollupKeysResponse {
+  keys: KeyResponse[];
+  totalCount: number;
+  isTruncated: boolean;
+}
+
+const OWNER_ROLLUP_PAGE_SIZE = 100;
+const OWNER_ROLLUP_MAX_PAGES = 10;
+
+const ownerRollupKeyKeys = createQueryKeys("ownerRollupKeys");
+
+export const useKeysForOwnerRollup = (
+  options: KeyListCallOptions = {},
+  queryOptions: { enabled?: boolean } = {},
+): UseQueryResult<OwnerRollupKeysResponse> => {
+  const { accessToken } = useAuthorized();
+  const rollupOptions: KeyListCallOptions = {
+    ...options,
+    sortBy: "spend",
+    sortOrder: "desc",
+    expand: options.expand ?? "user",
+  };
+
+  const queryConfig = {
+    queryKey: ownerRollupKeyKeys.list({ page: 1, limit: OWNER_ROLLUP_PAGE_SIZE, ...rollupOptions }),
+    queryFn: async (): Promise<OwnerRollupKeysResponse> => {
+      const firstPage: KeysResponse = await keyListCall(accessToken!, 1, OWNER_ROLLUP_PAGE_SIZE, rollupOptions);
+      const totalPages = Math.max(1, firstPage.total_pages ?? 1);
+      const pagesToFetch = Math.min(totalPages, OWNER_ROLLUP_MAX_PAGES);
+
+      if (pagesToFetch <= 1) {
+        return {
+          keys: firstPage.keys ?? [],
+          totalCount: firstPage.total_count ?? firstPage.keys?.length ?? 0,
+          isTruncated: false,
+        };
+      }
+
+      const restPages = await Promise.all(
+        Array.from({ length: pagesToFetch - 1 }, (_, index) =>
+          keyListCall(accessToken!, index + 2, OWNER_ROLLUP_PAGE_SIZE, rollupOptions),
+        ),
+      );
+
+      const allKeys = [firstPage, ...restPages].flatMap((page) => page.keys ?? []);
+      const totalCount = firstPage.total_count ?? allKeys.length;
+      return {
+        keys: allKeys,
+        totalCount,
+        isTruncated: totalPages > OWNER_ROLLUP_MAX_PAGES,
+      };
+    },
+    enabled: Boolean(accessToken) && (queryOptions.enabled ?? true),
+    staleTime: 30000,
+    placeholderData: keepPreviousData,
+  };
+
+  return useQuery<OwnerRollupKeysResponse>(queryConfig);
+};
+
 const infiniteKeyKeys = createQueryKeys("infiniteKeys");
 
 export const useInfiniteKeys = (pageSize: number, options: KeyListCallOptions = {}) => {
@@ -150,7 +210,9 @@ export const deletedKeyKeys = createQueryKeys("deletedKeys");
 
 export const invalidateKeyQueries = (queryClient: QueryClient) =>
   Promise.allSettled(
-    [keyKeys, deletedKeyKeys, infiniteKeyKeys].map((keys) => queryClient.invalidateQueries({ queryKey: keys.all })),
+    [keyKeys, deletedKeyKeys, infiniteKeyKeys, ownerRollupKeyKeys].map((keys) =>
+      queryClient.invalidateQueries({ queryKey: keys.all }),
+    ),
   );
 
 export const useDeletedKeys = (

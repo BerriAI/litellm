@@ -48,6 +48,10 @@ const installApi = (rows: readonly Partial<KeyResponse>[] = keys, role = "proxy_
     "/get/ui_settings": { values: {} },
     "/organization/list": [],
     "/v2/team/list": { teams: [], total: 0, page: 1, page_size: 100, total_pages: 1 },
+    "/team/list": [],
+    "/models": { data: [] },
+    "/v1/mcp/server": [],
+    "/v1/mcp/toolset": [],
   };
   const fetch: typeof globalThis.fetch = async (input, init) => {
     const request =
@@ -319,5 +323,125 @@ describe("Virtual Keys bulk actions", () => {
     await act(async () => pending.resolve(keyPage([nextRow], scope === "page" ? 51 : 1, scope === "page" ? 2 : 1)));
     await screen.findByRole("row", { name: /Keep key/ });
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  });
+
+  it("rolls keys up by owner, toggles collapse/expand, and opens key details from a rolled-up key", async () => {
+    const rollupKeys = [
+      {
+        token: "tok-maria-1",
+        key_alias: "claude-code-maria",
+        key_name: "sk-...x4Fa",
+        user_id: "u-maria",
+        user: { user_id: "u-maria", user_alias: null, user_email: "maria@acme.dev" },
+        models: [],
+        spend: 212.4,
+        max_budget: null,
+      },
+      {
+        token: "tok-maria-2",
+        key_alias: "maria-laptop",
+        key_name: "sk-...B7dR",
+        user_id: "u-maria",
+        user: { user_id: "u-maria", user_alias: null, user_email: "maria@acme.dev" },
+        models: [],
+        spend: 88.1,
+        max_budget: null,
+      },
+      {
+        token: "tok-gaia-1",
+        key_alias: "gaia-planner",
+        key_name: "sk-...Qm2L",
+        user_id: "",
+        metadata: { service_account_id: "gaia-service" },
+        models: [],
+        spend: 410.2,
+        max_budget: null,
+      },
+      {
+        token: "tok-gaia-2",
+        key_alias: "gaia-diagrams",
+        key_name: "sk-...k3Wn",
+        user_id: "",
+        metadata: { service_account_id: "gaia-service" },
+        models: [],
+        spend: 96.8,
+        max_budget: null,
+      },
+    ] satisfies Partial<KeyResponse>[];
+
+    installApi(rollupKeys);
+    const onUrlUpdate = vi.fn();
+    renderWithProviders(<VirtualKeysTable />, { onUrlUpdate });
+
+    await screen.findByRole("row", { name: /claude-code-maria/ });
+    expect(screen.getByRole("button", { name: "By key" })).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "By owner" }));
+
+    const gaiaRow = await screen.findByRole("row", { name: /gaia-service/ });
+    expect(within(gaiaRow).getByText("2 keys")).toBeInTheDocument();
+    expect(within(gaiaRow).getByText("$507.00")).toBeInTheDocument();
+
+    const mariaRow = screen.getByRole("row", { name: /maria@acme.dev/ });
+    expect(within(mariaRow).getByText("2 keys")).toBeInTheDocument();
+    expect(within(mariaRow).getByText("$300.50")).toBeInTheDocument();
+
+    expect(screen.getByRole("button", { name: /claude-code-maria/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /maria-laptop/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Select keys" })).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(onUrlUpdate).toHaveBeenCalledWith(expect.objectContaining({ queryString: "?view=owner" })),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Collapse maria@acme.dev" }));
+    expect(screen.queryByRole("button", { name: /claude-code-maria/ })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Expand maria@acme.dev" }));
+    const mariaKeyButton = await screen.findByRole("button", { name: /claude-code-maria/ });
+    fireEvent.click(mariaKeyButton);
+
+    expect(await screen.findByRole("heading", { name: "claude-code-maria" })).toBeInTheDocument();
+    await waitFor(() => {
+      const lastCall = onUrlUpdate.mock.calls.at(-1)?.[0] as { searchParams?: URLSearchParams } | undefined;
+      expect(lastCall?.searchParams?.get("key")).toBe("tok-maria-1");
+      expect(lastCall?.searchParams?.get("view")).toBe("owner");
+    });
+  });
+
+  it("restores By owner view from ?view=owner and switches back to By key", async () => {
+    const rollupKeys = [
+      {
+        token: "tok-ken-1",
+        key_alias: "claude-code-ken",
+        user_id: "u-ken",
+        user: { user_id: "u-ken", user_alias: null, user_email: "ken@acme.dev" },
+        models: [],
+        spend: 156.9,
+        max_budget: null,
+      },
+      {
+        token: "tok-ken-2",
+        key_alias: "ken-notebook",
+        user_id: "u-ken",
+        user: { user_id: "u-ken", user_alias: null, user_email: "ken@acme.dev" },
+        models: [],
+        spend: 23.35,
+        max_budget: null,
+      },
+    ] satisfies Partial<KeyResponse>[];
+
+    installApi(rollupKeys);
+    const onUrlUpdate = vi.fn();
+    renderWithProviders(<VirtualKeysTable />, { searchParams: { view: "owner" }, onUrlUpdate });
+
+    const kenRow = await screen.findByRole("row", { name: /ken@acme.dev/ });
+    expect(within(kenRow).getByText("2 keys")).toBeInTheDocument();
+    expect(within(kenRow).getByText("$180.25")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "By owner" })).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "By key" }));
+    await screen.findByRole("row", { name: /claude-code-ken/ });
+    expect(screen.getByRole("button", { name: "By key" })).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() => expect(onUrlUpdate).toHaveBeenCalledWith(expect.objectContaining({ queryString: "" })));
   });
 });
