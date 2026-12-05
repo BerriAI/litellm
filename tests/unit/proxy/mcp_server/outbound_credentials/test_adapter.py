@@ -302,6 +302,7 @@ def test_token_exchange_maps_full_config():
             client_id="cid",
             client_secret="csec",
             subject_token_type="urn:ietf:params:oauth:token-type:jwt",
+            requested_token_type="urn:ietf:params:oauth:token-type:access_token",
             scopes=["a", "b"],
         )
     )
@@ -314,6 +315,7 @@ def test_token_exchange_maps_full_config():
     assert config.client_secret is not None
     assert config.client_secret.get_secret_value() == "csec"
     assert config.subject_token_type == "urn:ietf:params:oauth:token-type:jwt"
+    assert config.requested_token_type == "urn:ietf:params:oauth:token-type:access_token"
     assert config.scopes == ("a", "b")
 
 

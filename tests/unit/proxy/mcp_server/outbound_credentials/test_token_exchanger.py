@@ -33,12 +33,14 @@ _CONFIG = TokenExchangeConfig(
 _SERVER = ServerSpec(server_id="srv", resource="https://up.example.com", config=_CONFIG)
 
 _JWT_BEARER_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
-# audience + a non-default subject_token_type are set deliberately: the entra_obo form must drop both.
+# audience, requested_token_type and a non-default subject_token_type are set deliberately: the
+# entra_obo form must drop all three.
 _ENTRA_CONFIG = TokenExchangeConfig(
     profile="entra_obo",
     token_exchange_endpoint="https://login.microsoftonline.com/tid/oauth2/v2.0/token",
     audience="ignored-in-entra-obo",
     subject_token_type="urn:ietf:params:oauth:token-type:jwt",
+    requested_token_type="urn:ietf:params:oauth:token-type:access_token",
     client_id="cid",
     client_secret=SecretStr("csec"),
     scopes=("api://target-api/.default",),
@@ -88,6 +90,28 @@ async def test_exchange_emits_token_and_sends_rfc8693_form():
     }
     # client_secret_post is the default: creds in the body, no client-auth header
     assert post.headers[0] == {}
+
+
+@pytest.mark.asyncio
+async def test_requested_token_type_is_sent_when_configured():
+    config = _CONFIG.model_copy(update={"requested_token_type": "urn:ietf:params:oauth:token-type:access_token"})
+    post = _RecordingPost({"access_token": "exchanged", "expires_in": 3600})
+    result = await OboTokenExchanger(post, clock=_Clock()).exchange("caller-jwt", _spec(config), config)
+    assert isinstance(result, Ok)
+    _, form = post.calls[0]
+    assert form["requested_token_type"] == "urn:ietf:params:oauth:token-type:access_token"
+
+
+@pytest.mark.asyncio
+async def test_requested_token_type_is_part_of_the_cache_key():
+    post = _RecordingPost({"access_token": "x", "expires_in": 3600})
+    exchanger = OboTokenExchanger(post, clock=_Clock())
+    with_type = _CONFIG.model_copy(update={"requested_token_type": "urn:ietf:params:oauth:token-type:access_token"})
+    await exchanger.exchange("jwt", _SERVER, _CONFIG)
+    await exchanger.exchange("jwt", _SERVER, with_type)
+    assert len(post.calls) == 2
+    _, second_form = post.calls[1]
+    assert second_form["requested_token_type"] == "urn:ietf:params:oauth:token-type:access_token"
 
 
 @pytest.mark.asyncio
