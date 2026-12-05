@@ -24,7 +24,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Itera
 from concurrent import futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, Union, cast, get_args
@@ -157,12 +157,14 @@ from litellm.llms.base_llm.base_model_iterator import (
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, with_attribution_headers
 from litellm.llms.bedrock.common_utils import (
+    BedrockError,
     BedrockModelInfo,
     NativeOutputFallback,
     bedrock_route_for_request,
     bedrock_strict_tools_fallback,
     deployment_model_info,
     for_bedrock_json_tool_retry,
+    is_bedrock_service_tier_rejection,
     without_bedrock_route_prefix,
 )
 from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
@@ -1667,9 +1669,16 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
     custom_llm_provider: Final = ctx.custom_llm_provider
     extra_headers: Final = ctx.extra_headers
     headers = ctx.headers
+    caller_azure_ad_token: Final = str_param(
+        as_str_mapping((as_str_mapping(ctx.litellm_params.get("proxy_server_request")) or {}).get("body")) or {},
+        "azure_ad_token",
+    )
+    caller_sent_azure_ad_token: Final = (
+        caller_azure_ad_token is not None and caller_azure_ad_token == ctx.litellm_params.get("azure_ad_token")
+    )
     litellm_params: Final = (
         {**ctx.litellm_params, "azure_ad_token": None, "azure_ad_token_provider": None}
-        if api_key and has_explicit_azure_entra_credentials(ctx.litellm_params)
+        if api_key and not caller_sent_azure_ad_token and has_explicit_azure_entra_credentials(ctx.litellm_params)
         else ctx.litellm_params
     )
     logger_fn: Final = ctx.logger_fn
@@ -1948,7 +1957,9 @@ def _complete_deepseek(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
     return response
 
 
-def _complete_azure_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+def _complete_azure_ai(
+    ctx: CompletionDispatchContext,
+) -> _CompletionDispatchResult | AsyncIterator[ModelResponseStream]:
     acompletion: Final = ctx.acompletion
     api_base = ctx.api_base
     api_key = ctx.api_key
@@ -4709,6 +4720,58 @@ def _native_output_attempt_timeout(
 
 
 def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    params: Final = ctx.optional_params
+    tier: Final = params.get("service_tier")
+    converse_params: Final = as_str_mapping(params.get("serviceTier"))
+    requested_tier: Final = converse_params.get("type") if converse_params is not None else tier
+    if not isinstance(requested_tier, str) or not drops_unsupported_params(ctx.litellm_params.get("drop_params")):
+        return _complete_bedrock_attempt(ctx)
+
+    def retry() -> _CompletionDispatchResult:
+        verbose_logger.warning(
+            "Bedrock rejected service_tier=%r for %s. Retrying without it.", requested_tier, ctx.model
+        )
+        ctx.logging.record_dropped_service_tier()
+        without_tier: Final = without(params, "service_tier", "serviceTier")
+
+        def remap_without_tier(model_info: Mapping[str, object] | None) -> dict[str, object]:
+            return without(ctx.optional_params_for_model_info(model_info), "service_tier", "serviceTier")
+
+        return _complete_bedrock_attempt(
+            replace(
+                ctx,
+                optional_params=without_tier,
+                unnarrowed_optional_params=without_tier,
+                optional_params_for_model_info=remap_without_tier,
+            )
+        )
+
+    try:
+        initial: Final = _complete_bedrock_attempt(replace(ctx, unnarrowed_optional_params=dict(params)))
+    except BedrockError as error:
+        if not is_bedrock_service_tier_rejection(error, requested_tier):
+            raise
+        return retry()
+    if isinstance(initial, Coroutine):
+        return _await_bedrock_service_tier_attempt(initial, requested_tier, retry)
+    return initial
+
+
+async def _await_bedrock_service_tier_attempt(
+    initial: Coroutine[object, object, ModelResponse | CustomStreamWrapper],
+    tier: str,
+    retry: Callable[[], _CompletionDispatchResult],
+) -> ModelResponse | CustomStreamWrapper:
+    try:
+        return await initial
+    except BedrockError as error:
+        if not is_bedrock_service_tier_rejection(error, tier):
+            raise
+    result: Final = retry()
+    return await result if isinstance(result, Coroutine) else result
+
+
+def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     acompletion: Final = ctx.acompletion
     api_base: Final = ctx.api_base
     api_key: Final = ctx.api_key

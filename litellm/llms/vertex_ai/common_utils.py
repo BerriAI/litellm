@@ -130,29 +130,19 @@ def normalize_youtube_url(url: str) -> str:
     return urlunsplit(parts._replace(scheme=parts.scheme.lower(), netloc=parts.hostname or parts.netloc))
 
 
-# https://cloud.google.com/vertex-ai/generative-ai/docs/image/configure-aspect-ratio
-_IMAGEN_ASPECT_RATIOS: Final = MappingProxyType(
-    {"1:1": 1.0, "3:4": 3 / 4, "4:3": 4 / 3, "9:16": 9 / 16, "16:9": 16 / 9}
-)
-
-
-def map_vertex_image_size(size: object, model: str, *, imagen: bool = False) -> Mapping[str, str] | None:
+def map_vertex_image_size(size: object, model: str) -> Mapping[str, str] | None:
     if not isinstance(size, str) or (image_config := map_openai_size_to_gemini_image_config(size, model)) is None:
         return None
 
     width, height = map(int, size.lower().split("x"))
     requested_ratio: Final = width / height
-    aspect_ratio: Final = (
-        min(_IMAGEN_ASPECT_RATIOS, key=lambda ratio: abs(math.log(_IMAGEN_ASPECT_RATIOS[ratio] / requested_ratio)))
-        if imagen
-        else image_config["aspectRatio"]
-    )
+    aspect_ratio: Final = image_config["aspectRatio"]
     if (
         not math.isclose(GEMINI_IMAGE_ASPECT_RATIOS[aspect_ratio], requested_ratio)
         and GEMINI_IMAGE_SIZE_TO_ASPECT_RATIO.get((width, height)) != aspect_ratio
     ):
         verbose_logger.warning("Vertex AI size %s is approximated with aspectRatio %s", size, aspect_ratio)
-    return MappingProxyType({"aspectRatio": aspect_ratio} if imagen else image_config)
+    return MappingProxyType(image_config)
 
 
 def gemini_video_metadata_from_openai(video_metadata: Mapping[str, object]) -> dict[str, object]:

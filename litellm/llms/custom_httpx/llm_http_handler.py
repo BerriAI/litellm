@@ -99,7 +99,9 @@ from litellm.litellm_core_utils.audio_utils.subtitle_utils import (
 from litellm.litellm_core_utils.audio_utils.transcription_streaming import litellm_exception_mapper
 from litellm.litellm_core_utils.chat_completion_agentic_loop import (
     bill_first_round_on_failure,
+    billed_responses_follow_up,
     holds_a_call_the_choice_excludes,
+    replay_billed_for_every_round,
     run_chat_completion_agentic_hooks,
     runs_its_own_chat_completion_loop,
     with_caller_tool_choice,
@@ -306,6 +308,25 @@ def _stored_response_request_headers(
     )
     validated_by_provider: Final = responses_api_provider_config.custom_llm_provider == litellm.LlmProviders.CHATGPT
     return _merge_headers_case_insensitive(provider_headers, None if validated_by_provider else extra_headers)
+
+
+def _stored_response_signed_headers(
+    responses_api_provider_config: BaseResponsesAPIConfig,
+    method: str,
+    url: str,
+    headers: dict[str, object],  # mutable-ok: legacy HTTP handler methods require a dict of headers
+    litellm_params: GenericLiteLLMParams,
+    query: Mapping[str, object] | None = None,
+    json_body: Mapping[str, object] | None = None,
+) -> dict[str, object]:  # mutable-ok: legacy HTTP handler methods require a dict of headers
+    query_params: Final = httpx.QueryParams(query)  # pyright: ignore[reportArgumentType]  # httpx handles a non-primitive value itself
+    return responses_api_provider_config.sign_stored_response_request(
+        method=method,
+        url=str(httpx.URL(url).copy_merge_params(query_params)) if query else url,
+        headers=headers,
+        litellm_params=litellm_params,
+        body=httpx.Request(method, url, json=json_body).content if json_body is not None else b"",
+    )
 
 
 def _requested_stream(response_api_optional_request_params: Mapping[str, object]) -> object:
@@ -3761,7 +3782,9 @@ class BaseLLMHTTPHandler:
             and converted_stream_requested(agentic_kwargs)
             and not agentic_kwargs.get("_agentic_loop_depth")
         ):
-            return replay_as_stream(response=self._completed_result_as_raw_response(result))
+            return replay_billed_for_every_round(
+                replay_as_stream(response=self._completed_result_as_raw_response(result)), result, logging_obj
+            )
         return result
 
     async def async_delete_response_api_handler(
@@ -3826,7 +3849,16 @@ class BaseLLMHTTPHandler:
 
         delete_kwargs: Final[_DeleteRequestKwargs] = {
             "url": url,
-            "headers": headers,
+            "headers": await asyncio.to_thread(
+                _stored_response_signed_headers,
+                responses_api_provider_config,
+                "DELETE",
+                url,
+                headers,
+                litellm_params,
+                None,
+                data or None,
+            ),
             "timeout": timeout,
         }
         if data:
@@ -3913,7 +3945,9 @@ class BaseLLMHTTPHandler:
 
         delete_kwargs: Final[_DeleteRequestKwargs] = {
             "url": url,
-            "headers": headers,
+            "headers": _stored_response_signed_headers(
+                responses_api_provider_config, "DELETE", url, headers, litellm_params, json_body=data or None
+            ),
             "timeout": timeout,
         }
         if data:
@@ -4012,7 +4046,13 @@ class BaseLLMHTTPHandler:
 
         try:
             response: Final = sync_httpx_client.get(
-                url=url, headers=headers, params=query, stream=stream, timeout=timeout if stream else None
+                url=url,
+                headers=_stored_response_signed_headers(
+                    responses_api_provider_config, "GET", url, headers, litellm_params, query
+                ),
+                params=query,
+                stream=stream,
+                timeout=timeout if stream else None,
             )
             response.raise_for_status()
         except Exception as e:
@@ -4103,7 +4143,19 @@ class BaseLLMHTTPHandler:
 
         try:
             response: Final = await async_httpx_client.get(
-                url=url, headers=headers, params=query, stream=stream, timeout=timeout if stream else None
+                url=url,
+                headers=await asyncio.to_thread(
+                    _stored_response_signed_headers,
+                    responses_api_provider_config,
+                    "GET",
+                    url,
+                    headers,
+                    litellm_params,
+                    query,
+                ),
+                params=query,
+                stream=stream,
+                timeout=timeout if stream else None,
             )
             response.raise_for_status()
         except Exception as e:
@@ -5217,7 +5269,14 @@ class BaseLLMHTTPHandler:
         )
 
         try:
-            response: Final = sync_httpx_client.post(url=url, headers=headers, json=data, timeout=timeout)
+            response: Final = sync_httpx_client.post(
+                url=url,
+                headers=_stored_response_signed_headers(
+                    responses_api_provider_config, "POST", url, headers, litellm_params, json_body=data
+                ),
+                json=data,
+                timeout=timeout,
+            )
 
         except Exception as e:
             raise self._handle_error(
@@ -5289,7 +5348,21 @@ class BaseLLMHTTPHandler:
         )
 
         try:
-            response: Final = await async_httpx_client.post(url=url, headers=headers, json=data, timeout=timeout)
+            response: Final = await async_httpx_client.post(
+                url=url,
+                headers=await asyncio.to_thread(
+                    _stored_response_signed_headers,
+                    responses_api_provider_config,
+                    "POST",
+                    url,
+                    headers,
+                    litellm_params,
+                    None,
+                    data,
+                ),
+                json=data,
+                timeout=timeout,
+            )
 
         except Exception as e:
             raise self._handle_error(
@@ -6429,6 +6502,7 @@ class BaseLLMHTTPHandler:
         fingerprints: Sequence[str],
         fingerprint: str,
         callback: Optional["CustomLogger"] = None,
+        first_round: object = None,
     ) -> object:
         patch: Final = plan.request_patch or AgenticLoopRequestPatch()
         if patch.messages is None:
@@ -6474,7 +6548,7 @@ class BaseLLMHTTPHandler:
 
             if callback is not None:
                 try:
-                    return await callback.async_post_agentic_loop_response_hook(
+                    hooked: Final = await callback.async_post_agentic_loop_response_hook(
                         response=response, plan=plan, kwargs=kwargs
                     )
                 except Exception as e:
@@ -6486,8 +6560,10 @@ class BaseLLMHTTPHandler:
                         model,
                         str(e),
                     )
+                else:
+                    return billed_responses_follow_up(first_round, hooked, logging_obj, plan)
 
-            return response
+            return billed_responses_follow_up(first_round, response, logging_obj, plan)
         finally:
             if callback is not None:
                 await self._run_agentic_loop_cleanup(
@@ -6755,6 +6831,7 @@ class BaseLLMHTTPHandler:
                         fingerprints=fingerprints,
                         fingerprint=fingerprint,
                         callback=callback,
+                        first_round=response,
                     ),
                     logging_obj=logging_obj,
                     response=response,
