@@ -100,6 +100,10 @@ _DELIVERIES: Final = TypeAdapter(tuple[_Delivery, ...])
 _CLAIMED: Final = TypeAdapter(tuple[_ClaimedDelivery, ...])
 _PAYLOAD: Final = TypeAdapter(dict[str, object])
 _TIMEOUT: Final = timedelta(seconds=60)
+_TRY_DRAIN_SLOT: Final = """SELECT 1 AS acquired WHERE CASE
+    WHEN pg_try_advisory_xact_lock('"LiteLLM_SpendLogDelivery"'::regclass::integer, 1) THEN TRUE
+    ELSE pg_try_advisory_xact_lock('"LiteLLM_SpendLogDelivery"'::regclass::integer, 2)
+END"""
 _CLAIM: Final = """SELECT delivery_id, attempts, accounting_payload::text AS accounting_payload
 FROM "LiteLLM_SpendLogDelivery"
 WHERE state = 'pending' AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
@@ -305,6 +309,8 @@ class AccountingDeliveryRepository:
         claimed: tuple[_Claim, ...] = ()  # rebind-ok: preserve claims for retry accounting after rollback
         try:
             async with self._database.tx(timeout=_TIMEOUT) as transaction:
+                if not await transaction.query_raw(_TRY_DRAIN_SLOT):
+                    return DeliveryBatchResult()
                 claimed, parked = await claim(transaction)  # rebind-ok: retain claimed identities after rollback
                 committed: Final = await _apply(transaction, claimed, apply) if claimed else ()
             return DeliveryBatchResult(applied=len(claimed), parked=parked, committed=committed)
