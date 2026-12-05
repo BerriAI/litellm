@@ -10,6 +10,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import DROP_UNSUPPORTED_PARAMS_HINT
 from litellm.integrations.anthropic_cache_control_hook import (
     AnthropicCacheControlHook,
     deployment_model_info,
@@ -412,13 +413,13 @@ def list_input_items_query_params(
     }
 
 
-def _declared_sampling_support(row: object, provider: str) -> bool | None:
-    """The flag only on a Responses-only row of this provider, since other rows' paths give it their own meaning."""
+def _sampling_declaring_row(row: object, provider: str) -> Mapping[str, object] | None:
+    """A Responses-only row of this provider that sets the flag, since other rows' paths give it their own meaning."""
     match as_str_mapping(row):
-        case {"supports_sampling_params": bool(declared), "litellm_provider": str(owner), "mode": "responses"} if (
+        case {"supports_sampling_params": bool(), "litellm_provider": str(owner), "mode": "responses"} as declaring if (
             owner == provider
         ):
-            return declared
+            return declaring
         case _:
             return None
 
@@ -455,27 +456,45 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
     def _model_map_row_keys(self, model: str) -> tuple[str, ...]:
         return (model,) if self.custom_llm_provider == LlmProviders.OPENAI else ()
 
-    def _declares_no_sampling(self, model: str) -> bool:
+    def _follows_gpt_5_sampling_rule(self, model: str) -> bool:
+        lookup_name: Final = self._model_map_lookup_name(model)
+        return self._is_gpt_5_model(model=lookup_name) or (
+            self.custom_llm_provider == LlmProviders.OPENAI and is_openai_chat_latest_model(lookup_name)
+        )
+
+    def _sampling_row(self, model: str) -> Mapping[str, object] | None:
         rows: Final = model_cost_table.published()
-        declared: Final = next(
+        return next(
             (
-                flag
+                row
                 for key in self._model_map_row_keys(model)
-                if (flag := _declared_sampling_support(rows.get(key), self.custom_llm_provider)) is not None
+                if (row := _sampling_declaring_row(rows.get(key), self.custom_llm_provider)) is not None
             ),
             None,
         )
-        return declared is False
+
+    def _declares_no_sampling(self, model: str) -> bool:
+        row: Final = self._sampling_row(model)
+        return row is not None and row["supports_sampling_params"] is False
+
+    def _allows_effort_none(self, model: str) -> bool:
+        row: Final = self._sampling_row(model)
+        if row is None:
+            return self._supports_reasoning_effort_none(model=self._model_map_lookup_name(model))
+        return row.get("supports_none_reasoning_effort") is True
 
     def _keeps_sampling_at_effort_none(self, params: Mapping[str, object], model: str) -> bool:
-        lookup_name: Final = self._model_map_lookup_name(model)
         requested_effort: Final = self._requested_effort(params.get("reasoning"))
-        return self._supports_reasoning_effort_none(model=lookup_name) and self._effort_resolves_to_none(
-            lookup_name, requested_effort if isinstance(requested_effort, str) else None
+        return self._allows_effort_none(model) and self._effort_resolves_to_none(
+            self._model_map_lookup_name(model), requested_effort if isinstance(requested_effort, str) else None
         )
 
     def _refused_sampling_params(self, params: Mapping[str, object], model: str, drop_params: bool) -> frozenset[str]:
-        if not self._declares_no_sampling(model) or self._keeps_sampling_at_effort_none(params, model):
+        if (
+            self._follows_gpt_5_sampling_rule(model)
+            or not self._declares_no_sampling(model)
+            or self._keeps_sampling_at_effort_none(params, model)
+        ):
             return frozenset()
         defaults: Final = frozenset(name for name in ("temperature", "top_p") if params.get(name) == 1)
         sent: Final = tuple(name for name in ("temperature", "top_p") if params.get(name) not in (None, 1))
@@ -486,10 +505,10 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
                 status_code=400,
                 message=(
                     f"{model} doesn't support {', '.join(sent)}: its model map entry sets "
-                    "`supports_sampling_params: false`. To drop unsupported params set `litellm.drop_params = True`"
+                    f"`supports_sampling_params: false`. {DROP_UNSUPPORTED_PARAMS_HINT}"
                 ),
             )
-        verbose_logger.warning("Responses API: dropping %s, which %s doesn't support.", list(sent), model)
+        verbose_logger.debug("Responses API: dropping %s, which %s doesn't support.", list(sent), model)
         return self._dropped_defaults(defaults, model) | frozenset(sent)
 
     @staticmethod
@@ -670,9 +689,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
                 )
 
         lookup_name: Final = self._model_map_lookup_name(model)
-        if self._is_gpt_5_model(model=lookup_name) or (
-            self.custom_llm_provider == LlmProviders.OPENAI and is_openai_chat_latest_model(lookup_name)
-        ):
+        if self._follows_gpt_5_sampling_rule(model):
             reasoning: Final = params.get("reasoning") or {}
             requested_effort: Final = reasoning.get("effort") if isinstance(reasoning, dict) else None
             if (

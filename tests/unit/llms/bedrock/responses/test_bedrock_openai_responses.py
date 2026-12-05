@@ -895,3 +895,24 @@ class TestStoredResponseLifecycle:
 
         assert (request.method, str(request.url), request.content) == (method, url, body)
         assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")
+
+
+_GPT_5_NO_SAMPLING_MODEL: Final = "us.openai.gpt-5.99-example"
+
+
+def test_sampling_flagged_gpt_5_row_keeps_the_gpt_5_sampling_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(
+        model_cost_table.published(), _GPT_5_NO_SAMPLING_MODEL, _converse_row({"supports_sampling_params": False})
+    )
+    with pytest.raises(litellm.UnsupportedParamsError, match="only supports top_p"):
+        _cfg().map_openai_params(
+            response_api_optional_params={"top_p": 1}, model=_GPT_5_NO_SAMPLING_MODEL, drop_params=False
+        )
+
+    params: Final = _cfg().map_openai_params(
+        response_api_optional_params={"temperature": 1, "max_output_tokens": 64},
+        model=_GPT_5_NO_SAMPLING_MODEL,
+        drop_params=False,
+    )
+
+    assert params == {"temperature": 1, "max_output_tokens": 64}
