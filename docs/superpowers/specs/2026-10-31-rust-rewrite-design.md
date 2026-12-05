@@ -82,8 +82,8 @@ LiteLLM 当前是约 **103 万行 Python**（`litellm/`，其中 `proxy/` 42 万
 |---|---|---|
 | 流程 | 先设计 → 三轮 Review → 计划 → 设计↔计划匹配审查 → 实现 | 用户全局规范 |
 | 分层 | `domain / app / ports / infra / api / util`，依赖方向 `api→app→domain`、`app→ports`、`infra→ports`；禁止 `domain` 依赖 `infra/api` | 用户全局规范 |
-| 构建 | `Cargo.toml` 定义 `[profile.release-fast]`；所有 build/test/run 带 `--profile release-fast`；迭代期只用 `cargo check` | 用户全局规范 |
-| 测试 | 唯一入口 `cargo test --profile release-fast --test test_suite`；测试代码与生产代码分离；不用模拟数据（provider 测试使用录制的真实响应或 live 测试） | 用户全局规范 |
+| 构建 | `Cargo.toml` 定义 `[profile.release-fast]`；所有 build/test/run 带 `--profile release-fast`；迭代期只用 `cargo check`。**[用户裁定 2026-12-05 第 55 条：迭代期继续用 `release-fast`；放行 rc 门槛前由协调方跑一次完整的普通 `--release`（`cargo build --release` 与 `cargo test --release --test test_suite`），之后删除 `[profile.release-fast]`，本行与 §11、xtask 默认值、工作流随之改为 `--release`；用户全局规范 2026-11-24 的 `--release` 唯一 profile 为最终状态]** | 用户全局规范 |
+| 测试 | 唯一入口 `cargo test --profile release-fast --test test_suite`；测试代码与生产代码分离；不用模拟数据（provider 测试使用录制的真实响应或 live 测试）（profile 规则见上一行第 55 条裁定） | 用户全局规范 |
 | 代码 | `#![deny(warnings)]` + clippy `-D warnings`；生产代码禁止 `unwrap/expect/panic!`；禁止 `let _ = fallible()` | 用户全局规范 |
 | DB | `scripts/schema.sql` 为唯一 DDL（SSOT），不使用迁移机制；`sqlx::query!`/`query_as!` 编译期校验；禁止动态 SQL、`SELECT *` | 用户全局规范 |
 | 配置 | 参数外部化（TOML）；关键参数支持热更新 | 用户全局规范 |
@@ -193,7 +193,7 @@ PG 准入和结算均在成功响应的关键路径上。流式内容可以在�
 
 ```
 /
-├── Cargo.toml                    # workspace，定义 [profile.release-fast]
+├── Cargo.toml                    # workspace，定义 [profile.release-fast]（第 55 条裁定：rc 门槛前删除，见 §3）
 ├── rust-toolchain.toml
 ├── clippy.toml                   # 继承官方禁令：reqwest 只能在 infra-http 构建（唯一例外 client，§5.2）；禁止非 query! SQL
 ├── config/
@@ -7519,7 +7519,7 @@ Redis 键空间统一前缀 `lgw:`，同一限流作用域使用 hash tag `{scop
 
 ## 11. 测试策略
 
-- **入口**：唯一 `cargo test --profile release-fast --test test_suite`。`tests/test_suite/` 是 workspace 中一个独立的 package（`litellm-test-suite`，`publish = false`），在其 `Cargo.toml` 中声明唯一的 `[[test]] name = "test_suite"`，内部按被测 crate 分模块，覆盖单元与集成测试；生产代码中无 `#[cfg(test)]` 模块。
+- **入口**：唯一 `cargo test --profile release-fast --test test_suite`（profile 按 §3 的第 55 条裁定：迭代期 `release-fast`，rc 门槛前跑一次普通 `--release` 后改为 `cargo test --release --test test_suite`）。`tests/test_suite/` 是 workspace 中一个独立的 package（`litellm-test-suite`，`publish = false`），在其 `Cargo.toml` 中声明唯一的 `[[test]] name = "test_suite"`，内部按被测 crate 分模块，覆盖单元与集成测试；生产代码中无 `#[cfg(test)]` 模块。
   - **实现期回写（P2，计划 D10、D2）** **[设计方决定]**：需要独立进程的用例（崩溃时点注入、热点账户基准驱动）使用 test-suite package 的 `[[bin]]`（`billing_probe`、`bench_hot_account`，源码在 `tests/test_suite/bin/`），由集成测试经 `env!("CARGO_BIN_EXE_<name>")` 启动，cargo 随 `--test test_suite` 一并构建。它们不含 `#[test]`，不是第二个测试入口；bin 受 workspace lints 约束（无 unwrap/expect，错误以退出码 1 结束）。`billing_probe` 执行到指定时点（`--stop-after reserved|dispatched|upstream-complete`）后打印 `READY <operation_id>` 并阻塞，测试读到该行后 `Child::kill()`（Unix 上为 SIGKILL）。
 - **测试只经 pub API**：domain 的规则函数设计为 pub 纯函数。**计费、准入、预算、Responses 存储一律用 testcontainers 上的真实 PG 与 Redis 测试，不提供内存版 `BillingRepo` 等财务语义的第二份实现**（内存版测不到真实的锁与隔离级别，也违反 §2.3 的"同一能力多实现"）。只有与事务语义无关的 port（`Clock`、`IdGen`）可在测试中替换。**实现期回写（P3，计划 D2、D20、D43、P-13）** **[设计方决定]**：窄例外：没有事务语义、且本阶段没有生产实现的 port 可在 test-suite 中实现（`Plugin` 的测试插件，P3 没有生产插件，`adr_025`），`RandomDraw`（Router 的随机抽样，生产实现 `app::OsRandom`）同属非事务 port，测试可替换以得到确定性选择；测试替身只放在 `tests/test_suite`。此外 `app::inference` 的结算算术、响应头、`store_after_commit`、post_call、缓存命中与 `SettleError::Retry` 循环这些控制流用例，允许以 test-suite 内 trait 注入的类型化 `ChatPort` 桩返回 `Outcome::Complete`（用量数字由测试给出，只验证本仓的结算算术与控制流，不冒充任何 provider 的字节），真实字节的成功回放用例在录制（Task 33、42）补齐后取代其结论。上游响应字节只来自本项目自己的真实录制或 live 调用，`ReplayUpstream` 只回放录制字节，`FaultProxy` 只做连接层故障（断流于第 k 帧、延迟、RST），提交点前的 `overloaded_error` 只用机会录制样本，不伪造 provider 业务响应；`xtask bench-upstream` 只用于基准，永不作为功能测试的 provider。
 - **测试辅助 crate [实现期回写，P3，计划 D12、P-12]**：不建 `litellm-test-support`。router 选择与桥接器是 `litellm-app` 的 pub 模块（`app::router`、`app::bridge`），test-suite 本来就依赖 app，其纯入口就是 app 的 pub API；确有非 pub 访问需求时再建独立的 dev-only crate，届时它只被 `litellm-test-suite` 依赖，不出现在 server 的依赖图中（CI 依赖检查强制），`cargo build --all-features` 不会把它编进生产二进制。
