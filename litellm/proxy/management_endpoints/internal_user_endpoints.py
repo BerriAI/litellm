@@ -2341,11 +2341,10 @@ async def bulk_user_update(
                 if shared_values:
                     _ = await user_tx_db(transaction).update_many(
                         where={},
-                        data=(
-                            {**shared_values, "model_max_budget": json.dumps(shared_values["model_max_budget"])}
-                            if "model_max_budget" in shared_values
-                            else dict(shared_values)
-                        ),
+                        data={
+                            key: json.dumps(value) if key in ("metadata", "model_max_budget") else value
+                            for key, value in shared_values.items()
+                        },
                     )
                 if role_defaults:
                     _ = await update_many_in(
