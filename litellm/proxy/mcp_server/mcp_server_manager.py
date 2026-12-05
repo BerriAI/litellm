@@ -3155,15 +3155,10 @@ class MCPServerManager:
                 _requires_oauth_discovery(server_url, use_issuer_anchor, new_server),
             )
 
-            # Check if this is an OpenAPI-based server
-            spec_path = server_config.get("spec_path", None)
-            if spec_path and not new_server.disabled:
-                verbose_logger.info("Loading OpenAPI spec from %s for server %s", spec_path, server_name)
-                await self._register_openapi_tools(
-                    spec_path=spec_path,
-                    server=new_server,
-                    base_url=server_config.get("url", ""),
-                )
+            if new_server.config_disabled_override is False:
+                await self.catalog.register_config_openapi_tools(new_server)
+            else:
+                await self.maybe_register_openapi_tools(new_server, initialize_mapping=False)
 
         verbose_logger.debug(
             "Loaded MCP Servers: %s", json.dumps(_redacted_registry_dump(self.config_mcp_servers), indent=4)

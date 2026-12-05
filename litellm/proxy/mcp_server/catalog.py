@@ -136,6 +136,7 @@ class CatalogSnapshots:
         self._shared_snapshot: CatalogSnapshot | None = None
         self._applied_revision: int | None = None
         self._refresh_complete = False
+        self._pending_config_openapi: frozenset[str] = frozenset()
         self._warned_shadowed_config_server_ids: frozenset[str] = frozenset()
         self._warned_capturing_config_server_ids: frozenset[str] = frozenset()
         self._operation: ContextVar[tuple[CatalogSnapshot, asyncio.Event] | None] = ContextVar(
@@ -362,10 +363,12 @@ class CatalogSnapshots:
         try:
             with global_mcp_tool_registry.catalog_scope(initial_tools) as staged_tools:
                 registered_all: Final = await self._reload(reuse_unchanged=reuse_unchanged)
-                changed_config: Final = await self._publish_config_refresh(config_identities, staged_config)
+                refreshed_config: Final = await self._publish_config_refresh(
+                    config_identities, staged_config, retry_openapi=not reuse_unchanged
+                )
                 refreshed_openapi: Final = (
                     server
-                    for server in (*self.manager.registry.values(), *changed_config)
+                    for server in (*self.manager.registry.values(), *refreshed_config)
                     if server.spec_path and server is not live_registry.get(server.server_id)
                 )
                 refreshed_openapi_owners: Final = frozenset(
@@ -393,8 +396,11 @@ class CatalogSnapshots:
                     ),
                 )
                 removed_routes: Final = initial_routing.keys() - self.manager.published_tool_routes.keys()
+                refreshed_config_by_id: Final = {server.server_id: server for server in refreshed_config}
                 retained_staged_routes: Final = self._unchanged_routing(
-                    self.manager.with_lens_fallback(self.manager.config_mcp_servers | self.manager.registry),
+                    self.manager.with_lens_fallback(
+                        dict(previous_config) | refreshed_config_by_id | self.manager.registry
+                    ),
                     MappingProxyType(
                         {
                             name: owner
@@ -426,7 +432,7 @@ class CatalogSnapshots:
                     | concurrent_tools
                 )
                 self.manager.published_tool_routes = live_routes | retained_staged_routes | concurrent_routes
-                return hydrated and registered_all
+                return hydrated and registered_all and not self._pending_config_openapi
         finally:
             closed.set()
             self._staged_routing.reset(routing_token)
@@ -444,7 +450,11 @@ class CatalogSnapshots:
         }
 
     async def _publish_config_refresh(
-        self, identities: Mapping[str, str], staged_config: Mapping[str, MCPServer]
+        self,
+        identities: Mapping[str, str],
+        staged_config: Mapping[str, MCPServer],
+        *,
+        retry_openapi: bool,
     ) -> tuple[MCPServer, ...]:
         next_config: Final = {
             key: self._apply_staged_config(value, staged_config[key])
@@ -452,21 +462,32 @@ class CatalogSnapshots:
             else value
             for key, value in self.manager.config_mcp_servers.items()
         }
-        changed: Final = tuple(
+        refreshed: Final = tuple(
             server
             for key, server in next_config.items()
             if server.disabled != self.manager.config_mcp_servers[key].disabled
+            or (retry_openapi and key in self._pending_config_openapi)
         )
-        for server in changed:
+        self._pending_config_openapi = self._pending_config_openapi.intersection(next_config)
+        for server in refreshed:
             self.manager.remove_server_tool_routing(server)
-            await self.manager.maybe_register_openapi_tools(server, initialize_mapping=False)
+            await self.register_config_openapi_tools(server)
         self.manager.config_mcp_servers = next_config
-        for server in changed:
+        for server in refreshed:
             self.manager.invalidate_server_definition_caches(server.server_id)
             self.manager.invalidate_oauth_discovery_state(server.server_id)
-        self.manager.reconcile_oauth_discovery_slots_for_servers(changed)
-        self.manager.prime_oauth_metadata_discovery_for_servers(changed)
-        return changed
+        self.manager.reconcile_oauth_discovery_slots_for_servers(refreshed)
+        self.manager.prime_oauth_metadata_discovery_for_servers(refreshed)
+        return refreshed
+
+    async def register_config_openapi_tools(self, server: MCPServer) -> None:
+        try:
+            await self.manager.maybe_register_openapi_tools(server, initialize_mapping=False)
+        except Exception:  # noqa: BLE001  # a bad spec must not block other servers
+            self.manager.remove_server_tool_routing(server)
+            self._pending_config_openapi |= {server.server_id}
+        else:
+            self._pending_config_openapi -= {server.server_id}
 
     @staticmethod
     def _apply_staged_config(live: MCPServer, staged: MCPServer) -> MCPServer:

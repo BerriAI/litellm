@@ -11540,6 +11540,7 @@ class TestApprovalStatusGate:
             description="demo",
             input_schema={"type": "object"},
             handler=_noop_handler,
+            server_id=server.server_id,
         )
         manager.tool_name_to_mcp_server_name_mapping["demo_tool"] = prefix
         manager.tool_name_to_mcp_server_name_mapping[prefixed] = prefix
@@ -20316,7 +20317,7 @@ async def test_catalog_failed_openapi_row_does_not_publish_partial_handlers(monk
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
 
     async def broken_registration(server: MCPServer, **kwargs: object) -> None:
-        registry.register_tool("broken-partial", "partial", {}, lambda: "must not run")
+        registry.register_tool("broken-partial", "partial", {}, lambda: "must not run", server_id=server.server_id)
         manager.tool_name_to_mcp_server_name_mapping["broken-partial"] = "broken"
         raise ValueError("invalid remaining operation")
 
@@ -20745,6 +20746,39 @@ async def test_disabling_config_openapi_server_preserves_tools_of_longer_alias(m
     revisions.return_value = _revision_row(8, overrides={"billing": True})
     assert (await manager.catalog.list())["billing"].disabled
     assert {tool.name for tool in registry.list_tools()} == {"billing-admin-list"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initially_disabled", [True, False], ids=["reenable", "restart"])
+async def test_missing_config_openapi_spec_does_not_block_catalog_and_retries(
+    monkeypatch, tmp_path, initially_disabled
+):
+    from litellm.proxy.mcp_server import tool_registry
+
+    registry = tool_registry.MCPToolRegistry()
+    monkeypatch.setattr(tool_registry, "global_mcp_tool_registry", registry)
+    revisions = AsyncMock(return_value=_revision_row(7, overrides={"recovering": initially_disabled}))
+    _catalog_database(monkeypatch, AsyncMock(return_value=[_catalog_row()]), revisions)
+    spec = tmp_path / "not-yet-available.json"
+    config = {
+        "recovering": {
+            "server_id": "recovering",
+            "url": "https://example.com",
+            "spec_path": str(spec),
+            "client_id": "configured-client",
+        }
+    }
+    manager = MCPServerManager()
+    await manager.load_servers_from_config(config, disabled_overrides={"recovering": initially_disabled})
+
+    revisions.return_value = _revision_row(8, overrides={"recovering": False})
+    assert (await manager.catalog.resolve("catalog-server")).name == "initial"
+    assert not (await manager.catalog.list())["recovering"].disabled
+    assert not registry.list_tools()
+
+    spec.write_text(json.dumps({"openapi": "3.0.0", "paths": {"/list": {"get": {"operationId": "list"}}}}))
+    await manager.reload_servers_from_database(skip_unchanged=True)
+    assert {tool.name for tool in registry.list_tools()} == {"recovering-list"}
 
 
 @pytest.mark.asyncio
