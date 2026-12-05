@@ -62,7 +62,7 @@ list as expected.
 
 ## PostgreSQL failover under load
 
-Case: `e2e::drills::pg_failover_under_load_meets_the_frozen_rto_and_rpo`. Extra variables:
+Case: `e2e::drills::pg_failover::pg_failover_under_load_meets_the_frozen_rto_and_rpo`. Extra variables:
 `LITELLM_TEST_PG_FAILOVER_CMD` (the switch of the disposable primary and synchronous standby) and
 `LITELLM_TEST_PG_FAILOVER_ADMIN_URL` (passed to the hook).
 
@@ -81,9 +81,9 @@ It closes the case database of a running gateway and terminates its sessions, th
 
 ## Redis total loss and Cluster failover
 
-Cases: `e2e::drills::redis_total_loss_degrades_per_section_13_1` (local, on a Redis server the case starts
+Cases: `e2e::drills::redis_loss::redis_total_loss_degrades_per_section_13_1` (local, on a Redis server the case starts
 itself, skipped and recorded when `redis-server` is not on `PATH`) and
-`e2e::drills::redis_cluster_failover_meets_the_frozen_rto_with_the_ledger_untouched` (live, extra variables
+`e2e::drills::redis_loss::redis_cluster_failover_meets_the_frozen_rto_with_the_ledger_untouched` (live, extra variables
 `LITELLM_TEST_REDIS_CLUSTER_URLS` and `LITELLM_TEST_REDIS_FAILOVER_CMD`).
 
 Expected after losing every key: readiness stays 200 (Redis never gates readiness), a rate-limited call
