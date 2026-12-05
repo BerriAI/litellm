@@ -1,21 +1,32 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import asyncio
+import socket
+import ssl
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from pydantic import TypeAdapter
 
-from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.litellm_core_utils.core_helpers import loads_json_object
+from litellm.litellm_core_utils.url_utils import BlockedDestinationError, SSRFError, join_api_base, validate_url
 from litellm.llms.base_llm.vector_store.transformation import (
     BaseQueryEmbeddingVectorStoreConfig,
     VectorStoreEmbeddingExecutor,
 )
+from litellm.llms.custom_httpx.http_handler import get_ssl_configuration
 from litellm.llms.openai.common_utils import decoded_json_object
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.vector_stores import (
     BaseVectorStoreAuthCredentials,
+    VectorStoreConnectionDestinationPolicy,
+    VectorStoreConnectionFailure,
+    VectorStoreConnectionResult,
+    VectorStoreConnectionSkipped,
+    VectorStoreConnectionSuccess,
     VectorStoreCreateOptionalRequestParams,
     VectorStoreCreateResponse,
     VectorStoreIndexEndpoints,
@@ -44,6 +55,85 @@ MILVUS_OPTIONAL_PARAMS: Final = {
     "searchParams",
     "consistencyLevel",
 }
+
+
+_CONNECTION_TEST_TIMEOUT_SECONDS: Final = 10.0
+_DESCRIBE_COLLECTION_PATH: Final = "v2/vectordb/collections/describe"
+_MAX_RESPONSE_BYTES: Final = 64 * 1024
+_MAX_ECHOED_MESSAGE_CHARS: Final = 300
+
+
+def _pinned_request(validated: tuple[str, str], auth_headers: Mapping[str, str]) -> tuple[str, Mapping[str, str]]:
+    return validated[0], {**auth_headers, "Host": validated[1]}
+
+
+def _exception_chain(exc: BaseException | None, seen: frozenset[int] = frozenset()) -> tuple[BaseException, ...]:
+    if exc is None or id(exc) in seen:
+        return ()
+    return (exc, *_exception_chain(exc.__cause__ or exc.__context__, seen | {id(exc)}))
+
+
+def _describe_connection_error(exc: BaseException, hostname: str, target: str) -> str:
+    chain: Final = _exception_chain(exc)
+    if any(isinstance(cause, socket.gaierror) for cause in chain):
+        return f"Could not resolve {hostname} from the proxy. Check the API base."
+    tls_error: Final = next((cause for cause in chain if isinstance(cause, ssl.SSLError)), None)
+    if isinstance(tls_error, ssl.SSLCertVerificationError):
+        return f"TLS handshake with {hostname} failed: {tls_error.verify_message}."
+    if tls_error is not None:
+        return f"TLS handshake with {hostname} failed: {tls_error}."
+    if any(isinstance(cause, ConnectionRefusedError) for cause in chain):
+        return f"Nothing is accepting connections at {target}. Check the API base and port, and that Milvus is running."
+    return f"Could not connect to {target}: {exc}"
+
+
+def _describe_redirect(location: str, describe_url: str) -> str:
+    destination: Final = urlparse(urljoin(describe_url, location))
+    probe_suffix: Final = f"/{_DESCRIBE_COLLECTION_PATH}"
+    if destination.path.endswith(probe_suffix):
+        api_base: Final = destination._replace(
+            path=destination.path.removesuffix(probe_suffix), query="", fragment=""
+        ).geturl()
+        return f"The API base redirects to {api_base}. Use that as the API base instead."
+    return (
+        f"The API base redirects to {destination.geturl()}, which doesn't look like a Milvus REST API. "
+        "Check the API base."
+    )
+
+
+async def _read_capped(chunks: AsyncIterator[bytes], limit: int) -> bytes:
+    async for chunk in chunks:
+        if len(chunk) >= limit:
+            return chunk[:limit]
+        return chunk + await _read_capped(chunks, limit - len(chunk))
+    return b""
+
+
+def _shortened(text: str) -> str:
+    return text if len(text) <= _MAX_ECHOED_MESSAGE_CHARS else f"{text[:_MAX_ECHOED_MESSAGE_CHARS]}…"
+
+
+def _describe_milvus_response(
+    response: httpx.Response, content: bytes, target: str, describe_url: str
+) -> VectorStoreConnectionResult:
+    if response.is_redirect:
+        return VectorStoreConnectionFailure(message=_describe_redirect(response.headers["location"], describe_url))
+    if response.status_code in (401, 403):
+        return VectorStoreConnectionFailure(message="Milvus rejected the API key.")
+    body: Final = loads_json_object(content)
+    code: Final = body.get("code") if body is not None else None
+    if body is None or code is None:
+        return VectorStoreConnectionFailure(
+            message=(
+                f"{target} responded with HTTP {response.status_code}, but it doesn't look like a Milvus REST API. "
+                "Check the API base."
+            )
+        )
+    if code != 0:
+        return VectorStoreConnectionFailure(
+            message=f"Milvus rejected the request: {_shortened(str(body.get('message') or f'error code {code}'))}"
+        )
+    return VectorStoreConnectionSuccess()
 
 
 class MilvusVectorStoreConfig(BaseQueryEmbeddingVectorStoreConfig):
@@ -97,6 +187,82 @@ class MilvusVectorStoreConfig(BaseQueryEmbeddingVectorStoreConfig):
                 ("POST", "/v2/vectordb/entities/insert"),
             ],
         }
+
+    async def test_connection(
+        self,
+        vector_store_id: str,
+        litellm_params: Mapping[str, object],
+        destination_policy: VectorStoreConnectionDestinationPolicy,
+        transport: httpx.AsyncBaseTransport | None = None,
+        timeout_seconds: float = _CONNECTION_TEST_TIMEOUT_SECONDS,
+    ) -> VectorStoreConnectionResult:
+        try:
+            typed_params: Final = GenericLiteLLMParams(**litellm_params)
+            describe_url: Final = join_api_base(
+                self.get_complete_url(typed_params.api_base, litellm_params),
+                _DESCRIBE_COLLECTION_PATH,
+            )
+            auth_headers: Final = {
+                name: str(value)
+                for name, value in self.validate_environment({"Content-Type": "application/json"}, typed_params).items()
+            }
+        except ValueError as exc:
+            return VectorStoreConnectionFailure(message=str(exc))
+
+        parsed_url: Final = urlparse(describe_url)
+        hostname: Final = parsed_url.hostname
+        if parsed_url.scheme not in ("http", "https") or not hostname:
+            return VectorStoreConnectionFailure(message="Milvus API base must be an http:// or https:// URL.")
+        target: Final = f"{hostname}:{parsed_url.port or (443 if parsed_url.scheme == 'https' else 80)}"
+
+        try:
+            request_url, request_headers = (
+                (describe_url, auth_headers)
+                if destination_policy == "any"
+                else _pinned_request(await asyncio.to_thread(validate_url, describe_url), auth_headers)
+            )
+        except BlockedDestinationError as exc:
+            return VectorStoreConnectionSkipped(
+                message=(
+                    f"Saved, but the connection was not tested. {exc.hostname} is a private address, and only "
+                    "proxy admins can test private addresses. Ask your proxy admin to add "
+                    f"{exc.hostname} to user_url_allowed_hosts."
+                )
+            )
+        except SSRFError as exc:
+            return VectorStoreConnectionFailure(message=_describe_connection_error(exc, hostname, target))
+
+        db_name: Final = litellm_params.get("milvus_db_name")
+
+        async def describe_collection() -> VectorStoreConnectionResult:
+            async with (
+                httpx.AsyncClient(
+                    timeout=timeout_seconds,
+                    follow_redirects=False,
+                    verify=get_ssl_configuration(),
+                    transport=transport,
+                ) as client,
+                client.stream(
+                    "POST",
+                    request_url,
+                    headers=request_headers,
+                    json={"collectionName": vector_store_id, **({"dbName": db_name} if db_name else {})},
+                ) as response,
+            ):
+                content: Final = await _read_capped(response.aiter_bytes(chunk_size=4096), _MAX_RESPONSE_BYTES)
+                return _describe_milvus_response(response, content, target, describe_url)
+
+        try:
+            return await asyncio.wait_for(describe_collection(), timeout=timeout_seconds)
+        except (httpx.TimeoutException, asyncio.TimeoutError):
+            return VectorStoreConnectionFailure(
+                message=(
+                    f"No response from {target} within {timeout_seconds:g} seconds. Check the "
+                    "address, and any firewall between the proxy and Milvus."
+                )
+            )
+        except httpx.HTTPError as exc:
+            return VectorStoreConnectionFailure(message=_describe_connection_error(exc, hostname, target))
 
     def map_openai_params(
         self, non_default_params: Mapping[str, object], optional_params: dict[str, object], drop_params: bool

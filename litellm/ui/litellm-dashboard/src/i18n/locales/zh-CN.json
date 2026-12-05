@@ -1149,6 +1149,7 @@
         "credentialsHint": "选择现有凭据，或在下方输入提供商凭据",
         "credentials": "现有凭据",
         "credentialsPlaceholder": "选择或搜索现有凭据",
+        "apiKeyPlaceholder": "留空则保留当前 API 密钥",
         "or": "或",
         "metadata": "元数据",
         "metadataHint": "向量存储的 JSON 元数据",
@@ -1173,6 +1174,7 @@
         "fetchFailed": "获取向量存储详情时出错：{{error}}",
         "invalidMetadata": "元数据字段中的 JSON 无效",
         "updated": "向量存储已更新",
+        "updatedNotTested": "向量存储已更新，但未测试其连接",
         "updateFailed": "更新向量存储时出错：{{error}}"
       }
     },
@@ -1220,6 +1222,7 @@
       "toasts": {
         "invalidMetadata": "元数据字段中的 JSON 无效",
         "created": "向量存储已创建",
+        "createdNotTested": "向量存储已创建，但未测试其连接",
         "createFailed": "创建向量存储时出错：{{error}}"
       },
       "pgVector": {
