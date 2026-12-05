@@ -373,7 +373,7 @@ def test_schedule_model_cost_map_reload_db_timeout_names_the_error(client, auth_
     assert response.status_code == 500
     assert response.json()["detail"] == (
         "Could not confirm that the model cost map reload schedule was saved (ReadTimeout). The change may still "
-        "apply if the database write completes, so check the reload status before trying again."
+        "apply if the database write completes, and trying again is safe."
     )
 
 
@@ -441,8 +441,105 @@ def test_cancel_model_cost_map_reload_db_timeout_names_the_error(client, auth_as
     assert response.status_code == 500
     assert response.json()["detail"] == (
         "Could not confirm that the model cost map reload schedule was cancelled (ReadTimeout). The change may still "
-        "apply if the database write completes, so check the reload status before trying again."
+        "apply if the database write completes, and trying again is safe."
     )
+
+
+_COST_MAP_WRITES: Final = (
+    ("post", "/reload/model_cost_map", "upsert"),
+    ("post", "/schedule/model_cost_map_reload?hours=6", "upsert"),
+    ("delete", "/schedule/model_cost_map_reload", "update_many"),
+)
+
+
+def _fail_cost_map_write(monkeypatch, mock_prisma, table_method: str, error: Exception) -> None:
+    from litellm.proxy import proxy_server as ps
+
+    table = _attach_litellm_config(mock_prisma)
+    setattr(table, table_method, AsyncMock(side_effect=error))
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "true")
+    monkeypatch.setattr("litellm.add_known_models", lambda model_cost_map=None: None)
+    monkeypatch.setattr("litellm.model_cost", {}, raising=False)
+
+
+@pytest.mark.parametrize(
+    ("write", "log_prefix"),
+    zip(
+        _COST_MAP_WRITES,
+        (
+            "Failed to reload model cost map: ",
+            "Failed to schedule model cost map reload: ",
+            "Failed to cancel model cost map reload: ",
+        ),
+    ),
+)
+def test_model_cost_map_db_write_failure_logs_keep_their_failed_to_prefix(
+    client, auth_as, monkeypatch, mock_prisma, caplog, write, log_prefix
+):
+    import logging
+
+    import httpx
+
+    from litellm._logging import verbose_proxy_logger
+    from litellm.proxy._types import LitellmUserRoles
+
+    method, path, table_method = write
+    _fail_cost_map_write(monkeypatch, mock_prisma, table_method, httpx.ReadTimeout(""))
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN), caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name):
+        response = getattr(client, method)(path)
+
+    assert log_prefix + response.json()["detail"] in [record.getMessage() for record in caplog.records]
+
+
+@pytest.mark.parametrize(
+    ("write", "detail"),
+    zip(
+        _COST_MAP_WRITES,
+        (
+            "The model cost map reload was not saved to the database (ConnectError). The proxy worker that handled "
+            "this request now serves the new pricing data, and other workers and pods keep their current pricing data "
+            "until a reload is saved. Trying again is safe.",
+            "The model cost map reload schedule was not saved (ConnectError). Nothing changed, and trying again is safe.",
+            "The model cost map reload schedule was not cancelled (ConnectError). Nothing changed, and trying again is "
+            "safe.",
+        ),
+    ),
+)
+def test_model_cost_map_write_the_database_never_received_says_it_was_not_saved(
+    client, auth_as, monkeypatch, mock_prisma, write, detail
+):
+    import httpx
+
+    from litellm.proxy._types import LitellmUserRoles
+
+    method, path, table_method = write
+    _fail_cost_map_write(monkeypatch, mock_prisma, table_method, httpx.ConnectError(""))
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = getattr(client, method)(path)
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == detail
+
+
+@pytest.mark.parametrize(("method", "path", "table_method"), (*_COST_MAP_WRITES, ("get", "/schedule/model_cost_map_reload/status", "find_unique")))
+def test_model_cost_map_routes_answer_503_when_the_database_client_is_disconnected(
+    client, auth_as, monkeypatch, mock_prisma, method, path, table_method
+):
+    import prisma
+
+    from litellm.proxy._types import LitellmUserRoles
+
+    _fail_cost_map_write(monkeypatch, mock_prisma, table_method, prisma.errors.ClientNotConnectedError())
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = getattr(client, method)(path)
+
+    assert response.status_code == 503
+    assert "ClientNotConnectedError" in response.json()["detail"]
 
 
 # ---------------------------------------------------------------------------

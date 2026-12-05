@@ -196,6 +196,108 @@ def test_reload_anthropic_beta_headers_db_timeout_names_the_error_without_promis
     )
 
 
+_BETA_RELOAD_NOT_SAVED = (
+    "The anthropic beta headers reload was not saved to the database ({reason}). The proxy worker that handled this "
+    "request reloaded its beta headers configuration, and other workers and pods keep their current one. Trying "
+    "again is safe."
+)
+
+
+def test_reload_anthropic_beta_headers_failed_read_says_the_reload_was_not_saved(client, auth_as, monkeypatch):
+    import httpx
+
+    from litellm.proxy._types import LitellmUserRoles
+
+    _stub_reload_beta_headers(monkeypatch)
+    prisma = _make_prisma_with_config()
+    prisma.db.litellm_config.find_unique = AsyncMock(side_effect=httpx.ReadTimeout(""))
+    _install_prisma(monkeypatch, prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post("/reload/anthropic_beta_headers")
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == _BETA_RELOAD_NOT_SAVED.format(reason="ReadTimeout")
+    prisma.db.litellm_config.upsert.assert_not_awaited()
+
+
+def test_reload_anthropic_beta_headers_write_the_database_never_received_says_it_was_not_saved(
+    client, auth_as, monkeypatch
+):
+    import httpx
+
+    from litellm.proxy._types import LitellmUserRoles
+
+    _stub_reload_beta_headers(monkeypatch)
+    prisma = _make_prisma_with_config()
+    prisma.db.litellm_config.upsert = AsyncMock(side_effect=httpx.ConnectError(""))
+    _install_prisma(monkeypatch, prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post("/reload/anthropic_beta_headers")
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == _BETA_RELOAD_NOT_SAVED.format(reason="ConnectError")
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "table_method", "log_prefix"),
+    [
+        ("post", "/reload/anthropic_beta_headers", "upsert", "Failed to reload anthropic beta headers: "),
+        ("post", "/schedule/anthropic_beta_headers_reload?hours=6", "upsert", "Failed to schedule anthropic beta headers reload: "),
+        ("delete", "/schedule/anthropic_beta_headers_reload", "delete", "Failed to cancel anthropic beta headers reload: "),
+    ],
+)
+def test_anthropic_beta_headers_db_write_failure_logs_keep_their_failed_to_prefix(
+    client, auth_as, monkeypatch, caplog, method, path, table_method, log_prefix
+):
+    import logging
+
+    import httpx
+
+    from litellm._logging import verbose_proxy_logger
+    from litellm.proxy._types import LitellmUserRoles
+
+    _stub_reload_beta_headers(monkeypatch)
+    prisma = _make_prisma_with_config()
+    setattr(prisma.db.litellm_config, table_method, AsyncMock(side_effect=httpx.ReadTimeout("")))
+    _install_prisma(monkeypatch, prisma)
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN), caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name):
+        response = getattr(client, method)(path)
+
+    assert log_prefix + response.json()["detail"] in [record.getMessage() for record in caplog.records]
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "table_method"),
+    [
+        ("post", "/reload/anthropic_beta_headers", "find_unique"),
+        ("post", "/schedule/anthropic_beta_headers_reload?hours=6", "upsert"),
+        ("delete", "/schedule/anthropic_beta_headers_reload", "delete"),
+        ("get", "/schedule/anthropic_beta_headers_reload/status", "find_unique"),
+    ],
+)
+def test_anthropic_beta_headers_routes_answer_503_when_the_database_client_is_disconnected(
+    client, auth_as, monkeypatch, method, path, table_method
+):
+    import prisma
+
+    from litellm.proxy._types import LitellmUserRoles
+
+    _stub_reload_beta_headers(monkeypatch)
+    db = _make_prisma_with_config()
+    setattr(db.db.litellm_config, table_method, AsyncMock(side_effect=prisma.errors.ClientNotConnectedError()))
+    _install_prisma(monkeypatch, db)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = getattr(client, method)(path)
+
+    assert response.status_code == 503
+    assert "ClientNotConnectedError" in response.json()["detail"]
+
+
 # ---------------------------------------------------------------------------
 # POST /schedule/anthropic_beta_headers_reload
 # ---------------------------------------------------------------------------
@@ -293,7 +395,7 @@ def test_schedule_anthropic_beta_headers_reload_db_timeout_names_the_error(clien
     assert response.status_code == 500
     assert response.json()["detail"] == (
         "Could not confirm that the anthropic beta headers reload schedule was saved (ReadTimeout). The change may "
-        "still apply if the database write completes, so check the reload status before trying again."
+        "still apply if the database write completes, and trying again is safe."
     )
 
 
@@ -364,7 +466,7 @@ def test_cancel_anthropic_beta_headers_reload_db_timeout_names_the_error(client,
     assert response.status_code == 500
     assert response.json()["detail"] == (
         "Could not confirm that the anthropic beta headers reload schedule was cancelled (ReadTimeout). The change "
-        "may still apply if the database write completes, so check the reload status before trying again."
+        "may still apply if the database write completes, and trying again is safe."
     )
 
 

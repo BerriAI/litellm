@@ -178,7 +178,7 @@ const PriceDataReload: React.FC<PriceDataReloadProps> = ({
       setReloadStatus(status);
     } catch (error) {
       console.error("Failed to fetch reload status:", error);
-      setReloadStatus(EMPTY_RELOAD_STATUS);
+      setReloadStatus((current) => current ?? EMPTY_RELOAD_STATUS);
     }
   };
 
