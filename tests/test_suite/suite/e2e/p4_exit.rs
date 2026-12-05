@@ -1049,7 +1049,9 @@ async fn binding_states(gateway: &Gateway, resource: &str) -> Vec<String> {
 /// provider answers with a 5xx) and §8.18.7:
 ///
 /// - with one of the three uploads refused, `min_bindings` is not met: the resource goes to
-///   deletion, the two copies made are deleted at once and the refused binding stays `failed`;
+///   deletion, the two copies made are deleted at once and the refused binding, which holds no
+///   provider copy, is closed `deleted` with no delete call (§8.18.7: the resource is `deleted`
+///   once every binding is);
 /// - a delete is answered at once and the file is 404 from then on, while the copy whose provider
 ///   answered 500 stays `deleting`;
 /// - the compensation pass retries it, and once its retry budget is spent the resource is
@@ -1101,8 +1103,8 @@ async fn managed_files_three_deployments_partial_failure_and_delete() {
     assert_eq!(first[0].1, "deleted", "{first:?}");
     assert_eq!(
         binding_states(&gateway, &first[0].0).await,
-        vec!["deleted", "deleted", "failed"],
-        "the copies made are deleted and the refused one stays failed"
+        vec!["deleted", "deleted", "deleted"],
+        "the copies made are deleted and the refused one is closed"
     );
     assert_eq!(deletes(), vec![1, 1, 0]);
 
@@ -1907,8 +1909,30 @@ async fn embed(port: u16, key: &str, inputs: usize) -> Reply {
 /// PostgreSQL's next transaction id: it advances only for transactions that write, and at once,
 /// unlike `pg_stat_database.xact_commit`, whose per-backend counts reach the shared statistics
 /// up to ten seconds late.
-async fn write_xid(gateway: &Gateway) -> i64 {
-    sqlx::query_scalar!(r#"SELECT pg_current_xact_id()::text::bigint AS "xid!""#)
+/// Notes, in the gateway's own database, every transaction that writes `billing_operations`.
+/// The transaction id counter is shared by every database of the cluster, so it also counts the
+/// transactions of tests running beside this one; a statement trigger counts the ledger's own.
+async fn track_ledger_writers(gateway: &Gateway) {
+    sqlx::raw_sql(
+        r#"CREATE TABLE test_ledger_writers (xid text PRIMARY KEY);
+           CREATE FUNCTION test_note_ledger_writer() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+               INSERT INTO test_ledger_writers VALUES (pg_current_xact_id()::text)
+                   ON CONFLICT DO NOTHING;
+               RETURN NULL;
+           END $$;
+           CREATE TRIGGER test_ledger_writer
+               AFTER INSERT OR UPDATE OR DELETE ON billing_operations
+               FOR EACH STATEMENT EXECUTE FUNCTION test_note_ledger_writer();"#,
+    )
+    .execute(gateway.pool())
+    .await
+    .unwrap();
+}
+
+/// The transactions that have written `billing_operations` since [`track_ledger_writers`].
+async fn ledger_writers(gateway: &Gateway) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM test_ledger_writers")
         .fetch_one(gateway.pool())
         .await
         .unwrap()
@@ -1956,12 +1980,13 @@ async fn embeddings_2048_parts_use_two_plus_one_pg_transactions() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    let before_one = write_xid(&gateway).await;
+    track_ledger_writers(&gateway).await;
+    let before_one = ledger_writers(&gateway).await;
     assert_eq!(embed(port, &key, 1).await.status, 200);
-    let before_many = write_xid(&gateway).await;
+    let before_many = ledger_writers(&gateway).await;
     let calls = upstream.calls();
     let reply = embed(port, &key, PARTS).await;
-    let after_many = write_xid(&gateway).await;
+    let after_many = ledger_writers(&gateway).await;
     assert_eq!(reply.status, 200, "{}", gateway.server.output_text());
     assert_eq!(
         upstream.calls() - calls,
@@ -1998,12 +2023,12 @@ async fn embeddings_2048_parts_use_two_plus_one_pg_transactions() {
         ledger.settling_txns, 1,
         "the 2048 parts and the root are settled by one transaction"
     );
-    // Each reading of the counter is itself one transaction.
-    let one_part = before_many - before_one - 1;
-    let many_parts = after_many - before_many - 1;
+    let one_part = before_many - before_one;
+    let many_parts = after_many - before_many;
+    assert!(one_part > 0, "the one-part call writes the ledger");
     assert!(
         many_parts <= one_part + 128,
-        "{many_parts} write transactions for {PARTS} parts against {one_part} for one: the \
-         ledger commits per part"
+        "{many_parts} ledger write transactions for {PARTS} parts against {one_part} for one: \
+         the ledger commits per part"
     );
 }

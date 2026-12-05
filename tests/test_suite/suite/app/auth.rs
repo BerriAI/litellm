@@ -50,7 +50,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
-use super::keys::{Fx, TestClock, body, fixture, request};
+use super::keys::{Fx, TestClock, body, fixture, keys_over, own_pools, request};
 use crate::infra_redis::limiter::connect;
 use crate::support::bounded;
 
@@ -543,6 +543,10 @@ async fn listen_loss_clears_cache_and_refuses_until_reload() {
         let issued = fx.issue("k-1").await;
         let mut run = start(&fx, "auth_listen_loss", AuthConfig::default()).await;
         run.auth(&issued.secret).await.unwrap();
+        // The reload that follows the loss starts at once and holds the reloader's one `admin`
+        // connection while it waits on the lock below, so the revoke runs over its own pools.
+        let revoke_pools = own_pools(&fx, 1, false).await;
+        let revoker = keys_over(&revoke_pools, &fx.clock);
 
         // Hold the full reload that follows the loss: it reads `model_groups`.
         let mut blocker = fx.h.pool.begin().await.unwrap();
@@ -555,7 +559,7 @@ async fn listen_loss_clears_cache_and_refuses_until_reload() {
             .unwrap();
         assert_eq!(killed, 1);
         run.next_event(|e| *e == ReloaderEvent::Lost).await;
-        fx.keys.revoke(&fx.member, issued.key).await.unwrap();
+        revoker.revoke(&fx.member, issued.key).await.unwrap();
 
         assert_eq!(run.auth(&issued.secret).await, Err(AuthError::NotReady));
         blocker.rollback().await.unwrap();
