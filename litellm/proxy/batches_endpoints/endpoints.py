@@ -5,7 +5,6 @@
 
 ######################################################################
 import asyncio
-import itertools
 import os
 from collections.abc import Mapping, MutableMapping
 from datetime import datetime
@@ -59,6 +58,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     add_deployment_model_info,
     apply_team_provider_credentials,
     authorize_model_for_key,
+    batch_charged_under_any_id,
     batch_cost_already_charged,
     batch_cost_poller_is_active,
     batch_cost_poller_owns_unmanaged_batch,
@@ -76,7 +76,6 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     is_base64_encoded_unified_file_id,
     is_litellm_executed_batch,
     managed_batch_counterpart_id,
-    model_names_served_for_provider,
     prepare_data_with_credentials,
     update_batch_in_database,
     validate_managed_id_requirement,
@@ -214,13 +213,7 @@ async def _batch_cost_reported_elsewhere(
         return await batch_cost_already_charged(batch_id, counterpart_ids, prisma_client)
     if counterpart_id is not None and batch_cost_poller_is_active():
         return True
-    model_encoded_ids: Final = (
-        encode_file_id_with_model(batch_id, model_name, id_type="batch")
-        for model_name in model_names_served_for_provider(llm_router, requested_provider)
-    )
-    return await batch_cost_already_charged(
-        batch_id, itertools.chain(counterpart_ids, model_encoded_ids), prisma_client
-    )
+    return await batch_charged_under_any_id(batch_id, counterpart_id, llm_router, requested_provider, prisma_client)
 
 
 async def _batch_read_accounting_flags(

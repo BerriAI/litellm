@@ -2177,6 +2177,28 @@ async def batch_cost_already_charged(
     return charged_rows > 0
 
 
+def deployment_batch_provider(llm_router: "Router | None", model_id: str) -> str | None:
+    deployment: Final = None if llm_router is None else as_str_mapping(llm_router.registry().deployment_dict(model_id))
+    return None if deployment is None else _deployment_batch_provider(deployment)
+
+
+async def batch_charged_under_any_id(
+    raw_batch_id: str,
+    managed_batch_id: str | None,
+    llm_router: "Router | None",
+    custom_llm_provider: str | None,
+    prisma_client: "PrismaClient | None",
+) -> bool:
+    managed_batch_ids: Final = () if managed_batch_id is None else (managed_batch_id,)
+    model_encoded_ids: Final = (
+        encode_file_id_with_model(raw_batch_id, model_name, id_type="batch")
+        for model_name in model_names_served_for_provider(llm_router, custom_llm_provider)
+    )
+    return await batch_cost_already_charged(
+        raw_batch_id, itertools.chain(managed_batch_ids, model_encoded_ids), prisma_client
+    )
+
+
 def created_batch_endpoint(provider_batch: "LiteLLMBatch", stored_batch: "LiteLLMBatch | None") -> str:
     if stored_batch is None or not stored_batch.endpoint:
         return provider_batch.endpoint
