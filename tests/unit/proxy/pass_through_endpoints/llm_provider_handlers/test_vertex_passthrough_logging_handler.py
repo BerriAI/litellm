@@ -875,9 +875,10 @@ def test_vertex_lyria_stream_generate_content_bills_audio_parts_across_events(
     assert cost == pytest.approx(clips * _LYRIA_CLIP_PRICE)
 
 
+@pytest.mark.parametrize("events", ["content", "step"])
 @pytest.mark.parametrize("with_usage", [False, True])
 def test_vertex_lyria_stream_interactions_bills_audio_outputs_once_across_deltas(
-    lyria_rate_card: None, with_usage: bool
+    lyria_rate_card: None, with_usage: bool, events: str
 ) -> None:
     now: Final = datetime(2026, 1, 1)
     logging_obj: Final = Logging(
@@ -892,14 +893,31 @@ def test_vertex_lyria_stream_interactions_bills_audio_outputs_once_across_deltas
     logging_obj.update_environment_variables(litellm_params={}, optional_params={})
 
     def start(index: int) -> bytes:
+        if events == "step":
+            return _interactions_sse("step.start", {"index": index, "step": {"type": "model_output"}})
         return _interactions_sse("content.start", {"index": index, "content": {"type": "audio"}})
 
     def delta(index: int) -> bytes:
-        return _interactions_sse("content.delta", {"index": index, "delta": {"type": "audio", "data": _LYRIA_CLIP}})
+        return _interactions_sse(f"{events}.delta", {"index": index, "delta": {"type": "audio", "data": _LYRIA_CLIP}})
 
     def stop(index: int) -> bytes:
-        return _interactions_sse("content.stop", {"index": index})
+        return _interactions_sse(f"{events}.stop", {"index": index})
 
+    step_events: Final = (
+        [
+            _interactions_sse("step.start", {"index": 0, "step": {"type": "user_input"}}),
+            delta(0),
+            stop(0),
+            _interactions_sse(
+                "step.start",
+                {"index": 5, "step": {"type": "model_output", "content": [{"type": "audio", "data": _LYRIA_CLIP}] * 2}},
+            ),
+            stop(5),
+        ]
+        if events == "step"
+        else []
+    )
+    expected_cost: Final = (4 if events == "step" else 2) * _LYRIA_CLIP_PRICE
     interaction: Final = {"model": _LYRIA_MODEL, **({"usage": _LYRIA_USAGE} if with_usage else {})}
     result, kwargs = PassThroughStreamingHandler._build_passthrough_logging_result(
         litellm_logging_obj=logging_obj,
@@ -911,8 +929,9 @@ def test_vertex_lyria_stream_interactions_bills_audio_outputs_once_across_deltas
         end_time=now,
         model=_LYRIA_MODEL,
         raw_bytes=[
-            _interactions_sse("content.start", {"content": {"type": "text"}}),
+            *step_events,
             start(1),
+            _interactions_sse(f"{events}.delta", {"index": 1, "delta": {"type": "text", "text": "lyrics"}}),
             delta(1),
             start(2),
             delta(2),
@@ -923,12 +942,14 @@ def test_vertex_lyria_stream_interactions_bills_audio_outputs_once_across_deltas
             stop(3),
             start(4),
             delta(4),
-            _interactions_sse("interaction.complete", {"interaction": interaction}),
+            _interactions_sse(
+                "interaction.completed" if events == "step" else "interaction.complete", {"interaction": interaction}
+            ),
         ],
     )
-    assert kwargs["response_cost"] == pytest.approx(2 * _LYRIA_CLIP_PRICE)
+    assert kwargs["response_cost"] == pytest.approx(expected_cost)
     assert kwargs["custom_llm_provider"] == "vertex_ai"
     if with_usage:
         assert isinstance(result, ModelResponse)
         assert result.usage.total_tokens == _LYRIA_USAGE["total_tokens"]
-        assert logging_obj.response_cost_calculator(result=result) == pytest.approx(2 * _LYRIA_CLIP_PRICE)
+        assert logging_obj.response_cost_calculator(result=result) == pytest.approx(expected_cost)

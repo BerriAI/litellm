@@ -159,24 +159,37 @@ def _interactions_audio_clip_count(response_body: Mapping[str, object]) -> int:
     return sum(1 for output in as_object_list(response_body.get("outputs")) or () if _is_audio_output(output))
 
 
-def _interaction_content_event(event: Mapping[str, object]) -> tuple[object, int | None, bool]:
+def _has_audio_payload(output: object) -> bool:
+    fields: Final = as_str_mapping(output)
+    return fields is not None and _is_audio_output(fields) and bool(fields.get("data") or fields.get("uri"))
+
+
+def _interaction_content_event(event: Mapping[str, object]) -> tuple[object, int | None, int | None]:
     kind: Final = event.get("event_type")
-    index: Final = event.get("index")
-    output: Final = as_str_mapping(event.get("content" if kind == "content.start" else "delta"))
-    has_audio: Final = output is not None and _is_audio_output(output) and bool(output.get("data") or output.get("uri"))
-    return kind, index if isinstance(index, int) else None, has_audio
+    raw_index: Final = event.get("index")
+    index: Final = raw_index if isinstance(raw_index, int) else None
+    if kind == "step.start":
+        step: Final = as_str_mapping(event.get("step"))
+        if step is None or step.get("type") != "model_output":
+            return kind, index, None
+        content: Final = as_object_list(step.get("content")) or ()
+        return kind, index, sum(map(_has_audio_payload, content))
+    output: Final = event.get("content" if kind == "content.start" else "delta")
+    return kind, index, int(_has_audio_payload(output))
 
 
 def _completed_interaction_audio_clips(chunks: Iterable[str]) -> Iterator[int]:
-    pending: Final[set[int | None]] = set()  # mutable-ok: interleaved content indices stay pending until their stop
-    for kind, index, has_audio in map(_interaction_content_event, _stream_events(chunks)):
-        if kind == "content.start":
-            pending.discard(index)
-        if kind in ("content.start", "content.delta") and has_audio:
-            pending.add(index)
-        elif kind == "content.stop" and index in pending:
-            pending.remove(index)
-            yield 1
+    pending: Final[dict[int | None, int]] = {}  # mutable-ok: interleaved outputs accrue clips until their stop
+    for kind, index, clips in map(_interaction_content_event, _stream_events(chunks)):
+        if kind in ("content.start", "step.start"):
+            if clips is None:
+                pending.pop(index, None)
+            else:
+                pending[index] = clips
+        elif clips and (kind == "content.delta" or (kind == "step.delta" and index in pending)):
+            pending[index] = max(pending.get(index, 0), clips)
+        elif kind in ("content.stop", "step.stop"):
+            yield pending.pop(index, 0)
 
 
 class GeminiSseChunkParser(VertexModelResponseIterator):
