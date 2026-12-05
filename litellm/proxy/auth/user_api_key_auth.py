@@ -3366,9 +3366,11 @@ async def _should_skip_budget_checks(
         llm_router=llm_router,
         team_id=valid_token.team_id,
     )
+    if sub_call:
+        return is_model_cost_zero(model=model, llm_router=llm_router)
     return request_skips_budget_checks(
         route=route,
-        model=(model if sub_call else await budget_served_model(model, request_data, request, llm_router, valid_token)),
+        model=await budget_served_model(model, request_data, request, llm_router, valid_token),
         llm_router=llm_router,
         request_body=request_data,
         http_method=RouteChecks.get_request_method(request),

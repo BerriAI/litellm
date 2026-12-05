@@ -1800,7 +1800,9 @@ class _Minter:
         self.server_held.append((expires_in, dpop_jkt))
         if self.result is not None:
             return self.result
-        return MintedProxyCredential(key=f"sk-cli-{user_id}", expires_in=3600, user_id=user_id, team_id=team_id)
+        return MintedProxyCredential(
+            key=f"sk-cli-{user_id}", expires_in=3600, user_id=user_id, team_id=team_id, user_role="proxy_admin"
+        )
 
 
 class _ConsentTeams:
@@ -2060,6 +2062,7 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
     assert redeemed.status_code == 200
     payload = json.loads(redeemed.body)
     assert (payload["token_type"], payload["user_id"], payload["team_id"]) == ("DPoP", "u1", "team-b")
+    assert payload["user_role"] == "proxy_admin"
 
     renewal = {**grant, "grant_type": "refresh_token", "refresh_token": payload["refresh_token"]}
     for stranger in (None, ec.generate_private_key(ec.SECP256R1())):
@@ -2228,7 +2231,7 @@ async def test_native_code_redeems_for_the_proxy_credential_and_a_rotating_refre
     rotated = json.loads(refreshed.body)
     assert minter.calls[-1] == ("u1", "team-b")
     assert rotated["access_token"] == "sk-cli-u1"
-    assert rotated["team_id"] == "team-b"
+    assert (rotated["team_id"], rotated["user_role"]) == ("team-b", "proxy_admin")
     assert rotated["refresh_token"] != payload["refresh_token"]
     assert _opened_refresh(rotated["refresh_token"], client_id).team_id == "team-b"
 
