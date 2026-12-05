@@ -22,6 +22,7 @@ from litellm.constants import (
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     DEFAULT_IN_MEMORY_TTL,
 )
+from litellm.cost.shared.guardrail_cost import guardrail_information_cost
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import defers_batch_cost, repeat_poll_cost
 from litellm.litellm_core_utils.core_helpers import (
@@ -35,7 +36,6 @@ from litellm.litellm_core_utils.litellm_logging import (
     StandardLoggingPayloadSetup,
     UsageObservation,
 )
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import guardrail_information_cost
 from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
@@ -164,6 +164,10 @@ _UNATTRIBUTED_TRACKABLE_CALL_TYPES: Final[frozenset[str]] = frozenset(
         # key. The batch already incurred real provider cost, so track it regardless.
         CallTypes.aretrieve_batch.value,
     }
+)
+
+_PAYLOADLESS_CALL_TYPES: Final[frozenset[str]] = frozenset(
+    ("_arealtime", "aget_interaction", "adelete_interaction", "acancel_interaction")
 )
 
 # Both spellings, because call_type reaches the callback as str(...) of either the
@@ -1209,7 +1213,9 @@ class _ProxyDBLogger(CustomLogger):
                 await _release_budget_reservation(budget_reservation=budget_reservation)
                 # Non-model call types (health checks, afile_delete) have no model or standard_logging_object.
                 # Use .get() for "stream" to avoid KeyError on health checks.
-                if sl_object is None and (not kwargs.get("model") or kwargs.get("call_type") == "_arealtime"):
+                if sl_object is None and (
+                    not kwargs.get("model") or kwargs.get("call_type") in _PAYLOADLESS_CALL_TYPES
+                ):
                     verbose_proxy_logger.warning(
                         "Cost tracking - skipping, no standard_logging_object for call_type=%s",
                         kwargs.get("call_type", "unknown"),

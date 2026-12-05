@@ -42,12 +42,14 @@ from opentelemetry.util.types import Attributes, AttributeValue
 
 from litellm._logging import verbose_logger
 from litellm._version import version as litellm_version
+from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.otel.mappers.langfuse import (
     LANGFUSE_OBSERVATION_INPUT,
     LANGFUSE_OBSERVATION_OUTPUT,
     LANGFUSE_REQUEST_METADATA_ATTRIBUTES,
     LANGFUSE_TRACE_NAME,
     LangfuseMapper,
+    masked_observations,
 )
 from litellm.integrations.otel.model.baggage import promoted_metadata
 from litellm.integrations.otel.model.config import (
@@ -72,12 +74,14 @@ from litellm.integrations.otel.model.semconv import (
 )
 from litellm.integrations.otel.model.spans import LiteLLMSpanKind
 from litellm.integrations.otel.plumbing.context import (
+    ending_span_masked_observations,
     request_destinations,
     request_metadata,
     request_traces_excluded,
     request_user_id,
     suppressed_backends,
 )
+from litellm.integrations.otel.plumbing.metric_reader import periodic_metric_reader
 from litellm.integrations.otel.plumbing.named_trace import NamedTraceSpanProcessor, named_trace_id_of
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
 
@@ -411,23 +415,34 @@ _URL_QUERY_KEY: Final = "url.query"
 # Prompt and response content, in every vocabulary the mappers write it in once the
 # global capture policy collects it: GenAI semconv (MCP tool-call arguments and results
 # included), Langfuse, OpenInference's blobs and per-index messages, Langtrace, Weave.
-_MESSAGE_CONTENT_KEYS: Final = frozenset(
+_INPUT_CONTENT_KEYS: Final = frozenset(
     {
         GenAI.INPUT_MESSAGES,
-        GenAI.OUTPUT_MESSAGES,
         GenAI.SYSTEM_INSTRUCTIONS,
         GenAI.TOOL_CALL_ARGUMENTS,
-        GenAI.TOOL_CALL_RESULT,
         LANGFUSE_OBSERVATION_INPUT,
-        LANGFUSE_OBSERVATION_OUTPUT,
         "input.value",
-        "output.value",
         "llm.prompts",
+    }
+)
+_OUTPUT_CONTENT_KEYS: Final = frozenset(
+    {
+        GenAI.OUTPUT_MESSAGES,
+        GenAI.TOOL_CALL_RESULT,
+        LANGFUSE_OBSERVATION_OUTPUT,
+        "output.value",
         "llm.completions",
         "weave.output",
     }
 )
-_INDEXED_MESSAGE_PREFIXES: Final = ("llm.input_messages.", "llm.output_messages.")
+_MESSAGE_CONTENT_KEYS: Final = _INPUT_CONTENT_KEYS | _OUTPUT_CONTENT_KEYS
+_INDEXED_INPUT_PREFIX: Final = "llm.input_messages."
+_INDEXED_OUTPUT_PREFIX: Final = "llm.output_messages."
+_INDEXED_MESSAGE_PREFIXES: Final = (_INDEXED_INPUT_PREFIX, _INDEXED_OUTPUT_PREFIX)
+_MASKABLE_CONTENT: Final = (
+    (LANGFUSE_OBSERVATION_INPUT, _INPUT_CONTENT_KEYS - {LANGFUSE_OBSERVATION_INPUT}, _INDEXED_INPUT_PREFIX),
+    (LANGFUSE_OBSERVATION_OUTPUT, _OUTPUT_CONTENT_KEYS - {LANGFUSE_OBSERVATION_OUTPUT}, _INDEXED_OUTPUT_PREFIX),
+)
 
 
 class _SpanView(ReadableSpan):
@@ -559,8 +574,38 @@ def without_named_trace_marks(span: ReadableSpan) -> ReadableSpan:
     )
 
 
+def without_masked_content(span: ReadableSpan) -> ReadableSpan:
+    """``span`` without the other copies of an input or output its Langfuse observation masks."""
+    attributes: Final = span.attributes or _NO_ATTRIBUTES
+    observations: Final = masked_observations(attributes)
+    masked: Final = tuple(
+        (keys, prefix) for observation, keys, prefix in _MASKABLE_CONTENT if observation in observations
+    )
+    if not masked:
+        return span
+    return _CountedSpanView(
+        span,
+        MappingProxyType(
+            {
+                key: value
+                for key, value in attributes.items()
+                if not any(key in keys or key.startswith(prefix) for keys, prefix in masked)
+            }
+        ),
+    )
+
+
+def with_masked_observations(span: ReadableSpan, observations: frozenset[str]) -> ReadableSpan:
+    """``span`` carrying the masked Langfuse observations it ended with, ones its attribute limit shed included."""
+    attributes: Final = span.attributes or _NO_ATTRIBUTES
+    shed: Final = observations - masked_observations(attributes)
+    if not shed:
+        return span
+    return _CountedSpanView(span, MappingProxyType({**attributes, **dict.fromkeys(shed, REDACTED_BY_LITELLM)}))
+
+
 def as_exported_to(span: ReadableSpan, langfuse: bool) -> ReadableSpan:
-    return in_named_trace(span) if langfuse else without_named_trace_marks(span)
+    return in_named_trace(without_masked_content(span)) if langfuse else without_named_trace_marks(span)
 
 
 class _NamedTraceFilter(SpanProcessor):
@@ -574,7 +619,8 @@ class _NamedTraceFilter(SpanProcessor):
         self._inner.on_start(span, parent_context)
 
     def on_end(self, span: ReadableSpan) -> None:
-        self._inner.on_end(as_exported_to(span, self._langfuse))
+        ended: Final = with_masked_observations(span, ending_span_masked_observations()) if self._langfuse else span
+        self._inner.on_end(as_exported_to(ended, self._langfuse))
 
     def shutdown(self) -> None:
         self._inner.shutdown()
@@ -591,6 +637,17 @@ def span_limits(span: object) -> SpanLimits:
     if not isinstance(span, SDKSpan):
         return SpanLimits()
     return span._limits  # pyright: ignore[reportPrivateUsage]  # the SDK has no public accessor for a span's limits
+
+
+def _as_ended_for(span: ReadableSpan, destination: "OtelDestination", masked: frozenset[str]) -> ReadableSpan:
+    """``span`` as it ended, with what ``destination`` needs bound before a sampled tree holds it."""
+    match destination.callback_name:
+        case ExporterOwner.MIXPANEL:
+            return with_request_user_id(span)
+        case ExporterOwner.LANGFUSE_OTEL:
+            return with_masked_observations(span, masked)
+        case _:
+            return span
 
 
 class _PendingMetadataSpan(_CountedSpanView):
@@ -959,11 +1016,12 @@ class TenantFanOutSpanProcessor(SpanProcessor):
                 self._roots.pop(span.context.span_id, None)
         failed: Final = span.status.status_code is StatusCode.ERROR
         metadata: Final = request_metadata()
+        masked: Final = ending_span_masked_observations()
         deliveries: Final = tuple(
             (
                 destination,
                 with_destination_metadata(
-                    with_request_user_id(span) if destination.callback_name == ExporterOwner.MIXPANEL else span,
+                    _as_ended_for(span, destination, masked),
                     destination.metadata_keys,
                     metadata,
                     self._span_limits,
@@ -1537,8 +1595,7 @@ def build_metric_reader(config: OpenTelemetryV2Config) -> "MetricReader":
     """Build a metric reader mirroring v1's exporter selection.
 
     ``console`` (and any unrecognized kind) exports to the console; ``otlp_http``
-    and ``otlp_grpc`` export over OTLP with the configured endpoint/headers. The
-    reader exports on a 5s period, matching v1.
+    and ``otlp_grpc`` export over OTLP with the configured endpoint/headers.
 
     Histograms keep the SDK's default cumulative temporality. Prometheus-backed
     OTLP receivers (Grafana Cloud / Mimir, and the Prometheus OTLP endpoint)
@@ -1547,10 +1604,7 @@ def build_metric_reader(config: OpenTelemetryV2Config) -> "MetricReader":
     prefer delta still accept cumulative. The enterprise billing exporter
     already relies on the same default.
     """
-    from opentelemetry.sdk.metrics.export import (
-        ConsoleMetricExporter,
-        PeriodicExportingMetricReader,
-    )
+    from opentelemetry.sdk.metrics.export import ConsoleMetricExporter, MetricExporter
 
     kind: Final = (config.exporter or "console").lower()
     if kind in ("otlp_http", "http", "http/protobuf", "http/json"):
@@ -1559,7 +1613,7 @@ def build_metric_reader(config: OpenTelemetryV2Config) -> "MetricReader":
         )
 
         tls: Final = resolve_otlp_http_tls("METRICS")
-        exporter: object = HTTPMetricExporter(
+        exporter: MetricExporter = HTTPMetricExporter(
             endpoint=_otlp_metrics_endpoint(config.endpoint),
             headers=parse_headers(config.headers),
             certificate_file=tls.certificate_file,
@@ -1583,7 +1637,7 @@ def build_metric_reader(config: OpenTelemetryV2Config) -> "MetricReader":
     else:
         exporter = ConsoleMetricExporter()
 
-    return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
+    return periodic_metric_reader(exporter)
 
 
 def _otlp_logs_endpoint(endpoint: str | None) -> str | None:

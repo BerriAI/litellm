@@ -122,6 +122,7 @@ attributes! {
     token_count_responses_tool_framing: u64 as NumericCount,
     token_count_tokenizer: TokenCountTokenizer,
     token_count_tool_framing: u64 as NumericCount,
+    token_count_tool_template: TokenCountToolTemplate,
     /// Provider default tokens-per-minute limit.
     tpm: u64 as Count,
     use_openai_responses_path: bool,
@@ -167,6 +168,16 @@ pub enum FreeRequestPeriod {
 #[serde(rename_all = "snake_case")]
 pub enum TokenCountTokenizer {
     KimiK3,
+}
+
+/// Grok chat template whose tool rendering counts this entry's tools.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, Hash, strum::VariantArray)]
+pub enum TokenCountToolTemplate {
+    #[serde(rename = "grok-4.1")]
+    Grok41,
+    #[serde(rename = "grok-4.3")]
+    Grok43,
 }
 
 /// Whether web search is billed per query or per prompt.
@@ -337,6 +348,8 @@ mod tests {
     #[case::responses_framing_as_a_flag("token_count_responses_framing", json!(false), false)]
     #[case::responses_tool_framing("token_count_responses_tool_framing", json!(267), true)]
     #[case::responses_tool_framing_written_as_text("token_count_responses_tool_framing", json!("267"), false)]
+    #[case::tool_template("token_count_tool_template", json!("grok-4.3"), true)]
+    #[case::unknown_tool_template("token_count_tool_template", json!("grok-9"), false)]
     fn each_attribute_reads_its_own_type(
         #[case] key: &str,
         #[case] value: Value,
