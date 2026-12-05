@@ -41,7 +41,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.caching import InMemoryCache
-from litellm.constants import REDACTED_BY_LITELLM, REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
+from litellm.constants import GEMINI_FILE_INSPECTION_KEYS, REDACTED_BY_LITELLM, REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
 from litellm.exceptions import (
     UnknownPreviousResponseError,
     UnresolvablePreviousResponseError,
@@ -63,6 +63,7 @@ from litellm.litellm_core_utils.hidden_params import (
     set_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.prompt_templates.common_utils import message_without_gemini_slices
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
 from litellm.litellm_core_utils.tool_fields import chat_member_name, qualified_member_name
 from litellm.llms.anthropic.common_utils import supports_anthropic_cache_control
@@ -73,6 +74,7 @@ from litellm.llms.snowflake.chat.transformation import is_snowflake_claude_model
 from litellm.responses.bridge_check import (
     chat_target_accepts_reasoning_summary,
     empty_user_turn_for_model_turn_end,
+    target_reads_gemini_slices,
 )
 from litellm.responses.litellm_completion_transformation.session_handler import (
     ResponsesSessionHandler,
@@ -86,7 +88,6 @@ from litellm.types.llms.openai import (
     ChatCompletionAssistantMessage,
     ChatCompletionCachedContent,
     ChatCompletionImageObject,
-    ChatCompletionImageUrlObject,
     ChatCompletionRedactedThinkingBlock,
     ChatCompletionResponseMessage,
     ChatCompletionSystemMessage,
@@ -249,6 +250,8 @@ _ANY_KEY_DICT_ADAPTER: Final = TypeAdapter(dict[object, object])
 _STR_KEY_DICT_ADAPTER: Final = TypeAdapter(dict[str, object])
 _OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _OBJECT_ADAPTER: Final = TypeAdapter(object)
+_RESPONSES_FILE_INSPECTION_KEYS: Final = ("video_metadata", *sorted(GEMINI_FILE_INSPECTION_KEYS))
+_RESPONSES_IMAGE_SLICE_KEYS: Final = ("video_metadata", "audio_metadata")
 
 
 _CONTENT_TYPE_ADAPTER: Final[TypeAdapter[ValidChatCompletionMessageContentTypesLiteral]] = TypeAdapter(
@@ -271,6 +274,15 @@ _RESPONSES_API_TOOL_CHOICE_ADAPTER: Final = TypeAdapter(ToolChoice)
 
 def _is_s3_url(url: object) -> bool:
     return isinstance(url, str) and is_s3_uri(url)
+
+
+def _responses_audio_parts(item: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    audio: Final = as_str_mapping(item.get("input_audio")) or {}
+    data: Final = audio.get("data")
+    audio_format: Final = audio.get("format")
+    if not isinstance(data, str) or not isinstance(audio_format, str):
+        return ()
+    return ({**item, "input_audio": audio},)
 
 
 def _tool_mappings(raw_tools: object) -> tuple[Mapping[str, object], ...]:
@@ -689,6 +701,10 @@ def _message_fields(message: object) -> Mapping[str, object] | None:
     return _STR_KEY_DICT_ADAPTER.validate_python(message) if isinstance(message, dict) else None
 
 
+def _history_for_slices(history: Sequence[SessionMessage], reads_gemini_slices: bool) -> Sequence[SessionMessage]:
+    return history if reads_gemini_slices else tuple(map(message_without_gemini_slices, history))
+
+
 def _without_tool_block_marks(message: _MessageT) -> _MessageT:
     fields: Final = _message_fields(message)
     if fields is None:
@@ -1089,13 +1105,14 @@ class LiteLLMCompletionResponsesConfig:
             replay_tool_search=holds_tool_search_items(input)
             and request_runs_tool_search(request_tools or (), model, custom_llm_provider),
         )
+        reads_gemini_slices: Final = target_reads_gemini_slices(model, custom_llm_provider, request_kwargs)
         converted_messages: Final = (
             input_messages
             if responses_api_request.get("previous_response_id")
             else with_unpaired_tool_outputs_as_user_turns(input_messages)
         )
         bridged_messages: Final = [
-            *converted_messages,
+            *(converted_messages if reads_gemini_slices else map(message_without_gemini_slices, converted_messages)),
             *empty_user_turn_for_model_turn_end(
                 input[-1] if isinstance(input, list) and input else None,
                 converted_messages,
@@ -1273,7 +1290,10 @@ class LiteLLMCompletionResponsesConfig:
         if previous_response_id and replays_redacted_turns and not resent_over_redacted_turns:
             raise _redacted_history_error(previous_response_client_ids or (previous_response_id,), model, provider)
         _messages: Final = litellm_completion_request.get("messages") or []
-        session_history: Final = chat_completion_session.get("messages") or []
+        session_history: Final = _history_for_slices(
+            chat_completion_session.get("messages") or [],
+            target_reads_gemini_slices(model, provider, request_kwargs),
+        )
         if previous_response_id and not session_history and not holds_an_earlier_reply(request_input):
             raise previous_response_not_found(previous_response_client_ids or (previous_response_id,), model, provider)
         stored_messages: Final = (
@@ -2486,6 +2506,7 @@ class LiteLLMCompletionResponsesConfig:
             file_dict["file_data"] = item["file_data"]
         if item.get("filename"):
             file_dict["filename"] = item["filename"]
+        file_dict.update({key: item[key] for key in _RESPONSES_FILE_INSPECTION_KEYS if item.get(key) is not None})
         media_format: Final = item.get("format")
         if media_format is not None:
             file_dict["format"] = media_format
@@ -2511,13 +2532,21 @@ class LiteLLMCompletionResponsesConfig:
         image_url_obj: Final = (
             S3MediaImageUrlObject(url=url, detail=detail, bucket_owner=bucket_owner)
             if bucket_owner is not None and _is_s3_url(url)
-            else ChatCompletionImageUrlObject(url=url, detail=detail)
+            else S3MediaImageUrlObject(url=url, detail=detail)
         )
         media_format: Final = item.get("format")
         if media_format is not None:
             image_url_obj["format"] = media_format
+        slices: Final = {key: item[key] for key in _RESPONSES_IMAGE_SLICE_KEYS if item.get(key) is not None}
+        sent_image_url: Final = (
+            image_url_obj
+            if not slices
+            else cast(  # cast-ok: a slice that is not an object goes on as sent, so the chat route refuses or drops it
+                S3MediaImageUrlObject, {**image_url_obj, **slices}
+            )
+        )
 
-        return ChatCompletionImageObject(type="image_url", image_url=image_url_obj)
+        return ChatCompletionImageObject(type="image_url", image_url=sent_image_url)
 
     @staticmethod
     def _transform_responses_api_content_to_chat_completion_content(
@@ -2552,11 +2581,16 @@ class LiteLLMCompletionResponsesConfig:
                         if "cache_control" in item:
                             image_block["cache_control"] = item["cache_control"]
                         content_list.append(image_block)
+                    elif (
+                        "input_audio" in item
+                        and (fields := _STR_KEY_DICT_ADAPTER.validate_python(item)).get("type") == "input_audio"
+                    ):
+                        content_list.extend(dict(part) for part in _responses_audio_parts(fields))
                     elif item.get("type") == "encrypted_content":
                         encrypted_content = item.get("encrypted_content")
                         if encrypted_content is not None:
                             content_list.append(
-                                OpenAIChatCompletionTextObject(type="text", text=str(encrypted_content))
+                                dict(OpenAIChatCompletionTextObject(type="text", text=str(encrypted_content)))
                             )
                     else:
                         # Skip text blocks with None text to avoid downstream errors
