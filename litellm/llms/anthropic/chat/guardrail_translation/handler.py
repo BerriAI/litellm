@@ -18,6 +18,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableSequence, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import reduce
 from itertools import chain, groupby, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast, overload, runtime_checkable
@@ -589,6 +590,21 @@ def _with_valid_roles_only(request: Mapping[str, object]) -> Mapping[str, object
         if has_valid_role(message)
     ]
     return {**request, "messages": kept}
+
+
+def _with_messages_without_valid_role_restored(rewritten: Sequence[object], original: object) -> Sequence[object]:
+    if not isinstance(original, list):
+        return rewritten
+    without_valid_role: Final = tuple(
+        (index, message)
+        for index, message in enumerate(cast(Sequence[object], original))  # cast-ok: untrusted client payload
+        if not has_valid_role(message)
+    )
+    return reduce(
+        lambda messages, entry: (*messages[: entry[0]], entry[1], *messages[entry[0] :]),
+        without_valid_role,
+        tuple(rewritten),
+    )
 
 
 class AnthropicMessagesHandler(BaseTranslation):
@@ -1258,7 +1274,12 @@ class AnthropicMessagesHandler(BaseTranslation):
             cast(Sequence[object], converted),  # cast-ok: Anthropic message payload
             original_tool_names,
         )
-        data["messages"] = converted
+        data["messages"] = list(
+            _with_messages_without_valid_role_restored(
+                cast(Sequence[object], converted),  # cast-ok: Anthropic message payload
+                cast(Mapping[str, object], data).get("messages"),  # cast-ok: Anthropic request body
+            )
+        )
 
     @staticmethod
     def _extract_midturn_system_text(

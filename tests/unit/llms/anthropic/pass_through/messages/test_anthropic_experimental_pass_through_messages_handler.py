@@ -3802,7 +3802,7 @@ async def test_bridged_message_with_an_invalid_role_answers_400_instead_of_being
 @pytest.mark.parametrize(
     ("request_drop_params", "global_drop_params"), [(True, False), (None, True)], ids=["per_request", "global"]
 )
-async def test_bridged_messages_with_drop_params_drop_the_malformed_messages_and_keep_the_rest(
+async def test_bridged_messages_with_drop_params_drop_messages_with_an_unsupported_role_and_keep_the_rest(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     is_async: bool,
@@ -3826,7 +3826,7 @@ async def test_bridged_messages_with_drop_params_drop_the_malformed_messages_and
             model="fireworks_ai/accounts/fireworks/models/kimi-k3",
             max_tokens=8,
             messages=[
-                {"content": "no role"},
+                {"role": "developer", "content": "dropped"},
                 {"role": "user", "content": "hi"},
                 {"role": "bogus", "content": "dropped"},
                 {"role": "assistant", "content": "hello"},
@@ -3843,7 +3843,7 @@ async def test_bridged_messages_with_drop_params_drop_the_malformed_messages_and
     assert {"type": "text", "text": "be brief"} in sent[2]["content"]
     assert len(sent) == 3
     assert [record.getMessage() for record in caplog.records if record.getMessage().startswith("Dropping")] == [
-        "Dropping 2 message(s) without a valid role for model=fireworks_ai/accounts/fireworks/models/kimi-k3 "
+        "Dropping 2 message(s) with an unsupported role for model=fireworks_ai/accounts/fireworks/models/kimi-k3 "
         "(drop_params=True), the first at messages.0.role. The provider never sees them, so the reply ignores what "
         "they held."
     ]
@@ -3862,11 +3862,43 @@ async def test_bridged_messages_with_drop_params_answer_400_when_no_message_has_
             await litellm.anthropic.messages.acreate(
                 model=model,
                 max_tokens=8,
-                messages=[{"content": "no role"}, {"role": "bogus", "content": "hi"}],
+                messages=[{"role": "developer", "content": "hi"}, {"role": "bogus", "content": "hi"}],
                 drop_params=True,
                 api_key="test-key",
             )
 
     assert rejected.value.status_code == 400
-    assert rejected.value.message == "litellm.BadRequestError: messages.0.role: Field required"
+    assert rejected.value.message == (
+        'litellm.BadRequestError: messages: Unexpected role "developer". Allowed roles are "user", "assistant" or '
+        '"system"'
+    )
     assert provider.call_count == 0
+
+
+@pytest.mark.asyncio
+@_BRIDGED_MODELS
+@pytest.mark.parametrize(
+    ("message", "error"),
+    [
+        ({"content": "no role"}, "messages.1.role: Field required"),
+        ({"role": None, "content": "hi"}, "messages.1.role: Input should be 'user', 'assistant', 'system'"),
+        ("hi", "messages.1: Input does not match the expected shape."),
+    ],
+    ids=["no_role", "null_role", "not_an_object"],
+)
+async def test_bridged_messages_with_drop_params_still_answer_400_for_a_message_without_a_role(
+    monkeypatch: pytest.MonkeyPatch, model: str, message: object, error: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", True)
+
+    rejected, provider_calls = await _bridged_messages_rejection(
+        model,
+        [{"role": "user", "content": "hi"}, message, {"role": "developer", "content": "hi"}],
+        is_async=True,
+        stream=False,
+    )
+
+    assert rejected.status_code == 400
+    assert rejected.message == f"litellm.BadRequestError: {error}"
+    assert provider_calls == 0

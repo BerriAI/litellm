@@ -748,6 +748,30 @@ class TestAnthropicMessagesHandlerInputProcessing:
         ]
 
     @pytest.mark.asyncio
+    async def test_a_structured_rewrite_keeps_messages_without_a_valid_role_in_place_for_the_bridge_to_reject(self):
+        handler = AnthropicMessagesHandler()
+        data = {
+            "model": "fireworks_ai/accounts/fireworks/models/kimi-k3",
+            "messages": [
+                {"role": "user", "content": "mail bob@example.com"},
+                {"content": "no role"},
+                {"role": "assistant", "content": "Sure."},
+                {"role": "bogus", "content": "made up role"},
+                {"role": "user", "content": "thanks bob@example.com"},
+            ],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=MockStructuredMaskingGuardrail())
+
+        assert data["messages"] == [
+            {"role": "user", "content": [{"type": "text", "text": "mail <EMAIL>"}]},
+            {"content": "no role"},
+            {"role": "assistant", "content": [{"type": "text", "text": "Sure."}]},
+            {"role": "bogus", "content": "made up role"},
+            {"role": "user", "content": [{"type": "text", "text": "thanks <EMAIL>"}]},
+        ]
+
+    @pytest.mark.asyncio
     async def test_provider_native_tools_survive_guardrail_round_trip(self):
         handler = AnthropicMessagesHandler()
         guardrail = MockPassThroughGuardrail(guardrail_name="test")

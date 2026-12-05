@@ -618,7 +618,7 @@ def normalize_reasoning_effort_value(
 
 _MESSAGE_ROLES: Final = frozenset({"user", "assistant", "system"})
 _DROP_MALFORMED_MESSAGES_WARNING: Final = (
-    "Dropping %d message(s) without a valid role for model=%s (drop_params=True), the first at %s. The provider "
+    "Dropping %d message(s) with an unsupported role for model=%s (drop_params=True), the first at %s. The provider "
     "never sees them, so the reply ignores what they held."
 )
 _Message: Final = TypeVar("_Message")
@@ -628,6 +628,7 @@ _Message: Final = TypeVar("_Message")
 class _MalformedMessage:
     param: str
     message: str
+    droppable: bool = False
 
 
 def _malformed_message(index: int, message: object) -> _MalformedMessage | None:
@@ -640,6 +641,7 @@ def _malformed_message(index: int, message: object) -> _MalformedMessage | None:
             return _MalformedMessage(
                 f"messages.{index}.role",
                 f'messages: Unexpected role "{role}". Allowed roles are "user", "assistant" or "system"',
+                droppable=True,
             )
         case {"role": _}:
             return _MalformedMessage(
@@ -661,7 +663,8 @@ def messages_with_valid_roles(
     if first_malformed is None:
         return messages
     kept: Final = tuple(message for message, error in zip(messages, malformed, strict=True) if error is None)
-    if kept and drops_unsupported_params(drop_params):
+    all_droppable: Final = all(error.droppable for error in malformed if error is not None)
+    if kept and all_droppable and drops_unsupported_params(drop_params):
         litellm.verbose_logger.warning(
             _DROP_MALFORMED_MESSAGES_WARNING, len(messages) - len(kept), model, first_malformed.param
         )
