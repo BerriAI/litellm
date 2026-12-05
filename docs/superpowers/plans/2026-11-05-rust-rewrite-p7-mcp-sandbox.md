@@ -1688,3 +1688,71 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 | E-JWT-2 | **[agent level, 用户裁定 2026-12-04]** Inside an agent session `act = {sub: <agent_id>, act: {sub: <issuer>}}` (RFC 8693: the outermost actor is the current one); without an agent `act = {sub: issuer}`. The agent is only the one the gateway resolved for the session (`Principal.agent`): `session.rs` sets `McpRequest.agent`, `McpAuthorizer::authorize` applies the agent layer and sets `McpPrincipal.agent`; no client header or field sets it. `ServerCredentialResolver::jwt_signer` is the one signing site, through `UpstreamTokens::jwt_signer(server, key, sub, agent)`. A token naming an agent has catalog scope `CredentialScope::Principal` (digest includes the agent), never the user's. The tool bridge and the semantic filter carry no agent | tests `infra_mcp::jwt_signer::inside_an_agent_session_act_names_the_agent_with_the_gateway_nested_under_it`, `infra_mcp::jwt_signer::without_an_agent_act_has_the_gateway_layer_only`, `app::mcp::server_credentials::in_an_agent_session_the_signer_names_the_agent_and_the_catalog_is_not_the_users`, `app::mcp::server_credentials::a_client_supplied_agent_never_reaches_the_signer`, `app::mcp::authz::authorize_carries_the_agent_whose_layer_it_applied_and_ignores_agent_headers` | design §8.10.9 |
 | E-JWT-3 | **[JWKS publication]** Signing keys of platform active servers (current, then next and open retired keys of E-JWT-4) are merged into `/.well-known/jwks.json` (`OAuthFlows::jwks` async, `SignerJwks`, `merge_jwks`). DESIGN-GAP: no JWKS route for organization servers | recorded in the design | design §8.10.9, §8.10.12 |
 | E-JWT-4 | **[two-phase `kid` rotation, 用户裁定 2026-12-04]** current = `mcp_servers.credential_id`, the only signing key; `mcp_signing_keys` (DDL first in `scripts/schema.sql`) holds next (at most one per server, published, never signs) and retired (never signs, public half published until `publish_until`). `POST /admin/v1/mcp-servers/{id}/signing-keys {credential_id}` adds next (owner-bound RSA ≥ 2048 with a `kid` the server does not use, else 422 `signing_key_unusable`; second next 409 `next_key_exists`); `POST .../signing-keys/promote` makes it current and retires the old current with `publish_until = now() + JWT_SIGNER_MAX_TTL_SECS + [mcp] jwt_signer_jwks_cache` (default 600 s) in one transaction (version, config version, revision, audit); no next 409 `no_next_key`; `GET .../signing-keys` lists current, next, retired without key material. A credential is a signing key once: current of a live server or already next/retired is 409 `signing_key_taken` (unique index `mcp_signing_keys_credential_once`), so a retired key never becomes current again. Reads need `McpServers` read at the owner (404 otherwise), writes `McpServers` write (403); routes in `TABLE_ROUTES`, authz matrix rows "jwt_signer signing keys" | tests `http_mcp::admin_servers::a_next_key_is_published_without_signing_and_promoting_it_retires_the_old_key_for_the_overlap`, `http_mcp::admin_servers::a_retired_or_current_credential_is_refused_as_a_next_key_so_a_retired_key_never_signs_again`, `http_mcp::admin_servers::a_next_key_must_be_an_owned_rsa_key_with_an_unused_kid_and_only_one_waits`, `http_mcp::admin_servers::promoting_without_a_next_key_or_rotating_a_server_that_does_not_sign_is_refused`, `http_mcp::admin_servers::signing_keys_are_read_and_rotated_only_by_who_may_read_and_write_the_server`, `app::mcp::server_credentials::the_next_and_open_retired_keys_are_published_after_the_current_key_of_platform_signers_only`, `app::mcp::server_credentials::a_rotated_key_under_the_current_kid_with_other_material_is_left_out_and_logged`, `app::mcp::server_credentials::a_jwt_signer_with_next_and_retired_keys_signs_with_its_current_key_only`, `infra_mcp::jwt_signer::during_the_overlap_both_kids_verify_and_after_it_only_the_new_one_does`, `domain::authz_matrix`, `server::mcp_wiring` | design §8.10.9 |
+
+## 设计 ↔ 计划对照表（逐节补行，2026-12-05）
+
+主表沿用上文，未改动。本表补齐 spec（`docs/superpowers/specs/2026-10-31-rust-rewrite-design.md`）每个 `##`/`###` 小节中主表没有以 `§<节号>` 列出的 48 节，每节一行。判定方法：在本计划正文（对照表以外）查找该节及其子节的 `§` 引用，按所在的任务标题归入"计划内"；没有引用的记"不在计划内"，并按路线图"设计 ↔ 计划对照表"的阶段列写明交付归属。"引用其他阶段已交付的内容"表示本计划在任务或说明中引用该节（接口、前置条件或约束），交付仍归路线图所列阶段。
+
+| 设计条目 | 本计划中的对应 | 归属与说明 |
+|---|---|---|
+| §1 意图与背景 | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §1 及其子节的引用） | 路线图 跨阶段→P12 |
+| §2 目标 / 非目标 / 反目标 | 计划内（跨阶段约束，本计划遵守）：「Global Constraints」一节 | 路线图 跨阶段 |
+| §2.1 目标（V1 = 一刀切上线版本 = 全量能力对等） | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §2.1 及其子节的引用） | 路线图 跨阶段→P12 |
+| §2.2 非目标 | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §2.2 及其子节的引用） | 路线图 P11（+跨阶段约束） |
+| §2.3 反目标（技术上能跑但视为失败） | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §2.3 及其子节的引用） | 路线图 跨阶段 |
+| §2.4 零 Python 范围与许可证约束 | 计划内（引用其他阶段已交付的内容，不在本计划交付）：「Global Constraints」一节 | 交付归属 P0（+P11、P12） |
+| §3 约束 | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §3 及其子节的引用） | 路线图 P0（跨阶段约束） |
+| §4.2 一次推理请求的生命周期 | 计划内（引用其他阶段已交付的内容，不在本计划交付）：「P7 实现期裁定汇总」一节 | 交付归属 P3（+P4） |
+| §4.3 请求标识与响应头 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §4.3 及其子节的引用） | 交付归属 P0（+P3） |
+| §5.1 最终目录结构 **[设计方决定]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §5.1 及其子节的引用） | 交付归属 P0 |
+| §5.3 运行时并发模型 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §5.3 及其子节的引用） | 交付归属 P1（+P3） |
+| §6.1 租户与身份 | 计划内（引用其他阶段已交付的内容，不在本计划交付）：Task 27 | 交付归属 P0（+P2） |
+| §6.3 模型与路由域 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §6.3 及其子节的引用） | 交付归属 P2（+P3） |
+| §6.4 用量与成本 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §6.4 及其子节的引用） | 交付归属 P0（+P2、P5、P8、P9） |
+| §6.5 领域错误 | 计划内（引用其他阶段已交付的内容，不在本计划交付）：Task 30、「与 P6 的接口点（"依赖 P6 Task N 落地"）」一节 | 交付归属 P0（+P3） |
+| §6.6 状态机 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §6.6 及其子节的引用） | 交付归属 P0 |
+| §7 Provider 层 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7 及其子节的引用） | 交付归属 P3 |
+| §7.1 协议族 + 显式桥接 **[设计方决定]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.1 及其子节的引用） | 交付归属 P3 |
+| §7.2 Provider 端口（`litellm-ports::provider`） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.2 及其子节的引用） | 交付归属 P3 |
+| §7.3 Provider 覆盖策略 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.3 及其子节的引用） | 交付归属 P5（+P3） |
+| §7.4 声明式 provider spec | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.4 及其子节的引用） | 交付归属 P3 |
+| §7.5 网关级桥接矩阵 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.5 及其子节的引用） | 交付归属 P3 |
+| §8.1 认证（app::auth + infra） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.1 及其子节的引用） | 交付归属 P2（+P6） |
+| §8.2 准入控制（Admission） | 计划内（引用其他阶段已交付的内容，不在本计划交付）：Task 19、Task 21、「P7 实现期裁定汇总」一节 | 交付归属 P0（+P2） |
+| §8.3 Router（app::router） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.3 及其子节的引用） | 交付归属 P0（+P3） |
+| §8.4 推理管道（app::inference） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.4 及其子节的引用） | 交付归属 P3 |
+| §8.5 响应缓存（app::cache + infra） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.5 及其子节的引用） | 交付归属 P3（+P9） |
+| §8.6 插件扩展点（ports::plugin）**[设计方决定]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.6 及其子节的引用） | 交付归属 P3 |
+| §8.7 Spend 账本（可靠计费） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.7 及其子节的引用） | 交付归属 P2 |
+| §8.8 成本与模型目录 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.8 及其子节的引用） | 交付归属 P0（+P1） |
+| §8.14 出站 HTTP | 计划内（引用其他阶段已交付的内容，不在本计划交付）：「P7 实现期裁定汇总」一节 | 交付归属 P1 |
+| §8.15 Responses 状态存储 **[决定，网关自存]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.15 及其子节的引用） | 交付归属 P4 |
+| §8.17 授权机制 **[决定：实现授权机制；细节为设计方决定]** | 计划内（引用其他阶段已交付的内容，不在本计划交付）：「开放决策」一节 | 交付归属 P6 |
+| §8.18 端点族与管道形态 | 计划内（引用其他阶段已交付的内容，不在本计划交付）：「P7 实现期裁定汇总」一节 | 交付归属 P4 |
+| §8.19 callback 集成 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.19 及其子节的引用） | 交付归属 P8 |
+| §8.20 guardrail 框架 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.20 及其子节的引用） | 交付归属 P8 |
+| §8.23 平台功能 | 计划内（引用其他阶段已交付的内容，不在本计划交付）：「与 P4、P8、P9 的接口点」一节、「开放决策」一节、「核对范围与结论」一节 | 交付归属 P9 |
+| §8.24 智能路由 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.24 及其子节的引用） | 交付归属 P9 |
+| §8.25 管理控制台 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.25 及其子节的引用） | 交付归属 P10 |
+| §8.26 请求与错误日志 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.26 及其子节的引用） | 交付归属 P10 |
+| §10 非功能需求 **[设计方决定，待基准验证]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §10 及其子节的引用） | 交付归属 P0-R（+P12） |
+| §12 移植矩阵（官方 crate → 新 crate） | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §12 及其子节的引用） | 路线图 跨阶段 |
+| §13 一刀切上线 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §13 及其子节的引用） | 交付归属 P12 |
+| §13.1 灾备 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §13.1 及其子节的引用） | 交付归属 P12（+P1） |
+| §15 风险 | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §15 及其子节的引用） | 路线图 跨阶段（P0-R） |
+| §16 设计 Review 记录（三轮） | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §16 及其子节的引用） | 路线图 不产生任务 |
+| §16.1 原待定事项及其决定 | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §16.1 及其子节的引用） | 路线图 跨阶段 |
+| §17 留给实现者的事项 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §17 及其子节的引用） | 交付归属 P0-R |
+
+### 双向审查结论
+
+**核对范围**（2026-12-05，docs-closeout lane）：spec 全部 `##`/`###` 小节；本计划全部 53 个任务标题；上文主表、反向表与本表；路线图对照表的阶段列。
+
+**正向（设计 → 计划）**：主表已覆盖的小节不变；本表补入 48 节，其中计划内 10 节（本阶段交付 0 节、跨阶段约束 1 节、引用其他阶段 9 节），不在计划内 38 节，每节写明原因与归属。计划内各行的归属由引用所在的任务标题或说明节得出，已逐行人工浏览确认引用指向该节；引用在任务以外的说明节（如 Global Constraints、裁定汇总）时记为该节。
+
+**反向（计划 → 设计）**：本计划每个任务标题的编号都出现在对照表的首列或末列（范围写法按"a 至 b"展开后核对），没有无法追溯到设计条目的任务，无超范围项。
+
+**不匹配清单与处理**：
+- 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
+
+结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
