@@ -12,6 +12,7 @@ from litellm.litellm_core_utils.agentic_followup_failure import (
     ServedRound,
     is_agentic_followup_failure,
     is_failed_response,
+    later_round_failures_marked,
     mark_agentic_followup_failure,
     rounds_served_before,
 )
@@ -256,7 +257,8 @@ def _bill_every_round_on_failure(
 def every_round_billed_on_failure(logging_obj: object, first: ResponsesAPIResponse | ModelResponse) -> Generator[None]:
     before: Final = _failure_spend(logging_obj) if isinstance(logging_obj, LiteLLMLoggingObj) else None
     try:
-        yield
+        with later_round_failures_marked():
+            yield
     except (Exception, CancelledError) as error:
         first_round: Final = _served_first_round(first)
         served_first: Final = () if first_round is None else (first_round,)

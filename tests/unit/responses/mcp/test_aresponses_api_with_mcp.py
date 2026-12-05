@@ -4,7 +4,7 @@ import json
 import logging
 import sys
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
@@ -2339,6 +2339,20 @@ def _router_retrying_twice() -> litellm.Router:
     )
 
 
+async def _sent_through_a_router_retrying_twice(**request: object) -> object:
+    return await _router_retrying_twice().aresponses(model="gpt-5.6", **request)
+
+
+async def _sent_through_the_sdk_retrying_twice(**request: object) -> object:
+    return await litellm.aresponses(
+        model="openai/gpt-5.6",
+        api_key="<API_KEY>",
+        api_base="https://mcp-rounds.example.com/v1",
+        num_retries=2,
+        **request,
+    )
+
+
 def _router_falling_back_once() -> litellm.Router:
     deployment: Final = {
         "model": "openai/gpt-5.6",
@@ -2373,12 +2387,16 @@ def _router_falling_back_once() -> litellm.Router:
         ),
     ],
 )
+@pytest.mark.parametrize(
+    "send", [_sent_through_a_router_retrying_twice, _sent_through_the_sdk_retrying_twice], ids=["router", "sdk"]
+)
 async def test_non_stream_auto_execute_whose_follow_up_answers_status_failed_is_not_retried_and_bills_its_rounds(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     round_two: Callable[[], httpx.Response],
     rounds_billed: tuple[Mapping[str, object], ...],
     billed_tokens: tuple[int, int],
+    send: Callable[..., Awaitable[object]],
 ):
     provider: Final = _serve_responses(
         respx_mock,
@@ -2388,8 +2406,7 @@ async def test_non_stream_auto_execute_whose_follow_up_answers_status_failed_is_
     recorder: Final = _RoundRecorder()
 
     with _echo_tool_served("PING") as tool_executions, pytest.raises(litellm.InternalServerError):
-        await _router_retrying_twice().aresponses(
-            model="gpt-5.6",
+        await send(
             input="Call echo with PING",
             tools=[dict(_ECHO_MCP_TOOL)],
             litellm_logging_obj=_rounds_logging_obj(recorder, "mcp-rounds-follow-up-failed-under-retries"),

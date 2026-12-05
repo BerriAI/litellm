@@ -13,7 +13,11 @@ from litellm._internal_context import billed_separately, internal_sub_call, is_i
 from litellm._logging import verbose_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.agentic_followup_failure import mark_agentic_followup_failure, rounds_served_before
+from litellm.litellm_core_utils.agentic_followup_failure import (
+    later_round_failures_marked,
+    mark_agentic_followup_failure,
+    rounds_served_before,
+)
 from litellm.litellm_core_utils.agentic_followup_kwargs import build_agentic_followup_kwargs
 from litellm.litellm_core_utils.agentic_loop_refusal import every_claimed_tool_call, finalize_refused_chat_turn
 from litellm.litellm_core_utils.agentic_loop_settings import (
@@ -91,7 +95,8 @@ async def bill_first_round_on_failure(
     dispatch: Awaitable[_DispatchResult], *, logging_obj: object, response: object, stream: bool
 ) -> _DispatchResult:
     try:
-        return await dispatch
+        with later_round_failures_marked():
+            return await dispatch
     except Exception as error:
         if stream or not isinstance(logging_obj, LiteLLMLoggingObject):
             mark_agentic_followup_failure(error, rounds_served_before(error))
