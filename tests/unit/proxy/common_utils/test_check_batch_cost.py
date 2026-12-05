@@ -4457,8 +4457,9 @@ _BATCH_MODEL_GROUPS: Final = (
 def _spend_logs_charging(*charged_ids: str) -> SimpleNamespace:
     request_ids: Final = frozenset(f"{charged_id}{BATCH_COST_REQUEST_ID_SUFFIX}" for charged_id in charged_ids)
 
-    async def count(*, where: Mapping[str, Mapping[str, Sequence[str]]]) -> int:
-        return len(request_ids.intersection(where["request_id"]["in"]))
+    async def count(*, where: Mapping[str, Sequence[Mapping[str, Mapping[str, Sequence[str]]]]]) -> int:
+        listed: Final = next(clause["request_id"]["in"] for clause in where["AND"] if "request_id" in clause)
+        return len(request_ids.intersection(listed))
 
     return SimpleNamespace(count=count)
 
