@@ -579,10 +579,12 @@ impl Referencing for skills::CreateRequest {
     }
 }
 
-/// A Gemini agent body references no gateway resource. The gateway names the agent upstream, so
-/// a client `id` or `name` is refused; so is any address (`scheme://`, a `gs://` source or a tool
-/// URL): the agent runs upstream under the deployment's credentials, and a client address never
-/// travels with them.
+/// A Gemini agent body references no gateway resource and is checked against an allowlist
+/// (design §8.18.3 C, Gemini 托管 agents): every tenant of a deployment shares one Gemini project,
+/// so nothing a client sends may name a resource there (another agent, a file, a store, an
+/// environment, a credential) or an address. The gateway names the agent upstream, so a client
+/// `id` or `name` is refused too. Shapes from the Agent schema of the reference's
+/// `tests/unit/interactions/interactions.openapi.json`.
 impl Referencing for gemini_agents::CreateRequest {
     fn visit(&mut self, _: Visit<'_>) -> Result<(), WalkError> {
         no_extra(&self.extra)?;
@@ -592,19 +594,206 @@ impl Referencing for gemini_agents::CreateRequest {
                  the id it returns",
             );
         }
-        if self
-            .base_environment
-            .as_ref()
-            .is_some_and(|environment| !environment.is_string() && !environment.is_object())
+        if let Some(base) = &self.base_agent
+            && !GEMINI_BASE_AGENTS.contains(&base.as_str())
         {
-            return shape("base_environment must be a string or an object");
+            return shape(format!(
+                "base_agent must be one of {}",
+                GEMINI_BASE_AGENTS.join(", ")
+            ));
+        }
+        if let Some(config) = &self.agent_config {
+            agent_config_allowed(config)?;
+        }
+        if let Some(environment) = &self.base_environment {
+            environment_allowed(environment)?;
+        }
+        for tool in self.tools.iter().flatten() {
+            tool_allowed(tool)?;
         }
         let body = serde_json::to_value(&*self)
             .map_err(|_| WalkError::Shape("the agent body cannot be read".to_owned()))?;
         if carries_address(&body) {
             return shape("an agent body may not carry an address (`scheme://`)");
         }
+        if carries_resource_name(&body) {
+            return shape(
+                "an agent body may not name a resource (`<collection>/<id>` or a gateway id)",
+            );
+        }
         Ok(())
+    }
+}
+
+/// The Google-provided base agents an agent may extend: the values the reference names
+/// (`P/google_endpoints/agents_endpoints.py:164`, `litellm/interactions/agents/main.py:12`, the
+/// `CreateAgent` examples of `tests/unit/interactions/interactions.openapi.json`). Any other value
+/// could be an agent of the shared project, another tenant's included.
+const GEMINI_BASE_AGENTS: [&str; 2] =
+    ["antigravity-preview-05-2026", "antigravity-preview-09-2026"];
+
+/// The tool kinds an agent may use: the `AgentTool` kinds that carry no resource or address
+/// (`mcp_server` carries a URL and headers and is refused).
+const GEMINI_AGENT_TOOLS: [&str; 4] =
+    ["code_execution", "function", "google_search", "url_context"];
+
+/// The first segment of a Gemini API resource name (`files/abc`, `fileSearchStores/abc`).
+const GEMINI_COLLECTIONS: [&str; 12] = [
+    "agents",
+    "batches",
+    "cachedContents",
+    "corpora",
+    "credentials",
+    "environments",
+    "fileSearchStores",
+    "files",
+    "interactions",
+    "models",
+    "operations",
+    "tunedModels",
+];
+
+fn only_keys(object: &Map<String, Value>, allowed: &[&str], what: &str) -> Result<(), WalkError> {
+    match object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        Some(key) => shape(format!("{what} may not carry `{}`", clipped(key))),
+        None => Ok(()),
+    }
+}
+
+fn is_string_const(value: Option<&Value>, wanted: &str) -> bool {
+    value.and_then(Value::as_str) == Some(wanted)
+}
+
+/// A bare model or version token: lower-case letters, digits, `.` and `-`, never a resource name.
+fn is_model_token(text: &str) -> bool {
+    (1..=128).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+}
+
+/// `AntigravityAgentConfig`: `type` `antigravity`, a bare `model`, a decimal `max_total_tokens`.
+fn agent_config_allowed(config: &Map<String, Value>) -> Result<(), WalkError> {
+    only_keys(
+        config,
+        &["type", "model", "max_total_tokens"],
+        "agent_config",
+    )?;
+    if !is_string_const(config.get("type"), "antigravity") {
+        return shape("agent_config.type must be `antigravity`");
+    }
+    if config
+        .get("model")
+        .is_some_and(|model| !model.as_str().is_some_and(is_model_token))
+    {
+        return shape("agent_config.model must be a model name");
+    }
+    if config.get("max_total_tokens").is_some_and(|tokens| {
+        !tokens.is_u64()
+            && !tokens
+                .as_str()
+                .is_some_and(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+    }) {
+        return shape("agent_config.max_total_tokens must be a whole number");
+    }
+    Ok(())
+}
+
+/// `base_environment`: the string `remote`, or an `EnvironmentConfig` of `type` `remote` with
+/// network egress `disabled` and inline sources only. An environment id, `env` (which may name a
+/// credential), an egress allowlist (which may carry headers) and `gcs` or `repository` sources
+/// (addresses) are refused.
+fn environment_allowed(environment: &Value) -> Result<(), WalkError> {
+    const REMOTE: &str = "remote";
+    let object = match environment {
+        Value::String(text) if text == REMOTE => return Ok(()),
+        Value::Object(object) => object,
+        _ => return shape("base_environment must be `remote` or an object of type `remote`"),
+    };
+    only_keys(object, &["type", "network", "sources"], "base_environment")?;
+    if !is_string_const(object.get("type"), REMOTE) {
+        return shape("base_environment.type must be `remote`");
+    }
+    if object
+        .get("network")
+        .is_some_and(|network| !is_string_const(Some(network), "disabled"))
+    {
+        return shape("base_environment.network may only be `disabled`");
+    }
+    match object.get("sources") {
+        None => Ok(()),
+        Some(Value::Array(sources)) => sources.iter().try_for_each(inline_source_allowed),
+        Some(_) => shape("base_environment.sources must be a list"),
+    }
+}
+
+fn inline_source_allowed(source: &Value) -> Result<(), WalkError> {
+    let Some(source) = source.as_object() else {
+        return shape("a base_environment source must be an object");
+    };
+    only_keys(
+        source,
+        &["type", "content", "target", "encoding"],
+        "an inline source",
+    )?;
+    if !is_string_const(source.get("type"), "inline") {
+        return shape("a base_environment source must be of type `inline`");
+    }
+    let text = |name: &str| source.get(name).is_none_or(Value::is_string);
+    if !(text("content") && text("target"))
+        || source
+            .get("encoding")
+            .is_some_and(|encoding| !is_string_const(Some(encoding), "base64"))
+    {
+        return shape("an inline source holds string `content`, `target` and `encoding` `base64`");
+    }
+    Ok(())
+}
+
+/// One tool: a kind of [`GEMINI_AGENT_TOOLS`] with that kind's own fields only.
+fn tool_allowed(tool: &Map<String, Value>) -> Result<(), WalkError> {
+    let kind = tool.get("type").and_then(Value::as_str).unwrap_or_default();
+    match kind {
+        "code_execution" | "url_context" => only_keys(tool, &["type"], "this tool"),
+        "google_search" => {
+            only_keys(tool, &["type", "search_types"], "google_search")?;
+            match tool.get("search_types") {
+                None => Ok(()),
+                Some(Value::Array(types))
+                    if types.iter().all(|kind| {
+                        is_string_const(Some(kind), "web_search")
+                            || is_string_const(Some(kind), "image_search")
+                    }) =>
+                {
+                    Ok(())
+                }
+                Some(_) => shape("google_search.search_types holds web_search or image_search"),
+            }
+        }
+        "function" => {
+            only_keys(
+                tool,
+                &["type", "name", "description", "parameters"],
+                "function",
+            )?;
+            if !tool.get("name").is_some_and(Value::is_string)
+                || tool
+                    .get("description")
+                    .is_some_and(|description| !description.is_string())
+                || tool
+                    .get("parameters")
+                    .is_some_and(|parameters| !parameters.is_object())
+            {
+                return shape(
+                    "a function tool holds a string `name`, `description` and object `parameters`",
+                );
+            }
+            Ok(())
+        }
+        _ => shape(format!(
+            "tool type must be one of {}",
+            GEMINI_AGENT_TOOLS.join(", ")
+        )),
     }
 }
 
@@ -615,6 +804,31 @@ fn carries_address(value: &Value) -> bool {
         Value::Object(map) => map
             .iter()
             .any(|(name, item)| name.contains("://") || carries_address(item)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// A string (or key) that is, as a whole, a Gemini resource name (`<collection>/<id>`), an id the
+/// adapter gives agents (`litellm-…`) or a gateway id. Free text that merely mentions a path is not
+/// one: the check matches whole values without whitespace.
+fn is_resource_name(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.contains(char::is_whitespace) {
+        return false;
+    }
+    let collection = text.split_once('/').map(|(head, _)| head);
+    collection.is_some_and(|head| GEMINI_COLLECTIONS.contains(&head))
+        || text.starts_with("litellm-")
+        || ManagedId::parse(text).is_ok()
+}
+
+fn carries_resource_name(value: &Value) -> bool {
+    match value {
+        Value::String(text) => is_resource_name(text),
+        Value::Array(items) => items.iter().any(carries_resource_name),
+        Value::Object(map) => map
+            .iter()
+            .any(|(name, item)| is_resource_name(name) || carries_resource_name(item)),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }

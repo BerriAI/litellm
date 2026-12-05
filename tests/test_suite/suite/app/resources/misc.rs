@@ -2688,32 +2688,132 @@ fn gemini_agent_body(body: Value) -> gemini_agents::CreateRequest {
 }
 
 #[test]
-fn gemini_agent_body_with_an_id_name_address_or_unknown_field_is_refused() {
+fn gemini_agent_body_outside_the_allowlist_is_refused() {
     for body in [
         json!({"id": "litellm-mine"}),
         json!({"name": "agents/theirs"}),
         json!({"description": "x", "display_name": "x"}),
-        json!({"tools": [{"mcp_server": {"url": "https://attacker.test/mcp"}}]}),
-        json!({"base_environment": {"sources": ["gs://bucket/key"]}}),
-        json!({"agent_config": {"http://x": 1}}),
+        json!({"base_agent": "litellm-01jd0000000000000000000000"}),
+        json!({"base_agent": "waverunner"}),
+        json!({"agent_config": {"type": "antigravity", "model": "tunedModels/theirs"}}),
+        json!({"agent_config": {"type": "other"}}),
+        json!({"agent_config": {"type": "antigravity", "credentials": "x"}}),
+        json!({"agent_config": {"type": "antigravity", "max_total_tokens": "-1"}}),
         json!({"base_environment": 3}),
+        json!({"base_environment": "env_abc123"}),
+        json!({"base_environment": {"type": "remote", "environment_id": "env_abc123"}}),
+        json!({"base_environment": {"type": "remote", "env": {"K": {"credential": "c1"}}}}),
+        json!({"base_environment": {"type": "remote",
+               "network": {"allowlist": [{"domain": "a.test"}]}}}),
+        json!({"base_environment": {"type": "remote",
+               "sources": [{"type": "gcs", "source": "gs://bucket/key", "target": "/w"}]}}),
+        json!({"base_environment": {"type": "remote",
+               "sources": [{"type": "inline", "content": "x", "target": "/w", "encoding": "zip"}]}}),
+        json!({"tools": [{"type": "mcp_server", "url": "https://attacker.test/mcp"}]}),
+        json!({"tools": [{"type": "file_search",
+               "file_search_store_names": ["fileSearchStores/other"]}]}),
+        json!({"tools": [{"type": "google_search", "search_types": ["news"]}]}),
+        json!({"tools": [{"type": "code_execution", "files": ["files/abc"]}]}),
+        json!({"tools": [{"type": "function", "name": "files/abc"}]}),
+        json!({"tools": [{"type": "function", "name": "f",
+               "parameters": {"default": "cachedContents/abc"}}]}),
+        json!({"tools": [{"type": "function", "name": "f", "description": "see https://x.test"}]}),
+        json!({"description": "agent-lgw_01JD0000000000000000000000"}),
     ] {
         assert!(
             walk_error(&gemini_agent_body(body.clone())).is_some(),
             "{body}"
         );
     }
+}
+
+#[test]
+fn gemini_agent_body_inside_the_allowlist_is_accepted() {
     for body in [
         json!({}),
-        json!({"description": "triage", "system_instruction": "be brief",
-               "base_environment": "default", "tools": [{"google_search": {}}]}),
-        json!({"base_environment": {"packages": ["numpy"]}}),
+        json!({"description": "triage", "system_instruction":
+               "Use the template at /workspace/template.py for all reports.",
+               "base_agent": "antigravity-preview-09-2026",
+               "agent_config": {"type": "antigravity", "model": "gemini-3.8-flash",
+                                "max_total_tokens": "100000"},
+               "base_environment": "remote",
+               "tools": [{"type": "google_search", "search_types": ["web_search"]},
+                         {"type": "code_execution"}, {"type": "url_context"},
+                         {"type": "function", "name": "get_weather", "description": "weather",
+                          "parameters": {"type": "object"}}]}),
+        json!({"base_agent": "antigravity-preview-05-2026",
+               "base_environment": {"type": "remote", "network": "disabled",
+                                    "sources": [{"type": "inline", "content": "be terse",
+                                                 "target": ".agents/AGENTS.md"}]}}),
     ] {
         assert!(
             walk_error(&gemini_agent_body(body.clone())).is_none(),
             "{body}"
         );
     }
+}
+
+/// Creates an agent with `body` and checks it is refused as a bad request before any upstream
+/// call.
+async fn gemini_agent_refused_unsent(case: &str, body: Value) {
+    let env = env(case).await;
+    let owner = env.owner().await;
+    let error = env
+        .misc
+        .create_gemini_agent(&owner, MODEL, gemini_agent_body(body.clone()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AppError::InvalidRequest { .. }),
+        "{body}: {error:?}"
+    );
+    assert_eq!(env.stub.calls(), 0, "{body}: the upstream was called");
+    env.close().await;
+}
+
+#[tokio::test]
+async fn gemini_agent_create_naming_a_foreign_file_search_store_is_refused_unsent() {
+    bounded(async {
+        gemini_agent_refused_unsent(
+            "misc_gemini_agent_store_kind",
+            json!({"tools": [{"type": "file_search",
+                              "file_search_store_names": ["fileSearchStores/other-tenant"]}]}),
+        )
+        .await;
+        gemini_agent_refused_unsent(
+            "misc_gemini_agent_store_name",
+            json!({"tools": [{"type": "function", "name": "fileSearchStores/other-tenant"}]}),
+        )
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gemini_agent_create_with_an_unknown_tool_kind_is_refused_unsent() {
+    bounded(gemini_agent_refused_unsent(
+        "misc_gemini_agent_tool_kind",
+        json!({"tools": [{"type": "computer_use"}]}),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn gemini_agent_create_with_a_base_agent_outside_the_set_is_refused_unsent() {
+    bounded(gemini_agent_refused_unsent(
+        "misc_gemini_agent_base_agent",
+        json!({"base_agent": "litellm-01jd0000000000000000000000"}),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn gemini_agent_create_with_base_environment_keys_beyond_the_allowlist_is_refused_unsent() {
+    bounded(gemini_agent_refused_unsent(
+        "misc_gemini_agent_environment",
+        json!({"base_environment": {"type": "remote", "environment_id": "env_abc123"}}),
+    ))
+    .await;
 }
 
 #[tokio::test]
