@@ -13932,6 +13932,131 @@ def test_converse_never_blames_thinking_blocks_for_another_fields_type_error(
         _thinking_blocks_request(messages, optional_params={"tools": [_CONVERSE_WEATHER_TOOL]})
 
 
+_TOOL_NAME_ROUTES: Final = (
+    pytest.param("bedrock/converse/us.anthropic.claude-sonnet-5-5", id="converse"),
+    pytest.param("bedrock/invoke/us.amazon.nova-2-lite-v1:0", id="nova-invoke"),
+)
+_ASK_FOR_WEATHER: Final = ({"role": "user", "content": "Weather in Paris?"},)
+
+
+def _bedrock_model_calling_get_weather(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "output": {
+                "message": {
+                    "role": "assistant",
+                    "content": [{"toolUse": {"toolUseId": "tooluse_1", "name": "get_weather", "input": {"city": "Paris"}}}],
+                }
+            },
+            "stopReason": "tool_use",
+            "usage": {"inputTokens": 5, "outputTokens": 5, "totalTokens": 10},
+            "metrics": {"latencyMs": 1},
+        },
+    )
+
+
+def _weather_tool(name: str) -> dict[str, object]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": "Weather for a city",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        },
+    }
+
+
+def _tool_name_request(
+    model: str, tool_name: str, history: Sequence[Mapping[str, object]] = ()
+) -> dict[str, object]:
+    return {
+        "model": model,
+        "messages": [*_ASK_FOR_WEATHER, *history],
+        "tools": [_weather_tool(tool_name)],
+        "aws_access_key_id": "AKIATOOLNAMEKEY",
+        "aws_secret_access_key": "tool-name-secret",
+        "aws_region_name": "us-east-1",
+    }
+
+
+def _called_tool_name(response: object) -> str:
+    assert isinstance(response, ModelResponse)
+    return response.choices[0].message.tool_calls[0].function.name
+
+
+async def _tool_name_bedrock_called_back(request: Mapping[str, object], async_mode: bool) -> str:
+    transport: Final = httpx.MockTransport(_bedrock_model_calling_get_weather)
+    if async_mode:
+        return _called_tool_name(await litellm.acompletion(**request, client=AsyncHTTPHandler(transport=transport)))
+    return _called_tool_name(litellm.completion(**request, client=HTTPHandler(client=httpx.Client(transport=transport))))
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("model", _TOOL_NAME_ROUTES)
+@pytest.mark.asyncio
+async def test_a_renamed_tool_comes_back_under_its_name_only_for_the_request_that_declared_it(
+    model: str, async_mode: bool
+):
+    renamed: Final = await _tool_name_bedrock_called_back(_tool_name_request(model, "get.weather"), async_mode)
+    declared_as_sent: Final = await _tool_name_bedrock_called_back(_tool_name_request(model, "get_weather"), async_mode)
+
+    assert (renamed, declared_as_sent) == ("get.weather", "get_weather")
+
+
+_EARLIER_GET_WEATHER_CALL: Final = (
+    {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "get.weather", "arguments": '{"city": "Paris"}'}}
+        ],
+    },
+    {"role": "tool", "tool_call_id": "call_1", "content": "Sunny"},
+    {"role": "user", "content": "And tomorrow?"},
+)
+
+
+@pytest.mark.parametrize(
+    "first_request",
+    [
+        pytest.param(lambda model: _tool_name_request(model, "get.weather"), id="declared"),
+        pytest.param(lambda model: _tool_name_request(model, "lookup_city", _EARLIER_GET_WEATHER_CALL), id="history"),
+    ],
+)
+@pytest.mark.parametrize("model", _TOOL_NAME_ROUTES)
+@pytest.mark.asyncio
+async def test_requests_answered_out_of_order_each_get_back_their_own_tool_names(
+    model: str, first_request: Callable[[str], dict[str, object]]
+):
+    first_sent: Final = asyncio.Event()
+    second_answered: Final = asyncio.Event()
+
+    async def bedrock_answering_after_the_second_request(request: httpx.Request) -> httpx.Response:
+        first_sent.set()
+        await second_answered.wait()
+        return _bedrock_model_calling_get_weather(request)
+
+    first: Final = asyncio.create_task(
+        litellm.acompletion(
+            **first_request(model),
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock_answering_after_the_second_request)),
+        )
+    )
+    sent: Final = asyncio.create_task(first_sent.wait())
+    await asyncio.wait((first, sent), return_when=asyncio.FIRST_COMPLETED)
+    sent.cancel()
+    assert not first.done(), first.exception()
+    try:
+        second: Final = await _tool_name_bedrock_called_back(
+            _tool_name_request(model, "get:weather"), async_mode=True
+        )
+    finally:
+        second_answered.set()
+
+    assert (_called_tool_name(await first), second) == ("get.weather", "get:weather")
+
+
 _SCHEMA_WITH_NULLS: Final = {
     "type": "object",
     "title": None,

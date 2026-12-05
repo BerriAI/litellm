@@ -647,7 +647,6 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     "remove_index_from_tool_calls",
                 ),
                 "LLMClientCache": (".caching.llm_caching_handler", "LLMClientCache"),
-                "bedrock_tool_name_mappings": (".llms.bedrock.chat.invoke_handler", "bedrock_tool_name_mappings"),
                 "AzureOpenAIError": (".llms.azure.common_utils", "AzureOpenAIError"),
                 "agent": (".harness", "agent"),
                 "aagent": (".harness", "aagent"),

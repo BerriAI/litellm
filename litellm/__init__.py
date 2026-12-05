@@ -2558,10 +2558,6 @@ if TYPE_CHECKING:
     module_level_aclient: AsyncHTTPHandler
     module_level_client: HTTPHandler
 
-    from litellm.caching.caching import InMemoryCache
-
-    bedrock_tool_name_mappings: InMemoryCache
-
     from litellm.llms.azure.common_utils import AzureOpenAIError
 
     from litellm.types.secret_managers.main import (

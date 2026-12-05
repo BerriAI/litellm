@@ -1,6 +1,6 @@
 import json
 import types
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, TypeVar
 
@@ -10,7 +10,6 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
-from litellm.caching.caching import InMemoryCache
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.cost.shared.guardrail_cost import object_mapping
 from litellm.litellm_core_utils.aws_event_stream import EventStreamTally
@@ -27,6 +26,7 @@ from litellm.llms.anthropic.chat.handler import (
 from litellm.llms.anthropic.chat.transformation import JsonModeRequest
 from litellm.llms.base_llm import base_model_iterator
 from litellm.llms.base_llm.base_utils import ResponseFormatSchema
+from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig, converse_original_tool_names
 from litellm.llms.bedrock.common_utils import BEDROCK_INVOKE_TRACE_FIELD
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -71,19 +71,16 @@ from ..common_utils import (
     error_response_text,
     get_bedrock_response_stream_shape,
     get_bedrock_stream_event_statuses,
-    get_bedrock_tool_name,
     parse_bedrock_event_stream,
     served_service_tier,
 )
-
-bedrock_tool_name_mappings: Final[InMemoryCache] = InMemoryCache(max_size_in_memory=50, default_ttl=600)
-from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 
 if TYPE_CHECKING:
     from botocore.eventstream import EventStreamMessage
     from botocore.model import Shape
 
 converse_config: Final = AmazonConverseConfig()
+_NO_TOOL_RENAMES: Final[Mapping[str, str]] = types.MappingProxyType({})
 NOVA_INVOKE_STREAM_EVENT_TYPES: Final = (
     "messageStart",
     "contentBlockStart",
@@ -196,6 +193,7 @@ class AmazonCohereChatConfig:
 
 
 _REQUEST_BODY: Final = TypeAdapter(Mapping[str, object])
+_MESSAGES: Final = TypeAdapter(tuple[object, ...])
 
 
 def response_format_schema_from_request(data: str, json_mode: bool | None) -> ResponseFormatSchema | None:
@@ -215,6 +213,8 @@ def _stream_decoder(
     json_mode: bool | None,
     sync_stream: bool,
     response_format_schema: ResponseFormatSchema | None = None,
+    optional_params: Mapping[str, object] | None = None,
+    messages: Iterable[object] = (),
 ) -> "AWSEventStreamDecoder":
     if bedrock_invoke_provider == "anthropic":
         return AmazonAnthropicClaudeStreamDecoder(
@@ -227,7 +227,11 @@ def _stream_decoder(
         return AmazonDeepSeekR1StreamDecoder(model=model, sync_stream=sync_stream)
     if bedrock_invoke_provider in ("moonshot", "openai"):
         return AmazonOpenAICompatibleStreamDecoder(model=model, sync_stream=sync_stream)
-    return AWSEventStreamDecoder(model=model, json_mode=json_mode)
+    return AWSEventStreamDecoder(
+        model=model,
+        json_mode=json_mode,
+        original_tool_names=converse_original_tool_names(optional_params or {}, messages),
+    )
 
 
 _StreamChunk = TypeVar("_StreamChunk")
@@ -313,6 +317,8 @@ async def make_call(
                 json_mode=json_mode,
                 sync_stream=False,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
+                optional_params=optional_params,
+                messages=_MESSAGES.validate_python(messages),
             )
             completion_stream = AsyncStreamThatClosesItsResponse(
                 decoder.aiter_bytes(
@@ -360,6 +366,7 @@ def make_sync_call(
     bedrock_invoke_provider: litellm.BEDROCK_INVOKE_PROVIDERS_LITERAL | None = None,
     stream_chunk_size: int | None = None,
     timeout: float | httpx.Timeout | None = None,
+    optional_params: Mapping[str, object] | None = None,
 ) -> tuple[
     base_model_iterator.MockResponseIterator | Iterator[GChunk | ModelResponseStream | dict[str, object]], httpx.Headers
 ]:
@@ -399,7 +406,7 @@ def make_sync_call(
                 model_response=litellm.ModelResponse(),
                 stream=True,
                 logging_obj=logging_obj,
-                optional_params={},
+                optional_params=dict(optional_params or {}),
                 api_key="",
                 data=data,
                 messages=messages,
@@ -416,6 +423,8 @@ def make_sync_call(
                 json_mode=json_mode,
                 sync_stream=True,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
+                optional_params=optional_params,
+                messages=_MESSAGES.validate_python(messages),
             )
             completion_stream = SyncStreamThatClosesItsResponse(
                 decoder.iter_bytes(
@@ -467,7 +476,13 @@ def _llama_finish_reason(stop_reason: object) -> str:
 
 
 class AWSEventStreamDecoder:
-    def __init__(self, model: str, json_mode: bool | None = False) -> None:
+    def __init__(
+        self,
+        model: str,
+        json_mode: bool | None = False,
+        *,
+        original_tool_names: Mapping[str, str] = _NO_TOOL_RENAMES,
+    ) -> None:
         ensure_optional_import("botocore")
         from botocore.parsers import EventStreamJSONParser
 
@@ -478,6 +493,7 @@ class AWSEventStreamDecoder:
         self.response_id: str | None = None
         self.json_mode = json_mode
         self._current_tool_name: str | None = None
+        self._original_tool_names = original_tool_names
         self._thinking_ran = False
         self._thinking_block_index = -1
         self._thinking_content_block_index: int | None = None
@@ -575,9 +591,8 @@ class AWSEventStreamDecoder:
         self.content_blocks = []  # reset
         if start_obj is not None:
             if "toolUse" in start_obj and start_obj["toolUse"] is not None:
-                ## check tool name was formatted by litellm
                 _response_tool_name: Final = start_obj["toolUse"]["name"]
-                response_tool_name: Final = get_bedrock_tool_name(response_tool_name=_response_tool_name)
+                response_tool_name: Final = self._original_tool_names.get(_response_tool_name, _response_tool_name)
                 self._current_tool_name = response_tool_name
 
                 # When json_mode is True, suppress the internal json_tool_call
