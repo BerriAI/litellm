@@ -311,9 +311,10 @@ class _RetryClientStream(httpx.AsyncByteStream):
             await self.aclose()
 
     async def aclose(self) -> None:
+        started_cleanup: Final = self._cleanup is None
         if self._cleanup is None:
             self._cleanup = _start_retry_client_cleanup(self._client, self._stream)
-        await _wait_for_retry_client_cleanup(self._cleanup)
+        await _wait_for_retry_client_cleanup(self._cleanup, report_error=started_cleanup)
 
 
 def _start_retry_client_cleanup(
@@ -329,18 +330,21 @@ def _start_retry_client_cleanup(
     return asyncio.create_task(close())
 
 
-async def _wait_for_retry_client_cleanup(cleanup: asyncio.Task[None]) -> None:
+async def _wait_for_retry_client_cleanup(cleanup: asyncio.Task[None], *, report_error: bool = True) -> None:
     try:
-        await asyncio.shield(cleanup)
+        await asyncio.wait((cleanup,))
     except asyncio.CancelledError:
         with anyio.CancelScope(shield=True):
             while not cleanup.done():
                 try:
-                    await asyncio.shield(cleanup)
+                    await asyncio.wait((cleanup,))
                 except asyncio.CancelledError:
                     continue
-            cleanup.result()
+        if not cleanup.cancelled():
+            cleanup.exception()
         raise
+    if report_error:
+        cleanup.result()
 
 
 async def _close_retry_client(client: httpx.AsyncClient) -> None:

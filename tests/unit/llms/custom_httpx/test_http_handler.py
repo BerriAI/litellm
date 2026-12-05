@@ -1704,6 +1704,24 @@ async def test_retry_stream_concurrent_close_waits_for_cleanup() -> None:
 
 
 @pytest.mark.asyncio
+async def test_retry_stream_close_does_not_repeat_cleanup_error() -> None:
+    class FailingCloseBody(_RetryBody):
+        async def aclose(self) -> None:
+            await super().aclose()
+            raise RuntimeError("upstream close failed")
+
+    body: Final = FailingCloseBody()
+    async with _retry_handler(body) as (handler, transport):
+        response: Final = await handler.post("https://upstream.test", stream=True)
+        with pytest.raises(RuntimeError, match="upstream close failed"):
+            await response.aread()
+        await response.aclose()
+        assert body.closed.is_set()
+        assert transport.closed.is_set()
+        assert body.close_count == transport.close_count == 1
+
+
+@pytest.mark.asyncio
 async def test_cancelled_retry_closes_transport_before_propagating_cancellation() -> None:
     started: Final = asyncio.Event()
     closed: Final = asyncio.Event()
