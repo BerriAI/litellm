@@ -1321,7 +1321,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | 路线图 P5 入口（凭证与录制、矩阵确认） | 两层退出 | 验收策略、OD-1、45 |
 | 路线图 P5 退出（A.1 全部行已验收或不适用，release 回放通过） | R 类 | 45，核心退出之外不可达（OD-1） |
 | live-acceptance-register G16 | provider 凭证 | 验收策略的分层，44 追加 G22 至 G25 |
-| §7.3.2 原生协议家族 gemini 与云鉴权家族 vertex_ai 的裁定 44 回写（E-P5T22-10 之后） **[用户裁定 2026-12-05：裁定 44]** | int（gemini、vertex Gemini）、model_info（gemini；vertex 不适用，参考未实现）、stt（gemini 经 Interactions）、tts（vertex Gemini TTS 经 Cloud TTS）、imgedit（vertex Imagen）、vs（gemini File Search、vertex RAG Engine 与 Vertex AI Search；RAG 附加文件失败关闭，设计方决定 2026-12-05）；tts 输入按 UTF-8 字节上界、无 usage 的转写与一元交互应答失败关闭；gemini 的 img、imgedit、video 与 vertex 上 Gemini 模型的同三项不适用（已下线） | 22（裁定 44 跟进） |
+| §7.3.2 原生协议家族 gemini 与云鉴权家族 vertex_ai 的裁定 44 回写（E-P5T22-10 之后） **[用户裁定 2026-12-05：裁定 44]** | int（gemini、vertex Gemini）、model_info（gemini；vertex 不适用，参考未实现）、stt（gemini 经 Interactions）、tts（vertex Gemini TTS 经 Cloud TTS）、imgedit（vertex Imagen）、vs（gemini File Search、vertex RAG Engine 与 Vertex AI Search；RAG 附加文件不向租户计费，用户裁定 2026-12-05）；tts 输入按 UTF-8 字节上界、无 usage 的转写与一元交互应答失败关闭；gemini 的 img、imgedit、video 与 vertex 上 Gemini 模型的同三项不适用（已下线） | 22（裁定 44 跟进） |
 
 ### 反向（任务 → 设计条目）
 
