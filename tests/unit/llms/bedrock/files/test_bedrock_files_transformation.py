@@ -11,7 +11,7 @@ from io import BytesIO
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from urllib.parse import unquote, urlparse
 
 import pytest
@@ -38,9 +38,7 @@ class TestBedrockFilesTransformation:
         format to Bedrock's expected batch format with proper recordId and modelInput structure.
         """
         # Load input JSONL file
-        input_file_path = os.path.join(
-            os.path.dirname(__file__), "input_batch_completions.jsonl"
-        )
+        input_file_path = os.path.join(os.path.dirname(__file__), "input_batch_completions.jsonl")
 
         # Read and parse the JSONL content
         openai_jsonl_content = []
@@ -234,6 +232,24 @@ class TestBedrockFilesTransformation:
         assert "service_tier" not in json.dumps(model_input)
         assert "serviceTier" not in model_input
 
+    def test_claude_row_drop_params_decides_whether_a_malformed_thinking_blocks_fails_the_file(self):
+        messages: Final = [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello", "thinking_blocks": "abc"},
+            {"role": "user", "content": "Go on"},
+        ]
+        model: Final = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+
+        with pytest.raises(Exception, match=r"messages\[1\]\.thinking_blocks"):
+            BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(
+                [self._nova_row(model=model, body_params={"messages": messages, "max_tokens": 10})]
+            )
+
+        dropped: Final = BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(
+            [self._nova_row(model=model, body_params={"messages": messages, "max_tokens": 10, "drop_params": True})]
+        )
+        assert dropped[0]["modelInput"]["messages"][1]["content"] == [{"type": "text", "text": "Hello"}]
+
     @pytest.mark.parametrize("tier", [None, "auto", "AUTO"])
     def test_claude_row_with_null_or_auto_service_tier_sends_no_tier(self, tier: str | None):
         result: Final = BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(
@@ -380,28 +396,20 @@ class TestBedrockFilesTransformation:
         model_input = record["modelInput"]
 
         # Must have inferenceConfig with maxTokens, NOT top-level max_tokens
-        assert (
-            "inferenceConfig" in model_input
-        ), "Nova modelInput must contain inferenceConfig"
+        assert "inferenceConfig" in model_input, "Nova modelInput must contain inferenceConfig"
         assert model_input["inferenceConfig"]["maxTokens"] == 50
         assert model_input["inferenceConfig"]["temperature"] == 0.7
-        assert (
-            "max_tokens" not in model_input
-        ), "max_tokens must NOT be at the top level for Nova"
-        assert (
-            "temperature" not in model_input
-        ), "temperature must NOT be at the top level for Nova"
+        assert "max_tokens" not in model_input, "max_tokens must NOT be at the top level for Nova"
+        assert "temperature" not in model_input, "temperature must NOT be at the top level for Nova"
 
         # Must have messages
         assert "messages" in model_input
 
         # Nova Pro rejects empty additionalModelRequestFields / system — they must be absent
-        assert (
-            "additionalModelRequestFields" not in model_input
-        ), "Nova: empty additionalModelRequestFields must be omitted, not serialized as {}"
-        assert (
-            "system" not in model_input
-        ), "Nova: empty system must be omitted, not serialized as []"
+        assert "additionalModelRequestFields" not in model_input, (
+            "Nova: empty additionalModelRequestFields must be omitted, not serialized as {}"
+        )
+        assert "system" not in model_input, "Nova: empty system must be omitted, not serialized as []"
 
     def test_nova_batch_jsonl_omits_empty_converse_fields(self):
         """
@@ -469,10 +477,7 @@ class TestBedrockFilesTransformation:
         config = BedrockFilesConfig()
 
         # 1x1 transparent PNG
-        img_b64 = (
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4"
-            "2mP8z8BQDwADhQGAWjR9awAAAABJRU5ErkJggg=="
-        )
+        img_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwADhQGAWjR9awAAAABJRU5ErkJggg=="
 
         openai_jsonl_content = [
             {
@@ -488,9 +493,7 @@ class TestBedrockFilesTransformation:
                                 {"type": "text", "text": "Describe this image."},
                                 {
                                     "type": "image_url",
-                                    "image_url": {
-                                        "url": "data:image/png;base64," + img_b64
-                                    },
+                                    "image_url": {"url": "data:image/png;base64," + img_b64},
                                 },
                             ],
                         }
@@ -526,16 +529,10 @@ class TestBedrockFilesTransformation:
                 # Verify Converse image format
                 assert "format" in block["image"], "Image block must have format field"
                 assert "source" in block["image"], "Image block must have source field"
-                assert (
-                    "bytes" in block["image"]["source"]
-                ), "Image source must have bytes field"
+                assert "bytes" in block["image"]["source"], "Image source must have bytes field"
             # Must NOT have OpenAI-style image_url
-            assert (
-                "image_url" not in block
-            ), "image_url must not appear in Converse format"
-            assert (
-                block.get("type") != "image_url"
-            ), "type=image_url must not appear in Converse format"
+            assert "image_url" not in block, "image_url must not appear in Converse format"
+            assert block.get("type") != "image_url", "type=image_url must not appear in Converse format"
 
         assert has_text, "Should have a text content block"
         assert has_image, "Should have an image content block"
@@ -618,9 +615,7 @@ class TestBedrockFilesTransformation:
         )
 
         assert "us-gov-west-1" in url, f"Expected us-gov-west-1 in URL but got: {url}"
-        assert (
-            "us-west-2" not in url
-        ), f"us-west-2 must not appear when s3_region_name is set, got: {url}"
+        assert "us-west-2" not in url, f"us-west-2 must not appear when s3_region_name is set, got: {url}"
         assert "litellm-batch-352026" in url
 
     def test_get_complete_file_url_sanitizes_untrusted_filename(self):
@@ -709,9 +704,9 @@ class TestBedrockFilesTransformation:
                 litellm_params=litellm_params,
             )
 
-        assert (
-            captured_optional_params.get("aws_region_name") == "us-gov-west-1"
-        ), "s3_region_name must be forwarded as aws_region_name for SigV4 signing"
+        assert captured_optional_params.get("aws_region_name") == "us-gov-west-1", (
+            "s3_region_name must be forwarded as aws_region_name for SigV4 signing"
+        )
 
     def test_s3_region_name_wins_over_aws_region_name_for_signing(self):
         """
@@ -765,9 +760,9 @@ class TestBedrockFilesTransformation:
                 litellm_params=litellm_params,
             )
 
-        assert (
-            captured_optional_params.get("aws_region_name") == "us-gov-west-1"
-        ), "s3_region_name must override aws_region_name for SigV4 signing"
+        assert captured_optional_params.get("aws_region_name") == "us-gov-west-1", (
+            "s3_region_name must override aws_region_name for SigV4 signing"
+        )
 
     def _signed_upload_request(self, litellm_params: dict) -> dict:
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
@@ -1358,9 +1353,9 @@ class TestBedrockFilesEmbeddingTransformation:
                     }
                 ]
             )
-            assert result[0]["modelInput"] == {
-                "inputText": "Hi"
-            }, f"model id {model_id} did not route to Titan v2 embedding path"
+            assert result[0]["modelInput"] == {"inputText": "Hi"}, (
+                f"model id {model_id} did not route to Titan v2 embedding path"
+            )
 
     def test_pretokenized_input_list_of_ints_raises(self):
         """`input: List[int]` (pre-tokenized) is rejected, not silently mis-shaped."""
@@ -1428,7 +1423,6 @@ class TestBedrockFilesEmbeddingTransformation:
         assert "messages" in result[0]["modelInput"]
         assert "inputText" not in result[0]["modelInput"]
 
-
     def test_titan_v2_marker_boundary_rejects_lookalikes(self):
         """The marker must end at `:`, `/`, or end-of-string to avoid false positives."""
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
@@ -1439,9 +1433,9 @@ class TestBedrockFilesEmbeddingTransformation:
             "bedrock/amazon.titan-embed-text-v2-experimental:0",
             "bedrock/amazon.titan-embed-text-v2foo",
         ):
-            assert not BedrockFilesConfig._is_titan_v2_embed_model(
-                model
-            ), f"{model} unexpectedly matched the Titan v2 marker"
+            assert not BedrockFilesConfig._is_titan_v2_embed_model(model), (
+                f"{model} unexpectedly matched the Titan v2 marker"
+            )
 
         # Real Titan v2 ids that MUST match
         for model in (
@@ -1450,9 +1444,9 @@ class TestBedrockFilesEmbeddingTransformation:
             "us.amazon.titan-embed-text-v2:0",
             "arn:aws:bedrock:us-east-1:123:foundation-model/amazon.titan-embed-text-v2:0",
         ):
-            assert BedrockFilesConfig._is_titan_v2_embed_model(
-                model
-            ), f"{model} unexpectedly missed the Titan v2 marker"
+            assert BedrockFilesConfig._is_titan_v2_embed_model(model), (
+                f"{model} unexpectedly missed the Titan v2 marker"
+            )
 
     def test_titan_v2_accepted_when_registry_schema_field_matches(self, mocker):
         """Registry-driven happy path: nested
@@ -1462,13 +1456,9 @@ class TestBedrockFilesEmbeddingTransformation:
 
         mocker.patch(
             "litellm.get_model_info",
-            return_value={
-                "provider_specific_entry": {"bedrock_invocation_schema": "titan_v2"}
-            },
+            return_value={"provider_specific_entry": {"bedrock_invocation_schema": "titan_v2"}},
         )
-        assert BedrockFilesConfig._is_titan_v2_embed_model(
-            "amazon.titan-embed-text-v2:0"
-        )
+        assert BedrockFilesConfig._is_titan_v2_embed_model("amazon.titan-embed-text-v2:0")
 
     def test_titan_v2_rejected_when_registry_schema_field_differs(self, mocker):
         """Registry resolves with a different schema value (e.g. a hypothetical
@@ -1478,19 +1468,13 @@ class TestBedrockFilesEmbeddingTransformation:
 
         mocker.patch(
             "litellm.get_model_info",
-            return_value={
-                "provider_specific_entry": {"bedrock_invocation_schema": "cohere_v3"}
-            },
+            return_value={"provider_specific_entry": {"bedrock_invocation_schema": "cohere_v3"}},
         )
         # Even though the model id looks like Titan v2, the registry says
         # otherwise and we trust it.
-        assert not BedrockFilesConfig._is_titan_v2_embed_model(
-            "amazon.titan-embed-text-v2:0"
-        )
+        assert not BedrockFilesConfig._is_titan_v2_embed_model("amazon.titan-embed-text-v2:0")
 
-    def test_titan_v2_falls_back_to_marker_when_registry_lacks_schema_field(
-        self, mocker
-    ):
+    def test_titan_v2_falls_back_to_marker_when_registry_lacks_schema_field(self, mocker):
         """Registry resolves but the entry has no
         `provider_specific_entry.bedrock_invocation_schema` field yet (e.g.
         a stale local registry) -> fall through to substring."""
@@ -1501,9 +1485,7 @@ class TestBedrockFilesEmbeddingTransformation:
             "litellm.get_model_info",
             return_value={"mode": "embedding"},
         )
-        assert BedrockFilesConfig._is_titan_v2_embed_model(
-            "amazon.titan-embed-text-v2:0"
-        )
+        assert BedrockFilesConfig._is_titan_v2_embed_model("amazon.titan-embed-text-v2:0")
 
         # provider_specific_entry present but missing the schema key
         mocker.patch(
@@ -1513,9 +1495,7 @@ class TestBedrockFilesEmbeddingTransformation:
                 "provider_specific_entry": {"unrelated": "value"},
             },
         )
-        assert BedrockFilesConfig._is_titan_v2_embed_model(
-            "amazon.titan-embed-text-v2:0"
-        )
+        assert BedrockFilesConfig._is_titan_v2_embed_model("amazon.titan-embed-text-v2:0")
 
     def test_titan_v2_accepted_when_registry_silent(self, mocker):
         """Marker-only match is fine for ids the registry can't resolve
@@ -1523,9 +1503,7 @@ class TestBedrockFilesEmbeddingTransformation:
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
 
         mocker.patch("litellm.get_model_info", side_effect=Exception("not mapped"))
-        assert BedrockFilesConfig._is_titan_v2_embed_model(
-            "us.amazon.titan-embed-text-v2:0"
-        )
+        assert BedrockFilesConfig._is_titan_v2_embed_model("us.amazon.titan-embed-text-v2:0")
         assert BedrockFilesConfig._is_titan_v2_embed_model(
             "arn:aws:bedrock:us-east-1:123:foundation-model/amazon.titan-embed-text-v2:0"
         )
@@ -1537,87 +1515,49 @@ class TestBedrockFilesEmbeddingTransformation:
         # Happy path: returns the nested field's string value
         mocker.patch(
             "litellm.get_model_info",
-            return_value={
-                "provider_specific_entry": {"bedrock_invocation_schema": "titan_v2"}
-            },
+            return_value={"provider_specific_entry": {"bedrock_invocation_schema": "titan_v2"}},
         )
-        assert (
-            BedrockFilesConfig._lookup_provider_specific_field(
-                "anything", "bedrock_invocation_schema"
-            )
-            == "titan_v2"
-        )
+        assert BedrockFilesConfig._lookup_provider_specific_field("anything", "bedrock_invocation_schema") == "titan_v2"
 
         # Registry raises -> None
         mocker.patch("litellm.get_model_info", side_effect=Exception("not mapped"))
-        assert (
-            BedrockFilesConfig._lookup_provider_specific_field("anything", "any")
-            is None
-        )
+        assert BedrockFilesConfig._lookup_provider_specific_field("anything", "any") is None
 
         # Registry returns non-dict -> None
         mocker.patch("litellm.get_model_info", return_value="not a dict")
-        assert (
-            BedrockFilesConfig._lookup_provider_specific_field("anything", "any")
-            is None
-        )
+        assert BedrockFilesConfig._lookup_provider_specific_field("anything", "any") is None
 
         # Registry returns dict without provider_specific_entry -> None
         mocker.patch("litellm.get_model_info", return_value={"mode": "embedding"})
-        assert (
-            BedrockFilesConfig._lookup_provider_specific_field(
-                "anything", "bedrock_invocation_schema"
-            )
-            is None
-        )
+        assert BedrockFilesConfig._lookup_provider_specific_field("anything", "bedrock_invocation_schema") is None
 
         # provider_specific_entry exists but isn't a dict -> None
         mocker.patch(
             "litellm.get_model_info",
             return_value={"provider_specific_entry": "not a dict"},
         )
-        assert (
-            BedrockFilesConfig._lookup_provider_specific_field(
-                "anything", "bedrock_invocation_schema"
-            )
-            is None
-        )
+        assert BedrockFilesConfig._lookup_provider_specific_field("anything", "bedrock_invocation_schema") is None
 
         # provider_specific_entry dict missing the requested field -> None
         mocker.patch(
             "litellm.get_model_info",
             return_value={"provider_specific_entry": {"unrelated": "x"}},
         )
-        assert (
-            BedrockFilesConfig._lookup_provider_specific_field(
-                "anything", "bedrock_invocation_schema"
-            )
-            is None
-        )
+        assert BedrockFilesConfig._lookup_provider_specific_field("anything", "bedrock_invocation_schema") is None
 
         # Non-string nested value -> None
         mocker.patch(
             "litellm.get_model_info",
             return_value={"provider_specific_entry": {"bedrock_invocation_schema": 42}},
         )
-        assert (
-            BedrockFilesConfig._lookup_provider_specific_field(
-                "anything", "bedrock_invocation_schema"
-            )
-            is None
-        )
+        assert BedrockFilesConfig._lookup_provider_specific_field("anything", "bedrock_invocation_schema") is None
 
         # Empty-string nested value -> None
         mocker.patch(
             "litellm.get_model_info",
             return_value={"provider_specific_entry": {"bedrock_invocation_schema": ""}},
         )
-        assert (
-            BedrockFilesConfig._lookup_provider_specific_field(
-                "anything", "bedrock_invocation_schema"
-            )
-            is None
-        )
+        assert BedrockFilesConfig._lookup_provider_specific_field("anything", "bedrock_invocation_schema") is None
 
     def test_classify_batch_record_helper(self):
         """Helper classifies by `url` first, then by body shape."""
@@ -1625,28 +1565,18 @@ class TestBedrockFilesEmbeddingTransformation:
         from litellm.types.llms.bedrock import BedrockBatchRecordKind
 
         assert (
-            BedrockFilesConfig._classify_batch_record(
-                {"url": "/v1/embeddings", "body": {"input": "x"}}
-            )
+            BedrockFilesConfig._classify_batch_record({"url": "/v1/embeddings", "body": {"input": "x"}})
             is BedrockBatchRecordKind.EMBEDDING
         )
         # body-only fallback
-        assert (
-            BedrockFilesConfig._classify_batch_record({"body": {"input": "x"}})
-            is BedrockBatchRecordKind.EMBEDDING
-        )
+        assert BedrockFilesConfig._classify_batch_record({"body": {"input": "x"}}) is BedrockBatchRecordKind.EMBEDDING
         # chat shape
         assert (
-            BedrockFilesConfig._classify_batch_record(
-                {"url": "/v1/chat/completions", "body": {"messages": []}}
-            )
+            BedrockFilesConfig._classify_batch_record({"url": "/v1/chat/completions", "body": {"messages": []}})
             is BedrockBatchRecordKind.CHAT
         )
         # ambiguous body without any recognized key is treated as chat
-        assert (
-            BedrockFilesConfig._classify_batch_record({"body": {}})
-            is BedrockBatchRecordKind.CHAT
-        )
+        assert BedrockFilesConfig._classify_batch_record({"body": {}}) is BedrockBatchRecordKind.CHAT
 
     @pytest.mark.parametrize("body", ["not a mapping", ["messages"], 7, None], ids=["str", "list", "int", "missing"])
     def test_classify_batch_record_falls_back_to_chat_for_non_mapping_body(self, body):
@@ -1676,6 +1606,7 @@ class TestBedrockFilesEmbeddingTransformation:
             BedrockFilesConfig._transform_batch_body_to_chat_body(
                 {"model": "bedrock/amazon.titan-embed-text-v2:0", "input": "hi"},
                 BedrockBatchRecordKind.EMBEDDING,
+                drop_params=False,
             )
 
     def test_explicit_chat_url_with_input_body_short_circuits_to_chat(self):
@@ -1724,9 +1655,7 @@ class TestBedrockFilesEmbeddingTransformation:
         )
 
         model_input = result[0]["modelInput"]
-        assert (
-            "inputText" not in model_input
-        ), "explicit chat URL must not produce an embedding-shaped modelInput"
+        assert "inputText" not in model_input, "explicit chat URL must not produce an embedding-shaped modelInput"
 
     def test_coerce_embedding_input_helper_isolated(self):
         """Direct coverage of the extracted input-normalization helper."""
@@ -1736,9 +1665,7 @@ class TestBedrockFilesEmbeddingTransformation:
 
         # Happy paths
         assert BedrockFilesConfig._coerce_embedding_input_to_string("hello") == "hello"
-        assert (
-            BedrockFilesConfig._coerce_embedding_input_to_string(["hello"]) == "hello"
-        )
+        assert BedrockFilesConfig._coerce_embedding_input_to_string(["hello"]) == "hello"
 
         # Error paths
         with pytest.raises(ValueError, match="missing required `input`"):
@@ -1766,22 +1693,16 @@ class TestBedrockFilesEmbeddingTransformation:
 
         # /v1/completions (legacy completions endpoint)
         assert (
-            BedrockFilesConfig._classify_batch_record(
-                {"url": "/v1/completions", "body": {"input": "x"}}
-            )
+            BedrockFilesConfig._classify_batch_record({"url": "/v1/completions", "body": {"input": "x"}})
             is BedrockBatchRecordKind.TEXT_COMPLETION
         )
         assert (
-            BedrockFilesConfig._classify_batch_record(
-                {"url": "/v1/responses", "body": {"input": "x"}}
-            )
+            BedrockFilesConfig._classify_batch_record({"url": "/v1/responses", "body": {"input": "x"}})
             is BedrockBatchRecordKind.RESPONSES
         )
         # Arbitrary unknown url - caller's explicit signal still wins
         assert (
-            BedrockFilesConfig._classify_batch_record(
-                {"url": "/v1/moderations", "body": {"input": "x"}}
-            )
+            BedrockFilesConfig._classify_batch_record({"url": "/v1/moderations", "body": {"input": "x"}})
             is BedrockBatchRecordKind.CHAT
         )
 
@@ -1933,7 +1854,10 @@ class TestBedrockBatchNonChatEndpointRecords:
         assert model_input["messages"][0]["content"] == [{"type": "text", "text": "Weather in Paris?"}]
         tool = model_input["tools"][0]
         function = tool.get("function", tool)
-        assert (function["name"], function.get("parameters", function.get("input_schema"))) == ("get_weather", parameters)
+        assert (function["name"], function.get("parameters", function.get("input_schema"))) == (
+            "get_weather",
+            parameters,
+        )
 
     @pytest.mark.parametrize(
         ("url", "body"),
@@ -2108,9 +2032,7 @@ class TestBedrockBatchNonChatEndpointRecords:
             "embedding",
         ]
         for record in result[:3]:
-            assert record["modelInput"]["messages"] == [
-                {"role": "user", "content": [{"type": "text", "text": "hi"}]}
-            ]
+            assert record["modelInput"]["messages"] == [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
         assert result[3]["modelInput"] == {"inputText": "hi"}
 
     @pytest.mark.parametrize(
@@ -2155,9 +2077,7 @@ class TestBedrockBatchNonChatEndpointRecords:
             }
         )
 
-        assert model_input["messages"] == [
-            {"role": "user", "content": [{"type": "text", "text": "from messages"}]}
-        ]
+        assert model_input["messages"] == [{"role": "user", "content": [{"type": "text", "text": "from messages"}]}]
 
 
 class TestBedrockBatchAnthropicRowParams:
@@ -2238,7 +2158,10 @@ class TestBedrockBatchAnthropicRowParams:
     @pytest.mark.parametrize(
         ("url", "body"),
         [
-            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "17 * 23?"}], "reasoning_effort": "low"}),
+            (
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "17 * 23?"}], "reasoning_effort": "low"},
+            ),
             ("/v1/responses", {"input": "17 * 23?", "reasoning": {"effort": "low"}}),
         ],
         ids=["chat", "responses"],
@@ -2468,16 +2391,24 @@ class TestBedrockFileDeletion:
         with respx.mock, closing(HTTPHandler()) as client:
             route: Final = respx.delete(self.URL).mock(return_value=httpx.Response(204))
             deleted: Final = litellm.file_delete(
-                file_id=self.S3_URI, custom_llm_provider="bedrock", client=client,
-                aws_access_key_id="AKIAEXAMPLE", aws_secret_access_key="test-secret", aws_region_name="us-west-2",
+                file_id=self.S3_URI,
+                custom_llm_provider="bedrock",
+                client=client,
+                aws_access_key_id="AKIAEXAMPLE",
+                aws_secret_access_key="test-secret",
+                aws_region_name="us-west-2",
             )
         assert route.call_count == 1
         request: Final = route.calls[0].request
         assert request.content == b""
-        signed: Final = AWSRequest(method="DELETE", url=self.URL, headers={
-            "X-Amz-Date": request.headers["X-Amz-Date"],
-            "X-Amz-Content-SHA256": request.headers["X-Amz-Content-SHA256"],
-        })
+        signed: Final = AWSRequest(
+            method="DELETE",
+            url=self.URL,
+            headers={
+                "X-Amz-Date": request.headers["X-Amz-Date"],
+                "X-Amz-Content-SHA256": request.headers["X-Amz-Content-SHA256"],
+            },
+        )
         signed.context["timestamp"] = request.headers["X-Amz-Date"]
         auth: Final = S3SigV4Auth(Credentials("AKIAEXAMPLE", "test-secret"), "s3", "us-west-2")
         signature: Final = auth.signature(auth.string_to_sign(signed, auth.canonical_request(signed)), signed)
@@ -2505,15 +2436,22 @@ class TestBedrockFileDeletion:
 
                 with pytest.raises(BedrockError, match="AccessDenied"):
                     await litellm.afile_delete(
-                        file_id=self.S3_URI, custom_llm_provider="bedrock", client=client,
-                        aws_access_key_id="AKIAEXAMPLE", aws_secret_access_key="test-secret", aws_region_name="us-west-2",
+                        file_id=self.S3_URI,
+                        custom_llm_provider="bedrock",
+                        client=client,
+                        aws_access_key_id="AKIAEXAMPLE",
+                        aws_secret_access_key="test-secret",
+                        aws_region_name="us-west-2",
                     )
         assert route.call_count == 1
 
-    @pytest.mark.parametrize("file_id, message", [
-        ("s3://other-bucket/litellm-bedrock-files-model-abc.jsonl", "configured storage bucket"),
-        ("s3://my-bucket/private/data.jsonl", "LiteLLM-managed"),
-    ])
+    @pytest.mark.parametrize(
+        "file_id, message",
+        [
+            ("s3://other-bucket/litellm-bedrock-files-model-abc.jsonl", "configured storage bucket"),
+            ("s3://my-bucket/private/data.jsonl", "LiteLLM-managed"),
+        ],
+    )
     def test_delete_rejects_untrusted_objects_before_signing(
         self, file_id: str, message: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2561,11 +2499,7 @@ class TestBedrockFileContentTransformation:
         assert params == {}
 
         signed_headers = litellm_params[S3_SIGNED_REQUEST_HEADERS_PARAM]
-        content_hashes = {
-            value
-            for name, value in signed_headers.items()
-            if name.lower() == "x-amz-content-sha256"
-        }
+        content_hashes = {value for name, value in signed_headers.items() if name.lower() == "x-amz-content-sha256"}
         assert content_hashes == {hashlib.sha256(b"").hexdigest()}, (
             "GET has no payload, so the content hash must be the empty-body hash."
             " The header name is matched case-insensitively because botocore picks"
@@ -2798,9 +2732,7 @@ class TestBedrockFileContentTransformation:
         unified_file_id = SpecialEnums.LITELLM_MANAGED_FILE_COMPLETE_STR.value.format(
             "application/json", "unified-id", "", self.S3_URI, "model-id"
         )
-        encoded_file_id = (
-            base64.urlsafe_b64encode(unified_file_id.encode()).decode().rstrip("=")
-        )
+        encoded_file_id = base64.urlsafe_b64encode(unified_file_id.encode()).decode().rstrip("=")
 
         url, _ = BedrockFilesConfig().transform_file_content_request(
             file_content_request={"file_id": encoded_file_id},
@@ -2818,15 +2750,12 @@ class TestBedrockFileContentTransformation:
 
         with pytest.raises(BedrockError, match="configured storage bucket") as rejection:
             BedrockFilesConfig().transform_file_content_request(
-                file_content_request={
-                    "file_id": "s3://other-bucket/litellm-batch-outputs/job/x.jsonl.out"
-                },
+                file_content_request={"file_id": "s3://other-bucket/litellm-batch-outputs/job/x.jsonl.out"},
                 optional_params={},
                 litellm_params=self._litellm_params(),
             )
 
         assert rejection.value.status_code == 400
-
 
     def test_transform_file_content_request_rejects_unmanaged_key(self, monkeypatch):
         from litellm.llms.bedrock.common_utils import BedrockError
@@ -2843,7 +2772,6 @@ class TestBedrockFileContentTransformation:
 
         assert rejection.value.status_code == 400
 
-
     def test_extract_s3_uri_rejects_non_managed_file_id(self):
         """A file id that is neither an s3:// URI nor a unified id must be rejected."""
         from litellm.llms.bedrock.files.transformation import (
@@ -2853,9 +2781,7 @@ class TestBedrockFileContentTransformation:
         with pytest.raises(ValueError, match="managed LiteLLM S3 file id"):
             extract_s3_uri_from_file_id("file-1234567890")
 
-    def test_transform_file_content_request_requires_configured_bucket(
-        self, monkeypatch
-    ):
+    def test_transform_file_content_request_requires_configured_bucket(self, monkeypatch):
         """Without a bucket (on the call or in env), the request must fail
         before any S3 call rather than guessing a bucket from the file id."""
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
@@ -2888,9 +2814,7 @@ class TestBedrockFileContentTransformation:
         that allowlist fails these tests."""
         from litellm.types.router import CredentialLiteLLMParams
 
-        credentials = CredentialLiteLLMParams(**deployment_litellm_params).model_dump(
-            exclude_none=True
-        )
+        credentials = CredentialLiteLLMParams(**deployment_litellm_params).model_dump(exclude_none=True)
         return {**self._litellm_params(), **credentials}
 
     def test_retrieves_from_distinct_output_bucket(self, monkeypatch):
@@ -2905,19 +2829,12 @@ class TestBedrockFileContentTransformation:
         monkeypatch.delenv("AWS_S3_OUTPUT_BUCKET_NAME", raising=False)
 
         url, _ = BedrockFilesConfig().transform_file_content_request(
-            file_content_request={
-                "file_id": "s3://out-bucket/litellm-batch-outputs/job/in.jsonl.out"
-            },
+            file_content_request={"file_id": "s3://out-bucket/litellm-batch-outputs/job/in.jsonl.out"},
             optional_params={},
-            litellm_params=self._deployment_params(
-                s3_bucket_name="in-bucket", s3_output_bucket_name="out-bucket"
-            ),
+            litellm_params=self._deployment_params(s3_bucket_name="in-bucket", s3_output_bucket_name="out-bucket"),
         )
 
-        assert (
-            url
-            == "https://s3.us-west-2.amazonaws.com/out-bucket/litellm-batch-outputs/job/in.jsonl.out"
-        )
+        assert url == "https://s3.us-west-2.amazonaws.com/out-bucket/litellm-batch-outputs/job/in.jsonl.out"
 
     def test_output_bucket_falls_back_to_env(self, monkeypatch):
         """The output bucket resolves from AWS_S3_OUTPUT_BUCKET_NAME when the
@@ -2928,17 +2845,12 @@ class TestBedrockFileContentTransformation:
         monkeypatch.setenv("AWS_S3_OUTPUT_BUCKET_NAME", "env-out-bucket")
 
         url, _ = BedrockFilesConfig().transform_file_content_request(
-            file_content_request={
-                "file_id": "s3://env-out-bucket/litellm-batch-outputs/job/in.jsonl.out"
-            },
+            file_content_request={"file_id": "s3://env-out-bucket/litellm-batch-outputs/job/in.jsonl.out"},
             optional_params={},
             litellm_params=self._litellm_params(),
         )
 
-        assert (
-            url
-            == "https://s3.us-west-2.amazonaws.com/env-out-bucket/litellm-batch-outputs/job/in.jsonl.out"
-        )
+        assert url == "https://s3.us-west-2.amazonaws.com/env-out-bucket/litellm-batch-outputs/job/in.jsonl.out"
 
     def test_input_bucket_still_validates_when_output_bucket_set(self, monkeypatch):
         """Adding output-bucket support must not break retrieval of input-bucket
@@ -2949,19 +2861,12 @@ class TestBedrockFileContentTransformation:
         monkeypatch.delenv("AWS_S3_OUTPUT_BUCKET_NAME", raising=False)
 
         url, _ = BedrockFilesConfig().transform_file_content_request(
-            file_content_request={
-                "file_id": "s3://in-bucket/litellm-batch-outputs/job/in.jsonl.out"
-            },
+            file_content_request={"file_id": "s3://in-bucket/litellm-batch-outputs/job/in.jsonl.out"},
             optional_params={},
-            litellm_params=self._deployment_params(
-                s3_bucket_name="in-bucket", s3_output_bucket_name="out-bucket"
-            ),
+            litellm_params=self._deployment_params(s3_bucket_name="in-bucket", s3_output_bucket_name="out-bucket"),
         )
 
-        assert (
-            url
-            == "https://s3.us-west-2.amazonaws.com/in-bucket/litellm-batch-outputs/job/in.jsonl.out"
-        )
+        assert url == "https://s3.us-west-2.amazonaws.com/in-bucket/litellm-batch-outputs/job/in.jsonl.out"
 
     def test_rejects_bucket_outside_input_and_output(self, monkeypatch):
         """A file id whose bucket is neither the input nor the output bucket is
@@ -2974,17 +2879,12 @@ class TestBedrockFileContentTransformation:
 
         with pytest.raises(BedrockError, match="configured storage bucket") as rejection:
             BedrockFilesConfig().transform_file_content_request(
-                file_content_request={
-                    "file_id": "s3://other-bucket/litellm-batch-outputs/job/x.jsonl.out"
-                },
+                file_content_request={"file_id": "s3://other-bucket/litellm-batch-outputs/job/x.jsonl.out"},
                 optional_params={},
-                litellm_params=self._deployment_params(
-                    s3_bucket_name="in-bucket", s3_output_bucket_name="out-bucket"
-                ),
+                litellm_params=self._deployment_params(s3_bucket_name="in-bucket", s3_output_bucket_name="out-bucket"),
             )
 
         assert rejection.value.status_code == 400
-
 
     def test_sign_request_without_botocore_raises_helpful_error(self, monkeypatch):
         """A missing botocore must surface an actionable 'install boto3' error
@@ -3047,9 +2947,10 @@ class TestBedrockFileContentTransformation:
             s3_endpoint_url="https://bucket.vpce-abc.s3.us-east-1.vpce.amazonaws.com",
         )
 
-        assert BedrockFilesConfig()._s3_request_target(
-            optional_params={}, litellm_params=lp
-        ).endpoint_url == "https://bucket.vpce-abc.s3.us-east-1.vpce.amazonaws.com"
+        assert (
+            BedrockFilesConfig()._s3_request_target(optional_params={}, litellm_params=lp).endpoint_url
+            == "https://bucket.vpce-abc.s3.us-east-1.vpce.amazonaws.com"
+        )
 
     def test_validate_environment_merges_and_pops_signed_get_headers(self):
         from litellm.llms.bedrock.files.transformation import (
@@ -3057,9 +2958,7 @@ class TestBedrockFileContentTransformation:
             BedrockFilesConfig,
         )
 
-        litellm_params = {
-            S3_SIGNED_REQUEST_HEADERS_PARAM: {"Authorization": "AWS4-HMAC-SHA256 test"}
-        }
+        litellm_params = {S3_SIGNED_REQUEST_HEADERS_PARAM: {"Authorization": "AWS4-HMAC-SHA256 test"}}
 
         headers = BedrockFilesConfig().validate_environment(
             headers={"x-custom": "kept"},
@@ -3125,9 +3024,7 @@ class TestBedrockFileContentTransformation:
         monkeypatch.setenv("AWS_S3_BUCKET_NAME", "my-bucket")
 
         with respx.mock:
-            route = respx.get(self.EXPECTED_URL).mock(
-                return_value=httpx.Response(200, content=b'{"recordId": "x"}')
-            )
+            route = respx.get(self.EXPECTED_URL).mock(return_value=httpx.Response(200, content=b'{"recordId": "x"}'))
 
             response = litellm.file_content(
                 file_id=self.S3_URI,
@@ -3155,9 +3052,7 @@ class TestBedrockFileContentTransformation:
         litellm.in_memory_llm_clients_cache.flush_cache()
 
         with respx.mock:
-            route = respx.get(self.EXPECTED_URL).mock(
-                return_value=httpx.Response(200, content=b'{"recordId": "x"}')
-            )
+            route = respx.get(self.EXPECTED_URL).mock(return_value=httpx.Response(200, content=b'{"recordId": "x"}'))
 
             response = await litellm.afile_content(
                 file_id=self.S3_URI,
@@ -3166,17 +3061,15 @@ class TestBedrockFileContentTransformation:
             )
 
         assert route.called
-        assert (
-            route.calls[0]
-            .request.headers["Authorization"]
-            .startswith("AWS4-HMAC-SHA256")
-        )
+        assert route.calls[0].request.headers["Authorization"].startswith("AWS4-HMAC-SHA256")
         assert response.content == b'{"recordId": "x"}'
 
 
 class TestBedrockFileContentFromTheStoredBucket:
     TEAM_OUTPUT_URI: Final = "s3://team-a-bucket/litellm-batch-outputs/job-1/input.jsonl.out"
-    TEAM_OUTPUT_URL: Final = "https://s3.us-west-2.amazonaws.com/team-a-bucket/litellm-batch-outputs/job-1/input.jsonl.out"
+    TEAM_OUTPUT_URL: Final = (
+        "https://s3.us-west-2.amazonaws.com/team-a-bucket/litellm-batch-outputs/job-1/input.jsonl.out"
+    )
     CREDENTIALS: Final = {
         "aws_access_key_id": "AKIAEXAMPLE",
         "aws_secret_access_key": "secret",
@@ -3286,9 +3179,7 @@ class TestBedrockFilesS3SignatureEncoding:
         headers: Mapping[str, str],
     ) -> str:
         sent = {name.lower(): value for name, value in headers.items()}
-        signed_names = (
-            sent["authorization"].split("SignedHeaders=")[1].split(",")[0].split(";")
-        )
+        signed_names = sent["authorization"].split("SignedHeaders=")[1].split(",")[0].split(";")
         request = AWSRequest(
             method=method,
             url=url,
@@ -3296,12 +3187,8 @@ class TestBedrockFilesS3SignatureEncoding:
             headers={name: sent[name] for name in signed_names if name in sent},
         )
         request.context["timestamp"] = sent["x-amz-date"]
-        signer = signer_cls(
-            Credentials(self.ACCESS_KEY, self.SECRET_KEY), "s3", self.REGION
-        )
-        return signer.signature(
-            signer.string_to_sign(request, signer.canonical_request(request)), request
-        )
+        signer = signer_cls(Credentials(self.ACCESS_KEY, self.SECRET_KEY), "s3", self.REGION)
+        return signer.signature(signer.string_to_sign(request, signer.canonical_request(request)), request)
 
     def _assert_signed_the_way_s3_reads_it(
         self,
@@ -3312,12 +3199,8 @@ class TestBedrockFilesS3SignatureEncoding:
     ) -> None:
         assert "%20" in url, "the object key must reach the wire percent-encoded"
         sent_signature = headers["Authorization"].split("Signature=")[1].strip()
-        assert sent_signature == self._signature_under(
-            S3SigV4Auth, method, url, body, headers
-        )
-        assert sent_signature != self._signature_under(
-            SigV4Auth, method, url, body, headers
-        )
+        assert sent_signature == self._signature_under(S3SigV4Auth, method, url, body, headers)
+        assert sent_signature != self._signature_under(SigV4Auth, method, url, body, headers)
 
     def test_create_file_signs_spaced_object_key_the_way_s3_does(self) -> None:
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
@@ -3351,9 +3234,7 @@ class TestBedrockFilesS3SignatureEncoding:
             headers=signed["headers"],
         )
 
-    def test_file_content_signs_spaced_object_key_the_way_s3_does(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_file_content_signs_spaced_object_key_the_way_s3_does(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from litellm.llms.bedrock.files.transformation import (
             S3_SIGNED_REQUEST_HEADERS_PARAM,
             BedrockFilesConfig,
@@ -3367,9 +3248,7 @@ class TestBedrockFilesS3SignatureEncoding:
         }
 
         url, _ = BedrockFilesConfig().transform_file_content_request(
-            file_content_request={
-                "file_id": "s3://my-bucket/LLM AI Projects/litellm-bedrock-files-model-abc.jsonl"
-            },
+            file_content_request={"file_id": "s3://my-bucket/LLM AI Projects/litellm-bedrock-files-model-abc.jsonl"},
             optional_params={},
             litellm_params=litellm_params,
         )
@@ -3614,9 +3493,7 @@ def _bedrock_s3_params() -> dict:
 def _deployment_bucket_params(**deployment_litellm_params: object) -> dict[str, object]:
     from litellm.types.router import CredentialLiteLLMParams
 
-    credentials: Final = CredentialLiteLLMParams.model_validate(deployment_litellm_params).model_dump(
-        exclude_none=True
-    )
+    credentials: Final = CredentialLiteLLMParams.model_validate(deployment_litellm_params).model_dump(exclude_none=True)
     return {**_bedrock_s3_params(), **credentials}
 
 
@@ -3700,7 +3577,6 @@ class TestBedrockFileDeletionTransformation:
 
         assert rejection.value.status_code == 400
 
-
     def test_transform_delete_file_request_rejects_unmanaged_key(self, monkeypatch):
         from litellm.llms.bedrock.common_utils import BedrockError
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
@@ -3715,7 +3591,6 @@ class TestBedrockFileDeletionTransformation:
             )
 
         assert rejection.value.status_code == 400
-
 
     def test_transform_delete_file_response_echoes_the_deleted_id(self):
         import httpx
@@ -4701,6 +4576,41 @@ def test_sign_s3_request_without_body_uses_the_s3_pair_when_it_differs_from_the_
     )
 
 
+def test_file_download_identity_survives_the_typed_s3_params(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.llms.bedrock.files.transformation import S3_SIGNED_REQUEST_HEADERS_PARAM
+
+    monkeypatch.setattr(litellm, "bedrock_session_tag_fields", ["user_api_key_alias"])
+    monkeypatch.setattr(litellm, "bedrock_session_name_fields", ["user_api_key_alias"])
+    sts: Final = MagicMock()
+    sts.assume_role.return_value = {
+        "Credentials": {
+            "AccessKeyId": "ASIAFILEIDENTITY",
+            "SecretAccessKey": "secret",
+            "SessionToken": "token",
+            "Expiration": datetime(2099, 1, 1, tzinfo=timezone.utc),
+        }
+    }
+    params: Final[dict[str, object]] = {
+        "aws_access_key_id": "AKIACALLER",
+        "aws_secret_access_key": "caller-secret",
+        "aws_region_name": "us-east-1",
+        "aws_role_name": "arn:aws:iam::123456789012:role/file-identity",
+        "s3_bucket_name": "safe-bucket",
+        "litellm_metadata": {"user_api_key_alias": "file-caller"},
+    }
+    with patch.dict(os.environ, {}, clear=True), patch("boto3.client", return_value=sts):
+        BedrockFilesConfig().transform_file_content_request(
+            file_content_request={"file_id": "s3://safe-bucket/litellm-bedrock-files-model-id-abc.jsonl"},
+            optional_params={},
+            litellm_params=params,
+        )
+    assert sts.assume_role.call_args.kwargs["Tags"] == ({"Key": "user_api_key_alias", "Value": "file-caller"},)
+    assert sts.assume_role.call_args.kwargs["RoleSessionName"] == "file-caller"
+    assert _authorization(params[S3_SIGNED_REQUEST_HEADERS_PARAM]).startswith(
+        "AWS4-HMAC-SHA256 Credential=ASIAFILEIDENTITY/"
+    )
+
+
 def test_transform_file_content_request_signs_with_the_s3_pair_from_litellm_params():
     from litellm.llms.bedrock.files.transformation import S3_SIGNED_REQUEST_HEADERS_PARAM, BedrockFilesConfig
 
@@ -4721,9 +4631,7 @@ def test_transform_file_content_request_signs_with_the_s3_pair_from_litellm_para
 
 @pytest.mark.usefixtures(httpx_transport.__name__)
 @pytest.mark.asyncio
-async def test_async_create_file(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_async_create_file(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> None:
     signing_time: Final = datetime(2026, 10, 10, tzinfo=timezone.utc)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
@@ -4748,16 +4656,12 @@ async def test_async_create_file(
     )
 
     request: Final = put_route.calls.last.request
-    assert str(request.url).startswith(
-        "https://s3.us-west-2.amazonaws.com/litellm-proxy-941277531214/"
-    )
+    assert str(request.url).startswith("https://s3.us-west-2.amazonaws.com/litellm-proxy-941277531214/")
     assert "/litellm-bedrock-files-us.anthropic.claude-haiku-4-5-20251001-v1-0-" in str(request.url)
     assert str(request.url).endswith(".jsonl")
     assert request.headers["Authorization"].startswith("AWS4-HMAC-SHA256")
     assert b'"recordId"' in request.content
-    assert file_obj.id.startswith(
-        "s3://litellm-proxy-941277531214/litellm-bedrock-files-"
-    )
+    assert file_obj.id.startswith("s3://litellm-proxy-941277531214/litellm-bedrock-files-")
     assert file_obj.filename.endswith(".jsonl")
 
 
@@ -5061,3 +4965,258 @@ async def test_create_file_uploads_a_bedrock_format_batch_file_unchanged_when_it
     )
 
     assert put_route.calls.last.request.content == f"{bedrock_line}\n".encode()
+
+
+_HOSTED_MCP_TOOL: Final = {
+    "type": "mcp",
+    "server_label": "deepwiki",
+    "server_url": "https://mcp.deepwiki.com/mcp",
+    "require_approval": "never",
+}
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+}
+_BATCH_MODELS: Final = (
+    "bedrock/us.amazon.nova-pro-v1:0",
+    "bedrock/us.anthropic.claude-sonnet-4-6",
+    "bedrock/openai.gpt-oss-120b-1:0",
+)
+
+
+def _uploaded_row(
+    model: str, url: str, body: Mapping[str, object], deployment_drop_params: bool | None
+) -> Mapping[str, object]:
+    upload: Final = BedrockFilesConfig().transform_create_file_request(
+        model="",
+        create_file_data={
+            "file": (
+                "batch.jsonl",
+                json.dumps({"custom_id": "row-1", "method": "POST", "url": url, "body": body}).encode(),
+                "application/jsonl",
+            ),
+            "purpose": "batch",
+        },
+        optional_params={
+            "aws_access_key_id": "test-key-id",
+            "aws_secret_access_key": "test-secret",
+            "aws_region_name": "us-west-2",
+        },
+        litellm_params={
+            "s3_bucket_name": "litellm-batch-bucket",
+            "model": model,
+            **({} if deployment_drop_params is None else {"drop_params": deployment_drop_params}),
+        },
+    )
+    return json.loads(upload["data"])["modelInput"]
+
+
+def _uploaded_hosted_mcp_row(
+    model: str, row_drop_params: object, deployment_drop_params: bool | None
+) -> Mapping[str, object]:
+    body: Final = {
+        "model": model,
+        "max_tokens": 10,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [_HOSTED_MCP_TOOL, _WEATHER_TOOL],
+        "tool_choice": {"type": "function", "function": {"name": "deepwiki"}},
+        **({} if row_drop_params is None else {"drop_params": row_drop_params}),
+    }
+    return _uploaded_row(model, "/v1/chat/completions", body, deployment_drop_params)
+
+
+@pytest.mark.parametrize("model", _BATCH_MODELS)
+@pytest.mark.parametrize(
+    ("row_drop_params", "deployment_drop_params"), [(None, True), (True, None)], ids=["deployment", "row"]
+)
+def test_batch_row_drops_a_hosted_mcp_tool_and_its_tool_choice_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, model: str, row_drop_params: bool | None, deployment_drop_params: bool | None
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    model_input: Final = _uploaded_hosted_mcp_row(model, row_drop_params, deployment_drop_params)
+
+    assert "get_weather" in json.dumps(model_input)
+    assert "deepwiki" not in json.dumps(model_input)
+    assert "drop_params" not in model_input
+
+
+_ROW_VALUE_KEEPS_DROPPING_OFF: Final = "this row sets `drop_params` to a value that does not turn dropping on"
+_SET_DROP_PARAMS_ANYWHERE: Final = (
+    "on the row, in `router_settings.default_litellm_params`, or on the deployment the upload names, to drop it."
+)
+
+
+@pytest.mark.parametrize("model", _BATCH_MODELS)
+@pytest.mark.parametrize(
+    ("row_drop_params", "deployment_drop_params", "advice", "misleading_advice"),
+    [
+        (None, None, _SET_DROP_PARAMS_ANYWHERE, "this row sets"),
+        (False, True, _ROW_VALUE_KEEPS_DROPPING_OFF, "router_settings"),
+        ("no", True, _ROW_VALUE_KEEPS_DROPPING_OFF, "drop_params: false"),
+        (0, True, _ROW_VALUE_KEEPS_DROPPING_OFF, "drop_params: false"),
+    ],
+    ids=["unset", "row_false_wins", "row_no_wins", "row_zero_wins"],
+)
+def test_batch_row_with_a_hosted_mcp_tool_is_refused_with_advice_that_matches_why_it_was_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    row_drop_params: object,
+    deployment_drop_params: bool | None,
+    advice: str,
+    misleading_advice: str,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(BedrockError) as exc_info:
+        _uploaded_hosted_mcp_row(model, row_drop_params, deployment_drop_params)
+
+    assert exc_info.value.status_code == 400
+    assert "`deepwiki`" in exc_info.value.message
+    assert advice in exc_info.value.message
+    assert misleading_advice not in exc_info.value.message
+    assert "litellm_proxy/mcp" not in exc_info.value.message
+
+
+_RESPONSES_WEATHER_TOOL: Final = {
+    "type": "function",
+    "name": "get_weather",
+    "parameters": {"type": "object", "properties": {}},
+}
+
+
+@pytest.mark.parametrize("model", _BATCH_MODELS)
+@pytest.mark.parametrize(
+    ("row_drop_params", "deployment_drop_params"), [(None, True), (True, None)], ids=["deployment", "row"]
+)
+def test_batch_responses_row_drops_a_tool_choice_that_forces_the_dropped_hosted_mcp_server(
+    monkeypatch: pytest.MonkeyPatch, model: str, row_drop_params: bool | None, deployment_drop_params: bool | None
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    body: Final = {
+        "model": model,
+        "input": "hi",
+        "max_output_tokens": 10,
+        "tools": [_HOSTED_MCP_TOOL, _RESPONSES_WEATHER_TOOL],
+        "tool_choice": {"type": "mcp", "server_label": "deepwiki"},
+        **({} if row_drop_params is None else {"drop_params": row_drop_params}),
+    }
+
+    model_input: Final = json.dumps(_uploaded_row(model, "/v1/responses", body, deployment_drop_params))
+
+    assert "get_weather" in model_input
+    assert "deepwiki" not in model_input
+    assert "toolChoice" not in model_input
+    assert "tool_choice" not in model_input
+    assert "drop_params" not in model_input
+
+
+_CHAT_ROW: Final = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 10}
+_FORCE_DEEPWIKI: Final = {"type": "mcp", "server_label": "deepwiki"}
+_FORCE_DOCS: Final = {"type": "mcp", "server_label": "docs"}
+_RESPONSES_ROW: Final = {"input": "hi", "max_output_tokens": 10}
+_REAL_TIME_MCP_CHOICE_REFUSAL: Final = (
+    "tool_choice type 'mcp' forces an OpenAI hosted tool and is only supported for azure, litellm_proxy, openai"
+)
+_REAL_TIME_CALLS: Final = MappingProxyType(
+    {"/v1/chat/completions": litellm.completion, "/v1/responses": litellm.responses}
+)
+
+
+@pytest.mark.parametrize("model", _BATCH_MODELS)
+@pytest.mark.parametrize(
+    ("url", "body", "drop_params", "cause"),
+    [
+        pytest.param(
+            "/v1/chat/completions",
+            {**_CHAT_ROW, "tools": [_HOSTED_MCP_TOOL, _WEATHER_TOOL], "tool_choice": _FORCE_DOCS},
+            True,
+            "This request sends no hosted MCP tool with server_label `docs`. Send that tool or remove the tool_choice.",
+            id="chat-another-server",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {**_CHAT_ROW, "tools": [_WEATHER_TOOL], "tool_choice": _FORCE_DEEPWIKI},
+            True,
+            "This request sends no hosted MCP tool with server_label `deepwiki`. "
+            "Send that tool or remove the tool_choice.",
+            id="chat-no-mcp-tool",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {**_CHAT_ROW, "tools": [_HOSTED_MCP_TOOL, _WEATHER_TOOL], "tool_choice": _FORCE_DEEPWIKI},
+            False,
+            "Set drop_params to true to drop this tool_choice together with the hosted MCP tool `deepwiki`, "
+            "or remove both.",
+            id="chat-drop-params-off",
+        ),
+        pytest.param(
+            "/v1/responses",
+            {**_RESPONSES_ROW, "tools": [_HOSTED_MCP_TOOL, _RESPONSES_WEATHER_TOOL], "tool_choice": _FORCE_DOCS},
+            True,
+            "This request sends no hosted MCP tool with server_label `docs`. Send that tool or remove the tool_choice.",
+            id="responses-another-server",
+        ),
+        pytest.param(
+            "/v1/responses",
+            {**_RESPONSES_ROW, "tools": [_RESPONSES_WEATHER_TOOL], "tool_choice": _FORCE_DEEPWIKI},
+            True,
+            "This request sends no hosted MCP tool with server_label `deepwiki`. "
+            "Send that tool or remove the tool_choice.",
+            id="responses-no-mcp-tool",
+        ),
+    ],
+)
+def test_batch_row_is_refused_like_a_real_time_call_when_drop_params_cannot_drop_its_mcp_tool_choice(
+    monkeypatch: pytest.MonkeyPatch, model: str, url: str, body: Mapping[str, object], drop_params: bool, cause: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(BedrockError) as batch:
+        _uploaded_row(model, url, {"model": model, **body}, drop_params)
+    with pytest.raises(litellm.BadRequestError) as real_time:
+        _REAL_TIME_CALLS[url](
+            model=model, **body, drop_params=drop_params, api_key="test-bedrock-token", aws_region_name="us-west-2"
+        )
+
+    assert batch.value.status_code == 400
+    assert _REAL_TIME_MCP_CHOICE_REFUSAL in batch.value.message
+    assert batch.value.message.endswith(f"custom_llm_provider=bedrock. {cause}")
+    assert real_time.value.message.endswith(f"custom_llm_provider=bedrock. {cause}")
+
+
+@pytest.mark.parametrize("model", _BATCH_MODELS)
+@pytest.mark.parametrize(
+    ("url", "body"),
+    [
+        (
+            "/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 10,
+                "tools": [_HOSTED_MCP_TOOL, _WEATHER_TOOL],
+                "tool_choice": {"type": "function", "function": {"name": "deepwiki"}},
+            },
+        ),
+        (
+            "/v1/responses",
+            {
+                "input": "hi",
+                "max_output_tokens": 10,
+                "tools": [_HOSTED_MCP_TOOL, _RESPONSES_WEATHER_TOOL],
+                "tool_choice": {"type": "mcp", "server_label": "deepwiki"},
+            },
+        ),
+    ],
+    ids=["chat", "responses"],
+)
+def test_batch_row_with_a_null_drop_params_takes_its_deployments_drop_params(
+    monkeypatch: pytest.MonkeyPatch, model: str, url: str, body: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    model_input: Final = json.dumps(_uploaded_row(model, url, {"model": model, **body, "drop_params": None}, True))
+
+    assert "get_weather" in model_input
+    assert "deepwiki" not in model_input
+    assert "drop_params" not in model_input

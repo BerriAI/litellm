@@ -28,6 +28,7 @@ impl SupportedEffortTiers {
 pub struct MessagesShapeOptions {
     pub reasoning_auto_summary: bool,
     pub presanitized: bool,
+    pub drops_unsupported_params: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +39,8 @@ pub struct MessagesModelCapabilities {
     pub supports_adaptive_thinking: bool,
     #[serde(default)]
     pub thinking_always_on: bool,
+    #[serde(default)]
+    pub supports_between_tools_thinking: bool,
     #[serde(default)]
     pub thinking_on_by_default: bool,
     #[serde(default)]
@@ -51,6 +54,8 @@ pub struct MessagesModelCapabilities {
     #[serde(default)]
     pub supports_mid_conversation_system: bool,
     #[serde(default)]
+    pub supports_per_turn_effort: bool,
+    #[serde(default)]
     pub effort_tiers: SupportedEffortTiers,
     #[serde(default)]
     pub bedrock: BedrockCapabilities,
@@ -58,6 +63,12 @@ pub struct MessagesModelCapabilities {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BedrockCapabilities {
+    /// Python's `is_adaptive_thinking_model(model, "bedrock")`, which the Invoke helpers read.
+    #[serde(default)]
+    pub supports_adaptive_thinking: bool,
+    /// Python's `model_supports_effort_param(model, "bedrock")`, which the Invoke helpers read.
+    #[serde(default)]
+    pub supports_effort_param: bool,
     #[serde(default)]
     pub output_config_effort_ceiling: Option<EffortLevel>,
     #[serde(default)]
@@ -68,6 +79,10 @@ pub struct BedrockCapabilities {
     pub supports_tool_search: bool,
     #[serde(default)]
     pub supports_per_turn_control: bool,
+    #[serde(default)]
+    pub supports_per_turn_effort: bool,
+    #[serde(default)]
+    pub supports_server_side_fallback: bool,
     #[serde(default)]
     pub native_output: NativeOutputSupport,
 }
@@ -104,12 +119,14 @@ impl Default for MessagesModelCapabilities {
             supports_reasoning: false,
             supports_adaptive_thinking: false,
             thinking_always_on: false,
+            supports_between_tools_thinking: false,
             thinking_on_by_default: false,
             supports_legacy_thinking: false,
             supports_output_config: false,
             supports_sampling_params: true,
             supports_speed: false,
             supports_mid_conversation_system: false,
+            supports_per_turn_effort: false,
             effort_tiers: SupportedEffortTiers::default(),
             bedrock: BedrockCapabilities::default(),
         }
@@ -145,7 +162,7 @@ impl ThinkingBudgets {
     pub fn from_lookup(env: &impl Lookup) -> Self {
         let defaults = Self::default();
         let tier = |name: &str, default: u64| {
-            env.parsed::<u64>(&format!("DEFAULT_REASONING_EFFORT_{name}_THINKING_BUDGET"))
+            env.get_parsed::<u64>(&format!("DEFAULT_REASONING_EFFORT_{name}_THINKING_BUDGET"))
                 .unwrap_or(default)
         };
         Self {
@@ -156,7 +173,7 @@ impl ThinkingBudgets {
             xhigh: tier("XHIGH", defaults.xhigh),
             max: tier("MAX", defaults.max),
             bedrock_min: env
-                .parsed::<u64>("BEDROCK_MIN_THINKING_BUDGET_TOKENS")
+                .get_parsed::<u64>("BEDROCK_MIN_THINKING_BUDGET_TOKENS")
                 .unwrap_or(defaults.bedrock_min),
         }
     }
@@ -171,6 +188,9 @@ pub struct ThinkingContext {
     /// The provider accepts `display: "updates"` on thinking translated from the legacy shape
     /// (Python's `LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS`).
     pub keeps_display_updates: bool,
+    /// Python's Mantle and Vertex AI routes log why they drop `thinking: {"type": "disabled"}` on
+    /// a model that always thinks.
+    pub warns_dropped_disabled_thinking: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MessagesTransformContext {
@@ -179,6 +199,7 @@ pub struct MessagesTransformContext {
     pub drops_unsupported_params: bool,
     pub global_drop_params: bool,
     pub claude_base_model: bool,
+    pub keeps_unsigned_thinking: bool,
 }
 impl MessagesTransformContext {
     pub fn new(capabilities: MessagesModelCapabilities, drop_params: bool) -> Self {
@@ -196,11 +217,25 @@ impl MessagesTransformContext {
                 budgets: ThinkingBudgets::from_lookup(env),
                 drop_params,
                 keeps_display_updates: false,
+                warns_dropped_disabled_thinking: false,
             },
             drop_params,
             drops_unsupported_params: false,
             global_drop_params: false,
             claude_base_model: false,
+            keeps_unsigned_thinking: false,
+        }
+    }
+
+    /// The same context for a route that warns when it drops a disabled `thinking`.
+    #[must_use]
+    pub fn warning_dropped_disabled_thinking(&self) -> Self {
+        Self {
+            thinking: ThinkingContext {
+                warns_dropped_disabled_thinking: true,
+                ..self.thinking
+            },
+            ..*self
         }
     }
 

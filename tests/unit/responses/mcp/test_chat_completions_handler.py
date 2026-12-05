@@ -1879,6 +1879,24 @@ async def test_stream_auto_execute_read_to_the_end_logs_one_row_whose_usage_cost
 
 
 @pytest.mark.asyncio
+async def test_stream_auto_execute_read_to_the_end_reports_the_logged_cost_of_both_rounds_on_the_stream(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
+    _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO)))
+    recorder: Final = _ChatRoundRecorder()
+    logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-reports-the-billed-cost", stream=True)
+
+    with _echo_tool_served():
+        stream: Final = await _open_chat_echo_stream(logging_obj)
+        await _read_all(stream)
+    await recorder.settled(logged=1)
+
+    assert len(recorder.logged) == 1
+    assert stream._hidden_params["response_cost"] == pytest.approx(recorder.logged[0]["response_cost"])
+
+
+@pytest.mark.asyncio
 async def test_stream_auto_execute_deferred_for_a_post_call_guardrail_logs_both_rounds_once_when_the_proxy_releases(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
@@ -3114,4 +3132,22 @@ async def test_a_gateway_mcp_entry_that_allows_no_converted_tool_sends_none_and_
     )
 
     assert sent == ("none",)
+    call_tool.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_choice_forcing_a_gateway_server_answers_400_instead_of_reaching_the_model(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    call_tool: Final = AsyncMock()
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+
+    with pytest.raises(litellm.BadRequestError) as exc:
+        await _call_echo_on_openai_with_the_demo_server(
+            respx_mock, monkeypatch, (_ok(_CHAT_ROUND_TWO),), {"type": "mcp", "server_label": "demo"}
+        )
+
+    assert exc.value.status_code == 400
+    assert "cannot force `demo`, which runs on the LiteLLM MCP gateway" in exc.value.message
+    assert not respx_mock.calls
     call_tool.assert_not_awaited()

@@ -603,15 +603,26 @@ def test_anthropic_messages_keep_every_block_the_chat_converter_drops() -> None:
     )
 
 
-def test_anthropic_list_system_becomes_joined_instruction_text() -> None:
-    _, instructions, _, _ = OpenAICountTokensConfig.anthropic_messages_to_responses_input(
+def test_anthropic_list_system_is_counted_as_leading_developer_input() -> None:
+    input_items, instructions, _, _ = OpenAICountTokensConfig.anthropic_messages_to_responses_input(
         model="gpt-4o",
         messages=[{"role": "user", "content": "hi"}],
         system=[{"type": "text", "text": "First rule."}, {"type": "text", "text": "Second rule."}],
         tools=None,
     )
 
-    assert instructions == "First rule.\nSecond rule."
+    assert instructions is None
+    assert input_items == (
+        {
+            "type": "message",
+            "role": "developer",
+            "content": [
+                {"type": "input_text", "text": "First rule."},
+                {"type": "input_text", "text": "Second rule."},
+            ],
+        },
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    )
 
 
 def test_a_saved_conversation_with_a_null_created_by_is_counted_without_it() -> None:
@@ -644,6 +655,31 @@ def test_a_set_created_by_is_counted_without_it_under_drop_params() -> None:
     body: Final = native_count_request(request, "gpt-5.6", policy)
 
     assert body["input"] == [tool_output]
+
+
+def test_a_gemini_function_call_is_counted_without_its_thought_signature() -> None:
+    signed_call_id: Final = "call_7__thought__CsEBAXLI2nw"
+    call_fields: Final = {"type": "function_call", "name": "get_weather", "arguments": "{}"}
+    request: Final = {
+        "model": "gpt-5.6",
+        "input": [
+            {
+                **call_fields,
+                "id": f"fc_{signed_call_id}",
+                "call_id": signed_call_id,
+                "provider_specific_fields": {"thought_signature": "CsEBAXLI2nw"},
+            },
+            {"type": "function_call_output", "call_id": signed_call_id, "output": "18C"},
+        ],
+    }
+    policy: Final = DropPolicy(drop_params=False, additional_drop_params=frozenset())
+
+    body: Final = native_count_request(request, "gpt-5.6", policy)
+
+    assert body["input"] == [
+        {**call_fields, "id": "fc_call_7", "call_id": "call_7"},
+        {"type": "function_call_output", "call_id": "call_7", "output": "18C"},
+    ]
 
 
 def test_a_text_input_is_counted_as_sent() -> None:

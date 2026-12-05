@@ -1,3 +1,4 @@
+import asyncio
 import re
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from http import HTTPStatus
@@ -14,12 +15,15 @@ from litellm.proxy._types import (
     ProxyException,
 )
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
-from litellm.rust_bridge._native import NativeDatabaseFailure
+from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.secret_managers.main import str_to_bool
 
 # Bounds the __cause__/__context__ walk in find_database_service_unavailable_error_in_chain.
 # Real exception chains are a few links deep; the cap also makes the walk cycle-safe.
 _MAX_EXCEPTION_CHAIN_DEPTH: Final = 20
+
+_DATABASE_CLIENT_MODULE_PREFIXES: Final = ("prisma.", "asyncpg.", "litellm.repositories.")
+_TRANSPORT_ERROR_TYPES_SHARED_WITH_OTHER_HOSTS: Final = (OSError, asyncio.TimeoutError, *DB_CONNECTION_ERROR_TYPES)
 
 _TRANSIENT_DB_UNAVAILABLE_MESSAGE: Final = (
     "Service Unavailable, the authentication database is temporarily unreachable. Please retry shortly."
@@ -77,6 +81,27 @@ def _database_service_unavailable_errors(e: BaseException) -> tuple[Exception, .
     )
 
 
+def _raised_by_database_client(e: BaseException) -> bool:
+    tb = e.__traceback__  # rebind-ok: advances one frame per iteration of the traceback walk
+    while tb is not None:
+        if _frame_module_name(tb.tb_frame).startswith(_DATABASE_CLIENT_MODULE_PREFIXES):
+            return True
+        tb = tb.tb_next
+    return False
+
+
+def _is_database_outage(e: Exception) -> bool:
+    if not PrismaDBExceptionHandler.is_database_service_unavailable_error(e):
+        return False
+    if isinstance(e, DBLookupDeadlineExceeded) or not isinstance(e, _TRANSPORT_ERROR_TYPES_SHARED_WITH_OTHER_HOSTS):
+        return True
+    return any(
+        _raised_by_database_client(link)
+        for link in exception_chain(e)
+        if link is e or isinstance(link, asyncio.CancelledError)
+    )
+
+
 def _batch_postgres_sqlstate(e: Exception) -> str | None:
     """The SQLSTATE a batched statement failed with: prisma reports those without a
     ``meta`` payload and only prints the connector error into the message."""
@@ -110,7 +135,7 @@ class _FrameGlobals(Protocol):
 
 
 class _PrefixMatchable(Protocol):
-    def startswith(self, prefix: str, /) -> bool: ...
+    def startswith(self, prefix: str | tuple[str, ...], /) -> bool: ...
 
 
 def _frame_module_name(frame: _FrameGlobals) -> _PrefixMatchable:
@@ -176,7 +201,7 @@ class PrismaDBExceptionHandler:
         """
         import prisma.engine.errors
 
-        if isinstance(e, NativeDatabaseFailure):
+        if isinstance(e, RustDatabaseFailure):
             return e.unavailable
         if isinstance(e, (*DB_CONNECTION_ERROR_TYPES, DBLookupDeadlineExceeded)):
             return True
@@ -399,6 +424,14 @@ class PrismaDBExceptionHandler:
         return _LOCK_TIMEOUT_PHRASE in str(e).lower()
 
     @staticmethod
+    def is_transaction_expired_error(e: Exception) -> bool:
+        """True iff Prisma rolled back an interactive transaction that outlived its timeout, so nothing it wrote
+        was committed."""
+        import prisma
+
+        return isinstance(e, _exception_types(prisma.errors.TransactionExpiredError))
+
+    @staticmethod
     def is_statement_timeout_error(e: Exception) -> bool:
         """True iff Postgres cancelled a statement for exceeding ``statement_timeout`` (SQLSTATE 57014)."""
         import prisma
@@ -596,6 +629,15 @@ class PrismaDBExceptionHandler:
         return PrismaDBExceptionHandler.find_database_service_unavailable_error_in_chain(e) is not None
 
     @staticmethod
+    def is_database_outage_in_chain(e: BaseException) -> bool:
+        """``is_database_service_unavailable_error_in_chain`` for a caller that
+        does not know a database call raised. An ``OSError``, a timeout or an
+        httpx transport error counts only when the database client raised it,
+        since a missing file or an unreachable guardrail, IdP or provider host
+        raises the same types."""
+        return any(isinstance(link, Exception) and _is_database_outage(link) for link in exception_chain(e))
+
+    @staticmethod
     def handle_db_exception(e: Exception):
         """
         Primary handler for `allow_requests_on_db_unavailable` flag. Decides whether to raise a DB Exception or not based on the flag.
@@ -628,7 +670,7 @@ def _coerce_timeout(value: object, fallback: float) -> float:
     return fallback
 
 
-_ReadResultT: Final = TypeVar("_ReadResultT")
+_ReadResultT = TypeVar("_ReadResultT")
 
 
 class _DBReconnectClient(Protocol):
@@ -767,17 +809,14 @@ async def call_with_db_reconnect_retry(
         return await coro_factory()
 
 
-_DATA_REJECTED_SQLSTATE_CLASSES: Final = frozenset({"22", "23"})
-
-
 def db_write_failure_is_requeue_safe(e: Exception) -> bool:
     """Whether a failed write provably never applied, so its rows can be sent again without double counting."""
-    if isinstance(e, NativeDatabaseFailure):
+    if isinstance(e, RustDatabaseFailure):
         return e.requeue_safe
     if isinstance(e, DB_CONNECTION_ERROR_TYPES):
         return isinstance(e, DB_RETRY_SAFE_ERROR_TYPES)
     sqlstate: Final = PrismaDBExceptionHandler.postgres_sqlstate(e)
-    return sqlstate is None or sqlstate[:2] not in _DATA_REJECTED_SQLSTATE_CLASSES
+    return sqlstate is None or sqlstate[:2] not in _REJECTED_ROW_SQLSTATE_CLASSES
 
 
 def db_write_never_sent(e: Exception) -> bool:

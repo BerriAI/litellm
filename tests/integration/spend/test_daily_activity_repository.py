@@ -219,7 +219,12 @@ async def test_repository_queries_and_exports_seeded_daily_activity(monkeypatch:
         assert tuple(row.api_key for row in leakage_keys) == ("key-cache", "key-c")
 
         exports: Final = tuple(
-            [row async for row in repository.export_rows(team_scope, export_type=ExportType.DAILY_WITH_KEYS)]
+            [
+                row
+                async for row in repository.export_rows(
+                    team_scope, export_type=ExportType.DAILY_WITH_KEYS, include_metadata=True
+                )
+            ]
         )
         assert tuple(row.api_key for row in exports) == (
             "key-a",
@@ -236,8 +241,28 @@ async def test_repository_queries_and_exports_seeded_daily_activity(monkeypatch:
             "user-1",
             "user@example.com",
         )
+        assert deleted_key_export.key_metadata == {"tags": ["archived"]}
+        assert deleted_key_export.user_metadata == {"department": "research", "ldap_password": "REDACTED"}
+        active_key_export: Final = next(row for row in exports if row.api_key == "key-a")
+        assert active_key_export.key_metadata == {
+            "tags": ["blue", "gold"],
+            "cost_center": "cc-1",
+            "webhook_token": "REDACTED",
+            "langfuse": {"apiKey": "REDACTED"},
+        }
+        assert active_key_export.user_metadata == {"department": "research", "ldap_password": "REDACTED"}
+        unprivileged_exports: Final = tuple(
+            [row async for row in repository.export_rows(team_scope, export_type=ExportType.DAILY_WITH_KEYS)]
+        )
+        assert tuple(row.api_key for row in unprivileged_exports) == tuple(row.api_key for row in exports)
+        assert all((row.key_metadata, row.user_metadata) == ({}, {}) for row in unprivileged_exports)
         user_exports: Final = tuple(
-            [row async for row in repository.export_rows(team_scope, export_type=ExportType.DAILY_WITH_USERS)]
+            [
+                row
+                async for row in repository.export_rows(
+                    team_scope, export_type=ExportType.DAILY_WITH_USERS, include_metadata=True
+                )
+            ]
         )
         assert len(user_exports) == 1
         assert (user_exports[0].user_id, user_exports[0].user_email, user_exports[0].spend) == (
@@ -245,11 +270,17 @@ async def test_repository_queries_and_exports_seeded_daily_activity(monkeypatch:
             "user@example.com",
             273.0,
         )
+        assert user_exports[0].user_metadata == {"department": "research", "ldap_password": "REDACTED"}
+        assert user_exports[0].key_metadata == {}
         daily_export: Final = tuple(
-            [row async for row in repository.export_rows(team_scope, export_type=ExportType.DAILY)]
+            [
+                row
+                async for row in repository.export_rows(team_scope, export_type=ExportType.DAILY, include_metadata=True)
+            ]
         )
         assert len(daily_export) == 1
         assert daily_export[0].spend == 1273.0
+        assert (daily_export[0].key_metadata, daily_export[0].user_metadata) == ({}, {})
         assert daily_export[0].flat_cost == 42.0
 
         metadata: Final = await repository.key_metadata(frozenset(("key-a", "key-target")), None)
@@ -684,9 +715,7 @@ async def test_user_page_ranks_users_and_folds_null_ids() -> None:
         repository: Final = _repository(database)
         full_page: Final = await repository.user_page(scope, offset=0, limit=50)
         empty_page: Final = await repository.user_page(scope, offset=full_page.total_users + 1, limit=50)
-        scoped_page: Final = await repository.user_page(
-            replace(scope, entity_ids=("user-alpha",)), offset=0, limit=50
-        )
+        scoped_page: Final = await repository.user_page(replace(scope, entity_ids=("user-alpha",)), offset=0, limit=50)
 
         assert tuple((row.user_id, row.spend) for row in full_page.rows) == (
             (None, 45.0),
@@ -700,3 +729,68 @@ async def test_user_page_ranks_users_and_folds_null_ids() -> None:
         assert empty_page.total_users == 5
         assert tuple(row.user_id for row in scoped_page.rows) == ("user-alpha",)
         assert scoped_page.total_users == 1
+
+
+@pytest.mark.asyncio
+async def test_user_exports_prefer_recorded_user_over_nonempty_token_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _daily_activity_database() as database:
+        await database.execute_raw(
+            """
+            INSERT INTO "LiteLLM_UserTable" (user_id, user_email, models, metadata)
+            VALUES ($1, $2, $3::text[], $4::jsonb)
+            """,
+            "user-new-owner",
+            "new-owner@example.com",
+            [],
+            '{"department": "sales"}',
+        )
+        await database.execute_raw(
+            """UPDATE "LiteLLM_VerificationToken" SET user_id = $1 WHERE token = $2""", "user-new-owner", "key-a"
+        )
+        await database.execute_raw(
+            """
+            UPDATE "LiteLLM_DailyUserSpend"
+            SET user_id = CASE api_key WHEN $1 THEN '' ELSE NULL END
+            WHERE api_key = ANY($2::text[])
+            """,
+            "key-b",
+            ["key-b", "key-c"],
+        )
+        await database.execute_raw("""DELETE FROM "LiteLLM_VerificationToken" WHERE token = $1""", "key-cache")
+        await database.execute_raw(
+            """UPDATE "LiteLLM_DeletedVerificationToken" SET user_id = '' WHERE token = $1""", "key-target"
+        )
+        monkeypatch.setattr(constants, "USAGE_EXPORT_BATCH_SIZE", 1)
+        repository: Final = _repository(database)
+        scope: Final = replace(_scope(DailyActivityTable.USER, "user_id", "user-1"), entity_ids=None)
+        user_1_metadata: Final = {"department": "research", "ldap_password": "REDACTED"}
+
+        key_exports: Final = tuple(
+            [
+                (row.entity_id, row.api_key, row.key_alias, row.user_id, row.user_email, row.user_metadata)
+                async for row in repository.export_rows(
+                    scope, export_type=ExportType.DAILY_WITH_KEYS, include_metadata=True
+                )
+            ]
+        )
+        user_exports: Final = tuple(
+            [
+                (row.entity_id, row.user_id, row.user_email, row.spend, row.user_metadata)
+                async for row in repository.export_rows(
+                    scope, export_type=ExportType.DAILY_WITH_USERS, include_metadata=True
+                )
+            ]
+        )
+
+        assert key_exports == (
+            ("", "key-b", "alias-b", "user-1", "user@example.com", user_1_metadata),
+            ("", "key-c", "alias-c", "user-1", "user@example.com", user_1_metadata),
+            ("user-1", "key-a", "alias-a", "user-1", "user@example.com", user_1_metadata),
+            ("user-1", "key-cache", None, None, None, {}),
+            ("user-1", "key-target", "deleted-target", "", None, {}),
+        )
+        assert user_exports == (
+            ("", "user-1", "user@example.com", 170.0, user_1_metadata),
+            ("user-1", "", None, 3.0, {}),
+            ("user-1", "user-1", "user@example.com", 100.0, user_1_metadata),
+        )

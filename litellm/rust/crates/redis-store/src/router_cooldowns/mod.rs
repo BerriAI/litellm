@@ -155,8 +155,8 @@ impl RouterCooldowns {
         }))
     }
 
-    /// The shortest stored cooldown, ended ones included, as `main`'s `get_min_cooldown` reads it.
-    pub async fn minimum(&self, model_ids: &[String]) -> Result<Option<Number>, Error> {
+    /// The shortest stored cooldown, ended ones included, as Python's `get_min_cooldown` reads it.
+    pub async fn get_min_cooldown(&self, model_ids: &[String]) -> Result<Option<Number>, Error> {
         let read = self
             .cooldowns
             .batch_get(&keys::cooldowns(model_ids))
@@ -174,6 +174,13 @@ impl RouterCooldowns {
 
     /// Drops this router's allowed-fails counts, leaving its cooldowns in place.
     pub fn flush_local_counters(&self) -> Result<(), Error> {
+        Ok(self.fails.memory().flush()?)
+    }
+
+    /// Drops everything this process holds in memory, the refresh throttle's read history
+    /// included, and leaves Redis alone.
+    pub fn flush_local(&self) -> Result<(), Error> {
+        self.cooldowns.flush_local()?;
         Ok(self.fails.memory().flush()?)
     }
 

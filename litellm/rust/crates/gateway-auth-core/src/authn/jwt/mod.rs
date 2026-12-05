@@ -11,26 +11,29 @@ use jiff::Timestamp;
 use litellm_config::{JwtAuthSettings, RolePermissions};
 
 pub use mapping::{
-    KeyMappingRow, KeyMappingWrite, KeyOrigin, MappedJwt, MappedKey, NO_MAPPING_SENTINEL,
-    PROXY_ADMIN_SENTINEL, mapping_cache_key,
+    KeyMappingRow, KeyMappingWrite, KeyOrigin, MappedClaim, MappedJwt, MappedKey,
+    NO_MAPPING_SENTINEL, PROXY_ADMIN_SENTINEL,
 };
 pub(crate) use operator::custom_validate;
 pub(crate) use userinfo::decode;
 pub use userinfo::oidc_userinfo;
 pub use verify::{
-    Claims, Expected, ID_JAG_TYP, is_jwt, managed_issuer_is_trusted, presents_claims,
-    unverified_claims, verify, verify_assertion,
+    Claims, Expected, ID_JAG_TYP, install_crypto_provider, is_jwt, managed_issuer_is_trusted,
+    presents_claims, unverified_claims, verify, verify_assertion,
 };
 
-use crate::routes::{RouteGroups, passthrough::ForwardedRoutes};
+use crate::{
+    Model,
+    routes::{RouteGroups, passthrough::ForwardedRoutes},
+};
 
 /// `litellm_jwtauth` plus what the proxy reads from the environment for JWTs.
 #[derive(Clone, Debug, Default)]
 pub struct JwtSettings {
     pub config: JwtAuthSettings,
-    /// `JWT_PUBLIC_KEY_URL`, comma-separated.
+    /// `litellm_jwtauth.public_key_url`, else `JWT_PUBLIC_KEY_URL`, comma-separated.
     pub public_key_urls: Vec<String>,
-    /// `JWT_AUDIENCE`
+    /// `litellm_jwtauth.audience`, else `JWT_AUDIENCE`
     pub audience: Option<String>,
     /// `JWT_ISSUER`
     pub issuer: Option<String>,
@@ -50,7 +53,7 @@ pub struct JwtSettings {
 pub struct JwtRequest<'a> {
     pub route: &'a str,
     pub method: Option<&'a Method>,
-    pub model: Option<&'a str>,
+    pub model: Model<'a>,
     /// The `x-litellm-team-id` header.
     pub team_header: Option<&'a str>,
     pub runs_inference_checks: bool,

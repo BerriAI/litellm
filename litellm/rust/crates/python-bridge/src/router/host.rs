@@ -5,7 +5,7 @@
 //! The driver polls the call future with a no-op waker while the call's exchange is bound to the
 //! current thread, so a host future finds its exchange without the router passing it through.
 //!
-//! The routing cache is a host operation too: [`StepCache`] parks every [`RouterCache`] op as a
+//! The routing cache is a host operation too: [`PythonRouterCache`] parks every [`RouterCache`] op as a
 //! `cache` step, and Python answers it from the router's stores, so Python and Rust read and write
 //! the same cooldowns, fail counters and usage. A step names the state it touches, never a Redis
 //! key: the keys are the stores'.
@@ -20,14 +20,13 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use litellm_router_core::{
-    Attempt, AttemptError, Blocked, BuildAsk, BuildPath, Built, CallbackFiltered, Deployment,
-    Error, HealthState, Host, Outcomes, Output, Payload, PreRoute, PreRouted, Provided, Randomness,
-    RouterCache, RouterEvent, RouterRequest, RouterResponse, RoutingContext, SecretRef,
-    SelectStage, ThreadRandomness, UsageCounts, UsageWindow, build::BuiltDeployment,
-    health::CooldownValue, host::ModelInfoLookup, model_info::MergedModelInfo,
-    precall::PreCallFacts, shape::AttemptShape,
+    Attempt, AttemptError, AttemptFailure, Blocked, BuildPath, Built, CallbackFiltered, Deployment,
+    DeploymentBuildCall, Error, HealthState, LimitCounter, Outcomes, PreRoute, PreRouted, Provided,
+    Randomness, RegistryHost, RouterCache, RouterEvent, RouterHost, RouterResponse, RoutingContext,
+    SecretRef, SelectStage, Served, ThreadRandomness, UsageCounts, UsageWindow,
+    build::BuiltDeployment, health::CooldownValue, host::ModelInfoLookup,
+    model_info::MergedModelInfo, precall::PreCallFacts, shape::AttemptShape,
 };
 use pyo3::{PyResult, Python, types::PyAnyMethods};
 use serde_json::{Map, Value};
@@ -206,7 +205,7 @@ pub(crate) enum CacheOutcome {
 }
 
 impl CacheOutcome {
-    fn answers(&self, op: CacheOp) -> bool {
+    fn serves(&self, op: CacheOp) -> bool {
         matches!(
             (self, op),
             (Self::Value(_), CacheOp::HealthStates)
@@ -260,6 +259,8 @@ pub(crate) enum HostCall {
         max_retries: u32,
         model_group_size: usize,
         shape: AttemptShape,
+        refused_ids: Vec<String>,
+        provider_refused_window: bool,
     },
     Sleep {
         seconds: f64,
@@ -409,7 +410,7 @@ impl HostCallResponse {
             return Ok(());
         }
         if self.kind() != call.kind() {
-            return Err(DriveError::WrongAnswer {
+            return Err(DriveError::WrongResponse {
                 expected: call.kind(),
                 got: self.kind(),
             });
@@ -443,7 +444,7 @@ impl HostCallResponse {
         }
         if let (Self::Cache(outcome), HostCall::Cache(cache)) = (self, call) {
             let op = cache.op();
-            if !outcome.answers(op) {
+            if !outcome.serves(op) {
                 return Err(DriveError::WrongCacheOutcome { op });
             }
             if let (CacheOutcome::Values(values), Some(expected)) = (outcome, cache.values_len())
@@ -464,7 +465,7 @@ impl HostCallResponse {
 #[derive(Debug)]
 pub(crate) enum Finish {
     /// `start`: the call's response.
-    Call(RouterResponse),
+    Call(RouterResponse<()>),
     /// `select`: the deployment picked and the model group it serves.
     Selected {
         deployment_id: String,
@@ -514,7 +515,7 @@ pub(crate) enum DriveError {
     #[error("the router call is waiting for an outcome of its `{expected}` step")]
     MissingResponse { expected: StepKind },
     #[error("the router call is waiting for an outcome of its `{expected}` step, not `{got}`")]
-    WrongAnswer { expected: StepKind, got: StepKind },
+    WrongResponse { expected: StepKind, got: StepKind },
     #[error("deployment `{id}` was not one of the select step's candidates")]
     UnknownCandidate { id: String },
     #[error("the outcome does not answer a `{op}` cache step")]
@@ -537,7 +538,7 @@ impl DriveError {
         match self {
             Self::UnexpectedResponse
             | Self::MissingResponse { .. }
-            | Self::WrongAnswer { .. }
+            | Self::WrongResponse { .. }
             | Self::UnknownCandidate { .. }
             | Self::WrongCacheOutcome { .. }
             | Self::BatchLength { .. }
@@ -583,7 +584,7 @@ impl Drop for Bound {
 
 /// Park the host call `call` in the bound exchange and wait for its response.
 /// `response`, or the failure a step answered with instead ([`HostCallResponse::Raised`]).
-fn answered(response: HostCallResponse) -> Result<HostCallResponse, AttemptError> {
+fn raised_as_error(response: HostCallResponse) -> Result<HostCallResponse, AttemptError> {
     match response {
         HostCallResponse::Raised(failure) => Err(failure),
         response => Ok(response),
@@ -624,7 +625,7 @@ fn serialize_amount<S: serde::Serializer>(amount: &f64, serializer: S) -> Result
 }
 
 /// The host's cache: every op is a `cache` step Python answers from the router's stores.
-pub(crate) struct StepCache;
+pub(crate) struct PythonRouterCache;
 
 async fn cache_step(call: CacheCall) -> CacheOutcome {
     let HostCallResponse::Cache(outcome) = call_host(HostCall::Cache(call)).await else {
@@ -633,41 +634,40 @@ async fn cache_step(call: CacheCall) -> CacheOutcome {
     outcome
 }
 
-async fn stored(call: CacheCall) -> Result<(), litellm_cache::Error> {
+async fn store_in_cache(call: CacheCall) -> Result<(), litellm_cache::Error> {
     let CacheOutcome::Stored = cache_step(call).await else {
         unreachable!("{CHECKED}");
     };
     Ok(())
 }
 
-async fn counted(call: CacheCall) -> Result<f64, litellm_cache::Error> {
+async fn increment_in_cache(call: CacheCall) -> Result<f64, litellm_cache::Error> {
     let CacheOutcome::Number(next) = cache_step(call).await else {
         unreachable!("{CHECKED}");
     };
     Ok(next)
 }
 
-async fn value(call: CacheCall) -> Result<Option<Value>, litellm_cache::Error> {
+async fn read_value(call: CacheCall) -> Result<Option<Value>, litellm_cache::Error> {
     let CacheOutcome::Value(value) = cache_step(call).await else {
         unreachable!("{CHECKED}");
     };
     Ok(value)
 }
 
-async fn values(call: CacheCall) -> Result<Vec<Option<Value>>, litellm_cache::Error> {
+async fn read_values(call: CacheCall) -> Result<Vec<Option<Value>>, litellm_cache::Error> {
     let CacheOutcome::Values(values) = cache_step(call).await else {
         unreachable!("{CHECKED}");
     };
     Ok(values)
 }
 
-#[async_trait]
-impl RouterCache for StepCache {
-    async fn cooldowns(
+impl RouterCache for PythonRouterCache {
+    async fn get_cooldowns(
         &self,
         ids: &[String],
     ) -> Result<Vec<Option<CooldownValue>>, litellm_cache::Error> {
-        let stored = values(CacheCall::Cooldowns { ids: ids.to_vec() }).await?;
+        let stored = read_values(CacheCall::Cooldowns { ids: ids.to_vec() }).await?;
         // A cooldown that does not read as one is no cooldown.
         Ok(stored
             .into_iter()
@@ -681,7 +681,7 @@ impl RouterCache for StepCache {
         cooldown: &CooldownValue,
         ttl: Duration,
     ) -> Result<(), litellm_cache::Error> {
-        stored(CacheCall::PutCooldown {
+        store_in_cache(CacheCall::PutCooldown {
             id: id.to_owned(),
             cooldown: cooldown.clone(),
             ttl: ttl.as_secs_f64(),
@@ -695,7 +695,7 @@ impl RouterCache for StepCache {
         suffix: Option<&str>,
         ttl: Duration,
     ) -> Result<f64, litellm_cache::Error> {
-        counted(CacheCall::IncrementAllowedFails {
+        increment_in_cache(CacheCall::IncrementAllowedFails {
             id: id.to_owned(),
             suffix: suffix.map(str::to_owned),
             ttl: ttl.as_secs_f64(),
@@ -709,7 +709,7 @@ impl RouterCache for StepCache {
         tokens: f64,
         requests: f64,
     ) -> Result<(), litellm_cache::Error> {
-        stored(CacheCall::AddUsage {
+        store_in_cache(CacheCall::AddUsage {
             window: window.clone(),
             tokens,
             requests,
@@ -718,14 +718,14 @@ impl RouterCache for StepCache {
     }
 
     async fn add_request(&self, window: &UsageWindow) -> Result<(), litellm_cache::Error> {
-        stored(CacheCall::AddRequest {
+        store_in_cache(CacheCall::AddRequest {
             window: window.clone(),
         })
         .await
     }
 
-    async fn usage(&self, window: &UsageWindow) -> Result<UsageCounts, litellm_cache::Error> {
-        let read = values(CacheCall::Usage {
+    async fn get_usage(&self, window: &UsageWindow) -> Result<UsageCounts, litellm_cache::Error> {
+        let read = read_values(CacheCall::Usage {
             window: window.clone(),
         })
         .await?;
@@ -737,14 +737,14 @@ impl RouterCache for StepCache {
     }
 
     async fn health_states(&self) -> Result<HashMap<String, HealthState>, litellm_cache::Error> {
-        let states = value(CacheCall::HealthStates).await?;
+        let states = read_value(CacheCall::HealthStates).await?;
         Ok(states
             .and_then(|states| serde_json::from_value(states).ok())
             .unwrap_or_default())
     }
 
-    async fn outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
-        let read = values(CacheCall::Outcomes { id: id.to_owned() }).await?;
+    async fn get_outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
+        let read = read_values(CacheCall::Outcomes { id: id.to_owned() }).await?;
         let count = |index: usize| {
             read.get(index)
                 .cloned()
@@ -759,11 +759,36 @@ impl RouterCache for StepCache {
     }
 
     async fn count_success(&self, id: &str) -> Result<(), litellm_cache::Error> {
-        stored(CacheCall::CountSuccess { id: id.to_owned() }).await
+        store_in_cache(CacheCall::CountSuccess { id: id.to_owned() }).await
     }
 
     async fn count_failure(&self, id: &str) -> Result<(), litellm_cache::Error> {
-        stored(CacheCall::CountFailure { id: id.to_owned() }).await
+        store_in_cache(CacheCall::CountFailure { id: id.to_owned() }).await
+    }
+
+    /// Python's `ModelRateLimitingCheck` counts the model rate limits on this host.
+    async fn limit_usage(
+        &self,
+        _counter: &LimitCounter,
+        _limit: f64,
+    ) -> Result<Option<f64>, litellm_cache::Error> {
+        Ok(None)
+    }
+
+    async fn add_limit_usage(
+        &self,
+        _counter: &LimitCounter,
+        _amount: i64,
+        _ttl: Duration,
+    ) -> Result<Option<f64>, litellm_cache::Error> {
+        Ok(None)
+    }
+
+    async fn add_limit_usages(
+        &self,
+        _increments: &[(LimitCounter, i64, Duration)],
+    ) -> Result<Option<Vec<f64>>, litellm_cache::Error> {
+        Ok(None)
     }
 }
 
@@ -776,7 +801,7 @@ fn shares_ids(candidates: &[Arc<Deployment>]) -> bool {
 
 /// The candidates a host answer names, in its order. An id names every candidate that carries
 /// it, so deployments sharing an id stay together through a filter, as Python's list keeps them.
-fn answered_by_id(candidates: &[Arc<Deployment>], ids: &[String]) -> Vec<Arc<Deployment>> {
+fn candidates_in_id_order(candidates: &[Arc<Deployment>], ids: &[String]) -> Vec<Arc<Deployment>> {
     let mut positions: std::collections::HashMap<&str, Vec<usize>> =
         std::collections::HashMap::new();
     for (position, deployment) in candidates.iter().enumerate() {
@@ -831,11 +856,15 @@ impl Randomness for PythonRandomness {
 }
 
 /// The [`Host`] every `RouterCoreHandle` router runs on.
-pub(crate) struct StepHost;
+pub(crate) struct PythonRouterHost;
 
-#[async_trait]
-impl Host for StepHost {
-    async fn invoke(&self, attempt: &Attempt) -> Result<Output, AttemptError> {
+impl RouterHost for PythonRouterHost {
+    /// Python keeps the response and the exception of every attempt it ran.
+    type Response = ();
+    type Failure = ();
+    type Cache = PythonRouterCache;
+
+    async fn attempt(&self, attempt: &Attempt) -> Result<Served<()>, AttemptFailure<()>> {
         let call = HostCall::Attempt {
             deployment_id: attempt.deployment.id.clone(),
             deployment: deployment_record(&attempt.deployment),
@@ -856,6 +885,8 @@ impl Host for StepHost {
             max_retries: attempt.max_retries,
             model_group_size: attempt.model_group_size,
             shape: AttemptShape::of(attempt),
+            refused_ids: attempt.refused_ids.clone(),
+            provider_refused_window: attempt.provider_refused_window,
         };
         let (result, blocked, deferred, tracks_usage) = match call_host(call).await {
             HostCallResponse::Attempt(result) => (result, None, false, None),
@@ -867,13 +898,14 @@ impl Host for StepHost {
             } => (Ok(total_tokens), blocked, deferred, tracks_usage),
             _ => unreachable!("{CHECKED}"),
         };
-        result.map(|total_tokens| Output {
-            value: Payload(Arc::new(())),
-            total_tokens,
-            blocked,
-            deferred,
-            tracks_usage,
-        })
+        result
+            .map(|total_tokens| Served {
+                blocked,
+                deferred,
+                tracks_usage,
+                ..Served::new((), total_tokens)
+            })
+            .map_err(|facts| AttemptFailure::Failed { facts, raised: () })
     }
 
     async fn select(
@@ -910,8 +942,8 @@ impl Host for StepHost {
             group: group.map(str::to_owned),
             candidates: candidates.iter().map(|d| d.id.clone()).collect(),
         };
-        match answered(call_host(call).await)? {
-            HostCallResponse::Select(ids) => Ok(answered_by_id(&candidates, &ids)),
+        match raised_as_error(call_host(call).await)? {
+            HostCallResponse::Select(ids) => Ok(candidates_in_id_order(&candidates, &ids)),
             HostCallResponse::Positions(positions) => Ok(positions
                 .iter()
                 .map(|position| candidates[*position].clone())
@@ -926,13 +958,13 @@ impl Host for StepHost {
             fallback_depth: pre.fallback_depth,
             retry: pre.retry,
         };
-        let HostCallResponse::PreRoute(routed) = answered(call_host(call).await)? else {
+        let HostCallResponse::PreRoute(routed) = raised_as_error(call_host(call).await)? else {
             unreachable!("{CHECKED}");
         };
         Ok(routed)
     }
 
-    async fn routing_plugin_models(
+    async fn run_routing_plugins(
         &self,
         ctx: &RoutingContext<'_>,
         run: bool,
@@ -947,13 +979,16 @@ impl Host for StepHost {
             group: group.map(str::to_owned),
             candidates: Vec::new(),
         };
-        let HostCallResponse::Models(models) = answered(call_host(call).await)? else {
+        let HostCallResponse::Models(models) = raised_as_error(call_host(call).await)? else {
             unreachable!("{CHECKED}");
         };
         Ok(models)
     }
 
-    async fn provider_request(&self, ctx: &RoutingContext<'_>) -> Result<Option<String>, Error> {
+    async fn infer_provider_request(
+        &self,
+        ctx: &RoutingContext<'_>,
+    ) -> Result<Option<String>, Error> {
         let (scope, group) = ctx.scope.wire();
         let call = HostCall::Select {
             stage: Stage::ProviderRequest,
@@ -964,13 +999,13 @@ impl Host for StepHost {
             group: group.map(str::to_owned),
             candidates: Vec::new(),
         };
-        let HostCallResponse::Models(models) = answered(call_host(call).await)? else {
+        let HostCallResponse::Models(models) = raised_as_error(call_host(call).await)? else {
             unreachable!("{CHECKED}");
         };
         Ok(models.into_iter().flatten().next())
     }
 
-    async fn pre_call_facts(
+    async fn find_pre_call_facts(
         &self,
         ctx: &RoutingContext<'_>,
         candidates: &[Arc<Deployment>],
@@ -985,13 +1020,13 @@ impl Host for StepHost {
             group: group.map(str::to_owned),
             candidates: candidates.iter().map(|d| d.id.clone()).collect(),
         };
-        let HostCallResponse::PreCall(facts) = answered(call_host(call).await)? else {
+        let HostCallResponse::PreCall(facts) = raised_as_error(call_host(call).await)? else {
             unreachable!("{CHECKED}");
         };
         Ok(facts)
     }
 
-    async fn callback_filters(
+    async fn filter_deployments_by_callbacks(
         &self,
         ctx: &RoutingContext<'_>,
         candidates: Vec<Arc<Deployment>>,
@@ -1014,22 +1049,19 @@ impl Host for StepHost {
         let HostCallResponse::Filtered(result) = call_host(call).await else {
             unreachable!("{CHECKED}");
         };
-        let (ids, preferred) = result.map_err(Error::Attempt)?;
+        let (ids, preferred) = result.map_err(Error::from)?;
         Ok(CallbackFiltered {
-            kept: answered_by_id(&candidates, &ids),
+            kept: candidates_in_id_order(&candidates, &ids),
             preferred,
         })
     }
 
-    async fn allow_fallback(
-        &self,
-        _request: &RouterRequest,
-        target: &str,
-    ) -> Result<bool, AttemptError> {
+    async fn allow_fallback(&self, target: &str) -> Result<bool, AttemptError> {
         let call = HostCall::AllowFallback {
             target: target.to_owned(),
         };
-        let HostCallResponse::AllowFallback(allowed) = answered(call_host(call).await)? else {
+        let HostCallResponse::AllowFallback(allowed) = raised_as_error(call_host(call).await)?
+        else {
             unreachable!("{CHECKED}");
         };
         Ok(allowed)
@@ -1078,6 +1110,7 @@ impl Host for StepHost {
                 | RouterEvent::RetryLogged { .. }
                 | RouterEvent::RetryPolicyRaised { .. }
                 | RouterEvent::RetryCountRaised { .. }
+                | RouterEvent::ContextWindowRaised { .. }
                 | RouterEvent::FallbackDone { .. }
                 | RouterEvent::Blocked { .. }
                 | RouterEvent::CooldownSet { .. }
@@ -1093,11 +1126,13 @@ impl Host for StepHost {
         });
     }
 
-    fn cache(&self) -> Arc<dyn RouterCache> {
-        Arc::new(StepCache)
+    fn cache(&self) -> &PythonRouterCache {
+        &PythonRouterCache
     }
+}
 
-    async fn secrets(&self, index: usize, refs: &[SecretRef]) -> Result<Vec<Value>, Error> {
+impl RegistryHost for PythonRouterHost {
+    async fn resolve_secrets(&self, index: usize, refs: &[SecretRef]) -> Result<Vec<Value>, Error> {
         let HostCallResponse::Secrets(values) = call_host(HostCall::Secrets {
             index,
             refs: refs.to_vec(),
@@ -1109,7 +1144,7 @@ impl Host for StepHost {
         Ok(values)
     }
 
-    async fn validate(&self, build: &BuildAsk<'_>) -> Result<Built, Error> {
+    async fn validate(&self, build: &DeploymentBuildCall<'_>) -> Result<Built, Error> {
         let HostCallResponse::Validated(built) =
             call_host(build_host_call(StepKind::Validate, build, None)).await
         else {
@@ -1118,7 +1153,7 @@ impl Host for StepHost {
         Ok(built)
     }
 
-    async fn provider(&self, build: &BuildAsk<'_>) -> Result<Provided, Error> {
+    async fn resolve_provider(&self, build: &DeploymentBuildCall<'_>) -> Result<Provided, Error> {
         let HostCallResponse::Provided(provided) =
             call_host(build_host_call(StepKind::Provider, build, None)).await
         else {
@@ -1127,7 +1162,11 @@ impl Host for StepHost {
         Ok(provided)
     }
 
-    async fn added(&self, build: &BuildAsk<'_>, provider: Option<&str>) -> Result<Built, Error> {
+    async fn add_deployment(
+        &self,
+        build: &DeploymentBuildCall<'_>,
+        provider: Option<&str>,
+    ) -> Result<Built, Error> {
         let HostCallResponse::Added(built) =
             call_host(build_host_call(StepKind::Added, build, provider)).await
         else {
@@ -1136,7 +1175,7 @@ impl Host for StepHost {
         Ok(built)
     }
 
-    async fn model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
+    async fn find_model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
         let lookup = serde_json::to_value(lookup).unwrap_or(Value::Null);
         let HostCallResponse::ModelInfo(response) = call_host(HostCall::ModelInfo { lookup }).await
         else {
@@ -1146,7 +1185,11 @@ impl Host for StepHost {
     }
 }
 
-fn build_host_call(kind: StepKind, build: &BuildAsk<'_>, provider: Option<&str>) -> HostCall {
+fn build_host_call(
+    kind: StepKind,
+    build: &DeploymentBuildCall<'_>,
+    provider: Option<&str>,
+) -> HostCall {
     HostCall::Build {
         kind,
         path: build.path,
@@ -1242,7 +1285,7 @@ mod tests {
     use futures_util::FutureExt;
     use litellm_router_core::{
         FailureKind, InMemoryRouterCache, Op, Router, RouterConfig, RouterDynamicConfig,
-        SeededRandomness,
+        RouterRequest, SeededRandomness,
     };
     use rstest::{fixture, rstest};
     use serde_json::{Value, json};
@@ -1252,7 +1295,7 @@ mod tests {
     fn router(config: Value, dynamic: Value) -> Router {
         let config: RouterConfig = serde_json::from_value(config).unwrap();
         let dynamic: RouterDynamicConfig = serde_json::from_value(dynamic).unwrap();
-        Router::builder(config, dynamic, Arc::new(StepHost))
+        Router::builder(config, dynamic)
             .randomness(Arc::new(SeededRandomness::new(7)))
             .build()
             .unwrap()
@@ -1270,9 +1313,10 @@ mod tests {
         };
         Driver::new(async move {
             router
-                .call(Op::from("acompletion"), request)
+                .call(&PythonRouterHost, Op::from("acompletion"), request)
                 .await
                 .map(Finish::Call)
+                .map_err(|ended| ended.error)
         })
     }
 
@@ -1300,7 +1344,7 @@ mod tests {
                 Ok::<_, litellm_cache::Error>(match cache_call {
                     CacheCall::Cooldowns { ids } => CacheOutcome::Values(
                         cache
-                            .cooldowns(ids)
+                            .get_cooldowns(ids)
                             .await?
                             .iter()
                             .map(|cooldown| cooldown.as_ref().map(|cooldown| json!(cooldown)))
@@ -1328,7 +1372,7 @@ mod tests {
                         CacheOutcome::Stored
                     }
                     CacheCall::Usage { window } => {
-                        let counts = cache.usage(window).await?;
+                        let counts = cache.get_usage(window).await?;
                         CacheOutcome::Values(
                             [counts.tokens, counts.requests]
                                 .map(|count| count.map(Value::from))
@@ -1337,7 +1381,7 @@ mod tests {
                     }
                     CacheCall::HealthStates => CacheOutcome::Value(None),
                     CacheCall::Outcomes { id } => {
-                        let outcomes = cache.outcomes(id).await?;
+                        let outcomes = cache.get_outcomes(id).await?;
                         CacheOutcome::Values(
                             [outcomes.successes, outcomes.fails]
                                 .map(|count| Some(Value::from(count)))
@@ -1679,7 +1723,7 @@ mod tests {
             .collect();
         let ids = ["c", "a", "x", "a"].map(String::from);
 
-        let kept = answered_by_id(&candidates, &ids);
+        let kept = candidates_in_id_order(&candidates, &ids);
 
         let positions: Vec<usize> = kept
             .iter()
@@ -1729,7 +1773,7 @@ mod tests {
         };
         let mut store = Store::default();
         let mut driver = Driver::new(async move {
-            pair.select(&Op::from("acompletion"), &request)
+            pair.select(&PythonRouterHost, &Op::from("acompletion"), &request)
                 .await
                 .map(|deployment| Finish::Selected {
                     deployment_id: deployment.id.clone(),

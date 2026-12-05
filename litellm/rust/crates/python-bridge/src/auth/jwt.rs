@@ -13,7 +13,7 @@ use super::settings::jwt_auth;
     frozen,
     get_all,
     name = "RustMappedClaims",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct MappedClaimsView {
     /// `get_user_id`, falling back to the email.
@@ -103,14 +103,4 @@ pub(crate) fn jwt_is_allowed_domain(
         user_email,
         &settings(litellm_jwtauth)?,
     ))
-}
-
-#[pyfunction]
-#[pyo3(signature = (claim_field, claim_value, issuer=None))]
-pub(crate) fn jwt_key_mapping_cache_key(
-    claim_field: &str,
-    claim_value: &str,
-    issuer: Option<&str>,
-) -> String {
-    authn_jwt::mapping_cache_key(claim_field, claim_value, issuer)
 }

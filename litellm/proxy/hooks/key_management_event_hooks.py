@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, has_attributes
 from litellm.proxy._types import (
     GenerateKeyRequest,
@@ -91,7 +92,7 @@ class KeyManagementEventHooks:
         # Send email notification - non-blocking, independent operation
         if data.send_invite_email is True:
             try:
-                await KeyManagementEventHooks._send_key_created_email(response.model_dump(exclude_none=True))
+                await KeyManagementEventHooks.send_key_created_email(response)
             except Exception as e:
                 verbose_proxy_logger.warning("Failed to send key created email: %s", e)
 
@@ -245,7 +246,7 @@ class KeyManagementEventHooks:
     async def async_key_deleted_hook(
         data: KeyRequest,
         keys_being_deleted: list[LiteLLM_VerificationToken],
-        response: dict,
+        response: Mapping[str, object],
         user_api_key_dict: UserAPIKeyAuth,
         litellm_changed_by: str | None = None,
     ):
@@ -445,7 +446,7 @@ class KeyManagementEventHooks:
                 )
 
                 if isinstance(litellm.secret_manager_client, BaseSecretManager):
-                    team_settings_cache: Final[dict[str | None, dict | None]] = {}
+                    team_settings_cache: Final[dict[str | None, dict[object, object] | None]] = {}
                     for key in keys_being_deleted:
                         if key.key_alias is not None:
                             team_id = getattr(key, "team_id", None)
@@ -467,7 +468,7 @@ class KeyManagementEventHooks:
     @staticmethod
     async def _get_secret_manager_optional_params(
         team_id: str | None,
-    ) -> dict | None:
+    ) -> dict[object, object] | None:
         if team_id is None:
             return None
 
@@ -477,7 +478,9 @@ class KeyManagementEventHooks:
         except ImportError:
             return None
 
-        user_api_key_cache: Final = getattr(proxy_server_module, "user_api_key_cache", None)
+        user_api_key_cache: Final = (
+            proxy_server_module.user_api_key_cache if hasattr(proxy_server_module, "user_api_key_cache") else None
+        )
 
         if prisma_client is None or user_api_key_cache is None:
             return None
@@ -542,17 +545,22 @@ class KeyManagementEventHooks:
         return False
 
     @staticmethod
-    async def _send_key_created_email(response: dict):
+    async def send_key_created_email(response: GenerateKeyResponse, *, await_delivery: bool = False) -> bool:
+        return await KeyManagementEventHooks._send_key_created_email(
+            response.model_dump(exclude_none=True), await_delivery=await_delivery
+        )
+
+    @staticmethod
+    async def _send_key_created_email(response: dict, *, await_delivery: bool = False) -> bool:
         """
         Send key created email if email sending is enabled.
 
-        This method is non-blocking - it will return silently if email is not
-        configured, and will log warnings instead of raising exceptions on failure.
+        Returns whether an email integration took the email. Raises when that integration fails to send it.
         """
         # Early exit if email is not enabled
         if not KeyManagementEventHooks._is_email_sending_enabled():
             verbose_proxy_logger.debug("Email sending not enabled, skipping key created email")
-            return
+            return False
 
         from litellm.proxy.proxy_server import general_settings, proxy_logging_obj
 
@@ -583,12 +591,24 @@ class KeyManagementEventHooks:
                     team_id=response.get("team_id", "Default Team"),
                     key_alias=response.get("key_alias", None),
                 )
-                for email_logger in initialized_email_loggers:
-                    if isinstance(email_logger, BaseEmailLogger):
+
+                async def _failure(email_logger: CustomLogger) -> Exception | None:
+                    if not isinstance(email_logger, BaseEmailLogger):
+                        return None
+                    try:
                         await email_logger.send_key_created_email(
                             send_key_created_email_event=event,
+                            await_delivery=await_delivery,
                         )
-                return
+                    except Exception as e:  # noqa: BLE001  # one provider failing must not stop the others
+                        return e
+                    return None
+
+                failures: Final = tuple([await _failure(email_logger) for email_logger in initialized_email_loggers])
+                undelivered: Final = tuple(failure for failure in failures if failure is not None)
+                if undelivered and len(undelivered) == len(failures):
+                    raise undelivered[0]
+                return True
         except ImportError:
             pass
 
@@ -610,14 +630,18 @@ class KeyManagementEventHooks:
                 key_alias=response.get("key_alias", None),
             )
             # If user configured email alerting - send an Email letting their end-user know the key was created
-            asyncio.create_task(
-                proxy_logging_obj.slack_alerting_instance.send_key_created_or_user_invited_email(
-                    webhook_event=event,
-                )
+            delivery: Final = proxy_logging_obj.slack_alerting_instance.send_key_created_or_user_invited_email(
+                webhook_event=event,
             )
+            if not await_delivery:
+                asyncio.create_task(delivery)
+            elif not await delivery:
+                raise ValueError("The email alerting integration could not deliver the email, see the proxy logs")
+            return True
+        return False
 
     @staticmethod
-    async def _send_key_rotated_email(response: dict, existing_key_alias: str | None):
+    async def _send_key_rotated_email(response: dict[str, object], existing_key_alias: str | None):
         """
         Send key rotated email if email sending is enabled.
 
