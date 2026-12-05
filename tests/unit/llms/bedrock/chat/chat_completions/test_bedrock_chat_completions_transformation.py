@@ -1315,15 +1315,33 @@ def test_sampling_flagged_row_refuses_temperature_at_an_effort_none_it_does_not_
     assert "reasoning_effort to 'none'" not in str(refused.value)
 
 
-def test_listed_daybreak_row_drops_only_its_flagged_sampling_params_while_reasoning() -> None:
+@pytest.mark.parametrize(
+    "model",
+    ["us.openai.gpt-daybreak-blue-5.6-sol", "us.openai.gpt-daybreak-blue-99-example"],
+    ids=["listed-daybreak-row", "unlisted-daybreak-name"],
+)
+def test_daybreak_drops_every_param_its_gpt_base_refuses_while_reasoning(local_cost_map: None, model: str) -> None:
     mapped: Final = AmazonBedrockRuntimeChatCompletionsConfig().map_openai_params(
-        non_default_params={"temperature": 0.2, "top_p": 0.9, "logprobs": True, "frequency_penalty": 0.5},
+        non_default_params={**GPT_PARAMS_TIED_TO_REASONING_OFF, "max_tokens": 64},
         optional_params={},
-        model="us.openai.gpt-daybreak-blue-5.6-sol",
+        model=model,
         drop_params=True,
     )
 
-    assert mapped == {"logprobs": True, "frequency_penalty": 0.5}
+    assert mapped == {"max_completion_tokens": 64}
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["us.openai.gpt-5.6-sol", "us.openai.gpt-daybreak-blue-5.6-sol", "us.openai.gpt-daybreak-blue-99-example"],
+    ids=["gpt", "listed-daybreak-row", "unlisted-daybreak-name"],
+)
+def test_temperature_1_reaches_aws_while_reasoning(local_cost_map: None, model: str) -> None:
+    mapped: Final = AmazonBedrockRuntimeChatCompletionsConfig().map_openai_params(
+        non_default_params={"temperature": 1}, optional_params={}, model=model, drop_params=False
+    )
+
+    assert mapped == {"temperature": 1}
 
 
 def test_split_reasoning_tag_splits_leading_tag():

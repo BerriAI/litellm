@@ -587,9 +587,11 @@ class TestBedrockMantleSamplingParams:
         assert (dropped, kept) == ({"stream": True}, {"temperature": 1})
 
     @pytest.mark.parametrize(
-        "model", ["openai.gpt-daybreak-blue-5.6-sol", "openai.gpt-daybreak-blue-6-luna"], ids=["5.6-sol", "6-luna"]
+        "model",
+        ["openai.gpt-daybreak-blue-5.6-sol", "openai.gpt-daybreak-blue-6-luna", "openai.gpt-daybreak-blue-99-example"],
+        ids=["5.6-sol", "6-luna", "unlisted-name"],
     )
-    def test_listed_daybreak_row_keeps_temperature_at_an_explicit_effort_none(
+    def test_daybreak_keeps_temperature_at_an_explicit_effort_none(
         self, local_cost_map: None, model: str
     ) -> None:
         request: Final[ResponsesAPIOptionalRequestParams] = {"temperature": 0.2, "reasoning": {"effort": "none"}}

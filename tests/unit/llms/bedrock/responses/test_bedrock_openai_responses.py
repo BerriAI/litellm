@@ -936,9 +936,16 @@ def test_daybreak_name_without_a_row_follows_the_gpt_5_sampling_rule(model: str)
 
 
 @pytest.mark.parametrize(
-    "model", ["us.openai.gpt-daybreak-blue-5.6-sol", "global.openai.gpt-daybreak-blue-6-sol"], ids=["us-row", "global-row"]
+    "model",
+    [
+        "us.openai.gpt-daybreak-blue-5.6-sol",
+        "global.openai.gpt-daybreak-blue-6-sol",
+        "us.openai.gpt-daybreak-blue-99-example",
+        "chat_completions/us.openai.gpt-daybreak-blue-99-example",
+    ],
+    ids=["us-row", "global-row", "unlisted-name", "unlisted-name-behind-the-chat-completions-route"],
 )
-def test_listed_daybreak_row_keeps_temperature_at_an_explicit_effort_none(model: str) -> None:
+def test_daybreak_keeps_temperature_at_an_explicit_effort_none(model: str) -> None:
     request: Final[ResponsesAPIOptionalRequestParams] = {"temperature": 0.2, "reasoning": {"effort": "none"}}
 
     params: Final = _cfg().map_openai_params(response_api_optional_params=request, model=model, drop_params=False)
