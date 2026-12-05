@@ -94,7 +94,7 @@
 | 编号 | 决策点 | 方案 | 推荐与理由 |
 |---|---|---|---|
 | OD-3 **[开工前须问用户]** | CI 平台与 runner（仓库中没有任何 CI 配置） | A：先只交付平台无关的 `xtask release-gate` 与作业说明，平台确定后再加配置。B：用户指定平台后在 Task 11 追加配置 | 推荐 A。设计只要求"CI 中的 `xtask zero-python`"，没有指定平台。Linux x86_64 runner 是 G7、G8 与 `/proc` 采样的前提 |
-| OD-5 **[待设计方决定]** | §13.1"RTO 目标，计划阶段按环境冻结"的取值 | 建议值：PG 120 s（等于现有 `billing.pg_failover_rto` 默认值），Redis 全丢后 30 s 内 ready。实例重新调度的恢复由 G8 的 2 s 启动门槛覆盖，不另设数值 | 数值由设计方在 §13.1 冻结。冻结前 Task 31 与 32 取建议值并在演练报告里标注"未冻结"，改数需同步改配置默认值与 `lease_ttl > pg_failover_rto` 校验 |
+| OD-5 **已决定 [用户裁定 2026-12-05：RTO 按建议值冻结]（用户裁定 2026-12-05 第 64 条）** | §13.1"RTO 目标，计划阶段按环境冻结"的取值 | 建议值：PG 120 s（等于现有 `billing.pg_failover_rto` 默认值），Redis 全丢后 30 s 内 ready。实例重新调度的恢复由 G8 的 2 s 启动门槛覆盖，不另设数值 | 已冻结于设计 §13.1：PG 120 s、Redis 全丢后 30 s 内 ready、实例由 G8 的 2 s 启动门槛覆盖；Task 31 与 32 按冻结值断言；以后改数需同步改配置默认值与 `lease_ttl > pg_failover_rto` 校验 |
 | OD-7 **[开工前须问用户]** | 对等冻结日与目标切换日 | 回放录制窗口必须落在切换日前 90 天内、冻结日之后（adr_010 §3，路线图 P12）。需要用户给两个日期，计划据此倒排 Task 29。用户已决定切换前必须补验 Keycloak 与 Ollama 相关 live 用例（Task 40b），补验所需时间计入倒排 | 无日期则 Task 29 只交付排期公式与检查，不排日历 |
 
 ## 用户需提供（P12 全部运行层任务的前提）
@@ -678,7 +678,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 
 **Interfaces:**
 - Consumes: `app::billing::live::pg_failover_long_stream`（既有，P2 Task 11）与其变量 `LITELLM_TEST_PG_FAILOVER_ADMIN_URL`、`LITELLM_TEST_PG_FAILOVER_CMD`，Task 30。
-- Produces: 用例 `e2e::drills::pg_failover_under_load_meets_the_frozen_rto_and_rpo`：在混合负载（`mixed.js` 的 30% 档）下触发 `LITELLM_TEST_PG_FAILOVER_CMD`，断言：RPO 为 0（`ledger-check` 无缺行）、网关在失败窗口内对新计费调用返回 503 而不发新上游调用（§13.1，§4.1）、在途长流在 `lease_ttl` 内以原 `lease_generation` 正常结算或被接管后经 `submit_evidence` 转 `settled`（设计 §11 表"PG 故障切换期间的在途长流"）、RTO 不超过 OD-5 冻结值（缺省取 `billing.pg_failover_rto` 即 120 s）、`lease_ttl > pg_failover_rto` 的启动校验在演练配置里为真、恢复后无非预期 `uncertain`。变量缺失按 `live::require` 处理，`release` 失败。
+- Produces: 用例 `e2e::drills::pg_failover_under_load_meets_the_frozen_rto_and_rpo`：在混合负载（`mixed.js` 的 30% 档）下触发 `LITELLM_TEST_PG_FAILOVER_CMD`，断言：RPO 为 0（`ledger-check` 无缺行）、网关在失败窗口内对新计费调用返回 503 而不发新上游调用（§13.1，§4.1）、在途长流在 `lease_ttl` 内以原 `lease_generation` 正常结算或被接管后经 `submit_evidence` 转 `settled`（设计 §11 表"PG 故障切换期间的在途长流"）、RTO 不超过设计 §13.1 冻结值 120 s（用户裁定 2026-12-05 第 64 条，等于 `billing.pg_failover_rto` 默认值）、`lease_ttl > pg_failover_rto` 的启动校验在演练配置里为真、恢复后无非预期 `uncertain`。变量缺失按 `live::require` 处理，`release` 失败。
 
 - [ ] **Step 1: 写测试**（上述用例，缺变量时 skip）与 `dr-drills.md` 的 PG 一节：步骤、停止条件、证据、回退（演练后一次性实例销毁）。
 - [ ] **Step 2: 本地运行**确认缺变量时按 `skipped.tsv` 记录且编译通过，过滤 `e2e::drills::pg_failover`。
@@ -692,7 +692,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 
 **Interfaces:**
 - Consumes: 既有 `app::admission::e2e::redis_flush_does_not_change_financial_truth`（本地，前缀内删除）、`app::admission::live::redis_replica_switch_long_stream`，变量 `LITELLM_TEST_REDIS_CLUSTER_URLS` 与 `LITELLM_TEST_REDIS_FAILOVER_CMD`。
-- Produces: 用例 `e2e::drills::redis_total_loss_degrades_per_section_13_1`，断言设计 §13.1 表中 Redis 一行列出的全部后果：限流窗口与并发许可清零、cooldown 与亲和重建、缓存冷启动、UI 会话失效须重新登录、MCP 会话元数据与事件缓存丢失、账本与预算不变（前后账本总额逐项相等）。`[ratelimit] fail_open` 为 false 时新请求按 fail_closed 拒绝（设计 §11"Redis 主从切换期间的长流"），在途流不被取消。RTO 不超过 OD-5（建议值 30 s 内 ready，冻结前标注"未冻结"）。
+- Produces: 用例 `e2e::drills::redis_total_loss_degrades_per_section_13_1`，断言设计 §13.1 表中 Redis 一行列出的全部后果：限流窗口与并发许可清零、cooldown 与亲和重建、缓存冷启动、UI 会话失效须重新登录、MCP 会话元数据与事件缓存丢失、账本与预算不变（前后账本总额逐项相等）。`[ratelimit] fail_open` 为 false 时新请求按 fail_closed 拒绝（设计 §11"Redis 主从切换期间的长流"），在途流不被取消。RTO 不超过设计 §13.1 冻结值：全部丢失后 30 s 内 ready（用户裁定 2026-12-05 第 64 条）。
 
 - [ ] **Step 1: 写测试与文档一节**，缺变量按 `live::require` 处理。
 - [ ] **Step 2: 本地运行确认编译与 skip 记录**，过滤 `e2e::drills::redis`。
@@ -937,6 +937,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 | 路线图 P2 节 G3 吞吐正式测量 | adr_007 §2 环境上的事务级测量 | 23 |
 | 路线图"live 验收欠账登记"与欠账总表 | 51 个被 skip 的用例清偿后才能切换 | 7、8（skip 即失败）、40b、43（登记） |
 | P11 OD-12 | GA 时 client、CLI、server 为 1.0.0 | 39b |
+| §13.1 RTO 冻结值（用户裁定 2026-12-05 第 64 条，OD-5 已决定）（收尾增补 2026-12-05） | PG 节点故障 120 s（等于 `billing.pg_failover_rto` 默认值）、Redis 全部丢失后 30 s 内 ready、实例重新调度由 G8 的 2 s 启动门槛覆盖；配置默认值已一致，无代码改动 | 31、32、33 |
 | ADR-029 的 ADR 文件（收尾增补 2026-12-05） | 设计 ADR-029 落为 `docs/adrs/adr_055_rollback_only_inside_rust.md`，验证用例 `e2e::drills::rollback::*` 三条；设计 §14 ADR 表 029 行已指向 `adr_055` | 34、39 |
 | 附录 A.2 g49 运维行与 `/metrics`（用户裁定 2026-12-05 第 52 条）（收尾增补 2026-12-05） | `/metrics` 两行"已验收"，g49 计数为 10 加 `/metrics` | 1、42b |
 | 附录 A.3.2 agent_365（用户裁定 2026-12-05 第 49 条）（收尾增补 2026-12-05） | "不适用"加 waiver；waiver 写入 `docs/parity/waivers.toml` 由 parity lane 负责 | 1、6 |
@@ -974,7 +975,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 ## 核对范围与结论
 
 
-**[收尾核对 2026-12-05]** 补核：上表"收尾增补"五行是 docs-closeout lane 按用户裁定 2026-12-05 第 49、50、52、55 条与 ADR-029 文件化写入的设计条目，任务列取本计划已有任务，反向表无新增任务。§13.1 RTO 仍未冻结（OD-5 待设计方决定），不在本 lane 范围。
+**[收尾核对 2026-12-05]** 补核：上表"收尾增补"五行是 docs-closeout lane 按用户裁定 2026-12-05 第 49、50、52、55 条与 ADR-029 文件化写入的设计条目，任务列取本计划已有任务，反向表无新增任务。§13.1 RTO 已按用户裁定 2026-12-05 第 64 条冻结（OD-5 已决定，见上表第 64 条行）。
 
 核对范围：设计 §1、§2.1、§10（含往返清单）、§11（全文，含 P2、P3 实现期回写）、§13、§13.1、§14 的 ADR-028、ADR-029、§17、附录 A 的结构（A.1 至 A.4.1）与序言。路线图 P12 节、各阶段退出条件、"live 验收欠账登记"与"后台任务归属"。欠账总表全文。adr_007、adr_010、adr_022、adr_035、adr_036 全文。P3、P4、P5、P6（经路线图与 E-LIVE-1 引用）、P7、P8、P11 计划中与门禁、skip、G3、录制、台账、live 变量、版本、镜像扫描相关的条目。`xtask` 与 `tests/test_suite` 中 `live.rs`、`replay.rs`、`bench*`、`k6_quantiles.rs`、`ttfb_probe.rs`、`bench_outbox.rs`、`main.rs`、`db.rs` 的真实代码。
 
