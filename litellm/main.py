@@ -6822,7 +6822,7 @@ def completion(
                     api_base=reached_api_base,
                 ),
                 reasoning_summary=_reasoning_summary_for_bridge,
-                api_base=api_base,
+                api_base=reached_api_base,
                 deployment_model_info=typed_deployment_model_info,
                 base_model=deployment_base_model,
             )

@@ -364,6 +364,37 @@ def settle_chat_reasoning_effort(
     return {key: value for key, value in chat_params.items() if key != "reasoning_effort"}
 
 
+_RESPONSES_ONLY_REASONING_FIELDS: Final = ("mode", "context")
+
+
+def _backend_serves_responses(shared_model_info: Mapping[str, object]) -> bool:
+    supported_endpoints: Final = shared_model_info.get("supported_endpoints")
+    if not isinstance(supported_endpoints, Sequence) or isinstance(supported_endpoints, str):
+        return True
+    return "/v1/responses" in supported_endpoints
+
+
+def _openai_accepts_responses_only_reasoning(
+    reasoning_effort: str | Mapping[str, object] | None,
+    *,
+    model_info: Mapping[str, object],
+    custom_llm_provider: str,
+    model: str,
+    base_model: str | None,
+    api_base: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+) -> bool:
+    if model_info.get("mode") == "responses" or not _reaches_openai(custom_llm_provider, api_base):
+        return False
+    requested: Final = str_keyed_mapping(reasoning_effort)
+    if requested is None or not _backend_serves_responses(model_info):
+        return False
+    accepted: Final = _OpenAIReasoningJudge(model, base_model, api_base, deployment_model_info).accepted(
+        requested, additional_drop_params=None
+    )
+    return accepted is not None and any(accepted.get(field) is not None for field in _RESPONSES_ONLY_REASONING_FIELDS)
+
+
 def backend_serves_chat_completions(shared_model_info: Mapping[str, object]) -> bool:
     """Whether the shared cost-map row lets a deployment pin ``mode: chat``. Responses-only backends
     (``gpt-5.1-codex``, ``o3-pro``, ``gpt-5.4-pro``) list only ``/v1/responses`` and must stay bridged, and
@@ -537,6 +568,17 @@ def responses_api_bridge_check(
     ):
         model_info["mode"] = "responses"
         model = model.replace("responses/", "")
+
+    if _openai_accepts_responses_only_reasoning(
+        reasoning_effort,
+        model_info=model_info,
+        custom_llm_provider=custom_llm_provider,
+        model=model,
+        base_model=base_model,
+        api_base=api_base,
+        deployment_model_info=deployment_model_info,
+    ):
+        model_info["mode"] = "responses"
 
     return model_info, model
 
