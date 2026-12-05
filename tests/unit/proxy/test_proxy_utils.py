@@ -4310,14 +4310,27 @@ class _DeferredChatProviderStream:
         )
 
 
-def _relayed_chat_stream(logging_obj, user_api_key_dict: UserAPIKeyAuth) -> AsyncIterator[object]:
+class _UnassemblableChatProviderStream(_DeferredChatProviderStream):
+    """Also keeps a chunk the chunk builder cannot assemble, so billing what the stream sent fails."""
+
+    async def _stream(self) -> AsyncIterator[object]:
+        async for chunk in super()._stream():
+            self.chunks.append("chatcmpl-unassemblable")
+            yield chunk
+
+
+def _relayed_chat_stream(
+    logging_obj,
+    user_api_key_dict: UserAPIKeyAuth,
+    provider_stream_type: type[_DeferredChatProviderStream] = _DeferredChatProviderStream,
+) -> AsyncIterator[object]:
     from litellm.proxy import proxy_server
 
     async def client_gone() -> dict[str, str]:
         return {"type": "http.disconnect"}
 
     return proxy_server.async_data_generator(
-        _DeferredChatProviderStream(logging_obj),
+        provider_stream_type(logging_obj),
         user_api_key_dict,
         {"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj},
         Request({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}, client_gone),
@@ -4373,6 +4386,29 @@ async def test_refused_chat_stream_bills_only_its_failure_when_the_client_discon
     await _eventually(lambda: any(row[0] == "failure" for row in spend_rows.rows))
 
     assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_blocked_partway_still_answers_its_block_when_billing_what_it_sent_fails(monkeypatch):
+    class BlockingHook(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+            async for chunk in response:
+                yield chunk
+                raise HTTPException(status_code=400, detail={"error": "Violated content safety policy"})
+
+    monkeypatch.setattr(litellm, "callbacks", [BlockingHook()])
+    spend_rows: Final = _SpendRows()
+    events: Final = await _read_all(
+        _relayed_chat_stream(
+            _deferred_chat_stream_logging_obj(spend_rows),
+            UserAPIKeyAuth(api_key="sk-1", request_route="/chat/completions"),
+            _UnassemblableChatProviderStream,
+        )
+    )
+    await _eventually(lambda: bool(spend_rows.failure_errors))
+
+    assert "Violated content safety policy" in str(events[-2])
+    assert spend_rows.failure_errors == [("400", "HTTPException")]
 
 
 @pytest.mark.asyncio

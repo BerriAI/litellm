@@ -6231,12 +6231,12 @@ class ProxyLogging:
     ) -> None:
         """Record what a refused stream served and bill what the provider sent that no parked response accounts for.
         A client disconnect meanwhile leaves no caller to log the refusal, so its failure log runs detached once the
-        billing ends."""
+        billing ends. A billing failure is logged and never replaces the refusal."""
         billing: Final = asyncio.ensure_future(
             ProxyLogging._record_refused_stream(request_data, served_chunks, unlogged_billing)
         )
         try:
-            await asyncio.shield(billing)
+            await asyncio.wait((billing,))
         except asyncio.CancelledError:
             logging_obj: Final = request_data.get("litellm_logging_obj")
             if not isinstance(logging_obj, Logging) or not logging_obj.claim_stream_failure_report():
@@ -6245,6 +6245,7 @@ class ProxyLogging:
                 asyncio.ensure_future(ProxyLogging._fail_refused_stream_after_disconnect(billing, fail_request))
             )
             raise
+        ProxyLogging._warn_if_billing_failed(billing)
 
     @staticmethod
     async def _record_refused_stream(
@@ -6304,12 +6305,16 @@ class ProxyLogging:
         billing: "asyncio.Future[None]", fail_request: Callable[[], Awaitable[HTTPException | None]]
     ) -> HTTPException | None:
         await asyncio.wait((billing,))
+        ProxyLogging._warn_if_billing_failed(billing)
+        return await fail_request()
+
+    @staticmethod
+    def _warn_if_billing_failed(billing: "asyncio.Future[None]") -> None:
         billing_error: Final = None if billing.cancelled() else billing.exception()
         if billing_error is not None:
             verbose_proxy_logger.warning(
                 "Billing a refused stream failed: %s(%s)", type(billing_error).__name__, billing_error
             )
-        return await fail_request()
 
     @staticmethod
     async def shield_refused_stream_failure_report(
