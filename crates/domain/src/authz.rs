@@ -924,6 +924,9 @@ fn team_admin_allows(action: &Action) -> bool {
                 | AdminResource::VectorStores
 
                 | AdminResource::Workflows
+                // Its own team's stored agent definitions and those of its users (§8.23.7.1): only
+                // a target with a team reaches it, so registered agents stay with the organization.
+                | AdminResource::Agents
         ),
         Action::Write(r) => matches!(
             r,
@@ -933,6 +936,7 @@ fn team_admin_allows(action: &Action) -> bool {
                 | AdminResource::Invitations
                 | AdminResource::Integrations
                 | AdminResource::VectorStores
+                | AdminResource::Agents
         ),
         Action::RotateKey | Action::ClaimKey | Action::McpSubmit => true,
         // Its own team's routing test: a dry run billed to the team (user ruling 2026-12-03).
@@ -1014,8 +1018,13 @@ fn member_allows(action: &Action) -> bool {
                 | AdminResource::ProviderConnections
                 | AdminResource::Prompts
                 | AdminResource::Workflows
+                // The member's own stored agent definitions (§8.23.7.1).
+                | AdminResource::Agents
         ),
-        Action::Write(r) => matches!(r, AdminResource::Keys | AdminResource::ProviderConnections),
+        Action::Write(r) => matches!(
+            r,
+            AdminResource::Keys | AdminResource::ProviderConnections | AdminResource::Agents
+        ),
         // Only on the member's own keys (`role_allows` checks the owner): the owner claims (D27-a).
         Action::RotateKey | Action::ClaimKey | Action::McpSubmit => true,
         Action::Inference
