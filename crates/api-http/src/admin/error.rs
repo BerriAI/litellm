@@ -148,6 +148,14 @@ impl AdminError {
     pub fn code(&self) -> &'static str {
         self.code
     }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub(crate) fn details(&self) -> &Value {
+        &self.details
+    }
 }
 
 impl IntoResponse for AdminError {
