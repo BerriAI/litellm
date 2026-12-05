@@ -2296,6 +2296,40 @@ async def test_add_litellm_data_to_request_honors_header_tags(header_tags: str):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("body", [{}, {"tags": ["other"]}], ids=["header_only", "header_and_body_tags"])
+async def test_repeated_tag_header_lines_give_the_budget_check_every_charged_tag(body: dict[str, list[str]]):
+    from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/chat/completions",
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": b"",
+            "headers": [(b"x-litellm-tags", b"first"), (b"x-litellm-tags", b"spent")],
+        }
+    )
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="hashed-key")
+    pre_auth_body: Final = {"model": "gpt-4o", **copy.deepcopy(body)}
+    LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
+        request=request, request_data=pre_auth_body, user_api_key_dict=user_api_key_dict
+    )
+
+    enriched: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}], **copy.deepcopy(body)},
+        request=request,
+        user_api_key_dict=user_api_key_dict,
+        proxy_config=ProxyConfig(),
+        general_settings={},
+    )
+
+    assert set(enriched["metadata"]["tags"]) <= set(get_tags_from_request_body(request_body=pre_auth_body))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("header_tags", ["usecase:a", "usecase:a, ,"], ids=["header", "header_with_empty_entries"])
 @pytest.mark.parametrize(
     "metadata",
