@@ -67,9 +67,8 @@ from litellm.cost.shared.response_usage import (
     get_response_model,
     get_usage_object,
     infer_call_type,
-    is_known_usage_objects,
     request_service_tier,
-    usage_from_model,
+    with_known_usage_object,
 )
 from litellm.cost.shared.rust_pricing import rust_priced_cost
 from litellm.cost.shared.tool_call_cost_tracking import StandardBuiltInToolCostTracking
@@ -529,12 +528,7 @@ def completion_cost(
                         usage_obj: dict | Usage | None = completion_response.get("usage", {})
                     else:
                         usage_obj = getattr(completion_response, "usage", {})
-                    if isinstance(usage_obj, BaseModel) and not is_known_usage_objects(usage_obj=usage_obj):
-                        setattr(
-                            completion_response,
-                            "usage",
-                            usage_from_model(usage_obj),
-                        )
+                    with_known_usage_object(completion_response, usage_obj)
                     if isinstance(usage_obj, (DecisionsUsage, OpenAIDecisionUsage)):
                         _usage = decisions_usage(usage_obj).model_dump()
                     elif isinstance(usage_obj, ExtractionUsage):

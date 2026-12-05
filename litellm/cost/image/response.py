@@ -116,7 +116,7 @@ def image_cost(request: CostRequest, response: ImageResponse) -> float:
         optional_params=request.optional_params,
         litellm_logging_obj=request.litellm_logging_obj,
     )
-    with_known_usage_object(response)
+    with_known_usage_object(response, response.usage)
     return price_first_candidate(
         candidates,
         completion_response=response,
