@@ -14,12 +14,15 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use rstest::rstest;
+
     use super::health_check;
     use crate::{
         ErrorKind, Pools,
         test_support::{database_endpoint, local_endpoint},
     };
 
+    #[rstest]
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn answers_when_the_database_is_up() -> Result<(), Box<dyn StdError>> {
@@ -27,6 +30,7 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
     #[tokio::test]
     async fn a_refusing_server_fails_the_check_long_before_the_pool_timeout()
     -> Result<(), Box<dyn StdError>> {

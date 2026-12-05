@@ -205,7 +205,7 @@ async fn the_connect_timeout_follows_the_config_then_the_url_then_prisma(
         &format!("general_settings:\n  database_url: \"{WRITER}{writer_query}\"\n  {configured}\n"),
         &[(
             "DATABASE_URL_READ_REPLICA",
-            &format!("postgresql://app:secret@replica.internal/proxy{replica_query}"),
+            &format!("postgresql://app@replica.internal/proxy{replica_query}"),
         )],
     )
     .await;

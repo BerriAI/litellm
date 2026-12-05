@@ -598,6 +598,7 @@ mod tests {
         })
     }
 
+    #[rstest]
     #[tokio::test(start_paused = true)]
     async fn an_unanswered_handshake_fails_the_waiter_at_the_connect_timeout()
     -> Result<(), Box<dyn StdError>> {
@@ -614,6 +615,7 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
     #[tokio::test(start_paused = true)]
     async fn an_unanswered_handshake_keeps_waiting_without_a_connect_timeout()
     -> Result<(), Box<dyn StdError>> {
@@ -626,6 +628,7 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
     #[tokio::test]
     async fn an_unanswered_handshake_fails_the_acquire_as_unreachable_long_before_its_timeout()
     -> Result<(), Box<dyn StdError>> {
