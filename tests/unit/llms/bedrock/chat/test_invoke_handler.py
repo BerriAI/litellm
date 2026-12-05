@@ -1036,9 +1036,9 @@ def test_openai_chat_body_invoke_stream_rebuilds_the_tool_call_and_usage(
 def test_qwen3_invoke_stream_moves_inline_reasoning_to_reasoning_content(_aws_test_credentials: None) -> None:
     model_id: Final = "qwen.qwen3-32b-v1:0"
     deltas: Final = (
-        {"role": "assistant", "content": "<reasoning>91 is 7"},
-        {"content": " times 13</reasoning>"},
-        {"content": "No."},
+        {"role": "assistant", "content": "<reasoning>91 is 7</reasoning>"},
+        {"content": "<reasoning> times 13</reasoning>"},
+        {"content": "\n\nNo."},
     )
     body: Final = b"".join(
         _bedrock_event_stream_frame(

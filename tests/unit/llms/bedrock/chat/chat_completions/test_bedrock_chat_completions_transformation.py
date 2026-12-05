@@ -1292,6 +1292,7 @@ def test_split_reasoning_tag_drops_an_empty_tag():
         "<reas",
         "Hello <reasoning>later</reasoning>",
         "<reasoning></reasoning>",
+        "<reasoning>91 is 7</reasoning><reasoning> times 1</reasoning>\n<reasoning>3</reasoning>\n\nNo.",
     ],
 )
 @pytest.mark.parametrize("chunk_size", [1, 3, 7])
@@ -1325,6 +1326,11 @@ def _run_splitter(chunks):
 
 def test_reasoning_tag_splitter_handles_tags_split_across_chunks():
     assert _run_splitter(["<reas", "oning>I think", " so</reas", "oning>\n\nHel", "lo"]) == ("I think so", "Hello")
+
+
+def test_reasoning_tag_splitter_joins_reasoning_wrapped_per_chunk():
+    chunks = ["<reasoning>91 is 7</reasoning>", "<reasoning> times 1</reasoning>", "<reasoning>3</reasoning>", "\n\nNo."]
+    assert _run_splitter(chunks) == ("91 is 7 times 13", "No.")
 
 
 def test_reasoning_tag_splitter_passes_plain_content_through():
