@@ -312,10 +312,10 @@ mod tests {
         async fn evict_key(&self, _: &KeyHash) -> Result<(), auth_core::Error> {
             Ok(())
         }
-        async fn fetch_json(&self, _: &str) -> Result<Option<Value>, auth_core::Error> {
+        async fn fetch_json(&self, _: &str) -> Result<auth_core::JsonFetch, auth_core::Error> {
             self.jwks
                 .clone()
-                .map(Some)
+                .map(auth_core::JsonFetch::Document)
                 .ok_or(auth_core::Error::NeedsPython)
         }
         async fn fetch_userinfo(

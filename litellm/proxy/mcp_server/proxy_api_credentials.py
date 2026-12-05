@@ -22,6 +22,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     ProxyCredentialMintFailure,
     ReloadUserFailure,
 )
+from litellm.types.proxy.agent_identity import AgentStamp
 
 
 async def lookup_consent_teams(user_id: str) -> tuple[ConsentTeam, ...] | ReloadUserFailure:
@@ -54,6 +55,7 @@ async def mint_proxy_credential(
     allowed_routes: Sequence[str] | None = None,
     expires_in: int | None = None,
     dpop_jkt: str | None = None,
+    agent: AgentStamp | None = None,
 ) -> MintedProxyCredential | ProxyCredentialMintFailure:
     """Mint the ``lite login`` credential for a consented grant. Membership is checked
     live against the database row, so a team the user left between consent and redemption (or between refreshes)
@@ -95,6 +97,7 @@ async def mint_proxy_credential(
         allowed_routes=allowed_routes,
         expires_in_seconds=expires_in,
         dpop_jkt=dpop_jkt,
+        agent=agent,
     )
     return MintedProxyCredential(
         key=key,

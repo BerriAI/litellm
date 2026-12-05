@@ -465,7 +465,10 @@ mod tests {
 
         let fetched = state.jwt_io.fetch_json(&url).await;
 
-        assert_eq!(fetched.ok(), Some(None));
+        assert_eq!(
+            fetched.ok(),
+            Some(litellm_gateway_auth_core::JsonFetch::TransportFailed)
+        );
         state.close().await;
     }
 
