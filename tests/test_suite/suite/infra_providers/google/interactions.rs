@@ -499,3 +499,17 @@ fn both_adapters_declare_interactions_for_a_gemini_model_only() {
     let caps = VertexAdapter::new(deps()).capabilities(&claude.view());
     assert!(!caps.native.contains(Protocol::Interactions));
 }
+
+#[tokio::test]
+async fn a_whole_answer_without_usage_is_unreadable_and_never_settles_at_zero() {
+    let mut bare = completed("int_6");
+    bare.as_object_mut().unwrap().remove("usage");
+    let upstream = Upstream::start(Reply::json(200, &bare)).await;
+    let error = gemini_create(&upstream, create_request(json!({})))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, true)
+    );
+}
