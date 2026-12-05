@@ -335,8 +335,12 @@ def _get_request(
     return client.build_request("GET", url, headers=headers, timeout=USE_CLIENT_DEFAULT if timeout is None else timeout)
 
 
-def _with_identity_encoding(headers: Mapping[str, str] | None) -> Mapping[str, str]:
-    return {**(headers or {}), "Accept-Encoding": "identity"}
+def _accepted_encodings(budget: int | None) -> str:
+    return ", ".join(sorted(frozenset(chain.from_iterable(_readable_codings(budget))))) or "identity"
+
+
+def _with_accepted_encodings(headers: Mapping[str, str] | None, budget: int | None) -> Mapping[str, str]:
+    return {**(headers or {}), "Accept-Encoding": _accepted_encodings(budget)}
 
 
 def _read_last_hop(
@@ -408,7 +412,7 @@ class _ImageBodyReader:
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
     ) -> Response:
-        request: Final = _get_request(self.client, url, _with_identity_encoding(headers), timeout)
+        request: Final = _get_request(self.client, url, _with_accepted_encodings(headers, self.budget), timeout)
         return _read_last_hop(self.client, request, follow_redirects, self._read_body, self.client.max_redirects)
 
     def _read_body(self, response: Response) -> Response:
@@ -432,7 +436,7 @@ class _AsyncImageBodyReader:
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
     ) -> Response:
-        request: Final = _get_request(self.client, url, _with_identity_encoding(headers), timeout)
+        request: Final = _get_request(self.client, url, _with_accepted_encodings(headers, self.budget), timeout)
         return await _async_read_last_hop(
             self.client, request, follow_redirects, self._read_body, self.client.max_redirects
         )

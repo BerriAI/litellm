@@ -711,11 +711,51 @@ async def test_convert_url_to_base64_accepts_an_image_of_exactly_the_size_limit(
         await _convert_url_to_base64(mode, url)
 
 
-@pytest.mark.parametrize("mode", ("sync", "async"))
-async def test_convert_url_to_base64_asks_for_an_uncompressed_image(probe_server, mode):
-    url = probe_server.serve(_image_path(), Served(content_type="image/png", body=PNG_BODY, gzip="when_accepted"))
+COMPRESSIBLE_BODY: Final = PNG_BODY.ljust(64 * 1024, b"0")
 
-    assert await _convert_url_to_base64(mode, url) == f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+
+async def _convert_url_to_base64_within_budget(mode: str, url: str, max_bytes: int) -> str:
+    if mode == "sync":
+        return convert_url_to_base64(url, max_bytes=max_bytes)
+    return await async_convert_url_to_base64(url, max_bytes=max_bytes)
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_convert_url_to_base64_lets_the_host_compress_the_image(probe_server, mode):
+    path = _image_path()
+    finished = threading.Event()
+    url = probe_server.serve(
+        path, Served(content_type="image/png", body=COMPRESSIBLE_BODY, gzip="when_accepted", finished=finished)
+    )
+
+    assert await _convert_url_to_base64(mode, url) == (
+        f"data:image/png;base64,{base64.b64encode(COMPRESSIBLE_BODY).decode()}"
+    )
+    assert await asyncio.to_thread(finished.wait, 30)
+    assert probe_server.sent[path] < len(COMPRESSIBLE_BODY) // 4
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_convert_url_to_base64_asks_for_an_uncompressed_image_within_a_request_budget(probe_server, mode):
+    path = _image_path()
+    finished = threading.Event()
+    url = probe_server.serve(
+        path, Served(content_type="image/png", body=COMPRESSIBLE_BODY, gzip="when_accepted", finished=finished)
+    )
+
+    assert await _convert_url_to_base64_within_budget(mode, url, MEBIBYTE) == (
+        f"data:image/png;base64,{base64.b64encode(COMPRESSIBLE_BODY).decode()}"
+    )
+    assert await asyncio.to_thread(finished.wait, 30)
+    assert probe_server.sent[path] == len(COMPRESSIBLE_BODY)
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_convert_url_to_base64_refuses_a_gzipped_image_within_a_request_budget(probe_server, mode):
+    url = probe_server.serve(_image_path(), Served(content_type="image/png", body=COMPRESSIBLE_BODY, gzip="always"))
+
+    with pytest.raises(litellm.ImageFetchError, match="compressed the image with gzip"):
+        await _convert_url_to_base64_within_budget(mode, url, MEBIBYTE)
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))

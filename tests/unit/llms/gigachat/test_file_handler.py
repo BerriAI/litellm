@@ -6,12 +6,16 @@ upload_file_sync, and upload_file_async covering caching, base64 data URL decodi
 network errors, and the full upload flow.
 """
 
+import asyncio
 import json
+import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 
+import litellm
+from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.llms.gigachat import file_handler
 from litellm.llms.gigachat.file_handler import (
     _file_cache,
@@ -19,6 +23,14 @@ from litellm.llms.gigachat.file_handler import (
     _parse_data_url,
     upload_file_async,
     upload_file_sync,
+)
+from tests.unit.litellm_core_utils.image_probe_server import (
+    LARGE_IMAGE_REPEATS,
+    MEBIBYTE,
+    PNG_BODY,
+    Served,
+    large_chunked_image,
+    running_probe_server,
 )
 
 FILE_MODULE = "litellm.llms.gigachat.file_handler"
@@ -123,108 +135,60 @@ class TestParseDataUrl:
 
 
 # ---------------------------------------------------------------------------
-# _download_image_sync
+# _download_image_sync / _download_image_async
 # ---------------------------------------------------------------------------
 
 
-class TestDownloadImageSync:
-    @patch(f"{FILE_MODULE}.get_httpx_client")
-    def test_downloads_image_successfully(self, mock_http_handler_cls):
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.content = b"fake-image-bytes"
-        mock_response.headers = {"content-type": "image/jpeg"}
-        mock_client.get.return_value = mock_response
-        mock_http_handler_cls.return_value = mock_client
-
-        content_bytes, content_type, ext = file_handler._download_image_sync("https://example.com/img.jpg")
-
-        assert content_bytes == b"fake-image-bytes"
-        assert content_type == "image/jpeg"
-        assert ext == "jpeg"
-        mock_client.get.assert_called_once_with("https://example.com/img.jpg")
-
-    @patch(f"{FILE_MODULE}.get_httpx_client")
-    def test_raises_on_http_error(self, mock_http_handler_cls):
-        mock_client = MagicMock()
-        mock_client.get.side_effect = httpx.HTTPStatusError(
-            "Not Found",
-            request=httpx.Request("GET", "https://example.com/404"),
-            response=httpx.Response(status_code=404, request=httpx.Request("GET", "https://example.com/404")),
-        )
-        mock_http_handler_cls.return_value = mock_client
-
-        with pytest.raises(httpx.HTTPStatusError):
-            file_handler._download_image_sync("https://example.com/404")
-
-    @patch(f"{FILE_MODULE}.get_httpx_client")
-    def test_parse_content_type_fallback(self, mock_http_handler_cls):
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.content = b"data"
-        mock_response.headers = {}
-        mock_client.get.return_value = mock_response
-        mock_http_handler_cls.return_value = mock_client
-
-        _, content_type, ext = file_handler._download_image_sync("https://example.com/img")
-
-        assert content_type == "image/jpeg"
-        assert ext == "jpeg"
-
-    @patch(f"{FILE_MODULE}.get_httpx_client")
-    def test_extracts_extension_from_parametrized_type(self, mock_http_handler_cls):
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.content = b"data"
-        mock_response.headers = {"content-type": "image/png; charset=utf-8"}
-        mock_client.get.return_value = mock_response
-        mock_http_handler_cls.return_value = mock_client
-
-        _, _, ext = file_handler._download_image_sync("https://example.com/img.png")
-
-        assert ext == "png"
+async def _download_image(mode: str, url: str) -> tuple[bytes, str, str]:
+    if mode == "sync":
+        return file_handler._download_image_sync(url)
+    return await file_handler._download_image_async(url)
 
 
-# ---------------------------------------------------------------------------
-# _download_image_async
-# ---------------------------------------------------------------------------
+@pytest.fixture
+def probe_server(monkeypatch):
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    with running_probe_server() as server:
+        yield server
 
 
-class TestDownloadImageAsync:
-    @pytest.mark.asyncio
-    @patch(f"{FILE_MODULE}.get_async_httpx_client")
-    async def test_downloads_image_successfully(self, mock_get_client):
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.content = b"fake-image-bytes"
-        mock_response.headers = {"content-type": "image/webp"}
-        mock_client.get = AsyncMock(return_value=mock_response)
-        mock_get_client.return_value = mock_client
+class TestDownloadImage:
+    @pytest.mark.parametrize("mode", ("sync", "async"))
+    @pytest.mark.parametrize(
+        ("content_type", "expected_type", "expected_ext"),
+        (
+            ("image/webp", "image/webp", "webp"),
+            ("image/png; charset=utf-8", "image/png; charset=utf-8", "png"),
+            (None, "image/jpeg", "jpeg"),
+        ),
+    )
+    async def test_returns_the_image_with_its_type_and_extension(
+        self, probe_server, mode, content_type, expected_type, expected_ext
+    ):
+        url = probe_server.serve("/img", Served(content_type=content_type, body=PNG_BODY))
 
-        content_bytes, content_type, ext = await file_handler._download_image_async(
-            "https://example.com/img.webp"
-        )
+        assert await _download_image(mode, url) == (PNG_BODY, expected_type, expected_ext)
 
-        assert content_bytes == b"fake-image-bytes"
-        assert content_type == "image/webp"
-        assert ext == "webp"
-        mock_client.get.assert_called_once_with("https://example.com/img.webp")
+    @pytest.mark.parametrize("mode", ("sync", "async"))
+    async def test_raises_on_an_error_status(self, probe_server, mode):
+        url = probe_server.serve("/missing.png", Served(status=404, content_type="text/plain", body=b"missing"))
 
-    @pytest.mark.asyncio
-    @patch(f"{FILE_MODULE}.get_async_httpx_client")
-    async def test_raises_on_http_error(self, mock_get_client):
-        mock_client = MagicMock()
-        mock_client.get = AsyncMock(
-            side_effect=httpx.HTTPStatusError(
-                "Forbidden",
-                request=httpx.Request("GET", "https://example.com/403"),
-                response=httpx.Response(status_code=403, request=httpx.Request("GET", "https://example.com/403")),
-            )
-        )
-        mock_get_client.return_value = mock_client
+        with pytest.raises(httpx.HTTPStatusError, match="404"):
+            await _download_image(mode, url)
 
-        with pytest.raises(httpx.HTTPStatusError):
-            await file_handler._download_image_async("https://example.com/403")
+    @pytest.mark.parametrize("mode", ("sync", "async"))
+    async def test_refuses_an_image_over_the_size_limit_without_downloading_all_of_it(
+        self, probe_server, monkeypatch, mode
+    ):
+        monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 1)
+        finished = threading.Event()
+        url = probe_server.serve("/photo.png", large_chunked_image(finished))
+
+        with pytest.raises(litellm.ImageFetchError, match="exceeds maximum allowed size"):
+            await _download_image(mode, url)
+
+        assert await asyncio.to_thread(finished.wait, 30)
+        assert probe_server.sent["/photo.png"] < LARGE_IMAGE_REPEATS * MEBIBYTE // 4
 
 
 # ---------------------------------------------------------------------------
