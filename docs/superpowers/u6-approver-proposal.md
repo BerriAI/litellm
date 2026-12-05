@@ -1,52 +1,18 @@
-# U6 approver proposal (2026-12-02)
+# U6 approver proposal (2026-12-02, refreshed 2026-12-06)
 
-Status: PROPOSAL ONLY. No row below is approved. [用户裁定 2026-12-05：ruling 57] The user is the sole approver for every role, so `docs/parity/approvers.toml` now names the user alone (`approvers = ["aidenpan"]`, the git author name). Approving or rejecting each row below is still the user's decision (P12 plan U6, OD-10): the "User approval" column reads `pending` until the user writes `approved` or `rejected` in it. Source: block 4 of the P12 parity ledger (`.superpowers/sdd/2026-11-06-rust-rewrite-p12-parity-launch/progress.md`, "Block 4"), re-checked against the tree at `989c3bd317`. Nothing was run.
+Status: refreshed against the merged tree at `e4bbc59ed1` (all 17 final lanes, rulings 44-68), nothing built or run. [用户裁定 2026-12-05：ruling 57] The user is the sole approver for every role, so `docs/parity/approvers.toml` names the user alone (`approvers = ["aidenpan"]`, the git author name). [用户裁定 2026-12-05：ruling 65] The proposal is refreshed against the merged tree and batch-approved: every 不适用 (waiver) row reads `approved` in the "User approval" column and has its entry in `docs/parity/waivers.toml`; a row whose proposal is "decide" is not approved and goes back to the coordinator, who asks the user one question at a time. Source: block 4 of the P12 parity ledger (`.superpowers/sdd/2026-11-06-rust-rewrite-p12-parity-launch/progress.md`, "Block 4"), first checked at `989c3bd317`, re-checked against `e4bbc59ed1`.
 
-How to read it: each row is a design appendix row currently marked 待核实 or 不适用 that has no waiver and no `[设计方决定]` marker, so rule R4 reports it. "Proposal" is what the evidence supports; "approve" means the user (or a listed approver) accepts the reason. With a single listed approver that person may be the proposer, the approver and the committer of a waiver, and the recorder and reviewer of a batch (adr_050 decision 7, `Approvers::holds_every_role`). If a second approver is ever listed, the old rule returns: three different people per batch and waiver, and the proposer of a waiver cannot be its approver (go-live checklist items 11 and 12). Rows marked `n/a, no waiver` are re-binds, pending lanes or withdrawn waivers and need no signature.
+How to read it: each row is a design appendix row currently marked 待核实 or 不适用 that has no waiver and no `[设计方决定]` or `[用户决定]` marker, so rule R4 (or R2 for a 待核实 row) reports it. "Proposal" is what the evidence supports; "approve" means the user accepts the reason. With a single listed approver that person may be the proposer, the approver and the committer of a waiver, and the recorder and reviewer of a batch (adr_050 decision 7, `Approvers::holds_every_role`). If a second approver is ever listed, the old rule returns: three different people per batch and waiver, and the proposer of a waiver cannot be its approver (go-live checklist items 11 and 12). A waiver never hides a metered unit without a price or a security refusal; such a row is "decide".
 
-Counts: 79 待核实 rows (section 1), 14 不适用 rows without a marker (section 2), 2 new 不适用 proposals (section 3). Section 4 records the P10 access-groups `group_budget` proposal. Eleven of the 79 rows are not 不适用 proposals: they are marked "re-bind" or "decide".
+Counts at `e4bbc59ed1`: 35 待核实 rows (section 1), 16 不适用 rows without a marker (section 2), 2 new 不适用 proposals that are now "decide" (section 3), and the P10 access-groups `group_budget` write half (section 4). At `989c3bd317` the counts were 79, 14, 2 and 1; section 5 lists what was dropped and why.
 
-## 1. Rows marked 待核实 (79)
+The rows of section 1 are flipped from 待核实 to 不适用 in the design appendix with the waiver's reason, because the gate reads the waiver only for a 不适用 row (`xtask/src/parity/gate.rs` `reason_findings`); a 待核实 row stays open (R2) whatever waivers.toml holds.
+
+## 1. Rows marked 待核实 (35)
 
 | Row | Proposal | One-line reason | User approval |
 |---|---|---|---|
-| `A1:agentcore` | re-bind (not 不适用) | served as an A2A bridge agent, crates/infra-a2a/src/bridges/agentcore.rs:234; the provider-ledger row is stale | n/a, no waiver |
-| `A1:anthropic_text` | 不适用 (waiver) | the anthropic adapter serves no text completion route | pending |
-| `A1:assemblyai` | 不适用 (waiver) | transcript API is an async job outside the engine and the gateway chat docs show a raw key | pending |
-| `A1:azure_ai/agents` | 不适用 (waiver) | the five P9 bridges (langgraph, langflow, databricks, watsonx, agentcore) do not include it; the response shape is unconfirmed | pending |
-| `A1:azure_ai/doc-intelligence` | 不适用 (waiver) | async analyze job answers 202 with an Operation-Location header, outside the engine job shape | pending |
-| `A1:bing_grounding` | 不适用 (waiver) | an agent tool, no standalone search endpoint | pending |
-| `A1:chatgpt` | 撤回 waiver（[用户裁定 2026-12-04：ruling 28] 已实现，台账为 implemented，live 待凭证） | — | n/a, no waiver |
-| `A1:cursor` | 不适用 (waiver), pending design | the three cursor routes have no design text (P4 OD-2, held for the design owner); they are refused with 400 by `api_http::passthrough_routes::builtin_provider_routes_without_a_readable_model_are_refused_before_any_upstream_call` | pending |
-| `A1:databricks_agent` | re-bind (not 不适用) | served as an A2A bridge agent, crates/infra-a2a/src/bridges/databricks_agent.rs:176 | n/a, no waiver |
-| `A1:duckduckgo` | 不适用 (waiver) | no official search API | pending |
-| `A1:e2b` | re-bind (not 不适用) | sandbox-runner backend exists, crates/sandbox-runner/src/backend/e2b.rs:1 (P7); the row says "other phase, accept when it lands" | n/a, no waiver |
-| `A1:gdc` | 不适用 (waiver) | prediction paths and JSON were not read | pending |
-| `A1:github_copilot` | 撤回 waiver（[用户裁定 2026-12-04：ruling 28] 已实现，台账为 implemented，live 待凭证） | — | n/a, no waiver |
-| `A1:google_pse` | 不适用 (waiver) | closed to new customers and ends 2027-01-01, endpoint unconfirmed | pending |
-| `A1:langflow` | re-bind (not 不适用) | served as an A2A bridge agent, crates/infra-a2a/src/bridges/langflow.rs:92 | n/a, no waiver |
-| `A1:langgraph` | re-bind (not 不适用) | served as an A2A bridge agent, crates/infra-a2a/src/bridges/langgraph.rs:117 | n/a, no waiver |
-| `A1:manus` | 撤回 waiver（[用户裁定 2026-12-04：ruling 28] 已实现，台账为 implemented，live 待凭证） | — | n/a, no waiver |
-| `A1:microsoft_365_copilot` | 撤回 waiver（[用户裁定 2026-12-04：ruling 28] 已实现，台账为 implemented，live 待凭证） | — | n/a, no waiver |
-| `A1:milvus` | 不适用 (waiver) | vector port shape unverified, ruled not implemented | pending |
-| `A1:mongodb` | 不适用 (waiver) | no HTTP or JSON route, the Data API is end of life | pending |
-| `A1:nvidia_riva` | 不适用 (waiver) | no usable official documentation | pending |
-| `A1:opencode_go` | 不适用 (waiver) | per-model protocol selection needs engine support, awaiting a ruling | pending |
-| `A1:opensandbox` | re-bind (not 不适用) | sandbox-runner backend exists (crates/sandbox-runner/src/backend/code_sandbox.rs:2 names it; fake in tests/test_suite/src/fake_opensandbox.rs) | n/a, no waiver |
-| `A1:opensearch` | 不适用 (waiver) | vendor pages returned navigation only | pending |
-| `A1:pg_vector` | 不适用 (waiver) | SQL only | pending |
-| `A1:pydantic_ai_agents` | 不适用 (waiver) | no adapter or bridge exists; a Pydantic AI agent that speaks A2A registers as an ordinary A2A agent (P9 Task 28), so no provider row is needed | pending |
-| `A1:reducto` | 不适用 (waiver) | the reference gateway has no reducto implementation (litellm/llms/reducto holds an empty module) and no vendor documentation was read | pending |
-| `A1:s3_vectors` | 不适用 (waiver) | vector port shape unverified, ruled not implemented | pending |
-| `A1:sagemaker_chat` | 不适用 (waiver) | the sagemaker adapter serves the TGI payload only and this variant is not implemented | pending |
-| `A1:sagemaker_nova` | 不适用 (waiver) | the sagemaker adapter serves the TGI payload only and this variant is not implemented | pending |
-| `A1:scaledown` | 不适用 (waiver) | vendor documents no chat endpoint, only /compress/raw/, compression belongs to P8 | pending |
-| `A1:soniox` | 不适用 (waiver) | REST plus websocket, outside the engine | pending |
-| `A1:text-completion-codestral` | 不适用 (waiver) | the FIM endpoint answers a chat-shaped body for a completion and the completions protocol has no response mapper for it | pending |
-| `A1:transcribe` | pending lane (not 不适用) | the coordinator ruled on 2026-12-02 that it is built, not waived: lane `feature/transcribe-usage`, against the Python reference; no AWS Transcribe usage parser exists in the tree yet (only `polly.rs:325 transcribe`) | n/a, no waiver |
-| `A1:valkey` | 不适用 (waiver) | FT.SEARCH over the Redis protocol | pending |
-| `A1:vertex_ai/agent_engine` | 不适用 (waiver) | same: no bridge, response and stream shapes unconfirmed | pending |
-| `A1:vertex_ai_beta` | 不适用 (waiver) | the vertex adapter has no v1beta1 route selection | pending |
+| `A1:pydantic_ai_agents` | 不适用 (waiver) | no adapter or bridge exists for this provider; a Pydantic AI agent that speaks A2A registers as an ordinary A2A agent (POST /v1/agents, served by POST /a2a/{agent_id}/message/send), so no provider row is needed | pending |
 | `A2-g27:POST /management/v1/teams/{team_id}/members/bulk_delete` | 不适用 (waiver) | one DELETE per membership; the bulk form of members is the addition only (design 8.11.2) | pending |
 | `A2-g27:POST /management/v1/teams/{team_id}/members/bulk_update` | 不适用 (waiver) | one PATCH per membership; the bulk form of members is the addition only (design 8.11.2) | pending |
 | `A2-g27:POST /management/v1/users/bulk_delete` | 不适用 (waiver) | one DELETE per user; the bulk forms of users are creation and update (design 8.11.2) | pending |
@@ -71,7 +37,9 @@ Counts: 79 待核实 rows (section 1), 14 不适用 rows without a marker (secti
 | `A2-g38:GET /coordination_redis/settings` | 不适用 (waiver) | replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9) | pending |
 | `A2-g38:POST /coordination_redis/settings` | 不适用 (waiver) | replaced by bootstrap configuration, read-only status via GET /admin/v1/system/dependencies (design 8.11.9) | pending |
 | `A2-g38:POST /coordination_redis/settings/test` | 不适用 (waiver) | replaced by bootstrap configuration, connection test via POST /admin/v1/system/dependencies:test (design 8.11.9) | pending |
+| `A2-g42:POST /config/field/delete` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | pending |
 | `A2-g42:GET /config/field/info` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | pending |
+| `A2-g42:POST /config/field/update` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | pending |
 | `A2-g42:GET /config/list` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | pending |
 | `A2-g42:POST /config/update` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | pending |
 | `A2-g42:GET /config/yaml` | 不适用 (waiver) | replaced by typed resources or bootstrap configuration (design 8.11.9) | pending |
@@ -79,60 +47,57 @@ Counts: 79 待核实 rows (section 1), 14 不适用 rows without a marker (secti
 | `A2-g42:POST /config_overrides/cyberark` | 不适用 (waiver) | replaced by bootstrap configuration (design 8.11.9) | pending |
 | `A2-g42:DELETE /config_overrides/hashicorp_vault` | 不适用 (waiver) | replaced by bootstrap configuration (design 8.11.9) | pending |
 | `A2-g42:POST /config_overrides/hashicorp_vault` | 不适用 (waiver) | infrastructure connection, read-only status only (design 8.11.9) | pending |
-| `A2-g49:GET /debug/asyncio-tasks` | 不适用 (waiver) | Python interpreter introspection, no Rust counterpart (OD-8) | pending |
-| `A2-g49:GET /debug/memory/details` | 不适用 (waiver) | Python interpreter introspection, no Rust counterpart (OD-8) | pending |
-| `A2-g49:POST /debug/memory/gc/configure` | 不适用 (waiver) | Python interpreter introspection, no Rust counterpart (OD-8) | pending |
-| `A2-g49:GET /debug/memory/summary` | 不适用 (waiver) | Python interpreter introspection, no Rust counterpart (OD-8) | pending |
-| `A2-g49:GET /debug/report` | 不适用 (waiver) | Python interpreter introspection, no Rust counterpart (OD-8) | pending |
-| `A2-g49:POST /lazy/warm/{name}` | 不适用 (waiver) | Python lazy route loading, no Rust counterpart (OD-8) | pending |
-| `A2-g49:GET /memory-usage` | 不适用 (waiver) | Python interpreter introspection, no Rust counterpart (OD-8) | pending |
-| `A2-g49:GET /memory-usage-in-mem-cache` | 不适用 (waiver) | Python interpreter introspection, no Rust counterpart (OD-8) | pending |
-| `A2-g49:GET /memory-usage-in-mem-cache-items` | 不适用 (waiver) | Python interpreter introspection, no Rust counterpart (OD-8) | pending |
-| `A2-g49:GET /otel-spans` | 不适用 (waiver) | replaced by the OpenTelemetry backend (OD-8) | pending |
 
-## 2. Rows marked 不适用 without a `[设计方决定]` marker (14)
+The A2 reasons are the dispositions of the parity fixtures under `tests/test_suite/fixtures/admin/parity/` (each route is `not_applicable` there, `api_http`/`http_identity` admin parity tests check every fixture row is a row of appendix A.2); none of the routes is served by `crates/api-http/src` (the cache module states that `cache/settings` and `coordination_redis/settings` have no write route, `crates/api-http/src/admin/cache.rs:3`). Two g42 rows are new since `989c3bd317`: `POST /config/field/delete` and `POST /config/field/update` (design appendix A.2, "2026-12-05 收尾核对"). `A1:pydantic_ai_agents` stays the one A.1 row in 待核实 (design A.1 row, ledger `tests/test_suite/fixtures/provider_ledger.toml` `pydantic_ai_agents` is `n/a`, deferred to P9); the A2A registry it was deferred to is accepted (appendix A.2 A2A / Agents rows `POST /v1/agents` and `POST [/v1]/a2a/{agent_id}/message/send`). The public catalog still lists a "Pydantic AI" agent type (`crates/app/data/public/agent_create_fields.json:193`, served verbatim by `crates/app/src/admin/public_catalog.rs:31`); its form is the plain A2A form (`use_a2a_form_fields`), recorded here as a note, not a blocker.
+
+## 2. Rows marked 不适用 without a marker (16)
 
 Each row says 不适用 in the design appendix but carries no marker and no waiver, so R4 reports it.
 
 | Row | Proposal | One-line reason | User approval |
 |---|---|---|---|
-| `A2-g01:POST /queue/chat/completions` | 不适用 (waiver) | Python-only queue shim; chat completions are served by the engine directly | pending |
-| `A2-g40:GET /liteadmin/slack/connect/{token}` | 不适用 (waiver) | `liteadmin` is the [ENT] control plane, outside this repository | pending |
-| `A2-g40:POST /liteadmin/slack/connect/{token}` | 不适用 (waiver) | same: [ENT] Slack connect flow | pending |
-| `A3.5:custom` | 不适用 (waiver) | Python `custom` provider class hook; no Rust plugin loading by design | pending |
-| `A3.10:4` | 不适用 (waiver) | Python-runtime-only item in the A.3.10 list | pending |
-| `A3.10:15` | 不适用 (waiver) | same | pending |
-| `A3.10:16` | 不适用 (waiver) | same | pending |
-| `A4:Python SDK（import litellm）` | 不适用 (waiver) | the rewrite ships a gateway and CLI, not a Python package | pending |
-| `A4:lite autoroute start/stop（本机临时 proxy）` | 不适用 (waiver) | local temporary proxy of the Python CLI; `litellm-server` is run directly | pending |
-| `A4:litellm-core 打包` | 不适用 (waiver) | Python wheel packaging | pending |
-| `A4:litellm-proxy-extras（Prisma 迁移 SQL 包）` | 不适用 (waiver) | Prisma migrations replaced by `scripts/schema.sql` rebuild | pending |
-| `A4:Helm migrations-job` | 不适用 (waiver) | no migration job; schema is applied from `scripts/schema.sql` | pending |
-| `A4:liteadmin（[ENT]）` | 不适用 (waiver) | [ENT] product, separate repository | pending |
-| `A4:CloudFormation 部署栈（[ENT]）` | 不适用 (waiver) | [ENT] deployment artifact, separate repository | pending |
+| `A2-g01:POST /queue/chat/completions` | 不适用 (waiver) | P3, D15: replaced by /v1/chat/completions with litellm.priority; queueing is in P9 (design 8.24.8) | pending |
+| `A2-g40:GET /liteadmin/slack/connect/{token}` | 不适用 (waiver) | not ported: external Slack admin-agent bridge (design 8.17.4 table B) | pending |
+| `A2-g40:POST /liteadmin/slack/connect/{token}` | 不适用 (waiver) | not ported: external Slack admin-agent bridge (design 8.17.4 table B) | pending |
+| `A2-g48:MOUNT /_next` | 不适用 (waiver) | Next.js build output prefix; the console is a Vite build under /ui/assets | pending |
+| `A2-g48:MOUNT /litellm-asset-prefix/_next` | 不适用 (waiver) | Next.js build output prefix; the console is a Vite build under /ui/assets | pending |
+| `A3.5:custom` | 不适用 (waiver) | the legacy user Python secret manager class: the gateway runs no user Python (design 2.4), ADR-031 replaces user code with webhook and CEL, and secret reads are on the startup critical path, so no webhook secret backend is offered | pending |
+| `A3.10:4` | 不适用 (waiver) | reset_budget: a new calendar period creates a new budget_accounts row (the deterministic id of D4 includes period_start), so no reset job exists; a credit goes through budget-adjustments (design 8.11.3) | pending |
+| `A3.10:15` | 不适用 (waiver) | update_spend: the settlement transaction writes spend_events, spend_rollups and budget_accounts synchronously (design 8.7, D22), so there is no spend buffer queue | pending |
+| `A3.10:16` | 不适用 (waiver) | update_daily_tag_spend: the tag rollup is written in the settlement transaction (scope_type = tag, scope_id is a TagId, D22) | pending |
+| `A4:Python SDK（import litellm）` | 不适用 (waiver) | zero Python (design 2.4); an in-process SDK would create a second routing and billing path (design 2.2, 2.3) | pending |
+| `A4:lite autoroute start/stop（本机临时 proxy）` | 不适用 (waiver) | the server depends on PG and Redis (design 4.1) and cannot run as a dependency-free temporary process; the capability is served by gateway-side smart routing | pending |
+| `A4:litellm-core 打包` | 不适用 (waiver) | a Python package; zero Python, no Python package is published (design 2.2) | pending |
+| `A4:litellm-proxy-extras（Prisma 迁移 SQL 包）` | 不适用 (waiver) | no migration mechanism (design 9), the schema is a single SSOT compiled into the binary; no Python package is published; a fresh launch has no history (design 13) | pending |
+| `A4:Helm migrations-job` | 不适用 (waiver) | same reason as litellm-proxy-extras: no migration mechanism (design 9), the schema is a single SSOT compiled into the binary and applied by the db-init first-install job | pending |
+| `A4:liteadmin（[ENT]）` | 不适用 (waiver) | the capability is covered by the console; enterprise code must not be referenced (design 2.4) | pending |
+| `A4:CloudFormation 部署栈（[ENT]）` | 不适用 (waiver) | AWS deployment is covered by the Terraform module (deploy/terraform/aws); enterprise content is not copied | pending |
 
-The A3.10 reasons are inferred from the row ids only; the approver should confirm the three rows against the design text before signing.
+The two g48 rows are new since `989c3bd317` (P10 Task 35 marked them 不适用 without a marker). The A3.10 reasons are the 依据 column of the A.3.10 table (rows 4, 15, 16), and the A4 reasons are the 理由 column of the A.4 table; the `Helm migrations-job` 理由 cell says 同上, which refers to the `litellm-proxy-extras` row above it.
 
-## 3. New 不适用 proposals (2)
+Open finding outside the waivers: the status cell of every A4 不适用 row reads `不适用（附理由）`, and `附理由` is one of the placeholder reasons of the gate (`PLACEHOLDER_REASONS`, `xtask/src/parity/gate.rs:9`), so R4ReasonPlaceholder still fires for those rows (the seven above and the three marked Moyai, telemetry and Lens rows) until the design cell carries the 理由 text in its parentheses. That is a design edit, left to the coordinator.
+
+## 3. New 不适用 proposals (2), now "decide"
 
 | Row | Proposal | One-line reason | User approval |
 |---|---|---|---|
-| A.3.6 `responses_api_deployment` | 不适用 (waiver) | the gateway owns Responses API state (design 8.15), so a deployment-pinned responses store has no counterpart | pending |
-| A.3.4 Redis batch | 不适用 (waiver) | design 8.2 requires one round trip per decision; a batched Redis pipeline contradicts it | pending |
+| A.3.6 `responses_api_deployment` | decide | the design row reads `未开始（归 P4）` (design A.3.6) and the P3 phase note keeps it in P4 (`responses_api_deployment 归 P4`); waiving it would turn planned work into 不适用, which changes design semantics | not approved, back to the coordinator |
+| A.3.4 Redis batch | decide | the design row is one row `redis（含 cluster、节点隔离、batch）` in `实现中`; waiving the batch variant needs the row split, and the related legacy `batch_redis_get` is already 不适用 because a prefetch would bypass the authorization check (A.3.3, `[设计方决定]`), a security refusal a waiver may not carry | not approved, back to the coordinator |
 
 ## 4. P10 access-groups `group_budget`
 
-Proposed 不适用: design 8.11.2 puts limits on the grantee (key, team, user), not on the access group, so a group-level budget has no counterpart. Needs the same waiver and approvers as the rows above.
+Approved through the three `A2-g28 … /access_group/{access_group}/budget` waivers of section 1, which carry the same reason: design 8.11.2 puts limits on the grantee (key, team, user), not on the access group. The console `group_budget` section is a read-only report of `budget-balances?…&resource_kind=access_group` (`console/src/pages/specs/tenancy.ts:135`, test `pages_tenancy::group_budget_is_a_read_only_report_of_the_scopes_access_group_balances`), and A.3.11 `访问组` is 已验收. No appendix row of its own exists, so there is no separate waiver entry. User approval: approved (ruling 65).
 
-## 5. Rows to re-bind rather than waive
+## 5. Rows dropped since `989c3bd317`
 
-These look implemented in the merged tree; waiving them would hide working code. Re-bind them in the P12 ledger instead (section 1 marks them "re-bind"; the P12 ledger rows are bound to the code by the status correction section): `agentcore`, `langgraph`, `langflow`, `databricks_agent` (A2A bridges under `crates/infra-a2a/src/bridges/`), `e2b` and `opensandbox` (sandbox-runner backends). `transcribe` is a pending lane (`feature/transcribe-usage`, coordinator ruling 2026-12-02), so it gets no waiver. `cursor` waits for the design owner.
+- 34 A.1 rows are now `实现中` in the design (served; they stay open under R2 until accepted, they are no waiver candidates): agentcore, assemblyai, azure_ai/agents, azure_ai/doc-intelligence, chatgpt, cursor, databricks_agent, duckduckgo, e2b, gdc, github_copilot, google_pse, langflow, langgraph, manus, microsoft_365_copilot, milvus, mongodb, nvidia_riva, opencode_go, opensandbox, opensearch, pg_vector, reducto, s3_vectors, sagemaker_chat, sagemaker_nova, scaledown, soniox, text-completion-codestral, transcribe, valkey, vertex_ai/agent_engine, vertex_ai_beta.
+- 2 A.1 rows are 不适用 with a `[用户决定 2026-12-04 第 15、29 条]` marker: anthropic_text (no catalog price for the text models, unpriced admission refused) and bing_grounding (two metered units per call without a catalog price). Both are marker rows, so they need no waiver, and a waiver could not carry them (unpriced metered units).
+- 10 A2-g49 rows (`/debug/*`, `/lazy/warm/{name}`, `/memory-usage*`, `/otel-spans`) are 不适用 with a `[用户决定]` marker.
+- Rows decided by later rulings carry markers in the design and need no waiver: ruling 44 (Gemini img, imgedit, video are endpoint notes inside A.1 rows), ruling 45 (codex two rows, gigachat, langfuse, milvus, openai_passthrough, typesafe: `[用户决定]`), ruling 49 (A.3.2 `agent_365`: `[用户决定 2026-12-05 第 49 条]`).
 
-Not verified: nothing was built or run; all file:line citations come from reading the tree at `989c3bd317`.
+## 6. How an approved row becomes a waiver
 
-## 6. How an approved row becomes a waiver (2026-12-05)
-
-Nothing in this section is applied yet. When the user writes `approved` in a row, the row is copied into `docs/parity/waivers.toml` as one entry; a `rejected` row stays open in the design appendix and keeps blocking the cut-over profile.
+Each approved row is one entry of `docs/parity/waivers.toml` (parser `parse_waivers`, `xtask/src/parity/ledger.rs:217`; fields `row`, `reason`, `proposer`, `approver`, `anchor`, all non-empty, no other field):
 
 ```toml
 [[waiver]]
@@ -140,7 +105,7 @@ row = "<the row id of the table, without backticks>"
 reason = "<the one-line reason of the table>"
 proposer = "aidenpan"
 approver = "aidenpan"
-anchor = "<the design section or 不适用 A.1 row that states the reason>"
+anchor = "<the design section, fixture or test that states the reason>"
 ```
 
-Proposer and approver may both be the user only while `approvers.toml` lists one name (ruling 57). The ratchet then also accepts that the same author commits the entry. Waivers decided by later rulings (44: Gemini img, imgedit and video; 45: codex, gigachat, langfuse, milvus, openai_passthrough and typesafe passthroughs; 49: agent_365) are written by the lanes that carry those rulings and follow the same template.
+Proposer and approver may both be the user only while `approvers.toml` lists one name (ruling 57); the ratchet then also accepts that the same author commits the entry (`waiver_findings`, `xtask/src/parity/ratchet.rs:126`). A `rejected` row would stay open in the design appendix and keep blocking the cut-over profile.
