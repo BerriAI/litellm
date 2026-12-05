@@ -7929,12 +7929,12 @@ async def _sent_with_two_sdk_retries(logging_obj: LiteLLMLoggingObj) -> object:
             _mantle_responses_body("failed", error=None, usage=dict(_FAILED_ATTEMPT_USAGE)), id="no error at all"
         ),
         pytest.param(
-            {"status": "failed", "error": {"message": "Model quota exceeded"}},
+            {"status": "failed", "error": {"message": "Model quota exceeded"}, "usage": dict(_FAILED_ATTEMPT_USAGE)},
             id="a body the responses model cannot parse",
         ),
     ],
 )
-async def test_a_response_the_provider_failed_is_never_retried(
+async def test_a_response_the_provider_failed_and_billed_is_never_retried(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     send: Callable[[LiteLLMLoggingObj], Awaitable[object]],
@@ -7948,6 +7948,43 @@ async def test_a_response_the_provider_failed_is_never_retried(
 
     assert raised.value.status_code == 500
     assert vllm.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "send",
+    [
+        pytest.param(_sent_through_a_router_retrying_twice, id="a router retrying twice"),
+        pytest.param(_sent_with_two_sdk_retries, id="two SDK retries"),
+    ],
+)
+@pytest.mark.parametrize(
+    "failed_body",
+    [
+        pytest.param(_mantle_responses_body("failed", error=dict(_SERVER_ERROR_FAILURE)), id="a server error"),
+        pytest.param(_mantle_responses_body("failed", error=None, usage=None), id="no error at all"),
+        pytest.param(
+            {"status": "failed", "error": {"message": "Model quota exceeded"}},
+            id="a body the responses model cannot parse",
+        ),
+    ],
+)
+async def test_a_response_the_provider_failed_without_usage_is_retried_like_an_http_500(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    send: Callable[[LiteLLMLoggingObj], Awaitable[object]],
+    failed_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    vllm: Final = respx_mock.route(host="fake-vllm.test").mock(
+        side_effect=[httpx.Response(200, json=failed_body), httpx.Response(200, json=failed_body), _answered_attempt]
+    )
+
+    response: Final = await send(_request_logging_obj(_SuccessRowRecorder(), "usage-less-failed-body-retried"))
+
+    assert isinstance(response, ResponsesAPIResponse)
+    assert response.status == "completed"
+    assert vllm.call_count == 3
 
 
 @pytest.mark.asyncio
@@ -9205,7 +9242,6 @@ def test_a_three_turn_bridged_conversation_maps_each_overlong_id_the_same_way_ev
     assert (later_call[0], later_output) == ("function_call", ("function_call_output", later_call[1])), sent
     assert isinstance(later_call[1], str) and len(later_call[1]) <= _CALL_ID_LIMIT, sent
     assert len({call_id for _, call_id in sent[2]}) == 3, sent
-
 
 
 _OVERLONG_HISTORY_IDS: Final = [_OVERLONG_FUNCTION_ID] * 2 + [_OVERLONG_CUSTOM_ID] * 2

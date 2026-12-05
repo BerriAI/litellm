@@ -41,7 +41,7 @@ from litellm.constants import (
     STREAM_SSE_DONE_STRING,
 )
 from litellm.exceptions import MidStreamFallbackError, RateLimitError, ServiceUnavailableError
-from litellm.litellm_core_utils.agentic_followup_failure import mark_agentic_followup_failure
+from litellm.litellm_core_utils.agentic_followup_failure import mark_agentic_followup_failure, mark_failed_response
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
@@ -412,7 +412,9 @@ def failed_response_exception(
         headers=headers,
         logging_obj=logging_obj,
     )
-    mark_agentic_followup_failure(failure, served_rounds)
+    mark_failed_response(failure)
+    if served_rounds:
+        mark_agentic_followup_failure(failure, served_rounds)
     return failure
 
 

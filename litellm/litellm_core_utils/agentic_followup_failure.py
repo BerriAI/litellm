@@ -6,6 +6,7 @@ from litellm.types.utils import Usage
 ServedRound: TypeAlias = tuple[Usage, float]
 
 _MARK_ATTRIBUTE: Final = "_litellm_agentic_followup_mark"
+_FAILED_RESPONSE_ATTRIBUTE: Final = "_litellm_failed_response"
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +30,14 @@ def is_agentic_followup_failure(error: BaseException) -> bool:
 def rounds_served_before(error: BaseException) -> tuple[ServedRound, ...]:
     mark: Final = _mark_of(error)
     return () if mark is None else mark.served_rounds
+
+
+def mark_failed_response(error: BaseException) -> None:
+    setattr(error, _FAILED_RESPONSE_ATTRIBUTE, True)
+
+
+def is_failed_response(error: BaseException) -> bool:
+    return getattr(error, _FAILED_RESPONSE_ATTRIBUTE, False) is True
 
 
 def carry_agentic_followup_mark(source: BaseException, mapped: BaseException) -> None:

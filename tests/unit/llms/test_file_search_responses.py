@@ -1146,11 +1146,14 @@ async def test_emulated_file_search_bills_both_rounds_when_the_follow_up_answers
     [
         pytest.param(lambda: _fireworks_round("failed", [], input_tokens=300, output_tokens=0), id="status failed"),
         pytest.param(
-            lambda: httpx.Response(500, json={"error": {"message": "The model stopped mid-answer"}}), id="HTTP 500"
+            lambda: httpx.Response(
+                200, json={**json.loads(_fireworks_round("failed", [], 0, 0).content), "usage": None}
+            ),
+            id="status failed without usage",
         ),
     ],
 )
-async def test_emulated_file_search_whose_follow_up_fails_is_not_retried(
+async def test_emulated_file_search_whose_follow_up_answers_status_failed_is_not_retried(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, follow_up: Callable[[], httpx.Response]
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -1181,3 +1184,37 @@ async def test_emulated_file_search_whose_follow_up_fails_is_not_retried(
 
     assert provider.call_count == 2
     assert vector_search.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_emulated_file_search_whose_follow_up_answers_http_500_is_retried(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    answer: Final = {"type": "message", "id": "msg_x", "role": "assistant", "status": "completed", "content": []}
+    provider: Final = respx_mock.post("https://api.fireworks.ai/inference/v1/responses").mock(
+        side_effect=[
+            _fireworks_round("completed", [_FILE_SEARCH_CALL], input_tokens=100, output_tokens=10),
+            httpx.Response(500, json={"error": {"message": "upstream overloaded"}}),
+            _fireworks_round("completed", [_FILE_SEARCH_CALL], input_tokens=100, output_tokens=10),
+            _fireworks_round("completed", [answer], input_tokens=300, output_tokens=20),
+        ]
+    )
+    vector_search: Final = AsyncMock(return_value={"data": []})
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "kimi-k3", "litellm_params": {"model": "fireworks_ai/kimi-k3", "api_key": "fw-test-key"}}
+        ],
+        num_retries=2,
+        retry_after=0,
+    )
+
+    with patch("litellm.vector_stores.main.asearch", new=vector_search):
+        response: Final = await router.aresponses(
+            model="kimi-k3", input="what is X?", tools=[{"type": "file_search", "vector_store_ids": ["vs_kb"]}]
+        )
+
+    assert response.status == "completed"
+    assert provider.call_count == 4
+    assert vector_search.await_count == 2

@@ -10,6 +10,8 @@ from pydantic_core import to_jsonable_python
 
 from litellm.litellm_core_utils.agentic_followup_failure import (
     ServedRound,
+    is_agentic_followup_failure,
+    is_failed_response,
     mark_agentic_followup_failure,
     rounds_served_before,
 )
@@ -256,7 +258,8 @@ def every_round_billed_on_failure(logging_obj: object, first: ResponsesAPIRespon
     except (Exception, CancelledError) as error:
         first_round: Final = _served_first_round(first)
         served_first: Final = () if first_round is None else (first_round,)
-        mark_agentic_followup_failure(error, (*served_first, *rounds_served_before(error)))
+        if is_failed_response(error) or is_agentic_followup_failure(error):
+            mark_agentic_followup_failure(error, (*served_first, *rounds_served_before(error)))
         if first_round is not None and isinstance(logging_obj, LiteLLMLoggingObj) and before is not None:
             _bill_every_round_on_failure(logging_obj, first_round, before)
         raise

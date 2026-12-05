@@ -2359,16 +2359,21 @@ def _router_falling_back_once() -> litellm.Router:
 @pytest.mark.parametrize(
     ("round_two", "rounds_billed", "billed_tokens"),
     [
-        pytest.param(_server_error, (_ROUND_ONE_BODY,), (71, 19), id="round two answers HTTP 500"),
         pytest.param(
             lambda: _ok(_FAILED_ROUND_TWO_BODY),
             (_ROUND_ONE_BODY, _FAILED_ROUND_TWO_BODY),
             (71 + 149, 19 + 5),
             id="round two answers status failed",
         ),
+        pytest.param(
+            lambda: _ok({**_FAILED_ROUND_TWO_BODY, "usage": None}),
+            (_ROUND_ONE_BODY,),
+            (71, 19),
+            id="round two answers status failed without usage",
+        ),
     ],
 )
-async def test_non_stream_auto_execute_whose_follow_up_fails_is_not_retried_and_bills_the_rounds_it_served(
+async def test_non_stream_auto_execute_whose_follow_up_answers_status_failed_is_not_retried_and_bills_its_rounds(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     round_two: Callable[[], httpx.Response],
@@ -2397,6 +2402,37 @@ async def test_non_stream_auto_execute_whose_follow_up_fails_is_not_retried_and_
     assert len(recorder.failed) == 1
     assert (recorder.failed[0]["prompt_tokens"], recorder.failed[0]["completion_tokens"]) == billed_tokens
     assert recorder.failed[0]["response_cost"] == pytest.approx(sum(_round_cost(body) for body in rounds_billed))
+
+
+@pytest.mark.asyncio
+async def test_non_stream_auto_execute_whose_follow_up_answers_http_500_is_retried_and_bills_every_round_served(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    provider: Final = _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (_ok(_ROUND_ONE_BODY), _server_error(), _ok(_RETRIED_ROUND_ONE), _ok(_ROUND_TWO_BODY)),
+    )
+    recorder: Final = _RoundRecorder()
+
+    with _echo_tool_served("PING") as tool_executions:
+        response: Final = await _router_retrying_twice().aresponses(
+            model="gpt-5.6",
+            input="Call echo with PING",
+            tools=[dict(_ECHO_MCP_TOOL)],
+            litellm_logging_obj=_rounds_logging_obj(recorder, "mcp-rounds-follow-up-http-500-under-retries"),
+        )
+    await _settle(lambda: len(recorder.logged) > 0)
+
+    assert isinstance(response, ResponsesAPIResponse)
+    assert provider.call_count == 4
+    assert tool_executions.await_count == 2
+    assert len(recorder.logged) == 1
+    row: Final = recorder.logged[0]
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (71 + 500 + 149, 19 + 40 + 5)
+    assert row["response_cost"] == pytest.approx(
+        _round_cost(_ROUND_ONE_BODY) + _round_cost(_RETRIED_ROUND_ONE) + _round_cost(_ROUND_TWO_BODY)
+    )
 
 
 @pytest.mark.asyncio
