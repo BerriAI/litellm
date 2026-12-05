@@ -1438,6 +1438,18 @@ def bedrock_model_accepts_cache_points(model: str | None, deployment_model: str 
     return declared is not False
 
 
+def bedrock_model_known_to_accept_cache_points(model: str, deployment_model: str | None = None) -> bool:
+    deployment_declared: Final = (
+        None if deployment_model is None else bedrock_declared_cache_point_support(deployment_model)
+    )
+    declared: Final = (
+        deployment_declared if deployment_declared is not None else bedrock_declared_cache_point_support(model)
+    )
+    if declared is not None:
+        return declared
+    return _is_claude(model) or get_bedrock_base_model(model).startswith("amazon.nova")
+
+
 def bedrock_declared_cache_point_support(model: str) -> bool | None:
     if _OPENAI_FAMILY_MODEL_RE.search(model):
         return False

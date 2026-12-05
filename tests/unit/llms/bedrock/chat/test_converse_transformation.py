@@ -9301,6 +9301,319 @@ def test_transform_request_neutralized_tool_output_guarded_mid_history(monkeypat
     )
 
 
+@pytest.mark.parametrize(
+    ("tool_message", "cache_point"),
+    [
+        pytest.param(
+            {"role": "tool", "tool_call_id": "c1", "content": "lookup result", "cache_control": {"type": "ephemeral"}},
+            {"type": "default"},
+            id="string-content",
+        ),
+        pytest.param(
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": [{"type": "text", "text": "lookup result", "cache_control": {"type": "ephemeral"}}],
+            },
+            {"type": "default"},
+            id="list-content",
+        ),
+        pytest.param(
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": [
+                    {"type": "text", "text": "lookup result", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+                ],
+                "cache_control": {"type": "ephemeral"},
+            },
+            {"type": "default"},
+            id="message-mark-over-part-mark",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("user_turn", "optional_params"),
+    [
+        pytest.param({"role": "user", "content": "look it up"}, {}, id="unguarded"),
+        pytest.param(
+            {"role": "user", "content": [{"type": "guarded_text", "text": "look it up"}]},
+            {"guardrailConfig": {"guardrailIdentifier": "gid", "guardrailVersion": "1"}},
+            id="guarded",
+        ),
+    ],
+)
+def test_transform_request_neutralized_tool_result_keeps_its_cache_point(
+    monkeypatch,
+    tool_message: Mapping[str, object],
+    cache_point: Mapping[str, str],
+    user_turn: Mapping[str, object],
+    optional_params: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "modify_params", False)
+
+    result: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-sonnet-5-5",
+        messages=[
+            user_turn,
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+            },
+            tool_message,
+        ],
+        optional_params=dict(optional_params),
+        litellm_params={},
+        headers={},
+    )
+
+    _assert_no_structured_tool_blocks(result)
+    sent_blocks: Final = tuple(chain.from_iterable(message["content"] for message in result["messages"]))
+    assert [block for block in sent_blocks if "cachePoint" in block] == [{"cachePoint": cache_point}]
+    last_blocks: Final = result["messages"][-1]["content"]
+    assert "lookup result" in json.dumps(last_blocks)
+    assert last_blocks[-1] == {"cachePoint": cache_point}
+
+
+@pytest.mark.parametrize(
+    ("model", "litellm_params", "sends_cache_point"),
+    [
+        pytest.param(
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/llama-profile",
+            {},
+            False,
+            id="unmapped-profile",
+        ),
+        pytest.param(
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/claude-profile",
+            {"base_model": "bedrock/us.anthropic.claude-sonnet-5-5"},
+            True,
+            id="profile-with-claude-base-model",
+        ),
+    ],
+)
+def test_transform_request_neutralized_tool_result_sends_a_cache_point_only_to_a_model_known_to_accept_one(
+    monkeypatch, model: str, litellm_params: Mapping[str, object], sends_cache_point: bool
+):
+    monkeypatch.setattr(litellm, "modify_params", False)
+
+    result: Final = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "look it up"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "lookup result", "cache_control": {"type": "ephemeral"}},
+        ],
+        optional_params={},
+        litellm_params=dict(litellm_params),
+        headers={},
+    )
+
+    _assert_no_structured_tool_blocks(result)
+    assert ("cachePoint" in json.dumps(result["messages"])) is sends_cache_point
+
+
+@pytest.mark.parametrize(
+    "tool_message",
+    [
+        pytest.param(
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": [
+                    {"type": "text", "text": "lookup result", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+                ],
+                "cache_control": {"type": "ephemeral"},
+            },
+            id="message-and-part-marks",
+        ),
+        pytest.param(
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": [
+                    {"type": "text", "text": "lookup", "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": "result", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                ],
+            },
+            id="two-marked-parts",
+        ),
+    ],
+)
+def test_transform_request_tool_result_cache_point_matches_with_and_without_tools(
+    monkeypatch, tool_message: Mapping[str, object]
+):
+    monkeypatch.setattr(litellm, "modify_params", False)
+    tools: Final = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+
+    def cache_points(optional_params: Mapping[str, object]) -> list[object]:
+        result: Final = AmazonConverseConfig()._transform_request(
+            model="us.anthropic.claude-sonnet-5-5",
+            messages=[
+                {"role": "user", "content": "look it up"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+                },
+                dict(tool_message),
+            ],
+            optional_params=dict(optional_params),
+            litellm_params={},
+            headers={},
+        )
+        blocks: Final = chain.from_iterable(message["content"] for message in result["messages"])
+        return [block for block in blocks if "cachePoint" in block]
+
+    with_tools: Final = cache_points({"tools": tools})
+    assert len(with_tools) == 1
+    assert cache_points({}) == with_tools
+
+
+@pytest.mark.parametrize(
+    "assistant_message",
+    [
+        pytest.param(
+            {
+                "role": "assistant",
+                "content": "checking",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+                "cache_control": {"type": "ephemeral"},
+            },
+            id="message-mark",
+        ),
+        pytest.param(
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "checking", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+            },
+            id="part-mark",
+        ),
+    ],
+)
+def test_transform_request_assistant_tool_call_cache_point_matches_with_and_without_tools(
+    monkeypatch, assistant_message: Mapping[str, object]
+):
+    monkeypatch.setattr(litellm, "modify_params", False)
+    tools: Final = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+
+    def cache_points_by_message(optional_params: Mapping[str, object]) -> list[list[object]]:
+        result: Final = AmazonConverseConfig()._transform_request(
+            model="us.anthropic.claude-sonnet-5-5",
+            messages=[
+                {"role": "user", "content": "look it up"},
+                dict(assistant_message),
+                {"role": "tool", "tool_call_id": "c1", "content": "lookup result"},
+                {"role": "user", "content": "go on"},
+            ],
+            optional_params=dict(optional_params),
+            litellm_params={},
+            headers={},
+        )
+        return [[block for block in message["content"] if "cachePoint" in block] for message in result["messages"]]
+
+    with_tools: Final = cache_points_by_message({"tools": tools})
+    assert [len(points) for points in with_tools] == [0, 1, 0]
+    assert cache_points_by_message({}) == with_tools
+
+
+@pytest.mark.parametrize(
+    ("system_marked", "cached_results"),
+    [
+        pytest.param(False, [1, 2, 3, 4], id="no-system-point"),
+        pytest.param(True, [2, 3, 4], id="system-point"),
+    ],
+)
+def test_transform_request_without_tools_keeps_only_the_newest_tool_result_cache_points_bedrock_accepts(
+    monkeypatch, system_marked: bool, cached_results: list[int]
+):
+    monkeypatch.setattr(litellm, "modify_params", False)
+    exchanges: Final = chain.from_iterable(
+        (
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": f"c{index}", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": f"c{index}",
+                "content": f"result {index}",
+                "cache_control": {"type": "ephemeral"},
+            },
+        )
+        for index in range(5)
+    )
+    system_mark: Final = {"cache_control": {"type": "ephemeral"}} if system_marked else {}
+
+    result: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-sonnet-5-5",
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": "be brief", **system_mark}]},
+            {"role": "user", "content": "look it up"},
+            *exchanges,
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    _assert_no_structured_tool_blocks(result)
+    system_points: Final = sum(1 for block in result["system"] if "cachePoint" in block)
+    marked_messages: Final = [
+        json.dumps(message["content"])
+        for message in result["messages"]
+        if any("cachePoint" in block for block in message["content"])
+    ]
+    assert system_points + len(marked_messages) == 4
+    assert [index for index in range(5) if any(f"result {index}]" in text for text in marked_messages)] == cached_results
+
+
+def test_transform_request_without_tools_keeps_a_tool_result_cache_point_next_to_a_list_message_with_a_message_mark(
+    monkeypatch,
+):
+    monkeypatch.setattr(litellm, "modify_params", False)
+    mark: Final = {"type": "ephemeral"}
+
+    result: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-sonnet-5-5",
+        messages=[
+            {"role": "system", "content": "be brief"},
+            {
+                "role": "user",
+                "cache_control": mark,
+                "content": [{"type": "text", "text": f"part {index}", "cache_control": mark} for index in range(3)],
+            },
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c0", "content": "result 0", "cache_control": mark},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    _assert_no_structured_tool_blocks(result)
+    cache_points: Final = sum(
+        sum(1 for block in message["content"] if "cachePoint" in block) for message in result["messages"]
+    )
+    tool_result: Final = result["messages"][-1]["content"]
+    assert cache_points == 4
+    assert "result 0]" in json.dumps(tool_result)
+    assert any("cachePoint" in block for block in tool_result)
+
+
 @pytest.mark.asyncio
 async def test_async_transform_request_no_tools_with_tool_history(monkeypatch):
     """Async is a separate request assembler; it must neutralize identically."""
