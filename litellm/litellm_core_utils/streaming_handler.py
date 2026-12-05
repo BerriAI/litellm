@@ -585,6 +585,11 @@ def _provider_hidden_params(
     return params or None
 
 
+def _is_anthropic_message_start_chunk(chunk: object) -> bool:
+    parsed: Final = _parsed_provider_hidden_params(get_hidden_params(chunk))
+    return parsed is not None and parsed.anthropic_message_start
+
+
 _CallbackArgs = ParamSpec("_CallbackArgs")
 _CallbackResult = TypeVar("_CallbackResult")
 
@@ -642,6 +647,7 @@ class CustomStreamWrapper:
         self.logging_obj: LiteLLMLoggingObject = logging_obj
         self.completion_stream = completion_stream
         self.sent_first_chunk = False
+        self.received_message_start = False
         self._choice_indexes_given_role: frozenset[int] = frozenset()
         self.sent_last_chunk = False
         self._attributes_before_first_choice: tuple[tuple[str, object], ...] = ()
@@ -2166,6 +2172,9 @@ class CustomStreamWrapper:
         upstream_provider: Final = _provider_upstream_provider(chunk)
         if self._upstream_provider is None and upstream_provider is not None:
             self._upstream_provider = upstream_provider
+        is_message_start: Final = _is_anthropic_message_start_chunk(chunk)
+        if is_message_start:
+            self.received_message_start = True
         prebuilt_delta: Final = self._prebuilt_plain_delta(chunk)
         plain_delta_created: bool = prebuilt_delta is not None  # rebind-ok: the first chunk builds its delta below
         model_response = self.model_response_creator(
@@ -2281,12 +2290,13 @@ class CustomStreamWrapper:
             ## RETURN ARG
             if isinstance(chunk, ModelResponseStream) and chunk.provider_specific_fields:
                 self.copy_model_response_level_provider_specific_fields(chunk, model_response)
-            result: Final = self.return_processed_chunk_logic(
+            processed_result: Final = self.return_processed_chunk_logic(
                 completion_obj=completion_obj,
                 model_response=model_response,
                 response_obj=response_obj,
                 plain_delta_created=plain_delta_created,
             )
+            result: Final = model_response if processed_result is None and is_message_start else processed_result
             if result is not None:
                 self._release_attributes_before_first_choice(result)
             return _without_token_ids_under_post_call_rules(result)
@@ -2820,7 +2830,11 @@ class CustomStreamWrapper:
                     self.chunks.append(response)
 
                     # Add mcp_list_tools to first chunk if present
-                    if not self.sent_first_chunk and response.choices:
+                    if (
+                        not self.sent_first_chunk
+                        and response.choices
+                        and not _is_anthropic_message_start_chunk(response)
+                    ):
                         response = self._add_mcp_list_tools_to_first_chunk(response)
                         self.sent_first_chunk = True
 
@@ -2849,7 +2863,7 @@ class CustomStreamWrapper:
                         ## check if empty
                         is_empty = is_model_response_stream_empty(model_response=cast(ModelResponseStream, response))
 
-                        if is_empty:
+                        if is_empty and not _is_anthropic_message_start_chunk(response):
                             continue
                     # add usage as hidden param
                     self._maybe_set_final_chunk_usage(response)
@@ -3025,7 +3039,11 @@ class CustomStreamWrapper:
                             self._accumulate_streamed_delta(choice.delta)
                     self.rules.post_call_rules(input=self.response_uptil_now, model=self.model)
                     # Add mcp_list_tools to first chunk if present
-                    if not self.sent_first_chunk and processed_chunk.choices:
+                    if (
+                        not self.sent_first_chunk
+                        and processed_chunk.choices
+                        and not _is_anthropic_message_start_chunk(processed_chunk)
+                    ):
                         processed_chunk = self._add_mcp_list_tools_to_first_chunk(processed_chunk)
                         self.sent_first_chunk = True
 
@@ -3341,7 +3359,11 @@ class CustomStreamWrapper:
                 Mapping[str, object], getattr(chunk, HIDDEN_PARAMS_ATTR)
             ),
         )
-        return None if is_model_response_stream_empty(model_response=usage_free_chunk) else usage_free_chunk
+        if is_model_response_stream_empty(model_response=usage_free_chunk) and not _is_anthropic_message_start_chunk(
+            chunk
+        ):
+            return None
+        return usage_free_chunk
 
     def _returned_sync_stream_chunk(self, chunk: ModelResponseStream) -> ModelResponseStream | None:
         if getattr(chunk, "usage", None) is None or (not self.send_stream_usage and chunk.choices):
@@ -3392,6 +3414,8 @@ class CustomStreamWrapper:
         """
         from litellm.exceptions import MidStreamFallbackError
 
+        is_pre_first_chunk: Final = not self.sent_first_chunk and not self.received_message_start
+
         if isinstance(e, MidStreamFallbackError):
             self._restore_consumer_correlation_context()
             if e.original_exception is None:
@@ -3402,8 +3426,9 @@ class CustomStreamWrapper:
                 llm_provider=self.custom_llm_provider or "anthropic",
                 original_exception=e.original_exception,
                 generated_content=self.response_uptil_now,
-                is_pre_first_chunk=not self.sent_first_chunk,
+                is_pre_first_chunk=is_pre_first_chunk,
                 emitted_disqualifying_content=self._emitted_disqualifying_content or e.emitted_disqualifying_content,
+                received_message_start=self.received_message_start,
             )
 
         # Map to OpenAI exception format. Some providers' mappers (e.g.
@@ -3457,8 +3482,9 @@ class CustomStreamWrapper:
             llm_provider=self.custom_llm_provider or "anthropic",
             original_exception=mapped_exception,
             generated_content=self.response_uptil_now,
-            is_pre_first_chunk=not self.sent_first_chunk,
+            is_pre_first_chunk=is_pre_first_chunk,
             emitted_disqualifying_content=self._emitted_disqualifying_content,
+            received_message_start=self.received_message_start,
         )
 
     @staticmethod
