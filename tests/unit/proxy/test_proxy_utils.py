@@ -4157,6 +4157,9 @@ async def test_chat_stream_blocked_partway_logs_only_its_failure_when_the_client
 
     assert [row[0] for row in spend_rows.rows] == ["failure"]
     assert spend_rows.failure_errors == [("400", "HTTPException")]
+    _, _, streamed_tokens, streamed_cost = spend_rows.rows[0]
+    assert streamed_tokens > 0
+    assert streamed_cost > 0
 
 
 @pytest.mark.asyncio
