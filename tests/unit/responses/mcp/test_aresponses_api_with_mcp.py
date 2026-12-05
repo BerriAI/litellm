@@ -1696,7 +1696,7 @@ async def test_non_stream_auto_execute_whose_follow_up_answers_status_failed_is_
                 "model_name": "gpt-5.6",
                 "litellm_params": {
                     "model": "openai/gpt-5.6",
-                    "api_key": "sk-mcp-rounds",
+                    "api_key": "<API_KEY>",
                     "api_base": "https://mcp-rounds.example.com/v1",
                 },
             }
@@ -1734,7 +1734,7 @@ async def test_non_stream_auto_execute_whose_follow_up_answers_http_500_is_retri
                 "model_name": "gpt-5.6",
                 "litellm_params": {
                     "model": "openai/gpt-5.6",
-                    "api_key": "sk-mcp-rounds",
+                    "api_key": "<API_KEY>",
                     "api_base": "https://mcp-rounds.example.com/v1",
                 },
             }
