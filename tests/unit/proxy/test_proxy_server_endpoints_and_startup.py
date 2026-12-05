@@ -1853,6 +1853,7 @@ async def test_aaaproxy_startup_master_key(mock_prisma, monkeypatch, tmp_path):
     # Mock the Prisma import
     monkeypatch.setattr("litellm.proxy.proxy_server.PrismaClient", MockPrisma)
     monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
 
     # Create test app
     app = FastAPI()
@@ -2148,6 +2149,7 @@ async def test_proxy_startup_stops_when_the_requested_migration_fails(monkeypatc
     prisma: Final = _PrismaClientWhoseDatabaseRejectsQueries()
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
     monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
     monkeypatch.setenv("LITELLM_MIGRATE_FROM_MASTER_KEY", PUBLICLY_KNOWN_KEY)
 
     with (
@@ -2172,6 +2174,7 @@ async def test_proxy_startup_after_a_failed_migration_does_not_reuse_the_closed_
     _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key"})
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _PrismaClientWhoseDatabaseRejectsQueries())
     monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
     monkeypatch.setenv("LITELLM_MIGRATE_FROM_MASTER_KEY", PUBLICLY_KNOWN_KEY)
     with pytest.raises(RuntimeError, match="permission denied"):
         async with proxy_startup_event(FastAPI()):
@@ -2242,6 +2245,7 @@ async def test_proxy_shutdown_stops_database_background_tasks(monkeypatch, tmp_p
     monkeypatch.setenv("CONFIG_FILE_PATH", str(config_path))
     monkeypatch.setattr(proxy_server_module, "prisma_client", fake_prisma)
     monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
     monkeypatch.setattr(proxy_server_module, "store_model_in_db", False)
 
     async with proxy_startup_event(FastAPI()):
@@ -2252,6 +2256,60 @@ async def test_proxy_shutdown_stops_database_background_tasks(monkeypatch, tmp_p
         "stopped_after_shutdown": fake_prisma.stop_background_tasks.await_count,
     }
     assert actual == {"stopped_while_serving": 0, "stopped_after_shutdown": 1}
+
+
+def _boot_where_only_the_native_pool_is_unreachable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, general_settings: Mapping[str, bool]
+) -> None:
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": MASTER_KEY, **general_settings})
+    monkeypatch.setattr(proxy_server_module, "prisma_client", _ShutdownAwarePrisma())
+    monkeypatch.setattr(proxy_server_module, "store_model_in_db", False)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://nobody@127.0.0.1:1/unreachable?pool_timeout=1")
+    monkeypatch.delenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", raising=False)
+
+
+@pytest.mark.asyncio
+async def test_proxy_startup_refuses_a_database_only_the_native_pool_cannot_reach(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Key reads run on the native pool, so a proxy that boots without it answers 503 to every virtual key
+    while its readiness and its Prisma client look healthy."""
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+    from litellm.rust_bridge._rust import RustDatabaseFailure
+
+    _boot_where_only_the_native_pool_is_unreachable(monkeypatch, tmp_path, {})
+
+    with pytest.raises(RustDatabaseFailure, match="pool timed out while waiting for an open connection"):
+        async with proxy_startup_event(FastAPI()):
+            pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("general_settings", "environment"),
+    [
+        pytest.param({"allow_requests_on_db_unavailable": True}, {}, id="outage tolerated by the operator"),
+        pytest.param({}, {"DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP": "true"}, id="startup health check disabled"),
+    ],
+)
+async def test_proxy_startup_keeps_booting_without_the_native_pool_when_the_operator_asks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    general_settings: Mapping[str, bool],
+    environment: Mapping[str, str],
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    _boot_where_only_the_native_pool_is_unreachable(monkeypatch, tmp_path, general_settings)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    async with proxy_startup_event(FastAPI()) as state:
+        assert state["database"].native is not None
 
 
 def test_team_info_masking():

@@ -1,3 +1,7 @@
+use std::io;
+
+use rustls::CertificateError;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("database query failed")]
@@ -55,6 +59,13 @@ impl Error {
         matches!(self.kind(), ErrorKind::Unreachable | ErrorKind::Capacity)
     }
 
+    pub fn certificate_names_host_with_trailing_dot(&self) -> bool {
+        match self {
+            Self::Query(sqlx::Error::Io(error)) => names_host_with_trailing_dot(error),
+            Self::Query(_) | Self::InvalidDuration(_) | Self::TransactionTimedOut => false,
+        }
+    }
+
     pub fn is_requeue_safe(&self) -> bool {
         match self {
             Self::Query(sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed)
@@ -63,6 +74,25 @@ impl Error {
             _ => false,
         }
     }
+}
+
+fn names_host_with_trailing_dot(error: &io::Error) -> bool {
+    let Some(rustls::Error::InvalidCertificate(CertificateError::NotValidForNameContext {
+        expected,
+        presented,
+    })) = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<rustls::Error>())
+    else {
+        return false;
+    };
+    let dialed = expected.to_str();
+    let dialed = dialed.trim_end_matches('.');
+    presented.iter().any(|name| {
+        name.strip_prefix("DnsName(\"")
+            .and_then(|name| name.strip_suffix(".\")"))
+            .is_some_and(|name| name.eq_ignore_ascii_case(dialed))
+    })
 }
 
 fn sqlstate_kind(code: Option<&str>, message: &str) -> ErrorKind {
@@ -88,9 +118,10 @@ fn sqlstate_kind(code: Option<&str>, message: &str) -> ErrorKind {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error as StdError;
+    use std::{error::Error as StdError, io};
 
     use rstest::rstest;
+    use rustls::{CertificateError, pki_types::ServerName};
     use sqlx::PgPool;
 
     use super::{Error, ErrorKind};
@@ -127,6 +158,35 @@ mod tests {
         assert_eq!(error.is_retryable(), retryable);
         assert_eq!(error.is_unavailable(), unavailable);
         assert_eq!(error.is_requeue_safe(), requeue_safe);
+    }
+
+    fn name_mismatch(dialed: &str, presented: &str) -> sqlx::Error {
+        let expected = ServerName::try_from(dialed).expect("a DNS name").to_owned();
+        sqlx::Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(CertificateError::NotValidForNameContext {
+                expected,
+                presented: vec![format!("DnsName({presented:?})")],
+            }),
+        ))
+    }
+
+    #[rstest]
+    #[case::dialed_with_the_dot(name_mismatch("db.example.com.", "db.example.com."), true)]
+    #[case::dialed_without_the_dot(name_mismatch("db.example.com", "db.example.com."), true)]
+    #[case::case_differs(name_mismatch("DB.example.com", "db.example.com."), true)]
+    #[case::another_host_with_a_dot(name_mismatch("db.example.com", "other.example.com."), false)]
+    #[case::another_host(name_mismatch("db.example.com", "other.example.com"), false)]
+    #[case::connection_reset(sqlx::Error::Io(io::ErrorKind::ConnectionReset.into()), false)]
+    #[case::pool_timeout(sqlx::Error::PoolTimedOut, false)]
+    fn recognizes_a_certificate_that_names_the_host_with_a_trailing_dot(
+        #[case] error: sqlx::Error,
+        #[case] trailing_dot: bool,
+    ) {
+        assert_eq!(
+            Error::from(error).certificate_names_host_with_trailing_dot(),
+            trailing_dot
+        );
     }
 
     #[rstest]
