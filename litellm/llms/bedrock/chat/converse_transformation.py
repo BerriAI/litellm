@@ -155,6 +155,7 @@ from ..common_utils import (
     bedrock_cache_point_ttl_supported,
     bedrock_capability_model,
     bedrock_converse_supports_parallel_tool_use_config,
+    bedrock_converse_takes_reasoning_effort_block,
     bedrock_model_accepts_cache_points,
     bedrock_model_accepts_tool_cache_points,
     bedrock_model_known_to_accept_cache_points,
@@ -829,6 +830,12 @@ class AmazonConverseConfig(BaseConfig):
         return re.search(r"openai\.gpt-\d", model) is not None
 
     @classmethod
+    def _takes_reasoning_effort_block(cls, model: str) -> bool:
+        """Whether ``reasoning_effort`` goes to ``additionalModelRequestFields.reasoning.effort``: the price-map flag
+        first, then the OpenAI GPT name check for models the map does not flag."""
+        return bedrock_converse_takes_reasoning_effort_block(model) or cls._is_openai_gpt_reasoning_model(model)
+
+    @classmethod
     def _deployment_is_openai_gpt(cls, model: str, base_model: str | None) -> bool:
         if cls._is_openai_gpt_reasoning_model(model):
             return True
@@ -975,14 +982,16 @@ class AmazonConverseConfig(BaseConfig):
 
         - GPT-OSS, DeepSeek V3 and unknown models (``bedrock_model_is_unknown``): passed through unchanged
           via additionalModelRequestFields.
-        - OpenAI GPT-5.x and GPT-6 models: mapped to ``reasoning.effort`` via additionalModelRequestFields.
+        - OpenAI GPT-5.x and GPT-6 models, and models whose price-map row sets
+          ``supports_bedrock_converse_reasoning_effort_block`` (Amazon Ergo): mapped to ``reasoning.effort`` via
+          additionalModelRequestFields.
         - Nova 2 models: transformed to reasoningConfig.
         - Anthropic models: mapped to ``thinking`` (and ``output_config.effort`` on
           adaptive Claude 4.6 / 4.7).
         """
         if "gpt-oss" in model or "deepseek" in model or bedrock_model_is_unknown(model):
             optional_params["reasoning_effort"] = reasoning_effort
-        elif self._is_openai_gpt_reasoning_model(model):
+        elif self._takes_reasoning_effort_block(model):
             reasoning: Final[BedrockConverseGptReasoningEffortBlock] = {"effort": reasoning_effort}
             optional_params["reasoning"] = reasoning
         elif self._is_nova_2_model(model):
@@ -1173,7 +1182,7 @@ class AmazonConverseConfig(BaseConfig):
 
         if (
             "gpt-oss" in model
-            or self._is_openai_gpt_reasoning_model(model)
+            or self._takes_reasoning_effort_block(model)
             or self._is_openai_gpt_reasoning_model(base_model)
         ):
             supported_params.append("reasoning_effort")
@@ -1613,7 +1622,7 @@ class AmazonConverseConfig(BaseConfig):
                 self._warn_native_reasoning_drop(
                     param, OPAQUE_VALUE.validate_python(value), model, _DEEPSEEK_THINKING_REASON
                 )
-            elif param == "thinking" and not self._is_openai_gpt_reasoning_model(model):
+            elif param == "thinking" and not self._takes_reasoning_effort_block(model):
                 if (
                     isinstance(value, dict)
                     and value.get("type") == "adaptive"
@@ -1649,7 +1658,7 @@ class AmazonConverseConfig(BaseConfig):
             elif (
                 param == "reasoning_effort"
                 and isinstance(value, str)
-                and self._is_openai_gpt_reasoning_model(model)
+                and self._takes_reasoning_effort_block(model)
                 and bedrock_reasoning_effort_disabled(model=model, effort=value)
             ):
                 if not (litellm.drop_params or drop_params):

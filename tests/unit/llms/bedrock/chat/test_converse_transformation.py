@@ -33,7 +33,11 @@ from litellm.llms.anthropic.chat.transformation import (
 )
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
-from litellm.llms.bedrock.common_utils import BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES, BedrockError
+from litellm.llms.bedrock.common_utils import (
+    BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES,
+    BedrockError,
+    bedrock_rejects_stop_sequences,
+)
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import ContentBlock, ConverseTokenUsageBlock, RequestObject
 from litellm.types.llms.openai import AllMessageValues
@@ -1499,6 +1503,112 @@ def test_openai_gpt5_converse_never_forwards_thinking(model, local_model_cost_ma
         _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
         assert additional_request_params["reasoning"] == {"effort": "high"}
         assert "thinking" not in additional_request_params
+
+
+_AMAZON_ERGO_ROUTES: Final = (
+    "global.amazon.ergo-1.0",
+    "us.amazon.ergo-1.0",
+    "bedrock/converse/global.amazon.ergo-1.0",
+)
+
+
+@pytest.mark.parametrize("model", _AMAZON_ERGO_ROUTES)
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
+def test_amazon_ergo_converse_sends_reasoning_effort_block(model: str, effort: str, local_model_cost_map: None) -> None:
+    """Ergo reads its effort only from ``additionalModelRequestFields.reasoning.effort`` and answers 200 to the
+    Anthropic ``thinking`` budget while ignoring it, so its price-map flag routes every level to the block."""
+    config: Final = AmazonConverseConfig()
+
+    supported: Final = config.get_supported_openai_params(model=model)
+    assert "reasoning_effort" in supported
+    assert "thinking" not in supported
+    assert "output_config" not in supported
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": effort},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+    assert additional_request_params == {"reasoning": {"effort": effort}}
+
+
+@pytest.mark.parametrize("effort", ["none", "minimal"])
+def test_amazon_ergo_converse_refuses_or_drops_effort_levels_it_rejects(
+    effort: str, local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Ergo always reasons: ``reasoning.effort`` ``none`` or ``minimal`` is a Bedrock 400, so litellm refuses the
+    level, or drops it under drop_params, instead of sending it."""
+    config: Final = AmazonConverseConfig()
+    model: Final = "global.amazon.ergo-1.0"
+
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match=effort):
+        config.map_openai_params(
+            non_default_params={"reasoning_effort": effort},
+            optional_params={},
+            model=model,
+            drop_params=False,
+        )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        optional_params: Final = config.map_openai_params(
+            non_default_params={"reasoning_effort": effort},
+            optional_params={},
+            model=model,
+            drop_params=True,
+        )
+    _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+    assert additional_request_params == {}
+    assert any(f"Dropping reasoning_effort={effort!r}" in record.getMessage() for record in caplog.records)
+
+
+def test_amazon_ergo_converse_never_forwards_sampling_params_or_stop(local_model_cost_map: None) -> None:
+    """Ergo answers ``temperature``, ``topP`` and ``stopSequences`` with ``This model doesn't support the ... field``
+    (400), so its price-map row turns all three off while tools stay on."""
+    config: Final = AmazonConverseConfig()
+    model: Final = "global.amazon.ergo-1.0"
+
+    supported: Final = config.get_supported_openai_params(model=model)
+    assert "temperature" not in supported
+    assert "top_p" not in supported
+    assert {"tools", "tool_choice"} <= set(supported)
+    assert bedrock_rejects_stop_sequences(model)
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"temperature": 0.2, "top_p": 0.9, "stop": ["END"], "max_tokens": 2048},
+        optional_params={},
+        model=model,
+        drop_params=True,
+    )
+    inference_params, _, _, _ = config._prepare_request_params(optional_params, model)
+    assert inference_params == {"maxTokens": 2048}
+
+
+def test_reasoning_effort_block_follows_the_price_map_flag(local_model_cost_map: None) -> None:
+    """The flag alone decides the shape: a model the code never names takes the block once its row declares it,
+    and loses it again when the row does not."""
+    model: Final = "global.example.reasoner-v1"
+    config: Final = AmazonConverseConfig()
+    for flagged, expected in ((True, {"reasoning": {"effort": "high"}}), (False, {})):
+        litellm.register_model(
+            {
+                model: {
+                    "litellm_provider": "bedrock_converse",
+                    "mode": "chat",
+                    "supports_reasoning": True,
+                    "supports_bedrock_converse_reasoning_effort_block": flagged,
+                }
+            }
+        )
+        optional_params = config.map_openai_params(
+            non_default_params={"reasoning_effort": "high"},
+            optional_params={},
+            model=model,
+            drop_params=False,
+        )
+        _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+        assert {k: v for k, v in additional_request_params.items() if k == "reasoning"} == expected
 
 
 @pytest.mark.parametrize(
