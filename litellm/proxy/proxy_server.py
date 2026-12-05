@@ -10512,7 +10512,8 @@ async def _apply_streaming_chunk_hooks(
             str_so_far=str_so_far if str_so_far else None,
         )
     except Exception as e:
-        await ProxyLogging.bill_stream_ended_by_proxy_error(request_data, stream, e)
+        if not await ProxyLogging.bill_stream_ended_by_proxy_error(request_data, stream, e):
+            ProxyLogging.fire_deferred_stream_logging(request_data)
         raise
 
     if isinstance(chunk, (ModelResponse, ModelResponseStream)):
