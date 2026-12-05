@@ -28288,6 +28288,8 @@ export interface components {
             service_principal_id?: string | null;
             /** Tenant Id */
             tenant_id: string;
+            /** Workload Principal Id */
+            workload_principal_id?: string | null;
         };
         /**
          * AgentInterface
@@ -33963,6 +33965,12 @@ export interface components {
              * @default 3600
              */
             responses_websocket_session_limit_seconds: number;
+            /**
+             * Return Raw Model Name
+             * @description Preserve the upstream response model instead of replacing it with the requested model alias. Applies to streaming and non-streaming responses. The per-request raw-model opt-out remains supported.
+             * @default false
+             */
+            return_raw_model_name: boolean;
             /**
              * Return Wildcard Routes
              * @description When true, `/v1/models` lists wildcard routes like `openai/*` unless the request passes `return_wildcard_routes=false`.
@@ -44424,6 +44432,8 @@ export interface components {
              * @default []
              */
             required_scopes: string[];
+            /** Workload Principal Id */
+            workload_principal_id?: string | null;
         };
         /** OpenAIBoxAnswer */
         OpenAIBoxAnswer: {
@@ -55837,6 +55847,8 @@ export interface components {
         UserAPIKeyAuth: {
             /** Access Group Ids */
             access_group_ids?: string[] | null;
+            /** Agent Binding Revision */
+            agent_binding_revision?: string | null;
             /** Agent Id */
             agent_id?: string | null;
             /**

@@ -3030,6 +3030,17 @@
             "tenant_id": {
               "title": "Tenant Id",
               "type": "string"
+            },
+            "workload_principal_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Workload Principal Id"
             }
           },
           "required": [
@@ -4733,6 +4744,18 @@
               },
               "title": "Required Scopes",
               "type": "array"
+            },
+            "workload_principal_id": {
+              "anyOf": [
+                {
+                  "pattern": "^wlp\\S+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Workload Principal Id"
             }
           },
           "required": [

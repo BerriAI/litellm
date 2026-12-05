@@ -33,8 +33,8 @@ pub use error::{
     TokenError, VerifyDenial,
 };
 pub use host::{
-    AffiliationRead, AgentRow, AuthHost, EndUserRow, KeyRow, MembershipRow, ObjectPermissionRow,
-    OperatorHooks, OrgRow, ProjectRow, Refreshed, Row, Rows, TeamRow, UserRow,
+    AffiliationRead, AgentRow, AuthHost, EndUserRow, JsonFetch, KeyRow, MembershipRow,
+    ObjectPermissionRow, OperatorHooks, OrgRow, ProjectRow, Refreshed, Row, Rows, TeamRow, UserRow,
 };
 pub use outcome::{Identity, KeyOutcome, Outcome, Refused};
 pub use public::{ErrorType, PublicDenial};

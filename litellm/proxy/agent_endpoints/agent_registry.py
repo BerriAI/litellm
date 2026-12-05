@@ -4,7 +4,7 @@ import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict, runtime_checkable
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.proxy.agent_endpoints.identity_store import evict_cached_bindings
 from litellm.proxy.agent_endpoints.kill_switch import restore_kill_switch
 from litellm.proxy.agent_endpoints.managed_identity import (
+    IdentityHistoryEntry,
     managed_write_fields,
     raise_identity_failure,
 )
@@ -187,7 +188,29 @@ async def _managed_fields(
     history: Final = result.get("retired_identities")
     if history is None:
         return result
-    entry: Final = history["create"]
+    history_results: Final = tuple(
+        await asyncio.gather(*(_new_identity_history(entry, existing, client) for entry in history["create"]))
+    )
+    history_failure: Final = next(
+        (history_result for history_result in history_results if isinstance(history_result, AgentIdentityFailure)), None
+    )
+    if history_failure is not None:
+        raise_identity_failure(history_failure, 409)
+    additions: Final = tuple(
+        history_result
+        for history_result in history_results
+        if history_result is not None and not isinstance(history_result, AgentIdentityFailure)
+    )
+    return (
+        {**result, "retired_identities": {"create": additions}}
+        if additions
+        else MappingProxyType({key: value for key, value in result.items() if key != "retired_identities"})
+    )
+
+
+async def _new_identity_history(
+    entry: IdentityHistoryEntry, existing: AgentResponse | None, client: PrismaClient
+) -> IdentityHistoryEntry | AgentIdentityFailure | None:
     where: Final[LiteLLM_RetiredAgentIdentityWhereUniqueInput] = {
         "provider_tenant_id_client_id": {
             "provider": entry["provider"],
@@ -197,11 +220,11 @@ async def _managed_fields(
     }
     prior: Final = await RetiredAgentIdentityRepository(client, use_writer=True).table.find_unique(where=where)
     if prior is None:
-        return result
+        return entry
     if existing is None or prior.agent_id != existing.agent_id:
         provider: Final = "Okta" if entry["provider"] == "okta" else "Entra"
-        raise HTTPException(409, f"{provider} application was already registered to another agent")
-    return MappingProxyType({key: value for key, value in result.items() if key != "retired_identities"})
+        return AgentIdentityFailure(message=f"{provider} application was already registered to another agent")
+    return None
 
 
 class _BoundIdentity(Protocol):
@@ -213,17 +236,28 @@ class _BoundIdentity(Protocol):
     def client_id(self) -> str: ...
 
 
+@runtime_checkable
+class _HasWorkloadPrincipal(Protocol):
+    @property
+    def workload_principal_id(self) -> str | None: ...
+
+
+def _binding_cache_keys(identity: _BoundIdentity) -> tuple[tuple[str, str, str], ...]:
+    primary: Final = (identity.provider, identity.tenant_id, identity.client_id)
+    if isinstance(identity, _HasWorkloadPrincipal) and identity.workload_principal_id:
+        return (primary, (identity.provider, identity.tenant_id, identity.workload_principal_id))
+    return (primary,)
+
+
 async def _evict_cached_bindings(*identities: _BoundIdentity | None) -> None:
+    from itertools import chain
+
     from litellm.proxy.proxy_server import user_api_key_cache
 
-    await evict_cached_bindings(
-        user_api_key_cache,
-        tuple(
-            (identity.provider, identity.tenant_id, identity.client_id)
-            for identity in identities
-            if identity is not None
-        ),
+    keys: Final = tuple(
+        chain.from_iterable(_binding_cache_keys(identity) for identity in identities if identity is not None)
     )
+    await evict_cached_bindings(user_api_key_cache, keys)
 
 
 def _registration_conflict(agent: Mapping[str, object], existing_identity: object = None) -> HTTPException:
