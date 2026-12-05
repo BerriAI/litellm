@@ -87,7 +87,7 @@
 | OD-6 | 同意，复用既有 G 号 | D6 |
 | OD-8 | 同意，值守周期 14 个日历天，基线文件每个阈值给"常态值"与"值守值"，值守值为常态的一半（用户确认） | Task 38 |
 | OD-9 | 随 D12 解决 | D12 |
-| OD-10 | 采用方案 A（报告与记录进仓库），加提交作者校验：waiver 的 `approver` 必须在 `docs/parity/approvers.toml`（U6 名单）内，且引入该条目的提交作者不得等于 `proposer` | Task 6 |
+| OD-10 | 采用方案 A（报告与记录进仓库），加提交作者校验：waiver 的 `approver` 必须在 `docs/parity/approvers.toml`（U6 名单）内，且引入该条目的提交作者不得等于 `proposer`。**[用户裁定 2026-12-05：ruling 57]** 名单只有一人时，该人可同时是 proposer、approver 与引入提交的作者（`Approvers::holds_every_role`） | Task 6 |
 
 ## 开放决策
 
@@ -95,7 +95,7 @@
 |---|---|---|---|
 | OD-3 **[开工前须问用户]** | CI 平台与 runner（仓库中没有任何 CI 配置） | A：先只交付平台无关的 `xtask release-gate` 与作业说明，平台确定后再加配置。B：用户指定平台后在 Task 11 追加配置 | 推荐 A。设计只要求"CI 中的 `xtask zero-python`"，没有指定平台。Linux x86_64 runner 是 G7、G8 与 `/proc` 采样的前提 |
 | OD-5 **已决定 [用户裁定 2026-12-05：RTO 按建议值冻结]（用户裁定 2026-12-05 第 64 条）** | §13.1"RTO 目标，计划阶段按环境冻结"的取值 | 建议值：PG 120 s（等于现有 `billing.pg_failover_rto` 默认值），Redis 全丢后 30 s 内 ready。实例重新调度的恢复由 G8 的 2 s 启动门槛覆盖，不另设数值 | 已冻结于设计 §13.1：PG 120 s、Redis 全丢后 30 s 内 ready、实例由 G8 的 2 s 启动门槛覆盖；Task 31 与 32 按冻结值断言；以后改数需同步改配置默认值与 `lease_ttl > pg_failover_rto` 校验 |
-| OD-7 **已决定（用户裁定 2026-12-05 第 58、66 条）** | 对等冻结日与目标切换日 | 回放录制窗口必须落在切换日前 90 天内、冻结日之后（adr_010 §3，路线图 P12）。需要用户给两个日期，计划据此倒排 Task 29。用户已决定切换前必须补验 Keycloak 与 Ollama 相关 live 用例（Task 40b），补验所需时间计入倒排 | 无日期则 Task 29 只交付排期公式与检查，不排日历。**[用户裁定 2026-12-05：T_review 5 天，T_live 7 天]**：冻结日 2026-12-31、切换日 2027-01-29（第 58 条），日历已在 `docs/release/replay-schedule.md` 的"Dated schedule"一节按 UTC 求值：批次最早开始 2026-12-31，最晚结束 2027-01-21，同凭证最长链 `T_record` 不超过 21 天，Keycloak 与 Ollama 补验最迟 2027-01-22 开始 |
+| OD-7 **已决定（用户裁定 2026-12-05 第 58、66 条）** | 对等冻结日与目标切换日 | 回放录制窗口必须落在切换日前 90 天内、冻结日之后（adr_010 §3，路线图 P12）。需要用户给两个日期，计划据此倒排 Task 29。用户已决定切换前必须补验 Keycloak 与 Ollama 相关 live 用例（Task 40b），补验所需时间计入倒排。**[用户裁定 2026-12-05：ruling 58]** 冻结日 2026-12-31，切换日 2027-01-29，严格门禁 2027-01-28；录制窗口 2027-01-01 至 2027-01-25 减 `T_review`，日历见 `docs/release/replay-schedule.md`（ops-evidence 的求值，与本行末列 docs-closeout 的求值不同，见该页顶部的合并待裁定说明） | 无日期则 Task 29 只交付排期公式与检查，不排日历。**[用户裁定 2026-12-05：T_review 5 天，T_live 7 天]**：冻结日 2026-12-31、切换日 2027-01-29（第 58 条），日历已在 `docs/release/replay-schedule.md` 的"Dated schedule"一节按 UTC 求值：批次最早开始 2026-12-31，最晚结束 2027-01-21，同凭证最长链 `T_record` 不超过 21 天，Keycloak 与 Ollama 补验最迟 2027-01-22 开始 |
 
 ## 用户需提供（P12 全部运行层任务的前提）
 
@@ -106,8 +106,8 @@
 | U3（G16、G17、P5 的 G22 至 G25） | 预发环境与全部 provider 凭证、录制审阅人、provider 用量导出（O2） | Task 28、29 |
 | U4（G7、G8） | 一次性的主备 PG 与 Redis Cluster 及其切换命令 | Task 31 至 35 |
 | U5 | 夜间 canary 的凭证与预算（**开工前须问用户**） | D12 |
-| U6 | 录制人、审阅人、批准人名单（三者两两不同），写入 `docs/parity/approvers.toml`（**开工前须问用户**） | adr_010 §3、§7，Task 6 |
-| U7 | 对等冻结日与目标切换日（**已答复**：用户裁定 2026-12-05 第 58 条给出两个日期，第 66 条给出 `T_review` 5 天与 `T_live` 7 天） | OD-7 |
+| U6 | 录制人、审阅人、批准人名单（三者两两不同），写入 `docs/parity/approvers.toml`（**开工前须问用户**）。**[用户裁定 2026-12-05：ruling 57]** 用户是每个角色的唯一批准人，`approvers.toml` 只列用户一人，单人名单下允许一人兼任全部角色（adr_050 决定 7）；各 waiver 行仍待用户逐行批准 | adr_010 §3、§7，Task 6 |
+| U7 | 对等冻结日与目标切换日（**已答复**：用户裁定 2026-12-05 第 58 条给出两个日期，第 66 条给出 `T_review` 5 天与 `T_live` 7 天）。**[用户裁定 2026-12-05：ruling 58]** 2026-12-31 与 2027-01-29 | OD-7 |
 | U9 | 上线维护窗口与通知渠道 | Task 39 |
 | U10（G9、G15） | Keycloak 26 与 JDK 21、Ollama 与模型的补验环境，**切换前由用户提供，可提前**。用户已决定不接受"用户没装"作为不适用 | Task 40b |
 
@@ -912,11 +912,15 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 | §11 压力验收 | k6 开环加 Rust TTFB 探针，span 采样，检查未决 operation | 16、18、19、21 |
 | §11 P2 回写（故障注入本地方式） | 只终止本用例后端与 CLIENT KILL | 30（目标策略沿用同一原则） |
 | §13 门禁 1 | 附录 A 100%，带审阅理由的不适用 | 5（R2、R4）、6、D4 |
+| §13 门禁 1（[用户裁定 2026-12-05：ruling 57]） | `approvers.toml` 只列用户一人；单人名单下一人可兼任提议、批准、引入提交、录制与审阅，两人以上恢复两两不同（adr_050 决定 7） | 3（`Approvers::holds_every_role`、`parse_waivers`）、5（R4）、6（作者校验）、26（`RecorderIsReviewer`、`WaiverApproverIsProposer`） |
 | §13 门禁 2 | 零 Python | 8、39 |
 | §13 门禁 3 | 严格发布模式全部通过，含压测、SDK 契约与故障注入 | 8、21、23、24、31 至 36、40b |
 | §13 门禁 4 | 离线回放加有状态族预发演练 | 25 至 29 |
 | §13 门禁 5 | 全部组织、模型、凭证、授权文件就绪，内部灰度 | 39（runbook 与清单）、5（`rc` 档） |
 | §13 对等基线冻结 | 基线 `a713ed6bab`，冻结日 | 1（基线提交核对）、29（排期）、OD-7 |
+| §13 对等基线冻结（[用户裁定 2026-12-05：ruling 58]） | 冻结日 2026-12-31，切换日 2027-01-29，严格门禁 2027-01-28，录制窗口 2027-01-01 至 2027-01-25 减 `T_review` | 29（`docs/release/replay-schedule.md` 日历）、39（runbook 与检查单日期）、40b（live 欠账环境 2027-01-25 前到位）、31 至 32（演练 2027-01-27 前） |
+| §13 门禁 3（live 欠账，最终审计 2026-12-05） | 每条 live 欠账有 owner 与 reason；P5、P7、P8 已写用例入 `live_debts.toml`；必需演练 id 为完整测试路径 | 8（`live_debts` 与 `drill_records` 阶段）、31、32、40b |
+| §8.13 `secret://file/` 宿主文件引用与 §8.27.4 compose（[用户裁定 2026-12-05：compose 用 secret://file/ 挂载密钥文件]，ruling 54） | 只由 `Resolver::bootstrap()` 读引导配置中的文件引用；运行期解析、`SecretProbe` 与凭证写入（admin API、种子，所有作用域）拒绝；绝对路径、无 `.` `..` 空段；去一个结尾换行；缺失 `NotFound`、空 `Malformed`、不回显内容；compose 以 Docker secrets 挂到 `/run/secrets/<name>`，删除 `.env.example` | 不在原任务表内：协调者授权由 ops-evidence 车道补建（提交 `f481aae0cf` 设计、`78b79b5e8a` 后端与用例、`912ef75f82` compose）；用例见 progress.md「ops-evidence」节 |
 | §13 上线 | 不做迁移，不可回头点与中止判据 | D9、39 |
 | §13 回滚 | Rust 内版本、开关、配置三层 | D8、34 |
 | §13 清理 | 无 Python 实例、镜像、配置、脚本 | 39、41 |

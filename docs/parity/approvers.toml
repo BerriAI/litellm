@@ -1,1 +1,7 @@
-approvers = []
+# The people who may sign a 不适用 waiver (rule R4) and the batch roles of the replay gate.
+# [用户裁定 2026-12-05：ruling 57] The user is the sole approver for every role: proposer and
+# approver of a waiver, recorder and reviewer of a replay batch, approver of a rehearsal. With a
+# single name here that person may hold two roles at once; with two or more names every role must
+# be a different person again (adr_050 decision 7, `Approvers::holds_every_role`). The name is the
+# git author name, because the ratchet compares it with the author that introduced a waiver.
+approvers = ["aidenpan"]

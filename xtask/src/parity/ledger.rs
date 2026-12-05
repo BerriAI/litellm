@@ -62,6 +62,16 @@ pub struct Waiver {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Approvers(pub Vec<String>);
 
+impl Approvers {
+    /// Whether `name` may hold two roles at once (proposer and approver of a waiver, recorder and
+    /// reviewer of a replay batch). True only when `name` is the single listed approver: the user
+    /// is the sole approver for every role (ruling 57, adr_050 decision 7). With two or more listed
+    /// approvers every role stays a different person.
+    pub fn holds_every_role(&self, name: &str) -> bool {
+        matches!(self.0.as_slice(), [sole] if sole == name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ledger {
     pub meta_baseline: String,
@@ -202,7 +212,9 @@ impl Ledger {
     }
 }
 
-pub fn parse_waivers(text: &str) -> Result<Vec<Waiver>, XtaskError> {
+/// Parses `waivers.toml`. A waiver proposed and approved by the same person is refused unless
+/// that person holds every role ([`Approvers::holds_every_role`]).
+pub fn parse_waivers(text: &str, approvers: &Approvers) -> Result<Vec<Waiver>, XtaskError> {
     let raw: RawWaivers = toml::from_str(text).map_err(|err| invalid("waivers", err))?;
     for waiver in &raw.waiver {
         let fields = [
@@ -218,7 +230,7 @@ pub fn parse_waivers(text: &str) -> Result<Vec<Waiver>, XtaskError> {
                 format!("waiver for `{}` has an empty field", waiver.row),
             ));
         }
-        if waiver.proposer == waiver.approver {
+        if waiver.proposer == waiver.approver && !approvers.holds_every_role(&waiver.approver) {
             return Err(invalid(
                 "waivers",
                 format!(
@@ -231,8 +243,8 @@ pub fn parse_waivers(text: &str) -> Result<Vec<Waiver>, XtaskError> {
     Ok(raw.waiver)
 }
 
-pub fn load_waivers(path: &Path) -> Result<Vec<Waiver>, XtaskError> {
-    parse_waivers(&std::fs::read_to_string(path)?)
+pub fn load_waivers(path: &Path, approvers: &Approvers) -> Result<Vec<Waiver>, XtaskError> {
+    parse_waivers(&std::fs::read_to_string(path)?, approvers)
 }
 
 pub fn parse_approvers(text: &str, strict: bool) -> Result<Approvers, XtaskError> {

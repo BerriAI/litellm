@@ -1,6 +1,6 @@
 # Cut-over runbook
 
-Status. This is a draft written ahead of the final system. The cut-over date, the maintenance window and the notification channel are not given yet, so times below are relative (`T-90` means 90 days before the cut-over day, `T-0` is the cut-over window). Every command that depends on work from a later phase is marked with the phase that delivers it and has not been checked against running code. A step marked "confirm" must be verified against the delivered command before the runbook is accepted. Nothing in this file is a promise that the command exists today.
+Status. This is a draft written ahead of the final system. [用户裁定 2026-12-05：ruling 58] The parity freeze is 2026-12-31 and the cut-over day is 2027-01-29 (`T-0`); the dated calendar is in `docs/release/replay-schedule.md`. The maintenance window and the notification channel are not given yet. Times below stay relative (`T-90` means 90 days before the cut-over day) with the calendar date added where the calendar fixes one. Every command that depends on work from a later phase is marked with the phase that delivers it and has not been checked against running code. A step marked "confirm" must be verified against the delivered command before the runbook is accepted. Nothing in this file is a promise that the command exists today.
 
 Principles from design section 13. There is no Python system to fall back to. The cut-over is one way, and after it no Python LiteLLM instance, image, deployment configuration or operations script remains. There is no data migration and no historical data (plan decision D9), so the first production use is the new system. Rollback exists only inside the Rust system (plan decision D8).
 
@@ -24,13 +24,13 @@ Expected result. One row per privileged action in the step, with `actor_kind` of
 
 ## T-90 to T-1, preparation
 
-1. Parity freeze. Record `D_freeze` and stop taking new upstream capabilities into the gate. Expected result is a dated entry in `docs/superpowers/live-acceptance-register.md` or the release notes (confirm where the team keeps it).
-2. Recording window. Schedule it with `docs/release/replay-schedule.md`. Expected result is a dated table in that file.
-3. Benchmark environment. Provision the adr_007 topology and run G1 to G9 three times each. Expected result is a `docs/bench/results/<date>/verdict.toml` with every gate `pass` and `environment = "conforming"`.
-4. Drills. Run the disaster recovery drills in `docs/release/dr-drills.md` (P12 Part D) and the staging rehearsal in `docs/release/rehearsal-procedure.md`. Expected result is a committed drill record and a committed rehearsal record on the release candidate source tip.
-5. Keycloak and Ollama backfill. The user decided these live cases must be verified before cut-over, so "not installed" is not accepted as not applicable. Expected result is those cases green in the strict run.
-6. Nightly canary. Expected result is at least the latest canary directory inside the freshness window (72 hours, or 7 days for asynchronous families).
-7. Final gate. Run `xtask release-gate --profile cutover --rc-report <file> --runs <dir>...`. Expected result is exit code 0 and a report under `docs/release/rc/<date>/`. Any non-zero exit postpones the cut-over.
+1. Parity freeze, 2026-12-31 (T-29). Record `D_freeze` and stop taking new upstream capabilities into the gate. Expected result is a dated entry in `docs/superpowers/live-acceptance-register.md` or the release notes (confirm where the team keeps it).
+2. Recording window, from 2027-01-01 to 2027-01-25 minus `T_review` (calendar in `docs/release/replay-schedule.md`). Expected result is a dated table in that file (present since 2026-12-05) and every batch inside the window.
+3. Benchmark environment, verdict by 2027-01-27 (T-2) on the release candidate source tip. Provision the adr_007 topology and run G1 to G9 three times each. Expected result is a `docs/bench/results/<date>/verdict.toml` with every gate `pass` and `environment = "conforming"`.
+4. Drills, by 2027-01-27 (T-2), on the release candidate source tip. Run the disaster recovery drills in `docs/release/dr-drills.md` (P12 Part D) and the staging rehearsal in `docs/release/rehearsal-procedure.md`. Expected result is a committed drill record and a committed rehearsal record on the release candidate source tip.
+5. Keycloak and Ollama backfill, starting by 2027-01-28 minus `T_live` and every live debt environment in place by 2027-01-25. The user decided these live cases must be verified before cut-over, so "not installed" is not accepted as not applicable. Expected result is those cases green in the strict run.
+6. Nightly canary, counted from 2027-01-25 (72-hour families) and 2027-01-21 (7-day families). Expected result is at least the latest canary directory inside the freshness window (72 hours, or 7 days for asynchronous families).
+7. Final gate, 2027-01-28 (T-1). Run `xtask release-gate --profile cutover --rc-report <file> --runs <dir>...`. Expected result is exit code 0 and a report under `docs/release/rc/<date>/`. Any non-zero exit postpones the cut-over.
 
 ## Setting up the new system
 

@@ -160,7 +160,7 @@ fn reason_findings(row: &Row, waivers: &[Waiver], approvers: &Approvers) -> Vec<
     }
     let waived = waivers.iter().any(|waiver| {
         waiver.row == id
-            && waiver.approver != waiver.proposer
+            && (waiver.approver != waiver.proposer || approvers.holds_every_role(&waiver.approver))
             && approvers.0.contains(&waiver.approver)
     });
     if !waived && !row.marker {

@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use litellm_domain::secret_ref::{SecretField, SecretRef};
-use litellm_infra_secrets::backends::env;
+use litellm_infra_secrets::backends::{env, file};
 use litellm_util::secret::SecretValue;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -93,8 +93,11 @@ fn drain_token(server: &ServerSection) -> Result<SecretValue, String> {
         Some(SecretField::Reference(SecretRef::Env { var })) => {
             env::read(var).map_err(|error| format!("server.drain_token: {error}"))
         }
+        Some(SecretField::Reference(SecretRef::File { path })) => {
+            file::read(path).map_err(|error| format!("server.drain_token: {error}"))
+        }
         Some(SecretField::Reference(_)) => Err(
-            "server.drain_token: only an inline value or secret://env/<VAR> is supported here"
+            "server.drain_token: only an inline value, secret://env/<VAR> or secret://file/<path> is supported here"
                 .to_owned(),
         ),
     }
