@@ -10,7 +10,7 @@ import json
 import socket
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractContextManager, ExitStack, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -29,6 +29,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
 from litellm.types.agents import AgentCaller, AgentResponse
+from tests.unit.proxy._prisma import prisma_with_empty_config
 
 AddLiteLLMData = Callable[..., Awaitable[dict[str, object]]]
 
@@ -471,7 +472,6 @@ async def test_invoke_agent_a2a_passes_billed_auth_to_common_processing(
     strict: bool,
 ) -> None:
     import litellm
-
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LiteLLM_TeamTable, LiteLLM_UserTable
     from litellm.proxy.agent_endpoints import agent_registry
@@ -3464,12 +3464,16 @@ async def test_unknown_agent_rejection_echoes_the_jsonrpc_id(
 
 
 def _a2a_app_refusing_with(refusal: Exception) -> TestClient:
-    from fastapi import FastAPI
+    from fastapi import FastAPI, Request
 
+    from litellm.proxy._types import ProxyException
     from litellm.proxy.agent_endpoints.a2a_endpoints import router
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
 
-    def refuse() -> UserAPIKeyAuth:
+    async def refuse(request: Request) -> UserAPIKeyAuth:
+        with suppress(ProxyException):
+            _ = await read_request_body(request)
         raise refusal
 
     app: Final = FastAPI()
@@ -3514,6 +3518,133 @@ def test_a2a_http_refusals_answer_as_jsonrpc_errors_with_a_null_id_for_unparseab
     assert body["error"]["code"] == -32000
     assert body["error"]["message"] == "Agent 'agent-1' is not allowed"
     assert body["error"]["data"]["code"] == "403"
+
+
+_A2A_POST_PATHS: Final = (
+    "/a2a/agent-1",
+    "/a2a/agent-1/message/send",
+    "/v1/a2a/agent-1/message/send",
+    "/a2a/agent-1/message/stream",
+    "/v1/a2a/agent-1/message/stream",
+)
+
+
+_MASTER_KEY: Final = "sk-a2a-test-master"
+
+
+def _a2a_app_with_master_key(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    from fastapi import FastAPI
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.agent_endpoints.a2a_endpoints import router
+
+    monkeypatch.setattr(proxy_server, "master_key", _MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    app: Final = FastAPI()
+    app.include_router(router)
+    return TestClient(app, headers={"Authorization": f"Bearer {_MASTER_KEY}"})
+
+
+@pytest.mark.parametrize("path", _A2A_POST_PATHS)
+@pytest.mark.parametrize(
+    ("raw_body", "code", "message"),
+    [
+        (b"", -32700, "Parse error"),
+        (b"{", -32700, "Parse error"),
+        (b"\xff", -32700, "Parse error"),
+        (b"[]", -32600, "Invalid Request: the body must be a JSON object"),
+        (b'"x"', -32600, "Invalid Request: the body must be a JSON object"),
+        (b"null", -32600, "Invalid Request: the body must be a JSON object"),
+    ],
+)
+def test_a2a_unparsable_body_answers_with_the_jsonrpc_parse_or_invalid_request_error(
+    monkeypatch: pytest.MonkeyPatch, path: str, raw_body: bytes, code: int, message: str
+):
+    response: Final = _a2a_app_with_master_key(monkeypatch).post(
+        path, content=raw_body, headers={"Content-Type": "application/json"}
+    )
+
+    assert (response.status_code, response.json()) == (
+        400,
+        {"jsonrpc": "2.0", "id": None, "error": {"code": code, "message": message}},
+    )
+
+
+@pytest.mark.parametrize("path", _A2A_POST_PATHS)
+@pytest.mark.parametrize(
+    ("content_type", "raw_body"),
+    [("application/x-www-form-urlencoded", b"a=1"), ("multipart/form-data; boundary=x", b"--x\r\njunk")],
+)
+def test_a2a_form_body_answers_with_the_jsonrpc_parse_error(
+    monkeypatch: pytest.MonkeyPatch, path: str, content_type: str, raw_body: bytes
+):
+    response: Final = _a2a_app_with_master_key(monkeypatch).post(
+        path, content=raw_body, headers={"Content-Type": content_type}
+    )
+
+    assert (response.status_code, response.json()) == (
+        400,
+        {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+    )
+
+
+def test_a2a_empty_body_rejection_reaches_the_failure_hook(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy import proxy_server
+
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging_obj)
+
+    response: Final = _a2a_app_with_master_key(monkeypatch).post("/a2a/agent-1", content=b"")
+
+    assert response.json()["error"]["code"] == -32700
+    logged: Final = proxy_logging_obj.post_call_failure_hook.await_args.kwargs
+    assert (logged["original_exception"].status_code, logged["request_data"]["agent_id"]) == (400, "agent-1")
+
+
+@pytest.mark.parametrize("path", _A2A_POST_PATHS)
+def test_a2a_body_that_is_an_object_reaches_the_jsonrpc_checks_with_its_id(monkeypatch: pytest.MonkeyPatch, path: str):
+    response: Final = _a2a_app_with_master_key(monkeypatch).post(path, json={"id": "req-1", "method": "message/send"})
+
+    assert response.json() == {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "error": {"code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'"},
+    }
+
+
+@pytest.mark.parametrize("path", _A2A_POST_PATHS)
+def test_a2a_blocked_key_refused_before_the_body_is_parsed_answers_with_a_null_id(
+    monkeypatch: pytest.MonkeyPatch, path: str
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.auth_checks import cache_key_object
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.utils import hash_token
+
+    blocked_key: Final = "sk-a2a-blocked"
+    cache: Final = UserApiKeyCache()
+    asyncio.run(
+        cache_key_object(
+            hashed_token=hash_token(blocked_key),
+            user_api_key_obj=UserAPIKeyAuth(token=hash_token(blocked_key), blocked=True),
+            user_api_key_cache=cache,
+            proxy_logging_obj=None,
+        )
+    )
+    client: Final = _a2a_app_with_master_key(monkeypatch)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_with_empty_config())
+
+    response: Final = client.post(
+        path,
+        json={"jsonrpc": "2.0", "id": "req-1", "method": "message/send"},
+        headers={"Authorization": f"Bearer {blocked_key}"},
+    )
+
+    body: Final = response.json()
+    assert (response.status_code, body["id"], body["error"]["code"]) == (401, None, -32000), body
+    assert "Key is blocked" in body["error"]["message"]
 
 
 @pytest.mark.asyncio
