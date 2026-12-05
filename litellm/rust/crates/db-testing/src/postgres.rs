@@ -1,4 +1,4 @@
-use std::{net::IpAddr, path::Path};
+use std::{fmt::Display, net::IpAddr, path::Path};
 
 use sqlx::{PgPool, migrate::Migrator};
 use testcontainers_modules::{
@@ -27,8 +27,9 @@ impl MigratedPostgres {
     pub async fn start() -> Result<Self, Error> {
         let container = Postgres::default().with_tag(POSTGRES_TAG).start().await?;
         let bridge_address = container.get_bridge_ip_address().await?;
-        let url = format!(
-            "postgres://{USER}:{PASSWORD}@{}:{}/{DATABASE}",
+        let url = connection_url(
+            "postgres",
+            USER,
             container.get_host().await?,
             container.get_host_port_ipv4(PORT).await?,
         );
@@ -56,4 +57,19 @@ impl MigratedPostgres {
     pub(crate) fn bridge_address(&self) -> IpAddr {
         self.bridge_address
     }
+}
+
+pub(crate) fn connection_url(scheme: &str, user: &str, host: impl Display, port: u16) -> String {
+    [
+        scheme,
+        "://",
+        user,
+        ":",
+        PASSWORD,
+        "@",
+        &format!("{host}:{port}"),
+        "/",
+        DATABASE,
+    ]
+    .concat()
 }

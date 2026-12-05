@@ -8,7 +8,7 @@ use testcontainers_modules::testcontainers::{
 
 use crate::{
     Error, MigratedPostgres,
-    postgres::{DATABASE, PASSWORD, PORT, USER},
+    postgres::{DATABASE, PASSWORD, PORT, USER, connection_url},
 };
 
 const PGBOUNCER_IMAGE: &str = "ghcr.io/cloudnative-pg/pgbouncer";
@@ -91,8 +91,9 @@ async fn pgbouncer(mode: PoolMode, postgres: &MigratedPostgres) -> Result<Pooler
         )
         .start()
         .await?;
-    let url = format!(
-        "postgresql://{USER}:{PASSWORD}@{}:{}/{DATABASE}",
+    let url = connection_url(
+        "postgresql",
+        USER,
         container.get_host().await?,
         container.get_host_port_ipv4(PGBOUNCER_PORT).await?,
     );
@@ -127,10 +128,7 @@ async fn supavisor(mode: PoolMode, postgres: &MigratedPostgres) -> Result<Pooler
         // Unset, the entry script exits when it cannot raise the open-file limit, which a CI runner forbids.
         .with_env_var("RLIMIT_NOFILE", "")
         .with_env_var("PORT", "4000")
-        .with_env_var(
-            "DATABASE_URL",
-            format!("ecto://{USER}:{PASSWORD}@{upstream}:{PORT}/{DATABASE}"),
-        )
+        .with_env_var("DATABASE_URL", connection_url("ecto", USER, upstream, PORT))
         .with_env_var("CLUSTER_POSTGRES", "true")
         .with_env_var("REGION", "local")
         .with_env_var("ERL_AFLAGS", "-proto_dist inet_tcp")
@@ -151,8 +149,9 @@ async fn supavisor(mode: PoolMode, postgres: &MigratedPostgres) -> Result<Pooler
         PoolMode::Session => SUPAVISOR_SESSION_PORT,
         PoolMode::Transaction => SUPAVISOR_TRANSACTION_PORT,
     };
-    let url = format!(
-        "postgresql://{USER}.{SUPAVISOR_TENANT}:{PASSWORD}@{}:{}/{DATABASE}",
+    let url = connection_url(
+        "postgresql",
+        &format!("{USER}.{SUPAVISOR_TENANT}"),
         container.get_host().await?,
         container.get_host_port_ipv4(port).await?,
     );
