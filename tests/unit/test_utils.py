@@ -1,15 +1,17 @@
-import asyncio, importlib, re
 import ast
+import asyncio
 import base64
-import copy
 import contextlib
 import contextvars
+import copy
+import importlib
 import io
 import itertools
 import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 import uuid
@@ -29,7 +31,6 @@ import respx
 from jsonschema import Draft7Validator, validate
 
 import litellm
-from litellm.exceptions import MidStreamFallbackError
 from litellm._internal_context import is_internal_call
 from litellm._logging import (
     CorrelationContextFilter,
@@ -42,12 +43,12 @@ from litellm.caching.caching import Cache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MOCK_RESPONSE_COMPLETION_TOKEN_COUNT
+from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import Abort, CallContext, CustomLoggerV2, Field, Hook, Patch, on
 from litellm.integrations.custom_logger_v2.host import V2Outcome
 from litellm.integrations.humanloop import HumanloopLogger
-from litellm.llms.base_llm.audio_transcription.transformation import BaseAudioTranscriptionConfig
 from litellm.integrations.langfuse.langfuse_prompt_management import LangfusePromptManagement
 from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.duration_parser import (
@@ -55,25 +56,30 @@ from litellm.litellm_core_utils.duration_parser import (
     duration_in_seconds,
 )
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.model_cost_table import publish
+from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
 from litellm.litellm_core_utils.thread_pool_executor import executor as logging_executor
+from litellm.llms.base_llm.audio_transcription.transformation import BaseAudioTranscriptionConfig
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, headers
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
-from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.proxy._types import SpendLogsPayload
 from litellm.proxy.db.request_error_tracking import status_code_from_metadata
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy.utils import is_valid_api_key
 from litellm.responses.main import aresponses, responses
+from litellm.secret_managers.main import oidc_cache
 from litellm.types.caching import CachingSupportedCallTypes
 from litellm.types.integrations.custom_logger import HEADROOM_CONVERTED_STREAM_KEY, STREAM_OPTIONS_STASH_KEYS
+from litellm.types.integrations.slack_alerting import CallInfo, Litellm_EntityType
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.router import CredentialLiteLLMParams, GenericLiteLLMParams, LiteLLM_Params
 from litellm.types.utils import (
-    CredentialItem,
     ADDRESSED_RESPONSE_ID_FIELD,
     CallTypes,
     Choices,
+    CredentialItem,
     Delta,
     EmbeddingResponse,
     ImageResponse,
@@ -90,32 +96,31 @@ from litellm.types.utils import (
     all_litellm_params,
     bedrock_batch_litellm_params,
 )
-from litellm.secret_managers.main import oidc_cache
 from litellm.types.videos.main import VideoObject
 from litellm.utils import (
-    acredential_updates,
-    add_custom_logger_callback_to_specific_event,
-    check_valid_key,
     CustomStreamWrapper,
-    filter_out_litellm_params,
-    get_applied_guardrails,
-    get_llm_provider,
-    get_optional_params_embeddings,
     ProviderConfigManager,
     _check_provider_match,
-    get_potential_model_names,
     _is_litellm_router_call,
     _is_streaming_request,
     _run_success_deployment_hook_on_converted_chat_stream,
     _snapshot_exception_for_hook,
+    acredential_updates,
+    add_custom_logger_callback_to_specific_event,
     async_post_call_failure_deployment_hook,
     async_post_call_success_deployment_hook,
     async_pre_call_deployment_hook,
     calculate_max_parallel_requests,
+    check_valid_key,
     client,
+    filter_out_litellm_params,
+    get_applied_guardrails,
+    get_llm_provider,
     get_non_default_completion_params,
+    get_optional_params_embeddings,
     get_optional_params_image_gen,
     get_optional_params_transcription,
+    get_potential_model_names,
     get_prompt_cache_min_tokens,
     get_supported_openai_params,
     get_token_count,
@@ -123,12 +128,10 @@ from litellm.utils import (
     is_cached_message,
     is_prompt_caching_valid_prompt,
     trim_messages,
-    validate_environment,
-    validate_chat_completion_tool_choice,
     validate_and_fix_openai_messages,
+    validate_chat_completion_tool_choice,
+    validate_environment,
 )
-from litellm.litellm_core_utils.model_cost_table import publish
-from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
 
 
 @pytest.mark.parametrize("root_base_model", [42, ["gemini-3.5-flash"], {"model": "gemini-3.5-flash"}])
@@ -1172,6 +1175,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                     "guardrail",
                     "image_generation",
                     "video_generation",
+                    "3d_generation",
                     "moderation",
                     "rerank",
                     "realtime",
@@ -1238,6 +1242,15 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "rpm": {"type": "number"},
             "source": {"type": "string"},
             "comment": {"type": "string"},
+            "scheduled_pricing": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"effective_at": {"type": "string"}, "source": {"type": "string"}},
+                    "required": ["effective_at"],
+                    "additionalProperties": {"type": ["number", "null"], "minimum": 0},
+                },
+            },
             "supports_assistant_prefill": {"type": "boolean"},
             "supports_anthropic_compaction": {"type": "boolean"},
             "supports_audio_input": {"type": "boolean"},
@@ -1956,10 +1969,10 @@ def test_vertex_params_not_stripped_for_vertex_family(model, custom_llm_provider
         assert optional_params["vertex_location"] == "us-central1"
 
 
-from litellm.utils import supports_function_calling
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from litellm import acompletion, completion
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.utils import supports_function_calling
+from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
 class TestProxyFunctionCalling:
@@ -3292,7 +3305,7 @@ class TestProxyLoggingBudgetAlerts:
         await proxy_logging.budget_alerts(type="token_budget", user_info=user_info)
 
         proxy_logging.slack_alerting_instance.budget_alerts.assert_called_once_with(
-            type="token_budget", user_info=user_info
+            type="token_budget", user_info=user_info, owner_email_is_dedicated=False
         )
 
     async def test_budget_alerts_with_email_only(self):
@@ -3304,7 +3317,7 @@ class TestProxyLoggingBudgetAlerts:
         proxy_logging.alerting = ["email"]
         proxy_logging.email_logging_instance = AsyncMock()
 
-        user_info = MagicMock()
+        user_info: Final = CallInfo(spend=0.0, event_group=Litellm_EntityType.TEAM)
 
         await proxy_logging.budget_alerts(type="team_budget", user_info=user_info)
 
@@ -3336,12 +3349,12 @@ class TestProxyLoggingBudgetAlerts:
         proxy_logging.slack_alerting_instance = AsyncMock()
         proxy_logging.email_logging_instance = AsyncMock()
 
-        user_info = MagicMock()
+        user_info: Final = CallInfo(spend=0.0, event_group=Litellm_EntityType.PROXY)
 
         await proxy_logging.budget_alerts(type="proxy_budget", user_info=user_info)
 
         proxy_logging.slack_alerting_instance.budget_alerts.assert_called_once_with(
-            type="proxy_budget", user_info=user_info
+            type="proxy_budget", user_info=user_info, owner_email_is_dedicated=False
         )
         proxy_logging.email_logging_instance.budget_alerts.assert_called_once_with(
             type="proxy_budget", user_info=user_info
@@ -3369,12 +3382,12 @@ class TestProxyLoggingBudgetAlerts:
         proxy_logging.slack_alerting_instance = AsyncMock()
         proxy_logging.email_logging_instance = AsyncMock()
 
-        user_info = MagicMock()
+        user_info: Final = CallInfo(spend=0.0, event_group=Litellm_EntityType.USER)
 
         await proxy_logging.budget_alerts(type=alert_type, user_info=user_info)
 
         proxy_logging.slack_alerting_instance.budget_alerts.assert_called_once_with(
-            type=alert_type, user_info=user_info
+            type=alert_type, user_info=user_info, owner_email_is_dedicated=False
         )
         proxy_logging.email_logging_instance.budget_alerts.assert_called_once_with(type=alert_type, user_info=user_info)
 
@@ -5760,10 +5773,10 @@ def test_reapply_runtime_registrations_replays_register_model_overrides(
     the model reverts to upstream pricing.
     """
     from litellm import utils as litellm_utils
+    from litellm.litellm_core_utils.model_cost_table import publish
     from litellm.utils import (
         reapply_runtime_model_cost_registrations,
     )
-    from litellm.litellm_core_utils.model_cost_table import publish
 
     # Only the recorded half is under test here; the live-router rebuild is covered
     # in test_router_model_cost_isolation.py. Routers built by earlier tests in this
@@ -5817,10 +5830,10 @@ def test_reapply_runtime_registrations_drops_request_scoped_registrations(monkey
     the catalog generation it was applied to and silently beat fresh upstream
     pricing forever, while a durable override registered alongside it survives.
     """
+    from litellm.litellm_core_utils.model_cost_table import publish
     from litellm.utils import (
         reapply_runtime_model_cost_registrations,
     )
-    from litellm.litellm_core_utils.model_cost_table import publish
 
     saved_model_cost = litellm.model_cost
     try:
@@ -5892,11 +5905,11 @@ class _EntryReadDuringARegistration(dict[str, object]):
 def test_request_path_cost_map_walks_survive_a_registration_mid_walk(
     monkeypatch: pytest.MonkeyPatch, walk: str
 ) -> None:
-    from litellm.llms.fal_ai.cost_calculator import _keyed_rows
+    from litellm.cost.image.providers.fal_ai import _keyed_rows
+    from litellm.litellm_core_utils.model_cost_table import publish
     from litellm.llms.fireworks_ai.chat.transformation import FireworksAIConfig
     from litellm.llms.ollama.common_utils import OllamaModelInfo
     from litellm.llms.openai.chat.gpt_reasoning_transformation import _catalogue_declares_default_effort
-    from litellm.litellm_core_utils.model_cost_table import publish
 
     walks: Final[Mapping[str, Callable[[], object]]] = {
         "fal_ai": lambda: _keyed_rows("lit-5853-model", "standard"),
@@ -9448,6 +9461,103 @@ def test_register_model_over_a_builtin_row_bills_explicit_cache_hits(
 
 
 @pytest.mark.parametrize(
+    "registered_prices, named_prices",
+    [
+        pytest.param(
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06},
+            "cache_read_input_token_cost and cache_creation_input_token_cost",
+            id="input-priced",
+        ),
+        pytest.param(
+            {"output_cost_per_token": 5e-06},
+            "cache_read_input_token_cost and cache_creation_input_token_cost",
+            id="output-only",
+        ),
+        pytest.param({"max_tokens": 4096}, None, id="unpriced"),
+        pytest.param(
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06, "cache_creation_input_token_cost": 1.25e-06},
+            "cache_read_input_token_cost",
+            id="cache-write-priced",
+        ),
+        pytest.param(
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06, "cache_read_input_token_cost": 1e-07},
+            None,
+            id="cache-read-priced",
+        ),
+        pytest.param(
+            {
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 5e-06,
+                "cache_read_input_token_cost": 1e-07,
+                "cache_creation_input_token_cost": 1.25e-06,
+            },
+            None,
+            id="cache-priced",
+        ),
+    ],
+)
+def test_register_model_warns_when_priced_tokens_leave_the_cache_read_price_unset(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    registered_prices: dict[str, float],
+    named_prices: str | None,
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import publish
+
+    key: Final = "unpriced-cache-warning-test-model"
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            litellm.register_model({key: registered_prices}, persist_across_reloads=False)
+        warnings: Final = [
+            record.getMessage() for record in caplog.records if f"register_model: model={key} " in record.getMessage()
+        ]
+        expected: Final = (
+            []
+            if named_prices is None
+            else [
+                f"register_model: model={key} has custom pricing but not in built-in cost map and no prefix/region "
+                "variant matched; cache tokens without a price of their own fall back to LiteLLM's default rate, "
+                f"usually this model's input price (0 when it has none). To price them separately, add {named_prices} "
+                "to model_info"
+            ]
+        )
+        assert warnings == expected
+    finally:
+        publish(litellm.model_cost)
+
+
+def test_router_deployment_with_custom_token_prices_on_a_builtin_model_with_a_cache_read_price_does_not_warn(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import publish
+
+    builtin_model: Final = next(
+        key
+        for key, row in litellm.model_cost.items()
+        if row.get("litellm_provider") == "openai"
+        and row.get("mode") == "chat"
+        and row.get("cache_read_input_token_cost") is not None
+        and row.get("cache_creation_input_token_cost") is None
+    )
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            litellm.Router(
+                model_list=[
+                    {
+                        "model_name": "builtin-with-custom-token-prices",
+                        "litellm_params": {"model": f"openai/{builtin_model}", "api_key": "sk-test"},
+                        "model_info": {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06},
+                    }
+                ]
+            )
+        assert [record.getMessage() for record in caplog.records if "register_model: model=" in record.getMessage()] == []
+    finally:
+        publish(litellm.model_cost)
+
+
+@pytest.mark.parametrize(
     "model, litellm_params, expects_native_config",
     [
         ("gemini-2.5-flash", None, True),
@@ -11144,8 +11254,10 @@ def test_async_http_handler_force_ipv4(mock_async_client):
 
     This is prod test - we need to ensure that httpx always uses ipv4 when litellm.force_ipv4 is True
     """
-    import httpx
     import ssl
+
+    import httpx
+
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
     # Set force_ipv4 to True
@@ -11437,9 +11549,10 @@ def test_token_counter_with_image_url_with_detail_high():
 
     PROD TEST this is importat - Can impact latency very badly
     """
-    from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
-    from litellm._logging import verbose_logger
     import logging
+
+    from litellm._logging import verbose_logger
+    from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
 
     verbose_logger.setLevel(logging.DEBUG)
 
@@ -11657,10 +11770,10 @@ def test_add_custom_logger_callback_to_specific_event_e2e_failure(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_wrapper_kwargs_passthrough():
-    from litellm.utils import client
     from litellm.litellm_core_utils.litellm_logging import (
         Logging as LiteLLMLoggingObject,
     )
+    from litellm.utils import client
 
     mock_original = AsyncMock()
 
@@ -12479,6 +12592,7 @@ def test_delta_tool_calls_sequential_indices():
     defaulting all tool calls to index=0.
     """
     import json
+
     from litellm.types.utils import Delta
 
     tool_calls_without_indices = [

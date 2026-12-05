@@ -224,6 +224,47 @@ class TestImageEditRequestUtilsDropParams:
         assert "unsupported_param" not in result
 
 
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "model"),
+    [
+        ("gemini", "gemini-3.1-flash-image"),
+        ("vertex_ai", "gemini-3.1-flash-image"),
+    ],
+)
+def test_image_edit_accepts_b64_json_from_providers_that_only_return_base64(
+    custom_llm_provider: str, model: str
+) -> None:
+    provider_config: Final = litellm.ProviderConfigManager.get_provider_image_edit_config(
+        model=model, provider=litellm.LlmProviders(custom_llm_provider)
+    )
+    assert provider_config is not None
+
+    def optional_params(params: ImageEditOptionalRequestParams, drop_params: bool = False) -> Dict[str, object]:
+        return ImageEditRequestUtils.get_optional_params_image_edit(
+            model=model,
+            image_edit_provider_config=provider_config,
+            image_edit_optional_params=params,
+            drop_params=drop_params,
+        )
+
+    without_response_format: Final = optional_params({"n": 2})
+    assert optional_params({"n": 2, "response_format": "b64_json"}) == without_response_format
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="response_format"):
+        optional_params({"n": 2, "response_format": "url"})
+
+    assert optional_params({"n": 2, "response_format": "url"}, drop_params=True) == without_response_format
+
+
+def test_image_edit_rejects_response_format_when_provider_declares_no_native_format() -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match="response_format"):
+        ImageEditRequestUtils.get_optional_params_image_edit(
+            model="test-model",
+            image_edit_provider_config=MockImageEditConfig(),
+            image_edit_optional_params={"size": "1024x1024", "response_format": "b64_json"},
+        )
+
+
 class TestImageEditCustomPricing:
     """
     Regression tests for https://github.com/BerriAI/litellm/issues/22244

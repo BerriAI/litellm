@@ -1447,6 +1447,8 @@ def test_non_proxy_admin_denies_auth_pass_through_without_allowlist():
         "/watsonx/v2/projects",
         "/langfuse/api/public/traces",
         "/langfuse/api/public/ingestion",
+        "/fal_ai/fal-ai/flux/schnell",
+        "/fal_ai/fal-ai/flux/requests/some-request-id",
     ],
 )
 def test_non_proxy_admin_denies_proxy_credential_pass_through_without_allowlist(route):
@@ -1474,6 +1476,8 @@ def test_non_proxy_admin_denies_proxy_credential_pass_through_without_allowlist(
     [
         ("/watsonx/ml/v1/text/generation", "/watsonx"),
         ("/langfuse/api/public/traces", "/langfuse"),
+        ("/fal_ai/fal-ai/flux/schnell", "/fal_ai"),
+        ("/fal_ai/fal-ai/flux/schnell", "/fal_ai/fal-ai/flux"),
     ],
 )
 def test_non_proxy_admin_allows_proxy_credential_pass_through_with_key_allowlist(route, allowed_route):
@@ -1496,7 +1500,40 @@ def test_non_proxy_admin_allows_proxy_credential_pass_through_with_key_allowlist
     )
 
 
-@pytest.mark.parametrize("route", ["/watsonxyz/models", "/anthropic/v1/messages", "/openai/v1/chat/completions"])
+@pytest.mark.parametrize(
+    ("route", "metadata"),
+    [
+        ("/fal_ai/fal-ai/flux/schnell", {"allowed_passthrough_routes": ["/openai"]}),
+        ("/fal_ai/fal-ai/flux/schnell", {"allowed_passthrough_routes": ["/fal_ai/fal-ai/kling-video"]}),
+        (
+            "/fal_ai/fal-ai/flux/schnell",
+            {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux"]},
+        ),
+    ],
+)
+def test_key_route_lists_that_leave_out_a_fal_ai_route_deny_it(route, metadata):
+    valid_token = UserAPIKeyAuth(
+        user_id="test_user",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        metadata=metadata,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=None,
+            _user_role=LitellmUserRoles.INTERNAL_USER.value,
+            route=route,
+            request=MagicMock(spec=Request),
+            valid_token=valid_token,
+            request_data={},
+        )
+
+    assert exc_info.value.status_code == 403, exc_info.value.detail
+
+
+@pytest.mark.parametrize(
+    "route", ["/watsonxyz/models", "/fal_aix/models", "/anthropic/v1/messages", "/openai/v1/chat/completions"]
+)
 def test_other_mapped_pass_through_routes_stay_open_to_non_proxy_admin(route):
     assert RouteChecks.is_auth_enforced_pass_through_route(route=route, method="POST") is False
 

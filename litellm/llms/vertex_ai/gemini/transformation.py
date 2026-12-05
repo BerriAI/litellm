@@ -1367,10 +1367,55 @@ _gemini_convert_messages_with_history = gemini_convert_messages_with_history
 _LITELLM_INTERNAL_EXTRA_BODY_KEYS: Final[frozenset[str]] = frozenset({"cache", "tags"})
 
 
-def _pop_and_merge_extra_body(data: RequestBody, optional_params: dict) -> None:
+_CALLER_PICKS_FUNCTIONS: Final = frozenset(("mode", "allowedFunctionNames", "allowed_function_names"))
+
+
+def tool_config_keeping_tool_choice(built: object, caller: object) -> Mapping[str, object] | None:
+    built_fields: Final = as_str_mapping(built)
+    caller_fields: Final = as_str_mapping(caller)
+    if built_fields is None or caller_fields is None:
+        return None
+    built_calling: Final = as_str_mapping(built_fields.get("functionCallingConfig"))
+    caller_calling: Final = as_str_mapping(caller_fields.get("functionCallingConfig"))
+    if built_calling is None or caller_calling is None or not _CALLER_PICKS_FUNCTIONS.isdisjoint(caller_calling):
+        return None
+    return {**built_fields, **caller_fields, "functionCallingConfig": {**built_calling, **caller_calling}}
+
+
+_STREAMED_ARGS_FLAG_PATH: Final = (
+    frozenset(("toolConfig", "tool_config")),
+    frozenset(("functionCallingConfig", "function_calling_config")),
+    frozenset(("streamFunctionCallArguments", "stream_function_call_arguments")),
+)
+
+
+def _without_path(fields: Mapping[str, object], path: tuple[frozenset[str], ...]) -> dict[str, object]:
+    keys, rest = path[0], path[1:]
+    if not rest:
+        return {key: value for key, value in fields.items() if key not in keys}
+    narrowed: Final = {
+        key: _nested_without_path(value, rest) if key in keys else value for key, value in fields.items()
+    }
+    return {key: value for key, value in narrowed.items() if key not in keys or value != {}}
+
+
+def _nested_without_path(value: object, path: tuple[frozenset[str], ...]) -> object:
+    fields: Final = as_str_mapping(value)
+    return value if fields is None else _without_path(fields, path)
+
+
+def without_streamed_args_flag(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return _without_path(fields, _STREAMED_ARGS_FLAG_PATH)
+
+
+def _pop_and_merge_extra_body(data: RequestBody, optional_params: dict, drops_streamed_args_flag: bool) -> None:
     """Pop extra_body from optional_params and shallow-merge into data, deep-merging dict values."""
-    extra_body: Final[dict | None] = optional_params.pop("extra_body", None)
+    popped: Final = cast(Mapping[str, object] | None, optional_params.pop("extra_body", None))  # cast-ok: untyped dict
+    extra_body: Final = (
+        without_streamed_args_flag(popped) if popped is not None and drops_streamed_args_flag else popped
+    )
     if extra_body is not None:
+        tool_config: Final = tool_config_keeping_tool_choice(data.get("toolConfig"), extra_body.get("toolConfig"))
         data_dict: Final[dict] = data
         for k, v in extra_body.items():
             if k in _LITELLM_INTERNAL_EXTRA_BODY_KEYS:
@@ -1379,6 +1424,8 @@ def _pop_and_merge_extra_body(data: RequestBody, optional_params: dict) -> None:
                 data_dict[k].update(v)
             else:
                 data_dict[k] = v
+        if tool_config is not None:
+            data_dict["toolConfig"] = tool_config
 
 
 class _CallerToolConfig(TypedDict, total=False):
@@ -1528,6 +1575,7 @@ def transform_request_body(
     custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
     litellm_params: dict[str, object],
     cached_content: str | None,
+    stream: bool | None = None,
 ) -> RequestBody:
     """
     Common transformation logic across sync + async Gemini /generateContent calls.
@@ -1640,7 +1688,9 @@ def transform_request_body(
         # Only add labels for Vertex AI endpoints (not Google GenAI/AI Studio) and only if non-empty
         if labels and custom_llm_provider != LlmProviders.GEMINI:
             data["labels"] = labels
-        _pop_and_merge_extra_body(data, optional_params)
+        _pop_and_merge_extra_body(
+            data, optional_params, stream is False and drops_unsupported_params(request_params.get("drop_params"))
+        )
         if custom_llm_provider != LlmProviders.GEMINI and vertex_request_label_fields():
             merged_labels: Final = pop_vertex_request_labels({"labels": data.pop("labels", None)}, litellm_params)
             if merged_labels:
@@ -1671,6 +1721,7 @@ def sync_transform_request_body(
     vertex_location: str | None,
     vertex_auth_header: str | None,
     context_caching: bool = True,
+    stream: bool | None = None,
 ) -> RequestBody:
     from ..context_caching.vertex_ai_context_caching import ContextCachingEndpoints
 
@@ -1711,6 +1762,7 @@ def sync_transform_request_body(
             litellm_params=litellm_params,
             cached_content=cached_content,
             optional_params=optional_params,
+            stream=stream,
         ),
         model,
         custom_llm_provider,
@@ -1812,6 +1864,7 @@ async def async_transform_request_body(
     vertex_location: str | None,
     vertex_auth_header: str | None,
     context_caching: bool = True,
+    stream: bool | None = None,
 ) -> RequestBody:
     from ..context_caching.vertex_ai_context_caching import ContextCachingEndpoints
 
@@ -1856,6 +1909,7 @@ async def async_transform_request_body(
         litellm_params=litellm_params,
         cached_content=cached_content,
         optional_params=optional_params,
+        stream=stream,
     )
     request_body: Final[RequestBody] = (
         await asyncify(transform)()
