@@ -1258,18 +1258,25 @@ def _loadable_json_schema(schema_json: str, drop_params: bool, column_path: _Col
     )
 
 
-def _listed_key(key: str) -> str:
+def _shown_key(key: str, written: Callable[[str], str]) -> str:
     if len(key) <= _BIGQUERY_COLUMN_NAME_MAX_LENGTH:
-        return repr(key)
+        return written(key)
     shown: Final = key[:_BIGQUERY_COLUMN_NAME_MAX_LENGTH]
-    return f"{shown!r} (first {len(shown)} of {len(key)} characters)"
+    return f"{written(shown)} (first {len(shown)} of {len(key)} characters)"
 
 
-def _listed_keys(keys: Iterable[str]) -> str:
-    ordered: Final = sorted(keys)
+def _listed_key(key: str) -> str:
+    return _shown_key(key, repr)
+
+
+def _listed_in_order(ordered: Sequence[str]) -> str:
     shown: Final = f"[{', '.join(map(_listed_key, ordered[:_MAX_LISTED_KEYS]))}]"
     unlisted: Final = len(ordered) - _MAX_LISTED_KEYS
     return f"{shown} and {unlisted} more" if unlisted > 0 else shown
+
+
+def _listed_keys(keys: Iterable[str]) -> str:
+    return _listed_in_order(sorted(keys))
 
 
 def _bigquery_refused_keys_message(row: _RefusedKeys, json_schema: _LoadableJsonSchema) -> str:
@@ -1321,8 +1328,9 @@ def _bigquery_nesting_message(columns: Iterable[_Columns], json_schema: _Loadabl
     refs_hint: Final = (
         ", and a json_schema $ref counts as the $defs entry it points to" if json_schema.inlined_refs else ""
     )
+    shown_path: Final = ".".join(_shown_key(key, str) for key in deepest[:_BIGQUERY_MAX_NESTED_LEVELS])
     return (
-        f"keys nest {len(deepest)} levels deep under {'.'.join(deepest[:_BIGQUERY_MAX_NESTED_LEVELS])}, which cannot "
+        f"keys nest {len(deepest)} levels deep under {shown_path}, which cannot "
         f"go in a Vertex AI batch, because BigQuery takes at most {_BIGQUERY_MAX_NESTED_LEVELS} levels of nested "
         f"columns{refs_hint} (https://cloud.google.com/bigquery/docs/nested-repeated)"
     )
@@ -1745,16 +1753,21 @@ class _BatchColumnSpellings:
         return clashes
 
 
+def _case_clash_order(clash: _CaseClash) -> tuple[str, str, str]:
+    return (clash.key.casefold(), clash.key, clash.first.key)
+
+
 def _cross_line_case_clash_problem(clashes: frozenset[_CaseClash]) -> str:
+    ordered: Final = sorted(clashes, key=_case_clash_order)
     first_linenos: Final = sorted(frozenset(clash.first.lineno for clash in clashes))
     unlisted: Final = len(first_linenos) - _MAX_LISTED_LINES_PER_PROBLEM
     spelled_on: Final = _numbered_lines(tuple(first_linenos[:_MAX_LISTED_LINES_PER_PROBLEM])) + (
         f" and {unlisted} more" if unlisted > 0 else ""
     )
     return (
-        f"keys {_listed_keys(clash.key for clash in clashes)} cannot go in a Vertex AI batch, because {spelled_on} "
-        f"spelled the same columns {_listed_keys(clash.first.key for clash in clashes)}, and BigQuery column names "
-        "across the rows of one batch file must differ by more than case"
+        f"keys {_listed_in_order(tuple(clash.key for clash in ordered))} cannot go in a Vertex AI batch, because "
+        f"{spelled_on} spelled the same columns {_listed_in_order(tuple(clash.first.key for clash in ordered))}, and "
+        "BigQuery column names across the rows of one batch file must differ by more than case"
     )
 
 

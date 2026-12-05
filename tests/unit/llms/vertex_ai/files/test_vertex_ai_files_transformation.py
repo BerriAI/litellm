@@ -3,6 +3,7 @@ Tests for VertexAIFilesConfig transformation methods (Issues 5-7).
 Includes tests for Vertex AI batch output transformation to OpenAI format.
 """
 
+import ast
 import base64
 import functools
 import io
@@ -3428,6 +3429,21 @@ def test_tool_parameters_nested_past_bigquery_levels_answer_400(config: VertexAI
     assert exc_info.value.status_code == 400
 
 
+def test_a_nesting_400_shows_only_the_start_of_a_key_longer_than_bigquery_allows(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    key: Final = "k" * 1_000_000
+    schema: Final = {
+        "type": "object",
+        "properties": {key: _schema_whose_row_nests(_BIGQUERY_MAX_NESTED_LEVELS + 1)},
+    }
+
+    with pytest.raises(VertexAIError, match="levels deep under") as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema)])
+    assert len(exc_info.value.message) < 3_000
+    assert f"{len(key)} characters" in exc_info.value.message
+
+
 def test_the_drop_params_advice_names_only_the_keys_drop_params_would_drop(
     config: VertexAIFilesConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3499,6 +3515,29 @@ def test_json_schema_keys_differing_only_in_case_across_rows_answer_400(config: 
     ) as exc_info:
         _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
     assert exc_info.value.status_code == 400
+
+
+def test_a_400_for_more_than_10_case_clashes_across_rows_lists_each_key_beside_its_first_spelling(
+    config: VertexAIFilesConfig,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    first_spellings: Final = (*(f"a{index}" for index in range(5)), *(f"B{index}" for index in range(6)))
+    later_spellings: Final = tuple(name.swapcase() for name in first_spellings)
+    entries: Final = [
+        _schema_entry(_string_properties_schema(*first_spellings)),
+        _schema_entry(_string_properties_schema(*later_spellings)),
+    ]
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    listed: Final = re.search(
+        r"keys (\[.*?\]) and 1 more cannot go .* spelled the same columns (\[.*?\]) and 1 more", exc_info.value.message
+    )
+    assert listed is not None
+    later_listed, first_listed = (ast.literal_eval(group) for group in listed.groups())
+    assert len(later_listed) == 10
+    assert [name.casefold() for name in later_listed] == [name.casefold() for name in first_listed]
 
 
 def test_rows_spelling_a_column_one_way_or_putting_a_case_variant_elsewhere_reach_vertex(
