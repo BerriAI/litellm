@@ -65599,6 +65599,7 @@
         "supports_tool_choice": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
+        "supports_none_reasoning_effort": true,
         "supports_sampling_params": false,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-56-sol.html",
         "supports_web_search": true
@@ -65750,6 +65751,7 @@
         "supports_reasoning": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
+        "supports_none_reasoning_effort": true,
         "supports_sampling_params": false,
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -65785,6 +65787,7 @@
         "supports_reasoning": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
+        "supports_none_reasoning_effort": true,
         "supports_sampling_params": false,
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -65824,6 +65827,7 @@
         "supports_tool_choice": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
+        "supports_none_reasoning_effort": true,
         "supports_sampling_params": false,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-sol.html"
     },
@@ -65856,6 +65860,7 @@
         "supports_reasoning": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
+        "supports_none_reasoning_effort": true,
         "supports_sampling_params": false,
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -65891,6 +65896,7 @@
         "supports_reasoning": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
+        "supports_none_reasoning_effort": true,
         "supports_sampling_params": false,
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -65930,6 +65936,7 @@
         "supports_tool_choice": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
+        "supports_none_reasoning_effort": true,
         "supports_sampling_params": false,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-luna.html"
     },
@@ -65962,6 +65969,7 @@
         "supports_reasoning": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
+        "supports_none_reasoning_effort": true,
         "supports_sampling_params": false,
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -65997,6 +66005,7 @@
         "supports_reasoning": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
+        "supports_none_reasoning_effort": true,
         "supports_sampling_params": false,
         "supported_endpoints": [
             "/v1/chat/completions",

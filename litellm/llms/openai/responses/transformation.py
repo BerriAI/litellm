@@ -685,10 +685,8 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         if follows_gpt_5_rule or self._declares_no_sampling(model):
             forwarded_reasoning: Final = params.get("reasoning")
             effort: Final = forwarded_reasoning.get("effort") if isinstance(forwarded_reasoning, dict) else None
-            supports_none: Final = (
-                self._supports_reasoning_effort_none(model=lookup_name)
-                if follows_gpt_5_rule
-                else self._allows_effort_none(model)
+            supports_none: Final = self._allows_effort_none(model) or (
+                follows_gpt_5_rule and self._supports_reasoning_effort_none(model=lookup_name)
             )
             effort_is_none: Final = supports_none and self._effort_resolves_to_none(lookup_name, effort)
             effort_none_hint: Final = (

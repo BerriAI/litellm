@@ -935,6 +935,17 @@ def test_daybreak_name_without_a_row_follows_the_gpt_5_sampling_rule(model: str)
     assert (dropped, kept) == ({"max_output_tokens": 64}, {"temperature": 1})
 
 
+@pytest.mark.parametrize(
+    "model", ["us.openai.gpt-daybreak-blue-5.6-sol", "global.openai.gpt-daybreak-blue-6-sol"], ids=["us-row", "global-row"]
+)
+def test_listed_daybreak_row_keeps_temperature_at_an_explicit_effort_none(model: str) -> None:
+    request: Final[ResponsesAPIOptionalRequestParams] = {"temperature": 0.2, "reasoning": {"effort": "none"}}
+
+    params: Final = _cfg().map_openai_params(response_api_optional_params=request, model=model, drop_params=False)
+
+    assert params == {"temperature": 0.2, "reasoning": {"effort": "none"}}
+
+
 def test_gpt_name_behind_the_chat_completions_route_keeps_sampling_at_an_effort_none_its_row_allows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
