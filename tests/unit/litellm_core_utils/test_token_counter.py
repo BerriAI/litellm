@@ -3806,8 +3806,6 @@ def test_image_estimate_prefers_each_backend_policy_over_the_requested_model(
     [
         ("unknown", "high"),
         ("claude-unregistered", "auto"),
-        ("gpt-4o", "original"),
-        ("gpt-5.2", "original"),
         ("gpt-6-astra", "invalid"),
     ],
 )
@@ -3815,6 +3813,14 @@ def test_image_estimate_preserves_default_when_policy_is_unavailable(model: str,
     assert (
         estimate_image_tokens(model, _png_data_url(1024, 1024), detail) == litellm.constants.DEFAULT_IMAGE_TOKEN_COUNT
     )
+
+
+# OpenAI billed detail original exactly like high on these models in live /v1/responses calls on 2026-12-05
+@pytest.mark.parametrize("model", ["gpt-4o-mini", "gpt-4o", "gpt-5.1", "gpt-4.1-mini", "gpt-5.2"])
+@pytest.mark.parametrize("side", [1024, 4096])
+def test_image_estimate_counts_original_detail_like_high_where_openai_bills_it_so(model: str, side: int) -> None:
+    data: Final = _png_data_url(side, side)
+    assert estimate_image_tokens(model, data, "original") == estimate_image_tokens(model, data, "high")
 
 
 @pytest.mark.parametrize(

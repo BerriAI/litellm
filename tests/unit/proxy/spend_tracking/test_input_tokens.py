@@ -345,7 +345,7 @@ def _png_header_data_url(width: int, height: int) -> str:
     [
         ("gpt-4o-mini", "https://example.com/cat.png", "low"),
         ("gpt-4o", "https://example.com/cat.png", "low"),
-        ("gemini/gemini-3.8-flash", _png_header_data_url(2048, 2048), "auto"),
+        ("gpt-4o-mini", _png_header_data_url(2048, 2048), "original"),
         ("claude-sonnet-5-5", _png_header_data_url(2048, 2048), "auto"),
     ],
 )

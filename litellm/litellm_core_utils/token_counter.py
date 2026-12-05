@@ -459,9 +459,9 @@ def _inline_image_dimensions(data: str) -> tuple[int, int] | None:
     return (width, height) if width > 0 and height > 0 else None
 
 
-def _patch_image_limits(model: str, detail: str) -> tuple[int, int | None] | None:
+def _patch_image_limits(model: str, detail: str) -> tuple[int, int | None]:
     if model in ("gpt-5.2", "gpt-4.1-mini"):
-        return None if detail == "original" else (2048, 6144)
+        return (2048, 6144)
     original_default: Final = model in ("gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5")
     effective_detail: Final = ("original" if original_default else "high") if detail == "auto" else detail
     if effective_detail == "low":
@@ -581,8 +581,6 @@ def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None,
     multiplier: Final = _PATCH_IMAGE_MULTIPLIERS.get(family)
     if tile_costs is not None:
         base_tokens, tile_tokens = tile_costs
-        if detail == "original":
-            return DEFAULT_IMAGE_TOKEN_COUNT
         if detail == "low":
             return base_tokens
         if dimensions is None:
@@ -591,10 +589,9 @@ def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None,
         scale: Final = min(1.0, 2048 / max(width, height), 768 / min(width, height))
         tiles: Final = calculate_tiles_needed(max(1, math.floor(width * scale)), max(1, math.floor(height * scale)))
         return base_tokens + tiles * tile_tokens
-    limits: Final = _patch_image_limits(family, detail)
-    if limits is None or multiplier is None:
+    if multiplier is None:
         return DEFAULT_IMAGE_TOKEN_COUNT
-    max_dimension, patch_budget = limits
+    max_dimension, patch_budget = _patch_image_limits(family, detail)
     patches: Final = (
         min(math.ceil(max_dimension / 32) ** 2, patch_budget if patch_budget is not None else _MAX_IMAGE_PATCHES)
         if dimensions is None
