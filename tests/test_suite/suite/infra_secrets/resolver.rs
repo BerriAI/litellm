@@ -202,10 +202,10 @@ async fn bootstrap_view_reads_a_file_reference_and_trims_one_newline() {
     let r = resolver();
     for (case, content, expected) in [
         ("secret_file_plain", &b"k1-value"[..], "k1-value"),
-        ("secret_file_lf", b"k1-value\n", "k1-value"),
-        ("secret_file_crlf", b"k1-value\r\n", "k1-value"),
-        ("secret_file_two_lf", b"k1-value\n\n", "k1-value\n"),
-        ("secret_file_inner", b" k1 value \n", " k1 value "),
+        ("secret_file_lf", &b"k1-value\n"[..], "k1-value"),
+        ("secret_file_crlf", &b"k1-value\r\n"[..], "k1-value"),
+        ("secret_file_two_lf", &b"k1-value\n\n"[..], "k1-value\n"),
+        ("secret_file_inner", &b" k1 value \n"[..], " k1 value "),
     ] {
         let reference = file_secret(case, content);
         let value = r.bootstrap().resolve(&reference).await.unwrap();
@@ -268,8 +268,8 @@ async fn missing_file_is_not_found() {
 async fn empty_file_is_malformed() {
     for (case, content) in [
         ("secret_file_empty", &b""[..]),
-        ("secret_file_only_lf", b"\n"),
-        ("secret_file_only_crlf", b"\r\n"),
+        ("secret_file_only_lf", &b"\n"[..]),
+        ("secret_file_only_crlf", &b"\r\n"[..]),
     ] {
         let reference = file_secret(case, content);
         let err = resolver()
