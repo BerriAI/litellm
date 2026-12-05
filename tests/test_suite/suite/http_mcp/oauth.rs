@@ -11,7 +11,7 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ConnectInfo;
 use futures_util::future::BoxFuture;
-use http::header::CACHE_CONTROL;
+use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::request::Parts;
 use http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
@@ -809,11 +809,37 @@ async fn jwks_endpoint_publishes_only_public_keys() {
     assert_eq!(reply.body["keys"][0]["kty"], "OKP");
 }
 
-struct SigningKeys(Vec<Value>);
+/// The signing key source: `shared` for the shared set, `servers` for the active signers' own
+/// sets; `asked` records every server id that reached it.
+#[derive(Default)]
+struct SigningKeys {
+    shared: Vec<Value>,
+    servers: Vec<(McpServerId, Vec<Value>)>,
+    asked: Arc<std::sync::Mutex<Vec<McpServerId>>>,
+}
+
+impl SigningKeys {
+    fn shared(keys: Vec<Value>) -> SigningKeys {
+        SigningKeys {
+            shared: keys,
+            ..SigningKeys::default()
+        }
+    }
+}
 
 impl UpstreamSigningKeys for SigningKeys {
     fn keys(&self) -> BoxFuture<'_, Vec<Value>> {
-        Box::pin(async move { self.0.clone() })
+        Box::pin(async move { self.shared.clone() })
+    }
+
+    fn server_keys(&self, server: McpServerId) -> BoxFuture<'_, Option<Vec<Value>>> {
+        Box::pin(async move {
+            self.asked.lock().unwrap().push(server);
+            self.servers
+                .iter()
+                .find(|(id, _)| *id == server)
+                .map(|(_, keys)| keys.clone())
+        })
     }
 }
 
@@ -825,7 +851,7 @@ async fn jwks_endpoint_publishes_the_upstream_signing_keys_beside_the_gateway_ke
         json!({"kty": "RSA", "n": "AQAB", "e": "AQAB", "kid": "k1", "alg": "RS256", "use": "sig"});
     let service = Arc::new(
         bare_server(&rig, config(BASE), None, Vec::new()).with_upstream_signing_keys(Arc::new(
-            SigningKeys(vec![upstream_key.clone(), shadowing]),
+            SigningKeys::shared(vec![upstream_key.clone(), shadowing]),
         )),
     );
     let (app, rig) = app_around(service, rig, 100, &[], NoSessions);
@@ -836,6 +862,125 @@ async fn jwks_endpoint_publishes_the_upstream_signing_keys_beside_the_gateway_ke
         json!({"keys": [rig.keys.jwks()["keys"][0].clone(), upstream_key]}),
         "the gateway key keeps its place and the signing key named k1 is not published"
     );
+}
+
+/// An app whose signing key source has the own set `keys` for `server` and `shared` for the
+/// shared set; the returned list records the server ids that reached the source.
+fn app_with_server_keys(
+    server: McpServerId,
+    keys: Vec<Value>,
+    shared: Vec<Value>,
+) -> (Router, Arc<std::sync::Mutex<Vec<McpServerId>>>) {
+    let rig = rig();
+    let source = SigningKeys {
+        shared,
+        servers: vec![(server, keys)],
+        ..SigningKeys::default()
+    };
+    let asked = Arc::clone(&source.asked);
+    let service = Arc::new(
+        bare_server(&rig, config(BASE), None, Vec::new())
+            .with_upstream_signing_keys(Arc::new(source)),
+    );
+    let (app, _) = app_around(service, rig, 100, &[], NoSessions);
+    (app, asked)
+}
+
+fn rsa_jwk(kid: &str) -> Value {
+    json!({"kty": "RSA", "n": "AQAB", "e": "AQAB", "kid": kid, "alg": "RS256", "use": "sig"})
+}
+
+#[tokio::test]
+async fn a_signer_jwks_route_serves_that_servers_keys_to_a_caller_without_any_credential() {
+    let server = McpServerId::new(Ulid::new());
+    let keys = vec![
+        rsa_jwk("org-current"),
+        rsa_jwk("org-next"),
+        rsa_jwk("org-retired"),
+    ];
+    let (app, asked) = app_with_server_keys(server, keys.clone(), Vec::new());
+    let reply = get(
+        &app,
+        &format!("/.well-known/mcp-servers/{server}/jwks.json"),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body, json!({ "keys": keys }));
+    assert_eq!(
+        reply
+            .headers
+            .get(CACHE_CONTROL)
+            .map(|v| v.to_str().unwrap()),
+        Some("no-store")
+    );
+    assert_eq!(*asked.lock().unwrap(), [server]);
+    // The organization's keys stay out of the shared set, which holds only the platform's keys.
+    let shared = get(&app, "/.well-known/jwks.json").await;
+    let text = shared.body.to_string();
+    assert!(!text.contains("org-current"), "{text}");
+}
+
+#[tokio::test]
+async fn every_refused_signer_jwks_request_gets_the_same_empty_404_and_a_malformed_id_asks_nobody()
+{
+    let server = McpServerId::new(Ulid::new());
+    let (app, asked) = app_with_server_keys(server, vec![rsa_jwk("org-current")], Vec::new());
+    let unknown = McpServerId::new(Ulid::new());
+    let refused = [
+        // A server the signing key source does not know as an active jwt_signer server: unknown,
+        // not a jwt_signer, inactive or deleted all look like this to the route.
+        format!("/.well-known/mcp-servers/{unknown}/jwks.json"),
+        // Malformed ids.
+        "/.well-known/mcp-servers/not-a-server/jwks.json".to_owned(),
+        format!("/.well-known/mcp-servers/{server}0/jwks.json"),
+        "/.well-known/mcp-servers/%FF%FE/jwks.json".to_owned(),
+        "/.well-known/mcp-servers/..%2Fjwks.json/jwks.json".to_owned(),
+    ];
+    let mut replies = Vec::new();
+    for path in &refused {
+        replies.push((path, get(&app, path).await));
+        // A credential on the request changes nothing: the route has no principal.
+        replies.push((
+            path,
+            call(
+                &app,
+                "GET",
+                path,
+                PEER,
+                &[("authorization", "Bearer sk-anything")],
+                None,
+            )
+            .await,
+        ));
+    }
+    let first = &replies[0].1;
+    assert_eq!(
+        first
+            .headers
+            .get(CACHE_CONTROL)
+            .map(|v| v.to_str().unwrap()),
+        Some("no-store")
+    );
+    assert!(first.headers.get(CONTENT_TYPE).is_none());
+    for (path, reply) in &replies {
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
+        assert!(reply.raw.is_empty(), "{path}: {:?}", reply.raw);
+        assert_eq!(reply.headers, first.headers, "{path}");
+    }
+    // Only the well-formed unknown id reached the source; a malformed one never did.
+    assert_eq!(*asked.lock().unwrap(), [unknown, unknown]);
+}
+
+#[tokio::test]
+async fn without_an_authorization_server_the_signer_jwks_route_is_unavailable() {
+    let app = litellm_api_http::oauth::unconfigured_router();
+    let server = McpServerId::new(Ulid::new());
+    let reply = get(
+        &app,
+        &format!("/.well-known/mcp-servers/{server}/jwks.json"),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]
