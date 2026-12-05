@@ -2876,26 +2876,23 @@ class MCPRequestHandler:
 
     @staticmethod
     async def resolve_personal_key_team_tools(server_id: str, auth: UserAPIKeyAuth) -> tuple[str, ...] | None:
-        """Effective tool allowlist on ``server_id`` for a personal key: the union over the owner's teams
-        that grant the server, where a granting team without a tool rule allows every tool. A server no
-        team grants is reachable only through a personal grant or an open channel (allow_all_keys,
-        the owner's BYOM, the admin-view role) and
-        then carries the key's OWN tool rules, never a team's; otherwise nothing is allowed. Each team
-        resolves through the raising ``_single_credential_tools`` so one team's fault reaches the
+        """Union of the personal and team sources granting this server.
+
+        An open server with no grant source uses the key's own tool rules. Each source
+        resolves through the raising ``_single_credential_tools`` so a source's fault reaches the
         caller's fail-closed handler instead of becoming an allow-all ``None`` in the union."""
         from litellm.proxy.mcp_server.mcp_server_manager import (
             global_mcp_server_manager,
         )
 
         grants: Final = await MCPRequestHandler.personal_key_team_server_grants(auth)
-        granting: Final = tuple(source for source, access in grants if server_id in access.server_ids)
+        personal: Final = await MCPRequestHandler.get_mcp_server_access(auth, personal_source=True)
+        team_sources: Final = tuple(source for source, access in grants if server_id in access.server_ids)
+        granting: Final = (*team_sources, auth) if server_id in personal.server_ids else team_sources
         if not granting:
-            personal: Final = await MCPRequestHandler.get_mcp_server_access(auth, personal_source=True)
-            reachable: Final = (
-                server_id in personal.server_ids
-                or server_id in await global_mcp_server_manager.operator_open_server_ids(auth)
-                or await MCPRequestHandler.admin_view_unscoped(auth)
-            )
+            reachable: Final = server_id in await global_mcp_server_manager.operator_open_server_ids(
+                auth
+            ) or await MCPRequestHandler.admin_view_unscoped(auth)
             if not reachable:
                 return ()
             own_tools: Final = await MCPRequestHandler._single_credential_tools(server_id, auth)
