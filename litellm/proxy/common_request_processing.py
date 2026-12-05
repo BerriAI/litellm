@@ -62,6 +62,7 @@ from litellm.constants import (
     LITELLM_CLIENT_DISCONNECT_DETAIL,
     LITELLM_DETAILED_TIMING,
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
+    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     MAX_LITELLM_CALL_ID_LENGTH,
     MAX_PAYLOAD_SIZE_FOR_DEBUG_LOG,
     NON_INFERENCE_CALL_TYPES,
@@ -70,6 +71,13 @@ from litellm.constants import (
     STREAM_SSE_DATA_PREFIX,
     STREAM_SSE_KEEPALIVE_PING_BYTES,
     UNSAFE_PROXY_RESPONSE_HEADERS,
+)
+from litellm.cost.shared.guardrail_cost import (
+    guardrail_entries,
+    guardrail_information_cost,
+    is_str_keyed_dict,
+    object_items,
+    object_mapping,
 )
 from litellm.google_genai.streaming_iterator import BaseGoogleGenAIGenerateContentStreamingIterator
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
@@ -118,13 +126,6 @@ from litellm.litellm_core_utils.get_supported_openai_params import (
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
-    guardrail_entries,
-    guardrail_information_cost,
-    is_str_keyed_dict,
-    object_items,
-    object_mapping,
-)
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
 )
@@ -150,6 +151,7 @@ from litellm.litellm_core_utils.streaming_handler import (
     backfill_missing_cache_usage_fields,
 )
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
+from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
@@ -473,8 +475,10 @@ def resolve_litellm_call_id(client_call_id: str | None) -> str:
     return str(uuid.uuid4())
 
 
-def should_return_raw_model_name(request_data: Mapping[str, object]) -> bool:
-    return any(
+def should_return_raw_model_name(
+    request_data: Mapping[str, object], general_settings: Mapping[str, object] | None = None
+) -> bool:
+    return (general_settings is not None and general_settings.get("return_raw_model_name") is True) or any(
         isinstance(metadata, dict) and metadata.get(RETURN_RAW_MODEL_NAME_METADATA_KEY) is True
         for metadata in (request_data.get("metadata"), request_data.get("litellm_metadata"))
     )
@@ -664,7 +668,8 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
     )
     messages: Final[object] = getattr(response, "messages", None)
     try:
-        partial_response: Final = litellm.stream_chunk_builder(
+        partial_response: Final = await asyncio.to_thread(
+            litellm.stream_chunk_builder,
             chunks=chunks,
             messages=messages if isinstance(messages, list) else None,
             logging_obj=logging_obj,
@@ -2352,6 +2357,29 @@ def is_azure_model_router_request(model: str, hidden_params: Mapping[str, object
 _is_azure_model_router_request: Final = is_azure_model_router_request
 
 
+def _litellm_model_prefix(response: object, logging_obj: LiteLLMLoggingObj) -> str | None:
+    prefix: Final = (
+        get_hidden_params_dict(response).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+        or get_hidden_params_dict(logging_obj.bridged_model_response).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+        or logging_obj.cached_model_prefix
+    )
+    return prefix if isinstance(prefix, str) else None
+
+
+def _without_litellm_model_prefix(
+    response_obj: _ResponseT, log_context: str, litellm_model_prefix: str | None
+) -> _ResponseT:
+    model: Final[object] = (
+        response_obj.get("model") if is_str_keyed_dict(response_obj) else getattr(response_obj, "model", None)
+    )
+    if litellm_model_prefix is None or not isinstance(model, str):
+        return response_obj
+    served_model: Final = model.removeprefix(litellm_model_prefix)
+    if not served_model:
+        return response_obj
+    return _restamp_response_model(response_obj=response_obj, requested_model=served_model, log_context=log_context)
+
+
 _INTERACTION_TOKEN_TOTALS: Final = ("total_input_tokens", "total_output_tokens")
 
 
@@ -2384,6 +2412,7 @@ def _override_openai_response_model(
     requested_model: str,
     log_context: str,
     return_raw_model_name: bool = False,
+    litellm_model_prefix: str | None = None,
 ) -> _ResponseT:
     """
     Force the OpenAI-compatible `model` field in the response to match what the client requested.
@@ -2407,7 +2436,9 @@ def _override_openai_response_model(
     3. If this was a fastest_response batch completion, use the winning model's
        model group name instead of the comma-separated list the client sent.
     """
-    if return_raw_model_name or not requested_model:
+    if return_raw_model_name:
+        return _without_litellm_model_prefix(response_obj, log_context, litellm_model_prefix)
+    if not requested_model:
         return response_obj
 
     hidden_params: Final = get_hidden_params_dict(response_obj)
@@ -2450,6 +2481,10 @@ def _override_openai_response_model(
         )
         return response_obj
 
+    return _restamp_response_model(response_obj=response_obj, requested_model=requested_model, log_context=log_context)
+
+
+def _restamp_response_model(*, response_obj: _ResponseT, requested_model: str, log_context: str) -> _ResponseT:
     unchanged_response: Final = response_obj
     if isinstance(response_obj, dict):
         if "model" not in response_obj:
@@ -3180,6 +3215,12 @@ async def _team_member_within_fallback_model_budget(
 
 def _content_text(fields: Mapping[str, object]) -> str:
     return str(fields.get("content", ""))
+
+
+def _streamed_dict_text(proxy_logging_obj: ProxyLogging, fields: Mapping[str, object]) -> str:
+    if proxy_logging_obj.is_a2a_streaming_response(fields):
+        return extract_text_from_a2a_response(fields)
+    return _content_text(fields)
 
 
 def _hold_stream_failures(logging_obj: LiteLLMLoggingObj | None) -> None:
@@ -4598,7 +4639,9 @@ class ProxyBaseLLMRequestProcessing:
                             proxy_logging_obj=proxy_logging_obj,
                             request=request,
                             restamp_model=(
-                                None if should_return_raw_model_name(self.data) else requested_model_from_client
+                                None
+                                if should_return_raw_model_name(self.data, general_settings)
+                                else requested_model_from_client
                             ),
                         )
                         selected_data_generator = wrap_sse_stream_with_keepalive_pings(
@@ -4767,7 +4810,12 @@ class ProxyBaseLLMRequestProcessing:
                 response_obj=response,
                 requested_model=response_model,
                 log_context=f"litellm_call_id={logging_obj.litellm_call_id}",
-                return_raw_model_name=should_return_raw_model_name(self.data),
+                return_raw_model_name=should_return_raw_model_name(self.data, general_settings),
+                litellm_model_prefix=(
+                    _litellm_model_prefix(response, logging_obj)
+                    if general_settings.get("return_raw_model_name") is True
+                    else None
+                ),
             )
 
         fastapi_response.headers.update(
@@ -6074,7 +6122,7 @@ class ProxyBaseLLMRequestProcessing:
                         except Exception:
                             pass
                     elif is_str_keyed_dict(chunk):
-                        str_so_far += str(chunk.get("content", ""))
+                        str_so_far += _streamed_dict_text(proxy_logging_obj, chunk)
 
                     model_name = request_data.get("model", "")
                     chunk = process_chunk_with_cost_injection(

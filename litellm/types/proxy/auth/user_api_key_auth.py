@@ -13,6 +13,7 @@ from typing_extensions import TypeIs  # noqa: TID251  # narrows the before-valid
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.models.team import Member
 from litellm.models.verification_token import LiteLLM_VerificationToken
+from litellm.proxy.spend_tracking.budget_scopes import ScopeCounter
 from litellm.types.agents import AgentCaller, AgentResponse
 from litellm.types.integrations.custom_logger_v2 import BudgetPlan
 from litellm.types.proxy.agent_identity import ManagedAgentContext
@@ -293,6 +294,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     )
     customer_hierarchy_started_at: datetime | None = Field(default=None, exclude=True)
     budget_reservation: dict[str, object] | None = Field(default=None, exclude=True)
+    budget_scope_counters: tuple[ScopeCounter, ...] = Field(default=(), exclude=True)
     budget_plan: BudgetPlan | None = Field(default=None, exclude=True)
     team_budget_snapshot: TeamBudgetSnapshot | None = Field(default=None, exclude=True)
     user_budget_snapshot: UserBudgetSnapshot | None = Field(default=None, exclude=True)

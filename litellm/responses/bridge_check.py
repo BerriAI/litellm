@@ -550,6 +550,7 @@ def chat_completion_ends_in_responses_api(
     reasoning_effort: str | Mapping[str, object] | None = None,
     reasoning_summary: object | None = None,
     api_base: str | None = None,
+    base_model: str | None = None,
 ) -> bool:
     """Whether chat completion for this model is served by a Responses API.
 
@@ -574,7 +575,7 @@ def chat_completion_ends_in_responses_api(
         reasoning_summary=reasoning_summary,
         api_base=api_base,
         deployment_model_info=deployment_model_info,
-        base_model=declared_base_model if isinstance(declared_base_model, str) else None,
+        base_model=base_model or (declared_base_model if isinstance(declared_base_model, str) else None),
     )
     return model_info.get("mode") == "responses"
 

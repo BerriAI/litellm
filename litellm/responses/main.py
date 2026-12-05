@@ -894,19 +894,26 @@ def _resolve_responses_api_provider_config(
     return OpenAILikeResponsesConfig()
 
 
+_PROVIDERS_ADDRESSING_STORED_RESPONSES_BY_MODEL: Final = frozenset({litellm.LlmProviders.BEDROCK_MANTLE.value})
+_PROVIDERS_WITHOUT_STORED_INPUT_ITEMS: Final = frozenset(
+    {litellm.LlmProviders.BEDROCK.value, litellm.LlmProviders.BEDROCK_MANTLE.value}
+)
+
+
 def _stored_response_provider_config(
     provider: str, model: str | None, api_base: str | None
 ) -> BaseResponsesAPIConfig | None:
     provider_config: Final = ProviderConfigManager.get_provider_responses_api_config(
         model=None, provider=provider, api_base=api_base
     )
-    if provider_config is None or model is None:
+    if model is None:
         return provider_config
-    model_has_native_responses: Final = (
-        ProviderConfigManager.get_provider_responses_api_config(model=model, provider=provider, api_base=api_base)
-        is not None
+    model_config: Final = ProviderConfigManager.get_provider_responses_api_config(
+        model=model.removeprefix(f"{provider}/"), provider=provider, api_base=api_base
     )
-    return provider_config if model_has_native_responses else None
+    if provider in _PROVIDERS_ADDRESSING_STORED_RESPONSES_BY_MODEL:
+        return model_config
+    return provider_config if model_config is not None else None
 
 
 def _api_base_kwarg(kwargs: Mapping[str, object]) -> str | None:
@@ -2654,10 +2661,14 @@ def list_input_items(
         if custom_llm_provider is None:
             raise ValueError("custom_llm_provider is required but passed as None")
 
-        responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = _stored_response_provider_config(
-            provider=custom_llm_provider,
-            model=str_param(kwargs, "model"),
-            api_base=litellm_params.api_base,
+        responses_api_provider_config: Final[BaseResponsesAPIConfig | None] = (
+            None
+            if custom_llm_provider in _PROVIDERS_WITHOUT_STORED_INPUT_ITEMS
+            else _stored_response_provider_config(
+                provider=custom_llm_provider,
+                model=str_param(kwargs, "model"),
+                api_base=litellm_params.api_base,
+            )
         )
 
         if responses_api_provider_config is None:

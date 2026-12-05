@@ -286,6 +286,10 @@ class MCPServer(LiteLLMBaseModel):
     # ``Authorization`` for non-OAuth reasons (e.g. static bearer tokens). Must
     # be set explicitly to avoid regressing servers that did not opt in.
     oauth_passthrough: bool = False
+    # Opt-in: copy the client's custom ``params._meta`` keys onto the upstream
+    # ``tools/call`` (#51171). Keys the protocol or the gateway own are never
+    # forwarded; see ``client_meta_for_upstream``.
+    forward_client_meta: bool = False
     dcr_bridge: bool | None = None
     per_server_oauth_discovery: bool = False
     is_byok: bool = False
@@ -334,6 +338,10 @@ class MCPServer(LiteLLMBaseModel):
 
     def __str__(self) -> str:
         return self.__repr__()
+
+    @property
+    def uses_auth_profile(self) -> bool:
+        return self.auth_profile_id is not None
 
     @property
     def effective_authorization_url(self) -> str | None:

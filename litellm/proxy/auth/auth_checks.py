@@ -44,11 +44,11 @@ from litellm.constants import (
     REGISTRY_ERROR_NEGATIVE_CACHE_TTL,
     TAG_REGISTRY_MAX_SIZE,
 )
+from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
+from litellm.cost.shared.pricing_bridge import rate_card
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
-from litellm.litellm_core_utils.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
-from litellm.litellm_core_utils.llm_cost_calc.pricing_bridge import rate_card
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.tool_fields import DropPolicy
 from litellm.llms.base_llm.managed_resources.utils import (
@@ -164,6 +164,7 @@ from litellm.redis.stores.spend_counters import (
 )
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.budget_repository import BudgetRepository, BudgetWithWindows
+from litellm.repositories.budget_scope_repository import BudgetScopeRepository
 from litellm.repositories.end_user_repository import EndUserRepository
 from litellm.repositories.jwt_key_mapping_repository import JWTKeyMappingRepository
 from litellm.repositories.model_access_group_budget_repository import (
@@ -1119,7 +1120,7 @@ def _mcp_tool_call_name(route: str, request_body: Mapping[str, object]) -> str |
 
 def _server_free_price_for(tool_name: str, server: "MCPServer") -> bool:
     """A server with display names can run a different tool than the one named, so it is never taken as free."""
-    from litellm.proxy.mcp_server.cost_calculator import (  # noqa: PLC0415  # the MCP package imports the auth stack
+    from litellm.cost.tools.mcp import (
         mcp_tool_cost_per_query,
     )
     from litellm.proxy.mcp_server.utils import (  # noqa: PLC0415  # the MCP package imports the auth stack
@@ -1166,7 +1167,7 @@ def is_zero_cost_mcp_tool_call(route: str, request_body: Mapping[str, object]) -
     any server shows a tool under the name."""
     if not _is_mcp_tool_call(route=route, request_body=request_body):
         return False
-    from litellm.proxy.mcp_server.cost_calculator import (  # noqa: PLC0415  # the MCP package imports the auth stack
+    from litellm.cost.tools.mcp import (
         mcp_server_charges_for_tool_calls,
     )
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # the MCP package imports the auth stack
@@ -3361,6 +3362,10 @@ async def cache_team_object(
 ) -> None:
     ## CACHE REFRESH TIME!
     team_table.last_refreshed_at = time.time()
+    if team_table.budget_scopes is None:
+        team_table.budget_scopes = await BudgetScopeRepository().for_team_when_connected(
+            team_table.team_id, team_table.organization_id
+        )
 
     key: Final = AuthObject.team(team_id)
     usage_cache: Final = None if proxy_logging_obj is None else proxy_logging_obj.internal_usage_cache.dual_cache
@@ -3815,7 +3820,8 @@ async def _get_team_object_from_user_api_key_cache(
     if response is None:
         raise Exception
 
-    _response: Final = response
+    scopes: Final = await BudgetScopeRepository().for_team(response.team_id, response.organization_id)
+    _response: Final = response.model_copy(update={"budget_scopes": scopes})
 
     # Load object_permission if object_permission_id exists but object_permission is not loaded
     if _response.object_permission_id and not _response.object_permission:

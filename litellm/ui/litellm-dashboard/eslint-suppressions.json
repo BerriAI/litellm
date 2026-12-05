@@ -1948,11 +1948,6 @@
       "count": 1
     }
   },
-  "src/components/team/TeamMemberTab.tsx": {
-    "local/no-complex-jsx-arrow": {
-      "count": 1
-    }
-  },
   "src/components/team/TeamVirtualKeysTable.tsx": {
     "no-nested-ternary": {
       "count": 1
