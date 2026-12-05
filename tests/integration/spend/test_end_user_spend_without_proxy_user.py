@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 import threading
 import uuid
 from collections.abc import Mapping
@@ -12,7 +15,7 @@ import httpx
 import pytest
 import yaml
 from integration._support.client import Gateway, eventually, object_value
-from integration._support.database import read_rows
+from integration._support.database import read_rows, scratch_database
 from integration._support.process import OwnedState, owned_proxy, owned_proxy_process
 from integration._support.redis_process import owned_redis
 from integration._support.redis_reply_cut import cut_redis_eval_reply
@@ -25,6 +28,94 @@ from redis.cluster import key_slot
 from redis.exceptions import ResponseError
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
+
+
+def test_collector_replay_preserves_cold_end_user_spend(gateway: Gateway, tmp_path: Path) -> None:
+    with (
+        scratch_database() as database,
+        owned_redis(tmp_path) as server,
+        Redis(host=server.host, port=server.port) as counters,
+    ):
+        config: Final = _config_with_general_settings(
+            tmp_path,
+            {
+                "disable_budget_reservation": True,
+                "coordination_redis": {"host": server.host, "port": server.port},
+            },
+        )
+        config_values: Final = _JSON_OBJECT.validate_python(yaml.safe_load(config.read_text()))
+        config.write_text(
+            yaml.safe_dump(
+                {
+                    **config_values,
+                    "litellm_settings": {
+                        **object_value(config_values["litellm_settings"]),
+                        "enable_redis_auth_cache": False,
+                    },
+                }
+            )
+        )
+        address_path: Final = Path("/tmp") / f"collector-test-{uuid.uuid4().hex}.sock"
+        overrides: Final = {
+            "DATABASE_URL": database,
+            "LITELLM_COLLECTOR_ENABLED": "true",
+            "LITELLM_COLLECTOR_ADDRESS": f"unix://{address_path}",
+            "LITELLM_COLLECTOR_ON_UNAVAILABLE": "drop",
+        }
+        root: Final = Path(os.environ.get("INTEGRATION_PROXY_ROOT", str(Path.cwd())))
+        with owned_proxy(gateway, tmp_path, overrides, config=config, workers=2) as candidate:
+            with (tmp_path / "collector.log").open("wb") as log:
+                collector: Final = subprocess.Popen(
+                    [sys.executable, "-m", "litellm.proxy.collector"],
+                    cwd=root,
+                    env={
+                        **os.environ,
+                        **overrides,
+                        "PYTHONPATH": str(root),
+                        "CONFIG_FILE_PATH": str(config),
+                        "LITELLM_MASTER_KEY": gateway.key,
+                        "LITELLM_LOG": "INFO",
+                        "LITELLM_JOB_ROLE": "collector",
+                    },
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                )
+                try:
+                    eventually(address_path.exists, bool, seconds=45)
+                    with candidate.scenario() as scenario:
+                        model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+                        key: Final = scenario.key(models=[model])
+                        customer: Final = f"collector-end-user-{uuid.uuid4().hex}"
+                        _new_customer(candidate, customer, spend=6.0, models=[model])
+                        counter: Final = f"spend:end_user:{customer}"
+                        assert counters.get(counter) is None
+                        response: Final = candidate.request(
+                            "POST",
+                            "/v1/chat/completions",
+                            {"model": model, "messages": [{"role": "user", "content": "Say OK"}], "user": customer},
+                            key=key,
+                        )
+                        assert response.status_code == 200, response.text
+                        rows: Final = eventually(
+                            lambda: read_rows(
+                                'SELECT spend FROM "LiteLLM_SpendLogs" WHERE request_id = %s',
+                                (response.json()["id"],),
+                                database_url=database,
+                            ),
+                            lambda rows: len(rows) == 1,
+                            seconds=70,
+                        )
+                        assert rows == [{"spend": 0.06}]
+                        assert eventually(lambda: counters.get(counter), bool) == b"6.06"
+                finally:
+                    collector.terminate()
+                    try:
+                        collector.wait(timeout=25)
+                    except subprocess.TimeoutExpired:
+                        collector.kill()
+                        collector.wait(timeout=5)
+                    address_path.unlink(missing_ok=True)
+            assert "received=1 handled=1 failed=0" in (tmp_path / "collector.log").read_text()
 
 
 class _AnthropicTextBlock(BaseModel):
