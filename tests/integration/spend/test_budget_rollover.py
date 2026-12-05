@@ -560,5 +560,73 @@ def test_key_default_tier_close_resets_a_customer_that_spent_before_the_key_was_
         eventually(
             lambda: proxy.request("POST", "/v1/chat/completions", body, key=new_key),
             lambda response: response.status_code == 200,
+            seconds=70,
+        )
+
+
+def test_key_default_tier_close_keeps_a_customer_of_another_key_that_reuses_a_regenerated_key_value(
+    rollover_proxy: Gateway,
+) -> None:
+    proxy: Final = rollover_proxy
+    with proxy.scenario() as scenario:
+        closing_tier: Final = scenario.budget(max_budget=0.05, budget_duration="1d")
+        other_tier: Final = scenario.budget(max_budget=0.05, budget_duration="1d")
+        model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+        closing_keys: Final = tuple(
+            string_value(
+                proxy.post("/key/generate", {"models": [model], "metadata": {"end_user_budget_id": closing_tier}})[
+                    "key"
+                ]
+            )
+            for _ in range(2)
+        )
+        regenerated_customer: Final = f"integration-end-user-{uuid.uuid4().hex}"
+        other_customer: Final = f"integration-end-user-{uuid.uuid4().hex}"
+        scenario.cleanups.callback(
+            proxy.request, "POST", "/customer/delete", {"user_ids": [regenerated_customer, other_customer]}
+        )
+
+        def chat(end_user: str, key: str) -> int:
+            body: Final[dict[str, JsonValue]] = {
+                "model": model,
+                "messages": [{"role": "user", "content": "key default tier"}],
+                "user": end_user,
+            }
+            return proxy.request("POST", "/v1/chat/completions", body, key=key).status_code
+
+        assert chat(regenerated_customer, closing_keys[0]) == 200
+        for retired in closing_keys:
+            scenario.cleanups.callback(
+                scenario.delete_key, string_value(proxy.post("/key/regenerate", {"key": retired})["key"])
+            )
+        reused_value: Final = closing_keys[1]
+        scenario.cleanups.callback(scenario.delete_key, reused_value)
+        proxy.post(
+            "/key/generate", {"key": reused_value, "models": [model], "metadata": {"end_user_budget_id": other_tier}}
+        )
+        assert chat(other_customer, reused_value) == 200
+        for end_user in (regenerated_customer, other_customer):
+            eventually(
+                lambda end_user=end_user: proxy.rows(
+                    'SELECT api_key FROM "LiteLLM_DailyEndUserSpend" WHERE end_user_id = %s AND spend > 0',
+                    (end_user,),
+                ),
+                lambda rows: len(rows) == 1,
+                seconds=70,
+            )
+            eventually(
+                lambda end_user=end_user: _customer_spend(proxy, end_user),
+                lambda rows: len(rows) == 1 and rows[0]["spend"] != 0,
+                seconds=70,
+            )
+        spent_on_the_other_tier: Final = _customer_spend(proxy, other_customer)
+
+        _member_close_period(proxy, closing_tier)
+
+        eventually(
+            lambda: _customer_spend(proxy, regenerated_customer),
+            lambda rows: rows == [{"spend": 0.0}],
             seconds=30,
         )
+        assert _customer_spend(proxy, other_customer) == spent_on_the_other_tier
+        assert chat(other_customer, reused_value) == 422
