@@ -1775,7 +1775,7 @@ async def test_google_count_tokens_sends_openai_the_call_id_without_its_gemini_t
                 {
                     "model_name": "gpt",
                     "litellm_params": {
-                        "model": "openai/gpt-5.5",
+                        "model": "openai/gpt-5.6",
                         "api_key": "sk-count",
                         "api_base": "https://count.test/v1",
                     },
@@ -1803,6 +1803,83 @@ async def test_google_count_tokens_sends_openai_the_call_id_without_its_gemini_t
     assert sent_call_ids == ["call_get_weather", "call_get_weather"]
 
 
+def _haiku_count_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "haiku",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "sk-ant-count"},
+            }
+        ]
+    )
+
+
+async def _anthropic_count_bodies(request: TokenCountRequest) -> list[object]:
+    sent_bodies: Final[list[object]] = []  # mutable-ok: collects what the mock peer receives
+
+    def count_peer(sent: httpx.Request) -> httpx.Response:
+        sent_bodies.append(json.loads(sent.content))
+        return httpx.Response(200, json={"input_tokens": 12}, request=sent)
+
+    with patch.object(
+        anthropic_count_tokens_handler,
+        "get_async_httpx_client",
+        return_value=AsyncHTTPHandler(transport=httpx.MockTransport(count_peer)),
+    ):
+        result: Final = await count_request_tokens(request=request, call_endpoint=True)
+    assert (result.error, result.total_tokens) == (False, 12)
+    return sent_bodies
+
+
+@pytest.mark.asyncio
+async def test_google_count_tokens_sends_anthropic_a_pending_call_id_without_its_gemini_thought_signature(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _haiku_count_router())
+
+    def pending_call(call_id: str) -> TokenCountRequest:
+        return _google_count_tokens_request("haiku", {"contents": _weather_tool_loop(call_id)[:2]})
+
+    signed_bodies: Final = await _anthropic_count_bodies(
+        pending_call(f"call_get_weather{THOUGHT_SIGNATURE_SEPARATOR}{'CiQBjz1rX' * 30}")
+    )
+
+    assert signed_bodies == await _anthropic_count_bodies(pending_call("call_get_weather"))
+
+
+@pytest.mark.asyncio
+async def test_token_counter_sends_anthropic_a_tool_result_id_without_its_gemini_thought_signature(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _haiku_count_router())
+
+    def answered_call(tool_call_id: str) -> TokenCountRequest:
+        return TokenCountRequest(
+            model="haiku",
+            messages=[
+                {"role": "user", "content": "Weather in Paris?"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_get_weather",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": tool_call_id, "content": '{"forecast": "Sun"}'},
+            ],
+        )
+
+    signed_bodies: Final = await _anthropic_count_bodies(
+        answered_call(f"call_get_weather{THOUGHT_SIGNATURE_SEPARATOR}{'CiQBjz1rX' * 30}")
+    )
+
+    assert signed_bodies == await _anthropic_count_bodies(answered_call("call_get_weather"))
+
+
 class _VaultRecordingReadThreads:
     def __init__(self, loop_thread: int) -> None:
         self._loop_thread = loop_thread
@@ -1824,7 +1901,7 @@ async def test_google_count_tokens_reads_secrets_for_the_signature_strip_only_of
                 {
                     "model_name": "gpt",
                     "litellm_params": {
-                        "model": "openai/gpt-5.5",
+                        "model": "openai/gpt-5.6",
                         "api_key": "sk-count",
                         "api_base": "https://count.test/v1",
                     },
