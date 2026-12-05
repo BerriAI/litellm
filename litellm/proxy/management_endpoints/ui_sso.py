@@ -159,6 +159,7 @@ from litellm.proxy.utils import (
     get_server_root_path,
 )
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories import budget_limits_repository
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import SSOConfigRepository
@@ -686,9 +687,12 @@ async def _persist_cli_sso_user_metadata(
             existing_metadata=existing_metadata,
             attribution_metadata=attribution_metadata,
         )
-        await _user_meta_db(UserRepository(prisma_client)).update_many(
-            where={"user_id": user_id},
-            data={"metadata": merged_metadata},
+        await budget_limits_repository.write_preserving_reset_record(
+            prisma_client,
+            "LiteLLM_UserTable",
+            user_id,
+            {"metadata": merged_metadata},
+            lambda tx, preserved: tx.litellm_usertable.update_many(where={"user_id": user_id}, data=preserved),
         )
         verbose_proxy_logger.info(
             "Persisted CLI SSO attribution metadata for user %s: %s",

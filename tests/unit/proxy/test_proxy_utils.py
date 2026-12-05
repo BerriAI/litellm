@@ -1,9 +1,13 @@
 import asyncio
 import json
-from datetime import datetime
-from typing import Any, Dict, Final, List, Optional, TypeAlias, Union
+from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Dict, Final, List, Literal, Optional, TypeAlias, Union
 from unittest.mock import Mock
 
+import httpx
 import pytest
 from fastapi import HTTPException, Request
 from starlette.datastructures import State
@@ -11,7 +15,7 @@ from starlette.datastructures import State
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.proxy.utils import get_docs_url, get_openapi_url
+from litellm.proxy.utils import PrismaClient, get_docs_url, get_openapi_url
 from litellm.types.guardrails import GuardrailEventHooks
 
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -30,6 +34,9 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.router import Router
 from pydantic import ValidationError
+
+if TYPE_CHECKING:
+    from prisma.types import HttpConfig
 
 pytestmark = pytest.mark.xdist_group("proxy_heavy")
 
@@ -3685,8 +3692,6 @@ async def test_evict_config_param_clears_the_local_layer_and_survives_a_redis_ou
 
 @pytest.mark.asyncio
 async def test_query_raw_within_statement_timeout_has_postgres_cancel_the_read_at_30s() -> None:
-    from datetime import timedelta
-
     from litellm.proxy.utils import query_raw_within_statement_timeout
     from tests.unit.proxy.db.fake_prisma_engine import statement_timeout_reads
 
@@ -4186,3 +4191,190 @@ async def test_refused_messages_stream_closes_the_provider_stream_still_sending(
     assert provider_closed
     assert [row[:2] for row in rows] == [("failure", 30)]
     assert rows[0][3] > 0
+
+
+class _TransactionExpired(Exception):
+    pass
+
+
+class _RowLockedDb:
+    """A Prisma `db` whose interactive transaction fails to start, as Prisma's does, when every pooled connection stays
+    busy past its max_wait, and expires once the row lock its first statement waits for is held past its timeout. The
+    locked row holds no reset record."""
+
+    def __init__(self, table_attr: str, lock_held_for: timedelta, pool_busy_for: timedelta = timedelta(0)) -> None:
+        self.upserts: Final[list[Mapping[str, Mapping[str, object]]]] = []  # mutable-ok: records writes in order
+        self._table_attr: Final = table_attr
+        self._lock_held_for: Final = lock_held_for
+        self._pool_busy_for: Final = pool_busy_for
+
+    def tx(self, *, max_wait: timedelta, timeout: timedelta) -> AbstractAsyncContextManager[SimpleNamespace]:
+        if self._pool_busy_for > max_wait:
+            raise _TransactionExpired(f"no pooled connection within {max_wait}")
+        return self._transaction(timeout)
+
+    @asynccontextmanager
+    async def _transaction(self, timeout: timedelta) -> AsyncIterator[SimpleNamespace]:
+        async def lock(query: str, row_id: str) -> Sequence[Mapping[str, object]]:
+            if self._lock_held_for > timeout:
+                raise _TransactionExpired(f"waited {self._lock_held_for} for {row_id}, past the {timeout} limit")
+            return []
+
+        async def upsert(*, where: Mapping[str, str], data: Mapping[str, Mapping[str, object]]) -> Mapping[str, str]:
+            self.upserts.append(data)
+            return where
+
+        yield SimpleNamespace(query_raw=lock, **{self._table_attr: SimpleNamespace(upsert=upsert)})
+
+
+def _client_on(db: _RowLockedDb) -> PrismaClient:
+    client: Final = PrismaClient.__new__(PrismaClient)
+    client.db = db
+    return client
+
+
+@pytest.mark.asyncio
+async def test_a_metadata_write_waits_out_a_row_lock_longer_than_the_default_transaction_timeout():
+    from litellm.repositories import budget_limits_repository
+
+    db: Final = _RowLockedDb("litellm_usertable", lock_held_for=timedelta(seconds=6))
+
+    written: Final = await budget_limits_repository.write_preserving_reset_record(
+        _client_on(db),
+        "LiteLLM_UserTable",
+        "user-1",
+        {"metadata": json.dumps({"owner": "platform"}), "max_budget": 25.0},
+        lambda tx, preserved: tx.litellm_usertable.upsert(
+            where={"user_id": "user-1"}, data={"create": preserved, "update": preserved}
+        ),
+    )
+
+    assert written == {"user_id": "user-1"}
+    assert [json.loads(upsert["update"]["metadata"]) for upsert in db.upserts] == [{"owner": "platform"}]
+
+
+def _team_metadata_write(client: PrismaClient) -> Awaitable[object]:
+    from litellm.repositories import budget_limits_repository
+
+    return budget_limits_repository.write_preserving_reset_record(
+        client,
+        "LiteLLM_TeamTable",
+        "team-1",
+        {"metadata": json.dumps({"owner": "platform"})},
+        lambda tx, preserved: tx.litellm_teamtable.upsert(
+            where={"team_id": "team-1"}, data={"create": preserved, "update": preserved}
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("database_url", "pool_busy_for"),
+    [
+        pytest.param("postgresql://db.invalid:5432/litellm", timedelta(seconds=6), id="prisma default pool wait"),
+        pytest.param(
+            "postgresql://db.invalid:5432/litellm?pool_timeout=0", timedelta(seconds=25), id="url turns the limit off"
+        ),
+    ],
+)
+async def test_a_metadata_write_waits_for_a_pooled_connection_as_long_as_a_standalone_write_would(
+    monkeypatch: pytest.MonkeyPatch, database_url: str, pool_busy_for: timedelta
+):
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    db: Final = _RowLockedDb("litellm_teamtable", lock_held_for=timedelta(0), pool_busy_for=pool_busy_for)
+
+    assert await _team_metadata_write(_client_on(db)) == {"team_id": "team-1"}
+    assert [json.loads(upsert["update"]["metadata"]) for upsert in db.upserts] == [{"owner": "platform"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("database_url", "pool_busy_for"),
+    [
+        pytest.param(
+            "postgresql://db.invalid:5432/litellm?pool_timeout=3", timedelta(seconds=6), id="shorter url limit"
+        ),
+        pytest.param(
+            "postgresql://db.invalid:5432/litellm?pool_timeout=60",
+            timedelta(seconds=45),
+            id="never past the statement timeout",
+        ),
+    ],
+)
+async def test_a_metadata_write_gives_up_on_a_busy_pool_when_a_standalone_write_would(
+    monkeypatch: pytest.MonkeyPatch, database_url: str, pool_busy_for: timedelta
+):
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    db: Final = _RowLockedDb("litellm_teamtable", lock_held_for=timedelta(0), pool_busy_for=pool_busy_for)
+
+    with pytest.raises(_TransactionExpired):
+        await _team_metadata_write(_client_on(db))
+    assert db.upserts == []
+
+
+def _client_with_http(monkeypatch: pytest.MonkeyPatch, http_client: "HttpConfig", db: _RowLockedDb) -> PrismaClient:
+    monkeypatch.delenv("DATABASE_URL_READ_REPLICA", raising=False)
+    client: Final = PrismaClient(database_url="mock://test", proxy_logging_obj=MagicMock(), http_client=http_client)
+    client.db = db
+    return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "http_client",
+    [
+        pytest.param({"timeout": 60}, id="seconds"),
+        pytest.param({"timeout": httpx.Timeout(60)}, id="httpx timeout"),
+    ],
+)
+async def test_a_metadata_write_waits_for_its_row_lock_as_long_as_the_clients_http_timeout(
+    monkeypatch: pytest.MonkeyPatch, http_client: "HttpConfig"
+):
+    db: Final = _RowLockedDb("litellm_teamtable", lock_held_for=timedelta(seconds=45))
+
+    assert await _team_metadata_write(_client_with_http(monkeypatch, http_client, db)) == {"team_id": "team-1"}
+    assert len(db.upserts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "http_client",
+    [
+        pytest.param({"timeout": None}, id="disabled"),
+        pytest.param({"timeout": httpx.Timeout(30, read=None)}, id="disabled read"),
+        pytest.param({"timeout": float("inf")}, id="infinite"),
+        pytest.param({"timeout": 1e300}, id="too long to represent"),
+    ],
+)
+async def test_a_client_without_a_finite_http_timeout_keeps_the_default_statement_bound(
+    monkeypatch: pytest.MonkeyPatch, http_client: "HttpConfig"
+):
+    db: Final = _RowLockedDb("litellm_teamtable", lock_held_for=timedelta(seconds=45))
+
+    with pytest.raises(_TransactionExpired):
+        await _team_metadata_write(_client_with_http(monkeypatch, http_client, db))
+    assert db.upserts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("table_name", "table_attr"),
+    [("user", "litellm_usertable"), ("team", "litellm_teamtable")],
+)
+async def test_an_update_that_creates_the_row_cannot_store_a_caller_supplied_reset_record(
+    table_name: Literal["user", "team"], table_attr: str
+):
+    db: Final = _RowLockedDb(table_attr, lock_held_for=timedelta(0))
+    forged: Final = {"closed": "2030-01-01T00:00:00.000", "sig": "record-the-caller-sent"}
+
+    await _client_on(db).update_data(
+        user_id="missing-row" if table_name == "user" else None,
+        team_id="missing-row" if table_name == "team" else None,
+        data={"metadata": {"owner": "platform", "litellm_budget_reset": forged}, "max_budget": 25.0},
+        table_name=table_name,
+    )
+
+    (upsert,) = db.upserts
+    assert json.loads(upsert["create"]["metadata"]) == {"owner": "platform"}
+    assert json.loads(upsert["update"]["metadata"]) == {"owner": "platform"}
+    assert upsert["create"]["max_budget"] == upsert["update"]["max_budget"] == 25.0
