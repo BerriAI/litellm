@@ -2026,7 +2026,7 @@ async def test_google_count_tokens_keeps_the_thought_signature_while_the_gemini_
         model_group_alias={
             "fast": "agent",
             "quiet": {"model": "agent", "hidden": True},
-            "wild": "gemini/gemini-3.1-pro-preview",
+            "wild": "gemini/gemini-3.8-flash",
         },
     )
     monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
@@ -2041,6 +2041,57 @@ async def test_google_count_tokens_keeps_the_thought_signature_while_the_gemini_
     signed, unsigned = await _google_counts_with_and_without_a_thought_signature(requested_model)
 
     assert signed > unsigned
+
+
+@pytest.mark.asyncio
+async def test_google_count_tokens_keeps_the_thought_signature_for_a_gemini_deployment_reserved_for_ptu_teams(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "agent",
+                    "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"},
+                    "model_info": {
+                        "id": "gemini-agent",
+                        "ptu_count": 1,
+                        "cost_per_ptu_per_hour": 1.0,
+                        "ptu_effective_from": "2026-01-01T00:00:00Z",
+                        "ptu_shares": {"team-a": 1},
+                    },
+                }
+            ]
+        ),
+    )
+
+    signed, unsigned = await _google_counts_with_and_without_a_thought_signature("agent")
+
+    assert signed > unsigned
+
+
+@pytest.mark.asyncio
+async def test_count_for_a_model_routing_cannot_pick_reads_secrets_on_the_loop_only_while_routing(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    router: Final = Router(
+        model_list=[{"model_name": "agent", "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"}}]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.HASHICORP_VAULT)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+    routing_vault: Final = _VaultRecordingReadThreads(threading.get_ident())
+    monkeypatch.setattr(litellm, "secret_manager_client", routing_vault)
+    with pytest.raises(litellm.BadRequestError):
+        await router.async_get_available_deployment(model="gpt-5.6", request_kwargs={})
+    count_vault: Final = _VaultRecordingReadThreads(threading.get_ident())
+    monkeypatch.setattr(litellm, "secret_manager_client", count_vault)
+
+    await count_request_tokens(request=TokenCountRequest(model="gpt-5.6", messages=[{"role": "user", "content": "hi"}]))
+
+    assert [read for read in count_vault.reads if read[1]] == [read for read in routing_vault.reads if read[1]]
 
 
 def _openai_weather_tool_loop(
