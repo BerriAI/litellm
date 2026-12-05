@@ -23,7 +23,7 @@ async def test_a_400_from_a_prompt_managed_deployment_names_the_callers_message_
                 "litellm_params": {
                     "model": "dotprompt/anthropic/claude-sonnet-5-5",
                     "prompt_id": "one-word",
-                    "api_key": "sk-test",
+                    "api_key": "<API_KEY>",
                 },
             }
         ],

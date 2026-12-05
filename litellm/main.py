@@ -136,7 +136,11 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     messages_have_pdf_file_part,
     messages_without_pdf_file_parts,
 )
-from litellm.litellm_core_utils.prompt_templates.message_field_fault import CALLER_MESSAGES_KWARG, named_for_caller
+from litellm.litellm_core_utils.prompt_templates.message_field_fault import (
+    CALLER_MESSAGES_KWARG,
+    caller_messages_or,
+    named_for_caller,
+)
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
@@ -833,9 +837,9 @@ async def acompletion(
     custom_llm_provider = kwargs.get("custom_llm_provider", None)
     _ = _resolve_control_options(kwargs, model)
     caller_kwargs: Final = cast("Mapping[str, object]", {**kwargs})  # cast-ok: acompletion takes untyped kwargs
-    caller_messages: Final = cast(  # cast-ok: acompletion takes untyped kwargs and messages
-        "Sequence[object]",
-        caller_kwargs.get(CALLER_MESSAGES_KWARG) if CALLER_MESSAGES_KWARG in caller_kwargs else messages,
+    caller_messages: Final = caller_messages_or(
+        caller_kwargs.get(CALLER_MESSAGES_KWARG),
+        cast("list[object]", messages),  # cast-ok: acompletion takes an untyped messages list
     )
     fallbacks: Final = resolve_fallbacks(caller_kwargs)
 
@@ -6075,10 +6079,13 @@ def completion(
     ### VALIDATE Request ###
     if model is None:
         raise ValueError("model param not passed in.")
-    caller_messages: Final[Sequence[object]] = kwargs.pop(CALLER_MESSAGES_KWARG, messages)
+    caller_messages: Final = caller_messages_or(kwargs.pop(CALLER_MESSAGES_KWARG, None), messages)
     # validate messages
     messages = validate_and_fix_openai_messages(
-        messages=messages, model=model, request_kwargs=_REQUEST_KWARGS_ADAPTER.validate_python(kwargs)
+        messages=messages,
+        model=model,
+        request_kwargs=_REQUEST_KWARGS_ADAPTER.validate_python(kwargs),
+        caller_messages=caller_messages,
     )
     tools = validate_and_fix_openai_tools(tools=tools)
     # validate tool_choice

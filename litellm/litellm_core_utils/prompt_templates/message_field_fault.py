@@ -13,17 +13,30 @@ CALLER_MESSAGES_KWARG: Final = "_litellm_caller_messages"
 _ABSENT: Final = object()
 
 
+class CallerMessages(tuple[object, ...]):
+    __slots__ = ()
+
+
+def caller_messages_or(passed: object, messages: object) -> CallerMessages:
+    return passed if isinstance(passed, CallerMessages) else CallerMessages(parts_of(messages))
+
+
 @dataclass(frozen=True, slots=True)
 class MessageFieldFault:
     index: int
+    role: object
     field: tuple[str | int, ...]
     value: object
     expected: str = "a string"
 
     @property
-    def message(self) -> str:
+    def path(self) -> str:
         steps: Final = "".join(f"[{step}]" if isinstance(step, int) else f".{step}" for step in self.field)
-        return invalid_type_message(f"messages[{self.index}]{steps}", self.value, self.expected)
+        return f"messages[{self.index}]{steps}"
+
+    @property
+    def message(self) -> str:
+        return invalid_type_message(self.path, self.value, self.expected)
 
     def located_in(self, caller_messages: Sequence[object]) -> Self:
         caller_index: Final = next(
@@ -32,7 +45,7 @@ class MessageFieldFault:
         return replace(self, index=caller_index)
 
     def _is_held_by(self, message: object) -> bool:
-        return reduce(_step_into, self.field, message) == self.value
+        return message_field(message, "role") == self.role and reduce(_step_into, self.field, message) == self.value
 
 
 def _step_into(node: object, step: str | int) -> object:

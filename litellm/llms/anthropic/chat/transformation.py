@@ -222,7 +222,7 @@ def _tool_call_ids_failing(
 ) -> Iterator[MessageFieldFault]:
     ids: Final = ((position, message_field(tool_call, "id")) for position, tool_call in enumerate(parts_of(tool_calls)))
     return (
-        MessageFieldFault(index, ("tool_calls", position, "id"), tool_call_id)
+        MessageFieldFault(index, "assistant", ("tool_calls", position, "id"), tool_call_id)
         for position, tool_call_id in ids
         if fails(tool_call_id)
     )
@@ -230,7 +230,7 @@ def _tool_call_ids_failing(
 
 def _roles_failing(messages: Sequence[object], fails: Callable[[object], bool]) -> Iterator[MessageFieldFault]:
     roles: Final = ((index, message_field(message, "role")) for index, message in enumerate(messages))
-    return (MessageFieldFault(index, ("role",), role) for index, role in roles if fails(role))
+    return (MessageFieldFault(index, role, ("role",), role) for index, role in roles if fails(role))
 
 
 def _is_non_empty_non_string(value: object) -> bool:
@@ -248,19 +248,21 @@ def _assistant_tool_call_ids_failing(
     )
 
 
+def _tool_answer_id(index: int, message: object) -> MessageFieldFault:
+    return MessageFieldFault(
+        index, message_field(message, "role"), ("tool_call_id",), message_field(message, "tool_call_id")
+    )
+
+
 def _tool_answer_ids_failing(
     messages: Sequence[object], fails: Callable[[object], bool]
 ) -> Iterator[MessageFieldFault]:
     answers: Final = (
-        (index, message_field(message, "tool_call_id"))
+        _tool_answer_id(index, message)
         for index, message in enumerate(messages)
         if message_field(message, "role") in ("tool", "function")
     )
-    return (
-        MessageFieldFault(index, ("tool_call_id",), tool_call_id)
-        for index, tool_call_id in answers
-        if fails(tool_call_id)
-    )
+    return (answer for answer in answers if fails(answer.value))
 
 
 def _is_non_string_value_behind(error: AttributeError, value: object) -> bool:
@@ -351,16 +353,16 @@ def _is_non_list_thinking_blocks(value: object) -> bool:
 
 def _thinking_block_fault(index: int, position: int, block: object) -> MessageFieldFault | None:
     if not isinstance(block, Mapping):
-        return MessageFieldFault(index, ("thinking_blocks", position), block, "an object")
+        return MessageFieldFault(index, "assistant", ("thinking_blocks", position), block, "an object")
     block_type: Final = cast(Mapping[str, object], block).get("type")  # cast-ok: isinstance proved a mapping
     if isinstance(block_type, str):
         return None
-    return MessageFieldFault(index, ("thinking_blocks", position, "type"), block_type)
+    return MessageFieldFault(index, "assistant", ("thinking_blocks", position, "type"), block_type)
 
 
 def _thinking_blocks_faults(index: int, thinking_blocks: object) -> tuple[MessageFieldFault, ...]:
     if _is_non_list_thinking_blocks(thinking_blocks):
-        return (MessageFieldFault(index, ("thinking_blocks",), thinking_blocks, "a list"),)
+        return (MessageFieldFault(index, "assistant", ("thinking_blocks",), thinking_blocks, "a list"),)
     faults: Final = (
         _thinking_block_fault(index, position, block) for position, block in enumerate(parts_of(thinking_blocks))
     )

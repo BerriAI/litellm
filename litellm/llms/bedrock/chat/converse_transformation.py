@@ -514,7 +514,9 @@ def _numeric_thinking_blocks_error(messages: Sequence[object]) -> BedrockMessage
     if index is None:
         return None
     return BedrockMessageFieldError(
-        MessageFieldFault(index, ("thinking_blocks",), message_field(messages[index], "thinking_blocks"), "a list")
+        MessageFieldFault(
+            index, "assistant", ("thinking_blocks",), message_field(messages[index], "thinking_blocks"), "a list"
+        )
     )
 
 

@@ -51,6 +51,7 @@ from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kw
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
+from litellm.litellm_core_utils.prompt_templates.message_field_fault import CALLER_MESSAGES_KWARG
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_llm import CustomLLM
@@ -8674,9 +8675,15 @@ class _PromptManagerWithAPassThroughAsyncHook(_SyncOnlyPromptManager):
         )
 
 
-_CLAUDE: Final[Mapping[str, object]] = MappingProxyType({"model": "anthropic/claude-sonnet-5-5", "api_key": "sk-test"})
+_CLAUDE: Final[Mapping[str, object]] = MappingProxyType(
+    {"model": "anthropic/claude-sonnet-5-5", "api_key": "<API_KEY>"}
+)
 _STATIC_AWS_CREDENTIALS: Final[Mapping[str, object]] = MappingProxyType(
-    {"aws_access_key_id": "AKIATEST", "aws_secret_access_key": "secret", "aws_region_name": "us-east-1"}
+    {
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-east-1",
+    }
 )
 _A_LIST_ROLE_AFTER_A_USER_TURN: Final = (
     {"role": "user", "content": "Hi"},
@@ -8730,7 +8737,7 @@ _A_LIST_ROLE_AFTER_AN_ASSISTANT_TURN: Final = (
             {
                 "model": "azure_ai/claude-sonnet-5-5",
                 "api_base": "https://example.services.ai.azure.com/anthropic",
-                "api_key": "sk-test",
+                "api_key": "<API_KEY>",
                 "prompt_id": "one-word",
                 "callbacks": [_PromptManager()],
                 "messages": list(_A_LIST_ROLE_AFTER_A_USER_TURN),
@@ -8756,6 +8763,24 @@ _A_LIST_ROLE_AFTER_AN_ASSISTANT_TURN: Final = (
             },
             "messages[1].tool_call_id",
             id="tool-call-id",
+        ),
+        pytest.param(
+            {
+                **_CLAUDE,
+                "messages": [
+                    {"role": "user", "content": "Hi", "tool_call_id": ["call_1"]},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": ["call_1"], "content": "found"},
+                ],
+            },
+            "messages[2].tool_call_id",
+            id="tool-call-id-also-on-a-user-turn",
         ),
         pytest.param(
             {
@@ -8793,6 +8818,33 @@ _A_LIST_ROLE_AFTER_AN_ASSISTANT_TURN: Final = (
             "messages[0].thinking_blocks",
             id="bedrock-converse",
         ),
+        pytest.param(
+            {
+                "model": "bedrock/converse/us.anthropic.claude-opus-5-5",
+                **_STATIC_AWS_CREDENTIALS,
+                "messages": [
+                    {"role": "user", "content": "Hi", "thinking_blocks": 5},
+                    {"role": "assistant", "content": "Hello", "thinking_blocks": 5},
+                    {"role": "user", "content": "Go on"},
+                ],
+            },
+            "messages[1].thinking_blocks",
+            id="bedrock-converse-thinking-blocks-also-on-a-user-turn",
+        ),
+        pytest.param(
+            {**_CLAUDE, CALLER_MESSAGES_KWARG: 5, "messages": list(_A_LIST_ROLE_AFTER_A_USER_TURN)},
+            "messages[1].role",
+            id="client-sends-the-internal-key-as-a-number",
+        ),
+        pytest.param(
+            {
+                **_CLAUDE,
+                CALLER_MESSAGES_KWARG: [{"role": ["user"], "content": "Go on"}],
+                "messages": list(_A_LIST_ROLE_AFTER_A_USER_TURN),
+            },
+            "messages[1].role",
+            id="client-sends-the-internal-key-as-a-list",
+        ),
     ],
 )
 async def test_a_400_for_a_malformed_message_field_names_the_callers_message_index(
@@ -8806,6 +8858,38 @@ async def test_a_400_for_a_malformed_message_field_names_the_callers_message_ind
         await _call_completion(is_async, max_tokens=16, **request_fields)
 
     assert f"Invalid type for '{named_field}'" in str(raised.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+@pytest.mark.parametrize(
+    ("messages", "expected"),
+    [
+        pytest.param(
+            [{"role": "user", "content": "Hi"}, {"content": "Go on"}],
+            "Missing required parameter: 'messages[1].role'",
+            id="missing-role",
+        ),
+        pytest.param(
+            [{"role": "user", "content": "Hi"}, {"role": "user", "content": [{"type": "txt", "text": "Go on"}]}],
+            "Invalid value at 'messages[1].content[0].type'",
+            id="unknown-content-part-type",
+        ),
+    ],
+)
+async def test_a_400_for_a_malformed_message_after_a_prompt_template_names_the_callers_message_index(
+    local_model_cost_map: None,
+    respx_mock: respx.MockRouter,
+    is_async: bool,
+    messages: list[Mapping[str, object]],
+    expected: str,
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await _call_completion(
+            is_async, **_CLAUDE, max_tokens=16, prompt_id="one-word", callbacks=[_PromptManager()], messages=messages
+        )
+
+    assert expected in str(raised.value)
 
 
 @pytest.mark.asyncio

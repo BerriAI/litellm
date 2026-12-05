@@ -144,6 +144,8 @@ from litellm.litellm_core_utils.on_end_byte_stream import (
     StreamEnd,
     StreamFailed,
 )
+from litellm.litellm_core_utils.prompt_templates.message_field_fault import MessageFieldFault
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
 from litellm.litellm_core_utils.tool_fields import (
@@ -10392,7 +10394,10 @@ _ASSISTANT_ONLY_MESSAGE_KEYS: Final = frozenset(
 
 
 def validate_and_fix_openai_messages(
-    messages: list, model: str = "", request_kwargs: Mapping[str, object] | None = None
+    messages: list,
+    model: str = "",
+    request_kwargs: Mapping[str, object] | None = None,
+    caller_messages: Sequence[object] = (),
 ):
     """
     Ensures all messages are valid OpenAI chat completion messages.
@@ -10415,7 +10420,9 @@ def validate_and_fix_openai_messages(
         if not cleaned_message.get("role") and not _ASSISTANT_ONLY_MESSAGE_KEYS.isdisjoint(convert_msg_to_dict):
             cleaned_message["role"] = "assistant"
         new_messages.append(cleaned_message)
-    return validate_chat_completion_user_messages(messages=new_messages, model=model, request_kwargs=request_kwargs)
+    return validate_chat_completion_user_messages(
+        messages=new_messages, model=model, request_kwargs=request_kwargs, caller_messages=caller_messages
+    )
 
 
 def validate_and_fix_openai_tools(tools: list | None) -> list[dict[str, object]] | None:
@@ -10469,7 +10476,10 @@ def cleanup_none_field_in_message(message: AllMessageValues):
 
 
 def validate_chat_completion_user_messages(
-    messages: list[AllMessageValues], model: str = "", request_kwargs: Mapping[str, object] | None = None
+    messages: list[AllMessageValues],
+    model: str = "",
+    request_kwargs: Mapping[str, object] | None = None,
+    caller_messages: Sequence[object] = (),
 ):
     """
     Ensures every message has a role and all user messages are valid OpenAI chat completion messages.
@@ -10478,6 +10488,7 @@ def validate_chat_completion_user_messages(
         messages: List of message dictionaries
         model: Model named on the error raised for a malformed message
         request_kwargs: The request's provider settings, read to name the provider on that error
+        caller_messages: The messages as the caller sent them, before litellm rewrote them, so errors name their index
 
     Returns:
         List[dict]: The validated messages
@@ -10488,15 +10499,7 @@ def validate_chat_completion_user_messages(
     """
     for idx, m in enumerate(messages):
         if "role" not in m or not m["role"]:
-            raise MissingMessageRoleError(
-                message=f"Missing required parameter: 'messages[{idx}].role'.",
-                model=model,
-                llm_provider=_deployment_provider({**(request_kwargs or {}), "model": model}),
-                body={
-                    "type": "invalid_request_error",
-                    "param": f"messages[{idx}].role",
-                },
-            )
+            raise _missing_role_error(idx, m, caller_messages, model, request_kwargs)
         if m["role"] != "user":
             continue
         user_content = m.get("content")
@@ -10505,19 +10508,51 @@ def validate_chat_completion_user_messages(
         for part_idx, item in enumerate(user_content):
             if not isinstance(item, dict) or item.get("type") in ValidUserMessageContentTypes:
                 continue
-            field = f"messages[{idx}].content[{part_idx}].type"
-            raise MalformedRequestFieldError(
-                message=(
-                    f"Invalid user message at index {idx}. Please ensure all user messages are valid OpenAI chat "
-                    f"completion messages. Invalid value at '{field}': {item.get('type')!r}. Supported values are: "
-                    f"{', '.join(repr(content_type) for content_type in ValidUserMessageContentTypes)}."
-                ),
-                model=model,
-                llm_provider=_deployment_provider({**(request_kwargs or {}), "model": model}),
-                body={"type": "invalid_request_error", "param": field},
+            raise _unknown_user_content_type_error(
+                idx, part_idx, item.get("type"), caller_messages, model, request_kwargs
             )
 
     return messages
+
+
+def _missing_role_error(
+    index: int,
+    message: object,
+    caller_messages: Sequence[object],
+    model: str,
+    request_kwargs: Mapping[str, object] | None,
+) -> MissingMessageRoleError:
+    role: Final = message_field(message, "role")
+    path: Final = MessageFieldFault(index, role, ("role",), role).located_in(caller_messages).path
+    return MissingMessageRoleError(
+        message=f"Missing required parameter: '{path}'.",
+        model=model,
+        llm_provider=_deployment_provider({**(request_kwargs or {}), "model": model}),
+        body={"type": "invalid_request_error", "param": path},
+    )
+
+
+def _unknown_user_content_type_error(
+    index: int,
+    part_index: int,
+    part_type: object,
+    caller_messages: Sequence[object],
+    model: str,
+    request_kwargs: Mapping[str, object] | None,
+) -> MalformedRequestFieldError:
+    fault: Final = MessageFieldFault(index, "user", ("content", part_index, "type"), part_type).located_in(
+        caller_messages
+    )
+    return MalformedRequestFieldError(
+        message=(
+            f"Invalid user message at index {fault.index}. Please ensure all user messages are valid OpenAI chat "
+            f"completion messages. Invalid value at '{fault.path}': {part_type!r}. Supported values are: "
+            f"{', '.join(repr(content_type) for content_type in ValidUserMessageContentTypes)}."
+        ),
+        model=model,
+        llm_provider=_deployment_provider({**(request_kwargs or {}), "model": model}),
+        body={"type": "invalid_request_error", "param": fault.path},
+    )
 
 
 def validate_chat_completion_tool_choice(
