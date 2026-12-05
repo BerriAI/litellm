@@ -91,15 +91,9 @@ fn a_shared_context_window_is_read_and_mergeable() {
         .map(report)
         .collect();
     assert!(problems.is_empty(), "{problems:#?}");
-    let attributes = catalog(document)
-        .lookup("Test")
-        .unwrap()
-        .entry
-        .model()
-        .unwrap()
-        .attributes
-        .clone();
-    assert_eq!(attributes.max_context_tokens, Some(1048576));
+    let catalog = catalog(document);
+    let model = Model::from_fields(catalog.lookup("Test").unwrap().entry.fields()).unwrap();
+    assert_eq!(model.attributes.max_context_tokens, Some(1048576));
 }
 
 #[rstest]
