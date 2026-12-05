@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePath
 from types import MappingProxyType
-from typing import Final, SupportsIndex, cast
+from typing import Final, Optional, SupportsIndex, cast
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -12203,6 +12203,33 @@ def test_function_to_dict_parses_numpy_docstring_schema() -> None:
     assert schema["parameters"]["properties"]["unit"]["type"] == "string"
     assert schema["parameters"]["properties"]["unit"]["description"] == "Temperature unit"
     assert schema["parameters"]["required"] == ["location", "unit"]
+
+
+def test_function_to_dict_types_an_optional_parameter_by_its_inner_annotation() -> None:
+    pytest.importorskip("numpydoc")
+
+    def get_forecast(
+        city: str,
+        days: int | None = None,
+        hourly: Optional[bool] = None,  # noqa: UP045  # the typing.Optional spelling is what this covers
+    ) -> str:
+        """Get the weather forecast for a city
+
+        Parameters
+        ----------
+        city : str
+            The city name
+        """
+        return f"Forecast for {city}"
+
+    schema: Final = litellm.utils.function_to_dict(get_forecast)
+
+    assert schema["parameters"]["properties"] == {
+        "city": {"type": "string", "description": "The city name"},
+        "days": {"type": "integer"},
+        "hourly": {"type": "boolean"},
+    }
+    assert schema["parameters"]["required"] == ["city"]
 
 
 def test_duration_in_seconds_one_month_uses_the_fixed_calendar_interval(
