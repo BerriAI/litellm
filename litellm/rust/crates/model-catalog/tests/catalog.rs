@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 
 use litellm_model_catalog::{
-    BUNDLED_REGISTRY, Catalog, Error, ErrorKind, IntegrityLimits, Mode, Rejects, Written,
+    BUNDLED_MODEL_COUNT, BUNDLED_REGISTRY, Catalog, Error, ErrorKind, IntegrityLimits, Mode, Model,
+    Rejects, Written,
 };
 use rstest::{fixture, rstest};
 use serde_json::{Map, Value, json};
@@ -34,7 +35,7 @@ fn utf16(text: &[u8], mark: [u8; 2], bytes: fn(u16) -> [u8; 2]) -> Vec<u8> {
 
 fn written(catalog: &Catalog) -> String {
     let document: Map<String, Value> = catalog
-        .written()
+        .entries_as_written()
         .map(|(key, value)| {
             let value = match value {
                 Written::Entry(fields) => serde_json::to_value(fields).unwrap(),
@@ -59,17 +60,8 @@ fn error_text(document: Value) -> Vec<String> {
 #[case::legacy_evaluation("evaluation", Mode::Evaluation)]
 fn parses_decision_modes(#[case] mode: &str, #[case] expected: Mode) {
     let catalog = catalog(json!({"Test": {"litellm_provider": "test", "mode": mode}}));
-    assert_eq!(
-        catalog
-            .lookup("Test")
-            .unwrap()
-            .entry
-            .model()
-            .unwrap()
-            .attributes
-            .mode,
-        Some(expected)
-    );
+    let model = Model::from_fields(catalog.lookup("Test").unwrap().entry.fields()).unwrap();
+    assert_eq!(model.attributes.mode, Some(expected));
 }
 
 #[rstest]
@@ -83,15 +75,33 @@ fn a_minimum_billed_input_token_count_is_read_and_mergeable() {
         .map(report)
         .collect();
     assert!(problems.is_empty(), "{problems:#?}");
-    let attributes = catalog(document)
-        .lookup("Test")
-        .unwrap()
-        .entry
-        .model()
-        .unwrap()
-        .attributes
-        .clone();
-    assert_eq!(attributes.min_billed_input_tokens, Some(600));
+    let catalog = catalog(document);
+    let model = Model::from_fields(catalog.lookup("Test").unwrap().entry.fields()).unwrap();
+    assert_eq!(model.attributes.min_billed_input_tokens, Some(600));
+}
+
+#[rstest]
+fn a_shared_context_window_is_read_and_mergeable() {
+    let document = json!({
+        "fallback_generalizations": {"rules": [{"name": "family", "pattern": "^new-", "model_info": {}}]},
+        "Test": {"litellm_provider": "test", "max_context_tokens": 1048576}
+    });
+    let problems: Vec<String> = Catalog::problems(document.to_string().as_bytes())
+        .iter()
+        .map(report)
+        .collect();
+    assert!(problems.is_empty(), "{problems:#?}");
+    let catalog = catalog(document);
+    let model = Model::from_fields(catalog.lookup("Test").unwrap().entry.fields()).unwrap();
+    assert_eq!(model.attributes.max_context_tokens, Some(1048576));
+}
+
+#[rstest]
+fn a_negative_shared_context_window_is_reported_on_its_row() {
+    let problems =
+        error_text(json!({"Test": {"litellm_provider": "test", "max_context_tokens": -1}}));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].starts_with("Test.max_context_tokens: invalid value"));
 }
 
 #[rstest]
@@ -110,12 +120,12 @@ fn unknown_keys_are_kept_raw_and_listed_as_unrecognized(fixture_catalog: Catalog
         Some(&json!({"nested":[1,{"x":true}]}))
     );
     assert_eq!(
-        fixture_catalog.unrecognized().collect::<BTreeSet<_>>(),
-        BTreeSet::from([
-            ("Alpha", "enabled"),
-            ("Alpha", "price"),
-            ("Alpha", "unknown")
-        ])
+        Model::from_fields(entry.fields())
+            .unwrap()
+            .unrecognized
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["enabled", "price", "unknown"].map(String::from))
     );
 }
 
@@ -134,7 +144,7 @@ fn sections_aliases_and_raw_fields_are_read_in_their_document_views(fixture_cata
     assert_eq!(fixture_catalog.model_count(), 1);
     assert_eq!(
         fixture_catalog
-            .served()
+            .served_entries()
             .map(|(key, _)| key)
             .collect::<Vec<_>>(),
         ["Alpha", "short"]
@@ -154,8 +164,8 @@ fn a_bad_entry_is_reported_by_model_and_key_and_kept_raw() {
     assert!(problems[0].starts_with("Bad.mode: invalid value: unknown variant `chatt`"));
     assert!(problems[1].starts_with("Bad.input_cost_per_token: invalid value"));
     assert_eq!(problems[2], "Worse.litellm_provider: required");
-    assert!(catalog.lookup("Good").unwrap().entry.model().is_some());
-    assert!(catalog.lookup("Bad").unwrap().entry.model().is_none());
+    assert!(Model::from_fields(catalog.lookup("Good").unwrap().entry.fields()).is_ok());
+    assert!(Model::from_fields(catalog.lookup("Bad").unwrap().entry.fields()).is_err());
     assert_eq!(catalog.model_count(), 3);
     assert!(
         parsed
@@ -323,7 +333,7 @@ fn bundled_per_row_errors_match_document_errors() {
     let parsed = Catalog::parse(BUNDLED_REGISTRY).unwrap();
     let row_errors: Vec<_> = parsed
         .value
-        .written()
+        .entries_as_written()
         .flat_map(|(key, written)| match written {
             Written::Entry(fields) => Catalog::row_errors(key, fields),
             Written::Section(_) => Vec::new(),
@@ -466,7 +476,10 @@ fn an_alias_of_row_is_served_as_its_target_and_written_as_itself() {
     );
     assert_eq!(catalog.model_count(), 2);
     assert_eq!(
-        catalog.served().map(|(key, _)| key).collect::<Vec<_>>(),
+        catalog
+            .served_entries()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>(),
         ["Real", "After", "real-latest"]
     );
     assert_eq!(
@@ -535,5 +548,31 @@ fn a_pointer_row_that_repeats_a_listed_alias_is_dropped_and_the_model_is_kept() 
     assert_eq!(
         written(&catalog),
         r#"{"Real":{"litellm_provider":"t","aliases":["real-latest"]}}"#
+    );
+}
+
+#[rstest]
+fn bundled_model_count_matches_the_parsed_registry() {
+    let parsed = Catalog::parse(BUNDLED_REGISTRY).unwrap().value;
+
+    assert_eq!(BUNDLED_MODEL_COUNT, parsed.model_count());
+}
+
+#[rstest]
+fn the_bundled_catalog_serves_the_registry_like_a_full_parse() {
+    let full = Catalog::parse(BUNDLED_REGISTRY).unwrap().value;
+    let bundled = Catalog::parse_bundled().unwrap().value;
+
+    assert_eq!(bundled.aliases(), full.aliases());
+    assert!(bundled.served_entries().eq(full.served_entries()));
+    assert!(
+        bundled
+            .entries_as_written()
+            .map(|(key, _)| key)
+            .eq(full.entries_as_written().map(|(key, _)| key))
+    );
+    assert_eq!(
+        bundled.fallback_rules().map(<[_]>::len),
+        full.fallback_rules().map(<[_]>::len)
     );
 }

@@ -12,13 +12,13 @@ import httpx
 from pydantic import ConfigDict
 from typing_extensions import ReadOnly
 
+from litellm.cost.search.providers.parallel_ai import PARALLEL_AI_USAGE_PARAM
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.search.transformation import (
     BaseSearchConfig,
     SearchResponse,
     SearchResult,
 )
-from litellm.llms.parallel_ai.search.cost_calculator import PARALLEL_AI_USAGE_PARAM
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 

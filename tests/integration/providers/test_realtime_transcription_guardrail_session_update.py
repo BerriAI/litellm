@@ -2471,12 +2471,12 @@ async def _sessions_through_worker_kill(ws_base: str, model: str, key: str, owne
     victim, survivor = sorted(owned.worker_pids())
     half: Final = OPEN_SESSIONS // 2
     async with AsyncExitStack() as stack:
-        with owned.suspended(survivor):
-            on_victim: Final = await _open_sessions(stack, ws_base, model, key, half)
         with owned.suspended(victim):
             on_survivor: Final = await _open_sessions(stack, ws_base, model, key, OPEN_SESSIONS - half)
         with owned.replacing_worker(victim) as kill:
-            await asyncio.to_thread(kill)
+            with owned.suspended(survivor), owned.suspended(owned.process.pid):
+                on_victim: Final = await _open_sessions(stack, ws_base, model, key, half)
+                await asyncio.to_thread(kill)
             served: Final = await asyncio.wait_for(
                 asyncio.gather(*(_one_transcript_or_close(socket) for socket in (*on_victim, *on_survivor))), 60
             )
