@@ -413,6 +413,9 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         is_thinking_enabled: Final = self.is_thinking_enabled(request_params)
         mapped_params: Final = super().map_openai_params(request_params, optional_params, model, drop_params)
         if "claude" in model:
+            AnthropicConfig.map_disabled_thinking(
+                model=model, optional_params=mapped_params, custom_llm_provider="databricks"
+            )
             AnthropicConfig.translate_legacy_thinking_for_adaptive_model(
                 model=model, optional_params=mapped_params, custom_llm_provider="databricks", drop_params=drop_params
             )
@@ -454,13 +457,17 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
                 model=model,
                 custom_llm_provider="databricks",
                 llm_provider="databricks",
+                drop_params=drop_params,
             )
-            if mapped_thinking is None:
+            if mapped_thinking is None or mapped_thinking.get("type") in ("disabled", "between_tools"):
                 optional_params.pop("thinking", None)
                 optional_params.pop("output_config", None)
-            else:
+            if mapped_thinking is not None:
                 optional_params["thinking"] = mapped_thinking
-                if AnthropicConfig._is_adaptive_thinking_model(model, "databricks"):
+                if mapped_thinking.get("type") not in (
+                    "disabled",
+                    "between_tools",
+                ) and AnthropicConfig._is_adaptive_thinking_model(model, "databricks"):
                     mapped_effort: str | None = None
                     if isinstance(reasoning_effort_value, str):
                         mapped_effort = REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT.get(reasoning_effort_value)

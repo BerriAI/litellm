@@ -58,6 +58,7 @@ from litellm import _custom_logger_compatible_callbacks_literal
 from litellm.constants import (
     DEFAULT_MODEL_CREATED_AT_TIME,
     FILE_USAGE_MAX_TRACKED_COUNTERS,
+    IMAGE_CALL_TYPES,
     LITELLM_CONFIG_CACHE_TTL_SECONDS,
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
@@ -74,6 +75,7 @@ from litellm.litellm_core_utils.bug_report import (
     should_report_bug,
     strip_bug_report_notice,
 )
+from litellm.llms.gemini.empty_image_response import IMAGE_ANSWER_ERRORS
 from litellm.proxy._types import (
     CommonProxyErrors,
     ProxyErrorTypes,
@@ -159,6 +161,10 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
 from litellm.litellm_core_utils.env_utils import get_env_float, get_env_int
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    inferred_provider,
+    resolve_model_and_provider_for_metadata,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging, deployment_pricing_model_info
 from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -274,6 +280,7 @@ from litellm.repositories.verification_token_repository import (
 )
 from litellm.router_utils.common_utils import resolve_model_group_alias
 from litellm.router_utils.deployment_pricing import pricing_models
+from litellm.router_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.integrations.slack_alerting import DEFAULT_ALERT_TYPES
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -309,6 +316,7 @@ if TYPE_CHECKING:
     from litellm.repositories.prisma_protocols import TableActions
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
     from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
+    from litellm.types.router import Deployment
 
     Span = _Span | object
 else:
@@ -572,7 +580,7 @@ class _StreamIteratorHook(Protocol[_T]):
 
 
 def _is_client_error_exception(exc: Exception) -> bool:
-    if isinstance(exc, UnresolvablePreviousResponseError):
+    if isinstance(exc, (*IMAGE_ANSWER_ERRORS, UnresolvablePreviousResponseError)):
         return True
     if isinstance(exc, HTTPException):
         return exc.status_code < 500
@@ -1104,8 +1112,6 @@ _INPUT_ESTIMABLE_CALL_TYPES: Final = frozenset(
         CallTypes.aembedding,
         CallTypes.moderation,
         CallTypes.amoderation,
-        CallTypes.image_generation,
-        CallTypes.aimage_generation,
         CallTypes.speech,
         CallTypes.aspeech,
         CallTypes.rerank,
@@ -1347,7 +1353,20 @@ def _priced_input_cost(pricing_model: str, custom_llm_provider: str | None, prom
     except Exception as exc:  # noqa: BLE001  # cost_per_token raises BadRequestError for an unmapped model and the row must still be written
         verbose_proxy_logger.debug("failure spend estimate: could not price %s: %s", pricing_model, exc)
         return None
+    if estimated_input_cost == 0.0 and not _cost_map_knows(pricing_model, custom_llm_provider):
+        return None
     return estimated_input_cost
+
+
+def _cost_map_knows(model: str, custom_llm_provider: str | None) -> bool:
+    """The router registers every deployment model in the cost map with no rates, and ``get_model_info``
+    fills absent rates with 0, so only a raw entry that declares an input rate counts as known."""
+    try:
+        resolved_key: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)["key"]
+    except Exception:  # noqa: BLE001  # get_model_info raises for a model the cost map does not know
+        return False
+    registered: Final = _as_str_mapping(litellm.model_cost.get(resolved_key))
+    return registered.get("input_cost_per_token") is not None
 
 
 def _estimated_input_cost(
@@ -1356,12 +1375,28 @@ def _estimated_input_cost(
     deployment_id: str | None,
     base_model: str | None,
 ) -> float:
+    """Input price for the estimated prompt, at the routed deployment's model or, when the cost map cannot
+    price that, at the logged model."""
+    pricing_details: Final = _routed_deployment_pricing_details(model_call_details, deployment_id)
+    token_costs: Final = (
+        _estimated_token_input_cost(details, prompt_tokens, deployment_id, base_model)
+        for details in (pricing_details, model_call_details)
+    )
+    return next((cost for cost in token_costs if cost is not None), 0.0)
+
+
+def _estimated_token_input_cost(
+    model_call_details: Mapping[str, object],
+    prompt_tokens: int,
+    deployment_id: str | None,
+    base_model: str | None,
+) -> float | None:
     """Input price for the estimated prompt: the deployment's registered rates when it has any (the id
     is ``Logging.get_router_model_id()``, never the flattened ``model_call_details`` copy a request body
     key can overwrite), else the cost map's rate for ``base_model``, else the deployment model, the same
     candidate order ``completion_cost`` walks (an Azure deployment name is not in the cost map, its
     ``base_model`` is; a ``base_model`` the cost map does not know falls through to the deployment
-    model). A model no candidate can price keeps the row at $0 rather than dropping the failure row."""
+    model). None when no candidate can price the model."""
     model: Final = str(model_call_details.get("model") or "")
     custom_llm_provider: Final = str(model_call_details.get("custom_llm_provider") or "") or None
     deployment_pricing: Final = deployment_pricing_model_info(model_id=deployment_id, deployment_model=model)
@@ -1371,10 +1406,93 @@ def _estimated_input_cost(
     candidate_costs: Final = (
         _priced_input_cost(pricing_model, custom_llm_provider, prompt_tokens) for pricing_model in pricing_models_to_try
     )
-    return next((cost for cost in candidate_costs if cost is not None), 0.0)
+    return next((cost for cost in candidate_costs if cost is not None), None)
 
 
-_EMPTY_LIFT: Final = MappingProxyType({})
+def _routed_deployment_pricing_details(
+    model_call_details: Mapping[str, object], deployment_id: str | None
+) -> Mapping[str, object]:
+    """The failure handler logs the requested model group as the model, so price the deployment the router
+    picked, a wildcard deployment at the model the request's model group names through it, under the provider a
+    call to it resolves. After a fallback the model group is the one that took over and the requested group is
+    the original one. A logged model other than either group is the attempt's own and is priced as logged."""
+    from litellm.proxy.proxy_server import llm_router
+
+    deployment: Final = (
+        llm_router.get_deployment(model_id=deployment_id) if llm_router is not None and deployment_id else None
+    )
+    if deployment is None:
+        return model_call_details
+    logged_model: Final = model_call_details.get("model")
+    model_group: Final = _request_metadata_name(model_call_details, "model_group")
+    request_groups: Final = (model_group, _request_metadata_name(model_call_details, "original_model_group"))
+    if model_group is not None and logged_model not in request_groups:
+        return model_call_details
+    routed_name: Final = (
+        resolve_model_group_alias(llm_router.model_group_alias, model_group) or model_group
+        if llm_router is not None and model_group is not None
+        else model_group
+    )
+    routed_model: Final = _model_requested_through(deployment, routed_name)
+    if "*" in routed_model:
+        return model_call_details
+    return {
+        **model_call_details,
+        "model": routed_model,
+        "custom_llm_provider": _deployment_provider(
+            routed_model, deployment.litellm_params.custom_llm_provider, deployment.litellm_params.api_base
+        ),
+    }
+
+
+def _deployment_provider(model: str, declared_provider: str | None, api_base: str | None) -> str | None:
+    try:
+        return resolve_model_and_provider_for_metadata(model, custom_llm_provider=declared_provider, api_base=api_base)[
+            1
+        ]
+    except Exception:  # noqa: BLE001  # get_llm_provider raises for a model whose provider it cannot infer
+        return declared_provider
+
+
+def _request_metadata_name(model_call_details: Mapping[str, object], key: str) -> str | None:
+    litellm_params: Final = _as_str_mapping(model_call_details.get("litellm_params"))
+    buckets: Final = (_as_str_mapping(litellm_params.get(bucket)) for bucket in ("litellm_metadata", "metadata"))
+    names: Final = (bucket.get(key) for bucket in buckets)
+    return next((name for name in names if isinstance(name, str)), None)
+
+
+def _model_requested_through(deployment: "Deployment", requested: str | None) -> str:
+    """A wildcard deployment's model with its wildcards filled from the requested name, matched against its
+    team public name and then its model name, bare or under its inferred provider, the way
+    ``PatternMatchRouter.get_pattern`` serves them; any other deployment's model as declared."""
+    deployment_model: Final = deployment.litellm_params.model
+    if requested is None:
+        return deployment_model
+    match: Final = _wildcard_match(deployment.model_info.team_public_model_name, requested) or _wildcard_match(
+        deployment.model_name, requested
+    )
+    if match is None:
+        return deployment_model
+    return PatternMatchRouter.set_deployment_model_name(match, deployment_model)
+
+
+def _wildcard_match(pattern: str | None, requested: str) -> "re.Match[str] | None":
+    if pattern is None or "*" not in pattern:
+        return None
+    regex: Final = PatternMatchRouter().pattern_to_regex(pattern)
+    return re.match(regex, requested) or re.match(regex, f"{inferred_provider(requested)}/{requested}")
+
+
+_EMPTY_LIFT: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def _served_image_call_type(litellm_logging_obj: object) -> str | None:
+    if not isinstance(litellm_logging_obj, Logging) or not litellm_logging_obj.async_success_log_enqueued:
+        return None
+    return next(
+        (call_type for call_type in IMAGE_CALL_TYPES if call_type == litellm_logging_obj.call_type),  # pyright: ignore[reportUnknownMemberType]  # Logging.call_type is untyped
+        None,
+    )
 
 
 def _reached_deployment(litellm_logging_obj: Logging) -> bool:
@@ -1592,7 +1710,28 @@ def _proxy_only_error_log_fields(
     )
 
 
-def _failure_fields_to_lift(request_data: Mapping[str, object], provider_billed: bool = False) -> Mapping[str, object]:
+def _attribution_to_the_attempt_that_answered_without_an_image(
+    request_data: Mapping[str, object], standard_logging_object: object, logged_exception: object
+) -> Mapping[str, object]:
+    logged: Final = _as_str_mapping(standard_logging_object)
+    answered_id: Final = logged.get("model_id")
+    answered_group: Final = logged.get("model_group")
+    metadata: Final = _as_str_mapping(request_data.get("metadata"))
+    model_info: Final = _as_str_mapping(metadata.get("model_info"))
+    if not isinstance(logged_exception, IMAGE_ANSWER_ERRORS):
+        return _EMPTY_LIFT
+    if not isinstance(answered_id, str) or not isinstance(answered_group, str):
+        return _EMPTY_LIFT
+    if answered_id == model_info.get("id"):
+        return _EMPTY_LIFT
+    return MappingProxyType(
+        {"metadata": {**metadata, "model_group": answered_group, "model_info": {**model_info, "id": answered_id}}}
+    )
+
+
+def _failure_fields_to_lift(
+    request_data: Mapping[str, object], provider_billed: bool = False, answered_without_an_image: bool = False
+) -> Mapping[str, object]:
     """Failure-path callbacks run after ``litellm_logging_obj`` is popped from
     request_data (it is not serialisable), so the caller merges these fields
     onto request_data first: the request start and first-handoff instants for
@@ -1608,14 +1747,20 @@ def _failure_fields_to_lift(request_data: Mapping[str, object], provider_billed:
     _base_model: Final = get_base_model_from_metadata(model_call_details=_model_call_details)
     _deployment_id: Final = _logging_obj.get_router_model_id() if isinstance(_logging_obj, Logging) else None
     _success_already_logged: Final = isinstance(_logging_obj, Logging) and _logging_obj.async_success_log_enqueued
+    if isinstance(_logging_obj, Logging) and not _success_already_logged:
+        _logging_obj.bill_failed_attempts_owed_on_failure()
     _billed: Final = provider_billed and not _success_already_logged
-    _usage_to_lift: Final = _failure_usage_to_lift(
-        model_call_details=_model_call_details,
-        request_body=request_data,
-        dispatched=_first_handoff is not None,
-        provider_billed=_billed,
-        deployment_id=_deployment_id,
-        base_model=_base_model,
+    _usage_to_lift: Final = (
+        None
+        if _success_already_logged
+        else _failure_usage_to_lift(
+            model_call_details=_model_call_details,
+            request_body=request_data,
+            dispatched=_first_handoff is not None,
+            provider_billed=_billed,
+            deployment_id=_deployment_id,
+            base_model=_base_model,
+        )
     )
     _prompt_estimate: Final = (
         _estimated_prompt_usage(_model_call_details, request_data)
@@ -1634,9 +1779,23 @@ def _failure_fields_to_lift(request_data: Mapping[str, object], provider_billed:
         ("combined_usage_object", None if _usage_to_lift is None else _usage_to_lift[0]),
         ("response_cost", None if _usage_to_lift is None else (_usage_to_lift[1] or 0.0)),
         ("standard_logging_object", _model_call_details.get("standard_logging_object")),
+        ("agent_id", _logging_obj.a2a_agent_id if isinstance(_logging_obj, Logging) else None),
         ("billed_failed_attempts", _earlier_attempts or None),
+        (
+            "standard_callback_dynamic_params",
+            {"turn_off_message_logging": True}
+            if isinstance(_logging_obj, Logging) and _logging_obj.attempt_turned_off_message_logging
+            else None,
+        ),
     )
-    return MappingProxyType({key: value for key, value in _entries if value is not None})
+    _attribution: Final = (
+        _attribution_to_the_attempt_that_answered_without_an_image(
+            request_data, _model_call_details.get("standard_logging_object"), _model_call_details.get("exception")
+        )
+        if answered_without_an_image
+        else _EMPTY_LIFT
+    )
+    return MappingProxyType({**{key: value for key, value in _entries if value is not None}, **_attribution})
 
 
 @dataclass(frozen=True)
@@ -3879,7 +4038,9 @@ class ProxyLogging:
 
         request_data.update(
             await offload_token_count(_failure_fields_to_lift)(
-                request_data, provider_billed=_provider_billed_the_failure(original_exception)
+                request_data,
+                provider_billed=_provider_billed_the_failure(original_exception),
+                answered_without_an_image=isinstance(original_exception, IMAGE_ANSWER_ERRORS),
             )
         )
 
@@ -3978,13 +4139,14 @@ class ProxyLogging:
         litellm_logging_obj: Logging | None = request_data.get("litellm_logging_obj", None)
         set_up_by_request: Final = litellm_logging_obj is not None
         request_fields: Final = cast(Mapping[str, object], request_data)  # cast-ok: request bodies are str-keyed JSON
+        served_image_call_type: Final = _served_image_call_type(request_fields.get("litellm_logging_obj"))
         logged_metadata_keys: Final = _proxy_only_error_logged_metadata_keys(
             authenticated=error_type != ProxyErrorTypes.auth_error, past_pre_call=set_up_by_request
         )
         user_api_key_logged_metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(
             user_api_key_dict=user_api_key_dict
         )
-        if litellm_logging_obj is None:
+        if litellm_logging_obj is None or served_image_call_type is not None:
             from litellm._uuid import uuid
             from litellm.proxy.litellm_pre_call_utils import key_and_team_logging_fields
             from litellm.proxy.proxy_server import proxy_config
@@ -3992,7 +4154,7 @@ class ProxyLogging:
             request_data.setdefault("litellm_call_id", str(uuid.uuid4()))
 
             litellm_logging_obj, data = litellm.utils.function_setup(
-                original_function=route or "IGNORE_THIS",
+                original_function=route or served_image_call_type or "IGNORE_THIS",
                 rules_obj=litellm.utils.Rules(),
                 start_time=datetime.now(),
                 **_proxy_only_error_log_fields(  # pyright: ignore[reportArgumentType]  # the allowlist never carries is_async_call

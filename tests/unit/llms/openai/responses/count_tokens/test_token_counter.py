@@ -252,6 +252,35 @@ async def test_openai_format_keeps_the_chat_conversion(monkeypatch: pytest.Monke
 
 
 @pytest.mark.asyncio
+async def test_openai_format_counts_a_gemini_tool_call_without_its_thought_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    signed_call_id: Final = "call_7__thought__CsEBAXLI2nw"
+    messages: Final[list[dict[str, object]]] = [
+        {"role": "user", "content": "What is the weather in Tokyo?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": signed_call_id, "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": signed_call_id, "content": "sunny"},
+    ]
+
+    sent: Final = await _sent_count_body(monkeypatch, messages, system=None, messages_format="openai")
+
+    assert sent == {
+        "model": "gpt-4o",
+        "input": [
+            {"role": "user", "content": "What is the weather in Tokyo?"},
+            {"type": "function_call", "call_id": "call_7", "name": "get_weather", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_7", "output": "sunny"},
+        ],
+    }
+
+
+@pytest.mark.asyncio
 async def test_anthropic_format_sends_affinity_wrapped_reasoning_unwrapped_as_inference_does(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -296,7 +325,14 @@ async def test_anthropic_format_counts_the_structured_output_schema(monkeypatch:
     assert sent == {
         "model": "gpt-4o",
         "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Answer in JSON."}]}],
-        "text": {"format": {"type": "json_schema", "name": "structured_output", "schema": schema, "strict": False}},
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "structured_output",
+                "schema": {**schema, "additionalProperties": False, "required": ["answer"]},
+                "strict": True,
+            }
+        },
     }
 
 
