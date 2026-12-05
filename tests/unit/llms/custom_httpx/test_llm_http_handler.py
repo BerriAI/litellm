@@ -646,15 +646,15 @@ class _LookupLoop(CustomLogger):
 
     async def async_run_agentic_loop(
         self,
-        tools: dict,
+        tools: dict[str, object],
         model: str,
-        messages: list[dict],
+        messages: list[dict[str, object]],
         response: object,
         anthropic_messages_provider_config: object,
-        anthropic_messages_optional_request_params: dict,
+        anthropic_messages_optional_request_params: dict[str, object],
         logging_obj: object,
         stream: bool,
-        kwargs: dict,
+        kwargs: dict[str, object],
     ) -> object:
         self.runs += 1
         return response
@@ -6429,15 +6429,15 @@ class _ToolFollowUpLoop(CustomLogger):
 
     async def async_run_agentic_loop(
         self,
-        tools: dict,
+        tools: dict[str, object],
         model: str,
-        messages: list[dict],
+        messages: list[dict[str, object]],
         response: object,
         anthropic_messages_provider_config: object,
-        anthropic_messages_optional_request_params: dict,
+        anthropic_messages_optional_request_params: dict[str, object],
         logging_obj: object,
         stream: bool,
-        kwargs: dict,
+        kwargs: dict[str, object],
     ) -> object:
         return await litellm.aresponses(
             input="lookup result", _agentic_loop_depth=1, num_retries=2, **_HOSTED_VLLM_PARAMS
