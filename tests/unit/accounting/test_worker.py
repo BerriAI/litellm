@@ -23,9 +23,10 @@ from litellm.accounting import metrics
 from litellm.accounting.application import apply_deliveries
 from litellm.accounting.worker import flush_accounting_deliveries
 from litellm.caching.redis_cache import RedisCache
+from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
 from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter, lock_teams
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
@@ -377,8 +378,6 @@ class _TeamLedger:
         if query.startswith("SELECT delivery_id, attempts FROM"):
             retaken: Final = {"delivery_id": args[0], "attempts": args[1]}
             return (retaken,) if self._current(retaken) and args[0] not in self.deferred else ()
-        if "pg_try_advisory_xact_lock" in query:
-            return ({"held": self.held_team in _ids(args[0])},)
         if query.startswith("SELECT delivery.delivery_id, delivery.attempts"):
             if self.lost_team and any(delivery_id.startswith(self.lost_team) for delivery_id in _snapshot_ids(args[0])):
                 raise ConnectionError("database connection lost")
@@ -427,9 +426,12 @@ def _snapshot_ids(value: object) -> tuple[str, ...]:
     return tuple(str(row["delivery_id"]) for row in _CLAIMED_ROWS.validate_json(str(value)))
 
 
+def _teams(deliveries: tuple[DeliveryProjection, ...]) -> tuple[str, ...]:
+    return tuple(sorted(frozenset(chain.from_iterable(map(_team_of, deliveries)))))
+
+
 async def _lock_teams(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> tuple[str, ...]:
-    for team in sorted(frozenset(chain.from_iterable(map(_team_of, deliveries)))):
-        await transaction.execute_raw("SELECT pg_advisory_xact_lock(hashtext($1))", team)
+    await lock_teams(transaction, _teams(deliveries))
     return tuple(str(delivery.row["request_id"]) for delivery in deliveries)
 
 
@@ -478,7 +480,7 @@ async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_
     ],
     ids=["the-teams-lock", "one-key-row", "one-key-row-on-new-rows"],
 )
-async def test_a_lock_timeout_holds_back_a_whole_batch_unless_it_holds_retries_and_the_teams_lock_is_free(
+async def test_a_lock_timeout_holds_back_a_whole_batch_unless_it_holds_retries_and_only_a_row_was_locked(
     held_team: str | None, locked_key: str | None, retried: int, waiting: set[str], team_lock_waits: int
 ) -> None:
     ledger: Final = _TeamLedger(
@@ -515,7 +517,7 @@ async def test_a_split_that_runs_out_of_time_leaves_the_untried_teams_due_at_the
 @pytest.mark.parametrize("retried", [0, 8], ids=["new", "retried"])
 async def test_a_held_team_tried_first_does_not_use_up_the_split_time_of_the_teams_after_it(retried: int) -> None:
     ledger: Final = _TeamLedger("held", _lock_timeout(), "held-1", "free-1", retried=retried)
-    ticks: Final = chain((0.0, 0.0), repeat(10.0))
+    ticks: Final = chain((0.0, 0.0), repeat(SPEND_ROLLUP_LOCK_TIMEOUT_MS / 1000))
     repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: next(ticks))
 
     result: Final = await repository.apply_pending(_lock_teams, retry_batch_size=2, lock_group=_team_of)
@@ -524,6 +526,58 @@ async def test_a_held_team_tried_first_does_not_use_up_the_split_time_of_the_tea
     assert ledger.pending == {"held-1"}
     assert ledger.deferred == {"held-1"}
     assert ledger.attempts == {}
+
+
+@pytest.mark.asyncio
+async def test_retries_whose_batch_expired_go_one_at_a_time_instead_of_splitting_into_batches_that_can_expire() -> None:
+    ledger: Final = _TeamLedger(None, _lock_timeout(), "a-1", "b-1", "a-2", "b-2", retried=8)
+    database: Final = _SlowDatabase()
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=database.clock)
+
+    result: Final = await repository.apply_pending(database.apply, retry_batch_size=4, lock_group=_team_of)
+
+    assert database.batches == (4, 1, 1)
+    assert (result.applied, result.failed, result.deferred) == (2, 0, 2)
+    assert ledger.pending == {"a-2", "b-2"}
+    assert (ledger.deferred, ledger.attempts) == (frozenset(), {})
+
+
+@pytest.mark.asyncio
+async def test_a_team_whose_batch_expires_after_a_split_uses_up_the_split_time_of_the_teams_after_it() -> None:
+    ledger: Final = _TeamLedger(None, _lock_timeout(), "a-1", "a-2", "a-3", "b-1", retried=8)
+    database: Final = _SlowDatabase(lock_timeout_across_teams=True)
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=database.clock)
+
+    result: Final = await repository.apply_pending(database.apply, retry_batch_size=4, lock_group=_team_of)
+
+    assert database.batches == (4, 3, 1, 1)
+    assert (result.applied, result.failed, result.deferred) == (2, 0, 2)
+    assert ledger.pending == {"a-3", "b-1"}
+    assert (ledger.deferred, ledger.attempts) == (frozenset(), {})
+
+
+class _SlowDatabase:
+    """Every batch of more than one delivery outlives the 60 s transaction timeout, and each single takes 3 s."""
+
+    def __init__(self, *, lock_timeout_across_teams: bool = False) -> None:
+        self.lock_timeout_across_teams = lock_timeout_across_teams
+        self.now = 0.0
+        self.batches: tuple[int, ...] = ()
+
+    def clock(self) -> float:
+        return self.now
+
+    async def apply(
+        self, transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]
+    ) -> tuple[str, ...]:
+        self.batches = (*self.batches, len(deliveries))
+        if self.lock_timeout_across_teams and len(_teams(deliveries)) > 1:
+            raise _lock_timeout()
+        if len(deliveries) > 1:
+            self.now += 60
+            raise TransactionExpiredError("Transaction already closed: the timeout was 60000 ms")
+        self.now += 3
+        return await _lock_teams(transaction, deliveries)
 
 
 @pytest.mark.asyncio

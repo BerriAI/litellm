@@ -101,6 +101,7 @@ from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.accounting_delivery_repository import GroupLockTimeout
 from litellm.repositories.prisma_protocols import BatchTable
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.proxy.auth.customer_hierarchy import (
@@ -724,8 +725,6 @@ async def _requeue_daily_spend_the_commit_left_behind(
 # so the roster check below cannot interleave with their writes. A row lock would deadlock with the
 # access-group endpoints, which lock a team row after an access-group lock.
 _TEAM_ADVISORY_LOCK_SQL: Final = "SELECT pg_advisory_xact_lock(hashtext($1)) IS NULL AS locked"
-_TEAM_ADVISORY_LOCK_HELD_SQL: Final = """SELECT NOT bool_and(pg_try_advisory_xact_lock(hashtext(team_id))) AS held
-FROM unnest($1::text[]) AS team_id"""
 
 # One statement adds every member's cost to their membership row. A missing row is created only
 # while the user is still on the team's roster, so a spend flush landing after a removal never
@@ -771,16 +770,14 @@ def charged_team_ids(updates: DBSpendUpdateTransactions) -> tuple[str, ...]:
     )
 
 
-class _LockProbeTransaction(Protocol):
-    async def query_raw(self, query: LiteralString, *args: object) -> Sequence[Mapping[str, object]]: ...
-
-
-async def team_lock_held(transaction: _LockProbeTransaction, team_ids: tuple[str, ...]) -> bool:
-    """Whether another transaction holds any of these teams' locks right now, read without waiting for them."""
-    if not team_ids:
-        return False
-    rows: Final = await transaction.query_raw(_TEAM_ADVISORY_LOCK_HELD_SQL, team_ids)
-    return rows[0]["held"] is True
+async def lock_teams(transaction: _SpendTransaction, team_ids: tuple[str, ...]) -> None:
+    for team_id in team_ids:
+        try:
+            _ = await transaction.execute_raw(_TEAM_ADVISORY_LOCK_SQL, team_id)
+        except Exception as error:
+            if PrismaDBExceptionHandler.is_lock_timeout_error(error):
+                raise GroupLockTimeout(team_id) from error
+            raise
 
 
 async def _write_team_member_spend(transaction: _SpendTransaction, spend_by_member_key: Mapping[str, float]) -> None:
@@ -2676,8 +2673,7 @@ class DBSpendUpdateWriter:
     ) -> None:
         """Every team advisory lock is taken before the first row lock, the order the team roster writers use, so
         applying a batch of charges cannot deadlock with a concurrent roster change."""
-        for team_id in charged_team_ids(updates):
-            _ = await transaction.execute_raw(_TEAM_ADVISORY_LOCK_SQL, team_id)
+        await lock_teams(transaction, charged_team_ids(updates))
         await self._commit_spend_updates_to_db(
             prisma_client, 0, proxy_logging_obj, updates, outer_transaction=transaction
         )

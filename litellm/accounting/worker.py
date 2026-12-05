@@ -12,7 +12,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.accounting.application import AppliedDeliveries, apply_deliveries
 from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
 from litellm.accounting.metrics import record_backlog, record_deferred, record_storage
-from litellm.proxy.db.db_spend_update_writer import charged_team_ids, team_lock_held
+from litellm.proxy.db.db_spend_update_writer import charged_team_ids
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
@@ -70,7 +70,6 @@ async def flush_accounting_deliveries(
             batch_size=batch_size,
             retry_only=retry_only,
             lock_group=_locked_teams,
-            lock_held=team_lock_held,
             retry_batch_size=batch_size,
         )
         for applied in result.committed:
