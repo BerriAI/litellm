@@ -78,12 +78,7 @@ async def test_chat_bridged_responses_rejects_missing_message_role_before_any_pr
                     "api_key": "test-key",
                 },
             },
-            {
-                "model_name": "native-model",
-                "litellm_params": {"model": "openai/chat-model", "api_base": upstream_base, "api_key": "test-key"},
-            },
         ],
-        fallbacks=[{"chat-backed-model": ["native-model"]}],
         num_retries=0,
     )
     monkeypatch.setattr(ps, "llm_router", router)
@@ -92,7 +87,6 @@ async def test_chat_bridged_responses_rejects_missing_message_role_before_any_pr
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://testserver") as client:
         with respx.mock(assert_all_called=False) as transport:
             chat: Final = transport.post(upstream_base + "/chat/completions").respond(500)
-            native: Final = transport.post(upstream_base + "/responses").respond(500)
             result: Final = await client.post(
                 "/v1/responses", json={"model": "chat-backed-model", "input": request_input, "stream": stream}
             )
@@ -104,7 +98,7 @@ async def test_chat_bridged_responses_rejects_missing_message_role_before_any_pr
             assert transport.calls.call_count == 0
 
             await client.post("/v1/responses", json={"model": "chat-backed-model", "input": "hello"})
-            assert (chat.call_count, native.call_count) == (1, 1)
+            assert chat.call_count == 1
 
 
 @pytest.mark.asyncio

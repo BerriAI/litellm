@@ -14,7 +14,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm.caching.caching import responses_input_message_count, with_caller_message_count
 from litellm.exceptions import (
-    MissingResponsesMessageRoleError,
+    MissingMessageRoleError,
     UnknownPreviousResponseError,
     UnresolvablePreviousResponseError,
 )
@@ -120,25 +120,29 @@ def _sync_follow_up_refusal(
     )
 
 
+def _is_message_without_role(item: object) -> bool:
+    fields: Final = str_keyed_mapping(item)
+    if fields is None or fields.get("role"):
+        return False
+    item_type: Final = fields.get("type")
+    return item_type == "message" or (item_type is None and "content" in fields)
+
+
 def _missing_message_role(
     input: str | ResponseInputParam, model: str, provider: str | None
-) -> MissingResponsesMessageRoleError | None:
+) -> MissingMessageRoleError | None:
     if not isinstance(input, list):
         return None
-    for index, item in enumerate(input):
-        if not isinstance(item, Mapping) or "role" in item:
-            continue
-        if item.get("type") != "message" and ("type" in item or "content" not in item):
-            continue
-        param: Final = f"input[{index}].role"
-        message: Final = f"Missing required parameter: '{param}'."
-        return MissingResponsesMessageRoleError(
-            message=message,
-            model=model,
-            llm_provider=provider,
-            body={"type": "invalid_request_error", "param": param},
-        )
-    return None
+    index: Final = next((index for index, item in enumerate(input) if _is_message_without_role(item)), None)
+    if index is None:
+        return None
+    param: Final = f"input[{index}].role"
+    return MissingMessageRoleError(
+        message=f"Missing required parameter: '{param}'.",
+        model=model,
+        llm_provider=provider,
+        body={"type": "invalid_request_error", "param": param},
+    )
 
 
 def _invalid_previous_response_id(

@@ -70,7 +70,13 @@ from litellm.types.utils import ADDRESSED_RESPONSE_ID_FIELD, ChatCompletionDelta
             (),
             id="explicit_message_without_role",
         ),
+        pytest.param([{"role": None, "content": "hello"}], "input[0].role", (), id="null_role"),
+        pytest.param([{"role": "", "content": "hello"}], "input[0].role", (), id="empty_role"),
+        pytest.param([{"type": None, "content": "hello"}], "input[0].role", (), id="null_type_without_role"),
         pytest.param("hello", None, ("user",), id="string"),
+        pytest.param(
+            [{"role": "user", "content": "hello"}, {"id": "msg_earlier"}], None, ("user",), id="item_reference"
+        ),
         pytest.param(
             [{"type": "message", "role": "system", "content": "hello"}], None, ("system",), id="explicit_role"
         ),
