@@ -264,7 +264,12 @@ impl RustBudgetScopeRepository {
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
-                super::json_list(&repository.personal_spend(&filter).await.map_err(map_error)?)
+                super::json_list(
+                    &repository
+                        .personal_spend(&filter)
+                        .await
+                        .map_err(map_error)?,
+                )
             })?,
         )
     }

@@ -75,7 +75,8 @@ pub fn validate_match(mut dimensions: BTreeMap<String, Vec<String>>) -> Result<S
     }
     let team_id = dimensions.remove("team_id");
     if team_id.as_ref().is_some_and(Vec::is_empty)
-        || (team_id.is_none() && (dimensions.contains_key("org_id") || !dimensions.contains_key("user_id")))
+        || (team_id.is_none()
+            && (dimensions.contains_key("org_id") || !dimensions.contains_key("user_id")))
     {
         return Err(Error::NoTeam);
     }
@@ -187,7 +188,11 @@ mod tests {
 
     #[rstest]
     fn one_user_without_a_team_is_a_scope_anchored_on_the_user() {
-        let scope = validate_match(dimensions(&[("user_id", &["alice"]), ("ai_tool", &["claude-code"])])).unwrap();
+        let scope = validate_match(dimensions(&[
+            ("user_id", &["alice"]),
+            ("ai_tool", &["claude-code"]),
+        ]))
+        .unwrap();
         assert_eq!(scope.anchor(), Some(Anchor::User("alice")));
         assert_eq!(scope.team_id, None);
     }

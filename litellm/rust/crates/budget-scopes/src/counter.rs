@@ -26,9 +26,15 @@ fn names(values: Option<&[String]>, value: Option<&str>) -> bool {
 
 fn falls_under(scope: &ScopePolicy, request: &Request<'_>) -> bool {
     let matches = &scope.matches;
-    matches.team_id.as_deref().map_or(request.team_id.is_none(), |teams| {
-        request.team_id.is_some_and(|team| teams.iter().any(|v| v == team))
-    }) && names(matches.ai_tool.as_deref(), request.ai_tool)
+    matches
+        .team_id
+        .as_deref()
+        .map_or(request.team_id.is_none(), |teams| {
+            request
+                .team_id
+                .is_some_and(|team| teams.iter().any(|v| v == team))
+        })
+        && names(matches.ai_tool.as_deref(), request.ai_tool)
         && names(matches.org_id.as_deref(), request.org_id)
         && names(matches.user_id.as_deref(), request.user_id)
         && (!scope.per_member() || request.user_id.is_some_and(|user| !user.is_empty()))
@@ -263,7 +269,10 @@ mod tests {
             user_id: Some(user_id),
             ai_tool,
         };
-        assert_eq!(keys(&[personal("alice", &["claude-code"])], &request), charged);
+        assert_eq!(
+            keys(&[personal("alice", &["claude-code"])], &request),
+            charged
+        );
     }
 
     #[rstest]
