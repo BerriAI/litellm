@@ -304,15 +304,13 @@ def test_function_response_message_transformation():
 
     # Verify the transformation
     messages = completion_request["messages"]
-    assert len(messages) == 2  # User message + tool message
+    assert len(messages) == 2
 
-    # Check user message
-    user_msg = messages[0]
+    user_msg = messages[1]
     assert user_msg["role"] == "user"
     assert user_msg["content"] == "Here's the weather data:"
 
-    # Check tool message
-    tool_msg = messages[1]
+    tool_msg = messages[0]
     assert tool_msg["role"] == "tool"
     assert "call_get_weather" in tool_msg["tool_call_id"]
 
@@ -1909,8 +1907,9 @@ def test_native_interleaved_text_between_function_calls_preserves_fifo_pairing()
         },
     ]
     messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
-    assert [msg["role"] for msg in messages] == ["assistant", "user", "tool", "tool"]
+    assert [msg["role"] for msg in messages] == ["assistant", "tool", "tool", "user"]
     assert messages[0]["content"] == "Also checking Osaka."
+    assert messages[3]["content"] == "Both results attached."
     assert _assistant_tool_call_ids(messages) == (("call_lookup", "call_lookup_2"),)
     tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
     assert tool_results == [
@@ -1995,6 +1994,57 @@ def test_native_non_string_ids_still_translate_and_pair_by_name() -> None:
     assert _assistant_tool_call_ids(messages) == (("call_lookup",),)
     tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
     assert tool_results == [("call_lookup", '{"temp": 22}')]
+
+
+def test_native_id_less_responses_pair_in_call_order_when_only_some_calls_have_ids() -> None:
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": "toolu_london", "name": "lookup", "args": {"city": "London"}}},
+                {"functionCall": {"name": "lookup", "args": {"city": "Paris"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"name": "lookup", "response": {"city": "London"}}},
+                {"functionResponse": {"name": "lookup", "response": {"city": "Paris"}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert _assistant_tool_call_ids(messages) == (("toolu_london", "call_lookup"),)
+    tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert tool_results == [
+        ("toolu_london", '{"city": "London"}'),
+        ("call_lookup", '{"city": "Paris"}'),
+    ]
+
+
+def test_native_responses_echoing_generated_ids_pair_by_id_in_any_order() -> None:
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"name": "lookup", "args": {"city": "London"}}},
+                {"functionCall": {"name": "lookup", "args": {"city": "Paris"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": "call_lookup_2", "name": "lookup", "response": {"city": "Paris"}}},
+                {"functionResponse": {"id": "call_lookup", "name": "lookup", "response": {"city": "London"}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert tool_results == [
+        ("call_lookup_2", '{"city": "Paris"}'),
+        ("call_lookup", '{"city": "London"}'),
+    ]
 
 
 def test_outbound_generate_content_preserves_and_roundtrips_tool_call_ids() -> None:

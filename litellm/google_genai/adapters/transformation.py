@@ -199,7 +199,6 @@ def _genai_function_call_part(call_id: str | None, name: str, args: Mapping[str,
 
 class _PendingQueueKind(Enum):
     EXPLICIT = "explicit"
-    OMITTED = "omitted"
     DEFAULT = "default"
 
 
@@ -215,8 +214,8 @@ class _PendingToolCalls:
     def add(self, call_id: str, explicit_id: str | None, default_id: str) -> None:
         self._unmatched.add(call_id)
         self._queues[_PendingQueueKind.DEFAULT, default_id].append(call_id)
-        bucket: Final = _PendingQueueKind.EXPLICIT if explicit_id is not None else _PendingQueueKind.OMITTED
-        self._queues[bucket, explicit_id if explicit_id is not None else default_id].append(call_id)
+        if explicit_id is not None:
+            self._queues[_PendingQueueKind.EXPLICIT, explicit_id].append(call_id)
 
     def _claim(self, call_id: str) -> str | None:
         if call_id not in self._unmatched:
@@ -239,12 +238,7 @@ class _PendingToolCalls:
 
     def match_name(self, response: _GenAIFunctionResponse) -> str:
         default_id: Final = _default_tool_call_id(response.get("name"))
-        return (
-            self._pop(_PendingQueueKind.OMITTED, default_id)
-            or self._pop(_PendingQueueKind.DEFAULT, default_id)
-            or _client_id(response.get("id"))
-            or default_id
-        )
+        return self._pop(_PendingQueueKind.DEFAULT, default_id) or _client_id(response.get("id")) or default_id
 
 
 def _reconcile_tool_call_ids(entries: Iterable[_ContentEntry]) -> Iterator[AllMessageValues]:
@@ -699,6 +693,8 @@ class GoogleGenAIAdapter:
                     elif isinstance(part, str):
                         content_parts.append(cast(ChatCompletionTextObject, {"type": "text", "text": part}))
 
+                entries.extend(tool_entries)
+
                 # Add user message if there's content
                 if content_parts:
                     # If only one text part, use simple string format for backward compatibility
@@ -716,9 +712,6 @@ class GoogleGenAIAdapter:
                         entries.append(
                             _ContentEntry(ChatCompletionUserMessage(role="user", content=content_parts), None)
                         )
-
-                # Add tool messages
-                entries.extend(tool_entries)
 
             elif role == "model":
                 # Handle assistant messages with potential function calls
