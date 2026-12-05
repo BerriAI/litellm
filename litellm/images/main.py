@@ -534,6 +534,7 @@ def image_generation(
             litellm.LlmProviders.QWENCLOUD,
             litellm.LlmProviders.QWEN_AI_PLATFORM,
             litellm.LlmProviders.EDENAI,
+            litellm.LlmProviders.DEAPI,
             litellm.LlmProviders.MINIMAX,
             litellm.LlmProviders.VOLCENGINE,
             litellm.LlmProviders.CLOUDFLARE,
