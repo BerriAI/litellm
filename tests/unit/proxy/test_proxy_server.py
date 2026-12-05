@@ -297,6 +297,32 @@ async def test_shutdown_commits_spend_an_agents_row_logs_while_waiting_rows_drai
 
 
 @pytest.mark.asyncio
+async def test_shutdown_commits_the_spend_of_batch_lines_that_finish_while_batches_drain():
+    from litellm.responses.streaming_iterator import spawn_logging_task
+
+    queued: Final[list[str]] = []
+    committed: Final[list[str]] = []
+
+    async def commit_spend() -> None:
+        committed.extend(queued)
+        queued.clear()
+
+    async def line_success_callback() -> None:
+        await asyncio.sleep(0.01)
+        queued.append("batch line spend")
+
+    async def drain_batches() -> None:
+        await asyncio.sleep(0.01)
+        spawn_logging_task(asyncio.get_running_loop(), line_success_callback(), task_name="batch line")
+
+    await litellm.proxy.proxy_server._flush_spend_around_logging_drain_on_shutdown(  # pyright: ignore[reportPrivateUsage]  # the shutdown sequence under test
+        flush_spend=commit_spend, drain_batches=drain_batches
+    )
+
+    assert committed == ["batch line spend"]
+
+
+@pytest.mark.asyncio
 async def test_shutdown_commits_an_agents_row_still_logging_when_the_callback_budget_runs_out(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
