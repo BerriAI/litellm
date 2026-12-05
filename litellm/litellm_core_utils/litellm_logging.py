@@ -24,7 +24,7 @@ from httpx import Response
 from pydantic import AllowInfNan, BaseModel, JsonValue, NonNegativeFloat, TypeAdapter, ValidationError
 
 import litellm
-from litellm._internal_context import call_started_at, post_response_phase
+from litellm._internal_context import call_started_at, current_call_start, post_response_phase
 from litellm._logging import (
     is_debugging_on,
     redact_string,
@@ -2039,12 +2039,14 @@ class Logging(LiteLLMLoggingBaseClass):
         """
 
         self.billed_token_rates = billed_token_rates
+        priced_start: Final = current_call_start()
         self.cost_breakdown = CostBreakdown(
             total_cost=total_cost,
             tool_usage_cost=cost_for_built_in_tools_cost_usd_dollar,
             service_tier=service_tier,
             data_residency=data_residency,
             vertex_location=vertex_location,
+            priced_start=None if priced_start is None else priced_start.isoformat(),
         )
         if input_cost is not None:
             self.cost_breakdown["input_cost"] = input_cost

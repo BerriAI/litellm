@@ -12938,3 +12938,61 @@ async def test_a_logger_reused_by_a_later_attempt_prices_the_call_at_that_attemp
     assert response._hidden_params["response_cost"] == pytest.approx(
         usage.prompt_tokens * 0.001 + usage.completion_tokens * 0.002
     )
+
+
+def test_savings_on_a_retried_call_row_read_the_window_at_the_attempt_its_spend_priced_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.spend_tracking.savings import prompt_caching_savings_for_request
+
+    attempt_started, finished = _LEAVES_THE_WINDOW
+    model: Final = "off-peak-retried-savings-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_token": 0.01,
+            "output_cost_per_token": 0.02,
+            "cache_read_input_token_cost": 0.001,
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "off_peak_pricing": {
+                "hours_utc": "23:00-00:00",
+                "priced_at": "request_start",
+                "input_cost_per_token": 0.002,
+                "output_cost_per_token": 0.004,
+                "cache_read_input_token_cost": 0.0002,
+            },
+        },
+    )
+    logger: Final = LitellmLogging(
+        model=model,
+        messages=[],
+        stream=True,
+        call_type="acompletion",
+        start_time=(_OFF_PEAK_OPENS - datetime.timedelta(hours=1)).astimezone().replace(tzinfo=None),
+        litellm_call_id="off-peak-retried-savings",
+        function_id="off-peak-retried-savings",
+    )
+    logger.update_environment_variables(model=model, optional_params={}, custom_llm_provider="openai", litellm_params={})
+    logger.set_priced_start(attempt_started.astimezone().replace(tzinfo=None))
+    usage: Final = litellm.Usage(
+        prompt_tokens=100,
+        completion_tokens=10,
+        total_tokens=110,
+        prompt_tokens_details={"text_tokens": 40, "cached_tokens": 60, "cache_creation_tokens": 0},
+    )
+
+    with pinned_billing_time(finished):
+        cost: Final = logger.response_cost_calculator(litellm.ModelResponse(model=model, usage=usage))
+    saved: Final = prompt_caching_savings_for_request(
+        model=model,
+        custom_llm_provider="openai",
+        usage_object=usage.model_dump(),
+        cost_breakdown=logger.cost_breakdown,
+        billed_at=finished,
+        started_at=logger.start_time,
+    )
+
+    assert cost == pytest.approx(40 * 0.002 + 60 * 0.0002 + 10 * 0.004)
+    assert saved == pytest.approx(60 * (0.002 - 0.0002))
