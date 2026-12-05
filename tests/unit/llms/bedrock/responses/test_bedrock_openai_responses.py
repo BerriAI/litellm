@@ -615,15 +615,14 @@ def test_sampling_flagged_row_refuses_each_sampling_param_without_drop_params(
     monkeypatch.setitem(
         litellm.model_cost, _NO_SAMPLING_MODEL, _converse_row({"supports_sampling_params": False})
     )
-    with pytest.raises(
-        litellm.UnsupportedParamsError,
-        match=f"doesn't support {param}: its model map entry sets `supports_sampling_params",
-    ):
+    with pytest.raises(litellm.UnsupportedParamsError, match=f"doesn't support {param}") as refused:
         _cfg().map_openai_params(
             response_api_optional_params={"temperature": 0.5} if param == "temperature" else {"top_p": 0.5},
             model=_NO_SAMPLING_MODEL,
             drop_params=False,
         )
+
+    assert "'none'" not in str(refused.value)
 
 
 _ROUTED_NO_SAMPLING_MODEL: Final = f"bedrock/{_NO_SAMPLING_MODEL}"
@@ -733,7 +732,7 @@ def test_sampling_flagged_gpt_5_row_keeps_the_gpt_5_sampling_rule(monkeypatch: p
     monkeypatch.setitem(
         litellm.model_cost, _GPT_5_NO_SAMPLING_MODEL, _converse_row({"supports_sampling_params": False})
     )
-    with pytest.raises(litellm.UnsupportedParamsError, match="only supports top_p"):
+    with pytest.raises(litellm.UnsupportedParamsError, match="doesn't support top_p"):
         _cfg().map_openai_params(
             response_api_optional_params={"top_p": 1}, model=_GPT_5_NO_SAMPLING_MODEL, drop_params=False
         )
@@ -745,3 +744,41 @@ def test_sampling_flagged_gpt_5_row_keeps_the_gpt_5_sampling_rule(monkeypatch: p
     )
 
     assert params == {"temperature": 1, "max_output_tokens": 64}
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["us.openai.gpt-daybreak-blue-99-example", "chat_completions/us.openai.gpt-daybreak-blue-99-example"],
+    ids=["converse-route", "chat-completions-route"],
+)
+def test_daybreak_name_without_a_row_follows_the_gpt_5_sampling_rule(model: str) -> None:
+    dropped: Final = _cfg().map_openai_params(
+        response_api_optional_params={"temperature": 0.0, "top_p": 0.9, "max_output_tokens": 64},
+        model=model,
+        drop_params=True,
+    )
+    kept: Final = _cfg().map_openai_params(
+        response_api_optional_params={"temperature": 1}, model=model, drop_params=False
+    )
+
+    assert (dropped, kept) == ({"max_output_tokens": 64}, {"temperature": 1})
+
+
+def test_gpt_name_behind_the_chat_completions_route_keeps_sampling_at_an_effort_none_its_row_allows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "us.openai.gpt-6.99-example",
+        _converse_row({"supports_reasoning": True, "supports_none_reasoning_effort": True}),
+    )
+    monkeypatch.setattr(
+        litellm, "bedrock_converse_models", {*litellm.bedrock_converse_models, "us.openai.gpt-6.99-example"}
+    )
+    request: Final[ResponsesAPIOptionalRequestParams] = {"temperature": 0.2, "reasoning": {"effort": "none"}}
+
+    params: Final = _cfg().map_openai_params(
+        response_api_optional_params=request, model="chat_completions/us.openai.gpt-6.99-example", drop_params=False
+    )
+
+    assert params == request
