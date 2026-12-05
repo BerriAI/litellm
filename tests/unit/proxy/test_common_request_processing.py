@@ -6292,6 +6292,77 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert proxy_exc.headers["x-custom-safe"] == "1"
         assert proxy_exc.headers["x-request-id"] == "abc-123"
 
+    @pytest.mark.parametrize(
+        ("raised_as_proxy_exception", "answered_authorization"),
+        [(False, None), (True, "Bearer guardrail-secret")],
+        ids=["http-exception", "proxy-exception"],
+    )
+    async def test_drops_headers_http_cannot_carry_and_credentials_only_from_an_http_exception(
+        self, raised_as_proxy_exception: bool, answered_authorization: str | None
+    ):
+        from litellm.proxy._types import ProxyException
+
+        raised_headers: Final = {
+            "retry-after": "3",
+            "authorization": "Bearer guardrail-secret",
+            "x-busy-reason": "queue full \u2192 retry",
+            "x-split": "1\r\nSet-Cookie: session=stolen",
+        }
+        exc: Final = (
+            ProxyException(message="busy", type="rate_limit_error", param=None, code=429, headers=dict(raised_headers))
+            if raised_as_proxy_exception
+            else HTTPException(status_code=429, detail="busy", headers=dict(raised_headers))
+        )
+
+        proxy_exc: Final = await self._invoke(exc)
+
+        assert proxy_exc.code == "429"
+        assert proxy_exc.headers["retry-after"] == "3"
+        assert proxy_exc.headers.get("authorization") == answered_authorization
+        assert not {"x-busy-reason", "x-split"} & proxy_exc.headers.keys(), proxy_exc.headers
+
+    @pytest.mark.parametrize("freeze", [dict, MappingProxyType])
+    async def test_keeps_the_hook_headers_without_writing_into_the_raised_ones(
+        self, freeze: Callable[[dict[str, str]], Mapping[str, str]]
+    ) -> None:
+        raised_headers: Final = freeze({"retry-after": "3"})
+
+        proxy_exc: Final = await self._invoke(
+            HTTPException(status_code=429, detail="busy", headers=raised_headers), callback_headers={"x-pod": "pod-1"}
+        )
+
+        assert proxy_exc.headers["retry-after"] == "3"
+        assert proxy_exc.headers["x-pod"] == "pod-1"
+        assert dict(raised_headers) == {"retry-after": "3"}
+
+    async def test_keeps_credential_named_headers_the_hook_sets_and_drops_raised_ones(self) -> None:
+        raised: Final = HTTPException(
+            status_code=429, detail="busy", headers={"retry-after": "3", "x-api-key": "guardrail-secret"}
+        )
+
+        proxy_exc: Final = await self._invoke(raised, callback_headers={"authorization": "Bearer operator-set"})
+
+        assert proxy_exc.headers["authorization"] == "Bearer operator-set"
+        assert "x-api-key" not in proxy_exc.headers
+
+    def test_an_http_exceptions_relayable_headers_survive_the_conversion_under_the_callers(self) -> None:
+        from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
+
+        raised: Final = HTTPException(
+            status_code=429,
+            detail="busy",
+            headers={
+                "Retry-After": "3",
+                "Content-Length": "1",
+                "Authorization": "Bearer guardrail-secret",
+                "x-litellm-call-id": "raised",
+            },
+        )
+
+        converted: Final = proxy_exception_from_http_exception(raised, {"x-litellm-call-id": "call-1"})
+
+        assert converted.headers == {"Retry-After": "3", "x-litellm-call-id": "call-1"}
+
 
 class _FakeClock:
     """Hand-advanced stand-in for time.perf_counter, so the hook's cost is exact and no real time passes."""
@@ -15981,6 +16052,35 @@ async def test_handle_llm_api_exception_forwards_provider_headers_on_http_status
 
     assert exc_info.value.headers is not None
     assert exc_info.value.headers["llm_provider-x-amzn-requestid"] == "req-passthrough-500"
+
+
+@pytest.mark.asyncio
+async def test_a_hooks_credential_named_header_reaches_the_client_when_the_call_fails_with_an_http_status_error():
+    import httpx
+    from starlette.requests import Request
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.proxy_server import otlp_http_exception_handler
+
+    request: Final = httpx.Request("POST", "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/converse")
+    response: Final = httpx.Response(status_code=503, content=b'{"message": "busy"}', request=request)
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={"x-api-key": "set-by-a-hook"})
+
+    with pytest.raises(HTTPException) as exc_info:
+        await ProxyBaseLLMRequestProcessing(data={})._handle_llm_api_exception(
+            e=httpx.HTTPStatusError("busy", request=request, response=response),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    answered: Final = await otlp_http_exception_handler(
+        Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []}), exc_info.value
+    )
+
+    assert answered is not None
+    assert answered.status_code == 503
+    assert answered.headers["x-api-key"] == "set-by-a-hook"
 
 
 @pytest.mark.asyncio
