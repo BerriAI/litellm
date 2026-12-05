@@ -85,7 +85,7 @@ class _GenAIPart(TypedDict, total=False):
 
 
 class _GenAIFunctionResponse(TypedDict, total=False):
-    id: ReadOnly[str | None]
+    id: ReadOnly[object]
     name: ReadOnly[str]
     response: ReadOnly[object]
     parts: ReadOnly[object]
@@ -97,7 +97,7 @@ class _ContentEntry(NamedTuple):
 
 
 class _GenAIRequestFunctionCall(TypedDict, total=False):
-    id: ReadOnly[str | None]
+    id: ReadOnly[object]
     name: ReadOnly[str]
     args: ReadOnly[object]
 
@@ -359,9 +359,11 @@ def _default_tool_call_id(name: str | None) -> str:
     return f"call_{name or 'unknown'}"
 
 
+def _client_id(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 def _genai_function_call_part(call_id: str | None, name: str, args: Mapping[str, object]) -> _GenAIPart:
-    # Gemini clients echo functionCall.id back as functionResponse.id so the next turn can pair each
-    # result with its call; dropping the provider's ID here would force pairing by function name.
     function_call: Final[_GenAIFunctionCall] = (
         {"id": call_id, "name": name, "args": args} if call_id else {"name": name, "args": args}
     )
@@ -390,7 +392,7 @@ def _genai_tool_response(part: object) -> ChatCompletionToolMessage | None:
     media: Final = tuple(converted for fields in media_fields if (converted := genai_media_part(fields)) is not None)
     return ChatCompletionToolMessage(
         role="tool",
-        tool_call_id=response.get("id") or _default_tool_call_id(response.get("name")),
+        tool_call_id=_client_id(response.get("id")) or _default_tool_call_id(response.get("name")),
         content=[ChatCompletionTextObject(type="text", text=result), *media] if media else result,
     )
 
@@ -405,7 +407,7 @@ def _genai_tool_call(part: object) -> ChatCompletionAssistantToolCall | None:
     if call is None:
         return None
     return ChatCompletionAssistantToolCall(
-        id=call.get("id"),
+        id=_client_id(call.get("id")),
         type="function",
         function=ChatCompletionToolCallFunctionChunk(
             name=call.get("name", ""), arguments=json.dumps(call.get("args", {}))
@@ -414,9 +416,6 @@ def _genai_tool_call(part: object) -> ChatCompletionAssistantToolCall | None:
 
 
 def _genai_content_entries(content: object) -> Iterator[_ContentEntry]:
-    # A converted tool message can no longer tell an explicit functionResponse.id from the call_<name>
-    # fallback, so the raw part is carried alongside it. _genai_content_messages emits tool messages in
-    # part order, which makes pairing by position safe.
     fields: Final = _validated(_CONFIG_FIELDS, content)
     parts: Final = _genai_content_parts(fields.get("parts") if fields is not None else None)
     responses: Final = iter(resp for part in parts if (resp := _genai_function_response(part)) is not None)
@@ -433,9 +432,6 @@ class _PendingQueueKind(Enum):
 
 
 class _PendingToolCalls:
-    # Each call is queued under its own ID (or as ID-less) and under its function name, so a response
-    # resolves in O(1) without scanning every unanswered call. Matching through one queue leaves a stale
-    # entry in the other; _unmatched lets _pop skip those lazily instead of removing them eagerly.
     def __init__(self) -> None:
         self._unmatched: Final = set[str]()
         self._queues: Final = defaultdict[tuple[_PendingQueueKind, str], deque[str]](deque)
@@ -463,26 +459,24 @@ class _PendingToolCalls:
                 return claimed
         return None
 
-    def resolve(self, response: _GenAIFunctionResponse) -> str:
-        explicit_id: Final = response.get("id") or None
+    def match_id(self, response: _GenAIFunctionResponse) -> str | None:
+        client_id: Final = _client_id(response.get("id"))
+        if client_id is None:
+            return None
+        return self._pop(_PendingQueueKind.EXPLICIT, client_id) or self._claim(client_id)
+
+    def match_name(self, response: _GenAIFunctionResponse) -> str:
         default_id: Final = _default_tool_call_id(response.get("name"))
-        if explicit_id is not None:
-            # A client ID can coincide with a suffix generated for another call, so the client's own call wins.
-            return self._pop(_PendingQueueKind.EXPLICIT, explicit_id) or self._claim(explicit_id) or explicit_id
-        # ID-less calls go first so that calls with an ID stay available to the responses echoing it.
         return (
             self._pop(_PendingQueueKind.OMITTED, default_id)
             or self._pop(_PendingQueueKind.DEFAULT, default_id)
+            or _client_id(response.get("id"))
             or default_id
         )
 
 
 def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageValues]:
-    # Providers such as Anthropic and OpenAI reject a request whose tool call IDs repeat, but Gemini
-    # clients may omit functionCall.id / functionResponse.id or reuse the same ID in later turns.
     used_ids: Final = set[str]()
-    # used_ids only grows, so resuming each base ID's suffix counter never skips a free suffix and keeps
-    # repeated tool calls from rescanning every earlier suffix.
     suffix_counters: Final = defaultdict[str, Iterator[int]](lambda: count(2))
     pending: Final = _PendingToolCalls()
 
@@ -494,32 +488,42 @@ def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageV
 
     def register_call(call: ChatCompletionAssistantToolCall) -> ChatCompletionAssistantToolCall:
         default_id: Final = _default_tool_call_id(call["function"].get("name"))
-        explicit_id: Final = call["id"] or None
+        explicit_id: Final = _client_id(call["id"])
         call_id: Final = next_unique_id(explicit_id or default_id)
         pending.add(call_id=call_id, explicit_id=explicit_id, default_id=default_id)
         return ChatCompletionAssistantToolCall(id=call_id, type=call["type"], function=call["function"])
 
-    entries: Final = chain.from_iterable(_genai_content_entries(content) for content in contents)
-    # Consecutive model contents form one turn (e.g. streamed parallel calls recorded chunk by chunk),
-    # so unanswered calls are dropped only when a new run of assistant messages starts.
-    for role, run in groupby(entries, key=lambda entry: entry.message["role"]):
-        if role == "assistant":
-            pending.clear()
-        for message, response in run:
+    def reconcile_model_turn(turn: Iterable[_ContentEntry]) -> Iterator[AllMessageValues]:
+        pending.clear()
+        for message, _ in turn:
             if message["role"] == "assistant" and (tool_calls := message.get("tool_calls")):
                 yield ChatCompletionAssistantMessage(
                     role="assistant",
                     content=message.get("content"),
                     tool_calls=[register_call(call) for call in tool_calls],
                 )
-            elif message["role"] == "tool" and response is not None:
+            else:
+                yield message
+
+    def reconcile_reply_turn(turn: tuple[_ContentEntry, ...]) -> Iterator[AllMessageValues]:
+        id_matches: Final = tuple(
+            pending.match_id(entry.response) if entry.response is not None else None for entry in turn
+        )
+        for (message, response), id_match in zip(turn, id_matches, strict=True):
+            if message["role"] == "tool" and response is not None:
                 yield ChatCompletionToolMessage(
                     role="tool",
-                    tool_call_id=pending.resolve(response),
+                    tool_call_id=id_match or pending.match_name(response),
                     content=message["content"],
                 )
             else:
                 yield message
+
+    entries: Final = chain.from_iterable(_genai_content_entries(content) for content in contents)
+    return chain.from_iterable(
+        reconcile_model_turn(turn) if is_model else reconcile_reply_turn(tuple(turn))
+        for is_model, turn in groupby(entries, key=lambda entry: entry.message["role"] == "assistant")
+    )
 
 
 def _genai_content_messages(content: object) -> tuple[AllMessageValues, ...]:
@@ -1099,7 +1103,6 @@ class GoogleGenAIAdapter:
             if tool_call_index is None:
                 continue  # Index is essential for tracking streaming tool calls
 
-            # Providers usually send the ID only on the first delta of each tool call
             tool_call_id: str | None = getattr(tool_call, "id", None)
             # Initialize accumulator for this index if it's new
             if tool_call_index not in wrapper.accumulated_tool_calls:
