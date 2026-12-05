@@ -638,6 +638,7 @@ def image_generation(
                 client=client,
                 headers=request_headers,
                 litellm_params=litellm_params_dict,
+                image_generation_config=image_generation_config,
             )
         elif (
             custom_llm_provider == "openai"
