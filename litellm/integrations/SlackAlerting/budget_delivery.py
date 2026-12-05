@@ -21,7 +21,6 @@ RenewalOutcome: TypeAlias = Literal["renewed", "lost", "unavailable"]
 
 _MARKER: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
 _ACQUIRED: Final[TypeAdapter[Literal[0, 1]]] = TypeAdapter(Literal[0, 1])
-_DUE_DIGESTS: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
 _LEASE_SECONDS: Final = 120
 _RENEW_SECONDS: Final = 30
 _MAX_PENDING: Final = 128
@@ -38,88 +37,6 @@ _RENEW: Final = """
 if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) end
 return 0
 """
-
-
-_PUT_DIGEST: Final = """
-if redis.call('zadd', KEYS[1], 'NX', ARGV[1], ARGV[2]) == 1 then redis.call('hset', KEYS[2], ARGV[2], ARGV[3]) end
-if redis.call('ttl', KEYS[1]) < tonumber(ARGV[4]) then
-  redis.call('expire', KEYS[1], ARGV[4])
-  redis.call('expire', KEYS[2], ARGV[4])
-end
-return 1
-"""
-_DUE_DIGESTS_SCRIPT: Final = """
-local alerts = {}
-for index, receipt in ipairs(redis.call('zrangebyscore', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])) do
-  alerts[2 * index - 1] = receipt
-  alerts[2 * index] = redis.call('hget', KEYS[2], receipt) or ''
-end
-return alerts
-"""
-_DEFER_DIGEST: Final = "return redis.call('zadd', KEYS[1], 'XX', ARGV[1], ARGV[2])"
-_REMOVE_DIGEST: Final = "redis.call('hdel', KEYS[2], ARGV[1]) return redis.call('zrem', KEYS[1], ARGV[1])"
-
-
-@dataclass(frozen=True, slots=True)
-class RedisDigestQueue:
-    """One webhook's digest alerts waiting for Slack, in Redis so any worker can deliver one and a restart keeps them.
-
-    A sorted set orders receipts by when each is next due and a hash holds each alert's text. Every change
-    runs as one script, so a receipt is always in both or in neither.
-    """
-
-    redis: RedisCache
-    webhook: str
-
-    async def _run(self, script: str, *args: str | float) -> object:
-        keys: Final = tuple(f"{{budget_alert_digests:{self.webhook}}}:{part}" for part in ("due", "alerts"))
-        try:
-            with service_target(_TARGET):
-                return await self.redis.async_register_script(script)(keys=keys, args=args)
-        except Exception:  # noqa: BLE001  # a Redis outage delays the digest without logging credentials
-            verbose_proxy_logger.debug("Budget digest queue unavailable; the digest waits for the next attempt")
-            return None
-
-    async def put(self, receipt: str, due: float, alert: str, lifetime: int) -> bool:
-        queued: Final = await self._run(_PUT_DIGEST, due, receipt, alert, lifetime) is not None
-        if not queued:
-            verbose_proxy_logger.warning("Budget digest could not be queued; the next refused request queues it")
-        return queued
-
-    async def due(self, now: float) -> tuple[tuple[str, str], ...]:
-        alerts: Final = _DUE_DIGESTS.validate_python(await self._run(_DUE_DIGESTS_SCRIPT, now, _MAX_PENDING) or ())
-        return tuple(zip(alerts[::2], alerts[1::2], strict=True))
-
-    async def defer(self, receipt: str, due: float) -> None:
-        await self._run(_DEFER_DIGEST, due, receipt)
-
-    async def remove(self, receipt: str) -> None:
-        await self._run(_REMOVE_DIGEST, receipt)
-
-
-class MemoryDigestQueue:
-    """The same queue for a proxy without Redis: it serves one process and does not survive a restart."""
-
-    def __init__(self) -> None:
-        self._alerts: Final[dict[str, tuple[float, str]]] = {}  # mutable-ok: pending digests, removed when delivered
-
-    async def put(self, receipt: str, due: float, alert: str, lifetime: int) -> bool:
-        self._alerts.setdefault(receipt, (due, alert))
-        return True
-
-    async def due(self, now: float) -> tuple[tuple[str, str], ...]:
-        waiting: Final = sorted((due, receipt, alert) for receipt, (due, alert) in self._alerts.items() if due <= now)
-        return tuple((receipt, alert) for _, receipt, alert in waiting[:_MAX_PENDING])
-
-    async def defer(self, receipt: str, due: float) -> None:
-        if receipt in self._alerts:
-            self._alerts[receipt] = (due, self._alerts[receipt][1])
-
-    async def remove(self, receipt: str) -> None:
-        self._alerts.pop(receipt, None)
-
-
-DigestQueue: TypeAlias = RedisDigestQueue | MemoryDigestQueue
 
 
 class DeliveryLease(Protocol):
