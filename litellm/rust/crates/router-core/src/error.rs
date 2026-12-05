@@ -525,18 +525,22 @@ impl AttemptError {
 
     /// No retry can clear the failure: a failed agentic follow-up reruns every paid round, a
     /// request alone over every deployment's tpm limit (`RequestOverDeploymentTpmError`) stays
-    /// over it, a follow-up whose earlier turns cannot be found stays unanswerable, and a queue
-    /// rejection ends the request. Its fallbacks still run, except a queue rejection's and those
-    /// of a follow-up to a response no provider holds.
+    /// over it, a follow-up whose earlier turns cannot be found stays unanswerable, a request
+    /// invalid for every deployment stays invalid, and a queue rejection ends the request. Its
+    /// fallbacks still run, except a queue rejection's and those of a request invalid for every
+    /// deployment.
     pub fn ends_retries(&self) -> bool {
         self.agentic_followup
             || self.is_a("RequestOverDeploymentTpmError")
             || self.is_a("UnresolvablePreviousResponseError")
+            || self.invalid_for_every_deployment()
             || self.queue_rejected()
     }
 
-    pub fn is_unknown_follow_up(&self) -> bool {
-        self.is_a("UnknownPreviousResponseError")
+    /// The request itself is invalid for every deployment (a follow-up to a response no provider
+    /// holds, a bridged Responses message without a role), so another deployment cannot answer it.
+    pub fn invalid_for_every_deployment(&self) -> bool {
+        self.is_a("UnknownPreviousResponseError") || self.is_a("MissingResponsesMessageRoleError")
     }
 
     /// The dynamic queue refused the attempt: the request ends with this error and runs no fallback.
