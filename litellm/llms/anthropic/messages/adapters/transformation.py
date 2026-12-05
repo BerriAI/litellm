@@ -40,6 +40,7 @@ from litellm.llms.anthropic.messages.utils import (
     reasoning_off_level,
     thinking_off_switch,
     unset_reasoning_effort,
+    validate_anthropic_tool_choice,
 )
 from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary
 from litellm.responses.utils import auto_reasoning_summary
@@ -947,6 +948,7 @@ class LiteLLMAnthropicMessagesAdapter:
     def translate_anthropic_tool_choice_to_openai(
         self, tool_choice: AnthropicMessagesToolChoice
     ) -> ChatCompletionToolChoiceValues:
+        validate_anthropic_tool_choice(tool_choice)
         if tool_choice["type"] == "any":
             return "required"
         elif tool_choice["type"] == "auto":
@@ -1203,7 +1205,7 @@ class LiteLLMAnthropicMessagesAdapter:
         if "tool_choice" not in anthropic_message_request:
             return
         tool_choice: Final = anthropic_message_request["tool_choice"]
-        if not tool_choice:
+        if tool_choice is None:
             return
         new_kwargs["tool_choice"] = self.translate_anthropic_tool_choice_to_openai(
             tool_choice=cast(AnthropicMessagesToolChoice, tool_choice)
