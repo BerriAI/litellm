@@ -1,3 +1,4 @@
+import base64
 import json
 import threading
 from collections.abc import Generator, Mapping
@@ -13,6 +14,7 @@ import litellm
 from litellm.llms.custom_httpx.upstream_proxy import (
     UPSTREAM_PROXY_REGISTRY,
     NamedUpstreamProxy,
+    UpstreamProxyRegistry,
     current_upstream_proxy,
     upstream_proxy_scope,
 )
@@ -193,7 +195,9 @@ async def test_a_proxy_referenced_by_name_is_used_with_its_credentials() -> None
 
         await _acomplete("http://upstream.invalid", upstream_proxy="jp")
 
-    assert [request["proxy_authorization"] for request in proxy_hits.requests] == ["Basic dTpwQHNz"]
+    assert [request["proxy_authorization"] for request in proxy_hits.requests] == [
+        "Basic " + base64.b64encode(b"u:p@ss").decode()
+    ]
 
 
 @pytest.mark.asyncio
@@ -218,6 +222,26 @@ def test_environment_reference_routes_through_the_proxy_url_in_that_variable(mon
     monkeypatch.setenv("TOKYO_EGRESS", "http://jp.invalid:3128")
     with upstream_proxy_scope("os.environ/TOKYO_EGRESS", lambda: True):
         assert current_upstream_proxy() == "http://jp.invalid:3128"
+
+
+def test_environment_reference_may_carry_the_proxy_login_that_a_saved_url_may_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proxy_url: Final = "http://" + ":".join(("u", "pw")) + "@jp.invalid:3128"
+    monkeypatch.setenv("TOKYO_EGRESS", proxy_url)
+    with upstream_proxy_scope("os.environ/TOKYO_EGRESS", lambda: True):
+        assert current_upstream_proxy() == proxy_url
+
+
+def test_registry_keeps_the_newer_proxies_when_an_older_snapshot_arrives_late() -> None:
+    registry: Final = UpstreamProxyRegistry()
+    saved: Final = NamedUpstreamProxy(name="jp", protocol="http", host="new.invalid", port=3128)
+    superseded: Final = NamedUpstreamProxy(name="jp", protocol="http", host="old.invalid", port=3128)
+
+    registry.replace((saved,), revision=2)
+    registry.replace((superseded,), revision=1)
+
+    assert registry.get("jp") is saved
 
 
 def test_environment_reference_to_an_unset_variable_fails_the_call(monkeypatch: pytest.MonkeyPatch) -> None:

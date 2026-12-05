@@ -47,8 +47,14 @@ class NamedUpstreamProxy:
 class UpstreamProxyRegistry:
     def __init__(self) -> None:
         self._by_name: Mapping[str, NamedUpstreamProxy] = MappingProxyType({})
+        self._revision: int = 0
 
-    def replace(self, proxies: Iterable[NamedUpstreamProxy]) -> None:
+    def replace(self, proxies: Iterable[NamedUpstreamProxy], revision: int | None = None) -> None:
+        """Drops a snapshot older than the one already held, so a reload that read the stored row before a
+        save on this pod cannot put the superseded proxies back."""
+        if revision is not None and revision < self._revision:
+            return
+        self._revision = revision or 0
         self._by_name = MappingProxyType({proxy.name: proxy for proxy in proxies})
 
     def get(self, name: str) -> NamedUpstreamProxy | None:
@@ -61,7 +67,7 @@ class UpstreamProxyRegistry:
 UPSTREAM_PROXY_REGISTRY: Final = UpstreamProxyRegistry()
 
 
-def parse_upstream_proxy_url(value: str) -> str:
+def _parse_proxy_url(value: str) -> httpx.URL:
     try:
         url: Final = httpx.URL(value.strip())
     except httpx.InvalidURL as e:
@@ -70,6 +76,11 @@ def parse_upstream_proxy_url(value: str) -> str:
         raise ValueError(
             f"{UPSTREAM_PROXY_PARAM} must be an http:// or https:// proxy URL with a host, got scheme {url.scheme!r}"
         )
+    return url
+
+
+def parse_upstream_proxy_url(value: str) -> str:
+    url: Final = _parse_proxy_url(value)
     if url.userinfo:
         raise ValueError(
             f"{UPSTREAM_PROXY_PARAM} cannot carry proxy credentials in the URL, because a model echoes the value back "
@@ -114,7 +125,7 @@ def _proxy_url_from_environment(reference: str) -> str:
     value: Final = os.environ.get(variable)
     if not value:
         raise ValueError(f"{UPSTREAM_PROXY_PARAM}={reference!r} reads an environment variable that is not set")
-    return parse_upstream_proxy_url(value)
+    return str(_parse_proxy_url(value))
 
 
 def resolve_upstream_proxy(configured: str, registry: UpstreamProxyRegistry) -> str:

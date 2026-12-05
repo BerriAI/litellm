@@ -106,7 +106,7 @@ async def save_upstream_proxies(
         raise HTTPException(
             status_code=409, detail="Upstream proxies changed while you were editing. Reload and retry."
         )
-    registry.replace(_named(proxy) for proxy in updated.proxies)
+    registry.replace((_named(proxy) for proxy in updated.proxies), revision=updated.revision)
     return updated
 
 
@@ -118,4 +118,4 @@ async def sync_upstream_proxy_registry(
     except HTTPException:
         verbose_proxy_logger.exception("Skipping upstream proxy sync: the stored row does not validate")
         return
-    registry.replace(_named(proxy) for proxy in stored.proxies)
+    registry.replace((_named(proxy) for proxy in stored.proxies), revision=stored.revision)
