@@ -5404,6 +5404,29 @@ def test_a_plain_virtual_key_can_call_provider_prefixed_batch_and_file_routes(me
     )
 
 
+@pytest.mark.parametrize(
+    ("method", "route"), (*_PROVIDER_PREFIXED_BATCH_AND_FILE_CALLS, ("POST", "/openai/v1/batches"))
+)
+def test_admin_only_routes_cover_the_same_batch_and_file_call_under_a_provider_prefix(
+    method: str, route: str
+) -> None:
+    unprefixed_route: Final = "/" + route.removeprefix("/").partition("/")[2]
+
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"admin_only_routes": [unprefixed_route]}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        pytest.raises(HTTPException) as denied,
+    ):
+        _is_api_route_allowed(
+            route=route,
+            request=Request({"type": "http", "method": method, "query_string": b""}),
+            request_data={},
+            valid_token=UserAPIKeyAuth(token="plain-key"),
+        )
+
+    assert denied.value.status_code == 403
+
+
 @pytest.mark.parametrize("allowed_route", ["openai_routes", "llm_api_routes", "llm_api_routes_without_mcp"])
 @pytest.mark.parametrize(("method", "route"), _PROVIDER_PREFIXED_BATCH_AND_FILE_CALLS)
 def test_a_route_group_key_can_call_provider_prefixed_batch_and_file_routes(

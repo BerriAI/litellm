@@ -382,6 +382,7 @@ class RouteChecks:
         # Check user has defined custom admin routes
         RouteChecks.custom_admin_only_route_check(
             route=route,
+            method=RouteChecks.get_request_method(request=request),
         )
 
         if RouteChecks.is_auth_enforced_pass_through_route(
@@ -480,7 +481,7 @@ class RouteChecks:
             RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
 
     @staticmethod
-    def custom_admin_only_route_check(route: str):
+    def custom_admin_only_route_check(route: str, method: str | None = None):
         from litellm.proxy.proxy_server import general_settings, premium_user
 
         if "admin_only_routes" in general_settings:
@@ -490,7 +491,13 @@ class RouteChecks:
                     CommonProxyErrors.not_premium_user.value,
                 )
                 return
-            if route in general_settings["admin_only_routes"]:
+            if any(
+                route_as_listed in general_settings["admin_only_routes"]
+                for route_as_listed in (
+                    route,
+                    RouteChecks._route_without_known_provider_prefix(route=route, method=method),
+                )
+            ):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail=f"user not allowed to access this route. Route={route} is an admin only route",
