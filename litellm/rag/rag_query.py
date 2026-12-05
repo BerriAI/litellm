@@ -1,7 +1,12 @@
 from collections.abc import Awaitable, Mapping, Sequence
 from typing import Final, Literal, Protocol, TypeVar
 
-from typing_extensions import NotRequired, ReadOnly, TypedDict
+from typing_extensions import (
+    NotRequired,
+    ReadOnly,
+    TypedDict,
+    TypeIs,  # noqa: TID251  # the guard narrows a request field to object values, isinstance cannot
+)
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionUserMessage
@@ -65,6 +70,10 @@ def _sized_items(items: Sequence[_ItemT] | None) -> Sequence[_ItemT]:
     return items
 
 
+def _is_str_keyed(value: object) -> TypeIs[Mapping[str, object]]:  # guard-ok: the rerank field of a JSON body
+    return isinstance(value, Mapping)
+
+
 class RAGQuery:
     CONTENT_PREFIX_STRING = "Context:\n\n"
 
@@ -91,6 +100,13 @@ class RAGQuery:
                     return item["text"]
 
         return None
+
+    @staticmethod
+    def rerank_model(rerank: object) -> str | None:
+        if not _is_str_keyed(rerank) or not rerank.get("enabled"):
+            return None
+        model: Final = rerank.get("model")
+        return model if isinstance(model, str) else None
 
     @staticmethod
     def build_context_message(

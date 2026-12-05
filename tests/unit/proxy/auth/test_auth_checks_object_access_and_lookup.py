@@ -8500,9 +8500,12 @@ async def test_common_checks_personal_user_budget_blocks_in_gather():
     assert "User=u1" in str(over.value)
 
 
-async def _common_checks_for_over_budget_personal_key(*, model: str) -> bool:
+async def _common_checks_for_over_budget_personal_key(
+    *, model: str, route: str = "/chat/completions", extra_body: Mapping[str, object] | None = None
+) -> bool:
     from litellm import Router
-    from litellm.proxy.auth.auth_checks import common_checks, is_model_cost_zero
+    from litellm.proxy.auth.auth_checks import common_checks, request_skips_budget_checks
+    from litellm.proxy.auth.auth_utils import get_model_from_request
 
     llm_router: Final = Router(
         model_list=[
@@ -8526,23 +8529,29 @@ async def _common_checks_for_over_budget_personal_key(*, model: str) -> bool:
     proxy_logging_obj: Final = MagicMock()
     proxy_logging_obj.budget_alerts = AsyncMock()
 
+    request_body: Final = {"model": model, "messages": [{"role": "user", "content": "hi"}], **(extra_body or {})}
     with (
         patch("litellm.proxy.proxy_server.prisma_client", None),
         patch("litellm.proxy.proxy_server.get_current_spend", _spend_by_counter),
     ):
         result: Final = await common_checks(
-            request_body={"model": model, "messages": [{"role": "user", "content": "hi"}]},
+            request_body=request_body,
             team_object=None,
             user_object=user,
             end_user_object=None,
             global_proxy_spend=None,
             general_settings={},
-            route="/chat/completions",
+            route=route,
             llm_router=llm_router,
             proxy_logging_obj=proxy_logging_obj,
             valid_token=token,
             request=MagicMock(spec=Request),
-            skip_budget_checks=is_model_cost_zero(model=model, llm_router=llm_router),
+            skip_budget_checks=request_skips_budget_checks(
+                route=route,
+                model=get_model_from_request(request_body, route),
+                llm_router=llm_router,
+                request_body=request_body,
+            ),
         )
         await asyncio.sleep(0)
     return result
@@ -8557,6 +8566,31 @@ async def test_common_checks_over_budget_user_can_still_call_zero_cost_model():
     with pytest.raises(litellm.BudgetExceededError) as over:
         await _common_checks_for_over_budget_personal_key(model="paid-model")
     assert "ExceededBudget: User=u1" in str(over.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model, rerank, billed",
+    (
+        ("free-model", {"enabled": True, "model": "paid-model"}, False),
+        ("free-model", {"enabled": False, "model": "paid-model"}, False),
+        ("free-model", None, False),
+        ("paid-model", {"enabled": True, "model": "free-model"}, True),
+    ),
+    ids=("free_chat_model_with_rerank", "free_chat_model_rerank_off", "free_chat_model_no_rerank", "paid_chat_model"),
+)
+async def test_rag_query_budget_checks_follow_the_top_level_model_only(
+    model: str, rerank: Mapping[str, object] | None, billed: bool
+) -> None:
+    extra_body: Final = {"retrieval_config": {"vector_store_id": "store-a"}, "rerank": rerank}
+
+    if not billed:
+        assert await _common_checks_for_over_budget_personal_key(
+            model=model, route="/v1/rag/query", extra_body=extra_body
+        )
+        return
+    with pytest.raises(litellm.BudgetExceededError):
+        await _common_checks_for_over_budget_personal_key(model=model, route="/v1/rag/query", extra_body=extra_body)
 
 
 async def _run_internal_user_budget_alert(

@@ -9,6 +9,7 @@ Provides:
 import base64
 import json
 import re
+import typing
 from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol
@@ -30,7 +31,8 @@ from litellm.integrations.vector_store_integrations.vector_store_pre_call_hook i
 from litellm.litellm_core_utils.core_helpers import require_attributes, require_get
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.proxy._types import *
-from litellm.proxy.auth.auth_utils import get_request_route, is_request_body_safe
+from litellm.proxy.auth.auth_checks import exact_model_names, model_name_only_token
+from litellm.proxy.auth.auth_utils import get_request_route, is_request_body_safe, rag_query_rerank_model
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
@@ -45,6 +47,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     read_request_body,
     safe_get_request_headers,
 )
+from litellm.proxy.litellm_pre_call_utils import check_customer_request_model_access, customer_request_auth
 from litellm.proxy.openai_files_endpoints.common_utils import (
     EXPLICIT_CREDENTIAL_KEYS,
     ManagedProviderFileRegistrar,
@@ -1041,23 +1044,40 @@ async def rag_ingest(
         )
 
 
+def _check_customer_model_scopes(
+    request_data: Mapping[str, object], model: object, rerank_model: str | None, llm_router: "Router | None"
+) -> None:
+    customer_auth: Final = customer_request_auth(request_data)
+    try:
+        check_customer_request_model_access({"model": model}, customer_auth, llm_router)
+        if rerank_model is not None and customer_auth is not None:
+            with exact_model_names():
+                check_customer_request_model_access(
+                    {"model": rerank_model}, model_name_only_token(customer_auth), llm_router
+                )
+    except ProxyException as denied:
+        raise HTTPException(status_code=int(denied.code or 403), detail={"error": denied.message}) from denied
+
+
 @router.post(
     "/v1/rag/query",
     dependencies=[Depends(user_api_key_auth)],
     response_class=ORJSONResponse,
+    response_model=None,
     tags=["rag"],
 )
 @router.post(
     "/rag/query",
     dependencies=[Depends(user_api_key_auth)],
     response_class=ORJSONResponse,
+    response_model=None,
     tags=["rag"],
 )
 async def rag_query(
     request: Request,
     fastapi_response: Response,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
+) -> ModelResponse | StreamingResponse:
     """
     RAG Query endpoint - search vector store, optionally rerank, and generate LLM response.
 
@@ -1202,6 +1222,14 @@ async def rag_query(
             version=version,
             proxy_config=proxy_config,
         )
+        if litellm.rag_query_check_rerank_model:
+            body: Final = typing.cast("Mapping[str, object]", data)  # noqa: TID251  # cast-ok: the parsed JSON body
+            _check_customer_model_scopes(
+                request_data,
+                body.get("model"),
+                rag_query_rerank_model(body, get_request_route(request=request)),
+                llm_router,
+            )
         team_credentials: Final = _with_request_credentials(
             _team_provider_credentials(
                 await _team_provider_deployment(effective_vector_store_config, llm_router, user_api_key_dict)
