@@ -14,6 +14,7 @@ import pytest
 import litellm
 from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, GoogleGenAIStreamWrapper
 from litellm.google_genai.main import agenerate_content
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.llms.vertex_ai.gemini.transformation import gemini_convert_messages_with_history
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import (
@@ -2260,6 +2261,42 @@ def test_native_client_ids_over_64_chars_are_shortened_upstream_and_still_pair()
     assert [(call_city_by_id[call_id], content) for call_id, content in tool_results] == [
         ("Rome", '{"city": "Rome"}'),
         ("Paris", '{"city": "Paris"}'),
+    ]
+
+
+def test_thought_signed_client_ids_keep_their_signature_when_shortened_or_numbered() -> None:
+    signature: Final = "CiQBjz1rX" + "s" * 300
+    paris_id: Final = f"call_{'p' * 70}{THOUGHT_SIGNATURE_SEPARATOR}{signature}"
+    rome_id: Final = f"call_rome{THOUGHT_SIGNATURE_SEPARATOR}{signature}"
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": paris_id, "name": "lookup", "args": {"city": "Paris"}}},
+                {"functionCall": {"id": rome_id, "name": "lookup", "args": {"city": "Rome"}}},
+                {"functionCall": {"id": rome_id, "name": "lookup", "args": {"city": "Rome again"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": rome_id, "name": "lookup", "response": {"city": "Rome"}}},
+                {"functionResponse": {"id": paris_id, "name": "lookup", "response": {"city": "Paris"}}},
+                {"functionResponse": {"id": rome_id, "name": "lookup", "response": {"city": "Rome again"}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    calls: Final = [call for msg in messages if msg["role"] == "assistant" for call in msg["tool_calls"]]
+    call_city_by_id: Final = {call["id"]: json.loads(call["function"]["arguments"])["city"] for call in calls}
+    upstream_parts: Final = [call_id.partition(THOUGHT_SIGNATURE_SEPARATOR) for call_id in call_city_by_id]
+    tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert len(call_city_by_id) == 3
+    assert all(len(call_id) <= 64 and kept == signature for call_id, _, kept in upstream_parts)
+    assert [(call_city_by_id[call_id], content) for call_id, content in tool_results] == [
+        ("Rome", '{"city": "Rome"}'),
+        ("Paris", '{"city": "Paris"}'),
+        ("Rome again", '{"city": "Rome again"}'),
     ]
 
 

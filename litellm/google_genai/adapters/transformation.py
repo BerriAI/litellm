@@ -28,7 +28,10 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types, normalize_tool_schema
 from litellm.litellm_core_utils.prompt_templates.common_utils import filter_value_from_dict
-from litellm.litellm_core_utils.prompt_templates.factory import cap_tool_call_id_length
+from litellm.litellm_core_utils.prompt_templates.factory import (
+    THOUGHT_SIGNATURE_SEPARATOR,
+    cap_tool_call_id_length,
+)
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
@@ -364,6 +367,11 @@ def _client_id(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _numbered_tool_call_id(tool_call_id: str, number: int) -> str:
+    call_id, separator, thought_signature = tool_call_id.partition(THOUGHT_SIGNATURE_SEPARATOR)
+    return f"{call_id}_{number}{separator}{thought_signature}"
+
+
 def _genai_function_call_part(call_id: str | None, name: str, args: Mapping[str, object]) -> _GenAIPart:
     function_call: Final[_GenAIFunctionCall] = (
         {"id": call_id, "name": name, "args": args} if call_id else {"name": name, "args": args}
@@ -478,7 +486,7 @@ def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageV
     pending: Final = _PendingToolCalls()
 
     def next_unique_id(base_id: str) -> str:
-        candidates: Final = chain((base_id,), (f"{base_id}_{n}" for n in suffix_counters[base_id]))
+        candidates: Final = chain((base_id,), (_numbered_tool_call_id(base_id, n) for n in suffix_counters[base_id]))
         unique_id: Final = next(
             capped for candidate in candidates if (capped := cap_tool_call_id_length(candidate)) not in used_ids
         )
