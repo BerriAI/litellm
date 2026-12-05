@@ -1,3 +1,4 @@
+import fcntl
 import os
 import shutil
 import signal
@@ -6,6 +7,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
+from typing import IO
 
 import pytest
 
@@ -728,3 +730,56 @@ def test_symlinked_hook_can_resolve_default_branch(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "no branch changes vs origin/main" in proc.stdout
+
+
+def _hold_the_only_gate_slot(slot_dir: Path) -> IO[bytes]:
+    slot_dir.mkdir(exist_ok=True)
+    handle = (slot_dir / "slot-0.lock").open("wb")
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return handle
+
+
+def _one_slot_env(slot_dir: Path) -> dict[str, str]:
+    return {"LITELLM_GATE_SLOTS": "1", "LITELLM_GATE_SLOT_DIR": str(slot_dir)}
+
+
+def test_scope_with_nothing_to_gate_passes_while_every_gate_slot_is_busy(tmp_path: Path) -> None:
+    repo, bin_dir = _sandbox(tmp_path)
+    _commit_all(repo, "base")
+    _stage_file(repo, ".github/workflows/release.yml", "on: push\n")
+    slot_dir = tmp_path / "slots"
+    with _hold_the_only_gate_slot(slot_dir):
+        proc = _run(repo, bin_dir, _one_slot_env(slot_dir))
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 0, output
+    assert "check: PASS" in output
+    assert "no gating lint check matches the files in scope" in output
+    assert "slots are busy" not in output
+
+
+def test_scope_with_gated_files_waits_for_a_free_gate_slot(tmp_path: Path) -> None:
+    repo, bin_dir = _sandbox(tmp_path)
+    _commit_all(repo, "base")
+    _stage_file(repo, "litellm/foo.py", "x = 2\n")
+    slot_dir = tmp_path / "slots"
+    log = tmp_path / "output.log"
+    slot = _hold_the_only_gate_slot(slot_dir)
+    with log.open("w") as sink:
+        proc = subprocess.Popen(
+            [str(SCRIPT)],
+            cwd=repo,
+            env=_env(repo, bin_dir, _one_slot_env(slot_dir)),
+            stdout=sink,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    try:
+        assert _wait_until(lambda: "slots are busy; queueing" in log.read_text(), 30), log.read_text()
+        assert "linting Python" not in log.read_text()
+        slot.close()
+        assert proc.wait(timeout=60) == 0, log.read_text()
+        assert "linting Python" in log.read_text()
+    finally:
+        slot.close()
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGTERM)
