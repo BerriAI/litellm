@@ -40,6 +40,8 @@ from litellm.types.utils import (
 )
 
 if TYPE_CHECKING:
+    from litellm.cost.routes import CostRequest
+    from litellm.cost.shared.candidates import Candidate
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
 
 
@@ -827,4 +829,69 @@ def _get_transcription_model_name_from_results(
     return next(
         (model for result in results if (model := _str_field(_session_of(result), "model"))),
         None,
+    )
+
+
+def realtime_cost(request: CostRequest, response: LiteLLMRealtimeStreamLoggingObject) -> float:
+    from litellm.cost.chat.providers.anthropic_refusal import is_unbilled_anthropic_refusal
+    from litellm.cost.shared.candidates import model_name_candidates, price_first_candidate
+    from litellm.cost.shared.model_resolution import foreign_deployment_model_info, serving_provider
+    from litellm.cost.shared.response_costs import without_provider_stated_cost
+    from litellm.cost.shared.response_usage import with_known_usage_object
+
+    custom_llm_provider: Final = (
+        request.pricing_provider if request.pricing_provider is not None else request.custom_llm_provider
+    )
+    provider_usage: Final = get_usage_object(completion_response=response)
+    usage: Final = without_provider_stated_cost(provider_usage) if request.custom_pricing else provider_usage
+    if is_unbilled_anthropic_refusal(response, request.model, request.custom_llm_provider, provider_usage):
+        return 0.0
+    candidates: Final = model_name_candidates(
+        model=request.model,
+        completion_response=response,
+        custom_llm_provider=custom_llm_provider,
+        custom_pricing=request.custom_pricing,
+        base_model=request.base_model,
+        router_model_id=request.router_model_id,
+        region_name=request.region_name,
+        optional_params=request.optional_params,
+        litellm_logging_obj=request.litellm_logging_obj,
+    )
+    token_model_info: Final = request.requested_model_info_override or foreign_deployment_model_info(
+        request.router_model_id,
+        request.custom_pricing,
+        candidates.request_pricing_provider or serving_provider(response, request.model),
+    )
+
+    def price(candidate: Candidate) -> float:
+        if usage is None or candidate.custom_llm_provider is None:
+            raise ValueError(
+                f"usage object and custom_llm_provider must be provided for realtime stream cost calculation. Got cost_per_token_usage_object={usage}, custom_llm_provider={candidate.custom_llm_provider}"
+            )
+        return handle_realtime_stream_cost_calculation(
+            results=response.results,
+            combined_usage_object=usage,
+            custom_llm_provider=candidate.custom_llm_provider,
+            litellm_model_name=candidate.model,
+            data_residency=request.data_residency,
+            litellm_logging_obj=request.litellm_logging_obj,
+            custom_pricing_model=candidates.selected_model if request.custom_pricing else None,
+            base_pricing_model=(
+                candidates.selected_model
+                if candidates.priced_base_model is not None and not request.custom_pricing
+                else None
+            ),
+            deployment_models=(candidates.priced_base_model, request.model),
+            token_model_info=token_model_info,
+        )
+
+    with_known_usage_object(response, response.usage)
+    return price_first_candidate(
+        candidates,
+        completion_response=response,
+        custom_llm_provider=custom_llm_provider,
+        pricing_provider=request.pricing_provider,
+        region_name=request.region_name,
+        litellm_logging_obj=request.litellm_logging_obj,
+        price=price,
     )

@@ -18,15 +18,13 @@ from litellm.cost.chat.providers.replicate import get_replicate_completion_prici
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.image.response import image_cost
 from litellm.cost.ocr.calculator import ocr_model_info
-from litellm.cost.realtime.calculator import (
-    handle_realtime_stream_cost_calculation,
-    split_responses_ws_logging_object_by_service_tier,
-)
+from litellm.cost.realtime.calculator import realtime_cost, split_responses_ws_logging_object_by_service_tier
 from litellm.cost.routes import (
     A2ARoute,
     CostRequest,
     ImageRoute,
     McpRoute,
+    RealtimeRoute,
     SearchRoute,
     UnroutedCall,
     VideoRoute,
@@ -35,7 +33,6 @@ from litellm.cost.routes import (
 from litellm.cost.search.calculator import search_cost
 from litellm.cost.shared.candidates import model_name_candidates, resolved_candidate
 from litellm.cost.shared.constants import (
-    AREALTIME_CALL_TYPE,
     ATTRIBUTE_VALUE,
     CALL_TYPES_WITH_DEDICATED_PRICING,
     NO_HIDDEN_VALUE,
@@ -352,6 +349,7 @@ def completion_cost(
             size=size,
             quality=quality,
             n=n,
+            requested_model_info_override=requested_model_info_override,
         )
         match cost_route(request):
             case A2ARoute():
@@ -368,6 +366,8 @@ def completion_cost(
                 return image_cost(request, image_response)
             case VideoRoute():
                 return video_cost(request)
+            case RealtimeRoute(response=realtime_response):
+                return realtime_cost(request, realtime_response)
             case UnroutedCall():
                 pass
             case _ as unreachable:
@@ -454,7 +454,6 @@ def completion_cost(
         custom_priced_request_model: Final = model if custom_pricing is True else None
         pricing_provider_override: Final = candidates.pricing_provider_override
         invoked_model_id: Final = candidates.invoked_model_id
-        selected_model: Final = candidates.selected_model
 
         bedrock_model_info: Final = bedrock_pricing_info(
             model or get_response_model(completion_response),
@@ -462,7 +461,6 @@ def completion_cost(
             get_provider_for_cost_calc(model, custom_llm_provider),
             explicit_pricing,
         )
-        requested_model: Final = model
         request_pricing_provider: Final = candidates.request_pricing_provider
         deployment_model_info: Final = (
             foreign_deployment_model_info(
@@ -622,27 +620,6 @@ def completion_cost(
 
                         search_units = billed_units.get("search_units") or 1  # cohere charges per request by default.
                         completion_tokens = search_units
-                elif call_type == AREALTIME_CALL_TYPE and isinstance(
-                    completion_response, LiteLLMRealtimeStreamLoggingObject
-                ):
-                    if cost_per_token_usage_object is None or custom_llm_provider is None:
-                        raise ValueError(
-                            f"usage object and custom_llm_provider must be provided for realtime stream cost calculation. Got cost_per_token_usage_object={cost_per_token_usage_object}, custom_llm_provider={custom_llm_provider}"
-                        )
-                    return handle_realtime_stream_cost_calculation(
-                        results=completion_response.results,
-                        combined_usage_object=cost_per_token_usage_object,
-                        custom_llm_provider=custom_llm_provider,
-                        litellm_model_name=model,
-                        data_residency=data_residency,
-                        litellm_logging_obj=litellm_logging_obj,
-                        custom_pricing_model=selected_model if custom_pricing else None,
-                        base_pricing_model=(
-                            selected_model if priced_base_model is not None and not custom_pricing else None
-                        ),
-                        deployment_models=(priced_base_model, requested_model),
-                        token_model_info=model_info_override,
-                    )
                 response_time_ms = response_time_ms_for_cost(
                     completion_response=completion_response,
                     litellm_logging_obj=litellm_logging_obj,
