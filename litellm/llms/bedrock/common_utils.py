@@ -81,6 +81,7 @@ BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDIT_BETAS: Final[Mapping[str, str]] = Mapping
 _ERROR_REQUEST_URL: Final = "https://docs.litellm.ai/docs"
 _OPENAI_FAMILY_MODEL_RE: Final = re.compile(r"(^|[./])openai\.")
 _OPENAI_GPT_VERSION_RE: Final = re.compile(r"(^|[./])openai\.gpt-(\d{1,3})(?!\d)(?:\.(\d{1,3})(?!\d))?")
+_OPENAI_GPT_FAMILY_RE: Final = re.compile(r"(^|[./])openai\.gpt-")
 _BEDROCK_RUNTIME_CHAT_COMPLETIONS_DEFAULT_SINCE: Final = (5, 6)
 _XAI_GROK_MODEL_RE: Final = re.compile(r"(^|[./])xai\.grok-")
 _BEDROCK_RUNTIME_CHAT_COMPLETIONS_ENDPOINT: Final = "/v1/chat/completions"
@@ -1375,10 +1376,10 @@ def bedrock_row_rejects_sampling_params(model: str) -> bool:
     """Whether the price-map row sets ``supports_sampling_params: false`` for a model AWS refuses them on outright.
 
     Amazon Ergo answers ``temperature`` and ``top_p`` with a 400 unless they hold its fixed values. Claude rows set the
-    flag for Anthropic's own rule, which lets ``temperature: 1`` through, and GPT rows for AWS refusing them only while
-    the model reasons, so neither counts here.
+    flag for Anthropic's own rule, which lets ``temperature: 1`` through, and GPT rows, Daybreak Blue included, for AWS
+    refusing them only while the model reasons, so neither counts here.
     """
-    if _is_claude_behind_any_region_prefix(model) or bedrock_model_is_openai_gpt(model):
+    if _is_claude_behind_any_region_prefix(model) or _OPENAI_GPT_FAMILY_RE.search(model) is not None:
         return False
     return any(
         entry is not None and entry.get("supports_sampling_params") is False

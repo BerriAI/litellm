@@ -41,6 +41,7 @@ from litellm.llms.bedrock.common_utils import (
     BEDROCK_RUNTIME_OPENAI_RESPONSES_ROUTE_SUFFIXES,
     BedrockError,
     bedrock_model_is_openai_gpt,
+    bedrock_reasoning_effort_disabled,
     bedrock_rejects_stop_sequences,
     bedrock_row_rejects_sampling_params,
     bedrock_row_rejects_stop_sequences,
@@ -72,7 +73,7 @@ CHAT_COMPLETIONS_REFUSED_PARAMS_BY_FAMILY: Final = MappingProxyType(
         "xai.": frozenset(("frequency_penalty", "presence_penalty")),
     }
 )
-FIXED_SAMPLING_TEMPERATURE: Final = 1
+FIXED_SAMPLING_VALUES: Final = MappingProxyType({"temperature": 1, "top_p": 0.99})
 GPT_CHAT_COMPLETIONS_PARAMS_REFUSED_WHILE_REASONING: Final = frozenset(
     ("temperature", "top_p", "frequency_penalty", "presence_penalty", "logprobs", "top_logprobs")
 )
@@ -81,27 +82,39 @@ GPT_CHAT_COMPLETIONS_PARAMS_REFUSED_WHILE_REASONING: Final = frozenset(
 def chat_completions_params_refused_for(model: str) -> frozenset[str]:
     """The OpenAI params AWS's Chat Completions endpoint rejects for this model whatever else the request says.
 
-    GPT-OSS answers ``logit_bias`` with a 400, Grok answers the penalties with a 503, and a model whose price-map row
-    refuses sampling params (``bedrock_row_rejects_sampling_params``) answers ``top_p`` with a 400 unless it holds the
-    model's fixed value, so the native config leaves them out of its supported params and litellm refuses them, or
-    drops them under ``drop_params``, before sending.
+    GPT-OSS answers ``logit_bias`` with a 400 and Grok answers the penalties with a 503, so the native config leaves
+    them out of its supported params and litellm refuses them, or drops them under ``drop_params``, before sending.
     """
     model_id: Final = split_bedrock_region_path(model)[1]
     return frozenset[str]().union(
-        *(refused for family, refused in CHAT_COMPLETIONS_REFUSED_PARAMS_BY_FAMILY.items() if family in model_id),
-        frozenset(("top_p",)) if bedrock_row_rejects_sampling_params(model) else frozenset(),
+        *(refused for family, refused in CHAT_COMPLETIONS_REFUSED_PARAMS_BY_FAMILY.items() if family in model_id)
     )
 
 
-def chat_completions_temperature_refused(model: str, params: Mapping[str, object]) -> frozenset[str]:
-    """``temperature`` when the model's price-map row refuses sampling params and the request sends anything but 1.
+def chat_completions_fixed_sampling_refused(model: str, params: Mapping[str, object]) -> frozenset[str]:
+    """The sampling params of this request that leave the fixed values, when the price-map row refuses sampling params.
 
-    AWS's native endpoint takes Amazon Ergo's ``temperature`` only at 1 and its ``top_p`` only at 0.99 (checked live
-    on 2026-12-04), so ``temperature: 1`` goes through as it does for Claude and every other value is refused.
+    AWS's native endpoint takes Amazon Ergo's ``temperature`` only at 1 and its ``top_p`` only at 0.99, the value its
+    model card recommends (checked live on 2026-12-04), so those values go through and every other is refused.
     """
-    if "temperature" not in params or params["temperature"] == FIXED_SAMPLING_TEMPERATURE:
+    moved: Final = frozenset(
+        param for param, fixed in FIXED_SAMPLING_VALUES.items() if param in params and params[param] != fixed
+    )
+    return moved if moved and bedrock_row_rejects_sampling_params(model) else frozenset()
+
+
+def chat_completions_disabled_reasoning_effort(model: str, params: Mapping[str, object]) -> frozenset[str]:
+    """``reasoning_effort`` when the price-map row sets that level's ``supports_<level>_reasoning_effort`` to false.
+
+    AWS's native endpoint answers those levels with a 400 (Amazon Ergo and GPT 6.1 Sol on none and minimal, GPT 6 Sol
+    on minimal, checked live on 2026-12-04), so the native config refuses them, or drops them under ``drop_params``
+    so AWS applies its default effort.
+    """
+    effort: Final = params.get("reasoning_effort")
+    if not isinstance(effort, str) or effort in chat_completions_reasoning_efforts_refused_for(model):
         return frozenset()
-    return frozenset(("temperature",)) if bedrock_row_rejects_sampling_params(model) else frozenset()
+    model_id: Final = split_bedrock_region_path(model)[1]
+    return frozenset(("reasoning_effort",)) if bedrock_reasoning_effort_disabled(model_id, effort) else frozenset()
 
 
 def chat_completions_params_refused_while_reasoning(model: str, params: Mapping[str, object]) -> frozenset[str]:
@@ -469,14 +482,26 @@ class AmazonBedrockRuntimeChatCompletionsConfig(OpenAILikeChatConfig):
         )
         raw_params: Final = _PARAMS_DICT_ADAPTER.validate_python(non_default_params)
         malformed_effort: Final = non_string_reasoning_effort(raw_params)
-        refused_while_reasoning: Final = chat_completions_params_refused_while_reasoning(model, raw_params)
-        refused_temperature: Final = chat_completions_temperature_refused(model, raw_params)
+        disabled_effort: Final = chat_completions_disabled_reasoning_effort(model, raw_params)
+        refused_while_reasoning: Final = chat_completions_params_refused_while_reasoning(
+            model, _without_params(raw_params, disabled_effort)
+        )
+        refused_sampling: Final = chat_completions_fixed_sampling_refused(model, raw_params)
         if malformed_effort and not (litellm.drop_params or drop_params):
             raise litellm.utils.UnsupportedParamsError(
                 message=(
                     f"{model} takes reasoning_effort as a string on Bedrock's Chat Completions endpoint, not "
                     f"{type(raw_params['reasoning_effort']).__name__}. Send one of its named efforts, or "
                     "set `litellm.drop_params = True` to drop it"
+                ),
+                status_code=400,
+            )
+        if disabled_effort and not (litellm.drop_params or drop_params):
+            raise litellm.utils.UnsupportedParamsError(
+                message=(
+                    f"{model} does not support reasoning_effort={raw_params['reasoning_effort']} on Bedrock's Chat "
+                    "Completions endpoint. Send one of its supported efforts, or set `litellm.drop_params = True` "
+                    "to drop it"
                 ),
                 status_code=400,
             )
@@ -489,11 +514,13 @@ class AmazonBedrockRuntimeChatCompletionsConfig(OpenAILikeChatConfig):
                 ),
                 status_code=400,
             )
-        if refused_temperature and not (litellm.drop_params or drop_params):
+        if refused_sampling and not (litellm.drop_params or drop_params):
+            fixed: Final = " and ".join(f"{param} only at {value}" for param, value in FIXED_SAMPLING_VALUES.items())
             raise litellm.utils.UnsupportedParamsError(
                 message=(
-                    f"{model} takes temperature only at {FIXED_SAMPLING_TEMPERATURE} on Bedrock's Chat Completions "
-                    "endpoint. Send that value or leave it out, or set `litellm.drop_params = True` to drop it"
+                    f"{model} takes {fixed} on Bedrock's Chat Completions endpoint, so it can't take "
+                    f"{sorted(refused_sampling)} as sent. Send those values or leave them out, or set "
+                    "`litellm.drop_params = True` to drop them"
                 ),
                 status_code=400,
             )
@@ -505,6 +532,15 @@ class AmazonBedrockRuntimeChatCompletionsConfig(OpenAILikeChatConfig):
                 "Bedrock's Chat Completions endpoint takes it only as a string, so AWS applies its default effort.",
                 drop_params_gated=True,
             )
+        if disabled_effort:
+            warn_dropped_reasoning(
+                "reasoning_effort",
+                raw_params["reasoning_effort"],
+                strip_bedrock_routing_prefix(model),
+                "Bedrock's Chat Completions endpoint rejects that level for this model, so AWS applies its default "
+                "effort.",
+                drop_params_gated=True,
+            )
         rejected_stop: Final = frozenset(("stop",)) if bedrock_rejects_stop_sequences(model) else frozenset[str]()
         tier: Final = resolve_bedrock_service_tier(mapped.get("service_tier"), model, drop_params)
         return dict(
@@ -514,8 +550,9 @@ class AmazonBedrockRuntimeChatCompletionsConfig(OpenAILikeChatConfig):
                     _without_params(
                         mapped,
                         refused_while_reasoning
-                        | refused_temperature
+                        | refused_sampling
                         | malformed_effort
+                        | disabled_effort
                         | rejected_stop
                         | {"service_tier"},
                     )

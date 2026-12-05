@@ -259,6 +259,13 @@ _DEEPSEEK_R1_EFFORT_REASON: Final = "DeepSeek R1 on Bedrock always reasons and r
 _OUTPUT_CONFIG_NORMALIZED: Final = "_output_config_normalized"
 
 
+def _effort_block_thinking_effort(thinking: object, *, drop_params: bool) -> str | None:
+    fields: Final = as_str_mapping(thinking)
+    if fields is not None and fields.get("type") == "disabled":
+        return "none"
+    return reasoning_effort_from_thinking_silently(thinking, drop_params=drop_params)
+
+
 def _with_extra_body_fields(params: Mapping[str, object], drop_params: bool) -> Mapping[str, object]:
     extra_body: Final = params.get("extra_body")
     without_extra_body: Final = {key: value for key, value in params.items() if key != "extra_body"}
@@ -1634,7 +1641,7 @@ class AmazonConverseConfig(BaseConfig):
                 and takes_effort_block_row
                 and "reasoning_effort" not in request_params
                 and (
-                    thinking_effort := reasoning_effort_from_thinking_silently(
+                    thinking_effort := _effort_block_thinking_effort(
                         OPAQUE_VALUE.validate_python(value), drop_params=drop_params
                     )
                 )

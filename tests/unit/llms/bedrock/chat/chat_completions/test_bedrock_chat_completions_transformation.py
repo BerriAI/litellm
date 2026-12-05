@@ -1154,8 +1154,8 @@ def test_supported_params_include_reasoning_effort_for_gpt56(local_cost_map):
         ),
         (
             "bedrock/chat_completions/global.amazon.ergo-1.0",
-            ("top_p", "stop", "n"),
-            ("max_tokens", "reasoning_effort", "tools", "temperature"),
+            ("stop", "n"),
+            ("max_tokens", "reasoning_effort", "tools", "temperature", "top_p"),
         ),
     ],
 )
@@ -1166,22 +1166,31 @@ def test_supported_params_leave_out_what_each_family_refuses(local_cost_map, mod
 
 
 @pytest.mark.parametrize(
-    "model, row_supports_sampling, top_p_kept",
+    "model, row_supports_sampling, sampling_kept",
     [
         ("us.amazon.ergo-1.0", True, True),
         ("us.amazon.ergo-1.0", False, False),
         ("us.example.reasoner-1", False, False),
         ("us.anthropic.claude-opus-5-5", False, True),
-        ("us.openai.gpt-6.2-sol", False, True),
+        ("us.openai.gpt-daybreak-blue-6-sol", False, True),
     ],
 )
-def test_supported_top_p_follows_the_cost_map_row(local_cost_map, model, row_supports_sampling, top_p_kept):
+def test_sampling_params_follow_the_cost_map_row(
+    local_cost_map, fake_aws_env, model, row_supports_sampling, sampling_kept
+):
     row = {"litellm_provider": "bedrock_converse", "mode": "chat", "supports_sampling_params": row_supports_sampling}
     litellm.register_model({model: row})
-    config = AmazonBedrockRuntimeChatCompletionsConfig()
-    supported = set(config.get_supported_openai_params(f"chat_completions/{model}"))
-    assert "temperature" in supported
-    assert ("top_p" in supported) is top_p_kept
+    requests, client = _recording_client(json=_chat_completion_json("ok", model))
+    litellm.completion(
+        model=f"bedrock/chat_completions/{model}",
+        messages=[{"role": "user", "content": "hello"}],
+        temperature=0.2,
+        top_p=0.9,
+        drop_params=True,
+        client=client,
+    )
+    sent = json.loads(requests[0].content)
+    assert (sent.get("temperature"), sent.get("top_p")) == ((0.2, 0.9) if sampling_kept else (None, None))
 
 
 @pytest.mark.parametrize(
@@ -1190,7 +1199,11 @@ def test_supported_top_p_follows_the_cost_map_row(local_cost_map, model, row_sup
         ("bedrock/chat_completions/us.xai.grok-4.6", {"presence_penalty": 0.5}),
         ("bedrock/chat_completions/openai.gpt-oss-20b-1:0", {"logit_bias": {"1": 1}}),
         ("bedrock/chat_completions/us.amazon.ergo-1.0", {"temperature": 0.2}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"top_p": 0.9}),
         ("bedrock/chat_completions/us.amazon.ergo-1.0", {"stop": ["7"]}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"reasoning_effort": "none"}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"reasoning_effort": "minimal"}),
+        ("bedrock/chat_completions/us.openai.gpt-6.1-sol", {"reasoning_effort": "none"}),
     ],
     ids=lambda value: value if isinstance(value, str) else next(iter(value)),
 )
@@ -1208,17 +1221,19 @@ def test_refused_params_are_dropped_or_refused_before_reaching_aws(local_cost_ma
     assert param.keys().isdisjoint(json.loads(requests[0].content))
 
 
-def test_amazon_ergo_sends_temperature_1_on_chat_completions(local_cost_map, fake_aws_env):
-    """AWS's native endpoint takes Ergo's ``temperature`` only at 1, so that value goes through while any other is
-    refused before sending."""
+def test_amazon_ergo_sends_its_fixed_sampling_values_on_chat_completions(local_cost_map, fake_aws_env):
+    """AWS's native endpoint takes Ergo's ``temperature`` only at 1 and ``top_p`` only at 0.99, so those values go
+    through while any other is refused before sending."""
     requests, client = _recording_client(json=_chat_completion_json("ok", "us.amazon.ergo-1.0"))
     litellm.completion(
         model="bedrock/chat_completions/us.amazon.ergo-1.0",
         messages=[{"role": "user", "content": "hello"}],
         temperature=1,
+        top_p=0.99,
         client=client,
     )
-    assert json.loads(requests[0].content)["temperature"] == 1
+    sent = json.loads(requests[0].content)
+    assert (sent["temperature"], sent["top_p"]) == (1, 0.99)
 
 
 @pytest.mark.parametrize("reasoning_effort", [3, ["high"]], ids=["int", "list"])
