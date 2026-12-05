@@ -1,0 +1,20 @@
+# Legacy built-in provider passthrough routes of appendix A.2 g11 that user ruling 45 (2026-12-05) decided:
+# the eight cloud providers joined the UD-28 closed table (each `route` row names the data-plane operation
+# that documents its prefix), and six legacy routes are waived as 不适用 with the reason in the last cell.
+rows = [
+  ["GET/POST/PUT/DELETE/PATCH", "/azure/{endpoint:path}", "route", "POST /azure/{path}"],
+  ["GET/POST/PUT/DELETE/PATCH", "/azure_ai/{endpoint:path}", "route", "POST /azure_ai/{path}"],
+  ["GET/POST/PUT/DELETE/PATCH", "/bedrock/{endpoint:path}", "route", "POST /bedrock/{path}"],
+  ["GET/POST/PUT/DELETE/PATCH", "/mistral/{endpoint:path}", "route", "POST /mistral/{path}"],
+  ["GET/POST/PUT/DELETE/PATCH", "/nvidia_nim/{endpoint:path}", "route", "POST /nvidia_nim/{path}"],
+  ["GET/POST/PUT/DELETE/PATCH", "/openrouter/{endpoint:path}", "route", "POST /openrouter/{path}"],
+  ["GET/POST/PUT/DELETE/PATCH", "/vllm/{endpoint:path}", "route", "POST /vllm/{path}"],
+  ["GET/POST/PUT/DELETE/PATCH", "/watsonx/{endpoint:path}", "route", "POST /watsonx/{path}"],
+  ["GET", "/backend-api/codex/{endpoint}", "not_applicable", "user ruling 45: relays the caller's own ChatGPT account token and chatgpt-account-id upstream; UD-28 sends only a deployment credential the gateway holds"],
+  ["POST", "/backend-api/codex/{endpoint}", "not_applicable", "user ruling 45: relays the caller's own ChatGPT account token and chatgpt-account-id upstream; UD-28 sends only a deployment credential the gateway holds"],
+  ["GET/POST/PUT/DELETE/PATCH", "/gigachat/{endpoint:path}", "not_applicable", "user ruling 45: the legacy route turns the request into a router chat call; GigaChat models are served by a gigachat deployment on /v1/chat/completions"],
+  ["GET/POST/PUT/DELETE/PATCH", "/langfuse/{endpoint:path}", "not_applicable", "user ruling 45: Langfuse is an observability vendor with no model group and no billable unit; traces leave through the integration sinks"],
+  ["GET/POST/PUT/DELETE/PATCH", "/milvus/{endpoint:path}", "not_applicable", "user ruling 45: Milvus collections are served as vector stores through the vector store API and its resource access rules, which a raw relay would bypass"],
+  ["GET/POST/PUT/DELETE/PATCH", "/openai_passthrough/{endpoint:path}", "not_applicable", "user ruling 45: an HTTP alias of /openai/{endpoint:path}, which serves the same requests; the WebSocket row stays served"],
+  ["GET/POST/PUT/DELETE/PATCH", "/typesafe/{endpoint:path}", "not_applicable", "user ruling 45: Typesafe is served as a guardrail driver; the legacy relay forwards client danger-zone headers verbatim and has no model group"],
+]

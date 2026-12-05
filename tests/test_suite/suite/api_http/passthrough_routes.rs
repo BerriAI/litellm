@@ -620,7 +620,7 @@ const NAMED: [Builtin; 10] = [
 
 /// The routes whose request carries no model the gateway can read; each is refused with a 400
 /// before anything is sent (UD-28 clause 1).
-const UNNAMED: [(&str, &str); 14] = [
+const UNNAMED: [(&str, &str); 17] = [
     ("POST", "/assemblyai/v2/transcript"),
     ("GET", "/assemblyai/v2/transcript/abc"),
     ("POST", "/eu.assemblyai/v2/transcript"),
@@ -635,6 +635,9 @@ const UNNAMED: [(&str, &str); 14] = [
     ("POST", "/transcribe/StartTranscriptionJob"),
     ("PUT", "/cursor/v1/files/abc"),
     ("DELETE", "/fal_ai/requests/abc"),
+    ("POST", "/bedrock/agents/a/agentAliases/b/sessions/s/text"),
+    ("POST", "/watsonx/ml/v1/text/chat"),
+    ("POST", "/nvidia_nim/ptb-cursor"),
 ];
 
 #[tokio::test]
@@ -836,6 +839,170 @@ async fn builtin_provider_routes_without_a_readable_model_are_refused_before_any
             s.capture.seen().is_empty(),
             "a route that names no model reached the upstream"
         );
+        s.site.close().await;
+    })
+    .await;
+}
+
+/// A cloud provider route (user ruling 45 of 2026-12-05): the deployment's provider, the request
+/// path (`GROUP` is the group), the deployment's upstream model and base path, its provider
+/// parameters, and what the upstream must receive.
+struct Cloud {
+    provider: &'static str,
+    path: &'static str,
+    model: &'static str,
+    base: &'static str,
+    params: &'static [(&'static str, &'static str)],
+    upstream: &'static str,
+}
+
+const CLOUD: [Cloud; 8] = [
+    Cloud {
+        provider: "azure",
+        path: "/azure/openai/deployments/GROUP/chat/completions",
+        model: "gpt-4o",
+        base: "",
+        params: &[],
+        upstream: "/openai/deployments/gpt-4o/chat/completions?api-version=2025-02-01-preview",
+    },
+    Cloud {
+        provider: "azure_ai",
+        path: "/azure_ai/models/chat/completions",
+        model: "gpt-4o",
+        base: "",
+        params: &[],
+        upstream: "/models/chat/completions?api-version=2025-02-01-preview",
+    },
+    Cloud {
+        provider: "bedrock",
+        path: "/bedrock/model/GROUP/converse",
+        model: "anthropic.claude-3-5-sonnet-20240620-v1:0",
+        base: "",
+        params: &[("region", "us-east-1")],
+        upstream: "/model/anthropic.claude-3-5-sonnet-20240620-v1%3A0/converse",
+    },
+    Cloud {
+        provider: "mistral",
+        path: "/mistral/v1/chat/completions",
+        model: "mistral-large-latest",
+        base: "/v1",
+        params: &[],
+        upstream: "/v1/chat/completions",
+    },
+    Cloud {
+        provider: "nvidia_nim",
+        path: "/nvidia_nim/GROUP/v1/chat/completions",
+        model: "gpt-4o",
+        base: "/v1",
+        params: &[],
+        upstream: "/v1/chat/completions",
+    },
+    Cloud {
+        provider: "openrouter",
+        path: "/openrouter/v1/chat/completions",
+        model: "gpt-4o",
+        base: "/api/v1",
+        params: &[],
+        upstream: "/api/v1/chat/completions",
+    },
+    Cloud {
+        provider: "hosted_vllm",
+        path: "/vllm/v1/chat/completions",
+        model: "gpt-4o",
+        base: "/v1",
+        params: &[],
+        upstream: "/v1/chat/completions",
+    },
+    Cloud {
+        provider: "watsonx",
+        path: "/watsonx/ml/v1/text/chat",
+        model: "ibm/granite-3-8b-instruct",
+        base: "",
+        params: &[("project_id", "proj-deployment")],
+        upstream: "/ml/v1/text/chat?version=2024-03-13",
+    },
+];
+
+#[tokio::test]
+async fn cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key()
+{
+    bounded(async {
+        let mut s = open("http_pt_cloud", 100).await;
+        for route in &CLOUD {
+            let group = s
+                .site
+                .rig
+                .group(
+                    &format!("ptc-{}", route.provider),
+                    litellm_domain::admission::models::ModelGroupKind::Exact,
+                    litellm_test_suite::tenant::GroupPolicy::default(),
+                )
+                .await;
+            let cred = credential(&s.site.rig, None).await;
+            let params = litellm_domain::router::policy::DeploymentParams {
+                provider: route
+                    .params
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+                ..litellm_domain::router::policy::DeploymentParams::default()
+            };
+            let dep = s
+                .site
+                .rig
+                .deployment_with(
+                    group,
+                    route.provider,
+                    url::Url::parse(&format!("{}{}", s.capture.url(), route.base)).unwrap(),
+                    route.model,
+                    &params,
+                )
+                .await;
+            equip(&s.site.rig, dep, Some(cred), 1).await;
+        }
+        s.site.rig.publish().await;
+        let key = s.site.key().to_owned();
+        let json = [("content-type", "application/json")];
+
+        let mut expected = 0;
+        for route in &CLOUD {
+            let group = format!("ptc-{}", route.provider);
+            let path = route.path.replace("GROUP", &group);
+            let body = json!({
+                "model": group,
+                "model_id": group,
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            .to_string();
+            let call = |key: Option<&str>| {
+                with_headers(
+                    request("POST", &path, key, Body::from(body.clone())),
+                    &json,
+                )
+            };
+            for presented in [None, Some("sk-not-a-key")] {
+                let (status, _, _) = send(&s.app, call(presented)).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} {presented:?}");
+            }
+            assert_eq!(s.capture.seen().len(), expected, "{path}");
+
+            let (status, _, answer) = send(&s.app, call(Some(&key))).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path}: {}",
+                String::from_utf8_lossy(&answer)
+            );
+            expected += 1;
+            let seen = s.capture.seen();
+            assert_eq!(seen.len(), expected, "{path}");
+            let last = &seen[expected - 1];
+            assert_eq!(last.target, route.upstream, "{path}");
+            assert!(
+                !last.headers.iter().any(|(_, value)| value.contains(&key)),
+                "{path}: the caller's key reached the provider"
+            );
+        }
         s.site.close().await;
     })
     .await;
