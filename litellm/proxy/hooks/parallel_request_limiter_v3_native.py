@@ -432,8 +432,9 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         ):
             stash.parallel_slot_reused_at = current_time(limiter)
         mcp_logger: Final = data.get("litellm_logging_obj") if call_type == CallTypes.call_mcp_tool.value else None
+        call_id: Final = _call_id(data)
         common: Final = {
-            "call_id": _call_id(data),
+            "call_id": call_id,
             "admitted_mcp_rpm": stash.take_mcp_rpm_admission(mcp_logger) if mcp_logger is not None else (),
             # A nested call without an id keeps the outer request's identity, which the native holds already.
             "identity": request_identity(data) or (None if shared is not None else uuid.uuid4().hex),
@@ -480,21 +481,9 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             stash.socket_turn_owner = _socket_turn_owner(_member(view, Field.limiter_request.value))
             mirror_rate_limit_response(self.bridge, state)
         # The MCP envelope and its dispatch share a server-created logger. Independent calls may share a call ID.
-        if (
-            shared is None
-            and isinstance(mcp_logger, Logging)
-            and _call_id(data) is not None
-            and not isinstance(outcome, Abort)
-            and stash.rate_limit_response is not None
-        ):
-            stash.mcp_rpm_admission = (
-                mcp_logger,
-                tuple(
-                    status
-                    for status in stash.rate_limit_response["statuses"]
-                    if status["rate_limit_type"] == "requests"
-                ),
-            )
+        is_outer_request: Final = shared is None and call_id is not None
+        if is_outer_request and isinstance(mcp_logger, Logging) and not isinstance(outcome, Abort):
+            stash.remember_mcp_rpm_admission(mcp_logger)
         return outcome
 
     async def _hosted(

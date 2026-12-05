@@ -848,6 +848,15 @@ class RequestRateLimiterStash:
     mcp_rpm_admission: tuple["Logging", tuple[RateLimitStatus, ...]] | None = None
     native_capacity_state: "ModelCapacityState | None" = None
 
+    def remember_mcp_rpm_admission(self, logger: "Logging") -> None:
+        if self.rate_limit_response is not None:
+            self.mcp_rpm_admission = (
+                logger,
+                tuple(
+                    status for status in self.rate_limit_response["statuses"] if status["rate_limit_type"] == "requests"
+                ),
+            )
+
     def take_mcp_rpm_admission(self, logger: object) -> tuple[RateLimitStatus, ...]:
         admission: Final = self.mcp_rpm_admission
         if admission is None or admission[0] is not logger:
