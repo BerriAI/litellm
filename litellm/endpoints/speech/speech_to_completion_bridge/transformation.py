@@ -12,7 +12,11 @@ from litellm.types.files import FILE_MIME_TYPES, FileType
 
 if TYPE_CHECKING:
     from litellm import Logging as LiteLLMLoggingObj
-    from litellm.types.llms.openai import ChatCompletionUserMessage, HttpxBinaryResponseContent
+    from litellm.types.llms.openai import (
+        ChatCompletionTextObject,
+        ChatCompletionUserMessage,
+        HttpxBinaryResponseContent,
+    )
     from litellm.types.utils import ModelResponse, Usage
 
 
@@ -127,6 +131,30 @@ class SpeechToCompletionBridgeTransformationHandler:
         audio: Final[ChatAudioParam] = {"voice": voice, "format": audio_format}
         return audio
 
+    def _user_message(
+        self, model: str, input: str, optional_params: Mapping[str, object]
+    ) -> "ChatCompletionUserMessage":
+        """
+        Carry `instructions` to a Gemini TTS model as `speechMetadata.style` on the text part.
+
+        Vertex AI and Google AI Studio follow that field and do not speak it. No chat parameter holds a style
+        direction, so without this the bridge drops `instructions`.
+        """
+        import litellm
+
+        instructions: Final = optional_params.get("instructions")
+        style: Final = instructions if isinstance(instructions, str) and instructions else None
+        if style is None or not self._is_gemini_tts_model(litellm.model_alias_map.get(model, model)):
+            plain_message: Final[ChatCompletionUserMessage] = {"role": "user", "content": input}
+            return plain_message
+        text_part: Final[ChatCompletionTextObject] = {
+            "type": "text",
+            "text": input,
+            "speech_metadata": {"style": style},
+        }
+        styled_message: Final[ChatCompletionUserMessage] = {"role": "user", "content": [text_part]}
+        return styled_message
+
     def transform_request(
         self,
         model: str,
@@ -139,10 +167,9 @@ class SpeechToCompletionBridgeTransformationHandler:
         custom_llm_provider: str,
     ) -> dict[str, object]:
         self._validate_response_format(model, custom_llm_provider, optional_params)
-        user_message: Final[ChatCompletionUserMessage] = {"role": "user", "content": input}
         return_kwargs: Final = {
             "model": model,
-            "messages": [user_message],
+            "messages": [self._user_message(model, input, optional_params)],
             "modalities": ["audio"],
             **self._chat_completion_params(optional_params),
             "audio": self._chat_audio_param(
