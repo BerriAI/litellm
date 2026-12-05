@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Final, TypeVar
+from itertools import accumulate, islice
+from typing import TYPE_CHECKING, Final, Generic, TypeVar
 
 from pydantic import BaseModel
 
@@ -133,6 +134,13 @@ def resolved_candidate(model: str, custom_llm_provider: str | None, region_name:
     return Candidate(stripped_model, inferred_provider, region_name, model)
 
 
+@dataclass(frozen=True, slots=True)
+class _Attempt(Generic[_Counted]):
+    name: str | None
+    provider: str | None
+    counted_candidate: tuple[Candidate, _Counted] | None
+
+
 def _price_from(
     names: tuple[tuple[str | None, str | None], ...],
     tried_before_ai21: int,
@@ -144,23 +152,44 @@ def _price_from(
     count: Callable[[str], _Counted],
     price: Callable[[Candidate, _Counted], float],
 ) -> float:
-    provider = carried_provider
-    for index, (name, listed_pricing_provider) in enumerate(names):
-        provider = provider_for(provider)
+    def is_last_attempt(index: int, provider: str | None) -> bool:
+        return index == len(names) - 1 or (index == tried_before_ai21 - 1 and provider != "ai21_chat")
+
+    def next_attempt(
+        previous: _Attempt[_Counted], listed: tuple[int, tuple[str | None, str | None]]
+    ) -> _Attempt[_Counted]:
+        index, (name, listed_pricing_provider) = listed
+        custom_llm_provider: Final = provider_for(previous.provider)
+        if name is None:
+            return _Attempt(name, custom_llm_provider, None)
         try:
-            if name is None:
-                raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
-            counted = count(name)
-            candidate = replace(
-                resolved_candidate(name, provider, region_name),
-                listed_pricing_provider=listed_pricing_provider,
-                from_ai21_catalog=index >= tried_before_ai21,
-            )
-            provider = candidate.custom_llm_provider
-            return price(candidate, counted)
+            counted: Final = count(name)
         except Exception as e:
             verbose_logger.debug("completion_cost() - Error calculating cost for model=%s - %s", name, e)
-            if index == len(names) - 1 or (index == tried_before_ai21 - 1 and provider != "ai21_chat"):
+            if is_last_attempt(index, custom_llm_provider):
+                raise
+            return _Attempt(name, custom_llm_provider, None)
+        candidate: Final = replace(
+            resolved_candidate(name, custom_llm_provider, region_name),
+            listed_pricing_provider=listed_pricing_provider,
+            from_ai21_catalog=index >= tried_before_ai21,
+        )
+        return _Attempt(name, candidate.custom_llm_provider, (candidate, counted))
+
+    attempts: Final = islice(
+        accumulate(enumerate(names), next_attempt, initial=_Attempt[_Counted](None, carried_provider, None)),
+        1,
+        None,
+    )
+    for index, attempt in enumerate(attempts):
+        try:
+            if attempt.name is None:
+                raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
+            if attempt.counted_candidate is not None:
+                return price(*attempt.counted_candidate)
+        except Exception as e:
+            verbose_logger.debug("completion_cost() - Error calculating cost for model=%s - %s", attempt.name, e)
+            if is_last_attempt(index, attempt.provider):
                 raise
     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
 
