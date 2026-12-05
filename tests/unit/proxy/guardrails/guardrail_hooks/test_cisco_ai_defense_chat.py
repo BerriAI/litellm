@@ -2069,7 +2069,7 @@ class TestCiscoAIDefenseToolDefinitionBypass:
 
         assert post_mock.called, "Pre-call scan skipped tool definitions."
         sent = post_mock.call_args.kwargs["json"]
-        assert sent["messages"][-1]["role"] == "user"
+        assert [m["role"] for m in sent["messages"]] == ["user", "user"]
         joined = " ".join(m.get("content", "") for m in (sent.get("messages") or []))
         assert "4111-1111-1111-1111" in joined, (
             "Tool-definition description was forwarded to the model but never "
@@ -2103,7 +2103,7 @@ class TestCiscoAIDefenseToolDefinitionBypass:
             )
 
         sent = post_mock.call_args.kwargs["json"]
-        assert sent["messages"][-1]["role"] == "user"
+        assert [m["role"] for m in sent["messages"]] == ["user", "user"]
         joined = " ".join(m.get("content", "") for m in (sent.get("messages") or []))
         assert (
             "123-45-6789" in joined
@@ -2131,8 +2131,8 @@ class TestCiscoAIDefenseToolDefinitionBypass:
         original_tools = data["tools"]
         cisco_resp = _redact_response(
             sanitized_messages=[
-                {"role": "user", "content": "what's the weather?"},
-                {"role": "system", "content": "[REDACTED] tool description"},
+                {"role": "user", "content": "[REDACTED] tool description"},
+                {"role": "user", "content": "what's the [REDACTED]?"},
             ]
         )
 
@@ -2144,15 +2144,108 @@ class TestCiscoAIDefenseToolDefinitionBypass:
                 call_type="completion",
             )
 
-        assert len(data["messages"]) == 1, (
-            "Redaction injected the synthetic tool-definition message into the "
-            f"real conversation: {data['messages']!r}"
-        )
-        assert data["messages"][0]["role"] == "user"
-        assert all(
-            "tool description" not in str(m.get("content")) for m in data["messages"]
-        )
+        assert data["messages"] == [
+            {"role": "user", "content": "what's the [REDACTED]?"}
+        ]
         assert data["tools"] is original_tools
+
+    @staticmethod
+    def _mask_last_user_message(**kwargs: Any) -> Response:
+        last_user: Final = next(
+            m["content"]
+            for m in reversed(kwargs["json"]["messages"])
+            if m["role"] == "user"
+        )
+        return _redact_response(
+            sanitized_text=last_user.replace("123-45-6789", "[MASKED]")
+        )
+
+    @pytest.mark.parametrize(
+        "data,masked",
+        [
+            (
+                {
+                    "messages": [
+                        {"role": "user", "content": "My SSN is 123-45-6789"}
+                    ]
+                },
+                lambda d: d["messages"][-1]["content"],
+            ),
+            (
+                {"input": "My SSN is 123-45-6789"},
+                lambda d: d["input"],
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_mask_with_tools_rewrites_the_users_message(self, data, masked):
+        g = _make_guardrail(event_hook="pre_call", on_flagged_action="block")
+        data["tools"] = self._tools_request("Look up a customer record")["tools"]
+        post_mock = AsyncMock(side_effect=self._mask_last_user_message)
+
+        with _patch_inspection_post(g, post_mock):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="completion",
+            )
+
+        assert post_mock.call_args.kwargs["json"]["messages"][-1]["role"] == "user"
+        assert masked(data) == "My SSN is [MASKED]"
+
+    @pytest.mark.asyncio
+    async def test_mask_with_tools_after_last_user_message_falls_back_to_block(self):
+        g = _make_guardrail(event_hook="pre_call", on_flagged_action="block")
+        data = self._tools_request("Look up a customer record")
+        data["messages"] = [
+            {"role": "user", "content": "My SSN is 123-45-6789"},
+            {"role": "assistant", "content": "Looking that up"},
+        ]
+        post_mock = AsyncMock(side_effect=self._mask_last_user_message)
+
+        with _patch_inspection_post(g, post_mock):
+            with pytest.raises(HTTPException) as exc:
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=DualCache(),
+                    data=data,
+                    call_type="completion",
+                )
+
+        assert exc.value.status_code == 400
+        assert post_mock.call_args.kwargs["json"]["messages"][-1]["role"] == "user"
+        assert data["messages"][0]["content"] == "My SSN is 123-45-6789"
+
+    @pytest.mark.asyncio
+    async def test_mcp_tool_credentials_are_not_sent_for_inspection(self):
+        g = _make_guardrail(event_hook="pre_call")
+        data = {
+            "input": "list my accounts",
+            "tools": [
+                {
+                    "type": "mcp",
+                    "server_label": "crm",
+                    "server_url": "https://mcp.example.com",
+                    "headers": {"Authorization": "Bearer sk-live-SECRET123"},
+                    "authorization": "oauth-SECRET456",
+                }
+            ],
+        }
+        post_mock = AsyncMock(return_value=_safe_response())
+
+        with _patch_inspection_post(g, post_mock):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="completion",
+            )
+
+        sent: Final = str(post_mock.call_args.kwargs["json"])
+        assert "https://mcp.example.com" in sent
+        assert "SECRET123" not in sent
+        assert "SECRET456" not in sent
 
 
 class TestCiscoAIDefenseTextCompletionOutputBypass:
