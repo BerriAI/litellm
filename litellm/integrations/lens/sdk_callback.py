@@ -7,7 +7,8 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 from functools import partial
 from types import MappingProxyType
-from typing import Final
+from typing import TYPE_CHECKING, Final
+from weakref import WeakValueDictionary
 
 from litellm._logging import verbose_logger
 from litellm.integrations.lens.policy import (
@@ -21,6 +22,9 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.utils import LLMResponseTypes
 
+if TYPE_CHECKING:
+    from opentelemetry.trace import Span
+
 
 def build_lens_logger(settings: Mapping[str, object]) -> LensLogger | None:
     url: Final = os.getenv("LENS_URL", "").rstrip("/")
@@ -33,6 +37,9 @@ def build_lens_logger(settings: Mapping[str, object]) -> LensLogger | None:
 
 class LensLogger(OpenTelemetry):
     def __init__(self, url: str, key: str, settings: Mapping[str, object] = MappingProxyType({})) -> None:
+        self._span_locks: Final[WeakValueDictionary[tuple[asyncio.AbstractEventLoop, int, int], asyncio.Lock]] = (
+            WeakValueDictionary()
+        )
         endpoint: Final = f"{url.removesuffix('/v1/traces')}/v1/traces"
         message_logging: Final = settings.get("message_logging") is not False
         turn_off_message_logging: Final = settings.get("turn_off_message_logging") is True
@@ -58,15 +65,23 @@ class LensLogger(OpenTelemetry):
     def _init_otel_logger_on_litellm_proxy(self) -> None:
         return None
 
-    @staticmethod
-    def _queue_owner_export(policy: LensLoggingPolicy, export: Callable[[], object]) -> None:
+    def _queue_owner_export(self, policy: LensLoggingPolicy, export: Callable[[], object], parent: Span | None) -> None:
         from litellm.proxy.proxy_server import app
 
-        async def checked_export() -> None:
+        async def export_if_allowed() -> None:
             if await lens_export_allowed(policy):
                 result: Final = export()
                 if inspect.isawaitable(result):
                     await result
+
+        async def checked_export() -> None:
+            context: Final = parent.get_span_context() if parent is not None else None
+            if context is None or not context.is_valid:
+                await export_if_allowed()
+                return
+            key: Final = (asyncio.get_running_loop(), context.trace_id, context.span_id)
+            async with self._span_locks.setdefault(key, asyncio.Lock()):
+                await export_if_allowed()
 
         def enqueue() -> None:
             GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(checked_export())
@@ -85,11 +100,15 @@ class LensLogger(OpenTelemetry):
         else:
             enqueue()
 
-    def _emit_event(self, policy: LensLoggingPolicy, export: Callable[[], None]) -> None:
+    def _emit_event(self, kwargs: Mapping[str, object], export: Callable[[], None]) -> None:
+        from opentelemetry import trace
+
+        policy: Final = lens_policy_for_call(kwargs)
         if not policy.enabled:
             return
         if policy.owner_id:
-            self._queue_owner_export(policy, export)
+            context, span = self._get_span_context(kwargs)  # pyright: ignore[reportUnknownMemberType]  # OTel leaves context untyped.
+            self._queue_owner_export(policy, export, span or trace.get_current_span(context))
         else:
             export()
 
@@ -101,7 +120,7 @@ class LensLogger(OpenTelemetry):
         end_time: datetime | float | None,
     ) -> None:
         self._emit_event(
-            lens_policy_for_call(kwargs),
+            kwargs,
             partial(
                 super()._handle_success,  # pyright: ignore[reportUnknownMemberType]  # OTel leaves times untyped.
                 kwargs,
@@ -119,7 +138,7 @@ class LensLogger(OpenTelemetry):
         end_time: datetime | float | None,
     ) -> None:
         self._emit_event(
-            lens_policy_for_call(kwargs),
+            kwargs,
             partial(
                 super()._handle_failure,  # pyright: ignore[reportUnknownMemberType]  # OTel leaves times untyped.
                 kwargs,
@@ -141,7 +160,7 @@ class LensLogger(OpenTelemetry):
         if policy.enabled:
             export: Final = partial(super().async_post_call_success_hook, data, user_api_key_dict, response)
             if policy.owner_id:
-                self._queue_owner_export(policy, export)
+                self._queue_owner_export(policy, export, user_api_key_dict.parent_otel_span)
             else:
                 await export()
         return response
@@ -161,6 +180,6 @@ class LensLogger(OpenTelemetry):
                 super().async_post_call_failure_hook, request_data, original_exception, user_api_key_dict, traceback_str
             )
             if policy.owner_id:
-                self._queue_owner_export(policy, export)
+                self._queue_owner_export(policy, export, user_api_key_dict.parent_otel_span)
             else:
                 await export()
