@@ -18,6 +18,7 @@ from litellm.proxy._types import (
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
     LiteLLM_UserTable,
+    LiteLLMRoutes,
     LitellmUserRoles,
     NewCustomerRequest,
     NewMCPServerRequest,
@@ -769,3 +770,16 @@ def test_require_key_mcp_access_defined_is_a_validated_bool_setting() -> None:
     assert parsed.require_key_mcp_access_defined is True
     with pytest.raises(ValidationError):
         ConfigGeneralSettings.model_validate({"require_key_mcp_access_defined": "not-a-bool"})
+
+
+_GATEWAY_ROUTE_GROUPS: Final = (
+    ("/v1/messages", frozenset({"anthropic_routes", "llm_api_routes", "llm_api_routes_without_mcp"})),
+    ("/ocr", frozenset({"openai_routes", "llm_api_routes", "llm_api_routes_without_mcp"})),
+    ("/v1/ocr", frozenset({"openai_routes", "llm_api_routes", "llm_api_routes_without_mcp"})),
+)
+
+
+@pytest.mark.parametrize(("route", "groups"), _GATEWAY_ROUTE_GROUPS)
+def test_the_groups_holding_a_gateway_route_are_the_ones_the_gateway_lists(route: str, groups: frozenset[str]):
+    holding: Final = frozenset(member.name for member in LiteLLMRoutes if route in member.value)
+    assert holding == groups, "update SERVED in litellm/rust/crates/gateway/src/host/auth/route_groups.rs to match"

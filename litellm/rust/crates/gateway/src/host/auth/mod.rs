@@ -15,6 +15,7 @@ mod jwt_io;
 mod key;
 mod metadata;
 mod models;
+mod route_groups;
 mod sign_in;
 mod store;
 
@@ -26,7 +27,7 @@ use litellm_env::Lookup;
 use litellm_gateway_auth::{Auth, BearerOrXApiKey, CoreAuthenticator, SystemClock};
 use litellm_gateway_auth_core::{
     AffiliationRead, AgentIdentityFailure, AuthHost, Error, HostFacts, KeyHash, MasterKey,
-    OperatorHooks, Refreshed, RouteGroups, Rows, Settings, Token,
+    OperatorHooks, Refreshed, Rows, Settings, Token,
     authn::{
         jwt::{KeyMappingRow, KeyMappingWrite, MappedClaim, MappedKey},
         key::Keyed,
@@ -209,7 +210,7 @@ fn links_any_user(environment: &dyn Lookup) -> bool {
 /// asks for a key. `premium` is whether the proxy's license grants enterprise features such as
 /// JWT authentication, and `environment` reads the process and config environment variables that
 /// JWT settings consult (such as `JWT_PUBLIC_KEY_URL` and `OIDC_ISSUER`). The gateway guards its
-/// inference routes alone, so it names no route group, and it serves no UI login.
+/// inference routes alone, so its route groups hold only those, and it serves no UI login.
 fn settings(config: &Config, database: bool, premium: bool, environment: &dyn Lookup) -> Settings {
     Settings::new(
         &config.general_settings,
@@ -221,7 +222,7 @@ fn settings(config: &Config, database: bool, premium: bool, environment: &dyn Lo
             ui_login: false,
             proxy_budget: false,
             metrics_require_auth: true,
-            route_groups: RouteGroups::default(),
+            route_groups: route_groups::route_groups(),
         },
         &|name| environment.get(name),
     )

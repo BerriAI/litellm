@@ -1,0 +1,35 @@
+# A JWT's allowed routes may name a `LiteLLMRoutes` group, which allows the routes the group holds.
+# `/v1/messages` is in `anthropic_routes`, so a team JWT allowed that group is served. It is not in
+# `openai_routes`, so a proxy admin JWT allowed only that group is the core's to refuse. A team is
+# picked from the ones a JWT lists only if `team_allowed_routes` allows the route.
+enterprise: true
+
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    enable_jwt_auth: true
+    litellm_jwtauth:
+      team_ids_jwt_field: groups
+      team_allowed_routes: [anthropic_routes]
+      admin_allowed_routes: [openai_routes]
+
+teams:
+  team-1: {}
+
+requests:
+  - name: a team JWT allowed a group that holds the route
+    jwt: {claims: {sub: user-123, groups: [team-1]}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a proxy admin JWT allowed only a group that does not hold the route
+    jwt: {claims: {scope: litellm_proxy_admin}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: invalid_token
