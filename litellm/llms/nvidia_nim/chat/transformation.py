@@ -41,6 +41,12 @@ def _assistant_without_response_only_fields(message: AllMessageValues) -> AllMes
     return strip_litellm_response_only_fields(message)
 
 
+def _messages_without_response_only_fields(
+    messages: list[AllMessageValues],  # mutable-ok: inherited contract
+) -> list[AllMessageValues]:  # mutable-ok: inherited contract
+    return [_assistant_without_response_only_fields(message) for message in messages]
+
+
 class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):
     """
     Reference: https://docs.api.nvidia.com/nim/reference/databricks-dbrx-instruct-infer
@@ -70,10 +76,18 @@ class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):
         model: str,
         is_async: bool = False,
     ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:  # mutable-ok: inherited contract
-        stripped: Final = [_assistant_without_response_only_fields(message) for message in messages]
         if is_async:
-            return super()._transform_messages(stripped, model, is_async=True)
-        return super()._transform_messages(stripped, model, is_async=False)
+            return self._strip_response_only_fields_after_transform(messages, model)
+        transformed: Final = super()._transform_messages(messages, model, is_async=False)
+        return _messages_without_response_only_fields(transformed)
+
+    async def _strip_response_only_fields_after_transform(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: inherited contract
+        model: str,
+    ) -> list[AllMessageValues]:  # mutable-ok: inherited contract
+        transformed: Final = await super()._transform_messages(messages, model, is_async=True)
+        return _messages_without_response_only_fields(transformed)
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         """
