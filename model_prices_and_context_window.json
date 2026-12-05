@@ -130623,5 +130623,109 @@
             "/v1/images/generations"
         ],
         "supports_vision": true
+    },
+    "quickrouter/gpt-6.2-astra": {
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": false,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
+    "quickrouter/gpt-6.2-sol": {
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": false,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
+    "quickrouter/gpt-6.1-terra": {
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": false,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
+    "quickrouter/claude-opus-5-5": {
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": false,
+        "supports_vision": true
+    },
+    "quickrouter/claude-fable-5-2": {
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": false,
+        "supports_vision": true
+    },
+    "quickrouter/claude-sonnet-5-5": {
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": false,
+        "supports_vision": true
+    },
+    "quickrouter/claude-haiku-5-5": {
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": false,
+        "supports_vision": true
+    },
+    "quickrouter/gemini-4-carbon": {
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
+    "quickrouter/gemini-4-hydrogen": {
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
+    "quickrouter/gemini-4-neon": {
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
+    "quickrouter/deepseek-v4.1-flash": {
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": false,
+        "supports_vision": false
+    },
+    "quickrouter/deepseek-v4-pro": {
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": false,
+        "supports_vision": false
+    },
+    "quickrouter/grok-4.7": {
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": false,
+        "supports_vision": true
     }
 }

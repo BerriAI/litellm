@@ -416,5 +416,10 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "quickrouter": {
+    "base_url": "https://api.quickrouter.ai/v1",
+    "api_key_env": "QUICKROUTER_API_KEY",
+    "supported_endpoints": ["/v1/chat/completions"]
   }
 }
