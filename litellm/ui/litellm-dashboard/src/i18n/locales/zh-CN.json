@@ -18613,7 +18613,7 @@
         "omit": "从不发送",
         "omitHint": "适用于每次请求系统提示词都相同的编程代理",
         "include": "始终发送",
-        "includeHint": "同时引用 Claude Code 的提示词和 /v1/messages 请求的顶层 system"
+        "includeHint": "同时引用 Claude Code 的提示词和 /v1/messages 请求的顶层 system。分类器模型可能与路由到的模型属于不同的提供商"
       },
       "technicalKeywords": {
         "title": "自定义技术关键词",

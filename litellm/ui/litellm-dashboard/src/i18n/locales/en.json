@@ -18705,7 +18705,7 @@
         "omit": "Never send",
         "omitHint": "Best for coding agents whose system prompt is the same on every request",
         "include": "Always send",
-        "includeHint": "Also quotes Claude Code's system prompt and the top-level system of /v1/messages requests"
+        "includeHint": "Also quotes Claude Code's system prompt and the top-level system of /v1/messages requests. The classifier model may be a different provider than the routed model"
       },
       "technicalKeywords": {
         "title": "Custom Technical Keywords",

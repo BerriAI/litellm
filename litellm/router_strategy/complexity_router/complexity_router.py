@@ -68,7 +68,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     request_contains_image_content,
 )
 from litellm.litellm_core_utils.sensitive_data_masker import mask_credentials_in_payload
-from litellm.llms.anthropic.common_utils import is_claude_code_user_agent
+from litellm.llms.anthropic.common_utils import is_claude_code_user_agent, system_without_claude_code_billing_header
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.redis.stores.router_session_pins import TierModelPin, TierSessionPin
@@ -598,7 +598,8 @@ def _top_level_system_prompt(request_kwargs: Mapping[str, object] | None) -> str
     except ValidationError:
         return None
     body: Final = carrier.proxy_server_request.body if carrier.proxy_server_request else None
-    return _message_text(carrier.system or (body.system if body else None)) or None
+    system: Final = carrier.system or (body.system if body else None)
+    return _message_text(system_without_claude_code_billing_header(system)) or None
 
 
 def _inline_image_part(part: Mapping[str, object]) -> ChatCompletionImageObject | None:

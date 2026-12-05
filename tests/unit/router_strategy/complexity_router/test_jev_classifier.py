@@ -380,6 +380,53 @@ async def test_oss_classifier_quotes_messages_api_top_level_system_only_under_in
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("system_shape", ["blocks", "string"])
+async def test_oss_classifier_include_drops_claude_code_billing_header_from_top_level_system(
+    system_shape: str,
+) -> None:
+    upstream: Final = respx.Router(assert_all_called=True)
+    route: Final = upstream.post("https://typesafe.test/v1/systemone").respond(
+        200, json={"answers": {"tier": _answer().model_dump()}}
+    )
+    handler: Final = AsyncHTTPHandler()
+    handler.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream.async_handler))
+    router: Final = ComplexityRouter(
+        "oss-billing-header",
+        RoutingContext(litellm.Router(model_list=[])),
+        {
+            "classifier_type": "oss_classifier",
+            "opensource_classifier_config": {"provider": "jev"},
+            "classifier_caller_system_prompt": "include",
+            "tiers": {"SIMPLE": "cheap"},
+            "session_affinity": False,
+            "deployment_affinity": False,
+        },
+        jev_client=HttpJevClassifierClient("test", "https://typesafe.test", handler),
+        derive_savings_baseline=False,
+    )
+    billing_header: Final = "x-anthropic-billing-header: cc_version=2.1.305.abc; cc_entrypoint=cli; cch=0a1b2;"
+    top_level_system: Final = (
+        [{"type": "text", "text": billing_header}, {"type": "text", "text": "MESSAGES_API_SYSTEM_PROMPT"}]
+        if system_shape == "blocks"
+        else f"{billing_header}\nMESSAGES_API_SYSTEM_PROMPT"
+    )
+
+    result: Final = await router.async_pre_routing_hook(
+        model="oss-billing-header",
+        messages=[{"role": "user", "content": "ok, go ahead"}],
+        request_kwargs={"metadata": {"user_agent": "claude-cli/2.1.305"}, "system": top_level_system},
+    )
+    await GLOBAL_LOGGING_WORKER.flush()
+    await handler.client.aclose()
+
+    assert result is not None and result.routing_decision is not None
+    state: Final = str(json.loads(route.calls.last.request.content)["state"])
+    assert "MESSAGES_API_SYSTEM_PROMPT" in state
+    assert "x-anthropic-billing-header" not in state
+    assert "cc_version" not in state
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("include_assistant", [False, True])
 async def test_jev_uses_bounded_history_and_separates_operator_instructions(include_assistant: bool) -> None:
     captured: list[Mapping[str, object]] = []
@@ -1314,9 +1361,17 @@ async def test_jev_budget_uses_effective_headers_and_every_deployment(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("mode", "sends_system"), [("omit", False), ("include", True)])
+@pytest.mark.parametrize(
+    ("mode", "user_agent", "sends_system"),
+    [
+        ("omit", "opencode/1.18.20", False),
+        ("include", "claude-cli/2.1.233", True),
+        ("auto", "claude-cli/2.1.233", False),
+        ("auto", "opencode/1.18.20", True),
+    ],
+)
 async def test_jev_budget_measures_only_the_system_prompt_the_mode_sends(
-    mode: str, sends_system: bool, monkeypatch: pytest.MonkeyPatch
+    mode: str, user_agent: str, sends_system: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setitem(litellm.model_cost, "typesafe/jev-latest", deepcopy(litellm.model_cost["typesafe/jev-latest"]))
@@ -1344,7 +1399,9 @@ async def test_jev_budget_measures_only_the_system_prompt_the_mode_sends(
     harness_system_prompt: Final = "HARNESS_SYSTEM_PROMPT " + "word001 word002 word003 " * 2000
     with respx.mock(assert_all_called=True) as upstream:
         route: Final = upstream.route(method="POST").respond(json={"answers": {"tier": _answer().model_dump()}})
-        outcome: Final = await classifier.aclassify("ok, go ahead", harness_system_prompt)
+        outcome: Final = await classifier.aclassify(
+            "ok, go ahead", harness_system_prompt, request_kwargs={"metadata": {"user_agent": user_agent}}
+        )
     assert outcome.cause == "jev_classifier"
     telemetry: Final = outcome.classifier_input_telemetry
     assert telemetry is not None
