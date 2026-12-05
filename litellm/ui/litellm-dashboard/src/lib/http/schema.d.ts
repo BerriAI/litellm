@@ -2323,7 +2323,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List Scopes */
+        /**
+         * List Scopes
+         * @description List budget scopes with current-window spend, optionally for one team or organization.
+         */
         get: operations["list_scopes_budget_scope_list_get"];
         put?: never;
         post?: never;
@@ -2344,7 +2347,7 @@ export interface paths {
         put?: never;
         /**
          * Create Scope
-         * @description Create an AI-tool budget scope for a team or its members.
+         * @description Create a budget scope for a team or its members, optionally limited to AI tools.
          */
         post: operations["create_scope_budget_scope_new_post"];
         delete?: never;
@@ -2364,7 +2367,9 @@ export interface paths {
         put?: never;
         /**
          * Update Scope
-         * @description Update a scope's request match, grouping, or associated budget.
+         * @description Update a scope's request match, grouping, or limit. Limit fields change the linked budget,
+         *     so every scope sharing that budget gets the new limit. Changing the match or grouping returns
+         *     the scope under a new scope_id.
          */
         post: operations["update_scope_budget_scope_update_post"];
         delete?: never;
@@ -50122,7 +50127,7 @@ export interface components {
         /** ScopeMatch */
         ScopeMatch: {
             /** Ai Tool */
-            ai_tool: string[];
+            ai_tool?: string[] | null;
             /** Org Id */
             org_id?: string[] | null;
             /** Team Id */

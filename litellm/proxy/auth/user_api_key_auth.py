@@ -204,7 +204,6 @@ from litellm.proxy.litellm_pre_call_utils import (
     sanitize_for_log,
 )
 from litellm.proxy.request_auth_context import REQUEST_AUTH
-from litellm.proxy.spend_tracking import budget_scopes
 from litellm.proxy.spend_tracking.budget_scopes import read_scope_counter, scope_counters
 from litellm.proxy.spend_tracking.carried_budget_state import (
     carry_committed_budget_spend,
@@ -230,6 +229,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
     SpendCounterStore,
 )
+from litellm.repositories.budget_scope_repository import BudgetScopeRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.router_api import (
     RoutingContext,
@@ -3271,13 +3271,13 @@ async def _check_budget_scopes(
         "Mapping[str, str]", safe_get_request_headers(request)
     )
     tool: Final = ai_tool_id(headers.get("user-agent"))
-    if tool is None or not identity.team_id or prisma_client is None:
+    if not identity.team_id or prisma_client is None:
         return
     org_id: Final = team.organization_id if team is not None else identity.org_id
     scopes: Final = (
         team.budget_scopes
         if isinstance(team, LiteLLM_TeamTableCachedObj) and team.budget_scopes is not None
-        else await budget_scopes.load_team_scopes(prisma_client, identity.team_id, org_id)
+        else await BudgetScopeRepository().for_team(identity.team_id, org_id)
     )
     counters: Final = scope_counters(
         scopes, identity.team_id, org_id, identity.user_id, tool, datetime.now(timezone.utc)
@@ -3288,7 +3288,13 @@ async def _check_budget_scopes(
         spend = await read_scope_counter(counter)
         if spend >= counter.max_budget:
             scope_id, _, member = counter.entity_id.partition(":")
-            subject = f"AI tool {tool}, team {identity.team_id}" + (f", user {identity.user_id}" if member else "")
+            subject = ", ".join(
+                (
+                    *((f"AI tool {tool}",) if tool else ()),
+                    f"team {identity.team_id}",
+                    *((f"user {identity.user_id}",) if member else ()),
+                )
+            )
             raise litellm.BudgetExceededError(
                 current_cost=spend,
                 max_budget=counter.max_budget,

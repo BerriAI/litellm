@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
 from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.spend_tracking.budget_scopes import tool_spend
+from litellm.repositories.budget_scope_repository import BudgetScopeRepository
 from litellm.repositories.table_repositories import DailyTagSpendRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
@@ -597,8 +597,7 @@ async def get_tag_summary(
             end: Final = date.fromisoformat(end_date) + timedelta(days=1)
         except ValueError as error:
             raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD.") from error
-        rows: Final = await tool_spend(
-            prisma_client.read_db,
+        rows: Final = await BudgetScopeRepository().tool_spend(
             start=start,
             end=end,
             ai_tools=tuple(tag_filters) if tag_filters else (tag_filter,) if tag_filter else None,

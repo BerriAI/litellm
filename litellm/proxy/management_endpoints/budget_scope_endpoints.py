@@ -8,20 +8,18 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
 
-from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.db.prisma_client import PrismaWrapper
 from litellm.proxy.spend_tracking.budget_scopes import (
-    SCOPE_SELECT,
     ScopeMatch,
     ScopePolicy,
-    scope_match_error,
-    scope_spend,
     scope_window,
     valid_scope_duration,
+    validated_scope_match,
 )
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.budget_repository import BudgetRepository
+from litellm.repositories.budget_scope_repository import BudgetScopeRepository, TeamNotFound
 
 router: Final = APIRouter(prefix="/budget/scope", tags=["budget management"])
 
@@ -35,12 +33,15 @@ def _admin(identity: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]) -> s
 _Admin: TypeAlias = Annotated[str, Depends(_admin)]
 
 
-def _db() -> PrismaWrapper:
+async def _budget_limit(budget_id: str) -> tuple[float | None, str | None]:
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
         raise HTTPException(status_code=503, detail="Budget scope database is unavailable.")
-    return prisma_client.writer_db
+    budget: Final = await BudgetRepository(prisma_client).find_by_id(budget_id)
+    if budget is None:
+        raise HTTPException(status_code=404, detail="Budget not found.")
+    return budget.max_budget, budget.budget_duration
 
 
 class ScopeChange(BaseModel):
@@ -88,47 +89,47 @@ async def evict_scope_teams(matches: Iterable[ScopeMatch]) -> None:
 
 
 def _validate_match(match: Mapping[str, tuple[str, ...]]) -> ScopeMatch:
-    problem: Final = scope_match_error(match)
-    if problem:
-        raise HTTPException(status_code=400, detail=problem)
-    return ScopeMatch.model_validate(match)
+    try:
+        return validated_scope_match(match)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 
 async def _require_owner(match: ScopeMatch) -> None:
-    team_rows: Final = await _db().query_raw(
-        'SELECT organization_id FROM "LiteLLM_TeamTable" WHERE team_id = $1', match.team_id[0]
-    )
-    team: Final = team_rows[0] if team_rows else None
-    if team is None or len(match.team_id) != 1:
+    try:
+        organization: Final = await BudgetScopeRepository().team_organization(match.team_id[0])
+    except TeamNotFound as error:
+        raise HTTPException(status_code=404, detail="Budget scopes require one existing team.") from error
+    if len(match.team_id) != 1:
         raise HTTPException(status_code=404, detail="Budget scopes require one existing team.")
-    if match.org_id and team.get("organization_id") != match.org_id[0]:
+    if match.org_id and organization != match.org_id[0]:
         raise HTTPException(status_code=400, detail="The team does not belong to the scope's organization.")
 
 
-def _group_by(group_by: tuple[str, ...], scope: ScopeMatch) -> tuple[str, ...]:
+def _per_member(group_by: tuple[str, ...], scope: ScopeMatch) -> bool:
     if group_by not in ((), ("user_id",)) or (group_by and scope.user_id is not None):
         raise HTTPException(status_code=400, detail="Use group_by [] or ['user_id'] without a user_id filter.")
-    return group_by
+    return bool(group_by)
 
 
-def validate_scope_limit(max_budget: float | None, duration: str | None) -> None:
+def validate_scope_limit(max_budget: float | None, duration: str | None) -> tuple[float, str]:
     if max_budget is None or not math.isfinite(max_budget) or max_budget <= 0:
         raise HTTPException(status_code=400, detail="Budget scopes require a positive, finite max_budget.")
     if duration is None or not valid_scope_duration(duration):
         raise HTTPException(status_code=400, detail="Budget scope duration must use whole UTC days, weeks, or months.")
+    return max_budget, duration
 
 
 async def _get(scope_id: str) -> ScopePolicy:
-    row_rows: Final = await _db().query_raw(SCOPE_SELECT + " WHERE s.scope_id = $1", scope_id)
-    row: Final = row_rows[0] if row_rows else None
-    if row is None:
+    policy: Final = await BudgetScopeRepository().find(scope_id)
+    if policy is None:
         raise HTTPException(status_code=404, detail="Budget scope not found.")
-    return ScopePolicy.model_validate(row)
+    return policy
 
 
 async def _view(policy: ScopePolicy) -> ScopeView:
     start, end = scope_window(policy.budget_duration, datetime.now(timezone.utc))
-    rows: Final = await scope_spend(_db(), policy, start=start, end=end)
+    rows: Final = await BudgetScopeRepository().scope_spend(policy, start=start, end=end)
     users: Final = frozenset(row.user_id for row in rows if row.user_id)
     return ScopeView(
         scope_id=policy.scope_id,
@@ -147,43 +148,21 @@ async def _view(policy: ScopePolicy) -> ScopeView:
 
 @router.post("/new")
 async def create_scope(data: ScopeChange, actor: _Admin) -> ScopeView:
-    """Create an AI-tool budget scope for a team or its members."""
+    """Create a budget scope for a team or its members, optionally limited to AI tools."""
     match: Final = _validate_match(data.match or {})
-    group: Final = _group_by(data.group_by or (), match)
+    per_member: Final = _per_member(data.group_by or (), match)
     await _require_owner(match)
-    anchor_type, anchor_id = match.anchor()
     scope_id: Final = str(uuid4())
-    budget_id: Final = data.budget_id or str(uuid4())
-    db: Final = _db()
-    async with db.tx() as tx:
-        if data.budget_id is None:
-            validate_scope_limit(data.max_budget, data.budget_duration)
-            await tx.execute_raw(
-                'INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, budget_duration, created_by, updated_by, updated_at) '
-                "VALUES ($1, $2, $3, $4, $4, CURRENT_TIMESTAMP)",
-                budget_id,
-                data.max_budget,
-                data.budget_duration,
-                actor,
-            )
-        else:
-            if data.max_budget is not None or data.budget_duration is not None:
-                raise HTTPException(status_code=400, detail="Provide budget_id or limit fields, not both.")
-            budget: Final = await tx.litellm_budgettable.find_unique(where={"budget_id": budget_id})
-            if budget is None:
-                raise HTTPException(status_code=404, detail="Budget not found.")
-            validate_scope_limit(budget.max_budget, budget.budget_duration)
-        await tx.execute_raw(
-            'INSERT INTO "LiteLLM_BudgetScope" (scope_id, budget_id, anchor_type, anchor_id, match, group_by, created_by, updated_by) '
-            "VALUES ($1, $2, $3, $4, $5::jsonb, ARRAY(SELECT jsonb_array_elements_text($6::jsonb)), $7, $7)",
-            scope_id,
-            budget_id,
-            anchor_type,
-            anchor_id,
-            match.model_dump_json(exclude_none=True),
-            safe_dumps(group),
-            actor,
+    if data.budget_id is None:
+        new_budget: Final = validate_scope_limit(data.max_budget, data.budget_duration)
+        await BudgetScopeRepository().create(
+            scope_id, str(uuid4()), match, per_member=per_member, actor=actor, new_budget=new_budget
         )
+    else:
+        if data.max_budget is not None or data.budget_duration is not None:
+            raise HTTPException(status_code=400, detail="Provide budget_id or limit fields, not both.")
+        validate_scope_limit(*await _budget_limit(data.budget_id))
+        await BudgetScopeRepository().create(scope_id, data.budget_id, match, per_member=per_member, actor=actor)
     await evict_scope_teams((match,))
     return await _view(await _get(scope_id))
 
@@ -195,79 +174,52 @@ async def update_scope(data: ScopeUpdate, actor: _Admin) -> ScopeView:
     the scope under a new scope_id."""
     current: Final = await _get(data.scope_id)
     match: Final = current.match if data.match is None else _validate_match(data.match)
-    group: Final = _group_by(current.group_by if data.group_by is None else data.group_by, match)
+    per_member: Final = _per_member(current.group_by if data.group_by is None else data.group_by, match)
     budget_id: Final = data.budget_id or current.budget_id
     if data.match is not None:
         await _require_owner(match)
-    anchor_type, anchor_id = match.anchor()
     # Counters are keyed by scope_id, so a scope that now matches different requests gets a new id
     # and its counters are rebuilt from daily spend instead of carrying the old match's spend.
-    rematched: Final = match != current.match or tuple(group) != tuple(current.group_by)
+    rematched: Final = match != current.match or per_member != bool(current.group_by)
     scope_id: Final = str(uuid4()) if rematched else data.scope_id
-    db: Final = _db()
     changes_limit: Final = data.max_budget is not None or data.budget_duration is not None
     if changes_limit and data.budget_id is not None:
         raise HTTPException(status_code=400, detail="Provide budget_id or limit fields, not both.")
-    async with db.tx() as tx:
-        budget: Final = await tx.litellm_budgettable.find_unique(where={"budget_id": budget_id})
-        if budget is None:
-            raise HTTPException(status_code=404, detail="Budget not found.")
-        limit: Final = budget.max_budget if data.max_budget is None else data.max_budget
-        duration: Final = budget.budget_duration if data.budget_duration is None else data.budget_duration
-        validate_scope_limit(limit, duration)
-        if changes_limit:
-            await tx.execute_raw(
-                'UPDATE "LiteLLM_BudgetTable" SET max_budget = $2, budget_duration = $3, updated_by = $4, '
-                "updated_at = CURRENT_TIMESTAMP WHERE budget_id = $1",
-                budget_id,
-                limit,
-                duration,
-                actor,
-            )
-        await tx.execute_raw(
-            'UPDATE "LiteLLM_BudgetScope" SET budget_id = $2, anchor_type = $3, anchor_id = $4, match = $5::jsonb, '
-            "group_by = ARRAY(SELECT jsonb_array_elements_text($6::jsonb)), updated_by = $7, scope_id = $8, "
-            "updated_at = CURRENT_TIMESTAMP WHERE scope_id = $1",
-            data.scope_id,
-            budget_id,
-            anchor_type,
-            anchor_id,
-            match.model_dump_json(exclude_none=True),
-            safe_dumps(group),
-            actor,
-            scope_id,
-        )
-    sharing: Final = await db.query_raw(SCOPE_SELECT + " WHERE s.budget_id = $1", budget_id) if changes_limit else ()
-    await evict_scope_teams((current.match, match, *(ScopePolicy.model_validate(row).match for row in sharing)))
+    stored_limit, stored_duration = await _budget_limit(budget_id)
+    limit: Final = validate_scope_limit(
+        stored_limit if data.max_budget is None else data.max_budget,
+        stored_duration if data.budget_duration is None else data.budget_duration,
+    )
+    repository: Final = BudgetScopeRepository()
+    replaced: Final = await repository.replace(
+        data.scope_id,
+        new_scope_id=scope_id,
+        budget_id=budget_id,
+        match=match,
+        per_member=per_member,
+        actor=actor,
+        budget_limit=limit if changes_limit else None,
+    )
+    if not replaced:
+        raise HTTPException(status_code=404, detail="Budget scope not found.")
+    sharing: Final = await repository.for_budget(budget_id) if changes_limit else ()
+    await evict_scope_teams((current.match, match, *(scope.match for scope in sharing)))
     return await _view(await _get(scope_id))
 
 
 @router.post("/delete")
 async def delete_scopes(data: ScopeDelete, _actor: _Admin) -> int:
     """Delete the selected budget scopes without deleting their budgets."""
-    rows: Final = await _db().query_raw(
-        'DELETE FROM "LiteLLM_BudgetScope" WHERE $1::jsonb ? scope_id RETURNING match',
-        safe_dumps(data.scope_ids),
-    )
-    matches: Final = tuple(ScopeMatch.model_validate(row["match"]) for row in rows)
+    matches: Final = await BudgetScopeRepository().delete(data.scope_ids)
     await evict_scope_teams(matches)
-    return len(rows)
+    return len(matches)
 
 
 @router.get("/list")
 async def list_scopes(_actor: _Admin, team_id: str | None = None, org_id: str | None = None) -> tuple[ScopeView, ...]:
     """List budget scopes with current-window spend, optionally for one team or organization."""
-    rows: Final = await _db().query_raw(
-        SCOPE_SELECT
-        + """
-        WHERE ($1::text IS NULL OR (s.match->'team_id') ? $1)
-          AND ($2::text IS NULL OR (s.anchor_type = 'org' AND s.anchor_id = $2))
-        ORDER BY s.created_at, s.scope_id
-        """,
-        team_id,
-        org_id,
-    )
-    return tuple([await _view(ScopePolicy.model_validate(row)) for row in rows])
+    scopes: Final = await BudgetScopeRepository().filtered(team_id, org_id)
+    return tuple([await _view(scope) for scope in scopes])
 
 
 @router.get("/info")

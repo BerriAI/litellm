@@ -332,9 +332,9 @@ async def update_budget(
         raise HTTPException(status_code=400, detail={"error": "budget_id is required"})
 
     from litellm.proxy.management_endpoints.budget_scope_endpoints import evict_scope_teams, validate_scope_limit
-    from litellm.proxy.spend_tracking.budget_scopes import load_budget_scopes
+    from litellm.repositories.budget_scope_repository import BudgetScopeRepository
 
-    scopes: Final = await load_budget_scopes(prisma_client, budget_obj.budget_id)
+    scopes: Final = await BudgetScopeRepository().for_budget(budget_obj.budget_id)
     for scope in scopes:
         validate_scope_limit(
             budget_obj.max_budget if "max_budget" in budget_obj.model_fields_set else scope.max_budget,
@@ -613,9 +613,9 @@ async def delete_budget(
             detail={"error": f"{CommonProxyErrors.not_allowed_access.value}, your role={user_api_key_dict.user_role}"},
         )
 
-    from litellm.proxy.spend_tracking.budget_scopes import load_budget_scopes
+    from litellm.repositories.budget_scope_repository import BudgetScopeRepository
 
-    if await load_budget_scopes(prisma_client, data.id):
+    if await BudgetScopeRepository().for_budget(data.id):
         raise HTTPException(status_code=409, detail="Remove the budget scopes before deleting this budget.")
 
     config: Final = require_attributes(

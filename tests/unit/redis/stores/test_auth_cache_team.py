@@ -234,11 +234,6 @@ async def test_the_proxy_caches_a_team_it_read_from_the_database_in_the_bytes_th
     stores.object_permission.seed("permission", LiteLLM_ObjectPermissionTable.model_validate_json(PERMISSION_ROW))
     cache: Final = UserApiKeyCache()
 
-    async def no_scopes(*_args: object) -> tuple[()]:
-        return ()
-
-    monkeypatch.setattr(budget_scopes, "load_team_scopes", no_scopes)
-
     await get_team_object(team_id=stored["team_id"], prisma_client=MagicMock(), user_api_key_cache=cache)
 
     assert _unstamped(json.dumps(cache.get_local(AuthObject.team(stored["team_id"])))) == entry.replace(

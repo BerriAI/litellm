@@ -709,7 +709,10 @@ mod tests {
 
     #[test]
     fn a_teams_organization_is_copied_and_named_unserved() {
-        let team = team(&cached(r#"{"team_id": "squad", "organization_id": "org"}"#)).unwrap();
+        let team = team(&cached(
+            r#"{"team_id": "squad", "organization_id": "org", "budget_scopes": []}"#,
+        ))
+        .unwrap();
 
         assert_eq!(
             (
@@ -723,7 +726,7 @@ mod tests {
     #[test]
     fn a_teams_metadata_limits_and_priority_are_copied() {
         let team = team(&cached(
-            r#"{"team_id": "squad", "metadata": {"model_rpm_limit": {"claude": 2}, "model_tpm_limit": {"claude": 100}, "priority": "prod"}}"#,
+            r#"{"team_id": "squad", "metadata": {"model_rpm_limit": {"claude": 2}, "model_tpm_limit": {"claude": 100}, "priority": "prod"}, "budget_scopes": []}"#,
         ))
         .unwrap();
 
@@ -742,13 +745,28 @@ mod tests {
     }
 
     #[rstest]
-    #[case::that_holds_something(r#"{"team_id": "squad", "future_limit": 1}"#, Some("unread"))]
-    #[case::left_empty(r#"{"team_id": "squad", "future_limit": null}"#, None)]
+    #[case::that_holds_something(
+        r#"{"team_id": "squad", "future_limit": 1, "budget_scopes": []}"#,
+        Some("unread")
+    )]
+    #[case::left_empty(
+        r#"{"team_id": "squad", "future_limit": null, "budget_scopes": []}"#,
+        None
+    )]
     fn a_cached_team_declines_over_a_field_this_build_does_not_name_only_when_it_holds_something(
         #[case] entry: &str,
         #[case] declined: Option<&str>,
     ) {
         assert_eq!(team(&cached(entry)).err(), declined);
+    }
+
+    #[rstest]
+    #[case::none_were_read(r#"{"team_id": "squad"}"#)]
+    #[case::one_applies(
+        r#"{"team_id": "squad", "budget_scopes": [{"scope_id": "s", "budget_id": "b", "match": {"team_id": ["squad"]}, "group_by": [], "max_budget": 5.0, "budget_duration": "1mo"}]}"#
+    )]
+    fn a_cached_team_is_declined_unless_it_is_known_to_have_no_budget_scopes(#[case] entry: &str) {
+        assert_eq!(team(&cached(entry)).err(), Some("budget_scopes"));
     }
 
     fn cached_membership(entry: &str) -> TeamMembershipEntry {

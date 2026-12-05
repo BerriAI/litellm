@@ -13,7 +13,9 @@ import type { components } from "@/lib/http/schema";
 import { toast } from "@/lib/toast";
 import { formatNumberWithCommas } from "@/utils/dataUtils";
 
-type Scope = components["schemas"]["ScopeView"];
+type ScopeView = components["schemas"]["ScopeView"];
+type Scope = ScopeView & { match: ScopeView["match"] & { ai_tool: string[] } };
+const hasTool = (scope: ScopeView): scope is Scope => Boolean(scope.match.ai_tool?.length);
 type Budget = {
   tool_id: string;
   spend: number;
@@ -42,7 +44,7 @@ const scopesQuery = (teamId: string) => ({
       signal,
     });
     if (!data) throw error ?? new Error("AI tool budgets unavailable");
-    return data;
+    return data.filter(hasTool);
   },
 });
 

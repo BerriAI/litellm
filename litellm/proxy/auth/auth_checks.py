@@ -164,6 +164,7 @@ from litellm.redis.stores.spend_counters import (
 )
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.budget_repository import BudgetRepository, BudgetWithWindows
+from litellm.repositories.budget_scope_repository import BudgetScopeRepository
 from litellm.repositories.end_user_repository import EndUserRepository
 from litellm.repositories.jwt_key_mapping_repository import JWTKeyMappingRepository
 from litellm.repositories.model_access_group_budget_repository import (
@@ -3361,6 +3362,10 @@ async def cache_team_object(
 ) -> None:
     ## CACHE REFRESH TIME!
     team_table.last_refreshed_at = time.time()
+    if team_table.budget_scopes is None:
+        team_table.budget_scopes = await BudgetScopeRepository().for_team_when_connected(
+            team_table.team_id, team_table.organization_id
+        )
 
     key: Final = AuthObject.team(team_id)
     usage_cache: Final = None if proxy_logging_obj is None else proxy_logging_obj.internal_usage_cache.dual_cache
@@ -3815,9 +3820,7 @@ async def _get_team_object_from_user_api_key_cache(
     if response is None:
         raise Exception
 
-    from litellm.proxy.spend_tracking.budget_scopes import load_team_scopes
-
-    scopes: Final = await load_team_scopes(prisma_client, response.team_id, response.organization_id)
+    scopes: Final = await BudgetScopeRepository().for_team(response.team_id, response.organization_id)
     _response: Final = response.model_copy(update={"budget_scopes": scopes})
 
     # Load object_permission if object_permission_id exists but object_permission is not loaded
