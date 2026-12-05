@@ -376,6 +376,29 @@ def test_access_group_budget_refuses_traffic_once_spent_and_serves_again_after_d
 
 
 @pytest.mark.timeout(120)
+def test_access_group_budget_is_charged_for_a_request_by_the_provider_model_of_the_groups_deployment(
+    proxy: _BudgetProxy,
+) -> None:
+    gateway: Final = proxy.gateway
+    text: Final = "provider model name under budget"
+    with wire_server(_billed) as wire, gateway.scenario() as scenario:
+        group: Final = _budgeted_group(scenario, wire)
+        by_provider_model: Final = _Group(group.name, f"openai/{_PROVIDER_MODEL}", group.key)
+
+        _assert_served(_chat(gateway, by_provider_model, text, 1), wire, text, 1)
+
+        charged: Final = eventually(
+            lambda: _GroupBudget.model_validate_json(
+                gateway.request("GET", f"/access_group/{group.name}/budget").content
+            ),
+            lambda value: value.spend > 0,
+            seconds=60,
+        )
+        assert charged.spend == pytest.approx(_CALL_COST), charged
+        assert _budget_rows(group.name)[0]["spend"] == pytest.approx(_CALL_COST)
+
+
+@pytest.mark.timeout(120)
 @pytest.mark.parametrize("grant", ("team", "organization", "project"))
 def test_access_group_budget_refuses_a_key_granted_the_group_through_its_scope(
     proxy: _BudgetProxy, grant: Literal["team", "organization", "project"]

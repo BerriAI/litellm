@@ -324,6 +324,46 @@ impl<H: RouterHost> Call<'_, H> {
         }
     }
 
+    /// The deployments of `candidates` the host lets the caller use, for a request that asks
+    /// (`authorize_candidates`): every pick for the requested name runs it on what the name
+    /// resolved to, even nothing, and a caller the host restricts and leaves with none is refused.
+    /// A fallback hop to another name is the fallback access check's to allow.
+    pub(crate) async fn authorized(
+        &self,
+        ctx: &RoutingContext<'_>,
+        candidates: Vec<Arc<Deployment>>,
+    ) -> Result<Vec<Arc<Deployment>>, Error> {
+        if !ctx.request.authorize_candidates {
+            return Ok(candidates);
+        }
+        match self.host.authorize_candidates(ctx, &candidates).await? {
+            None => Ok(candidates),
+            Some(kept) if kept.is_empty() => Err(Error::NoAccessibleDeployment {
+                model: ctx.name.to_owned(),
+            }),
+            Some(kept) => Ok(kept),
+        }
+    }
+
+    /// A custom strategy's pick for `name`, which no resolution filtered: served only when the
+    /// caller may use it.
+    pub(crate) async fn authorized_pick(
+        &self,
+        snapshot: &RouterStateSnapshot,
+        op: &Op,
+        request: &RouterRequest,
+        name: &str,
+        deployment: Arc<Deployment>,
+    ) -> Result<Arc<Deployment>, Error> {
+        let ctx = self.context(snapshot, op, request, name, name, StrategyScope::Default);
+        let kept = self.authorized(&ctx, vec![deployment]).await?;
+        kept.into_iter()
+            .next()
+            .ok_or_else(|| Error::NoAccessibleDeployment {
+                model: name.to_owned(),
+            })
+    }
+
     /// The eligible deployments for `name`, in filter-chain order.
     pub(crate) async fn select_candidates(
         &self,
@@ -397,16 +437,70 @@ impl<H: RouterHost> Call<'_, H> {
         let usable = filter_team_based(resolution.deployments.clone(), request)?;
         // `_filter_reserved_deployments`: PTU shares keep holders to their share and everyone
         // else to the deployments split into none.
-        let (mut all, withheld) = crate::ptu::filter_shared(usable, team_id);
-        if withheld && all.is_empty() {
-            return Err(Error::PtuReserved {
+        let (shared, withheld) = crate::ptu::filter_shared(usable, team_id);
+        let scope = StrategyScope::Default;
+        let ctx = self.context(snapshot, op, request, &resolution.group, name, scope);
+        let hop_to = inputs.requested.as_deref().unwrap_or(name);
+        let fallback_hop = inputs.fallback_hop && hop_to != request.model;
+        let kept = if withheld && shared.is_empty() {
+            let reserved = Error::PtuReserved {
                 model: match resolution.kind {
                     ResolveKind::Id => first_model.unwrap_or_else(|| name.to_owned()),
                     ResolveKind::Wildcard | ResolveKind::SpecificDeployment => name.to_owned(),
                     _ => resolution.group.clone(),
                 },
-            });
-        }
+            };
+            if resolution.kind != ResolveKind::Wildcard
+                || !request.authorize_candidates
+                || fallback_hop
+            {
+                return Err(reserved);
+            }
+            let reserved_candidates = filter_team_based(resolution.deployments.clone(), request)?;
+            match self.authorized(&ctx, reserved_candidates).await {
+                Ok(_) => return Err(reserved),
+                Err(error) => Err(error),
+            }
+        } else if fallback_hop {
+            Ok(shared)
+        } else {
+            self.authorized(&ctx, shared).await
+        };
+        // A wildcard deployment the caller may not use: the name may still be the litellm model of
+        // deployments the caller may use, which the wildcard route resolved ahead of.
+        let (resolution, mut all) = match kept {
+            Err(Error::NoAccessibleDeployment { .. })
+                if resolution.kind == ResolveKind::Wildcard =>
+            {
+                let by_litellm_model = resolve_request(
+                    registry,
+                    name,
+                    true,
+                    caller,
+                    default_target,
+                    snapshot.settings.dynamic.default_ref(),
+                    self.health().timestamp(),
+                )?
+                .ok_or_else(|| Error::NoAccessibleDeployment {
+                    model: name.to_owned(),
+                })?;
+                let usable = filter_team_based(by_litellm_model.deployments.clone(), request)?;
+                let (shared, withheld) = crate::ptu::filter_shared(usable, team_id);
+                let scope = StrategyScope::Default;
+                let ctx = self.context(snapshot, op, request, &by_litellm_model.group, name, scope);
+                if withheld && shared.is_empty() {
+                    let reserved =
+                        filter_team_based(by_litellm_model.deployments.clone(), request)?;
+                    self.authorized(&ctx, reserved).await?;
+                    return Err(Error::PtuReserved {
+                        model: name.to_owned(),
+                    });
+                }
+                let kept = self.authorized(&ctx, shared).await?;
+                (by_litellm_model, kept)
+            }
+            kept => (resolution, kept?),
+        };
         let skip_batch_only = skips_batch_only(request, &all);
         let listed =
             request.pass_through == Some(PassThrough::Listed) && !resolution.kind.is_single();

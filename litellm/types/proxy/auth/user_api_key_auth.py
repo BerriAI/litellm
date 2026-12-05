@@ -9,7 +9,7 @@ from typing import (
     TypeAlias,
 )
 
-from pydantic import ConfigDict, Field, PrivateAttr, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, model_validator
 from typing_extensions import TypeIs  # noqa: TID251  # narrows the before-validator input without copying it
 
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
@@ -62,6 +62,16 @@ _UntypedDict: TypeAlias = dict[Any, Any]
 
 def _is_str_keyed_dict(value: object) -> TypeIs[dict[str, object]]:  # guard-ok: pydantic input and JSON keys are str
     return isinstance(value, dict)
+
+
+class DeploymentSelector(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    litellm_model: str
+    public_names: tuple[str, ...]
+
+    def covers(self, model: str) -> bool:
+        return model == self.litellm_model or self.public_names == (model,)
 
 
 class LiteLLM_VerificationTokenView(LiteLLM_VerificationToken):
@@ -296,6 +306,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         ),
     )
     customer_hierarchy_started_at: datetime | None = Field(default=None, exclude=True)
+    deployment_selector: DeploymentSelector | None = Field(default=None, exclude=True)
     budget_reservation: dict[str, object] | None = Field(default=None, exclude=True)
     budget_scope_counters: tuple[ScopeCounter, ...] = Field(default=(), exclude=True)
     budget_plan: BudgetPlan | None = Field(default=None, exclude=True)
@@ -333,6 +344,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("mcp_admitted_user_subject", None)
         values.pop("requires_fresh_policy", None)
         values.pop("customer_hierarchy_started_at", None)
+        values.pop("deployment_selector", None)
         values.pop("mcp_explicit_grants_only", None)
         values.pop("mcp_source_team_rpm_limits", None)
         values.pop("mcp_session_resource_server_ids", None)

@@ -397,7 +397,16 @@ impl<H: RouterHost> Call<'_, H> {
         };
         let target = &level.target;
         let (healthy_deployments, all) = self
-            .select_candidates(snapshot, op, request, &target.group, &counting())
+            .select_candidates(
+                snapshot,
+                op,
+                request,
+                &target.group,
+                &SelectInputs {
+                    fallback_hop: level.at.level > 0,
+                    ..counting()
+                },
+            )
             .await
             .map(|c| {
                 let (healthy, all) = (
