@@ -1432,7 +1432,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         before keying the marker dict. The marker is stored in
         ``kwargs["litellm_params"]["metadata"]["_otel_internal"]`` so it is
         request-local (kwargs is shared across the sync/async callbacks and
-        lifecycle hooks for one request).
+        lifecycle hooks for one request). Callers can pass one ``metadata``
+        dict to concurrent calls, which then share that marker dict, so the
+        key also includes ``litellm_call_id``.
         """
         _otel_internal = self._otel_internal_state(kwargs)
 
@@ -1444,6 +1446,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         dedupe_key: Final = (
             self.__class__.__name__,
             id(self),
+            kwargs.get("litellm_call_id"),
             kwargs.get("current_attempt_api_call_start_time") if scope == ("failure",) else None,
             *(_freeze_for_dedupe(part) for part in scope),
         )
