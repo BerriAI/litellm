@@ -484,8 +484,9 @@ def test_write_health_state_to_router_cache_noop_when_nothing_opted_in(monkeypat
     fake_router.health.return_value.health_checks.set_deployment_health_states.assert_not_called()
 
 
-def test_write_health_state_to_router_cache_populates_for_listing_filter(monkeypatch):
-    """`model_list_healthy_only` needs the health cache, but must not start
+@pytest.mark.parametrize("listing_setting", ["model_list_healthy_only", "model_metadata_healthy_only"])
+def test_write_health_state_to_router_cache_populates_for_listing_filter(monkeypatch, listing_setting):
+    """Both listing settings need the health cache, but must not start
     cooling deployments down: that stays behind enable_health_check_routing."""
     fake_router = MagicMock()
     fake_router.settings.return_value = RouterSettings(
@@ -493,7 +494,7 @@ def test_write_health_state_to_router_cache_populates_for_listing_filter(monkeyp
     )
 
     monkeypatch.setattr(proxy_server, "llm_router", fake_router)
-    monkeypatch.setattr(proxy_server, "general_settings", {"model_list_healthy_only": True})
+    monkeypatch.setattr(proxy_server, "general_settings", {listing_setting: True})
 
     fake_states = {"m1": {"is_healthy": True}, "m2": {"is_healthy": False}}
 

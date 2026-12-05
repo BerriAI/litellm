@@ -120,9 +120,11 @@ def route_entry_points_to_stubs(router: _RouterDouble) -> _RouterDouble:
             return router.routing_group_has_alternatives(name)
         raise AssertionError(f"unstubbed resolve kind {kind!r}")
 
-    def _group(name, *, field="info", include_hidden=False, team_id=None):
+    def _group(name, *, field="info", include_hidden=False, team_id=None, unhealthy_deployment_ids=frozenset()):
         if field == "info":
-            return router.get_model_group_info(model_group=name, **_given(team_id=team_id))
+            return router.get_model_group_info(
+                model_group=name, **_given(team_id=team_id, unhealthy_deployment_ids=unhealthy_deployment_ids or None)
+            )
         if field == "display_name":
             return router.get_configured_display_name(name)
         if field == "service_tiers":
