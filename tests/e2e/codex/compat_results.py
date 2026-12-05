@@ -19,6 +19,8 @@ _ROW_FILE_PREFIX: Final = "test_"
 _ROW_FILE_SUFFIX: Final = "_e2e.py"
 _ROW_CLASS_PREFIX: Final = "TestCodex"
 _WORD_BOUNDARY: Final = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_RUN_DUMP_PREFIX: Final = f"{CodexRun.__name__}("
+_STDERR_TAIL: Final = 400
 
 
 class _Frozen(BaseModel):
@@ -144,13 +146,19 @@ def _failure(item: pytest.Item, call: pytest.CallInfo[None], report: pytest.Test
 def _exception_failure(item: pytest.Item, excinfo: pytest.ExceptionInfo[BaseException]) -> str:
     test_entries: Final = tuple(entry for entry in excinfo.traceback if entry.path == item.path)
     runs: Final = tuple(chain.from_iterable(_codex_runs(entry.locals) for entry in test_entries))
-    stopped_runs: Final = (run.errors for run in runs if run.exit_code != 0)
-    errors: Final = tuple(dict.fromkeys(error.message for error in chain.from_iterable(stopped_runs)))
-    if errors:
-        return f"Codex stopped with the error: {'; '.join(errors)}"
-    if runs:
+    stops: Final = tuple(dict.fromkeys(_stop_cause(run) for run in runs if run.exit_code != 0))
+    if stops:
+        return "; ".join(stops)
+    if test_entries and str(excinfo.value).startswith(_RUN_DUMP_PREFIX):
         return f"This check failed: {' '.join(str(test_entries[-1].statement).split())}"
     return excinfo.exconly()
+
+
+def _stop_cause(run: CodexRun) -> str:
+    if run.errors:
+        return f"Codex stopped with the error: {run.errors[-1].message}"
+    stderr_tail: Final = " ".join(run.stderr.split())[-_STDERR_TAIL:]
+    return f"Codex exited with code {run.exit_code}: {stderr_tail}".removesuffix(": ")
 
 
 def _codex_runs(frame_locals: Mapping[str, object]) -> tuple[CodexRun, ...]:

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import subprocess
 import sys
 from argparse import ArgumentParser
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from itertools import chain
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Final, Literal
@@ -16,7 +18,11 @@ from codex.setups import SETUPS
 
 SCHEMA_VERSION: Final = "1"
 REGRESSION_EXIT_CODE: Final = 3
+OUT_OF_ORDER_EXIT_CODE: Final = 4
 MISSING: Final = "missing"
+CODEX_DIR: Final = Path(__file__).resolve().parent
+
+type IsAncestor = Callable[[str, str], bool | None]
 
 
 class _Frozen(BaseModel):
@@ -65,6 +71,7 @@ class PublishArgs(_Frozen):
     command: Literal["publish"]
     new: FilePath
     published: FilePath
+    accept_regressions: bool
 
 
 CLI_ARGS: Final = TypeAdapter[BuildArgs | RegressionArgs | PublishArgs](
@@ -83,8 +90,13 @@ def latest_attempts(results: tuple[CellResult, ...]) -> tuple[CellResult, ...]:
     first_failures: Final = MappingProxyType(
         {result.nodeid: result.outcome.error for result in reversed(results) if isinstance(result.outcome, Failed)}
     )
-    latest: Final = MappingProxyType({result.nodeid: result for result in results})
+    decided: Final = (result for result in results if not _skipped_after_failure(result, first_failures))
+    latest: Final = MappingProxyType({result.nodeid: result for result in decided})
     return tuple(_note_rerun(result, first_failures.get(result.nodeid)) for result in latest.values())
+
+
+def _skipped_after_failure(result: CellResult, first_failures: Mapping[str, str]) -> bool:
+    return isinstance(result.outcome, NotTested) and result.nodeid in first_failures
 
 
 def _note_rerun(result: CellResult, first_failure: str | None) -> CellResult:
@@ -200,12 +212,46 @@ def _regressions(args: RegressionArgs) -> int:
     return REGRESSION_EXIT_CODE if _report_regressions(_read(args.old), _read(args.new)) else 0
 
 
-def _publish(args: PublishArgs) -> int:
+def _publish(args: PublishArgs, is_ancestor: IsAncestor) -> int:
+    published: Final = _read(args.published)
     new: Final = _read(args.new)
-    if _report_regressions(_read(args.published), new):
+    out_of_order: Final = _out_of_order(published, new, is_ancestor)
+    if out_of_order is not None:
+        _ = sys.stderr.write(out_of_order + "\n")
+        return OUT_OF_ORDER_EXIT_CODE
+    if _report_regressions(published, new) and not args.accept_regressions:
         return REGRESSION_EXIT_CODE
     _write(new, args.published)
     return 0
+
+
+def _out_of_order(published: Matrix, new: Matrix, is_ancestor: IsAncestor) -> str | None:
+    match is_ancestor(published.litellm_version, new.litellm_version):
+        case True:
+            return None
+        case False:
+            return (
+                f"The new table tested LiteLLM {new.litellm_version}, "
+                f"which does not come after the published table's {published.litellm_version}"
+            )
+        case None:
+            return (
+                f"This checkout cannot tell whether LiteLLM {new.litellm_version} comes after "
+                f"{published.litellm_version}. Fetch both commits and run publish again"
+            )
+
+
+def git_is_ancestor(older: str, newer: str, *, repo: Path) -> bool | None:
+    check: Final = subprocess.run(
+        ("git", "-C", str(repo), "merge-base", "--is-ancestor", older, newer), capture_output=True, check=False
+    )
+    match check.returncode:
+        case 0:
+            return True
+        case 1:
+            return False
+        case _:
+            return None
 
 
 def _read(path: Path) -> Matrix:
@@ -223,7 +269,7 @@ def _report_regressions(old: Matrix, new: Matrix) -> tuple[Regression, ...]:
     return regressions
 
 
-def main(argv: tuple[str, ...]) -> int:
+def main(argv: tuple[str, ...], is_ancestor: IsAncestor = partial(git_is_ancestor, repo=CODEX_DIR)) -> int:
     parser: Final = ArgumentParser(prog="python -m codex.matrix_builder")
     commands: Final = parser.add_subparsers(dest="command", required=True)
     build: Final = commands.add_parser("build")
@@ -237,13 +283,14 @@ def main(argv: tuple[str, ...]) -> int:
     publish: Final = commands.add_parser("publish")
     _ = publish.add_argument("--new", required=True)
     _ = publish.add_argument("--published", required=True)
+    _ = publish.add_argument("--accept-regressions", dest="accept_regressions", action="store_true")
     match CLI_ARGS.validate_python(vars(parser.parse_args(argv))):
         case BuildArgs() as build_args:
             return _build(build_args)
         case RegressionArgs() as regression_args:
             return _regressions(regression_args)
         case PublishArgs() as publish_args:
-            return _publish(publish_args)
+            return _publish(publish_args, is_ancestor)
 
 
 if __name__ == "__main__":

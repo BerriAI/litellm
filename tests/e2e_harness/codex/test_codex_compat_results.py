@@ -119,15 +119,15 @@ EXPECTED_CELLS: Final[MappingProxyType[tuple[str, str], Outcome]] = MappingProxy
         ("flaky", "bedrock_runtime"): NotTested(),
     }
 )
-FAILURES_ROW: Final = """
-import pytest
+CODEX_RUNS: Final = """
 from codex.run import CodexError, CodexRun
 
 RATE_LIMITED = CodexError(message="exceeded retry limit, last status: 429 Too Many Requests", status_code=429)
 RECONNECTING = CodexError(message="Reconnecting... 1/5", status_code=None)
+PANIC = "Reading prompt from stdin...\\nthread 'main' panicked at src/main.rs:9:5:\\n  boom\\n"
 
 
-def codex_run(exit_code, errors):
+def codex_run(exit_code, errors=(), stderr=""):
     return CodexRun(
         exit_code=exit_code,
         thread_id="thread",
@@ -137,23 +137,60 @@ def codex_run(exit_code, errors):
         answer="",
         usage=None,
         errors=errors,
-        stderr="",
+        stderr=stderr,
         web_searches=0,
     )
+"""
+FAILURES_ROW: Final = """
+import pytest
+from codex_runs import PANIC, RATE_LIMITED, RECONNECTING, codex_run
+from codex.setups import require_feature
 
 
 @pytest.mark.parametrize(
     "deployment",
     (
-        pytest.param((1, (RATE_LIMITED, RATE_LIMITED)), id="openai"),
+        pytest.param((1, (RECONNECTING, RATE_LIMITED, RATE_LIMITED)), id="openai"),
         pytest.param((0, ()), id="vertex_ai"),
         pytest.param((0, (RECONNECTING,)), id="azure_openai"),
+        pytest.param((101, (), PANIC), id="bedrock_runtime"),
     ),
 )
 class TestCodexFailures:
     def test_cell(self, deployment):
         run = codex_run(*deployment)
         assert run.answer == "the marker", run
+
+
+@pytest.mark.parametrize("deployment", (pytest.param("missing", id="openai"),))
+class TestCodexMissingFeature:
+    def test_cell(self, deployment):
+        run = codex_run(0)
+        require_feature(run.answer == "the marker", run)
+"""
+LATER_STEP_ROW: Final = """
+import subprocess
+
+import pytest
+from codex_runs import codex_run
+
+
+@pytest.mark.parametrize(
+    "deployment",
+    (
+        pytest.param("times_out", id="openai"),
+        pytest.param("no_thread", id="vertex_ai"),
+        pytest.param("wrong_answer", id="azure_openai"),
+    ),
+)
+class TestCodexLaterStep:
+    def test_cell(self, deployment):
+        run = codex_run(0)
+        if deployment == "times_out":
+            raise subprocess.TimeoutExpired(cmd="codex exec resume", timeout=600)
+        if deployment == "no_thread":
+            _ = {}["thread_id"]
+        assert run.answer == "the marker", "the answer lacked the marker"
 """
 RECORDED_PHASES: Final = 8
 INNER_PLUGINS_OFF: Final = ("-p", "no:cacheprovider", "-p", "no:asyncio", "-p", "no:pytest-retry")
@@ -220,22 +257,36 @@ def test_nothing_is_written_without_the_results_path(
     assert not results.parent.exists()
 
 
-def test_a_failed_cell_gives_the_codex_error_or_the_failed_check_instead_of_the_whole_run(
+def test_a_failed_cell_gives_why_codex_stopped_or_the_failed_check_instead_of_the_whole_run(
     pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     results: Final = pytester.path / "results" / "codex.jsonl"
     monkeypatch.setenv(RESULTS_PATH_ENV, str(results))
     _ = pytester.makeconftest(CONFTEST)
+    _ = (pytester.path / "codex_runs.py").write_text(CODEX_RUNS)
     _ = (pytester.path / "test_failures_e2e.py").write_text(FAILURES_ROW)
+    _ = (pytester.path / "test_later_step_e2e.py").write_text(LATER_STEP_ROW)
 
-    pytester.runpytest_inprocess(*INNER_PLUGINS_OFF).assert_outcomes(failed=3)
+    pytester.runpytest_inprocess(*INNER_PLUGINS_OFF).assert_outcomes(failed=8)
 
-    assert {result.setup: result.outcome for result in read_results(results)} == {
-        "openai": Failed(
+    assert {(result.row_name, result.setup): result.outcome for result in read_results(results)} == {
+        ("Failures", "openai"): Failed(
             error="Codex stopped with the error: exceeded retry limit, last status: 429 Too Many Requests"
         ),
-        "vertex_ai": Failed(error='This check failed: assert run.answer == "the marker", run'),
-        "azure_openai": Failed(error='This check failed: assert run.answer == "the marker", run'),
+        ("Failures", "vertex_ai"): Failed(error='This check failed: assert run.answer == "the marker", run'),
+        ("Failures", "azure_openai"): Failed(error='This check failed: assert run.answer == "the marker", run'),
+        ("Failures", "bedrock_runtime"): Failed(
+            error="Codex exited with code 101: Reading prompt from stdin... thread 'main' panicked at "
+            + "src/main.rs:9:5: boom"
+        ),
+        ("Missing feature", "openai"): Failed(
+            error='This check failed: require_feature(run.answer == "the marker", run)'
+        ),
+        ("Later step", "openai"): Failed(
+            error="subprocess.TimeoutExpired: Command 'codex exec resume' timed out after 600 seconds"
+        ),
+        ("Later step", "vertex_ai"): Failed(error="KeyError: 'thread_id'"),
+        ("Later step", "azure_openai"): Failed(error="AssertionError: the answer lacked the marker"),
     }
 
 
