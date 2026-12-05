@@ -60,6 +60,8 @@ fn every_path_form_of_a_family_maps_to_it_and_other_paths_to_none() {
         ("/v1/live/sessions", Some(Realtime)),
         ("/vertex_ai/live", Some(Realtime)),
         ("/anthropic/v1/files/file_1", Some(Files)),
+        ("/openai/v1/batches/batch_1/cancel", Some(Batches)),
+        ("/azure/v1/batches", Some(Batches)),
         ("/harness/v1/chat/completions", Some(Chat)),
         ("/harness/v1/models", None),
         (
