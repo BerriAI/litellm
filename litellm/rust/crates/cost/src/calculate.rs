@@ -49,7 +49,7 @@ pub fn calculate(
 
 type Charge = (Meter, Quantity);
 
-/// The prompt-side charges, grouped the way main adds them: the cache reads and the cache writes
+/// The prompt-side charges, grouped the way Python adds them: the cache reads and the cache writes
 /// are each summed on their own before joining the total
 fn prompt_charges(quote: &Quote<'_>, usage: &Usage) -> Vec<Vec<Charge>> {
     let input = |kind: TokenKind| usage.tokens.input.get(&kind).copied().unwrap_or(0);

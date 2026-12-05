@@ -89,7 +89,7 @@ def test_bundled_crypto_without_waiver_fails_even_when_inventoried(tmp_path: Pat
     ("relative", "label"),
     [
         ("site-packages/granian/_granian.cpython-313-aarch64-linux-gnu.so", "BoringSSL"),
-        ("site-packages/litellm/rust_bridge/_native.abi3.so", "BoringSSL"),
+        ("site-packages/litellm/rust_bridge/_rust.abi3.so", "BoringSSL"),
         ("prisma/binaries/node_modules/prisma/query-engine-debian-openssl-3.0.x", "BoringSSL"),
     ],
 )

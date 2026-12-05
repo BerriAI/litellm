@@ -37,23 +37,23 @@ impl KeyDatabase {
     /// The key whose hash is `hash` with nothing nested, or `None` when no key has it. A hash
     /// rotated away from a key within its grace period answers with the active key. One query,
     /// so a host bounds it alone and reads the object permission under a bound of its own.
-    pub async fn key(&self, hash: &KeyHash, side: Side) -> Result<Option<KeyEntry>, Error> {
+    pub async fn find_key(&self, hash: &KeyHash, side: Side) -> Result<Option<KeyEntry>, Error> {
         let Some(found) = self.keys.find(hash.as_str(), side).await? else {
             return Ok(None);
         };
         key_entry(found.view(), None, found.last_refreshed_at).map(Some)
     }
 
-    /// [`Self::key`] with the object permission it points at, for a host with no bound of its
+    /// [`Self::find_key`] with the object permission it points at, for a host with no bound of its
     /// own to put between the two reads. A permission row that is gone leaves `object_permission`
     /// empty on either side, for the caller to refuse.
     pub async fn read(&self, hash: &KeyHash, side: Side) -> Result<Option<KeyEntry>, Error> {
-        let Some(key) = self.key(hash, side).await? else {
+        let Some(key) = self.find_key(hash, side).await? else {
             return Ok(None);
         };
         let object_permission = self
             .object_permissions
-            .nested(key.object_permission_id.as_deref(), side)
+            .find_object_permission(key.object_permission_id.as_deref(), side)
             .await?;
         Ok(Some(KeyEntry {
             object_permission,
@@ -62,7 +62,7 @@ impl KeyDatabase {
     }
 }
 
-/// The entry `main`'s `get_key_object` cached for the row, which Python's `cache_key_object` still
+/// The entry Python's `get_key_object` cached for the row, which Python's `cache_key_object` still
 /// writes for every key a management endpoint changes: the row through the view model with its
 /// nulls dropped, then the full `UserAPIKeyAuth` dump. The paired cases in this crate's
 /// `tests/key.rs` and `tests/unit/redis/stores/test_auth_cache_key.py` pin the two to the same

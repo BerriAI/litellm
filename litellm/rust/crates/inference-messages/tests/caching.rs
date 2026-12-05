@@ -433,3 +433,64 @@ async fn a_mock_is_stored_under_the_caller_key_only_when_unstreamed(
     assert!(hooks.facts.lock().unwrap().is_empty());
     assert_eq!(service.entry.lock().unwrap().is_some(), stored);
 }
+
+const STREAMED: &str = concat!(
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+);
+
+/// Only a stream read to its end fills the cache, so a stream its client drops, after all of its
+/// events arrived but before its end, leaves the next identical call to the provider.
+#[rstest]
+#[case::read_to_its_end(usize::MAX, 1)]
+#[case::dropped_before_its_end(1, 2)]
+#[tokio::test]
+async fn a_stream_fills_the_cache_only_once_it_is_read_to_its_end(
+    cache: Arc<dyn ResponseCacheService>,
+    #[case] read: usize,
+    #[case] provider_calls: usize,
+) {
+    use futures_util::StreamExt;
+    use litellm_inference_messages::{MessagesCall, MessagesCallResponse};
+    let streamed = || {
+        wiremock::ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(STREAMED)
+    };
+    let upstream = support::upstream([streamed(), streamed()]).await;
+    let hooks = ChangingHooks::default();
+    let route = support::messages_route(litellm_inference_testing::no_secrets())
+        .with_cache(ScopedCache::new(cache, CacheScope::Shared));
+    let request = || {
+        MessagesCall {
+        body: serde_json::from_value(json!({"model": "claude-haiku-5-5", "stream": true, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16})).unwrap(),
+        api_key: Some("provider-key".into()),
+        api_base: Some(upstream.uri()),
+        custom_llm_provider: Some("anthropic".into()),
+        litellm_params: Default::default(),
+        extra_headers: None,
+        provider_specific_header: None,
+        timeout: None,
+        shaping: Default::default(),
+    }
+    };
+    let MessagesCallResponse::Stream { chunks, .. } =
+        route.execute(request(), &hooks, None).await.unwrap()
+    else {
+        panic!("expected a stream");
+    };
+    let delivered: Vec<_> = chunks.take(read).collect().await;
+    drop(delivered);
+
+    let second = route.execute(request(), &hooks, None).await.unwrap();
+    let MessagesCallResponse::Stream { chunks, .. } = second else {
+        panic!("expected a stream");
+    };
+    let _: Vec<_> = chunks.collect().await;
+
+    assert_eq!(support::received(&upstream).await.len(), provider_calls);
+}
