@@ -1306,6 +1306,7 @@ def test_model_prices_backup_is_synchronized(prices: dict):
         ("gpt-6.1-terra", "eu/gpt-6.1-terra"),
         ("gpt-6.1-terra", "apac/gpt-6.1-terra"),
         ("whisper", "whisper-1"),
+        ("us-gov/gpt-4o", "us-gov/gpt-4o-2024-11-20"),
         ("us-gov/o3-mini", "us-gov/o3-mini-2025-01-31"),
     ),
 )

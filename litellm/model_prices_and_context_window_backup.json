@@ -77733,6 +77733,8 @@
     },
     "azure/us-gov/gpt-4o": {
         "cache_read_input_token_cost": 1.719e-06,
+        "deprecation_date": "2027-04-14",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule-gov",
         "input_cost_per_token": 3.438e-06,
         "output_cost_per_token": 1.375e-05,
         "litellm_provider": "azure",
