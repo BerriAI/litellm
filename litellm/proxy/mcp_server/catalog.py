@@ -25,6 +25,7 @@ from typing_extensions import Self
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
+from litellm.proxy.mcp_server.lens import BuiltinLensServer
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
 
 if TYPE_CHECKING:
@@ -105,13 +106,14 @@ def _check_oauth_revision(selected: MCPServer, candidate: MCPServer | None) -> N
 def _snapshot(manager: MCPServerManager, database_identity: str) -> CatalogSnapshot:
     from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 
-    servers: Final = manager.config_mcp_servers | manager.registry
+    servers: Final = manager.live_registry()
     detached: Final = MappingProxyType({key: value.model_copy(deep=True) for key, value in servers.items()})
     serialized: Final = json.dumps(
         (
             database_identity,
             tuple(sorted(manager.registry)),
             tuple((key, _configuration_identity(value)) for key, value in sorted(manager.config_mcp_servers.items())),
+            tuple(_configuration_identity(value) for value in servers.values() if isinstance(value, BuiltinLensServer)),
         ),
         sort_keys=True,
     )
@@ -142,6 +144,10 @@ class CatalogSnapshots:
             "mcp_catalog_routing", default=None
         )
 
+    def invalidate_snapshot(self) -> None:
+        self._shared_snapshot = None
+        self._refresh_complete = False
+
     def current(self) -> CatalogSnapshot | None:
         scoped: Final = self._operation.get()
         return scoped[0] if scoped is not None and not scoped[1].is_set() else None
@@ -155,7 +161,7 @@ class CatalogSnapshots:
 
     def registry(self) -> Mapping[str, MCPServer]:
         snapshot: Final = self.current()
-        return snapshot.servers if snapshot is not None else self.manager.config_mcp_servers | self.manager.registry
+        return snapshot.servers if snapshot is not None else self.manager.live_registry()
 
     async def _fresh_snapshot(self) -> CatalogSnapshot:
         from fastapi import HTTPException
@@ -196,11 +202,14 @@ class CatalogSnapshots:
         if snapshot is None or server.server_id not in snapshot.servers:
             return
         expected: Final = snapshot.servers[server.server_id]
-        registered: Final = self.manager.registry.get(server.server_id) or self.manager.config_mcp_servers.get(
-            server.server_id
+        registered: Final = (
+            self.manager.live_registry().get(server.server_id)
+            if isinstance(expected, BuiltinLensServer)
+            else self.manager.registry.get(server.server_id) or self.manager.config_mcp_servers.get(server.server_id)
         )
         if (
             registered is None
+            or type(registered) is not type(expected)
             or registered.updated_at != expected.updated_at
             or server.updated_at != expected.updated_at
         ):
@@ -243,7 +252,7 @@ class CatalogSnapshots:
     ) -> MappingProxyType[str, str]:
         from litellm.proxy.mcp_server.utils import normalize_server_name
 
-        current: Final = self.manager.config_mcp_servers | self.manager.registry
+        current: Final = self.manager.live_registry()
         unchanged: Final = (
             server
             for key, server in servers.items()
@@ -303,7 +312,7 @@ class CatalogSnapshots:
         if revision is None or revision != self._applied_revision:
             return False
         return (
-            snapshot.servers == (self.manager.config_mcp_servers | self.manager.registry)
+            snapshot.servers == self.manager.live_registry()
             and not any(server.spec_path for server in self.manager.registry.values())
             and not any(oauth_endpoints_unresolved(server) for server in snapshot.servers.values())
         )
@@ -334,8 +343,8 @@ class CatalogSnapshots:
             {key: value.model_copy(deep=True) for key, value in self.manager.config_mcp_servers.items()}
         )
         live_registry: Final = self.manager.registry
-        previous_servers: Final = previous_config | MappingProxyType(
-            {key: value.model_copy(deep=True) for key, value in live_registry.items()}
+        previous_servers: Final = self.manager.with_lens_fallback(
+            dict(previous_config) | {key: value.model_copy(deep=True) for key, value in live_registry.items()}
         )
         config_identities: Final = MappingProxyType(
             {key: _configuration_identity(value) for key, value in previous_config.items()}
@@ -371,7 +380,7 @@ class CatalogSnapshots:
                     ),
                 )
                 concurrent_routes: Final = self._unchanged_routing(
-                    self.manager.config_mcp_servers | live_registry,
+                    self.manager.with_lens_fallback(self.manager.config_mcp_servers | live_registry),
                     MappingProxyType(
                         {
                             name: owner
@@ -383,7 +392,7 @@ class CatalogSnapshots:
                 )
                 removed_routes: Final = initial_routing.keys() - self.manager.published_tool_routes.keys()
                 retained_staged_routes: Final = self._unchanged_routing(
-                    previous_config | self.manager.registry,
+                    self.manager.with_lens_fallback(dict(previous_config) | self.manager.registry),
                     MappingProxyType(
                         {
                             name: owner
@@ -430,9 +439,7 @@ class CatalogSnapshots:
             closed.set()
             self._staged_routing.reset(routing_token)
 
-    async def _stage_servers(
-        self, rows: Sequence[BaseModel], *, reuse_unchanged: bool
-    ) -> dict[str, MCPServer]:  # mutable-ok: assign_unique_short_prefix requires a dict registry
+    async def _stage_servers(self, rows: Sequence[BaseModel], *, reuse_unchanged: bool) -> Mapping[str, MCPServer]:
         from litellm.proxy.mcp_server.db import LiteLLM_MCPServerTable
         from litellm.proxy.mcp_server.mcp_server_manager import (
             carry_forward_resolved_oauth_endpoints,

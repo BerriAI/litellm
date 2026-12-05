@@ -642,7 +642,9 @@ async def maybe_run_chat_completion_agentic_loop(
             max_loops=max_loops,
             model=model,
             stream=stream,
-            answered_at_cap=callback.answers_tool_calls_at_agentic_loop_cap(custom_llm_provider),
+            answered_at_cap=callback.answers_tool_calls_at_agentic_loop_cap(
+                custom_llm_provider, CHAT_COMPLETION_AGENTIC_SURFACE
+            ),
         )
         if fingerprint is None:
             return _end_refused_turn(
@@ -796,7 +798,9 @@ async def run_chat_completion_agentic_hooks(
             max_loops=max_loops,
             model=model,
             stream=stream,
-            answered_at_cap=callback.answers_tool_calls_at_agentic_loop_cap(custom_llm_provider),
+            answered_at_cap=callback.answers_tool_calls_at_agentic_loop_cap(
+                custom_llm_provider, CHAT_COMPLETION_AGENTIC_SURFACE
+            ),
         )
         if fingerprint is None:
             return await _refused_chat_turn(
