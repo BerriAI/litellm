@@ -1665,7 +1665,6 @@ async def test_role_less_requests_do_not_count_toward_the_deployments_failure_ra
     for _ in range(6):
         with pytest.raises(litellm.MalformedRequestFieldError):
             await send(router, json.loads('[{"content": "hi"}]'))
-    await asyncio.sleep(1)
 
     assert _should_cooldown_deployment(router, "d1", 500, Exception("Test")) is False
 
