@@ -10131,3 +10131,81 @@ def test_thinking_false_sends_no_thinking_to_a_model_that_always_thinks(
     assert _openai_compatible_body_sent(respx_mock, model, thinking=False) == _openai_compatible_body_sent(
         respx_mock, model
     )
+
+
+_AWS_TEST_CREDENTIALS: Final = {
+    "aws_access_key_id": "test-key-id",
+    "aws_secret_access_key": "test-secret",
+    "aws_region_name": "us-east-1",
+}
+_FAKE_ENDPOINT: Final = {"api_base": "https://thinking-route.example.com", "api_key": "fake-key"}
+
+
+@pytest.fixture
+def default_thinker_on_every_route(thinking_rows: tuple[str, str, str]) -> str:
+    opus_5_rows: Final = {
+        key.replace("claude-opus-5", thinking_rows[0]): {
+            **value,
+            "thinking_on_by_default": True,
+            "thinking_always_on": False,
+        }
+        for key, value in litellm.model_cost.items()
+        if key.endswith("claude-opus-5")
+    }
+    litellm.register_model(opus_5_rows, persist_across_reloads=False)
+    return thinking_rows[0]
+
+
+def _thinking_sent_on_route(respx_mock: respx.MockRouter, model: str, **params: object) -> object:
+    route: Final = respx_mock.route(method="POST").mock(
+        return_value=httpx.Response(400, json={"error": {"message": "request captured"}})
+    )
+    with pytest.raises(litellm.BadRequestError):
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hello"}],
+            max_tokens=4096,
+            num_retries=0,
+            thinking=False,
+            **params,
+        )
+    body: Final = json.loads(route.calls.last.request.content)
+    return body.get("thinking", body.get("additionalModelRequestFields", {}).get("thinking"))
+
+
+@pytest.mark.parametrize(
+    "route, params",
+    [
+        ("anthropic/{}", {"api_key": "fake-key"}),
+        ("azure_ai/{}", _FAKE_ENDPOINT),
+        ("bedrock/converse/us.anthropic.{}", _AWS_TEST_CREDENTIALS),
+        ("bedrock/invoke/us.anthropic.{}", _AWS_TEST_CREDENTIALS),
+        ("bedrock_mantle/anthropic.{}", _AWS_TEST_CREDENTIALS),
+        ("databricks/databricks-{}", _FAKE_ENDPOINT),
+        ("snowflake/{}", _FAKE_ENDPOINT),
+    ],
+)
+def test_thinking_false_turns_off_default_thinking_on_every_route_that_builds_anthropic_thinking(
+    default_thinker_on_every_route: str, respx_mock: respx.MockRouter, route: str, params: Mapping[str, object]
+) -> None:
+    assert _thinking_sent_on_route(respx_mock, route.format(default_thinker_on_every_route), **params) == {
+        "type": "disabled"
+    }
+
+
+def test_thinking_false_turns_off_default_thinking_on_vertex_ai(
+    default_thinker_on_every_route: str, respx_mock: respx.MockRouter
+) -> None:
+    with patch.object(
+        litellm_main.vertex_partner_models_chat_completion,
+        "_ensure_access_token",
+        return_value=("test-token", "test-project"),
+    ):
+        sent: Final = _thinking_sent_on_route(
+            respx_mock,
+            f"vertex_ai/{default_thinker_on_every_route}",
+            vertex_project="test-project",
+            vertex_location="global",
+        )
+
+    assert sent == {"type": "disabled"}

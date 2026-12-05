@@ -9078,7 +9078,7 @@ def validate_and_fix_thinking_param(
 
 
 _ROUTES_SENDING_ANTHROPIC_THINKING: Final = frozenset(
-    ("anthropic", "azure_ai", "bedrock", "bedrock_mantle", "databricks", "vertex_ai")
+    ("anthropic", "azure_ai", "bedrock", "bedrock_mantle", "databricks", "snowflake", "vertex_ai")
 )
 
 
