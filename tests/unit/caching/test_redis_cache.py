@@ -6,6 +6,7 @@ import types
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import timedelta
+from types import MappingProxyType
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -309,44 +310,44 @@ async def test_async_register_script_namespaces_keys(namespace, raw_keys, expect
 # lazily against the calling loop's client and cached per loop.
 
 
+def _script_client() -> MagicMock:
+    client: Final = MagicMock()
+    client.register_script = MagicMock(return_value=AsyncMock(return_value="ok"))
+    return client
+
+
 @pytest.mark.parametrize("namespace", [None, "litellm_sandbox"])
 def test_async_register_script_binds_per_event_loop(namespace, monkeypatch):
     monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
-    redis_cache = RedisCache(namespace=namespace)
+    redis_cache: Final = RedisCache(namespace=namespace)
+    unique_script: Final = "return 'lit3298'"
 
-    clients_built = {}
+    # Two loops kept alive at once so their ids can't be recycled into one
+    # cache key. The buggy version reuses the first loop's bound object.
+    loop_a: Final = asyncio.new_event_loop()
+    loop_b: Final = asyncio.new_event_loop()
+    clients_by_loop: Final = MappingProxyType({loop_a: _script_client(), loop_b: _script_client()})
 
-    def client_for_running_loop():
-        loop = asyncio.get_running_loop()
-        if loop not in clients_built:
-            client = MagicMock()
-            client.register_script = MagicMock(return_value=AsyncMock(return_value="ok"))
-            clients_built[loop] = client
-        return clients_built[loop]
+    try:
+        with patch.object(
+            redis_cache,
+            "init_async_client",
+            side_effect=lambda: clients_by_loop[asyncio.get_running_loop()],
+        ) as init_async_client:
+            script: Final = redis_cache.async_register_script(unique_script)
 
-    unique_script = "return 'lit3298'"
+            # Registration is deferred: no client is touched until the script runs.
+            init_async_client.assert_not_called()
 
-    with patch.object(redis_cache, "init_async_client", side_effect=client_for_running_loop):
-        script = redis_cache.async_register_script(unique_script)
-
-        # Registration is deferred: no client is touched until the script runs.
-        assert clients_built == {}
-
-        # Two loops kept alive at once so their ids can't be recycled into one
-        # cache key. The buggy version reuses the first loop's bound object.
-        loop_a = asyncio.new_event_loop()
-        loop_b = asyncio.new_event_loop()
-        try:
-            result_a = loop_a.run_until_complete(script(keys=["{k:v}:tokens"], args=[60]))
-            result_b = loop_b.run_until_complete(script(keys=["{k:v}:tokens"], args=[60]))
-        finally:
-            loop_a.close()
-            loop_b.close()
+            result_a: Final = loop_a.run_until_complete(script(keys=["{k:v}:tokens"], args=[60]))
+            result_b: Final = loop_b.run_until_complete(script(keys=["{k:v}:tokens"], args=[60]))
+    finally:
+        loop_a.close()
+        loop_b.close()
 
     assert result_a == "ok"
     assert result_b == "ok"
-    assert len(clients_built) == 2
-    for client in clients_built.values():
+    for client in clients_by_loop.values():
         client.register_script.assert_called_once_with(unique_script)
 
 

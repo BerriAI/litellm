@@ -443,21 +443,21 @@ def test_a_replaced_cluster_client_is_closed_and_scripts_run_on_its_replacement(
 
 
 def test_evicted_standalone_async_client_is_replaced_without_closing() -> None:
-    clients = LLMClientCache(evicted_client_closer=EvictedClientCloser(grace_seconds=0))
+    clients: Final = LLMClientCache(evicted_client_closer=EvictedClientCloser(grace_seconds=0))
     with (
         patch("litellm.in_memory_llm_clients_cache", clients),
         patch("redis.RedisCluster", return_value=MagicMock()),
         patch("redis.Redis", return_value=MagicMock()),
     ):
-        cache = RedisCache(host="standalone-evicted-client", port=6379)
+        cache: Final = RedisCache(host="standalone-evicted-client", port=6379)
 
         async def exercise() -> None:
-            client = cache.init_async_client()
+            client: Final = cache.init_async_client()
             client.aclose = AsyncMock()
-            cache_key = clients.update_cache_key_with_event_loop(cache._get_async_client_cache_key())
+            cache_key: Final = clients.update_cache_key_with_event_loop(cache._get_async_client_cache_key())
             clients.ttl_dict[cache_key] = 0
 
-            replacement = cache.init_async_client()
+            replacement: Final = cache.init_async_client()
 
             assert replacement is not client
             for _ in range(3):
