@@ -1221,6 +1221,28 @@ def test_refused_params_are_dropped_or_refused_before_reaching_aws(local_cost_ma
     assert param.keys().isdisjoint(json.loads(requests[0].content))
 
 
+@pytest.mark.parametrize(
+    "model_id, reasoning_effort",
+    [
+        ("us.openai.gpt-5.4", "minimal"),
+        ("global.openai.gpt-5.5", "minimal"),
+        ("us.openai.gpt-6-sol", "none"),
+        ("us.amazon.ergo-1.0", "low"),
+    ],
+)
+def test_effort_levels_aws_takes_reach_it_on_chat_completions(local_cost_map, fake_aws_env, model_id, reasoning_effort):
+    """AWS's native endpoint takes GPT 5.4's and 5.5's ``minimal`` and GPT 6 Sol's ``none`` (checked live on
+    2026-12-05), so those levels are sent as is, even without drop_params."""
+    requests, client = _recording_client(json=_chat_completion_json("ok", model_id))
+    litellm.completion(
+        model=f"bedrock/chat_completions/{model_id}",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=reasoning_effort,
+        client=client,
+    )
+    assert json.loads(requests[0].content)["reasoning_effort"] == reasoning_effort
+
+
 def test_amazon_ergo_sends_its_fixed_sampling_values_on_chat_completions(local_cost_map, fake_aws_env):
     """AWS's native endpoint takes Ergo's ``temperature`` only at 1 and ``top_p`` only at 0.99, so those values go
     through while any other is refused before sending."""

@@ -108,12 +108,19 @@ def chat_completions_disabled_reasoning_effort(model: str, params: Mapping[str, 
 
     AWS's native endpoint answers those levels with a 400 (Amazon Ergo and GPT 6.1 Sol on none and minimal, GPT 6 Sol
     on minimal, checked live on 2026-12-04), so the native config refuses them, or drops them under ``drop_params``
-    so AWS applies its default effort.
+    so AWS applies its default effort. GPT 5.4 and 5.5 take ``minimal`` here though Converse refuses it, the level
+    their rows disable (checked live on 2026-12-05), so it goes through.
     """
     effort: Final = params.get("reasoning_effort")
     if not isinstance(effort, str) or effort in chat_completions_reasoning_efforts_refused_for(model):
         return frozenset()
     model_id: Final = split_bedrock_region_path(model)[1]
+    if any(
+        effort in levels
+        for family, levels in CHAT_COMPLETIONS_ACCEPTED_REASONING_EFFORTS_BY_FAMILY.items()
+        if family in model_id
+    ):
+        return frozenset()
     return frozenset(("reasoning_effort",)) if bedrock_reasoning_effort_disabled(model_id, effort) else frozenset()
 
 
@@ -133,6 +140,9 @@ def _without_params(params: Mapping[str, object], dropped: frozenset[str]) -> Ma
 
 
 CHAT_COMPLETIONS_REFUSED_REASONING_EFFORTS_BY_FAMILY: Final = MappingProxyType({"xai.": frozenset(("none",))})
+CHAT_COMPLETIONS_ACCEPTED_REASONING_EFFORTS_BY_FAMILY: Final = MappingProxyType(
+    {"openai.gpt-5.4": frozenset(("minimal",)), "openai.gpt-5.5": frozenset(("minimal",))}
+)
 
 
 def chat_completions_reasoning_efforts_refused_for(model: str) -> frozenset[str]:
