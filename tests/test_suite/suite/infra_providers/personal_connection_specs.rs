@@ -61,7 +61,10 @@ fn rewrite(id: &str, protocol: Protocol, body: FrozenBody) -> (UpstreamRequest, 
 }
 
 fn chat_body(messages: Value) -> FrozenBody {
-    FrozenBody::Chat(serde_json::from_value::<chat::Request>(json!({"model": "m", "messages": messages})).unwrap())
+    FrozenBody::Chat(
+        serde_json::from_value::<chat::Request>(json!({"model": "m", "messages": messages}))
+            .unwrap(),
+    )
 }
 
 fn responses_body(extra: Value) -> FrozenBody {
@@ -120,8 +123,16 @@ fn a_personal_connection_is_refused_on_a_spec_that_could_send_the_token_elsewher
     for id in PERSONAL {
         let cases = [
             edited(id, "trust = \"builtin\"", "trust = \"unverified\""),
-            edited(id, "base_url_override = \"never\"", "base_url_override = \"deployment\""),
-            edited(id, "personal_connection = true", "personal_connection = true\noptional = true"),
+            edited(
+                id,
+                "base_url_override = \"never\"",
+                "base_url_override = \"deployment\"",
+            ),
+            edited(
+                id,
+                "personal_connection = true",
+                "personal_connection = true\noptional = true",
+            ),
             edited(id, "kind = \"header\"", "kind = \"query\""),
         ];
         for text in cases {
@@ -149,6 +160,11 @@ fn copilot_marks_a_first_user_turn_as_user_and_a_follow_up_as_agent() {
     );
     assert_eq!(header(&first, "x-initiator"), Some("user"));
     assert_eq!(header(&first, "copilot-vision-request"), None);
+    assert_eq!(
+        header(&first, "user-agent"),
+        Some("GitHubCopilotChat/0.26.7"),
+        "the hook names the client the reference names"
+    );
     for follow_up in [
         json!([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yes"}, {"role": "user", "content": "go"}]),
         json!([{"role": "user", "content": "hi"}, {"role": "tool", "tool_call_id": "c1", "content": "42"}]),
@@ -186,7 +202,10 @@ fn copilot_flags_a_request_with_images_as_a_vision_request() {
             {"type": "input_image", "image_url": "https://img.example/cat.png"}
         ]}]})),
     );
-    assert_eq!(header(&responses_req, "copilot-vision-request"), Some("true"));
+    assert_eq!(
+        header(&responses_req, "copilot-vision-request"),
+        Some("true")
+    );
 }
 
 #[test]
@@ -194,7 +213,9 @@ fn copilot_sends_system_turns_as_assistant_turns() {
     let (req, rewritten) = rewrite(
         "github_copilot",
         Protocol::Chat,
-        chat_body(json!([{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}])),
+        chat_body(
+            json!([{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}]),
+        ),
     );
     let body = sent(&req.body);
     assert_eq!(body["messages"][0]["role"], "assistant");
@@ -229,7 +250,10 @@ fn copilot_gives_an_anthropic_shaped_answer_the_choice_it_stands_for() {
     assert_eq!(choice["finish_reason"], "tool_calls");
     assert_eq!(choice["message"]["content"], "Checking now.");
     assert_eq!(choice["message"]["tool_calls"][0]["id"], "tu_1");
-    assert_eq!(choice["message"]["tool_calls"][0]["function"]["name"], "get_weather");
+    assert_eq!(
+        choice["message"]["tool_calls"][0]["function"]["name"],
+        "get_weather"
+    );
     assert_eq!(
         choice["message"]["tool_calls"][0]["function"]["arguments"],
         "{\"city\":\"Paris\"}"
@@ -238,7 +262,8 @@ fn copilot_gives_an_anthropic_shaped_answer_the_choice_it_stands_for() {
     assert_eq!(answer["usage"]["completion_tokens"], 7);
     assert_eq!(answer["usage"]["total_tokens"], 18);
 
-    let mut capped = json!({"content": [{"type": "text", "text": "par"}], "stop_reason": "max_tokens"});
+    let mut capped =
+        json!({"content": [{"type": "text", "text": "par"}], "stop_reason": "max_tokens"});
     hook.rewrite_raw(&cx, &mut capped).unwrap();
     assert_eq!(capped["choices"][0]["finish_reason"], "length");
 
@@ -264,12 +289,17 @@ fn chatgpt_refuses_a_request_that_does_not_stream() {
         model: "gpt-5-codex",
         flags: ModelFlags::default(),
     };
-    for extra in [json!({"input": "hi"}), json!({"input": "hi", "stream": false})] {
+    for extra in [
+        json!({"input": "hi"}),
+        json!({"input": "hi", "stream": false}),
+    ] {
         let mut req = UpstreamRequest {
             body: responses_body(extra.clone()),
             headers: http::HeaderMap::new(),
         };
-        let refusal = hook.rewrite_request(&cx, &mut req).expect_err("must be refused");
+        let refusal = hook
+            .rewrite_request(&cx, &mut req)
+            .expect_err("must be refused");
         assert_eq!(refusal.quirk, "chatgpt", "{extra}");
     }
 }
@@ -296,7 +326,10 @@ fn chatgpt_keeps_nothing_upstream_and_asks_back_the_encrypted_reasoning() {
     );
     assert_eq!(
         sent(&again.body)["include"],
-        json!(["reasoning.encrypted_content", "message.output_text.logprobs"])
+        json!([
+            "reasoning.encrypted_content",
+            "message.output_text.logprobs"
+        ])
     );
     assert!(rewritten.is_empty());
 }

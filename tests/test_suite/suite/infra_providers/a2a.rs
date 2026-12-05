@@ -646,9 +646,11 @@ fn credentials_are_a_bearer_header_and_the_adapter_serves_chat_only() {
     assert_eq!(name.as_str(), "authorization");
     assert_eq!(value.expose(), "Bearer k");
     let ports = litellm_infra_providers_agents::all(deps(loopback()));
-    assert_eq!(ports.len(), 2);
-    let ports = &ports[0];
+    assert_eq!(ports.len(), 5);
+    let ports = ports
+        .iter()
+        .find(|ports| ports.provider().id().0 == PROVIDER_ID)
+        .expect("the a2a adapter is registered");
     assert!(ports.chat.is_some());
     assert!(ports.messages.is_none() && ports.responses.is_none() && ports.completions.is_none());
-    assert_eq!(ports.provider().id().0, PROVIDER_ID);
 }

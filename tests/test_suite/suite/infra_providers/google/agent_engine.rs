@@ -92,7 +92,11 @@ async fn a_chat_is_one_stream_query_of_the_last_message_under_a_gateway_user() {
     .await;
     let (text, usage) = answer(&upstream).await.unwrap();
     assert_eq!(text, "the answer");
-    assert_eq!(usage, one_request(), "an answer without usage is one request");
+    assert_eq!(
+        usage,
+        one_request(),
+        "an answer without usage is one request"
+    );
     let sent = upstream.only_request();
     assert_eq!(
         (sent.method.as_str(), sent.path.as_str()),
@@ -172,10 +176,13 @@ async fn an_error_event_a_line_that_is_not_json_or_an_answer_without_text_fails(
 async fn a_stream_request_is_relayed_as_one_chunk_then_the_usage() {
     let upstream = Upstream::start(ndjson(&[text_event("whole")])).await;
     let target = target(&upstream.base(), ENGINE);
-    let Outcome::Stream(stream) = ask_with(&engine(deps()), &target, conversation(json!({"stream": true})))
-        .await
-        .unwrap()
-    else {
+    let Outcome::Stream(stream) = ask_with(
+        &engine(deps()),
+        &target,
+        conversation(json!({"stream": true})),
+    )
+    .await
+    .unwrap() else {
         panic!("a stream was asked for");
     };
     let items: Vec<_> = stream.collect().await;

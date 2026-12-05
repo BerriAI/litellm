@@ -64,7 +64,11 @@ fn chatgpt_endpoints_are_only_openais_auth_origin() {
         "https://auth.openai.com/other",
         "https://127.0.0.1/oauth/token",
     ] {
-        assert_eq!(origins.chatgpt(&url(refused)), Err(UnpinnedEndpoint), "{refused}");
+        assert_eq!(
+            origins.chatgpt(&url(refused)),
+            Err(UnpinnedEndpoint),
+            "{refused}"
+        );
     }
 }
 
@@ -75,7 +79,10 @@ fn github_endpoints_are_github_com_or_a_listed_ghe_host() {
         .github(&url("https://github.com/login/oauth/access_token"))
         .unwrap();
     assert_eq!(github.host, "github.com");
-    assert_eq!(github.device.as_str(), "https://github.com/login/device/code");
+    assert_eq!(
+        github.device.as_str(),
+        "https://github.com/login/device/code"
+    );
     assert_eq!(github.copilot, copilot());
     assert!(github.user.is_some());
 
@@ -96,13 +103,23 @@ fn github_endpoints_are_github_com_or_a_listed_ghe_host() {
         "http://github.com/login/oauth/access_token",
         "https://github.com/login/device/code",
     ] {
-        assert_eq!(origins.github(&url(refused)), Err(UnpinnedEndpoint), "{refused}");
+        assert_eq!(
+            origins.github(&url(refused)),
+            Err(UnpinnedEndpoint),
+            "{refused}"
+        );
     }
 }
 
 #[test]
 fn the_operator_cannot_list_a_host_off_github_or_move_the_copilot_exchange() {
-    for host in ["collector.example", "a.b.ghe.com", "-x.ghe.com", ".ghe.com", "ghe.com"] {
+    for host in [
+        "collector.example",
+        "a.b.ghe.com",
+        "-x.ghe.com",
+        ".ghe.com",
+        "ghe.com",
+    ] {
         assert_eq!(
             PersonalOrigins::new(&[host.to_owned()], copilot()).err(),
             Some(UnpinnedEndpoint),
@@ -146,7 +163,10 @@ async fn a_device_flow_on_another_host_is_refused_before_any_request() {
 #[tokio::test]
 async fn a_stored_token_never_leaves_for_an_unpinned_token_endpoint() {
     let server = RecordingServer::start().await.unwrap();
-    server.queue(Reply::json(200, &json!({"access_token": "at", "token": "tid"})));
+    server.queue(Reply::json(
+        200,
+        &json!({"access_token": "at", "token": "tid"}),
+    ));
     let connector = connector();
     let token = SecretValue::new(REFRESH);
     for (provider, path) in [
@@ -164,7 +184,10 @@ async fn a_stored_token_never_leaves_for_an_unpinned_token_endpoint() {
             "{provider}"
         );
     }
-    assert!(server.requests().is_empty(), "no request carried the stored token");
+    assert!(
+        server.requests().is_empty(),
+        "no request carried the stored token"
+    );
 }
 
 #[tokio::test]
@@ -172,7 +195,11 @@ async fn a_connection_made_on_another_host_is_rebound_and_nothing_is_sent() {
     let connector = connector();
     let token = SecretValue::new(REFRESH);
     let cases = [
-        ("chatgpt", "https://auth.openai.com/oauth/token", "auth.openai.com.old"),
+        (
+            "chatgpt",
+            "https://auth.openai.com/oauth/token",
+            "auth.openai.com.old",
+        ),
         (
             "github_copilot",
             "https://github.com/login/oauth/access_token",

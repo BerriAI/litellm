@@ -18,7 +18,8 @@ use litellm_domain::secret_ref::SecretField;
 use litellm_ports::config::{CredentialRow, DeploymentRow};
 use litellm_ports::provider::{
     CallerCredential, Capabilities, CostBoundProvider, DeploymentView, FrozenRequest, Provider,
-    ProviderId, ProviderPorts, ProviderRegistry, ResolvedCredentials, TokenSource, TokenSourceError,
+    ProviderId, ProviderPorts, ProviderRegistry, ResolvedCredentials, TokenSource,
+    TokenSourceError,
 };
 use litellm_ports::secrets::{KekId, SealedRecord};
 use litellm_util::secret::SecretValue;
@@ -569,7 +570,11 @@ fn personal_row(owner_org: Option<OrgId>) -> CredentialRow {
 async fn a_personal_connection_call_carries_only_the_principals_own_token() {
     let org = OrgId::new(Ulid::new());
     let row = personal_row(Some(org));
-    let s = caller_setup(CallerCredential::PersonalConnection, vec![row.clone()], true);
+    let s = caller_setup(
+        CallerCredential::PersonalConnection,
+        vec![row.clone()],
+        true,
+    );
     let d = deployment("caller_fake", Some(org), Some(&row));
     let me = UserId::new(Ulid::new());
     let resolved = s.creds.resolve_for(&d, None, Some(me)).await.unwrap();
@@ -584,7 +589,11 @@ async fn a_personal_connection_call_carries_only_the_principals_own_token() {
 #[tokio::test]
 async fn a_caller_credential_call_without_a_user_principal_is_refused_and_asks_no_one() {
     let row = personal_row(None);
-    let s = caller_setup(CallerCredential::PersonalConnection, vec![row.clone()], true);
+    let s = caller_setup(
+        CallerCredential::PersonalConnection,
+        vec![row.clone()],
+        true,
+    );
     let d = deployment("caller_fake", None, Some(&row));
     let refused = s.creds.resolve_for(&d, None, None).await.unwrap_err();
     assert!(matches!(refused, AppError::InvalidRequest { .. }));
@@ -601,7 +610,11 @@ async fn a_caller_credential_call_without_a_user_principal_is_refused_and_asks_n
 #[tokio::test]
 async fn a_client_key_never_replaces_the_callers_own_token() {
     let row = personal_row(None);
-    let s = caller_setup(CallerCredential::PersonalConnection, vec![row.clone()], true);
+    let s = caller_setup(
+        CallerCredential::PersonalConnection,
+        vec![row.clone()],
+        true,
+    );
     let d = deployment("caller_fake", None, Some(&row));
     let client = SecretValue::new(CLIENT_KEY);
     let refused = s
@@ -630,7 +643,11 @@ async fn a_personal_connection_call_needs_a_personal_credential_of_the_same_prov
         ..personal_row(None)
     };
     for row in [api_key_row, other_provider, owned] {
-        let s = caller_setup(CallerCredential::PersonalConnection, vec![row.clone()], true);
+        let s = caller_setup(
+            CallerCredential::PersonalConnection,
+            vec![row.clone()],
+            true,
+        );
         let d = deployment("caller_fake", None, Some(&row));
         let refused = s.creds.resolve_for(&d, None, me).await.unwrap_err();
         assert!(matches!(refused, AppError::Internal(_)), "{refused:?}");
@@ -668,7 +685,11 @@ async fn an_org_deployment_never_reaches_another_owners_personal_credential() {
 #[tokio::test]
 async fn caller_credential_calls_fail_closed_without_a_caller_token_source() {
     let row = personal_row(None);
-    let s = caller_setup(CallerCredential::PersonalConnection, vec![row.clone()], false);
+    let s = caller_setup(
+        CallerCredential::PersonalConnection,
+        vec![row.clone()],
+        false,
+    );
     let d = deployment("caller_fake", None, Some(&row));
     let refused = s
         .creds

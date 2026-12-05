@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, origin, resource_kind, parent_operation_id, state, settled_amount\n             FROM billing_operations WHERE team_id = $1 ORDER BY created_at, id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "origin",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "resource_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "parent_operation_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "settled_amount",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "d67a860c1e1b5e44c793435713060ecda02793c3779a3c7b1c592c56e658a6ec"
+}

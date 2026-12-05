@@ -125,9 +125,7 @@ pub async fn ad_credentials(
     auth: &AzureAuth,
     scope: &str,
 ) -> Result<ResolvedCredentials, CloudAuthError> {
-    auth.token(scope)
-        .await
-        .map(ResolvedCredentials::AzureAd)
+    auth.token(scope).await.map(ResolvedCredentials::AzureAd)
 }
 
 /// A dated GA version (`2024-10-21`) predates the Responses API on Azure, so a deployment pinned

@@ -1544,9 +1544,9 @@ impl litellm_ports::provider::AwsCredentials for RecordingSigner {
         '_,
         Result<litellm_ports::provider::AwsSessionKeys, litellm_ports::provider::SigningError>,
     > {
-        Box::pin(std::future::ready(Err(litellm_ports::provider::SigningError(
-            "test signer has no session keys".to_owned(),
-        ))))
+        Box::pin(std::future::ready(Err(
+            litellm_ports::provider::SigningError("test signer has no session keys".to_owned()),
+        )))
     }
 }
 

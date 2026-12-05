@@ -42,8 +42,7 @@ async fn transcribe(
             field: "file".to_owned(),
             filename: Some(filename.to_owned()),
             content_type: content_type.map(str::to_owned),
-            body: stream::once(std::future::ready(Ok(Bytes::from_static(&[1, 2]))))
-                .boxed(),
+            body: stream::once(std::future::ready(Ok(Bytes::from_static(&[1, 2])))).boxed(),
         }],
     };
     let view = target.view();
@@ -103,7 +102,10 @@ async fn transcription_posts_signed_converse_audio_and_returns_the_reply_text() 
         "{}",
         sent.headers["authorization"]
     );
-    assert_eq!(serde_json::to_value(&response).unwrap()["text"], "hello world");
+    assert_eq!(
+        serde_json::to_value(&response).unwrap()["text"],
+        "hello world"
+    );
     assert_eq!(usage.requests, 1);
     assert_eq!(usage.usage_source, UsageSource::Estimated);
     assert!(usage.service.is_empty(), "{:?}", usage.service);
@@ -137,13 +139,25 @@ async fn transcription_instruction_carries_language_prompt_and_client_temperatur
 async fn transcription_refuses_what_it_cannot_express_before_sending() {
     let fake = Fake::start(vec![converse_reply(json!([{"text": "x"}]))]).await;
     let voxtral = Target::new(&fake.base, VOXTRAL, &REGION);
-    let claude = Target::new(&fake.base, "anthropic.claude-3-haiku-20240307-v1:0", &REGION);
+    let claude = Target::new(
+        &fake.base,
+        "anthropic.claude-3-haiku-20240307-v1:0",
+        &REGION,
+    );
     let cases = [
         (&claude, json!({}), "a.wav"),
-        (&voxtral, json!({"response_format": "verbose_json"}), "a.wav"),
+        (
+            &voxtral,
+            json!({"response_format": "verbose_json"}),
+            "a.wav",
+        ),
         (&voxtral, json!({"response_format": "srt"}), "a.wav"),
         (&voxtral, json!({"stream": true}), "a.wav"),
-        (&voxtral, json!({"timestamp_granularities": ["word"]}), "a.wav"),
+        (
+            &voxtral,
+            json!({"timestamp_granularities": ["word"]}),
+            "a.wav",
+        ),
         (&voxtral, json!({}), "a.aiff"),
         (&voxtral, json!({}), "noextension"),
     ];
@@ -199,7 +213,11 @@ fn transcription_is_a_family_protocol_of_voxtral_models_and_profiles_only() {
 
 #[test]
 fn transcription_bound_refuses_a_model_without_a_per_second_price() {
-    let target = Target::new("https://bedrock-runtime.us-east-1.amazonaws.com", VOXTRAL, &REGION);
+    let target = Target::new(
+        "https://bedrock-runtime.us-east-1.amazonaws.com",
+        VOXTRAL,
+        &REGION,
+    );
     let refused = target.bound(staged(VOXTRAL), None).unwrap_err();
     assert_eq!(refused.reason, "price_missing");
     let claude = Target::new(

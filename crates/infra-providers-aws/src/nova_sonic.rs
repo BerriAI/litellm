@@ -303,12 +303,15 @@ impl NovaSession {
         for (key, value) in session {
             match key.as_str() {
                 "instructions" => {
-                    locked.instructions = value.as_str().ok_or_else(|| invalid(key, "a string"))?.to_owned();
+                    locked.instructions = value
+                        .as_str()
+                        .ok_or_else(|| invalid(key, "a string"))?
+                        .to_owned();
                 }
                 "voice" => {
                     let voice = value.as_str().ok_or_else(|| invalid(key, "a string"))?;
-                    let unplayable =
-                        voice.trim().is_empty() || OPENAI_VOICES.contains(&voice.to_lowercase().as_str());
+                    let unplayable = voice.trim().is_empty()
+                        || OPENAI_VOICES.contains(&voice.to_lowercase().as_str());
                     if !unplayable {
                         locked.voice = voice.to_owned();
                     } else if !self.drop_params {
@@ -336,7 +339,8 @@ impl NovaSession {
                 }
                 "max_response_output_tokens" => {
                     if value.as_str() != Some("inf") {
-                        let tokens = finite(value).ok_or_else(|| invalid(key, "a number or 'inf'"))?;
+                        let tokens =
+                            finite(value).ok_or_else(|| invalid(key, "a number or 'inf'"))?;
                         locked.max_tokens = tokens as u64;
                     }
                 }
@@ -349,13 +353,16 @@ impl NovaSession {
                     next.input_rate = rate_of(format, false);
                 }
                 "output_sample_rate_hertz" => {
-                    locked.output_rate = finite(value).ok_or_else(|| invalid(key, "a number"))? as u64;
+                    locked.output_rate =
+                        finite(value).ok_or_else(|| invalid(key, "a number"))? as u64;
                 }
                 "input_sample_rate_hertz" => {
                     next.input_rate = finite(value).ok_or_else(|| invalid(key, "a number"))? as u64;
                 }
                 "modalities" => {
-                    let names = value.as_array().filter(|names| names.iter().all(Value::is_string));
+                    let names = value
+                        .as_array()
+                        .filter(|names| names.iter().all(Value::is_string));
                     names.ok_or_else(|| invalid(key, "a list of strings"))?;
                 }
                 _ => {}
@@ -376,13 +383,22 @@ impl NovaSession {
     fn text_triple(&self, role: &str, interactive: bool, text: &str) -> [Value; 3] {
         let content = self.id("content");
         [
-            nova("contentStart", json!({
-                "promptName": self.prompt, "contentName": content, "type": "TEXT",
-                "interactive": interactive, "role": role,
-                "textInputConfiguration": {"mediaType": TEXT_MEDIA},
-            })),
-            nova("textInput", json!({"promptName": self.prompt, "contentName": content, "content": text})),
-            nova("contentEnd", json!({"promptName": self.prompt, "contentName": content})),
+            nova(
+                "contentStart",
+                json!({
+                    "promptName": self.prompt, "contentName": content, "type": "TEXT",
+                    "interactive": interactive, "role": role,
+                    "textInputConfiguration": {"mediaType": TEXT_MEDIA},
+                }),
+            ),
+            nova(
+                "textInput",
+                json!({"promptName": self.prompt, "contentName": content, "content": text}),
+            ),
+            nova(
+                "contentEnd",
+                json!({"promptName": self.prompt, "contentName": content}),
+            ),
         ]
     }
 
@@ -392,9 +408,12 @@ impl NovaSession {
         }
         self.prompt_started = true;
         let locked = self.settings.locked.clone();
-        out.push(nova("sessionStart", json!({"inferenceConfiguration": {
-            "maxTokens": locked.max_tokens, "topP": TOP_P, "temperature": locked.temperature,
-        }})));
+        out.push(nova(
+            "sessionStart",
+            json!({"inferenceConfiguration": {
+                "maxTokens": locked.max_tokens, "topP": TOP_P, "temperature": locked.temperature,
+            }}),
+        ));
         let prompt = json!({
             "promptName": self.prompt,
             "textOutputConfiguration": {"mediaType": TEXT_MEDIA},
@@ -415,17 +434,23 @@ impl NovaSession {
             if *open_rate == rate {
                 return content.clone();
             }
-            out.push(nova("contentEnd", json!({"promptName": self.prompt, "contentName": content})));
+            out.push(nova(
+                "contentEnd",
+                json!({"promptName": self.prompt, "contentName": content}),
+            ));
         }
         let content = self.id("audio");
-        out.push(nova("contentStart", json!({
-            "promptName": self.prompt, "contentName": content, "type": "AUDIO",
-            "interactive": true, "role": "USER",
-            "audioInputConfiguration": {
-                "mediaType": AUDIO_MEDIA, "sampleRateHertz": rate, "sampleSizeBits": 16,
-                "channelCount": 1, "audioType": "SPEECH", "encoding": "base64",
-            },
-        })));
+        out.push(nova(
+            "contentStart",
+            json!({
+                "promptName": self.prompt, "contentName": content, "type": "AUDIO",
+                "interactive": true, "role": "USER",
+                "audioInputConfiguration": {
+                    "mediaType": AUDIO_MEDIA, "sampleRateHertz": rate, "sampleSizeBits": 16,
+                    "channelCount": 1, "audioType": "SPEECH", "encoding": "base64",
+                },
+            }),
+        ));
         self.audio_content = Some((content.clone(), rate));
         content
     }
@@ -448,12 +473,18 @@ impl NovaSession {
     /// One client event.
     pub(crate) fn client(&mut self, event: &Value) -> Step {
         let mut step = Step::default();
-        let kind = event.get("type").and_then(Value::as_str).unwrap_or_default();
+        let kind = event
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let event_id = event.get("event_id").and_then(Value::as_str);
         match kind {
             "session.update" => {
                 let empty = Map::new();
-                let session = event.get("session").and_then(Value::as_object).unwrap_or(&empty);
+                let session = event
+                    .get("session")
+                    .and_then(Value::as_object)
+                    .unwrap_or(&empty);
                 match self.updated(session) {
                     Ok(next) => {
                         self.settings = next;
@@ -463,7 +494,8 @@ impl NovaSession {
                         }));
                     }
                     Err((code, message, param)) => {
-                        step.local.push(self.error(event_id, &code, message, &param));
+                        step.local
+                            .push(self.error(event_id, &code, message, &param));
                     }
                 }
             }
@@ -471,23 +503,33 @@ impl NovaSession {
                 self.start_prompt(&mut step.upstream);
                 let rate = self.settings.input_rate;
                 let content = self.open_audio(rate, &mut step.upstream);
-                let audio = event.get("audio").and_then(Value::as_str).unwrap_or_default();
-                step.upstream.push(nova("audioInput", json!({
-                    "promptName": self.prompt, "contentName": content, "content": audio,
-                })));
+                let audio = event
+                    .get("audio")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                step.upstream.push(nova(
+                    "audioInput",
+                    json!({
+                        "promptName": self.prompt, "contentName": content, "content": audio,
+                    }),
+                ));
                 self.client_audio_streamed = true;
             }
             "input_audio_buffer.commit" => {
                 self.start_prompt(&mut step.upstream);
                 if let Some((content, _)) = self.audio_content.take() {
-                    step.upstream.push(nova("contentEnd", json!({"promptName": self.prompt, "contentName": content})));
+                    step.upstream.push(nova(
+                        "contentEnd",
+                        json!({"promptName": self.prompt, "contentName": content}),
+                    ));
                 }
             }
             "conversation.item.create" => {
                 let Some(text) = user_text(event) else {
-                    let message = "Nova Sonic sessions take user messages with input_text only"
-                        .to_owned();
-                    step.local.push(self.error(event_id, "invalid_value", message, "item"));
+                    let message =
+                        "Nova Sonic sessions take user messages with input_text only".to_owned();
+                    step.local
+                        .push(self.error(event_id, "invalid_value", message, "item"));
                     return step;
                 };
                 self.start_prompt(&mut step.upstream);
@@ -496,7 +538,8 @@ impl NovaSession {
             "response.create" => {
                 if self.response_requested || self.response_id.is_some() {
                     let message = "a response is in progress; wait for response.done".to_owned();
-                    step.local.push(self.error(event_id, ACTIVE_RESPONSE, message, "type"));
+                    step.local
+                        .push(self.error(event_id, ACTIVE_RESPONSE, message, "type"));
                     return step;
                 }
                 self.start_prompt(&mut step.upstream);
@@ -517,7 +560,10 @@ impl NovaSession {
         }
         let mut out = Vec::new();
         if let Some((content, _)) = self.audio_content.take() {
-            out.push(nova("contentEnd", json!({"promptName": self.prompt, "contentName": content})));
+            out.push(nova(
+                "contentEnd",
+                json!({"promptName": self.prompt, "contentName": content}),
+            ));
         }
         out.push(nova("promptEnd", json!({"promptName": self.prompt})));
         out.push(nova("sessionEnd", json!({})));
@@ -574,7 +620,10 @@ impl NovaSession {
             return;
         };
         let usage = self.take_usage();
-        let conversation = self.conversation_id.take().unwrap_or_else(|| self.id("conv"));
+        let conversation = self
+            .conversation_id
+            .take()
+            .unwrap_or_else(|| self.id("conv"));
         out.push(json!({
             "type": "response.done", "event_id": self.id("event"),
             "response": {"object": "realtime.response", "id": id, "status": "completed",
@@ -587,7 +636,11 @@ impl NovaSession {
     }
 
     fn content_start(&mut self, start: &Value, out: &mut Vec<Value>) {
-        let role = start.get("role").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let role = start
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         let kind = start.get("type").and_then(Value::as_str).unwrap_or("TEXT");
         let stage = stage_of(start);
         self.block_role = Some(role.clone());
@@ -613,7 +666,11 @@ impl NovaSession {
                 item
             }
         };
-        let delta = if kind == "TEXT" { Delta::Text } else { Delta::Audio };
+        let delta = if kind == "TEXT" {
+            Delta::Text
+        } else {
+            Delta::Audio
+        };
         self.delta = Some(delta);
         self.block_open = true;
         out.push(json!({
@@ -634,7 +691,10 @@ impl NovaSession {
     }
 
     fn text_output(&mut self, output: &Value, out: &mut Vec<Value>) {
-        let text = output.get("content").and_then(Value::as_str).unwrap_or_default();
+        let text = output
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if output.get("role").and_then(Value::as_str) == Some("USER") {
             let item = self.user_item(false);
             out.push(json!({
@@ -663,7 +723,10 @@ impl NovaSession {
         let (Some(response), Some(item)) = (self.response_id.clone(), self.item_id.clone()) else {
             return;
         };
-        let audio = output.get("content").and_then(Value::as_str).unwrap_or_default();
+        let audio = output
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         out.push(json!({
             "type": "response.audio.delta", "event_id": self.id("event"), "response_id": response,
             "item_id": item, "output_index": self.output_index, "content_index": 0, "delta": audio,
@@ -864,7 +927,8 @@ impl BedrockAdapter {
         if !serves(model) {
             return Err(refused(UpstreamErrorClass::BadRequest));
         }
-        let global_ok = d.row.owner_org.is_some() || self.deps.global_policy.check_url(d.base_url).is_ok();
+        let global_ok =
+            d.row.owner_org.is_some() || self.deps.global_policy.check_url(d.base_url).is_ok();
         if !endpoint_allowed(d, Host::BedrockRuntime) || !global_ok {
             tracing::error!(deployment = %d.row.id, "bedrock_realtime_endpoint_refused");
             return Err(refused(UpstreamErrorClass::BadRequest));
@@ -898,7 +962,9 @@ impl BedrockAdapter {
         let model = upstream_model_of(d.row, d.captured_model).into_owned();
         let target = self.bidi_target(d, c, &model).await?;
         let drop_params = d.row.params.unsupported_params == UnsupportedPolicy::Drop;
-        let cap = open.max_response_output_tokens.map(|cap| u64::from(cap.get()));
+        let cap = open
+            .max_response_output_tokens
+            .map(|cap| u64::from(cap.get()));
         let session: Shared = Arc::new(Mutex::new(NovaSession::new(
             Arc::clone(&self.deps.ids),
             &model,
@@ -914,16 +980,16 @@ impl BedrockAdapter {
             () = open.cancel.cancelled() => return Err(refused(UpstreamErrorClass::Connection)),
         };
         let translated = {
-            let session = Arc::clone(&session);
+            let mapped = Arc::clone(&session);
+            let leftover = Arc::clone(&session);
             upstream
                 .map(move |payload| {
                     let payload = payload?;
                     let value: Value = serde_json::from_slice(&payload).map_err(|_| malformed())?;
-                    Ok::<_, UpstreamError>(lock(&session).server(&value))
+                    Ok::<_, UpstreamError>(lock(&mapped).server(&value))
                 })
-                .chain(stream::once({
-                    let session = Arc::clone(&session);
-                    async move { Ok(lock(&session).leftover().into_iter().collect()) }
+                .chain(stream::once(async move {
+                    Ok(lock(&leftover).leftover().into_iter().collect())
                 }))
                 .flat_map(|events: Result<Vec<Value>, UpstreamError>| match events {
                     Ok(events) => stream::iter(events.iter().map(server_event).collect::<Vec<_>>()),
@@ -935,10 +1001,13 @@ impl BedrockAdapter {
         });
         // The local events never end on their own (the sink holds their sender), so the session's
         // events end with the upstream's.
-        let events = stream::select(local.map(Some), translated.map(Some).chain(stream::once(async { None })))
-            .take_while(|event| std::future::ready(event.is_some()))
-            .filter_map(std::future::ready)
-            .boxed();
+        let events = stream::select(
+            local.map(Some),
+            translated.map(Some).chain(stream::once(async { None })),
+        )
+        .take_while(|event| std::future::ready(event.is_some()))
+        .filter_map(std::future::ready)
+        .boxed();
         let sink = client_sink(Arc::clone(&session), upstream_tx.clone(), local_tx);
         let closer = move || -> BoxFuture<'static, ()> {
             let closing = lock(&session).close();

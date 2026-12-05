@@ -503,6 +503,20 @@ pub enum Outcome<R, C> {
     Stream(BoxStream<'static, Result<StreamItem<C>, UpstreamError>>),
 }
 
+/// A stream is shown as `Stream(..)`: its items are not read to print it.
+impl<R: fmt::Debug, C> fmt::Debug for Outcome<R, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Outcome::Complete(response, usage) => f
+                .debug_tuple("Complete")
+                .field(response)
+                .field(usage)
+                .finish(),
+            Outcome::Stream(_) => f.write_str("Stream(..)"),
+        }
+    }
+}
+
 /// The few values a client chooses that a deployment may let through to its upstream: the Azure
 /// `api-version` and the `anthropic-beta` header, and nothing else. Empty by default, and an
 /// adapter still checks each value against the deployment's own allowlist.

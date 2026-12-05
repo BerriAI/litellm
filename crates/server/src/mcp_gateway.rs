@@ -38,11 +38,11 @@ use litellm_app::mcp::authz::{ManagementMode, McpAuthorizer, McpAuthzConfig};
 use litellm_app::mcp::call::ToolCallPipeline;
 use litellm_app::mcp::catalog::{CatalogConfig, CatalogService};
 use litellm_app::mcp::continuation::ContinuationSealer;
-use litellm_app::mcp::credentials::{UserCredentialService, UserDelegatedTokens};
 use litellm_app::mcp::credentials::{
     AssertionConfig, CredentialConfig, LoginAssertionCapture, SetupLinks, SsoAssertions,
     SubjectService,
 };
+use litellm_app::mcp::credentials::{UserCredentialService, UserDelegatedTokens};
 use litellm_app::mcp::draft_oauth::{DraftCallbacks, DraftOAuth, DraftOAuthConfig, OpsDrafts};
 use litellm_app::mcp::embedded_catalog::EmbeddedCatalogs;
 use litellm_app::mcp::features::{

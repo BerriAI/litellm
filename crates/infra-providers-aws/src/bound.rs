@@ -19,7 +19,8 @@ use litellm_ports::provider::{
 use litellm_protocol::messages;
 
 use crate::{
-    BedrockAdapter, default_max_tokens, images, is_claude, rerank, responses, smaller, transcription,
+    BedrockAdapter, default_max_tokens, images, is_claude, rerank, responses, smaller,
+    transcription,
 };
 
 pub(crate) const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {
@@ -159,6 +160,16 @@ impl BedrockAdapter {
         priced_at: jiff::Timestamp,
     ) -> Result<UpperBound, Unboundable> {
         let model = upstream_model_of(d.row, d.captured_model);
+        // A body the model does not serve is refused as such, priced or not.
+        let served = match body {
+            MediaBody::Rerank(_) => rerank::serves(&model),
+            MediaBody::ImageGeneration(_) | MediaBody::ImageEdit(_) => images::serves(&model),
+            MediaBody::Transcription(_) => transcription::serves(&model),
+            _ => false,
+        };
+        if !served {
+            return Err(fail("media", "protocol_not_served"));
+        }
         let entry = self
             .deps
             .prices
@@ -166,10 +177,8 @@ impl BedrockAdapter {
             .ok_or(fail("cost", "price_missing"))?;
         let prices = &entry.lowered.prices;
         let usage = match body {
-            MediaBody::Rerank(request) if rerank::serves(&model) => {
-                rerank::usage(rerank::billed_queries(request)?)
-            }
-            MediaBody::ImageGeneration(_) | MediaBody::ImageEdit(_) if images::serves(&model) => {
+            MediaBody::Rerank(request) => rerank::usage(rerank::billed_queries(request)?),
+            MediaBody::ImageGeneration(_) | MediaBody::ImageEdit(_) => {
                 let mut inputs = bound_inputs(body);
                 inputs.image_n = inputs.image_n.map(|n| n.max(1));
                 let unit: ServiceUnit = image_service_unit(prices, &inputs)?;
@@ -184,7 +193,7 @@ impl BedrockAdapter {
             }
             // Billed by the seconds of the audio sent; a catalog row without a per-second price
             // leaves the unit unpriced and the bound refuses it.
-            MediaBody::Transcription(_) if transcription::serves(&model) => {
+            MediaBody::Transcription(_) => {
                 let mut usage = Usage {
                     requests: 1,
                     ..Usage::estimated()

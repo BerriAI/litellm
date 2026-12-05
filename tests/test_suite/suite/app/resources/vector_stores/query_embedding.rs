@@ -58,13 +58,27 @@ async fn seam_world(case: &str, declared: Option<&str>) -> Seam {
     let embedder = rig
         .group(EMBEDDER, ModelGroupKind::Exact, GroupPolicy::default())
         .await;
-    rig.deployment(embedder, STUB_EMBED, closed_base(), "text-embedding-3-small")
-        .await;
+    rig.deployment(
+        embedder,
+        STUB_EMBED,
+        closed_base(),
+        "text-embedding-3-small",
+    )
+    .await;
     let unpriced = rig
-        .group(UNPRICED_EMBEDDER, ModelGroupKind::Exact, GroupPolicy::default())
+        .group(
+            UNPRICED_EMBEDDER,
+            ModelGroupKind::Exact,
+            GroupPolicy::default(),
+        )
         .await;
-    rig.deployment(unpriced, STUB_EMBED, closed_base(), "no-such-embedding-model")
-        .await;
+    rig.deployment(
+        unpriced,
+        STUB_EMBED,
+        closed_base(),
+        "no-such-embedding-model",
+    )
+    .await;
     let hidden = rig.ungranted_group(HIDDEN_EMBEDDER).await;
     rig.deployment(hidden, STUB_EMBED, closed_base(), "text-embedding-3-small")
         .await;
@@ -84,11 +98,10 @@ async fn seam_world(case: &str, declared: Option<&str>) -> Seam {
         .publish_price_override("gpt-4o", "input_cost_per_query", json!(0.01))
         .await;
     let owner = v.w.owner().await;
-    let store = v
-        .vs
-        .create(&owner, vec![group], create_req("indexed", &[]))
-        .await
-        .unwrap();
+    let store =
+        v.vs.create(&owner, vec![group], create_req("indexed", &[]))
+            .await
+            .unwrap();
     let resources = VectorStoreResources::with_stores(
         Arc::clone(&v.w.rig.svc),
         VectorStores::new(
@@ -149,21 +162,32 @@ async fn a_search_by_vector_embeds_the_query_as_a_settled_child_and_sends_the_ve
 
         let sent = locked(&s.v.stub.vector_searches).clone();
         assert_eq!(sent.len(), 1, "the store is searched once, by vector");
-        assert_eq!(sent[0].1.vector, vec![7.0_f32], "the vector the model returned");
+        assert_eq!(
+            sent[0].1.vector,
+            vec![7.0_f32],
+            "the vector the model returned"
+        );
         assert_eq!(sent[0].1.text, "7");
         assert!(
             locked(&s.v.stub.searches).is_empty(),
             "a store searched by vector is never handed the bare query"
         );
         let seen = locked(&s.v.w.rig.stub_embed.seen).clone();
-        assert_eq!(seen, vec![vec!["7".to_owned()]], "the query text is embedded");
+        assert_eq!(
+            seen,
+            vec![vec!["7".to_owned()]],
+            "the query text is embedded"
+        );
 
         let ops = team_ops(&s.v, s.owner.team).await;
         assert_eq!(ops.len(), 2, "the search and its query embedding");
         let (search, embedding) = (&ops[0], &ops[1]);
         assert_eq!(search.resource_kind, "vector_store");
         assert_eq!(search.origin, "user");
-        assert_eq!(embedding.origin, "rag_subcall", "an embedding is never a user request");
+        assert_eq!(
+            embedding.origin, "rag_subcall",
+            "an embedding is never a user request"
+        );
         assert_eq!(
             embedding.parent,
             Some(search.id),
@@ -171,7 +195,9 @@ async fn a_search_by_vector_embeds_the_query_as_a_settled_child_and_sends_the_ve
         );
         assert_eq!(embedding.state, "settled");
         assert!(
-            embedding.settled.is_some_and(|amount| amount > Decimal::ZERO),
+            embedding
+                .settled
+                .is_some_and(|amount| amount > Decimal::ZERO),
             "the embedding is charged to the caller, never at zero: {:?}",
             embedding.settled
         );
@@ -212,7 +238,10 @@ async fn an_embedding_model_the_caller_may_not_use_is_not_found_and_nothing_is_c
             .resources
             .search(&s.owner, &s.store.id, search_req(json!("7")))
             .await;
-        assert!(matches!(refused, Err(AppError::ModelNotFound)), "{refused:?}");
+        assert!(
+            matches!(refused, Err(AppError::ModelNotFound)),
+            "{refused:?}"
+        );
         assert!(team_ops(&s.v, s.owner.team).await.is_empty());
         assert_eq!(s.v.w.rig.stub_embed.calls.load(Ordering::SeqCst), 0);
         assert!(locked(&s.v.stub.vector_searches).is_empty());

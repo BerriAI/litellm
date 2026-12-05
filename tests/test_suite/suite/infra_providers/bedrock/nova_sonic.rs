@@ -129,22 +129,34 @@ fn sonic(script: Vec<Value>) -> (Target, Arc<Scripted>, oneshot::Sender<()>) {
 }
 
 fn usage_event(input: u64, output: u64, speech_in: u64, speech_out: u64) -> Value {
-    nova("usageEvent", json!({
-        "totalInputTokens": input, "totalOutputTokens": output, "totalTokens": input + output,
-        "details": {"total": {
-            "input": {"speechTokens": speech_in, "textTokens": input - speech_in},
-            "output": {"speechTokens": speech_out, "textTokens": output - speech_out},
-        }}
-    }))
+    nova(
+        "usageEvent",
+        json!({
+            "totalInputTokens": input, "totalOutputTokens": output, "totalTokens": input + output,
+            "details": {"total": {
+                "input": {"speechTokens": speech_in, "textTokens": input - speech_in},
+                "output": {"speechTokens": speech_out, "textTokens": output - speech_out},
+            }}
+        }),
+    )
 }
 
 /// One assistant turn as the reference's tests script it: an audio block that ends the turn.
 fn assistant_turn(usage: Value) -> Vec<Value> {
     vec![
-        nova("contentStart", json!({"role": "ASSISTANT", "type": "AUDIO"})),
-        nova("audioOutput", json!({"role": "ASSISTANT", "content": "UklGRg=="})),
+        nova(
+            "contentStart",
+            json!({"role": "ASSISTANT", "type": "AUDIO"}),
+        ),
+        nova(
+            "audioOutput",
+            json!({"role": "ASSISTANT", "content": "UklGRg=="}),
+        ),
         usage,
-        nova("contentEnd", json!({"type": "AUDIO", "stopReason": "END_TURN"})),
+        nova(
+            "contentEnd",
+            json!({"type": "AUDIO", "stopReason": "END_TURN"}),
+        ),
     ]
 }
 
@@ -175,14 +187,19 @@ async fn nova_session_signs_with_the_gateway_keys_and_opens_the_prompt_on_first_
         }})))
         .await
         .unwrap();
-    assert!(scripted.sent().is_empty(), "a session.update only records the settings");
+    assert!(
+        scripted.sent().is_empty(),
+        "a session.update only records the settings"
+    );
     let updated = json_of(session.events.next().await.unwrap().unwrap());
     assert_eq!(updated["type"], "session.updated");
     assert_eq!(updated["session"]["voice"], "tiffany");
 
     session
         .sink
-        .send(frame(json!({"type": "input_audio_buffer.append", "audio": "AAAA"})))
+        .send(frame(
+            json!({"type": "input_audio_buffer.append", "audio": "AAAA"}),
+        ))
         .await
         .unwrap();
     session
@@ -194,8 +211,14 @@ async fn nova_session_signs_with_the_gateway_keys_and_opens_the_prompt_on_first_
     assert_eq!(
         names(&sent),
         [
-            "sessionStart", "promptStart", "contentStart", "textInput", "contentEnd",
-            "contentStart", "audioInput", "contentEnd"
+            "sessionStart",
+            "promptStart",
+            "contentStart",
+            "textInput",
+            "contentEnd",
+            "contentStart",
+            "audioInput",
+            "contentEnd"
         ]
     );
     assert_eq!(
@@ -247,8 +270,12 @@ async fn nova_turn_usage_is_the_delta_of_the_cumulative_totals() {
     assert_eq!(
         kinds[..6],
         [
-            "response.created", "response.output_item.added", "response.content_part.added",
-            "response.audio.delta", "response.audio.done", "response.content_part.done"
+            "response.created",
+            "response.output_item.added",
+            "response.content_part.added",
+            "response.audio.delta",
+            "response.audio.done",
+            "response.content_part.done"
         ]
     );
     let done: Vec<&Value> = events
@@ -297,12 +324,18 @@ async fn nova_usage_reported_after_the_last_turn_settles_on_a_final_response_don
 #[tokio::test]
 async fn nova_user_transcript_streams_deltas_and_completes_without_speculative_text() {
     let script = vec![
-        nova("contentStart", json!({"role": "USER", "type": "TEXT",
-            "additionalModelFields": "{\"generationStage\":\"SPECULATIVE\"}"})),
+        nova(
+            "contentStart",
+            json!({"role": "USER", "type": "TEXT",
+            "additionalModelFields": "{\"generationStage\":\"SPECULATIVE\"}"}),
+        ),
         nova("textOutput", json!({"role": "USER", "content": "hel"})),
         nova("contentEnd", json!({"type": "TEXT"})),
-        nova("contentStart", json!({"role": "USER", "type": "TEXT",
-            "additionalModelFields": "{\"generationStage\":\"FINAL\"}"})),
+        nova(
+            "contentStart",
+            json!({"role": "USER", "type": "TEXT",
+            "additionalModelFields": "{\"generationStage\":\"FINAL\"}"}),
+        ),
         nova("textOutput", json!({"role": "USER", "content": "hello"})),
         nova("contentEnd", json!({"type": "TEXT"})),
     ];
@@ -355,20 +388,27 @@ async fn nova_items_the_engine_does_not_count_as_user_text_are_refused_and_nothi
     for item in refused {
         session
             .sink
-            .send(frame(json!({"type": "conversation.item.create", "event_id": "i", "item": item})))
+            .send(frame(
+                json!({"type": "conversation.item.create", "event_id": "i", "item": item}),
+            ))
             .await
             .unwrap();
         let error = json_of(session.events.next().await.unwrap().unwrap());
         assert_eq!(error["error"]["code"], "invalid_value", "{item}");
         assert_eq!(error["error"]["param"], "item");
     }
-    assert!(scripted.sent().is_empty(), "no prompt was opened and nothing was sent");
+    assert!(
+        scripted.sent().is_empty(),
+        "no prompt was opened and nothing was sent"
+    );
     session
         .sink
-        .send(frame(json!({"type": "conversation.item.create", "item": {"type": "message",
+        .send(frame(
+            json!({"type": "conversation.item.create", "item": {"type": "message",
             "role": "user", "content": [{"type": "input_text", "text": "a"},
                                         {"type": "input_audio", "audio": "AAAA"},
-                                        {"type": "input_text", "text": "b"}]}})))
+                                        {"type": "input_text", "text": "b"}]}}),
+        ))
         .await
         .unwrap();
     let sent = scripted.sent();
@@ -394,8 +434,10 @@ async fn nova_session_update_with_tools_is_refused_as_tool_results_are_not_accou
     let _created = session.events.next().await;
     session
         .sink
-        .send(frame(json!({"type": "session.update", "session": {"tools": [
-            {"type": "function", "name": "lookup", "parameters": {"type": "object"}}]}})))
+        .send(frame(
+            json!({"type": "session.update", "session": {"tools": [
+            {"type": "function", "name": "lookup", "parameters": {"type": "object"}}]}}),
+        ))
         .await
         .unwrap();
     let error = json_of(session.events.next().await.unwrap().unwrap());
@@ -416,8 +458,10 @@ async fn nova_text_only_response_create_injects_the_ready_trigger_audio() {
         .unwrap();
     session
         .sink
-        .send(frame(json!({"type": "conversation.item.create", "item": {"type": "message",
-            "role": "user", "content": [{"type": "input_text", "text": "hi"}]}})))
+        .send(frame(
+            json!({"type": "conversation.item.create", "item": {"type": "message",
+            "role": "user", "content": [{"type": "input_text", "text": "hi"}]}}),
+        ))
         .await
         .unwrap();
     session
@@ -469,19 +513,25 @@ async fn nova_refuses_locked_changes_after_the_prompt_and_openai_voices() {
     assert_eq!(error["error"]["event_id"], "e1");
     session
         .sink
-        .send(frame(json!({"type": "session.update", "session": {"temperature": "hot"}})))
+        .send(frame(
+            json!({"type": "session.update", "session": {"temperature": "hot"}}),
+        ))
         .await
         .unwrap();
     let error = json_of(session.events.next().await.unwrap().unwrap());
     assert_eq!(error["error"]["code"], "invalid_type");
     session
         .sink
-        .send(frame(json!({"type": "input_audio_buffer.append", "audio": "AAAA"})))
+        .send(frame(
+            json!({"type": "input_audio_buffer.append", "audio": "AAAA"}),
+        ))
         .await
         .unwrap();
     session
         .sink
-        .send(frame(json!({"type": "session.update", "session": {"instructions": "new"}})))
+        .send(frame(
+            json!({"type": "session.update", "session": {"instructions": "new"}}),
+        ))
         .await
         .unwrap();
     let error = json_of(session.events.next().await.unwrap().unwrap());
@@ -497,12 +547,28 @@ async fn nova_refuses_before_dialing_without_sigv4_an_official_host_or_a_sonic_m
         value: SecretValue::new("Bearer k"),
     };
     let (_, rejecting) = Rejecting::new();
-    let mut private = Target::new("https://bedrock.example.com", SONIC, &[("region", "us-east-1")]);
+    let mut private = Target::new(
+        "https://bedrock.example.com",
+        SONIC,
+        &[("region", "us-east-1")],
+    );
     organization(&mut private);
     let mut cases = vec![
-        (Target::new(RUNTIME, SONIC, &[]), bearer, UpstreamErrorClass::Auth),
-        (Target::new(RUNTIME, SONIC, &[]), ResolvedCredentials::None, UpstreamErrorClass::Auth),
-        (Target::new(RUNTIME, SONIC, &[]), rejecting, UpstreamErrorClass::Auth),
+        (
+            Target::new(RUNTIME, SONIC, &[]),
+            bearer,
+            UpstreamErrorClass::Auth,
+        ),
+        (
+            Target::new(RUNTIME, SONIC, &[]),
+            ResolvedCredentials::None,
+            UpstreamErrorClass::Auth,
+        ),
+        (
+            Target::new(RUNTIME, SONIC, &[]),
+            rejecting,
+            UpstreamErrorClass::Auth,
+        ),
         (private, sigv4(), UpstreamErrorClass::BadRequest),
         (
             Target::new(RUNTIME, "amazon.nova-pro-v1:0", &[]),
@@ -516,12 +582,24 @@ async fn nova_refuses_before_dialing_without_sigv4_an_official_host_or_a_sonic_m
     for (mut target, credentials, class) in cases {
         target.adapter = adapter().with_bidi(scripted.clone());
         let view = target.view();
-        let Err(error) = target.adapter.connect(&view, &credentials, open(None)).await else {
+        let Err(error) = target
+            .adapter
+            .connect(&view, &credentials, open(None))
+            .await
+        else {
             panic!("refused: {}", target.row.upstream_model);
         };
-        assert_eq!((error.class, error.sent), (class, false), "{}", target.row.upstream_model);
+        assert_eq!(
+            (error.class, error.sent),
+            (class, false),
+            "{}",
+            target.row.upstream_model
+        );
     }
-    assert!(scripted.opened.lock().unwrap().is_none(), "nothing was dialed");
+    assert!(
+        scripted.opened.lock().unwrap().is_none(),
+        "nothing was dialed"
+    );
 }
 
 #[tokio::test]
@@ -549,11 +627,16 @@ async fn nova_response_create_while_a_response_is_pending_is_refused_without_mor
     for _ in 0..3 {
         session
             .sink
-            .send(frame(json!({"type": "response.create", "event_id": "again"})))
+            .send(frame(
+                json!({"type": "response.create", "event_id": "again"}),
+            ))
             .await
             .unwrap();
         let error = json_of(session.events.next().await.unwrap().unwrap());
-        assert_eq!(error["error"]["code"], "conversation_already_has_active_response");
+        assert_eq!(
+            error["error"]["code"],
+            "conversation_already_has_active_response"
+        );
         assert_eq!(error["error"]["event_id"], "again");
     }
     assert!(scripted.sent().is_empty(), "nothing more went upstream");

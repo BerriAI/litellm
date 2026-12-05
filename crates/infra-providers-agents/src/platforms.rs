@@ -129,7 +129,7 @@ impl PlatformAdapter {
                 deps.http,
                 deps.global_policy,
                 Arc::clone(&deps.clock),
-                Vec::<ErrorRule>::new,
+                Vec::<ErrorRule>::new(),
                 code_of,
             ),
             clock: deps.clock,

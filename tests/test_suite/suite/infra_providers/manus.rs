@@ -175,10 +175,22 @@ async fn a_task_carries_the_key_header_the_agent_profile_and_task_mode() {
 #[test]
 fn a_base_ending_in_v1_takes_responses_and_the_profile_drops_the_manus_prefix() {
     let at = |base: &str| responses_url(&Url::parse(base).unwrap()).to_string();
-    assert_eq!(at("https://api.manus.im"), "https://api.manus.im/v1/responses");
-    assert_eq!(at("https://api.manus.im/"), "https://api.manus.im/v1/responses");
-    assert_eq!(at("https://api.manus.im/v1"), "https://api.manus.im/v1/responses");
-    assert_eq!(at("https://api.manus.im/v1/"), "https://api.manus.im/v1/responses");
+    assert_eq!(
+        at("https://api.manus.im"),
+        "https://api.manus.im/v1/responses"
+    );
+    assert_eq!(
+        at("https://api.manus.im/"),
+        "https://api.manus.im/v1/responses"
+    );
+    assert_eq!(
+        at("https://api.manus.im/v1"),
+        "https://api.manus.im/v1/responses"
+    );
+    assert_eq!(
+        at("https://api.manus.im/v1/"),
+        "https://api.manus.im/v1/responses"
+    );
     assert_eq!(agent_profile("manus/manus-1.6-max"), "manus-1.6-max");
     assert_eq!(agent_profile("manus-1.6-lite"), "manus-1.6-lite");
 }
@@ -201,7 +213,10 @@ async fn an_answer_without_usage_is_billed_one_task_never_zero_tokens() {
     assert!(response.id.starts_with("resp_"), "{}", response.id);
     assert!(response.output.is_empty());
     assert!(response.usage.is_absent());
-    assert_eq!(usage.service.get(&ServiceUnit::Tasks), Some(&Quantity::from_u64(1)));
+    assert_eq!(
+        usage.service.get(&ServiceUnit::Tasks),
+        Some(&Quantity::from_u64(1))
+    );
     assert_eq!(usage.usage_source, UsageSource::Upstream);
 }
 
@@ -353,7 +368,10 @@ fn a_priced_task_is_bounded_at_one_task_and_an_unpriced_one_is_refused_under_eve
     let free = manus(Some(json!({"input_cost_per_task": 0.0})))
         .bound(&view, &req, &price())
         .unwrap();
-    assert!(free.amount.amount().is_zero(), "an explicit 0.0 price is free");
+    assert!(
+        free.amount.amount().is_zero(),
+        "an explicit 0.0 price is free"
+    );
 }
 
 #[test]
@@ -370,7 +388,10 @@ fn the_key_travels_in_the_api_key_header_and_only_responses_is_served() {
     let base = base_of(&row);
     let view = deployment_view(&row, &base);
     let caps = adapter.capabilities(&view);
-    assert_eq!(caps.native.iter().collect::<Vec<_>>(), vec![Protocol::Responses]);
+    assert_eq!(
+        caps.native.iter().collect::<Vec<_>>(),
+        vec![Protocol::Responses]
+    );
     let ports = adapter.ports();
     assert!(ports.responses.is_some() && ports.chat.is_none());
 }

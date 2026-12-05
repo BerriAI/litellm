@@ -993,8 +993,10 @@ impl PersonalOrigins {
             (self.copilot_url.clone(), Some(user))
         } else if self.enterprise_hosts.contains(&host) {
             let name = ghe_name(&host).ok_or(UnpinnedEndpoint)?;
-            let copilot = Url::parse(&format!("https://api.{name}{GHE_SUFFIX}{COPILOT_TOKEN_PATH}"))
-                .map_err(|_| UnpinnedEndpoint)?;
+            let copilot = Url::parse(&format!(
+                "https://api.{name}{GHE_SUFFIX}{COPILOT_TOKEN_PATH}"
+            ))
+            .map_err(|_| UnpinnedEndpoint)?;
             (copilot, None)
         } else {
             return Err(UnpinnedEndpoint);
@@ -1077,20 +1079,20 @@ impl PersonalConnector {
                 let identity = pinned
                     .user
                     .and_then(|url| GithubIdentity::new(self.egress.clone(), url).ok());
-                Ok(std::sync::Arc::new(GithubPersonalFlow::new(
-                    device,
-                    seat,
-                    identity,
-                    pinned.host,
-                )) as std::sync::Arc<dyn PersonalFlow>)
+                Ok(
+                    std::sync::Arc::new(GithubPersonalFlow::new(
+                        device,
+                        seat,
+                        identity,
+                        pinned.host,
+                    )) as std::sync::Arc<dyn PersonalFlow>,
+                )
             }
             CHATGPT => {
-                self.origins
-                    .chatgpt(settings.token_endpoint)
-                    .map_err(|_| {
-                        unpinned(provider);
-                        FlowError::NotConfigured
-                    })?;
+                self.origins.chatgpt(settings.token_endpoint).map_err(|_| {
+                    unpinned(provider);
+                    FlowError::NotConfigured
+                })?;
                 ChatgptPersonalFlow::new(
                     self.egress.clone(),
                     settings.token_endpoint.clone(),

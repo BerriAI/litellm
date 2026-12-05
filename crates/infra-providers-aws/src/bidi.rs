@@ -64,8 +64,10 @@ pub struct SdkBidiTransport;
 struct Input(Receiver<Bytes>);
 
 impl Stream for Input {
-    type Item =
-        Result<InvokeModelWithBidirectionalStreamInput, InvokeModelWithBidirectionalStreamInputError>;
+    type Item = Result<
+        InvokeModelWithBidirectionalStreamInput,
+        InvokeModelWithBidirectionalStreamInputError,
+    >;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.0.poll_recv(cx).map(|payload| {
@@ -107,7 +109,11 @@ fn sdk_error<E: ProvideErrorMetadata, R>(error: &SdkError<E, R>, sent: bool) -> 
     };
     let code = service.code();
     let status = status_of(code);
-    tracing::debug!(code = code.unwrap_or_default(), status, "bedrock_bidi_upstream_error");
+    tracing::debug!(
+        code = code.unwrap_or_default(),
+        status,
+        "bedrock_bidi_upstream_error"
+    );
     UpstreamError {
         class: classify(status, code.unwrap_or_default().as_bytes(), &[]),
         status: Some(status),
@@ -122,7 +128,9 @@ fn client_of(target: &BidiTarget) -> aws_sdk_bedrockruntime::Client {
     let credentials = Credentials::new(
         keys.access_key_id.clone(),
         keys.secret_access_key.expose().to_owned(),
-        keys.session_token.as_ref().map(|token| token.expose().to_owned()),
+        keys.session_token
+            .as_ref()
+            .map(|token| token.expose().to_owned()),
         keys.expires_at,
         PROVIDER_NAME,
     );

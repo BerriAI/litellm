@@ -256,11 +256,7 @@ pub fn max_results(request: &SearchRequest) -> Result<u32, UpstreamError> {
 /// Refuses every optional field of `request` the adapter does not map: `filters`,
 /// `ranking_options` and `rewrite_query` unless listed in `mapped`, and any field beyond the
 /// OpenAI ones unless listed in `extra`.
-pub fn only(
-    request: &SearchRequest,
-    mapped: &[&str],
-    extra: &[&str],
-) -> Result<(), UpstreamError> {
+pub fn only(request: &SearchRequest, mapped: &[&str], extra: &[&str]) -> Result<(), UpstreamError> {
     let set = [
         ("filters", request.filters.is_some()),
         ("ranking_options", request.ranking_options.is_some()),

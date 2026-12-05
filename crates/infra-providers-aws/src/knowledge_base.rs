@@ -76,7 +76,12 @@ fn bedrock_operator(operator: &str) -> Result<&'static str, UpstreamError> {
         .iter()
         .find(|(openai, _)| *openai == operator)
         .map(|(_, bedrock)| *bedrock)
-        .or_else(|| BEDROCK_OPERATORS.iter().copied().find(|name| *name == operator))
+        .or_else(|| {
+            BEDROCK_OPERATORS
+                .iter()
+                .copied()
+                .find(|name| *name == operator)
+        })
         .ok_or_else(|| filter_refused("operator"))
 }
 
@@ -217,7 +222,10 @@ fn filename_of(uri: &str) -> String {
 /// The retrieval results as a search page; a result without text is left out.
 fn answer_of(bytes: &[u8], query: &str) -> Result<SearchResponse, UpstreamError> {
     let answer: Answer = serde_json::from_slice(bytes).map_err(|_| {
-        tracing::warn!(provider = crate::PROVIDER_ID, "vector_store_answer_unreadable");
+        tracing::warn!(
+            provider = crate::PROVIDER_ID,
+            "vector_store_answer_unreadable"
+        );
         malformed()
     })?;
     let data = answer

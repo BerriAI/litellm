@@ -114,9 +114,14 @@ async fn a_chat_opens_a_conversation_then_sends_the_last_user_message_with_the_c
     server.queue(conversation());
     server.queue(answer(&["hi", "Hello there."]));
     let adapter = adapter(&graph(&server));
-    let outcome = chat(&adapter, &graph(&server), reject(), request(hi(), json!({})))
-        .await
-        .unwrap();
+    let outcome = chat(
+        &adapter,
+        &graph(&server),
+        reject(),
+        request(hi(), json!({})),
+    )
+    .await
+    .unwrap();
     let (text, usage) = text_of(outcome);
     assert_eq!(text, "Hello there.");
     assert_eq!(usage, Usage::estimated());
@@ -155,9 +160,14 @@ async fn earlier_messages_travel_as_additional_context_and_the_time_zone_is_the_
         {"role": "user", "content": "go"}
     ]);
     let (text, _) = text_of(
-        chat(&adapter, &graph(&server), params, request(messages, json!({})))
-            .await
-            .unwrap(),
+        chat(
+            &adapter,
+            &graph(&server),
+            params,
+            request(messages, json!({})),
+        )
+        .await
+        .unwrap(),
     );
     assert_eq!(text, "ok", "a reply Graph doubled is kept once");
     assert_eq!(
@@ -191,9 +201,14 @@ async fn content_graph_cannot_carry_is_refused_before_anything_is_sent() {
             {"role": "user", "content": "and?"}
         ]),
     ] {
-        let error = chat(&adapter, &graph(&server), reject(), request(messages.clone(), json!({})))
-            .await
-            .unwrap_err();
+        let error = chat(
+            &adapter,
+            &graph(&server),
+            reject(),
+            request(messages.clone(), json!({})),
+        )
+        .await
+        .unwrap_err();
         refused_unsent(&error);
     }
     let error = chat(
@@ -243,9 +258,16 @@ async fn a_stream_call_is_answered_whole_and_relayed_as_one_chunk() {
     let StreamItem::Event(first) = &items[0] else {
         panic!("the text chunk comes first");
     };
-    assert_eq!(first.choices[0].delta.content.value().map(String::as_str), Some("Streamed."));
+    assert_eq!(
+        first.choices[0].delta.content.value().map(String::as_str),
+        Some("Streamed.")
+    );
     assert!(matches!(items[2], StreamItem::Usage(ref usage) if *usage == Usage::estimated()));
-    assert_eq!(server.requests().len(), 2, "Graph itself is never asked to stream");
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "Graph itself is never asked to stream"
+    );
 }
 
 #[tokio::test]
@@ -253,26 +275,49 @@ async fn an_answer_without_reply_text_is_malformed_and_graph_errors_keep_their_s
     let server = RecordingServer::start().await.unwrap();
     server.queue(conversation());
     server.queue(Reply::json(200, &json!({"id": "conv/1", "messages": []})));
-    let adapter = adapter(&graph(&server));
-    let error = chat(&adapter, &graph(&server), reject(), request(hi(), json!({})))
-        .await
-        .unwrap_err();
-    assert_eq!((error.class, error.sent), (UpstreamErrorClass::Server, true));
+    let answering = adapter(&graph(&server));
+    let error = chat(
+        &answering,
+        &graph(&server),
+        reject(),
+        request(hi(), json!({})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, true)
+    );
 
     let denied = RecordingServer::start().await.unwrap();
-    denied.queue(Reply::json(403, &json!({"error": {"code": "Forbidden", "message": "no license"}})));
-    let adapter = adapter(&graph(&denied));
-    let error = chat(&adapter, &graph(&denied), reject(), request(hi(), json!({})))
-        .await
-        .unwrap_err();
+    denied.queue(Reply::json(
+        403,
+        &json!({"error": {"code": "Forbidden", "message": "no license"}}),
+    ));
+    let refusing = adapter(&graph(&denied));
+    let error = chat(
+        &refusing,
+        &graph(&denied),
+        reject(),
+        request(hi(), json!({})),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.status, Some(403));
-    assert_eq!(denied.requests().len(), 1, "no chat follows a refused conversation");
+    assert_eq!(
+        denied.requests().len(),
+        1,
+        "no chat follows a refused conversation"
+    );
 }
 
 #[test]
 fn the_adapter_takes_the_callers_delegated_token_serves_chat_only_and_cannot_be_bounded() {
     let adapter = adapter(GRAPH_BETA_BASE);
-    assert_eq!(adapter.caller_credential(), CallerCredential::DelegatedOauth);
+    assert_eq!(
+        adapter.caller_credential(),
+        CallerCredential::DelegatedOauth
+    );
     let ResolvedCredentials::Header { name, value } =
         adapter.credentials_for(&SecretValue::new("tok")).unwrap()
     else {
@@ -285,9 +330,16 @@ fn the_adapter_takes_the_callers_delegated_token_serves_chat_only_and_cannot_be_
     let view = deployment_view(&row, &base);
     let caps = adapter.capabilities(&view);
     assert_eq!(caps.native.iter().collect::<Vec<_>>(), vec![Protocol::Chat]);
-    assert_eq!(caps.usage_source.get(&Protocol::Chat), Some(&UsageSource::Estimated));
+    assert_eq!(
+        caps.usage_source.get(&Protocol::Chat),
+        Some(&UsageSource::Estimated)
+    );
     let bound = adapter
-        .bound(&view, &frozen(FrozenBody::Chat(request(hi(), json!({})))), &price())
+        .bound(
+            &view,
+            &frozen(FrozenBody::Chat(request(hi(), json!({})))),
+            &price(),
+        )
         .unwrap_err();
     assert_eq!(bound.reason, "output_cap_not_enforced");
     let ports = litellm_infra_providers_agents::all(litellm_infra_providers_agents::AgentDeps {
@@ -297,5 +349,9 @@ fn the_adapter_takes_the_callers_delegated_token_serves_chat_only_and_cannot_be_
         ids: Arc::new(litellm_app::UlidGen),
         prices: Arc::new(super::wire::RealCatalog),
     });
-    assert!(ports.iter().any(|ports| ports.provider().id().0 == PROVIDER_ID));
+    assert!(
+        ports
+            .iter()
+            .any(|ports| ports.provider().id().0 == PROVIDER_ID)
+    );
 }
