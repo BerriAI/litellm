@@ -58,7 +58,7 @@ def _template_of_first_route_serving(method: str, path: str) -> str | None:
     return next((str(route.path) for route in app.router.routes if route.matches(scope)[0] == Match.FULL), None)
 
 
-def test_every_known_providers_batch_and_file_paths_are_llm_routes_served_by_batch_and_file_handlers():
+def test_every_known_providers_batch_and_file_paths_are_llm_routes_served_by_batch_and_file_handlers() -> None:
     providers: Final = (*(provider.value for provider in LlmProviders), *JSONProviderRegistry.list_providers())
     calls: Final = tuple(
         (method, f"/{provider}{suffix}")
@@ -82,7 +82,7 @@ def _methods_the_app_serves_on(template: str) -> frozenset[str]:
     )
 
 
-def test_the_provider_prefixed_batch_and_file_methods_are_the_ones_their_handlers_serve():
+def test_the_provider_prefixed_batch_and_file_methods_are_the_ones_their_handlers_serve() -> None:
     assert {
         template: _methods_the_app_serves_on(template) for template in PROVIDER_PREFIXED_BATCH_AND_FILE_METHODS
     } == dict(PROVIDER_PREFIXED_BATCH_AND_FILE_METHODS)
