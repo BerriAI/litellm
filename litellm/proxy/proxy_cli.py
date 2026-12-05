@@ -804,6 +804,7 @@ class ProxyInitializationHelpers:
         max_request_header_size: int | None = None,
         private_listener: PrivateListener | None = None,
         reset_pipelined_requests: bool = False,
+        log_pipelined_requests: bool = False,
     ):
         """
         Run litellm with `gunicorn`
@@ -884,6 +885,7 @@ class ProxyInitializationHelpers:
                 max_request_header_size,
                 recycle_workers=bool(max_requests_before_restart),
                 reset_pipelined_requests=reset_pipelined_requests,
+                log_pipelined_requests=log_pipelined_requests,
             ),
             "graceful_timeout": math.ceil(graceful_shutdown_timeout) + GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS,
             "preload": True,  # Add the preload flag,
@@ -1431,6 +1433,18 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     envvar="RESET_PIPELINED_REQUESTS",
 )
 @click.option(
+    "--log_pipelined_requests",
+    is_flag=True,
+    default=False,
+    help=(
+        "Log a warning, without resetting the connection, when a new request arrives on it before the previous "
+        "response has finished. Use it to confirm the warnings line up with the load balancer's errors before "
+        "turning on --reset_pipelined_requests, which takes priority when both are set. Applies to uvicorn and "
+        "--run_gunicorn (ignored under --run_hypercorn / --run_granian)."
+    ),
+    envvar="LOG_PIPELINED_REQUESTS",
+)
+@click.option(
     "--enforce_prisma_migration_check",
     is_flag=True,
     default=False,
@@ -1545,6 +1559,7 @@ def run_server(
     max_requests_before_restart_jitter: int | None,
     limit_concurrency: int | None,
     reset_pipelined_requests: bool,
+    log_pipelined_requests: bool,
     enforce_prisma_migration_check: bool,
     use_v2_migration_resolver: bool,
     use_legacy_migration_resolver: bool,
@@ -2143,6 +2158,7 @@ def run_server(
 
         pipelined_requests_warning: Final = unsupported_server_warning(
             reset_pipelined_requests=reset_pipelined_requests,
+            log_pipelined_requests=log_pipelined_requests,
             run_hypercorn=run_hypercorn is True,
             run_granian=run_granian is True,
         )
@@ -2174,6 +2190,7 @@ def run_server(
             protocol: Final = http_protocol(
                 recycle_workers=max_requests_before_restart is not None,
                 reset_pipelined_requests=reset_pipelined_requests,
+                log_pipelined_requests=log_pipelined_requests,
             )
             if protocol is not None:
                 uvicorn_args["http"] = protocol
@@ -2250,6 +2267,7 @@ def run_server(
                 max_request_header_size=max_request_header_size,
                 private_listener=private_listener(forward_mode),
                 reset_pipelined_requests=reset_pipelined_requests,
+                log_pipelined_requests=log_pipelined_requests,
             )
         elif run_hypercorn is True:
             ProxyInitializationHelpers.init_hypercorn_server(

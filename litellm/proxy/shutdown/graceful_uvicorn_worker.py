@@ -15,8 +15,13 @@ def build_graceful_shutdown_uvicorn_worker(
     *,
     recycle_workers: bool = False,
     reset_pipelined_requests: bool = False,
+    log_pipelined_requests: bool = False,
 ) -> type[UvicornWorker]:
-    protocol: Final = http_protocol(recycle_workers=recycle_workers, reset_pipelined_requests=reset_pipelined_requests)
+    protocol: Final = http_protocol(
+        recycle_workers=recycle_workers,
+        reset_pipelined_requests=reset_pipelined_requests,
+        log_pipelined_requests=log_pipelined_requests,
+    )
 
     class GracefulShutdownUvicornWorker(UvicornWorker):
         def __init__(self, *args: object) -> None:
