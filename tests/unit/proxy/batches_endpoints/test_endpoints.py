@@ -3398,6 +3398,7 @@ _BEDROCK_BATCH_DEPLOYMENTS: Final = (
     {
         "model_name": "bedrock-batch",
         "litellm_params": {"model": "us.amazon.nova-lite-v1:0", "custom_llm_provider": "bedrock"},
+        "model_info": {"id": "bedrock-batch-deployment"},
     },
 )
 
@@ -3456,6 +3457,13 @@ async def test_retrieve__raw_id_read_of_a_proxy_created_batch_is_free_only_while
         (_BEDROCK_JOB_UNIFIED_ID, _BEDROCK_JOB_UNIFIED_ID, None, (), _router_call_metadata),
         (_BEDROCK_JOB_MODEL_ENCODED_ID, _BEDROCK_JOB_ARN, "bedrock", (), _provider_call_metadata),
         (_BEDROCK_JOB_MODEL_ENCODED_ID, _BEDROCK_JOB_ARN, None, (), _provider_call_metadata),
+        (
+            encode_file_id_with_model(_BEDROCK_JOB_ARN, "bedrock-batch-deployment", id_type="batch"),
+            _BEDROCK_JOB_ARN,
+            "bedrock",
+            (),
+            _provider_call_metadata,
+        ),
         (_BEDROCK_JOB_ARN, _BEDROCK_JOB_MODEL_ENCODED_ID, None, (), _provider_call_metadata),
         (_BEDROCK_JOB_ARN, _BEDROCK_JOB_UNIFIED_ID, None, (_managed_bedrock_job(),), _router_call_metadata),
         (_BEDROCK_JOB_UNIFIED_ID, _BEDROCK_JOB_ARN, "bedrock", (_managed_bedrock_job(),), _provider_call_metadata),
@@ -3466,6 +3474,7 @@ async def test_retrieve__raw_id_read_of_a_proxy_created_batch_is_free_only_while
         "unified_id",
         "model_encoded_then_raw",
         "model_encoded_then_raw_without_a_provider",
+        "deployment_id_encoded_then_raw",
         "raw_then_model_encoded",
         "raw_then_unified",
         "unified_then_raw",

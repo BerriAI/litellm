@@ -1627,11 +1627,11 @@ def _deployment_batch_provider(deployment: Mapping[str, object]) -> str:
     return model.split("/", 1)[0] if isinstance(model, str) and "/" in model else "openai"
 
 
-def _public_model_names(deployment: Mapping[str, object]) -> tuple[str, ...]:
+def _names_a_batch_create_routes_by(deployment: Mapping[str, object]) -> tuple[str, ...]:
     model_info: Final = as_str_mapping(deployment.get("model_info")) or MappingProxyType({})
     return tuple(
         name
-        for name in (deployment.get("model_name"), model_info.get("team_public_model_name"))
+        for name in (deployment.get("model_name"), model_info.get("team_public_model_name"), model_info.get("id"))
         if isinstance(name, str) and name
     )
 
@@ -1646,7 +1646,7 @@ def model_names_served_for_provider(llm_router: "Router | None", custom_llm_prov
         if deployment is not None
         and (custom_llm_provider is None or _deployment_batch_provider(deployment) == custom_llm_provider)
     )
-    return frozenset(itertools.chain.from_iterable(map(_public_model_names, provider_deployments)))
+    return frozenset(itertools.chain.from_iterable(map(_names_a_batch_create_routes_by, provider_deployments)))
 
 
 async def batch_cost_already_charged(
