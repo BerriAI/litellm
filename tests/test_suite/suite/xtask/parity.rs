@@ -406,17 +406,34 @@ fn ledger_rejects_unknown_fields_and_unknown_kinds() {
 
 #[test]
 fn waiver_with_equal_proposer_and_approver_is_rejected() {
-    use ::xtask::parity::ledger::parse_waivers;
+    use ::xtask::parity::ledger::{Approvers, parse_waivers};
+    let two = Approvers(vec!["p".to_owned(), "q".to_owned()]);
     let waiver = |proposer: &str, approver: &str| {
         format!(
             "[[waiver]]\nrow = \"A1:vllm\"\nreason = \"in-process mode\"\nproposer = \"{proposer}\"\napprover = \"{approver}\"\nanchor = \"A1:vllm\"\n"
         )
     };
-    assert!(parse_waivers(&waiver("p", "p")).is_err());
-    let parsed = parse_waivers(&waiver("p", "q")).unwrap();
+    assert!(parse_waivers(&waiver("p", "p"), &two).is_err());
+    let parsed = parse_waivers(&waiver("p", "q"), &two).unwrap();
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].approver, "q");
-    assert!(parse_waivers("waiver = []\n").unwrap().is_empty());
+    assert!(parse_waivers("waiver = []\n", &two).unwrap().is_empty());
+}
+
+#[test]
+fn waiver_of_the_sole_approver_parses_and_a_self_approved_waiver_of_anyone_else_is_rejected() {
+    use ::xtask::parity::ledger::{Approvers, parse_waivers};
+    let waiver = |person: &str| {
+        format!(
+            "[[waiver]]\nrow = \"A1:vllm\"\nreason = \"in-process mode\"\nproposer = \"{person}\"\napprover = \"{person}\"\nanchor = \"A1:vllm\"\n"
+        )
+    };
+    let sole = Approvers(vec!["owner".to_owned()]);
+    assert_eq!(parse_waivers(&waiver("owner"), &sole).unwrap().len(), 1);
+    assert!(parse_waivers(&waiver("stranger"), &sole).is_err());
+    assert!(parse_waivers(&waiver("owner"), &Approvers(Vec::new())).is_err());
+    let two = Approvers(vec!["owner".to_owned(), "second".to_owned()]);
+    assert!(parse_waivers(&waiver("owner"), &two).is_err());
 }
 
 #[test]
@@ -447,8 +464,8 @@ fn shipped_parity_files_load_and_the_ledger_baseline_is_the_design_baseline() {
     use ::xtask::parity::ledger::{Ledger, load_approvers, load_waivers};
     let root = workspace_root().join("docs/parity");
     let ledger = Ledger::load(&root.join("ledger.toml")).unwrap();
-    load_waivers(&root.join("waivers.toml")).unwrap();
-    load_approvers(&root.join("approvers.toml"), false).unwrap();
+    let approvers = load_approvers(&root.join("approvers.toml"), true).unwrap();
+    load_waivers(&root.join("waivers.toml"), &approvers).unwrap();
     assert_eq!(ledger.meta_baseline, inventory().baseline_commit);
 }
 
@@ -967,6 +984,49 @@ mod gate_rules {
         assert_eq!(rules(&report), [ParityRule::R4NoWaiver]);
     }
 
+    fn evaluate_with_approvers(rows: &[Row], waivers: &[Waiver], approvers: &[&str]) -> Report {
+        let approvers = Approvers(approvers.iter().map(|name| (*name).to_owned()).collect());
+        evaluate(
+            rows,
+            &Evaluation {
+                ledger: &ledger(""),
+                waivers,
+                approvers: &approvers,
+                runs: &[],
+                profile: Profile::Cutover,
+                as_of: Timestamp::from_second(NOW).unwrap(),
+                artifact_ok: &|_| true,
+            },
+        )
+    }
+
+    #[test]
+    fn single_named_approver_holding_every_role_is_accepted_and_two_approvers_stay_distinct() {
+        let rows = [row(
+            "A1:x",
+            RowStatus::NotApplicable,
+            Some("vendor has no such endpoint"),
+        )];
+        let own = [waiver("A1:x", "lead", "lead")];
+        assert!(
+            evaluate_with_approvers(&rows, &own, &["lead"])
+                .findings
+                .is_empty()
+        );
+        assert_eq!(
+            rules(&evaluate_with_approvers(&rows, &own, &["lead", "second"])),
+            [ParityRule::R4NoWaiver]
+        );
+        assert_eq!(
+            rules(&evaluate_with_approvers(
+                &rows,
+                &[waiver("A1:x", "stranger", "stranger")],
+                &["lead"]
+            )),
+            [ParityRule::R4NoWaiver]
+        );
+    }
+
     #[test]
     fn rc_reports_open_rows_without_failing_and_cutover_fails() {
         let rows = [
@@ -1238,6 +1298,39 @@ mod git_rules {
         assert!(introducing_author(&dir, "docs/parity/waivers.toml", "A1:missing").is_err());
         assert!(is_ancestor(&dir, &first, &second).unwrap());
         assert!(!is_ancestor(&dir, &second, &first).unwrap());
+    }
+
+    #[test]
+    fn waiver_introduced_by_its_proposer_passes_only_when_the_proposer_is_the_single_approver() {
+        use ::xtask::parity::ledger::{Approvers, Waiver};
+        use ::xtask::parity::ratchet::waiver_findings;
+        const WAIVERS: &str = "docs/parity/waivers.toml";
+        let dir = repo("parity_sole_approver_introduces");
+        commit(&dir, WAIVERS, "row = \"A1:x\"\n", "lead");
+        let own = Waiver {
+            row: "A1:x".to_owned(),
+            reason: "r".to_owned(),
+            proposer: "lead".to_owned(),
+            approver: "lead".to_owned(),
+            anchor: "a".to_owned(),
+        };
+        let sole = Approvers(vec!["lead".to_owned()]);
+        assert!(
+            waiver_findings(&dir, WAIVERS, std::slice::from_ref(&own), &sole)
+                .unwrap()
+                .is_empty()
+        );
+        let distinct = Waiver {
+            approver: "second".to_owned(),
+            ..own
+        };
+        let two = Approvers(vec!["lead".to_owned(), "second".to_owned()]);
+        let findings = waiver_findings(&dir, WAIVERS, &[distinct], &two).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings[0].detail.contains("introduced by its proposer"),
+            "{findings:?}"
+        );
     }
 
     use ::xtask::parity::cli::{parse_args, run};

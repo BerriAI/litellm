@@ -11,6 +11,7 @@ use jiff::Timestamp;
 use serde::Deserialize;
 
 use crate::XtaskError;
+use crate::parity::ledger::{Approvers, load_approvers};
 use crate::parity::rows::{Row, RowStatus};
 use crate::repo::{git_text, tip_valid};
 use manifest::Manifest;
@@ -742,6 +743,9 @@ pub struct CheckInputs<'a> {
     pub n_min: &'a NMin,
     pub rehearsal_source_tip: &'a str,
     pub root: &'a Path,
+    /// `docs/parity/approvers.toml`: its single listed approver may record and review a batch and
+    /// propose and approve its waivers (ruling 57, adr_050 decision 7).
+    pub approvers: &'a Approvers,
 }
 
 fn pair_of(cell: &str) -> (String, String) {
@@ -832,7 +836,9 @@ fn manifest_findings(inputs: &CheckInputs<'_>) -> Vec<ReplayFinding> {
                 format!("recorded {} days before the run", age / SECONDS_PER_DAY),
             ));
         }
-        if manifest.recorder == manifest.reviewer {
+        if manifest.recorder == manifest.reviewer
+            && !inputs.approvers.holds_every_role(&manifest.recorder)
+        {
             findings.push(finding(
                 ReplayRule::RecorderIsReviewer,
                 &subject,
@@ -850,7 +856,9 @@ fn manifest_findings(inputs: &CheckInputs<'_>) -> Vec<ReplayFinding> {
                     ),
                 ));
             }
-            if waiver.approver == waiver.proposer {
+            if waiver.approver == waiver.proposer
+                && !inputs.approvers.holds_every_role(&waiver.approver)
+            {
                 findings.push(finding(
                     ReplayRule::WaiverApproverIsProposer,
                     &waiver.id,
@@ -929,6 +937,7 @@ pub fn load_manifests(fixtures: &Path) -> Result<Vec<Manifest>, XtaskError> {
 const DESIGN_PATH: &str = "docs/superpowers/specs/2026-10-31-rust-rewrite-design.md";
 const CRATES_PATH: &str = "crates";
 const CATALOG_PATH: &str = "crates/infra-catalog/data/model_prices_and_context_window.json";
+const APPROVERS_PATH: &str = "docs/parity/approvers.toml";
 
 /// Arguments of `xtask replay-gate`; relative paths are taken as given.
 #[derive(Debug, Clone)]
@@ -951,6 +960,7 @@ pub fn run(args: &RunArgs) -> Result<(NMin, Vec<ReplayFinding>), XtaskError> {
     let manifests = load_manifests(&args.fixtures)?;
     let results = load_results(&args.results)?;
     let rehearsal = load_rehearsal(&args.rehearsal)?;
+    let approvers = load_approvers(&args.root.join(APPROVERS_PATH), false)?;
     let run = match &args.record_run {
         Some(dir) => Some(crate::parity::results::load(
             &dir.join("list.txt"),
@@ -975,6 +985,7 @@ pub fn run(args: &RunArgs) -> Result<(NMin, Vec<ReplayFinding>), XtaskError> {
         n_min: &floor,
         rehearsal_source_tip: &rehearsal.source_tip,
         root: &args.root,
+        approvers: &approvers,
     });
     let mut findings = findings;
     findings.extend(check_rehearsal(
