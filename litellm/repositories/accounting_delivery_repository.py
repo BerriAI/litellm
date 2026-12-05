@@ -81,6 +81,12 @@ class DeliveryBatchResult(Generic[_Committed]):
     committed: tuple[_Committed, ...] = ()
 
 
+class _DrainLock(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    locked: bool
+
+
 class DeliveryBacklog(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -100,6 +106,9 @@ _DELIVERIES: Final = TypeAdapter(tuple[_Delivery, ...])
 _CLAIMED: Final = TypeAdapter(tuple[_ClaimedDelivery, ...])
 _PAYLOAD: Final = TypeAdapter(dict[str, object])
 _TIMEOUT: Final = timedelta(seconds=60)
+_DRAIN_LOCK: Final = """SELECT pg_try_advisory_xact_lock(
+    hashtext('litellm.accounting_delivery'), hashtext(current_schema())
+) AS locked"""
 _CLAIM: Final = """SELECT delivery_id, attempts, accounting_payload::text AS accounting_payload
 FROM "LiteLLM_SpendLogDelivery"
 WHERE state = 'pending' AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
@@ -305,6 +314,8 @@ class AccountingDeliveryRepository:
         claimed: tuple[_Claim, ...] = ()  # rebind-ok: preserve claims for retry accounting after rollback
         try:
             async with self._database.tx(timeout=_TIMEOUT) as transaction:
+                if not _DrainLock.model_validate((await transaction.query_raw(_DRAIN_LOCK))[0]).locked:
+                    return DeliveryBatchResult()
                 claimed, parked = await claim(transaction)  # rebind-ok: retain claimed identities after rollback
                 committed: Final = await _apply(transaction, claimed, apply) if claimed else ()
             return DeliveryBatchResult(applied=len(claimed), parked=parked, committed=committed)

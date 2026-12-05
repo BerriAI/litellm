@@ -1,7 +1,7 @@
 import asyncio
 import os
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, contextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from datetime import timedelta
 from itertools import count
 from pathlib import Path
@@ -452,36 +452,129 @@ async def delivery_client(delivery_database: psycopg.Connection[tuple[object, ..
         await client.disconnect()
 
 
+@asynccontextmanager
+async def _another_client(
+    connection: psycopg.Connection[tuple[object, ...]], *, schema: str | None = None
+) -> AsyncIterator[Prisma]:
+    url: Final = urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{connection.info.dbname}")
+    query: Final = "&".join(filter(None, (url.query, f"schema={schema}" if schema else "")))
+    client: Final = Prisma(datasource={"url": urlunsplit(url._replace(query=query))})
+    await client.connect()
+    try:
+        yield client
+    finally:
+        await client.disconnect()
+
+
+async def _charge_totals(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
+    await transaction.execute_raw(
+        "UPDATE totals SET spend = spend + $1::float8", sum(float(str(row.row["spend"])) for row in rows)
+    )
+
+
 @pytest.mark.asyncio
-async def test_two_workers_claim_disjoint_rows_and_apply_once(
+async def test_a_second_worker_leaves_the_queue_alone_while_one_is_applying(
     delivery_database: psycopg.Connection[tuple[object, ...]],
     delivery_client: Prisma,
 ) -> None:
     _insert(delivery_database, (_row("first"), _row("second")))
-    entered: Final[asyncio.Queue[str]] = asyncio.Queue()
+    applying: Final = asyncio.Event()
     release: Final = asyncio.Event()
 
     async def apply(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
-        assert len(rows) == 1
-        await entered.put(str(rows[0].row["request_id"]))
+        applying.set()
         await release.wait()
-        await transaction.execute_raw("UPDATE totals SET spend = spend + $1::float8", float(str(rows[0].row["spend"])))
+        await _charge_totals(transaction, rows)
 
-    repository: Final = AccountingDeliveryRepository(delivery_client)
-    first: Final = asyncio.create_task(repository.apply_pending(apply, batch_size=1))
-    first_id: Final = await asyncio.wait_for(entered.get(), timeout=10)
-    second: Final = asyncio.create_task(repository.apply_pending(apply, batch_size=1))
+    first: Final = asyncio.create_task(AccountingDeliveryRepository(delivery_client).apply_pending(apply, batch_size=1))
+    await asyncio.wait_for(applying.wait(), timeout=10)
+    async with _another_client(delivery_database) as other_client:
+        other: Final = AccountingDeliveryRepository(other_client)
+        try:
+            second: Final = await asyncio.wait_for(other.apply_pending(_charge_totals, batch_size=1), timeout=10)
+        finally:
+            release.set()
+            applied_first: Final = await first
+
+        assert (second.applied, second.failed, second.deferred, second.parked) == (0, 0, 0, ())
+        assert applied_first.applied == 1
+        assert sorted(
+            delivery_database.execute('SELECT state::text, attempts FROM "LiteLLM_SpendLogDelivery"').fetchall()
+        ) == [("applied", 0), ("pending", 0)], "the worker that stepped aside left the other delivery untouched"
+        assert (await other.apply_pending(_charge_totals, batch_size=1)).applied == 1
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.0,)
+
+
+@pytest.mark.asyncio
+async def test_a_worker_whose_connection_dies_while_applying_does_not_stall_the_next_worker(
+    delivery_database: psycopg.Connection[tuple[object, ...]],
+    delivery_client: Prisma,
+) -> None:
+    _insert(delivery_database, (_row("first"), _row("second")))
+    applying: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def apply(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
+        applying.set()
+        await release.wait()
+        await _charge_totals(transaction, rows)
+
+    dying: Final = asyncio.create_task(AccountingDeliveryRepository(delivery_client).apply_pending(apply))
+    await asyncio.wait_for(applying.wait(), timeout=10)
     try:
-        second_id: Final = await asyncio.wait_for(entered.get(), timeout=10)
-        assert first_id != second_id
+        assert delivery_database.execute(
+            """SELECT pg_terminate_backend(pid) FROM pg_locks
+            WHERE locktype = 'advisory' AND granted
+              AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"""
+        ).fetchall() == [(True,)]
+        async with _another_client(delivery_database) as other_client:
+            survivor: Final = await asyncio.wait_for(
+                AccountingDeliveryRepository(other_client).apply_pending(_charge_totals), timeout=10
+            )
     finally:
         release.set()
-        results: Final = await asyncio.gather(first, second)
-    assert sum(result.applied for result in results) == 2
-    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.0,)
+        await asyncio.gather(dying, return_exceptions=True)
+
+    assert survivor.applied == 2
     assert delivery_database.execute(
-        "SELECT COUNT(*) FROM \"LiteLLM_SpendLogDelivery\" WHERE state = 'applied'"
-    ).fetchone() == (2,)
+        'SELECT state::text, attempts FROM "LiteLLM_SpendLogDelivery" ORDER BY delivery_id'
+    ).fetchall() == [("applied", 0), ("applied", 0)]
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.0,)
+
+
+@pytest.mark.asyncio
+async def test_a_worker_applying_in_one_schema_does_not_hold_back_a_deployment_in_another(
+    delivery_database: psycopg.Connection[tuple[object, ...]],
+    delivery_client: Prisma,
+) -> None:
+    _insert(delivery_database, (_row("shared-database"),))
+    delivery_database.execute("CREATE SCHEMA tenant")
+    delivery_database.execute(
+        'CREATE TABLE tenant."LiteLLM_SpendLogDelivery" (LIKE public."LiteLLM_SpendLogDelivery" INCLUDING ALL)'
+    )
+    delivery_database.execute(
+        'INSERT INTO tenant."LiteLLM_SpendLogDelivery" SELECT * FROM public."LiteLLM_SpendLogDelivery"'
+    )
+    applying: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def hold(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
+        applying.set()
+        await release.wait()
+
+    async def apply(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
+        return None
+
+    held: Final = asyncio.create_task(AccountingDeliveryRepository(delivery_client).apply_pending(hold))
+    await asyncio.wait_for(applying.wait(), timeout=10)
+    try:
+        async with _another_client(delivery_database, schema="tenant") as tenant_client:
+            tenant: Final = await AccountingDeliveryRepository(tenant_client).apply_pending(apply)
+    finally:
+        release.set()
+        await held
+
+    assert tenant.applied == 1
 
 
 @pytest.mark.asyncio

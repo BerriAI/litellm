@@ -105,9 +105,22 @@ def _deferred_total() -> float:
     return next(sample.value for sample in family.samples if sample.name == family.name + "_total")
 
 
-def _database_over(ledger: _FakeLedger) -> PrismaClient:
+class _Query(Protocol):
+    async def __call__(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]: ...
+
+
+def _draining(query: _Query, *, alone: bool = True) -> _Query:
+    async def answer(query_text: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if "pg_try_advisory_xact_lock" in query_text:
+            return ({"locked": alone},)
+        return await query(query_text, *args)
+
+    return answer
+
+
+def _database_over(ledger: _FakeLedger, *, draining_alone: bool = True) -> PrismaClient:
     transaction: Final = MagicMock()
-    transaction.query_raw = AsyncMock(side_effect=ledger.query)
+    transaction.query_raw = AsyncMock(side_effect=_draining(ledger.query, alone=draining_alone))
     transaction.execute_raw = AsyncMock(side_effect=ledger.execute)
     batcher: Final = MagicMock()
     batcher.litellm_verificationtoken.update_many.side_effect = ledger.update_key
@@ -221,13 +234,28 @@ _CUSTOMER_PAYLOAD: Final = json.dumps(
 
 
 @pytest.mark.asyncio
+async def test_a_worker_leaves_deliveries_pending_while_another_worker_drains() -> None:
+    ledger: Final = _Ledger(pending=True, unavailable=False)
+    writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
+    logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+
+    await flush_accounting_deliveries(writer, _database_over(ledger, draining_alone=False), logger)
+
+    assert (ledger.pending, ledger.spend, ledger.attempts) == (True, 0.0, 0)
+
+    await flush_accounting_deliveries(writer, _database_over(ledger), logger)
+
+    assert (ledger.pending, ledger.spend, ledger.attempts) == (False, 0.25, 0)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fail_acknowledgement", (False, True))
 async def test_customer_daily_and_lifetime_totals_commit_once_after_delivery_replay(
     fail_acknowledgement: bool,
 ) -> None:
     ledger: Final = _CustomerLedger(fail_acknowledgement)
     transaction: Final = MagicMock()
-    transaction.query_raw = AsyncMock(side_effect=ledger.query)
+    transaction.query_raw = AsyncMock(side_effect=_draining(ledger.query))
     transaction.execute_raw = AsyncMock(side_effect=ledger.execute)
     batcher: Final = MagicMock()
     batcher.litellm_customerorganizationtable.update_many.side_effect = partial(ledger.update_entity, "organization")
