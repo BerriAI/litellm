@@ -131,6 +131,9 @@ _EFFORT_KEY: Final = "effort"
 _LOGGABLE_REQUESTED_LEVELS: Final = frozenset((*REASONING_EFFORT_ADVERTISEMENT_ORDER, DEFAULT_REASONING_EFFORT))
 _UNRECOGNIZED_LEVEL: Final = "unrecognized"
 _PROVIDERS_SENDING_THINKING_AS_EFFORT: Final = frozenset(("hosted_vllm",))
+_ROUTES_SENDING_ANTHROPIC_THINKING: Final = frozenset(
+    ("anthropic", "azure_ai", "bedrock", "bedrock_mantle", "databricks", "vertex_ai")
+)
 
 
 def deployment_reasoning_effort_levels(deployment_model_info: object) -> tuple[str, ...] | None:
@@ -185,20 +188,19 @@ def provider_reads_thinking(thinking: object, *, model: str, custom_llm_provider
 
 def _thinking_with_false_as_disabled(
     thinking: AnthropicThinkingParam | Literal[False] | None,
+    reasoning_effort: RequestedReasoningEffort,
     *,
     model: str,
     custom_llm_provider: str,
-    drop_params: bool,
 ) -> AnthropicThinkingParam | None:
     if thinking is not False:
         return thinking
-    disabled: Final = AnthropicThinkingParam(type="disabled")
-    omitting_thinking_keeps_it_on: Final = AnthropicModelInfo.thinks_unless_disabled(
-        model, custom_llm_provider
-    ) and provider_reads_thinking(
-        disabled, model=model, custom_llm_provider=custom_llm_provider, drop_params=drop_params
+    omitting_thinking_keeps_it_on: Final = (
+        custom_llm_provider in _ROUTES_SENDING_ANTHROPIC_THINKING
+        and _requested_level(reasoning_effort) in (None, "none")
+        and AnthropicModelInfo.thinks_unless_disabled(model, custom_llm_provider)
     )
-    return disabled if omitting_thinking_keeps_it_on else None
+    return AnthropicThinkingParam(type="disabled") if omitting_thinking_keeps_it_on else None
 
 
 def adaptive_thinking_beside_effort(
@@ -348,6 +350,7 @@ def resolve_chat_reasoning(
     output_config: Mapping[str, object] | None,
     *,
     model: str,
+    base_model: str | None,
     custom_llm_provider: str,
     deployment_model_info: object,
     model_group: str | None,
@@ -364,7 +367,7 @@ def resolve_chat_reasoning(
         )
 
     thinking: Final = _thinking_with_false_as_disabled(
-        requested_thinking, model=model, custom_llm_provider=custom_llm_provider, drop_params=drop_params
+        requested_thinking, reasoning_effort, model=base_model or model, custom_llm_provider=custom_llm_provider
     )
     explicit: Final = resolve(reasoning_effort)
     output: Final = resolve(output_config).value

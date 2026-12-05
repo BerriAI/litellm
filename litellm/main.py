@@ -6386,6 +6386,7 @@ def completion(
             thinking,
             requested_output_config,
             model=model,
+            base_model=deployment_base_model,
             custom_llm_provider=custom_llm_provider,
             deployment_model_info=routing_kwargs.get("model_info"),
             model_group=reasoning_model_group,
