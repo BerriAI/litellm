@@ -724,6 +724,8 @@ async def _requeue_daily_spend_the_commit_left_behind(
 # so the roster check below cannot interleave with their writes. A row lock would deadlock with the
 # access-group endpoints, which lock a team row after an access-group lock.
 _TEAM_ADVISORY_LOCK_SQL: Final = "SELECT pg_advisory_xact_lock(hashtext($1)) IS NULL AS locked"
+_TEAM_ADVISORY_LOCK_HELD_SQL: Final = """SELECT NOT bool_and(pg_try_advisory_xact_lock(hashtext(team_id))) AS held
+FROM unnest($1::text[]) AS team_id"""
 
 # One statement adds every member's cost to their membership row. A missing row is created only
 # while the user is still on the team's roster, so a spend flush landing after a removal never
@@ -767,6 +769,18 @@ def charged_team_ids(updates: DBSpendUpdateTransactions) -> tuple[str, ...]:
             {*(updates.get("team_list_transactions") or {}), *(key.split("::")[1] for key in members)},
         )
     )
+
+
+class _LockProbeTransaction(Protocol):
+    async def query_raw(self, query: LiteralString, *args: object) -> Sequence[Mapping[str, object]]: ...
+
+
+async def team_lock_held(transaction: _LockProbeTransaction, team_ids: tuple[str, ...]) -> bool:
+    """Whether another transaction holds any of these teams' locks right now, read without waiting for them."""
+    if not team_ids:
+        return False
+    rows: Final = await transaction.query_raw(_TEAM_ADVISORY_LOCK_HELD_SQL, team_ids)
+    return rows[0]["held"] is True
 
 
 async def _write_team_member_spend(transaction: _SpendTransaction, spend_by_member_key: Mapping[str, float]) -> None:

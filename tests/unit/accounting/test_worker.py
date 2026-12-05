@@ -329,11 +329,19 @@ class _TeamLedger:
     """Deliveries due at ``retried`` earlier attempts. ``attempts`` counts only the attempts each spent here."""
 
     def __init__(
-        self, held_team: str, failure: Exception, *delivery_ids: str, lost_team: str | None = None, retried: int = 0
+        self,
+        held_team: str | None,
+        failure: Exception,
+        *delivery_ids: str,
+        lost_team: str | None = None,
+        retried: int = 0,
+        locked_key: str | None = None,
     ) -> None:
         self.held_team = held_team
         self.failure = failure
         self.lost_team = lost_team
+        self.locked_key = locked_key
+        self.team_lock_waits = 0
         self.retried = retried
         self.order = delivery_ids
         self.pending = frozenset(delivery_ids)
@@ -355,7 +363,7 @@ class _TeamLedger:
 
     def _payload(self, delivery_id: str) -> str:
         team: Final = delivery_id.split("-")[0]
-        entities: Final = {"api_key": f"{team}-key", "team_id": team}
+        entities: Final = {"api_key": f"{delivery_id.rsplit('-', 1)[0]}-key", "team_id": team}
         return json.dumps({"request_id": delivery_id, "spend": 0.25, "metadata": {"accounting_entities": entities}})
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
@@ -366,6 +374,11 @@ class _TeamLedger:
                 {"delivery_id": delivery_id, "attempts": self.retried, "accounting_payload": self._payload(delivery_id)}
                 for delivery_id in self._due()
             )
+        if query.startswith("SELECT delivery_id, attempts FROM"):
+            retaken: Final = {"delivery_id": args[0], "attempts": args[1]}
+            return (retaken,) if self._current(retaken) and args[0] not in self.deferred else ()
+        if "pg_try_advisory_xact_lock" in query:
+            return ({"held": self.held_team in _ids(args[0])},)
         if query.startswith("SELECT delivery.delivery_id, delivery.attempts"):
             if self.lost_team and any(delivery_id.startswith(self.lost_team) for delivery_id in _snapshot_ids(args[0])):
                 raise ConnectionError("database connection lost")
@@ -385,6 +398,8 @@ class _TeamLedger:
         return ({"batch_count": 0, "table_bytes": 0},)
 
     async def execute(self, query: str, *args: object) -> int:
+        if "pg_advisory_xact_lock" in query:
+            self.team_lock_waits += 1
         if "pg_advisory_xact_lock" in query and args[0] == self.held_team:
             raise self.failure
         if "SET state = 'applied'" in query:
@@ -398,6 +413,8 @@ class _TeamLedger:
 
     def update_key(self, *, where: object, data: object) -> None:
         token: Final = str(_FIELDS.validate_python(where)["token"])
+        if token == self.locked_key:
+            raise _lock_timeout()
         increment: Final = _INCREMENTS.validate_python({"spend": _FIELDS.validate_python(data)["spend"]})["spend"]
         self.spend = MappingProxyType({**self.spend, token: self.spend.get(token, 0.0) + increment["increment"]})
 
@@ -449,6 +466,36 @@ async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_
     assert ("held-1" in ledger.deferred) is held_deferred
     assert ledger.errors == {"held-1": held_error}
     assert _deferred_total() == deferred_before + int(held_deferred)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("held_team", "locked_key", "retried", "waiting", "team_lock_waits"),
+    [
+        ("team", None, 8, {"team-a-1", "team-b-1", "team-a-2"}, 1),
+        (None, "team-b-key", 8, {"team-b-1"}, 4),
+        (None, "team-b-key", 0, {"team-a-1", "team-b-1", "team-a-2"}, 1),
+    ],
+    ids=["the-teams-lock", "one-key-row", "one-key-row-on-new-rows"],
+)
+async def test_a_lock_timeout_holds_back_a_whole_batch_unless_it_holds_retries_and_the_teams_lock_is_free(
+    held_team: str | None, locked_key: str | None, retried: int, waiting: set[str], team_lock_waits: int
+) -> None:
+    ledger: Final = _TeamLedger(
+        held_team, _lock_timeout(), "team-a-1", "team-b-1", "team-a-2", retried=retried, locked_key=locked_key
+    )
+
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+        _database_over(ledger),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+
+    assert ledger.pending == waiting
+    assert ledger.deferred == waiting
+    assert ledger.attempts == {}
+    assert ledger.errors == dict.fromkeys(waiting, "LockTimeout")
+    assert ledger.team_lock_waits == team_lock_waits
 
 
 @pytest.mark.asyncio
