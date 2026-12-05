@@ -2063,7 +2063,6 @@ async def test_should_cooldown_deployment(testing_litellm_router):
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_role_less_bridged_messages_requests_do_not_count_toward_the_deployments_failure_rate():
-    """A caller's role-less message is not the deployment failing, so it must not push a healthy one into cooldown."""
     litellm_params: Final = {
         "model": "house-model",
         "custom_llm_provider": "openai",

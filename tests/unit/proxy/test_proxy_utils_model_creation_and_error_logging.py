@@ -1872,14 +1872,14 @@ class TestPostCallFailureHookLLMExceptionAlerting:
 
     @pytest.mark.asyncio
     async def test_role_less_message_does_not_alert(self):
-        exc = litellm.MissingMessageRoleError(
+        exc: Final = litellm.MissingMessageRoleError(
             message="messages.0.role: Field required", model="openai/gpt-5.6", llm_provider="openai"
         )
         assert (await self._alerted(exc)).called is False
 
     @pytest.mark.asyncio
     async def test_malformed_tools_field_still_alerts(self):
-        exc = litellm.MalformedRequestFieldError(
+        exc: Final = litellm.MalformedRequestFieldError(
             message="tools: Input should be a valid list", model="openai/gpt-5.6", llm_provider="openai"
         )
         assert (await self._alerted(exc)).called is True

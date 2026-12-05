@@ -100,7 +100,7 @@ async def test_only_a_role_less_request_stays_out_of_the_failure_count(
 ) -> None:
     route: Final = respx_mock.post(PAGERDUTY_URL).mock(return_value=httpx.Response(202))
     logger: Final = _pagerduty_logger(monkeypatch)
-    payload: Final = cast(
+    payload: Final = cast(  # cast-ok: the callback reads the payload as a plain dict
         StandardLoggingPayload,
         {
             "error_information": {

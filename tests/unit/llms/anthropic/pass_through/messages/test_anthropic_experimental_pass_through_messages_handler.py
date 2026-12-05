@@ -3799,10 +3799,14 @@ async def test_bridged_message_with_an_invalid_role_answers_400_instead_of_being
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("request_drop_params", "global_drop_params"), [(True, False), (None, True)], ids=["per_request", "global"]
+)
 async def test_bridged_messages_with_drop_params_drop_the_malformed_messages_and_keep_the_rest(
-    monkeypatch: pytest.MonkeyPatch, is_async: bool
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, request_drop_params: bool | None, global_drop_params: bool
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
     completion: Final = {
         "id": "chatcmpl-drop-params",
         "object": "chat.completion",
@@ -3822,17 +3826,18 @@ async def test_bridged_messages_with_drop_params_drop_the_malformed_messages_and
                 {"role": "user", "content": "hi"},
                 {"role": "bogus", "content": "dropped"},
                 {"role": "assistant", "content": "hello"},
+                {"role": "system", "content": "be brief"},
             ],
-            drop_params=True,
+            drop_params=request_drop_params,
             api_key="test-key",
         )
         result: Final = await pending if is_async else pending
 
+    sent: Final = json.loads(provider.calls.last.request.content)["messages"]
     assert result["content"] == [{"type": "text", "text": "ok"}]
-    assert json.loads(provider.calls.last.request.content)["messages"] == [
-        {"role": "user", "content": "hi"},
-        {"role": "assistant", "content": "hello"},
-    ]
+    assert sent[:2] == [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+    assert {"type": "text", "text": "be brief"} in sent[2]["content"]
+    assert len(sent) == 3
 
 
 @pytest.mark.asyncio
