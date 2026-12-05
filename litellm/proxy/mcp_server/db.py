@@ -7,7 +7,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
 from fastapi import HTTPException
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import ConfigDict, StrictBool, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -784,6 +784,33 @@ async def _db_find_mcp_server_row(
 
 
 MCP_CATALOG_REVISION_PARAM_NAME: Final = "mcp_catalog"
+_CONFIG_MCP_DISABLED: Final = TypeAdapter(dict[str, StrictBool])
+
+
+async def get_config_mcp_server_overrides(prisma_client: PrismaClient) -> Mapping[str, bool]:
+    row: Final = await ConfigRepository(prisma_client, use_writer=True).table.find_unique(
+        where={"param_name": MCP_CATALOG_REVISION_PARAM_NAME}
+    )
+    value: Final = row.param_value if row is not None else None
+    if isinstance(value, str):
+        return _CONFIG_MCP_DISABLED.validate_json(value)
+    return _CONFIG_MCP_DISABLED.validate_python(value) if value is not None else {}
+
+
+async def set_config_mcp_server_disabled(prisma_client: PrismaClient, server_id: str, disabled: bool) -> None:
+    async with _db_transaction_manager(prisma_client) as tx:
+        await tx.execute_raw(
+            """
+            INSERT INTO "LiteLLM_Config" ("param_name", "param_value", "reload_revision")
+            VALUES ($1, jsonb_build_object($2::text, $3::boolean), 1)
+            ON CONFLICT ("param_name") DO UPDATE SET
+                "param_value" = COALESCE("LiteLLM_Config"."param_value", '{}'::jsonb) || EXCLUDED."param_value",
+                "reload_revision" = "LiteLLM_Config"."reload_revision" + 1
+            """,
+            MCP_CATALOG_REVISION_PARAM_NAME,
+            server_id,
+            disabled,
+        )
 
 
 async def get_mcp_catalog_revision(prisma_client: PrismaClient) -> int | None:

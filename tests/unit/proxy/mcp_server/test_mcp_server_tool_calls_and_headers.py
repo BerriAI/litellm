@@ -1200,7 +1200,7 @@ async def test_mcp_read_resource_success():
 
     user_api_key_auth = UserAPIKeyAuth(api_key="key", user_id="user")
 
-    server = MagicMock()
+    server = MagicMock(disabled=False)
     server.name = "server"
 
     read_result = ReadResourceResult(

@@ -69,7 +69,8 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
 }) => {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-  const canEdit = isProxyAdmin && !isViewOnly && !mcpServer.is_config;
+  const canChangeAvailability = isProxyAdmin && !isViewOnly;
+  const canEdit = canChangeAvailability && !mcpServer.is_config;
   const [editing, setEditing] = useState(() => isEditing || isReturningFromEditOAuth(canEdit, mcpServer.server_id));
   const [showFullUrl, setShowFullUrl] = useState(false);
   const networkAccess = getMCPNetworkAccess(mcpServer, t);
@@ -292,7 +293,7 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
                 {t("mcpServers.serverView.settings.definedInConfig")}
               </p>
             )}
-            {canEdit && (
+            {canChangeAvailability && (
               <div className="mb-4 flex items-center justify-between gap-4 border-b pb-4">
                 <div>
                   <label htmlFor="mcp-server-enabled" className="text-sm font-medium">

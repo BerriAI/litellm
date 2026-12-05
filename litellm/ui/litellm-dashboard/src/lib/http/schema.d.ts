@@ -23168,7 +23168,7 @@ export interface paths {
         get?: never;
         /**
          * Set Mcp Server Disabled State
-         * @description Disable or re-enable a database-backed MCP server without changing its configuration.
+         * @description Disable or re-enable an MCP server without changing its configuration.
          */
         put: operations["set_mcp_server_disabled_state_v1_mcp_server__server_id__disabled_put"];
         post?: never;

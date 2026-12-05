@@ -350,6 +350,7 @@ def generate_feedback_box():
 import contextlib
 from collections import defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
 from functools import lru_cache, partial
 
 import litellm
@@ -1640,6 +1641,9 @@ _ANTHROPIC_BETA_HEADERS_RELOAD_CONFIG: Final = TypeAdapter(_AnthropicBetaHeaders
 _LITELLM_PARAMS_COPY: Final = TypeAdapter(dict[str, object])
 _WEBSEARCH_INTERCEPTION_LITELLM_SETTINGS: Final = TypeAdapter(_WebsearchInterceptionLitellmSettings)
 _UNTYPED_VALUE: Final = TypeAdapter(object)
+_DEFER_CONFIG_MCP_LOAD: Final[ContextVar[Callable[[Callable[[], Awaitable[None]]], None] | None]] = ContextVar(
+    "defer_config_mcp_load", default=None
+)
 
 
 class _CacheConstructorKwargs(TypedDict, total=False, extra_items=object):
@@ -1854,39 +1858,46 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     ## CHECK MASTER KEY IN ENVIRONMENT ##
     master_key = get_secret_str("LITELLM_MASTER_KEY")
     ### LOAD CONFIG ###
-    worker_config: str | dict | None = get_secret("WORKER_CONFIG")
-    env_config_yaml: Final[str | None] = get_secret_str("CONFIG_FILE_PATH")
-    verbose_proxy_logger.debug("worker_config: %s", _redact_worker_config_for_logging(worker_config))
-    # check if it's a valid file path
-    if env_config_yaml is not None:
-        if os.path.isfile(env_config_yaml) and proxy_config.is_yaml(config_file_path=env_config_yaml):
-            (
-                llm_router,
-                llm_model_list,
-                general_settings,
-            ) = await proxy_config.load_config(router=llm_router, config_file_path=env_config_yaml)
-    elif worker_config is not None:
-        if (
-            (
-                isinstance(worker_config, str)
-                and os.path.isfile(worker_config)
-                and proxy_config.is_yaml(config_file_path=worker_config)
-            )
-            or os.environ.get("LITELLM_CONFIG_BUCKET_NAME") is not None
-            and isinstance(worker_config, str)
-        ):
-            (
-                llm_router,
-                llm_model_list,
-                general_settings,
-            ) = await proxy_config.load_config(router=llm_router, config_file_path=worker_config)
-        elif isinstance(worker_config, dict):
-            await initialize_from_worker_config(worker_config)
-        else:
-            # if not, assume it's a json string
-            decoded_worker_config: Final = as_str_mapping(_UNTYPED_VALUE.validate_python(json.loads(worker_config)))
-            if decoded_worker_config is not None:
-                await initialize_from_worker_config(decoded_worker_config)
+    deferred_mcp_loads: Final[
+        list[Callable[[], Awaitable[None]]]
+    ] = []  # mutable-ok: defer configured MCP I/O until DB boot
+    defer_token: Final = _DEFER_CONFIG_MCP_LOAD.set(deferred_mcp_loads.append)
+    try:
+        worker_config: str | dict | None = get_secret("WORKER_CONFIG")
+        env_config_yaml: Final[str | None] = get_secret_str("CONFIG_FILE_PATH")
+        verbose_proxy_logger.debug("worker_config: %s", _redact_worker_config_for_logging(worker_config))
+        # check if it's a valid file path
+        if env_config_yaml is not None:
+            if os.path.isfile(env_config_yaml) and proxy_config.is_yaml(config_file_path=env_config_yaml):
+                (
+                    llm_router,
+                    llm_model_list,
+                    general_settings,
+                ) = await proxy_config.load_config(router=llm_router, config_file_path=env_config_yaml)
+        elif worker_config is not None:
+            if (
+                (
+                    isinstance(worker_config, str)
+                    and os.path.isfile(worker_config)
+                    and proxy_config.is_yaml(config_file_path=worker_config)
+                )
+                or os.environ.get("LITELLM_CONFIG_BUCKET_NAME") is not None
+                and isinstance(worker_config, str)
+            ):
+                (
+                    llm_router,
+                    llm_model_list,
+                    general_settings,
+                ) = await proxy_config.load_config(router=llm_router, config_file_path=worker_config)
+            elif isinstance(worker_config, dict):
+                await initialize_from_worker_config(worker_config)
+            else:
+                # if not, assume it's a json string
+                decoded_worker_config: Final = as_str_mapping(_UNTYPED_VALUE.validate_python(json.loads(worker_config)))
+                if decoded_worker_config is not None:
+                    await initialize_from_worker_config(decoded_worker_config)
+    finally:
+        _DEFER_CONFIG_MCP_LOAD.reset(defer_token)
 
     if LensController.is_lens_setup():
         from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # MCP is loaded only when Lens is configured.
@@ -1949,6 +1960,9 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         log=verbose_proxy_logger.warning,
         raise_unless_tolerated=PrismaDBExceptionHandler.handle_db_exception,
     )
+
+    for load_mcp in deferred_mcp_loads:
+        await load_mcp()
 
     if prisma_client is not None:
         startup_prisma: Final = prisma_client
@@ -7657,7 +7671,9 @@ class ProxyConfig:
 
         mcp_servers_config: Final = config.get("mcp_servers", None)
         if mcp_servers_config:
+            from litellm.proxy.mcp_server.db import get_config_mcp_server_overrides
             from litellm.proxy.mcp_server.mcp_server_manager import (
+                MCPServerConfig,
                 global_mcp_server_manager,
             )
 
@@ -7665,7 +7681,23 @@ class ProxyConfig:
             litellm_settings: Final = config.get("litellm_settings", {})
             mcp_aliases: Final = litellm_settings.get("mcp_aliases", None)
 
-            await global_mcp_server_manager.load_servers_from_config(mcp_servers_config, mcp_aliases)
+            async def load_mcp() -> None:
+                disabled_overrides: Final = (
+                    await get_config_mcp_server_overrides(prisma_client)
+                    if prisma_client is not None and should_load_db_object("mcp")
+                    else None
+                )
+                await global_mcp_server_manager.load_servers_from_config(
+                    cast("dict[str, MCPServerConfig]", mcp_servers_config),  # cast-ok: the loader validates YAML servers
+                    cast("dict[str, str] | None", mcp_aliases),  # cast-ok: existing yaml alias-to-server map
+                    disabled_overrides=disabled_overrides,
+                )
+
+            defer: Final = _DEFER_CONFIG_MCP_LOAD.get()
+            if defer is None:
+                await load_mcp()
+            else:
+                defer(load_mcp)
 
         ## VECTOR STORES
         vector_store_registry_config: Final = config.get("vector_store_registry", None)

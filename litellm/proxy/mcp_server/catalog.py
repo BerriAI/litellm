@@ -91,6 +91,7 @@ def _configuration_identity(server: MCPServer) -> str:
                 | (frozenset() if server.issuer_is_anchored else frozenset(("issuer",))),
             ),
             **_auth_profile_secrets_digest(server),
+            "disabled": server.disabled,
         },
         sort_keys=True,
     )
@@ -212,6 +213,8 @@ class CatalogSnapshots:
             or type(registered) is not type(expected)
             or registered.updated_at != expected.updated_at
             or server.updated_at != expected.updated_at
+            or registered.disabled != expected.disabled
+            or server.disabled != expected.disabled
         ):
             raise HTTPException(status_code=503, detail="MCP server configuration changed; retry the operation")
 
@@ -349,9 +352,7 @@ class CatalogSnapshots:
         config_identities: Final = MappingProxyType(
             {key: _configuration_identity(value) for key, value in previous_config.items()}
         )
-        staged_config: Final = MappingProxyType(
-            {key: value.model_copy(deep=True) for key, value in previous_config.items()}
-        )
+        staged_config: Final = await self._config_with_disabled_overrides(previous_config)
         hydrated: Final = await self.manager.hydrate_config_servers_dcr_clients(tuple(staged_config.values()))
         initial_routing: Final = MappingProxyType(dict(self.manager.published_tool_routes))
         staged_routing: Final = dict(initial_routing)
@@ -361,9 +362,10 @@ class CatalogSnapshots:
         try:
             with global_mcp_tool_registry.catalog_scope(initial_tools) as staged_tools:
                 registered_all: Final = await self._reload(reuse_unchanged=reuse_unchanged)
+                changed_config: Final = await self._publish_config_refresh(config_identities, staged_config)
                 refreshed_openapi: Final = (
                     server
-                    for server in self.manager.registry.values()
+                    for server in (*self.manager.registry.values(), *changed_config)
                     if server.spec_path and server is not live_registry.get(server.server_id)
                 )
                 refreshed_openapi_owners: Final = frozenset(
@@ -392,7 +394,7 @@ class CatalogSnapshots:
                 )
                 removed_routes: Final = initial_routing.keys() - self.manager.published_tool_routes.keys()
                 retained_staged_routes: Final = self._unchanged_routing(
-                    self.manager.with_lens_fallback(dict(previous_config) | self.manager.registry),
+                    self.manager.with_lens_fallback(self.manager.config_mcp_servers | self.manager.registry),
                     MappingProxyType(
                         {
                             name: owner
@@ -413,16 +415,6 @@ class CatalogSnapshots:
                         and initial_tools.get(name) is staged_tools.get(name)
                     }
                 )
-                self.manager.config_mcp_servers = {
-                    key: value.model_copy(
-                        update=staged_config[key].model_dump(
-                            include=frozenset(("client_id", "client_secret", "token_endpoint_auth_method"))
-                        )
-                    )
-                    if config_identities.get(key) == _configuration_identity(value)
-                    else value
-                    for key, value in self.manager.config_mcp_servers.items()
-                }
                 global_mcp_tool_registry.tools = (
                     MappingProxyType(
                         {
@@ -438,6 +430,54 @@ class CatalogSnapshots:
         finally:
             closed.set()
             self._staged_routing.reset(routing_token)
+
+    async def _config_with_disabled_overrides(self, servers: Mapping[str, MCPServer]) -> Mapping[str, MCPServer]:
+        from litellm.proxy.mcp_server.db import get_config_mcp_server_overrides
+        from litellm.proxy.proxy_server import prisma_client
+
+        overrides: Final[Mapping[str, bool]] = (
+            await get_config_mcp_server_overrides(prisma_client) if servers and prisma_client else {}
+        )
+        return {
+            key: server.model_copy(deep=True, update={"config_disabled_override": overrides.get(key)})
+            for key, server in servers.items()
+        }
+
+    async def _publish_config_refresh(
+        self, identities: Mapping[str, str], staged_config: Mapping[str, MCPServer]
+    ) -> tuple[MCPServer, ...]:
+        next_config: Final = {
+            key: self._apply_staged_config(value, staged_config[key])
+            if identities.get(key) == _configuration_identity(value)
+            else value
+            for key, value in self.manager.config_mcp_servers.items()
+        }
+        changed: Final = tuple(
+            server
+            for key, server in next_config.items()
+            if server.disabled != self.manager.config_mcp_servers[key].disabled
+        )
+        for server in changed:
+            self.manager.remove_server_tool_routing(server)
+            await self.manager.maybe_register_openapi_tools(server, initialize_mapping=False)
+        self.manager.config_mcp_servers = next_config
+        for server in changed:
+            self.manager.invalidate_server_definition_caches(server.server_id)
+            self.manager.invalidate_oauth_discovery_state(server.server_id)
+        self.manager.reconcile_oauth_discovery_slots_for_servers(changed)
+        self.manager.prime_oauth_metadata_discovery_for_servers(changed)
+        return changed
+
+    @staticmethod
+    def _apply_staged_config(live: MCPServer, staged: MCPServer) -> MCPServer:
+        return live.model_copy(
+            update={
+                "client_id": staged.client_id,
+                "client_secret": staged.client_secret,
+                "token_endpoint_auth_method": staged.token_endpoint_auth_method,
+                "config_disabled_override": staged.config_disabled_override,
+            }
+        )
 
     async def _stage_servers(self, rows: Sequence[BaseModel], *, reuse_unchanged: bool) -> Mapping[str, MCPServer]:
         from litellm.proxy.mcp_server.db import LiteLLM_MCPServerTable

@@ -56,6 +56,7 @@ def test_mcp_kill_switch_stops_upstream_traffic_and_preserves_tool_permissions(g
             peer,
             alias,
             allowed_tools=["add"],
+            mcp_access_groups=[f"{alias}group"],
             mcp_info={"tool_allowlist_enforced": True, "description": "Preserve metadata"},
         )
         key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
@@ -113,6 +114,11 @@ def test_mcp_kill_switch_stops_upstream_traffic_and_preserves_tool_permissions(g
             assert_disabled(method, params)
         legacy: Final = McpCaller(gateway, key, "sse", headers={"x-mcp-servers": alias}).rpc("tools/list")
         assert legacy.status_code == 400, legacy.text
+        group: Final = McpCaller(gateway, key, "mcp", headers={"x-mcp-servers": f"{alias}group"})
+        group_list: Final = group.rpc("tools/list")
+        assert group_list.status_code == 400 and "mcp_server_disabled" in group_list.text, group_list.text
+        aggregate_read: Final = aggregate.rpc("resources/read", {"uri": "status://ready"})
+        assert aggregate_read.status_code == 400 and "mcp_server_disabled" in aggregate_read.text, aggregate_read.text
         aggregate_call: Final = gateway.request(
             "POST",
             "/mcp",
@@ -150,22 +156,26 @@ def test_mcp_kill_switch_stops_upstream_traffic_and_preserves_tool_permissions(g
         assert tool_calls(peer.drain())
 
 
-@pytest.mark.parametrize("mixed_scope", [False, True])
-def test_enabled_display_name_can_start_with_a_disabled_server_prefix(gateway: Gateway, mixed_scope: bool) -> None:
+@pytest.mark.parametrize("scope", ["aggregate", "mixed", "access_group"])
+def test_enabled_display_name_can_start_with_a_disabled_server_prefix(gateway: Gateway, scope: str) -> None:
     with mcp_peer() as blocked, mcp_peer() as enabled, gateway.scenario() as scenario:
         prefix: Final = "blocked" + uuid.uuid4().hex[:8]
+        group: Final = prefix + "group"
         display_name: Final = f"{prefix}-addition"
-        blocked_id: Final = register_mcp(scenario, blocked, prefix)
+        blocked_id: Final = register_mcp(scenario, blocked, prefix, mcp_access_groups=[group])
         enabled_id: Final = register_mcp(
-            scenario, enabled, f"{prefix}other", tool_name_to_display_name={"add": display_name}
+            scenario,
+            enabled,
+            f"{prefix}other",
+            tool_name_to_display_name={"add": display_name},
+            mcp_access_groups=[group],
         )
         disabled: Final = gateway.request("PUT", f"/v1/mcp/server/{blocked_id}/disabled", {"disabled": True})
         assert disabled.status_code == 200, disabled.text
         blocked.drain()
         key: Final = scenario.key(object_permission={"mcp_servers": [blocked_id, enabled_id]})
-        caller: Final = McpCaller(
-            gateway, key, "mcp", headers={"x-mcp-servers": f"{prefix},{prefix}other"} if mixed_scope else {}
-        )
+        namespace: Final = {"aggregate": "", "mixed": f"{prefix},{prefix}other", "access_group": group}[scope]
+        caller: Final = McpCaller(gateway, key, "mcp", headers={"x-mcp-servers": namespace} if namespace else {})
         listed: Final = caller.list_tools()
         assert display_name in listed.tools, listed.raw
         result: Final = caller.call(display_name, {"a": 1, "b": 2})
@@ -173,6 +183,32 @@ def test_enabled_display_name_can_start_with_a_disabled_server_prefix(gateway: G
         rejected: Final = caller.call(f"{prefix}-add", {"a": 1, "b": 2})
         assert rejected.status == 400 and "mcp_server_disabled" in rejected.raw, rejected.raw
         assert len(tool_calls(enabled.drain())) == 1
+        assert blocked.drain() == ()
+
+
+def test_aggregate_resource_read_does_not_forward_unknown_uri_to_the_last_enabled_server(gateway: Gateway) -> None:
+    with mcp_peer(rich=True) as blocked, mcp_peer(rich=True) as enabled, gateway.scenario() as scenario:
+        blocked_id: Final = register_mcp(scenario, blocked, "off" + uuid.uuid4().hex[:8])
+        enabled_id: Final = register_mcp(scenario, enabled, "on" + uuid.uuid4().hex[:8])
+        key: Final = scenario.key(object_permission={"mcp_servers": [blocked_id, enabled_id]})
+        disabled: Final = gateway.request("PUT", f"/v1/mcp/server/{blocked_id}/disabled", {"disabled": True})
+        assert disabled.status_code == 200, disabled.text
+        blocked.drain()
+        enabled.drain()
+        caller: Final = McpCaller(gateway, key, "mcp")
+
+        unknown: Final = caller.rpc("resources/read", {"uri": "test://unknown"})
+        assert unknown.status_code == 200 and "not found on any allowed MCP server" in unknown.text, unknown.text
+        assert all(
+            not isinstance(body := call.get("body"), dict) or body.get("method") != "resources/read"
+            for call in enabled.drain()
+        )
+        known: Final = caller.rpc("resources/read", {"uri": "status://ready"})
+        assert known.status_code == 200 and "contents" in known.text, known.text
+        assert any(
+            isinstance(body := call.get("body"), dict) and body.get("method") == "resources/read"
+            for call in enabled.drain()
+        )
         assert blocked.drain() == ()
 
 

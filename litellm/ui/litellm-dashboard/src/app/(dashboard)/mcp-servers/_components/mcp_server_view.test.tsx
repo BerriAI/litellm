@@ -121,10 +121,13 @@ describe("MCPServerView", () => {
     },
   );
 
-  it("does not let admins toggle a server managed in config", async () => {
+  it("lets admins toggle a YAML server without making its configuration editable", async () => {
+    vi.mocked(networking.setMCPServerDisabled).mockResolvedValue(undefined);
     renderView({ is_config: true });
     await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
-    expect(screen.queryByRole("switch", { name: "Server enabled" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit Settings" })).toBeDisabled();
+    await userEvent.click(screen.getByRole("switch", { name: "Server enabled" }));
+    expect(networking.setMCPServerDisabled).toHaveBeenCalledExactlyOnceWith("tok", "srv-1", true);
   });
 
   // Name, alias and description each label the header and a Settings row, so

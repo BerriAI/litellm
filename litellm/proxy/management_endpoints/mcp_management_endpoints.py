@@ -235,6 +235,7 @@ if MCP_AVAILABLE:
         oauth_credentials_for_upstream_edit,
         purge_user_oauth_credentials_for_server,
         reject_mcp_server,
+        set_config_mcp_server_disabled,
         set_mcp_server_disabled,
         set_mcp_server_pinned_tools,
         stale_mcp_auth_fields,
@@ -3382,7 +3383,7 @@ if MCP_AVAILABLE:
 
     @router.put(
         "/server/{server_id}/disabled",
-        description="Disable or re-enable a database-backed MCP server without changing its configuration.",
+        description="Disable or re-enable an MCP server without changing its configuration.",
         response_model=LiteLLM_MCPServerTable,
     )
     @management_endpoint_wrapper
@@ -3398,9 +3399,28 @@ if MCP_AVAILABLE:
             prisma_client, server_id, payload.disabled, user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME
         )
         if updated is None:
-            raise HTTPException(status_code=404, detail="MCP server not found.")
+            return await _set_config_server_disabled(prisma_client, server_id, payload.disabled)
         await global_mcp_server_manager.reload_servers_from_database()
         return _redact_mcp_credentials(updated)
+
+    async def _set_config_server_disabled(
+        prisma_client: "PrismaClient", server_id: str, disabled: bool
+    ) -> LiteLLM_MCPServerTable:
+        from litellm.proxy.proxy_server import should_load_db_object
+
+        server: Final = global_mcp_server_manager.config_mcp_servers.get(server_id)
+        if server is None:
+            raise HTTPException(status_code=404, detail="MCP server not found.")
+        if not should_load_db_object("mcp"):
+            raise HTTPException(
+                status_code=400, detail="Database support for MCP must be enabled to change availability."
+            )
+        await set_config_mcp_server_disabled(prisma_client, server_id, disabled)
+        await global_mcp_server_manager.reload_servers_from_database()
+        updated: Final = global_mcp_server_manager.config_mcp_servers.get(server_id)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="MCP server not found.")
+        return _redact_mcp_credentials(global_mcp_server_manager.build_mcp_server_table(updated))
 
     @router.post(
         "/make_public",

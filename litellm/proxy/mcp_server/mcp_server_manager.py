@@ -2825,6 +2825,8 @@ class MCPServerManager:
         self,
         mcp_servers_config: dict[str, MCPServerConfig],
         mcp_aliases: dict[str, str] | None = None,
+        *,
+        disabled_overrides: Mapping[str, bool] | None = None,
     ) -> None:
         """
         Load the MCP Servers from the config
@@ -2897,6 +2899,10 @@ class MCPServerManager:
                 identifier_owners=identifier_owners,
             )
             assigned_server_ids[server_id] = server_name
+            config_disabled_override = disabled_overrides.get(server_id) if disabled_overrides else None
+            disabled = (
+                config_disabled_override if config_disabled_override is not None else mcp_info.get("disabled") is True
+            )
 
             warn_on_server_name_fields(
                 server_id=server_id,
@@ -2929,7 +2935,7 @@ class MCPServerManager:
                 server_name or server_id,
             )
             should_discover = (
-                mcp_info.get("disabled") is not True
+                not disabled
                 and _has_oauth_discovery_source(server_url, use_issuer_anchor)
                 and (is_discovery_auth_type or obo_needs_discovery)
             )
@@ -3078,6 +3084,7 @@ class MCPServerManager:
                 auth_type=auth_type,
                 authentication_token=server_config.get("authentication_token", server_config.get("auth_value", None)),
                 mcp_info=mcp_info,
+                config_disabled_override=config_disabled_override,
                 extra_headers=server_config.get("extra_headers", None),
                 allowed_tools=server_config.get("allowed_tools", None),
                 disallowed_tools=server_config.get("disallowed_tools", None),
@@ -8166,7 +8173,7 @@ class MCPServerManager:
             mcp_access_groups=server.access_groups or [],
             allowed_tools=server.allowed_tools or [],
             extra_headers=server.extra_headers or [],
-            mcp_info=server.mcp_info,
+            mcp_info=server.effective_mcp_info,
             static_headers=server.static_headers,
             env_vars=self._env_vars_to_models(server.env_vars),
             status=status,
@@ -8285,7 +8292,7 @@ class MCPServerManager:
             tool_name_to_description=server.tool_name_to_description,
             pinned_tools=server.pinned_tools,
             extra_headers=server.extra_headers or [],
-            mcp_info=server.mcp_info,
+            mcp_info=server.effective_mcp_info,
             static_headers=server.static_headers,
             env_vars=self._env_vars_to_models(server.env_vars),
             status=None,  # No health check performed

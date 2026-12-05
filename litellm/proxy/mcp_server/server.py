@@ -2537,6 +2537,8 @@ if MCP_AVAILABLE:
             request: Final = JSONRPCRequest.model_validate_json(body)
         except ValidationError:
             return None
+        if request.method == "resources/read" and string_field(request.params, "uri") is not None:
+            return await operations.resolve_single_mcp_resource_target(user_api_key_auth, mcp_servers, client_ip)
         name: Final = string_field(request.params, "name")
         if name is None:
             return None
@@ -2561,9 +2563,6 @@ if MCP_AVAILABLE:
             return
         manager: Final = operations.global_mcp_server_manager
         if not any(server.disabled for server in manager.get_registry().values()):
-            return
-        if mcp_servers and len(mcp_servers) == 1:
-            await operations.reject_disabled_mcp_target(user_api_key_auth, mcp_servers, client_ip)
             return
         target_body: Final = (
             await peek.full_body() if peek is not None and len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES else body
@@ -2900,7 +2899,7 @@ if MCP_AVAILABLE:
 
                 async with (
                     contextlib.nullcontext()
-                    if defer_upstream_probes
+                    if defer_upstream_probes or request_method == "DELETE"
                     else _gateway_initialize_instructions_request_scope(
                         user_api_key_auth,
                         mcp_servers,
