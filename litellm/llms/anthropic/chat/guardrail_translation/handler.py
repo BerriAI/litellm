@@ -56,7 +56,7 @@ from litellm.llms.anthropic.messages.stream_assembly import (
     build_complete_streaming_response,
     build_usage_only_response_from_chunks,
 )
-from litellm.llms.anthropic.messages.utils import has_valid_role
+from litellm.llms.anthropic.messages.utils import has_valid_role, reject_messages_that_are_not_objects
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
@@ -825,21 +825,16 @@ def _with_valid_roles_only(request: Mapping[str, object]) -> Mapping[str, object
     return {**request, "messages": kept}
 
 
-def _targets_message_without_valid_role(target: InputWriteBackTarget, messages: Sequence[object]) -> bool:
-    match target:
-        case SystemStringTarget() | SystemBlockTextTarget():
-            return False
-        case MessageContentTarget() | ContentBlockTextTarget() | ToolResultStringTarget() | ToolResultBlockTextTarget():
-            return not has_valid_role(messages[target.msg_idx])
-        case _:
-            assert_never(target)
+def _without_content(message: object) -> object:
+    mapping: Final = as_str_mapping(message)
+    return message if mapping is None else {**mapping, "content": ""}
 
 
 def _with_messages_without_valid_role_restored(rewritten: Sequence[object], original: object) -> Sequence[object]:
     if not isinstance(original, list):
         return rewritten
     without_valid_role: Final = tuple(
-        (index, message)
+        (index, _without_content(message))
         for index, message in enumerate(cast(Sequence[object], original))  # cast-ok: untrusted client payload
         if not has_valid_role(message)
     )
@@ -1170,6 +1165,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         )
         translation_source: Final = {**{key: value for key, value in data.items() if key != "system"}, "model": model}
         request_fields: Final = _as_str_mapping(data)
+        reject_messages_that_are_not_objects(list_field(request_fields, "messages"), model)
         team_id: Final = get_request_team_id(request_data if request_data is not None else request_fields)
         keeps_cache_control: Final = keep_cache_control or self._serves_cache_control(model, team_id)
         chat_completion_compatible_request: Final = self._translate_to_openai(
@@ -1218,9 +1214,7 @@ class AnthropicMessagesHandler(BaseTranslation):
             else self._extract_top_level_system_text(hoisted_system_message)
         )
         extracted: Final = tuple(
-            EMPTY_EXTRACTED_INPUT
-            if message is None
-            else self._extract_input_text_and_images(
+            self._extract_input_text_and_images(
                 message=message,
                 msg_idx=msg_idx,
                 skip_system_message=skip_system,
@@ -1228,9 +1222,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                 scan_only_tool_results=scan_only_tool_results,
                 include_tool_calls=tool_calls_in_guardrail_scope(guardrail_to_apply),
             )
-            for msg_idx, message in enumerate(
-                map(as_str_mapping, cast(Sequence[object], messages))  # cast-ok: untrusted client payload
-            )
+            for msg_idx, message in enumerate(messages)
         )
         scanned: Final = (
             *top_level_system_scanned,
@@ -1294,12 +1286,6 @@ class AnthropicMessagesHandler(BaseTranslation):
                 guardrailed_structured_messages is not None
                 and guardrailed_structured_messages is not original_structured_messages
             ):
-                await self._apply_guardrail_responses_to_messages_without_valid_role(
-                    data=data,
-                    responses=guardrailed_texts,
-                    scanned=scanned,
-                    guardrail_name=guardrail_to_apply.guardrail_name,
-                )
                 self._write_back_structured_messages(
                     data,
                     guardrailed_structured_messages
@@ -1767,29 +1753,6 @@ class AnthropicMessagesHandler(BaseTranslation):
                     _write_back_message_text(messages[message_target.msg_idx], message_target, guardrail_response)
                 case _:
                     assert_never(item.target)
-
-    async def _apply_guardrail_responses_to_messages_without_valid_role(
-        self,
-        data: dict[str, object],  # mutable-ok: API message payload
-        responses: Sequence[str],
-        scanned: tuple[ScannedText, ...],
-        guardrail_name: str | None,
-    ) -> None:
-        messages: Final = list_field(data, "messages")
-        if not any(_targets_message_without_valid_role(item.target, messages) for item in scanned):
-            return
-        if responses and len(responses) != len(scanned):
-            raise unappliable_request_rewrite(guardrail_name)
-        rewrites: Final = tuple(
-            (item, response)
-            for item, response in zip(scanned, responses)
-            if _targets_message_without_valid_role(item.target, messages)
-        )
-        await self._apply_guardrail_responses_to_input(
-            data=data,
-            responses=tuple(response for _, response in rewrites),
-            scanned=tuple(item for item, _ in rewrites),
-        )
 
     @staticmethod
     def _apply_guardrail_tool_calls_to_input(
