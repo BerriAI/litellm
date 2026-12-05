@@ -18,7 +18,7 @@ from typing import Final, Literal, TypeAlias
 
 from litellm._logging import verbose_logger
 from litellm.caching import DualCache
-from litellm.exceptions import MissingMessageRoleError
+from litellm.exceptions import MalformedRequestFieldError
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -98,7 +98,7 @@ class PagerDutyAlerting(SlackAlerting):
         Record a failure event. Only send an alert to PagerDuty if the
         configured *failure* threshold is exceeded in the specified window.
         """
-        if isinstance(kwargs.get("exception"), MissingMessageRoleError):
+        if isinstance(kwargs.get("exception"), MalformedRequestFieldError):
             return
         now = datetime.now(timezone.utc)
         standard_logging_payload: StandardLoggingPayload | None = kwargs.get("standard_logging_object")

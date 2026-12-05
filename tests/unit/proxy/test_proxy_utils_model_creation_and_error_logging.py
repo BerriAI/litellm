@@ -2669,8 +2669,25 @@ class TestPostCallFailureHookLLMExceptionAlerting:
         assert (await self._alerted(exc_info.value)).called is False
 
     @pytest.mark.asyncio
-    async def test_malformed_tools_field_still_alerts(self):
+    async def test_unknown_content_part_type_does_not_alert(self):
+        with pytest.raises(litellm.MalformedRequestFieldError) as exc_info:
+            litellm.completion(
+                model="openai/gpt-5.6",
+                messages=[{"role": "user", "content": [{"type": "not_a_part", "text": "hi"}]}],
+                mock_response="ok",
+            )
+        assert (await self._alerted(exc_info.value)).called is False
+
+    @pytest.mark.asyncio
+    async def test_malformed_tools_field_does_not_alert(self):
         exc = litellm.MalformedRequestFieldError(
+            message="tools: Input should be a valid list", model="openai/gpt-5.6", llm_provider="openai"
+        )
+        assert (await self._alerted(exc)).called is False
+
+    @pytest.mark.asyncio
+    async def test_a_400_from_the_provider_still_alerts(self):
+        exc = litellm.BadRequestError(
             message="tools: Input should be a valid list", model="openai/gpt-5.6", llm_provider="openai"
         )
         assert (await self._alerted(exc)).called is True
