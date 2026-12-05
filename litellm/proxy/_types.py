@@ -1,6 +1,7 @@
 import enum
 import json
 import os
+import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType as MappingProxyType  # noqa: PLC0414  # public re-export
@@ -79,7 +80,7 @@ from litellm.types.mcp import (
     validate_mcp_protocol_transport,
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPEventCallbackBase, MCPInfo, MCPServerEventsConfig
-from litellm.types.proxy.agent_identity import ManagedAgentContext
+from litellm.types.proxy.agent_identity import OKTA_ISSUER_PATTERN, ManagedAgentContext
 from litellm.types.proxy.auth.special_headers import (
     SpecialHeaders as SpecialHeaders,  # noqa: PLC0414  # public re-export
 )
@@ -566,6 +567,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/make_public",
         "/v1/agents/{agent_id}/make_public",
         "/v1/agents/{agent_id}/kill_switch",
+        "/v1/agents/identity/providers/okta",
     )
 
     # Backwards-compat union — virtual keys may be configured with
@@ -664,12 +666,13 @@ class LiteLLMRoutes(enum.Enum):
         KeyManagementRoutes.KEY_UNBLOCK.value,
         KeyManagementRoutes.KEY_BULK_UPDATE.value,
         KeyManagementRoutes.TEAM_KEY_BULK_UPDATE.value,
+        KeyManagementRoutes.TEAM_KEY_BULK_GENERATE.value,
         KeyManagementRoutes.TEAM_DAILY_ACTIVITY.value,
         KeyManagementRoutes.TEAM_DAILY_ACTIVITY_AGGREGATED.value,
-        "/team/daily/activity/aggregated/keys",
-        "/team/daily/activity/aggregated/search",
-        "/team/daily/activity/aggregated/model_top_keys",
-        "/team/daily/activity/export",
+        KeyManagementRoutes.TEAM_DAILY_ACTIVITY_AGGREGATED_KEYS.value,
+        KeyManagementRoutes.TEAM_DAILY_ACTIVITY_AGGREGATED_SEARCH.value,
+        KeyManagementRoutes.TEAM_DAILY_ACTIVITY_AGGREGATED_MODEL_TOP_KEYS.value,
+        KeyManagementRoutes.TEAM_DAILY_ACTIVITY_EXPORT.value,
         KeyManagementRoutes.SPEND_LOGS.value,
         KeyManagementRoutes.SPEND_LOGS_V2.value,
         KeyManagementRoutes.KEY_RESET_SPEND.value,
@@ -1508,6 +1511,7 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
     per_server_oauth_discovery: bool = False
+    forward_client_meta: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default_factory=list)
     byok_api_key_help_url: str | None = None
@@ -1625,6 +1629,7 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
     per_server_oauth_discovery: bool = False
+    forward_client_meta: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default_factory=list)
     byok_api_key_help_url: str | None = None
@@ -2414,6 +2419,11 @@ class PassThroughGenericEndpoint(LiteLLMPydanticObjectBase):
         default=None,
         description="Upstream request timeout in seconds for this pass-through endpoint. If unset, uses general_settings.pass_through_request_timeout (default 600).",
     )
+    preserve_trace_context: bool = Field(
+        default=False,
+        description="Forward caller traceparent and tracestate even when forward_headers is disabled, "
+        "without injecting LiteLLM trace context on this HTTP endpoint.",
+    )
     auth: bool = Field(
         default=True,
         description="Whether authentication is required for the pass-through endpoint. Defaults to True so a pass-through silently created without an explicit value still requires a valid LiteLLM API key — set to False only if the endpoint is meant to be a public forwarder (e.g. an unauthenticated webhook target).",
@@ -2652,6 +2662,14 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     use_spend_logs_ledger: bool = Field(
         True,
         description="Apply request accounting from stored SpendLogs deliveries. Set to false to roll back to the previous in-memory and Redis spend queues.",
+    )
+    disable_spend_logs: bool = Field(
+        False,
+        description="Do not persist request details to SpendLogs. Spend accounting remains enabled.",
+    )
+    disable_error_logs: bool = Field(
+        False,
+        description="Do not persist request details for failed requests. Spend accounting remains enabled.",
     )
 
     meter_webrtc_calls: bool = Field(
@@ -4084,6 +4102,7 @@ class SpendLogsMetadata(TypedDict):
     billing_agent_id: ReadOnly[NotRequired[str | None]]
     agent_execution_mode: ReadOnly[NotRequired[str | None]]
     verified_human_user_id: ReadOnly[NotRequired[str | None]]
+    agent_actor_chain: ReadOnly[NotRequired[str | None]]
     autorouter_baseline_observation: ReadOnly[str | None]
     """
     Specific metadata k,v pairs logged to spendlogs for easier cost tracking
@@ -5203,8 +5222,34 @@ class JWTIssuerConfig(LiteLLMBaseModel):
         default=None,
         description="Issuer-specific policy when the virtual key claim has no mapping. Falls back to the global policy.",
     )
+    agent_identity_provider: Literal["okta"] | None = Field(
+        default=None,
+        description="Set to okta to let this issuer's tokens authenticate Okta-bound agents.",
+    )
+    okta_org: str | None = Field(
+        default=None,
+        description="The Okta org this issuer belongs to. Required with agent_identity_provider: okta.",
+    )
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def validate_okta_agent_issuer(self) -> "JWTIssuerConfig":
+        if self.agent_identity_provider != "okta":
+            if self.okta_org is not None:
+                raise ValueError("okta_org needs agent_identity_provider: okta")
+            return self
+        if not re.fullmatch(OKTA_ISSUER_PATTERN, self.issuer):
+            raise ValueError(
+                f"agent_identity_provider: okta needs an Okta issuer (https://{{domain}} or "
+                f"https://{{domain}}/oauth2/{{id}}), got {self.issuer}"
+            )
+        audiences: Final = [self.audience] if isinstance(self.audience, str) else list(self.audience or ())
+        if self.disable_audience_validation or not any(a.strip() for a in audiences):
+            raise ValueError("agent_identity_provider: okta needs audience validation")
+        if not self.okta_org or not re.fullmatch(r"[^\s/?#]+", self.okta_org):
+            raise ValueError("agent_identity_provider: okta needs okta_org without whitespace or URL separators")
+        return self
 
     @model_validator(mode="after")
     def validate_audience_configured(self) -> "JWTIssuerConfig":

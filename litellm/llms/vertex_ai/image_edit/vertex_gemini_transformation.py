@@ -3,7 +3,7 @@ import json
 import os
 from collections.abc import Mapping, Sequence
 from io import BufferedReader, BytesIO
-from typing import TYPE_CHECKING, Any, Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import httpx
 from httpx._types import RequestFiles
@@ -84,6 +84,9 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
     def get_supported_openai_params(self, model: str) -> list[str]:
         return list(self.SUPPORTED_PARAMS)
 
+    def get_native_response_format(self, model: str) -> Literal["b64_json"]:
+        return "b64_json"
+
     def map_openai_params(
         self,
         image_edit_optional_params: ImageEditOptionalRequestParams,
@@ -128,12 +131,12 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
 
     def validate_environment(
         self,
-        headers: dict[str, str],
+        headers: dict[str, object],
         model: str,
         api_key: str | None = None,
         litellm_params: dict[str, object] | None = None,
         api_base: str | None = None,
-    ) -> dict[str, str]:
+    ) -> dict[str, object]:
         headers = headers or {}
         litellm_params = litellm_params or {}
 

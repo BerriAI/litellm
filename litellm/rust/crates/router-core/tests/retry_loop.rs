@@ -65,11 +65,11 @@ impl RouterHost for SleepingHost {
         Ok(candidates)
     }
 
-    async fn pre_route(&self, ask: &PreRoute<'_>) -> Result<Option<PreRouted>, Error> {
+    async fn pre_route(&self, pre_route: &PreRoute<'_>) -> Result<Option<PreRouted>, Error> {
         Ok(self
             .pre_routes
             .as_ref()
-            .filter(|(name, _)| *name == ask.name)
+            .filter(|(name, _)| *name == pre_route.name)
             .map(|(_, routed)| routed.clone()))
     }
 
@@ -119,7 +119,7 @@ fn router(config: RouterConfig, dynamic: Value, draws: Arc<CountedDraws>) -> Rou
         .unwrap()
 }
 
-fn asking_for(model: &str) -> RouterRequest {
+fn request_for(model: &str) -> RouterRequest {
     RouterRequest {
         model: model.to_owned(),
         ..RouterRequest::default()
@@ -141,6 +141,13 @@ fn unsupported_endpoint() -> AttemptError {
     failure
 }
 
+fn document_fetch() -> AttemptError {
+    let mut failure = AttemptError::new(FailureKind::Declined, Some(400));
+    failure.classes = ["DocumentFetchError".into(), "BadRequestError".into()].into();
+    failure.names_provider = true;
+    failure
+}
+
 /// A half of the 0.75 second jitter, which every sleep of these tests takes.
 const HALF_JITTER: Duration = Duration::from_millis(375);
 
@@ -153,7 +160,7 @@ async fn a_lone_deployments_retry_waits_at_least_the_routers_retry_after() {
     };
     let router = router(config, json!({"num_retries": 1}), Arc::default());
     let response = router
-        .call(&host, Op::from("acompletion"), asking_for("solo"))
+        .call(&host, Op::from("acompletion"), request_for("solo"))
         .await
         .unwrap();
     assert_eq!(response.attempted_retries, 1);
@@ -165,7 +172,7 @@ async fn the_unary_loop_sleeps_once_more_after_its_last_failed_retry() {
     let host = SleepingHost::failing("solo", vec![server_error(), server_error()]);
     let router = router(lone_groups(), json!({"num_retries": 1}), Arc::default());
     let failed = router
-        .call(&host, Op::from("acompletion"), asking_for("solo"))
+        .call(&host, Op::from("acompletion"), request_for("solo"))
         .await;
     assert!(failed.is_err());
     assert_eq!(
@@ -177,6 +184,45 @@ async fn the_unary_loop_sleeps_once_more_after_its_last_failed_retry() {
     );
 }
 
+#[rstest]
+#[tokio::test]
+async fn a_lone_deployment_retries_a_document_it_could_not_fetch() {
+    let host = SleepingHost::failing("solo", vec![document_fetch(), document_fetch()]);
+    let router = router(lone_groups(), json!({"num_retries": 2}), Arc::default());
+    let response = router
+        .call(&host, Op::from("aocr"), request_for("solo"))
+        .await
+        .unwrap();
+    assert_eq!(response.attempted_retries, 2);
+    assert_eq!(
+        *host.sleeps.lock(),
+        [
+            Duration::from_millis(500) + HALF_JITTER,
+            Duration::from_secs(1) + HALF_JITTER
+        ]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_document_that_stays_unreachable_falls_back_with_unsupported_params_fallbacks_off() {
+    let host = SleepingHost::failing("solo", vec![document_fetch()]);
+    let config = RouterConfig {
+        fallback_on_unsupported_params: Some(false),
+        ..lone_groups()
+    };
+    let router = router(
+        config,
+        json!({"num_retries": 0, "fallbacks": [{"solo": ["backup"]}]}),
+        Arc::default(),
+    );
+    let response = router
+        .call(&host, Op::from("aocr"), request_for("solo"))
+        .await
+        .unwrap();
+    assert_eq!(response.deployment_id, "b1");
+}
+
 #[tokio::test]
 async fn a_streams_retries_end_without_a_last_sleep() {
     let host = SleepingHost::failing("solo", vec![server_error()]);
@@ -186,7 +232,7 @@ async fn a_streams_retries_end_without_a_last_sleep() {
         .retry_stream(
             &host,
             Op::from("acompletion"),
-            asking_for("solo"),
+            request_for("solo"),
             origin,
             server_error(),
         )
@@ -214,17 +260,17 @@ async fn a_retry_policy_retries_a_stream_nothing_else_would(
     };
     let router = router(config, json!({"num_retries": 1}), Arc::default());
     let origin = stream_from_solo();
-    let answer = router
+    let outcome = router
         .retry_stream(
             &host,
             Op::from("acompletion"),
-            asking_for("solo"),
+            request_for("solo"),
             origin,
             AttemptError::new(FailureKind::Authentication, Some(401)),
         )
         .await
         .map(|response| response.attempted_retries);
-    assert_eq!(answer.ok(), retried);
+    assert_eq!(outcome.ok(), retried);
 }
 
 /// A hook reroutes `context` to `solo`, whose chain names itself first: the level skips the group
@@ -242,7 +288,7 @@ async fn a_rerouted_level_skips_a_fallback_to_the_group_it_was_routed_to() {
     );
     let request = RouterRequest {
         pre_routes: true,
-        ..asking_for("context")
+        ..request_for("context")
     };
     let response = router
         .call(&host, Op::from("acompletion"), request)
@@ -259,7 +305,7 @@ async fn draws_falling_back_and_served(failure: AttemptError, num_retries: u32) 
     let falling_back = Arc::new(CountedDraws::default());
     let host = SleepingHost::failing("solo", vec![failure]);
     let fell_back = router(lone_groups(), dynamic.clone(), falling_back.clone())
-        .call(&host, op(), asking_for("solo"))
+        .call(&host, op(), request_for("solo"))
         .await
         .unwrap();
     assert_eq!(
@@ -270,9 +316,9 @@ async fn draws_falling_back_and_served(failure: AttemptError, num_retries: u32) 
     let served = Arc::new(CountedDraws::default());
     let host = SleepingHost::default();
     let router = router(lone_groups(), dynamic, served.clone());
-    router.call(&host, op(), asking_for("solo")).await.unwrap();
+    router.call(&host, op(), request_for("solo")).await.unwrap();
     router
-        .call(&host, op(), asking_for("backup"))
+        .call(&host, op(), request_for("backup"))
         .await
         .unwrap();
 

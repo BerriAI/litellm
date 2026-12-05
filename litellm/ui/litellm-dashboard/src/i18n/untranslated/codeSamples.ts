@@ -4,6 +4,10 @@ export const codeSamples = {
     killSwitchAuthHeader: "X-API-Key",
     killSwitchPayloadJson: '{"reason": "manual kill switch"}',
   },
+  bulkGenerateKeys: {
+    aliasPattern: "{user_id}-key",
+    duration: "30d",
+  },
   guardrails: {
     testPanelParamsJson: '{"forbidden_topics": ["tax", "finance"]}',
     teamGuardrailParamsJson: '{"forward_api_key": true, "headers": {"X-Custom": "value"}}',

@@ -2,6 +2,7 @@ import base64
 import functools
 import json
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from types import MappingProxyType
@@ -14,6 +15,7 @@ import respx
 import litellm
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
 )
 from litellm.integrations.custom_logger import CustomLogger
@@ -27,6 +29,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH
 from litellm.llms.anthropic.messages.adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
@@ -319,6 +322,34 @@ def test_translate_streaming_openai_chunk_to_anthropic_content_block():
         "name": "get_weather",
         "input": {},
     }
+
+
+def test_translate_streaming_openai_chunk_keeps_the_providers_tool_call_id():
+    choices = [
+        StreamingChoices(
+            finish_reason=None,
+            index=0,
+            delta=Delta(
+                content=None,
+                role="assistant",
+                tool_calls=[
+                    ChatCompletionDeltaToolCall(
+                        id="functions.Bash:0",
+                        function=Function(arguments="", name="Bash"),
+                        type="function",
+                        index=0,
+                    )
+                ],
+            ),
+        )
+    ]
+
+    block_type, content_block_start = (
+        LiteLLMAnthropicMessagesAdapter().translate_streaming_openai_chunk_to_anthropic_content_block(choices=choices)
+    )
+
+    assert block_type == "tool_use"
+    assert content_block_start == {"type": "tool_use", "id": "functions.Bash:0", "name": "Bash", "input": {}}
 
 
 def test_translate_streaming_openai_chunk_strips_gemini_thought_from_tool_call_id():
@@ -1693,8 +1724,8 @@ def test_translate_openai_content_to_anthropic_strips_gemini_thought_from_tool_c
     assert result[0]["provider_specific_fields"] == {"signature": sig}
 
 
-def test_translate_openai_content_to_anthropic_sanitizes_colon_dot_tool_call_ids():
-    """Cross-provider ids like ``functions.Bash:0`` must be normalized for Anthropic replay."""
+def test_translate_openai_content_to_anthropic_keeps_the_providers_tool_call_id():
+    """Kimi on vLLM stops calling tools when its ``functions.Bash:0`` comes back rewritten."""
     openai_choices = [
         Choices(
             message=Message(
@@ -1719,7 +1750,58 @@ def test_translate_openai_content_to_anthropic_sanitizes_colon_dot_tool_call_ids
 
     assert len(result) == 1
     assert result[0]["type"] == "tool_use"
-    assert result[0]["id"] == "functions_Bash_0"
+    assert result[0]["id"] == "functions.Bash:0"
+
+
+@pytest.mark.parametrize("tool_call_id", ("", f"{THOUGHT_SIGNATURE_SEPARATOR}sig"), ids=("empty", "signature-only"))
+def test_translate_openai_content_to_anthropic_gives_each_tool_call_without_an_id_its_own_id(tool_call_id: str):
+    openai_choices = [
+        Choices(
+            message=Message(
+                role="assistant",
+                content=None,
+                tool_calls=[
+                    ChatCompletionAssistantToolCall(
+                        id=tool_call_id, type="function", function=Function(name=name, arguments="{}")
+                    )
+                    for name in ("Bash", "Read")
+                ],
+            )
+        )
+    ]
+
+    result = LiteLLMAnthropicMessagesAdapter()._translate_openai_content_to_anthropic(choices=openai_choices)
+
+    ids = [block["id"] for block in result]
+    assert all(re.fullmatch(r"[a-zA-Z0-9_-]+", tool_use_id) for tool_use_id in ids)
+    assert len(set(ids)) == 2
+
+
+def test_translate_streaming_openai_chunk_gives_a_signature_only_tool_call_id_an_id():
+    choices = [
+        StreamingChoices(
+            finish_reason=None,
+            index=0,
+            delta=Delta(
+                content=None,
+                role="assistant",
+                tool_calls=[
+                    ChatCompletionDeltaToolCall(
+                        id=f"{THOUGHT_SIGNATURE_SEPARATOR}sig",
+                        function=Function(arguments="", name="Bash"),
+                        type="function",
+                        index=0,
+                    )
+                ],
+            ),
+        )
+    ]
+
+    _block_type, content_block_start = (
+        LiteLLMAnthropicMessagesAdapter().translate_streaming_openai_chunk_to_anthropic_content_block(choices=choices)
+    )
+
+    assert re.fullmatch(r"[a-zA-Z0-9_-]+", content_block_start["id"])
 
 
 def test_translate_openai_response_to_anthropic_text_and_tool_calls():
@@ -2649,6 +2731,34 @@ def test_cache_control_preserved_in_text_content_for_gemini():
     assert result[0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        "bedrock/amazon.nova-lite-v1:0",
+        "bedrock/us.amazon.nova-2-lite-v1:0",
+        "bedrock/converse/amazon.nova-pro-v1:0",
+        "bedrock/invoke/amazon.nova-micro-v1:0",
+    ],
+)
+def test_cache_control_reaches_bedrock_nova_from_system_and_messages(model):
+    cache_control = {"type": "ephemeral"}
+    result = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        anthropic_message_request={
+            "model": model,
+            "max_tokens": 16,
+            "system": [{"type": "text", "text": "notes", "cache_control": cache_control}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": cache_control}]}
+            ],
+        }
+    )[0]
+
+    assert [message["content"] for message in result["messages"]] == [
+        [{"type": "text", "text": "notes", "cache_control": cache_control}],
+        [{"type": "text", "text": "hi", "cache_control": cache_control}],
+    ]
+
+
 def test_should_not_add_cache_control_when_none():
     """Should not add cache_control when source has None or empty cache_control."""
     adapter = LiteLLMAnthropicMessagesAdapter()
@@ -2832,14 +2942,14 @@ def test_thinking_still_translated_to_reasoning_effort_for_non_claude_model():
     "output_effort, drop_params, reasoning_effort",
     [
         pytest.param("low", False, "low", id="lower-effort-wins"),
-        pytest.param("high", False, "medium", id="budget-caps-a-stronger-effort"),
+        pytest.param("high", False, "high", id="a-stronger-effort-wins-over-the-budget"),
         pytest.param("turbo", False, "turbo", id="unknown-effort-goes-to-the-target"),
         pytest.param("turbo", True, "medium", id="drop-params-drops-an-unknown-effort-for-the-budget"),
         pytest.param("none", True, "none", id="drop-params-keeps-a-known-effort"),
         pytest.param("default", False, "medium", id="default-names-no-level-so-the-budget-decides"),
     ],
 )
-def test_explicit_output_effort_beside_an_enabled_budget_reaches_a_non_claude_model_up_to_the_budget(
+def test_explicit_output_effort_beside_an_enabled_budget_reaches_a_non_claude_model_over_the_budget(
     output_effort: str, drop_params: bool, reasoning_effort: str
 ) -> None:
     new_kwargs: Final = {"model": CACHE_CONTROL_NON_ANTHROPIC_MODEL}
@@ -3483,6 +3593,55 @@ def test_translate_completion_input_params_drops_a_non_numeric_budget_under_drop
         fragment in drop_warnings[0]
         for fragment in (f"thinking.budget_tokens={budget!r}", "gemini-2.5-flash", "(drop_params=True)")
     )
+
+
+def _effort_sent_to_a_model_accepting(
+    levels: Sequence[str], thinking: Mapping[str, object], effort: str, monkeypatch: pytest.MonkeyPatch
+) -> str | None:
+    model: Final = "reasoning-chat-model-with-its-own-levels"
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {"litellm_provider": "openai", "mode": "chat", "supports_reasoning": True, "reasoning_effort_levels": [*levels]},
+    )
+    translated: Final = AnthropicAdapter().translate_completion_input_params(
+        {
+            "model": model,
+            "max_tokens": 32000,
+            "messages": [{"role": "user", "content": "Say ok"}],
+            "thinking": thinking,
+            "output_config": {"effort": effort},
+        }
+    )
+    assert translated is not None
+    return reasoning_effort_level(translated["reasoning_effort"])
+
+
+def test_translate_completion_input_params_lowers_max_effort_beside_a_small_budget_to_the_models_strongest_level(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: Final = _effort_sent_to_a_model_accepting(
+        ("low", "medium", "high"),
+        {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET},
+        "max",
+        monkeypatch,
+    )
+    assert sent == "high"
+
+
+@pytest.mark.parametrize(
+    "levels, sent_level",
+    [(("none", "max"), "max"), (("low", "medium", "high", "xhigh"), "xhigh")],
+    ids=["only-max", "up-to-xhigh"],
+)
+def test_translate_completion_input_params_sends_xhigh_beside_a_small_budget_as_the_nearest_level_the_model_takes(
+    levels: Sequence[str], sent_level: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: Final = _effort_sent_to_a_model_accepting(
+        levels, {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET}, "xhigh", monkeypatch
+    )
+    assert sent == sent_level
 
 
 def test_translate_openai_content_to_anthropic_reasoning_content_without_thinking_blocks():
@@ -6426,7 +6585,7 @@ async def test_async_messages_retry_once_without_reasoning_the_backend_cannot_de
     assert retry_warnings == (
         "Backend rejected replayed encrypted reasoning, retrying once without it. "
         "Enable the encrypted_content_affinity pre-call check to drop such blocks before the call. "
-        "provider=azure model=azure/gpt-5.6 status=400 code=invalid_encrypted_content",
+        "provider=azure model=gpt-5.6 status=400 code=invalid_encrypted_content",
     )
     assert all(
         "gAAA_foreign" not in message and "litellm_encrypted_reasoning:" not in message for message in warnings
