@@ -135,6 +135,12 @@ def test_azure_audio_snapshot_capabilities_match_declared_modalities(model: str,
     assert (litellm.supports_audio_input(model), litellm.supports_audio_output(model)) == expected
 
 
+@pytest.mark.parametrize("model", ("gpt-realtime-2.1", "gpt-realtime-2.1-mini"))
+def test_openai_realtime_vision_matches_declared_input_modalities(model: str, local_model_cost_map: None) -> None:
+    info: Final = litellm.get_model_info(model)
+    assert litellm.supports_vision(model) == ("image" in (info.get("supported_modalities") or ()))
+
+
 class _CopilotEndpointRow(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
@@ -1300,6 +1306,7 @@ def test_model_prices_backup_is_synchronized(prices: dict):
         ("gpt-6.1-terra", "eu/gpt-6.1-terra"),
         ("gpt-6.1-terra", "apac/gpt-6.1-terra"),
         ("whisper", "whisper-1"),
+        ("us-gov/o3-mini", "us-gov/o3-mini-2025-01-31"),
     ),
 )
 def test_azure_aliases_and_model_variants_retire_together(prices: CostMap, alias: str, snapshot: str) -> None:
