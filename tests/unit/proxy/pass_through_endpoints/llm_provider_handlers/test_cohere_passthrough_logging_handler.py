@@ -1,18 +1,21 @@
 import json
 from datetime import datetime
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 
-
+import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.cohere_passthrough_logging_handler import (
     CoherePassthroughLoggingHandler,
 )
+from litellm.proxy.pass_through_endpoints.success_handler import PassThroughEndpointLogging
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     PassthroughStandardLoggingPayload,
 )
+from litellm.types.utils import CallTypes
 
 
 class TestCoherePassthroughLoggingHandler:
@@ -172,6 +175,54 @@ class TestCoherePassthroughLoggingHandler:
         mock_completion_cost.assert_not_called()
         mock_chat_handler.assert_called_once()
         assert result == {"result": None, "kwargs": {}}
+
+
+_CALL_START: Final = datetime(2026, 10, 1, 12, 0, 0)
+_CALL_END: Final = datetime(2026, 10, 1, 12, 0, 1)
+
+
+def _passthrough_logging_obj() -> LiteLLMLoggingObj:
+    return LiteLLMLoggingObj(
+        model="unknown",
+        messages=[{"role": "user", "content": "no-message-pass-through-endpoint"}],
+        stream=False,
+        call_type=CallTypes.pass_through.value,
+        start_time=_CALL_START,
+        litellm_call_id="cohere-embed-passthrough-call",
+        function_id="cohere-embed-passthrough-function",
+    )
+
+
+def test_cohere_v2_chat_passthrough_is_costed_from_billed_units() -> None:
+    url_route: Final = "https://api.cohere.com/v2/chat"
+    body: Final = {
+        "id": "0b6c2f4e-1a3d-4c5e-8f7a-9b0c1d2e3f4a",
+        "finish_reason": "COMPLETE",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi!"}]},
+        "usage": {
+            "billed_units": {"input_tokens": 15, "output_tokens": 3},
+            "tokens": {"input_tokens": 510, "output_tokens": 7},
+        },
+    }
+    model_info: Final = litellm.get_model_info("command-a-03-2025", custom_llm_provider="cohere_chat")
+
+    logged: Final = PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
+        httpx_response=httpx.Response(200, json=body, request=httpx.Request("POST", url_route)),
+        response_body=dict(body),
+        request_body={"model": "command-a-03-2025", "messages": [{"role": "user", "content": "Say hi."}]},
+        logging_obj=_passthrough_logging_obj(),
+        url_route=url_route,
+        result="",
+        start_time=_CALL_START,
+        end_time=_CALL_END,
+        cache_hit=False,
+    )
+
+    usage: Final = logged["standard_logging_response_object"].usage
+    assert (usage.prompt_tokens, usage.completion_tokens) == (15, 3)
+    assert logged["kwargs"]["response_cost"] == pytest.approx(
+        15 * model_info["input_cost_per_token"] + 3 * model_info["output_cost_per_token"]
+    )
 
 
 if __name__ == "__main__":
