@@ -7,7 +7,7 @@ completion bridge that would otherwise strip the envelope.
 
 import json
 from collections.abc import AsyncIterator, Mapping
-from typing import Final, NoReturn
+from typing import Final
 
 import httpx
 from pydantic import TypeAdapter
@@ -26,13 +26,21 @@ from litellm.types.llms.custom_http import httpxSpecialProvider
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
-def _raise_runtime_failure(message: str) -> NoReturn:
-    raise RuntimeError(message)
+def _sanitized_transport_error(error: httpx.HTTPError | Timeout) -> Exception:
+    if not isinstance(error, httpx.HTTPStatusError):
+        return RuntimeError(f"AgentCore invocation failed ({type(error).__name__})")
+    status: Final = error.response.status_code
+    request: Final = httpx.Request("POST", "https://bedrock-agentcore.amazonaws.com/")
+    return httpx.HTTPStatusError(
+        f"AgentCore invocation failed (HTTP {status})",
+        request=request,
+        response=httpx.Response(status, request=request),
+    )
 
 
 async def _post_to_runtime(
     url: str, headers: Mapping[str, object], body: bytes, params: Mapping[str, object], *, stream: bool
-) -> httpx.Response | str:
+) -> httpx.Response:
     credentialed: Final = isinstance(params, CallerTokenParams)
     client: Final = get_async_httpx_client(
         llm_provider=httpxSpecialProvider.A2AProvider,
@@ -44,14 +52,13 @@ async def _post_to_runtime(
     except (httpx.HTTPError, Timeout) as error:
         if not credentialed:
             raise
+        failure: Final = _sanitized_transport_error(error)
         if isinstance(error, httpx.HTTPStatusError):
             await error.response.aclose()
-        reason: Final = (
-            f"HTTP {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else type(error).__name__
-        )
     else:
         return response
-    return f"AgentCore invocation failed ({reason})"
+    # Raise outside the exception handler so callbacks cannot follow __context__ back to the signed request.
+    raise failure
 
 
 class BedrockAgentCoreA2AHandler:
@@ -94,8 +101,6 @@ class BedrockAgentCoreA2AHandler:
         verbose_logger.info("BedrockAgentCore A2A: Sending non-streaming request to %s", url)
 
         response: Final = await _post_to_runtime(url, headers, body, litellm_params, stream=False)
-        if isinstance(response, str):
-            _raise_runtime_failure(response)
         response_data: Final = response.json()
         decoded_response: Final = _DECODED_JSON.validate_python(response_data)
 
@@ -140,8 +145,6 @@ class BedrockAgentCoreA2AHandler:
         verbose_logger.info("BedrockAgentCore A2A: Sending streaming request to %s", url)
 
         response: Final = await _post_to_runtime(url, headers, body, litellm_params, stream=True)
-        if isinstance(response, str):
-            _raise_runtime_failure(response)
 
         credentialed: Final = isinstance(litellm_params, CallerTokenParams)
         try:
@@ -170,4 +173,4 @@ class BedrockAgentCoreA2AHandler:
         finally:
             if credentialed:
                 await response.aclose()
-        _raise_runtime_failure("AgentCore response stream failed")
+        raise RuntimeError("AgentCore response stream failed")

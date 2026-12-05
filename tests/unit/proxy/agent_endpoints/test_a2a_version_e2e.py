@@ -329,10 +329,10 @@ async def test_proxy_streaming_serves_1_0_envelopes():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("identity_from_hook", [True, False])
-@pytest.mark.parametrize("approved", [True, False])
-@pytest.mark.parametrize("method", ["message/send", "message/stream"])
+@pytest.mark.parametrize("approved, status", [(False, 200), (True, 200), (True, 403), (True, 429), (True, 503)])
+@pytest.mark.parametrize("method, disconnect", [("message/send", False), ("message/stream", False), ("message/stream", True)])
 async def test_agentcore_only_receives_verified_token_for_allowed_runtime(
-    identity_from_hook: bool, approved: bool, method: str, monkeypatch: pytest.MonkeyPatch, httpx_transport: None
+    identity_from_hook: bool, approved: bool, status: int, method: str, disconnect: bool, monkeypatch: pytest.MonkeyPatch, httpx_transport: None
 ) -> None:
     from pydantic import SecretStr
 
@@ -357,6 +357,11 @@ async def test_agentcore_only_receives_verified_token_for_allowed_runtime(
     auth.authenticated_by_custom_auth = identity_from_hook
     import respx
 
+    class InterruptedStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b": connected\n\n"
+            raise httpx.ReadError("synthetic-upstream-error-detail")
+
     def record(outbound: httpx.Request) -> httpx.Response:
         parts: Final = tuple(
             value
@@ -364,6 +369,10 @@ async def test_agentcore_only_receives_verified_token_for_allowed_runtime(
             if name.startswith("x-amzn-bedrock-agentcore-runtime-custom-gateway-token-")
         )
         assert parts == ((marker[:4000], marker[4000:]) if approved else ())
+        if status != 200:
+            return httpx.Response(status, text="synthetic-upstream-error-detail")
+        if disconnect and approved:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=InterruptedStream())
         return httpx.Response(200, json=_message_result("req-1"))
 
     with respx.mock(assert_all_called=True) as router:
@@ -372,8 +381,32 @@ async def test_agentcore_only_receives_verified_token_for_allowed_runtime(
             for item in _proxy_patches(agent):
                 stack.enter_context(item)
             proxy_server.proxy_config.agentcore_caller_token_runtime_arns = frozenset([arn] if approved else [])
+            failure_hook: Final = stack.enter_context(
+                patch.object(proxy_server.proxy_logging_obj, "post_call_failure_hook", new=AsyncMock(return_value=None))
+            )
             response: Final = await invoke_agent_a2a("test-agent", request, MagicMock(), auth)
-            if method == "message/stream":
-                assert any([chunk async for chunk in response.body_iterator])
-            else:
-                assert "result" in json.loads(response.body)
+            payload: Final = (
+                "".join([chunk async for chunk in response.body_iterator])
+                if method == "message/stream"
+                else response.body.decode()
+            )
+            assert payload
+            assert response.status_code == (500 if method == "message/send" and status != 200 else 200)
+            if status != 200:
+                error: Final = failure_hook.await_args.kwargs["original_exception"]
+                assert isinstance(error, httpx.HTTPStatusError)
+                assert error.response.status_code == status
+                assert error.response.request is error.request
+                assert set(error.request.headers) <= {"host", "content-length"}
+                assert error.response.content == b""
+                assert error.__context__ is None
+                assert "-32603" in payload
+                assert marker[:4000] not in payload and marker[4000:] not in payload
+                assert "synthetic-upstream-error-detail" not in payload
+            elif disconnect and approved:
+                assert isinstance(failure_hook.await_args.kwargs["original_exception"], RuntimeError)
+                assert "AgentCore response stream failed" in payload
+                assert marker[:4000] not in payload and marker[4000:] not in payload
+                assert "synthetic-upstream-error-detail" not in payload
+            elif method == "message/send":
+                assert "result" in json.loads(payload)
