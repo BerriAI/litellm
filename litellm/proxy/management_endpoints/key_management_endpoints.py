@@ -587,7 +587,13 @@ def _generate_budget_windows(
     )
 
 
-def _effective_key_for_generate(data: GenerateKeyRequest, now: datetime) -> LiteLLM_VerificationToken:
+def _key_expiry_at(duration: str, start: datetime) -> datetime:
+    return start + timedelta(seconds=duration_in_seconds_from(start.astimezone(), duration))
+
+
+def _effective_key_for_generate(
+    data: GenerateKeyRequest, now: datetime, member_expiry: datetime | None = None
+) -> LiteLLM_VerificationToken:
     requested: Final = _as_object_dict(data.model_dump(exclude_unset=True, exclude_none=True))
     metadata_fields: Final = MappingProxyType(
         {field: value for field, value in requested.items() if field in _KEY_METADATA_REQUEST_FIELDS}
@@ -604,7 +610,7 @@ def _effective_key_for_generate(data: GenerateKeyRequest, now: datetime) -> Lite
         if default_allowed_routes is None
         else {**preset_columns, "allowed_routes": list(default_allowed_routes)}
     )
-    expires: Final = (
+    expires: Final = member_expiry or (
         now + timedelta(seconds=duration_in_seconds(duration=data.duration)) if data.duration is not None else None
     )
     budget_reset_at: Final = (
@@ -1623,6 +1629,34 @@ def _enforce_duration_upperbound(
         raise _over_upperbound_error(key, value, upperbound_value)
 
 
+def _enterprise_member_key_request(
+    data: GenerateKeyRequest, team_table: LiteLLM_TeamTableCachedObj | None, requested_duration: str | None
+) -> tuple[GenerateKeyRequest, datetime | None]:
+    try:
+        from litellm_enterprise.proxy.management_endpoints.key_management_endpoints import (
+            apply_enterprise_key_management_params,
+        )
+
+        enterprise_data: Final[object] = apply_enterprise_key_management_params(data, team_table)
+        configured: Final = GenerateKeyRequest.model_validate(enterprise_data)
+    except Exception as e:
+        verbose_proxy_logger.debug(
+            "litellm.proxy.proxy_server.generate_key_fn(): Enterprise key management params not applied - %s", e
+        )
+        return data, None
+    if requested_duration is None or configured.duration is None or requested_duration == configured.duration:
+        return configured, None
+    start: Final = datetime.now(timezone.utc)
+    try:
+        requested_expiry: Final = _key_expiry_at(requested_duration, start)
+        configured_expiry: Final = _key_expiry_at(configured.duration, start)
+    except (ValueError, OverflowError):
+        return configured, None
+    if requested_expiry < configured_expiry:
+        return configured.model_copy(update={"duration": requested_duration}), requested_expiry
+    return configured, configured_expiry
+
+
 def _team_admin_requests_member_key(
     data: GenerateKeyRequest,
     team_table: LiteLLM_TeamTableCachedObj | None,
@@ -1765,6 +1799,7 @@ async def _common_key_generation_helper(
     # upperbound params can fill them, so the ceiling check and its team-key
     # exemption key off what the caller explicitly requested, not a value that
     # default_key_generate_params injected.
+    requested_member_duration: Final = data.duration if team_table is not None and data.user_id is not None else None
     _requested_max_budget: Final = data.max_budget
     _requested_team_id: Final = data.team_id
     _requested_metadata: Final = data.metadata  # pyright: ignore[reportUnknownMemberType]  # request models declare `metadata` as bare dict
@@ -1822,18 +1857,7 @@ async def _common_key_generation_helper(
     )
     await validate_guardrail_names(data.guardrails, _requested_metadata, None, prisma_client, license_first=True)
 
-    # APPLY ENTERPRISE KEY MANAGEMENT PARAMS
-    try:
-        from litellm_enterprise.proxy.management_endpoints.key_management_endpoints import (
-            apply_enterprise_key_management_params,
-        )
-
-        enterprise_data: Final[object] = apply_enterprise_key_management_params(data, team_table)
-        data = GenerateKeyRequest.model_validate(enterprise_data)
-    except Exception as e:
-        verbose_proxy_logger.debug(
-            "litellm.proxy.proxy_server.generate_key_fn(): Enterprise key management params not applied - %s", e
-        )
+    data, member_expiry = _enterprise_member_key_request(data, team_table, requested_member_duration)
 
     await _enforce_custom_key_policy(
         hook=_custom_key_policy_hook(proxy_server),
@@ -1841,7 +1865,9 @@ async def _common_key_generation_helper(
             operation="generate",
             existing_key=None,
             effective_key=_effective_key_for_generate(
-                data=_member_key_request(data, acting_as_team_admin), now=datetime.now(timezone.utc)
+                data=_member_key_request(data, acting_as_team_admin),
+                now=datetime.now(timezone.utc),
+                member_expiry=member_expiry,
             ),
             request=data,
         ),
@@ -1891,6 +1917,8 @@ async def _common_key_generation_helper(
             delattr(data, field)
 
     data_json = data.model_dump(exclude_unset=True, exclude_none=True)
+    if member_expiry is not None:
+        data_json["duration"] = member_expiry
 
     member_request: Final = _member_key_request(data, acting_as_team_admin)
     data_json = handle_key_type(member_request, data_json)
@@ -5940,7 +5968,7 @@ def metadata_json_with_limits(
 
 async def generate_key_helper_fn(
     request_type: Literal["user", "key"],  # identifies if this request is from /user/new or /key/generate
-    duration: str | None = None,
+    duration: str | datetime | None = None,
     models: list = [],
     aliases: Mapping[str, object] = {},
     config: Mapping[str, object] = {},
@@ -6022,12 +6050,11 @@ async def generate_key_helper_fn(
         else:
             token = f"sk-{secrets.token_urlsafe(LENGTH_OF_LITELLM_GENERATED_KEY)}"
 
-    if duration is None:  # allow tokens that never expire
-        expires = None
-    else:
-        # Add duration to current time for exact expiration (not standardized reset time)
+    if isinstance(duration, str):
         duration_seconds: Final = duration_in_seconds(duration)
         expires = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
+    else:
+        expires = duration
 
     if key_budget_duration is None:  # one-time budget
         key_reset_at = None
