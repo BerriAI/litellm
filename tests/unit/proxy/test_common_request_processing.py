@@ -7447,7 +7447,7 @@ _STREAMED_REQUESTS: Final = {
     "chat": (
         "acompletion",
         "/v1/chat/completions",
-        {"stream_options": {"include_usage": True}, "messages": _SAY_OK_MESSAGES},
+        {"stream_options": {"include_usage": True}, "messages": list(_SAY_OK_MESSAGES)},
         "my-endpoint",
     ),
     "responses": ("aresponses", "/v1/responses", {"input": "Say OK."}, "my-endpoint"),
@@ -7460,7 +7460,7 @@ _STREAMED_REQUESTS: Final = {
     "fake-stream chat": (
         "acompletion",
         "/v1/chat/completions",
-        {"fake_stream": True, "messages": _SAY_OK_MESSAGES},
+        {"fake_stream": True, "messages": list(_SAY_OK_MESSAGES)},
         _UPSTREAM_SERVED_MODEL,
     ),
 }
