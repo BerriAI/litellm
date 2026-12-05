@@ -2785,8 +2785,10 @@ class MCPServerManager:
         prefix_taken: Final = lens.short_prefix and any(
             server.short_prefix == lens.short_prefix for server in servers.values()
         )
-        candidate: Final = lens.model_copy(update={"short_prefix": None}) if prefix_taken else lens
-        self.assign_unique_short_prefix(candidate, registry=servers)
+        prefix: Final = (
+            self._unique_short_prefix(lens, servers) if prefix_taken or not lens.short_prefix else lens.short_prefix
+        )
+        candidate: Final = lens.model_copy(update={"short_prefix": prefix}) if prefix != lens.short_prefix else lens
         self._lens_fallback = candidate
         return {**servers, candidate.server_id: candidate}
 
@@ -6139,25 +6141,26 @@ class MCPServerManager:
         still deterministic for a given (server_id, set-of-other-server-ids)
         pair within one process.
         """
-        if not is_short_mcp_tool_prefix_enabled():
-            return
         if server.short_prefix:
             return
-        if not server.server_id:
-            return
+        prefix: Final = self._unique_short_prefix(server, registry)
+        if prefix is not None:
+            server.short_prefix = prefix
 
-        used: Final[dict[str, str]] = {}
+    def _unique_short_prefix(self, server: MCPServer, registry: Mapping[str, MCPServer] | None) -> str | None:
+        if not is_short_mcp_tool_prefix_enabled() or not server.server_id:
+            return None
+
         registry_for_collision_check: Final = registry if registry is not None else self.get_registry()
-        for other in registry_for_collision_check.values():
-            if other.server_id == server.server_id:
-                continue
-            if other.short_prefix:
-                used[other.short_prefix] = other.server_id
+        used: Final = {
+            other.short_prefix: other.server_id
+            for other in registry_for_collision_check.values()
+            if other.server_id != server.server_id and other.short_prefix
+        }
 
         for attempt in range(self._SHORT_PREFIX_MAX_REHASH_ATTEMPTS):
             candidate = compute_short_server_prefix(server.server_id, attempt=attempt)
             if candidate not in used:
-                server.short_prefix = candidate
                 if attempt > 0:
                     verbose_logger.info(
                         "MCP short-prefix collision resolved for server %s: "
@@ -6171,7 +6174,7 @@ class MCPServerManager:
                         candidate,
                         attempt,
                     )
-                return
+                return candidate
 
         raise RuntimeError(
             f"Unable to assign a unique short MCP tool prefix for server "

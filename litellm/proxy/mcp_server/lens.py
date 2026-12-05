@@ -2,6 +2,7 @@ import time
 from typing import Final
 
 from fastapi import HTTPException
+from pydantic import ConfigDict
 
 from litellm.integrations.lens.proxy.adapter import Connection, delegated_identity
 from litellm.proxy._types import UserAPIKeyAuth
@@ -17,7 +18,7 @@ _MCP_PATH: Final = "/lens/mcp"
 
 
 class BuiltinLensServer(MCPServer):
-    pass
+    model_config = ConfigDict(frozen=True)
 
 
 def configured_lens_server() -> BuiltinLensServer | None:
@@ -30,6 +31,7 @@ def configured_lens_server() -> BuiltinLensServer | None:
         name=LENS_MCP_NAME,
         url=connection.remote.endpoint(_MCP_PATH),
         transport=MCPTransport.http,
+        protocol_version="auto",
         mcp_info={"server_name": LENS_MCP_NAME, "description": "Read Lens traces and analysis."},
     )
 
