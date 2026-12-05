@@ -12117,6 +12117,10 @@ class ProviderConfigManager:
             from litellm.llms.runwayml.videos.transformation import RunwayMLVideoConfig
 
             return RunwayMLVideoConfig()
+        elif LlmProviders.FRAMERA == provider:
+            from litellm.llms.framera.videos.transformation import FrameraVideoConfig
+
+            return FrameraVideoConfig()
         elif LlmProviders.FAL_AI == provider:
             from litellm.llms.fal_ai.videos.transformation import FalAIVideoConfig
 
