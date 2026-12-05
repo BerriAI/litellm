@@ -187,6 +187,10 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     ".llms.parallel_ai.decisions.transformation",
                     "ParallelAIDecisionsConfig",
                 ),
+                "DecisionModelsDecisionsConfig": (
+                    ".llms.decisionmodels.decisions.transformation",
+                    "DecisionModelsDecisionsConfig",
+                ),
                 "LiteLLMProxyDecisionsConfig": (
                     ".llms.litellm_proxy.decisions.transformation",
                     "LiteLLMProxyDecisionsConfig",

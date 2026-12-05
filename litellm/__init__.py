@@ -1894,6 +1894,9 @@ if TYPE_CHECKING:
     from .llms.litellm_proxy.decisions.transformation import (
         LiteLLMProxyDecisionsConfig as LiteLLMProxyDecisionsConfig,
     )
+    from .llms.decisionmodels.decisions.transformation import (
+        DecisionModelsDecisionsConfig as DecisionModelsDecisionsConfig,
+    )
     from .llms.openrouter.decisions.transformation import (
         OpenRouterDecisionsConfig as OpenRouterDecisionsConfig,
     )
