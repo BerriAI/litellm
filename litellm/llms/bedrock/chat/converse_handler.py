@@ -1,8 +1,9 @@
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Final
 
 import httpx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.anthropic_beta_headers_manager import (
@@ -30,6 +31,8 @@ from ..common_utils import (
 )
 from .invoke_handler import AWSEventStreamDecoder, MockResponseIterator, make_call
 
+_REQUEST_PARAMS: Final = TypeAdapter(Mapping[str, object])
+
 
 def make_sync_call(
     client: HTTPHandler | None,
@@ -43,6 +46,7 @@ def make_sync_call(
     fake_stream: bool = False,
     stream_chunk_size: int | None = None,
     timeout: float | httpx.Timeout | None = None,
+    optional_params: Mapping[str, object] | None = None,
 ) -> tuple[MockResponseIterator | Iterator[object], httpx.Headers]:
     if client is None:
         client = get_httpx_client()  # Create a new client if none provided
@@ -71,7 +75,7 @@ def make_sync_call(
             model_response=litellm.ModelResponse(),
             stream=True,
             logging_obj=logging_obj,
-            optional_params={},
+            optional_params=dict(optional_params or {}),
             api_key="",
             data=data,
             messages=messages,
@@ -165,6 +169,7 @@ class BedrockConverseLLM(BaseAWSLLM):
             json_mode=json_mode,
             stream_chunk_size=stream_chunk_size,
             timeout=timeout,
+            optional_params=_REQUEST_PARAMS.validate_python(optional_params),
         )
         streaming_response: Final = CustomStreamWrapper(
             completion_stream=completion_stream,
@@ -474,6 +479,7 @@ class BedrockConverseLLM(BaseAWSLLM):
                 fake_stream=fake_stream,
                 stream_chunk_size=stream_chunk_size,
                 timeout=timeout,
+                optional_params=_REQUEST_PARAMS.validate_python(optional_params),
             )
             streaming_response: Final = CustomStreamWrapper(
                 completion_stream=completion_stream,
