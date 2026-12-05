@@ -1952,8 +1952,10 @@ def convert_to_gemini_tool_call_result(
                 gemini_call_id = stripped_id
 
     if not name:
-        raise Exception(
-            f"Missing corresponding tool call for tool response message. Received - message={message}, last_message_with_tool_calls={last_message_with_tool_calls}"
+        raise litellm.BadRequestError(
+            message=f"Missing corresponding tool call for tool response message. Received - message={message}, last_message_with_tool_calls={last_message_with_tool_calls}",
+            model=model or "",
+            llm_provider=custom_llm_provider or "vertex_ai",
         )
 
     # Parse response data - support both JSON string and plain string

@@ -2754,6 +2754,45 @@ def test_gemini_tool_media_fetch_failure_preserves_tool_text() -> None:
     assert result == {"function_response": {"name": "lookup", "response": {"ok": True}}}
 
 
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize(
+    "messages",
+    [
+        pytest.param(
+            [
+                {"role": "tool", "tool_call_id": "call_trimmed", "content": "file contents"},
+                {"role": "user", "content": "continue"},
+            ],
+            id="history-trimmed-before-the-call",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "Weather in Paris?"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_unknown", "content": "sunny"},
+            ],
+            id="result-for-a-call-never-made",
+        ),
+    ],
+)
+def test_gemini_tool_result_without_a_matching_tool_call_is_a_bad_request(
+    custom_llm_provider: str, messages: list[AllMessageValues]
+) -> None:
+    with pytest.raises(litellm.BadRequestError, match="Missing corresponding tool call") as raised:
+        gemini_convert_messages_with_history(
+            messages=messages, model="gemini-3.8-flash", custom_llm_provider=custom_llm_provider
+        )
+
+    assert raised.value.status_code == 400
+    assert raised.value.llm_provider == custom_llm_provider
+
+
 def _tool_result_with(part: Mapping[str, object]) -> ChatCompletionToolMessage:
     return cast(
         ChatCompletionToolMessage,
