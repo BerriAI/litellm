@@ -143,12 +143,13 @@ def is_guardrail_intervention(e: Exception) -> bool:
 def _user_api_key_auth_from_request(request_data: Mapping[str, object]) -> "UserAPIKeyAuth":
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
-    metadata: Final = request_data.get(get_metadata_variable_name_from_kwargs(request_data))
-    stamped: Final[Mapping[str, object]] = metadata if isinstance(metadata, dict) else {}
+    buckets: Final = tuple(
+        bucket for name in ("litellm_metadata", "metadata") if (bucket := as_str_mapping(request_data.get(name)))
+    )
 
     def stamped_str(field: str) -> str | None:
-        value: Final = stamped.get(field)
-        return value if isinstance(value, str) else None
+        values: Final = (bucket.get(field) for bucket in buckets)
+        return next((value for value in values if isinstance(value, str)), None)
 
     return UserAPIKeyAuth(
         user_id=stamped_str("user_api_key_user_id"),
