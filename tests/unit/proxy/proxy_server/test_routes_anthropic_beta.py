@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from prisma.errors import DataError
 
 from .conftest import VOLATILE_KEYS, normalize
 
@@ -221,23 +224,36 @@ def test_reload_anthropic_beta_headers_failed_read_says_the_reload_was_not_saved
     prisma.db.litellm_config.upsert.assert_not_awaited()
 
 
-def test_reload_anthropic_beta_headers_write_the_database_never_received_says_it_was_not_saved(
-    client, auth_as, monkeypatch
-):
-    import httpx
+_READ_ONLY_REFUSAL: Final = (
+    "Error occurred during query execution:\nConnectorError(ConnectorError { user_facing_error: None, kind: "
+    'QueryError(PostgresError { code: "25006", message: "cannot execute INSERT in a read-only transaction", '
+    'severity: "ERROR" }) })'
+)
 
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (httpx.ConnectError(""), "ConnectError"),
+        (DataError(data={"user_facing_error": {"message": _READ_ONLY_REFUSAL}}), f"DataError: {_READ_ONLY_REFUSAL}"),
+    ],
+    ids=["never_received", "refused"],
+)
+def test_reload_anthropic_beta_headers_write_that_never_applied_says_it_was_not_saved(
+    client, auth_as, monkeypatch, error, reason
+):
     from litellm.proxy._types import LitellmUserRoles
 
     _stub_reload_beta_headers(monkeypatch)
     prisma = _make_prisma_with_config()
-    prisma.db.litellm_config.upsert = AsyncMock(side_effect=httpx.ConnectError(""))
+    prisma.db.litellm_config.upsert = AsyncMock(side_effect=error)
     _install_prisma(monkeypatch, prisma)
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN):
         response = client.post("/reload/anthropic_beta_headers")
 
     assert response.status_code == 500
-    assert response.json()["detail"] == _BETA_RELOAD_NOT_SAVED.format(reason="ConnectError")
+    assert response.json()["detail"] == _BETA_RELOAD_NOT_SAVED.format(reason=reason)
 
 
 @pytest.mark.parametrize(

@@ -733,6 +733,7 @@ from litellm.proxy.db.exception_handler import (
     PrismaDBExceptionHandler,
     call_with_db_reconnect_retry,
     db_write_never_sent,
+    db_write_refused,
 )
 from litellm.proxy.db.gateway_request_tracking import (
     GatewayRequestAccumulator,
@@ -5528,6 +5529,10 @@ def _exception_reason(error: Exception) -> str:
     return f"{type(error).__name__}: {message}" if message else type(error).__name__
 
 
+def _db_write_not_applied(error: Exception) -> bool:
+    return db_write_never_sent(error) or db_write_refused(error)
+
+
 def _db_failure_status(error: Exception) -> int:
     return 503 if PrismaDBExceptionHandler.is_database_outage_in_chain(error) else 500
 
@@ -5558,7 +5563,7 @@ def _schedule_write_failure(job: str, action: Literal["schedule", "cancel"], err
     detail: Final = (
         f"The {job} reload schedule was not {outcome} ({_exception_reason(error)}). "
         "Nothing changed, and trying again is safe."
-        if db_write_never_sent(error)
+        if _db_write_not_applied(error)
         else f"Could not confirm that the {job} reload schedule was {outcome} ({_exception_reason(error)}). "
         "The change may still apply if the database write completes, and trying again is safe."
     )
@@ -22922,7 +22927,7 @@ async def reload_model_cost_map(
                     "The proxy worker that handled this request now serves the new pricing data, and other workers "
                     "and pods keep their current pricing data until a reload is saved.",
                 )
-                if db_write_never_sent(e)
+                if _db_write_not_applied(e)
                 else "Could not confirm that the model cost map reload was saved to the database "
                 f"({_exception_reason(e)}). The proxy worker that handled this request now serves the new "
                 "pricing data. Other workers and pods switch to it only if the database write still completes, "
@@ -23199,7 +23204,7 @@ async def reload_anthropic_beta_headers(
         except Exception as e:
             beta_detail: Final = (
                 _beta_reload_not_saved_detail(e)
-                if db_write_never_sent(e)
+                if _db_write_not_applied(e)
                 else "Could not confirm that the anthropic beta headers reload was saved to the database "
                 f"({_exception_reason(e)}). The proxy worker that handled this request reloaded its beta headers "
                 "configuration, and other workers and pods may keep their current one."

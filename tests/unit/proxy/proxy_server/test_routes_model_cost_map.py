@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from prisma.errors import DataError
 
 from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map_provenance
 
@@ -494,35 +496,48 @@ def test_model_cost_map_db_write_failure_logs_keep_their_failed_to_prefix(
     assert log_prefix + response.json()["detail"] in [record.getMessage() for record in caplog.records]
 
 
+_READ_ONLY_REFUSAL: Final = (
+    "Error occurred during query execution:\nConnectorError(ConnectorError { user_facing_error: None, kind: "
+    'QueryError(PostgresError { code: "25006", message: "cannot execute INSERT in a read-only transaction", '
+    'severity: "ERROR" }) })'
+)
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (httpx.ConnectError(""), "ConnectError"),
+        (DataError(data={"user_facing_error": {"message": _READ_ONLY_REFUSAL}}), f"DataError: {_READ_ONLY_REFUSAL}"),
+    ],
+    ids=["never_received", "refused"],
+)
 @pytest.mark.parametrize(
     ("write", "detail"),
     zip(
         _COST_MAP_WRITES,
         (
-            "The model cost map reload was not saved to the database (ConnectError). The proxy worker that handled "
+            "The model cost map reload was not saved to the database ({reason}). The proxy worker that handled "
             "this request now serves the new pricing data, and other workers and pods keep their current pricing data "
             "until a reload is saved. Trying again is safe.",
-            "The model cost map reload schedule was not saved (ConnectError). Nothing changed, and trying again is safe.",
-            "The model cost map reload schedule was not cancelled (ConnectError). Nothing changed, and trying again is "
+            "The model cost map reload schedule was not saved ({reason}). Nothing changed, and trying again is safe.",
+            "The model cost map reload schedule was not cancelled ({reason}). Nothing changed, and trying again is "
             "safe.",
         ),
     ),
 )
-def test_model_cost_map_write_the_database_never_received_says_it_was_not_saved(
-    client, auth_as, monkeypatch, mock_prisma, write, detail
+def test_model_cost_map_write_that_never_applied_says_it_was_not_saved(
+    client, auth_as, monkeypatch, mock_prisma, error, reason, write, detail
 ):
-    import httpx
-
     from litellm.proxy._types import LitellmUserRoles
 
     method, path, table_method = write
-    _fail_cost_map_write(monkeypatch, mock_prisma, table_method, httpx.ConnectError(""))
+    _fail_cost_map_write(monkeypatch, mock_prisma, table_method, error)
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN):
         response = getattr(client, method)(path)
 
     assert response.status_code == 500
-    assert response.json()["detail"] == detail
+    assert response.json()["detail"] == detail.format(reason=reason)
 
 
 @pytest.mark.parametrize(("method", "path", "table_method"), (*_COST_MAP_WRITES, ("get", "/schedule/model_cost_map_reload/status", "find_unique")))
