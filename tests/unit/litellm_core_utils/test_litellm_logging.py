@@ -10932,6 +10932,117 @@ def test_get_model_cost_information_custom_pricing_uses_base_model():
     assert result["model_map_value"] is not None
     assert result["model_map_key"] != "invoke_test_claude"
 
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+def test_get_model_cost_information_reports_deployment_prices_declared_under_another_provider() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "cross-provider-priced",
+                "litellm_params": {
+                    "model": "anthropic/deepseek-v4-flash",
+                    "api_base": "https://example.invalid",
+                    "api_key": "<API_KEY>",
+                    "input_cost_per_token": 2.1e-6,
+                    "output_cost_per_token": 8.4e-6,
+                },
+                "model_info": {"litellm_provider": "deepseek"},
+            },
+        ]
+    )
+
+    result: Final = StandardLoggingPayloadSetup.get_model_cost_information(
+        base_model=None,
+        custom_pricing=True,
+        custom_llm_provider="anthropic",
+        init_response_obj=ModelResponse(model="deepseek-v4-flash", choices=[]),
+        router_model_id=router.model_list[0]["model_info"]["id"],
+    )
+
+    assert result["model_map_value"] is not None
+    assert result["model_map_value"]["input_cost_per_token"] == 2.1e-6
+    assert result["model_map_value"]["output_cost_per_token"] == 8.4e-6
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("declared_provider", ("azure", None), ids=("naming-another-provider", "own-provider"))
+@pytest.mark.parametrize(
+    ("deployment_model", "provider", "call_type", "response"),
+    (
+        pytest.param(
+            "openai/self-hosted-tts",
+            "openai",
+            "aspeech",
+            lambda: HttpxBinaryResponseContent(httpx.Response(200, content=b"audio")),
+            id="speech",
+        ),
+        pytest.param(
+            "vertex_ai/text-embedding-005",
+            "vertex_ai",
+            "aembedding",
+            lambda: litellm.EmbeddingResponse(model="text-embedding-005", data=[]),
+            id="embedding-whose-catalog-row-bills-per-character",
+        ),
+    ),
+)
+def test_logged_model_map_carries_a_deployments_own_character_price(
+    declared_provider: str | None,
+    deployment_model: str,
+    provider: str,
+    call_type: str,
+    response: Callable[[], object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map
+
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", get_model_cost_map(url=""))
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": f"character-priced-{price}",
+                "litellm_params": {
+                    "model": deployment_model,
+                    "api_key": "<API_KEY>",
+                    "input_cost_per_character": price,
+                },
+                "model_info": {"litellm_provider": declared_provider} if declared_provider else {},
+            }
+            for price in (7e-5, 9e-5)
+        ]
+    )
+    deployment: Final = router.model_list[0]
+    logging_obj: Final = LitellmLogging(
+        model=deployment_model.split("/", 1)[1],
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=datetime_standard_logging.now(),
+        litellm_call_id="character-priced-call",
+        function_id="character-priced-fn",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={
+            "input_cost_per_character": 7e-5,
+            "metadata": {"model_info": deployment["model_info"], "deployment": deployment_model},
+        },
+        optional_params={},
+    )
+
+    payload: Final = litellm_logging.get_standard_logging_object_payload(
+        kwargs={"custom_llm_provider": provider, "call_type": call_type, "litellm_params": logging_obj.litellm_params},
+        init_response_obj=response(),
+        start_time=datetime_standard_logging.now(),
+        end_time=datetime_standard_logging.now(),
+        logging_obj=logging_obj,
+        status="success",
+    )
+
+    assert payload is not None
+    assert payload["model_map_information"]["model_map_value"] is not None
+    assert payload["model_map_information"]["model_map_value"]["input_cost_per_character"] == 7e-5
+
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 def test_standard_logging_payload_uses_deployment_when_no_base_model():
     """metadata["deployment"] is used for cost-map lookup when base_model is not set."""
