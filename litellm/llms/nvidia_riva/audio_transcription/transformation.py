@@ -28,7 +28,7 @@ from ...base_llm.audio_transcription.transformation import (
     AudioTranscriptionRequestData,
     BaseAudioTranscriptionConfig,
 )
-from ..common_utils import NvidiaRivaException
+from ..common_utils import NvidiaRivaException, normalize_language_code
 
 # Riva expects a fixed wire format for the audio chunks we stream in.
 RIVA_TARGET_SAMPLE_RATE_HZ: Final = 16000
@@ -73,7 +73,7 @@ class NvidiaRivaAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
                 continue
 
             if key == "language":
-                optional_params["language_code"] = self._normalize_language_code(value)
+                optional_params["language_code"] = normalize_language_code(value)
             elif key == "timestamp_granularities":
                 # OpenAI accepts ["word"], ["segment"], or both. Riva only
                 # natively exposes word timing, so we toggle it on whenever
@@ -204,33 +204,6 @@ class NvidiaRivaAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             return config or None
 
         return None
-
-    @staticmethod
-    def _normalize_language_code(language: object) -> str:
-        """
-        OpenAI accepts bare ISO-639 codes like ``en``; Riva requires BCP-47
-        like ``en-US``. Normalize the most common bare codes; pass through
-        anything that already looks like BCP-47.
-        """
-        if not isinstance(language, str) or not language:
-            return "en-US"
-        if "-" in language:
-            return language
-        bare_to_bcp47: Final = {
-            "en": "en-US",
-            "es": "es-ES",
-            "de": "de-DE",
-            "fr": "fr-FR",
-            "it": "it-IT",
-            "pt": "pt-BR",
-            "ja": "ja-JP",
-            "ko": "ko-KR",
-            "zh": "zh-CN",
-            "ru": "ru-RU",
-            "hi": "hi-IN",
-            "ar": "ar-SA",
-        }
-        return bare_to_bcp47.get(language.lower(), language)
 
     @staticmethod
     def build_transcription_response(

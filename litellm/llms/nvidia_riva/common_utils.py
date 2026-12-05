@@ -2,6 +2,8 @@
 Common utilities and exceptions for the NVIDIA Riva STT provider
 """
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final
 
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -95,3 +97,34 @@ def grpc_error_to_litellm_exception(error: Exception) -> NvidiaRivaException:
     http_status: Final = _GRPC_STATUS_CODE_TO_HTTP.get(status_name or "", 500)
     message = f"NVIDIA Riva gRPC error ({status_name}): {detail}" if status_name else f"NVIDIA Riva error: {detail}"
     return NvidiaRivaException(status_code=http_status, message=message)
+
+
+_BARE_TO_BCP47: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "en": "en-US",
+        "es": "es-ES",
+        "de": "de-DE",
+        "fr": "fr-FR",
+        "it": "it-IT",
+        "pt": "pt-BR",
+        "ja": "ja-JP",
+        "ko": "ko-KR",
+        "zh": "zh-CN",
+        "ru": "ru-RU",
+        "hi": "hi-IN",
+        "ar": "ar-SA",
+    }
+)
+
+
+def normalize_language_code(language: object) -> str:
+    """
+    OpenAI accepts bare ISO-639 codes like ``en``; Riva requires BCP-47
+    like ``en-US``. Normalize the most common bare codes; pass through
+    anything that already looks like BCP-47.
+    """
+    if not isinstance(language, str) or not language:
+        return "en-US"
+    if "-" in language:
+        return language
+    return _BARE_TO_BCP47.get(language.lower(), language)

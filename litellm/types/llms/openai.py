@@ -2609,6 +2609,16 @@ class OpenAIRealtimeInputAudioTranscriptionDelta(TypedDict):
     delta: ReadOnly[str]
 
 
+class OpenAIRealtimeInputAudioTranscriptionInterim(TypedDict):
+    """Not an OpenAI event: a provider's still-changing hypothesis after the last delta, sent only when a deployment opts in."""
+
+    type: ReadOnly[Literal["conversation.item.input_audio_transcription.interim"]]
+    event_id: ReadOnly[str]
+    item_id: ReadOnly[str]
+    content_index: ReadOnly[int]
+    transcript: ReadOnly[str]
+
+
 class OpenAIRealtimeInputAudioTranscriptionCompleted(TypedDict):
     type: ReadOnly[Literal["conversation.item.input_audio_transcription.completed"]]
     event_id: ReadOnly[str]
@@ -2692,6 +2702,7 @@ OpenAIRealtimeEvents = (
     | OpenAIRealtimeInputAudioBufferCleared
     | OpenAIRealtimeOutputVideoDelta
     | OpenAIRealtimeInputAudioTranscriptionDelta
+    | OpenAIRealtimeInputAudioTranscriptionInterim
     | OpenAIRealtimeInputAudioTranscriptionCompleted
     | OpenAIRealtimeTranscriptionSessionCreated
     | OpenAIRealtimeTranscriptionSessionUpdated
