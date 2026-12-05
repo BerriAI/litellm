@@ -39,6 +39,7 @@ mod admin_policy_templates;
 mod admin_pricing;
 mod admin_prompts;
 mod admin_provider_budget_routes;
+mod admin_release_check;
 mod admin_request_logs;
 mod admin_routing_subscriptions;
 mod admin_samples;

@@ -778,6 +778,8 @@ async fn start(
         offline = cfg.public_catalog.offline,
         blog_posts_remote = !cfg.public_catalog.blog_posts_url.is_empty(),
         autorouter_presets_remote = !cfg.public_catalog.autorouter_presets_url.is_empty(),
+        release_check_remote = !cfg.public_catalog.release_feed_url.is_empty()
+            && !cfg.public_catalog.release_notes_url.is_empty(),
         "public_catalog_configured"
     );
     report_legacy_otel_variables();
