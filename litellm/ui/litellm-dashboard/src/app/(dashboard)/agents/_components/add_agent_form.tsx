@@ -321,6 +321,10 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
         setIsSubmitting(false);
         return;
       }
+      if (typeof mapped === "string") {
+        toast.error(t(mapped));
+        return;
+      }
       const { agentData, selectedTeamId } = mapped;
 
       const agentResponse = await createAgentCall(accessToken, agentData);
