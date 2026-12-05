@@ -2078,7 +2078,6 @@ async def test_role_less_bridged_messages_requests_do_not_count_toward_the_deplo
     for _ in range(6):
         with pytest.raises(litellm.MalformedRequestFieldError):
             await router.aanthropic_messages(model="d1", max_tokens=8, messages=json.loads('[{"content": "hi"}]'))
-    await asyncio.sleep(1)
 
     assert _should_cooldown_deployment(router, "d1", 500, Exception("Test")) is False
 
