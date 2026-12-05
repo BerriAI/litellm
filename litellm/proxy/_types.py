@@ -5701,6 +5701,7 @@ class DailyOrganizationSpendTransaction(BaseDailySpendTransaction):
 
 class DailyUserSpendTransaction(BaseDailySpendTransaction):
     user_id: str
+    ai_tool: NotRequired[ReadOnly[str]]
 
 
 class DailyEndUserSpendTransaction(BaseDailySpendTransaction):

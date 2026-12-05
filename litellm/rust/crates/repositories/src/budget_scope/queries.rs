@@ -88,6 +88,21 @@ pub(super) async fn scopes_of_team(
     ))
 }
 
+pub(super) async fn scopes_of_user(
+    executor: impl PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Vec<ScopePolicy>, Error> {
+    Ok(policies(
+        sqlx::query_file_as!(
+            ScopeRow,
+            "src/budget_scope/queries/scopes_of_user.sql",
+            user_id
+        )
+        .fetch_all(executor)
+        .await?,
+    ))
+}
+
 pub(super) async fn list_scopes(
     executor: impl PgExecutor<'_>,
     team_id: Option<&str>,
@@ -268,6 +283,34 @@ pub(super) async fn scope_spend(
         filter.user_ids.as_deref(),
         filter.ai_tools.as_deref(),
         &filter.excluded_users,
+        filter.untagged
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+/// Which `LiteLLM_DailyUserSpend` rows of one user's own keys, those of no team and no
+/// project, to sum over the days `[start, end)` as ISO dates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PersonalSpendFilter {
+    pub start: String,
+    pub end: String,
+    pub user_id: String,
+    pub ai_tools: Option<Vec<String>>,
+    pub untagged: bool,
+}
+
+pub(super) async fn personal_spend(
+    executor: impl PgExecutor<'_>,
+    filter: &PersonalSpendFilter,
+) -> Result<Vec<ScopeSpend>, Error> {
+    Ok(sqlx::query_file_as!(
+        ScopeSpend,
+        "src/budget_scope/queries/personal_spend.sql",
+        filter.start,
+        filter.end,
+        filter.user_id,
+        filter.ai_tools.as_deref(),
         filter.untagged
     )
     .fetch_all(executor)

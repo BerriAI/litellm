@@ -20,6 +20,7 @@ from litellm.proxy.spend_tracking.budget_scopes import (
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.budget_scope_repository import BudgetScopeRepository, TeamNotFound
+from litellm.repositories.user_repository import UserRepository
 
 router: Final = APIRouter(prefix="/budget/scope", tags=["budget management"])
 
@@ -82,8 +83,14 @@ async def evict_scope_teams(matches: Iterable[ScopeMatch]) -> None:
     from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
     from litellm.proxy.proxy_server import user_api_key_cache
 
+    scoped: Final = tuple(matches)
+    teams: Final = frozenset(chain.from_iterable(match.team_id or () for match in scoped))
+    users: Final = frozenset(chain.from_iterable(match.user_id or () for match in scoped if match.team_id is None))
     await evict_and_broadcast(
-        tuple(AuthObject.team(team_id).key for team_id in set(chain.from_iterable(match.team_id for match in matches))),
+        (
+            *(AuthObject.team(team_id).key for team_id in teams),
+            *(AuthObject.user_budget_scopes(user_id).key for user_id in users),
+        ),
         user_api_key_cache,
     )
 
@@ -96,6 +103,9 @@ def _validate_match(match: Mapping[str, tuple[str, ...]]) -> ScopeMatch:
 
 
 async def _require_owner(match: ScopeMatch) -> None:
+    if match.team_id is None:
+        await _require_user(match.user_id[0] if match.user_id else "")
+        return
     try:
         organization: Final = await BudgetScopeRepository().team_organization(match.team_id[0])
     except TeamNotFound as error:
@@ -104,6 +114,15 @@ async def _require_owner(match: ScopeMatch) -> None:
         raise HTTPException(status_code=404, detail="Budget scopes require one existing team.")
     if match.org_id and organization != match.org_id[0]:
         raise HTTPException(status_code=400, detail="The team does not belong to the scope's organization.")
+
+
+async def _require_user(user_id: str) -> None:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if prisma_client is None:
+        raise HTTPException(status_code=503, detail="Budget scope database is unavailable.")
+    if await UserRepository(prisma_client).find_by_id(user_id) is None:
+        raise HTTPException(status_code=404, detail="A budget scope without a team requires one existing user.")
 
 
 def _per_member(group_by: tuple[str, ...], scope: ScopeMatch) -> bool:
@@ -148,7 +167,7 @@ async def _view(policy: ScopePolicy) -> ScopeView:
 
 @router.post("/new")
 async def create_scope(data: ScopeChange, actor: _Admin) -> ScopeView:
-    """Create a budget scope for a team or its members, optionally limited to AI tools."""
+    """Create a budget scope for a team, its members, or one user's keys with no team, optionally limited to AI tools."""
     match: Final = _validate_match(data.match or {})
     per_member: Final = _per_member(data.group_by or (), match)
     await _require_owner(match)

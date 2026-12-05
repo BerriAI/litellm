@@ -4,7 +4,7 @@
 use litellm_budget_scopes::{GroupBy, ScopeMatch, ScopePolicy};
 use litellm_db::Call;
 
-use super::queries::{self, ScopeSpend, SpendFilter};
+use super::queries::{self, PersonalSpendFilter, ScopeSpend, SpendFilter};
 use crate::{Database, Side, database::Connections};
 
 const fn call(call_type: &'static str, table: &'static str, operation: &'static str) -> Call {
@@ -23,6 +23,7 @@ const REPLACE_SCOPE: Call = call("replace_budget_scope", SCOPES, "update");
 const DELETE_SCOPES: Call = call("delete_budget_scopes", SCOPES, "delete_many");
 const TEAM_ORGANIZATION: Call = call("find_team_organization", "LiteLLM_TeamTable", "find_unique");
 const SCOPE_SPEND: Call = call("budget_scope_spend", "LiteLLM_DailyTeamSpend", "group_by");
+const PERSONAL_SPEND: Call = call("budget_scope_personal_spend", "LiteLLM_DailyUserSpend", "group_by");
 
 /// A budget's limit and the window it resets on.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +71,17 @@ impl BudgetScopeRepository {
             .run(FIND_SCOPES, || async {
                 let mut session = self.database.open_session(Side::Writer).await?;
                 queries::scopes_of_team(session.executor(), team_id, org_id).await
+            })
+            .await
+    }
+
+    /// The scopes of the user `user_id` that a request on one of their keys with no team can
+    /// fall under.
+    pub async fn of_user(&self, user_id: &str) -> Result<Vec<ScopePolicy>, litellm_db::Error> {
+        self.database
+            .run(FIND_SCOPES, || async {
+                let mut session = self.database.open_session(Side::Writer).await?;
+                queries::scopes_of_user(session.executor(), user_id).await
             })
             .await
     }
@@ -189,6 +201,19 @@ impl BudgetScopeRepository {
             .run(SCOPE_SPEND, || async {
                 let mut session = self.database.open_session(Side::Writer).await?;
                 queries::scope_spend(session.executor(), filter).await
+            })
+            .await
+    }
+
+    /// The spend on one user's own keys that `filter` selects, one row per AI tool.
+    pub async fn personal_spend(
+        &self,
+        filter: &PersonalSpendFilter,
+    ) -> Result<Vec<ScopeSpend>, litellm_db::Error> {
+        self.database
+            .run(PERSONAL_SPEND, || async {
+                let mut session = self.database.open_session(Side::Writer).await?;
+                queries::personal_spend(session.executor(), filter).await
             })
             .await
     }
