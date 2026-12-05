@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from itertools import accumulate, islice
 from typing import TYPE_CHECKING, Final
 
 from pydantic import BaseModel
@@ -127,6 +128,13 @@ def resolved_candidate(model: str, custom_llm_provider: str | None, region_name:
     return Candidate(stripped_model, inferred_provider, region_name)
 
 
+@dataclass(frozen=True, slots=True)
+class _Attempt:
+    name: str | None
+    candidate: Candidate | None
+    provider: str | None
+
+
 def _price_from(
     names: tuple[str | None, ...],
     tried_before_ai21: int,
@@ -137,18 +145,20 @@ def _price_from(
     litellm_logging_obj: LitellmLoggingObject | None,
     price: Callable[[Candidate], float],
 ) -> float:
-    provider = carried_provider
-    for index, name in enumerate(names):
-        custom_llm_provider = provider_for(provider)
-        candidate = None if name is None else resolved_candidate(name, custom_llm_provider, region_name)
-        provider = custom_llm_provider if candidate is None else candidate.custom_llm_provider
+    def next_attempt(previous: _Attempt, name: str | None) -> _Attempt:
+        custom_llm_provider: Final = provider_for(previous.provider)
+        candidate: Final = None if name is None else resolved_candidate(name, custom_llm_provider, region_name)
+        return _Attempt(name, candidate, custom_llm_provider if candidate is None else candidate.custom_llm_provider)
+
+    attempts: Final = islice(accumulate(names, next_attempt, initial=_Attempt(None, None, carried_provider)), 1, None)
+    for index, attempt in enumerate(attempts):
         try:
-            if candidate is None:
+            if attempt.candidate is None:
                 raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
-            return price(candidate)
+            return price(attempt.candidate)
         except Exception as e:
-            verbose_logger.debug("completion_cost() - Error calculating cost for model=%s - %s", name, e)
-            if index == len(names) - 1 or (index == tried_before_ai21 - 1 and provider != "ai21_chat"):
+            verbose_logger.debug("completion_cost() - Error calculating cost for model=%s - %s", attempt.name, e)
+            if index == len(names) - 1 or (index == tried_before_ai21 - 1 and attempt.provider != "ai21_chat"):
                 raise
     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
 
