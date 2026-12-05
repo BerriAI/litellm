@@ -299,7 +299,9 @@ class TestEncryptedReasoningRoundTrip:
         assert "Paul Haggis." in json.dumps([message["content"] for message in assistants])
         assert messages[-1]["role"] == "user"
 
-    def test_reasoning_before_a_user_turn_replays_one_block_in_one_message(self) -> None:
+    @pytest.mark.parametrize("ends_on_user_turn", [True, False], ids=["before_user_turn", "trailing"])
+    def test_consecutive_reasoning_items_replay_one_block_in_one_message(self, ends_on_user_turn: bool) -> None:
+        user_turn: Final = {"role": "user", "content": "and now?"}
         messages: Final = _transform_input(
             [
                 {
@@ -319,10 +321,11 @@ class TestEncryptedReasoningRoundTrip:
                         ]
                     ),
                 },
-                {"role": "user", "content": "and now?"},
+                *([user_turn] if ends_on_user_turn else []),
             ]
         )
-        assert [message["role"] for message in messages] == ["assistant", "user"]
+        expected_roles: Final = ["assistant", "user"] if ends_on_user_turn else ["assistant"]
+        assert [message["role"] for message in messages] == expected_roles
         assert messages[0]["reasoning_content"] == "first\nsecond"
         assert messages[0]["thinking_blocks"] == [{"type": "thinking", "thinking": "c", "signature": "sig-c"}]
 
