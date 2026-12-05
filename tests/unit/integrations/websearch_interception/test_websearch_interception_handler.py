@@ -1047,7 +1047,7 @@ async def test_pre_request_hook_syncs_forced_tool_choice():
     }
 
 
-_DOMAIN_FILTER_URLS = ("https://www.example.com/a", "https://docs.example.org/b", "https://example.net/c")
+_DOMAIN_FILTER_URLS: Final = ("https://www.example.com/a", "https://docs.example.org/b", "https://example.net/c")
 
 
 @pytest.mark.asyncio
@@ -1070,8 +1070,8 @@ async def test_messages_web_search_honors_the_native_tool_domain_filter(
     from litellm.llms.base_llm.search.transformation import SearchResult
     from litellm.proxy import proxy_server
 
-    domain = {"allowed_domains": "example.org", "blocked_domains": "example.net"}[domain_field]
-    mock_asearch = AsyncMock(
+    domain: Final = {"allowed_domains": "example.org", "blocked_domains": "example.net"}[domain_field]
+    mock_asearch: Final = AsyncMock(
         return_value=SearchResponse(
             object="search",
             results=[SearchResult(title=url, url=url, snippet="snippet") for url in _DOMAIN_FILTER_URLS],
@@ -1081,7 +1081,7 @@ async def test_messages_web_search_honors_the_native_tool_domain_filter(
     monkeypatch.setattr(litellm, "asearch", mock_asearch)
     monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock"])])
 
-    response = await anthropic_messages(
+    response: Final = await anthropic_messages(
         max_tokens=512,
         messages=[{"role": "user", "content": "litellm"}],
         model="bedrock/converse/test-model",
@@ -1089,13 +1089,13 @@ async def test_messages_web_search_honors_the_native_tool_domain_filter(
         tools=[{"type": "web_search_20250305", "name": "web_search", domain_field: [domain]}],
     )
 
-    text = next(block["text"] for block in response["content"] if block["type"] == "text")
-    returned_urls = [url for url in _DOMAIN_FILTER_URLS if url in text]
+    text: Final = next(block["text"] for block in response["content"] if block["type"] == "text")
+    returned_urls: Final = [url for url in _DOMAIN_FILTER_URLS if url in text]
     assert returned_urls == expected_urls
     assert mock_asearch.await_args.kwargs.get("search_domain_filter") == expected_provider_filter
 
 
-_PATH_RULE_URLS = (
+_PATH_RULE_URLS: Final = (
     "https://example.com/docs/intro",
     "https://example.com/docs-private/x",
     "https://example.com/other/y",
@@ -1164,7 +1164,7 @@ async def test_messages_web_search_domain_path_rules_match_whole_path_segments(
     )
     monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock"])])
 
-    response = await anthropic_messages(
+    response: Final = await anthropic_messages(
         max_tokens=512,
         messages=[{"role": "user", "content": "litellm"}],
         model="bedrock/converse/test-model",
@@ -1172,7 +1172,7 @@ async def test_messages_web_search_domain_path_rules_match_whole_path_segments(
         tools=[{"type": "web_search_20250305", "name": "web_search", domain_field: [rule]}],
     )
 
-    text = next(block["text"] for block in response["content"] if block["type"] == "text")
+    text: Final = next(block["text"] for block in response["content"] if block["type"] == "text")
     assert [url for url in _PATH_RULE_URLS if url in text] == expected_urls
 
 
@@ -1202,8 +1202,8 @@ async def test_router_chat_completion_web_search_honors_the_native_tool_domain_f
         def log_pre_api_call(self, model, messages, kwargs):
             sent_messages.append(messages)
 
-    domain = {"allowed_domains": "example.org", "blocked_domains": "example.net"}[domain_field]
-    mock_asearch = AsyncMock(
+    domain: Final = {"allowed_domains": "example.org", "blocked_domains": "example.net"}[domain_field]
+    mock_asearch: Final = AsyncMock(
         return_value=SearchResponse(
             object="search",
             results=[SearchResult(title=url, url=url, snippet="snippet") for url in _DOMAIN_FILTER_URLS],
@@ -1214,7 +1214,7 @@ async def test_router_chat_completion_web_search_honors_the_native_tool_domain_f
     monkeypatch.setattr(
         litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), _SentMessages()]
     )
-    router = Router(
+    router: Final = Router(
         model_list=[{"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake-key"}}]
     )
 
@@ -1231,12 +1231,12 @@ async def test_router_chat_completion_web_search_honors_the_native_tool_domain_f
         ],
     )
 
-    search_result = next(m["content"] for messages in sent_messages for m in messages if m["role"] == "tool")
+    search_result: Final = next(m["content"] for messages in sent_messages for m in messages if m["role"] == "tool")
     assert [url for url in _DOMAIN_FILTER_URLS if url in search_result] == expected_urls
     assert mock_asearch.await_args.kwargs.get("search_domain_filter") == expected_provider_filter
 
 
-_PROVIDER_DOMAIN_FIELDS = (
+_PROVIDER_DOMAIN_FIELDS: Final = (
     "includeDomains",
     "include_domains",
     "search_domain_filter",
@@ -1323,9 +1323,9 @@ def _sent_domain_fields(request: httpx.Request) -> dict[str, object]:
 )
 async def test_messages_web_search_forwards_allowed_domains_only_where_the_provider_applies_them(
     monkeypatch: pytest.MonkeyPatch,
-    search_tool_params: dict,
+    search_tool_params: dict[str, object],
     allowed_domains: list[str],
-    expected_sent: dict,
+    expected_sent: dict[str, object],
 ):
     import httpx
     import respx
@@ -1334,7 +1334,7 @@ async def test_messages_web_search_forwards_allowed_domains_only_where_the_provi
     import litellm
     from litellm.proxy import proxy_server
 
-    router = MagicMock()
+    router: Final = MagicMock()
     router.settings.return_value = RouterSettings(
         search_tools=[
             {"search_tool_name": "operator-search", "litellm_params": {"api_key": "fake-key", **search_tool_params}}
@@ -1354,7 +1354,7 @@ async def test_messages_web_search_forwards_allowed_domains_only_where_the_provi
             custom_llm_provider="bedrock",
             tools=[{"type": "web_search_20250305", "name": "web_search", "allowed_domains": allowed_domains}],
         )
-        sent = _sent_domain_fields(provider.calls.last.request)
+        sent: Final = _sent_domain_fields(provider.calls.last.request)
 
     assert sent == expected_sent
 
