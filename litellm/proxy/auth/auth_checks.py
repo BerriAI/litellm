@@ -3176,7 +3176,6 @@ async def _backfill_null_user_email(
     return updated_row
 
 
-@log_db_metrics
 async def _cached_user(user_api_key_cache: UserApiKeyCache, user_id: str) -> LiteLLM_UserTable | None:
     """The cached user `user_id` names. A linked identity is answered only while its user's own entry is cached, so
     evicting that user on an update also refreshes every identity linked to it."""
@@ -3186,6 +3185,7 @@ async def _cached_user(user_api_key_cache: UserApiKeyCache, user_id: str) -> Lit
     return await user_api_key_cache.async_get_cache(key=AuthObject.user(cached.user_id), model_type=LiteLLM_UserTable)
 
 
+@log_db_metrics
 @with_service_target(AUTH_OBJECTS_TARGET)
 async def get_user_object(
     user_id: str | None,
