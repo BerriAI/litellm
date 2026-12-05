@@ -2444,6 +2444,56 @@ class TestTeamModelUpdate:
             # update_team (model_aliases write) must NOT be called in the new implementation
             mock_update_team.assert_not_called()
 
+    @pytest.mark.parametrize("team_id", [None, "team-1"], ids=["proxy-wide", "team"])
+    @pytest.mark.parametrize(
+        ("sent_model_info", "expected_order"),
+        [
+            pytest.param({}, 1, id="omitted-keeps-the-stored-order"),
+            pytest.param({"wildcard_order": None}, None, id="explicit-null-clears-the-stored-order"),
+            pytest.param({"wildcard_order": 2}, 2, id="integer-assigns-the-order"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_patch_stores_and_ranks_the_wildcard_order_the_request_leaves(
+        self, team_id: str | None, sent_model_info: dict[str, object], expected_order: int | None
+    ):
+        from litellm.proxy.management_endpoints.model_management_endpoints import (
+            _patch_clears_wildcard_order,
+            _update_team_model_in_db,
+            model_info_after_update,
+        )
+
+        db_model: Final = Deployment(
+            model_name="or/*",
+            litellm_params=LiteLLM_Params(model="openrouter/*"),
+            model_info=ModelInfo(id="dep-1", team_id=team_id, wildcard_order=1, base_model="azure/gpt-4"),
+        )
+        patch_data: Final = updateDeployment.model_validate(
+            {"model_info": {**({"team_id": team_id} if team_id else {}), **sent_model_info}}
+        )
+
+        with (
+            patch("litellm.proxy.proxy_server.premium_user", True),
+            patch("litellm.proxy.management_endpoints.model_management_endpoints.team_model_add"),
+            patch("litellm.proxy.management_endpoints.model_management_endpoints.update_team"),
+        ):
+            row: Final = await _update_team_model_in_db(
+                db_model=db_model,
+                patch_data=patch_data,
+                user_api_key_dict=UserAPIKeyAuth(user_id="test_user", user_role=LitellmUserRoles.PROXY_ADMIN),
+                prisma_client=MockPrismaClient(team_exists=True),  # pyright: ignore[reportArgumentType]  # test double
+                write_row=_passthrough_row,
+            )
+
+        stored: Final = json.loads(row["model_info"])
+        ranked: Final = model_info_after_update(
+            db_model.model_info,
+            patch_data.model_info,
+            clears_wildcard_order=_patch_clears_wildcard_order(patch_data.model_info),
+        )
+        assert (stored.get("wildcard_order"), ranked.get("wildcard_order")) == (expected_order, expected_order)
+        assert (stored["base_model"], ranked["base_model"]) == ("azure/gpt-4", "azure/gpt-4")
+
     @pytest.mark.asyncio
     async def test_rename_preserves_old_name_when_siblings_exist(self):
         """Test that renaming a deployment preserves old public name when sibling deployments still use it"""

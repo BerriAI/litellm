@@ -1241,6 +1241,24 @@ async def _raise_if_team_write_leaves_projects_short(
     )
 
 
+def _patch_clears_wildcard_order(model_info: ModelInfo | None) -> bool:
+    return (
+        model_info is not None and "wildcard_order" in model_info.model_fields_set and model_info.wildcard_order is None
+    )
+
+
+def model_info_after_update(
+    existing: ModelInfo, incoming: ModelInfo | None, *, clears_wildcard_order: bool
+) -> Mapping[str, object]:
+    merged: Final = {
+        **_dump_without_none(existing),
+        **(_dump_without_none(incoming) if incoming else _EMPTY_MODEL_INFO),
+    }
+    return MappingProxyType(
+        {k: v for k, v in merged.items() if k != "wildcard_order"} if clears_wildcard_order else merged
+    )
+
+
 async def _raise_if_team_update_leaves_projects_short(
     *,
     prisma_client: PrismaClient,
@@ -1252,6 +1270,7 @@ async def _raise_if_team_update_leaves_projects_short(
     incoming_params: GenericLiteLLMParams | None,
     remaining_params: GenericLiteLLMParams,
     incoming_model_info: ModelInfo | None,
+    clears_wildcard_order: bool,
 ) -> None:
     if written_team_id is None and existing.model_info.team_id is None:
         return
@@ -1264,11 +1283,8 @@ async def _raise_if_team_update_leaves_projects_short(
         public_name=written_name,
         replaced_id=existing.model_info.id,
         written_params=_written_routing_params(incoming_params, remaining_params),
-        written_model_info=MappingProxyType(
-            {
-                **_dump_without_none(existing.model_info),
-                **(_dump_without_none(incoming_model_info) if incoming_model_info else _EMPTY_MODEL_INFO),
-            }
+        written_model_info=model_info_after_update(
+            existing.model_info, incoming_model_info, clears_wildcard_order=clears_wildcard_order
         ),
     )
     if (written_team_id, written_name) == (existing.model_info.team_id, stored_name):
@@ -1826,6 +1842,8 @@ def update_db_model(
                 merged_litellm_params.pop(field, None)
         for field in _explicitly_cleared_ptu_fields(updated_patch.model_info):
             merged_model_info.pop(field, None)
+        if _patch_clears_wildcard_order(updated_patch.model_info):
+            merged_model_info.pop("wildcard_order", None)
 
     for field in _param_keys_to_remove(updated_patch):
         merged_litellm_params.pop(field, None)
@@ -2113,6 +2131,7 @@ async def patch_model(
             incoming_params=incoming_params,
             remaining_params=remaining_params,
             incoming_model_info=effective_patch.model_info,
+            clears_wildcard_order=_patch_clears_wildcard_order(effective_patch.model_info),
         )
 
         effective_params: Final = _effective_complexity_router_params(incoming_params, remaining_params)
@@ -3751,6 +3770,7 @@ async def update_model(
             incoming_params=model_params.litellm_params,
             remaining_params=deployment.litellm_params,
             incoming_model_info=model_params.model_info,
+            clears_wildcard_order=False,
         )
         effective_params: Final = _effective_complexity_router_params(
             model_params.litellm_params, deployment.litellm_params
