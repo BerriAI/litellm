@@ -3177,6 +3177,15 @@ async def _backfill_null_user_email(
 
 
 @log_db_metrics
+async def _cached_user(user_api_key_cache: UserApiKeyCache, user_id: str) -> LiteLLM_UserTable | None:
+    """The cached user `user_id` names. A linked identity is answered only while its user's own entry is cached, so
+    evicting that user on an update also refreshes every identity linked to it."""
+    cached: Final = await user_api_key_cache.async_get_cache(key=AuthObject.user(user_id), model_type=LiteLLM_UserTable)
+    if cached is None or cached.user_id == user_id:
+        return cached
+    return await user_api_key_cache.async_get_cache(key=AuthObject.user(cached.user_id), model_type=LiteLLM_UserTable)
+
+
 @with_service_target(AUTH_OBJECTS_TARGET)
 async def get_user_object(
     user_id: str | None,
@@ -3201,10 +3210,7 @@ async def get_user_object(
 
     # check if in cache
     if not check_db_only:
-        cached_user_obj: Final = await user_api_key_cache.async_get_cache(
-            key=AuthObject.user(user_id),
-            model_type=LiteLLM_UserTable,
-        )
+        cached_user_obj: Final = await _cached_user(user_api_key_cache, user_id)
         if cached_user_obj is not None:
             return await _backfill_null_user_email(
                 prisma_client=prisma_client,
@@ -3301,12 +3307,13 @@ async def get_user_object(
         response_dict: Final = _response.model_dump()
 
         # save the user object to cache
-        await user_api_key_cache.async_set_cache(
-            key=AuthObject.user(user_id),
-            value=_response,
-            model_type=LiteLLM_UserTable,
-            ttl=get_management_object_ttl(user_api_key_cache),
-        )
+        for cache_key in dict.fromkeys((user_id, _response.user_id)):
+            await user_api_key_cache.async_set_cache(
+                key=AuthObject.user(cache_key),
+                value=_response,
+                model_type=LiteLLM_UserTable,
+                ttl=get_management_object_ttl(user_api_key_cache),
+            )
 
         # save to db access time
         _update_last_db_access_time(

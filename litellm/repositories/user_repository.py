@@ -263,6 +263,21 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         payload: Final = await rust_database.required_repository(RustUserRepository).set_role(user_id, user_role)
         return rust_database.decode(LiteLLM_UserTable, payload)
 
+    async def link_identity(self, identity: str, user_id: str, *, created_by: str) -> bool:
+        """Whether ``identity`` now resolves to ``user_id``. False when the user is missing, a user already has
+        ``identity`` as its own id, or ``identity`` is linked already."""
+        return await rust_database.required_repository(RustUserRepository).link_identity(identity, user_id, created_by)
+
+    async def unlink_identity(self, identity: str) -> str | None:
+        """The user ``identity`` resolved to before its link was removed, or None when it had none."""
+        return await rust_database.required_repository(RustUserRepository).unlink_identity(identity)
+
+    async def identity_owner(self, identity: str) -> str | None:
+        return await rust_database.required_repository(RustUserRepository).identity_owner(identity)
+
+    async def identities(self, user_id: str) -> tuple[str, ...]:
+        return tuple(await rust_database.required_repository(RustUserRepository).identities(user_id))
+
     async def insert_for_auth(
         self,
         user_id: str,

@@ -1,5 +1,6 @@
-//! The user repository: resolves a sign-in to its `LiteLLM_UserTable` row by id, then by SSO id, then by email,
-//! linking the SSO id the way the Python `get_user_object` did, and backfills a missing email.
+//! The user repository: resolves a sign-in to its `LiteLLM_UserTable` row by id or a linked identity, then by SSO
+//! id, then by email, linking the SSO id the way the Python `get_user_object` did, and backfills a missing email.
+//! It also links and unlinks the other identities one user authenticates with.
 
 use jiff::Timestamp;
 use litellm_db::Call;
@@ -30,6 +31,24 @@ const UPDATE_USER: Call = Call {
     call_type: "update",
     table: Some("LiteLLM_UserTable"),
     operation: Some("update"),
+};
+
+const LINK_IDENTITY: Call = Call {
+    call_type: "create",
+    table: Some("LiteLLM_UserIdentity"),
+    operation: Some("insert"),
+};
+
+const UNLINK_IDENTITY: Call = Call {
+    call_type: "delete",
+    table: Some("LiteLLM_UserIdentity"),
+    operation: Some("delete"),
+};
+
+const FIND_IDENTITIES: Call = Call {
+    call_type: "find_many",
+    table: Some("LiteLLM_UserIdentity"),
+    operation: Some("select"),
 };
 
 const CREATE_USER: Call = Call {
@@ -247,6 +266,58 @@ impl UserRepository {
         self.database
             .run(CREATE_USER, || async {
                 insert_once(&mut &self.database, sign_in, defaults).await
+            })
+            .await
+    }
+
+    /// Links `identity` to `user_id`, so a sign-in with `identity` resolves to that user. False when the user is
+    /// missing, a user already has `identity` as its own id, or `identity` is already linked.
+    pub async fn link_identity(
+        &self,
+        identity: &str,
+        user_id: &str,
+        created_by: &str,
+    ) -> Result<bool, litellm_db::Error> {
+        self.database
+            .run(LINK_IDENTITY, || async {
+                let mut session = self.database.open_session(Side::Writer).await?;
+                queries::link_user_identity(session.executor(), identity, user_id, created_by).await
+            })
+            .await
+    }
+
+    /// Removes the link of `identity` and returns the user it pointed to, or `None` when it had none.
+    pub async fn unlink_identity(
+        &self,
+        identity: &str,
+    ) -> Result<Option<String>, litellm_db::Error> {
+        self.database
+            .run(UNLINK_IDENTITY, || async {
+                let mut session = self.database.open_session(Side::Writer).await?;
+                queries::unlink_user_identity(session.executor(), identity).await
+            })
+            .await
+    }
+
+    /// The user `identity` is linked to, or `None` when it has no link.
+    pub async fn identity_owner(
+        &self,
+        identity: &str,
+    ) -> Result<Option<String>, litellm_db::Error> {
+        self.database
+            .run(FIND_IDENTITIES, || async {
+                let mut session = self.database.open_session(Side::Writer).await?;
+                queries::identity_owner(session.executor(), identity).await
+            })
+            .await
+    }
+
+    /// The identities linked to `user_id`, in order.
+    pub async fn identities(&self, user_id: &str) -> Result<Vec<String>, litellm_db::Error> {
+        self.database
+            .run(FIND_IDENTITIES, || async {
+                let mut session = self.database.open_session(Side::Writer).await?;
+                queries::user_identities(session.executor(), user_id).await
             })
             .await
     }

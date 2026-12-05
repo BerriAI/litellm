@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_UserIdentity\" (identity, user_id, created_at, created_by)\nSELECT $1, $2, NOW() AT TIME ZONE 'UTC', $3\nWHERE EXISTS (SELECT 1 FROM \"LiteLLM_UserTable\" WHERE user_id = $2)\n  AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_UserTable\" WHERE user_id = $1)\nON CONFLICT (identity) DO NOTHING\nRETURNING user_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_UserIdentity\"",
+            "name": "user_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e84e11ce7a5dc2930ce1c46f88fb9ef282e6fba4d9c0e0b5c181b0c91f5d2979"
+}
