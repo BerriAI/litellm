@@ -500,7 +500,7 @@ async def new_end_user(
         return _to_customer_response(end_user_record)
     except Exception as e:
         verbose_proxy_logger.exception(
-            "litellm.proxy.management_endpoints.customer_endpoints.new_end_user(): Exception occured - %s", e
+            "litellm.proxy.management_endpoints.customer_endpoints.new_end_user(): Exception occurred - %s", e
         )
         if "Unique constraint failed on the fields: (`user_id`)" in str(e):
             raise ProxyException(
@@ -601,7 +601,7 @@ async def end_user_info(
 
     except Exception as e:
         verbose_proxy_logger.exception(
-            "litellm.proxy.management_endpoints.customer_endpoints.end_user_info(): Exception occured - %s", e
+            "litellm.proxy.management_endpoints.customer_endpoints.end_user_info(): Exception occurred - %s", e
         )
         raise handle_exception_on_proxy(e)
 
@@ -783,7 +783,7 @@ async def update_end_user(
         # update based on remaining passed in values
 
     except Exception as e:
-        verbose_proxy_logger.exception("litellm.proxy.proxy_server.update_end_user(): Exception occured - %s", e)
+        verbose_proxy_logger.exception("litellm.proxy.proxy_server.update_end_user(): Exception occurred - %s", e)
         raise handle_exception_on_proxy(e)
 
 
@@ -871,7 +871,7 @@ async def delete_end_user(
 
         # update based on remaining passed in values
     except Exception as e:
-        verbose_proxy_logger.error("litellm.proxy.proxy_server.delete_end_user(): Exception occured - %s", e)
+        verbose_proxy_logger.error("litellm.proxy.proxy_server.delete_end_user(): Exception occurred - %s", e)
         raise handle_exception_on_proxy(e)
 
 
@@ -944,7 +944,7 @@ async def list_end_user(
 
     except Exception as e:
         verbose_proxy_logger.exception(
-            "litellm.proxy.management_endpoints.customer_endpoints.list_end_user(): Exception occured - %s", e
+            "litellm.proxy.management_endpoints.customer_endpoints.list_end_user(): Exception occurred - %s", e
         )
         raise handle_exception_on_proxy(e)
 

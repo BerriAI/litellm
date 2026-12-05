@@ -142,7 +142,7 @@ async def _list_spend_log_facet(
         raise
     except Exception as e:
         verbose_proxy_logger.exception(
-            "litellm.proxy.management_endpoints.management_v1.spend_logs._list_spend_log_facet(): Exception occured - %s",
+            "litellm.proxy.management_endpoints.management_v1.spend_logs._list_spend_log_facet(): Exception occurred - %s",
             e,
         )
         raise ManagementProblem(

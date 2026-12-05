@@ -460,7 +460,7 @@ class RustLegacyMembers(RustRegistryMembers, RustOptionalChecks):
             )
         except Exception as e:  # noqa: BLE001  # as the Python core: usage accounting never fails a served call
             verbose_router_logger.debug(
-                "litellm.router.Router::increment_deployment_usage_for_response(): Exception occured - %s", e
+                "litellm.router.Router::increment_deployment_usage_for_response(): Exception occurred - %s", e
             )
 
     async def increment_deployment_usage_before_callbacks(

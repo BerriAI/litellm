@@ -2616,7 +2616,7 @@ async def pass_through_request(
             )
         else:
             verbose_proxy_logger.exception(
-                "litellm.proxy.proxy_server.pass_through_endpoint(): Exception occured - %s", e
+                "litellm.proxy.proxy_server.pass_through_endpoint(): Exception occurred - %s", e
             )
 
         #########################################################

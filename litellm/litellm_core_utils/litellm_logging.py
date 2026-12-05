@@ -2369,7 +2369,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     callback_func=callback,
                 )
         except Exception as e:
-            verbose_logger.exception("litellm.Logging.pre_call(): Exception occured - %s", e)
+            verbose_logger.exception("litellm.Logging.pre_call(): Exception occurred - %s", e)
             verbose_logger.debug("LiteLLM.Logging: is sentry capture exception initialized %s", capture_exception)
             if capture_exception:  # log this error to sentry for debugging
                 capture_exception(e)
