@@ -109,6 +109,7 @@ class ToolUseBlock(TypedDict):
     input: dict
     name: str
     toolUseId: str
+    type: ReadOnly[NotRequired[Literal["server_tool_use"]]]
 
 
 class BedrockConverseReasoningTextBlock(TypedDict, total=False):
@@ -390,6 +391,7 @@ class ToolBlockDeltaEvent(TypedDict):
 class ToolUseBlockStartEvent(TypedDict):
     name: str
     toolUseId: str
+    type: ReadOnly[NotRequired[Literal["server_tool_use"]]]
 
 
 class ContentBlockStartEvent(TypedDict, total=False):

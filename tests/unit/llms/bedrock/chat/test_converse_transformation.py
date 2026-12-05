@@ -14039,3 +14039,109 @@ def test_bedrock_converse_still_drops_nulls_outside_tool_schemas() -> None:
     assert "foo" not in request.get("additionalModelRequestFields", {}), (
         f"a null param outside tool schemas must not reach Bedrock, got {request!r}"
     )
+
+
+_GROUNDED_SEARCH_RATE: Final = 0.5
+_GROUNDED_TEST_MODEL: Final = "amazon.nova-grounding-cost-test-v1:0"
+
+
+def _nova_grounding_tool_use(tool_use_id: str) -> dict[str, object]:
+    return {
+        "toolUse": {
+            "toolUseId": tool_use_id,
+            "name": "nova_grounding",
+            "type": "server_tool_use",
+            "input": {"query": "python"},
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "content, expected_search_cost",
+    [
+        pytest.param([{"text": "Python 3.14."}], 0.0, id="no grounding"),
+        pytest.param([_nova_grounding_tool_use("a"), {"text": "Python 3.14."}], _GROUNDED_SEARCH_RATE, id="one search"),
+        pytest.param(
+            [_nova_grounding_tool_use("a"), _nova_grounding_tool_use("b"), {"text": "Python 3.14."}],
+            _GROUNDED_SEARCH_RATE,
+            id="two searches in one call",
+        ),
+        pytest.param(
+            [{"toolUse": {"toolUseId": "a", "name": "get_weather", "input": {}}}], 0.0, id="caller's own tool"
+        ),
+        pytest.param(
+            [{"toolUse": {"toolUseId": "a", "name": "nova_grounding", "input": {}}}],
+            0.0,
+            id="caller's own tool named nova_grounding",
+        ),
+    ],
+)
+def test_nova_grounding_response_is_charged_once_per_converse_call(
+    monkeypatch: pytest.MonkeyPatch, content: list[dict[str, object]], expected_search_cost: float
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        _GROUNDED_TEST_MODEL,
+        {
+            "litellm_provider": "bedrock_converse",
+            "mode": "chat",
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.002,
+            "search_context_cost_per_query": {
+                "search_context_size_low": _GROUNDED_SEARCH_RATE,
+                "search_context_size_medium": _GROUNDED_SEARCH_RATE,
+                "search_context_size_high": _GROUNDED_SEARCH_RATE,
+            },
+        },
+    )
+    response_json: Final = {
+        "output": {"message": {"role": "assistant", "content": content}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+    }
+
+    result: Final = AmazonConverseConfig()._transform_response(
+        model=_GROUNDED_TEST_MODEL,
+        response=httpx.Response(200, json=response_json),
+        model_response=ModelResponse(),
+        stream=False,
+        logging_obj=None,
+        optional_params={},
+        api_key=None,
+        data=None,
+        messages=[],
+        encoding=None,
+    )
+
+    cost: Final = litellm.completion_cost(
+        completion_response=result, model=_GROUNDED_TEST_MODEL, custom_llm_provider="bedrock_converse"
+    )
+    assert cost == pytest.approx(10 * 0.001 + 5 * 0.002 + expected_search_cost)
+
+
+@pytest.mark.parametrize(
+    "tool_uses, expected_web_search_requests",
+    [
+        pytest.param((), None, id="no tool"),
+        pytest.param(({"name": "get_weather"},), None, id="caller's own tool"),
+        pytest.param(({"name": "nova_grounding"},), None, id="caller's own tool named nova_grounding"),
+        pytest.param(({"name": "nova_grounding", "type": "server_tool_use"},), 1, id="one search"),
+        pytest.param(({"name": "nova_grounding", "type": "server_tool_use"},) * 2, 1, id="two searches in one call"),
+    ],
+)
+def test_streamed_nova_grounding_reports_one_web_search_request(
+    tool_uses: tuple[dict[str, str], ...], expected_web_search_requests: int | None
+) -> None:
+    from litellm.llms.bedrock.chat.invoke_handler import AWSEventStreamDecoder
+
+    decoder: Final = AWSEventStreamDecoder(model="us.amazon.nova-2-lite-v1:0")
+    for index, tool_use in enumerate(tool_uses):
+        decoder.converse_chunk_parser(
+            {"start": {"toolUse": {"toolUseId": f"tool-{index}", **tool_use}}, "contentBlockIndex": index}
+        )
+    usage: Final = decoder.converse_chunk_parser(
+        {"usage": {"inputTokens": 11, "outputTokens": 4, "totalTokens": 15}}
+    ).usage
+
+    server_tool_use: Final = getattr(usage, "server_tool_use", None)
+    assert (server_tool_use and server_tool_use.web_search_requests) == expected_web_search_requests
