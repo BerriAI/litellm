@@ -975,6 +975,7 @@ async def _get_allowed_mcp_servers(
         mcp_servers: Optional list of server names to filter to.
         client_ip: Client IP for IP-based access control. If None, falls back to
                   auth context. Pass explicitly from request handlers for safety.
+        include_disabled: Include authorized disabled servers for target rejection.
     Note: If client_ip is None and auth context is not set, IP filtering is skipped.
           This is intentional for internal callers but may indicate a bug if called
           from a request handler without proper context setup.
@@ -1028,9 +1029,9 @@ async def reject_disabled_mcp_target(
     if not mcp_servers and (target is None or not target.disabled):
         return
     allowed: Final = await _get_allowed_mcp_servers(user_api_key_auth, mcp_servers, client_ip, include_disabled=True)
-    if (mcp_servers and allowed and all(server.disabled for server in allowed)) or any(
-        server.disabled and target is not None and target.server_id == server.server_id for server in allowed
-    ):
+    if mcp_servers and allowed and all(server.disabled for server in allowed):
+        raise MCPServerDisabledError()
+    if target is not None and any(server.disabled and target.server_id == server.server_id for server in allowed):
         raise MCPServerDisabledError()
 
 

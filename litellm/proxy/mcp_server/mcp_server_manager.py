@@ -2834,6 +2834,7 @@ class MCPServerManager:
         Args:
             mcp_servers_config: Dictionary of MCP server configurations
             mcp_aliases: Optional dictionary mapping aliases to server names from litellm_settings
+            disabled_overrides: Persisted availability overrides keyed by configuration server ID
         """
         verbose_logger.debug("Loading MCP Servers from config-----")
         self._upstream_initialize_instructions_by_server_id.clear()
