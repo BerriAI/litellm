@@ -1,6 +1,7 @@
 //! Price backfill (plan Task 27, design §8.4.2.3, D37): a call that settled `price_missing` gets a
 //! `spend_adjustment` event once an override prices its model, without rewriting the original.
-//! Every case settles its unpriced call through the P2 ledger first.
+//! Every case settles its unpriced call through the P2 ledger first and makes it a legacy
+//! zero-settled event (ruling 41: only those are backfilled, never one settled at its reservation).
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
@@ -24,6 +25,7 @@ use litellm_ports::billing::{
     SettleOutcome,
 };
 use litellm_ports::jobs::{JobError, JobName, LeaderEpoch, LeaderLease};
+use litellm_test_suite::billing::{LEGACY_PRICE_MISSING_BOUND, as_legacy_zero_settled};
 use litellm_test_suite::pg::test_pool_sizes;
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
@@ -151,17 +153,29 @@ impl Rig {
         }
     }
 
-    /// Admits and dispatches one call on `deployment`, charged to the budgets of `scopes`.
+    /// Admits and dispatches one call on `deployment` at a reservation of 1, charged to the
+    /// budgets of `scopes`.
     async fn dispatched(
         &self,
         deployment: DeploymentId,
         scopes: &[ScopeKind],
     ) -> (OperationId, Lease, jiff::Timestamp) {
+        self.dispatched_at(deployment, scopes, "1").await
+    }
+
+    /// Admits and dispatches one call on `deployment` at the reservation `bound`, charged to the
+    /// budgets of `scopes`.
+    async fn dispatched_at(
+        &self,
+        deployment: DeploymentId,
+        scopes: &[ScopeKind],
+        bound: &str,
+    ) -> (OperationId, Lease, jiff::Timestamp) {
         let budgets = scopes
             .iter()
             .map(|kind| self.l.budget(*kind, monthly("100")))
             .collect();
-        let mut batch = self.l.batch(budgets, "1");
+        let mut batch = self.l.batch(budgets, bound);
         batch.ops[0].deployment = Some(deployment);
         let admitted = self.l.repo.admit(batch).await.unwrap();
         let op = admitted.ops[0].id;
@@ -208,7 +222,8 @@ impl Rig {
         }
     }
 
-    /// One call of `usage` on `deployment` settled by the ledger with no prices.
+    /// One legacy call of `usage` on `deployment`: settled by the ledger with no prices at zero,
+    /// as before ruling 39 (`as_legacy_zero_settled`), the only kind the backfill prices.
     async fn settle_unpriced(
         &self,
         deployment: DeploymentId,
@@ -216,7 +231,9 @@ impl Rig {
         usage: Usage,
         explicit_cache: bool,
     ) -> OperationId {
-        let (op, lease, at) = self.dispatched(deployment, scopes).await;
+        let (op, lease, at) = self
+            .dispatched_at(deployment, scopes, LEGACY_PRICE_MISSING_BOUND)
+            .await;
         let item = self.unpriced_item(
             op,
             deployment,
@@ -227,6 +244,7 @@ impl Rig {
         );
         let outcome = settle_item(&self.l, Some(lease), item).await.unwrap();
         assert!(matches!(outcome, SettleOutcome::Applied { .. }));
+        as_legacy_zero_settled(&self.l.pool, &[op]).await.unwrap();
         op
     }
 
@@ -984,8 +1002,8 @@ impl Rig {
         DeploymentId::new(id)
     }
 
-    /// One call of `chat_usage` on `deployment`, admitted as priced at `priced_at` and settled by
-    /// the ledger with no prices.
+    /// One legacy call of `chat_usage` on `deployment`, admitted as priced at `priced_at` and
+    /// settled by the ledger with no prices at zero, as before ruling 39.
     async fn settle_unpriced_priced_at(
         &self,
         deployment: DeploymentId,
@@ -993,7 +1011,10 @@ impl Rig {
     ) -> OperationId {
         let mut batch = self
             .l
-            .batch(vec![self.l.budget(ScopeKind::Team, monthly("100"))], "1");
+            .batch(
+                vec![self.l.budget(ScopeKind::Team, monthly("100"))],
+                LEGACY_PRICE_MISSING_BOUND,
+            );
         batch.ops[0].deployment = Some(deployment);
         batch.ops[0].provider = Some("openai".to_owned());
         batch.ops[0].priced_at = priced_at;
@@ -1016,6 +1037,7 @@ impl Rig {
         settle_item(&self.l, Some(dispatched.lease), item)
             .await
             .unwrap();
+        as_legacy_zero_settled(&self.l.pool, &[op]).await.unwrap();
         op
     }
 
@@ -1104,6 +1126,57 @@ async fn backfill_charges_what_settlement_would_with_an_org_override_and_the_mar
             full_cost(),
             "an event priced after the margin ended gets the gateway rates and no markup"
         );
+        rig.close().await;
+    })
+    .await;
+}
+
+/// Ruling 41: an event settled at its reservation (ruling 39) is never backfilled, while a legacy
+/// zero-settled event of the same model next to it still is.
+#[tokio::test]
+async fn backfill_skips_an_event_settled_at_the_reservation_and_writes_no_adjustment() {
+    bounded(async {
+        let rig = Rig::open("pricing_reserved_skipped").await;
+        let scopes = [ScopeKind::Team, ScopeKind::Key];
+        let (reserved, lease, at) = rig.dispatched(rig.deployment, &scopes).await;
+        let item = rig.unpriced_item(
+            reserved,
+            rig.deployment,
+            chat_usage(),
+            at,
+            false,
+            SettlementBasis::Authoritative,
+        );
+        assert_eq!(
+            settle_item(&rig.l, Some(lease), item).await.unwrap(),
+            SettleOutcome::Applied {
+                state: BillingOpState::Settled,
+                amount: Money::new(dec("1"))
+            }
+        );
+        let legacy = rig.standard_call().await;
+        let events_before = rig.usage_events().await;
+        assert_eq!(events_before.len(), 2);
+        assert!(events_before.iter().all(|event| event.price_missing));
+
+        rig.publish(1, both_priced()).await;
+        let leader = rig.elect(1).await;
+        rig.job(MONTH).run_once(&leader).await.unwrap();
+
+        let adjustments = rig.adjustments().await;
+        assert_eq!(adjustments.len(), 1, "only the legacy event is backfilled");
+        assert_eq!(adjustments[0].operation_id, to_uuid(legacy.ulid()));
+        assert_ne!(adjustments[0].operation_id, to_uuid(reserved.ulid()));
+        assert_eq!(adjustments[0].cost, full_cost());
+        assert_eq!(rig.usage_events().await, events_before);
+        assert!(
+            rig.accounts()
+                .await
+                .iter()
+                .all(|(_, settled, _)| *settled == dec("1") + full_cost()),
+            "the reservation and the legacy adjustment, nothing on top of the reservation"
+        );
+        assert_eq!(rig.applied().await, 1);
         rig.close().await;
     })
     .await;

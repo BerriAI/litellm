@@ -10,6 +10,16 @@ fn facts(turn: bool, transcription: bool, event: bool, closed: bool) -> WindowFa
         transcription_usage: transcription,
         billing_event_seen: event,
         upstream_closed_by_gateway: closed,
+        transcription_only: false,
+        audio_forwarded: false,
+    }
+}
+
+fn transcribing(audio: bool, event: bool) -> WindowFacts {
+    WindowFacts {
+        transcription_only: true,
+        audio_forwarded: audio,
+        ..facts(false, false, event, true)
     }
 }
 
@@ -166,4 +176,66 @@ fn the_evidence_names_the_ending_and_the_limit() {
     assert_eq!(json["limit"], "max_turns");
     let (_, plain) = disposition(&Situation::InstanceCrashed);
     assert!(serde_json::to_value(plain).unwrap().get("limit").is_none());
+}
+
+#[test]
+fn transcription_window_ended_by_the_gateway_settles_on_wall_clock_seconds() {
+    for f in [
+        transcribing(true, false),
+        transcribing(false, true),
+        transcribing(true, true),
+    ] {
+        for situation in [
+            Situation::ClientDisconnected(f),
+            Situation::LimitReached {
+                hit: LimitHit::MaxDuration,
+                facts: f,
+            },
+        ] {
+            let (basis, evidence) = disposition(&situation);
+            assert_eq!(basis, SettlementBasis::ContractEstimated, "{situation:?}");
+            assert_eq!(evidence.finding, Finding::WallClockSeconds, "{situation:?}");
+        }
+    }
+}
+
+#[test]
+fn transcription_window_without_audio_or_event_still_proves_zero() {
+    let (basis, evidence) = disposition(&Situation::ClientDisconnected(transcribing(false, false)));
+    assert_eq!(basis, SettlementBasis::ProvenZero);
+    assert_eq!(evidence.finding, Finding::NoBillingEvent);
+}
+
+#[test]
+fn transcription_window_ended_by_the_upstream_keeps_the_reservation() {
+    let (basis, evidence) = disposition(&Situation::UpstreamEnded(transcribing(true, true)));
+    assert_eq!(basis, SettlementBasis::Unknown);
+    assert_eq!(evidence.finding, Finding::BillingEventWithoutUsage);
+}
+
+#[test]
+fn transcription_usage_and_a_turn_in_flight_outrank_wall_clock_seconds() {
+    let reported = WindowFacts {
+        transcription_usage: true,
+        ..transcribing(true, true)
+    };
+    let (basis, _) = disposition(&Situation::ClientDisconnected(reported));
+    assert_eq!(basis, SettlementBasis::Authoritative);
+    let in_flight = WindowFacts {
+        turn_in_flight: true,
+        ..transcribing(true, true)
+    };
+    let (basis, _) = disposition(&Situation::ClientDisconnected(in_flight));
+    assert_eq!(basis, SettlementBasis::PartialEvidence);
+}
+
+#[test]
+fn audio_without_transcription_only_keeps_the_disconnect_rows() {
+    let conversation = WindowFacts {
+        audio_forwarded: true,
+        ..facts(false, false, true, true)
+    };
+    let (basis, evidence) = disposition(&Situation::ClientDisconnected(conversation));
+    assert_eq!(basis, SettlementBasis::Unknown);
+    assert_eq!(evidence.finding, Finding::BillingEventWithoutUsage);
 }

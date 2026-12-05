@@ -27,10 +27,15 @@ pub struct Unboundable {
 /// call is refused at admission under every scope, not only under a hard budget.
 pub const PRICE_REQUIRED: &str = "price_required";
 
+/// The reason of a realtime window the gateway cannot bound although every meter it bills is priced
+/// (the model's context or the session's output cap is unknown, user ruling 2026-12-04): refused at
+/// admission under every scope, as [`PRICE_REQUIRED`] is.
+pub const BOUND_REQUIRED: &str = "bound_required";
+
 impl Unboundable {
     /// Whether admission refuses the call whatever the budgets of its scopes are.
     pub fn refused_under_every_scope(&self) -> bool {
-        self.reason == PRICE_REQUIRED
+        self.reason == PRICE_REQUIRED || self.reason == BOUND_REQUIRED
     }
 }
 

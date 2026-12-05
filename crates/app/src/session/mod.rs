@@ -79,7 +79,9 @@ pub struct SessionOverrides {
     pub max_response_output_tokens: Option<u64>,
     /// The upstream can be told not to start responses by itself, so the gateway starts them.
     pub can_disable_auto_reply: bool,
-    /// Every transcription completion ends a window (`intent=transcription`).
+    /// Every transcription completion ends a window and the window is billed by the second:
+    /// `intent=transcription`, or a provider whose realtime sessions only transcribe, whatever the
+    /// client asks.
     pub transcription_only: bool,
 }
 
@@ -132,6 +134,11 @@ pub struct TurnObservation {
     pub usage: Option<Usage>,
     pub transcription: Option<Usage>,
     pub audio_in_seconds: u64,
+    /// The forwarded input audio as audio tokens, at the rate the window's bound reserved.
+    pub audio_in_tokens: u64,
+    /// The window bills its input audio by the second (transcription-only, or a gateway-metered
+    /// table); otherwise by the audio token, the meter its bound priced.
+    pub bills_audio_seconds: bool,
     pub text_messages: u64,
     /// The price table has a per-text-message price, which then bills the client's messages.
     pub bills_text_messages: bool,
@@ -150,6 +157,11 @@ pub struct MeterResult {
 /// The wire shapes of one session family.
 pub trait SessionEndpoint: Send + Sync + 'static {
     const FAMILY: EndpointFamily;
+
+    /// The wire reads the transcription events that end and bill a transcription-only window. A
+    /// session the provider declares transcription-only is refused on any other wire, where its
+    /// windows would settle without them.
+    const SERVES_TRANSCRIPTION: bool = false;
 
     /// The model the client asked for.
     fn model(query: &[(String, String)]) -> Option<&str>;
@@ -179,7 +191,7 @@ pub trait SessionEndpoint: Send + Sync + 'static {
     }
 
     /// The usage a window settles: the upstream's own figures, or, when it reported none, the
-    /// seconds of input audio that were forwarded.
+    /// input audio that was forwarded, on the meter the window's bound priced.
     fn turn_meter(turn: &TurnObservation) -> MeterResult {
         meter(turn)
     }
@@ -193,7 +205,9 @@ fn meter(turn: &TurnObservation) -> MeterResult {
     }
     if !from_upstream {
         usage = Usage::estimated();
-        if turn.audio_in_seconds > 0 {
+        if !turn.bills_audio_seconds {
+            usage.audio_in = turn.audio_in_tokens;
+        } else if turn.audio_in_seconds > 0 {
             usage.service.insert(
                 ServiceUnit::AudioInSeconds,
                 litellm_domain::money::Quantity::from_u64(turn.audio_in_seconds),

@@ -39,6 +39,7 @@ use litellm_infra_providers_google::agent_engine;
 use litellm_infra_providers_google::vertex::{self, VertexAdapter};
 use litellm_infra_providers_google::{GoogleDeps, GoogleNativeDeps};
 use litellm_infra_providers_media::riva::RivaDeps;
+use litellm_infra_providers_media::soniox_realtime;
 use litellm_infra_providers_native::cohere::CohereDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_native::rest::RestDeps;
@@ -52,6 +53,7 @@ use litellm_ports::provider::{
     TokenSourceError,
 };
 use litellm_ports::secrets::SecretResolver;
+use litellm_ports::session::SocketDialer;
 use litellm_ports::spec_attestation::SpecAttestationRepo;
 use litellm_util::secret::SecretValue;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -116,6 +118,8 @@ pub(crate) struct NativeDeps {
     pub(crate) google: GoogleNativeDeps,
     pub(crate) anthropic: SkillsDeps,
     pub(crate) media: RivaDeps,
+    /// The WebSocket dialer of the realtime sessions joined to a compat adapter (Soniox).
+    pub(crate) sockets: Arc<dyn SocketDialer>,
 }
 
 /// The registry of the providers calls are routed to, and the Vertex adapter that exchanges a
@@ -214,6 +218,7 @@ pub(crate) fn build(
         google: google_native,
         anthropic: skills,
         media,
+        sockets,
     } = native;
     let rest_deps = rest_deps(deps, &ollama);
     let agents = agents_deps(deps, &ollama);
@@ -233,7 +238,7 @@ pub(crate) fn build(
         ),
         litellm_infra_providers_aws::all(bedrock, Arc::clone(&hosted_betas))?,
         litellm_infra_providers_azure_ai::all(deps, hosted_betas)?,
-        litellm_infra_providers_compat::all(deps, specs)?,
+        soniox_realtime::joined(litellm_infra_providers_compat::all(deps, specs)?, &sockets),
         litellm_infra_providers_compat::appended(deps, &appended.loaded())?,
     ]
     .concat();
