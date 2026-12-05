@@ -442,7 +442,8 @@ def _openai_needs_responses_for_reasoning(
 
 
 _TRANSPORT_PARAMS: Final = frozenset({"extra_headers", "max_retries"})
-_RESPONSES_USER_MAX_LENGTH: Final = 64
+_RESPONSES_STRING_MAX_LENGTH: Final = 64
+_LENGTH_CAPPED_PARAMS: Final = ("user", "prompt_cache_key")
 _SUPPORTED_CHAT_PARAMS: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
 
 
@@ -450,6 +451,20 @@ def _sends_a_value(key: str, value: object) -> bool:
     if key == "n":
         return isinstance(value, int) and value > 1
     return value is not None and value is not False and value not in ([], {})
+
+
+def _over_the_responses_length_cap(value: object) -> bool:
+    return isinstance(value, str) and len(value) > _RESPONSES_STRING_MAX_LENGTH
+
+
+def bridge_params_without_a_prompt_cache_key_the_responses_api_refuses(
+    params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    *,
+    drop_params: bool,
+) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    if not drop_params or not _over_the_responses_length_cap(params.get("prompt_cache_key")):
+        return params
+    return {key: value for key, value in params.items() if key != "prompt_cache_key"}
 
 
 def _below_the_responses_token_floor(value: object) -> bool:
@@ -477,10 +492,12 @@ def _what_the_reasoning_bridge_cannot_send(chat_params: Mapping[str, object], mo
         return f"LiteLLM can't send `{dropped}` there"
     if any(_below_the_responses_token_floor(chat_params.get(key)) for key in ("max_tokens", "max_completion_tokens")):
         return "the Responses API needs `max_tokens` of at least 16"
-    user: Final = chat_params.get("user")
-    if isinstance(user, str) and len(user) > _RESPONSES_USER_MAX_LENGTH:
-        return f"the Responses API takes a `user` of at most {_RESPONSES_USER_MAX_LENGTH} characters"
-    return None
+    too_long: Final = next(
+        (key for key in _LENGTH_CAPPED_PARAMS if _over_the_responses_length_cap(chat_params.get(key))), None
+    )
+    if too_long is None:
+        return None
+    return f"the Responses API takes a `{too_long}` of at most {_RESPONSES_STRING_MAX_LENGTH} characters"
 
 
 def _raise_if_the_reasoning_bridge_cannot_send_a_chat_param(

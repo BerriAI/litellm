@@ -2733,7 +2733,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 choices=[
                     StreamingChoices(
                         index=0,
-                        delta=Delta(content=refusal),
+                        delta=Delta(content=refusal, refusal=refusal),
                         finish_reason=None,
                     )
                 ],
