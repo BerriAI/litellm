@@ -21,7 +21,7 @@ from pydantic import ConfigDict, TypeAdapter
 
 import litellm
 from litellm._internal_context import internal_sub_call
-from litellm.cost_calculator import vector_store_search_cost
+from litellm.cost.vector_store_search.calculator import vector_store_search_cost
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.rag.ingestion.base_ingestion import BaseRAGIngestion

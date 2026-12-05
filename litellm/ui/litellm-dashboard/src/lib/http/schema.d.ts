@@ -27975,7 +27975,8 @@ export interface components {
             execution_mode?: "autonomous" | "delegated" | "both";
             /** Extra Headers */
             extra_headers?: string[] | null;
-            identity?: components["schemas"]["EntraIdentityConfig"] | null;
+            /** Identity */
+            identity?: components["schemas"]["EntraIdentityConfig"] | components["schemas"]["OktaIdentityConfig"] | null;
             kill_switch?: components["schemas"]["AgentKillSwitchConfig"] | null;
             /** Litellm Params */
             litellm_params?: {
@@ -28079,9 +28080,9 @@ export interface components {
             last_authenticated_at?: string | null;
             /**
              * Provider
-             * @constant
+             * @enum {string}
              */
-            provider: "microsoft_entra";
+            provider: "microsoft_entra" | "okta";
             /**
              * Required Roles
              * @default []
@@ -30416,7 +30417,7 @@ export interface components {
              */
             passthrough: boolean;
             /** Purpose */
-            purpose: string;
+            purpose?: string | null;
             /**
              * Target Model Names
              * @default
@@ -30445,7 +30446,7 @@ export interface components {
              */
             passthrough: boolean;
             /** Purpose */
-            purpose: string;
+            purpose?: string | null;
             /**
              * Target Model Names
              * @default
@@ -30474,7 +30475,7 @@ export interface components {
              */
             passthrough: boolean;
             /** Purpose */
-            purpose: string;
+            purpose?: string | null;
             /**
              * Target Model Names
              * @default
@@ -38715,6 +38716,11 @@ export interface components {
             events?: components["schemas"]["MCPServerEventsConfig"] | null;
             /** Extra Headers */
             extra_headers?: string[];
+            /**
+             * Forward Client Meta
+             * @default false
+             */
+            forward_client_meta: boolean;
             /** Has User Credential */
             has_user_credential?: boolean | null;
             /** Health Check Error */
@@ -42077,6 +42083,11 @@ export interface components {
              */
             embedding_model?: string | null;
             /**
+             * Rerank Model
+             * @description Rerank model from model_list that re-orders the best matches before top_k is applied. Unset keeps the keyword or embedding order, which is also kept if the rerank call fails.
+             */
+            rerank_model?: string | null;
+            /**
              * Similarity Threshold
              * @description Lowest cosine similarity a tool needs to appear in semantic results (0.0 = no cutoff).
              * @default 0
@@ -43279,6 +43290,11 @@ export interface components {
             events?: components["schemas"]["MCPServerEventsConfig"] | null;
             /** Extra Headers */
             extra_headers?: string[] | null;
+            /**
+             * Forward Client Meta
+             * @default false
+             */
+            forward_client_meta: boolean;
             /** Instructions */
             instructions?: string | null;
             /**
@@ -44176,6 +44192,23 @@ export interface components {
             password?: {
                 [key: string]: unknown;
             } | null;
+        };
+        /** OktaIdentityConfig */
+        OktaIdentityConfig: {
+            /** Client Id */
+            client_id: string;
+            /** Issuer */
+            issuer: string;
+            /**
+             * Provider
+             * @constant
+             */
+            provider: "okta";
+            /**
+             * Required Scopes
+             * @default []
+             */
+            required_scopes: string[];
         };
         /** OpenAIBoxAnswer */
         OpenAIBoxAnswer: {
@@ -45198,7 +45231,8 @@ export interface components {
             execution_mode?: "autonomous" | "delegated" | "both";
             /** Extra Headers */
             extra_headers?: string[] | null;
-            identity?: components["schemas"]["EntraIdentityConfig"] | null;
+            /** Identity */
+            identity?: components["schemas"]["EntraIdentityConfig"] | components["schemas"]["OktaIdentityConfig"] | null;
             kill_switch?: components["schemas"]["AgentKillSwitchConfig"] | null;
             /** Litellm Params */
             litellm_params?: {
@@ -50115,6 +50149,8 @@ export interface components {
             max_retries?: number | null;
             /** Search Provider */
             search_provider: string;
+            /** Search Tool Name */
+            search_tool_name?: string | null;
             /** Timeout */
             timeout?: number | null;
         };
@@ -54550,6 +54586,11 @@ export interface components {
             events?: components["schemas"]["MCPServerEventsConfig"] | null;
             /** Extra Headers */
             extra_headers?: string[] | null;
+            /**
+             * Forward Client Meta
+             * @default false
+             */
+            forward_client_meta: boolean;
             /** Instructions */
             instructions?: string | null;
             /**

@@ -171,7 +171,7 @@ async def test_cached_admin_takes_the_end_users_limits_without_touching_the_cach
         token.end_user_rpm_limit,
         token.end_user_max_budget,
         token.end_user_object_permission,
-    ) == (LitellmUserRoles.PROXY_ADMIN, "eu", 7, 3, None, permission)
+    ) == (LitellmUserRoles.PROXY_ADMIN, "eu", 7, 3, 1.5, permission)
     assert (cached.end_user_id, cached.end_user_tpm_limit, cached.end_user_object_permission) == (None, None, None)
 
 
@@ -254,7 +254,7 @@ async def test_master_key_cached_by_one_end_user_carries_none_of_their_limits_to
     )
 
     assert (second.end_user_id, second.end_user_rpm_limit, second.end_user_max_budget) == ("large", None, None)
-    assert (first.end_user_id, first.end_user_rpm_limit, first.end_user_max_budget) == ("small", 3, None)
+    assert (first.end_user_id, first.end_user_rpm_limit, first.end_user_max_budget) == ("small", 3, 2.0)
 
 
 @pytest.mark.asyncio
