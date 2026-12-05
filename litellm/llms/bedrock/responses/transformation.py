@@ -60,7 +60,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_model_encrypts_agent_messages,
     bedrock_model_is_openai_daybreak,
     bedrock_model_is_openai_gpt,
-    bedrock_price_map_lists,
+    bedrock_price_map_declares_sampling,
     bedrock_reasoning_effort_disabled,
     bedrock_supports_openai_responses,
     strip_bedrock_runtime_route_suffix,
@@ -255,18 +255,18 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
     def _model_map_lookup_name(model: str) -> str:
         return _without_chat_completions_route(model)
 
-    def _is_unlisted_daybreak(self, model: str) -> bool:
-        return bedrock_model_is_openai_daybreak(model) and not bedrock_price_map_lists(model)
+    def _is_undeclared_daybreak(self, model: str) -> bool:
+        return bedrock_model_is_openai_daybreak(model) and not bedrock_price_map_declares_sampling(model)
 
     def _follows_gpt_5_sampling_rule(self, model: str) -> bool:
         return (
             super()._follows_gpt_5_sampling_rule(model)
             or bedrock_model_is_openai_gpt(model)
-            or self._is_unlisted_daybreak(model)
+            or self._is_undeclared_daybreak(model)
         )
 
     def _allows_effort_none(self, model: str, follows_gpt_5_rule: bool) -> bool:
-        return self._is_unlisted_daybreak(model) or super()._allows_effort_none(model, follows_gpt_5_rule)
+        return self._is_undeclared_daybreak(model) or super()._allows_effort_none(model, follows_gpt_5_rule)
 
     def supports_native_file_search(self) -> bool:
         return False

@@ -1404,8 +1404,11 @@ def bedrock_model_is_openai_daybreak(model: str) -> bool:
     return _OPENAI_DAYBREAK_MODEL_MARKER in model
 
 
-def bedrock_price_map_lists(model: str) -> bool:
-    return any(entry is not None for entry in _bedrock_price_map_entries(model))
+def bedrock_price_map_declares_sampling(model: str) -> bool:
+    return any(
+        entry is not None and isinstance(entry.get("supports_sampling_params"), bool)
+        for entry in _bedrock_price_map_entries(model)
+    )
 
 
 def bedrock_runtime_chat_completions_serves_reasoning_inline(model: str) -> bool:

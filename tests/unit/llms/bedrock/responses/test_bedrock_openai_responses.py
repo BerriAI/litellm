@@ -936,6 +936,28 @@ def test_daybreak_name_without_a_row_follows_the_gpt_5_sampling_rule(model: str)
 
 
 @pytest.mark.parametrize(
+    ("declared", "expected"),
+    [
+        ({}, {"max_output_tokens": 64}),
+        ({"supports_sampling_params": True}, {"temperature": 0.2, "max_output_tokens": 64}),
+    ],
+    ids=["row-silent-on-sampling", "row-allows-sampling"],
+)
+def test_daybreak_row_follows_the_gpt_5_sampling_rule_unless_it_declares_sampling(
+    declared: Mapping[str, bool], expected: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(model_cost_table.published(), "us.openai.gpt-daybreak-blue-99-example", _converse_row(declared))
+
+    params: Final = _cfg().map_openai_params(
+        response_api_optional_params={"temperature": 0.2, "max_output_tokens": 64},
+        model="us.openai.gpt-daybreak-blue-99-example",
+        drop_params=True,
+    )
+
+    assert params == expected
+
+
+@pytest.mark.parametrize(
     "model",
     [
         "us.openai.gpt-daybreak-blue-5.6-sol",
