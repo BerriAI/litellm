@@ -42099,6 +42099,16 @@ export interface components {
             owner: string | null;
             /** Pending Request Id */
             pending_request_id: string | null;
+            /**
+             * Pending Request Team Ids
+             * @default []
+             */
+            pending_request_team_ids: string[];
+            /**
+             * Personal Request Pending
+             * @default false
+             */
+            personal_request_pending: boolean;
             /** Server Id */
             server_id: string;
             /** Server Name */

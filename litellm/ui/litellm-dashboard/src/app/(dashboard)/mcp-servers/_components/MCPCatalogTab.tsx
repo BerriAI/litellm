@@ -26,7 +26,7 @@ const filters = {
 };
 
 type Server = MCPCatalogResponse["servers"][number];
-type RequestTarget = { server: Server; teamId?: string };
+type RequestTarget = { server: Server; teamId?: string; personal: boolean; teams: ScopeTeam[] };
 type ScopeTeam = {
   team_id: string;
   team_alias?: string | null;
@@ -40,7 +40,7 @@ const STATUS_LABELS = {
   not_granted: "mcpServers.selfServe.notGranted",
 } as const;
 
-function CatalogCard({ server, onRequest }: { server: Server; onRequest: () => void }) {
+function CatalogCard({ server, onRequest }: { server: Server; onRequest?: () => void }) {
   const { t } = useTranslation();
   return (
     <article className="flex min-w-0 flex-col items-start gap-3 rounded-lg border bg-card p-4">
@@ -85,7 +85,7 @@ function CatalogCard({ server, onRequest }: { server: Server; onRequest: () => v
           )}
         </div>
       )}
-      {server.access_status === "not_granted" && (
+      {onRequest && (
         <Button className="mt-auto" onClick={onRequest}>
           {t("mcpServers.selfServe.requestAccess")}
         </Button>
@@ -199,13 +199,25 @@ export function MCPCatalogTab({
         <p className="text-sm text-muted-foreground">{t("mcpServers.selfServe.emptyCatalog")}</p>
       )}
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-        {catalog.data?.servers.map((server) => (
-          <CatalogCard
-            key={server.server_id}
-            server={server}
-            onRequest={() => setTarget({ server, teamId: defaultRequestTeam })}
-          />
-        ))}
+        {catalog.data?.servers.map((server) => {
+          const personal = !server.personal_request_pending;
+          const requestableTeams = eligibleTeams.filter(
+            (team) => !server.pending_request_team_ids?.includes(team.team_id),
+          );
+          const canRequest =
+            server.access_status === "not_granted" ||
+            (server.access_status === "pending" && !teamFilter && (personal || requestableTeams.length > 0));
+          const teamId = defaultRequestTeam ?? (personal ? undefined : requestableTeams[0]?.team_id);
+          return (
+            <CatalogCard
+              key={server.server_id}
+              server={server}
+              onRequest={
+                canRequest ? () => setTarget({ server, teamId, personal, teams: requestableTeams }) : undefined
+              }
+            />
+          );
+        })}
       </div>
       {target && (
         <MCPAccessNotesDialog
@@ -219,7 +231,7 @@ export function MCPCatalogTab({
           onClose={() => setTarget(null)}
           onSubmit={(reason) => request.mutate({ selected: target, reason })}
         >
-          {eligibleTeams.length > 0 && (
+          {target.teams.length > 0 && (
             <label className="grid gap-1.5 text-sm font-medium">
               {t("mcpServers.selfServe.requestTarget")}
               <select
@@ -228,8 +240,8 @@ export function MCPCatalogTab({
                 disabled={request.isPending}
                 onChange={(event) => setTarget({ ...target, teamId: event.target.value || undefined })}
               >
-                <option value="">{t("mcpServers.selfServe.myself")}</option>
-                {eligibleTeams.map((team) => (
+                {target.personal && <option value="">{t("mcpServers.selfServe.myself")}</option>}
+                {target.teams.map((team) => (
                   <option key={team.team_id} value={team.team_id}>
                     {team.team_alias || team.team_id}
                   </option>
