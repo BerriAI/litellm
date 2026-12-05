@@ -88,10 +88,7 @@ const BOOL_OPTIONS: [&str; 3] = [
     "enable_language_identification",
     "enable_speaker_diarization",
 ];
-const INT_OPTIONS: [&str; 2] = [
-    "max_endpoint_delay_ms",
-    "endpoint_latency_adjustment_level",
-];
+const INT_OPTIONS: [&str; 2] = ["max_endpoint_delay_ms", "endpoint_latency_adjustment_level"];
 const FLOAT_OPTION: &str = "endpoint_sensitivity";
 const CONTEXT: &str = "context";
 const TRANSLATION: &str = "translation";
@@ -319,14 +316,18 @@ fn session(socket: UpstreamSocket, translator: Translator) -> UpstreamSession {
     .flatten()
     .boxed();
     let closing = Arc::clone(&sink);
-    UpstreamSession::new(Box::pin(client), merged, move || -> BoxFuture<'static, ()> {
-        Box::pin(async move {
-            keepalive.abort();
-            if let Err(fault) = closing.lock().await.close().await {
-                tracing::debug!(event = "soniox_realtime_close_failed", ?fault);
-            }
-        })
-    })
+    UpstreamSession::new(
+        Box::pin(client),
+        merged,
+        move || -> BoxFuture<'static, ()> {
+            Box::pin(async move {
+                keepalive.abort();
+                if let Err(fault) = closing.lock().await.close().await {
+                    tracing::debug!(event = "soniox_realtime_close_failed", ?fault);
+                }
+            })
+        },
+    )
 }
 
 /// Sends a keepalive when nothing went upstream for [`KEEPALIVE_INTERVAL`], until the stream was
@@ -606,7 +607,10 @@ fn audio_format(
             Ok(Some(AudioFormat {
                 encoding: string(format.get("type"), "session.audio.input.format.type")?,
                 rate: integer(format.get("rate"), "session.audio.input.format.rate")?,
-                channels: integer(format.get("channels"), "session.audio.input.format.channels")?,
+                channels: integer(
+                    format.get("channels"),
+                    "session.audio.input.format.channels",
+                )?,
             }))
         }
     }
@@ -870,11 +874,10 @@ impl Translator {
     }
 
     fn client_frame(&mut self, frame: &[u8]) -> Outbound {
-        self.translate(frame)
-            .unwrap_or_else(|why| Outbound {
-                upstream: Vec::new(),
-                client: vec![client_error(&why)],
-            })
+        self.translate(frame).unwrap_or_else(|why| Outbound {
+            upstream: Vec::new(),
+            client: vec![client_error(&why)],
+        })
     }
 
     fn translate(&mut self, frame: &[u8]) -> Result<Outbound, Refusal> {
@@ -912,7 +915,10 @@ impl Translator {
                 self.ended = true;
             }
             other => {
-                tracing::debug!(event = "soniox_realtime_client_event_not_sent", kind = other);
+                tracing::debug!(
+                    event = "soniox_realtime_client_event_not_sent",
+                    kind = other
+                );
             }
         }
         Ok(out)

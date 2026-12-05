@@ -18,7 +18,9 @@ use litellm_domain::router::policy::DeploymentParams;
 use litellm_domain::usage::ServiceUnit;
 use litellm_infra_http::SystemResolver;
 use litellm_infra_http::ws::HttpSocketDialer;
-use litellm_infra_providers_media::soniox_realtime::{MAX_PENDING_CLIENT_EVENTS, PROVIDER_ID, joined};
+use litellm_infra_providers_media::soniox_realtime::{
+    MAX_PENDING_CLIENT_EVENTS, PROVIDER_ID, joined,
+};
 use litellm_ports::passthrough::{SocketMessage, UpstreamScope};
 use litellm_ports::provider::{ProviderId, ProviderPorts, ProviderRegistry};
 use litellm_ports::session::{
@@ -70,7 +72,13 @@ fn target(params: &[(&str, &str)]) -> Target {
             .provider
             .insert((*key).to_owned(), (*value).to_owned());
     }
-    Target::owned(PROVIDER_ID, "https://api.soniox.com", MODEL, None, deployment)
+    Target::owned(
+        PROVIDER_ID,
+        "https://api.soniox.com",
+        MODEL,
+        None,
+        deployment,
+    )
 }
 
 /// A session on a scripted socket that delivers `incoming`.
@@ -166,12 +174,11 @@ fn tokens(tokens: &[(&str, bool)], processed_ms: i64) -> Value {
 
 #[test]
 fn soniox_realtime_port_joins_the_compat_adapter_in_one_registry_entry() {
-    let dialer: Arc<dyn SocketDialer> = ScriptedDialer::with(Err(
-        litellm_ports::passthrough::UpstreamFault {
+    let dialer: Arc<dyn SocketDialer> =
+        ScriptedDialer::with(Err(litellm_ports::passthrough::UpstreamFault {
             kind: litellm_ports::passthrough::FaultKind::Connect,
             sent: false,
-        },
-    ));
+        }));
     let registry = ProviderRegistry::new(ports(dialer)).unwrap();
     let soniox = registry.get(&ProviderId(PROVIDER_ID.to_owned())).unwrap();
     assert!(soniox.families.realtime.is_some());
@@ -289,7 +296,10 @@ async fn first_frame_is_the_start_request_of_the_deployment_model_and_options() 
     let sent = sent(&record);
     assert_eq!(sent.len(), 3, "start request, audio, finalize");
     let start = text(&sent[0]);
-    assert_eq!(start["model"], MODEL, "the client's model never goes upstream");
+    assert_eq!(
+        start["model"], MODEL,
+        "the client's model never goes upstream"
+    );
     assert_eq!(start["audio_format"], "pcm_s16le");
     assert_eq!(start["sample_rate"], 16000);
     assert_eq!(start["num_channels"], 1);
@@ -298,7 +308,10 @@ async fn first_frame_is_the_start_request_of_the_deployment_model_and_options() 
     assert_eq!(start["enable_speaker_diarization"], true);
     assert_eq!(start["max_endpoint_delay_ms"], 500);
     assert!(start.get("unrelated_param").is_none());
-    assert!(start.get("api_key").is_none(), "the key is in the handshake only");
+    assert!(
+        start.get("api_key").is_none(),
+        "the key is in the handshake only"
+    );
     assert_eq!(
         sent[1],
         SocketMessage::Binary(Bytes::from_static(&[1, 0, 2, 0]))
@@ -358,8 +371,16 @@ async fn untranslatable_client_frames_never_go_upstream() {
         .map(|event| event["error"]["message"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(errors.len(), 5, "{events:?}");
-    assert!(errors.iter().any(|message| message.contains("complete samples")));
-    assert!(errors.iter().any(|message| message.contains("once the stream has started")));
+    assert!(
+        errors
+            .iter()
+            .any(|message| message.contains("complete samples"))
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|message| message.contains("once the stream has started"))
+    );
 }
 
 #[tokio::test]
@@ -401,7 +422,10 @@ async fn soniox_tokens_become_transcription_events_billed_by_processed_seconds()
     );
     let completed = events.last().unwrap();
     assert_eq!(completed["transcript"], "Bonjour");
-    assert_eq!(completed["usage"], json!({"type": "duration", "seconds": 1.5}));
+    assert_eq!(
+        completed["usage"],
+        json!({"type": "duration", "seconds": 1.5})
+    );
     assert_eq!(completed["item_id"], events[1]["item_id"]);
 }
 
@@ -435,7 +459,8 @@ async fn endpoint_token_ends_the_turn_and_the_next_completion_bills_only_new_aud
 
 #[tokio::test]
 async fn completion_classifies_as_a_billed_transcription_window_end() {
-    let (mut session, _) = scripted(&[], vec![tokens(&[("hi", true), ("<end>", true)], 2000)]).await;
+    let (mut session, _) =
+        scripted(&[], vec![tokens(&[("hi", true), ("<end>", true)], 2000)]).await;
     send(&mut session, &append(&[0, 0])).await;
     let events: Vec<_> = session.events.by_ref().collect::<Vec<_>>().await;
     let done: Vec<_> = events
@@ -482,12 +507,7 @@ async fn soniox_error_response_reaches_the_client_as_a_server_error() {
     let error = events.last().unwrap();
     assert_eq!(error["type"], "error");
     assert_eq!(error["error"]["type"], "server_error");
-    assert!(
-        error["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("401")
-    );
+    assert!(error["error"]["message"].as_str().unwrap().contains("401"));
 }
 
 #[tokio::test]
@@ -530,7 +550,11 @@ async fn an_idle_stream_gets_a_keepalive_until_the_client_ends_it() {
     assert_eq!(count(&record), 1);
     send(&mut session, &json!({"type": "input_audio_buffer.end"})).await;
     tokio::time::sleep(Duration::from_secs(20)).await;
-    assert_eq!(count(&record), 1, "no keepalive after the end of the stream");
+    assert_eq!(
+        count(&record),
+        1,
+        "no keepalive after the end of the stream"
+    );
     session.close().await;
 }
 
@@ -548,7 +572,11 @@ async fn a_websocket_session_round_trips_through_the_real_dialer() {
     );
     let target = Target::new(PROVIDER_ID, &server.http_url(), MODEL);
     let mut session = realtime(dialer)
-        .connect(&target.view(), &bearer(), open(&[("model", "client-model")]))
+        .connect(
+            &target.view(),
+            &bearer(),
+            open(&[("model", "client-model")]),
+        )
         .await
         .unwrap();
     send(&mut session, &append(&[5, 0, 6, 0])).await;
@@ -558,18 +586,23 @@ async fn a_websocket_session_round_trips_through_the_real_dialer() {
     };
     let start: Value = serde_json::from_str(start.as_str()).unwrap();
     assert_eq!(start["model"], MODEL);
-    assert_eq!(received[1], Message::Binary(Bytes::from_static(&[5, 0, 6, 0])));
+    assert_eq!(
+        received[1],
+        Message::Binary(Bytes::from_static(&[5, 0, 6, 0]))
+    );
     let handshake = server.handshakes().remove(0);
-    assert_eq!(handshake.header("authorization"), [format!("Bearer {SECRET}")]);
+    assert_eq!(
+        handshake.header("authorization"),
+        [format!("Bearer {SECRET}")]
+    );
     assert!(!handshake.target.contains("client-model"));
     server
         .send_json(&tokens(&[("hello", true), ("<end>", true)], 1200))
         .await;
     let mut seen = Vec::new();
-    while !seen
-        .iter()
-        .any(|event: &Value| event["type"] == "conversation.item.input_audio_transcription.completed")
-    {
+    while !seen.iter().any(|event: &Value| {
+        event["type"] == "conversation.item.input_audio_transcription.completed"
+    }) {
         let event = tokio::time::timeout(Duration::from_secs(10), session.events.next())
             .await
             .unwrap()
@@ -612,5 +645,9 @@ async fn client_frames_faster_than_their_events_drain_close_the_session_instead_
     assert_eq!(error.class, UpstreamErrorClass::BadRequest);
     assert!(sent(&record).is_empty(), "nothing went upstream");
     let events = drain(&mut session).await;
-    assert_eq!(events.len(), MAX_PENDING_CLIENT_EVENTS, "no event past the cap was kept");
+    assert_eq!(
+        events.len(),
+        MAX_PENDING_CLIENT_EVENTS,
+        "no event past the cap was kept"
+    );
 }

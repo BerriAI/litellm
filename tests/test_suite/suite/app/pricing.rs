@@ -1009,12 +1009,10 @@ impl Rig {
         deployment: DeploymentId,
         priced_at: jiff::Timestamp,
     ) -> OperationId {
-        let mut batch = self
-            .l
-            .batch(
-                vec![self.l.budget(ScopeKind::Team, monthly("100"))],
-                LEGACY_PRICE_MISSING_BOUND,
-            );
+        let mut batch = self.l.batch(
+            vec![self.l.budget(ScopeKind::Team, monthly("100"))],
+            LEGACY_PRICE_MISSING_BOUND,
+        );
         batch.ops[0].deployment = Some(deployment);
         batch.ops[0].provider = Some("openai".to_owned());
         batch.ops[0].priced_at = priced_at;
