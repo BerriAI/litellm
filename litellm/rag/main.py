@@ -21,7 +21,7 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
-from litellm._internal_context import is_internal_call
+from litellm._internal_context import billed_by_its_caller
 from litellm.cost_calculator import vector_store_search_cost
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.rag.ingestion.base_ingestion import BaseRAGIngestion
@@ -223,12 +223,8 @@ def _suppressed_sub_call_billing() -> Iterator[None]:
     streamed cost is computed from assembled chunks after this pipeline
     returns, so there is no response object to fold into here).
     """
-    previous: Final = is_internal_call.get()
-    is_internal_call.set(True)
-    try:
+    with billed_by_its_caller():
         yield
-    finally:
-        is_internal_call.set(previous)
 
 
 async def _execute_query_pipeline(

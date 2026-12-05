@@ -7,12 +7,13 @@ asyncio task and cannot be injected via HTTP request bodies.
 """
 
 import inspect
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import wraps
-from typing import Final, ParamSpec, TypeVar, cast
+from typing import Final, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -28,6 +29,17 @@ is_internal_call: Final[ContextVar[bool]] = ContextVar("is_internal_call", defau
 _billing_time: Final[ContextVar[datetime | None]] = ContextVar("billing_time", default=None)
 
 _post_response: Final[ContextVar[bool]] = ContextVar("post_response", default=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _RoundOfAParentRow:
+    call_id: str
+    internal_outside: bool
+
+
+_round_of_parent_row: Final[ContextVar[_RoundOfAParentRow | None]] = ContextVar("round_of_parent_row", default=None)
+
+_tool_call_of_a_request: Final[ContextVar[bool]] = ContextVar("tool_call_of_a_request", default=False)
 
 _service_target: Final[ContextVar[str | None]] = ContextVar("service_target", default=None)
 # Event-metadata key under which a Redis pipeline reports the sorted, comma-joined families its ops were
@@ -57,6 +69,104 @@ def _restore(var: ContextVar[_T], token: Token[_T]) -> None:
     """Reset ``var``; a coroutine the GC closes from another context has no value left to restore."""
     with suppress(ValueError):
         var.reset(token)
+
+
+@contextmanager
+def internal_sub_call(call_id: str) -> Generator[None]:
+    round_token: Final = _round_of_parent_row.set(_RoundOfAParentRow(call_id, is_internal_call.get()))
+    internal_token: Final = is_internal_call.set(True)
+    try:
+        yield
+    finally:
+        _restore(is_internal_call, internal_token)
+        _restore(_round_of_parent_row, round_token)
+
+
+def in_round_of_a_parent_row() -> bool:
+    return _round_of_parent_row.get() is not None
+
+
+def a_round_of_its_parent_row(call_id: str | None) -> bool:
+    parent_round: Final = _round_of_parent_row.get()
+    return parent_round is not None and parent_round.call_id == call_id
+
+
+def logged_by_its_parent(call_id: str | None) -> bool:
+    """Inside a round only the round's own call is logged by the parent row; any other call it makes logs as it
+    would outside the round."""
+    parent_round: Final = _round_of_parent_row.get()
+    if parent_round is None:
+        return is_internal_call.get()
+    return parent_round.call_id == call_id or parent_round.internal_outside
+
+
+@contextmanager
+def outside_a_parent_round() -> Generator[None]:
+    """Calls a round's agentic loop makes on logging objects of their own, its searches and follow-ups, are
+    logged and billed as they would be outside the round."""
+    parent_round: Final = _round_of_parent_row.get()
+    internal_token: Final = is_internal_call.set(parent_round is not None and parent_round.internal_outside)
+    round_token: Final = _round_of_parent_row.set(None)
+    try:
+        yield
+    finally:
+        _restore(_round_of_parent_row, round_token)
+        _restore(is_internal_call, internal_token)
+
+
+@contextmanager
+def billed_by_its_caller() -> Generator[None]:
+    """Nested calls whose cost the caller folds into its own event, so none logs a row of its own, in a round too."""
+    internal_token: Final = is_internal_call.set(True)
+    round_token: Final = _round_of_parent_row.set(None)
+    try:
+        yield
+    finally:
+        _restore(_round_of_parent_row, round_token)
+        _restore(is_internal_call, internal_token)
+
+
+@runtime_checkable
+class _RecordsTheAnswerItsLoopReplaced(Protocol):
+    def record_answer_an_agentic_loop_replaced(self, answer: object) -> None: ...
+
+
+def agentic_loop_outside_a_parent_round(hooks: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
+    """Run an agentic loop's hooks outside the round of a parent row that called them, so the loop's calls bill
+    on their own rows, and record the ``response`` a loop replaced on its ``logging_obj`` for the round to bill."""
+    signature: Final = inspect.signature(hooks)
+
+    @wraps(hooks)
+    async def run(*args: _P.args, **kwargs: _P.kwargs) -> _R:  # kwargs-ok: ParamSpec keeps the hook runner's signature
+        if not in_round_of_a_parent_row():
+            return await hooks(*args, **kwargs)
+        with outside_a_parent_round():
+            replaced: Final = await hooks(*args, **kwargs)
+        arguments: Final[Mapping[str, object]] = signature.bind(*args, **kwargs).arguments
+        logging_obj: Final = arguments.get("logging_obj")
+        if replaced is not None and isinstance(logging_obj, _RecordsTheAnswerItsLoopReplaced):
+            logging_obj.record_answer_an_agentic_loop_replaced(arguments.get("response"))
+        return replaced
+
+    return run
+
+
+def tool_calls_of_a_request(run_tools: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
+    """Mark the tool calls a request runs inside itself, which ride the request's parallel slot."""
+
+    @wraps(run_tools)
+    async def run(*args: _P.args, **kwargs: _P.kwargs) -> _R:  # kwargs-ok: ParamSpec keeps the tool runner's signature
+        token: Final = _tool_call_of_a_request.set(True)
+        try:
+            return await run_tools(*args, **kwargs)
+        finally:
+            _restore(_tool_call_of_a_request, token)
+
+    return run
+
+
+def in_a_tool_call_of_a_request() -> bool:
+    return _tool_call_of_a_request.get()
 
 
 @contextmanager

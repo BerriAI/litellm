@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import importlib
 import subprocess
 import sys
@@ -27,7 +28,9 @@ from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LiteLLM_TeamTabl
 from litellm.proxy._experimental.mcp_server.ui_session_utils import GrantedToolsetIds, granted_toolset_ids
 from litellm.proxy.common_utils.user_api_key_cache import object_permission_cache_key
 from litellm.types.mcp_server.mcp_toolset import MCPToolset
-from litellm.proxy.utils import ProxyLogging
+from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
+from litellm.proxy._experimental.mcp_server.utils import add_server_prefix_to_name, get_server_prefix
+from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.responses import main as responses_main
 from litellm.responses.mcp import litellm_proxy_mcp_handler as mcp_handler_module
 from litellm.responses.mcp.litellm_proxy_mcp_handler import (
@@ -38,7 +41,7 @@ from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.responses.main import OutputFunctionToolCall
-from litellm.types.utils import GenericGuardrailAPIInputs, ModelResponse
+from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, ModelResponse
 
 
 class _DummyMCPResult:
@@ -424,6 +427,110 @@ async def test_execute_tool_calls_logs_failure_via_post_call_failure_hook(monkey
     assert post_call_failure_hook.await_args.kwargs.get("route") == "/responses/mcp/call_tool"
 
 
+class _RequestWithMCPTools:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, max_parallel_requests: int, tool: str) -> None:
+        from litellm.proxy._experimental.mcp_server.mcp_server_manager import global_mcp_server_manager
+        from litellm.proxy._experimental.mcp_server.tool_registry import global_mcp_tool_registry
+
+        self.cache: Final = DualCache()
+        self.limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(self.cache))
+        self.caller: Final = UserAPIKeyAuth(
+            api_key=hash_token(f"sk-{tool}-slot"), max_parallel_requests=max_parallel_requests
+        )
+        self.call_id: Final = f"{tool}-slot-owner"
+        monkeypatch.setattr(litellm, "callbacks", [self.limiter])
+        server: Final = MCPServer(
+            server_id=f"srv-{tool}",
+            name="report_api",
+            server_name="report_api",
+            url="https://api.example.com",
+            transport=MCPTransport.http,
+            spec_path="https://api.example.com/openapi.json",
+        )
+        monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
+        monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
+        self.tool_name: Final = add_server_prefix_to_name(tool, get_server_prefix(server))
+        self.server_name: Final = server.server_name
+
+        async def answer() -> str:
+            return "no reports"
+
+        global_mcp_tool_registry.register_tool(
+            name=self.tool_name,
+            description="Lists reports",
+            input_schema={"type": "object", "properties": {}},
+            handler=answer,
+            server_id=server.server_id,
+        )
+
+    async def _pre_call(self, data: dict[str, object]) -> None:
+        await self.limiter.async_pre_call_hook(
+            user_api_key_dict=self.caller, cache=self.cache, data=data, call_type=CallTypes.acompletion.value
+        )
+
+    async def admit(self) -> None:
+        await self._pre_call(
+            {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "reports"}], "litellm_call_id": self.call_id}
+        )
+
+    async def run_tools(self, log_each_tool_call_under_its_own_id: bool) -> Sequence[Mapping[str, object]]:
+        return await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+            tool_server_map={self.tool_name: self.server_name},
+            tool_calls=[{"id": "call-1", "function": {"name": self.tool_name, "arguments": "{}"}}],
+            user_api_key_auth=self.caller,
+            litellm_call_id=self.call_id,
+            log_each_tool_call_under_its_own_id=log_each_tool_call_under_its_own_id,
+        )
+
+    async def finish(self) -> None:
+        await self.limiter.async_log_success_event(
+            kwargs={"litellm_call_id": self.call_id}, response_obj=None, start_time=None, end_time=None
+        )
+
+    async def another_request_admitted(self) -> bool:
+        try:
+            await contextvars.Context().run(
+                asyncio.create_task,
+                self._pre_call({"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "next"}]}),
+            )
+        except HTTPException:
+            return False
+        return True
+
+
+@pytest.mark.parametrize("log_each_tool_call_under_its_own_id", [True, False])
+@pytest.mark.asyncio
+async def test_an_mcp_tool_call_runs_on_its_requests_parallel_slot_and_leaves_it_held(
+    monkeypatch: pytest.MonkeyPatch, log_each_tool_call_under_its_own_id: bool
+) -> None:
+    request: Final = _RequestWithMCPTools(monkeypatch, max_parallel_requests=1, tool="list_reports")
+    await request.admit()
+
+    results: Final = await request.run_tools(log_each_tool_call_under_its_own_id)
+
+    assert [result["result"] for result in results] == ["no reports"]
+    assert not await request.another_request_admitted()
+    await request.finish()
+    assert await request.another_request_admitted()
+
+
+@pytest.mark.parametrize("log_each_tool_call_under_its_own_id", [True, False])
+@pytest.mark.asyncio
+async def test_an_mcp_tool_call_takes_no_second_slot_and_leaks_none_once_its_request_ends(
+    monkeypatch: pytest.MonkeyPatch, log_each_tool_call_under_its_own_id: bool
+) -> None:
+    request: Final = _RequestWithMCPTools(monkeypatch, max_parallel_requests=2, tool="count_reports")
+    await request.admit()
+
+    await request.run_tools(log_each_tool_call_under_its_own_id)
+
+    assert await request.another_request_admitted()
+    assert not await request.another_request_admitted()
+    await request.finish()
+    assert await request.another_request_admitted()
+    assert not await request.another_request_admitted()
+
+
 @pytest.mark.asyncio
 async def test_execute_tool_calls_passes_litellm_call_id_and_trace_id_to_function_setup(
     monkeypatch,
@@ -463,6 +570,33 @@ async def test_execute_tool_calls_passes_litellm_call_id_and_trace_id_to_functio
 
     assert captured.get("litellm_call_id") == "cid"
     assert captured.get("litellm_trace_id") == "tid"
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_calls_can_log_each_tool_call_under_its_own_id(monkeypatch):
+    _setup_proxy_logging(monkeypatch)
+    _setup_mcp_call_environment(monkeypatch)
+    fake_function_setup = MagicMock(return_value=(None, None))
+    handler_module = importlib.import_module("litellm.responses.mcp.litellm_proxy_mcp_handler")
+    monkeypatch.setattr(handler_module, "function_setup", fake_function_setup)
+    tool_name = "deepwiki-read_wiki_structure"
+
+    await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+        tool_server_map={tool_name: "deepwiki"},
+        tool_calls=[
+            {"id": "call-1", "function": {"name": tool_name, "arguments": "{}"}},
+            {"id": "call-2", "function": {"name": tool_name, "arguments": "{}"}},
+        ],
+        user_api_key_auth=None,
+        litellm_call_id="cid",
+        litellm_trace_id="tid",
+        log_each_tool_call_under_its_own_id=True,
+    )
+
+    assert [call.kwargs["litellm_call_id"] for call in fake_function_setup.call_args_list] == [
+        "cid_call-1",
+        "cid_call-2",
+    ]
 
 
 @pytest.mark.asyncio

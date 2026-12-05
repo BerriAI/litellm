@@ -86,7 +86,13 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.error_normalization import normalize_error
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
-from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, served_from_cache, set_hidden_param
+from litellm.litellm_core_utils.hidden_params import (
+    HIDDEN_PARAMS_ATTR,
+    get_hidden_params,
+    served_from_cache,
+    set_hidden_param,
+    set_hidden_params,
+)
 from litellm.litellm_core_utils.internal_call_metadata import (
     MODEL_ACCESS_GROUP_METADATA_KEY,
     is_unbilled_non_inference_call,
@@ -590,6 +596,32 @@ class A2AAgentBilling:
     price_entry: ModelInfo | None
 
 
+def _fixed_margin(cost_breakdown: CostBreakdown | None) -> float:
+    return 0.0 if cost_breakdown is None else cost_breakdown.get("margin_fixed_amount") or 0.0
+
+
+class _OwedAttempt(NamedTuple):
+    usage: Usage
+    cost: float
+    fixed_margin: float
+
+
+@dataclass(frozen=True, slots=True)
+class EveryRoundSpend:
+    usage: Usage | None
+    cost: float | None
+    cost_breakdown: CostBreakdown | None
+    served_from_cache: bool
+
+    def billed(self, row: ModelResponse) -> ModelResponse:
+        if self.usage is None and self.cost is None:
+            return row
+        billed_row: Final = row.model_copy(update=None if self.usage is None else {"usage": self.usage})
+        if self.cost is not None:
+            set_hidden_params(billed_row, {**(get_hidden_params(row) or {}), "response_cost": self.cost})
+        return billed_row
+
+
 def _provider_response_id(source: object) -> str | None:
     candidate: Final = source.get("id") if isinstance(source, dict) else getattr(source, "id", None)
     return candidate if isinstance(candidate, str) and candidate else None
@@ -643,7 +675,10 @@ class Logging(LiteLLMLoggingBaseClass):
     stream_options = None
     litellm_request_debug: bool = False
     streamed_anthropic_message_id: str | None = None
+    replaced_last_round_reply_id: str | None = None
     bridged_model_response: ModelResponse | None = None
+    answer_an_agentic_loop_replaced: object = None
+    every_round_spend: EveryRoundSpend | None = None
     classifier_input: Mapping[str, JsonValue] | None = None
     baseline_cache_context: "BaselineCacheContext | None" = None
     baseline_observation: "CapturedBaselineObservation | None" = None
@@ -827,7 +862,8 @@ class Logging(LiteLLMLoggingBaseClass):
         self.cost_breakdown: CostBreakdown | None = None
         self.billed_token_rates: BilledTokenRates | None = None
         self._provider_reported_cost: float | None = None
-        self._failed_attempts_owed_on_success: tuple[tuple[Usage, float], ...] = ()
+        self._failed_attempts_owed_on_success: tuple[_OwedAttempt, ...] = ()
+        self._failed_rounds_fixed_margin: float = 0.0
         self._image_answers_billed_on_failure: float = 0.0
         self._image_answer_tokens_counted_on_failure: int = 0
         self._last_failure_counted_for_image_answers: object = None
@@ -2524,15 +2560,47 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["combined_usage_object"] = usage
         self.model_call_details["response_cost"] = response_cost
 
+    def record_every_round_spend(self, spend: EveryRoundSpend) -> None:
+        self.every_round_spend = spend
+        self.cost_breakdown = spend.cost_breakdown
+        if spend.usage is not None:
+            self.model_call_details["combined_usage_object"] = spend.usage
+        if spend.cost is not None:
+            self.model_call_details["response_cost"] = spend.cost
+
+    def record_every_round_breakdown(self, cost_breakdown: CostBreakdown) -> None:
+        self.cost_breakdown = cost_breakdown
+
+    def record_every_round_spend_for_failure(self, spend: EveryRoundSpend) -> None:
+        self.record_partial_usage_for_failure(
+            spend.usage if spend.usage is not None else Usage(), spend.cost if spend.cost is not None else 0.0
+        )
+        self.cost_breakdown = spend.cost_breakdown
+        self._failed_rounds_fixed_margin = _fixed_margin(spend.cost_breakdown)
+
     def owe_failed_attempt_on_success(self, usage: Usage, response_cost: float) -> None:
         """A failed attempt the router falls back from stays owed by the attempt that serves the request."""
-        self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, (usage, response_cost))
+        self._failed_attempts_owed_on_success = (
+            *self._failed_attempts_owed_on_success,
+            _OwedAttempt(usage, response_cost, self._failed_rounds_fixed_margin),
+        )
+        self._failed_rounds_fixed_margin = 0.0
 
     def withdraw_failed_attempt_owed_on_success(self) -> None:
         self._failed_attempts_owed_on_success = self._failed_attempts_owed_on_success[:-1]
 
     def with_failed_attempts_owed(self, own_cost: float) -> float:
-        return own_cost + sum(cost for _, cost in self._failed_attempts_owed_on_success)
+        return (
+            own_cost
+            + sum(attempt.cost for attempt in self._failed_attempts_owed_on_success)
+            - self._fixed_margin_owed_twice()
+        )
+
+    def _fixed_margin_owed_twice(self) -> float:
+        """The fixed margin is a per-request fee, so a failed attempt's margin is dropped when the attempt that served
+        the request already charged one."""
+        served_fixed_margin: Final = _fixed_margin(self.cost_breakdown)
+        return sum(min(served_fixed_margin, attempt.fixed_margin) for attempt in self._failed_attempts_owed_on_success)
 
     def bill_failed_attempts_owed_on_failure(self) -> None:
         """A request cancelled before any attempt served it still owes the attempts it set aside."""
@@ -2547,7 +2615,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._failed_attempts_owed_on_success = ()
         self.record_partial_usage_for_failure(
             BaseTokenUsageProcessor.combine_usage_objects(
-                usage_objects=[*later_attempts, *(usage for usage, _ in failed_attempts)]
+                usage_objects=[*later_attempts, *(attempt.usage for attempt in failed_attempts)]
             ),
             total_cost,
         )
@@ -2569,12 +2637,12 @@ class Logging(LiteLLMLoggingBaseClass):
             return
         stored_cost: Final = self.model_call_details.get("response_cost")
         own_cost: Final = stored_cost if isinstance(stored_cost, (int, float)) else 0.0
-        failed_attempts_cost: Final = sum(cost for _, cost in failed_attempts)
+        failed_attempts_cost: Final = sum(attempt.cost for attempt in failed_attempts) - self._fixed_margin_owed_twice()
         self.model_call_details["failed_attempts_billed_on_success"] = failed_attempts
         self.model_call_details[IMAGE_ANSWERS_BILLED_ON_FAILURE] = self._image_answers_billed_on_failure
         self.model_call_details[IMAGE_ANSWER_TOKENS_COUNTED_ON_FAILURE] = self._image_answer_tokens_counted_on_failure
         self.model_call_details["combined_usage_object"] = BaseTokenUsageProcessor.combine_usage_objects(
-            usage_objects=[own_usage, *(usage for usage, _ in failed_attempts)]
+            usage_objects=[own_usage, *(attempt.usage for attempt in failed_attempts)]
         )
         self.model_call_details["response_cost"] = own_cost + failed_attempts_cost
         if self.cost_breakdown is not None:
@@ -2998,7 +3066,11 @@ class Logging(LiteLLMLoggingBaseClass):
 
             self.model_call_details["log_event_type"] = "successful_api_call"
             self.model_call_details["end_time"] = end_time
-            self.model_call_details["cache_hit"] = cache_hit
+            self.model_call_details["cache_hit"] = (
+                True
+                if cache_hit is None and self.every_round_spend is not None and self.every_round_spend.served_from_cache
+                else cache_hit
+            )
 
             if self.call_type == CallTypes.anthropic_messages.value:
                 result = self._anthropic_messages_logged_response(result=result)
@@ -3339,6 +3411,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 self.model_call_details["response_cost"] = self.response_cost_calculator(
                     result=complete_streaming_response
                 )
+                self._add_failed_attempts_spend(complete_streaming_response, None)
                 self._merge_hidden_params_from_response_into_metadata(complete_streaming_response)
                 logged_streaming_response: Final = self._with_full_tool_names(
                     self._with_client_facing_stream_model(complete_streaming_response)
@@ -3915,6 +3988,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
                 self.model_call_details["response_cost"] = None
 
+            self._add_failed_attempts_spend(complete_streaming_response, None)
             self._merge_hidden_params_from_response_into_metadata(complete_streaming_response)
 
             await self._prepare_baseline_cache_estimate(complete_streaming_response)
@@ -4782,12 +4856,30 @@ class Logging(LiteLLMLoggingBaseClass):
     def record_streamed_anthropic_message_id(self, message_id: str) -> None:
         self.streamed_anthropic_message_id = message_id
 
+    def record_replaced_last_round_reply_id(self, reply_id: str) -> None:
+        """The request row keeps the last round's own reply id, since the follow-up that replaced it logs its own row
+        under the id the client got."""
+        self.replaced_last_round_reply_id = reply_id
+
     def record_bridged_model_response(self, response: ModelResponse) -> None:
         """The chat completion a /v1/messages response was translated from.
 
         The Anthropic shape served to the caller has no field for reasoning tokens, so the spend
         row is built from this response rather than re-parsed from the served body."""
         self.bridged_model_response = response
+
+    def forget_an_earlier_attempts_bridged_response(self) -> None:
+        """A router fallback reuses this logging object, so the attempt it starts must not price its own calls as
+        the chat completion an earlier attempt was translated from."""
+        self.bridged_model_response = None
+
+    def record_answer_an_agentic_loop_replaced(self, answer: object) -> None:
+        """The model's own answer to a round of a parent row, which an agentic loop's follow-up replaced."""
+        self.answer_an_agentic_loop_replaced = (
+            self._translate_responses_api_response_to_model_response(answer)
+            if isinstance(answer, ResponsesAPIResponse)
+            else answer
+        )
 
     def record_bridged_tool_names(self, full_names_by_sent_name: Mapping[str, str]) -> None:
         self.bridged_tool_names = dict(full_names_by_sent_name)
@@ -4819,11 +4911,12 @@ class Logging(LiteLLMLoggingBaseClass):
         caller was served is minted locally rather than issued upstream, so it is absent from the
         response the row would otherwise be keyed on and has to be carried over here.
         """
-        logged: Final = self._handle_anthropic_messages_response_logging(result=result)
-        streamed_message_id: Final = self.streamed_anthropic_message_id
-        if streamed_message_id is None:
+        parsed: Final = self._handle_anthropic_messages_response_logging(result=result)
+        logged: Final = parsed if self.every_round_spend is None else self.every_round_spend.billed(parsed)
+        row_id: Final = self.replaced_last_round_reply_id or self.streamed_anthropic_message_id
+        if row_id is None:
             return logged
-        return logged.model_copy(update={"id": streamed_message_id})
+        return logged.model_copy(update={"id": row_id})
 
     def _handle_anthropic_messages_response_logging(self, result: object) -> ModelResponse:
         """
@@ -4854,7 +4947,9 @@ class Logging(LiteLLMLoggingBaseClass):
         provider_response_id: Final = _provider_response_id(result)
         bridged: Final = self.bridged_model_response
         if bridged is not None and isinstance(result, dict):
-            return bridged if provider_response_id is None else bridged.model_copy(update={"id": provider_response_id})
+            if provider_response_id is None or self._replaced_by_a_follow_up_row(bridged):
+                return bridged
+            return bridged.model_copy(update={"id": provider_response_id})
         httpx_response: Final = self.model_call_details.get("httpx_response", None)
         if httpx_response and isinstance(httpx_response, httpx.Response):
             result = litellm.AnthropicConfig().transform_response(
@@ -4890,6 +4985,10 @@ class Logging(LiteLLMLoggingBaseClass):
                 speed=self.optional_params.get("speed") if self.optional_params else None,
             )
         return result
+
+    def _replaced_by_a_follow_up_row(self, bridged: ModelResponse) -> bool:
+        replaced: Final = self.answer_an_agentic_loop_replaced
+        return isinstance(replaced, ModelResponse) and replaced.id == bridged.id
 
     def _translate_responses_api_response_to_model_response(self, result: ResponsesAPIResponse) -> ModelResponse:
         """

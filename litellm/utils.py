@@ -51,7 +51,7 @@ import litellm.litellm_core_utils
 
 # audio_utils.utils is lazy-loaded - only imported when needed for transcription calls
 import litellm.litellm_core_utils.json_validation_rule
-from litellm._internal_context import is_internal_call, is_resent_failure
+from litellm._internal_context import a_round_of_its_parent_row, is_resent_failure, logged_by_its_parent
 from litellm._lazy_imports import (
     _get_modified_max_tokens,
     get_default_encoding,
@@ -1457,6 +1457,8 @@ def _dispatch_success_logging(
     is_completion_with_fallbacks: bool,
     is_litellm_internal_call: bool,
 ) -> None:
+    if a_round_of_its_parent_row(logging_obj.litellm_call_id):
+        return
     if not is_litellm_internal_call:
         _schedule_async_success_logging(
             logging_obj=logging_obj,
@@ -1572,6 +1574,14 @@ def _get_wrapper_num_retries(kwargs: dict[str, Any], exception: Exception) -> tu
             num_retries = retry_policy_num_retries
 
     return num_retries, kwargs
+
+
+_OPAQUE_VALUE: Final = TypeAdapter(object)
+
+
+def _logged_by_its_parent_row(logging_obj: object) -> bool:
+    call_id: Final = getattr(logging_obj, "litellm_call_id", None)
+    return logged_by_its_parent(call_id if isinstance(call_id, str) else None)
 
 
 def _get_wrapper_timeout(kwargs: dict[str, object], exception: Exception) -> float | int | httpx.Timeout | None:
@@ -2050,7 +2060,7 @@ def client(original_function):
 
             # LOG SUCCESS - handle streaming success logging in the _next_ object, remove `handle_success` once it's deprecated
             verbose_logger.info("Wrapper: Completed Call, calling success_handler")
-            if not is_internal_call.get():
+            if not _logged_by_its_parent_row(_OPAQUE_VALUE.validate_python(logging_obj)):
                 executor: Final[BoundedLoggingThreadPoolExecutor] = litellm_utils.executor
                 _schedule_sync_success_logging(logging_obj, result, start_time, end_time, executor)
             # RETURN RESULT
@@ -2152,7 +2162,7 @@ def client(original_function):
         model: Final[str | None] = args[0] if len(args) > 0 else kwargs.get("model", None)
         is_completion_with_fallbacks: Final = kwargs.get("fallbacks") is not None
         kwargs.pop("_is_litellm_internal_call", None)  # discard if injected
-        _is_litellm_internal_call: Final = is_internal_call.get()
+        _is_litellm_internal_call: Final = _logged_by_its_parent_row(_OPAQUE_VALUE.validate_python(logging_obj))
         _deployment_call_end_time: datetime.datetime | None = None
 
         try:

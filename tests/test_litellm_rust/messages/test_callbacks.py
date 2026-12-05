@@ -9,12 +9,19 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
+from litellm._internal_context import internal_sub_call
 from litellm.integrations.argilla import ArgillaLogger
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.types.integrations.argilla import ArgillaItem
 from litellm.types.utils import ModelResponse, StandardLoggingPayload
-from tests.test_litellm_rust.messages.data import BAD_REQUEST, MESSAGES_RESPONSE, RATE_LIMITED, call
-from tests.test_litellm_rust.support.callback_recorder import HookRecorder, RecordingLogger, request_body
+from tests.test_litellm_rust.messages.data import BAD_REQUEST, MESSAGES_MODEL, MESSAGES_RESPONSE, RATE_LIMITED, call
+from tests.test_litellm_rust.support.callback_recorder import (
+    HookRecorder,
+    RecordingLogger,
+    drain_logging,
+    request_body,
+)
 from tests.test_litellm_rust.support.gaps import gap
 from tests.test_litellm_rust.support.isolation import rebound
 from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec, relaxed
@@ -96,6 +103,37 @@ async def test_failure_hook_fires_the_expected_number_of_times(
 
     assert_served_natively(server)
     assert recorder.names.count(hook) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("logging_call_id", "logged"),
+    (
+        pytest.param("round-call-id", 0, id="the-rounds-own-call"),
+        pytest.param("callback-model-call", 1, id="another-call-in-the-round"),
+    ),
+)
+async def test_inside_a_round_only_the_rounds_own_call_skips_its_async_success_event(
+    server: RecordingServer, logging_call_id: str, logged: int
+) -> None:
+    recorder: Final = RecordingLogger()
+    logging_obj: Final = Logging(
+        model=MESSAGES_MODEL,
+        messages=[],
+        stream=False,
+        start_time=datetime.now(),
+        call_type="anthropic_messages",
+        litellm_call_id=logging_call_id,
+        function_id=logging_call_id,
+        dynamic_async_success_callbacks=[recorder],
+    )
+
+    with internal_sub_call("round-call-id"):
+        response: Final = await call(server, litellm_logging_obj=logging_obj)
+    await drain_logging()
+
+    assert_served_natively(server, response)
+    assert recorder.names.count("async_log_success_event") == logged
 
 
 @pytest.mark.asyncio

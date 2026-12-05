@@ -11,7 +11,7 @@ import pytest
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
-from litellm._internal_context import is_internal_call
+from litellm._internal_context import internal_sub_call, is_internal_call
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.anthropic.pass_through.messages.streaming_iterator import GLOBAL_PASS_THROUGH_SUCCESS_HANDLER_OBJ
@@ -400,6 +400,38 @@ def test_failure_handler_of_an_internal_call_leaves_the_outer_budget_reservation
     assert reservation["callback_bound"] is True
     assert pending is not None
     pending.close()
+
+
+class _SyncSuccessSpy(Logging):
+    ran: tuple[object, ...] = ()
+
+    def handle_sync_success_callbacks_for_async_calls(
+        self,
+        result: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+        cache_hit: bool | None = None,
+    ) -> None:
+        self.ran = (*self.ran, result)
+
+
+@pytest.mark.parametrize(("round_call_id", "runs"), [("supplied", False), ("another-request", True)])
+def test_sync_loggers_skip_only_the_round_its_parent_row_logs(round_call_id: str, runs: bool) -> None:
+    now: Final = datetime.datetime.now()
+    logger: Final = _SyncSuccessSpy(
+        model="claude-haiku-5-5",
+        messages=[],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=now,
+        litellm_call_id="supplied",
+        function_id="supplied",
+    )
+
+    with internal_sub_call(round_call_id):
+        legacy.sync_success_for_async_call(logger, "answer", now, now)
+
+    assert logger.ran == (("answer",) if runs else ())
 
 
 CONTRACT_PATH: Final = Path(__file__).parents[4] / "litellm-rust/crates/callbacks-legacy-python/python_contract.json"
