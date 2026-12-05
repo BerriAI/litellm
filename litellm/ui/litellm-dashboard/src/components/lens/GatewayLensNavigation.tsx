@@ -84,6 +84,7 @@ export function useSetLensNavigation() {
 const tabIcons = new Map([
   ["overview", House],
   ["work", Layers],
+  ["insights", ChartNoAxesColumn],
   ["opportunities", Lightbulb],
   ["signals", Radio],
   ["home", House],
