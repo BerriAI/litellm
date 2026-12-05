@@ -1,8 +1,8 @@
-//! Assistants, threads, messages, containers, evals and skills (design §8.18.3 C, §8.18.7): the
-//! kinds that live on one deployment. Every entry point judges ownership on the database row
-//! first, every id of a client body must be a resource the caller owns and is rewritten to the
-//! deployment's provider id before anything is sent, and a body field the gateway does not know
-//! is refused, never passed on.
+//! Assistants, threads, messages, containers, evals, skills and Gemini managed agents (design
+//! §8.18.3 C, §8.18.7): the kinds that live on one deployment. Every entry point judges ownership
+//! on the database row first, every id of a client body must be a resource the caller owns and is
+//! rewritten to the deployment's provider id before anything is sent, and a body field the gateway
+//! does not know is refused, never passed on.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -38,7 +38,7 @@ use litellm_ports::provider::{
     ProviderResourceRef, ResolvedCredentials, UploadPart, UpstreamError, upstream_model_of,
 };
 use litellm_ports::resources::{MetadataPatch, ResourceRow};
-use litellm_protocol::{Extra, assistants, containers, evals, skills};
+use litellm_protocol::{Extra, assistants, containers, evals, gemini_agents, skills};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
@@ -64,6 +64,7 @@ pub const CONTAINER_FILE: &str = "container_file";
 pub const EVAL: &str = "eval";
 pub const EVAL_RUN: &str = "eval_run";
 pub const SKILL: &str = "skill";
+pub const GEMINI_AGENT: &str = "gemini_agent";
 
 const PAIR_SEPARATOR: char = '\u{1f}';
 const MAX_REASON_NAME: usize = 64;
@@ -570,6 +571,46 @@ impl Referencing for skills::CreateRequest {
     }
 }
 
+/// A Gemini agent body references no gateway resource. The gateway names the agent upstream, so
+/// a client `id` or `name` is refused; so is any address (`scheme://`, a `gs://` source or a tool
+/// URL): the agent runs upstream under the deployment's credentials, and a client address never
+/// travels with them.
+impl Referencing for gemini_agents::CreateRequest {
+    fn visit(&mut self, _: Visit<'_>) -> Result<(), WalkError> {
+        no_extra(&self.extra)?;
+        if self.id.is_some() || self.name.is_some() {
+            return shape(
+                "the gateway names the agent: send no `id` or `name` and address the agent by \
+                 the id it returns",
+            );
+        }
+        if self
+            .base_environment
+            .as_ref()
+            .is_some_and(|environment| !environment.is_string() && !environment.is_object())
+        {
+            return shape("base_environment must be a string or an object");
+        }
+        let body = serde_json::to_value(&*self)
+            .map_err(|_| WalkError::Shape("the agent body cannot be read".to_owned()))?;
+        if carries_address(&body) {
+            return shape("an agent body may not carry an address (`scheme://`)");
+        }
+        Ok(())
+    }
+}
+
+fn carries_address(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains("://"),
+        Value::Array(items) => items.iter().any(carries_address),
+        Value::Object(map) => map
+            .iter()
+            .any(|(name, item)| name.contains("://") || carries_address(item)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
 /// The ids of a request body, each once, in order of appearance.
 pub fn references<T: Referencing + Clone>(body: &T) -> Result<Vec<String>, WalkError> {
     let mut found: Vec<String> = Vec::new();
@@ -821,6 +862,17 @@ pub struct EvalRunsEndpoint {
 
 pub struct SkillsEndpoint {
     access: Arc<UpstreamAccess>,
+}
+
+pub struct GeminiAgentsEndpoint {
+    access: Arc<UpstreamAccess>,
+}
+
+/// The version listing of an agent, read as a view of the agent's own row with the page the
+/// caller asked for; it is never a deleter of its own.
+struct GeminiAgentVersionsEndpoint {
+    access: Arc<UpstreamAccess>,
+    page: gemini_agents::VersionsPage,
 }
 
 impl ResourceEndpoint for AssistantsEndpoint {
@@ -1475,6 +1527,140 @@ impl ResourceEndpoint for SkillsEndpoint {
     }
 }
 
+impl ResourceEndpoint for GeminiAgentsEndpoint {
+    type Create = Scoped<gemini_agents::CreateRequest>;
+    type Update = Infallible;
+    type View = gemini_agents::Agent;
+    const KIND: &'static str = GEMINI_AGENT;
+    const PREFIX: &'static str = "agent";
+
+    fn select_targets(
+        &self,
+        targets: Vec<DeploymentRow>,
+        req: &Self::Create,
+    ) -> Vec<DeploymentRow> {
+        single_target(&self.access, targets, &req.refs, |f| {
+            f.gemini_agents.is_some()
+        })
+    }
+
+    fn create_on<'a>(
+        &'a self,
+        target: &'a BindingTarget<'a>,
+        req: &'a Self::Create,
+    ) -> BoxFuture<'a, Result<Created<Self::View>, UpstreamError>> {
+        Box::pin(async move {
+            let up = self
+                .access
+                .open(target, |f| f.gemini_agents.as_ref(), "gemini_agents.create")
+                .await?;
+            let view = up.view(target.deployment, None);
+            up.port.create_on(up.call(&view, req.body.clone())).await
+        })
+    }
+
+    fn get_on<'a>(
+        &'a self,
+        target: &'a BindingTarget<'a>,
+        provider: &'a ProviderResourceRef,
+    ) -> BoxFuture<'a, Result<Self::View, UpstreamError>> {
+        Box::pin(async move {
+            let up = self
+                .access
+                .open(target, |f| f.gemini_agents.as_ref(), "gemini_agents.get")
+                .await?;
+            let view = up.view(target.deployment, None);
+            up.port.get_on(&view, &up.credentials, provider).await
+        })
+    }
+
+    fn update_on<'a>(
+        &'a self,
+        _: &'a BindingTarget<'a>,
+        _: &'a ProviderResourceRef,
+        req: &'a Self::Update,
+    ) -> BoxFuture<'a, Result<Self::View, UpstreamError>> {
+        match *req {}
+    }
+
+    fn delete_on<'a>(
+        &'a self,
+        target: &'a BindingTarget<'a>,
+        provider: &'a ProviderResourceRef,
+    ) -> BoxFuture<'a, Result<DeleteOutcome, UpstreamError>> {
+        delete_gemini_agent_on(&self.access, target, provider)
+    }
+}
+
+fn delete_gemini_agent_on<'a>(
+    access: &'a UpstreamAccess,
+    target: &'a BindingTarget<'a>,
+    provider: &'a ProviderResourceRef,
+) -> BoxFuture<'a, Result<DeleteOutcome, UpstreamError>> {
+    Box::pin(async move {
+        let up = access
+            .open(target, |f| f.gemini_agents.as_ref(), "gemini_agents.delete")
+            .await?;
+        let view = up.view(target.deployment, None);
+        up.port.delete_on(&view, &up.credentials, provider).await
+    })
+}
+
+impl ResourceEndpoint for GeminiAgentVersionsEndpoint {
+    type Create = Infallible;
+    type Update = Infallible;
+    type View = gemini_agents::AgentVersions;
+    const KIND: &'static str = GEMINI_AGENT;
+    const PREFIX: &'static str = "agent";
+
+    fn create_on<'a>(
+        &'a self,
+        _: &'a BindingTarget<'a>,
+        req: &'a Self::Create,
+    ) -> BoxFuture<'a, Result<Created<Self::View>, UpstreamError>> {
+        match *req {}
+    }
+
+    fn get_on<'a>(
+        &'a self,
+        target: &'a BindingTarget<'a>,
+        provider: &'a ProviderResourceRef,
+    ) -> BoxFuture<'a, Result<Self::View, UpstreamError>> {
+        Box::pin(async move {
+            let up = self
+                .access
+                .open(
+                    target,
+                    |f| f.gemini_agents.as_ref(),
+                    "gemini_agents.versions",
+                )
+                .await?;
+            let view = up.view(target.deployment, None);
+            up.port
+                .versions_on(&view, &up.credentials, provider, &self.page)
+                .await
+        })
+    }
+
+    fn update_on<'a>(
+        &'a self,
+        _: &'a BindingTarget<'a>,
+        _: &'a ProviderResourceRef,
+        req: &'a Self::Update,
+    ) -> BoxFuture<'a, Result<Self::View, UpstreamError>> {
+        match *req {}
+    }
+
+    /// The row is the agent's, so deleting it deletes the agent.
+    fn delete_on<'a>(
+        &'a self,
+        target: &'a BindingTarget<'a>,
+        provider: &'a ProviderResourceRef,
+    ) -> BoxFuture<'a, Result<DeleteOutcome, UpstreamError>> {
+        delete_gemini_agent_on(&self.access, target, provider)
+    }
+}
+
 /// The deleters of the kinds of this module, for the compensation and the cascade.
 pub fn deleters(deleters: Deleters, access: &Arc<UpstreamAccess>) -> Deleters {
     let access = || Arc::clone(access);
@@ -1487,6 +1673,7 @@ pub fn deleters(deleters: Deleters, access: &Arc<UpstreamAccess>) -> Deleters {
         .with(Arc::new(EvalsEndpoint { access: access() }))
         .with(Arc::new(EvalRunsEndpoint { access: access() }))
         .with(Arc::new(SkillsEndpoint { access: access() }))
+        .with(Arc::new(GeminiAgentsEndpoint { access: access() }))
 }
 
 /// The model that places a resource without a model of its own: the header, then the query,
@@ -1544,6 +1731,7 @@ pub struct MiscResources<A: ApiAuthentication> {
     evals: EvalsEndpoint,
     eval_runs: EvalRunsEndpoint,
     skills: SkillsEndpoint,
+    gemini_agents: GeminiAgentsEndpoint,
 }
 
 fn invalid(reason: &str) -> AppError {
@@ -1606,6 +1794,7 @@ impl<A: ApiAuthentication + 'static> MiscResources<A> {
             evals: EvalsEndpoint { access: access() },
             eval_runs: EvalRunsEndpoint { access: access() },
             skills: SkillsEndpoint { access: access() },
+            gemini_agents: GeminiAgentsEndpoint { access: access() },
         }
     }
 
@@ -2054,6 +2243,121 @@ impl<A: ApiAuthentication + 'static> MiscResources<A> {
     pub async fn delete_skill(&self, p: &Principal, id: &str) -> Result<Read<Value>, AppError> {
         self.remove(&self.skills, p, id, None, "skill.deleted")
             .await
+    }
+
+    /// `POST /v1beta/agents`: a Gemini agent on the deployment of the model group `model` names.
+    /// The reply carries the gateway id as both `id` and `name`, as Gemini does with its own.
+    pub async fn create_gemini_agent(
+        &self,
+        p: &Principal,
+        model: &str,
+        body: gemini_agents::CreateRequest,
+    ) -> Result<Read<Value>, AppError> {
+        let (group, captured) = self.group_of(p, model)?;
+        references(&body)?;
+        let scoped = Scoped {
+            body,
+            refs: ResourceRefSet::default(),
+            parent: None,
+            captured,
+        };
+        let mut made = self
+            .provision(
+                &self.gemini_agents,
+                p,
+                group,
+                spec(group, json!({})),
+                scoped,
+                |s| &s.refs,
+            )
+            .await?;
+        named_agent(&mut made.body);
+        Ok(made)
+    }
+
+    pub async fn get_gemini_agent(&self, p: &Principal, id: &str) -> Result<Read<Value>, AppError> {
+        let mut read = self.get(&self.gemini_agents, p, id, None).await?;
+        named_agent(&mut read.body);
+        Ok(read)
+    }
+
+    /// `GET /v1beta/agents`: the caller's own agents only, in the Python reference's shape
+    /// (`agents`, `next_page_token`); the page token is the gateway id to continue after.
+    pub async fn list_gemini_agents(
+        &self,
+        p: &Principal,
+        page_size: Option<u32>,
+        page_token: Option<String>,
+    ) -> Result<Read<Value>, AppError> {
+        let query = ListQuery {
+            after: page_token,
+            limit: page_size,
+        };
+        let listed = self.list(&self.gemini_agents, p, None, &query).await?;
+        let mut agents = match listed.body.get("data") {
+            Some(Value::Array(items)) => items.clone(),
+            _ => return Err(AppError::Internal("a listing has no data")),
+        };
+        agents.iter_mut().for_each(named_agent);
+        let next = match listed.body.get("has_more") {
+            Some(Value::Bool(true)) => listed.body.get("last_id").cloned().unwrap_or(Value::Null),
+            _ => Value::Null,
+        };
+        Ok(Read {
+            body: json!({"agents": agents, "next_page_token": next}),
+            ratelimit: listed.ratelimit,
+        })
+    }
+
+    /// `DELETE /v1beta/agents/{name}`: `{"name", "deleted"}`, as the Python reference answers.
+    pub async fn delete_gemini_agent(
+        &self,
+        p: &Principal,
+        id: &str,
+    ) -> Result<Read<Value>, AppError> {
+        let removed = self
+            .remove(&self.gemini_agents, p, id, None, "agent.deleted")
+            .await?;
+        Ok(Read {
+            body: json!({"name": id, "deleted": true}),
+            ratelimit: removed.ratelimit,
+        })
+    }
+
+    /// `GET /v1beta/agents/{name}/versions`: each version's `agent` and `name` carry the gateway
+    /// id, never the upstream one.
+    pub async fn gemini_agent_versions(
+        &self,
+        p: &Principal,
+        id: &str,
+        page: gemini_agents::VersionsPage,
+    ) -> Result<Read<Value>, AppError> {
+        let endpoint = GeminiAgentVersionsEndpoint {
+            access: Arc::clone(&self.gemini_agents.access),
+            page,
+        };
+        let mut read = self.get(&endpoint, p, id, None).await?;
+        let Some(map) = read.body.as_object_mut() else {
+            return Err(AppError::Internal("a version listing is not an object"));
+        };
+        let gateway = map
+            .remove("id")
+            .and_then(|id| id.as_str().map(str::to_owned))
+            .ok_or(AppError::Internal("a version listing has no id"))?;
+        if let Some(Value::Array(versions)) = map.get_mut("agent_versions") {
+            for entry in versions.iter_mut().filter_map(Value::as_object_mut) {
+                let version = entry
+                    .remove("version")
+                    .and_then(|version| version.as_str().map(str::to_owned))
+                    .ok_or(AppError::Internal("an agent version has no version"))?;
+                entry.insert("agent".to_owned(), Value::String(gateway.clone()));
+                entry.insert(
+                    "name".to_owned(),
+                    Value::String(format!("agents/{gateway}/versions/{version}")),
+                );
+            }
+        }
+        Ok(read)
     }
 
     /// The model group a request that names a model is placed on, and the model a wildcard
@@ -2671,6 +2975,15 @@ fn metadata_of(metadata: Option<&Value>) -> Value {
         .filter(|value| value.is_object())
         .cloned()
         .unwrap_or_else(|| json!({}))
+}
+
+/// A rendered agent with `name` set to its gateway `id`.
+fn named_agent(agent: &mut Value) {
+    if let Some(map) = agent.as_object_mut()
+        && let Some(id) = map.get("id").cloned()
+    {
+        map.insert("name".to_owned(), id);
+    }
 }
 
 fn placement_group(row: &ResourceRow) -> Result<ModelGroupId, AppError> {

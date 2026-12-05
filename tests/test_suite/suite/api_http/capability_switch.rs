@@ -54,6 +54,7 @@ fn every_path_form_of_a_family_maps_to_it_and_other_paths_to_none() {
         ("/.well-known/agent-skills/index.json", Some(Skills)),
         ("/v1beta/models/gemini:generateContent", Some(Gemini)),
         ("/v1beta/interactions/i_1", Some(Gemini)),
+        ("/v1beta/agents/agent_1/versions", Some(Gemini)),
         ("/a2a/agent_1/message/send", Some(A2a)),
         ("/v1/a2a/agent_1/message/send", Some(A2a)),
         ("/v1/agents", Some(A2a)),

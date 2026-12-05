@@ -278,6 +278,17 @@ const FAMILIES: &[Family] = &[
         ],
     },
     Family {
+        tag: "gemini_agents",
+        prefixes: &["/v1beta/agents"],
+        operations: &[
+            ("POST", ""),
+            ("GET", ""),
+            ("GET", "/{name}"),
+            ("DELETE", "/{name}"),
+            ("GET", "/{name}/versions"),
+        ],
+    },
+    Family {
         tag: "media",
         prefixes: &[""],
         operations: &[

@@ -19,6 +19,7 @@ use litellm_app::resources::misc::{ListQuery, MiscResources, placement_model};
 use litellm_app::resources::vector_store_api::VectorStoreResources;
 use litellm_app::resources::vector_stores::FileCopier;
 use litellm_app::responses::read::Read;
+use litellm_protocol::gemini_agents::{self, VersionsPage};
 use litellm_protocol::{assistants, containers, evals};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -86,15 +87,18 @@ pub fn attach_file_copier(router: Router, copier: Arc<dyn FileCopier>) -> Router
 }
 
 pub(crate) fn routes<A: ApiAuthentication + 'static>() -> Router<Arc<Http<A>>> {
-    PREFIXES.into_iter().fold(Router::new(), |router, prefix| {
-        router
-            .merge(assistants_routes::<A>(prefix))
-            .merge(threads_routes::<A>(prefix))
-            .merge(containers_routes::<A>(prefix))
-            .merge(evals_routes::<A>(prefix))
-            .merge(skills_routes::<A>(prefix))
-            .merge(vector_stores_routes::<A>(prefix))
-    })
+    PREFIXES
+        .into_iter()
+        .fold(Router::new(), |router, prefix| {
+            router
+                .merge(assistants_routes::<A>(prefix))
+                .merge(threads_routes::<A>(prefix))
+                .merge(containers_routes::<A>(prefix))
+                .merge(evals_routes::<A>(prefix))
+                .merge(skills_routes::<A>(prefix))
+                .merge(vector_stores_routes::<A>(prefix))
+        })
+        .merge(gemini_agents_routes::<A>())
 }
 
 pub(crate) fn leaked(prefix: &str, path: &str) -> &'static str {
@@ -473,6 +477,111 @@ fn skills_routes<A: ApiAuthentication + 'static>(prefix: &str) -> Router<Arc<Htt
         )
 }
 
+const GEMINI_AGENTS: &str = "/v1beta/agents";
+const GEMINI_AGENT: &str = "/v1beta/agents/{name}";
+const GEMINI_AGENT_VERSIONS: &str = "/v1beta/agents/{name}/versions";
+
+/// The paging of a Gemini listing: `page_size` and `page_token`, percent-decoded.
+fn gemini_page(query: Option<&str>) -> Result<VersionsPage, AppError> {
+    let mut page = VersionsPage::default();
+    for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        match &*name {
+            "page_size" | "pageSize" => {
+                page.page_size = Some(value.parse().map_err(|_| AppError::InvalidRequest {
+                    reason: "page_size must be a positive integer".to_owned(),
+                })?);
+            }
+            "page_token" | "pageToken" => page.page_token = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    Ok(page)
+}
+
+/// Gemini managed agents (design §8.18, `P/google_endpoints/agents_endpoints.py`): agents the
+/// caller owns, placed like any resource without a model of its own, with Google's error dialect.
+fn gemini_agents_routes<A: ApiAuthentication + 'static>() -> Router<Arc<Http<A>>> {
+    Router::new()
+        .route(
+            GEMINI_AGENTS,
+            post(move |State(http): State<Arc<Http<A>>>, req: Request| {
+                serve_with(
+                    http,
+                    req,
+                    GEMINI_AGENTS,
+                    true,
+                    ErrorProtocol::Google,
+                    |misc, p, body: gemini_agents::CreateRequest, at| async move {
+                        misc.create_gemini_agent(&p, at.model()?, body).await
+                    },
+                )
+            })
+            .get(move |State(http): State<Arc<Http<A>>>, req: Request| {
+                serve_with(
+                    http,
+                    req,
+                    GEMINI_AGENTS,
+                    false,
+                    ErrorProtocol::Google,
+                    |misc, p, _: Empty, at| async move {
+                        let page = gemini_page(at.query.as_deref())?;
+                        misc.list_gemini_agents(&p, page.page_size, page.page_token)
+                            .await
+                    },
+                )
+            }),
+        )
+        .route(
+            GEMINI_AGENT,
+            get(
+                move |State(http): State<Arc<Http<A>>>, Path(id): Path<String>, req: Request| {
+                    serve_with(
+                        http,
+                        req,
+                        GEMINI_AGENT,
+                        false,
+                        ErrorProtocol::Google,
+                        move |misc, p, _: Empty, _| async move {
+                            misc.get_gemini_agent(&p, &id).await
+                        },
+                    )
+                },
+            )
+            .delete(
+                move |State(http): State<Arc<Http<A>>>, Path(id): Path<String>, req: Request| {
+                    serve_with(
+                        http,
+                        req,
+                        GEMINI_AGENT,
+                        false,
+                        ErrorProtocol::Google,
+                        move |misc, p, _: Empty, _| async move {
+                            misc.delete_gemini_agent(&p, &id).await
+                        },
+                    )
+                },
+            ),
+        )
+        .route(
+            GEMINI_AGENT_VERSIONS,
+            get(
+                move |State(http): State<Arc<Http<A>>>, Path(id): Path<String>, req: Request| {
+                    serve_with(
+                        http,
+                        req,
+                        GEMINI_AGENT_VERSIONS,
+                        false,
+                        ErrorProtocol::Google,
+                        move |misc, p, _: Empty, at| async move {
+                            let page = gemini_page(at.query.as_deref())?;
+                            misc.gemini_agent_versions(&p, &id, page).await
+                        },
+                    )
+                },
+            ),
+        )
+}
+
 async fn serve<A, B, F, Fut>(
     http: Arc<Http<A>>,
     req: Request,
@@ -485,7 +594,7 @@ where
     F: FnOnce(MiscResources<A>, Arc<Principal>, B, Placement) -> Fut + Send + 'static,
     Fut: Future<Output = Result<Read<Value>, AppError>> + Send + 'static,
 {
-    serve_with(http, req, route, false, work).await
+    serve_with(http, req, route, false, ErrorProtocol::OpenAi, work).await
 }
 
 /// As [`serve`], for a resource that has no model of its own: a `model` field of the body places
@@ -502,7 +611,7 @@ where
     F: FnOnce(MiscResources<A>, Arc<Principal>, B, Placement) -> Fut + Send + 'static,
     Fut: Future<Output = Result<Read<Value>, AppError>> + Send + 'static,
 {
-    serve_with(http, req, route, true, work).await
+    serve_with(http, req, route, true, ErrorProtocol::OpenAi, work).await
 }
 
 /// Authenticates the caller before the body is read, parses the body under the endpoint's
@@ -513,6 +622,7 @@ async fn serve_with<A, B, F, Fut>(
     req: Request,
     route: &'static str,
     placed_by_body: bool,
+    protocol: ErrorProtocol,
     work: F,
 ) -> Response
 where
@@ -525,20 +635,20 @@ where
     let (parts, body) = req.into_parts();
     traced(&http, &parts.headers, route, |_| async {
         let Some(in_flight) = http.edge.drain.enter() else {
-            return fail(&AppError::ShuttingDown, ErrorProtocol::OpenAi);
+            return fail(&AppError::ShuttingDown, protocol);
         };
         let principal = match http.authenticate(&parts, route).await {
             Ok(principal) => principal,
-            Err(error) => return fail(&error, ErrorProtocol::OpenAi),
+            Err(error) => return fail(&error, protocol),
         };
         let raw = match read_managed_body(&http, &parts.headers, body).await {
             Ok(raw) => raw,
-            Err(error) => return fail(&error, ErrorProtocol::OpenAi),
+            Err(error) => return fail(&error, protocol),
         };
         let taken = placed_by_body.then_some(&mut at.body_model);
         let parsed = match parse::<B>(&raw, taken) {
             Ok(parsed) => parsed,
-            Err(error) => return fail(&error, ErrorProtocol::OpenAi),
+            Err(error) => return fail(&error, protocol),
         };
         let misc = MiscResources::over(Arc::clone(&http.svc));
         let drain = Arc::clone(&http.edge.drain);
@@ -550,8 +660,8 @@ where
         })
         .await;
         match finished {
-            Ok(Ok(answer)) => answered(answer),
-            Ok(Err(error)) | Err(error) => fail(&error, ErrorProtocol::OpenAi),
+            Ok(Ok(answer)) => answered(answer, protocol),
+            Ok(Err(error)) | Err(error) => fail(&error, protocol),
         }
     })
     .await
@@ -579,12 +689,9 @@ fn parse<B: DeserializeOwned>(
     serde_json::from_value(value).map_err(schema)
 }
 
-fn answered(answer: Read<Value>) -> Response {
+fn answered(answer: Read<Value>, protocol: ErrorProtocol) -> Response {
     let Ok(bytes) = serde_json::to_vec(&answer.body) else {
-        return fail(
-            &AppError::Internal("response encoding"),
-            ErrorProtocol::OpenAi,
-        );
+        return fail(&AppError::Internal("response encoding"), protocol);
     };
     let mut response = Response::new(Body::from(bytes));
     *response.status_mut() = StatusCode::OK;
