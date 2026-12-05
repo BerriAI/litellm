@@ -105,11 +105,31 @@ impl PgEventLog {
 
     /// One sequencing transaction: fence, watermark lock, outbox read, dedup, log insert, outbox
     /// delete, watermark update and the notification (delivered when the transaction commits).
+    ///
+    /// An empty outbox is seen first by a plain read, with no row lock and no write, so an idle
+    /// poll assigns no transaction id (user ruling 2026-12-05). The locking transaction runs only
+    /// once rows exist: a fenced leader learns it then, and a new leader's epoch reaches the
+    /// watermark with its first batch.
     async fn sequence(
         &self,
         lease: &LeaderLease,
         limit: u32,
     ) -> Result<SequenceOutcome, EventLogError> {
+        let idle = sqlx::query!(
+            r#"SELECT high, NOT EXISTS (SELECT 1 FROM event_outbox) AS "empty!"
+                 FROM event_log_watermark WHERE singleton"#
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db)?;
+        if idle.empty {
+            return Ok(SequenceOutcome {
+                moved: 0,
+                deduplicated: 0,
+                high: u64::try_from(idle.high)
+                    .map_err(|_| db(DbError::IntegerOutOfRange("high")))?,
+            });
+        }
         let mut tx = self.pool.begin().await.map_err(db)?;
         fence(&mut tx, lease).await?;
         let mark = sqlx::query!(
