@@ -177,6 +177,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "InfinityRerankConfig": (".llms.infinity.rerank.transformation", "InfinityRerankConfig"),
                 "JinaAIRerankConfig": (".llms.jina_ai.rerank.transformation", "JinaAIRerankConfig"),
                 "ScalewayRerankConfig": (".llms.scaleway.rerank.transformation", "ScalewayRerankConfig"),
+                "ButlerRerankConfig": (".llms.butler.rerank.transformation", "ButlerRerankConfig"),
                 "DeepinfraRerankConfig": (".llms.deepinfra.rerank.transformation", "DeepinfraRerankConfig"),
                 "HostedVLLMRerankConfig": (".llms.hosted_vllm.rerank.transformation", "HostedVLLMRerankConfig"),
                 "PerplexityDecisionsConfig": (".llms.perplexity.decisions.transformation", "PerplexityDecisionsConfig"),
@@ -214,6 +215,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "OllamaDecisionsConfig": (".llms.ollama.decisions.transformation", "OllamaDecisionsConfig"),
                 "LayaDecisionsConfig": (".llms.laya.decisions.transformation", "LayaDecisionsConfig"),
                 "BespokeDecisionsConfig": (".llms.bespoke.decisions.transformation", "BespokeDecisionsConfig"),
+                "ButlerDecisionsConfig": (".llms.butler.decisions.transformation", "ButlerDecisionsConfig"),
                 "EmpirioLabsDecisionsConfig": (
                     ".llms.empiriolabs.decisions.transformation",
                     "EmpirioLabsDecisionsConfig",
