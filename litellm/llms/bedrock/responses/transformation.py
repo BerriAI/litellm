@@ -49,7 +49,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.responses.codex_compat import drop_unsupported_tools, normalize_codex_input_items
-from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, sign_aws_request
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_CHAT_COMPLETIONS_ROUTE_PREFIX,
     BEDROCK_RUNTIME_OPENAI_CHAT_ROUTE_SUFFIXES,
@@ -63,6 +63,7 @@ from litellm.llms.bedrock.common_utils import (
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.bedrock import AwsAuthParams
 from litellm.types.llms.openai import ResponseInputParam, ResponsesAPIOptionalRequestParams
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
@@ -224,12 +225,15 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         # The OpenAI base builds a blank response, dropping x-amzn-RequestId.
         return BedrockError(status_code=status_code, message=error_message, headers=headers)
 
+    def _region_name(self, params: Mapping[str, object]) -> str:
+        return self._get_aws_region_name(optional_params=dict(params), model=None)
+
     def get_complete_url(
         self,
         api_base: str | None,
-        litellm_params: dict,  # mutable-ok: signature fixed by the BaseResponsesAPIConfig override contract
+        litellm_params: dict[str, object],  # mutable-ok: signature fixed by the base override contract
     ) -> str:
-        region: Final = self._get_aws_region_name(optional_params=litellm_params, model=None)
+        region: Final = self._region_name(litellm_params)
         configured_endpoint: Final = litellm_params.get("aws_bedrock_runtime_endpoint")
         host: Final = (
             (configured_endpoint if isinstance(configured_endpoint, str) else None)
@@ -282,6 +286,29 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
             stream=stream,
             fake_stream=fake_stream,
         )
+
+    def sign_stored_response_request(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, object],  # mutable-ok: signature fixed by the BaseResponsesAPIConfig override contract
+        litellm_params: GenericLiteLLMParams,
+        body: bytes = b"",
+    ) -> dict[str, object]:  # mutable-ok: signature fixed by the BaseResponsesAPIConfig override contract
+        if resolve_bedrock_bearer_token(litellm_params.api_key):
+            return headers
+        aws_params: Final = dict(litellm_params)
+        aws_region_name: Final = self._region_name(aws_params)
+        signed: Final = sign_aws_request(
+            method,
+            lambda: self.resolve_credentials(AwsAuthParams.model_validate(aws_params), aws_region_name, aws_params),
+            "bedrock",
+            aws_region_name,
+            url,
+            body,
+            {name: str(value) for name, value in self._filter_headers_for_aws_signature(headers).items()},
+        )
+        return {**headers, **signed.headers}
 
     def map_openai_params(
         self,
