@@ -17,7 +17,9 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict
 import httpx
 from typing_extensions import ReadOnly
 
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.factory import (
     anthropic_process_openai_file_message,
     convert_to_anthropic_tool_result,
@@ -586,6 +588,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
 
         returned_response: Final = ModelResponse(**response_json)
         returned_response.model = "snowflake/" + (returned_response.model or "")
+        set_hidden_param(returned_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "snowflake/")
 
         if model is not None:
             returned_response.hidden_params["model"] = model
@@ -650,6 +653,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         model_response.choices = [choice]
         model_response.usage = usage
         model_response.model = "snowflake/" + response_json.get("model", model)
+        set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "snowflake/")
         model_response.id = response_json.get("id", "")
 
         if model is not None:
