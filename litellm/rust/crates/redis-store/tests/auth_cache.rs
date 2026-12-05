@@ -653,9 +653,12 @@ async fn filling_the_lens_cache_preserves_auth_entries_and_uses_the_existing_evi
 #[case::during_resolution(0)]
 #[case::between_a_split_lookup_and_write(1)]
 #[tokio::test]
-async fn an_authoritative_local_write_survives_a_concurrent_redis_fill(#[case] write_at: u64) {
+async fn an_authoritative_local_write_survives_a_concurrent_redis_fill(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+    #[case] write_at: u64,
+) {
     use std::sync::{OnceLock, Weak};
-    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let deployment = RedisDeployment::start(topology).await.unwrap();
     let owner = AuthObject::LensUserPrivacy("owner".into());
     let writer = store(Some(connect(&deployment)));
     writer
