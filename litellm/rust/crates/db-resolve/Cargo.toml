@@ -23,5 +23,6 @@ url.workspace = true
 
 [dev-dependencies]
 litellm-http = { workspace = true, features = ["test-support"] }
+proptest.workspace = true
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }

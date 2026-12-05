@@ -2,8 +2,10 @@ mod endpoint;
 mod error;
 mod location;
 mod params;
+pub mod prisma;
 mod probe;
 mod settings;
+mod tls;
 
 use litellm_config::GeneralSettings;
 use litellm_db::Endpoint;
