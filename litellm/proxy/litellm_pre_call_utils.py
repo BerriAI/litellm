@@ -2034,12 +2034,11 @@ class LiteLLMProxyRequestSetup:
         if "x-litellm-tags" in headers:
             if isinstance(headers["x-litellm-tags"], str):
                 _tags: Final = headers["x-litellm-tags"].split(",")
-                tags = [tag.strip() for tag in _tags]
+                tags = [tag.strip() for tag in _tags if tag.strip()]
             elif isinstance(headers["x-litellm-tags"], list):
                 tags = headers["x-litellm-tags"]
-        # Check request body for tags
         if "tags" in data and isinstance(data["tags"], list):
-            tags = data["tags"]
+            return [*(tags or []), *data["tags"]]
 
         return tags
 
