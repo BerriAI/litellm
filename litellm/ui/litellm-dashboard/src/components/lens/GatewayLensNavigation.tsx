@@ -53,6 +53,7 @@ const navigationFields = {
 const model = z.object(navigationFields);
 
 export const lensFrameMessage = z.discriminatedUnion("type", [
+  z.object({ channel: z.literal(LENS_FRAME_CHANNEL), type: z.literal("location"), search: z.string() }),
   z.object({ channel: z.literal(LENS_FRAME_CHANNEL), type: z.literal("ready") }),
   z.object({ channel: z.literal(LENS_FRAME_CHANNEL), type: z.literal("auth-ready") }),
   z.object({ channel: z.literal(LENS_FRAME_CHANNEL), type: z.literal("navigation"), navigation: model }),

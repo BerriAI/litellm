@@ -46,6 +46,28 @@ it("marks the connected frame for bearer auth without adding to the dashboard qu
   expect(iframe).toHaveAttribute("data-lens-auth", "bearer-v1");
 });
 
+it("restores the selected Lens audience, date and trace when reopening the gateway", async () => {
+  window.history.replaceState(null, "", "/ui/lens/?tab=traces&host_setting=kept");
+  ready();
+  const first = render();
+  const frame = await screen.findByTitle<HTMLIFrameElement>("Lens");
+  const child = frame.contentWindow!;
+  act(() => {
+    window.dispatchEvent(new MessageEvent("message", {
+      source: child, origin: window.location.origin,
+      data: { channel: "litellm-lens:v1", type: "location", search: "tab=opportunities&company_scope=team%3ADesign&skill_date=2024-04-03&trace=example-run&frame_only=private" },
+    }));
+  });
+  expect(Object.fromEntries(new URLSearchParams(window.location.search))).toEqual({
+    tab: "opportunities", host_setting: "kept", company_scope: "team:Design", skill_date: "2024-04-03", trace: "example-run",
+  });
+  first.unmount();
+  ready();
+  render();
+  const reopened = await screen.findByTitle<HTMLIFrameElement>("Lens");
+  expect(new URL(reopened.src).search).toBe(window.location.search);
+});
+
 it("reopens a silent bearer frame and clears its recovery message after the new frame responds", async () => {
   vi.useFakeTimers();
   try {

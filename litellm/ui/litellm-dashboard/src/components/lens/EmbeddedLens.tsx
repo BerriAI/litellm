@@ -21,6 +21,22 @@ type Workspace = { state: "checking" } | LensWorkspaceAvailability;
 const gatewayUrl = (path: string): string =>
   `${resolveApiBase({ explicitBase: getProxyBaseUrl(), serverRootPath })}${path}`;
 
+const workspaceParameters = [
+  "tab", "company_scope", "skill_date", "days", "start", "end", "group_by", "match",
+  "from", "to", "trace", "trace_ref", "span", "agent", "signal", "view", "span_tab",
+] as const;
+
+function reflectWorkspaceLocation(search: string) {
+  const frame = new URLSearchParams(search);
+  const current = new URL(window.location.href);
+  for (const key of workspaceParameters) {
+    const value = frame.get(key);
+    if (value === null) current.searchParams.delete(key);
+    else current.searchParams.set(key, value);
+  }
+  if (current.href !== window.location.href) window.history.replaceState(window.history.state, "", current);
+}
+
 function LensFrame({
   source,
   credentials,
@@ -55,6 +71,10 @@ function LensFrame({
     if (!child || event.source !== child || event.origin !== origin) return;
     const parsed = lensFrameMessage.safeParse(event.data);
     if (!parsed.success) return;
+    if (parsed.data.type === "location") {
+      reflectWorkspaceLocation(parsed.data.search);
+      return;
+    }
     setStartup("ready");
     if (parsed.data.type === "auth-ready") {
       if (credentials) {
