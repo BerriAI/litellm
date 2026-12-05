@@ -528,7 +528,8 @@ def completion_cost(
                         usage_obj: dict | Usage | None = completion_response.get("usage", {})
                     else:
                         usage_obj = getattr(completion_response, "usage", {})
-                    with_known_usage_object(completion_response, usage_obj)
+                    if isinstance(usage_obj, BaseModel):
+                        with_known_usage_object(completion_response, usage_obj)
                     if isinstance(usage_obj, (DecisionsUsage, OpenAIDecisionUsage)):
                         _usage = decisions_usage(usage_obj).model_dump()
                     elif isinstance(usage_obj, ExtractionUsage):
