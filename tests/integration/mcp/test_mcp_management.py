@@ -7,7 +7,7 @@ from typing import Final
 import pytest
 import yaml
 from integration._support.client import JSON_OBJECT, Gateway, eventually
-from integration._support.database import read_rows
+from integration._support.database import read_rows, write_rows
 from integration._support.mcp import (
     McpCaller,
     McpPeer,
@@ -143,6 +143,34 @@ def test_server_rollback_restores_tools_and_writes_a_new_version(gateway: Gatewa
         assert latest.status_code == 200, latest.text
         assert latest.json()["change_type"] == "rollback", latest.text
         assert latest.json()["snapshot"] == snapshot.json()["snapshot"], latest.text
+
+
+@pytest.mark.parametrize("approval_status", (None, "approved"))
+def test_legacy_server_edits_and_rollback_preserve_history(gateway: Gateway, approval_status: str | None) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        alias: Final = "legacy" + uuid.uuid4().hex[:8]
+        identity: Final = register_mcp(scenario, peer, alias, allowed_tools=["add"])
+        write_rows(
+            "UPDATE \"LiteLLM_MCPServerTable\" SET approval_status = NULLIF(%s, '') WHERE server_id = %s",
+            (approval_status or "", identity),
+        )
+        path: Final = f"/v1/mcp/server/{identity}/versions"
+        updated: Final = gateway.request(
+            "PUT", "/v1/mcp/server", {"server_id": identity, "allowed_tools": ["multiply"]}
+        )
+        assert updated.status_code == 202, updated.text
+        rollback: Final = gateway.request("POST", f"{path}/1/rollback")
+        assert rollback.status_code == 200, rollback.text
+        history: Final = gateway.request("GET", path)
+        assert history.status_code == 200, history.text
+        assert [(entry["version"], entry["change_type"]) for entry in history.json()] == [
+            (3, "rollback"),
+            (2, "update"),
+            (1, "create"),
+        ]
+        restored: Final = gateway.request("GET", f"/v1/mcp/server/{identity}")
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["allowed_tools"] == ["add"], restored.text
 
 
 def test_guardrail_rollback_restores_mcp_hook_settings_without_disclosing_code(gateway: Gateway) -> None:

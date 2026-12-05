@@ -106,6 +106,8 @@ class McpIdentifierConflict:
     server_id: str
 
 
+_ACTIVE_MCP_APPROVAL_STATUSES: Final = (MCPApprovalStatus.active, "approved")
+
 _AUTH_FLOW_SCOPED_FIELDS: Final["frozenset[str]"] = frozenset(
     {
         "issuer",
@@ -935,7 +937,7 @@ async def get_runtime_mcp_server_rows(
     prisma_client: PrismaClient,
 ) -> Sequence["prisma_db_models.LiteLLM_MCPServerTable"]:
     where: Final[prisma_db_types.LiteLLM_MCPServerTableWhereInput] = {
-        "OR": [{"approval_status": None}, {"approval_status": {"in": ["active", "approved"]}}]
+        "OR": [{"approval_status": None}, {"approval_status": {"in": list(_ACTIVE_MCP_APPROVAL_STATUSES)}}]
     }
     return await MCPServerRepository(prisma_client, use_writer=True).table.find_many(where=where)
 
@@ -1178,7 +1180,7 @@ async def create_mcp_server_if_identifier_free(
         tx: _UserEnvVarsTransactionClient,
     ) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
         row: Final = await tx.litellm_mcpservertable.create(data=data_dict)
-        if row.approval_status == "active":
+        if row.approval_status in (None, *_ACTIVE_MCP_APPROVAL_STATUSES):
             await ConfigChange("mcp_server", "create", touched_by).record(tx, row.server_id, mcp_config_snapshot(row))
         return row
 
@@ -1348,10 +1350,13 @@ async def _update_mcp_server_row(
         before: Final = await table.find_unique(where={"server_id": server_id})
         if before is None:
             return None
-        if config_change.change_type == "rollback" and before.approval_status != "active":
+        if config_change.change_type == "rollback" and before.approval_status not in (
+            None,
+            *_ACTIVE_MCP_APPROVAL_STATUSES,
+        ):
             raise HTTPException(status_code=409, detail="Only active MCP servers can be rolled back")
         row: Final = await _update(table)
-        if row is not None and row.approval_status == "active":
+        if row is not None and row.approval_status in (None, *_ACTIVE_MCP_APPROVAL_STATUSES):
             prior: Final = mcp_config_snapshot(before)
             snapshot: Final = mcp_config_snapshot(row)
             if snapshot != prior or config_change.change_type == "rollback":
