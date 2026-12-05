@@ -2475,3 +2475,39 @@ async fn definition_owner_scope_follows_the_authz_matrix_and_never_moves() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn definition_of_a_team_takes_the_team_organization_when_the_write_leaves_it_out() {
+    bounded(async {
+        let mut env = env("agent_definition_team_org").await;
+        let group = env
+            .rig
+            .group("def-team-org", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        env.rig.publish().await;
+        let (team, me) = (env.rig.stack.fx.team, env.rig.stack.fx.owner);
+        let member = team_actor(&env, Role::Member);
+        let created = env
+            .svc
+            .create(
+                &member,
+                definition_spec(None, "orgless", ModelGroupRef::Pinned(group), (Some(team), Some(me))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.spec.owner_org, Some(env.org));
+        let unknown = definition_spec(
+            None,
+            "unknown-team",
+            ModelGroupRef::Pinned(group),
+            (Some(TeamId::new(Ulid::new())), None),
+        );
+        let result = env.svc.create(&env.platform, unknown).await;
+        assert!(
+            matches!(result, Err(AgentError::Invalid(SpecInvalid::OwnerScope))),
+            "{result:?}"
+        );
+        env.rig.close().await;
+    })
+    .await;
+}

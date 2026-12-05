@@ -564,6 +564,24 @@ where
         Ok(())
     }
 
+    /// A definition owned by a team names its organization by that team (§8.23.7.1): a write that
+    /// leaves `owner_org` out gets the team's organization from the snapshot, before it is
+    /// authorized. A team the snapshot does not know leaves the spec as sent, which `validate`
+    /// refuses.
+    fn with_team_org(&self, mut spec: AgentSpec) -> AgentSpec {
+        let team = spec.definition.as_ref().and_then(|d| d.owner_team);
+        if let (None, Some(team)) = (spec.owner_org, team) {
+            spec.owner_org = self
+                .snapshot
+                .load()
+                .orgs
+                .values()
+                .find(|config| config.teams.iter().any(|row| row.id == team))
+                .map(|config| config.org.id);
+        }
+        spec
+    }
+
     /// A definition's model group and servers, checked against the owner's visible scope and its
     /// group pinned by id (§8.23.7.1). The scope is the one keys see: the organization's own
     /// groups and servers and the gateway-wide ones granted to the organization or the owner team.
@@ -623,6 +641,7 @@ where
         spec: AgentSpec,
         idempotency: Option<IdempotencyRequest>,
     ) -> Result<Created, AgentError> {
+        let spec = self.with_team_org(spec);
         if !allowed_spec(actor, Action::Write(AdminResource::Agents), &spec) {
             return Err(AgentError::Forbidden);
         }
