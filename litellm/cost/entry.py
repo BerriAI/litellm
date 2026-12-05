@@ -496,9 +496,10 @@ def completion_cost(
         )
 
         has_model_candidate: Final = any(candidate is not None for candidate, _ in potential_model_names)
+        response_carries_usage: Final = _response_carries_usage(completion_response)
         match cost_route(call_type):
             case A2ARoute():
-                if not has_model_candidate and not _response_carries_usage(completion_response):
+                if not has_model_candidate and not response_carries_usage:
                     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
                 return A2ACostCalculator.calculate_a2a_cost(litellm_logging_obj=litellm_logging_obj)
             case McpRoute():
@@ -556,7 +557,7 @@ def completion_cost(
                 if verbose_logger.isEnabledFor(logging.DEBUG):
                     verbose_logger.debug("selected model name for cost calculation: %s", model)
 
-                if _response_carries_usage(completion_response):
+                if response_carries_usage:
                     if isinstance(completion_response, dict):
                         usage_obj: dict | Usage | None = completion_response.get("usage", {})
                     else:

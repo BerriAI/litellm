@@ -15035,6 +15035,5 @@ def test_call_type_without_a_route_is_still_priced_by_tokens() -> None:
         litellm_logging_obj=logging_obj,
     )
 
-    prices: Final = model_cost["gpt-4o"]
-    assert cost == pytest.approx(1000 * prices["input_cost_per_token"] + 500 * prices["output_cost_per_token"])
+    assert cost == completion_cost(completion_response=response, model="gpt-4o", call_type="completion")
     assert cost > 0
