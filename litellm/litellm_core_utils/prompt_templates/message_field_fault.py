@@ -9,6 +9,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_typ
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
+CALLER_MESSAGES_KWARG: Final = "_litellm_caller_messages"
 _ABSENT: Final = object()
 
 

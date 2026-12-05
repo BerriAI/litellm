@@ -136,7 +136,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     messages_have_pdf_file_part,
     messages_without_pdf_file_parts,
 )
-from litellm.litellm_core_utils.prompt_templates.message_field_fault import named_for_caller
+from litellm.litellm_core_utils.prompt_templates.message_field_fault import CALLER_MESSAGES_KWARG, named_for_caller
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
@@ -718,9 +718,6 @@ class AsyncCompletions:
         return response
 
 
-_CALLER_MESSAGES_KWARG: Final = "_litellm_caller_messages"
-
-
 @tracer.wrap()
 @client
 async def acompletion(
@@ -836,7 +833,10 @@ async def acompletion(
     custom_llm_provider = kwargs.get("custom_llm_provider", None)
     _ = _resolve_control_options(kwargs, model)
     caller_kwargs: Final = cast("Mapping[str, object]", {**kwargs})  # cast-ok: acompletion takes untyped kwargs
-    caller_messages: Final = cast("Sequence[object]", messages)  # cast-ok: acompletion takes an untyped messages list
+    caller_messages: Final = cast(  # cast-ok: acompletion takes untyped kwargs and messages
+        "Sequence[object]",
+        caller_kwargs.get(CALLER_MESSAGES_KWARG) if CALLER_MESSAGES_KWARG in caller_kwargs else messages,
+    )
     fallbacks: Final = resolve_fallbacks(caller_kwargs)
 
     ## PROMPT MANAGEMENT HOOKS ##
@@ -1050,7 +1050,7 @@ async def acompletion(
             **{
                 **without(request_kwargs, *prompt_overrides),
                 **prompt_management_marker,
-                _CALLER_MESSAGES_KWARG: caller_messages,
+                CALLER_MESSAGES_KWARG: caller_messages,
             },
         )
 
@@ -6075,7 +6075,7 @@ def completion(
     ### VALIDATE Request ###
     if model is None:
         raise ValueError("model param not passed in.")
-    caller_messages: Final[Sequence[object]] = kwargs.pop(_CALLER_MESSAGES_KWARG, messages)
+    caller_messages: Final[Sequence[object]] = kwargs.pop(CALLER_MESSAGES_KWARG, messages)
     # validate messages
     messages = validate_and_fix_openai_messages(
         messages=messages, model=model, request_kwargs=_REQUEST_KWARGS_ADAPTER.validate_python(kwargs)

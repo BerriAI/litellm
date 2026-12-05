@@ -2864,39 +2864,6 @@ class CommonBatchFilesUtils:
 
         return s3_parts[0], s3_parts[1]  # bucket, key
 
-    def extract_model_from_s3_file_path(self, s3_uri: str, optional_params: dict) -> str:
-        """
-        Extract model ID from S3 file path.
-
-        The Bedrock file transformation creates S3 objects with the model name embedded:
-        Format: s3://bucket/litellm-bedrock-files-{model}-{uuid}.jsonl
-        """
-        # Check if model is provided in optional_params first
-        if "model" in optional_params and optional_params["model"]:
-            return self.get_bedrock_model_id_from_litellm_model(optional_params["model"])
-
-        # Extract model from S3 URI path
-        # Expected format: s3://bucket/litellm-bedrock-files-{model}-{uuid}.jsonl
-        try:
-            _, object_key = self.parse_s3_uri(s3_uri)
-
-            # Extract model from object key if it follows our naming pattern
-            if object_key.startswith("litellm-bedrock-files-"):
-                # Remove prefix and suffix to get model part
-                model_part: Final = object_key[22:]  # Remove "litellm-bedrock-files-"
-                # Find the last dash before the UUID
-                parts: Final = model_part.split("-")
-                if len(parts) > 1:
-                    # Reconstruct model name (everything except the last UUID part and .jsonl)
-                    model_name = "-".join(parts[:-1])
-                    model_name = model_name.removesuffix(".jsonl")  # Remove .jsonl
-                    return model_name
-        except Exception:
-            pass
-
-        # Fallback to default model
-        return "anthropic.claude-3-5-sonnet-20240620-v1:0"
-
     def sign_aws_request(
         self,
         service_name: str,

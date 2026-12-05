@@ -76,9 +76,7 @@ async def test_process_pre_call_hook_response_string_other_call_type_raises_http
 async def test_process_pre_call_hook_response_exception_reraises(proxy_logging):
     err = RuntimeError("hook said no")
     with pytest.raises(RuntimeError, match="hook said no"):
-        await proxy_logging.process_pre_call_hook_response(
-            response=err, data={}, call_type="completion"
-        )
+        await proxy_logging.process_pre_call_hook_response(response=err, data={}, call_type="completion")
 
 
 @pytest.mark.asyncio
@@ -95,7 +93,9 @@ async def test_process_pre_call_hook_response_other_type_returns_data(proxy_logg
 
 
 @pytest.mark.asyncio
-async def test_pre_call_hook_returns_data_when_no_callbacks(proxy_logging, make_user_api_key_auth, mock_callbacks_disabled):
+async def test_pre_call_hook_returns_data_when_no_callbacks(
+    proxy_logging, make_user_api_key_auth, mock_callbacks_disabled
+):
     data = {"messages": [{"role": "user", "content": "hi"}], "model": "m", "temperature": 0.7}
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
     out = await proxy_logging.pre_call_hook(
@@ -164,7 +164,9 @@ async def test_pre_call_hook_propagates_callback_error_raises(proxy_logging, mak
 
 
 @pytest.mark.asyncio
-async def test_pre_call_hook_processes_guardrail_metadata_when_no_overrides(proxy_logging, make_user_api_key_auth, mock_callbacks_disabled):
+async def test_pre_call_hook_processes_guardrail_metadata_when_no_overrides(
+    proxy_logging, make_user_api_key_auth, mock_callbacks_disabled
+):
     """Even when no callback overrides exist, ``_process_guardrail_metadata`` runs."""
     data = {"messages": [{"role": "user"}], "model": "m", "metadata": {"guardrails": ["g1"]}}
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
@@ -305,7 +307,9 @@ async def test_default_path_still_applies_prompt_templates(proxy_logging, make_u
 
 
 @pytest.mark.asyncio
-async def test_aresponses_call_type_applies_prompt_templates_before_routing(proxy_logging, make_user_api_key_auth, monkeypatch):
+async def test_aresponses_call_type_applies_prompt_templates_before_routing(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
     """The responses surface must process registry prompts pre-routing so credentials follow the swapped model."""
     monkeypatch.setattr(litellm, "callbacks", [])
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
@@ -464,8 +468,14 @@ def test_every_pre_call_customlogger_is_deliberately_classified():
     registered = dict(PROXY_HOOKS)
     for name, cls in (
         ("banned_keywords", _load("litellm.enterprise.enterprise_hooks.banned_keywords", "ENTERPRISE_BannedKeywords")),
-        ("blocked_user_check", _load("litellm.enterprise.enterprise_hooks.blocked_user_list", "ENTERPRISE_BlockedUserList")),
-        ("detect_prompt_injection", _load("litellm.proxy.hooks.prompt_injection_detection", "OPTIONAL_PromptInjectionDetection")),
+        (
+            "blocked_user_check",
+            _load("litellm.enterprise.enterprise_hooks.blocked_user_list", "ENTERPRISE_BlockedUserList"),
+        ),
+        (
+            "detect_prompt_injection",
+            _load("litellm.proxy.hooks.prompt_injection_detection", "OPTIONAL_PromptInjectionDetection"),
+        ),
         ("azure_content_safety", _load("litellm.proxy.hooks.azure_content_safety", "PROXY_AzureContentSafety")),
     ):
         if cls is not None:
@@ -582,9 +592,7 @@ async def test_scan_raw_request_makes_blocking_order_independent(proxy_logging, 
     on the blocker, declaring the redactor first no longer lets the request
     through -- the blocker evaluates the pre-loop snapshot regardless of its
     position in the guardrails list."""
-    monkeypatch.setattr(
-        litellm, "callbacks", [_RedactingGuardrail(), _BlockOnSecretGuardrail(scan_raw_request=True)]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [_RedactingGuardrail(), _BlockOnSecretGuardrail(scan_raw_request=True)])
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
     with pytest.raises(HTTPException, match="blocked"):
         await proxy_logging.pre_call_hook(
@@ -618,9 +626,7 @@ async def test_scan_raw_request_guardrail_does_not_undo_later_masking(
                     msg["content"] = msg["content"].replace("PII_TOKEN", "[REDACTED]")
             return None
 
-    monkeypatch.setattr(
-        litellm, "callbacks", [_BlockOnSecretGuardrail(scan_raw_request=True), _PiiRedactor()]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [_BlockOnSecretGuardrail(scan_raw_request=True), _PiiRedactor()])
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
     out = await proxy_logging.pre_call_hook(
         user_api_key_dict=make_user_api_key_auth(),
@@ -681,9 +687,7 @@ async def test_scan_raw_request_isolation_survives_unpicklable_top_level_field(
     (blocking order-independence) must hold even when such a field is
     present.
     """
-    monkeypatch.setattr(
-        litellm, "callbacks", [_RedactingGuardrail(), _BlockOnSecretGuardrail(scan_raw_request=True)]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [_RedactingGuardrail(), _BlockOnSecretGuardrail(scan_raw_request=True)])
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
     data = _secret_request()
     data["litellm_logging_obj"] = _Unpicklable()
@@ -696,9 +700,7 @@ async def test_scan_raw_request_isolation_survives_unpicklable_top_level_field(
 
 
 @pytest.mark.asyncio
-async def test_scan_raw_request_snapshot_taken_before_pipelines(
-    proxy_logging, make_user_api_key_auth, monkeypatch
-):
+async def test_scan_raw_request_snapshot_taken_before_pipelines(proxy_logging, make_user_api_key_auth, monkeypatch):
     """
     veria-ai finding on BerriAI/litellm#34940: the raw snapshot was taken
     after _maybe_execute_pipelines ran, so a pipeline that masks content
@@ -1065,3 +1067,50 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
     expected: Final = [{"role": "system", "content": "Answer in one short sentence"}, *client_input]
     assert data["input"] == expected
     assert logging_obj.model_call_details["messages"] == expected
+
+
+@pytest.mark.asyncio
+async def test_a_400_after_a_proxy_prompt_template_names_the_callers_message_index(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
+    from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
+
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "IN_MEMORY_PROMPTS", {})
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "prompt_id_to_custom_prompt", {})
+    IN_MEMORY_PROMPT_REGISTRY.initialize_prompt(
+        PromptSpec(
+            prompt_id="one-word",
+            litellm_params=PromptLiteLLMParams(
+                prompt_id="one-word",
+                prompt_integration="dotprompt",
+                dotprompt_content="---\n---\nSystem: Answer in one word.",
+            ),
+        )
+    )
+    client_messages: Final = [{"role": "user", "content": "Hi"}, {"role": ["user"], "content": "Go on"}]
+    data: Final = {"model": "anthropic/claude-sonnet-5-5", "api_key": "sk-test", "messages": list(client_messages)}
+    logging_obj: Final = Logging(
+        model="anthropic/claude-sonnet-5-5",
+        messages=list(client_messages),
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-id",
+        function_id="function-id",
+    )
+    await proxy_logging._process_prompt_template(
+        data=data,
+        litellm_logging_obj=logging_obj,
+        prompt_id="one-word",
+        prompt_version=None,
+        call_type="acompletion",
+    )
+
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await litellm.acompletion(**data)
+
+    assert "Invalid type for 'messages[1].role': expected a string, got list" in str(raised.value)
