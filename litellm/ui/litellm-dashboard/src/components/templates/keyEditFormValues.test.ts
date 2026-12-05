@@ -29,9 +29,10 @@ describe("keyEditFormSchema", () => {
   it("hydrates saved MCP limits into editable rows and rejects an incomplete row", () => {
     const values = toKeyEditFormValues({
       models: [],
-      metadata: { mcp_rpm_limit: { "docs-api": 0 } },
+      metadata: { mcp_rpm_limit: { "docs-api": 0 }, cost_center: "ops" },
     } as unknown as KeyResponse);
     expect(values.mcp_rate_limits).toEqual([{ id: "docs-api", server: "docs-api", rpm: 0 }]);
+    expect(JSON.parse(values.metadata ?? "{}")).toEqual({ cost_center: "ops" });
     expect(parse({ mcp_rate_limits: [{ id: "new", server: "docs-api", rpm: null }] }).success).toBe(false);
   });
   it("accepts an empty form", () => {

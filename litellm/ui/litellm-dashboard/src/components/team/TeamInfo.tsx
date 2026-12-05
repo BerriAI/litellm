@@ -166,6 +166,7 @@ const UI_MANAGED_METADATA_KEYS: ReadonlySet<string> = new Set([
   TEAM_MEMBER_MAX_BUDGET_ALERT_EMAILS_KEY,
   "model_tpm_limit",
   "model_rpm_limit",
+  "mcp_rpm_limit",
   "default_estimated_output_tokens",
   "default_estimated_output_tokens_per_model",
   "allowed_passthrough_routes",
@@ -1235,7 +1236,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         tpd_limit: numberOrNull(values.tpd_limit),
         model_tpm_limit: modelTpmLimit,
         model_rpm_limit: modelRpmLimit,
-        ...(form.getFieldState("mcp_rate_limits").isDirty
+        ...(info.metadata?.mcp_rpm_limit !== undefined || form.getFieldState("mcp_rate_limits").isDirty
           ? { mcp_rpm_limit: mcpRowsToLimits(values.mcp_rate_limits) }
           : {}),
         max_budget: numberOrNull(values.max_budget),

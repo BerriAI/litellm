@@ -1348,6 +1348,26 @@ describe("KeyInfoView", () => {
         expect.objectContaining({ key: "test-token-123", max_budget: null }),
       );
     });
+
+    it.each([undefined, {}, { docs: 0 }])("keeps the MCP RPM editor authoritative for %j", async (limits) => {
+      await enterEditMode({
+        ...MOCK_KEY_DATA,
+        user_id: "proxy-admin-user",
+        metadata: { mcp_rpm_limit: { docs: 20 }, cost_center: "ops" },
+      } as KeyResponse);
+      await editViewMocks.onSubmit!({
+        token: MOCK_KEY_DATA.token,
+        mcp_rpm_limit: limits,
+        metadata: JSON.stringify({ mcp_rpm_limit: { docs: 40 }, cost_center: "eng" }),
+      });
+
+      const payload = vi.mocked(keyUpdateCall).mock.calls[0][1];
+      expect(payload.mcp_rpm_limit).toEqual(limits);
+      expect(payload.metadata).toEqual({
+        cost_center: "eng",
+        ...(limits === undefined && { mcp_rpm_limit: { docs: 20 } }),
+      });
+    });
   });
 
   describe("MCP tool permissions on save", () => {
