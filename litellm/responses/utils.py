@@ -843,6 +843,8 @@ class ResponsesAPIRequestUtils:
 
     @staticmethod
     def _encrypted_reasoning_item(item: object) -> Mapping[str, object] | None:
+        if isinstance(item, BaseModel):
+            return ResponsesAPIRequestUtils._encrypted_reasoning_item(item.model_dump(exclude_none=True, mode="json"))
         if not isinstance(item, dict):
             return None
         reasoning: Final = cast(Mapping[str, object], item)  # cast-ok: untyped client json
@@ -1364,7 +1366,7 @@ class ResponsesAPIRequestUtils:
 
     @staticmethod
     def extract_mcp_headers_from_request(
-        secret_fields: dict[str, Any] | None,
+        secret_fields: Mapping[str, object] | None,
         tools: Iterable[object] | None,
         mcp_auth: "UserAPIKeyAuth | None" = None,
     ) -> tuple[

@@ -1,9 +1,9 @@
-//! Each check reads the config the native app was built from and one part of a request, and names
-//! why the native app would not answer that request as Python does, or `None`. The checks run in
+//! Each check reads the config the Rust app was built from and one part of a request, and names
+//! why the Rust app would not answer that request as Python does, or `None`. The checks run in
 //! three stages, each named for what its checks read and each in order, cheapest first. `mod.rs`
 //! authenticates the caller before `CALLER` and reads the body before `BODY`, so neither happens
-//! for a request an earlier stage sent to Python. A request goes to Python only over a check's
-//! reason.
+//! for a request an earlier stage sent to Python. A JWT's body is read before it is authenticated,
+//! which changes no stage's order. A request goes to Python only over a check's reason.
 
 #[macro_use]
 mod fields;
@@ -20,7 +20,10 @@ use litellm_gateway_auth::Authenticated;
 use serde_json::{Map, Value};
 
 use super::{Admit, Refused};
-use crate::host::NativeRows;
+use crate::host::RustRows;
+
+pub(super) use body::{end_user_id, fields as body_fields};
+pub(super) use model::model;
 
 /// Why one request goes to Python: the reason the client is told, and the setting or trait behind
 /// it, which only the log names.
@@ -39,14 +42,23 @@ impl Reason {
     }
 }
 
-pub(super) type Authentication = Result<Authenticated<NativeRows>, litellm_gateway_auth::Error>;
+pub(super) type Authentication = Result<Authenticated<RustRows>, litellm_gateway_auth::Error>;
 pub(super) type Fields = Map<String, Value>;
+
+type CallerCheck = fn(&Admit, &Parts, &Authentication) -> Option<Reason>;
 
 pub(super) const HEAD: &[fn(&Admit, &Parts) -> Option<Reason>] = &[
     config::settings,
     head::route,
     head::forwarded_for,
     head::headers,
+    head::unsendable_forwarded_header,
 ];
-pub(super) const CALLER: &[fn(&Admit, &Authentication) -> Option<Reason>] = &[caller::caller];
-pub(super) const BODY: &[fn(&Admit, &Fields) -> Option<Reason>] = &[body::fields, model::model];
+/// A scrape of `/metrics` reads no caller and no body here, since the metrics app checks its
+/// allowlists and credential itself: in front of Python it goes to Python, and standalone it is
+/// put to the config and to the address its allowlist reads.
+pub(super) const SCRAPE: &[fn(&Admit, &Parts) -> Option<Reason>] =
+    &[head::scrape, config::settings, head::scrape_forwarded_for];
+pub(super) const CALLER: &[CallerCheck] = &[caller::caller, |admit, _, authentication| {
+    caller::budgets(admit, authentication)
+}];

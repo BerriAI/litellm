@@ -12,6 +12,23 @@ use serde_json::{Map, Value};
 
 use std::collections::BTreeMap;
 
+use crate::registry::Registry;
+
+pub(crate) fn fallback_lookup_groups<'a>(
+    groups: impl IntoIterator<Item = &'a str>,
+    aliases: Option<&'a Registry>,
+) -> Vec<&'a str> {
+    let mut lookup = Vec::new();
+    for group in groups.into_iter().flat_map(|group| {
+        std::iter::once(group).chain(aliases.and_then(|registry| registry.alias_of(group)))
+    }) {
+        if !lookup.contains(&group) {
+            lookup.push(group);
+        }
+    }
+    lookup
+}
+
 /// One item of a fallback list, kept as Python holds it.
 #[derive(Clone, Debug, PartialEq)]
 enum Entry {

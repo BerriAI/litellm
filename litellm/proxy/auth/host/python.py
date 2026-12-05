@@ -30,6 +30,7 @@ from litellm.models.team import LiteLLM_TeamTableCachedObj
 from litellm.models.team_membership import LiteLLM_TeamMembership
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import (
+    DB_CONNECTION_ERROR_TYPES,
     LiteLLM_JWTAuth,
     LiteLLM_OrganizationTable,
     LiteLLM_ProjectTableCachedObj,
@@ -38,6 +39,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.agent_endpoints.identity import has_legacy_identity
 from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore, resolve_managed_agent
+from litellm.proxy.agent_endpoints.okta_identity import OktaAgents, okta_issuers
 from litellm.proxy.auth.auth_checks import (
     ExperimentalUIJWTToken,
     TeamNotFoundError,
@@ -56,6 +58,7 @@ from litellm.proxy.auth.auth_checks import (
     get_team_object_by_alias,
     get_user_object,
     get_user_role,
+    read_email_verified,
     read_team,
     resolve_and_validate_end_user_id,
 )
@@ -67,15 +70,14 @@ from litellm.proxy.auth.host.facts import (
     FoundTeam,
     RegisteredAgentFacts,
     TeamMissing,
+    deactivated,
     end_user_params,
     team_facts,
     team_member_facts,
-    with_project,
 )
-from litellm.proxy.auth.host.identity import auto_registered_key
 from litellm.proxy.auth.host.steps import jwt_auto_register, team_member_add
 from litellm.proxy.auth.host.steps.budgets import BudgetChecks, proxy_budget_alert
-from litellm.proxy.auth.jwt import auth_from_result, jwt_result
+from litellm.proxy.auth.jwt import claims as claims_reading
 from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
 from litellm.proxy.auth.resolvers.grants import (
     GrantResolver,
@@ -100,14 +102,15 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     UserApiKeyCache,
     get_management_object_ttl,
 )
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.auth_cache.handle import TeamRoster
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
-from litellm.rust_bridge._native import RustIdentity
+from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.types.agents import AgentResponse
-from litellm.types.proxy.agent_identity import AgentIdentityFailure, ManagedAgentContext
+from litellm.types.proxy.agent_identity import NO_PERSON, AgentIdentityFailure, ManagedAgentContext
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
@@ -762,30 +765,9 @@ class PythonAuthHost:
         )
         return EndUserRow(end_user_id=end_user_id, end_user=end_user, params={})
 
-    async def finish_jwt(self, identity: RustIdentity.Jwt) -> UserAPIKeyAuth:
+    async def jwt_user_model_budget(self, user: LiteLLM_UserTable, user_id: str, team_id: str | None) -> None:
         """Raises `litellm.BudgetExceededError` for a user over its model budget."""
-        return await self._finish(auth_from_result(jwt_result(identity, self.api_key), self.parent_otel_span))
-
-    async def finish_auto_registered_jwt(
-        self,
-        key: UserAPIKeyAuth,
-        claims: Mapping[str, object],
-        end_user_id: str | None,
-        user_email: str | None,
-        org_id: str | None,
-        user: LiteLLM_UserTable | None,
-    ) -> UserAPIKeyAuth:
-        """Raises `litellm.BudgetExceededError` for a user over its model budget."""
-        return await self._finish(auto_registered_key(key, claims, end_user_id, user_email, org_id, user))
-
-    async def _finish(self, token: UserAPIKeyAuth) -> UserAPIKeyAuth:
-        """The JWT path's project lookup and per-model user budget check, which the key path runs as its
-        own steps."""
-        budgets: Final = self._budgets()
-        project_id: Final = token.project_id
-        finished: Final = with_project(token, None if project_id is None else await self.project(project_id))
-        await budgets.jwt_user_model(finished)
-        return finished
+        await self._budgets().jwt_user_model(user, user_id, team_id)
 
     async def key_mapping_hash(self, claim_field: str, claim_value: str, issuer: str | None) -> str | None:
         return await get_jwt_key_mapping_object(
@@ -816,7 +798,49 @@ class PythonAuthHost:
         )
 
     async def managed_agent(self, claims: Mapping[str, object]) -> ManagedAgentContext | None:
-        return await resolve_managed_agent(claims, self.prisma_client, cache=self.user_api_key_cache)
+        return await resolve_managed_agent(
+            claims,
+            self.prisma_client,
+            cache=self.user_api_key_cache,
+            okta=OktaAgents(okta_issuers(self.litellm_jwtauth), self.okta_person),
+        )
+
+    async def okta_person(self, claims: Mapping[str, object], /) -> str | AgentIdentityFailure | None:
+        reading: Final = claims_reading(claims, self.litellm_jwtauth)
+        if reading.valid_user_email is False:
+            return AgentIdentityFailure(message="The delegated person's email domain is not allowed")
+        user_id: Final = reading.effective_user_id
+        if not user_id:
+            return NO_PERSON
+        try:
+            resolved: Final = await self.resolve_user_identity(
+                user_id,
+                reading.user_email,
+                user_id,
+                False,
+                None,
+                read_email_verified(claims.get("email_verified")),
+            )
+        except (
+            *DB_CONNECTION_ERROR_TYPES,
+            DBLookupDeadlineExceeded,
+            RustDatabaseFailure,
+            ProxyException,
+            HTTPException,
+            OSError,
+            TimeoutError,
+            RuntimeError,
+            ValueError,
+        ):
+            return AgentIdentityFailure(
+                code="policy_unavailable",
+                message="Agent authorization is temporarily unavailable",
+            )
+        if resolved is None:
+            return NO_PERSON
+        if deactivated(resolved[0]):
+            return AgentIdentityFailure(message="The delegated person has been deactivated")
+        return resolved[0].user_id
 
     async def record_agent_authentication(self, agent: ManagedAgentContext) -> AgentIdentityFailure | None:
         return await AgentIdentityStore.from_client(self.prisma_client).record_authentication(agent)
