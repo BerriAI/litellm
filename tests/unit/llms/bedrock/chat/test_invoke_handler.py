@@ -1033,6 +1033,37 @@ def test_openai_chat_body_invoke_stream_rebuilds_the_tool_call_and_usage(
     assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (21, 9)
 
 
+def test_qwen3_invoke_stream_moves_inline_reasoning_to_reasoning_content(_aws_test_credentials: None) -> None:
+    model_id: Final = "qwen.qwen3-32b-v1:0"
+    deltas: Final = (
+        {"role": "assistant", "content": "<reasoning>91 is 7"},
+        {"content": " times 13</reasoning>"},
+        {"content": "No."},
+    )
+    body: Final = b"".join(
+        _bedrock_event_stream_frame(
+            _openai_chat_chunk(model_id, [{"index": 0, "delta": delta, "finish_reason": None}], None)
+        )
+        for delta in deltas
+    ) + _bedrock_event_stream_frame(
+        _openai_chat_chunk(model_id, [{"index": 0, "delta": {}, "finish_reason": "stop"}], None)
+    )
+    client: Final = HTTPHandler(
+        client=httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, content=body)))
+    )
+
+    stream: Final = litellm.completion(
+        model=f"bedrock/invoke/{model_id}",
+        messages=[{"role": "user", "content": "Is 91 prime?"}],
+        reasoning_effort="high",
+        stream=True,
+        client=client,
+    )
+    message: Final = litellm.stream_chunk_builder(list(stream)).choices[0].message
+
+    assert (message.reasoning_content, message.content) == ("91 is 7 times 13", "No.")
+
+
 def _positional_tool_call_stream(model_id: str) -> bytes:
     tool_call_start: Final = {
         "role": "assistant",

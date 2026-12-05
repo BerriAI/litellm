@@ -2845,6 +2845,11 @@ def test_normalize_json_schema_custom_types_to_object_reaches_subschemas_under_d
             True,
         ),
         ("invoke/meta.llama9", {"bedrock/invoke/meta.llama9": {"bedrock_invoke_takes_openai_chat_body": True}}, True),
+        (
+            "invoke/us.anthropic.claude-sonnet-9",
+            {"anthropic.claude-sonnet-9": {"bedrock_invoke_takes_openai_chat_body": True}},
+            False,
+        ),
         ("invoke/us.qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"mode": "chat"}}, True),
         ("invoke/qwen.qwen9-unlisted", {}, True),
         ("invoke/mistral.mistral-7b-instruct-v9:0", {}, False),
