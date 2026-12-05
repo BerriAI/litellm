@@ -726,7 +726,7 @@ def _malformed_message(index: int, message: object) -> _MalformedMessage | None:
             return _not_an_object(index)
         case {"role": str() as role} if role in _MESSAGE_ROLES:
             return None
-        case {"role": str() as role}:
+        case {"role": str() as role} if role:
             return _MalformedMessage(
                 f"messages.{index}.role",
                 f'messages: Unexpected role "{role}". Allowed roles are "user", "assistant" or "system"',

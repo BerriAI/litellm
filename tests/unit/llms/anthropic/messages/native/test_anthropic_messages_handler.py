@@ -4477,9 +4477,10 @@ async def test_bridged_messages_with_drop_params_answer_400_when_no_message_has_
     [
         ({"content": "no role"}, "messages.2.role: Field required"),
         ({"role": None, "content": "hi"}, "messages.2.role: Input should be 'user', 'assistant', 'system'"),
+        ({"role": "", "content": "hi"}, "messages.2.role: Input should be 'user', 'assistant', 'system'"),
         ("hi", "messages.2: Input does not match the expected shape."),
     ],
-    ids=["no_role", "null_role", "not_an_object"],
+    ids=["no_role", "null_role", "empty_role", "not_an_object"],
 )
 async def test_bridged_messages_with_drop_params_still_answer_400_for_a_message_without_a_role(
     monkeypatch: pytest.MonkeyPatch, model: str, message: object, error: str
