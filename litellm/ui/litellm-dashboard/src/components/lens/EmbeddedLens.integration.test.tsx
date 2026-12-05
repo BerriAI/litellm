@@ -46,6 +46,35 @@ it("marks the connected frame for bearer auth without adding to the dashboard qu
   expect(iframe).toHaveAttribute("data-lens-auth", "bearer-v1");
 });
 
+it("reopens a silent bearer frame and clears its recovery message after the new frame responds", async () => {
+  vi.useFakeTimers();
+  try {
+    ready();
+    render();
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    const original = screen.getByTitle("Lens");
+    await act(() => vi.advanceTimersByTimeAsync(12_000));
+    ready();
+    fireEvent.click(screen.getByRole("button", { name: "Reload Lens" }));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    const replacement = screen.getByTitle<HTMLIFrameElement>("Lens");
+    expect(replacement).not.toBe(original);
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: { channel: "litellm-lens:v1", type: "auth-ready" },
+          source: replacement.contentWindow,
+          origin: window.location.origin,
+        }),
+      );
+    });
+    await act(() => vi.advanceTimersByTimeAsync(12_000));
+    expect(screen.queryByRole("button", { name: "Reload Lens" })).not.toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("checks the public capability before service status using the supplied dashboard bearer", async () => {
   const otherToken = `header.${btoa(JSON.stringify({ key: "sk-other-session" }))}.signature`;
   document.cookie = `token=${otherToken}; Path=/`;
@@ -234,13 +263,26 @@ it("shows a connection problem rather than installation or upgrade for a configu
   expect(screen.queryByRole("link", { name: "Open Lens" })).not.toBeInTheDocument();
 });
 
-it.each([401, 403, 404, 503])("does not mistake a failed connection check (%s) for missing setup", async (status) => {
+it.each([
+  [401, "Your session has expired"],
+  [403, "Lens access is restricted"],
+  [404, "Could not connect to Lens"],
+  [503, "Could not connect to Lens"],
+] as const)("explains a failed connection check (%s)", async (status, title) => {
   network
     .mockResolvedValueOnce(new Response(null, { status: 404 }))
     .mockResolvedValueOnce(Response.json({ detail: "Unavailable" }, { status }));
   render();
-  expect(await screen.findByRole("heading", { name: "Could not connect to Lens" })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: title })).toBeVisible();
   expect(screen.queryByRole("link", { name: "Set up Lens" })).not.toBeInTheDocument();
+});
+
+it("recovers from an interrupted connection check without a manual reload", async () => {
+  network.mockResolvedValueOnce(ui()).mockResolvedValueOnce(new Response(null, { status: 503 }));
+  ready();
+  render();
+  expect(await screen.findByRole("heading", { name: "Could not connect to Lens" })).toBeVisible();
+  expect(await screen.findByTitle("Lens", {}, { timeout: 4000 })).toBeVisible();
 });
 
 it.each(["UI probe", "service check"])("can retry a failed %s without reloading the dashboard", async (step) => {

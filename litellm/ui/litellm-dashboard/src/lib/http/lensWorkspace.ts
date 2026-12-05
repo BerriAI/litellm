@@ -1,10 +1,11 @@
 import { backgroundFetchClient } from "./api";
+import { ApiError } from "./client";
 
 export const LENS_UI_AUTH = "bearer-v1";
 export type LensCredentials = { accessToken: string; headerName: string };
 export type LensWorkspaceAvailability =
   | { state: "served"; auth: "bearer" | "cookie" }
-  | { state: "unconfigured" | "unavailable" }
+  | { state: "unconfigured" | "unavailable" | "signedOut" | "forbidden" }
   | { state: "unsupported"; browserUrl: string };
 
 export const lensWorkspaceAvailability = async (
@@ -16,7 +17,7 @@ export const lensWorkspaceAvailability = async (
   const probe = new AbortController();
   const abortProbe = () => probe.abort();
   signal.addEventListener("abort", abortProbe, { once: true });
-  const timeout = setTimeout(abortProbe, 5000);
+  let timeout = setTimeout(abortProbe, 5000);
   try {
     const lensUrl = new URL(url, window.location.href);
     const response = await fetch(lensUrl, {
@@ -29,8 +30,10 @@ export const lensWorkspaceAvailability = async (
       new URL(response.url || lensUrl.href).origin === window.location.origin;
     const capability = response.headers.get("X-Lens-UI-Auth");
     const supportedAuth = capability === null || capability === LENS_UI_AUTH;
+    clearTimeout(timeout);
+    timeout = setTimeout(abortProbe, 5000);
     const { data: connection } = await backgroundFetchClient.GET("/lens/service", {
-      signal,
+      signal: probe.signal,
       credentials: "include",
       headers: { [headerName]: `Bearer ${accessToken}` },
     });
@@ -40,7 +43,9 @@ export const lensWorkspaceAvailability = async (
       return { state: "served", auth: capability === LENS_UI_AUTH ? "bearer" : "cookie" };
     }
     return { state: "unsupported", browserUrl: connection.browser_url ?? "" };
-  } catch {
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 401) return { state: "signedOut" };
+    if (error instanceof ApiError && error.status === 403) return { state: "forbidden" };
     return { state: "unavailable" };
   } finally {
     clearTimeout(timeout);

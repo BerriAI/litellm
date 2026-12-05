@@ -11,6 +11,9 @@ import {
   ChartNoAxesColumn,
   Database,
   FlaskConical,
+  Layers,
+  Lightbulb,
+  Radio,
   House,
   Plug,
   Settings,
@@ -77,6 +80,10 @@ export function useSetLensNavigation() {
 }
 
 const tabIcons = new Map([
+  ["overview", House],
+  ["work", Layers],
+  ["opportunities", Lightbulb],
+  ["signals", Radio],
   ["home", House],
   ["agents", Bot],
   ["traces", Activity],

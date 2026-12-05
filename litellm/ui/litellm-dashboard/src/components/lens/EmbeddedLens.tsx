@@ -21,11 +21,26 @@ type Workspace = { state: "checking" } | LensWorkspaceAvailability;
 const gatewayUrl = (path: string): string =>
   `${resolveApiBase({ explicitBase: getProxyBaseUrl(), serverRootPath })}${path}`;
 
-function LensFrame({ source, credentials }: { source: string; credentials: LensCredentials | null }) {
+function LensFrame({
+  source,
+  credentials,
+  onRetry,
+}: {
+  source: string;
+  credentials: LensCredentials | null;
+  onRetry: () => void;
+}) {
   const { t } = useTranslation();
   const { resolvedTheme } = useTheme();
   const iframe = useRef<HTMLIFrameElement>(null);
   const setNavigation = useSetLensNavigation();
+  const [startup, setStartup] = useState<"opening" | "ready" | "stalled">("opening");
+  const expectsHandshake = credentials !== null;
+  useEffect(() => {
+    if (!expectsHandshake || startup !== "opening") return;
+    const timer = window.setTimeout(() => setStartup("stalled"), 12_000);
+    return () => window.clearTimeout(timer);
+  }, [expectsHandshake, startup]);
   const origin = new URL(source, window.location.href).origin;
   const theme = resolvedTheme === "dark" ? "dark" : "light";
   const sendTheme = useCallback(() => {
@@ -40,6 +55,7 @@ function LensFrame({ source, credentials }: { source: string; credentials: LensC
     if (!child || event.source !== child || event.origin !== origin) return;
     const parsed = lensFrameMessage.safeParse(event.data);
     if (!parsed.success) return;
+    setStartup("ready");
     if (parsed.data.type === "auth-ready") {
       if (credentials) {
         child.postMessage({ channel: LENS_FRAME_CHANNEL, command: { type: "auth", ...credentials } }, origin);
@@ -67,13 +83,23 @@ function LensFrame({ source, credentials }: { source: string; credentials: LensC
   }, [sendTheme]);
 
   return (
-    <iframe
-      ref={iframe}
-      title={t("lensWorkspace.frameTitle")}
-      src={source}
-      data-lens-auth={credentials ? LENS_UI_AUTH : undefined}
-      className="h-full w-full flex-1 border-0"
-    />
+    <div className="flex h-full min-h-0 w-full flex-col">
+      {startup === "stalled" && (
+        <section role="alert" className="flex flex-wrap items-center gap-3 border-b px-6 py-4">
+          <p className="text-sm">{t("lensWorkspace.stalled")}</p>
+          <Button variant="outline" size="sm" onClick={onRetry}>
+            {t("lensWorkspace.reload")}
+          </Button>
+        </section>
+      )}
+      <iframe
+        ref={iframe}
+        title={t("lensWorkspace.frameTitle")}
+        src={source}
+        data-lens-auth={credentials ? LENS_UI_AUTH : undefined}
+        className="min-h-0 w-full flex-1 border-0"
+      />
+    </div>
   );
 }
 
@@ -99,13 +125,23 @@ function LensConnection({ accessToken, headerName }: LensCredentials) {
 
   useEffect(() => {
     const controller = new AbortController();
-    void lensWorkspaceAvailability(gatewayUrl("/lens/ui/"), { accessToken, headerName }, controller.signal).then(
-      (availability) => {
-        if (controller.signal.aborted) return;
-        setWorkspace(availability);
-      },
-    );
-    return () => controller.abort();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let retries = 0;
+    const check = () =>
+      void lensWorkspaceAvailability(gatewayUrl("/lens/ui/"), { accessToken, headerName }, controller.signal).then(
+        (availability) => {
+          if (controller.signal.aborted) return;
+          setWorkspace(availability);
+          if (availability.state === "unavailable" && retries < 3) {
+            timer = setTimeout(check, 1500 * 2 ** retries++);
+          }
+        },
+      );
+    check();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
   }, [attempt, accessToken, headerName]);
 
   if (workspace.state === "checking")
@@ -115,7 +151,13 @@ function LensConnection({ accessToken, headerName }: LensCredentials) {
       </p>
     );
   if (workspace.state === "served")
-    return <LensFrame source={source} credentials={workspace.auth === "bearer" ? { accessToken, headerName } : null} />;
+    return (
+      <LensFrame
+        source={source}
+        onRetry={retry}
+        credentials={workspace.auth === "bearer" ? { accessToken, headerName } : null}
+      />
+    );
   if (workspace.state === "unconfigured") return <LensIntroduction onRetry={retry} />;
   return (
     <div className="flex min-h-96 flex-1 items-center justify-center px-6 py-16 sm:px-10">
