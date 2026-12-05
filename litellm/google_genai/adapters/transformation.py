@@ -372,6 +372,10 @@ def _numbered_tool_call_id(tool_call_id: str, number: int) -> str:
     return f"{call_id}_{number}{separator}{thought_signature}"
 
 
+def _unsigned_tool_call_id(tool_call_id: str) -> str:
+    return tool_call_id.partition(THOUGHT_SIGNATURE_SEPARATOR)[0]
+
+
 def _genai_function_call_part(call_id: str | None, name: str, args: Mapping[str, object]) -> _GenAIPart:
     function_call: Final[_GenAIFunctionCall] = (
         {"id": call_id, "name": name, "args": args} if call_id else {"name": name, "args": args}
@@ -488,9 +492,11 @@ def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageV
     def next_unique_id(base_id: str) -> str:
         candidates: Final = chain((base_id,), (_numbered_tool_call_id(base_id, n) for n in suffix_counters[base_id]))
         unique_id: Final = next(
-            capped for candidate in candidates if (capped := cap_tool_call_id_length(candidate)) not in used_ids
+            capped
+            for candidate in candidates
+            if _unsigned_tool_call_id(capped := cap_tool_call_id_length(candidate)) not in used_ids
         )
-        used_ids.add(unique_id)
+        used_ids.add(_unsigned_tool_call_id(unique_id))
         return unique_id
 
     def register_call(call: ChatCompletionAssistantToolCall) -> ChatCompletionAssistantToolCall:

@@ -2292,11 +2292,52 @@ def test_thought_signed_client_ids_keep_their_signature_when_shortened_or_number
     upstream_parts: Final = [call_id.partition(THOUGHT_SIGNATURE_SEPARATOR) for call_id in call_city_by_id]
     tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
     assert len(call_city_by_id) == 3
+    assert call_city_by_id[rome_id] == "Rome"
     assert all(len(call_id) <= 64 and kept == signature for call_id, _, kept in upstream_parts)
     assert [(call_city_by_id[call_id], content) for call_id, content in tool_results] == [
         ("Rome", '{"city": "Rome"}'),
         ("Paris", '{"city": "Paris"}'),
         ("Rome again", '{"city": "Rome again"}'),
+    ]
+
+
+def test_client_ids_differing_only_in_thought_signature_stay_unique_once_signatures_are_stripped() -> None:
+    cities: Final = (
+        ("call_rome", "Rome"),
+        (f"call_rome{THOUGHT_SIGNATURE_SEPARATOR}CiQBsigA", "Milan"),
+        (f"call_rome{THOUGHT_SIGNATURE_SEPARATOR}CiQBsigB", "Turin"),
+    )
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": call_id, "name": "lookup", "args": {"city": city}}} for call_id, city in cities
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": call_id, "name": "lookup", "response": {"city": city}}}
+                for call_id, city in reversed(cities)
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    calls: Final = [call for msg in messages if msg["role"] == "assistant" for call in msg["tool_calls"]]
+    city_by_unsigned_id: Final = {
+        call["id"].partition(THOUGHT_SIGNATURE_SEPARATOR)[0]: json.loads(call["function"]["arguments"])["city"]
+        for call in calls
+    }
+    tool_results: Final = [
+        (msg["tool_call_id"].partition(THOUGHT_SIGNATURE_SEPARATOR)[0], msg["content"])
+        for msg in messages
+        if msg["role"] == "tool"
+    ]
+    assert len(city_by_unsigned_id) == 3
+    assert [(city_by_unsigned_id[call_id], content) for call_id, content in tool_results] == [
+        ("Turin", '{"city": "Turin"}'),
+        ("Milan", '{"city": "Milan"}'),
+        ("Rome", '{"city": "Rome"}'),
     ]
 
 
