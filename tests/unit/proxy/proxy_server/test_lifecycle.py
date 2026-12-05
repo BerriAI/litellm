@@ -897,6 +897,29 @@ def test_get_litellm_model_info_uses_base_model_for_lookup(monkeypatch):
     }
 
 
+def test_get_litellm_model_info_honors_custom_llm_provider(monkeypatch):
+    import litellm
+
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    model = {
+        "model_name": "my-reasoner",
+        "litellm_params": {
+            "model": "deepseek-reasoner",
+            "custom_llm_provider": "openai",
+            "api_base": "https://api.example.com/v1",
+        },
+        "model_info": {},
+    }
+    result = get_litellm_model_info(model=model)
+
+    try:
+        direct = litellm.get_model_info("deepseek-reasoner", custom_llm_provider="openai")
+    except Exception:
+        direct = {}
+    assert normalize(result) == normalize(direct)
+    assert result.get("litellm_provider", "openai") == "openai"
+
+
 def test_get_litellm_model_info_invalid_empty_dict_returns_empty():
     """Empty input means model_to_lookup is None — internal exception is caught
     and the function returns {}."""
