@@ -3,6 +3,7 @@ Mock tests for vercel_ai_gateway provider
 """
 
 import json
+import math
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -10,9 +11,8 @@ import respx
 
 import litellm
 from litellm import completion
+from litellm.cost.dispatch import cost_per_token
 from litellm.llms.vercel_ai_gateway.chat.transformation import VercelAIGatewayConfig
-from litellm.cost_calculator import cost_per_token
-import math
 
 
 @pytest.fixture

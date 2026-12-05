@@ -723,6 +723,7 @@ ROUTER_RESERVED_METADATA_FIELDS: Final = frozenset(
     {
         "attempted_fallbacks",
         "client_seen_attempt",
+        "deployment_model_name",
         "failed_fallback_attempts",
         "original_model_group",
         "previous_models",
@@ -3506,6 +3507,12 @@ async def add_litellm_data_to_request(
     data[_metadata_variable_name][  # rebind-ok: adds member budget for spend tracking
         "user_api_key_team_member_model_max_budget"
     ] = user_api_key_dict.team_member_model_max_budget
+    org_budgets: Final = user_api_key_dict.organization_model_max_budgets
+    data[_metadata_variable_name]["user_api_key_organization_model_max_budgets"] = org_budgets  # rebind-ok: out-param
+    project_budgets: Final = user_api_key_dict.project_model_max_budgets
+    data[_metadata_variable_name]["user_api_key_project_model_max_budgets"] = project_budgets  # rebind-ok: out-param
+    tag_model_budgets: Final = user_api_key_dict.tag_model_max_budgets
+    data[_metadata_variable_name]["user_api_key_tag_model_max_budgets"] = tag_model_budgets  # rebind-ok: out-param
     data[_metadata_variable_name].update(carried_budget_metadata(user_api_key_dict))
 
     data[_metadata_variable_name]["user_api_key_metadata"] = strip_callback_config(user_api_key_dict.metadata)

@@ -1304,7 +1304,9 @@ def test_converse_reply_on_a_route_pinned_deployment_is_priced_like_an_unpinned_
 
 
 APP_PROFILE_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
-APP_PROFILE_ARN_NAMED_LIKE_A_PROVIDER = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/nova2kq1zz9x"
+APP_PROFILE_ARN_NAMED_LIKE_A_PROVIDER = (
+    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/nova2kq1zz9x"
+)
 BASE_MODEL_PARAMS: Final[dict[str, object]] = {"metadata": {"model_info": {"base_model": f"bedrock/{CONVERSE_MODEL}"}}}
 
 
