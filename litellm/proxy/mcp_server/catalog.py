@@ -580,6 +580,41 @@ class CatalogSnapshots:
 
         return new_registry
 
+    async def _register_db_candidate(
+        self,
+        server: MCPServer,
+        previous: MCPServer | None,
+        candidates: Mapping[str, MCPServer],
+    ) -> bool:
+        from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
+
+        if server is previous:
+            return True
+        config_fallback: Final = self.manager.config_mcp_servers.get(server.server_id) if previous is None else None
+        routes: Final = self.routing()
+        tools: Final = global_mcp_tool_registry.tools
+        fallback_routing: Final = (dict(routes), dict(tools)) if config_fallback is not None else None
+        try:
+            # The final short prefix must be assigned before generating OpenAPI tools.
+            self.manager.assign_unique_short_prefix(server, registry=candidates)
+            if replaced := previous or config_fallback:
+                self.manager.remove_server_tool_routing(replaced)
+            await self.manager.maybe_register_openapi_tools(server, initialize_mapping=False)
+        except Exception as exc:
+            if fallback_routing is None:
+                self.manager.remove_server_tool_routing(server)
+            else:
+                fallback_routes, fallback_tools = fallback_routing
+                routes.clear()
+                routes.update(fallback_routes)
+                tools.clear()
+                tools.update(fallback_tools)
+            verbose_logger.exception(
+                "Skipping MCP server %s (%s) during DB reload: %s", server.server_id, server.alias, exc
+            )
+            return False
+        return True
+
     async def _reload(self, *, reuse_unchanged: bool) -> tuple[bool, frozenset[str]]:
         from litellm.proxy.management_endpoints.mcp_management_endpoints import (
             get_prisma_client_or_throw,
@@ -595,7 +630,6 @@ class CatalogSnapshots:
         # Load only "active", legacy "approved", and NULL (no approval workflow) rows.
         # Pending/rejected servers are excluded at the DB level so we never load them.
         from litellm.proxy.mcp_server.db import get_runtime_mcp_server_rows
-        from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 
         raw_rows: Final[Sequence[BaseModel]] = await get_runtime_mcp_server_rows(prisma_client)
         database_identity: Final = hashlib.sha256(
@@ -611,35 +645,9 @@ class CatalogSnapshots:
         # Assign short prefixes against the full candidate set without
         # publishing the staged registry to concurrent callers.
         registered_registry: Final[dict[str, MCPServer]] = {}
-        routes: Final = self.routing()
-        tools: Final = global_mcp_tool_registry.tools
         for server_id, new_server in new_registry.items():
-            previous_server: Final = previous_registry.get(server_id)
-            config_fallback: Final = self.manager.config_mcp_servers.get(server_id) if previous_server is None else None
-            fallback_routing: Final = (dict(routes), dict(tools)) if config_fallback is not None else None
-            try:
-                if new_server is not previous_server:
-                    # The final short prefix must be assigned before generating OpenAPI tools.
-                    self.manager.assign_unique_short_prefix(new_server, registry=new_registry)
-                    if replaced_server := previous_server or config_fallback:
-                        self.manager.remove_server_tool_routing(replaced_server)
-                    await self.manager.maybe_register_openapi_tools(new_server, initialize_mapping=False)
+            if await self._register_db_candidate(new_server, previous_registry.get(server_id), new_registry):
                 registered_registry[server_id] = new_server
-            except Exception as e:
-                if fallback_routing is None:
-                    self.manager.remove_server_tool_routing(new_server)
-                else:
-                    fallback_routes, fallback_tools = fallback_routing
-                    routes.clear()
-                    routes.update(fallback_routes)
-                    tools.clear()
-                    tools.update(fallback_tools)
-                verbose_logger.exception(
-                    "Skipping MCP server %s (%s) during DB reload: %s",
-                    new_server.server_id,
-                    getattr(new_server, "alias", None),
-                    e,
-                )
 
         dropped_registry_keys: Final = previous_registry.keys() - registered_registry.keys()
         for registry_key in dropped_registry_keys:
