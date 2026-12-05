@@ -9870,7 +9870,8 @@ async def _apply_streaming_chunk_hooks(
         )
     except Exception as e:
         request_view: Final = cast(Mapping[str, object], request_data)  # cast-ok: request_data is an untyped dict
-        await ProxyLogging.bill_stream_ended_by_proxy_error(request_view, stream, e)
+        if not await ProxyLogging.bill_stream_ended_by_proxy_error(request_view, stream, e):
+            ProxyLogging.fire_deferred_stream_logging(request_data)
         raise
 
     if isinstance(chunk, (ModelResponse, ModelResponseStream)):

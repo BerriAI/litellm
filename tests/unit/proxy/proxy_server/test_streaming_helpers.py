@@ -753,6 +753,41 @@ async def test_apply_streaming_chunk_hooks_block_bills_what_the_provider_already
     assert stream.logging_obj.model_call_details["response_cost"] > 0
 
 
+@pytest.mark.asyncio
+async def test_apply_streaming_chunk_hooks_crash_after_the_stream_ended_still_logs_its_success(monkeypatch):
+    stream: Final = await litellm.acompletion(
+        model="gpt-6-luna",
+        messages=[{"role": "user", "content": "Tell me about the lighthouse keeper"}],
+        stream=True,
+        mock_response="The lighthouse keeper lights the lamp at dusk.",
+    )
+    assert isinstance(stream, CustomStreamWrapper)
+    success_dispatches: Final[list[object]] = []
+
+    async def _dispatch_success(*args: object) -> None:
+        success_dispatches.append(args)
+
+    stream.logging_obj._on_deferred_stream_complete = _dispatch_success
+    chunks: Final = [chunk async for chunk in stream]
+
+    async def _crash(*, user_api_key_dict, response, data, str_so_far=None):
+        raise ValueError("chunk hook crashed")
+
+    monkeypatch.setattr(ps.proxy_logging_obj, "async_post_call_streaming_hook", _crash)
+
+    with pytest.raises(ValueError, match="chunk hook crashed"):
+        await _apply_streaming_chunk_hooks(
+            chunk=chunks[0],
+            user_api_key_dict=_user_auth(),
+            request_data={"litellm_logging_obj": stream.logging_obj},
+            str_so_far="",
+            stream=stream,
+        )
+    await asyncio.sleep(0)
+
+    assert len(success_dispatches) == 1
+
+
 # ---------------------------------------------------------------------------
 # _format_streaming_sse_chunk
 # ---------------------------------------------------------------------------
