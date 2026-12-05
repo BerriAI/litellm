@@ -14,9 +14,10 @@ use crate::{
     engine::{Ctx, Unverifiable},
     limiter::{
         ParallelRequestLimiter, PolicyFacts, agent_policy, auth_members, customer_scopes,
-        python_int_error, request_facts,
+        min_tpm_limit, python_int_error, request_facts,
     },
     refusal,
+    socket_turn::{ReservedTurn, TurnTokens, reserved_turn, turn_amounts},
     state::LimiterState,
     status::Response,
 };
@@ -57,6 +58,8 @@ pub enum Action {
     },
     /// Reserve a router fallback target's per-model limits, recording the model on the request.
     FallbackTarget { model: String },
+    /// Reserve one Responses WebSocket turn on every token window, the PTU share weighted.
+    ReserveSocketTurn(TurnTokens),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -75,9 +78,10 @@ pub struct ScopedInputs {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
-    Built,
+    Built { min_tpm_limit: Option<i64> },
     Checked(Result<Response, Unverifiable>),
     Allowed(bool),
+    ReservedTurn(Result<ReservedTurn, Unverifiable>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -189,8 +193,29 @@ impl ParallelRequestLimiter {
             request,
         };
         let empty = descriptors.is_empty();
+        let ceiling = inputs.lookups.ptu_ceiling.as_ref();
         let outcome = match inputs.action {
-            Action::Build => Outcome::Built,
+            Action::Build => Outcome::Built {
+                min_tpm_limit: min_tpm_limit(&descriptors, ceiling),
+            },
+            Action::ReserveSocketTurn(turn) => {
+                let amounts = match turn_amounts(&descriptors, ceiling, turn) {
+                    Ok(amounts) => amounts,
+                    Err(abort) => return Ok(Err(*abort)),
+                };
+                let increments: Vec<(i64, i64)> =
+                    amounts.iter().map(|amount| (0, *amount)).collect();
+                let response = self
+                    .engine()
+                    .atomic_check_and_increment(&descriptors, &increments, ctx)
+                    .await;
+                Outcome::ReservedTurn(reserved_turn(
+                    response,
+                    &descriptors,
+                    &amounts,
+                    self.engine().settings().window_size,
+                ))
+            }
             Action::FallbackTarget { model } => {
                 match self
                     .fallback_target_allowed(

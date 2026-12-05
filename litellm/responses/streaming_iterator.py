@@ -41,7 +41,7 @@ from litellm.constants import (
     RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY,
     STREAM_SSE_DONE_STRING,
 )
-from litellm.exceptions import MidStreamFallbackError, RateLimitError, ServiceUnavailableError
+from litellm.exceptions import BadRequestError, MidStreamFallbackError, RateLimitError, ServiceUnavailableError
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
@@ -2504,13 +2504,16 @@ def _with_served_context_tokens(served: Mapping[str, int], terminal_event: objec
     output_tokens: Final = usage.get("output_tokens") if _is_json_object(usage) else None
     if not isinstance(response_id, str) or not isinstance(input_tokens, int) or not isinstance(output_tokens, int):
         return served
+    input_details: Final = usage.get("input_tokens_details") if _is_json_object(usage) else None
+    cached_tokens: Final = input_details.get("cached_tokens") if _is_json_object(input_details) else None
     uncarried_instruction_tokens: Final = (
         len(instruction_text(response.get("instructions"))) // _FRAME_CHARS_PER_TOKEN_ESTIMATE
     )
+    charged_tokens: Final = input_tokens + output_tokens - (cached_tokens if isinstance(cached_tokens, int) else 0)
     return MappingProxyType(
         {
             **served,
-            _original_response_id(response_id): max(input_tokens + output_tokens - uncarried_instruction_tokens, 0),
+            _original_response_id(response_id): max(charged_tokens - uncarried_instruction_tokens, 0),
         }
     )
 
@@ -2590,7 +2593,7 @@ async def _admit_frame_turn(
         return _AdmittedTurn()
     try:
         return _AdmittedTurn(await admission(turn_params))
-    except RateLimitError as refusal:
+    except (RateLimitError, BadRequestError) as refusal:
         return _RefusedTurn(refusal)
     except Exception as e:
         verbose_logger.exception("Responses WS turn admission failed: %s", e)
@@ -2648,18 +2651,16 @@ def turn_refusal_frame(refusal: RateLimitError) -> str:
     return responses_ws_error_frame(429, "rate_limit_exceeded", str(refusal), headers=refusal.headers or {})
 
 
-def _turn_admission_error_frame(failure: Exception, status: int) -> str:
-    return responses_ws_error_frame(status, "server_error", str(failure))
-
-
 def _turn_rejection_frame(rejection: Exception) -> str:
     match rejection:
         case RateLimitError():
             return turn_refusal_frame(rejection)
-        case ServiceUnavailableError():
-            return _turn_admission_error_frame(rejection, rejection.status_code)
+        case BadRequestError() | ServiceUnavailableError():
+            return responses_ws_error_frame(
+                rejection.status_code, responses_ws_error_type(rejection.status_code), str(rejection)
+            )
         case _:
-            return _turn_admission_error_frame(rejection, 500)
+            return responses_ws_error_frame(500, "server_error", str(rejection))
 
 
 RESPONSES_WS_LOGGED_EVENT_TYPES: Final = [

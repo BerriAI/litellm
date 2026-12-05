@@ -2352,13 +2352,18 @@ def _admit_responses_websocket_turns(
     deployment_admission: ResponsesWsTurnAdmission | None = None,
     tpm_limit: int | None = 1000,
     connection_open: bool = True,
+    context_tokens: int = 0,
+    team_id: str | None = None,
+    model: str = "gpt-4o",
 ) -> ResponsesWsTurnAdmission:
     if connection_open:
         get_or_create_request_stash().owner_litellm_call_id = "responses-websocket-open"
     admit: Final = with_token_limit_checks(
         deployment_admission,
-        ResponsesWsTokenLimits((handler,), UserAPIKeyAuth(api_key=api_key, tpm_limit=tpm_limit), "gpt-4o"),
-        context_tokens=0,
+        ResponsesWsTokenLimits(
+            (handler,), UserAPIKeyAuth(api_key=api_key, tpm_limit=tpm_limit, team_id=team_id), model
+        ),
+        context_tokens=context_tokens,
     )
     assert admit is not None
     return admit
@@ -2386,6 +2391,120 @@ async def test_concurrent_responses_websocket_turns_cannot_reserve_past_the_key_
 
     assert [type(outcome) for outcome in outcomes].count(ProxyRateLimitError) == 1
     assert _tokens(handler, "api_key", api_key) == 1000
+
+
+@pytest.mark.parametrize(
+    "history_tokens, reserved",
+    [(300, 500 + 300), (5000, 1000)],
+    ids=["history-that-fits", "history-past-the-limit"],
+)
+@pytest.mark.asyncio
+async def test_a_chained_turn_reserves_its_uncached_history_so_a_concurrent_turn_on_the_key_is_refused(
+    history_tokens: int, reserved: int
+) -> None:
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    api_key: Final = hash_token(f"sk-ws-chained-{history_tokens}")
+    _ = await _admit_responses_websocket_turns(handler, api_key, context_tokens=history_tokens)(
+        _FIVE_HUNDRED_TOKEN_TURN
+    )
+
+    with pytest.raises(ProxyRateLimitError):
+        await _admit_responses_websocket_turns(handler, api_key)(_FIVE_HUNDRED_TOKEN_TURN)
+
+    assert _tokens(handler, "api_key", api_key) == reserved
+
+
+@pytest.mark.asyncio
+async def test_a_turn_whose_uncached_history_passes_the_key_tpm_limit_is_refused_while_the_window_holds_other_usage() -> (
+    None
+):
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    api_key: Final = hash_token("sk-ws-long-history-behind-another-turn")
+    _ = await _admit_responses_websocket_turns(handler, api_key)(_FIVE_HUNDRED_TOKEN_TURN)
+
+    with pytest.raises(ProxyRateLimitError):
+        await _admit_responses_websocket_turns(handler, api_key, context_tokens=5000)(_FIVE_HUNDRED_TOKEN_TURN)
+
+    assert _tokens(handler, "api_key", api_key) == 500
+
+
+_PTU_SHARE_TURN: Final[Mapping[str, object]] = {"input": "x" * 8000, "max_output_tokens": 2000}
+
+
+def _ptu_share_ceiling():
+    resolve, _ = _ptu_ceiling_for("t", "test-model", tpm_limit=15_000, ratio=4.0)
+    return resolve
+
+
+def _ptu_share_handler() -> _PROXY_MaxParallelRequestsHandler:
+    return _PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), ptu_team_ceiling_resolver=_ptu_share_ceiling()
+    )
+
+
+async def _http_ptu_reservation(body: Mapping[str, object]) -> int:
+    cache: Final = DualCache()
+    handler: Final = NativeLimiter(
+        internal_usage_cache=InternalUsageCache(cache), ptu_team_ceiling_resolver=_ptu_share_ceiling()
+    )
+    await handler.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-ptu-http"), team_id="t"),
+        cache=cache,
+        data={"model": "test-model", **body},
+        call_type="aresponses",
+    )
+    stash: Final = get_request_stash()
+    assert stash is not None
+    return stash.ptu_reserved_tokens
+
+
+@pytest.mark.asyncio
+async def test_concurrent_responses_websocket_turns_reserve_a_team_ptu_share_in_the_weighted_tokens_http_does() -> None:
+    http_reserved: Final = await asyncio.create_task(_http_ptu_reservation(_PTU_SHARE_TURN))
+    handler: Final = _ptu_share_handler()
+    admit: Final = _admit_responses_websocket_turns(
+        handler, hash_token("sk-ptu-ws"), tpm_limit=None, team_id="t", model="test-model"
+    )
+
+    outcomes: Final = await asyncio.gather(*(admit(_PTU_SHARE_TURN) for _ in range(3)), return_exceptions=True)
+
+    assert (http_reserved, _ptu_tokens(handler)) == (2000 + 4 * 2000, 2000 + 4 * 2000)
+    assert [type(outcome) for outcome in outcomes].count(ProxyRateLimitError) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_responses_websocket_turn_too_large_for_the_team_ptu_share_can_never_be_admitted() -> None:
+    handler: Final = _ptu_share_handler()
+    admit: Final = _admit_responses_websocket_turns(
+        handler, hash_token("sk-ptu-ws-oversize"), tpm_limit=None, team_id="t", model="test-model"
+    )
+
+    with pytest.raises(litellm.BadRequestError, match=r"needs 18000 normalized tokens.*so it can never be admitted"):
+        await admit({**_PTU_SHARE_TURN, "max_output_tokens": 4000})
+
+    assert _ptu_tokens(handler) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_failed_responses_websocket_turn_gives_each_window_back_what_it_reserved_there() -> None:
+    handler: Final = _ptu_share_handler()
+    api_key: Final = hash_token("sk-ptu-ws-failed")
+    admitted: Final = await _admit_responses_websocket_turns(
+        handler, api_key, tpm_limit=5000, context_tokens=1500, team_id="t", model="test-model"
+    )(_PTU_SHARE_TURN)
+    reserved: Final = (_tokens(handler, "api_key", api_key), _ptu_tokens(handler))
+
+    await handler.async_log_failure_event(
+        kwargs=_responses_websocket_turn_kwargs(api_key, admitted),
+        response_obj=None,
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+    )
+
+    assert (reserved, (_tokens(handler, "api_key", api_key), _ptu_tokens(handler))) == (
+        (5000, 2000 + 4 * 2000 + 1500),
+        (0, 0),
+    )
 
 
 @pytest.mark.asyncio

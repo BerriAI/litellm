@@ -2182,10 +2182,24 @@ def _counters_unverifiable() -> Exception:
     return ServiceUnavailableError(message="counters could not be verified", llm_provider="litellm_proxy", model="")
 
 
+def _past_the_team_ptu_share() -> Exception:
+    from litellm.exceptions import BadRequestError
+
+    return BadRequestError(
+        message="This request needs 18000 normalized tokens, so it can never be admitted.",
+        llm_provider="litellm_proxy",
+        model="",
+    )
+
+
 _TURN_REFUSALS: Final = pytest.mark.parametrize(
     "refusal, refusal_frame",
-    [(_out_of_tokens(), (429, "rate_limit_exceeded")), (_counters_unverifiable(), (503, "server_error"))],
-    ids=["out-of-tokens", "counters-unverifiable"],
+    [
+        (_out_of_tokens(), (429, "rate_limit_exceeded")),
+        (_counters_unverifiable(), (503, "server_error")),
+        (_past_the_team_ptu_share(), (400, "invalid_request_error")),
+    ],
+    ids=["out-of-tokens", "counters-unverifiable", "past-the-team-ptu-share"],
 )
 
 
@@ -2264,7 +2278,10 @@ _UPSTREAM_ERROR: Final = json.dumps({"type": "error", "error": {"type": "server_
 
 
 def _turn_completed(
-    input_tokens: int = 5, output_tokens: int = _OUTPUT_TOKENS_PER_TURN, instructions: str | None = None
+    input_tokens: int = 5,
+    output_tokens: int = _OUTPUT_TOKENS_PER_TURN,
+    instructions: str | None = None,
+    cached_tokens: int | None = None,
 ) -> str:
     return json.dumps(
         {
@@ -2277,6 +2294,7 @@ def _turn_completed(
                     "input_tokens": input_tokens,
                     "output_tokens": output_tokens,
                     "total_tokens": input_tokens + output_tokens,
+                    **({} if cached_tokens is None else {"input_tokens_details": {"cached_tokens": cached_tokens}}),
                 },
                 **({} if instructions is None else {"instructions": instructions}),
             },
@@ -3678,6 +3696,37 @@ class TestWebSocketTurnAdmission:
         )
         assert _retry_afters(websocket) == ([str(rate_limit_window_size())] if refused else [])
         assert outcome == (turns_sent, tokens_held)
+
+    @pytest.mark.asyncio
+    @_RELAYS
+    @pytest.mark.parametrize(
+        "cached_tokens, refused, outcome",
+        [(1400, False, (2, 500 + 500 + (1500 - 1400 + 100))), (0, True, (1, 500))],
+        ids=["mostly-cached-history", "uncached-history"],
+    )
+    async def test_a_chained_turn_reserves_only_the_history_the_limiter_charged_for(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        relay: _Relay,
+        cached_tokens: int,
+        refused: bool,
+        outcome: tuple[int, float],
+    ) -> None:
+        websocket: Final = _ClientChainingOnEachReply(_chained_on_the_reply)
+
+        relayed: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            relay,
+            websocket,
+            json.dumps(_FIVE_HUNDRED_TOKEN_FRAME),
+            tpm_limit=2000,
+            served_turn=partial(_turn_completed, 1500, 100, cached_tokens=cached_tokens),
+        )
+
+        assert [(status, error["type"]) for status, error in _errors(websocket)] == (
+            [(429, "rate_limit_exceeded")] if refused else []
+        )
+        assert relayed == outcome
 
     @pytest.mark.asyncio
     @_RELAYS

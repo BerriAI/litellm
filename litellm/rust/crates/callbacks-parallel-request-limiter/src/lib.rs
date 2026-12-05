@@ -14,6 +14,7 @@ mod python;
 mod refusal;
 mod scoped;
 mod settings;
+mod socket_turn;
 mod state;
 mod status;
 
@@ -57,5 +58,6 @@ pub use refusal::{
 };
 pub use scoped::{Action, Outcome, Scoped, ScopedInputs};
 pub use settings::TokenRateLimitType;
+pub use socket_turn::{ReservedTurn, TurnTokens};
 pub use state::{IoReservation, LimiterState, RateLimitedModel, Stash};
 pub use status::{Backend, Code, LimitKind, Response, Status, WindowIdentity, header_map};

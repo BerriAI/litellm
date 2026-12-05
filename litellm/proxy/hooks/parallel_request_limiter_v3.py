@@ -44,7 +44,7 @@ from litellm.constants import (
     NO_MAX_TOKENS_TPM_RESERVATION_FRACTION,
     RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY,
 )
-from litellm.exceptions import ServiceUnavailableError
+from litellm.exceptions import BadRequestError, ServiceUnavailableError
 from litellm.google_genai.adapters.transformation import (
     generate_content_body_to_completion,
     google_genai_config_field,
@@ -438,14 +438,12 @@ class RateLimitUnverifiableError(HTTPException):
 
 class PTUShareExceededError(HTTPException):
     def __init__(self, ceiling: PTUTeamCeiling, needed_tokens: int) -> None:
-        super().__init__(
-            status_code=HTTP_400_BAD_REQUEST,
-            detail={
-                "error": f"This request needs {needed_tokens} normalized tokens, more than your team's PTU share "
-                f"of {ceiling.model_group} allows in a minute ({ceiling.tpm_limit}), so it can never be admitted. "
-                "Lower max_tokens or shorten the prompt."
-            },
+        self.message: Final = (
+            f"This request needs {needed_tokens} normalized tokens, more than your team's PTU share "
+            f"of {ceiling.model_group} allows in a minute ({ceiling.tpm_limit}), so it can never be admitted. "
+            "Lower max_tokens or shorten the prompt."
         )
+        super().__init__(status_code=HTTP_400_BAD_REQUEST, detail={"error": self.message})
 
 
 _FAIL_CLOSED_RATE_LIMIT_ENFORCEMENT_FLAG: Final[TypeAdapter[bool | None]] = TypeAdapter(bool | None)
@@ -655,6 +653,10 @@ _NativeOp: TypeAlias = tuple[
 ]
 
 
+_NATIVE_OPS: Final = TypeAdapter(tuple[_NativeOp, ...])
+_OPTIONAL_LIMIT: Final[TypeAdapter[int | None]] = TypeAdapter(int | None)
+
+
 def reservation_operation(op: _NativeOp) -> ReservationOperation:
     key, value, kind, amount, ttl, window_start, backend = op
     increment: Final = CounterIncrement(counter=RateLimitScope(key, value).counter(kind), amount=amount, ttl=ttl)
@@ -854,7 +856,7 @@ class RequestRateLimiterStash:
     tpm_limited_tags: frozenset[str] = field(default_factory=frozenset)
     socket_agent_windows: tuple[RateLimitDescriptor, ...] = ()
     socket_turn_owner: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
-    socket_turn_reservations: Mapping[str, tuple[WindowGuardedIncrement, ...]] = field(
+    socket_turn_reservations: Mapping[str, tuple[ReservationOperation, ...]] = field(
         default_factory=lambda: MappingProxyType({})
     )
     native_state: "ParallelRequestLimiterState | None" = None
@@ -865,12 +867,12 @@ class RequestRateLimiterStash:
             self.native_capacity_state = create()
         return self.native_capacity_state
 
-    def hold_socket_turn_reservation(self, refund: tuple[WindowGuardedIncrement, ...]) -> str:
+    def hold_socket_turn_reservation(self, refund: tuple[ReservationOperation, ...]) -> str:
         reservation_id: Final = uuid.uuid4().hex
         self.socket_turn_reservations = MappingProxyType({**self.socket_turn_reservations, reservation_id: refund})
         return reservation_id
 
-    def claim_socket_turn_reservation(self, reservation_id: str) -> tuple[WindowGuardedIncrement, ...]:
+    def claim_socket_turn_reservation(self, reservation_id: str) -> tuple[ReservationOperation, ...]:
         refund: Final = self.socket_turn_reservations.get(reservation_id, ())
         self.socket_turn_reservations = MappingProxyType(
             {held_id: held for held_id, held in self.socket_turn_reservations.items() if held_id != reservation_id}
@@ -1361,40 +1363,53 @@ class ParallelRequestLimiterHook(CustomLogger):
         if not self.tpm_reservation_enabled or connection_stash is None:
             await self.enforce_token_limits_for_frame(user_api_key_dict, requested_model)
             return None
+        from litellm.proxy.hooks.parallel_request_limiter_v3_native import scoped_inputs
+
+        selection: Final = {
+            "kind": "socket_turn",
+            "agent_windows": [dict(window) for window in connection_stash.socket_agent_windows],
+            "project_io": False,
+        }
         try:
-            scoped: Final = await run_scoped(
+            inputs: Final = await scoped_inputs(
                 self,
                 user_api_key_dict,
                 MappingProxyType(
                     {"model": requested_model, "metadata": {"tags": sorted(connection_stash.tpm_limited_tags)}}
                 ),
-                {
-                    "kind": "socket_turn",
-                    "agent_windows": [dict(window) for window in connection_stash.socket_agent_windows],
-                    "project_io": False,
-                },
-                {"kind": "build"},
-                call_type=CallTypes.aresponses_websocket.value,
+                CallTypes.aresponses_websocket.value,
             )
-            if not scoped.descriptors:
+            built: Final = await run_scoped_action(self, inputs, selection, {"kind": "build"})
+            if not built.descriptors:
                 return None
-            reserved_tokens: Final = context_tokens + await self._socket_turn_token_estimate(
-                user_api_key_dict, requested_model, turn, scoped.descriptors
+            estimate: Final = await self._socket_turn_token_estimate(
+                user_api_key_dict, requested_model, turn, _OPTIONAL_LIMIT.validate_python(built.reply["min_tpm_limit"])
             )
             await wait_for_earlier_socket_turns_settled()
-            response: Final = await _native_atomic_check_and_increment(
-                self, scoped.descriptors, tuple({"tokens": reserved_tokens} for _ in scoped.descriptors)
+            reserved: Final = await run_scoped_action(
+                self,
+                inputs,
+                selection,
+                {
+                    "kind": "reserve_socket_turn",
+                    "input_tokens": estimate.input_tokens,
+                    "output_tokens": estimate.output_tokens,
+                    "history_tokens": context_tokens,
+                },
             )
+            response: Final = _native_reply(reserved.reply)
         except RateLimitUnverifiableError as unverifiable:
             raise ServiceUnavailableError(
                 message=RATE_LIMIT_UNVERIFIABLE_MESSAGE, llm_provider="litellm_proxy", model=requested_model or ""
             ) from unverifiable
+        except PTUShareExceededError as exceeded:
+            raise BadRequestError(
+                message=exceeded.message, model=requested_model or "", llm_provider="litellm_proxy"
+            ) from exceeded
         if response["overall_code"] == "OVER_LIMIT":
-            handle_rate_limit_error(self, response, scoped.descriptors, requested_model)
+            handle_rate_limit_error(self, response, reserved.descriptors, requested_model)
         reservation_id: Final = connection_stash.hold_socket_turn_reservation(
-            _socket_turn_refund_operations(
-                response.get("reservation_windows", frozenset()), reserved_tokens, self.window_size
-            )
+            tuple(map(reservation_operation, _NATIVE_OPS.validate_python(reserved.reply["refunds"])))
         )
 
         async def refund() -> None:
@@ -1415,11 +1430,11 @@ class ParallelRequestLimiterHook(CustomLogger):
         user_api_key_dict: UserAPIKeyAuth,
         requested_model: str | None,
         turn: Mapping[str, object],
-        descriptors: Sequence[RateLimitDescriptor],
-    ) -> int:
-        estimate: Final = await offload_token_count(estimate_tokens_and_unpriced_media)(
+        min_tpm_limit: int | None,
+    ) -> RequestTokenEstimate:
+        return await offload_token_count(estimate_tokens_and_unpriced_media)(
             data={"model": requested_model, **turn},
-            min_configured_tpm_limit=_minimum_descriptor_limit(descriptors, "tokens_per_unit"),
+            min_configured_tpm_limit=min_tpm_limit,
             call_type=CallTypes.aresponses.value,
             configured_output_tokens=get_estimated_output_tokens(
                 user_api_key_dict=user_api_key_dict, model_name=requested_model
@@ -1427,7 +1442,6 @@ class ParallelRequestLimiterHook(CustomLogger):
             team_id=user_api_key_dict.team_id,
             media_model_resolver=self.media_model_resolver,
         )
-        return max(estimate.input_tokens + estimate.output_tokens, 1)
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def charge_realtime_turn_usage(
@@ -2478,14 +2492,33 @@ async def run_scoped(
 ) -> _ScopedReply:
     """Build an entry point's descriptors with the native pre-call's builder from the same typed key
     records and lookups, then run ``action`` on them. A Python error the builder reproduces is raised."""
+    from litellm.proxy.hooks.parallel_request_limiter_v3_native import scoped_inputs
+
+    return await run_scoped_action(
+        limiter,
+        await scoped_inputs(limiter, user_api_key_dict, data, call_type, lookups=lookups),
+        selection,
+        action,
+        state=state,
+        batched=batched,
+    )
+
+
+async def run_scoped_action(
+    limiter: ParallelRequestLimiterHook,
+    inputs: Mapping[str, object],
+    selection: Mapping[str, object],
+    action: Mapping[str, object],
+    *,
+    state: "ParallelRequestLimiterState | None" = None,
+    batched: bool = True,
+) -> _ScopedReply:
     from litellm.proxy.hooks.parallel_request_limiter_v3_native import (
         _descriptors,  # pyright: ignore[reportPrivateUsage]  # the native's own descriptor shape
         pre_call_request,
         raise_wire_abort,
-        scoped_inputs,
     )
 
-    inputs: Final = await scoped_inputs(limiter, user_api_key_dict, data, call_type, lookups=lookups)
     reply: Final = await limiter.native_companion.run_scoped(
         {**inputs, "selection": selection, "action": action},
         state=state,
@@ -2700,20 +2733,6 @@ def _project_io_refund_operations(
     )
 
 
-def _socket_turn_refund_operations(
-    reservation_windows: frozenset[ReservationWindowIdentity], reserved_tokens: int, ttl: int
-) -> tuple[WindowGuardedIncrement, ...]:
-    return tuple(
-        WindowGuardedIncrement(
-            increment=CounterIncrement(counter=counter, amount=-reserved_tokens, ttl=ttl),
-            expected_window_start=window_start,
-            reservation_backend=backend,
-        )
-        for counter, window_start, backend in sorted(reservation_windows)
-        if counter.kind == "tokens"
-    )
-
-
 def socket_turn_reservation_id(kwargs: Mapping[str, object], key: str) -> str | None:
     litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or MappingProxyType({})
     buckets: Final = (as_str_mapping(litellm_params.get(bucket)) for bucket in ("metadata", "litellm_metadata"))
@@ -2721,7 +2740,7 @@ def socket_turn_reservation_id(kwargs: Mapping[str, object], key: str) -> str | 
     return next((held for held in reservation_ids if isinstance(held, str)), None)
 
 
-def _claimed_socket_turn_reservation(kwargs: Mapping[str, object]) -> tuple[WindowGuardedIncrement, ...]:
+def _claimed_socket_turn_reservation(kwargs: Mapping[str, object]) -> tuple[ReservationOperation, ...]:
     connection_stash: Final = get_request_stash()
     reservation_id: Final = socket_turn_reservation_id(kwargs, SOCKET_TURN_TPM_RESERVATION_ID_KEY)
     if connection_stash is None or reservation_id is None:
