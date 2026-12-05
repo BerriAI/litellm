@@ -203,7 +203,7 @@ def _running_loop() -> asyncio.AbstractEventLoop | None:
         return None
 
 
-def spawn_logging_task(
+def _spawn_logging_task(
     running_loop: asyncio.AbstractEventLoop, coroutine: Coroutine[object, object, object], *, task_name: str
 ) -> asyncio.Task[object]:
     task: Final = running_loop.create_task(coroutine)
@@ -948,7 +948,7 @@ class BaseResponsesAPIStreamingIterator:
         running_loop: Final = _running_loop()
         if running_loop is not None:
             self._record_pending_logging_task(
-                spawn_logging_task(
+                _spawn_logging_task(
                     running_loop,
                     async_post_call_success_deployment_hook(
                         request_data=request_payload,
@@ -985,7 +985,7 @@ class BaseResponsesAPIStreamingIterator:
         running_loop: Final = _running_loop()
         if running_loop is not None:
             self._record_pending_logging_task(
-                spawn_logging_task(
+                _spawn_logging_task(
                     running_loop,
                     self._run_failure_handlers_in_order(exception, traceback_exception, end_time),
                     task_name="Responses stream failure logging",
