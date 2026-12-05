@@ -26,6 +26,10 @@ async fn platform_pages_vitest_suite_passes_against_a_real_gateway() {
             "pages_platform::playground_uses_a_short_lived_key_and_never_the_session_cookie",
             "pages_platform::ui_theme_upload_rejects_svg_and_oversize_with_the_server_error_shown",
             "pages_platform::telemetry_and_moyai_nav_hidden_unless_flags_are_on",
+            "pages_platform::playground_decisions_and_compliance_reach_the_data_plane_with_the_playground_key",
+            "pages_platform::playground_agent_builder_names_the_stored_agent_route_it_lacks",
+            "pages_platform::playground_realtime_carries_the_key_as_a_subprotocol_and_never_in_the_url",
+            "pages_platform::playground_attaches_visible_mcp_servers_and_reads_vector_stores_from_the_live_route",
         ],
     )
     .await;

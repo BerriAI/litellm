@@ -16,7 +16,7 @@ interface VisibleServer {
 
 /** The MCP servers the caller may see, to attach to the conversation: the tools of the ones
  * checked are offered to the model, and the gateway's own authorization decides what they reach. */
-function McpAttach({ attached, onChange }: { attached: readonly string[]; onChange: (names: string[]) => void }) {
+export function McpAttach({ attached, onChange }: { attached: readonly string[]; onChange: (names: string[]) => void }) {
   const { t } = useTranslation();
   const groupId = useId();
   const { state } = useLoad(

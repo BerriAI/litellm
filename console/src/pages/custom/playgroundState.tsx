@@ -27,6 +27,22 @@ export interface Playground {
     args: Record<string, unknown>,
     signal?: AbortSignal,
   ) => Promise<McpToolResult>;
+  /** A realtime session with `model` over `/v1/realtime`. A browser WebSocket cannot set headers,
+   * so the key travels as the `openai-insecure-api-key.` subprotocol token the gateway reads (and
+   * never forwards upstream); it is in no URL. */
+  realtime: (model: string) => Promise<WebSocket>;
+}
+
+/** The subprotocol token prefix that carries the key of a WebSocket upgrade. */
+const KEY_SUBPROTOCOL = 'openai-insecure-api-key.';
+
+/** The WebSocket URL of a data-plane path: the data plane base (or this origin when it is empty)
+ * with `ws:` or `wss:` for `http:` or `https:`. */
+export function socketUrl(base: string, path: string, query: Readonly<Record<string, string>>): string {
+  const url = new URL(`${base}${path}`, window.location.href);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  for (const [name, value] of Object.entries(query)) url.searchParams.set(name, value);
+  return url.toString();
 }
 
 export interface McpTool {
@@ -114,6 +130,10 @@ export function usePlayground() {
       mcpCall: async (servers, name, args, abort) => {
         const resp = await send('POST', '/mcp-rest/tools/call', { name, arguments: args }, narrow(servers), abort);
         return (await resp.json()) as McpToolResult;
+      },
+      realtime: async (model) => {
+        const secret = await keys.current();
+        return new WebSocket(socketUrl(base, '/v1/realtime', { model }), ['realtime', `${KEY_SUBPROTOCOL}${secret}`]);
       },
     };
   }, team ?? 'no-team');
