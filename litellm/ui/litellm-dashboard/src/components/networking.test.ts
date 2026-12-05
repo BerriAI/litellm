@@ -191,6 +191,30 @@ describe("modelInfoCall", () => {
   });
 });
 
+describe("createGuardrailCall", () => {
+  let currentFetch: typeof global.fetch;
+
+  beforeEach(() => {
+    currentFetch = global.fetch;
+  });
+
+  afterEach(() => {
+    global.fetch = currentFetch;
+  });
+
+  it("asks for JSON, since POST /guardrails shares its path with the dashboard's guardrails page", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true, json: vi.fn().mockResolvedValue({}) });
+    global.fetch = mockFetch as unknown as typeof global.fetch;
+
+    await Networking.createGuardrailCall("token", { guardrail_name: "my-guard" });
+
+    const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+    expect(new URL(url, "http://example.com").pathname).toBe("/guardrails");
+    expect(init.method).toBe("POST");
+    expect(new Headers(init.headers).get("Accept")).toBe("application/json");
+  });
+});
+
 describe("UI config and public endpoints", () => {
   const originalFetch = global.fetch;
 

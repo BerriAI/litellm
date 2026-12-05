@@ -74,7 +74,7 @@ from litellm.integrations.custom_guardrail import (
     without_server_streaming_classification,
 )
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, LensLoggingPolicy, lens_logging_enabled
+from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
 from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
@@ -194,6 +194,7 @@ from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY,
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY,
+    LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_NAME_STATE_KEY,
     LITELLM_PASS_THROUGH_DEPLOYMENT_PRICING_STATE_KEY,
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
@@ -210,6 +211,13 @@ from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, CallTypes, Usage
 
 from .llm_provider_handlers.tinyfish_passthrough_logging_handler import (
     is_tinyfish_agent_url,
+)
+from .llm_provider_handlers.vertex_ai_live_passthrough_logging_handler import (
+    FORWARDED_LIVE_AUDIO_KWARG,
+    NO_FORWARDED_LIVE_AUDIO,
+    ForwardedLiveAudio,
+    combined_live_audio,
+    live_audio_of_client_frame,
 )
 from .llm_provider_handlers.vertex_passthrough_logging_handler import VertexPassthroughLoggingHandler
 from .streaming_handler import PassThroughStreamingHandler
@@ -496,6 +504,7 @@ _PASS_THROUGH_REQUEST_STATE_KEYS: Final = (
     LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY,
+    LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_NAME_STATE_KEY,
     LITELLM_PASS_THROUGH_DEPLOYMENT_PRICING_STATE_KEY,
 )
 
@@ -868,12 +877,18 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             _metadata["user_api_key_user_model_max_budget"] = user_api_key_dict.user_model_max_budget
             _metadata["user_api_key_team_member_model_max_budget"] = user_api_key_dict.team_member_model_max_budget
             _metadata["user_api_key_end_user_model_max_budget"] = user_api_key_dict.end_user_model_max_budget
+            _metadata["user_api_key_organization_model_max_budgets"] = user_api_key_dict.organization_model_max_budgets
+            _metadata["user_api_key_project_model_max_budgets"] = user_api_key_dict.project_model_max_budgets
+            _metadata["user_api_key_tag_model_max_budgets"] = user_api_key_dict.tag_model_max_budgets
         else:
             for field in (
                 "user_api_key_model_max_budget",
                 "user_api_key_team_model_max_budget",
                 "user_api_key_user_model_max_budget",
                 "user_api_key_end_user_model_max_budget",
+                "user_api_key_organization_model_max_budgets",
+                "user_api_key_project_model_max_budgets",
+                "user_api_key_tag_model_max_budgets",
             ):
                 _metadata.pop(field, None)
         _metadata.update(
@@ -888,6 +903,11 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         )
         if isinstance(deployment_model_info, Mapping):
             _metadata["model_info"] = dict(deployment_model_info)
+        deployment_model_name: Final = getattr(
+            _request_state, LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_NAME_STATE_KEY, None
+        )
+        if isinstance(deployment_model_name, str):
+            _metadata["deployment_model_name"] = deployment_model_name
         deployment_pricing: Final = getattr(_request_state, LITELLM_PASS_THROUGH_DEPLOYMENT_PRICING_STATE_KEY, None)
         priced_model_info: Final = (
             deployment_pricing.resolve(server_marker_free_body)
@@ -901,7 +921,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             "litellm_params": {
                 **litellm_params_in_body,
                 "metadata": _metadata,
-                LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(enabled=lens_logging_enabled(user_api_key_dict)),
+                LENS_LOGGING_POLICY_PARAM: lens_policy_for_auth(user_api_key_dict),
                 COMMITTED_BUDGET_SPEND_PARAM: user_api_key_dict.committed_budget_spend or CommittedBudgetSpend(),
                 "proxy_server_request": {
                     "url": str(request.url),
@@ -2049,7 +2069,13 @@ async def pass_through_request(
         )
         forwarded_json_body: Final = _forwarded_json_body(upstream_body, request.method, request_sent_body(request))
         await pass_through_endpoint_logging.settle_background_response_before_delete(
-            request.method, str(url), outbound_headers
+            request.method,
+            str(
+                url.copy_merge_params(requested_query_params)  # pyright: ignore[reportUnknownArgumentType]  # requested_query_params keeps its legacy untyped dict annotation
+                if requested_query_params
+                else url
+            ),
+            outbound_headers,
         )
 
         if stream:
@@ -3569,6 +3595,16 @@ async def websocket_passthrough_request(
     start_time: Final = datetime.now()
     websocket_messages: Final[list[dict[str, object]]] = []
     metered_total = 0  # rebind-ok: forward_client_to_upstream adds the measure of each client text frame it delivers
+    is_vertex_live: Final = bool(endpoint and "/vertex_ai/live" in endpoint)
+    forwarded_live_audio: ForwardedLiveAudio = NO_FORWARDED_LIVE_AUDIO  # rebind-ok: grows per delivered frame
+
+    def observe_delivered_frame(frame: str | bytes) -> None:
+        nonlocal forwarded_live_audio
+        if is_vertex_live:
+            forwarded_live_audio = combined_live_audio(  # rebind-ok: accumulate each delivered frame once
+                forwarded_live_audio, live_audio_of_client_frame(frame)
+            )
+
     litellm_call_id: Final = str(uuid.uuid4())
 
     verbose_proxy_logger.info("WebSocket passthrough (%s): Starting WebSocket connection to %s", endpoint, target)
@@ -3880,6 +3916,7 @@ async def websocket_passthrough_request(
                                 _RefuseClientFrame,
                             ):
                                 break
+                            observe_delivered_frame(text_data)
                             metered_total += _metered_client_text(meter, text_data)
                         elif bytes_data is not None:
                             if isinstance(
@@ -3894,6 +3931,7 @@ async def websocket_passthrough_request(
                                 _RefuseClientFrame,
                             ):
                                 break
+                            observe_delivered_frame(bytes_data)
                     if not _turn_owed(upstream_frame_kind, websocket_messages, ledger):
                         await upstream_ws.close()
                 except asyncio.CancelledError:
@@ -3919,7 +3957,6 @@ async def websocket_passthrough_request(
                 logging_obj.model_call_details["model"] = extracted_model
                 logging_obj.model_call_details["custom_llm_provider"] = "vertex_ai_language_models"
 
-            is_vertex_live: Final = bool(endpoint and "/vertex_ai/live" in endpoint)
             json_frame_ordinal: Final = count()
 
             def record_upstream_frame(upstream_message: str | bytes) -> None:
@@ -4026,6 +4063,8 @@ async def websocket_passthrough_request(
 
             if meter is not None:
                 _log_session_usage(logging_obj, meter.price(metered_total))
+            if is_vertex_live:
+                kwargs[FORWARDED_LIVE_AUDIO_KWARG] = forwarded_live_audio
 
             if _session_end_needs_a_row(upstream_frame_kind, websocket_messages, ledger):
                 lanes_in_flight: Final = (

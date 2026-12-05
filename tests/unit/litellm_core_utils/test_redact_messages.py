@@ -11,7 +11,7 @@ import importlib
 import json
 import os
 import threading
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Optional, Union
@@ -38,9 +38,19 @@ from litellm.litellm_core_utils.redact_messages import (
     redacted_standard_logging_payload,
     should_redact_message_logging,
 )
+from litellm.litellm_core_utils.thinking_text_layout import THINKING_TEXT_LAYOUT_KEY
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy.spend_tracking.compression_savings import extract_compression_saved_tokens
 from litellm.responses.main import mock_responses_api_response
+from litellm.types.decisions import (
+    ChoiceAnswer,
+    DecisionsResponse,
+    DecisionsUsage,
+    OpenAIChoiceAnswer,
+    OpenAIDecisionResponse,
+    OpenAIDecisionUsage,
+)
+from litellm.types.extraction import ExtractionAnswer, ExtractionResponse, ExtractionUsage
 from litellm.types.responses.main import build_web_search_call
 from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import (
@@ -241,6 +251,25 @@ def test_redaction_redacts_reasoning_copied_into_hidden_params_in_place() -> Non
     assert metadata["hidden_params"]["model_id"] == "deployment"
     assert metadata["hidden_params"]["provider_specific_fields"]["thought_signatures"] == [SIGNATURE]
     assert hidden_params == original_hidden_params
+
+
+@pytest.mark.parametrize("provider_fields", [{"provider_specific_fields": _provider_fields()}, {}])
+def test_redaction_drops_the_layout_copied_into_hidden_params(provider_fields: dict[str, object]) -> None:
+    layout: Final = (
+        {"type": "thinking", "chars": 12},
+        {"type": "search", "call_id": "srvtoolu_1"},
+        {"type": "text", "chars": 5},
+    )
+    hidden_params: Final = {"model_id": "deployment", THINKING_TEXT_LAYOUT_KEY: layout, **provider_fields}
+    metadata: Final[dict[str, object]] = {"hidden_params": hidden_params}
+    details: Final[dict[str, object]] = {"litellm_params": _request_params(metadata)}
+
+    perform_redaction(details, None)
+
+    assert details["litellm_params"]["metadata"] is metadata
+    assert THINKING_TEXT_LAYOUT_KEY not in metadata["hidden_params"], metadata
+    assert metadata["hidden_params"]["model_id"] == "deployment"
+    assert hidden_params[THINKING_TEXT_LAYOUT_KEY] == layout
 
 
 def test_per_callback_redaction_leaves_shared_request_body_and_hidden_params() -> None:
@@ -2699,3 +2728,63 @@ def test_token_data_checked_fields_checks_each_patch_on_a_plain_mapping(
     assert choice["token_ids"] == served_token_ids
     assert dict(patched) == {Field.response: patched[Field.response]}
     assert len(patched) == 1
+
+
+def _decisions_response() -> DecisionsResponse:
+    return DecisionsResponse(
+        model="decision-model",
+        answers={"intent": ChoiceAnswer(type="choice", choice=SECRET, probabilities={SECRET: 1.0})},
+        usage=DecisionsUsage(input_tokens=11, output_tokens=2),
+        citations=[{"excerpt": SECRET}],
+    )
+
+
+def _openai_decision_response() -> OpenAIDecisionResponse:
+    return OpenAIDecisionResponse(
+        model="decision-model",
+        answers=(OpenAIChoiceAnswer(name="intent", choice=SECRET, probabilities=()),),
+        usage=OpenAIDecisionUsage(input_tokens=11, output_tokens=2, total_tokens=13),
+        citations=[{"excerpt": SECRET}],
+    )
+
+
+def _extraction_response() -> ExtractionResponse:
+    return ExtractionResponse(
+        model="extraction-model",
+        answers={"customer": ExtractionAnswer(type="text", value=SECRET, span=(0, len(SECRET)))},
+        truncated=False,
+        state_text=SECRET,
+        usage=ExtractionUsage(input_tokens=11, output_tokens=2),
+        citations=[{"excerpt": SECRET}],
+    )
+
+
+ANSWER_RESPONSES: Final = MappingProxyType(
+    {
+        "decisions": _decisions_response,
+        "openai_decision": _openai_decision_response,
+        "extraction": _extraction_response,
+    }
+)
+
+
+@pytest.mark.parametrize("make_response", ANSWER_RESPONSES.values(), ids=tuple(ANSWER_RESPONSES))
+@pytest.mark.parametrize("via_custom_logger", [False, True], ids=["perform_redaction", "custom_logger"])
+def test_answer_responses_keep_their_type_and_usage_but_drop_answer_content(
+    make_response: Callable[[], DecisionsResponse | OpenAIDecisionResponse | ExtractionResponse],
+    via_custom_logger: bool,
+) -> None:
+    response: Final = make_response()
+    response.set_hidden_params({"response_cost": 0.25})
+    redacted: Final = (
+        redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
+        if via_custom_logger
+        else perform_redaction({}, response)
+    )
+
+    assert type(redacted) is type(response)
+    assert SECRET not in redacted.model_dump_json()
+    assert redacted.usage == response.usage
+    assert redacted.model == response.model
+    assert redacted.hidden_params["response_cost"] == 0.25
+    assert SECRET in response.model_dump_json()

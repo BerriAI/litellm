@@ -1764,7 +1764,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                   })}
                 </p>
               )}
-              {canEditTeam && (
+              {canEditAsProxyAdmin && (
                 <div className="mt-4">
                   <AIToolBudgets key={teamId} teamId={teamId} />
                 </div>
@@ -1989,6 +1989,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           onMemberSpendReset={refreshTeamData}
           onMemberBudgetReset={refreshTeamData}
           onMemberKeysCreated={refreshTeamData}
+          onMembersAdded={refreshTeamData}
           setSelectedEditMember={setSelectedEditMember}
           setIsEditMemberModalVisible={setIsEditMemberModalVisible}
           setIsAddMemberModalVisible={setIsAddMemberModalVisible}
@@ -3029,7 +3030,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         initialData={selectedEditMember}
         mode="edit"
         perToolLimits={
-          isEditMemberModalVisible && selectedEditMember?.user_id ? (
+          canEditAsProxyAdmin && isEditMemberModalVisible && selectedEditMember?.user_id ? (
             <AIToolBudgets key={selectedEditMember.user_id} teamId={teamId} userId={selectedEditMember.user_id} />
           ) : null
         }

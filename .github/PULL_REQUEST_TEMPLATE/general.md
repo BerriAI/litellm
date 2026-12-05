@@ -4,19 +4,18 @@
      Drop every section you have nothing to put in, heading included: a bare "## Relevant issues" or
      "## Affected release" with nothing under it must not appear in the final description -->
 
-## Handwritten 1-3 sentence description
+## Description
 
-<!-- The author writes this in their own words, and it can be left empty. AI agents never write here and leave the
-     placeholder line below as is, and when updating an existing PR they keep whatever the author wrote. Keep this heading
-     Say what the PR does for users and why, then anything that keeps it working over time (a sync job, a config someone owns)
+<!-- AI agents may write this section. In 2-3 sentences of plain English, explain what the PR does for users and why,
+     as if explaining the change to a teammate. When updating an existing PR, keep whatever the author wrote. Keep this heading
      No bullets, tables, or code names here. Caveats come right below this section, and everything else goes inside the Details block
-     One exception for agents: when the PR breaks a supported public contract (see the conventional commits rule in AGENTS.md),
-     add one sentence here starting "Breaking change:" naming who is affected and what to change before upgrading, and put `!`
+     When the PR breaks a supported public contract (see the conventional commits rule in AGENTS.md),
+     add one sentence here, on its own line with a blank line before it, starting "Breaking change:" naming who is affected and what to change before upgrading, and put `!`
      after the type or scope in the title, e.g. `refactor(proxy)!: ...`. Never add either one to a PR that does not meet that bar -->
 
-[insert handwritten description here]
+[insert 2-3 sentence description here]
 
-## Caveats (if any)
+## Caveats
 
 <!-- Group caveats under severity subheadings (### Severe, ### High, ### Medium, ### Low), with
      short bullet points inside each, just like the TLDR: one line per bullet, roughly 10 words max
@@ -37,7 +36,7 @@
      human reader
      If you assumed something instead of testing it, e.g. "only reproduces with X on" or "no
      user-observable behavior difference", list it here too with what breaks if it is wrong
-     Keep this section here, top-level and right below the handwritten description, never inside the Details block
+     Keep this section here, top-level and right below the Description section, never inside the Details block
      Drop this section if there are none -->
 
 <details>
@@ -47,7 +46,7 @@
 
 <!-- Fill in the bullets below and keep each one short and concrete: one line per bullet, roughly 10 words max
      If the PR intentionally changes what existing users see or how a screen behaves, add a line under the bullets that starts "Intentional product change:" describing what changes, why, and what users lose. Reviewers must never have to infer a deliberate UX change from the diff
-     That line does not mark the PR as breaking. A change that breaks a supported public contract also needs the `!` title and the "Breaking change:" sentence described in the handwritten section -->
+     That line does not mark the PR as breaking. A change that breaks a supported public contract also needs the `!` title and the "Breaking change:" sentence specified in the Description section -->
 
 Problem this solves:
 

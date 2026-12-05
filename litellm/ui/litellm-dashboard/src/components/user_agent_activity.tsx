@@ -19,6 +19,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { BarChart, STACKED_USAGE_PALETTE } from "@/components/shared/charts";
 import { ChartSkeleton, Panel, Segmented } from "@/app/(dashboard)/usage/_components/components/overview/Primitives";
+import { proxyAdminTierRoles } from "@/utils/roles";
 import { userAgentSummaryCall, tagDauCall, tagWauCall, tagMauCall, tagDistinctCall } from "./networking";
 import PerUserUsage from "./per_user_usage";
 import type { DateRangePickerValue } from "@/components/shared/date_picker_types";
@@ -254,12 +255,11 @@ const UserAgentActivity: React.FC<UserAgentActivityProps> = ({
 
     setSummaryLoading(true);
     try {
-      const summary = await userAgentSummaryCall(
-        accessToken,
-        dateValue.from,
-        dateValue.to,
-        selectedTags.length > 0 ? [...selectedTags] : undefined,
-      );
+      // Per-tool totals are proxy-admin-only and cannot be narrowed by User-Agent tags, so a selected
+      // client or any other viewer gets the tag summary instead.
+      const byTool = userRole !== null && proxyAdminTierRoles.includes(userRole) ? ("ai-tools" as const) : undefined;
+      const filter = selectedTags.length > 0 ? selectedTags : byTool;
+      const summary = await userAgentSummaryCall(accessToken, dateValue.from, dateValue.to, filter);
       setSummaryData(summary);
     } catch (error) {
       console.error("Failed to fetch user agent summary data:", error);

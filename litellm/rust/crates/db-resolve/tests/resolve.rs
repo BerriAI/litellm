@@ -240,7 +240,27 @@ async fn a_malformed_configured_timeout_is_refused_by_name() {
 #[rstest]
 #[case::disabled("?sslmode=disable", SslMode::Disable, None)]
 #[case::required("?sslmode=require", SslMode::Require, None)]
-#[case::libpq_verify_ca("?sslmode=verify-ca", SslMode::VerifyFull, None)]
+#[case::libpq_verify_ca("?sslmode=verify-ca", SslMode::VerifyCa, None)]
+#[case::libpq_verify_ca_root_cert(
+    "?sslmode=verify-ca&sslrootcert=/ca.pem",
+    SslMode::VerifyCa,
+    Some("/ca.pem")
+)]
+#[case::libpq_verify_ca_kept_through_the_prisma_rewrite(
+    "?sslmode=require&sslaccept=strict&sslcert=/ca.pem&libpq_sslmode=verify-ca",
+    SslMode::VerifyCa,
+    Some("/ca.pem")
+)]
+#[case::libpq_verify_ca_under_pinned_strict(
+    "?sslmode=verify-ca&sslaccept=strict&sslrootcert=/ca.pem",
+    SslMode::VerifyCa,
+    Some("/ca.pem")
+)]
+#[case::libpq_verify_full_kept_through_the_prisma_rewrite(
+    "?sslmode=require&sslaccept=strict&sslcert=/ca.pem&libpq_sslmode=verify-full",
+    SslMode::VerifyFull,
+    Some("/ca.pem")
+)]
 #[case::libpq_root_cert(
     "?sslmode=verify-full&sslrootcert=/ca.pem",
     SslMode::VerifyFull,

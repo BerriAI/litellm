@@ -4331,6 +4331,55 @@ class TestUsageTransformation:
         assert getattr(response_usage.input_tokens_details, "cache_write_tokens", None) == 800
         assert response_usage.input_tokens_details.model_dump()["cache_write_tokens"] == 800
 
+    @pytest.mark.parametrize("as_dict", [True, False])
+    def test_transform_usage_keeps_fast_speed_pricing_through_the_responses_roundtrip(
+        self, monkeypatch: pytest.MonkeyPatch, as_dict: bool
+    ):
+        """Regression for #53540: the Responses bridge dropped usage.speed, so fast mode priced at the standard rate."""
+        from litellm.responses.utils import ResponseAPILoggingUtils
+
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "fast-speed-roundtrip-model",
+            {
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "litellm_provider": "anthropic",
+                "mode": "chat",
+                "provider_specific_entry": {"fast": 3.0},
+            },
+        )
+        response_usage: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(
+            chat_completion_response=Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500, speed="fast")
+        )
+
+        back: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
+            response_usage.model_dump() if as_dict else response_usage
+        )
+        prompt_cost, completion_cost = litellm.cost_per_token(
+            model="fast-speed-roundtrip-model", custom_llm_provider="anthropic", usage_object=back
+        )
+
+        assert response_usage.model_dump()["speed"] == "fast"
+        assert prompt_cost == pytest.approx(3.0 * 1000 * 1e-6)
+        assert completion_cost == pytest.approx(3.0 * 500 * 2e-6)
+
+    @pytest.mark.parametrize("speed", ["standard", 2.0])
+    def test_transform_usage_passes_other_speed_values_through_unchanged(self, speed: str | float):
+        response_usage: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(
+            chat_completion_response=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, speed=speed)
+        )
+
+        assert response_usage.model_dump()["speed"] == speed
+
+    @pytest.mark.parametrize("speed_field", [{}, {"speed": None}], ids=["absent", "none"])
+    def test_transform_usage_without_speed_adds_no_speed_key(self, speed_field: dict[str, None]):
+        response_usage: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(
+            chat_completion_response=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, **speed_field)
+        )
+
+        assert "speed" not in response_usage.model_dump()
+
     def test_transform_usage_preserves_input_modality_tokens(self):
         """Regression: the bridge dropped image and video input tokens.
 
@@ -8553,11 +8602,20 @@ def test_a_continued_chain_stores_the_replayed_turns_as_its_path_to_the_root(
 
 
 @pytest.mark.asyncio
-async def test_bridge_partial_response_on_disconnect_bills_the_relayed_chat_chunks():
+@pytest.mark.parametrize(("disable_counting", "buffered_usage"), ((False, None), (True, None), (True, 7)))
+async def test_bridge_partial_response_on_disconnect_bills_the_relayed_chat_chunks(
+    monkeypatch: pytest.MonkeyPatch, disable_counting: bool, buffered_usage: int | None
+) -> None:
+    from unittest.mock import MagicMock
+
+    from litellm.responses.litellm_completion_transformation import streaming_iterator as bridge_module
     from litellm.responses.litellm_completion_transformation.streaming_iterator import (
         LiteLLMCompletionStreamingIterator,
     )
+    from litellm.types.utils import ModelResponseStream, Usage
 
+    monkeypatch.setattr(litellm, "disable_token_counter", disable_counting)
+    monkeypatch.setattr(litellm, "cost_margin_config", {"global": {"fixed_amount": 0.001}})
     chat_stream: Final = await litellm.acompletion(
         model="gpt-4o-mini",
         messages=[{"role": "user", "content": "tell me a story"}],
@@ -8578,17 +8636,30 @@ async def test_bridge_partial_response_on_disconnect_bills_the_relayed_chat_chun
         getattr(event, "delta", "") for event in events if event.type == "response.output_text.delta"
     )
     assert relayed_text, "the bridge should have relayed some text by now"
+    if buffered_usage is not None:
+        iterator.litellm_custom_stream_wrapper.chunks.append(
+            ModelResponseStream(
+                choices=[],
+                usage=Usage(prompt_tokens=0, completion_tokens=buffered_usage, total_tokens=buffered_usage),
+            )
+        )
+
+    builder_spy: Final = MagicMock(wraps=bridge_module.stream_chunk_builder)
+    monkeypatch.setattr(bridge_module, "stream_chunk_builder", builder_spy)
 
     incomplete_event: Final = iterator.partial_response_on_disconnect()
 
     assert incomplete_event is not None
     assert incomplete_event.type == "response.incomplete"
     assert incomplete_event.response.status == "incomplete"
-    assert incomplete_event.response.usage is not None
-    assert incomplete_event.response.usage.output_tokens == litellm.token_counter(
-        model="gpt-4o-mini", text=relayed_text
+    assert builder_spy.call_count == (1 if disable_counting and buffered_usage is None else 2)
+    expected: Final = (
+        buffered_usage if disable_counting else litellm.token_counter(model="gpt-4o-mini", text=relayed_text)
     )
-    assert incomplete_event.response.usage.input_tokens > 0
+    usage: Final = incomplete_event.response.usage
+    assert usage is not None
+    assert (usage.output_tokens, bool(incomplete_event.response.output)) == (expected or 0, True)
+    assert usage.cost is not None and usage.cost >= 0.001
 
 
 async def _input_tokens_billed_on_disconnect(request_input: ResponseInputParam) -> int:
