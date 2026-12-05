@@ -5614,7 +5614,7 @@ provides-extras = ["test"]
 
 [[package]]
 name = "litellm-enterprise"
-version = "0.1.93"
+version = "0.1.94"
 source = { editable = "litellm/enterprise" }
 
 [[package]]
