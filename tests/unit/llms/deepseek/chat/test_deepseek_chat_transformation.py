@@ -7,6 +7,7 @@ import litellm
 import pytest
 import respx
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.litellm_core_utils.prompt_templates.common_utils import TOOL_RESULT_IMAGE_PLACEHOLDER
 from litellm.llms.deepseek.chat.transformation import DeepSeekChatConfig
 
 DEEPSEEK_API_BASE: Final = "https://api.deepseek.com/beta"
@@ -530,7 +531,14 @@ class TestDeepSeekVisionMultimodalContent:
 
         result: Final = self.config.transform_messages(messages, model=self.NON_VISION_MODEL)
 
-        assert result[2] == {"role": "tool", "tool_call_id": "call_1", "content": "Loaded tool get_weather."}
+        assert result[2] == {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [
+                {"type": "text", "text": "Loaded tool get_weather."},
+                {"type": "text", "text": TOOL_RESULT_IMAGE_PLACEHOLDER},
+            ],
+        }
         assert result[3]["role"] == "user"
         assert image_part in result[3]["content"]
 
