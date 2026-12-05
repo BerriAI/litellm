@@ -1596,7 +1596,10 @@ fn oauth_config(cfg: &BootstrapConfig, public: url::Url) -> Arc<litellm_app::oau
                 native_callbacks: cfg.oauth.native_callbacks.clone(),
             },
         )
-        .with_console(console),
+        .with_console(console)
+        // The console is served under `/ui` of the external base when it is on
+        // (`console_assets::routes`); the draft OAuth flow's callback page lives there.
+        .with_console_served(cfg.console.enabled),
     )
 }
 

@@ -42,6 +42,8 @@ use crate::app::oauth::support::{MemFlows, TestClock, shared_keys};
 const BASE: &str = "https://gw.example.com";
 const MINTED_SECRET: &str = "minted-secret-9f2";
 const RETURN_TO: &str = "/ui/mcp-servers/new";
+/// The console page an upstream sends a draft's authorization back to.
+const CONSOLE_CALLBACK: &str = "https://gw.example.com/ui/mcp/oauth/callback";
 
 fn actor_of(user: UserId) -> Actor {
     Actor {
@@ -180,7 +182,7 @@ pub(crate) struct Seen {
     pub(crate) client_id: String,
     secret: Option<String>,
     auth_method: Option<String>,
-    redirect: String,
+    pub(crate) redirect: String,
     scopes: Vec<String>,
 }
 
@@ -400,6 +402,12 @@ fn definition(owner_org: Option<OrgId>) -> McpServerDef {
 }
 
 fn world() -> World {
+    world_with(true)
+}
+
+/// The world of the relay tests; `console_served` says whether the gateway serves the console whose
+/// page a draft's authorization comes back to.
+fn world_with(console_served: bool) -> World {
     let drafts = Drafts::default();
     let audited = RecordingAudit::default();
     let upstream = Upstream::default();
@@ -407,14 +415,17 @@ fn world() -> World {
     let clock = TestClock::new();
     let org = OrgId::new(Ulid::new());
     let base = Url::parse(BASE).unwrap();
-    let oauth = Arc::new(OAuthConfig::new(
-        base.clone(),
-        RedirectPolicy {
-            gateway_origin: base,
-            trusted_https: Vec::new(),
-            native_callbacks: Vec::new(),
-        },
-    ));
+    let oauth = Arc::new(
+        OAuthConfig::new(
+            base.clone(),
+            RedirectPolicy {
+                gateway_origin: base,
+                trusted_https: Vec::new(),
+                native_callbacks: Vec::new(),
+            },
+        )
+        .with_console_served(console_served),
+    );
     let service = DraftOAuth::new(
         drafts.clone(),
         upstream.clone(),
@@ -489,12 +500,16 @@ async fn a_clientless_authorization_mints_one_ephemeral_client_until_it_expires(
     }
     let registrations = w.upstream.0.registrations.lock().unwrap().clone();
     assert_eq!(registrations.len(), 1, "a reload reuses the minted client");
-    assert_eq!(registrations[0].redirect_uris, [format!("{BASE}/callback")]);
+    assert_eq!(
+        registrations[0].redirect_uris,
+        [CONSOLE_CALLBACK],
+        "an ephemeral client only runs the draft flow"
+    );
     assert_eq!(registrations[0].token_endpoint_auth_method, "none");
     assert_eq!(registrations[0].client_name, "draft_server");
     let seen = w.upstream.0.authorizations.lock().unwrap().clone();
     assert!(seen.iter().all(|s| s.client_id == "minted-1"));
-    assert_eq!(seen[0].redirect, format!("{BASE}/callback"));
+    assert_eq!(seen[0].redirect, CONSOLE_CALLBACK);
     assert_eq!(seen[0].scopes, ["mcp.read"]);
     assert_eq!(seen[0].secret.as_deref(), Some(MINTED_SECRET));
     assert!(
@@ -566,7 +581,11 @@ async fn a_registered_client_is_attached_to_the_draft_and_its_secret_never_shown
     assert_eq!(request.client_name, "Console");
     assert_eq!(request.token_endpoint_auth_method, "client_secret_basic");
     assert_eq!(request.application_type.as_deref(), Some("web"));
-    assert_eq!(request.redirect_uris, [format!("{BASE}/callback")]);
+    assert_eq!(
+        request.redirect_uris,
+        [CONSOLE_CALLBACK.to_owned(), format!("{BASE}/callback")],
+        "the draft flow's page, and the gateway's callback for the saved server's users"
+    );
     let attached = w.drafts.client(&id).unwrap();
     assert_eq!(attached.client_id, "minted-1");
     assert_eq!(attached.issuer, "https://idp.example/");
@@ -1121,5 +1140,110 @@ async fn each_relay_step_that_succeeds_writes_one_audit_row_and_a_refused_one_wr
         rows.iter()
             .all(|row| !row.details.to_string().contains(MINTED_SECRET)),
         "no secret is audited"
+    );
+}
+
+#[tokio::test]
+async fn an_authorization_sends_the_configured_console_callback_and_the_callback_still_redeems_once()
+ {
+    let w = world();
+    let id = w.drafts.insert(w.creator, None);
+    let def = definition(None);
+    let actor = actor_of(w.creator);
+    let started = w
+        .service
+        .authorize(&actor, &id, &def, authorize_request(Some("supplied")))
+        .await
+        .unwrap();
+    let seen = w.upstream.0.authorizations.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].redirect, CONSOLE_CALLBACK);
+    // The console page hands the code to the gateway's `/callback`, where the parked flow is
+    // checked as before: the state redeems once, and a replay belongs to no flow.
+    let state = state_of(&started);
+    let result = || UpstreamResult::Code {
+        code: "upstream-code",
+        state: &state,
+        issuer: Some("https://idp.example"),
+    };
+    let to = w.service.callback(w.creator, result()).await.unwrap();
+    assert_eq!(
+        to.as_deref(),
+        Some(format!("{RETURN_TO}?mcp_draft_oauth=connected").as_str())
+    );
+    assert!(
+        w.service
+            .callback(w.creator, result())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(w.upstream.0.redeems.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn without_a_served_console_a_draft_authorization_or_registration_is_refused_before_the_upstream()
+ {
+    let w = world_with(false);
+    let id = w.drafts.insert(w.creator, None);
+    let def = definition(None);
+    let actor = actor_of(w.creator);
+    for client_id in [None, Some("supplied")] {
+        assert_eq!(
+            w.service
+                .authorize(&actor, &id, &def, authorize_request(client_id))
+                .await
+                .unwrap_err(),
+            DraftOAuthError::NoConsoleCallback
+        );
+    }
+    assert_eq!(
+        w.service
+            .register(&actor, &id, &def, ClientRequest::default())
+            .await
+            .unwrap_err(),
+        DraftOAuthError::NoConsoleCallback
+    );
+    assert!(w.upstream.0.registrations.lock().unwrap().is_empty());
+    assert!(w.upstream.0.authorizations.lock().unwrap().is_empty());
+    assert!(w.flows.dump().is_empty(), "no flow is parked");
+    assert!(w.drafts.client(&id).is_none());
+    // A saved server's registration does not need the console: it registers the gateway's own
+    // callback.
+    let server = w.drafts.save_server(w.creator, Some(w.org));
+    w.service
+        .register_saved(&actor, server, ClientRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        w.upstream.0.registrations.lock().unwrap()[0].redirect_uris,
+        [format!("{BASE}/callback")]
+    );
+}
+
+#[test]
+fn the_draft_callback_comes_from_the_external_base_and_only_when_the_console_is_served() {
+    let config = |base: &str| {
+        let base = Url::parse(base).unwrap();
+        OAuthConfig::new(
+            base.clone(),
+            RedirectPolicy {
+                gateway_origin: base,
+                trusted_https: Vec::new(),
+                native_callbacks: Vec::new(),
+            },
+        )
+    };
+    assert_eq!(config(BASE).draft_callback_url(), None);
+    assert_eq!(
+        config(BASE).with_console_served(true).draft_callback_url(),
+        Some(CONSOLE_CALLBACK.to_owned())
+    );
+    assert_eq!(
+        config("https://gw.example.com/gateway/")
+            .with_console_served(true)
+            .draft_callback_url()
+            .as_deref(),
+        Some("https://gw.example.com/gateway/ui/mcp/oauth/callback")
     );
 }

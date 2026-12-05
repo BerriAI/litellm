@@ -1523,6 +1523,7 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 | 附录 A.2 MCP 93 行、Tool 管理 8 行 | Task 21、22、24、24b、25 至 28b、30 至 32、31（Tool 管理）；"已验收"待 Task 41 |
 | adr_047 / 048 / 049 | D9；Task 5、6、10、11、13、25 至 28、33 至 36 |
 | §8.10.9 E-JWT-3 按 server 的 JWKS 路由 `GET /.well-known/mcp-servers/{server_id}/jwks.json`（组织私有 jwt_signer 公钥，统一 404） | 用户裁定 2026-12-05 第 51 条；lane mcp-org-jwks（E-JWT-3 行；§8.10.12 端点表新增行） |
+| §8.10.15 草稿流程的回调页（`redirect_uri` = `<外部基址>/ui/mcp/oauth/callback`，只来自配置，控制台未提供时拒绝；交换同值；`/callback` 校验不变） | 用户裁定 2026-12-05 第 59 条（MCP OAuth 回调页接入实况流程）；lane mcp-org-jwks；§8.11 `mcp-server-drafts` 行同步 |
 
 反向：本轮写入的每一条都能追溯到上表的任务或裁定，没有超范围项。**设计中有、计划中也有任务、但代码未做的条目**（对照表上不能记完成）：`/authorize/mcp-session`（设计 §8.10.12 与 A.2 各一处，无任务承担，无代码）；OD-1 的 `console_url` 302（计划推荐，代码无）；`mcp_catalog_snapshots`（设计 §9、§8.22.2 仍引用，P7 不建，E-T1-3）；Task 41、42 全部用例；docker 与 kubernetes 后端的真实创建（G18、G19）；`x-litellm-semantic-filter(-tools)` 响应头与语义过滤生产装配（UNMERGED）；Responses 循环的最终响应存储（UNMERGED）；`/admin` 托管 admin MCP（OD-8，设计未定义）。
 
