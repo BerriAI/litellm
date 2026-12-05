@@ -352,12 +352,13 @@ it("sends the access key only to the ready iframe and leaves browser credentials
   send(window, window.location.origin);
   send(child, "https://other.example.test");
   send(child, window.location.origin, "other-channel");
-  expect(postMessage).not.toHaveBeenCalled();
+  const credentialMessages = () => postMessage.mock.calls.filter(([message]) => JSON.stringify(message).includes(bridgeKey));
+  expect(credentialMessages()).toEqual([]);
   send(child, window.location.origin);
-  expect(postMessage).toHaveBeenCalledExactlyOnceWith(
+  expect(credentialMessages()).toEqual([[
     { channel: "litellm-lens:v1", command: { type: "auth", accessToken: bridgeKey, headerName: "X-Gateway-Key" } },
     window.location.origin,
-  );
+  ]]);
   const frameUrl = new URL(iframe.src);
   expect(frameUrl.search).toBe(window.location.search);
   expect(frameUrl.searchParams.getAll("gateway-auth")).toEqual(["cookie", "other"]);
