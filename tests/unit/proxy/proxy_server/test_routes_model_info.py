@@ -2507,3 +2507,84 @@ def test_v2_model_info_access_group_paginates_over_the_filtered_set(client, auth
     assert _model_names(payload) == ["openai/*"]
     assert payload["total_count"] == 2
     assert payload["total_pages"] == 2
+
+
+def test_model_info_scopes_bare_model_by_custom_llm_provider(client, auth_as, monkeypatch):
+    """When litellm_params.custom_llm_provider sets the provider for a bare model name,
+    /model/info enrichment and update cost-map helpers must scope the lookup to that
+    provider instead of returning another provider's catalog entry."""
+    from litellm.proxy.management_endpoints.model_management_endpoints import _cost_map_entry
+    from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+    catalog: Final = {
+        "shared-bare-model": {
+            "litellm_provider": "deepseek",
+            "mode": "chat",
+            "input_cost_per_token": 2.8e-07,
+            "output_cost_per_token": 4.2e-07,
+            "supports_reasoning": True,
+        },
+        "provider-scoped-model": {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 1.5e-06,
+            "output_cost_per_token": 2.0e-06,
+        },
+    }
+    monkeypatch.setattr(litellm, "model_cost", catalog)
+    publish(litellm.model_cost)
+    litellm.get_model_info.cache_clear()
+
+    unmapped_custom_provider_row: Final = {
+        "model_name": "custom-reasoner",
+        "litellm_params": {"model": "shared-bare-model", "custom_llm_provider": "openai"},
+        "model_info": {"id": "dep-custom-unmapped"},
+    }
+    unmapped_prefixed_row: Final = {
+        "model_name": "prefixed-reasoner",
+        "litellm_params": {"model": "openai/shared-bare-model"},
+        "model_info": {"id": "dep-prefixed-unmapped"},
+    }
+    mapped_custom_provider_row: Final = {
+        "model_name": "mapped-openai",
+        "litellm_params": {"model": "provider-scoped-model", "custom_llm_provider": "openai"},
+        "model_info": {"id": "dep-custom-mapped"},
+    }
+    model_list: Final = [unmapped_custom_provider_row, unmapped_prefixed_row, mapped_custom_provider_row]
+
+    router: Final = route_entry_points_to_stubs(MagicMock())
+    router.model_list = model_list
+    router.get_model_names.return_value = [m["model_name"] for m in model_list]
+    router.get_model_access_groups.return_value = {}
+    router.get_discovered_model_info = MagicMock(return_value={})
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", model_list)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+
+    try:
+        with auth_as():
+            response: Final = client.get("/model/info")
+        assert response.status_code == 200, response.text
+        by_id: Final = {row["model_info"]["id"]: row["model_info"] for row in response.json()["data"]}
+        unmapped_info: Final = by_id["dep-custom-unmapped"]
+        prefixed_info: Final = by_id["dep-prefixed-unmapped"]
+        mapped_info: Final = by_id["dep-custom-mapped"]
+
+        assert unmapped_info.get("key") is None
+        assert unmapped_info.get("litellm_provider") is None
+        assert unmapped_info.get("input_cost_per_token") is None
+        assert unmapped_info.get("supports_reasoning") is None
+        assert unmapped_info.get("key") == prefixed_info.get("key")
+        assert unmapped_info.get("litellm_provider") == prefixed_info.get("litellm_provider")
+        assert mapped_info.get("key") == "provider-scoped-model"
+        assert mapped_info.get("litellm_provider") == "openai"
+
+        deployment: Final = Deployment(
+            model_name="custom-reasoner",
+            litellm_params=LiteLLM_Params(model="shared-bare-model", custom_llm_provider="openai"),
+            model_info=ModelInfo(id="dep-custom-unmapped"),
+        )
+        assert _cost_map_entry(deployment, {}) == {}
+    finally:
+        litellm.get_model_info.cache_clear()
