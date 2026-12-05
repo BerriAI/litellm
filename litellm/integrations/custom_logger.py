@@ -10,6 +10,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Optional
 
 from pydantic import BaseModel
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER, EMPTY_MAPPING
@@ -66,6 +67,12 @@ _BASE64_INLINE_PATTERN: Final = re.compile(
 )
 
 
+class _TruncatedPayloadFields(TypedDict, total=False):
+    error_str: ReadOnly[str]
+    messages: ReadOnly[str]
+    response: ReadOnly[str]
+
+
 class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callback#callback-class
     logs_every_failed_attempt: ClassVar[bool] = False
     reads_original_response: ClassVar[bool] = False
@@ -94,6 +101,9 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     rewrite would read as a redaction and ship embedded in the record. Only the leaf class is
     consulted, so a subclass that does not override ``async_pre_call_hook`` inherits nothing.
     """
+
+    def logs_failed_attempt(self, exception: BaseException) -> bool:
+        return self.logs_every_failed_attempt
 
     def __init__(
         self,
@@ -184,7 +194,9 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     async def async_log_pre_api_call(self, model: str, messages: object, kwargs: Mapping[str, object]):
         pass
 
-    async def async_pre_request_hook(self, model: str, messages: list, kwargs: dict) -> dict[str, object] | None:
+    async def async_pre_request_hook(
+        self, model: str, messages: list, kwargs: dict[str, object]
+    ) -> dict[str, object] | None:
         """
         Hook called before making the API request to allow modifying request parameters.
 
@@ -240,7 +252,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         messages: list[AllMessageValues],
         non_default_params: dict[str, object],
         prompt_id: str | None,
-        prompt_variables: dict | None,
+        prompt_variables: dict[str, object] | None,
         dynamic_callback_params: StandardCallbackDynamicParams,
         litellm_logging_obj: LiteLLMLoggingObj,
         prompt_spec: PromptSpec | None = None,
@@ -264,7 +276,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         messages: list[AllMessageValues],
         non_default_params: dict[str, object],
         prompt_id: str | None,
-        prompt_variables: dict | None,
+        prompt_variables: dict[str, object] | None,
         dynamic_callback_params: StandardCallbackDynamicParams,
         prompt_spec: PromptSpec | None = None,
         prompt_label: str | None = None,
@@ -288,7 +300,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     async def async_pre_routing_hook(
         self,
         model: str,
-        request_kwargs: dict,
+        request_kwargs: dict[str, object],
         messages: list[dict[str, object]] | None = None,
         input: str | list | None = None,
         specific_deployment: bool | None = False,
@@ -305,7 +317,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         model: str,
         healthy_deployments: list,
         messages: list[AllMessageValues] | None,
-        request_kwargs: dict | None = None,
+        request_kwargs: dict[str, object] | None = None,
         parent_otel_span: Span | None = None,
     ) -> list[dict[str, object]]:
         return healthy_deployments
@@ -324,10 +336,12 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         Used in managed_files.py
         """
 
-    async def async_pre_call_check(self, deployment: dict, parent_otel_span: Span | None) -> dict[str, object] | None:
+    async def async_pre_call_check(
+        self, deployment: dict[str, object], parent_otel_span: Span | None
+    ) -> dict[str, object] | None:
         pass
 
-    def pre_call_check(self, deployment: dict) -> dict[str, object] | None:
+    def pre_call_check(self, deployment: dict[str, object]) -> dict[str, object] | None:
         pass
 
     async def async_post_call_success_deployment_hook(
@@ -402,14 +416,18 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
 
     #### Fallback Events - router/proxy only ####
     async def log_model_group_rate_limit_error(
-        self, exception: Exception, original_model_group: str | None, kwargs: dict
+        self, exception: Exception, original_model_group: str | None, kwargs: dict[str, object]
     ):
         pass
 
-    async def log_success_fallback_event(self, original_model_group: str, kwargs: dict, original_exception: Exception):
+    async def log_success_fallback_event(
+        self, original_model_group: str, kwargs: dict[str, object], original_exception: Exception
+    ):
         pass
 
-    async def log_failure_fallback_event(self, original_model_group: str, kwargs: dict, original_exception: Exception):
+    async def log_failure_fallback_event(
+        self, original_model_group: str, kwargs: dict[str, object], original_exception: Exception
+    ):
         pass
 
     #### ADAPTERS #### Allow calling 100+ LLMs in custom format - https://github.com/BerriAI/litellm/pulls
@@ -542,12 +560,14 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         pass
 
     async def async_logging_hook(
-        self, kwargs: dict, result: object, call_type: str
+        self, kwargs: dict[str, object], result: object, call_type: str
     ) -> tuple[dict[str, object], object]:
         """For masking logged request/response. Return a modified version of the request/result."""
         return kwargs, result
 
-    def logging_hook(self, kwargs: dict, result: object, call_type: str) -> tuple[dict[str, object], object]:
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
         """For masking logged request/response. Return a modified version of the request/result."""
         return kwargs, result
 
@@ -687,11 +707,11 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         self,
         response: object,
         model: str,
-        messages: list[dict],
-        tools: list[dict] | None,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]] | None,
         stream: bool,
         custom_llm_provider: str,
-        kwargs: dict,
+        kwargs: dict[str, object],
     ) -> tuple[bool, dict[str, object]]:
         """
         Hook to determine if agentic loop should be executed.
@@ -743,15 +763,15 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
 
     async def async_run_agentic_loop(
         self,
-        tools: dict,
+        tools: dict[str, object],
         model: str,
-        messages: list[dict],
+        messages: list[dict[str, object]],
         response: object,
         anthropic_messages_provider_config: "BaseAnthropicMessagesConfig | None",
-        anthropic_messages_optional_request_params: dict,
+        anthropic_messages_optional_request_params: dict[str, object],
         logging_obj: "LiteLLMLoggingObj",
         stream: bool,
-        kwargs: dict,
+        kwargs: dict[str, object],
     ) -> Any:
         """
         Hook to execute agentic loop based on context from should_run hook.
@@ -812,15 +832,15 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
 
     async def async_build_agentic_loop_plan(
         self,
-        tools: dict,
+        tools: dict[str, object],
         model: str,
-        messages: list[dict],
+        messages: list[dict[str, object]],
         response: object,
         anthropic_messages_provider_config: "BaseAnthropicMessagesConfig | None",
-        anthropic_messages_optional_request_params: dict,
+        anthropic_messages_optional_request_params: dict[str, object],
         logging_obj: "LiteLLMLoggingObj",
         stream: bool,
-        kwargs: dict,
+        kwargs: dict[str, object],
     ) -> AgenticLoopPlan:
         """
         Build a typed rerun plan for Anthropic Messages agentic loops.
@@ -834,7 +854,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         self,
         response: object,
         plan: AgenticLoopPlan,
-        kwargs: dict,
+        kwargs: dict[str, object],
     ) -> object:
         """
         Post-process the response returned by the agentic-loop follow-up call.
@@ -854,7 +874,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     async def async_agentic_loop_cleanup_hook(
         self,
         plan: AgenticLoopPlan,
-        kwargs: dict,
+        kwargs: dict[str, object],
     ) -> None:
         """
         Release resources held for an agentic-loop iteration.
@@ -873,11 +893,11 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         self,
         response: object,
         model: str,
-        messages: list[dict],
-        tools: list[dict] | None,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]] | None,
         stream: bool,
         custom_llm_provider: str,
-        kwargs: dict,
+        kwargs: dict[str, object],
     ) -> tuple[bool, dict[str, object]]:
         """
         Hook to determine if chat completion agentic loop should be executed.
@@ -886,14 +906,14 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
 
     async def async_run_chat_completion_agentic_loop(
         self,
-        tools: dict,
+        tools: dict[str, object],
         model: str,
-        messages: list[dict],
+        messages: list[dict[str, object]],
         response: object,
         optional_params: dict[str, object],
         logging_obj: "LiteLLMLoggingObj",
         stream: bool,
-        kwargs: dict,
+        kwargs: dict[str, object],
     ) -> object:
         """
         Hook to execute chat completion agentic loop based on context from should_run hook.
@@ -901,14 +921,14 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
 
     async def async_build_chat_completion_agentic_loop_plan(
         self,
-        tools: dict,
+        tools: dict[str, object],
         model: str,
-        messages: list[dict],
+        messages: list[dict[str, object]],
         response: object,
         optional_params: dict[str, object],
         logging_obj: "LiteLLMLoggingObj",
         stream: bool,
-        kwargs: dict,
+        kwargs: dict[str, object],
     ) -> AgenticLoopPlan:
         """
         Build a typed rerun plan for chat-completions agentic loops.
@@ -931,12 +951,19 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         the original fields.
         """
         max_str_length: Final = 10_000
-        candidates: Final = {
-            field: self._truncate_field(field_value=standard_logging_object.get(field), max_length=max_str_length)
-            for field in ("error_str", "messages", "response")
-        }
-        truncated_fields: Final = {field: text for field, text in candidates.items() if text is not None}
-        return {**standard_logging_object, **truncated_fields}
+        error_str: Final = self._truncate_field(
+            field_value=standard_logging_object.get("error_str"), max_length=max_str_length
+        )
+        messages: Final = self._truncate_field(
+            field_value=standard_logging_object.get("messages"), max_length=max_str_length
+        )
+        response: Final = self._truncate_field(
+            field_value=standard_logging_object.get("response"), max_length=max_str_length
+        )
+        truncated_error_str: Final[_TruncatedPayloadFields] = {"error_str": error_str} if error_str is not None else {}
+        truncated_messages: Final[_TruncatedPayloadFields] = {"messages": messages} if messages is not None else {}
+        truncated_response: Final[_TruncatedPayloadFields] = {"response": response} if response is not None else {}
+        return {**standard_logging_object, **truncated_error_str, **truncated_messages, **truncated_response}
 
     def _truncate_field(self, field_value: object, max_length: int) -> str | None:
         """
@@ -1089,7 +1116,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         verbose_logger.debug("[CustomLogger] Stripping base64 from %s messages", len(messages))
 
         if messages:
-            payload["messages"] = self._process_messages(messages=messages, max_depth=max_depth)
+            payload["messages"] = [*self._process_messages(messages=messages, max_depth=max_depth)]
 
         total_items = 0
         for m in payload.get("messages", []) or []:
@@ -1121,7 +1148,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         verbose_logger.debug("[CustomLogger] Stripping base64 from %s messages", len(messages))
 
         if messages:
-            payload["messages"] = self._process_messages(messages=messages, max_depth=max_depth)
+            payload["messages"] = [*self._process_messages(messages=messages, max_depth=max_depth)]
 
         total_items = 0
         for m in payload.get("messages", []) or []:

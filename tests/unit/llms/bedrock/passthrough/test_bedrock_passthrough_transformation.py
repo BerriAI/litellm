@@ -115,7 +115,19 @@ async def test_passthrough_proxy_identity_reaches_sts_and_isolates_cached_sessio
 
 
 @pytest.mark.asyncio
-async def test_bedrock_passthrough_router_replaces_alias_in_endpoint() -> None:
+@pytest.mark.parametrize(
+    ("route", "custom_llm_provider"),
+    [
+        ("bedrock/", None),
+        ("bedrock/invoke/", None),
+        ("bedrock/converse/", None),
+        ("invoke/", "bedrock"),
+        ("converse/", "bedrock"),
+    ],
+)
+async def test_bedrock_passthrough_router_replaces_alias_in_endpoint(
+    route: str, custom_llm_provider: str | None
+) -> None:
     deployment_model: Final = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
     requests: Final[list[httpx.Request]] = []
 
@@ -128,7 +140,8 @@ async def test_bedrock_passthrough_router_replaces_alias_in_endpoint() -> None:
             {
                 "model_name": "special-bedrock-model",
                 "litellm_params": {
-                    "model": f"bedrock/{deployment_model}",
+                    "model": f"{route}{deployment_model}",
+                    **({"custom_llm_provider": custom_llm_provider} if custom_llm_provider else {}),
                     "aws_access_key_id": "AKIAROUTERKEY",
                     "aws_secret_access_key": "router-secret",
                     "aws_region_name": "us-west-2",
@@ -705,9 +718,9 @@ def _converse_stream_logging_obj() -> Logging:
     return _stream_logging_obj(CONVERSE_STREAM_ENDPOINT)
 
 
-def _stream_collector(endpoint: str) -> PassthroughStreamCollector:
+def _stream_collector(endpoint: str, model: str = CONVERSE_MODEL) -> PassthroughStreamCollector:
     return BedrockPassthroughConfig().create_stream_collector(
-        model=CONVERSE_MODEL, custom_llm_provider="bedrock", endpoint=endpoint
+        model=model, custom_llm_provider="bedrock", endpoint=endpoint
     )
 
 
@@ -747,11 +760,13 @@ def _converse_text_stream(texts: list[str]) -> bytes:
     )
 
 
-def _retained_growth(build_stream: Callable[[list[str]], bytes], endpoint: str) -> tuple[int, int, list[str]]:
+def _retained_growth(
+    build_stream: Callable[[list[str]], bytes], endpoint: str, model: str = CONVERSE_MODEL
+) -> tuple[int, int, list[str]]:
     small_texts: Final = [f"tok{i} " for i in range(_SMALL_TOKENS)]
     large_texts: Final = [f"tok{i} " for i in range(_LARGE_TOKENS)]
     small_stream, large_stream = build_stream(small_texts), build_stream(large_texts)
-    small, large = _stream_collector(endpoint), _stream_collector(endpoint)
+    small, large = _stream_collector(endpoint, model), _stream_collector(endpoint, model)
     _feed(small, small_stream)
     _feed(large, large_stream)
     growth: Final = _bytes_reachable_from(large) - _bytes_reachable_from(small)
@@ -989,6 +1004,134 @@ def test_stream_collector_logs_nothing_for_an_unrecognized_endpoint():
     assert collector.build_logged_response(_converse_stream_logging_obj()) is None
 
 
+def _llama_stream_endpoint() -> str:
+    return f"/model/{LLAMA_INVOKE_MODEL}/invoke-with-response-stream"
+
+
+def _logged_llama_wire(stream: bytes, chunk_size: int = 16384) -> ModelResponse:
+    collector: Final = _stream_collector(_llama_stream_endpoint(), LLAMA_INVOKE_MODEL)
+    _feed(collector, stream, chunk_size=chunk_size)
+    logging_obj: Final = _stream_logging_obj(_llama_stream_endpoint(), model=LLAMA_INVOKE_MODEL)
+    logging_obj.model_call_details["input"] = {"prompt": "Say OK", "max_gen_len": 10}
+    response: Final = collector.build_logged_response(logging_obj)
+    assert isinstance(response, ModelResponse), response
+    return response
+
+
+def _logged_llama_stream(events: tuple[Mapping[str, object], ...], chunk_size: int = 16384) -> ModelResponse:
+    return _logged_llama_wire(b"".join(_invoke_chunk(dict(event)) for event in events), chunk_size=chunk_size)
+
+
+def _llama_text_events(texts: list[str]) -> bytes:
+    return _invoke_chunk(
+        {"generation": "", "prompt_token_count": 25, "generation_token_count": 0, "stop_reason": None}
+    ) + b"".join(
+        _invoke_chunk(
+            {"generation": text, "prompt_token_count": None, "generation_token_count": count, "stop_reason": None}
+        )
+        for count, text in enumerate(texts, start=1)
+    )
+
+
+def _llama_text_stream(texts: list[str]) -> bytes:
+    return _llama_text_events(texts) + _invoke_chunk(
+        {"generation": "", "prompt_token_count": None, "generation_token_count": len(texts), "stop_reason": "length"}
+    )
+
+
+def test_llama_stream_collector_keeps_running_counts_without_retaining_the_stream() -> None:
+    growth, extra_stream_bytes, texts = _retained_growth(
+        _llama_text_stream, _llama_stream_endpoint(), LLAMA_INVOKE_MODEL
+    )
+    extra_text_bytes: Final = sum(len(text) for text in texts[_SMALL_TOKENS:])
+
+    assert extra_text_bytes <= growth < extra_stream_bytes // 4, (growth, extra_text_bytes, extra_stream_bytes)
+
+    response: Final = _logged_llama_wire(_llama_text_stream(texts))
+    assert (
+        response.choices[0].message.content,
+        response.choices[0].finish_reason,
+        response.usage.prompt_tokens,
+        response.usage.completion_tokens,
+    ) == ("".join(texts), "length", 25, _LARGE_TOKENS)
+
+
+def test_llama_stream_cut_before_its_last_event_logs_the_latest_running_counts() -> None:
+    texts: Final = [f"tok{i} " for i in range(10)]
+    final_event: Final = _invoke_chunk(
+        {"generation": "", "prompt_token_count": None, "generation_token_count": 10, "stop_reason": "stop"}
+    )
+
+    response: Final = _logged_llama_wire(_llama_text_events(texts) + final_event[: len(final_event) // 2])
+
+    assert (
+        response.choices[0].message.content,
+        response.usage.prompt_tokens,
+        response.usage.completion_tokens,
+        response.usage.total_tokens,
+    ) == ("".join(texts), 25, 10, 35)
+
+
+def _llama_events(stop_reason: str) -> tuple[Mapping[str, object], ...]:
+    return (
+        {"generation": "", "prompt_token_count": 25, "generation_token_count": 0, "stop_reason": None},
+        {"generation": "OK", "prompt_token_count": None, "generation_token_count": 1, "stop_reason": None},
+        {
+            "generation": "",
+            "prompt_token_count": None,
+            "generation_token_count": 2,
+            "stop_reason": stop_reason,
+            "amazon-bedrock-invocationMetrics": {"inputTokenCount": 25, "outputTokenCount": 2},
+        },
+    )
+
+
+@pytest.mark.parametrize("chunk_size", [1, 65536])
+def test_llama_stream_collector_logs_the_provider_running_counts(chunk_size: int) -> None:
+    response: Final = _logged_llama_stream(_llama_events("stop"), chunk_size=chunk_size)
+
+    assert (
+        response.choices[0].message.content,
+        response.usage.prompt_tokens,
+        response.usage.completion_tokens,
+        response.usage.total_tokens,
+    ) == ("OK", 25, 2, 27)
+
+
+@pytest.mark.parametrize("stop_reason", ["stop", "length"])
+def test_llama_stream_collector_logs_the_provider_stop_reason(stop_reason: str) -> None:
+    assert _logged_llama_stream(_llama_events(stop_reason)).choices[0].finish_reason == stop_reason
+
+
+@pytest.mark.parametrize(
+    "unreported_counts",
+    [
+        pytest.param({}, id="omitted"),
+        pytest.param({"prompt_token_count": None, "generation_token_count": None}, id="null"),
+    ],
+)
+def test_llama_stream_collector_without_provider_counts_estimates_the_output(
+    unreported_counts: Mapping[str, object],
+) -> None:
+    response: Final = _logged_llama_stream(
+        ({"generation": "OK", **unreported_counts}, {"generation": "", "stop_reason": "stop", **unreported_counts})
+    )
+
+    assert response.choices[0].message.content == "OK"
+    assert response.usage.completion_tokens > 0, response.usage
+
+
+def test_llama_stream_collector_keeps_reported_zero_counts() -> None:
+    response: Final = _logged_llama_stream(
+        (
+            {"generation": "OK", "prompt_token_count": 0, "generation_token_count": 0, "stop_reason": None},
+            {"generation": "", "prompt_token_count": None, "generation_token_count": 0, "stop_reason": "stop"},
+        )
+    )
+
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (0, 0)
+
+
 TIERED_MODEL: Final = "amazon.nova-pro-v1:0"
 TIERED_INVOKE_ENDPOINT: Final = f"/model/{TIERED_MODEL}/invoke"
 TIERED_INVOKE_STREAM_ENDPOINT: Final = f"/model/{TIERED_MODEL}/invoke-with-response-stream"
@@ -1129,6 +1272,113 @@ async def test_invoke_stream_relay_is_priced_at_the_service_tier_bedrock_served(
     assert await relay.wait_for_spend_flush() is True
     assert callback.kwargs is not None
     assert callback.kwargs["response_cost"] == pytest.approx(_tier_priced_cost(price_suffix))
+
+
+def _logged_converse_reply_cost(deployment_model: str) -> float:
+    endpoint: Final = f"/model/{CONVERSE_MODEL}/converse"
+    reply: Final = httpx.Response(
+        200,
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "pong"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 25, "outputTokens": 12, "totalTokens": 37},
+        },
+    )
+    logged: Final = BedrockPassthroughConfig().logging_non_streaming_response(
+        model=deployment_model,
+        custom_llm_provider="bedrock",
+        httpx_response=reply,
+        request_data={},
+        logging_obj=_stream_logging_obj(endpoint),
+        endpoint=endpoint,
+    )
+    return litellm.completion_cost(model=f"bedrock/{CONVERSE_MODEL}", completion_response=logged)
+
+
+@pytest.mark.parametrize("route", ["invoke/", "converse/"])
+def test_converse_reply_on_a_route_pinned_deployment_is_priced_like_an_unpinned_one(route: str) -> None:
+    pinned_cost: Final = _logged_converse_reply_cost(f"{route}{CONVERSE_MODEL}")
+
+    assert pinned_cost > 0
+    assert pinned_cost == pytest.approx(_logged_converse_reply_cost(CONVERSE_MODEL))
+
+
+APP_PROFILE_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+APP_PROFILE_ARN_NAMED_LIKE_A_PROVIDER = (
+    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/nova2kq1zz9x"
+)
+BASE_MODEL_PARAMS: Final[dict[str, object]] = {"metadata": {"model_info": {"base_model": f"bedrock/{CONVERSE_MODEL}"}}}
+
+
+def _logged_invoke_reply_cost(deployment_model: str, litellm_params: dict[str, object]) -> float:
+    endpoint: Final = f"/model/{deployment_model}/invoke"
+    reply: Final = httpx.Response(
+        200,
+        json={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude",
+            "content": [{"type": "text", "text": "pong"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 25, "output_tokens": 12},
+        },
+    )
+    logging_obj: Final = _stream_logging_obj(endpoint)
+    logging_obj.update_environment_variables(litellm_params=litellm_params, optional_params={})
+    logged: Final = BedrockPassthroughConfig().logging_non_streaming_response(
+        model=deployment_model,
+        custom_llm_provider="bedrock",
+        httpx_response=reply,
+        request_data={},
+        logging_obj=logging_obj,
+        endpoint=endpoint,
+    )
+    return litellm.completion_cost(model=f"bedrock/{CONVERSE_MODEL}", completion_response=logged)
+
+
+@pytest.mark.parametrize("profile_arn", [APP_PROFILE_ARN, APP_PROFILE_ARN_NAMED_LIKE_A_PROVIDER])
+@pytest.mark.parametrize("route", ["", "invoke/"])
+def test_invoke_reply_on_an_app_profile_deployment_is_priced_by_its_base_model(route: str, profile_arn: str) -> None:
+    profile_cost: Final = _logged_invoke_reply_cost(f"{route}{profile_arn}", BASE_MODEL_PARAMS)
+
+    assert profile_cost > 0
+    assert profile_cost == pytest.approx(_logged_invoke_reply_cost(f"invoke/{CONVERSE_MODEL}", {}))
+
+
+async def _relayed_invoke_stream_cost(deployment_model: str, litellm_params: dict[str, object]) -> object:
+    callback: Final = _CaptureAsyncSuccessCallback()
+    endpoint: Final = f"/model/{deployment_model}/invoke-with-response-stream"
+    logging_obj: Final = _stream_logging_obj(endpoint, [callback], model=deployment_model)
+    logging_obj.update_environment_variables(litellm_params=litellm_params, optional_params={})
+    stream: Final = _invoke_text_stream(["po", "ng"])
+
+    async def provider_reply() -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/vnd.amazon.eventstream"},
+            content=stream,
+            request=httpx.Request("POST", f"https://bedrock-runtime.us-east-1.amazonaws.com{endpoint}"),
+        )
+
+    relay: Final = AsyncPassthroughStreamingResponse(
+        response=provider_reply(), litellm_logging_obj=logging_obj, provider_config=BedrockPassthroughConfig()
+    )
+
+    assert b"".join([chunk async for chunk in relay]) == stream
+    assert await relay.wait_for_spend_flush() is True
+    assert callback.kwargs is not None
+    return callback.kwargs["response_cost"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile_arn", [APP_PROFILE_ARN, APP_PROFILE_ARN_NAMED_LIKE_A_PROVIDER])
+async def test_invoke_stream_on_an_app_profile_deployment_is_priced_by_its_base_model(profile_arn: str) -> None:
+    profile_cost: Final = await _relayed_invoke_stream_cost(profile_arn, BASE_MODEL_PARAMS)
+
+    assert isinstance(profile_cost, float)
+    assert profile_cost > 0
+    assert profile_cost == pytest.approx(await _relayed_invoke_stream_cost(CONVERSE_MODEL, {}))
 
 
 class _ImmediateExecutor:

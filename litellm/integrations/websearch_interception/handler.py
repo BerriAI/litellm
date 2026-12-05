@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     is_allowed_tools_tool_choice,
 )
 from litellm.litellm_core_utils.core_helpers import qualify_provider_stripped_model
+from litellm.llms.anthropic.messages.convertible_blocks import non_string_user_text_error
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.integrations.custom_logger import (
     CHAT_COMPLETION_AGENTIC_SURFACE,
@@ -113,6 +114,8 @@ _RESPONSE_CONTENT_FIELD: Final = "content"
 _OPTIONAL_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
 _CLAUDE_CODE_WEB_SEARCH_PROMPT_PREFIX: Final = "Perform a web search for the query:"
+
+_EVERY_PROVIDER: Final = "*"
 
 _ResponseT = TypeVar("_ResponseT")
 
@@ -394,10 +397,9 @@ class WebSearchInterceptionLogger(CustomLogger):
     ):
         """
         Args:
-            enabled_providers: List of LLM providers to enable interception for.
-                              Use LlmProviders enum values (e.g., [LlmProviders.BEDROCK])
-                              If None or empty list, enables for ALL providers.
-                              Default: None (all providers enabled)
+            enabled_providers: LLM providers to enable interception for, as LlmProviders values
+                              or provider name strings. "*" enables every provider.
+                              If None or empty, only Bedrock is intercepted.
             search_tool_name: Name of search tool configured in router's search_tools.
                              If None, will attempt to use first available search tool.
             max_agentic_loops: How many rounds of searching one intercepted /v1/messages turn may run.
@@ -406,13 +408,16 @@ class WebSearchInterceptionLogger(CustomLogger):
         """
         super().__init__()
         # Convert enum values to strings for comparison
-        if enabled_providers is None:
+        if not enabled_providers:
             self.enabled_providers = [LlmProviders.BEDROCK.value]
         else:
             self.enabled_providers = [p.value if isinstance(p, LlmProviders) else p for p in enabled_providers]
         self.search_tool_name = search_tool_name
         self.max_agentic_loops = self._validated_max_agentic_loops(max_agentic_loops)
         self._request_has_websearch = False  # Track if current request has web search
+
+    def _intercepts(self, custom_llm_provider: str) -> bool:
+        return _EVERY_PROVIDER in self.enabled_providers or custom_llm_provider in self.enabled_providers
 
     @staticmethod
     def _validated_max_agentic_loops(max_agentic_loops: object) -> int | None:
@@ -537,7 +542,7 @@ class WebSearchInterceptionLogger(CustomLogger):
 
         # Check if provider is in enabled list
         provider_str: Final = custom_llm_provider or ""
-        if self.enabled_providers is not None and provider_str not in self.enabled_providers:
+        if not self._intercepts(provider_str):
             return None
 
         # Only short-circuit for providers whose Anthropic Messages agentic loop
@@ -574,7 +579,10 @@ class WebSearchInterceptionLogger(CustomLogger):
             get_last_user_message,
         )
 
-        last_user_message: Final = get_last_user_message(cast(list[AllMessageValues], messages)) or ""
+        chat_messages: Final = cast(list[AllMessageValues], messages)
+        if non_string_user_text_error(chat_messages) is not None:
+            return None
+        last_user_message: Final = get_last_user_message(chat_messages) or ""
         query: Final = last_user_message.removeprefix(_CLAUDE_CODE_WEB_SEARCH_PROMPT_PREFIX).strip()
         if not query:
             return None
@@ -662,7 +670,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                 _, custom_llm_provider, _, _ = litellm.get_llm_provider(model=call_kwargs_view["model"])
             except Exception:
                 custom_llm_provider = ""
-        if custom_llm_provider not in self.enabled_providers:
+        if not self._intercepts(custom_llm_provider):
             return None
 
         # Check if request has tools with native web_search
@@ -825,15 +833,17 @@ class WebSearchInterceptionLogger(CustomLogger):
             Modified kwargs dict with converted tools, or None if no modifications needed
         """
         # Check if this request is for an enabled provider
-        custom_llm_provider: Final = kwargs.get("litellm_params", {}).get("custom_llm_provider", "")
+        litellm_params: Final = _STR_KEYED_MAPPING.validate_python(kwargs.get("litellm_params") or {})
+        raw_provider: Final = litellm_params.get("custom_llm_provider")
+        custom_llm_provider: Final = raw_provider if isinstance(raw_provider, str) else ""
 
         verbose_logger.debug(
             "WebSearchInterception: Pre-request hook called - custom_llm_provider=%s - enabled_providers=%s",
             custom_llm_provider,
-            self.enabled_providers or "ALL",
+            self.enabled_providers,
         )
 
-        if self.enabled_providers is not None and custom_llm_provider not in self.enabled_providers:
+        if not self._intercepts(custom_llm_provider):
             verbose_logger.debug(
                 "WebSearchInterception: Skipping - provider %s not in %s", custom_llm_provider, self.enabled_providers
             )
@@ -935,7 +945,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         # Check if provider should be intercepted
         # Note: custom_llm_provider is already normalized by get_llm_provider()
         # (e.g., "bedrock/invoke/..." -> "bedrock")
-        if self.enabled_providers is not None and custom_llm_provider not in self.enabled_providers:
+        if not self._intercepts(custom_llm_provider):
             verbose_logger.debug(
                 "WebSearchInterception: Skipping provider %s (not in enabled list: %s)",
                 custom_llm_provider,
@@ -1031,7 +1041,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         verbose_logger.debug("WebSearchInterception: Response type: %s", type(response))
 
         # Check if provider should be intercepted
-        if self.enabled_providers is not None and custom_llm_provider not in self.enabled_providers:
+        if not self._intercepts(custom_llm_provider):
             verbose_logger.debug(
                 "WebSearchInterception: Skipping provider %s (not in enabled list: %s)",
                 custom_llm_provider,
@@ -1084,7 +1094,7 @@ class WebSearchInterceptionLogger(CustomLogger):
             "WebSearchInterception: Responses hook called! provider=%s, stream=%s", custom_llm_provider, stream
         )
 
-        if self.enabled_providers is not None and custom_llm_provider not in self.enabled_providers:
+        if not self._intercepts(custom_llm_provider):
             verbose_logger.debug(
                 "WebSearchInterception: Skipping provider %s (not in enabled list: %s)",
                 custom_llm_provider,
@@ -1160,10 +1170,10 @@ class WebSearchInterceptionLogger(CustomLogger):
         messages: list[dict],
         response: object,
         anthropic_messages_provider_config: "BaseAnthropicMessagesConfig | None",
-        anthropic_messages_optional_request_params: dict,
+        anthropic_messages_optional_request_params: dict[str, object],
         logging_obj: "LiteLLMLoggingObj | None",
         stream: bool,
-        kwargs: dict,
+        kwargs: dict[str, object],
     ) -> AgenticLoopPlan:
         if kwargs.get("_agentic_loop_api_surface") == CHAT_COMPLETION_AGENTIC_SURFACE:
             return await self.async_build_chat_completion_agentic_loop_plan(
@@ -1252,7 +1262,7 @@ class WebSearchInterceptionLogger(CustomLogger):
 
     @staticmethod
     def _build_native_result_blocks(
-        tool_calls: list[dict],
+        tool_calls: list[dict[str, object]],
         search_outcomes: Sequence[SearchOutcome],
     ) -> tuple[Mapping[str, object], ...]:
         """
@@ -1405,7 +1415,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         self,
         model: str,
         messages: str | list[dict],
-        tool_calls: list[dict],
+        tool_calls: list[dict[str, object]],
         optional_params: Mapping[str, object],
         kwargs: Mapping[str, object],
         logging_obj: "LiteLLMLoggingObj | None",
@@ -1488,7 +1498,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         )
 
     @staticmethod
-    def _normalize_responses_input(messages: str | list[dict]) -> list[dict]:
+    def _normalize_responses_input(messages: str | list[dict]) -> list[dict[str, object]]:
         if isinstance(messages, str):
             return [{"role": "user", "content": messages}]
         if isinstance(messages, list):
@@ -1498,7 +1508,7 @@ class WebSearchInterceptionLogger(CustomLogger):
     @staticmethod
     def _resolve_max_tokens(
         optional_params: dict,
-        kwargs: dict,
+        kwargs: dict[str, object],
     ) -> int:
         """Extract max_tokens and validate against thinking.budget_tokens.
 
@@ -1550,8 +1560,8 @@ class WebSearchInterceptionLogger(CustomLogger):
         self,
         model: str,
         messages: list[dict[str, object]],
-        tool_calls: list[dict],
-        thinking_blocks: list[dict],
+        tool_calls: list[dict[str, object]],
+        thinking_blocks: list[dict[str, object]],
         anthropic_messages_optional_request_params: Mapping[str, object],
         logging_obj: "LiteLLMLoggingObj | None",
         stream: bool,
@@ -1606,11 +1616,11 @@ class WebSearchInterceptionLogger(CustomLogger):
         self,
         model: str,
         messages: list[dict[str, object]],
-        tool_calls: list[dict],
-        thinking_blocks: list[dict],
-        anthropic_messages_optional_request_params: dict,
+        tool_calls: list[dict[str, object]],
+        thinking_blocks: list[dict[str, object]],
+        anthropic_messages_optional_request_params: dict[str, object],
         logging_obj: "LiteLLMLoggingObj | None",
-        kwargs: dict,
+        kwargs: dict[str, object],
     ) -> tuple[AgenticLoopRequestPatch, tuple[SearchOutcome, ...]]:
         """
         Execute litellm.search() and build follow-up request patch.
@@ -2029,7 +2039,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         self,
         model: str,
         messages: list[dict[str, object]],
-        tool_calls: list[dict],
+        tool_calls: list[dict[str, object]],
         optional_params: Mapping[str, object],
         logging_obj: "LiteLLMLoggingObj | None",
         stream: bool,
@@ -2066,7 +2076,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         self,
         model: str,
         messages: list[dict[str, object]],
-        tool_calls: list[dict],
+        tool_calls: list[dict[str, object]],
         optional_params: Mapping[str, object],
         kwargs: Mapping[str, object],
         logging_obj: "LiteLLMLoggingObj | None",

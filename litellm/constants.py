@@ -1,5 +1,4 @@
 import os
-import re
 import sys
 from enum import Enum
 from types import MappingProxyType
@@ -22,11 +21,16 @@ PREFIX_BLOCK_HASHES_BLOCK_SIZE: Final = get_env_int_in_range(
 )
 OAUTH_TOKEN_EXCHANGE_CACHE_SAFETY_MARGIN_SECONDS: Final = 60
 MICROSOFT_365_COPILOT_DEFAULT_TOKEN_EXCHANGE_PROFILE: Final = "jwt_bearer_obo"
+DROP_UNSUPPORTED_PARAMS_HINT: Final = (
+    "To drop unsupported params, set `litellm.drop_params = True`, "
+    "or `drop_params: true` under `litellm_settings` in the proxy config."
+)
 MICROSOFT_365_COPILOT_DEFAULT_TOKEN_EXCHANGE_SCOPE: Final = "https://graph.microsoft.com/.default"
 # Replies depend on the caller's delegated identity, which response-cache keys do not include.
 RESPONSE_CACHE_EXCLUDED_PROVIDERS: Final = frozenset({"microsoft_365_copilot", "databricks_agent"})
-CLAUDE_CODE_PICKER_PATTERN: Final = re.compile(r"claude|anthropic", re.IGNORECASE)
 GATEWAY_CLIENT_HEADER: Final = "x-gateway-client"
+CONTROL_PLANE_FLEET_RECONCILE_SECONDS: Final = 5
+CONTROL_PLANE_FLEET_CONCURRENCY: Final = 4
 CLAUDE_CODE_CLIENT: Final = "claude-code"
 MICROSOFT_365_COPILOT_DEFAULT_TIME_ZONE: Final = "UTC"
 GITHUB_COPILOT_PER_USER_AUTH_TYPE: Final = "per_user_oauth"
@@ -138,6 +142,7 @@ MAX_S3_OBJECT_DOWNLOAD_FILENAME_BYTES: Final = 1024
 S3_LOG_PROMPTS_ONLY_ENV_VAR: Final = "S3_LOG_PROMPTS_ONLY"
 MAX_FILE_LIST_LIMIT: Final = 10000
 MAX_IMAGE_FAN_OUT_REQUESTS: Final = get_env_int("MAX_IMAGE_FAN_OUT_REQUESTS", 10)
+IMAGE_CALL_TYPES: Final = frozenset({"image_generation", "aimage_generation", "image_edit", "aimage_edit"})
 ANTHROPIC_DEFAULT_FILE_LIST_LIMIT: Final = 20
 DEFAULT_SQS_FLUSH_INTERVAL_SECONDS: Final = get_env_int("DEFAULT_SQS_FLUSH_INTERVAL_SECONDS", 10)
 DEFAULT_NUM_WORKERS_LITELLM_PROXY: Final = get_env_int("DEFAULT_NUM_WORKERS_LITELLM_PROXY", 1)
@@ -185,7 +190,6 @@ LITELLM_MAX_STREAMING_DURATION_SECONDS: Final = get_env_float_or_none("LITELLM_M
 MID_STREAM_FAILURE_LOG_WAIT_SECONDS: Final = 1.0
 
 # Maximum number of base64 characters to keep in logging payloads.
-# Data URIs exceeding this are replaced with a size placeholder.
 # Set to 0 to disable truncation.
 MAX_BASE64_LENGTH_FOR_LOGGING: Final = get_env_int("MAX_BASE64_LENGTH_FOR_LOGGING", 64)
 BASE64_TRUNCATION_OFFLOAD_THRESHOLD_CHARS: Final = 256 * 1024
@@ -202,13 +206,6 @@ MAX_BASE64_LENGTH_STDOUT_LOG: Final = get_env_int("MAX_BASE64_LENGTH_STDOUT_LOG"
 # Headers: x-litellm-timing-{pre-processing,llm-api,post-processing,message-copy}-ms
 LITELLM_DETAILED_TIMING: Final = os.getenv("LITELLM_DETAILED_TIMING", "false").lower() == "true"
 
-# Model cost map validation constants
-MODEL_COST_MAP_MIN_MODEL_COUNT: Final = get_env_int(
-    "MODEL_COST_MAP_MIN_MODEL_COUNT", 50
-)  # Minimum number of models a fetched cost map must contain to be considered valid
-MODEL_COST_MAP_MAX_SHRINK_RATIO: Final = get_env_float(
-    "MODEL_COST_MAP_MAX_SHRINK_RATIO", 0.5
-)  # Maximum allowed shrinkage ratio vs local backup (0.5 = reject if fetched map is <50% of backup)
 DEFAULT_IMAGE_WIDTH: Final = get_env_int("DEFAULT_IMAGE_WIDTH", 300)
 DEFAULT_IMAGE_HEIGHT: Final = get_env_int("DEFAULT_IMAGE_HEIGHT", 300)
 # Maximum size for image URL downloads in MB (default 50MB, set to 0 to disable limit)
@@ -218,6 +215,7 @@ DEFAULT_IMAGE_HEIGHT: Final = get_env_int("DEFAULT_IMAGE_HEIGHT", 300)
 MAX_IMAGE_URL_DOWNLOAD_SIZE_MB: Final = get_env_float("MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 50.0)
 MAX_DECOMPRESSED_REQUEST_BODY_SIZE_MB: Final = get_env_float("MAX_DECOMPRESSED_REQUEST_BODY_SIZE_MB", 50.0)
 MAX_REQUEST_BODY_DECOMPRESSION_RATIO: Final = get_env_int("MAX_REQUEST_BODY_DECOMPRESSION_RATIO", 200)
+BODY_READ_AHEAD_NS: Final = "litellm_body_read_ahead_ns"
 MAX_DECOMPRESSED_REQUEST_BODIES_IN_FLIGHT_MB: Final = get_env_float(
     "MAX_DECOMPRESSED_REQUEST_BODIES_IN_FLIGHT_MB", 200.0
 )
@@ -364,6 +362,7 @@ DEFAULT_REASONING_EFFORT_MINIMAL_THINKING_BUDGET: Final = get_env_int(
 # Provider-specific API base URLs
 XAI_API_BASE: Final = "https://api.x.ai/v1"
 PLACEHOLDER_API_KEY: Final = "fake-api-key"
+PLACEHOLDER_API_KEYS: Final = frozenset({PLACEHOLDER_API_KEY, "dummy-key"})
 OPEN_SANDBOX_API_BASE_ENV_VAR: Final = "OPEN_SANDBOX_API_BASE"
 OPEN_SANDBOX_API_KEY_ENV_VAR: Final = "OPEN_SANDBOX_API_KEY"
 OPEN_SANDBOX_DEFAULT_TEMPLATE: Final = "opensandbox/code-interpreter:v1.1.0"
@@ -447,6 +446,7 @@ WEBSOCKET_CLOSE_REASON_MAX_BYTES: Final = 123
 
 DEEPGRAM_DEFAULT_API_BASE: Final = "https://api.deepgram.com/v1"
 NADIR_DEFAULT_API_BASE: Final = "https://api.getnadir.com/v1"
+ZOOM_AI_DEFAULT_API_BASE: Final = "https://api.zoom.us/v2/aiservices"
 DEEPGRAM_LISTEN_DEFAULT_MODEL: Final = "nova-3"
 DEEPGRAM_SPEAK_DEFAULT_MODEL: Final = "aura-asteria-en"
 
@@ -461,6 +461,8 @@ MCP_PEEKED_BODY_SCOPE_KEY: Final = "litellm_mcp_peeked_body"
 MCP_ADMISSION_BODY_PEEK_TIMEOUT_SECONDS: Final = 5.0
 REALTIME_SESSION_SUCCESS_LOGGED_KEY: Final = "realtime_session_success_logged"
 REALTIME_METERED_USAGE_KEY: Final = "realtime_metered_usage"
+REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY: Final = "realtime_transcription_addon_models"
+TRANSCRIPTION_ADDON_PRICING_MODELS_KEY: Final = "transcription_addon_pricing_models"
 FAILED_PROMPT_TOKEN_ESTIMATE_KEY: Final = "failed_prompt_token_estimate"
 OPENAI_LIVE_SESSION_START_TIMEOUT_SECONDS: Final = 30
 OPENAI_LIVE_SESSION_CLOSE_TIMEOUT_SECONDS: Final = 5
@@ -469,6 +471,7 @@ OPENAI_LIVE_TERMINAL_RESPONSE_EVENT_TYPES: Final = frozenset(
 )
 REALTIME_SESSION_FAILURE_LOGGED_KEY: Final = "realtime_session_failure_logged"
 REALTIME_SESSION_ENDED_ABNORMALLY_KEY: Final = "realtime_session_ended_abnormally"
+REALTIME_SESSION_REFUSAL_KEY: Final = "realtime_session_refusal"
 
 # SSL/TLS cipher configuration for faster handshakes
 # Strategy: Strongly prefer fast modern ciphers, but allow fallback to commonly supported ones
@@ -700,6 +703,7 @@ HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS: Final[float] = 5.0
 SEMANTIC_CACHE_EMBEDDING_TIMEOUT_SECONDS: Final[float] = get_env_float("SEMANTIC_CACHE_EMBEDDING_TIMEOUT_SECONDS", 5.0)
 SEMANTIC_CACHE_PARAMS_KEY: Final = "cache_params"
 SEMANTIC_CACHE_POLICY_KEY: Final = "_semantic_cache_policy"
+CALLER_MESSAGE_COUNT_KEY: Final = "_caller_message_count"
 _request_timeout_from_env: Final = get_env_float_or_none("REQUEST_TIMEOUT")
 request_timeout: float = (
     DEFAULT_REQUEST_TIMEOUT_SECONDS if _request_timeout_from_env is None else _request_timeout_from_env
@@ -733,6 +737,9 @@ STREAM_FINISH_CHOICE_FIELDS: Final = (*VLLM_FINISH_CHOICE_FIELDS, "provider_spec
 STREAM_CHUNK_CHOICE_FIELDS: Final = ("token_ids",)
 PROVIDER_FINISH_REASONS_HIDDEN_PARAM: Final = "provider_finish_reasons"
 VLLM_CHOICE_FIELDS: Final = (*VLLM_FINISH_CHOICE_FIELDS, *STREAM_CHUNK_CHOICE_FIELDS)
+VLLM_STREAM_PROMPT_FIELDS: Final = ("prompt_token_ids", "prompt_text")
+VLLM_PROMPT_DERIVED_FIELDS: Final = (*VLLM_STREAM_PROMPT_FIELDS, "prompt_logprobs")
+VLLM_PROMPT_FIELD_REQUEST_PARAMS: Final = ("prompt_logprobs", "return_prompt_text", "return_token_ids")
 ### SPEND TRACKING ###
 DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND: Final = get_env_float(
     "DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND", 0.001400
@@ -746,6 +753,7 @@ FIREWORKS_AI_80_B: Final = get_env_int("FIREWORKS_AI_80_B", 80)
 REDACTED_BY_LITELM_STRING: Final = "REDACTED_BY_LITELM"
 MAX_LANGFUSE_INITIALIZED_CLIENTS: Final = get_env_int("MAX_LANGFUSE_INITIALIZED_CLIENTS", 50)
 LANGFUSE_SHUTDOWN_FLUSH_TIMEOUT_MILLIS: Final = 10_000
+LANGFUSE_MEDIA_QUEUE_MAX_BYTES: Final = max(1, get_env_int("LANGFUSE_MEDIA_QUEUE_MAX_BYTES", 100 * 1024 * 1024))
 # Backpressure + lifetime bounds for the /v1/messages streaming relay (see
 # BaseAnthropicMessagesStreamingIterator.async_sse_wrapper). The relay queue is
 # bounded so a slow client throttles the upstream pump instead of letting it
@@ -766,6 +774,26 @@ ANTHROPIC_MESSAGES_STREAM_CLIENT_STALL_TIMEOUT_SECONDS: Final = get_env_float(
 ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS: Final = get_env_float(
     "ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS", 600.0
 )
+# Same bound for /v1/chat/completions streams the proxy keeps reading after the
+# client disconnects, so it can bill the provider's terminal usage. 0 disables
+# the drain: the request is billed on the chunks the client already received.
+CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS: Final = get_env_int("CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS", 100)
+# Wall-clock limit on one such drain. On expiry the request is billed on the chunks
+# read so far and the provider stream is closed, so a stalled upstream can't hold
+# a drain slot, its buffered chunks or the request's concurrency slot forever.
+CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS: Final = get_env_float(
+    "CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS", 600.0
+)
+# At shutdown the drains still running are stopped and bill the chunks they read. They get
+# at least this long to do it even when in-flight requests used up the shutdown budget.
+DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS: Final = 1.0
+# Bedrock keeps generating, and charging, after the proxy disconnects. A provider that stops when the
+# connection closes would generate the rest of the reply only because of the drain, so it is not drained.
+CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS: Final = frozenset({"bedrock"})
+RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS: Final = get_env_float(
+    "RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS", 600.0
+)
+RESPONSES_API_UNCLAIMED_STREAM_CLOSE_GRACE_SECONDS: Final = 30.0
 LOGGING_WORKER_CONCURRENCY: Final = get_env_int("LOGGING_WORKER_CONCURRENCY", 100)  # Must be above 0
 LOGGING_WORKER_MAX_QUEUE_SIZE: Final = get_env_int("LOGGING_WORKER_MAX_QUEUE_SIZE", 50_000)
 LOGGING_WORKER_MAX_TIME_PER_COROUTINE: Final = get_env_float("LOGGING_WORKER_MAX_TIME_PER_COROUTINE", 20.0)
@@ -806,6 +834,7 @@ ANTHROPIC_IMAGE_PIXELS_PER_TOKEN: Final = 750
 OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS: Final = 13
 OPENAI_CHAT_PDF_FILE_TOKENS: Final = 192
 PDF_DATA_URL_PREFIX: Final = "data:application/pdf;base64,"
+TRUNCATED_BASE64_MARKER: Final = "[base64_data truncated: "
 PDF_MAX_FORM_XOBJECT_DEPTH: Final = 32
 PDF_MAX_XOBJECT_DRAWS_PER_PAGE: Final = 10_000
 OPENAI_MODEL_NAME_MAX_DASHES: Final = 16
@@ -1155,6 +1184,8 @@ openai_compatible_endpoints: Final[list[str]] = [
     "https://api.prisminference.com/v1",
     "https://api.reka.ai/v1",
     "https://inference.runanywhere.ai/v1",
+    "https://api-ap-southeast-1.modelarts-maas.com/openai/v1",
+    "https://api.lyceum.technology/openai/v1",
     "https://gigachat.devices.sberbank.ru/api/v1",
     "https://api.openinfer.ai/v1",
     "https://vanchin.streamlake.ai/api/gateway/v1/endpoints",
@@ -1246,6 +1277,8 @@ openai_compatible_providers: Final[list[str]] = [
     "reka",
     "streamlake",
     "wally",
+    "huawei_maas",
+    "lyceum",
 ]
 
 OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS: Final = frozenset({"openai"} | frozenset(openai_compatible_providers))
@@ -1284,7 +1317,7 @@ _openai_like_providers: Final[list[str]] = [
     "inferenceapis",
 ]  # private helper. similar to openai but require some custom auth / endpoint handling, so can't use the openai sdk
 # well supported replicate llms
-replicate_models: Final[set] = set(
+replicate_models: Final[set[str]] = set(
     [
         # llama replicate supported LLMs
         "replicate/llama-2-70b-chat:2796ee9483c3fd7aa2e171d38f4ca12251a30609463dcfd4cd76703f22e96cdf",
@@ -1301,7 +1334,7 @@ replicate_models: Final[set] = set(
     ]
 )
 
-clarifai_models: Final[set] = set(
+clarifai_models: Final[set[str]] = set(
     [
         "clarifai/openai.chat-completion.gpt-oss-20b",
         "clarifai/qwen.qwenLM.Qwen3-30B-A3B-Instruct-2507",
@@ -1337,7 +1370,7 @@ clarifai_models: Final[set] = set(
 )
 
 
-huggingface_models: Final[set] = set(
+huggingface_models: Final[set[str]] = set(
     [
         "meta-llama/Llama-2-7b-hf",
         "meta-llama/Llama-2-7b-chat-hf",
@@ -1464,7 +1497,7 @@ nebius_embedding_models: Final[set] = set(
     ]
 )
 
-WANDB_MODELS: Final[set] = set(
+WANDB_MODELS: Final[set[str]] = set(
     [
         # openai models
         "openai/gpt-oss-120b",
@@ -1493,7 +1526,7 @@ WANDB_MODELS: Final[set] = set(
     ]
 )
 
-modelscope_models: Final[set] = set(
+modelscope_models: Final[set[str]] = set(
     [
         # Qwen series models
         "Qwen/Qwen3-0.6B",
@@ -1623,8 +1656,8 @@ BEDROCK_CONVERSE_MODELS: Final = [
 ]
 
 
-open_ai_embedding_models: Final[set] = set(["text-embedding-ada-002"])
-cohere_embedding_models: Final[set] = set(
+open_ai_embedding_models: Final[set[str]] = set(["text-embedding-ada-002"])
+cohere_embedding_models: Final[set[str]] = set(
     [
         "embed-v4.0",
         "embed-english-v3.0",
@@ -1635,7 +1668,7 @@ cohere_embedding_models: Final[set] = set(
         "embed-multilingual-v2.0",
     ]
 )
-bedrock_embedding_models: Final[set] = set(
+bedrock_embedding_models: Final[set[str]] = set(
     [
         "amazon.titan-embed-text-v1",
         "amazon.nova-2-multimodal-embeddings-v1:0",
@@ -1739,6 +1772,7 @@ OLD_LITELLM_METADATA_FIELD: Final = "metadata"
 RETURN_RAW_MODEL_NAME_METADATA_KEY: Final = "_complexity_router_return_raw_model_name"
 SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY: Final = "_session_deployment_affinity_ttl"
 SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY: Final = "_session_deployment_affinity_conversation"
+SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY: Final = "_session_deployment_affinity_declined"
 REDACTED_HEADER_VALUE: Final = "***REDACTED***"
 OUTPUT_TOKEN_CEILING_PARAMS: Final = frozenset({"max_tokens", "max_completion_tokens", "max_output_tokens"})
 CLIENT_OUTPUT_CEILING_METADATA_KEY: Final = "_client_output_ceiling"
@@ -1753,6 +1787,7 @@ ROUTE_CALL_TYPE_METADATA_KEY: Final = "route_call_type"
 RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY: Final = "responses_websocket_call_id"
 BILLED_RETRY_ATTEMPT_METADATA_KEY: Final = "billed_retry_attempt"
 MANAGED_BACKGROUND_RESPONSE_METADATA_KEY: Final = "_managed_background_response"
+UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: Final = "_unmanaged_batch_billed_by_cost_poller"
 SESSION_ID_GENERATED_METADATA_KEY: Final = "litellm_session_id_generated"
 SESSION_SPEND_TOTAL_TTL_SECONDS: Final = 3600
 SESSION_ID_OMITTED_METADATA_KEY: Final = "litellm_session_id_omitted"
@@ -1796,6 +1831,7 @@ INVALID_API_KEY_ERROR_MESSAGE: Final = "Authentication Error, Invalid API key pr
 # provenance. Message text is caller-influenceable on other 401s, so it must not
 # be used to classify.
 INVALID_VIRTUAL_KEY_ERROR_MARKER: Final = "_litellm_invalid_virtual_key_error"
+AUTHENTICATION_FAILURE_MARKER: Final = "_litellm_authentication_failure"
 
 # Python garbage collection threshold configuration
 # Format: "gen0,gen1,gen2" e.g., "1000,50,50"
@@ -1857,6 +1893,15 @@ TRANSCRIBE_MEDIA_DOWNLOAD_CONCURRENCY: Final = 1
 TRANSCRIBE_MEDIA_FETCH_ATTEMPTS: Final = 3
 TRANSCRIBE_MEDIA_LAST_MODIFIED_TOLERANCE_SECONDS: Final = 1.0  # S3 Last-Modified carries whole seconds only
 TRANSCRIBE_MEASURABLE_MEDIA_FORMATS: Final = frozenset({"flac", "mp3", "ogg", "wav"})  # what libsndfile can read
+OPENAI_AGENTS_TURN_POLL_INITIAL_DELAY_SECONDS: Final = 5.0
+OPENAI_AGENTS_TURN_POLL_MAX_DELAY_SECONDS: Final = 60.0
+OPENAI_AGENTS_TURN_POLL_TIMEOUT_SECONDS: Final = 3600.0
+OPENAI_AGENTS_TURN_CLAIM_WINDOW_SECONDS: Final = 300.0
+OPENAI_AGENTS_TURN_CLOCK_SKEW_SECONDS: Final = 60
+OPENAI_AGENTS_TURN_CLAIMS_MAX_SIZE: Final = 10_000
+OPENAI_AGENTS_LIST_PAGE_LIMIT: Final = 100
+OPENAI_AGENTS_TURN_DRAIN_POLL_SHARE: Final = 0.75
+OPENAI_AGENTS_SETTLED_FETCH_ATTEMPTS: Final = 4
 
 BATCH_STATUS_POLL_INTERVAL_SECONDS: Final = get_env_int("BATCH_STATUS_POLL_INTERVAL_SECONDS", 3600)  # 1 hour
 BATCH_STATUS_POLL_MAX_ATTEMPTS: Final = get_env_int("BATCH_STATUS_POLL_MAX_ATTEMPTS", 24)  # for 24 hours
@@ -2094,6 +2139,8 @@ LENGTH_OF_LITELLM_GENERATED_KEY: Final = get_env_int("LENGTH_OF_LITELLM_GENERATE
 MINIMUM_CUSTOM_KEY_LENGTH: Final = get_env_int("MINIMUM_CUSTOM_KEY_LENGTH", 16)
 SECRET_MANAGER_REFRESH_INTERVAL: Final = get_env_int("SECRET_MANAGER_REFRESH_INTERVAL", 86400)
 OPENAI_SYSTEM_MESSAGES_FIRST_PROVIDERS: Final = frozenset({"openai", "azure"})
+# The Rust gateway keeps a copy in litellm/rust/crates/config/src/db/settings/keys.rs, which
+# test_rust_gateway_copy_of_db_settings_keys_matches_python in tests/unit/proxy/test_proxy_server.py enforces.
 LITELLM_SETTINGS_SAFE_DB_OVERRIDES: Final = [
     "default_internal_user_params",
     "default_team_params",
@@ -2314,12 +2361,17 @@ PROVIDER_ERROR_BODY_ATTRIBUTE: Final = "provider_error_body"
 CREDENTIAL_FIELD_NAME_FRAGMENTS: Final[tuple[str, ...]] = (
     "accesskey",
     "accesstoken",
+    "accountkey",
     "apikey",
     "authtoken",
     "bearer",
     "clientsecret",
+    "connectionstring",
     "credential",
+    "encryptionkey",
     "idtoken",
+    "licensekey",
+    "masterkey",
     "passphrase",
     "passwd",
     "password",
@@ -2327,7 +2379,9 @@ CREDENTIAL_FIELD_NAME_FRAGMENTS: Final[tuple[str, ...]] = (
     "refreshtoken",
     "secret",
     "sessiontoken",
+    "sharedkey",
     "signingkey",
+    "subscriptionkey",
 )
 CREDENTIAL_FIELD_NAME_WORDS: Final[frozenset[str]] = frozenset(
     {"auth", "authorization", "cookie", "pass", "pwd", "session", "sig", "signature", "token"}
@@ -2456,8 +2510,18 @@ PTU_LAPSED_ALERT_LIMIT: Final[int] = 10
 SPEND_CAPTURE_RATE_CHECK_JOB_ID: Final[str] = "spend_capture_rate_check_job"
 SPEND_CAPTURE_RATE_CHECK_LOCK_TTL_SECONDS: Final[int] = 900
 SPEND_CAPTURE_RATE_MAX_RANGE_DAYS: Final[int] = 180
+SPEND_CAPTURE_RATE_MAX_SETTLE_DAYS: Final[int] = 30
 SPEND_CAPTURE_RATE_DOCS_URL: Final[str] = "https://docs.litellm.ai/docs/proxy/spend_capture_rate"
-OPENAI_ORGANIZATION_COSTS_URL: Final[str] = "https://api.openai.com/v1/organization/costs"
+OPENAI_ADMIN_API_DEFAULT_BASE: Final[str] = "https://api.openai.com/v1"
+AZURE_COST_MANAGEMENT_DEFAULT_ENDPOINT: Final[str] = "https://management.azure.com"
+AZURE_COST_MANAGEMENT_API_VERSION: Final[str] = "2025-03-01"
+AZURE_COST_MANAGEMENT_MAX_DAILY_QUERY_DAYS: Final[int] = 31
+GCP_BILLING_BIGQUERY_DEFAULT_ENDPOINT: Final[str] = "https://bigquery.googleapis.com"
+GCP_BILLING_DEFAULT_SERVICES: Final[tuple[str, ...]] = ("Vertex AI",)
+GCP_BILLING_QUERY_TIMEOUT_MS: Final[int] = 25_000
+AWS_COST_EXPLORER_DEFAULT_ENDPOINT: Final[str] = "https://ce.us-east-1.amazonaws.com"
+AWS_COST_EXPLORER_SIGNING_REGION: Final[str] = "us-east-1"
+BEDROCK_COST_EXPLORER_DEFAULT_SERVICES: Final[tuple[str, ...]] = ("Amazon Bedrock",)
 # Buckets per page the OpenAI costs endpoint allows (1 to 180, default 7), 2026-09-24
 OPENAI_ORGANIZATION_COSTS_PAGE_LIMIT: Final[int] = 180
 PROVIDER_BILLING_TIMEOUT_SECONDS: Final[float] = 30.0
@@ -2474,9 +2538,13 @@ PTU_PRUNE_SKEW_GRACE_SECONDS: Final[int] = 300
 BATCH_ENQUEUED_TOKEN_TTL_SECONDS: Final[int] = 8 * 24 * 60 * 60
 
 # Key/team metadata field that opts batches into enqueued-token limiting, and its
-# per-model project counterpart. Only proxy admins may write them. A key or team limit
-# replaces the standard batch rate-limit checks. A project limit on the model the batch
-# routes to replaces the per-minute checks, and daily caps still apply.
+# per-model counterpart accepted in team and project metadata. Only proxy admins may
+# write them. A key or team limit replaces the standard batch rate-limit checks, and a
+# team per-model limit only caps the team's batches. A project per-model limit on
+# every model the batch runs replaces the per-minute checks, and daily caps still apply.
+# The same batch_enqueued_token_limit name in a model_list entry's model_info sets the
+# model group's pool, shared by every caller. It replaces no check, and the team and
+# project per-model limits on that group may not add up past it.
 BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY: Final = "batch_enqueued_token_limit"
 MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY: Final = "model_batch_enqueued_token_limit"
 MAX_BATCH_FILE_RECORDS_KEY: Final = "max_batch_file_records"

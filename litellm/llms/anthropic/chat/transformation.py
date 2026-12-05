@@ -26,9 +26,11 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MINIMAL_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
+    DROP_UNSUPPORTED_PARAMS_HINT,
     RESPONSE_FORMAT_TOOL_NAME,
     RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
 )
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_mapping
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.asyncify import is_event_loop_running
 from litellm.litellm_core_utils.core_helpers import (
@@ -43,7 +45,6 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict, object_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     defs_unpacked,
     invalid_type_message,
@@ -1092,11 +1093,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if not (litellm.drop_params or drop_params):
             speed_value: Final = optional_params.get("speed")
             raise litellm.utils.UnsupportedParamsError(
-                message=(
-                    f"{model} does not support speed={speed_value!r}. "
-                    "To drop unsupported params, set "
-                    "`litellm.drop_params = True`."
-                ),
+                message=f"{model} does not support speed={speed_value!r}. {DROP_UNSUPPORTED_PARAMS_HINT}",
                 status_code=400,
             )
         litellm.verbose_logger.warning(
@@ -1114,8 +1111,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             raise litellm.utils.UnsupportedParamsError(
                 message=(
                     f"{model} does not support service_tier={value!r}. Anthropic accepts 'auto', "
-                    "'standard_only', or OpenAI's 'default' (sent as 'standard_only'). "
-                    "To drop unsupported params, set `litellm.drop_params = True`."
+                    f"'standard_only', or OpenAI's 'default' (sent as 'standard_only'). {DROP_UNSUPPORTED_PARAMS_HINT}"
                 ),
                 status_code=400,
             )
@@ -2024,14 +2020,17 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model: str,
         custom_llm_provider: str,
         llm_provider: str = "anthropic",
+        drop_params: bool = False,
     ) -> AnthropicThinkingParam | None:
         """Capability probes read the cost map under ``custom_llm_provider``; ``llm_provider`` only tags raised exceptions."""
         if reasoning_effort is None:
             return None
         if reasoning_effort == "none":
-            if AnthropicModelInfo.thinks_by_default(
-                model, custom_llm_provider
-            ) and not AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider):
+            if AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider):
+                return AnthropicModelInfo.always_on_thinking_off_param(
+                    model, custom_llm_provider, "reasoning_effort=none", drop_params, llm_provider
+                )
+            if AnthropicModelInfo.thinks_by_default(model, custom_llm_provider):
                 return AnthropicThinkingParam(type="disabled")
             return None
         if AnthropicConfig._is_adaptive_thinking_model(model, custom_llm_provider):
@@ -2092,8 +2091,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model: str,
         custom_llm_provider: str,
         llm_provider: str = "anthropic",
+        drop_params: bool = False,
     ) -> AnthropicThinkingParam | None:
-        return cls._map_reasoning_effort(reasoning_effort, model, custom_llm_provider, llm_provider)
+        return cls._map_reasoning_effort(reasoning_effort, model, custom_llm_provider, llm_provider, drop_params)
 
     @staticmethod
     def cap_thinking_budget_to_max_tokens(
@@ -2112,7 +2112,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             return thinking
         return AnthropicThinkingParam(type=thinking.get("type", "enabled"), budget_tokens=max_tokens - 1)
 
-    def _extract_json_schema_from_response_format(self, value: dict | None) -> dict | None:
+    def _extract_json_schema_from_response_format(self, value: dict | None) -> dict[str, object] | None:
         if value is None:
             return None
         json_schema: dict | None = None
@@ -2172,7 +2172,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if value is None or value["type"] in ignore_response_format_types:  # value is a no-op
             return None
 
-        json_schema: Final[dict | None] = self._extract_json_schema_from_response_format(value)
+        json_schema: Final[dict[str, object] | None] = self._extract_json_schema_from_response_format(value)
         if json_schema is None:
             return None
         """
@@ -2431,15 +2431,17 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     model=model,
                     custom_llm_provider=self._resolved_provider,
                     llm_provider=self._resolved_provider,
+                    drop_params=drop_params,
                 )
-                if mapped_thinking is None or mapped_thinking.get("type") == "disabled":
+                if mapped_thinking is None or mapped_thinking.get("type") in ("disabled", "between_tools"):
                     optional_params.pop("thinking", None)
                     optional_params.pop("output_config", None)
                 if mapped_thinking is not None:
                     optional_params["thinking"] = mapped_thinking
-                    if mapped_thinking.get("type") != "disabled" and AnthropicConfig._is_adaptive_thinking_model(
-                        model, self._resolved_provider
-                    ):
+                    if mapped_thinking.get("type") not in (
+                        "disabled",
+                        "between_tools",
+                    ) and AnthropicConfig._is_adaptive_thinking_model(model, self._resolved_provider):
                         mapped_effort = REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT.get(effort_value)
                         if mapped_effort is None:
                             AnthropicConfig._raise_invalid_reasoning_effort(
@@ -2587,7 +2589,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         self,
         messages: list[AllAnthropicPassThroughMessageValues],
         tools: list[AllAnthropicToolsValues | dict],
-    ) -> list[AllAnthropicToolsValues | dict]:
+    ) -> list[AllAnthropicToolsValues | dict[str, object]]:
         """if 'container_upload' in messages, add code_execution tool
 
         Takes the pass-through union because the translator emits ``role: "system"``
@@ -2772,8 +2774,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         from litellm.litellm_core_utils.prompt_templates.factory import (
             anthropic_messages_pt,
         )
+        from litellm.llms.anthropic.messages.native.utils import renames_tool_use_ids_up_front
 
         drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
+        api_base: Final = litellm_params.get("api_base") or litellm.api_base
+        rewrites_tool_use_ids: Final = renames_tool_use_ids_up_front(
+            model, self._resolved_provider, api_base if isinstance(api_base, str) else None
+        )
         translated_messages: Final = (
             list(
                 AnthropicCacheControlHook.prompt_cache_breakpoints_as_capped_cache_control(
@@ -2824,7 +2831,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             custom_llm_provider=self.custom_llm_provider,
         )
 
-        AnthropicModelInfo.maybe_drop_disabled_thinking(
+        AnthropicModelInfo.map_disabled_thinking(
             model=model,
             optional_params=optional_params,
             custom_llm_provider=self._resolved_provider,
@@ -2889,6 +2896,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     messages=list(self._with_pdf_links_formatted(turns)),
                     llm_provider=self._resolved_provider,
                     drop_params=drop_params,
+                    rewrites_tool_use_ids=rewrites_tool_use_ids,
                 ),
                 conversation,
                 messages,
@@ -2924,7 +2932,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         _has_advisor = any(isinstance(t, dict) and t.get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE for t in _all_tools)
         anthropic_messages = list(
             without_stale_tool_search_results(
-                anthropic_messages if _has_advisor else strip_advisor_blocks_from_messages(anthropic_messages),
+                anthropic_messages
+                if _has_advisor
+                else strip_advisor_blocks_from_messages(anthropic_messages, drop_params=drop_params, model=model),
                 _TOOLS_ADAPTER.validate_python(_all_tools),
             )
         )
@@ -3693,6 +3703,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
         return None
 
+    def response_body_overrides(self, body: Mapping[str, object]) -> Mapping[str, object] | None:
+        return None
+
     def transform_response(
         self,
         model: str,
@@ -3737,8 +3750,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         response_format_schema: Final = (
             JsonModeRequest.model_validate(optional_params).tool_schema() if json_mode else None
         )
+        body: Final = response_body(completion_response)
+        overrides: Final = self.response_body_overrides(body)
         model_response = self.transform_parsed_response(
-            completion_response=response_body(completion_response),
+            completion_response={**body, **overrides} if overrides else body,
             raw_response=raw_response,
             model_response=model_response,
             json_mode=json_mode,

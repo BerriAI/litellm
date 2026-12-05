@@ -12,6 +12,7 @@ import re
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 
@@ -35,11 +36,14 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import verbose_logger
+from litellm.constants import DROP_UNSUPPORTED_PARAMS_HINT
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     decoded_json_object,
     int_of,
     lax_bool,
+    loads_json_object,
     require_attributes,
     require_get,
 )
@@ -60,6 +64,7 @@ from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, AwsAuthParams
 
 if TYPE_CHECKING:
+    from litellm.caching.in_memory_cache import InMemoryCache
     from litellm.llms.custom_httpx.http_handler import HTTPHandler
     from litellm.types.llms.openai import AllMessageValues
 
@@ -524,17 +529,33 @@ def _sends_strict(tool: Mapping[str, object], supports_strict_tools: bool) -> bo
     return supports_strict_tools and bool(_TOOL_SPEC_ADAPTER.validate_python(tool["function"]).get("strict"))
 
 
+def _without_strict_tools(params: Mapping[str, object], supports_strict_tools: bool) -> Mapping[str, object] | None:
+    tools: Final = _TOOLS_ADAPTER.validate_python(params.get("tools") or ())
+    if not any(_sends_strict(tool, supports_strict_tools) for tool in tools):
+        return None
+    return {**params, "tools": [_without_strict(tool) for tool in tools]}
+
+
 def bedrock_strict_tools_fallback(
     model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
 ) -> NativeOutputFallback | None:
-    tools: Final = _TOOLS_ADAPTER.validate_python(optional_params.get("tools", ()))
     supports_strict_tools: Final = bedrock_converse_supports_strict_tools(
         bedrock_capability_model(model, litellm_params.get("base_model"))
     )
-    if not any(_sends_strict(tool, supports_strict_tools) for tool in tools):
+    extra_body: Final = optional_params.get("extra_body")
+    extra_body_without_strict: Final = (
+        _without_strict_tools(_JSON_OBJECT.validate_python(extra_body), supports_strict_tools)
+        if isinstance(extra_body, Mapping)
+        else None
+    )
+    without_strict: Final = _without_strict_tools(optional_params, supports_strict_tools)
+    if without_strict is None and extra_body_without_strict is None:
         return None
     return NativeOutputFallback(
-        optional_params={**optional_params, "tools": [_without_strict(tool) for tool in tools]},
+        optional_params={
+            **(optional_params if without_strict is None else without_strict),
+            **({} if extra_body_without_strict is None else {"extra_body": extra_body_without_strict}),
+        },
         litellm_params=litellm_params,
     )
 
@@ -1507,6 +1528,43 @@ def _mantle_api_base_from_env() -> str | None:
     return next((base[: -len(suffix)] for suffix in _MANTLE_OPENAI_BASE_SUFFIXES if base.endswith(suffix)), base)
 
 
+BEDROCK_SERVICE_TIERS: Final = ("default", "flex", "priority", "reserved")
+_BEDROCK_SERVICE_TIER_ALIASES: Final = MappingProxyType({"standard": "default", "standard_only": "default"})
+
+
+def bedrock_service_tier_name(requested_tier: str) -> str:
+    tier: Final = requested_tier.lower()
+    return _BEDROCK_SERVICE_TIER_ALIASES.get(tier, tier)
+
+
+def resolve_bedrock_service_tier(value: object, model: str, drop_params: bool) -> str | None:
+    tier: Final = bedrock_service_tier_name(value) if isinstance(value, str) else None
+    if value is None or tier == "auto":
+        return None
+    if tier is not None and tier in BEDROCK_SERVICE_TIERS:
+        return tier
+    if not (litellm.drop_params or drop_params):
+        raise litellm.utils.UnsupportedParamsError(
+            message=f"{model} does not support service_tier={value!r} on this Bedrock route, which takes "
+            f"auto, standard, or one of {', '.join(BEDROCK_SERVICE_TIERS)}. {DROP_UNSUPPORTED_PARAMS_HINT}",
+            status_code=400,
+        )
+    verbose_logger.warning("Dropping service_tier=%r for %s, since this Bedrock route does not serve it.", value, model)
+    return None
+
+
+def is_bedrock_service_tier_rejection(error: BedrockError, tier: str) -> bool:
+    if error.status_code != 400 or error.status_code_is_synthesized:
+        return False
+    body: Final = loads_json_object(error.message)
+    if body is None:
+        return False
+    if body.get("message") == "The provided service tier is not supported for this model.":
+        return True
+    nested: Final = as_str_mapping(body.get("error"))
+    return nested is not None and nested.get("message") == f"'{tier}' is not supported for 'service_tier' on this model"
+
+
 DROP_DISABLED_REASONING_EFFORT_WARNING: Final = (
     "Dropping %s=%r for Bedrock model=%r (drop_params=True) because the model map marks that level unsupported. "
     "Send a level the model supports."
@@ -1751,7 +1809,35 @@ def _declared_marker_support(model: str, model_info: Mapping[str, object] | None
 
 
 def _documents_cache_checkpoints(model: str) -> bool:
-    return _is_claude(model) or get_bedrock_base_model(model).startswith("amazon.nova")
+    return _is_claude(model) or _is_nova(model)
+
+
+def _is_nova(model: str) -> bool:
+    return get_bedrock_base_model(model).startswith("amazon.nova")
+
+
+def _names_nova(model: str) -> bool:
+    return _is_nova(model) or "amazon.nova" in model.lower()
+
+
+_TOOL_CACHE_POINT_FLAG: Final = "supports_bedrock_tool_cache_point"
+
+
+def _tool_cache_point_flags(model: str, model_info: Mapping[str, object] | None) -> tuple[object, ...]:
+    flags: Final = (entry.get(_TOOL_CACHE_POINT_FLAG) for entry in _cache_point_flag_entries(model, model_info))
+    return tuple(flag for flag in flags if flag is not None)
+
+
+def bedrock_model_accepts_tool_cache_points(
+    model: str | None, deployment_model: str | None = None, model_info: Mapping[str, object] | None = None
+) -> bool:
+    candidates: Final = tuple(candidate for candidate in (deployment_model, model) if candidate is not None)
+    declared: Final = next(
+        (flag is True for flag in chain.from_iterable(map(_tool_cache_point_flags, candidates, repeat(model_info)))),
+        None,
+    )
+    tools_cacheable: Final = declared if declared is not None else not any(map(_names_nova, candidates))
+    return tools_cacheable and bedrock_model_accepts_cache_points(model, deployment_model, model_info)
 
 
 _CACHE_POINT_FLAG: Final = "supports_bedrock_converse_cache_point"
@@ -1834,6 +1920,15 @@ def bedrock_supports_per_turn_control(model: str, model_info: Mapping[str, objec
     if isinstance(deployment_flag, bool):
         return deployment_flag
     return AnthropicModelInfo.supports_model_capability(model, "supports_per_turn_control", "bedrock")
+
+
+def bedrock_supports_per_turn_effort(model: str, litellm_params: object) -> bool:
+    from litellm.llms.anthropic.common_utils import supports_per_turn_effort
+    from litellm.utils import deployment_base_model
+
+    return supports_per_turn_effort(
+        bedrock_capability_model(model, deployment_base_model(litellm_params)), "bedrock", litellm_params
+    )
 
 
 def supports_bedrock_prompt_cache_ttl(model: str) -> bool:
@@ -2035,9 +2130,10 @@ class BedrockModelInfo(BaseLLMModelInfo):
     global_config = AmazonBedrockGlobalConfig()
     all_global_regions = global_config.get_all_regions()
 
-    def __init__(self, client: HTTPHandler | None = None) -> None:
+    def __init__(self, client: HTTPHandler | None = None, endpoint_failures: InMemoryCache | None = None) -> None:
         super().__init__()
         self._client: Final = client
+        self._endpoint_failures: Final = endpoint_failures
 
     @staticmethod
     def get_api_base(api_base: str | None = None) -> str | None:
@@ -2062,7 +2158,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
         litellm_params: dict,
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         return headers
 
     def get_models(self, api_key: str | None = None, api_base: str | None = None) -> list[str]:
@@ -2071,10 +2167,17 @@ class BedrockModelInfo(BaseLLMModelInfo):
     def discover_models(
         self, litellm_params: Mapping[str, object] | None = None
     ) -> list[str]:  # mutable-ok: matches get_models' list[str] contract shared by every provider override
-        from litellm.llms.bedrock.model_listing import BedrockModelLister
+        from litellm.llms.bedrock.model_listing import CONTROL_PLANE_ENDPOINT_FAILURES, BedrockModelLister
 
         client: Final = self._client if self._client is not None else litellm.module_level_client
-        return sorted(BedrockModelLister(deployment=litellm_params or {}, client=client).invocable_model_ids())
+        endpoint_failures: Final = (
+            self._endpoint_failures if self._endpoint_failures is not None else CONTROL_PLANE_ENDPOINT_FAILURES
+        )
+        return sorted(
+            BedrockModelLister(
+                deployment=litellm_params or {}, client=client, endpoint_failures=endpoint_failures
+            ).invocable_model_ids()
+        )
 
     # def get_provider_info(self, model: str) -> Optional[ProviderSpecificModelInfo]:
     #     """

@@ -2,6 +2,7 @@ import asyncio
 import gzip
 import os
 import time
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Final
 
@@ -30,6 +31,19 @@ from litellm.types.integrations.datadog_metrics import (
 from litellm.types.utils import StandardLoggingPayload
 
 
+class _LitellmParams(TypedDict, total=False, extra_items=object):
+    metadata: ReadOnly[Mapping[str, object] | None]
+    litellm_metadata: ReadOnly[Mapping[str, object] | None]
+
+
+def _proxy_received_at(litellm_params: _LitellmParams) -> datetime | None:
+    in_litellm_metadata: Final = (litellm_params.get("litellm_metadata") or {}).get("litellm_received_at")
+    if isinstance(in_litellm_metadata, datetime):
+        return in_litellm_metadata
+    in_metadata: Final = (litellm_params.get("metadata") or {}).get("litellm_received_at")
+    return in_metadata if isinstance(in_metadata, datetime) else None
+
+
 class _DatadogMetricsLoggingKwargs(TypedDict, total=False, extra_items=object):
     """The logging kwargs this logger reads its timings and standard logging payload from."""
 
@@ -37,6 +51,7 @@ class _DatadogMetricsLoggingKwargs(TypedDict, total=False, extra_items=object):
     start_time: ReadOnly[datetime | None]
     end_time: ReadOnly[datetime | None]
     api_call_start_time: ReadOnly[datetime | None]
+    litellm_params: ReadOnly[_LitellmParams | None]
 
 
 class DatadogMetricsLogger(CustomBatchLogger):
@@ -129,9 +144,9 @@ class DatadogMetricsLogger(CustomBatchLogger):
         timestamp: Final = int(end_time_dt.timestamp())
 
         # 1. Total Request Latency Metric (End to End)
-        start_time_dt: Final = kwargs.get("start_time")
+        start_time_dt: Final = _proxy_received_at(kwargs.get("litellm_params") or {}) or kwargs.get("start_time")
         if start_time_dt and end_time_dt:
-            total_duration: Final = (end_time_dt - start_time_dt).total_seconds()
+            total_duration: Final = end_time_dt.timestamp() - start_time_dt.timestamp()
             series_total_latency: Final[DatadogMetricSeries] = {
                 "metric": "litellm.request.total_latency",
                 "type": 3,  # gauge

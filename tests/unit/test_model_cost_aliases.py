@@ -11,13 +11,13 @@ from typing import Final
 
 import pytest
 
-from litellm.rust_bridge._native import NativeInstalled, NativeModelCostMap, NativeRejected
+from litellm.rust_bridge._rust import RustInstalled, ModelCostMap, RustRejected
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 
 
-def _install(document: dict[str, dict[str, object]]) -> NativeInstalled:
-    installed: Final = NativeModelCostMap.bundled(0, 0.0).install(json.dumps(document).encode())
-    assert isinstance(installed, NativeInstalled)
+def _install(document: dict[str, dict[str, object]]) -> RustInstalled:
+    installed: Final = ModelCostMap.from_bundled(0, 0.0).install(json.dumps(document).encode())
+    assert isinstance(installed, RustInstalled)
     return installed
 
 
@@ -234,4 +234,4 @@ class TestAliasIntegration:
 
     def test_an_empty_document_is_rejected(self):
         """An empty document is never installed."""
-        assert isinstance(NativeModelCostMap.bundled(0, 0.0).install(b"{}"), NativeRejected)
+        assert isinstance(ModelCostMap.from_bundled(0, 0.0).install(b"{}"), RustRejected)

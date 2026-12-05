@@ -41,6 +41,7 @@ from litellm.llms.bedrock.common_utils import (
     apply_bedrock_invoke_structured_output,
     bedrock_capability_model,
     bedrock_supports_per_turn_control,
+    bedrock_supports_per_turn_effort,
     bedrock_supports_tool_search,
     ensure_bedrock_anthropic_messages_tool_names,
     get_anthropic_beta_from_headers,
@@ -525,7 +526,7 @@ class AmazonAnthropicClaudeMessagesConfig(
     def _get_bedrock_invoke_anthropic_beta_headers(
         self,
         model: str,
-        messages: list[dict],
+        messages: list[dict[str, object]],
         anthropic_messages_optional_request_params: dict,
         headers: Mapping[str, object],
         anthropic_messages_request: dict,
@@ -711,10 +712,10 @@ class AmazonAnthropicClaudeMessagesConfig(
         self,
         model: str,
         messages: list[dict],
-        anthropic_messages_optional_request_params: dict,
+        anthropic_messages_optional_request_params: dict[str, object],
         litellm_params: GenericLiteLLMParams,
         headers: dict[str, str],
-    ) -> dict:
+    ) -> dict[str, object]:
         requested_thinking: Final = anthropic_messages_optional_request_params.get("thinking")
         requested_display_updates: Final = AnthropicModelInfo().is_thinking_display_updates_used(requested_thinking)
         drop_params: Final = getattr(litellm_params, "drop_params", None) is True
@@ -830,6 +831,7 @@ class AmazonAnthropicClaudeMessagesConfig(
             final_request.get("messages"),
             body_betas=filtered_betas,
             drop_params=getattr(litellm_params, "drop_params", None),
+            supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
         )
         log_beta_gated_strips(gated.stripped, model=model, provider="bedrock_invoke")
         if gated.thinking_stripped:

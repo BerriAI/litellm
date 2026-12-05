@@ -161,7 +161,7 @@ impl Breaker {
         })
     }
 
-    pub fn failed(&self, failure: Failure, now: Instant) {
+    pub fn record_failure(&self, failure: Failure, now: Instant) {
         self.0.fire(Event::Failed(failure, now));
     }
 
@@ -185,14 +185,14 @@ impl Admission {
         self.probe
     }
 
-    pub fn succeeded(mut self) {
+    pub fn record_success(mut self) {
         self.settled = true;
         self.breaker.0.fire_if(self.generation, Event::Succeeded);
     }
 
-    pub fn failed(mut self, failure: Failure, now: Instant) {
+    pub fn record_failure(mut self, failure: Failure, now: Instant) {
         self.settled = true;
-        self.breaker.failed(failure, now);
+        self.breaker.record_failure(failure, now);
     }
 }
 
@@ -249,13 +249,13 @@ mod tests {
         );
         let now = Instant::now();
         let pending = breaker.admit(now).unwrap();
-        breaker.failed(Failure::Hard, now);
+        breaker.record_failure(Failure::Hard, now);
         let old_probe = breaker.admit(now + Duration::from_secs(2)).unwrap();
         assert!(old_probe.probe());
-        pending.failed(Failure::Hard, now + Duration::from_secs(2));
+        pending.record_failure(Failure::Hard, now + Duration::from_secs(2));
         let new_probe = breaker.admit(now + Duration::from_secs(4)).unwrap();
         assert!(new_probe.probe());
-        new_probe.succeeded();
+        new_probe.record_success();
         assert_eq!(breaker.state(), State::CLOSED);
 
         drop(old_probe);
@@ -340,7 +340,7 @@ mod tests {
             .map(|(index, step)| {
                 match *step {
                     Step::Fail(at, failure) => {
-                        breaker.failed(failure, t0 + Duration::from_secs_f64(at))
+                        breaker.record_failure(failure, t0 + Duration::from_secs_f64(at))
                     }
                     Step::Admit(at, admitted) => {
                         let admission = breaker.admit(t0 + Duration::from_secs_f64(at));
@@ -348,7 +348,7 @@ mod tests {
                         admissions.extend(admission.ok().map(|admission| (index, admission)));
                     }
                     Step::Succeed(admitted_at) => {
-                        admissions.remove(&admitted_at).unwrap().succeeded()
+                        admissions.remove(&admitted_at).unwrap().record_success()
                     }
                 }
                 phase(&breaker.state())
@@ -362,7 +362,7 @@ mod tests {
     fn a_dropped_probe_reopens_instead_of_wedging_half_open() {
         let breaker = quiet();
         let t0 = Instant::now();
-        (0..5).for_each(|_| breaker.failed(Failure::Hard, t0));
+        (0..5).for_each(|_| breaker.record_failure(Failure::Hard, t0));
         let probe = breaker.admit(t0 + Duration::from_secs(61)).unwrap();
         assert!(probe.probe());
 
@@ -375,7 +375,7 @@ mod tests {
     fn a_dropped_regular_call_records_nothing() {
         let breaker = quiet();
         let t0 = Instant::now();
-        breaker.failed(Failure::Hard, t0);
+        breaker.record_failure(Failure::Hard, t0);
 
         drop(breaker.admit(t0).unwrap());
 
@@ -437,10 +437,10 @@ mod tests {
                             pending.push(admission);
                         }
                     }
-                    Action::SucceedOldest if !pending.is_empty() => pending.remove(0).succeeded(),
-                    Action::FailOldest(failure) if !pending.is_empty() => pending.remove(0).failed(failure, now),
+                    Action::SucceedOldest if !pending.is_empty() => pending.remove(0).record_success(),
+                    Action::FailOldest(failure) if !pending.is_empty() => pending.remove(0).record_failure(failure, now),
                     Action::SucceedOldest | Action::FailOldest(_) => {}
-                    Action::Fail(failure) => breaker.failed(failure, now),
+                    Action::Fail(failure) => breaker.record_failure(failure, now),
                 }
             }
 

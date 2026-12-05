@@ -6,7 +6,6 @@ This is an enterprise feature and requires a premium license.
 
 import re
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial, reduce
 from itertools import chain, groupby
@@ -95,6 +94,7 @@ from litellm.proxy.management_helpers.team_roster_sync import (
     RosterSyncOutcome,
     RosterTarget,
     TeamGone,
+    new_team_request_with_defaults,
     sync_team_roster,
     team_tx_db,
     user_tx_db,
@@ -3015,27 +3015,8 @@ def _new_team_request_with_defaults(
 ) -> NewTeamRequest:
     """Build the SCIM group's team request, applying litellm.default_team_params
     (including models) the same way SSO auto-created teams do."""
-    default_params: Final = litellm.default_team_params
-    defaults: Final[Mapping[str, object]] = (
-        deepcopy(default_params)
-        if isinstance(default_params, dict)
-        else default_params.model_dump(exclude_none=True)
-        if default_params is not None
-        else {}
-    )
-    default_metadata: Final = defaults.get("metadata")
-    metadata: Final = {
-        **(default_metadata if isinstance(default_metadata, dict) else {}),
-        SCIM_MANAGED_TEAM_METADATA_KEY: True,
-    }
-    return NewTeamRequest.model_validate(
-        {
-            **defaults,
-            "team_id": team_id,
-            "team_alias": team_alias,
-            "members_with_roles": members_with_roles,
-            "metadata": metadata,
-        }
+    return new_team_request_with_defaults(
+        team_id, team_alias, members_with_roles, metadata={SCIM_MANAGED_TEAM_METADATA_KEY: True}
     )
 
 
@@ -3429,8 +3410,9 @@ def _roster_ids(team: LiteLLM_TeamTable) -> frozenset[str]:
 
 def _roles_to_recompute(sync: RosterSync, alias_changed: bool) -> frozenset[str]:
     """Whose global role a group write can have changed: the members it added or removed,
-    and every retained member too when a rename can flip the admin-group match."""
-    return (_roster_ids(sync.team) | sync.removed) if alias_changed else (sync.added | sync.removed)
+    the ones whose ``teams`` it restored, and every retained member too when a rename can
+    flip the admin-group match."""
+    return (_roster_ids(sync.team) | sync.removed) if alias_changed else (sync.added | sync.removed | sync.restored)
 
 
 async def _write_group_roster(group_id: str, plan: RosterPlan, prisma_client: PrismaClient) -> RosterSyncOutcome:
