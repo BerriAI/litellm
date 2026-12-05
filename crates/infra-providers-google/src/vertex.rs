@@ -25,10 +25,10 @@ use litellm_infra_providers_core::betas::{self, PARAM_ANTHROPIC_BETA};
 use litellm_ports::provider::{
     AudioProvider, BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
     CostBoundProvider, CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts,
-    FilesProvider, FineTuningProvider, FrozenBody, FrozenRequest, ImagesProvider, MessagesProvider,
-    NoBetaPlacements, Outcome, ParamMatrix, Protocol, ProtocolSet, Provider, ProviderId,
-    ProviderPorts, RerankProvider, ResolvedCredentials, UpstreamError, VideoProvider,
-    upstream_model_of,
+    FilesProvider, FineTuningProvider, FrozenBody, FrozenRequest, ImagesProvider,
+    InteractionsProvider, MessagesProvider, NoBetaPlacements, Outcome, ParamMatrix, Protocol,
+    ProtocolSet, Provider, ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials,
+    UpstreamError, VideoProvider, upstream_model_of,
 };
 use litellm_protocol::{chat, embeddings, messages};
 use litellm_util::framer::sse::SseEvent;
@@ -526,7 +526,7 @@ impl VertexAdapter {
     }
 
     /// Chat (Gemini), Messages (Claude), embeddings, Claude's token count and the endpoint
-    /// families (images, audio, rerank, video, files, batches, fine-tuning).
+    /// families (images, audio, rerank, video, files, batches, fine-tuning, interactions).
     pub fn ports(self) -> ProviderPorts {
         let adapter = Arc::new(self);
         ProviderPorts {
@@ -545,6 +545,7 @@ impl VertexAdapter {
                 files: Some(Arc::clone(&adapter) as Arc<dyn FilesProvider>),
                 batches: Some(Arc::clone(&adapter) as Arc<dyn BatchesProvider>),
                 fine_tuning: Some(Arc::clone(&adapter) as Arc<dyn FineTuningProvider>),
+                interactions: Some(Arc::clone(&adapter) as Arc<dyn InteractionsProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,
@@ -784,7 +785,8 @@ impl Provider for VertexAdapter {
                 }
                 let native = ProtocolSet::EMPTY
                     .with(Protocol::Chat)
-                    .with(Protocol::Embeddings);
+                    .with(Protocol::Embeddings)
+                    .with(Protocol::Interactions);
                 gemini::chat_capabilities(native, Some(embedding_batch(&model)))
             }
             Publisher::Anthropic => Capabilities {
@@ -858,6 +860,19 @@ impl CostBoundProvider for VertexAdapter {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
+        if let FrozenBody::Interactions(request) = &req.body {
+            let deps = &self.sender.deps;
+            return crate::interactions::bound(
+                &*deps.prices,
+                &*deps.clock,
+                &self.id(),
+                false,
+                d,
+                req,
+                request,
+                price,
+            );
+        }
         if let FrozenBody::Media(body) = &req.body {
             return crate::media_bound(
                 &self.sender.deps,
