@@ -1738,6 +1738,27 @@ def test_responses_over_anthropic_return_the_tool_search_output_and_send_the_sea
     assert _sent_assistant_content(route) == [_SEARCH_USE, search_result, weather_use]
 
 
+def test_responses_over_anthropic_send_each_thinking_block_back_ahead_of_its_tool_search(
+    respx_mock: respx.MockRouter,
+) -> None:
+    thinking_before_search: Final = {"type": "thinking", "thinking": "Find a weather tool.", "signature": "sig-1"}
+    thinking_after_search: Final = {"type": "thinking", "thinking": "Call get_weather.", "signature": "sig-2"}
+    claude_turn: Final = (thinking_before_search, _SEARCH_USE, _SEARCH_RESULT, thinking_after_search, _WEATHER_USE)
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_message(*claude_turn))
+
+    first: Final = litellm.responses(
+        model=_MODEL, input=list(_WEATHER_QUESTION), tools=list(_SEARCHABLE_TOOLS), api_key="mock_api_key"
+    )
+    litellm.responses(
+        model=_MODEL,
+        input=[*_WEATHER_QUESTION, *(item.model_dump(exclude_none=True) for item in first.output), _WEATHER_ANSWER],
+        tools=list(_SEARCHABLE_TOOLS),
+        api_key="mock_api_key",
+    )
+
+    assert _sent_assistant_content(route) == list(claude_turn)
+
+
 
 @pytest.mark.parametrize(
     ("search_tools", "search_use"),
