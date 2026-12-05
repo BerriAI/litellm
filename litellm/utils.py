@@ -12660,6 +12660,7 @@ def is_prompt_caching_valid_prompt(
     tools: list[ChatCompletionToolParam] | None = None,
     custom_llm_provider: str | None = None,
     min_token_count: int | None = None,
+    unreadable_block_tokens: int | None = None,
 ) -> bool:
     """
     Returns true if the prompt is valid for prompt caching.
@@ -12684,6 +12685,7 @@ def is_prompt_caching_valid_prompt(
             threshold=min_token_count,
             tools=tools,
             use_default_image_token_count=True,
+            unreadable_block_tokens=unreadable_block_tokens,
         )
     except Exception as e:
         verbose_logger.error("Error in is_prompt_caching_valid_prompt: %s", e)

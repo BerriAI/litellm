@@ -655,11 +655,6 @@ def file_id_urls_before_an_unreadable_part(
     return tuple(dict.fromkeys(url for part in readable_parts if (url := _file_id_url(part, url_starts)) is not None))
 
 
-def has_remote_media(messages: Iterable[AllMessageValues], matches: Callable[[RemoteMedia], bool]) -> bool:
-    remotes: Final = (remote for part in _message_parts(messages) if (remote := _parse_remote_part(part)) is not None)
-    return any(matches(_remote_media(remote)) for remote in remotes)
-
-
 def inline_remote_media(
     messages: list[AllMessageValues],  # mutable-ok: every transform_request takes list[AllMessageValues]
     should_inline: Callable[[RemoteMedia], bool] = inline_every_remote_url,
@@ -679,11 +674,17 @@ def _with_file_data_placeholder(part: object) -> object:
     return {**fields, "file": {**file, "file_data": _REMOTE_MEDIA_PLACEHOLDER}}
 
 
-def with_remote_media_placeholders(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+def with_inlined_media_placeholders(
+    messages: Sequence[AllMessageValues], should_inline: Callable[[RemoteMedia], bool]
+) -> tuple[AllMessageValues, ...]:
     placeholders: Final = MappingProxyType(
-        dict.fromkeys(_remote_urls_to_inline(messages, inline_every_remote_url), _REMOTE_MEDIA_PLACEHOLDER)
+        dict.fromkeys(_remote_urls_to_inline(messages, should_inline), _REMOTE_MEDIA_PLACEHOLDER)
     )
-    inlined: Final = (_inline_message(message, placeholders, inline_every_remote_url) for message in messages)
+    return tuple(_inline_message(message, placeholders, should_inline) for message in messages)
+
+
+def with_remote_media_placeholders(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+    inlined: Final = with_inlined_media_placeholders(messages, inline_every_remote_url)
     return tuple(_with_parts(message, _with_file_data_placeholder) for message in inlined)
 
 

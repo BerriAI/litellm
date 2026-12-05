@@ -14,8 +14,8 @@ from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_inline_remote_media,
-    has_remote_media,
     inline_remote_media,
+    with_inlined_media_placeholders,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import split_leading_system_run
 from litellm.llms.custom_httpx.http_handler import (
@@ -38,6 +38,7 @@ from ..gemini.transformation import (
     openai_messages_may_need_sync_media_fetch,
     reject_system_message_videos,
     should_inline_remote_media,
+    web_media_gemini_fetches,
 )
 from ..vertex_llm_base import VertexBase, publisher_model_location
 from .known_cached_contents import KnownCachedContents, known_cached_contents
@@ -170,11 +171,13 @@ def _links_web_media_gemini_fetches(
     model: str,
     custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
 ) -> bool:
-    should_inline: Final = should_inline_remote_media(custom_llm_provider)
-    turns_start: Final = _conversation_turns_start(cached_messages, model, custom_llm_provider)
-    return has_remote_media(
-        cached_messages[turns_start:],
-        lambda media: not should_inline(media) and not media.url.startswith(GEMINI_FILES_API_URI_PREFIXES),
+    turns: Final = with_inlined_media_placeholders(
+        cached_messages[_conversation_turns_start(cached_messages, model, custom_llm_provider) :],
+        should_inline_remote_media(custom_llm_provider),
+    )
+    return any(
+        not url.startswith(GEMINI_FILES_API_URI_PREFIXES)
+        for url in web_media_gemini_fetches(turns, custom_llm_provider, model)
     )
 
 
@@ -215,6 +218,7 @@ def _clears_the_cache_floor(
         tools=None if tools is None else list(tools),
         custom_llm_provider=custom_llm_provider,
         min_token_count=_prompt_cache_min_tokens((deployment_model, cache_model), custom_llm_provider),
+        unreadable_block_tokens=0,
     )
 
 
