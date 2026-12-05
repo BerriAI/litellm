@@ -4392,6 +4392,93 @@ async def test_refused_native_messages_stream_still_stops_the_provider_when_its_
     assert spend_rows.rows[0][3] > 0
 
 
+
+@pytest.mark.asyncio
+async def test_refused_native_messages_stream_stops_the_provider_while_every_token_count_slot_is_busy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from litellm.caching.caching import DualCache
+    from litellm.constants import TOKEN_COUNTER_MAX_CONCURRENT_COUNTS
+    from litellm.litellm_core_utils.token_counter import offload_token_count
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
+        AnthropicMessagesStreamingResponse,
+        BaseAnthropicMessagesStreamingIterator,
+    )
+    from litellm.proxy.utils import ProxyLogging
+
+    spend_rows: Final = _SpendRows()
+    logging_obj: Final = _refused_stream_logging_obj(spend_rows)
+
+    async def run_parked(parked: Awaitable[None]) -> None:
+        await parked
+
+    logging_obj._on_deferred_stream_complete = run_parked
+    provider_closed: Final = asyncio.Event()
+
+    async def provider() -> AsyncIterator[bytes]:
+        try:
+            for sent, frame in enumerate(_native_messages_sse(input_tokens=30, output_tokens=20)):
+                if sent == 4:
+                    await asyncio.Event().wait()
+                yield frame
+        finally:
+            provider_closed.set()
+
+    class RefusingHook(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            read = 0
+            async for _ in response:
+                read += 1
+                if read == 4:
+                    break
+            raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+            yield
+
+    monkeypatch.setattr(litellm, "callbacks", [RefusingHook()])
+    counts_started: Final = threading.Barrier(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS + 1)
+    release_counts: Final = threading.Event()
+
+    def busy_count() -> None:
+        counts_started.wait()
+        release_counts.wait()
+
+    async def consume(stream: AsyncIterable[object]) -> None:
+        async for _ in stream:
+            pass
+
+    busy_counts: Final = [
+        asyncio.ensure_future(offload_token_count(busy_count)()) for _ in range(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS)
+    ]
+    try:
+        await asyncio.to_thread(counts_started.wait)
+        guarded: Final = ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            response=AnthropicMessagesStreamingResponse(
+                completion_stream=BaseAnthropicMessagesStreamingIterator(
+                    litellm_logging_obj=logging_obj, request_body={"model": "claude-sonnet-4-5"}
+                ).async_sse_wrapper(provider()),
+                hidden_params={},
+            ),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
+            request_data={"model": "litellm-qa-msgstream", "litellm_logging_obj": logging_obj},
+        )
+        consuming: Final = asyncio.ensure_future(asyncio.wait_for(consume(guarded), timeout=10))
+        await asyncio.wait_for(provider_closed.wait(), timeout=5)
+    finally:
+        release_counts.set()
+        await asyncio.gather(*busy_counts)
+
+    started: Final = datetime.now()
+    with pytest.raises(BlockedPiiEntityError) as raised:
+        await consuming
+    await logging_obj.async_failure_handler(raised.value, "", started, datetime.now())
+
+    assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
+    assert spend_rows.rows[0][3] > 0
+
 @pytest.mark.asyncio
 async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_hangs_up(
     monkeypatch: pytest.MonkeyPatch,

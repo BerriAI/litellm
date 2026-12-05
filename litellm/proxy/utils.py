@@ -5241,7 +5241,8 @@ class ProxyLogging:
             if not isinstance(logging_obj, Logging) or (stop_provider_stream := logging_obj.on_stream_refused) is None:
                 return partial(ProxyLogging._bill_read_messages_stream, request_data, read_tap=read_tap)
             logging_obj.on_stream_refused = None
-            return lambda _: stop_provider_stream()
+            stopping: Final = asyncio.ensure_future(stop_provider_stream())
+            return lambda _: stopping
         if not ProxyLogging._refuse_cut_off_chat_stream(request_data, error, provider_stream):
             return None
         return partial(ProxyLogging._bill_cut_off_chat_stream, provider_stream)
