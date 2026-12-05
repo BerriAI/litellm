@@ -59,10 +59,20 @@ def _deepinfra_rerank_body(response: _DeepinfraRerankResponseSource) -> _Deepinf
     return response.json()
 
 
+def _is_positive_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 class DeepinfraRerankConfig(BaseRerankConfig):
     """
     Deepinfra Rerank - Follows the same Spec as Cohere Rerank
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+        # DeepInfra has no top_n, so it is applied to the response instead. The provider
+        # config is instantiated per request, so this does not leak across requests.
+        self._client_side_top_n: int | None = None
 
     def get_complete_url(
         self,
@@ -133,6 +143,9 @@ class DeepinfraRerankConfig(BaseRerankConfig):
         max_tokens_per_doc: int | None = None,
         instruction: str | None = None,
     ) -> dict[str, object]:
+        if top_n is not None and not _is_positive_int(top_n):
+            raise ValueError(f"top_n must be a positive integer, got: {top_n!r}")
+        self._client_side_top_n = top_n
         # Start with the basic parameters
         optional_rerank_params: Final = {}
         if query:
@@ -195,10 +208,13 @@ class DeepinfraRerankConfig(BaseRerankConfig):
             tokens_generated: Final = inference_status.get("tokens_generated", 0)
             tokens_input: Final = inference_status.get("tokens_input", 0)
 
-            # Create RerankResponse
-            results: Final[list[RerankResponseResult]] = []
-            for i, score in enumerate(scores):
-                results.append(RerankResponseResult(index=i, relevance_score=float(score)))
+            # DeepInfra scores documents in input order; Cohere's /rerank returns the most relevant first
+            ranked: Final = sorted(
+                (RerankResponseResult(index=i, relevance_score=float(score)) for i, score in enumerate(scores)),
+                key=lambda result: result["relevance_score"],
+                reverse=True,
+            )
+            results: Final[list[RerankResponseResult]] = ranked[: self._client_side_top_n]
 
             # Create metadata for the response
             tokens: Final = RerankTokens(

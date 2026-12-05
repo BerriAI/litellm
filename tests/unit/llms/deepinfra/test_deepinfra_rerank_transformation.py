@@ -3,12 +3,18 @@ Tests for DeepInfra rerank transformation functionality.
 Based on the test patterns from other rerank providers and the current DeepInfra implementation.
 """
 
+import asyncio
 import json
+from collections.abc import Mapping
+from typing import Final, cast
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
+import respx
 
+import litellm
+from litellm.litellm_core_utils.core_helpers import loads_json_object
 from litellm.llms.deepinfra.rerank.transformation import DeepinfraRerankConfig
 from litellm.types.rerank import (
     OptionalRerankParams,
@@ -367,3 +373,67 @@ class TestDeepinfraRerankTransform:
 
         # Should use the original error message when JSON parsing fails
         assert "Invalid JSON error message" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+def test_rerank_returns_the_top_n_most_relevant_documents_first(sync_mode: bool, monkeypatch: pytest.MonkeyPatch):
+    """DeepInfra has no top_n and scores documents in input order, so LiteLLM
+    sorts by score and keeps top_n itself, like Cohere's /rerank does."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    sent_bodies: Final[list[Mapping[str, object] | None]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent_bodies.append(loads_json_object(request.content))
+        return httpx.Response(200, json={"scores": [0.01, 0.95, 0.40, 0.80], "input_tokens": 42})
+
+    documents: Final[list[str | dict[str, object]]] = [
+        "bananas",
+        "Paris is the capital of France",
+        "France is in Europe",
+        "The capital is Paris",
+    ]
+
+    async def rerank_async() -> RerankResponse:
+        reranked: Final = await litellm.arerank(
+            model="deepinfra/Qwen/Qwen3-Reranker-0.6B",
+            query="capital of France",
+            documents=documents,
+            top_n=2,
+            api_key="fake-key",
+            api_base="https://api.deepinfra.com/v1/openai",
+        )
+        assert isinstance(reranked, RerankResponse)
+        return reranked
+
+    with respx.mock:
+        respx.post("https://api.deepinfra.com/v1/inference/Qwen/Qwen3-Reranker-0.6B").mock(side_effect=respond)
+        response: Final = (
+            litellm.rerank(
+                model="deepinfra/Qwen/Qwen3-Reranker-0.6B",
+                query="capital of France",
+                documents=documents,
+                top_n=2,
+                api_key="fake-key",
+                api_base="https://api.deepinfra.com/v1/openai",
+            )
+            if sync_mode
+            else asyncio.run(rerank_async())
+        )
+
+    (sent_body,) = sent_bodies
+    assert sent_body is not None and "top_n" not in sent_body
+    assert isinstance(response, RerankResponse)
+    assert [(result["index"], result["relevance_score"]) for result in response.results or []] == [(1, 0.95), (3, 0.80)]
+
+
+@pytest.mark.parametrize("top_n", [0, -1, True, 2.0, "2"])
+def test_rerank_rejects_a_top_n_that_is_not_a_positive_integer(top_n: object):
+    with pytest.raises(ValueError, match="top_n must be a positive integer"):
+        DeepinfraRerankConfig().map_cohere_rerank_params(
+            non_default_params={"top_n": top_n},
+            model="Qwen/Qwen3-Reranker-0.6B",
+            drop_params=False,
+            query="capital of France",
+            documents=["bananas", "Paris is the capital of France"],
+            top_n=cast(int, top_n),  # cast-ok: the proxy forwards top_n from the request body unvalidated
+        )
