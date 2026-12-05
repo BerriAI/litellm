@@ -519,6 +519,11 @@ async fn backlog_drains_in_full_batches_without_idle_waits() {
         let (log, calls) = Counting::new(env.log());
         let run = spawn_run(OutboxSequencer::new(log, noop()), lease);
         wait_for_high(&env.pool, 12_000).await;
+        // The last batch's commit is visible before its call returns and is recorded: stopping
+        // the run at the watermark alone can cancel the call between the two.
+        while calls.lock().unwrap_or_else(PoisonError::into_inner).len() < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         stop(run).await;
         let calls = calls.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert_eq!(
