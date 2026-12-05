@@ -920,3 +920,122 @@ async fn an_array_prompt_through_a_responses_deployment_makes_one_call_per_promp
     })
     .await;
 }
+
+fn interaction_body(stream: bool, extra: Value) -> Value {
+    with_extra(
+        json!({"model": GROUP, "input": "hi", "stream": stream}),
+        extra,
+    )
+}
+
+async fn interactions(
+    rig: &Rig,
+    body: Value,
+) -> Result<CallResponse<InteractionsEndpoint>, AppError> {
+    rig.pipeline::<InteractionsEndpoint>()
+        .run(rig.inbound(body, &[]))
+        .await
+}
+
+#[tokio::test]
+async fn an_interaction_through_a_chat_deployment_is_answered_as_an_interaction() {
+    bounded(async {
+        let rig = open("bridged_interactions_chat").await;
+        let response = interactions(&rig, interaction_body(false, json!({})))
+            .await
+            .unwrap();
+        let body = complete_json(response.body);
+        assert_eq!(body["object"], "interaction", "{body}");
+        assert_eq!(body["status"], "completed", "{body}");
+        assert_eq!(body["outputs"][0]["type"], "text", "{body}");
+        assert_eq!(body["outputs"][0]["text"], "original", "{body}");
+        let sent = only_sent(&rig.stub.seen);
+        assert_eq!(sent["messages"][0]["role"], "user", "{sent}");
+        settled_operations(&rig, 1).await;
+        assert_ledger_usage(&rig, &rig.stub.usage);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_interaction_stream_through_a_messages_deployment_keeps_the_steps_and_the_usage() {
+    bounded(async {
+        let rig = open_on("bridged_interactions_messages", STUB_MESSAGES, PRICED_MODEL).await;
+        let usage = reported();
+        rig.stub_messages
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(messages_answer("hello", &usage));
+        let body = interaction_body(
+            true,
+            json!({"generation_config": {"max_output_tokens": 64}}),
+        );
+        let response = interactions(&rig, body).await.unwrap();
+        let frames = all_frames(stream_of(response.body)).await;
+        let events = payloads(&frames);
+        let text: String = events
+            .iter()
+            .filter(|event| event["event_type"] == "step.delta")
+            .filter_map(|event| event["delta"]["text"].as_str())
+            .collect();
+        assert_eq!(text, "hello", "{frames:?}");
+        let completed = events
+            .iter()
+            .find(|event| event["event_type"] == "interaction.completed")
+            .unwrap_or_else(|| panic!("no interaction.completed: {frames:?}"));
+        assert_eq!(completed["status"], "completed", "{completed}");
+        let sent = only_sent(&rig.stub_messages.seen);
+        assert_eq!(sent["max_tokens"], 64, "{sent}");
+        assert_eq!(sent["stream"], true, "{sent}");
+        settled_operations(&rig, 1).await;
+        assert_ledger_usage(&rig, &usage);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_interaction_through_a_responses_deployment_is_answered_as_an_interaction() {
+    bounded(async {
+        let rig = open_on(
+            "bridged_interactions_responses",
+            STUB_RESPONSES,
+            PRICED_MODEL,
+        )
+        .await;
+        let response = interactions(&rig, interaction_body(false, json!({})))
+            .await
+            .unwrap();
+        let body = complete_json(response.body);
+        assert_eq!(body["status"], "completed", "{body}");
+        assert_eq!(body["outputs"][0]["text"], "hello", "{body}");
+        assert_eq!(rig.stub_responses.requests().len(), 1);
+        settled_operations(&rig, 1).await;
+        assert_ledger_usage(&rig, &rig.stub_responses.usage);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_interaction_the_bridge_refuses_is_the_clients_error_and_nothing_is_sent() {
+    bounded(async {
+        let rig = open("bridged_interactions_refused").await;
+        let body = interaction_body(
+            false,
+            json!({"response_modalities": ["image"], "litellm": {"drop_params": false}}),
+        );
+        let error = interactions(&rig, body)
+            .await
+            .expect_err("a chat target answers text only");
+        assert!(
+            matches!(&error, AppError::Bridge(BridgeError::Unsupported { field }) if field == "response_modalities"),
+            "{error:?}"
+        );
+        assert_eq!(rig.stub.seen.lock().unwrap().len(), 0, "nothing reached the upstream");
+        rig.close().await;
+    })
+    .await;
+}
