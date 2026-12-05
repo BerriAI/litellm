@@ -40,7 +40,11 @@ from litellm.llms.databricks.chat.transformation import DatabricksChatResponseIt
 from litellm.llms.databricks.streaming_utils import ModelResponseIterator as OpenAILikeModelResponseIterator
 from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
 from litellm.llms.openai.openai import OpenAIChatCompletionResponseIterator
+from litellm.llms.ollama.completion.transformation import OllamaTextCompletionResponseIterator
 from litellm.llms.openrouter.chat.transformation import OpenRouterChatCompletionStreamingHandler
+from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
+    ModelResponseIterator as GeminiModelResponseIterator,
+)
 from litellm.types.utils import (
     ChatCompletionTokenLogprob,
     ChoiceLogprobs,
@@ -5821,6 +5825,483 @@ async def test_transport_read_error_before_finish_reason_raises(logging_obj: Log
         if chunk.choices and chunk.choices[0].finish_reason
     ]
     assert fabricated_finish_reasons == []
+
+
+_GEMINI_TEXT_EVENT: Final = {"candidates": [{"content": {"parts": [{"text": "1\n2"}], "role": "model"}, "index": 0}]}
+_GEMINI_FINISH_EVENT: Final = {
+    "candidates": [{"content": {"parts": [{"text": "\n3"}], "role": "model"}, "finishReason": "STOP", "index": 0}],
+    "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 5, "totalTokenCount": 14},
+}
+_GEMINI_UNSPECIFIED_FINISH_EVENT: Final = {
+    "candidates": [
+        {
+            "content": {"parts": [{"text": "\n3"}], "role": "model"},
+            "finishReason": "FINISH_REASON_UNSPECIFIED",
+            "index": 0,
+        }
+    ]
+}
+
+_GEMINI_STREAM_REQUEST: Final = httpx.Request(
+    "POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:streamGenerateContent"
+)
+
+
+def _gemini_candidate(index: int, text: str, finish_reason: str | None) -> Mapping[str, object]:
+    return {
+        "content": {"parts": [{"text": text}], "role": "model"},
+        "index": index,
+        **({"finishReason": finish_reason} if finish_reason is not None else {}),
+    }
+
+
+_GEMINI_TWO_CANDIDATES_TEXT_EVENT: Final = {
+    "candidates": [_gemini_candidate(0, "A1", None), _gemini_candidate(1, "B1", None)]
+}
+_GEMINI_FIRST_OF_TWO_CANDIDATES_FINISH_EVENT: Final = {
+    "candidates": [_gemini_candidate(0, "A2", "STOP"), _gemini_candidate(1, "B2", None)]
+}
+_GEMINI_ONLY_FIRST_CANDIDATE_FINISH_EVENT: Final = {"candidates": [_gemini_candidate(0, "A2", "STOP")]}
+_GEMINI_ONLY_SECOND_CANDIDATE_FINISH_EVENT: Final = {"candidates": [_gemini_candidate(1, "B3", "STOP")]}
+_GEMINI_BOTH_OF_TWO_CANDIDATES_FINISH_EVENT: Final = {
+    "candidates": [_gemini_candidate(0, "A2", "STOP"), _gemini_candidate(1, "B2", "STOP")]
+}
+
+
+async def _sse_lines_then_connection_reset(events: Sequence[Mapping[str, object]]) -> AsyncIterator[str]:
+    for event in events:
+        yield f"data: {json.dumps(event)}"
+    raise httpx.ReadError("Response payload is not completed", request=_GEMINI_STREAM_REQUEST)
+
+
+def _sse_lines_then_peer_closed(events: Sequence[Mapping[str, object]]) -> Iterator[str]:
+    for event in events:
+        yield f"data: {json.dumps(event)}"
+    raise httpx.RemoteProtocolError(
+        "peer closed connection without sending complete message body", request=_GEMINI_STREAM_REQUEST
+    )
+
+
+def _gemini_stream_cut_after(
+    events: Sequence[Mapping[str, object]], logging_obj: Logging, sync_stream: bool = False
+) -> CustomStreamWrapper:
+    logging_obj.update_environment_variables(
+        model="gemini-3.8-flash", user=None, optional_params={}, litellm_params={"litellm_call_id": "gemini-cut"}
+    )
+    iterator: Final = GeminiModelResponseIterator(
+        streaming_response=_sse_lines_then_peer_closed(events) if sync_stream else _sse_lines_then_connection_reset(events),
+        sync_stream=sync_stream,
+        logging_obj=logging_obj,
+    )
+    return CustomStreamWrapper(
+        completion_stream=iter(iterator) if sync_stream else iterator,
+        model="gemini-3.8-flash",
+        custom_llm_provider="gemini",
+        logging_obj=logging_obj,
+    )
+
+
+@pytest.mark.asyncio
+async def test_gemini_stream_reset_after_its_finish_reason_event_ends_with_stop(
+    logging_obj: Logging, caplog: pytest.LogCaptureFixture
+) -> None:
+    wrapper: Final = _gemini_stream_cut_after((_GEMINI_TEXT_EVENT, _GEMINI_FINISH_EVENT), logging_obj)
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        received: Final = [chunk async for chunk in wrapper]
+    assert "".join(c.choices[0].delta.content or "" for c in received if c.choices) == "1\n2\n3"
+    assert [c.choices[0].finish_reason for c in received if c.choices and c.choices[0].finish_reason] == ["stop"]
+    assert "gemini stream lost its upstream connection after every choice finished" in caplog.text
+
+
+def test_sync_gemini_stream_closed_after_its_finish_reason_event_ends_with_stop(
+    logging_obj: Logging, caplog: pytest.LogCaptureFixture
+) -> None:
+    wrapper: Final = _gemini_stream_cut_after((_GEMINI_TEXT_EVENT, _GEMINI_FINISH_EVENT), logging_obj, sync_stream=True)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        received: Final = list(wrapper)
+
+    assert "".join(c.choices[0].delta.content or "" for c in received if c.choices) == "1\n2\n3"
+    assert [c.choices[0].finish_reason for c in received if c.choices and c.choices[0].finish_reason] == ["stop"]
+    assert "gemini stream lost its upstream connection after every choice finished" in caplog.text
+
+
+_GEMINI_TOOL_CALL_PART: Final = {"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}}
+_GEMINI_TOOL_CALL_STREAMS_WITHOUT_A_FINISH: Final = (
+    pytest.param(
+        ({"candidates": [{"content": {"parts": [_GEMINI_TOOL_CALL_PART], "role": "model"}, "index": 0}]},),
+        id="no-finish-reason",
+    ),
+    pytest.param(
+        (
+            {
+                "candidates": [
+                    {
+                        "content": {"parts": [_GEMINI_TOOL_CALL_PART], "role": "model"},
+                        "finishReason": "FINISH_REASON_UNSPECIFIED",
+                        "index": 0,
+                    }
+                ]
+            },
+        ),
+        id="unspecified-finish",
+    ),
+)
+
+
+async def _async_sse_lines(events: Sequence[Mapping[str, object]]) -> AsyncIterator[str]:
+    for event in events:
+        yield f"data: {json.dumps(event)}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("events", _GEMINI_TOOL_CALL_STREAMS_WITHOUT_A_FINISH)
+async def test_gemini_tool_call_stream_that_ends_without_a_finish_reason_ends_with_tool_calls(
+    events: Sequence[Mapping[str, object]], sync_stream: bool, logging_obj: Logging
+) -> None:
+    logging_obj.update_environment_variables(
+        model="gemini-3.8-flash", user=None, optional_params={}, litellm_params={"litellm_call_id": "gemini-tool-end"}
+    )
+    iterator: Final = GeminiModelResponseIterator(
+        streaming_response=iter([f"data: {json.dumps(event)}" for event in events])
+        if sync_stream
+        else _async_sse_lines(events),
+        sync_stream=sync_stream,
+        logging_obj=logging_obj,
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=iter(iterator) if sync_stream else iterator,
+        model="gemini-3.8-flash",
+        custom_llm_provider="gemini",
+        logging_obj=logging_obj,
+    )
+
+    received: Final = list(wrapper) if sync_stream else [chunk async for chunk in wrapper]
+
+    choices: Final = [chunk.choices[0] for chunk in received if chunk.choices]
+    assert any(choice.delta.tool_calls for choice in choices)
+    assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["tool_calls"]
+
+
+_UNFINISHED_GEMINI_STREAMS: Final = (
+    pytest.param((), id="before-any-event"),
+    pytest.param((_GEMINI_TEXT_EVENT,), id="before-any-finish"),
+    pytest.param((_GEMINI_TEXT_EVENT, _GEMINI_UNSPECIFIED_FINISH_EVENT), id="unspecified-finish"),
+    pytest.param(
+        (_GEMINI_TWO_CANDIDATES_TEXT_EVENT, _GEMINI_FIRST_OF_TWO_CANDIDATES_FINISH_EVENT),
+        id="second-candidate-unfinished",
+    ),
+    pytest.param(
+        (_GEMINI_TWO_CANDIDATES_TEXT_EVENT, _GEMINI_ONLY_FIRST_CANDIDATE_FINISH_EVENT),
+        id="second-candidate-silent-at-cut",
+    ),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("events", _UNFINISHED_GEMINI_STREAMS)
+async def test_gemini_stream_reset_before_every_candidate_finishes_still_fails(
+    events: Sequence[Mapping[str, object]], logging_obj: Logging
+) -> None:
+    wrapper: Final = _gemini_stream_cut_after(events, logging_obj)
+
+    with pytest.raises(MidStreamFallbackError, match="Response payload is not completed"):
+        _ = [chunk async for chunk in wrapper]
+
+
+@pytest.mark.parametrize("events", _UNFINISHED_GEMINI_STREAMS)
+def test_sync_gemini_stream_closed_before_every_candidate_finishes_still_fails(
+    events: Sequence[Mapping[str, object]], logging_obj: Logging
+) -> None:
+    wrapper: Final = _gemini_stream_cut_after(events, logging_obj, sync_stream=True)
+
+    with pytest.raises(MidStreamFallbackError, match="peer closed connection"):
+        _ = list(wrapper)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("events", "contents"),
+    (
+        pytest.param(
+            (_GEMINI_TWO_CANDIDATES_TEXT_EVENT, _GEMINI_BOTH_OF_TWO_CANDIDATES_FINISH_EVENT),
+            {0: "A1A2", 1: "B1B2"},
+            id="same-event",
+        ),
+        pytest.param(
+            (
+                _GEMINI_TWO_CANDIDATES_TEXT_EVENT,
+                _GEMINI_FIRST_OF_TWO_CANDIDATES_FINISH_EVENT,
+                _GEMINI_ONLY_SECOND_CANDIDATE_FINISH_EVENT,
+            ),
+            {0: "A1A2", 1: "B1B2B3"},
+            id="separate-events",
+        ),
+    ),
+)
+async def test_gemini_stream_reset_after_both_candidates_finish_ends_cleanly(
+    events: Sequence[Mapping[str, object]], contents: Mapping[int, str], logging_obj: Logging
+) -> None:
+    wrapper: Final = _gemini_stream_cut_after(events, logging_obj)
+
+    received: Final = [chunk async for chunk in wrapper]
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in received))
+    assert {index: "".join(c.delta.content or "" for c in choices if c.index == index) for index in (0, 1)} == contents
+    assert received[-1].choices[0].finish_reason == "stop"
+
+
+_OPENAI_STREAM_REQUEST: Final = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+
+
+class _OpenAISseThenConnectionLost(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self, chunks: Sequence[Mapping[str, object]]) -> None:
+        self.body: Final = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks).encode()
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield self.body
+        raise httpx.RemoteProtocolError(
+            "peer closed connection without sending complete message body", request=_OPENAI_STREAM_REQUEST
+        )
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.body
+        raise httpx.ReadError("Response payload is not completed", request=_OPENAI_STREAM_REQUEST)
+
+
+def _openai_choice_chunk(index: int, content: str | None, finish_reason: str | None) -> Mapping[str, object]:
+    return {
+        "id": "chatcmpl-cut",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-5.4-mini",
+        "choices": [{"index": index, "delta": {"content": content}, "finish_reason": finish_reason}],
+    }
+
+
+def _text_completion_choice_chunk(index: int, text: str, finish_reason: str | None) -> Mapping[str, object]:
+    return {
+        "id": "cmpl-cut",
+        "object": "text_completion",
+        "created": 1,
+        "model": "gpt-5.4-mini",
+        "choices": [{"index": index, "text": text, "finish_reason": finish_reason, "logprobs": None}],
+    }
+
+
+async def _drain_openai_stream_cut_after(
+    chunks: Sequence[Mapping[str, object]],
+    logging_obj: Logging,
+    sync_stream: bool,
+    custom_llm_provider: str = "openai",
+    cast_to: type[ChatCompletionChunk] | type[Completion] = ChatCompletionChunk,
+) -> list[ModelResponseStream]:
+    response: Final = httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=_OpenAISseThenConnectionLost(chunks),
+        request=_OPENAI_STREAM_REQUEST,
+    )
+    if sync_stream:
+        with OpenAI(api_key="unused") as client:
+            return list(
+                CustomStreamWrapper(
+                    completion_stream=Stream(cast_to=cast_to, response=response, client=client),
+                    model="gpt-5.4-mini",
+                    logging_obj=logging_obj,
+                    custom_llm_provider=custom_llm_provider,
+                )
+            )
+    async with AsyncOpenAI(api_key="unused") as async_client:
+        wrapper: Final = CustomStreamWrapper(
+            completion_stream=AsyncStream(cast_to=cast_to, response=response, client=async_client),
+            model="gpt-5.4-mini",
+            logging_obj=logging_obj,
+            custom_llm_provider=custom_llm_provider,
+        )
+        return [chunk async for chunk in wrapper]
+
+
+_TWO_OPENAI_CHOICES: Final = (_openai_choice_chunk(0, "A", None), _openai_choice_chunk(1, "B", None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param((*_TWO_OPENAI_CHOICES, _openai_choice_chunk(0, None, "stop")), id="second-choice-unfinished"),
+        pytest.param(
+            (_openai_choice_chunk(0, "Hello", ""), _openai_choice_chunk(0, " wor", "")), id="empty-finish-reason"
+        ),
+    ],
+)
+async def test_openai_stream_reset_before_every_choice_finishes_still_fails(
+    chunks: Sequence[Mapping[str, object]], sync_stream: bool, logging_obj: Logging
+) -> None:
+    with pytest.raises(MidStreamFallbackError):
+        _ = await _drain_openai_stream_cut_after(chunks, logging_obj, sync_stream)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_openai_two_choice_stream_reset_after_both_finish_ends_cleanly(
+    sync_stream: bool, logging_obj: Logging
+) -> None:
+    chunks: Final = (*_TWO_OPENAI_CHOICES, _openai_choice_chunk(0, None, "stop"), _openai_choice_chunk(1, None, "stop"))
+
+    received: Final = await _drain_openai_stream_cut_after(chunks, logging_obj, sync_stream)
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in received))
+    assert {index: "".join(c.delta.content or "" for c in choices if c.index == index) for index in (0, 1)} == {
+        0: "A",
+        1: "B",
+    }
+    assert received[-1].choices[0].finish_reason == "stop"
+
+
+_TWO_TEXT_COMPLETION_CHOICES: Final = (
+    _text_completion_choice_chunk(0, "A", None),
+    _text_completion_choice_chunk(1, "B", None),
+    _text_completion_choice_chunk(0, "", "stop"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("custom_llm_provider", ["text-completion-openai", "azure_text"])
+async def test_text_completion_stream_reset_before_second_choice_finishes_still_fails(
+    custom_llm_provider: str, sync_stream: bool, logging_obj: Logging
+) -> None:
+    with pytest.raises(MidStreamFallbackError):
+        _ = await _drain_openai_stream_cut_after(
+            _TWO_TEXT_COMPLETION_CHOICES, logging_obj, sync_stream, custom_llm_provider, Completion
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("custom_llm_provider", ["text-completion-openai", "azure_text"])
+async def test_text_completion_stream_reset_after_both_choices_finish_ends_cleanly(
+    custom_llm_provider: str, sync_stream: bool, logging_obj: Logging
+) -> None:
+    chunks: Final = (*_TWO_TEXT_COMPLETION_CHOICES, _text_completion_choice_chunk(1, "", "stop"))
+
+    received: Final = await _drain_openai_stream_cut_after(
+        chunks, logging_obj, sync_stream, custom_llm_provider, Completion
+    )
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in received if chunk.choices) == "AB"
+    assert received[-1].choices[0].finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("custom_llm_provider", ["text-completion-openai", "azure_text"])
+async def test_text_completion_stream_reset_after_only_empty_finish_reasons_still_fails(
+    custom_llm_provider: str, sync_stream: bool, logging_obj: Logging
+) -> None:
+    chunks: Final = (_text_completion_choice_chunk(0, "Hello", ""), _text_completion_choice_chunk(0, " wor", ""))
+
+    with pytest.raises(MidStreamFallbackError):
+        _ = await _drain_openai_stream_cut_after(chunks, logging_obj, sync_stream, custom_llm_provider, Completion)
+
+
+_OLLAMA_TEXT_LINES: Final = tuple(
+    json.dumps({"model": "llama3", "response": text, "done": False}) for text in ("Hello", " world")
+)
+_OLLAMA_DONE_LINE: Final = json.dumps(
+    {"model": "llama3", "response": "", "done": True, "done_reason": "stop", "prompt_eval_count": 5, "eval_count": 2}
+)
+_OLLAMA_GENERATE_REQUEST: Final = httpx.Request("POST", "http://127.0.0.1:11434/api/generate")
+
+
+def _then_connection_reset(items: Sequence[object]) -> Iterator[object]:
+    yield from items
+    raise httpx.ReadError("Response payload is not completed", request=_OLLAMA_GENERATE_REQUEST)
+
+
+async def _async_then_connection_reset(items: Sequence[object]) -> AsyncIterator[object]:
+    for item in _then_connection_reset(items):
+        yield item
+
+
+def _lines_then_connection_reset(lines: Sequence[str]) -> Iterator[str]:
+    yield from lines
+    raise httpx.ReadError("Response payload is not completed", request=_OLLAMA_GENERATE_REQUEST)
+
+
+async def _async_lines_then_connection_reset(lines: Sequence[str]) -> AsyncIterator[str]:
+    for line in _lines_then_connection_reset(lines):
+        yield line
+
+
+def _ollama_generate_stream_cut_after(
+    lines: Sequence[str], logging_obj: Logging, sync_stream: bool
+) -> CustomStreamWrapper:
+    return CustomStreamWrapper(
+        completion_stream=OllamaTextCompletionResponseIterator(
+            streaming_response=(
+                _lines_then_connection_reset(lines) if sync_stream else _async_lines_then_connection_reset(lines)
+            ),
+            sync_stream=sync_stream,
+        ),
+        model="llama3",
+        logging_obj=logging_obj,
+        custom_llm_provider="ollama",
+    )
+
+
+async def _drain_stream(wrapper: CustomStreamWrapper, sync_stream: bool) -> list[ModelResponseStream]:
+    return list(wrapper) if sync_stream else [chunk async for chunk in wrapper]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_ollama_generate_stream_reset_after_its_done_line_ends_with_stop(
+    sync_stream: bool, logging_obj: Logging
+) -> None:
+    wrapper: Final = _ollama_generate_stream_cut_after((*_OLLAMA_TEXT_LINES, _OLLAMA_DONE_LINE), logging_obj, sync_stream)
+
+    received: Final = await _drain_stream(wrapper, sync_stream)
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in received if chunk.choices) == "Hello world"
+    assert [c.choices[0].finish_reason for c in received if c.choices and c.choices[0].finish_reason] == ["stop"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_ollama_generate_stream_reset_before_its_done_line_still_fails(
+    sync_stream: bool, logging_obj: Logging
+) -> None:
+    wrapper: Final = _ollama_generate_stream_cut_after(_OLLAMA_TEXT_LINES, logging_obj, sync_stream)
+
+    with pytest.raises(MidStreamFallbackError, match="Response payload is not completed"):
+        _ = await _drain_stream(wrapper, sync_stream)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_two_choice_stream_reset_after_only_an_overall_finish_still_fails(
+    sync_stream: bool, logging_obj: Logging
+) -> None:
+    chunks: Final = (
+        *(
+            ModelResponseStream(choices=[StreamingChoices(index=index, delta=Delta(content=text))])
+            for index, text in ((0, "A"), (1, "B"))
+        ),
+        GenericStreamingChunk(text="", is_finished=True, finish_reason="stop", usage=None),
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=_then_connection_reset(chunks) if sync_stream else _async_then_connection_reset(chunks),
+        model="llama3",
+        logging_obj=logging_obj,
+        custom_llm_provider="ollama",
+    )
+
+    with pytest.raises(MidStreamFallbackError):
+        _ = await _drain_stream(wrapper, sync_stream)
 
 
 def test_openai_custom_tool_call_stream_deltas_survive_conversion(logging_obj: Logging):
