@@ -499,13 +499,14 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: dict, respons
     max_parallel_requests slot release (one was dispatched here, or one had
     already been dispatched for this stream), so the caller can skip the
     explicit slot release and avoid a double release. Returns False when no
-    success event fired (logging disabled, nothing streamed, or assembly
-    failed) and the caller must release the slot itself.
+    success event fired (logging disabled, nothing streamed, assembly failed,
+    or a guardrail refused the stream, whose failure log is its only spend row)
+    and the caller must release the slot itself.
     """
     if litellm.disable_streaming_logging is True:
         return False
     logging_obj: Final = request_data.get("litellm_logging_obj")
-    if not isinstance(logging_obj, LiteLLMLoggingObj):
+    if not isinstance(logging_obj, LiteLLMLoggingObj) or logging_obj.stream_success_refused:
         return False
     if logging_obj.model_call_details.get("has_dispatched_final_stream_success"):
         # A natural end-of-stream success event already fired and released the
