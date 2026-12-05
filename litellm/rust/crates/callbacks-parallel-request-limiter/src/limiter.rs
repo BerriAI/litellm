@@ -787,7 +787,11 @@ impl ParallelRequestLimiter {
                 stash.rate_limit_response = Some(response);
             }
             if let Some(slot_id) = slot_id {
-                stash.parallel_slot = Some(SlotAcquisition { slot_id, gauges });
+                stash.parallel_slot = Some(SlotAcquisition {
+                    slot_id,
+                    gauges,
+                    force_grouping: ctx.policy.force_grouping,
+                });
             }
         }
         Ok(None)

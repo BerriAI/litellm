@@ -12565,8 +12565,9 @@ async def test_early_rate_limit_check_uses_the_team_limits_full_auth_would_apply
         pytest.param({}, None, id="only-the-stale-team-limit"),
     ],
 )
+@pytest.mark.parametrize("stale_team_limit", ["team_rpm_limit", "team_max_parallel_requests"])
 async def test_early_rate_limit_check_still_refuses_other_limits_when_the_team_is_not_cached(
-    also_exhausted: Mapping[str, int], limited_by: str | None
+    also_exhausted: Mapping[str, int], limited_by: str | None, stale_team_limit: str
 ) -> None:
     from litellm.proxy.auth.user_api_key_auth import _reject_from_headers_before_reading_body
     from litellm.proxy.utils import hash_token
@@ -12577,7 +12578,7 @@ async def test_early_rate_limit_check_still_refuses_other_limits_when_the_team_i
     )
     limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
     await limiter.async_pre_call_hook(
-        UserAPIKeyAuth(api_key=hash_token(api_key), team_rpm_limit=1000, **scopes),
+        UserAPIKeyAuth(api_key=hash_token(api_key), **{stale_team_limit: 1000}, **scopes),
         DualCache(),
         {"model": "gpt-5.6", "messages": []},
         "acompletion",
@@ -12585,7 +12586,7 @@ async def test_early_rate_limit_check_still_refuses_other_limits_when_the_team_i
     user_api_key_cache: Final = DualCache()
     await cache_key_object(
         hashed_token=hash_token(api_key),
-        user_api_key_obj=UserAPIKeyAuth(token=hash_token(api_key), team_rpm_limit=1, models=["gpt-5.6"], **scopes),
+        user_api_key_obj=UserAPIKeyAuth(token=hash_token(api_key), models=["gpt-5.6"], **{stale_team_limit: 1}, **scopes),
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=None,
     )
