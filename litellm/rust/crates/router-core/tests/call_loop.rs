@@ -10,7 +10,7 @@ use std::{
 use litellm_router_core::{
     Attempt, AttemptError, AttemptFailure, CallbackFiltered, Deployment, Error, FailureKind,
     FailureReport, Health, HealthState, HostStep, InMemoryRouterCache, LimitCounter, LimitKind, Op,
-    Outcomes, PreRoute, PreRouted, RaisedBy, Router, RouterCache, RouterConfig,
+    OutcomeCallbacks, Outcomes, PreRoute, PreRouted, RaisedBy, Router, RouterCache, RouterConfig,
     RouterDynamicConfig, RouterEvent, RouterHost, RouterRequest, RouterResponse, RoutingContext,
     SeededRandomness, SelectStage, Served, SuccessReport, UsageCounts, UsageWindow,
     call::{NoResponse, StreamOrigin},
@@ -5733,6 +5733,70 @@ async fn a_deployment_past_a_declared_limit_is_refused_without_an_attempt_or_a_r
     );
     assert_eq!(host.cache.get_outcomes("p1").await.unwrap().successes, 1);
     assert_eq!(host.retries(), 0);
+}
+
+/// An attempt that failed on an answer the provider billed counts those tokens against the token
+/// windows, as `ModelRateLimitingCheck` counts `billed_deployment_tokens` on failure, so the next
+/// request is refused for them.
+#[rstest]
+#[tokio::test]
+async fn a_billed_failure_counts_its_tokens_against_the_token_windows() {
+    let mut billed = AttemptError::new(FailureKind::ContentPolicyViolation, Some(400));
+    billed.billed_response_tokens = 1110;
+    let host = Arc::new(ScriptedHost::failing("primary", vec![billed]));
+    let router = rate_limiting(json!({"tpm": 1000, "tpd": 5000}), true, host.clone());
+
+    router
+        .call(Op::from("aimage_generation"), request())
+        .await
+        .unwrap_err();
+    let refused = refusal(router.call(Op::from("aimage_generation"), request()).await);
+    let day = host
+        .cache
+        .limit_usage(&limit_counter(LimitKind::Tpd, "2026-01-01"), 5000.0)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (refused.3.as_str(), day),
+        (
+            "Model rate limit exceeded. TPM limit=1000, current usage=1110",
+            Some(1110.0)
+        )
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_billed_failure_counts_its_tokens_when_failure_callback_is_disabled() {
+    let mut billed = AttemptError::new(FailureKind::ContentPolicyViolation, Some(400));
+    billed.billed_response_tokens = 1110;
+    let host = Arc::new(ScriptedHost::failing("primary", vec![billed]));
+    let router = rate_limiting(json!({"tpm": 1000, "tpd": 5000}), true, host.clone());
+    let mut failed_request = request();
+    failed_request.outcome_callbacks = OutcomeCallbacks {
+        failure: false,
+        ..OutcomeCallbacks::default()
+    };
+
+    router
+        .call(Op::from("aimage_generation"), failed_request)
+        .await
+        .unwrap_err();
+    let refused = refusal(router.call(Op::from("aimage_generation"), request()).await);
+    let day = host
+        .cache
+        .limit_usage(&limit_counter(LimitKind::Tpd, "2026-01-01"), 5000.0)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (refused.3.as_str(), day),
+        (
+            "Model rate limit exceeded. TPM limit=1000, current usage=1110",
+            Some(1110.0)
+        )
+    );
 }
 
 #[tokio::test]

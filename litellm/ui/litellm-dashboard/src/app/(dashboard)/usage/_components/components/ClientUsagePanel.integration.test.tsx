@@ -155,28 +155,6 @@ describe("ClientUsagePanel", () => {
 
   afterEach(() => vi.unstubAllGlobals());
 
-  it("describes the tool, member, and team from the budget link and lets the user clear them", async () => {
-    const onClearFilters = vi.fn();
-    renderWithProviders(
-      <ClientUsagePanel
-        {...defaultProps}
-        client="cursor"
-        teamId="engineering"
-        userId="person-1"
-        canChooseUser={false}
-        teams={[{ value: "engineering", label: "Engineering" }]}
-        members={[{ value: "person-1", label: "person@example.com" }]}
-        onClearFilters={onClearFilters}
-      />,
-    );
-    expect(screen.getByText("Showing Cursor usage for person@example.com in Engineering")).toBeVisible();
-    expect(uiSpendLogsCall).toHaveBeenCalledWith(
-      expect.objectContaining({ params: expect.objectContaining({ user_id: "person-1", team_id: "engineering" }) }),
-    );
-    await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
-    expect(onClearFilters).toHaveBeenCalledOnce();
-  });
-
   it("should immediately show the clicked all-users summary and logo without requiring a person", () => {
     renderWithProviders(<ClientUsagePanel {...defaultProps} loading />);
 

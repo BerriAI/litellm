@@ -17,7 +17,7 @@ import httpx
 import pytest
 
 import litellm
-from litellm.cost_calculator import get_response_cost_from_hidden_params
+from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER
 from litellm.llms.openrouter.responses.transformation import (
     OpenRouterResponsesAPIConfig,
