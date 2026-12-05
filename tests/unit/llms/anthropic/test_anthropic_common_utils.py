@@ -1426,6 +1426,13 @@ class TestAnthropicThinkingSignatureSelfHeal:
         raw = "messages.4.content.1.thinking.signature.str: Input should be a valid string"
         assert is_anthropic_invalid_thinking_block_error(raw) is True
 
+    def test_is_anthropic_invalid_thinking_block_error_positive_missing_signature(self):
+        from litellm.llms.anthropic.common_utils import (
+            is_anthropic_invalid_thinking_block_error,
+        )
+
+        assert is_anthropic_invalid_thinking_block_error("messages.1.content.0.thinking.signature: Field required")
+
     def test_is_anthropic_invalid_thinking_block_error_negative(self):
         from litellm.llms.anthropic.common_utils import (
             is_anthropic_invalid_thinking_block_error,
