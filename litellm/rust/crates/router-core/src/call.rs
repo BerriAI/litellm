@@ -426,9 +426,8 @@ fn fallback_lookup<'a>(
 /// it.
 fn ends_call(error: &Error) -> bool {
     matches!(error, Error::Refused(_))
-        || retried_failure(error).is_some_and(|failure| {
-            failure.queue_rejected() || failure.invalid_as_sent()
-        })
+        || retried_failure(error)
+            .is_some_and(|failure| failure.queue_rejected() || failure.invalid_as_sent())
 }
 
 fn may_have_created(error: &Error) -> bool {
