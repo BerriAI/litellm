@@ -189,6 +189,84 @@ def test_text_completion_mistral_invoke_models_keep_the_instruct_prompt(
     }
 
 
+@pytest.mark.parametrize(
+    ("assistant_turn", "expected_body"),
+    [
+        (
+            {"role": "assistant", "content": "The color is"},
+            {"prompt": "<s>[INST] What color is a flamingo? [/INST]\n The color is</s> ", "max_tokens": 10},
+        ),
+        (
+            {"role": "assistant", "content": "The color is", "prefix": True},
+            {
+                "messages": [
+                    {"role": "user", "content": "What color is a flamingo?"},
+                    {"role": "assistant", "content": "The color is", "prefix": True},
+                ],
+                "max_tokens": 10,
+            },
+        ),
+    ],
+    ids=["unprefixed", "prefixed"],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_chat_era_mistral_invoke_trailing_assistant_turn_gets_a_body_bedrock_serves(
+    respx_mock: respx.Router, assistant_turn: dict[str, object], expected_body: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(
+        "https://bedrock-runtime.us-west-2.amazonaws.com/model/mistral.mistral-large-2407-v1%3A0/invoke"
+    ).mock(return_value=httpx.Response(200, json={"outputs": [{"text": " pink.", "stop_reason": "stop"}]}))
+
+    litellm.completion(
+        model="bedrock/invoke/mistral.mistral-large-2407-v1:0",
+        messages=[{"role": "user", "content": "What color is a flamingo?"}, assistant_turn],
+        max_tokens=10,
+        aws_access_key_id="AKIAMISTRALKEY",
+        aws_secret_access_key="mistral-secret",
+        aws_region_name="us-west-2",
+        client=HTTPHandler(),
+    )
+
+    assert json.loads(route.calls[0].request.content) == expected_body
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_chat_era_mistral_invoke_sends_a_tool_call_history_as_messages(respx_mock: respx.Router) -> None:
+    route: Final = respx_mock.post(
+        "https://bedrock-runtime.us-west-2.amazonaws.com/model/mistral.mistral-large-2407-v1%3A0/invoke"
+    ).mock(
+        return_value=httpx.Response(
+            200, json={"choices": [{"message": {"role": "assistant", "content": "Sunny"}, "finish_reason": "stop"}]}
+        )
+    )
+    tool_call: Final = {
+        "id": "a1b2c3d4e",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+    }
+
+    response: Final = litellm.completion(
+        model="bedrock/invoke/mistral.mistral-large-2407-v1:0",
+        messages=[
+            {"role": "user", "content": "Weather in Paris?"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            {"role": "tool", "tool_call_id": "a1b2c3d4e", "content": "18C and sunny"},
+        ],
+        max_tokens=10,
+        aws_access_key_id="AKIAMISTRALKEY",
+        aws_secret_access_key="mistral-secret",
+        aws_region_name="us-west-2",
+        client=HTTPHandler(),
+    )
+
+    assert json.loads(route.calls[0].request.content)["messages"] == [
+        {"role": "user", "content": "Weather in Paris?"},
+        {"role": "assistant", "tool_calls": [tool_call]},
+        {"role": "tool", "tool_call_id": "a1b2c3d4e", "content": "18C and sunny"},
+    ]
+    assert response.choices[0].message.content == "Sunny"
+
+
 
 _PIXTRAL_INVOKE_URL: Final = (
     "https://bedrock-runtime.us-west-2.amazonaws.com/model/us.mistral.pixtral-large-2502-v1%3A0/invoke"

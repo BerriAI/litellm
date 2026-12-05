@@ -1,5 +1,5 @@
 import types
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 import litellm
@@ -113,8 +113,22 @@ class AmazonMistralConfig(AmazonInvokeConfig, BaseConfig):
         return optional_params
 
     @staticmethod
-    def sends_messages(model: str, has_custom_prompt: bool) -> bool:
-        return not has_custom_prompt and get_bedrock_base_model(model) not in _PROMPT_ONLY_MODELS
+    def _ends_with_unprefixed_assistant_turn(messages: Sequence[Mapping[str, object]]) -> bool:
+        match messages[-1:]:
+            case [{"role": "assistant", "prefix": True}]:
+                return False
+            case [{"role": "assistant"}]:
+                return True
+            case _:
+                return False
+
+    @staticmethod
+    def sends_messages(model: str, messages: Sequence[Mapping[str, object]], has_custom_prompt: bool) -> bool:
+        return (
+            not has_custom_prompt
+            and get_bedrock_base_model(model) not in _PROMPT_ONLY_MODELS
+            and not AmazonMistralConfig._ends_with_unprefixed_assistant_turn(messages)
+        )
 
     @staticmethod
     def request_input(
@@ -123,7 +137,7 @@ class AmazonMistralConfig(AmazonInvokeConfig, BaseConfig):
         prompt: str,
         has_custom_prompt: bool,
     ) -> Mapping[str, object]:
-        if not AmazonMistralConfig.sends_messages(model, has_custom_prompt):
+        if not AmazonMistralConfig.sends_messages(model, messages, has_custom_prompt):
             return {"prompt": prompt}
         inlined: Final = inline_remote_media(messages, should_inline=inline_remote_image_urls)
         return {"messages": litellm.MistralConfig().transform_messages(inlined, model)}
@@ -142,7 +156,7 @@ class AmazonMistralConfig(AmazonInvokeConfig, BaseConfig):
     ) -> dict[str, object]:  # mutable-ok: BaseConfig signature
         inlined: Final = (
             await async_inline_remote_media(messages, should_inline=inline_remote_image_urls)
-            if self.sends_messages(model, _has_custom_prompt(model, litellm_params))
+            if self.sends_messages(model, messages, _has_custom_prompt(model, litellm_params))
             else messages
         )
         return self.transform_request(
