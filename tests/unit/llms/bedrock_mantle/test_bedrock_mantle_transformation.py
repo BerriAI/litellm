@@ -1799,3 +1799,85 @@ def test_a_mantle_credential_source_outage_stays_a_retryable_500(monkeypatch: py
         exception_type(model="openai.gpt-6-sol", original_exception=signing.value, custom_llm_provider="bedrock_mantle")
 
     assert mapped.value.status_code == 500
+
+
+def _chat_schema_with_oversized_max_length() -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {
+            "body": {"type": "string", "maxLength": 20_000},
+            "maxLength": {"type": "integer"},
+            "items": {"type": "array", "items": {"type": "string", "maxLength": 15_000}},
+        },
+        "$defs": {"Note": {"type": "string", "maxLength": 12_000}},
+    }
+
+
+_CHAT_SCHEMA_WITH_CAPPED_MAX_LENGTH: Final = {
+    "type": "object",
+    "properties": {
+        "body": {"type": "string", "maxLength": 10_000},
+        "maxLength": {"type": "integer"},
+        "items": {"type": "array", "items": {"type": "string", "maxLength": 10_000}},
+    },
+    "$defs": {"Note": {"type": "string", "maxLength": 10_000}},
+}
+
+
+class TestBedrockMantleChatMaxLength:
+    @pytest.mark.parametrize("model", ["openai.gpt-oss-120b", "google.gemma-4-31b"])
+    def test_caps_max_length_in_tools_functions_and_response_format(self, model: str) -> None:
+        schema: Final = _chat_schema_with_oversized_max_length()
+        body: Final = BedrockMantleChatConfig().transform_request(
+            model=model,
+            messages=[{"role": "user", "content": "hello"}],
+            optional_params={
+                "tools": [{"type": "function", "function": {"name": "write", "parameters": schema}}],
+                "functions": [{"name": "write", "parameters": schema}],
+                "response_format": {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}},
+            },
+            litellm_params={},
+            headers={},
+        )
+
+        assert body["tools"][0]["function"]["parameters"] == _CHAT_SCHEMA_WITH_CAPPED_MAX_LENGTH
+        assert body["functions"][0]["parameters"] == _CHAT_SCHEMA_WITH_CAPPED_MAX_LENGTH
+        assert body["response_format"]["json_schema"]["schema"] == _CHAT_SCHEMA_WITH_CAPPED_MAX_LENGTH
+        assert schema == _chat_schema_with_oversized_max_length()
+
+    def test_extra_body_and_completion_wire_cap_max_length(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _use_mantle_bearer(monkeypatch)
+        handler: Final = Mock(side_effect=_reply_by_route)
+        schema: Final = _chat_schema_with_oversized_max_length()
+
+        litellm.completion(
+            model="bedrock_mantle/openai.gpt-oss-120b",
+            messages=[{"role": "user", "content": "hello"}],
+            aws_region_name="us-east-1",
+            tools=[{"type": "function", "function": {"name": "write", "parameters": schema}}],
+            extra_body={"response_format": {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}}},
+            client=_recording_client(handler),
+        )
+
+        sent: Final = json.loads(handler.call_args_list[0].args[0].content)
+        assert sent["tools"][0]["function"]["parameters"] == _CHAT_SCHEMA_WITH_CAPPED_MAX_LENGTH
+        assert sent["response_format"]["json_schema"]["schema"] == _CHAT_SCHEMA_WITH_CAPPED_MAX_LENGTH
+
+    @pytest.mark.parametrize(
+        "schema, warnings", [(_chat_schema_with_oversized_max_length(), 1), (_CHAT_SCHEMA_WITH_CAPPED_MAX_LENGTH, 0)]
+    )
+    def test_warns_once_only_when_max_length_is_capped(
+        self, schema: dict[str, object], warnings: int, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            BedrockMantleChatConfig().transform_request(
+                model="openai.gpt-oss-120b",
+                messages=[{"role": "user", "content": "hello"}],
+                optional_params={"tools": [{"type": "function", "function": {"name": "write", "parameters": schema}}]},
+                litellm_params={},
+                headers={},
+            )
+
+        assert [record.levelno for record in caplog.records if "maxLength above 10000" in record.getMessage()] == [
+            logging.WARNING
+        ] * warnings

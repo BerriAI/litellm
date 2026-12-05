@@ -21,7 +21,10 @@ from typing import Final, Literal
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
-from litellm.litellm_core_utils.prompt_templates.json_schema_utils import drop_schema_keywords
+from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
+    cap_schema_keyword_max,
+    drop_schema_keywords,
+)
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, SignsRequestsWithAWS
 from litellm.llms.bedrock.common_utils import AmazonBedrockGlobalConfig
 from litellm.secret_managers.main import get_secret_str
@@ -208,6 +211,9 @@ def _listed_all_json_schema_keywords_support(row: object) -> bool | None:
             return None
 
 
+BEDROCK_MANTLE_MAX_STRING_LENGTH: Final = 10_000
+
+
 def drop_schema_keywords_gemma_4_rejects(schema: Mapping[str, object]) -> Mapping[str, object]:
     """Mantle's gemma-4 models answer 400 "The task request was rejected by the target" to a tool,
     ``response_format`` or ``text.format`` schema carrying any of these keywords, which every other
@@ -215,16 +221,46 @@ def drop_schema_keywords_gemma_4_rejects(schema: Mapping[str, object]) -> Mappin
     return drop_schema_keywords(schema, _GEMMA_4_REJECTED_SCHEMA_KEYWORDS)
 
 
+def cap_schema_max_length_mantle_accepts(schema: Mapping[str, object]) -> Mapping[str, object]:
+    """Bedrock Mantle rejects any tool or structured-output schema declaring ``maxLength`` > 10000."""
+    return cap_schema_keyword_max(schema, "maxLength", BEDROCK_MANTLE_MAX_STRING_LENGTH)
+
+
+def _with_accepted_schema_values(
+    params: Mapping[str, object],
+    accepted_value: Callable[[str, object], object],
+    warning_message: str,
+    *warning_args: object,
+) -> Mapping[str, object]:
+    accepted: Final = MappingProxyType({key: accepted_value(key, value) for key, value in params.items()})
+    if all(accepted[key] is params[key] for key in accepted) or accepted == params:
+        return params
+    verbose_logger.warning(warning_message, *warning_args)
+    return accepted
+
+
 def with_values_gemma_4_accepts(
     params: Mapping[str, object], model: str, accepted_value: Callable[[str, object], object]
 ) -> Mapping[str, object]:
-    accepted: Final = MappingProxyType({key: accepted_value(key, value) for key, value in params.items()})
-    if accepted == params:
-        return params
-    verbose_logger.warning(
-        "Bedrock Mantle %s rejects some JSON schema keywords, so they were dropped from the request's schemas", model
+    return _with_accepted_schema_values(
+        params,
+        accepted_value,
+        "Bedrock Mantle %s rejects some JSON schema keywords, so they were dropped from the request's schemas",
+        model,
     )
-    return accepted
+
+
+def with_values_mantle_max_length_accepts(
+    params: Mapping[str, object], model: str, accepted_value: Callable[[str, object], object]
+) -> Mapping[str, object]:
+    return _with_accepted_schema_values(
+        params,
+        accepted_value,
+        "Bedrock Mantle %s rejects JSON schema maxLength above %d, so it was capped to %d",
+        model,
+        BEDROCK_MANTLE_MAX_STRING_LENGTH,
+        BEDROCK_MANTLE_MAX_STRING_LENGTH,
+    )
 
 
 def mantle_health_check_mode(model: str) -> Literal["anthropic_messages"] | None:
