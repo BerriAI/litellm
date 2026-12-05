@@ -17,6 +17,7 @@ pub mod gemini;
 mod gemini_batches;
 mod gemini_files;
 mod images;
+pub mod interactions;
 mod live;
 mod native;
 pub mod rerank;
@@ -61,7 +62,7 @@ use url::Url;
 
 pub(crate) const JSON: &str = "application/json";
 pub(crate) const EVENT_STREAM: &str = "text/event-stream";
-const REASONING: &str = "reasoning";
+pub(crate) const REASONING: &str = "reasoning";
 const REASONING_OFF: &str = "none";
 /// Largest non-streaming response body read.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;

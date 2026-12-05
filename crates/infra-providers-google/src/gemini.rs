@@ -1299,7 +1299,8 @@ impl GeminiAdapter {
         }
     }
 
-    /// Chat and embeddings; Messages and Responses calls reach the adapter through the bridges.
+    /// Chat, embeddings, files, batches and interactions; Messages and Responses calls reach the
+    /// adapter through the bridges.
     pub fn ports(self) -> ProviderPorts {
         let adapter = Arc::new(self);
         ProviderPorts {
@@ -1314,6 +1315,9 @@ impl GeminiAdapter {
                 files: Some(Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::FilesProvider>),
                 batches: Some(
                     Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::BatchesProvider>
+                ),
+                interactions: Some(
+                    Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::InteractionsProvider>
                 ),
                 ..litellm_ports::provider::FamilyPorts::default()
             },
@@ -1403,7 +1407,8 @@ impl Provider for GeminiAdapter {
     fn capabilities(&self, _: &DeploymentView<'_>) -> Capabilities {
         let native = ProtocolSet::EMPTY
             .with(Protocol::Chat)
-            .with(Protocol::Embeddings);
+            .with(Protocol::Embeddings)
+            .with(Protocol::Interactions);
         chat_capabilities(native, Some(MAX_EMBEDDINGS_BATCH))
     }
 
