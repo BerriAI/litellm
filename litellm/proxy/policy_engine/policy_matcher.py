@@ -8,6 +8,7 @@ Policies are matched via policy_attachments which define WHERE each policy appli
 """
 
 from collections.abc import Callable, Mapping, Sequence
+from itertools import chain
 from typing import Final
 
 import litellm
@@ -15,8 +16,29 @@ from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.policy_engine.policy_resolver import PolicyResolver
+from litellm.types.guardrails import GUARDRAIL_EVENT_HOOK_VALUES, GuardrailEventHooks, Mode
 from litellm.types.proxy.policy_engine import Policy, PolicyMatchContext, PolicyScope
 from litellm.types.proxy.policy_engine.pipeline_types import VALID_PIPELINE_MODES
+
+
+def _hook_values(value: str | Sequence[str] | None) -> tuple[str, ...]:
+    match value:
+        case None:
+            return ()
+        case str():
+            return (value,)
+        case _:
+            return tuple(value)
+
+
+def _event_hook_values(event_hook: GuardrailEventHooks | list[GuardrailEventHooks] | Mode | None) -> tuple[str, ...]:
+    match event_hook:
+        case None:
+            return tuple(GUARDRAIL_EVENT_HOOK_VALUES)
+        case Mode():
+            return tuple(chain.from_iterable(_hook_values(v) for v in (*event_hook.tags.values(), event_hook.default)))
+        case _:
+            return _hook_values(event_hook)
 
 
 class PolicyMatcher:
@@ -176,22 +198,21 @@ class PolicyMatcher:
     ) -> Callable[[str], frozenset[str]]:
         """
         Lookup of the hooks a policy runs on: its pipeline's mode when every guardrail the policy resolves to,
-        inherited ones included, is a step of that pipeline whose initialized guardrail runs on that mode alone,
-        else every hook.
+        inherited ones included, is a step of that pipeline whose initialized guardrail callbacks, tag-based
+        modes included, run on that mode alone, else every hook.
         """
         resolved: Final = policies if policies is not None else PolicyMatcher._registry_policies()
         callbacks: Final = guardrail_callbacks if guardrail_callbacks is not None else litellm.callbacks
 
         def runs_only_on(guardrail_name: str, mode: str) -> bool:
-            event_hook: Final = next(
-                (
-                    cb.event_hook
+            hooks: Final = tuple(
+                chain.from_iterable(
+                    _event_hook_values(cb.event_hook)
                     for cb in callbacks
                     if isinstance(cb, CustomGuardrail) and cb.guardrail_name == guardrail_name
-                ),
-                None,
+                )
             )
-            return event_hook in (mode, [mode])
+            return bool(hooks) and all(hook == mode for hook in hooks)
 
         def hooks(policy_name: str) -> frozenset[str]:
             policy: Final = resolved.get(policy_name)

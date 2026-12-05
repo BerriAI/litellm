@@ -21,6 +21,7 @@ from litellm.proxy.policy_engine.attachment_registry import AttachmentRegistry
 from litellm.proxy.policy_engine.policy_matcher import PolicyMatcher
 from litellm.proxy.policy_engine.policy_registry import PolicyRegistry
 from litellm.proxy.policy_engine.policy_resolver import PolicyResolver
+from litellm.types.guardrails import Mode
 from litellm.types.proxy.policy_engine import (
     Policy,
     PolicyCondition,
@@ -268,12 +269,13 @@ PIPELINE_GUARDRAIL_HOOKS: Final = {
 }
 
 
-def _pipeline_registries(monkeypatch, policy_overrides=None, guardrail_hooks=None):
+def _pipeline_registries(monkeypatch, policy_overrides=None, guardrail_hooks=None, extra_callbacks=()):
     hooks = {**PIPELINE_GUARDRAIL_HOOKS, **(guardrail_hooks or {})}
     monkeypatch.setattr(
         litellm,
         "callbacks",
-        [CustomGuardrail(guardrail_name=name, event_hook=hook) for name, hook in hooks.items() if hook is not None],
+        [CustomGuardrail(guardrail_name=name, event_hook=hook) for name, hook in hooks.items() if hook is not None]
+        + list(extra_callbacks),
     )
     policies = PolicyRegistry()
     policies.load_policies(
@@ -383,6 +385,9 @@ class TestGetMatchingPoliciesFallback:
             pytest.param(["pre_call", "post_call"], id="step-guardrail-also-runs-on-another-hook"),
             pytest.param("pre_call", id="step-guardrail-runs-on-the-other-hook"),
             pytest.param(None, id="step-guardrail-not-initialized"),
+            pytest.param(
+                Mode(tags={"beta": "pre_call"}, default="post_call"), id="step-guardrail-tag-runs-on-the-other-hook"
+            ),
         ],
     )
     def test_a_pipeline_step_not_limited_to_its_pipelines_mode_counts_on_every_hook(
@@ -392,6 +397,39 @@ class TestGetMatchingPoliciesFallback:
         context = PolicyMatchContext(team_alias="t", key_alias="k", model="gpt-5.5", tags=["custom"])
 
         assert PolicyMatcher.get_matching_policies(context=context) == ["custom-input"]
+
+    @pytest.mark.parametrize(
+        "second_callback_hook",
+        [
+            pytest.param("pre_call", id="second-callback-on-the-other-hook"),
+            pytest.param(None, id="second-callback-on-every-hook"),
+        ],
+    )
+    def test_a_step_guardrail_with_a_second_callback_on_another_hook_counts_on_every_hook(
+        self, monkeypatch, second_callback_hook
+    ):
+        _pipeline_registries(
+            monkeypatch,
+            extra_callbacks=[CustomGuardrail(guardrail_name="output-scan", event_hook=second_callback_hook)],
+        )
+        context = PolicyMatchContext(team_alias="t", key_alias="k", model="gpt-5.5", tags=["custom"])
+
+        assert PolicyMatcher.get_matching_policies(context=context) == ["custom-input"]
+
+    @pytest.mark.parametrize(
+        "custom_input_scan_hook",
+        [
+            pytest.param(Mode(tags={}, default="pre_call"), id="default-only"),
+            pytest.param(Mode(tags={"beta": "pre_call"}, default=["pre_call"]), id="tag-and-default-on-the-same-hook"),
+        ],
+    )
+    def test_a_step_guardrail_whose_tag_based_mode_stays_on_its_pipelines_mode_counts_only_there(
+        self, monkeypatch, custom_input_scan_hook
+    ):
+        _pipeline_registries(monkeypatch, guardrail_hooks={"custom-input-scan": custom_input_scan_hook})
+        context = PolicyMatchContext(team_alias="t", key_alias="k", model="gpt-5.5", tags=["custom"])
+
+        assert PolicyMatcher.get_matching_policies(context=context) == ["default-output", "custom-input"]
 
     def test_policy_applies_reads_registry_once(self, monkeypatch):
         policies = _global_registries(monkeypatch)
