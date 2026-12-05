@@ -7688,7 +7688,9 @@ class ProxyConfig:
                     else None
                 )
                 await global_mcp_server_manager.load_servers_from_config(
-                    cast("dict[str, MCPServerConfig]", mcp_servers_config),  # cast-ok: the loader validates YAML servers
+                    cast(
+                        "dict[str, MCPServerConfig]", mcp_servers_config
+                    ),  # cast-ok: the loader validates YAML servers
                     cast("dict[str, str] | None", mcp_aliases),  # cast-ok: existing yaml alias-to-server map
                     disabled_overrides=disabled_overrides,
                 )
