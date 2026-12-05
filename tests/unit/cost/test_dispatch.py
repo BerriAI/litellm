@@ -1259,7 +1259,34 @@ def _header_cost_chat_response(additional_headers: dict[str, str]) -> ModelRespo
     return response
 
 
-def _cost_with_upstream_headers(monkeypatch: pytest.MonkeyPatch, additional_headers: dict[str, str]) -> float:
+_ENTRY_POINTS: Final = ("completion_cost", "response_cost_calculator")
+
+
+def _price_chat_response(entry_point: str, response: ModelResponse, **overrides: object) -> float:
+    if entry_point == "completion_cost":
+        return completion_cost(
+            completion_response=response,
+            model="cc-header-cost-chat",
+            custom_llm_provider="openai",
+            call_type="completion",
+            **overrides,
+        )
+    return response_cost_calculator(
+        response_object=response,
+        model="cc-header-cost-chat",
+        custom_llm_provider="openai",
+        call_type="completion",
+        optional_params={},
+        **overrides,
+    )
+
+
+def _cost_with_upstream_headers(
+    monkeypatch: pytest.MonkeyPatch,
+    additional_headers: dict[str, str],
+    entry_point: str = "response_cost_calculator",
+    **overrides: object,
+) -> float:
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
     litellm.register_model(
@@ -1272,37 +1299,96 @@ def _cost_with_upstream_headers(monkeypatch: pytest.MonkeyPatch, additional_head
             }
         }
     )
-    return response_cost_calculator(
-        response_object=_header_cost_chat_response(additional_headers),
-        model="cc-header-cost-chat",
-        custom_llm_provider="openai",
-        call_type="completion",
-        optional_params={},
-    )
+    return _price_chat_response(entry_point, _header_cost_chat_response(additional_headers), **overrides)
 
 
+@pytest.mark.parametrize("entry_point", _ENTRY_POINTS)
 @pytest.mark.parametrize("header_cost", ("-5", "not-a-number", "nan", "inf"))
-def test_response_cost_calculator_prices_from_the_map_when_upstream_cost_header_is_not_billable(
+def test_prices_from_the_map_when_upstream_cost_header_is_not_billable(
     monkeypatch: pytest.MonkeyPatch,
     header_cost: str,
+    entry_point: str,
 ) -> None:
-    price_map_cost: Final = _cost_with_upstream_headers(monkeypatch, {})
+    price_map_cost: Final = _cost_with_upstream_headers(monkeypatch, {}, entry_point)
 
-    cost: Final = _cost_with_upstream_headers(monkeypatch, {"llm_provider-x-litellm-response-cost": header_cost})
+    cost: Final = _cost_with_upstream_headers(
+        monkeypatch, {"llm_provider-x-litellm-response-cost": header_cost}, entry_point
+    )
 
     assert price_map_cost > 0
     assert cost == pytest.approx(price_map_cost)
 
 
+@pytest.mark.parametrize("entry_point", _ENTRY_POINTS)
 @pytest.mark.parametrize(("header_cost", "expected_cost"), (("0", 0.0), ("0.25", 0.25)))
-def test_response_cost_calculator_bills_a_finite_non_negative_upstream_cost_header(
+def test_bills_a_finite_non_negative_upstream_cost_header(
     monkeypatch: pytest.MonkeyPatch,
     header_cost: str,
     expected_cost: float,
+    entry_point: str,
 ) -> None:
-    cost: Final = _cost_with_upstream_headers(monkeypatch, {"llm_provider-x-litellm-response-cost": header_cost})
+    cost: Final = _cost_with_upstream_headers(
+        monkeypatch, {"llm_provider-x-litellm-response-cost": header_cost}, entry_point
+    )
 
     assert cost == expected_cost
+
+
+_PER_TOKEN_CALLER_PRICES: Final = MappingProxyType(
+    {"custom_cost_per_token": CostPerToken(input_cost_per_token=0.003, output_cost_per_token=0.003)}
+)
+
+
+@pytest.mark.parametrize(
+    ("entry_point", "caller_prices"),
+    (
+        ("completion_cost", _PER_TOKEN_CALLER_PRICES),
+        ("response_cost_calculator", _PER_TOKEN_CALLER_PRICES),
+        ("completion_cost", MappingProxyType({"custom_cost_per_second": 0.003, "total_time": 30.0})),
+    ),
+)
+def test_prices_the_caller_passes_win_over_the_upstream_cost_header(
+    monkeypatch: pytest.MonkeyPatch,
+    entry_point: str,
+    caller_prices: Mapping[str, object],
+) -> None:
+    without_header: Final = _cost_with_upstream_headers(monkeypatch, {}, entry_point, **caller_prices)
+
+    cost: Final = _cost_with_upstream_headers(
+        monkeypatch, {"llm_provider-x-litellm-response-cost": "0.25"}, entry_point, **caller_prices
+    )
+
+    assert 0 < without_header != 0.25
+    assert cost == pytest.approx(without_header)
+
+
+@pytest.mark.parametrize("entry_point", _ENTRY_POINTS)
+def test_upstream_cost_header_still_wins_when_a_base_model_is_set(
+    monkeypatch: pytest.MonkeyPatch, entry_point: str
+) -> None:
+    cost: Final = _cost_with_upstream_headers(
+        monkeypatch, {"llm_provider-x-litellm-response-cost": "0.25"}, entry_point, base_model="cc-header-cost-chat"
+    )
+
+    assert cost == 0.25
+
+
+@pytest.mark.parametrize("entry_point", _ENTRY_POINTS)
+def test_a_cache_hit_costs_nothing_even_with_an_upstream_cost_header(
+    monkeypatch: pytest.MonkeyPatch, entry_point: str
+) -> None:
+    cost: Final = _cost_with_upstream_headers(
+        monkeypatch, {"llm_provider-x-litellm-response-cost": "0.25"}, entry_point, cache_hit=True
+    )
+
+    assert cost == 0.0
+
+
+def test_completion_cost_bills_a_stated_decisions_cost_when_the_provider_reports_no_usage() -> None:
+    response: Final = DecisionsResponse(model="cost-test-decider", answers={})
+    response.set_hidden_params({"additional_headers": {"llm_provider-x-litellm-response-cost": 0.125}})
+
+    assert litellm.completion_cost(completion_response=response, model="cost-test-decider") == 0.125
 
 
 def test_response_cost_calculator_keeps_optional_params_out_of_hidden_params():
