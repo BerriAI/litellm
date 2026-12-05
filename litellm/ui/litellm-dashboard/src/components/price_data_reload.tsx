@@ -260,6 +260,12 @@ const PriceDataReload: React.FC<PriceDataReloadProps> = ({
       if (response.status === "success") {
         toast.success(t("priceDataReload.toasts.scheduleSuccess", { hours: intervalHours }));
         setShowScheduleModal(false);
+        setReloadStatus((current) => ({
+          ...(current ?? EMPTY_RELOAD_STATUS),
+          scheduled: true,
+          interval_hours: intervalHours,
+          next_run: null,
+        }));
         await fetchReloadStatus();
       } else {
         toast.error(t("priceDataReload.toasts.scheduleFailed"), {
@@ -287,6 +293,12 @@ const PriceDataReload: React.FC<PriceDataReloadProps> = ({
 
       if (response.status === "success") {
         toast.success(t("priceDataReload.toasts.cancelSuccess"));
+        setReloadStatus((current) => ({
+          ...(current ?? EMPTY_RELOAD_STATUS),
+          scheduled: false,
+          interval_hours: null,
+          next_run: null,
+        }));
         await fetchReloadStatus();
       } else {
         toast.error(t("priceDataReload.toasts.cancelFailed"), {

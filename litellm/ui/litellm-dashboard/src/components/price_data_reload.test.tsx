@@ -240,6 +240,40 @@ describe("PriceDataReload", () => {
     expect(toast.success).toHaveBeenCalledWith("Periodic reload cancelled successfully");
   });
 
+  it("shows a schedule the proxy confirmed even when the status read after it fails", async () => {
+    const user = userEvent.setup();
+    vi.mocked(getModelCostMapReloadStatus)
+      .mockResolvedValueOnce(unscheduledStatus)
+      .mockRejectedValue(new Error("Failed to get model cost map reload status: ReadTimeout"));
+    vi.mocked(scheduleModelCostMapReload).mockResolvedValue({ status: "success" } as never);
+    render(<PriceDataReload accessToken="sk-test" />);
+
+    await user.click(await screen.findByRole("button", { name: /Set Up Periodic Reload/ }));
+    fireEvent.change(screen.getByRole("spinbutton", { name: "Reload interval in hours" }), {
+      target: { value: "12" },
+    });
+    await user.click(screen.getByRole("button", { name: "Schedule" }));
+
+    await waitFor(() => expect(getModelCostMapReloadStatus).toHaveBeenCalledTimes(2));
+    expect(screen.getByText("Scheduled every 12 hours")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Cancel Periodic Reload/ })).toBeInTheDocument();
+  });
+
+  it("shows no schedule after a cancel the proxy confirmed even when the status read after it fails", async () => {
+    const user = userEvent.setup();
+    vi.mocked(getModelCostMapReloadStatus)
+      .mockResolvedValueOnce(scheduledStatus)
+      .mockRejectedValue(new Error("Failed to get model cost map reload status: ReadTimeout"));
+    vi.mocked(cancelModelCostMapReload).mockResolvedValue({ status: "success" } as never);
+    render(<PriceDataReload accessToken="sk-test" />);
+
+    await user.click(await screen.findByRole("button", { name: /Cancel Periodic Reload/ }));
+
+    await waitFor(() => expect(getModelCostMapReloadStatus).toHaveBeenCalledTimes(2));
+    expect(screen.getByText("No periodic reload scheduled")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Set Up Periodic Reload/ })).toBeInTheDocument();
+  });
+
   it("shows the proxy's reason when cancelling a periodic reload fails", async () => {
     const user = userEvent.setup();
     const detail = "Failed to cancel model cost map reload: ReadTimeout";
