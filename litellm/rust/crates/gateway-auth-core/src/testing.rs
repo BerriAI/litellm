@@ -8,8 +8,8 @@ use litellm_config::LitellmRole;
 use serde_json::Value;
 
 use crate::{
-    AgentIdentityFailure, AuthHost, BudgetExceeded, Error, KeyHash, OperatorHooks, Refreshed, Rows,
-    Token,
+    AgentIdentityFailure, AuthHost, BudgetExceeded, Error, JsonFetch, KeyHash, OperatorHooks,
+    Refreshed, Rows, Token,
     authn::{
         jwt::{KeyMappingRow, KeyMappingWrite, MappedClaim, MappedKey},
         key::{KeyRecord, Keyed},
@@ -73,6 +73,7 @@ pub(crate) struct ScriptedHost {
     pub(crate) jwt_user_over_budget: Option<BudgetExceeded>,
     /// Bodies by URL; `None` is a transport outage, an unscripted URL a host error.
     pub(crate) fetched: HashMap<String, Option<Value>>,
+    pub(crate) unavailable: HashMap<String, u16>,
     pub(crate) userinfo: Option<Value>,
     pub(crate) json_cache: Mutex<HashMap<String, Value>>,
     pub(crate) custom_validate_passes: bool,
@@ -313,9 +314,13 @@ impl AuthHost for ScriptedHost {
         self.step("proxy_budget_alert", format!("proxy_budget_alert {key}"))
     }
 
-    async fn fetch_json(&self, url: &str) -> Result<Option<Value>, Error> {
+    async fn fetch_json(&self, url: &str) -> Result<JsonFetch, Error> {
         self.record(format!("fetch {url}"));
-        self.fetched.get(url).cloned().ok_or(Error::HostFailed)
+        if let Some(status) = self.unavailable.get(url) {
+            return Ok(JsonFetch::Unavailable(*status));
+        }
+        let body = self.fetched.get(url).cloned().ok_or(Error::HostFailed)?;
+        Ok(body.map_or(JsonFetch::TransportFailed, JsonFetch::Document))
     }
     async fn fetch_userinfo(&self, endpoint: &str, token: &Token) -> Result<Option<Value>, Error> {
         self.record(format!("userinfo {endpoint} {}", token.expose()));

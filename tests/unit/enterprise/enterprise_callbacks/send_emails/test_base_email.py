@@ -3,6 +3,7 @@ import json
 import os
 from datetime import datetime, timezone
 import unittest.mock as mock
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import patch
@@ -368,11 +369,21 @@ async def test_get_invitation_link(base_email_logger):
         async def mock_find_many_empty(*args, **kwargs):
             return []
 
+        @asynccontextmanager
+        async def transaction():
+            yield mock_prisma.db
+
         mock_prisma.db.litellm_invitationlink.find_many = mock_find_many_empty
+        mock_prisma.db.litellm_invitationlink.create = mock.AsyncMock(
+            return_value=SimpleNamespace(id="new-invitation-id")
+        )
+        mock_prisma.db.tx = transaction
         result = await base_email_logger._get_invitation_link(
             user_id="test-user", base_url="http://test.com"
         )
-        assert result == "http://test.com"
+        assert (
+            result == "http://test.com/ui/onboarding?invitation_id=new-invitation-id"
+        )
 
 
 def test_construct_invitation_link(base_email_logger):
