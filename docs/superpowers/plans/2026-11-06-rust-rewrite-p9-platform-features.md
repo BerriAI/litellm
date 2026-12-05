@@ -1374,6 +1374,8 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 
 ## 核对范围与结论
 
+**[收尾核对 2026-12-05]** 补核：反向表中的范围行（如"6 至 9""10 至 13b""38 至 43"）每行只对应一个设计小节或一组相邻小节，按任务逐行展开不改变来源，保留原样；审计 2026-12-05 的"范围行"意见在此记为已核对、不改。实现期变化：第 3a 项的 cursor 三条路由已按透传实现（附录 A.1 cursor 行"实现中"，用例见 `tests/test_suite/fixtures/provider_ledger.toml` 的 cursor 注释）；Task 9 承诺六个 prompt 外部源适配器，审计 2026-12-05 记为现有四个；`generic_api` 与 `humanloop` 已由协调方分派给 prompt-sources lane，本 lane 未逐一核对适配器代码。
+
 **核对范围**：路线图 P9 节全文（覆盖、入口、退出、P2 转来项）与路线图设计对照表中 P9 的全部行；设计 §8.23 全部子节（含 §8.23.0、§8.23.3 Decisions、§8.23.9、§8.23.13、§8.23.25、§8.23.26）、§8.24 全部子节、§8.5（精确缓存、P3 回写、保留期规则）、§6.4 的 sandbox 覆盖价、§16.1 #2 至 #5、§9 的 P9 表、§12 缓存行、附录 A.2 平台各组（g07、g09、g12、g13、g15 至 g19、g21、g22、g30、g31、g37、g40、g43 至 g47）、A.3.3、A.3.3.1、A.3.4、A.3.6、A.3.9、A.3.10 的 P9 任务行、A.3.13.5；P4 的 OD-2、OD-3、Task 12、14、15、23；P5 的 OD-2、OD-3、Task 4、5、17、40 至 42 与附录 B 的承接备注；P6（trackc）的 Task 13、15、29、30 与 `Gate` 真实代码；P7 的"与 P4、P8、P9 的接口点"与 Task 5、7、24、33 至 37；P8 的 OD-1、"跨计划交接"与 Task 8、39、40b、42、43、62；`docs/superpowers/live-acceptance-register.md`；以及真实代码（trackb 的 `app::inference`、`app::plugins`、`app::cache`、`app::router`、`domain::{billing,usage,router,cache,authz,limits}`、`ports::{plugin,cache,config,limits}`、`app::secrets::TeamSealer`、`infra_http`、`scripts/schema.sql`；trackc 的 `app::license::gate`）。
 
 **双向一一对应结论**：正向（设计条目到任务）无遗漏，反向（任务到设计条目）无凭空新增。以下偏差与拆出已逐条说明：
