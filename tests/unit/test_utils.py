@@ -12205,6 +12205,30 @@ def test_function_to_dict_parses_numpy_docstring_schema() -> None:
     assert schema["parameters"]["required"] == ["location", "unit"]
 
 
+def test_function_to_dict_emits_a_docstring_value_set_as_a_json_schema_enum_array() -> None:
+    pytest.importorskip("numpydoc")
+
+    def get_current_weather(location: str, unit: str) -> str:
+        """Get the current weather in a given location
+
+        Parameters
+        ----------
+        location : str
+            The city and state, e.g. San Francisco, CA
+        unit : {'fahrenheit', 'celsius', 'kelvin'}
+            Temperature unit
+        """
+        return f"Weather for {location} in {unit}"
+
+    schema: Final = litellm.utils.function_to_dict(get_current_weather)
+
+    assert schema["parameters"]["properties"]["unit"] == {
+        "type": "string",
+        "description": "Temperature unit",
+        "enum": ["fahrenheit", "celsius", "kelvin"],
+    }
+
+
 def test_duration_in_seconds_one_month_uses_the_fixed_calendar_interval(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
