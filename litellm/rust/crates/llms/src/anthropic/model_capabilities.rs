@@ -77,6 +77,7 @@ pub fn anthropic_model_capabilities(
         supports_reasoning: probe.supports("supports_reasoning"),
         supports_adaptive_thinking: probe.supports("supports_adaptive_thinking"),
         thinking_always_on,
+        supports_between_tools_thinking: probe.supports("supports_between_tools_thinking"),
         thinking_on_by_default: thinking_always_on || probe.supports("thinking_on_by_default"),
         supports_legacy_thinking: probe.supports("supports_legacy_thinking"),
         supports_output_config: probe.supports("supports_output_config"),
@@ -962,6 +963,10 @@ mod tests {
                         capabilities.supports_legacy_thinking,
                     ),
                     ("thinking_always_on", capabilities.thinking_always_on),
+                    (
+                        "supports_between_tools_thinking",
+                        capabilities.supports_between_tools_thinking,
+                    ),
                     (
                         "thinking_on_by_default",
                         capabilities.thinking_on_by_default,

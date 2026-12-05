@@ -729,3 +729,68 @@ async def test_user_page_ranks_users_and_folds_null_ids() -> None:
         assert empty_page.total_users == 5
         assert tuple(row.user_id for row in scoped_page.rows) == ("user-alpha",)
         assert scoped_page.total_users == 1
+
+
+@pytest.mark.asyncio
+async def test_user_exports_prefer_recorded_user_over_nonempty_token_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _daily_activity_database() as database:
+        await database.execute_raw(
+            """
+            INSERT INTO "LiteLLM_UserTable" (user_id, user_email, models, metadata)
+            VALUES ($1, $2, $3::text[], $4::jsonb)
+            """,
+            "user-new-owner",
+            "new-owner@example.com",
+            [],
+            '{"department": "sales"}',
+        )
+        await database.execute_raw(
+            """UPDATE "LiteLLM_VerificationToken" SET user_id = $1 WHERE token = $2""", "user-new-owner", "key-a"
+        )
+        await database.execute_raw(
+            """
+            UPDATE "LiteLLM_DailyUserSpend"
+            SET user_id = CASE api_key WHEN $1 THEN '' ELSE NULL END
+            WHERE api_key = ANY($2::text[])
+            """,
+            "key-b",
+            ["key-b", "key-c"],
+        )
+        await database.execute_raw("""DELETE FROM "LiteLLM_VerificationToken" WHERE token = $1""", "key-cache")
+        await database.execute_raw(
+            """UPDATE "LiteLLM_DeletedVerificationToken" SET user_id = '' WHERE token = $1""", "key-target"
+        )
+        monkeypatch.setattr(constants, "USAGE_EXPORT_BATCH_SIZE", 1)
+        repository: Final = _repository(database)
+        scope: Final = replace(_scope(DailyActivityTable.USER, "user_id", "user-1"), entity_ids=None)
+        user_1_metadata: Final = {"department": "research", "ldap_password": "REDACTED"}
+
+        key_exports: Final = tuple(
+            [
+                (row.entity_id, row.api_key, row.key_alias, row.user_id, row.user_email, row.user_metadata)
+                async for row in repository.export_rows(
+                    scope, export_type=ExportType.DAILY_WITH_KEYS, include_metadata=True
+                )
+            ]
+        )
+        user_exports: Final = tuple(
+            [
+                (row.entity_id, row.user_id, row.user_email, row.spend, row.user_metadata)
+                async for row in repository.export_rows(
+                    scope, export_type=ExportType.DAILY_WITH_USERS, include_metadata=True
+                )
+            ]
+        )
+
+        assert key_exports == (
+            ("", "key-b", "alias-b", "user-1", "user@example.com", user_1_metadata),
+            ("", "key-c", "alias-c", "user-1", "user@example.com", user_1_metadata),
+            ("user-1", "key-a", "alias-a", "user-1", "user@example.com", user_1_metadata),
+            ("user-1", "key-cache", None, None, None, {}),
+            ("user-1", "key-target", "deleted-target", "", None, {}),
+        )
+        assert user_exports == (
+            ("", "user-1", "user@example.com", 170.0, user_1_metadata),
+            ("user-1", "", None, 3.0, {}),
+            ("user-1", "user-1", "user@example.com", 100.0, user_1_metadata),
+        )

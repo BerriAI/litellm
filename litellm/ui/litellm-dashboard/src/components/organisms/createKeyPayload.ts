@@ -10,6 +10,7 @@ import {
 } from "../key_team_helpers/budgetAlertEmails";
 import type { BudgetWindowEntry } from "../key_team_helpers/BudgetWindowsEditor";
 import type { ModelMaxBudget } from "../key_team_helpers/ModelMaxBudgetEditor";
+import { modelRowsToLimits, type ModelRateLimitEntry } from "../key_team_helpers/ModelRateLimitEditor";
 import { tagRowsToLimits, type TagRateLimitEntry } from "../key_team_helpers/TagRateLimitEditor";
 
 export interface KeyLoggingSetting {
@@ -36,6 +37,7 @@ export interface KeyCreateInput {
   readonly routerSettings: RouterSettingsAccordionValue | null;
   readonly budgetLimits: BudgetWindowEntry[];
   readonly tagRateLimits: TagRateLimitEntry[];
+  readonly modelRateLimits: ModelRateLimitEntry[];
   readonly budgetFallbacks: Record<string, string[]>;
   readonly modelMaxBudget: ModelMaxBudget;
 }
@@ -210,6 +212,7 @@ export const buildKeyCreatePayload = (input: KeyCreateInput): KeyPayloadResult =
     (window) => window.budget_duration && window.max_budget !== null && window.max_budget !== undefined,
   );
   const { tag_rpm_limit } = tagRowsToLimits(input.tagRateLimits);
+  const { model_tpm_limit, model_rpm_limit } = modelRowsToLimits(input.modelRateLimits);
   const routerSettings = input.routerSettings?.router_settings;
   const configuredRouterSettings =
     routerSettings &&
@@ -234,6 +237,8 @@ export const buildKeyCreatePayload = (input: KeyCreateInput): KeyPayloadResult =
       ...(configuredRouterSettings && { router_settings: configuredRouterSettings }),
       ...(validWindows.length > 0 && { budget_limits: validWindows }),
       ...(Object.keys(tag_rpm_limit).length > 0 && { tag_rpm_limit }),
+      ...(Object.keys(model_tpm_limit).length > 0 && { model_tpm_limit }),
+      ...(Object.keys(model_rpm_limit).length > 0 && { model_rpm_limit }),
       ...(Object.keys(input.budgetFallbacks).length > 0 && { budget_fallbacks: input.budgetFallbacks }),
       ...(Object.keys(input.modelMaxBudget).length > 0 && { model_max_budget: input.modelMaxBudget }),
       ...(values.budget_duration === NEVER_RESETS_BUDGET_DURATION && { budget_duration: null }),

@@ -110,7 +110,7 @@ impl AppState {
             ))
         });
         let flushes = FlushSupervisor::default();
-        let metrics = Metrics::new(&*resources.environment, &variables)?;
+        let metrics = Metrics::new(&*resources.environment, &variables, config)?;
         let mcp_servers = match &connected {
             Some((_, repositories)) => {
                 Box::pin(McpServers::read(

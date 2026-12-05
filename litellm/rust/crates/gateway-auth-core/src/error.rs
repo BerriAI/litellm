@@ -5,7 +5,7 @@ mod key;
 pub(crate) use jwt::InvalidCredentials;
 pub use jwt::{
     AgentIdentityFailure, AssertionRejection, ClaimDenial, JwtDenial, KeyError, KeyFailure,
-    RbacDenial, Searched, TeamDenial, TokenError, VerifyDenial,
+    OtherJwtCryptoProvider, RbacDenial, Searched, TeamDenial, TokenError, VerifyDenial,
 };
 pub use key::KeyDenial;
 

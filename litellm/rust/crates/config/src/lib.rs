@@ -38,8 +38,8 @@ pub use redis::{CacheSettings, RedisSettings};
 pub use response_cache::{CacheMode, ResponseCacheSettings, Unread};
 pub use routes::{AddressList, RouteList};
 pub use settings::{
-    ClickHouseStoreSettings, GeneralSettings, LiteLlmSettings, RetentionPeriod, TracingSettings,
-    TracingStoreSettings, UserHeaderMapping,
+    ClickHouseStoreSettings, GeneralSettings, IsTrueFlag, LiteLlmSettings, RetentionPeriod,
+    StorageSize, TracingSettings, TracingStoreSettings, UserHeaderMapping,
 };
 pub use value::{AdditionalFields, Object, Value};
 
