@@ -3822,7 +3822,7 @@
     },
     "panel": {
       "title": "预算",
-      "description": "可分配给密钥、客户、组织、项目和标签的费用、TPM 和 RPM 限额。",
+      "description": "为密钥、客户、组织、项目和标签创建可复用的预算模板,包含费用、TPM 和 RPM 限额。一次创建,随处分配。",
       "createButton": "创建预算",
       "tabs": {
         "budgets": "预算",
