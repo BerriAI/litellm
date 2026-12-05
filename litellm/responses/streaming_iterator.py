@@ -4,14 +4,28 @@ import asyncio
 import contextlib
 import copy
 import inspect
+import itertools
 import json
+import socket
+import threading
 import time
 import traceback
 import uuid
-from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field
 from datetime import datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -26,9 +40,10 @@ from typing import (
 )
 
 import anyio
+import httpcore
 import httpx
 from openai._streaming import ServerSentEvent, SSEDecoder
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import TypeIs
 
 import litellm
@@ -199,6 +214,7 @@ _UNMASK_PII_TEXT_ATTR: Final = "_unmask_pii_text"
 _DECODED_JSON: Final = TypeAdapter(object)
 _HIDDEN_PARAMS: Final = TypeAdapter(dict[str, object])
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
+_UPSTREAM_SOCKET: Final = TypeAdapter(socket.socket, config=ConfigDict(arbitrary_types_allowed=True))
 
 
 def _required_attribute(source: object, name: str) -> object:
@@ -282,6 +298,107 @@ async def drain_logging_tasks(timeout: float = 5.0) -> None:
     _, pending = await asyncio.wait(tuple(_PENDING_LOGGING_TASKS), timeout=timeout)
     if pending:
         verbose_logger.warning("Timed out draining logging tasks on shutdown: %d tasks still alive", len(pending))
+
+
+_MAX_CHUNKS_READ_AFTER_TERMINAL_EVENT: Final = 8
+_UPSTREAM_RELEASE_TIMEOUT_SECONDS: Final = 1.0
+_UPSTREAM_RELEASE_GRACE_SECONDS: Final = 0.25
+
+
+async def _drain_after_terminal_event(upstream_bytes: AsyncIterator[bytes]) -> None:
+    try:
+        for _ in range(_MAX_CHUNKS_READ_AFTER_TERMINAL_EVENT):
+            await upstream_bytes.__anext__()
+    except StopAsyncIteration:
+        return
+    verbose_logger.debug("Upstream Responses stream kept sending after its terminal event, closing it")
+
+
+async def _finish_decoding_after_upstream_end(
+    upstream_bytes: AsyncIterator[bytes], events: AsyncIterator[ServerSentEvent]
+) -> None:
+    if isinstance(upstream_bytes, AsyncGenerator):
+        with contextlib.suppress(httpx.HTTPError, httpx.StreamError):
+            await upstream_bytes.aclose()
+        async for _ in events:
+            pass
+
+
+async def _release_upstream_after_terminal_event(
+    upstream_bytes: AsyncIterator[bytes], events: AsyncIterator[ServerSentEvent], response: httpx.Response
+) -> None:
+    try:
+        await asyncio.wait_for(_drain_after_terminal_event(upstream_bytes), timeout=_UPSTREAM_RELEASE_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        verbose_logger.debug("Upstream Responses stream stayed open after its terminal event, closing it")
+    except (httpx.HTTPError, httpx.StreamError) as e:
+        verbose_logger.debug("Upstream Responses stream failed after its terminal event: %s", e)
+    finally:
+        try:
+            await _finish_decoding_after_upstream_end(upstream_bytes, events)
+        finally:
+            with contextlib.suppress(httpx.HTTPError, httpx.StreamError):
+                await response.aclose()
+
+
+def _close_upstream_now(response: httpx.Response) -> None:
+    with contextlib.suppress(httpx.HTTPError, httpx.StreamError):
+        response.close()
+
+
+def _abortable_upstream_socket(response: httpx.Response) -> socket.socket | None:
+    network_stream: Final[object] = response.extensions.get("network_stream")
+    if response.http_version != "HTTP/1.1" or not isinstance(network_stream, httpcore.NetworkStream):
+        return None
+    try:
+        return _UPSTREAM_SOCKET.validate_python(network_stream.get_extra_info("socket"))
+    except ValidationError:
+        return None
+
+
+def _shut_down_unless_closed(upstream_socket: socket.socket, response: httpx.Response) -> None:
+    if response.is_closed:
+        return
+    with contextlib.suppress(OSError):
+        socket.socket.shutdown(upstream_socket, socket.SHUT_RDWR)
+
+
+def _release_upstream_after_terminal_event_sync(
+    upstream_bytes: Iterator[bytes],
+    response: httpx.Response,
+    start_deadline: Callable[[threading.Timer], None] = threading.Timer.start,
+) -> None:
+    upstream_socket: Final = None if response.is_closed else _abortable_upstream_socket(response)
+    if upstream_socket is None:
+        _close_upstream_now(response)
+        return
+    deadline: Final = threading.Timer(
+        _UPSTREAM_RELEASE_GRACE_SECONDS, partial(_shut_down_unless_closed, upstream_socket, response)
+    )
+    try:
+        start_deadline(deadline)
+    except RuntimeError as e:
+        verbose_logger.debug("Could not start the upstream Responses stream deadline, closing it now: %s", e)
+        _close_upstream_now(response)
+        return
+    try:
+        for _ in itertools.islice(upstream_bytes, _MAX_CHUNKS_READ_AFTER_TERMINAL_EVENT):
+            pass
+    except (httpx.HTTPError, httpx.StreamError) as e:
+        verbose_logger.debug("Upstream Responses stream stayed open after its terminal event, closing it: %s", e)
+    finally:
+        deadline.cancel()
+        _close_upstream_now(response)
+
+
+def _spawn_upstream_release(
+    upstream_bytes: AsyncIterator[bytes], events: AsyncIterator[ServerSentEvent], response: httpx.Response
+) -> asyncio.Task[None]:
+    task: Final = _spawn_rooted(_release_upstream_after_terminal_event(upstream_bytes, events, response))
+    task.add_done_callback(
+        lambda done: _log_background_task_failure(done, task_name="Upstream Responses stream release")
+    )
+    return task
 
 
 _ERROR_CODE_HTTP_STATUS: Final[Mapping[str, int]] = MappingProxyType(
@@ -1322,6 +1439,8 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
     Async iterator for processing streaming responses from the Responses API.
     """
 
+    _upstream_release: asyncio.Task[None] | None = None
+
     def __init__(
         self,
         response: httpx.Response,
@@ -1345,7 +1464,8 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             call_type,
         )
         self._replays_stored_stream = replays_stored_stream
-        self.stream_iterator = SSEDecoder().aiter_bytes(response.aiter_bytes())
+        self._upstream_bytes: Final = response.aiter_bytes()
+        self.stream_iterator = SSEDecoder().aiter_bytes(self._upstream_bytes)
         self._outlives_its_consumer = False
         self._settled_after_consumer_left = False
         self._pending_upstream_read: asyncio.Future[ServerSentEvent | None] | None = None
@@ -1357,11 +1477,25 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
     async def __anext__(self) -> ResponsesAPIStreamingResponse:
         try:
             return await self._next_event()
-        except Exception:
+        except Exception as e:
+            grace_seconds: Final = _UPSTREAM_RELEASE_GRACE_SECONDS if isinstance(e, StopAsyncIteration) else 0
+            await self._settle_upstream_release(grace_seconds)
             await self._await_pending_logging()
             raise
 
+    async def _settle_upstream_release(self, grace_seconds: float) -> None:
+        release: Final = self._upstream_release
+        if release is None or release.done():
+            return
+        try:
+            _ = await asyncio.wait((release,), timeout=grace_seconds)
+        finally:
+            _ = release.cancel()
+        _ = await asyncio.wait((release,))
+
     async def aclose(self) -> None:
+        if self._upstream_release is not None and self.finished:
+            return
         if not self._outlives_its_consumer or self._settled_after_consumer_left or self._reached_its_end():
             await self._close_upstream()
             return
@@ -1416,6 +1550,10 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             await self._close_upstream()
 
     async def _close_upstream(self) -> None:
+        release: Final = self._upstream_release
+        if release is not None:
+            release.cancel()
+            await asyncio.wait((release,))
         pending: Final = self._pending_upstream_read
         if pending is not None and not pending.cancel() and not pending.cancelled():
             pending.exception()
@@ -1439,6 +1577,9 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         return event
 
     async def _next_event(self) -> ResponsesAPIStreamingResponse:
+        if self._upstream_release is not None:
+            self.finished = True
+            raise StopAsyncIteration
         try:
             self._check_max_streaming_duration()
             while True:
@@ -1451,6 +1592,10 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
 
                 self._check_max_streaming_duration()
                 result = self._process_chunk(sse.data)
+                if self.completed_response is not None:
+                    self._upstream_release = _spawn_upstream_release(
+                        self._upstream_bytes, self.stream_iterator, self.response
+                    )
 
                 if self.finished:
                     self._raise_if_ended_without_terminal_event()
@@ -1517,7 +1662,8 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             call_type,
         )
         self._replays_stored_stream = replays_stored_stream
-        self.stream_iterator = SSEDecoder().iter_bytes(response.iter_bytes())
+        self._upstream_bytes: Final = response.iter_bytes()
+        self.stream_iterator = SSEDecoder().iter_bytes(self._upstream_bytes)
 
     def __iter__(self):
         return self
@@ -1526,6 +1672,10 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         self.response.close()
 
     def __next__(self):
+        if self.completed_response is not None:
+            self.finished = True
+            _release_upstream_after_terminal_event_sync(self._upstream_bytes, self.response)
+            raise StopIteration
         try:
             self._check_max_streaming_duration()
             while True:
@@ -1539,6 +1689,8 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
 
                 self._check_max_streaming_duration()
                 result = self._process_chunk(sse.data)
+                if self.completed_response is not None and self.completed_response.type == "response.failed":
+                    _close_upstream_now(self.response)
 
                 if self.finished:
                     self._raise_if_ended_without_terminal_event()
