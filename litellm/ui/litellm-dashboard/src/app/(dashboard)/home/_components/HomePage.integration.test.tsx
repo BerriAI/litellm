@@ -146,7 +146,7 @@ describe("HomePage", () => {
     expect(screen.queryByRole("link", { name: /create new virtual key/i })).not.toBeInTheDocument();
   });
 
-  it("offers proxy admins a Wrapped recap from a card on Home", async () => {
+  it("opens the proxy admin's Wrapped recap from the Home banner", async () => {
     vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
       const path = new URL(requestUrl(input), "http://proxy.test").pathname;
       if (path === "/management/v1/users/me") {
@@ -154,6 +154,9 @@ describe("HomePage", () => {
       }
       if (path === "/health/readiness/details") {
         return Promise.resolve(Response.json({ db: "connected", litellm_version: "1.103.0" }));
+      }
+      if (path === "/wrapped/summary") {
+        return Promise.resolve(Response.json(null));
       }
       return fakeFetch(input);
     });
@@ -165,8 +168,13 @@ describe("HomePage", () => {
       </QueryClientProvider>,
     );
 
-    const card = await screen.findByRole("region", { name: "LiteLLM Wrapped" });
-    expect(within(card).getByRole("button", { name: "Open Wrapped" })).toBeEnabled();
+    const banner = within(await screen.findByRole("region", { name: "LiteLLM Wrapped" }));
+    expect(banner.getByText("New")).toBeVisible();
+    const open = banner.getByRole("button", { name: /^View your \d{4} Wrapped$/ });
+    expect(open).toBeEnabled();
+    await userEvent.click(open);
+    const recap = within(await screen.findByRole("dialog", { name: /^Your gateway’s \d{4}, wrapped\.$/ }));
+    expect(await recap.findByText("No usage recorded for this year yet.")).toBeVisible();
   });
 
   it("keeps Home focused on usage without an embedded Aria composer", async () => {

@@ -172,6 +172,34 @@ async def test_wrapped_compares_peak_to_other_active_days_and_tracks_streak_acro
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("claude_cli_requests", "expected"),
+    (
+        (35, {"name": "Claude Code", "requests": 60}),
+        (20, {"name": "Codex", "requests": 50}),
+    ),
+)
+async def test_wrapped_ranks_cli_user_agent_products_without_counting_other_clients(
+    monkeypatch: pytest.MonkeyPatch,
+    claude_cli_requests: int,
+    expected: dict[str, str | int],
+) -> None:
+    rows: Final = (
+        _row("day", "2026-01-01", 200),
+        _row("client", "claude-cli", claude_cli_requests),
+        _row("client", "claude-code", 25),
+        _row("client", "codex_cli_rs", 50),
+        _row("client", "claude-cli-wrapper", 90),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", _Gateway(read_db=_UsageDatabase(rows)))
+
+    response: Final = await _prepared()
+
+    assert response.status_code == 200, response.text
+    assert response.json()["insights"]["top_ai_tool"] == expected
+
+
+@pytest.mark.asyncio
 async def test_wrapped_is_empty_without_recorded_requests(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(proxy_server, "prisma_client", _Gateway(read_db=_UsageDatabase(())))
 

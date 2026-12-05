@@ -2,7 +2,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NotificationsBellView } from "@/components/Navbar/NotificationsBell/NotificationsBell";
 import { renderWithProviders, screen, testQueryClient, waitFor, within } from "../../../tests/test-utils";
-import { WrappedBanner, WrappedHomeCard, WrappedProvider, type WrappedStatus } from "./Wrapped";
+import { WrappedBanner, WrappedHomeBanner, WrappedProvider, type WrappedStatus } from "./Wrapped";
 import type { WrappedSummary } from "./WrappedDialog";
 
 const summary: WrappedSummary = {
@@ -49,7 +49,7 @@ function dashboard() {
   return (
     <WrappedProvider accessToken="<API_KEY>">
       <NotificationsBellView currentVersion={undefined} latestRelease={undefined} />
-      <WrappedHomeCard />
+      <WrappedHomeBanner />
       <WrappedBanner />
     </WrappedProvider>
   );
@@ -59,7 +59,9 @@ const dialogName = "Your gateway’s 2026, wrapped.";
 const announcementName = "See your 2026 Wrapped";
 const homeCardName = "LiteLLM Wrapped";
 const homeCardButton = async () =>
-  within(await screen.findByRole("region", { name: homeCardName })).getByRole("button", { name: "Open Wrapped" });
+  within(await screen.findByRole("region", { name: homeCardName })).getByRole("button", {
+    name: "View your 2026 Wrapped",
+  });
 
 describe("LiteLLM Wrapped", () => {
   beforeEach(() => {

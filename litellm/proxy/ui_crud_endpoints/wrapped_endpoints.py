@@ -162,8 +162,8 @@ class WrappedInsights(LiteLLMBaseModel):
 
 
 _AI_TOOLS: Final = (
-    ("Claude Code", ("claude code",)),
-    ("Codex", ("codex", "codex cli", "codex tui", "codex desktop", "codex vscode", "codex exec")),
+    ("Claude Code", ("claude code", "claude cli")),
+    ("Codex", ("codex", "codex cli", "codex cli rs", "codex tui", "codex desktop", "codex vscode", "codex exec")),
     ("Cursor", ("cursor", "cursor agent", "cursor cli")),
     ("GitHub Copilot", ("github copilot", "copilot chat", "copilot cli")),
     ("Gemini CLI", ("gemini cli",)),
@@ -490,7 +490,7 @@ class _WrappedRefresh:
     cache_failures = 0
 
     async def get_summary(self, database: PrismaClient, year: int, redis: RedisCache | None) -> str:
-        scope: Final = f"litellm:wrapped:v3:{_cache_scope()}"
+        scope: Final = f"litellm:wrapped:v4:{_cache_scope()}"
         key: Final = f"{scope}:{year}"
         try:
             cached: Final = await _cached_summary(database, key, redis)
