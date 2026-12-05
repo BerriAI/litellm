@@ -151,8 +151,9 @@ export const mountedEditFieldNames = (values: Record<string, unknown>): MountedF
       ...(isStdio ? ["command", "args", "env_json", "stdio_config"] : ["auth_type"]),
       ...(isStdio ? [] : authSubtreeRoot(gates)),
       ...(!isStdio && isClientForwardedTokenMode(gates.authType) ? ["dcr_bridge"] : []),
-      ...(!isStdio && gates.authType === AUTH_TYPE.OAUTH_DELEGATE
-        ? ["forward_authorized_token", "accepted_audiences", "required_scopes", "scopes_jwt_field"]
+      ...(!isStdio && gates.authType === AUTH_TYPE.OAUTH_DELEGATE ? ["forward_authorized_token"] : []),
+      ...(!isStdio && isClientForwardedTokenMode(gates.authType)
+        ? ["accepted_audiences", "required_scopes", "scopes_jwt_field"]
         : []),
       "env_vars",
       ...permissionSectionRoot(gates.authType, values.extra_headers),
@@ -182,8 +183,9 @@ export const mountedCreateFieldNames = (values: Record<string, unknown>): Mounte
       ...(authSectionMounted ? ["auth_type"] : []),
       ...(authSectionMounted ? authSubtreeRoot(gates) : []),
       ...(authSectionMounted && isClientForwardedTokenMode(gates.authType) ? ["dcr_bridge"] : []),
-      ...(authSectionMounted && gates.authType === AUTH_TYPE.OAUTH_DELEGATE
-        ? ["forward_authorized_token", "accepted_audiences", "required_scopes", "scopes_jwt_field"]
+      ...(authSectionMounted && gates.authType === AUTH_TYPE.OAUTH_DELEGATE ? ["forward_authorized_token"] : []),
+      ...(authSectionMounted && isClientForwardedTokenMode(gates.authType)
+        ? ["accepted_audiences", "required_scopes", "scopes_jwt_field"]
         : []),
       ...(isStdio ? ["stdio_config"] : []),
       "env_vars",

@@ -331,19 +331,26 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
                   </p>
                   <div className="col-span-2">{getAuthBadge(handleAuth(mcpServer.auth_type))}</div>
                 </div>
-                {mcpServer.auth_type === AUTH_TYPE.OAUTH_DELEGATE && (
+                {(mcpServer.auth_type === AUTH_TYPE.OAUTH_DELEGATE ||
+                  mcpServer.auth_type === AUTH_TYPE.TRUE_PASSTHROUGH) && (
                   <>
-                    <div className="grid grid-cols-3 gap-4 py-3">
-                      <p className="text-sm font-medium text-muted-foreground">
-                        {t("mcpServers.forwardAuthorizedToken.toggle.label")}
-                      </p>
-                      <div className="col-span-2 text-sm">
-                        {mcpServer.forward_authorized_token
-                          ? t("mcpServers.serverView.settings.status.enabled")
-                          : t("mcpServers.serverView.settings.status.disabled")}
+                    {mcpServer.auth_type === AUTH_TYPE.OAUTH_DELEGATE && (
+                      <div className="grid grid-cols-3 gap-4 py-3">
+                        <p className="text-sm font-medium text-muted-foreground">
+                          {t("mcpServers.forwardAuthorizedToken.toggle.label")}
+                        </p>
+                        <div className="col-span-2 text-sm">
+                          {mcpServer.forward_authorized_token
+                            ? t("mcpServers.serverView.settings.status.enabled")
+                            : t("mcpServers.serverView.settings.status.disabled")}
+                        </div>
                       </div>
-                    </div>
-                    {mcpServer.forward_authorized_token && (
+                    )}
+                    {(mcpServer.forward_authorized_token ||
+                      (mcpServer.auth_type === AUTH_TYPE.TRUE_PASSTHROUGH &&
+                        Boolean(
+                          mcpServer.accepted_audiences?.length || mcpServer.required_scopes?.length,
+                        ))) && (
                       <>
                         <div className="grid grid-cols-3 gap-4 py-3">
                           <p className="text-sm font-medium text-muted-foreground">

@@ -380,9 +380,13 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
   const credentialsEntry = resolveCredentialsEntry(credentialsEntryInput);
 
   const forwardAuthorizedTokenFields: Partial<EditServerPayload> = (() => {
-    if (restValues.auth_type === AUTH_TYPE.OAUTH_DELEGATE) {
+    if (isClientForwardedTokenMode(restValues.auth_type)) {
       return {
-        forward_authorized_token: Boolean(forwardAuthorizedTokenRaw ?? mcpServer.forward_authorized_token),
+        ...(restValues.auth_type === AUTH_TYPE.OAUTH_DELEGATE
+          ? { forward_authorized_token: Boolean(forwardAuthorizedTokenRaw ?? mcpServer.forward_authorized_token) }
+          : mcpServer.forward_authorized_token
+            ? { forward_authorized_token: false }
+            : {}),
         accepted_audiences: Array.isArray(acceptedAudiencesRaw ?? mcpServer.accepted_audiences)
           ? (acceptedAudiencesRaw ?? mcpServer.accepted_audiences ?? [])
               .filter((item): item is string => typeof item === "string" && item.trim() !== "")

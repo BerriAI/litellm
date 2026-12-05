@@ -225,7 +225,7 @@ export const buildCreateServerPayload = (
       // ``true`` is never persisted. Mirrors the sibling flags above.
       dcr_bridge: isClientForwardedTokenMode(authType) ? Boolean(dcrBridgeRaw ?? true) : false,
       forward_authorized_token: authType === AUTH_TYPE.OAUTH_DELEGATE ? Boolean(forwardAuthorizedTokenRaw) : false,
-      ...(authType === AUTH_TYPE.OAUTH_DELEGATE
+      ...(isClientForwardedTokenMode(authType)
         ? {
             accepted_audiences: Array.isArray(acceptedAudiencesRaw)
               ? acceptedAudiencesRaw

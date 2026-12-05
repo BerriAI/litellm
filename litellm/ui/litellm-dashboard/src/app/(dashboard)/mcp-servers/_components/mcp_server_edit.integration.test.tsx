@@ -271,6 +271,9 @@ const CASES: readonly Case[] = [
       credentials: { client_id: "cid", client_secret: "csec" },
       authorization_url: undefined,
       token_url: undefined,
+      accepted_audiences: [],
+      required_scopes: [],
+      scopes_jwt_field: "scp",
     },
   },
   {
@@ -323,6 +326,9 @@ const CASES: readonly Case[] = [
       dcr_bridge: true,
       authorization_url: undefined,
       token_url: undefined,
+      accepted_audiences: [],
+      required_scopes: [],
+      scopes_jwt_field: "scp",
     },
   },
   {
