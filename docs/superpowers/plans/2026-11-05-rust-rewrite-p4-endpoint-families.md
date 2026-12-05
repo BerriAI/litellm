@@ -944,8 +944,8 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 - 正向表"延迟 crypto-shred 前置检查"（路线图后台任务归属行）原先未做；2026-11-10 已由 `deferred_effects` 与 leader 任务 `dek_crypto_shred` 实现，见设计 §6.1 回写与 `.superpowers/sdd/p4-followup-dek-shred-report.md`。
 - 反向表 27：`ManagedResourceReconcile` 与 poller 为每实例本地循环，leader 任务只有 `responses_cleanup` 与 `storage_meter`。
 - 反向表 28：`p4_exit.rs` 计划名字中六个未写（验证欠账），三个 live 门控，一个（`legacy_response_id_is_404`）为进程级真实用例。
-- 附录 A.2 只改了不依赖真实字节的三条 `/utils/*` 行，其余保持"实现中"（E-LIVE-1）。`xtask parity` 与 `docs/parity/ledger.toml` 的工具层（P12 Task 5）未落地，Step 3b 写作"工具层落地后补做"，不阻塞阶段代码退出。
-- 待用户裁定（均未改行为）：provider 内置 passthrough 通配路由；官方 SDK WebSocket 子协议密钥认证缺口；（`gemini_count_tokens_builds_request` 已按用户裁定（UD-29）从计划删除，`FileCopier` 已于 2026-11-10 裁定并实现，见 E-FU-4）。
+- 附录 A.2 只改了不依赖真实字节的三条 `/utils/*` 行，其余保持"实现中"（E-LIVE-1）。`xtask parity` 与 `docs/parity/ledger.toml` 的工具层（P12 Task 5）未落地，Step 3b 写作"工具层落地后补做"，不阻塞阶段代码退出。 **[收尾核对 2026-12-05]**：`xtask parity` 与 `docs/parity/ledger.toml` 已存在（P12 Task 5 已落地），Step 3b 的前提已满足，补做归 P12 回填（Task 42a-f）。
+- 待用户裁定（均未改行为）：provider 内置 passthrough 通配路由；官方 SDK WebSocket 子协议密钥认证缺口；（`gemini_count_tokens_builds_request` 已按用户裁定（UD-29）从计划删除，`FileCopier` 已于 2026-11-10 裁定并实现，见 E-FU-4）。 **[收尾核对 2026-12-05]**：两项都已实现：内置 provider 透传通配路由（UD-28 封闭表，用例 `api_http::passthrough_routes::builtin_provider_routes_serve_the_group_the_request_names_after_authentication`）；SDK WebSocket 子协议密钥认证（用例 `api_http::realtime_routes::websocket_accepts_the_key_in_the_sdk_subprotocol_on_every_route`、`api_http::passthrough_ws_routes::ws_passthrough_accepts_the_sdk_subprotocol_key_and_never_sends_it_upstream`）。
 
 **阶段全量门禁**：见任务 29 报告（本阶段只跑了涉及 crate 的 fmt、clippy、deps、sqlx-prepare 检查与过滤测试批；全量 `cargo test` 与 llvm-cov 的结果在报告里如实说明）。
 
