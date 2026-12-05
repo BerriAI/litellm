@@ -5010,6 +5010,26 @@ def test_denied_passthrough_routes_leave_other_routes_untouched(route: str) -> N
             id="fal-ai-grant-twice-encoded-dot-segments",
         ),
         pytest.param(
+            "/watsonx/../ml/v1/text/generation",
+            {"allowed_passthrough_routes": ["/watsonx/ml"]},
+            id="watsonx-grant-leading-dot-segments",
+        ),
+        pytest.param(
+            "/watsonx/ml/../../ml/v1/text/generation",
+            {"allowed_passthrough_routes": ["/watsonx/ml"]},
+            id="watsonx-grant-dot-segments-past-the-prefix",
+        ),
+        pytest.param(
+            "/watsonx/%2e%2e/ml/v1/text/generation",
+            {"allowed_passthrough_routes": ["/watsonx/ml"]},
+            id="watsonx-grant-leading-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/fal_ai/../fal-ai/flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
+            id="fal-ai-deny-leading-dot-segments",
+        ),
+        pytest.param(
             "/fal_ai//fal-ai/flux-pro/v1.1",
             {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
             id="fal-ai-deny-repeated-leading-slash",

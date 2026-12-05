@@ -1,3 +1,4 @@
+import posixpath
 import re
 from collections.abc import Collection, Iterable, Mapping
 from itertools import accumulate, chain
@@ -123,6 +124,11 @@ _TOKEN_COUNTING_ACTION: Final = "countTokens"
 
 _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse", "/fal_ai")
 _MAX_PASS_THROUGH_PATH_DECODE_ROUNDS: Final = 8
+
+
+def _unclamped_subpath(subpath: str) -> str | None:
+    relative: Final = posixpath.normpath(subpath.lstrip("/"))
+    return relative if relative == ".." or relative.startswith("../") else None
 
 
 def _url_path(path: str) -> str:
@@ -864,7 +870,11 @@ class RouteChecks:
                 initial=_url_path(route[len(prefix) :]),
             )
         )
-        return tuple(f"{prefix}/{HttpPassThroughEndpointHelpers.resolve_subpath(subpath)}" for subpath in decodings)
+        resolved: Final = tuple(
+            f"{prefix}/{HttpPassThroughEndpointHelpers.resolve_subpath(subpath)}" for subpath in decodings
+        )
+        unclamped: Final = (_unclamped_subpath(subpath) for subpath in decodings)
+        return (*resolved, *(f"{prefix}/{subpath}" for subpath in unclamped if subpath is not None))
 
     @staticmethod
     def matching_denied_passthrough_route(
