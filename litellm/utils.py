@@ -3687,6 +3687,16 @@ def _registration_base(
     return _RegistrationWrite(key=key, entry=dict(fallback.entry))
 
 
+def base_fields_replaced_by(value: Mapping[str, object]) -> frozenset[str]:
+    """Base-row fields a registration supersedes without naming them."""
+    return (
+        frozenset({"web_search_tool_cost_per_query"})
+        if value.get("search_context_cost_per_query") is not None
+        and value.get("web_search_tool_cost_per_query") is None
+        else frozenset()
+    )
+
+
 def _registration_write(
     key: str, value: Mapping[str, object], custom_llm_provider: str | None, warning_display_name: str | None
 ) -> _RegistrationWrite:
@@ -3701,7 +3711,10 @@ def _registration_write(
         for name, field_value in base.entry.items()
         if name != "litellm_provider" or field_value is not None
     }
-    return _RegistrationWrite(key=base.key, entry=update_dictionary(existing_model, value))
+    return _RegistrationWrite(
+        key=base.key,
+        entry={**update_dictionary(existing_model, value), **dict.fromkeys(base_fields_replaced_by(value))},
+    )
 
 
 def _registration_attempt(
