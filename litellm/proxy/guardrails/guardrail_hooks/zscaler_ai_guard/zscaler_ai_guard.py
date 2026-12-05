@@ -24,6 +24,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
+from litellm.proxy.mcp_server.utils import json_unrewritable_labels
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
 
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.guardrails import LitellmParams
+    from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
     from litellm.types.proxy.guardrails.guardrail_hooks.zscaler_ai_guard import ZscalerAIGuardConfigModel
 
 DEFAULT_GUARDRAIL_TIMEOUT: Final = 5.0
@@ -44,6 +46,9 @@ class ZscalerAIGuard(CustomGuardrail):
         return [
             GuardrailEventHooks.pre_call,
             GuardrailEventHooks.post_call,
+            GuardrailEventHooks.pre_mcp_call,
+            GuardrailEventHooks.during_mcp_call,
+            GuardrailEventHooks.post_mcp_call,
         ]
 
     def __init__(
@@ -159,13 +164,30 @@ class ZscalerAIGuard(CustomGuardrail):
 
         return None
 
+    async def apply_mcp_result_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],  # mutable-ok: guardrails record their scan in the request data
+        user_api_key_dict: "UserAPIKeyAuth | None",
+        logging_obj: "LiteLLMLoggingObj | None" = None,
+    ) -> GenericGuardrailAPIInputs:
+        return await self.apply_guardrail(
+            inputs=inputs,
+            request_data=request_data,
+            input_type="response",
+            logging_obj=logging_obj,
+            policy_auth=user_api_key_dict,
+        )
+
     @log_guardrail_information
     async def apply_guardrail(
         self,
         inputs: "GenericGuardrailAPIInputs",
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
+        *,
+        policy_auth: "UserAPIKeyAuth | None" = None,
     ) -> "GenericGuardrailAPIInputs":
         """
         Apply Zscaler AI Guard guardrail to batch of texts.
@@ -175,6 +197,7 @@ class ZscalerAIGuard(CustomGuardrail):
             request_data: Request data dictionary containing metadata
             input_type: Whether this is a "request" or "response"
             logging_obj: Optional logging object
+            policy_auth: Effective authenticated key and team for an MCP result
 
         Returns:
             GenericGuardrailAPIInputs - texts unchanged if passed, images unchanged
@@ -186,26 +209,36 @@ class ZscalerAIGuard(CustomGuardrail):
         texts: Final = inputs.get("texts", [])
         try:
             verbose_proxy_logger.debug("ZscalerAIGuard: Checking %s text(s)", len(texts))
-            metadata: Final = request_data.get("metadata", {})
+            metadata: Final = as_str_mapping(request_data.get("metadata")) or {}
 
-            user_api_key_metadata: Final = metadata.get("user_api_key_metadata", {}) or {}
-            team_metadata: Final = metadata.get("team_metadata", {}) or {}
+            user_api_key_metadata: Final = as_str_mapping(
+                policy_auth.metadata if policy_auth is not None else metadata.get("user_api_key_metadata")
+            )
+            team_metadata: Final = (
+                as_str_mapping(policy_auth.team_metadata)
+                if policy_auth is not None
+                else (
+                    as_str_mapping(metadata.get("team_metadata"))
+                    or (
+                        as_str_mapping(metadata.get("user_api_key_team_metadata"))
+                        if request_data.get("mcp_tool_name")
+                        else None
+                    )
+                )
+            )
 
             # Precedence for policy_id:
             # 1. metadata.zguard_policy_id # request level
             # 2. user_api_key_metadata.zguard_policy_id # Key level
             # 3. team_metadata.zguard_policy_id # Team level
             # 4. self.policy_id (from environment) # Global
-            policy_id: Final = (
-                metadata.get("zguard_policy_id")
-                if "zguard_policy_id" in metadata
-                else (
-                    user_api_key_metadata.get("zguard_policy_id")
-                    if "zguard_policy_id" in user_api_key_metadata
-                    else (
-                        team_metadata.get("zguard_policy_id") if "zguard_policy_id" in team_metadata else self.policy_id
-                    )
-                )
+            policy_id: Final = next(
+                (
+                    source["zguard_policy_id"]
+                    for source in (metadata, user_api_key_metadata, team_metadata)
+                    if source is not None and "zguard_policy_id" in source
+                ),
+                self.policy_id,
             )
             verbose_proxy_logger.info("policy_id applied: %s", policy_id)
 
@@ -227,7 +260,7 @@ class ZscalerAIGuard(CustomGuardrail):
             zscaler_ai_guard_result = None
             direction: Final = "OUT" if input_type == "response" else "IN"
             verbose_proxy_logger.debug("direction: %s", direction)
-            content: Final = self._content_to_scan(inputs, input_type)
+            content: Final = self._content_to_scan(inputs, request_data, input_type)
             if content:
                 zscaler_ai_guard_result = await self.make_zscaler_ai_guard_api_call(
                     zscaler_ai_guard_url=self.zscaler_ai_guard_url,
@@ -255,6 +288,7 @@ class ZscalerAIGuard(CustomGuardrail):
     def _content_to_scan(
         self,
         inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
         input_type: Literal["request", "response"],
     ) -> str | None:
         structured_messages: Final = inputs.get("structured_messages") or []
@@ -266,6 +300,11 @@ class ZscalerAIGuard(CustomGuardrail):
         texts: Final = (
             self._last_user_turn_texts(structured_messages) if scans_last_user_turn else inputs.get("texts", [])
         )
+        tool_name: Final = request_data.get("mcp_tool_name")
+        if input_type == "request" and isinstance(tool_name, str) and tool_name:
+            arguments: Final = request_data.get("mcp_arguments") or request_data.get("arguments")
+            labels: Final = json_unrewritable_labels(arguments)
+            return " ".join((*texts, tool_name, *(labels or ())))
         return " ".join(texts) if texts else None
 
     @staticmethod
