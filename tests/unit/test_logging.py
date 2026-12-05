@@ -1507,7 +1507,7 @@ def test_json_formatter_drops_color_codes_from_the_message():
     )
 
 
-def test_level_routing_handler_falls_back_to_stderr_when_stdout_is_unusable(monkeypatch, capsys):
+def test_level_routing_handler_falls_back_to_stderr_when_stdout_is_unusable(capsys: pytest.CaptureFixture[str]) -> None:
     logger = logging.getLogger("test_level_routing_fallback")
     logger.handlers.clear()
     logger.propagate = False
@@ -1517,8 +1517,8 @@ def test_level_routing_handler_falls_back_to_stderr_when_stdout_is_unusable(monk
     logger.addHandler(handler)
 
     try:
-        monkeypatch.setattr(sys, "stdout", None)
-        logger.info("stdout is gone")
+        with contextlib.redirect_stdout(None):
+            logger.info("stdout is gone")
     finally:
         logger.handlers.clear()
 
