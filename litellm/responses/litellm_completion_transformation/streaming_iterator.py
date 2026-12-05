@@ -5,10 +5,12 @@ from itertools import filterfalse
 from types import MappingProxyType
 from typing import Final, Protocol, cast
 
+from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.cost.shared.guardrail_cost import object_items
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_items, require_attributes
 from litellm.litellm_core_utils.hidden_params import (
     get_hidden_params,
@@ -18,6 +20,7 @@ from litellm.litellm_core_utils.hidden_params import (
 )
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, anthropic_server_tool_calls
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.main import stream_chunk_builder
@@ -29,7 +32,11 @@ from litellm.responses.litellm_completion_transformation.custom_tools import (
     is_custom_tool_call,
     serialize_tool_call_arguments,
 )
-from litellm.responses.litellm_completion_transformation.reasoning_items import mint_reasoning_item_id
+from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    encode_thinking_blocks,
+    mint_reasoning_item_id,
+    reasoning_output_item,
+)
 from litellm.responses.litellm_completion_transformation.tool_search import (
     ToolSearchExecution,
     build_tool_search_call,
@@ -66,6 +73,8 @@ from litellm.types.llms.openai import (
     ReasoningSummaryPartDoneEvent,
     ReasoningSummaryTextDeltaEvent,
     ReasoningSummaryTextDoneEvent,
+    ReasoningTextDeltaEvent,
+    ReasoningTextDoneEvent,
     RefusalDeltaEvent,
     RefusalDoneEvent,
     ResponseCompletedEvent,
@@ -73,6 +82,7 @@ from litellm.types.llms.openai import (
     ResponseIncompleteEvent,
     ResponseInProgressEvent,
     ResponseInputParam,
+    ResponsePartAddedEvent,
     ResponsesAPIOptionalRequestParams,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
@@ -252,9 +262,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._final_tool_events_queued: bool = False
         self._sequence_number: int = 0
         self._cached_reasoning_item_id: str | None = None
-        self._sent_reasoning_summary_text_done_event: bool = False
-        self._sent_reasoning_summary_part_done_event: bool = False
-        self._reasoning_summary_text: str = ""
+        self._reasoning_is_summary: bool | None = None
+        self._finished_reasoning_item: ResponseReasoningItem | None = None
         # -- GENERIC RESPONSE-EVENTS PENDING QUEUE as required by fix --
         self._pending_response_events: list[BaseLiteLLMOpenAIResponseObject] = []
         self._reasoning_active = False
@@ -819,12 +828,15 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             return chunk
         first_choice: Final = chunk.choices[0]
         delta: Final = first_choice.delta
-        answer_delta: Final = delta.model_copy(update={"reasoning_content": None, "thinking_blocks": None})
+        answer_delta: Final = delta.model_copy(
+            update={"reasoning_content": None, "reasoning_is_summary": None, "thinking_blocks": None}
+        )
         self._buffered_chunk = chunk.model_copy(
             update={"choices": [first_choice.model_copy(update={"delta": answer_delta}), *chunk.choices[1:]]}
         )
         reasoning_delta: Final = ChatCompletionDelta(
             reasoning_content=getattr(delta, "reasoning_content", None),
+            reasoning_is_summary=delta.reasoning_is_summary,
             thinking_blocks=delta.thinking_blocks if hasattr(delta, "thinking_blocks") else None,
         )
         return chunk.model_copy(
@@ -1047,6 +1059,15 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         Keep _hidden_params so downstream usage/header behavior is preserved.
         """
         chunk_dict: Final = chunk.model_dump()
+        if chunk.choices and (is_summary := chunk.choices[0].delta.reasoning_is_summary) is not None:
+            choices: Final = object_items(chunk_dict.get("choices"))
+            first_choice: Final = as_str_mapping(choices[0]) if choices else None
+            first_delta: Final = as_str_mapping(first_choice.get("delta")) if first_choice is not None else None
+            if first_choice is not None and first_delta is not None:
+                chunk_dict["choices"] = [
+                    {**first_choice, "delta": {**first_delta, "reasoning_is_summary": is_summary}},
+                    *choices[1:],
+                ]
         hidden_params: Final = getattr(chunk, "_hidden_params", None)
         if hidden_params is not None:
             chunk_dict["_hidden_params"] = dict(hidden_params) if isinstance(hidden_params, dict) else hidden_params
@@ -1191,47 +1212,6 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             ),
         )
 
-    def create_reasoning_output_item_done_event(
-        self,
-        reasoning_item_id: str,
-        reasoning_content: str,
-    ) -> OutputItemDoneEvent:
-        """
-        Create response.output_item.done event for reasoning items.
-
-        Example:
-        {
-            "type": "response.output_item.done",
-            "output_index": 0,
-            "item": {
-                "id": "rs_0c5dae30e53172980069708ba2f59c8197b71ca9820edad07c",
-                "type": "reasoning",
-                "summary": [
-                    {
-                        "type": "summary_text",
-                        "text": "**Clarifying the first humans**..."
-                    }
-                ]
-            }
-        }
-        """
-        return OutputItemDoneEvent(
-            type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
-            output_index=self._reasoning_index(),
-            item=BaseLiteLLMOpenAIResponseObject(
-                **{
-                    "id": reasoning_item_id,
-                    "type": "reasoning",
-                    "summary": [
-                        {
-                            "type": "summary_text",
-                            "text": reasoning_content,
-                        }
-                    ],
-                }
-            ),
-        )
-
     def return_default_done_events(
         self, litellm_complete_object: ModelResponse
     ) -> BaseLiteLLMOpenAIResponseObject | None:
@@ -1297,6 +1277,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if not self.litellm_model_response or isinstance(self.litellm_model_response, TextCompletionResponse):
             self.litellm_model_response = self._with_compaction_summary(self.create_litellm_model_response())
         if self.litellm_model_response:
+            finish_reason: Final = next((choice.finish_reason for choice in self.litellm_model_response.choices), None)
+            self._queue_reasoning_done_events(finish_reason)
             self._queue_compaction_item_added()
             self._queue_compaction_item_done()
             self._queue_held_annotations()
@@ -1359,7 +1341,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                             "id": self._cached_reasoning_item_id,
                             "type": "reasoning",
                             "status": "in_progress",
-                            "summary": None,
+                            "summary": [],
                         }
                     ),
                 )
@@ -1385,9 +1367,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if delta and getattr(delta, "reasoning_content", None):
             self._accumulated_reasoning_content_parts.append(delta.reasoning_content)
         if self._is_reasoning_end(chunk):
-            self._queue_reasoning_done_events()
+            self._queue_reasoning_done_events(chunk.choices[0].finish_reason)
 
-    def _queue_reasoning_done_events(self) -> None:
+    def _queue_reasoning_done_events(self, finish_reason: str | None = None) -> None:
         if not self._reasoning_active or self._reasoning_done_emitted:
             return
         reasoning_content: Final = "".join(self._accumulated_reasoning_content_parts)
@@ -1396,19 +1378,40 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
         reasoning_item_id: Final = self._cached_reasoning_item_id
         self._queue_compaction_item_done()
-        text_done_event: Final = self.create_reasoning_summary_text_done_event(
-            reasoning_item_id=reasoning_item_id,
-            reasoning_content=reasoning_content,
+        if reasoning_content and self._reasoning_is_summary:
+            self._pending_response_events.extend(
+                (
+                    self.create_reasoning_summary_text_done_event(reasoning_item_id, reasoning_content),
+                    self.create_reasoning_summary_part_done_event(reasoning_item_id, reasoning_content),
+                )
+            )
+        elif reasoning_content:
+            self._pending_response_events.append(
+                ReasoningTextDoneEvent(
+                    type=ResponsesAPIStreamEvents.REASONING_TEXT_DONE,
+                    item_id=reasoning_item_id,
+                    output_index=self._reasoning_index(),
+                    content_index=0,
+                    text=reasoning_content,
+                )
+            )
+        thinking_blocks: Final = ChunkProcessor.get_combined_thinking_content(self.collected_chat_completion_chunks)
+        incomplete: Final = finish_reason in ("length", "content_filter", "refusal")
+        item: Final = reasoning_output_item(
+            reasoning_item_id,
+            text=reasoning_content,
+            is_summary=self._reasoning_is_summary is True,
+            status="incomplete" if incomplete else "completed",
+            encrypted_content=encode_thinking_blocks(thinking_blocks or ()),
         )
-        part_done_event: Final = self.create_reasoning_summary_part_done_event(
-            reasoning_item_id=reasoning_item_id,
-            reasoning_content=reasoning_content,
+        self._finished_reasoning_item = item
+        self._pending_response_events.append(
+            OutputItemDoneEvent(
+                type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
+                output_index=self._reasoning_index(),
+                item=item,
+            )
         )
-        reasoning_output_item_done_event: Final = self.create_reasoning_output_item_done_event(
-            reasoning_item_id=reasoning_item_id,
-            reasoning_content=reasoning_content,
-        )
-        self._pending_response_events.extend([text_done_event, part_done_event, reasoning_output_item_done_event])
         self._reasoning_done_emitted = True
         self._reasoning_active = False
 
@@ -1611,25 +1614,34 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _transform_chat_completion_chunk_to_response_api_chunk(
         self, chunk: ModelResponseStream
     ) -> ResponsesAPIStreamingResponse | None:
-        """
-        Transform a chat completion chunk to a response API chunk.
-
-        This currently handles emitting the OutputTextDeltaEvent, which is used by other tools using the responses API
-        and the ReasoningSummaryTextDeltaEvent, which is used by the responses API to emit reasoning content.
-        """
         item_id: Final = self._message_item_id()
 
         # Priority 1: Handle reasoning content (highest priority)
-        if (
-            chunk.choices
-            and hasattr(chunk.choices[0].delta, "reasoning_content")
-            and chunk.choices[0].delta.reasoning_content
-        ):
-            reasoning_content: Final = chunk.choices[0].delta.reasoning_content
-
+        delta: Final = _first_delta(chunk)
+        if delta is not None and hasattr(delta, "reasoning_content") and (reasoning_content := delta.reasoning_content):
             if self._cached_reasoning_item_id is None:
                 self._cached_reasoning_item_id = mint_reasoning_item_id()
 
+            if self._reasoning_is_summary is None:
+                self._reasoning_is_summary = delta.reasoning_is_summary is True
+                if self._reasoning_is_summary:
+                    self._pending_response_events.append(
+                        ResponsePartAddedEvent(
+                            type=ResponsesAPIStreamEvents.RESPONSE_PART_ADDED,
+                            item_id=self._cached_reasoning_item_id,
+                            output_index=self._reasoning_index(),
+                            summary_index=0,
+                            part={"type": "summary_text", "text": ""},
+                        )
+                    )
+            if not self._reasoning_is_summary:
+                return ReasoningTextDeltaEvent(
+                    type=ResponsesAPIStreamEvents.REASONING_TEXT_DELTA,
+                    item_id=self._cached_reasoning_item_id,
+                    output_index=self._reasoning_index(),
+                    content_index=0,
+                    delta=reasoning_content,
+                )
             return ReasoningSummaryTextDeltaEvent(
                 type=ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA,
                 item_id=self._cached_reasoning_item_id,
@@ -1684,8 +1696,17 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         ``response.completed`` snapshot, so a streaming client that replays the snapshot
         sends back the same IDs it observed mid-stream.
         """
+        finished_reasoning: Final = (
+            self._finished_reasoning_item if responses_api_response.status == "completed" else None
+        )
+        output: Final = tuple(
+            finished_reasoning
+            if finished_reasoning is not None and getattr(item, "type", None) == "reasoning"
+            else item
+            for item in attribute_items(responses_api_response, "output")
+        )
         message_aligned: Final = _output_items_with_id(
-            tuple(responses_api_response.output or ()),
+            output,
             "message",
             self._cached_item_id,
         )

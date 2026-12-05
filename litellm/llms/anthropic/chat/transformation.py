@@ -885,6 +885,12 @@ def _own_max_output_tokens(model: str) -> int | None:
         return None
 
 
+def requests_summarized_thinking(request: object) -> bool:
+    fields: Final = as_str_mapping(request)
+    thinking: Final = as_str_mapping(fields.get("thinking")) if fields is not None else None
+    return thinking is not None and thinking.get("display") == "summarized"
+
+
 class AnthropicConfig(AnthropicModelInfo, BaseConfig):
     """
     Reference: https://docs.anthropic.com/claude/reference/messages_post
@@ -3762,6 +3768,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             tool_name_reverse_map=tool_name_reverse_map,
             response_format_schema=response_format_schema,
         )
+        if requests_summarized_thinking(request_data):
+            for choice in model_response.choices:
+                if getattr(choice.message, "reasoning_content", None):
+                    choice.message.reasoning_is_summary = True
         return model_response
 
     @staticmethod

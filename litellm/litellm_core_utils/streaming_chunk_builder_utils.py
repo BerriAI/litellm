@@ -96,25 +96,6 @@ class _SupportsModelDump(Protocol):
     def model_dump(self) -> Mapping[str, object]: ...
 
 
-class _ThinkingBlockFragment(TypedDict, total=False):
-    type: str | None
-    data: str | None
-    thinking: str | None
-    signature: str | None
-
-
-class _ThinkingDelta(TypedDict, total=False):
-    thinking_blocks: Sequence[_ThinkingBlockFragment]
-
-
-class _ThinkingChoice(TypedDict, total=False):
-    delta: _ThinkingDelta
-
-
-class _ThinkingChunk(TypedDict):
-    choices: Sequence[_ThinkingChoice]
-
-
 class _ContentChoice(TypedDict, total=False):
     delta: Mapping[str, str | None]
 
@@ -815,8 +796,9 @@ class ChunkProcessor:
         # Update the "content" field within the response dictionary
         return combined_content
 
+    @staticmethod
     def get_combined_thinking_content(
-        self, chunks: Sequence["_ThinkingChunk"]
+        chunks: Sequence[object],
     ) -> list[Union["ChatCompletionThinkingBlock", "ChatCompletionRedactedThinkingBlock"]] | None:
         from litellm.types.llms.openai import (
             ChatCompletionRedactedThinkingBlock,
@@ -840,32 +822,32 @@ class ChunkProcessor:
             current_thinking_text_parts = []
             current_signature = None
 
-        for chunk in chunks:
-            choices = chunk["choices"]
-            for choice in choices:
-                delta = choice.get("delta", {})
-                thinking = delta.get("thinking_blocks", None)
-                if thinking and isinstance(thinking, list):
-                    for thinking_block in thinking:
-                        thinking_type = thinking_block.get("type", None)
-                        if thinking_type and thinking_type == "redacted_thinking":
-                            _flush_thinking_block()
-                            redacted_data = thinking_block.get("data", None)
-                            if redacted_data:
-                                thinking_blocks.append(
-                                    ChatCompletionRedactedThinkingBlock(
-                                        type="redacted_thinking",
-                                        data=redacted_data,
-                                    )
-                                )
-                        else:
-                            thinking_text = thinking_block.get("thinking", None)
-                            if thinking_text:
-                                current_thinking_text_parts.append(thinking_text)
-                            signature = thinking_block.get("signature", None)
-                            if signature:
-                                current_signature = signature
-                                _flush_thinking_block()
+        choices: Final = chain.from_iterable(object_items(_field_of(chunk, "choices")) for chunk in chunks)
+        fragments: Final = chain.from_iterable(
+            object_items(_field_of(_field_of(choice, "delta"), "thinking_blocks")) for choice in choices
+        )
+        fragment_fields: Final = (
+            (
+                _field_of(block, "type"),
+                _field_of(block, "data"),
+                _field_of(block, "thinking"),
+                _field_of(block, "signature"),
+            )
+            for block in fragments
+        )
+        for block_type, redacted_data, thinking_text, signature in fragment_fields:
+            if block_type == "redacted_thinking":
+                _flush_thinking_block()
+                if isinstance(redacted_data, str) and redacted_data:
+                    thinking_blocks.append(
+                        ChatCompletionRedactedThinkingBlock(type="redacted_thinking", data=redacted_data)
+                    )
+                continue
+            if isinstance(thinking_text, str) and thinking_text:
+                current_thinking_text_parts.append(thinking_text)
+            if isinstance(signature, str) and signature:
+                current_signature = signature
+                _flush_thinking_block()
 
         _flush_thinking_block()
 
@@ -1800,10 +1782,16 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
         and chunk["choices"][0]["delta"]["reasoning_content"] is not None
     ]
 
+    typed_chunks: Final = cast(Sequence[object], chunks)  # cast-ok: chunks are untyped upstream
     if reasoning_chunks:
         yield "reasoning_content", processor.get_combined_reasoning_content(reasoning_chunks)
+        first_reasoning_delta: Final = next(
+            (delta for delta in map(_chunk_first_delta, typed_chunks) if _field_of(delta, "reasoning_content")), None
+        )
+        is_summary: Final = _field_of(first_reasoning_delta, "reasoning_is_summary")
+        if isinstance(is_summary, bool):
+            yield "reasoning_is_summary", is_summary
 
-    typed_chunks: Final = cast(Sequence[object], chunks)  # cast-ok: chunks are untyped upstream
     combined_refusal: Final = "".join(_chunk_refusal(chunk) for chunk in typed_chunks)
     if combined_refusal:
         yield "refusal", combined_refusal
