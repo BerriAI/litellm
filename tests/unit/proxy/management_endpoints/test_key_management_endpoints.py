@@ -10682,6 +10682,30 @@ async def test_explicit_shorter_member_duration_takes_precedence_at_generation(
         )
 
 
+async def test_team_member_key_keeps_the_expiry_approved_by_its_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time_machine
+
+    start: Final = datetime(2026, 2, 5, 12, tzinfo=timezone.utc)
+    expiry: Final = start + timedelta(days=28)
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team", metadata={"team_member_key_duration": "60d"})
+    _wire_key_generation_prisma(monkeypatch)
+    with time_machine.travel(start, tick=False) as clock:
+
+        async def approve(request: CustomKeyPolicyRequest) -> dict[str, object]:
+            assert request.effective_key.expires == expiry
+            clock.shift(timedelta(seconds=3))
+            return {"decision": True}
+
+        monkeypatch.setattr("litellm.proxy.proxy_server.user_custom_key_policy", approve)
+        result: Final = await _common_key_generation_helper(
+            data=GenerateKeyRequest(user_id="member", team_id=team.team_id, duration="1mo"),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+            litellm_changed_by=None,
+            team_table=team,
+        )
+    assert result.expires == expiry
+
+
 async def test_default_key_generate_params_duration(monkeypatch):
     """
     Test that default_key_generate_params with 'duration' is applied
