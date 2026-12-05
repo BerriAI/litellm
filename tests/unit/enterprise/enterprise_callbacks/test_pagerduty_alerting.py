@@ -88,11 +88,16 @@ async def test_failure_alerts_follow_the_configured_threshold(
             litellm.MalformedRequestFieldError(
                 message="tools: Input should be a valid list", model="gpt-5.6", llm_provider="openai"
             ),
+            0,
+        ),
+        (
+            litellm.BadRequestError(message="tools: Input should be a valid list", model="gpt-5.6", llm_provider="openai"),
             1,
         ),
     ],
+    ids=["role_less_message", "malformed_tools", "provider_400"],
 )
-async def test_only_a_role_less_request_stays_out_of_the_failure_count(
+async def test_only_a_malformed_field_the_caller_sent_stays_out_of_the_failure_count(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     exception: Exception,

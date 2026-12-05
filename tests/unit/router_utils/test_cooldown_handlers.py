@@ -1635,8 +1635,14 @@ async def test_should_cooldown_deployment(testing_litellm_router):
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
-async def test_role_less_requests_do_not_count_toward_the_deployments_failure_rate():
-    """A caller's role-less message is not the deployment failing, so it must not push a healthy one into cooldown."""
+@pytest.mark.parametrize(
+    "messages_json",
+    ['[{"content": "hi"}]', '[{"role": "user", "content": [{"type": "not_a_part", "text": "hi"}]}]'],
+    ids=["role_less_message", "unknown_content_part_type"],
+)
+async def test_malformed_requests_do_not_count_toward_the_deployments_failure_rate(messages_json: str):
+    """A malformed field the caller sent is not the deployment failing, so it must not push a healthy one into
+    cooldown."""
     litellm_params: Final = {"model": "house-model", "custom_llm_provider": "openai", "mock_response": "ok"}
     router: Final = Router(
         model_list=[
@@ -1646,7 +1652,7 @@ async def test_role_less_requests_do_not_count_toward_the_deployments_failure_ra
     )
     for _ in range(6):
         with pytest.raises(litellm.MalformedRequestFieldError):
-            await router.acompletion(model="d1", messages=json.loads('[{"content": "hi"}]'))
+            await router.acompletion(model="d1", messages=json.loads(messages_json))
     await asyncio.sleep(1)
 
     assert _should_cooldown_deployment(router, "d1", 500, Exception("Test")) is False
@@ -1665,11 +1671,16 @@ async def test_role_less_requests_do_not_count_toward_the_deployments_failure_ra
             litellm.MalformedRequestFieldError(
                 message="tools: Input should be a valid list", model="m", llm_provider="openai"
             ),
+            True,
+        ),
+        (
+            litellm.BadRequestError(message="tools: Input should be a valid list", model="m", llm_provider="openai"),
             False,
         ),
     ],
+    ids=["role_less_message", "malformed_tools", "provider_400"],
 )
-def test_only_a_role_less_request_is_a_failure_outside_the_deployment(
+def test_only_a_malformed_field_the_caller_sent_is_a_failure_outside_the_deployment(
     exception: Exception, outside_deployment: bool
 ) -> None:
     assert is_failure_outside_selected_deployment(exception) is outside_deployment
