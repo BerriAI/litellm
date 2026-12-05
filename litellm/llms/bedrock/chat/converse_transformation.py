@@ -42,7 +42,6 @@ from litellm.litellm_core_utils.core_helpers import (
     safe_deep_copy,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
 from litellm.litellm_core_utils.prompt_templates.factory import (
     BedrockConverseMessagesProcessor,
     _bedrock_converse_messages_pt,
@@ -56,6 +55,7 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     is_object_schema,
     tool_with_sanitized_parameters,
 )
+from litellm.litellm_core_utils.prompt_templates.message_field_fault import MessageFieldFault
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     CONVERTED_SYSTEM_NOTE,
     is_system_message,
@@ -151,6 +151,7 @@ from litellm.utils import (
 from ..common_utils import (
     DROP_DISABLED_REASONING_EFFORT_WARNING,
     BedrockError,
+    BedrockMessageFieldError,
     BedrockModelInfo,
     bedrock_cache_point_ttl_supported,
     bedrock_capability_model,
@@ -506,17 +507,14 @@ def _has_numeric_thinking_blocks(message: object) -> bool:
     )
 
 
-def _numeric_thinking_blocks_error(messages: Sequence[object]) -> BedrockError | None:
+def _numeric_thinking_blocks_error(messages: Sequence[object]) -> BedrockMessageFieldError | None:
     index: Final = next(
         (position for position, message in enumerate(messages) if _has_numeric_thinking_blocks(message)), None
     )
     if index is None:
         return None
-    return BedrockError(
-        status_code=400,
-        message=invalid_type_message(
-            f"messages[{index}].thinking_blocks", message_field(messages[index], "thinking_blocks"), "a list"
-        ),
+    return BedrockMessageFieldError(
+        MessageFieldFault(index, ("thinking_blocks",), message_field(messages[index], "thinking_blocks"), "a list")
     )
 
 

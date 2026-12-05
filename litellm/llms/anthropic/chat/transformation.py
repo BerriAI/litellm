@@ -47,7 +47,6 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     defs_unpacked,
-    invalid_type_message,
     is_present_non_string,
     is_unhashable_value_behind,
     sanitize_input_schema_for_anthropic,
@@ -72,6 +71,7 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_string_formats,
     schema_union_property_count,
 )
+from litellm.litellm_core_utils.prompt_templates.message_field_fault import MessageFieldFault
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     message_field,
     parts_of,
@@ -156,6 +156,7 @@ from litellm.utils import (
 from ..common_utils import (
     STOP_REASON_FIELDS,
     AnthropicError,
+    AnthropicMessageFieldError,
     AnthropicModelInfo,
     eager_input_streaming_flag,
     process_anthropic_headers,
@@ -218,18 +219,18 @@ NATIVE_OUTPUT_MAX_GRAMMAR_BRANCHES: Final = 2048
 
 def _tool_call_ids_failing(
     index: int, tool_calls: object, fails: Callable[[object], bool]
-) -> Iterator[tuple[str, object]]:
+) -> Iterator[MessageFieldFault]:
     ids: Final = ((position, message_field(tool_call, "id")) for position, tool_call in enumerate(parts_of(tool_calls)))
     return (
-        (f"messages[{index}].tool_calls[{position}].id", tool_call_id)
+        MessageFieldFault(index, ("tool_calls", position, "id"), tool_call_id)
         for position, tool_call_id in ids
         if fails(tool_call_id)
     )
 
 
-def _roles_failing(messages: Sequence[object], fails: Callable[[object], bool]) -> Iterator[tuple[str, object]]:
+def _roles_failing(messages: Sequence[object], fails: Callable[[object], bool]) -> Iterator[MessageFieldFault]:
     roles: Final = ((index, message_field(message, "role")) for index, message in enumerate(messages))
-    return ((f"messages[{index}].role", role) for index, role in roles if fails(role))
+    return (MessageFieldFault(index, ("role",), role) for index, role in roles if fails(role))
 
 
 def _is_non_empty_non_string(value: object) -> bool:
@@ -238,7 +239,7 @@ def _is_non_empty_non_string(value: object) -> bool:
 
 def _assistant_tool_call_ids_failing(
     messages: Sequence[object], fails: Callable[[object], bool]
-) -> Iterator[tuple[str, object]]:
+) -> Iterator[MessageFieldFault]:
     assistant_turns: Final = (
         (index, message) for index, message in enumerate(messages) if message_field(message, "role") == "assistant"
     )
@@ -249,20 +250,24 @@ def _assistant_tool_call_ids_failing(
 
 def _tool_answer_ids_failing(
     messages: Sequence[object], fails: Callable[[object], bool]
-) -> Iterator[tuple[str, object]]:
+) -> Iterator[MessageFieldFault]:
     answers: Final = (
         (index, message_field(message, "tool_call_id"))
         for index, message in enumerate(messages)
         if message_field(message, "role") in ("tool", "function")
     )
-    return ((f"messages[{index}].tool_call_id", tool_call_id) for index, tool_call_id in answers if fails(tool_call_id))
+    return (
+        MessageFieldFault(index, ("tool_call_id",), tool_call_id)
+        for index, tool_call_id in answers
+        if fails(tool_call_id)
+    )
 
 
 def _is_non_string_value_behind(error: AttributeError, value: object) -> bool:
     return is_present_non_string(value) and value is error.obj
 
 
-def _fields_behind(messages: Sequence[object], error: Exception) -> Iterable[tuple[str, object]]:
+def _fields_behind(messages: Sequence[object], error: Exception) -> Iterable[MessageFieldFault]:
     match error:
         case TypeError():
             caused_error: Final = partial(is_unhashable_value_behind, error)
@@ -327,13 +332,13 @@ def request_extra_body(extra_body: object) -> Mapping[str, object] | AnthropicEr
             )
 
 
-def non_string_message_field_error(messages: Sequence[object], error: Exception) -> AnthropicError | None:
-    malformed_field: Final = next(
+def non_string_message_field_error(messages: Sequence[object], error: Exception) -> AnthropicMessageFieldError | None:
+    fault: Final = next(
         chain(_roles_failing(messages, _is_non_empty_non_string), _fields_behind(messages, error)), None
     )
-    if malformed_field is None:
+    if fault is None:
         return None
-    return AnthropicError(status_code=400, message=invalid_type_message(*malformed_field))
+    return AnthropicMessageFieldError(fault)
 
 
 def _is_non_list_collection(value: object) -> bool:
@@ -344,26 +349,25 @@ def _is_non_list_thinking_blocks(value: object) -> bool:
     return isinstance(value, (int, float)) or (_is_non_list_collection(value) and bool(value))
 
 
-def _thinking_block_fault(field: str, block: object) -> tuple[str, object, str] | None:
+def _thinking_block_fault(index: int, position: int, block: object) -> MessageFieldFault | None:
     if not isinstance(block, Mapping):
-        return (field, block, "an object")
+        return MessageFieldFault(index, ("thinking_blocks", position), block, "an object")
     block_type: Final = cast(Mapping[str, object], block).get("type")  # cast-ok: isinstance proved a mapping
     if isinstance(block_type, str):
         return None
-    return (f"{field}.type", block_type, "a string")
+    return MessageFieldFault(index, ("thinking_blocks", position, "type"), block_type)
 
 
-def _thinking_blocks_faults(index: int, thinking_blocks: object) -> tuple[tuple[str, object, str], ...]:
+def _thinking_blocks_faults(index: int, thinking_blocks: object) -> tuple[MessageFieldFault, ...]:
     if _is_non_list_thinking_blocks(thinking_blocks):
-        return ((f"messages[{index}].thinking_blocks", thinking_blocks, "a list"),)
+        return (MessageFieldFault(index, ("thinking_blocks",), thinking_blocks, "a list"),)
     faults: Final = (
-        _thinking_block_fault(f"messages[{index}].thinking_blocks[{position}]", block)
-        for position, block in enumerate(parts_of(thinking_blocks))
+        _thinking_block_fault(index, position, block) for position, block in enumerate(parts_of(thinking_blocks))
     )
     return tuple(fault for fault in faults if fault is not None)
 
 
-def malformed_thinking_blocks_error(messages: Sequence[object]) -> AnthropicError | None:
+def malformed_thinking_blocks_error(messages: Sequence[object]) -> AnthropicMessageFieldError | None:
     assistant_turns: Final = (
         (index, message) for index, message in enumerate(messages) if message_field(message, "role") == "assistant"
     )
@@ -376,7 +380,7 @@ def malformed_thinking_blocks_error(messages: Sequence[object]) -> AnthropicErro
     )
     if fault is None:
         return None
-    return AnthropicError(status_code=400, message=invalid_type_message(*fault))
+    return AnthropicMessageFieldError(fault)
 
 
 def _with_thinking_blocks(message: AllMessageValues, thinking_blocks: Sequence[object] | None) -> AllMessageValues:
@@ -396,7 +400,7 @@ def without_malformed_thinking_blocks(message: AllMessageValues) -> AllMessageVa
     if _is_non_list_thinking_blocks(thinking_blocks):
         return _with_thinking_blocks(message, None)
     return _with_thinking_blocks(
-        message, tuple(block for block in parts_of(thinking_blocks) if _thinking_block_fault("", block) is None)
+        message, tuple(block for block in parts_of(thinking_blocks) if _thinking_block_fault(0, 0, block) is None)
     )
 
 
