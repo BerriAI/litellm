@@ -227,10 +227,13 @@ COPY --from=uvbin /uv /usr/local/bin/uv
 RUN apk add --no-cache python-3.13
 ADD --checksum=sha256:4fb1847e28e2be30ba76dac94f02c4903291326516a0f4ba772f6ffb8b25d05c \
     https://github.com/BerriAI/litellm-admin-agent/archive/5661c805ce479a0cf11b842ea133cf8d22cd7e34.tar.gz /tmp/liteadmin.tar.gz
+COPY litellm/deploy/docker/liteadmin-overrides.txt /tmp/liteadmin-overrides.txt
 RUN mkdir /tmp/liteadmin && tar xzf /tmp/liteadmin.tar.gz --strip-components=1 -C /tmp/liteadmin && \
     uv venv /opt/liteadmin --python python3.13 && \
-    uv pip install --python /opt/liteadmin/bin/python --require-hashes -r /tmp/liteadmin/requirements.txt && \
-    uv pip install --python /opt/liteadmin/bin/python --no-deps /tmp/liteadmin
+    uv pip install --python /opt/liteadmin/bin/python --require-hashes -r /tmp/liteadmin/requirements.txt \
+        --override /tmp/liteadmin-overrides.txt && \
+    uv pip install --python /opt/liteadmin/bin/python --no-deps /tmp/liteadmin && \
+    uv pip check --python /opt/liteadmin/bin/python
 
 # Runtime stage
 FROM $LITELLM_RUNTIME_IMAGE AS runtime-os-standard
