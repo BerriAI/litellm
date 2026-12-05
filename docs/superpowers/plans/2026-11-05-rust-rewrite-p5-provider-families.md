@@ -1354,6 +1354,10 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | §7.4.2 实现期回写：agent 平台作为 chat provider（用户裁定 2026-12-04 第 28 条）（收尾增补 2026-12-05） | 10 个 agent provider，按 token 或目录单次价计费，否则拒绝 | 由 2026-12-04 设计缺口 lane 交付，不在原任务步骤内（agentcore 属云鉴权批 36、37 的 crate） |
 | §7.4.2 实现期回写 E-P5T34 与用户裁定 2026-12-04 第 29 条（scaledown 原生适配器）（收尾增补 2026-12-05） | 按模型名映射原生操作，输入 token 价，输出显式 0.0 | 34 |
 | §8.4.2.4 原生适配器的 `ModelListingProvider`（审计 2026-12-05 l.1907；anthropic、azure_ai、bedrock） | anthropic `GET /v1/models` 翻页、bedrock 控制面 profiles 与 foundation models、azure_ai Foundry v1 `GET /openai/v1/models`（用户裁定 60） | native-listing 线（2026-12-05） |
+| §7.4.2 实现期回写（P5 Task 20b、33c、43 余项，native-vector-leftovers，2026-12-05）① azure_ai vs | Azure AI Search 只读向量检索（ruling 24 嵌入接缝，仅 `api-key`） | 20b（余项，commit 2b7a38080e） |
+| 同上 ② ragflow vs | 数据集创建、读取、删除并入 compat `ragflow`，检索与更新拒绝 | 43（余项，commit 8f18332ae9） |
+| 同上 ③ manus files | 两步上传，预签名 PUT 不带凭证 | 33c（余项，commit 76fbf7f9cc） |
+| 同上 ④ meta realtime | Muse Voice 转写会话并入 compat `meta_llama`，只转写，按处理秒数计费（ruling 30） | 33c（余项，commit f8e46449e7） |
 
 ### 反向（任务 → 设计条目）
 
@@ -1389,6 +1393,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | 44a（收尾增补 2026-12-05） | §7.4.2 出站发送统一（`Sender`） |
 | 25、28、29（收尾增补 2026-12-05，原为"24 至 29"范围行） | §7.3.2 纯配置家族 C2、C5、C6，A.1 对应行，用户裁定 2026-12-04 第 27 条（28 的 E-P5T28-4） |
 | native-listing 线（2026-12-05） | §8.4.2.4（原生 `ModelListingProvider`） |
+| 20b、33c、43 余项（native-vector-leftovers，2026-12-05） | §7.4.2 实现期回写（P5 Task 20b、33c、43 余项）①至④，A.1 的 manus、meta、ragflow 行，live 登记 §109 |
 
 ### 核对范围与结论
 

@@ -1138,6 +1138,21 @@ fn soniox_session_shape_is_transcription_only_whatever_the_query_says() {
     assert!(!GeminiLiveEndpoint::session_overrides(&openai, &[]).transcription_only);
 }
 
+#[test]
+fn meta_muse_session_shape_is_transcription_only_whatever_the_query_says() {
+    let meta = deployment_row("meta_llama");
+    for query in [
+        vec![],
+        vec![("intent".to_owned(), "conversation".to_owned())],
+        vec![("intent".to_owned(), "transcription".to_owned())],
+    ] {
+        assert!(
+            RealtimeEndpoint::session_overrides(&meta, &query).transcription_only,
+            "{query:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn unpriced_transcription_session_is_refused_without_a_hard_budget() {
     bounded(async {

@@ -30,7 +30,8 @@ use litellm_ports::provider::{
     CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenRequest,
     ImageStreamEvent, ImagesProvider, MessagesProvider, ModelListingProvider, OcrProvider,
     Protocol, ProtocolSet, Provider, ProviderId, ProviderPorts, RerankProvider,
-    ResolvedCredentials, ResponsesProvider, UnaryResult, Upload, UpstreamError, upstream_model_of,
+    ResolvedCredentials, ResponsesProvider, UnaryResult, Upload, UpstreamError, VectorStoresProvider,
+    upstream_model_of,
 };
 use litellm_protocol::{chat, embeddings, images, messages, ocr, rerank, responses};
 use litellm_util::secret::SecretValue;
@@ -39,6 +40,7 @@ use url::Url;
 pub mod agents;
 mod doc_intelligence;
 mod listing;
+pub mod vector_stores;
 
 pub const PROVIDER_ID: &str = "azure_ai";
 pub const DEFAULT_API_VERSION: &str = "2024-05-01-preview";
@@ -401,6 +403,7 @@ pub struct AzureAiAdapter {
     services: Arc<CompatAdapter>,
     doc_intelligence: doc_intelligence::DocIntelligence,
     listing: litellm_infra_providers_core::send::Sender,
+    search: vector_stores::AzureSearch,
     host: OnceLock<Arc<AzureAuth>>,
 }
 
@@ -418,6 +421,7 @@ impl AzureAiAdapter {
             services: Arc::new(build_builtin(SERVICES_SPEC, &[], deps, &NO_QUIRKS)?),
             doc_intelligence: doc_intelligence::DocIntelligence::new(deps),
             listing: listing::sender(deps),
+            search: vector_stores::AzureSearch::new(deps),
             host: OnceLock::new(),
         })
     }
@@ -471,6 +475,7 @@ impl AzureAiAdapter {
                 rerank: Some(Arc::clone(&adapter) as Arc<dyn RerankProvider>),
                 ocr: Some(Arc::clone(&adapter) as Arc<dyn OcrProvider>),
                 decisions: Some(Arc::clone(&adapter) as Arc<dyn DecisionsProvider>),
+                vector_stores: Some(Arc::clone(&adapter) as Arc<dyn VectorStoresProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,
