@@ -519,7 +519,7 @@ def test_plain_fallback_fires_when_the_provider_answers_200_status_failed_with_a
     _assert_fell_back(cwf_rig, "server_error", prompt, response.text)
 
 
-def test_a_200_status_failed_server_error_is_retried_and_answers_503_with_the_provider_request_id(
+def test_a_200_status_failed_server_error_is_not_retried_and_answers_503_with_the_provider_request_id(
     cwf_rig: Rig,
 ) -> None:
     prompt: Final = _prompt("failed body server error")
@@ -530,7 +530,7 @@ def test_a_200_status_failed_server_error_is_retried_and_answers_503_with_the_pr
     assert str(_SERVER_ERROR["message"]) in response.text
     forwarded: Final = response.headers.get("llm_provider-x-request-id") or response.headers.get("x-request-id")
     assert forwarded == _FAILED_REQUEST_ID, response.headers
-    assert _calls_with(cwf_rig.peers["server_error"], prompt) == 3
+    assert _calls_with(cwf_rig.peers["server_error"], prompt) == 1
 
 
 def test_a_200_status_failed_body_with_no_error_answers_503_on_responses(cwf_rig: Rig) -> None:

@@ -15,6 +15,7 @@ import asyncio
 import base64
 import json
 import logging
+from collections.abc import Callable
 from importlib import import_module
 from typing import Any, Dict, Final, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1137,3 +1138,46 @@ async def test_emulated_file_search_bills_both_rounds_when_the_follow_up_answers
     response_cost, prompt_tokens, completion_tokens = await asyncio.wait_for(recorder.failure_rows.get(), timeout=5)
     assert response_cost == pytest.approx((100 * 0.001 + 10 * 0.002) + 300 * 0.001)
     assert (prompt_tokens, completion_tokens) == (100 + 300, 10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "follow_up",
+    [
+        pytest.param(lambda: _fireworks_round("failed", [], input_tokens=300, output_tokens=0), id="status failed"),
+        pytest.param(
+            lambda: httpx.Response(500, json={"error": {"message": "The model stopped mid-answer"}}), id="HTTP 500"
+        ),
+    ],
+)
+async def test_emulated_file_search_whose_follow_up_fails_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, follow_up: Callable[[], httpx.Response]
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    def attempt() -> tuple[httpx.Response, httpx.Response]:
+        return _fireworks_round("completed", [_FILE_SEARCH_CALL], input_tokens=100, output_tokens=10), follow_up()
+
+    provider: Final = respx_mock.post("https://api.fireworks.ai/inference/v1/responses").mock(
+        side_effect=[*attempt(), *attempt(), *attempt()]
+    )
+    vector_search: Final = AsyncMock(return_value={"data": []})
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "kimi-k3", "litellm_params": {"model": "fireworks_ai/kimi-k3", "api_key": "fw-test-key"}}
+        ],
+        num_retries=2,
+        retry_after=0,
+    )
+
+    with (
+        patch("litellm.vector_stores.main.asearch", new=vector_search),
+        pytest.raises(litellm.InternalServerError, match="The model stopped mid-answer"),
+    ):
+        await router.aresponses(
+            model="kimi-k3", input="what is X?", tools=[{"type": "file_search", "vector_store_ids": ["vs_kb"]}]
+        )
+
+    assert provider.call_count == 2
+    assert vector_search.await_count == 1

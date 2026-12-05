@@ -8,6 +8,11 @@ from typing import Final, TypeVar
 from pydantic import BaseModel, TypeAdapter
 from pydantic_core import to_jsonable_python
 
+from litellm.litellm_core_utils.agentic_followup_failure import (
+    ServedRound,
+    mark_agentic_followup_failure,
+    rounds_served_before,
+)
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -222,31 +227,36 @@ def _spend_of_both_rounds(first: BilledRoundsSpend, failed: BilledRoundsSpend) -
     )
 
 
-def _bill_every_round_on_failure(
-    logging_obj: LiteLLMLoggingObj, first: ResponsesAPIResponse | ModelResponse, before: _FailureSpend
-) -> None:
+def _served_first_round(first: ResponsesAPIResponse | ModelResponse) -> ServedRound | None:
     first_usage: Final = _chat_usage(first)
     if first_usage is None or served_from_cache(first):
-        return
+        return None
     first_cost: Final = _response_cost(first)
-    first_spend: Final = BilledRoundsSpend(
-        first_usage, float(first_cost) if isinstance(first_cost, (int, float)) else 0.0, before.cost_breakdown
-    )
+    return first_usage, float(first_cost) if isinstance(first_cost, (int, float)) else 0.0
+
+
+def _bill_every_round_on_failure(
+    logging_obj: LiteLLMLoggingObj, first_round: ServedRound, before: _FailureSpend
+) -> None:
+    first_usage, first_cost = first_round
     failed: Final = _spend_the_failed_round_recorded(_failure_spend(logging_obj), before)
     if failed is None:
-        logging_obj.record_served_rounds_for_failure(((first_spend.usage, first_spend.cost),))
+        logging_obj.record_served_rounds_for_failure((first_round,))
         return
-    logging_obj.record_billed_rounds_for_failure(_spend_of_both_rounds(first_spend, failed))
+    logging_obj.record_billed_rounds_for_failure(
+        _spend_of_both_rounds(BilledRoundsSpend(first_usage, first_cost, before.cost_breakdown), failed)
+    )
 
 
 @contextmanager
 def every_round_billed_on_failure(logging_obj: object, first: ResponsesAPIResponse | ModelResponse) -> Generator[None]:
-    if not isinstance(logging_obj, LiteLLMLoggingObj):
-        yield
-        return
-    before: Final = _failure_spend(logging_obj)
+    before: Final = _failure_spend(logging_obj) if isinstance(logging_obj, LiteLLMLoggingObj) else None
     try:
         yield
-    except (Exception, CancelledError):
-        _bill_every_round_on_failure(logging_obj, first, before)
+    except (Exception, CancelledError) as error:
+        first_round: Final = _served_first_round(first)
+        served_first: Final = () if first_round is None else (first_round,)
+        mark_agentic_followup_failure(error, (*served_first, *rounds_served_before(error)))
+        if first_round is not None and isinstance(logging_obj, LiteLLMLoggingObj) and before is not None:
+            _bill_every_round_on_failure(logging_obj, first_round, before)
         raise
