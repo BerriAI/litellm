@@ -801,6 +801,16 @@ model LiteLLM_JWTKeyMapping {
     @@index([jwt_issuer, jwt_claim_name, jwt_claim_value, is_active])
 }
 
+// Another id a person authenticates with, resolved to their one user record and budget
+model LiteLLM_UserIdentity {
+    identity   String   @id
+    user_id    String
+    created_at DateTime @default(now())
+    created_by String
+
+    @@index([user_id])
+}
+
 // Deprecated keys during grace period - allows old key to work until revoke_at
 model LiteLLM_DeprecatedVerificationToken {
     id               String   @id @default(uuid())

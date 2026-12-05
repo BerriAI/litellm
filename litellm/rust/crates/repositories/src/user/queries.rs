@@ -268,6 +268,61 @@ pub(super) async fn insert_user(
     .await?)
 }
 
+/// Links `identity` to `user_id` while that user exists, no user has `identity` as its own id, and no user
+/// holds the link yet; false otherwise
+pub(super) async fn link_user_identity(
+    executor: impl PgExecutor<'_>,
+    identity: &str,
+    user_id: &str,
+    created_by: &str,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/link_user_identity.sql",
+        identity,
+        user_id,
+        created_by
+    )
+    .fetch_optional(executor)
+    .await?
+    .is_some())
+}
+
+/// Removes the link of `identity`; the user it pointed to, or `None` when it had none
+pub(super) async fn unlink_user_identity(
+    executor: impl PgExecutor<'_>,
+    identity: &str,
+) -> Result<Option<String>, Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/unlink_user_identity.sql", identity)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+/// The user `identity` is linked to, or `None` when it has no link
+pub(super) async fn identity_owner(
+    executor: impl PgExecutor<'_>,
+    identity: &str,
+) -> Result<Option<String>, Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/identity_owner.sql", identity)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+/// The identities linked to `user_id`, in order
+pub(super) async fn user_identities(
+    executor: impl PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Vec<String>, Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/user_identities.sql", user_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;
@@ -345,6 +400,104 @@ mod tests {
 
     fn user_ids(found: Option<super::User>) -> Option<String> {
         found.map(|user| user.user_id)
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_linked_identity_resolves_to_its_user_and_a_real_id_still_wins(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_user(&mut tx, "identity-employee", None, None).await?;
+        insert_user(&mut tx, "identity-other", None, None).await?;
+
+        assert!(
+            super::link_user_identity(
+                &mut *tx,
+                "identity-employee-copilot",
+                "identity-employee",
+                "admin"
+            )
+            .await?
+        );
+        assert_eq!(
+            user_ids(super::find_user(&mut *tx, Some("identity-employee-copilot"), None).await?),
+            Some("identity-employee".to_owned())
+        );
+        assert_eq!(
+            user_ids(super::find_user(&mut *tx, Some("identity-other"), None).await?),
+            Some("identity-other".to_owned())
+        );
+        assert_eq!(
+            user_ids(super::find_user(&mut *tx, Some("identity-unlinked"), None).await?),
+            None
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::user_missing("identity-new", "identity-missing-user")]
+    #[case::identity_is_a_user("identity-other", "identity-employee")]
+    #[case::already_linked("identity-taken", "identity-employee")]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_link_that_would_move_or_shadow_a_user_is_refused(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+        #[case] identity: &str,
+        #[case] user_id: &str,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_user(&mut tx, "identity-employee", None, None).await?;
+        insert_user(&mut tx, "identity-other", None, None).await?;
+        assert!(
+            super::link_user_identity(&mut *tx, "identity-taken", "identity-other", "admin")
+                .await?
+        );
+
+        assert!(!super::link_user_identity(&mut *tx, identity, user_id, "admin").await?);
+        assert_eq!(
+            user_ids(super::find_user(&mut *tx, Some("identity-taken"), None).await?),
+            Some("identity-other".to_owned())
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn an_unlinked_identity_stops_resolving_and_reports_its_former_user(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_user(&mut tx, "identity-employee", None, None).await?;
+        super::link_user_identity(&mut *tx, "identity-b", "identity-employee", "admin").await?;
+        super::link_user_identity(&mut *tx, "identity-a", "identity-employee", "admin").await?;
+
+        assert_eq!(
+            super::user_identities(&mut *tx, "identity-employee").await?,
+            vec!["identity-a".to_owned(), "identity-b".to_owned()]
+        );
+        assert_eq!(
+            super::unlink_user_identity(&mut *tx, "identity-b").await?,
+            Some("identity-employee".to_owned())
+        );
+        assert_eq!(
+            super::unlink_user_identity(&mut *tx, "identity-b").await?,
+            None
+        );
+        assert_eq!(
+            user_ids(super::find_user(&mut *tx, Some("identity-b"), None).await?),
+            None
+        );
+        assert_eq!(
+            super::identity_owner(&mut *tx, "identity-a").await?,
+            Some("identity-employee".to_owned())
+        );
+        Ok(())
     }
 
     #[rstest]
