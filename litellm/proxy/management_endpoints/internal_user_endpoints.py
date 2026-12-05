@@ -87,6 +87,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
     generate_key_helper_fn,
     prepare_metadata_fields,
     raise_on_logging_credential_change,
+    require_model_max_budget_license,
     validated_customer_key_metadata,
 )
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
@@ -277,7 +278,7 @@ def _without_rollover_fields(row: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in row.items() if key not in {"rollover_max_budget", "rollover_credit"}}
 
 
-def _update_internal_new_user_params(data_json: dict, data: NewUserRequest) -> dict:
+def _update_internal_new_user_params(data_json: dict, data: NewUserRequest) -> dict[str, object]:
     if "user_id" in data_json and data_json["user_id"] is None:
         data_json["user_id"] = str(uuid.uuid4())
 
@@ -1527,7 +1528,9 @@ def _validate_new_user_rollover(data_json: object, cap: float | None) -> None:
         validate_rollover_budget_patch({**(as_str_mapping(data_json) or {}), "rollover_max_budget": cap})
 
 
-def _update_internal_user_params(data_json: dict, data: UpdateUserRequest | UpdateUserRequestNoUserIDorEmail) -> dict:
+def _update_internal_user_params(
+    data_json: dict[str, object], data: UpdateUserRequest | UpdateUserRequestNoUserIDorEmail
+) -> dict[str, object]:
     non_default_values: Final = {}
     fields_set: Final = data.fields_set() if hasattr(data, "fields_set") else set()
 
@@ -1541,6 +1544,7 @@ def _update_internal_user_params(data_json: dict, data: UpdateUserRequest | Upda
                     _USER_MODEL_BUDGET_ADAPTER.validate_python({} if v is None else v)
                 except ValidationError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
+                require_model_max_budget_license(v)
                 non_default_values[k] = {} if v is None else v
         elif (
             v is not None
@@ -1559,8 +1563,6 @@ def _update_internal_user_params(data_json: dict, data: UpdateUserRequest | Upda
     if "rollover_max_budget" in data.model_fields_set and data.rollover_max_budget is None:
         non_default_values["rollover_credit"] = None
 
-    is_internal_user: Final = data.user_role == LitellmUserRoles.INTERNAL_USER
-
     if "budget_duration" in non_default_values:
         validate_budget_duration(non_default_values["budget_duration"])
         non_default_values["budget_reset_at"] = (
@@ -1569,20 +1571,34 @@ def _update_internal_user_params(data_json: dict, data: UpdateUserRequest | Upda
             else None
         )
 
-    if "max_budget" not in non_default_values:
-        if (
-            is_internal_user and litellm.max_internal_user_budget is not None
-        ):  # applies internal user limits, if user role updated
-            non_default_values["max_budget"] = litellm.max_internal_user_budget
-
-    if "budget_duration" not in non_default_values:  # applies internal user limits, if user role updated
-        if is_internal_user and litellm.internal_user_budget_duration is not None:
-            non_default_values["budget_duration"] = litellm.internal_user_budget_duration
-            non_default_values["budget_reset_at"] = get_budget_reset_time(
-                budget_duration=non_default_values["budget_duration"]
-            )
-
     return non_default_values
+
+
+def _internal_user_role_defaults(
+    data: UpdateUserRequest | UpdateUserRequestNoUserIDorEmail,
+    requested: Mapping[str, object],
+    stored_role: object,
+) -> Mapping[str, object]:
+    if data.user_role != LitellmUserRoles.INTERNAL_USER or stored_role == LitellmUserRoles.INTERNAL_USER.value:
+        return MappingProxyType({})
+    budget_duration: Final = litellm.internal_user_budget_duration
+    return MappingProxyType(
+        {
+            **(
+                {"max_budget": litellm.max_internal_user_budget}
+                if "max_budget" not in requested and litellm.max_internal_user_budget is not None
+                else {}
+            ),
+            **(
+                {
+                    "budget_duration": budget_duration,
+                    "budget_reset_at": get_budget_reset_time(budget_duration=budget_duration),
+                }
+                if "budget_duration" not in requested and budget_duration is not None
+                else {}
+            ),
+        }
+    )
 
 
 async def _schedule_user_update_audit_log(
@@ -1764,10 +1780,10 @@ async def _update_single_user_helper(
         user_api_key_dict=user_api_key_dict,
     )
 
-    data_json: Final[dict] = user_request.model_dump(exclude_unset=True)
-    non_default_values = _update_internal_user_params(data_json=data_json, data=user_request)
+    data_json: Final[dict[str, object]] = user_request.model_dump(exclude_unset=True)
+    requested_values: Final = _update_internal_user_params(data_json=data_json, data=user_request)
     await _hash_password_in_dict(
-        non_default_values,
+        requested_values,
         general_settings,
         password_prevalidated=password_prevalidated,
         hibp_client=hibp_client,
@@ -1778,6 +1794,13 @@ async def _update_single_user_helper(
         existing_user_row = await _user_table(prisma_client).find_first(where={"user_id": user_request.user_id})
     elif user_request.user_email:
         existing_user_row = await _user_table(prisma_client).find_first(where={"user_email": user_request.user_email})
+
+    non_default_values = {
+        **requested_values,
+        **_internal_user_role_defaults(
+            user_request, requested_values, attribute_or_none(existing_user_row, "user_role")
+        ),
+    }
 
     _check_user_update_authz(user_request, user_api_key_dict, existing_user_row)
 
@@ -2274,7 +2297,7 @@ async def bulk_user_update(
             )
 
         # Apply update transformations (reuse existing logic)
-        data_json: Final[dict] = data.user_updates.model_dump(exclude_unset=True)
+        data_json: Final[dict[str, object]] = data.user_updates.model_dump(exclude_unset=True)
         non_default_values: Final[dict[str, object]] = _update_internal_user_params(
             data_json=data_json, data=data.user_updates
         )
@@ -2284,6 +2307,7 @@ async def bulk_user_update(
         non_default_values.pop("user_email", None)
 
         shared_values: Final = MappingProxyType({k: v for k, v in non_default_values.items() if k != "budget_limits"})
+        role_defaults: Final = _internal_user_role_defaults(data.user_updates, non_default_values, stored_role=None)
 
         successful_updates = 0
         failed_updates: Final = 0
@@ -2294,10 +2318,15 @@ async def bulk_user_update(
             async with prisma_client.tx() as transaction:
                 _ = await transaction.query_raw(_LOCK_ALL_USERS_SQL)
                 locked_users: Final = await user_tx_db(transaction).find_many(order={"created_at": "desc"})
-                if shared_values.keys() & ROLLOVER_BUDGET_FIELDS:
+                joins_internal_role: Final = frozenset(
+                    user.user_id for user in locked_users if user.user_role != LitellmUserRoles.INTERNAL_USER.value
+                )
+                if (shared_values.keys() | role_defaults.keys()) & ROLLOVER_BUDGET_FIELDS:
                     for stored_user in locked_users:
                         validate_rollover_budget_patch(
-                            shared_values,
+                            {**shared_values, **role_defaults}
+                            if stored_user.user_id in joins_internal_role
+                            else shared_values,
                             {
                                 "max_budget": stored_user.max_budget,
                                 "rollover_max_budget": stored_user.rollover_max_budget,
@@ -2317,6 +2346,14 @@ async def bulk_user_update(
                             if "model_max_budget" in shared_values
                             else dict(shared_values)
                         ),
+                    )
+                if role_defaults:
+                    _ = await update_many_in(
+                        user_tx_db(transaction),
+                        "user_id",
+                        joins_internal_role,
+                        data=role_defaults,
+                        atomicity="caller_transaction",
                     )
                 for windows_json in frozenset(windows_by_user.values()):
                     _ = await update_many_in(
@@ -2357,6 +2394,7 @@ async def bulk_user_update(
                         updated_user={
                             "user_id": user.user_id,
                             **non_default_values,
+                            **(role_defaults if user.user_id in joins_internal_role else {}),
                             **(
                                 {"budget_limits": _JSON_VALUE_ADAPTER.validate_json(windows_by_user[user.user_id])}
                                 if user.user_id in windows_by_user
@@ -2377,7 +2415,22 @@ async def bulk_user_update(
                         user_api_key_dict=user_api_key_dict,
                         litellm_proxy_admin_name=litellm_proxy_admin_name,
                         before_value=f"Updated {len(results)} users",
-                        after_value=json.dumps(non_default_values),
+                        after_value=json.dumps(
+                            {
+                                **non_default_values,
+                                **(
+                                    {
+                                        "internal_user_role_defaults": {
+                                            **role_defaults,
+                                            "user_ids": sorted(joins_internal_role),
+                                        }
+                                    }
+                                    if role_defaults and joins_internal_role
+                                    else {}
+                                ),
+                            },
+                            default=str,
+                        ),
                     )
                 )
             except Exception as audit_error:
@@ -3253,7 +3306,7 @@ def resolve_user_daily_activity_entity_ids(
 
 async def _resolve_user_email_metadata(
     prisma_client: "PrismaClient", records: Sequence[DailySpendRecord]
-) -> dict[str, dict]:
+) -> dict[str, dict[str, object]]:
     """Map each user_id on the page to its email/alias so the Usage dashboard can
     label the 'Spend Per User' chart with the email instead of the raw UUID."""
     user_ids: Final = {

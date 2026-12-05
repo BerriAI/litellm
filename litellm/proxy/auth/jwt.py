@@ -14,7 +14,7 @@ from litellm.proxy._types import JWTAuthBuilderResult, LiteLLM_JWTAuth
 from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth.team_grants import team_grants
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     JWT_ID_JAG_TYP,
     RustAuth,
     RustAuthOutcome,
@@ -51,6 +51,7 @@ class JwtIdentity:
     user_id: str | None
     user_object: LiteLLM_UserTable | None
     agent_id: str | None
+    is_proxy_admin: bool = False
 
 
 def is_jwt(token: str | None) -> bool:
@@ -77,7 +78,7 @@ async def _drive(call: RustAuth, token: str, route: str = "") -> RustAuthOutcome
 
 
 def _raise_if_denied(outcome: RustAuthOutcome) -> None:
-    if outcome.denied:
+    if outcome.is_denied:
         auth_denial.raise_denial(outcome)
 
 
@@ -210,7 +211,12 @@ async def resolve_identity(settings: RustAuthSettings, token: str) -> JwtIdentit
     identity: Final = outcome.claim_identity
     if identity is None:
         raise RuntimeError("rust auth resolved a JWT without an identity")
-    return JwtIdentity(user_id=identity.user_id, user_object=identity.user, agent_id=identity.agent_id)
+    return JwtIdentity(
+        user_id=identity.user_id,
+        user_object=identity.user,
+        agent_id=identity.agent_id,
+        is_proxy_admin=identity.is_proxy_admin,
+    )
 
 
 async def resolve_mapping(settings: RustAuthSettings, token: str) -> UserAPIKeyAuth | RustJwtMapping:

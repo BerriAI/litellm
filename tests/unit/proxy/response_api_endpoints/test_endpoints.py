@@ -4770,10 +4770,8 @@ class TestResponsesWSFirstFrameModelAuth:
         assert tuple(probes_while_turn_logged) == admitted_while_its_turn_logged
         assert (await opens_another_session(), await opens_another_session()) == sessions_after_close
 
-    @pytest.mark.parametrize(("relay_ends", "keeps_its_ptu_estimate"), [("crashed", False), ("failed", True)])
-    async def test_a_socket_refunds_its_team_ptu_estimate_only_when_its_relay_crashed(
-        self, relay_ends: str, keeps_its_ptu_estimate: bool
-    ):
+    @pytest.mark.parametrize("relay_ends", ["crashed", "failed"])
+    async def test_a_socket_gives_back_its_team_ptu_estimate_whether_its_relay_crashed_or_failed(self, relay_ends: str):
         from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
         from litellm.proxy._types import hash_token
         from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
@@ -4805,7 +4803,21 @@ class TestResponsesWSFirstFrameModelAuth:
             )
             return {**request, "litellm_metadata": {}}, MagicMock()
 
+        def token_counters() -> tuple[int, ...]:
+            return tuple(
+                int(value or 0)
+                for value in limiter.rate_limits.local(
+                    (
+                        RateLimitScope("api_key", key.api_key or "").counter("tokens"),
+                        RateLimitScope("model_per_team_ptu", "t:test-model").counter("tokens"),
+                    )
+                )
+            )
+
+        held_while_relaying: Final[list[tuple[int, ...]]] = []
+
         async def relay() -> object:
+            held_while_relaying.append(token_counters())
             if relay_ends == "crashed":
                 raise ConnectionError("upstream refused the connection")
             return litellm.BadRequestError(
@@ -4861,17 +4873,9 @@ class TestResponsesWSFirstFrameModelAuth:
             )
             await asyncio.wait_for(asyncio.gather(*(asyncio.all_tasks() - before_the_socket)), timeout=5)
 
-        key_tokens, ptu_tokens = (
-            int(value or 0)
-            for value in limiter.rate_limits.local(
-                (
-                    RateLimitScope("api_key", key.api_key or "").counter("tokens"),
-                    RateLimitScope("model_per_team_ptu", "t:test-model").counter("tokens"),
-                )
-            )
-        )
         proxy_logging_obj.post_call_failure_hook.assert_awaited_once()
-        assert (key_tokens, ptu_tokens > 0) == (0, keeps_its_ptu_estimate)
+        assert [all(held) for held in held_while_relaying] == [True]
+        assert token_counters() == (0, 0)
 
     async def test_a_socket_whose_relay_failed_frees_its_legacy_parallel_slot(self):
         from litellm.exceptions import EndpointNotSupportedByModelError
@@ -5578,6 +5582,54 @@ def test_cursor_chat_completions_input_body_uses_responses_pipeline_and_strips_s
     followup_body = asyncio.run(real_read_request_body(request=captured_requests[0]))
     assert followup_body.get("stream_options") == {"include_usage": True}
     assert followup_body.get("input") == [{"role": "user", "content": "hello"}]
+
+
+@pytest.mark.parametrize("upstream_cost", [None, 0.5])
+def test_cursor_chat_completions_input_body_answers_with_the_upstream_usage_cost_not_the_litellm_bill(
+    upstream_cost: float | None,
+):
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+
+    from litellm.litellm_core_utils.core_helpers import stamp_litellm_bill_on_usage
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.types.llms.openai import ResponsesAPIResponse
+
+    import litellm.proxy.proxy_server as ps
+
+    billed: Final = ResponsesAPIResponse(
+        id="resp_cursor_billed",
+        created_at=1234567890,
+        model="gpt-4o",
+        object="response",
+        output=[
+            ResponseOutputMessage(
+                id="msg_billed",
+                type="message",
+                role="assistant",
+                status="completed",
+                content=[ResponseOutputText(type="output_text", text="agent reply", annotations=[])],
+            )
+        ],
+        usage={"input_tokens": 4, "output_tokens": 3, "total_tokens": 7, "cost": upstream_cost},
+    )
+    stamp_litellm_bill_on_usage(billed, billed.usage, 0.25)
+    mock_router: Final = MagicMock()
+    mock_router.aresponses = AsyncMock(return_value=billed)
+
+    app.dependency_overrides[user_api_key_auth] = _auth_override
+    try:
+        with patch.object(ps, "llm_router", mock_router):
+            response = TestClient(app).post(
+                "/cursor/chat/completions",
+                json={"model": "gpt-4o", "input": [{"role": "user", "content": "hello"}]},
+                headers={"Authorization": "Bearer sk-test-cursor"},
+            )
+    finally:
+        app.dependency_overrides.pop(user_api_key_auth, None)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["usage"].get("cost") == upstream_cost, response.text
+    assert billed.usage.cost == 0.25
 
 
 def test_cursor_models_route_delegates_to_model_list():
@@ -7499,6 +7551,43 @@ def test_input_token_count_keeps_the_joined_name_of_a_self_named_namespace_membe
 
     assert called_names(namespace_tools) == ["search__search"]
     assert called_names([{"type": "function", "name": "search", "defer_loading": True}]) == ["search"]
+
+
+@pytest.mark.parametrize(
+    ("fields", "hints"),
+    [
+        ({"input": "hi", "previous_response_id": 123}, {"input": "hi"}),
+        ({"input": "hi", "response": "x"}, {"input": "hi"}),
+        ({"input": 5, "previous_response_id": "resp_1"}, {"previous_response_id": "resp_1"}),
+    ],
+)
+def test_a_malformed_routing_hint_keeps_the_first_frame_s_other_hints(
+    fields: Mapping[str, object], hints: Mapping[str, object]
+) -> None:
+    from litellm.proxy.response_api_endpoints.endpoints import _routing_hints_from_first_ws_frame
+
+    frame: Final = json.dumps({"type": "response.create", **fields})
+
+    assert _routing_hints_from_first_ws_frame(frame) == hints
+
+
+@pytest.mark.parametrize(
+    ("fields", "hints"),
+    [
+        ({"input": "hi", "generate": False}, {"input": "hi", "generate": False}),
+        ({"response": {"input": "hi", "generate": False}}, {"input": "hi", "generate": False}),
+        ({"input": "hi", "generate": True}, {"input": "hi"}),
+        ({"generate": False, "response": {"input": "hi"}}, {"input": "hi"}),
+    ],
+)
+def test_only_a_warmup_first_frame_carries_the_generate_hint(
+    fields: Mapping[str, object], hints: Mapping[str, object]
+) -> None:
+    from litellm.proxy.response_api_endpoints.endpoints import _routing_hints_from_first_ws_frame
+
+    frame: Final = json.dumps({"type": "response.create", **fields})
+
+    assert _routing_hints_from_first_ws_frame(frame) == hints
 
 
 async def _admits(proxy_logging: ProxyLogging, key: UserAPIKeyAuth, call_type: CallTypesLiteral) -> bool:

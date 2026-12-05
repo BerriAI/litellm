@@ -51,7 +51,7 @@ pub enum Provenance {
     PerCall,
 }
 
-/// The prices main bills a row at. A row whose `tiered_pricing` prices input bills the whole call from the tier the
+/// The prices Python bills a row at. A row whose `tiered_pricing` prices input bills the whole call from the tier the
 /// prompt picks, and an empty prompt picks no tier
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RowPrices<'a> {
@@ -68,7 +68,7 @@ pub struct RowFacts {
     pub mode: RowMode,
     pub max_input_tokens: Option<u64>,
     pub max_output_tokens: Option<u64>,
-    /// How main's `float()` read `provider_specific_entry` for the speed and geo uplifts
+    /// How Python's `float()` read `provider_specific_entry` for the speed and geo uplifts
     pub provider_entry: ProviderEntry,
     pub declared: Declared,
 }
@@ -82,7 +82,7 @@ pub enum RowMode {
     Other,
 }
 
-/// `provider_specific_entry` as main reads it. A value main's `float()` rejects never lowers into `Adjustments`
+/// `provider_specific_entry` as Python reads it. A value Python's `float()` rejects never lowers into `Adjustments`
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ProviderEntry {
     #[default]
@@ -116,7 +116,7 @@ impl<'a> RowPrices<'a> {
         }
     }
 
-    /// The prices no tier replaced, the ones main reads by plain key
+    /// The prices no tier replaced, the ones Python reads by plain key
     pub fn flat(self) -> &'a Prices {
         match self {
             Self::Flat(prices) => prices,
@@ -133,7 +133,7 @@ impl<'a> RowPrices<'a> {
 }
 
 impl ProviderEntry {
-    /// Whether main's `float()` raises reading `uplift` for a call that names it
+    /// Whether Python's `float()` raises reading `uplift` for a call that names it
     pub fn rejects(&self, uplift: &Uplift) -> bool {
         match self {
             Self::Readable => false,

@@ -28,7 +28,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from openai.types.responses import ResponseItemList
 from openai.types.responses.response_create_params import ResponseInputParam
-from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
+from pydantic import BeforeValidator, ConfigDict, TypeAdapter, ValidationError, with_config
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
@@ -49,7 +49,11 @@ from litellm.integrations.custom_guardrail import (
     guardrail_request_data_with_streaming,
     without_server_streaming_classification,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs
+from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
+    as_str_mapping,
+    get_metadata_variable_name_from_kwargs,
+)
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response, requests_background
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
@@ -127,6 +131,7 @@ from litellm.responses.streaming_iterator import (
     GuardedResponsesWsFrame,
     ResponsesWsFrameGuard,
     ResponsesWsFrameRejection,
+    is_warmup_response_create,
     responses_ws_error_frame,
     responses_ws_error_type,
     spawn_logging_task,
@@ -731,7 +736,7 @@ async def cursor_chat_completions(
         user_temperature,
         version,
     )
-    from litellm.types.llms.openai import ResponsesAPIResponse
+    from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
     from litellm.types.utils import ModelResponse
 
     raw_body: Final = await read_request_body(request=request)
@@ -845,9 +850,17 @@ async def cursor_chat_completions(
         # Transform non-streaming Responses API response to chat completions format
         if isinstance(response, ResponsesAPIResponse):
             logging_obj: Final = _DECODED_JSON.validate_python(processor.data.get("litellm_logging_obj"))
+            hidden_params: Final = response.hidden_params
+            chat_source: Final = (
+                response.model_copy(
+                    update={"usage": response.usage.model_copy(update={"cost": hidden_params[UPSTREAM_USAGE_COST]})}
+                )
+                if isinstance(response.usage, ResponseAPIUsage) and UPSTREAM_USAGE_COST in hidden_params
+                else response
+            )
             transformed_response: Final = responses_api_bridge.transformation_handler.transform_response(
                 model=processor.data.get("model", ""),
-                raw_response=response,
+                raw_response=chat_source,
                 model_response=ModelResponse(),
                 logging_obj=logging_obj,
                 request_data=processor.data,
@@ -2205,12 +2218,19 @@ def _extract_model_from_first_ws_event(first_event: object) -> str | None:
     return (nested.get("model") if isinstance(nested, dict) else None) or first_event.get("model")
 
 
+def _none_unless(*kinds: type[object]) -> BeforeValidator:
+    def keep(value: object) -> object:
+        return value if isinstance(value, kinds) else None
+
+    return BeforeValidator(keep)
+
+
 class _ResponseCreateRoutingHints(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
-    input: str | Sequence[object] | None = None
-    previous_response_id: str | None = None
-    response: "_ResponseCreateRoutingHints | None" = None
+    input: Annotated[str | Sequence[object] | None, _none_unless(Sequence)] = None
+    previous_response_id: Annotated[str | None, _none_unless(str)] = None
+    response: Annotated["_ResponseCreateRoutingHints | None", _none_unless(Mapping)] = None
 
 
 def _routing_hints_from_first_ws_frame(first_message: str) -> Mapping[str, object]:
@@ -2220,6 +2240,7 @@ def _routing_hints_from_first_ws_frame(first_message: str) -> Mapping[str, objec
         return EMPTY_MAPPING
     nested: Final = frame.response or frame
     hints: Final = {
+        "generate": False if is_warmup_response_create(first_message) else None,
         "input": frame.input if nested.input is None else nested.input,
         "previous_response_id": (
             frame.previous_response_id if nested.previous_response_id is None else nested.previous_response_id
@@ -2299,6 +2320,7 @@ _SOCKET_ATTRIBUTION_METADATA_FIELDS: Final = (
     "billing_agent_id",
     "agent_execution_mode",
     "verified_human_user_id",
+    "agent_actor_chain",
     "session_id",
     SESSION_ID_OMITTED_METADATA_KEY,
     CALLER_SESSION_ID_METADATA_KEY,

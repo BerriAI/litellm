@@ -4,14 +4,14 @@ use crate::anthropic::common_utils::supports_effort_param;
 use crate::base_llm::messages::context::{
     BedrockCapabilities, MessagesModelCapabilities, NativeOutputSupport, SupportedEffortTiers,
 };
-use crate::bedrock::common_utils::{
-    bedrock_base_model, is_bedrock_application_inference_profile_arn, strip_bedrock_routing_prefix,
-};
+use crate::bedrock::common_utils::is_bedrock_application_inference_profile_arn;
 use crate::bedrock_mantle::messages::transformation::mantle_capability_lookup;
 use fancy_regex::Regex;
-use litellm_auth_aws::is_bedrock_region;
 use litellm_core_utils::get_llm_provider_logic::get_custom_llm_provider;
 use litellm_llms_types::formats::messages::EffortLevel;
+use litellm_llms_types::providers::bedrock::{
+    bedrock_base_model, is_bedrock_region, strip_bedrock_routing_prefix,
+};
 use litellm_model_catalog::{Catalog, wire::Fields};
 use litellm_python_compat::{json::from_json, truthy::truthy};
 use serde::Deserialize;
@@ -28,6 +28,7 @@ const BEDROCK_NATIVE_OUTPUT: &str = "supports_bedrock_native_structured_output";
 const NATIVE_OUTPUT_BY_DEFAULT: &str = "supports_bedrock_native_structured_output_by_default";
 const OUTPUT_CONFIG: &str = "supports_output_config";
 const PER_TURN_CONTROL: &str = "supports_per_turn_control";
+const PER_TURN_EFFORT: &str = "supports_per_turn_effort";
 const SERVER_SIDE_FALLBACK: &str = "supports_server_side_fallback";
 const PROMPT_CACHE_TTL_PRICE: &str = "cache_creation_input_token_cost_above_1hr";
 const BACKSTOP_PREFIXES: [&str; 4] = [
@@ -76,6 +77,7 @@ pub fn anthropic_model_capabilities(
         supports_reasoning: probe.supports("supports_reasoning"),
         supports_adaptive_thinking: probe.supports("supports_adaptive_thinking"),
         thinking_always_on,
+        supports_between_tools_thinking: probe.supports("supports_between_tools_thinking"),
         thinking_on_by_default: thinking_always_on || probe.supports("thinking_on_by_default"),
         supports_legacy_thinking: probe.supports("supports_legacy_thinking"),
         supports_output_config: probe.supports("supports_output_config"),
@@ -96,6 +98,7 @@ pub fn anthropic_model_capabilities(
         supports_speed: provider == "anthropic"
             && flag(exact(catalog, name), "supports_speed") == Some(true),
         supports_mid_conversation_system: probe.supports("supports_mid_conversation_system"),
+        supports_per_turn_effort: probe.supports(PER_TURN_EFFORT),
         effort_tiers: SupportedEffortTiers {
             minimal: probe.supports("supports_minimal_reasoning_effort"),
             low: probe.supports("supports_low_reasoning_effort"),
@@ -209,6 +212,8 @@ pub fn bedrock_model_capabilities(
         supports_tool_search: probe.supports("supports_tool_search"),
         supports_per_turn_control: declared(PER_TURN_CONTROL)
             .unwrap_or_else(|| probe.supports(PER_TURN_CONTROL)),
+        supports_per_turn_effort: declared(PER_TURN_EFFORT)
+            .unwrap_or_else(|| probe.supports(PER_TURN_EFFORT)),
         supports_server_side_fallback: declared(SERVER_SIDE_FALLBACK).unwrap_or_else(|| {
             match base_model.map(strip_bedrock_routing_prefix) {
                 Some(base) if is_bedrock_application_inference_profile_arn(model) => {
@@ -925,7 +930,7 @@ mod tests {
     fn every_bundled_anthropic_row_shapes_with_its_own_flags() {
         let catalog = Catalog::parse(BUNDLED_REGISTRY).unwrap().value;
         let mismatches: Vec<String> = catalog
-            .served()
+            .served_entries()
             .filter(|(name, fields)| {
                 !name.contains('/')
                     && fields.get("litellm_provider").and_then(Value::as_str) == Some("anthropic")
@@ -958,6 +963,10 @@ mod tests {
                         capabilities.supports_legacy_thinking,
                     ),
                     ("thinking_always_on", capabilities.thinking_always_on),
+                    (
+                        "supports_between_tools_thinking",
+                        capabilities.supports_between_tools_thinking,
+                    ),
                     (
                         "thinking_on_by_default",
                         capabilities.thinking_on_by_default,

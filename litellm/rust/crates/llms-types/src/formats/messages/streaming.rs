@@ -177,6 +177,32 @@ pub enum MessagesStreamEvent {
     Other(MessagesOtherStreamEvent),
 }
 
+/// The fields that make an event a `content_block_delta`, read without the buffering of an
+/// internally tagged enum, which copies the whole event before it reads the tag.
+#[derive(serde::Deserialize)]
+struct ContentBlockDeltaShape<'a> {
+    #[serde(rename = "type", borrow)]
+    event_type: std::borrow::Cow<'a, str>,
+    #[serde(default)]
+    index: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    delta: bool,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    <serde::de::IgnoredAny as serde::Deserialize<'de>>::deserialize(deserializer).map(|_| true)
+}
+
+impl MessagesStreamEvent {
+    /// Whether `data` reads as `ContentBlockDelta`, whose `delta` takes any value, found without
+    /// reading the rest of the event.
+    pub fn is_content_block_delta(data: &str) -> bool {
+        serde_json::from_str::<ContentBlockDeltaShape<'_>>(data).is_ok_and(|shape| {
+            shape.event_type == "content_block_delta" && shape.index.is_some() && shape.delta
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{formats::messages::streaming::MessagesStreamEvent, recognized::Recognized};
@@ -268,6 +294,28 @@ mod tests {
 
         assert!(matches!(event, MessagesStreamEvent::Other(_)));
         assert_eq!(serde_json::to_value(event).unwrap(), wire);
+    }
+
+    /// The quick check agrees with reading the event whole on whether it is a content delta.
+    #[rstest]
+    #[case::text(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}}))]
+    #[case::future_delta(json!({"type": "content_block_delta", "index": 2, "delta": {"type": "future", "x": [1]}}))]
+    #[case::null_delta(json!({"type": "content_block_delta", "index": 0, "delta": null}))]
+    #[case::missing_delta(json!({"type": "content_block_delta", "index": 0}))]
+    #[case::invalid_index(json!({"type": "content_block_delta", "index": "zero", "delta": {}}))]
+    #[case::other_event(json!({"type": "content_block_stop", "index": 0}))]
+    #[case::ping(json!({"type": "ping"}))]
+    #[case::not_an_object(json!("content_block_delta"))]
+    fn a_content_delta_is_found_as_reading_it_whole_finds_it(#[case] wire: Value) {
+        let whole = matches!(
+            serde_json::from_value(wire.clone()),
+            Ok(MessagesStreamEvent::ContentBlockDelta { .. })
+        );
+
+        assert_eq!(
+            MessagesStreamEvent::is_content_block_delta(&wire.to_string()),
+            whole
+        );
     }
 
     #[rstest]
