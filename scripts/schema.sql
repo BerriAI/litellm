@@ -938,7 +938,8 @@ CREATE TABLE spend_rollups (
 CREATE TABLE event_outbox (
   created_seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, event_id uuid NOT NULL UNIQUE,
   kind text NOT NULL CHECK (kind IN ('usage','usage_failed','budget_alert','key_lifecycle','admin_audit','uncertain_backlog',
-    'failed_tracking_spend','contract_overage','end_user_capacity','ops','license','identity','guardrail_verdict','alert','mcp','request_end')),   -- 与 D21 的清单逐项一致（R10）；license、identity 见 P6 D33，guardrail_verdict、alert、mcp 见 P8 Task 1，request_end 见设计 §8.19.4
+    'failed_tracking_spend','contract_overage','end_user_capacity','ops','license','identity','guardrail_verdict','alert','mcp','request_end',
+    'external_log')),   -- 与 D21 的清单逐项一致（R10）；license、identity 见 P6 D33，guardrail_verdict、alert、mcp 见 P8 Task 1，request_end 见设计 §8.19.4，external_log 见设计 §8.19.5（裁定 53）
   org_id uuid, team_id uuid, metadata jsonb NOT NULL, payload_ref uuid, dedup_key text,
   created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );

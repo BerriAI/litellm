@@ -274,7 +274,12 @@ impl Batches {
 
     async fn create(&self, p: &Principal, file: &ManagedId) -> Result<batches::Batch, AppError> {
         self.service
-            .create(p, RequestId::from_ulid(Ulid::new()), self.request(file))
+            .create(
+                p,
+                RequestId::from_ulid(Ulid::new()),
+                self.request(file),
+                None,
+            )
             .await
     }
 
@@ -726,7 +731,7 @@ async fn output_file_is_registered_as_derived_resource_with_inherited_owner() {
             .await;
         let made = b.create(&owner, &file).await.unwrap();
         b.finish(&made.id, JobTerminal::Completed, true).await;
-        let view = b.service.get(&owner, &made.id).await.unwrap();
+        let view = b.service.get(&owner, &made.id, None).await.unwrap();
         let out = view
             .output_file_id
             .value()
@@ -769,15 +774,134 @@ async fn every_batch_entry_point_enforces_ownership() {
             .unwrap()
             .to_string();
         for id in [made.id.clone(), ghost] {
-            let read = b.service.get(&other, &id).await.unwrap_err();
-            let cancel = b.service.cancel(&other, &id).await.unwrap_err();
+            let read = b.service.get(&other, &id, None).await.unwrap_err();
+            let cancel = b.service.cancel(&other, &id, None).await.unwrap_err();
             assert!(matches!(read, AppError::NotFound), "get {read:?}");
             assert!(matches!(cancel, AppError::NotFound), "cancel {cancel:?}");
         }
-        let listed = b.service.list(&other, None, None).await.unwrap();
+        let listed = b.service.list(&other, None, None, None).await.unwrap();
         assert!(listed.data.is_empty());
-        let own = b.service.list(&owner, None, None).await.unwrap();
+        let own = b.service.list(&owner, None, None, None).await.unwrap();
         assert_eq!(own.data.len(), 1);
+        b.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_provider_prefix_reaches_only_batches_on_that_providers_deployments() {
+    bounded(async {
+        let mut b = batches_world("batch_provider_prefix", hard("100"), None).await;
+        let owner = b.w.owner().await;
+        let other = b.w.other_team().await;
+        let file = b
+            .file(&owner, "batch", vec![bound(b.w.group, 10, 10)])
+            .await;
+        let elsewhere = Some("another-provider");
+        let refused = b
+            .service
+            .create(
+                &owner,
+                RequestId::from_ulid(Ulid::new()),
+                b.request(&file),
+                elsewhere,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, AppError::InvalidRequest { .. }),
+            "{refused:?}"
+        );
+        assert!(
+            locked(&b.stub.submitted_files).is_empty(),
+            "a create for another provider submits nothing"
+        );
+        assert_eq!(b.open_enqueued().await, 0, "and reserves nothing");
+        let here = Some(STUB_RESPONSES);
+        let made = b
+            .service
+            .create(
+                &owner,
+                RequestId::from_ulid(Ulid::new()),
+                b.request(&file),
+                here,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            b.service.get(&owner, &made.id, here).await.unwrap().id,
+            made.id
+        );
+        let unseen = b
+            .service
+            .get(&owner, &made.id, elsewhere)
+            .await
+            .unwrap_err();
+        assert!(matches!(unseen, AppError::NotFound), "{unseen:?}");
+        let foreign = b.service.get(&other, &made.id, here).await.unwrap_err();
+        assert!(matches!(foreign, AppError::NotFound), "{foreign:?}");
+        let listed = b.service.list(&owner, None, None, here).await.unwrap();
+        assert_eq!(listed.data.len(), 1);
+        assert_eq!(listed.data[0].id, made.id);
+        let none = b.service.list(&owner, None, None, elsewhere).await.unwrap();
+        assert!(none.data.is_empty());
+        assert_eq!(none.has_more, Some(false));
+        let not_cancelled = b
+            .service
+            .cancel(&owner, &made.id, elsewhere)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(not_cancelled, AppError::NotFound),
+            "{not_cancelled:?}"
+        );
+        let row = b.job(&made.id).await;
+        assert!(
+            row.cancel_requested_at.is_none(),
+            "a cancel under another provider records nothing"
+        );
+        let cancelled = b.service.cancel(&owner, &made.id, here).await.unwrap();
+        assert_eq!(cancelled.status, "cancelling");
+        b.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_provider_prefixed_list_pages_with_the_cursor_like_the_unprefixed_list() {
+    bounded(async {
+        let b = batches_world("batch_provider_page", hard("100"), None).await;
+        let owner = b.w.owner().await;
+        let mut made = Vec::new();
+        for _ in 0..3 {
+            let file = b
+                .file(&owner, "batch", vec![bound(b.w.group, 10, 10)])
+                .await;
+            made.push(b.create(&owner, &file).await.unwrap().id);
+        }
+        let here = Some(STUB_RESPONSES);
+        let first = b.service.list(&owner, None, Some(2), here).await.unwrap();
+        assert_eq!(first.data.len(), 2);
+        assert_eq!(first.has_more, Some(true));
+        let Nullable::Value(last) = first.last_id.clone() else {
+            panic!("a full page names its last id");
+        };
+        let rest = b
+            .service
+            .list(&owner, Some(&last), Some(2), here)
+            .await
+            .unwrap();
+        assert_eq!(rest.data.len(), 1);
+        assert_eq!(rest.has_more, Some(false));
+        let mut seen: Vec<String> = first
+            .data
+            .iter()
+            .chain(&rest.data)
+            .map(|batch| batch.id.clone())
+            .collect();
+        seen.sort();
+        made.sort();
+        assert_eq!(seen, made);
         b.w.close().await;
     })
     .await;

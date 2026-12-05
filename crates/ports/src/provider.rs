@@ -25,8 +25,8 @@ use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_protocol::{
     assistants, audio, batches, chat, completions, containers, embeddings, evals, files,
-    fine_tuning, generate_content, images, interactions, messages, moderations, ocr, rerank,
-    responses, skills, vector_stores, video,
+    fine_tuning, gemini_agents, generate_content, images, interactions, messages, moderations, ocr,
+    rerank, responses, skills, vector_stores, video,
 };
 use litellm_util::secret::SecretValue;
 use tokio_util::sync::CancellationToken;
@@ -1379,6 +1379,14 @@ pub trait EvalsProvider: Provider {
         request: &'a evals::UpdateRequest,
     ) -> ProviderFuture<'a, evals::Eval>;
 
+    /// `POST /v1/evals/{id}/cancel`: stops the eval's running work; the answer is the eval.
+    fn cancel_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        eval: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, evals::Eval>;
+
     fn delete_on<'a>(
         &'a self,
         d: &'a DeploymentView<'a>,
@@ -1567,6 +1575,37 @@ pub trait SkillsProvider: Provider {
     ) -> ProviderFuture<'a, DeleteOutcome>;
 }
 
+/// Gemini managed agents (`/v1beta/agents`, design §8.18): the adapter names a new agent itself,
+/// so an agent id never comes from a client.
+pub trait GeminiAgentsProvider: Provider {
+    fn create_on<'a>(
+        &'a self,
+        call: Call<'a, gemini_agents::CreateRequest>,
+    ) -> ProviderFuture<'a, Created<gemini_agents::Agent>>;
+
+    fn get_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        agent: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, gemini_agents::Agent>;
+
+    fn delete_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        agent: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome>;
+
+    fn versions_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        agent: &'a ProviderResourceRef,
+        page: &'a gemini_agents::VersionsPage,
+    ) -> ProviderFuture<'a, gemini_agents::AgentVersions>;
+}
+
 /// The ports of the endpoint families beyond chat, messages, responses, completions and
 /// embeddings. A deployment whose adapter holds `None` for a family cannot serve it, and is
 /// dropped at candidate filtering (§8.18.2).
@@ -1590,6 +1629,7 @@ pub struct FamilyPorts {
     pub vector_stores: Option<Arc<dyn VectorStoresProvider>>,
     pub skills: Option<Arc<dyn SkillsProvider>>,
     pub interactions: Option<Arc<dyn InteractionsProvider>>,
+    pub gemini_agents: Option<Arc<dyn GeminiAgentsProvider>>,
     pub gemini_generate: Option<Arc<dyn GeminiGenerateProvider>>,
     pub compact: Option<Arc<dyn CompactProvider>>,
     pub search: Option<Arc<dyn SearchProvider>>,
@@ -1616,6 +1656,7 @@ impl FamilyPorts {
             self.vector_stores.as_ref().map(|p| p.id()),
             self.skills.as_ref().map(|p| p.id()),
             self.interactions.as_ref().map(|p| p.id()),
+            self.gemini_agents.as_ref().map(|p| p.id()),
             self.gemini_generate.as_ref().map(|p| p.id()),
             self.compact.as_ref().map(|p| p.id()),
             self.search.as_ref().map(|p| p.id()),
@@ -1763,6 +1804,7 @@ impl FamilyPorts {
             vector_stores: self.vector_stores.or(other.vector_stores),
             skills: self.skills.or(other.skills),
             interactions: self.interactions.or(other.interactions),
+            gemini_agents: self.gemini_agents.or(other.gemini_agents),
             gemini_generate: self.gemini_generate.or(other.gemini_generate),
             compact: self.compact.or(other.compact),
             search: self.search.or(other.search),

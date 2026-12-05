@@ -965,6 +965,44 @@ async fn interaction_and_run_routes_authenticate_refuse_bad_bodies_and_hide_unkn
     }
 }
 
+/// The Gemini managed-agent routes over the real server: they authenticate first, refuse a body
+/// that does not decode, list only the caller's agents and answer an id the caller does not own
+/// with a 404 in Google's error dialect.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn gemini_agent_routes_authenticate_refuse_bad_bodies_and_hide_unknown_ids() {
+    let live = Live::open("server_gemini_agent_routes", Setup::default()).await;
+    let port = live.server.port();
+    let key = live.gateway.key().to_owned();
+
+    let anonymous = send(port, &call_request("POST", "/v1beta/agents", None, "{}")).await;
+    assert_eq!(anonymous.status, 401);
+    let malformed = send(
+        port,
+        &call_request("POST", "/v1beta/agents", Some(&key), "not json"),
+    )
+    .await;
+    assert_eq!(malformed.status, 400, "{}", malformed.body);
+
+    let listed = send(port, &call_request("GET", "/v1beta/agents", Some(&key), "")).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    let listed: serde_json::Value = serde_json::from_str(&listed.body).unwrap();
+    assert_eq!(listed["agents"], serde_json::json!([]));
+
+    let agent = litellm_domain::managed::ManagedId::generate("agent", ulid::Ulid::new())
+        .unwrap()
+        .to_string();
+    for (method, tail) in [("GET", ""), ("DELETE", ""), ("GET", "/versions")] {
+        let path = format!("/v1beta/agents/{agent}{tail}");
+        let anonymous = send(port, &call_request(method, &path, None, "")).await;
+        assert_eq!(anonymous.status, 401, "{method} {path}");
+        let unknown = send(port, &call_request(method, &path, Some(&key), "")).await;
+        assert_eq!(unknown.status, 404, "{method} {path}: {}", unknown.body);
+        let body: serde_json::Value = serde_json::from_str(&unknown.body).unwrap();
+        assert_eq!(body["error"]["code"], 404, "{method} {path}: {body}");
+    }
+}
+
 /// The local skills over the real server (design §8.23.4): `/v1/skills` with the `litellm_proxy`
 /// selector authenticates and lists, and the public discovery routes answer without a key, both
 /// paths with the same index and a cacheable answer.

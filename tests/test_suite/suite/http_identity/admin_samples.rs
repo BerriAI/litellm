@@ -461,7 +461,7 @@ async fn run(case: &str) -> (AdminRig, Vec<String>) {
     rig.sandbox_runner.push_live(instance, rig.base.org);
     vars.insert("sandbox_instance".to_owned(), instance.to_string());
     rig.base
-        .grant(&["scoped_policies", "ui_customization"])
+        .grant(&["admin_mcp", "scoped_policies", "ui_customization"])
         .await;
     // One license is effective at a time and features are never merged (design §8.17.6), the
     // newest `issued_at` winning: the license of the identity samples is made after the one
