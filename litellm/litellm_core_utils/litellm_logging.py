@@ -722,6 +722,23 @@ def resolve_vertex_location_for_cost(
     return VertexBase.get_vertex_region(configured_location, model)
 
 
+def resolve_vertex_batch_location_for_cost(
+    custom_llm_provider: str | None,
+    litellm_params: Mapping[str, object] | None,
+    model: str | None,
+) -> str | None:
+    """Like resolve_vertex_location_for_cost, but with the batch endpoints' location fallbacks, which skip
+    VERTEX_LOCATION, so a batch is billed in the region it was read from."""
+    if custom_llm_provider is None or not custom_llm_provider.startswith("vertex_ai"):
+        return None
+    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+
+    configured_location: Final = VertexBase.batch_vertex_ai_location(
+        VertexBase.explicit_vertex_ai_location(litellm_params or MappingProxyType({}))
+    )
+    return VertexBase.get_vertex_region(configured_location, model)
+
+
 def _resolve_mantle_region_for_cost(
     custom_llm_provider: str | None,
     litellm_params: Mapping[str, object] | None,
@@ -5315,21 +5332,24 @@ class Logging(LiteLLMLoggingBaseClass):
                     )
 
             elif should_compute_batch_data:
+                deployment_model: Final = self.get_deployment_model_for_cost()
                 batch_result: Final = await handle_completed_batch(
                     batch=result,
                     custom_llm_provider=self.custom_llm_provider,
-                    model_name=self.get_deployment_model_for_cost(),
+                    model_name=deployment_model,
                     litellm_params=self.litellm_params,
                     model_info=self.get_router_deployment_model_info(),
-                    vertex_location=resolve_vertex_location_for_cost(
+                    vertex_location=resolve_vertex_batch_location_for_cost(
                         custom_llm_provider=self.custom_llm_provider,
                         litellm_params=_LITELLM_PARAMS.validate_python(
                             self.litellm_params  # pyright: ignore[reportUnknownMemberType]  # Logging.litellm_params is untyped
                         ),
-                        optional_params=None,
-                        model=self.get_deployment_model_for_cost(),
+                        model=deployment_model,
                     ),
                 )
+                models_in_batch: Final = frozenset(batch_result.models)
+                if deployment_model is None and len(models_in_batch) == 1:
+                    self.model_call_details["model"] = next(iter(models_in_batch))
 
                 set_hidden_param(result, "response_cost", batch_result.cost)
                 set_hidden_param(result, "batch_models", batch_result.models)
