@@ -162,6 +162,20 @@ describe("PromptCachingTab", () => {
     expect(await screen.findByText(`usage.pageView.promptCaching.${state}`)).toBeInTheDocument();
   });
 
+  it("links to settings for an eligible model group spanning multiple deployment pages", async () => {
+    const deployment = claudeDeployment(`anthropic/${claudeLabel}`, "anthropic");
+    const firstPage = { data: Array.from({ length: 50 }, () => deployment), total_count: 51, total_pages: 2 };
+    const secondPage = { data: [deployment], total_count: 51, total_pages: 2 };
+    vi.mocked(apiClient.get).mockImplementation(async (_path, options) =>
+      options?.query?.page === 2 ? secondPage : firstPage,
+    );
+    vi.mocked(getGeneralSettingsCall).mockResolvedValue([]);
+
+    inspectClaude();
+
+    expect(await screen.findByRole("link", { name: settingsLabel })).toBeInTheDocument();
+  });
+
   it("resolves a provider-prefixed Anthropic model against the canonical catalog entry", async () => {
     vi.mocked(modelCostMap).mockResolvedValue({ [claudeLabel]: claudeDeployment(claudeLabel, "anthropic").model_info });
     vi.mocked(getGeneralSettingsCall).mockResolvedValue([]);

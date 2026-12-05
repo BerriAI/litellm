@@ -220,6 +220,26 @@ describe("computePromptCachingAnalytics", () => {
     expect(analytics.flaggedRows).toMatchObject([{ model: "falls-below", deltaPct: -21, isRegression: true }]);
   });
 
+  it("does not flag a read-rate drop when recent cache writes keep coverage above the threshold", () => {
+    const days = [0, 1, 2, 3].map((index) =>
+      makeDay(`2026-11-${20 + index}`, {
+        "write-heavy": {
+          metrics: {
+            cache_read_input_tokens: index < 2 ? 700_000 : 100_000,
+            cache_creation_input_tokens: index < 2 ? 0 : 200_000,
+            prompt_caching_savings_spend: 5,
+          },
+        },
+      }),
+    );
+
+    const analytics = computePromptCachingAnalytics(days);
+
+    expect(analytics.rows[0]).toMatchObject({ hitRate: 40, deltaPct: -60, isRegression: false });
+    expect(analytics.summary.regressionCount).toBe(0);
+    expect(analytics.flaggedRows).toEqual([]);
+  });
+
   it("suppresses alerts when estimated missed savings round below one dollar", () => {
     const day = makeDay("2026-11-25", {
       benchmark: {

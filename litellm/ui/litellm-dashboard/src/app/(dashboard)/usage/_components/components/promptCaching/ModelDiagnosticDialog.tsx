@@ -30,6 +30,20 @@ interface CacheDeployment {
 interface CacheDeployments {
   data: CacheDeployment[];
   total_count: number;
+  total_pages: number;
+}
+
+async function fetchCacheDeployments(accessToken: string, model: string): Promise<CacheDeployments> {
+  const fetchPage = (page: number) =>
+    apiClient.get<CacheDeployments>("/v2/model/info", {
+      accessToken,
+      query: { model, include_team_models: true, page },
+    });
+  const firstPage = await fetchPage(1);
+  const totalPages = firstPage.total_pages ?? 1;
+  if (totalPages <= 1) return firstPage;
+  const remainingPages = await Promise.all(Array.from({ length: totalPages - 1 }, (_, index) => fetchPage(index + 2)));
+  return { ...firstPage, data: [firstPage, ...remainingPages].flatMap((page) => page.data) };
 }
 
 const claudeCacheProviders = new Set(["anthropic", "bedrock", "vertex_ai", "azure_ai"]);
@@ -88,11 +102,7 @@ function ClaudeCachingSettings({
   const { t } = useTranslation();
   const deploymentQuery = {
     queryKey: ["claude-caching-deployments", model],
-    queryFn: () =>
-      apiClient.get<CacheDeployments>("/v2/model/info", {
-        accessToken,
-        query: { model, include_team_models: true },
-      }),
+    queryFn: () => fetchCacheDeployments(accessToken, model),
     enabled: dimension === "model_groups",
     retry: false,
   };

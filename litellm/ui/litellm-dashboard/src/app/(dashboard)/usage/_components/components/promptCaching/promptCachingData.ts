@@ -21,6 +21,7 @@ export interface ModelDailyHitRate {
   hitRate: number;
   promptTokens: number;
   cacheReadTokens: number;
+  cacheWriteTokens: number;
 }
 
 export interface ModelPromptCachingRow {
@@ -113,7 +114,7 @@ interface ModelAccumulator {
   spend: number;
   realizedSavings: number;
   gatewayInjectedSavings: number;
-  daily: Map<string, { promptTokens: number; cacheReadTokens: number }>;
+  daily: Map<string, Pick<ModelDailyHitRate, "promptTokens" | "cacheReadTokens" | "cacheWriteTokens">>;
   keys: Map<
     string,
     { alias: string; teamId: string | null; promptTokens: number; cacheReadTokens: number; cacheWriteTokens: number }
@@ -165,16 +166,17 @@ const addMetrics = (acc: ModelAccumulator, date: string, metrics: SpendMetrics):
   acc.realizedSavings += metrics.prompt_caching_savings_spend ?? 0;
   acc.gatewayInjectedSavings += metrics.gateway_injected_caching_savings_spend ?? 0;
 
-  const dayBucket = acc.daily.get(date) ?? { promptTokens: 0, cacheReadTokens: 0 };
+  const dayBucket = acc.daily.get(date) ?? { promptTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
   dayBucket.promptTokens += promptTokens;
   dayBucket.cacheReadTokens += cacheReadTokens;
+  dayBucket.cacheWriteTokens += cacheWriteTokens;
   acc.daily.set(date, dayBucket);
 };
 
 const computeSplitTrend = (
   daily: readonly ModelDailyHitRate[],
   sortedDates: readonly string[],
-): { deltaPct: number; recentRate: number } | null => {
+): { deltaPct: number; recentCoverage: number } | null => {
   if (daily.length < 2 || sortedDates.length < 4) return null;
   const splitIndex = Math.floor(sortedDates.length / 2);
   const cutoffDate = sortedDates[splitIndex];
@@ -183,6 +185,7 @@ const computeSplitTrend = (
   let earlyRead = 0;
   let recentPrompt = 0;
   let recentRead = 0;
+  let recentWritten = 0;
 
   for (const point of daily) {
     if (point.date < cutoffDate) {
@@ -191,13 +194,17 @@ const computeSplitTrend = (
     } else {
       recentPrompt += point.promptTokens;
       recentRead += point.cacheReadTokens;
+      recentWritten += point.cacheWriteTokens;
     }
   }
 
   if (earlyPrompt <= 0 || recentPrompt <= 0) return null;
   const earlyRate = cacheHitRatio(earlyPrompt, earlyRead) * 100;
   const recentRate = cacheHitRatio(recentPrompt, recentRead) * 100;
-  return { deltaPct: Number((recentRate - earlyRate).toFixed(1)), recentRate };
+  return {
+    deltaPct: Number((recentRate - earlyRate).toFixed(1)),
+    recentCoverage: hitRatePct(recentPrompt, recentRead + recentWritten),
+  };
 };
 
 const estimateMissedSavings = (uncachedTokens: number, netSavingsPerCachedToken: number | null): number | null =>
@@ -222,8 +229,7 @@ const buildModelRow = (model: string, acc: ModelAccumulator, ctx: ModelRowContex
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([date, bucket]) => ({
       date,
-      promptTokens: bucket.promptTokens,
-      cacheReadTokens: bucket.cacheReadTokens,
+      ...bucket,
       hitRate: hitRatePct(bucket.promptTokens, bucket.cacheReadTokens),
     }));
 
@@ -238,7 +244,7 @@ const buildModelRow = (model: string, acc: ModelAccumulator, ctx: ModelRowContex
   const estMissedSavings = estimateMissedSavings(uncachedTokens, netSavingsPerCachedToken);
   const material = isMaterial(estMissedSavings);
   const dropped = trend !== null && trend.deltaPct <= -REGRESSION_DROP_THRESHOLD_PP;
-  const isRegression = material && dropped && trend.recentRate < thresholdPct;
+  const isRegression = material && dropped && trend.recentCoverage < thresholdPct;
   const coveragePct = hitRatePct(acc.promptTokens, acc.cacheReadTokens + acc.cacheWriteTokens);
   const isLow = material && coveragePct < thresholdPct;
   const isFlagged = isLow || isRegression;
@@ -346,6 +352,7 @@ export function computePromptCachingAnalytics(
       date: day.date,
       promptTokens: p,
       cacheReadTokens: cr,
+      cacheWriteTokens: day.metrics.cache_creation_input_tokens ?? 0,
       hitRate: hitRatePct(p, cr),
     };
   });
