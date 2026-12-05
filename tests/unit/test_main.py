@@ -13355,15 +13355,30 @@ def test_thinking_false_leaves_openrouter_alone_unless_the_model_thinks_by_defau
     )
 
 
-@pytest.mark.parametrize("reasoning_effort", [None, "high"])
-def test_thinking_false_is_forwarded_unchanged_to_a_downstream_litellm_proxy(
-    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, reasoning_effort: str | None
+def test_thinking_false_reaches_a_downstream_litellm_proxy_as_disabled_thinking(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
 ) -> None:
-    sent: Final = _chat_body_sent(
-        respx_mock, f"litellm_proxy/{thinking_rows[0]}", reasoning_effort, None, thinking=False
-    )
+    model: Final = f"litellm_proxy/{thinking_rows[0]}"
 
-    assert sent["thinking"] is False
+    turned_off: Final = _chat_body_sent(respx_mock, model, None, None, thinking=False)
+
+    assert turned_off["thinking"] == {"type": "disabled"}
+    assert turned_off == _chat_body_sent(respx_mock, model, None, None, thinking={"type": "disabled"})
+
+
+@pytest.mark.parametrize(
+    "model, reasoning_effort",
+    [("claude-thinks-on-request", None), ("claude-thinks-by-default", "high"), ("an-alias-only-the-proxy-knows", None)],
+    ids=["model-thinks-only-on-request", "level-set", "unmapped-alias"],
+)
+def test_thinking_false_never_reaches_a_downstream_litellm_proxy_as_false(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, model: str, reasoning_effort: str | None
+) -> None:
+    proxy_model: Final = f"litellm_proxy/{model}"
+
+    assert _chat_body_sent(respx_mock, proxy_model, reasoning_effort, None, thinking=False) == _chat_body_sent(
+        respx_mock, proxy_model, reasoning_effort, None
+    )
 
 
 def test_thinking_false_beside_a_reasoning_effort_level_keeps_the_level_on_a_model_that_thinks_by_default(
@@ -13379,13 +13394,38 @@ def test_thinking_false_beside_a_reasoning_effort_level_keeps_the_level_on_a_mod
 @pytest.mark.parametrize(
     "deployed, base_row",
     [("my-deployment", 0), ("claude-thinks-by-default", 1)],
-    ids=["base-model-thinks-by-default", "model-thinks-by-default"],
+    ids=["unmapped-deployment-uses-base-model", "mapped-model-overrides-base-model"],
 )
-def test_thinking_false_turns_off_thinking_when_the_model_or_its_base_model_thinks_by_default(
+def test_thinking_false_turns_off_thinking_when_the_model_that_runs_thinks_by_default(
     thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, deployed: str, base_row: int
 ) -> None:
     sent: Final = _anthropic_chat_body_sent(
         respx_mock, {"base_model": thinking_rows[base_row]}, f"anthropic/{deployed}", thinking=False
+    )
+
+    assert sent["thinking"] == {"type": "disabled"}
+
+
+def test_thinking_false_sends_no_thinking_when_a_mapped_model_does_not_think_by_default_but_its_base_model_does(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    base_model_thinks_by_default: Final = {"base_model": thinking_rows[0]}
+    on_request: Final = f"anthropic/{thinking_rows[1]}"
+    always_thinks: Final = f"databricks/{thinking_rows[2]}"
+
+    assert _anthropic_chat_body_sent(
+        respx_mock, base_model_thinks_by_default, on_request, thinking=False
+    ) == _anthropic_chat_body_sent(respx_mock, base_model_thinks_by_default, on_request)
+    assert _chat_body_sent(
+        respx_mock, always_thinks, None, base_model_thinks_by_default, thinking=False
+    ) == _chat_body_sent(respx_mock, always_thinks, None, base_model_thinks_by_default)
+
+
+def test_thinking_false_beside_an_output_config_effort_still_turns_off_default_thinking(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    sent: Final = _anthropic_chat_body_sent(
+        respx_mock, None, f"anthropic/{thinking_rows[0]}", thinking=False, output_config={"effort": "high"}
     )
 
     assert sent["thinking"] == {"type": "disabled"}
@@ -13426,6 +13466,7 @@ def _thinking_sent_on_route(respx_mock: respx.MockRouter, model: str, **params: 
         ("bedrock/invoke/us.anthropic.{}", _AWS_TEST_CREDENTIALS),
         ("bedrock_mantle/anthropic.{}", _AWS_TEST_CREDENTIALS),
         ("databricks/databricks-{}", _FAKE_ENDPOINT),
+        ("litellm_proxy/{}", _FAKE_ENDPOINT),
         ("snowflake/{}", _FAKE_ENDPOINT),
     ],
 )
