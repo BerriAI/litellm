@@ -119,6 +119,42 @@ EXPECTED_CELLS: Final[MappingProxyType[tuple[str, str], Outcome]] = MappingProxy
         ("flaky", "bedrock_runtime"): NotTested(),
     }
 )
+FAILURES_ROW: Final = """
+import pytest
+from codex.run import CodexError, CodexRun
+
+RATE_LIMITED = CodexError(message="exceeded retry limit, last status: 429 Too Many Requests", status_code=429)
+RECONNECTING = CodexError(message="Reconnecting... 1/5", status_code=None)
+
+
+def codex_run(exit_code, errors):
+    return CodexRun(
+        exit_code=exit_code,
+        thread_id="thread",
+        commands=(),
+        patched_files=(),
+        mcp_calls=(),
+        answer="",
+        usage=None,
+        errors=errors,
+        stderr="",
+        web_searches=0,
+    )
+
+
+@pytest.mark.parametrize(
+    "deployment",
+    (
+        pytest.param((1, (RATE_LIMITED, RATE_LIMITED)), id="openai"),
+        pytest.param((0, ()), id="vertex_ai"),
+        pytest.param((0, (RECONNECTING,)), id="azure_openai"),
+    ),
+)
+class TestCodexFailures:
+    def test_cell(self, deployment):
+        run = codex_run(*deployment)
+        assert run.answer == "the marker", run
+"""
 RECORDED_PHASES: Final = 8
 INNER_PLUGINS_OFF: Final = ("-p", "no:cacheprovider", "-p", "no:asyncio", "-p", "no:pytest-retry")
 
@@ -184,12 +220,32 @@ def test_nothing_is_written_without_the_results_path(
     assert not results.parent.exists()
 
 
+def test_a_failed_cell_gives_the_codex_error_or_the_failed_check_instead_of_the_whole_run(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results: Final = pytester.path / "results" / "codex.jsonl"
+    monkeypatch.setenv(RESULTS_PATH_ENV, str(results))
+    _ = pytester.makeconftest(CONFTEST)
+    _ = (pytester.path / "test_failures_e2e.py").write_text(FAILURES_ROW)
+
+    pytester.runpytest_inprocess(*INNER_PLUGINS_OFF).assert_outcomes(failed=3)
+
+    assert {result.setup: result.outcome for result in read_results(results)} == {
+        "openai": Failed(
+            error="Codex stopped with the error: exceeded retry limit, last status: 429 Too Many Requests"
+        ),
+        "vertex_ai": Failed(error='This check failed: assert run.answer == "the marker", run'),
+        "azure_openai": Failed(error='This check failed: assert run.answer == "the marker", run'),
+    }
+
+
 @pytest.mark.parametrize(
     ("class_name", "expected"),
     (
         ("TestCodexWebSearch", "Web search"),
         ("TestCodexMCPTool", "MCP tool"),
         ("TestCodexUnderTheRealModelName", "Under the real model name"),
+        ("TestCodexHeartbeatWithNoCallID", "Heartbeat with no call ID"),
     ),
 )
 def test_a_row_name_is_its_class_name_in_words_with_acronyms_kept(class_name: str, expected: str) -> None:

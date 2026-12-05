@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Annotated, Final, Literal
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+
+from codex.run import CodexRun
 
 RESULTS_PATH_ENV: Final = "CODEX_COMPAT_RESULTS_PATH"
 DETAIL_LIMIT: Final = 500
@@ -78,7 +81,7 @@ def pytest_runtest_makereport(
 
 def cell_result(item: pytest.Item, call: pytest.CallInfo[None], report: pytest.TestReport) -> CellResult | None:
     cell: Final = _cell(item)
-    outcome: Final = _outcome(call, report)
+    outcome: Final = _outcome(item, call, report)
     if cell is None or outcome is None:
         return None
     return CellResult(nodeid=report.nodeid, row=cell.row, row_name=cell.row_name, setup=cell.setup, outcome=outcome)
@@ -115,7 +118,7 @@ def _cell(item: pytest.Item) -> _Cell | None:
     )
 
 
-def _outcome(call: pytest.CallInfo[None], report: pytest.TestReport) -> Outcome | None:
+def _outcome(item: pytest.Item, call: pytest.CallInfo[None], report: pytest.TestReport) -> Outcome | None:
     expected_failure: Final[object] = vars(report).get("wasxfail")
     match report.when, report.outcome:
         case "teardown", _:
@@ -123,7 +126,7 @@ def _outcome(call: pytest.CallInfo[None], report: pytest.TestReport) -> Outcome 
         case _, "skipped" if isinstance(expected_failure, str):
             return KnownGap(reason=expected_failure or "marked as an expected failure")
         case _, "failed":
-            return Failed(error=_failure(call, report))
+            return Failed(error=_failure(item, call, report))
         case _, "skipped":
             return NotTested(reason=_skip_reason(report))
         case "call", "passed":
@@ -132,10 +135,26 @@ def _outcome(call: pytest.CallInfo[None], report: pytest.TestReport) -> Outcome 
             return None
 
 
-def _failure(call: pytest.CallInfo[None], report: pytest.TestReport) -> str:
-    text: Final = call.excinfo.exconly() if call.excinfo is not None else report.longreprtext
+def _failure(item: pytest.Item, call: pytest.CallInfo[None], report: pytest.TestReport) -> str:
+    text: Final = _exception_failure(item, call.excinfo) if call.excinfo is not None else report.longreprtext
     first_line: Final = next((line.strip() for line in text.splitlines() if line.strip()), f"{report.when} failed")
     return first_line if len(first_line) <= DETAIL_LIMIT else f"{first_line[: DETAIL_LIMIT - 3]}..."
+
+
+def _exception_failure(item: pytest.Item, excinfo: pytest.ExceptionInfo[BaseException]) -> str:
+    test_entries: Final = tuple(entry for entry in excinfo.traceback if entry.path == item.path)
+    runs: Final = tuple(chain.from_iterable(_codex_runs(entry.locals) for entry in test_entries))
+    stopped_runs: Final = (run.errors for run in runs if run.exit_code != 0)
+    errors: Final = tuple(dict.fromkeys(error.message for error in chain.from_iterable(stopped_runs)))
+    if errors:
+        return f"Codex stopped with the error: {'; '.join(errors)}"
+    if runs:
+        return f"This check failed: {' '.join(str(test_entries[-1].statement).split())}"
+    return excinfo.exconly()
+
+
+def _codex_runs(frame_locals: Mapping[str, object]) -> tuple[CodexRun, ...]:
+    return tuple(value for value in frame_locals.values() if isinstance(value, CodexRun))
 
 
 def _skip_reason(report: pytest.TestReport) -> str | None:

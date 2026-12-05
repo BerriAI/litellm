@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 from argparse import ArgumentParser
 from collections.abc import Iterator, Mapping
+from itertools import chain
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
@@ -48,7 +49,7 @@ class Regression(_Frozen):
 
 class BuildArgs(_Frozen):
     command: Literal["build"]
-    results: FilePath
+    results: tuple[FilePath, ...]
     out: Path
     litellm_version: str
     codex_version: str
@@ -60,8 +61,14 @@ class RegressionArgs(_Frozen):
     new: FilePath
 
 
-CLI_ARGS: Final = TypeAdapter[BuildArgs | RegressionArgs](
-    Annotated[BuildArgs | RegressionArgs, Field(discriminator="command")]
+class PublishArgs(_Frozen):
+    command: Literal["publish"]
+    new: FilePath
+    published: FilePath
+
+
+CLI_ARGS: Final = TypeAdapter[BuildArgs | RegressionArgs | PublishArgs](
+    Annotated[BuildArgs | RegressionArgs | PublishArgs, Field(discriminator="command")]
 )
 REGRESSIONS: Final = TypeAdapter(tuple[Regression, ...])
 
@@ -131,7 +138,7 @@ def build_matrix(
                 name=names[row],
                 providers=MappingProxyType({column: _cell(attempts, row, column) for column in columns}),
             )
-            for row in sorted(names)
+            for row in sorted(names, key=lambda row: names[row])
         ),
     )
 
@@ -177,7 +184,7 @@ def _detail(outcome: Outcome | None) -> str:
 
 
 def _build(args: BuildArgs) -> int:
-    results: Final = read_results(args.results)
+    results: Final = tuple(chain.from_iterable(read_results(path) for path in args.results))
     matrix: Final = build_matrix(
         results,
         columns=setup_columns(results),
@@ -185,35 +192,58 @@ def _build(args: BuildArgs) -> int:
         codex_version=args.codex_version,
         generated_at=datetime.now(timezone.utc),
     )
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    _ = args.out.write_text(matrix.model_dump_json(indent=2, exclude_none=True) + "\n")
+    _write(matrix, args.out)
     return 0
 
 
 def _regressions(args: RegressionArgs) -> int:
-    regressions: Final = find_regressions(
-        Matrix.model_validate_json(args.old.read_bytes()), Matrix.model_validate_json(args.new.read_bytes())
-    )
+    return REGRESSION_EXIT_CODE if _report_regressions(_read(args.old), _read(args.new)) else 0
+
+
+def _publish(args: PublishArgs) -> int:
+    new: Final = _read(args.new)
+    if _report_regressions(_read(args.published), new):
+        return REGRESSION_EXIT_CODE
+    _write(new, args.published)
+    return 0
+
+
+def _read(path: Path) -> Matrix:
+    return Matrix.model_validate_json(path.read_bytes())
+
+
+def _write(matrix: Matrix, out: Path) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _ = out.write_text(matrix.model_dump_json(indent=2, exclude_none=True) + "\n")
+
+
+def _report_regressions(old: Matrix, new: Matrix) -> tuple[Regression, ...]:
+    regressions: Final = find_regressions(old, new)
     _ = sys.stdout.write(REGRESSIONS.dump_json(regressions, indent=2).decode() + "\n")
-    return REGRESSION_EXIT_CODE if regressions else 0
+    return regressions
 
 
 def main(argv: tuple[str, ...]) -> int:
     parser: Final = ArgumentParser(prog="python -m codex.matrix_builder")
     commands: Final = parser.add_subparsers(dest="command", required=True)
     build: Final = commands.add_parser("build")
-    _ = build.add_argument("--results", required=True)
+    _ = build.add_argument("--results", nargs="+", required=True)
     _ = build.add_argument("--out", required=True)
     _ = build.add_argument("--litellm-version", dest="litellm_version", required=True)
     _ = build.add_argument("--codex-version", dest="codex_version", required=True)
     regressions: Final = commands.add_parser("regressions")
     _ = regressions.add_argument("--old", required=True)
     _ = regressions.add_argument("--new", required=True)
+    publish: Final = commands.add_parser("publish")
+    _ = publish.add_argument("--new", required=True)
+    _ = publish.add_argument("--published", required=True)
     match CLI_ARGS.validate_python(vars(parser.parse_args(argv))):
         case BuildArgs() as build_args:
             return _build(build_args)
         case RegressionArgs() as regression_args:
             return _regressions(regression_args)
+        case PublishArgs() as publish_args:
+            return _publish(publish_args)
 
 
 if __name__ == "__main__":
