@@ -52207,6 +52207,15 @@
         ],
         "supports_function_calling": true
     },
+    "nvidia_nim/perplexity-ai/pplx-decider-v1.3": {
+        "litellm_provider": "nvidia_nim",
+        "mode": "decisions",
+        "source": "https://integrate.api.nvidia.com/v1/models",
+        "supported_endpoints": [
+            "/v1/decisions",
+            "/v1/systemone"
+        ]
+    },
     "nvidia_nim/poolside/laguna-xs-2.1": {
         "litellm_provider": "nvidia_nim",
         "max_output_tokens": 16384,
