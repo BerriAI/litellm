@@ -319,7 +319,7 @@ fn nullable_branch<'a>(schema: &View<'a>) -> Result<Option<View<'a>>, UpstreamEr
     let ([_, _], [only]) = (branches.as_slice(), non_null.as_slice()) else {
         return Err(bad("schema_nullable_branch"));
     };
-    let mut merged = view_of(*only);
+    let mut merged = view_of(only);
     merged.extend(
         schema
             .iter()

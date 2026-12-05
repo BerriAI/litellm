@@ -42,7 +42,7 @@ use litellm_protocol::a2a::unsent_params;
 use litellm_protocol::chat;
 use litellm_protocol::{Extra, Nullable};
 use litellm_util::secret::SecretValue;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use url::Url;
 
 pub const PROVIDER_ID: &str = "microsoft_365_copilot";
@@ -282,9 +282,10 @@ fn message_text(message: &chat::Message) -> Result<String, UpstreamError> {
 
 /// The Graph chat body of a conversation (reference `build_chat_request`).
 fn graph_chat_request(messages: &[chat::Message], time_zone: &str) -> Result<Value, UpstreamError> {
-    let last_user = messages
+    let (last_user, last) = messages
         .iter()
-        .rposition(|message| message.role == USER)
+        .enumerate()
+        .rfind(|(_, message)| message.role == USER)
         .ok_or_else(text_only)?;
     let history = messages
         .iter()
@@ -296,14 +297,13 @@ fn graph_chat_request(messages: &[chat::Message], time_zone: &str) -> Result<Val
             )
         })
         .collect::<Result<Vec<Value>, UpstreamError>>()?;
-    let mut body = json!({
-        "message": {"text": message_text(&messages[last_user])?},
-        "locationHint": {"timeZone": time_zone},
-    });
+    let mut body = Map::new();
+    body.insert("message".to_owned(), json!({"text": message_text(last)?}));
+    body.insert("locationHint".to_owned(), json!({"timeZone": time_zone}));
     if !history.is_empty() {
-        body["additionalContext"] = Value::Array(history);
+        body.insert("additionalContext".to_owned(), Value::Array(history));
     }
-    Ok(body)
+    Ok(Value::Object(body))
 }
 
 fn conversation_id(answer: &Value) -> Result<String, UpstreamError> {
@@ -330,7 +330,7 @@ fn reply_text(answer: &Value) -> Result<String, UpstreamError> {
 /// Graph sometimes answers the reply twice over; the reference keeps one copy
 /// (`_collapse_doubled_reply`).
 fn collapse_doubled(text: &str) -> &str {
-    if text.is_empty() || text.len() % 2 != 0 {
+    if text.is_empty() || !text.len().is_multiple_of(2) {
         return text;
     }
     let half = text.len() / 2;

@@ -320,7 +320,8 @@ async fn a_failed_task_ends_its_stream_with_response_failed() {
             StreamItem::Event(event) => Some(event),
             _ => None,
         })
-        .last()
+        .collect::<Vec<_>>()
+        .pop()
         .unwrap();
     assert_eq!(last_event.kind, "response.failed");
     assert!(last_event.is_failure());

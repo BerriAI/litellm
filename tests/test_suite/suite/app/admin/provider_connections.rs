@@ -248,12 +248,15 @@ impl PersonalTokenExchange for CopilotExchange {
     }
 }
 
+/// A sealed token the call path cached for one user and credential.
+type CachedToken = ((UserId, CredentialId), Vec<u8>);
+
 /// Records what was invalidated and can refuse; keeps what the call path caches.
 #[derive(Default)]
 struct Cache {
     calls: Mutex<Vec<(UserId, CredentialId)>>,
     refuse: AtomicBool,
-    stored: Mutex<Vec<((UserId, CredentialId), Vec<u8>)>>,
+    stored: Mutex<Vec<CachedToken>>,
 }
 
 /// The rig keeps its own handle on the cache; the service holds this wrapper.
