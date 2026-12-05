@@ -829,7 +829,7 @@ async def test_list_tools_rest_api_success():
     ]
 
     # Create a mock server
-    mock_server = MagicMock()
+    mock_server = MagicMock(disabled=False)
     mock_server.server_id = "test-server-123"
     mock_server.alias = "test_server"
     mock_server.name = "test_server"
@@ -2182,7 +2182,7 @@ async def test_list_tool_rest_api_with_server_specific_auth():
                     return_value=["test-server-123"]
                 )
                 # Create a mock server
-                mock_server = MagicMock()
+                mock_server = MagicMock(disabled=False)
                 mock_server.server_id = "test-server-123"
                 mock_server.alias = "zapier"
                 mock_server.name = "zapier_server"
@@ -2276,7 +2276,7 @@ async def test_list_tool_rest_api_with_default_auth():
                     return_value=["test-server-123"]
                 )
                 # Create a mock server
-                mock_server = MagicMock()
+                mock_server = MagicMock(disabled=False)
                 mock_server.server_id = "test-server-123"
                 mock_server.alias = "unknown_server"
                 mock_server.name = "unknown_server"
@@ -2371,12 +2371,12 @@ async def test_list_tool_rest_api_all_servers_with_auth():
                 "litellm.proxy.mcp_server.rest_endpoints.global_mcp_server_manager"
             ) as mock_manager:
                 # Create mock servers
-                mock_zapier_server = MagicMock()
+                mock_zapier_server = MagicMock(disabled=False)
                 mock_zapier_server.alias = "zapier"
                 mock_zapier_server.server_name = "zapier_server"
                 mock_zapier_server.mcp_info = {"server_name": "zapier"}
 
-                mock_slack_server = MagicMock()
+                mock_slack_server = MagicMock(disabled=False)
                 mock_slack_server.alias = "slack"
                 mock_slack_server.server_name = "slack_server"
                 mock_slack_server.mcp_info = {"server_name": "slack"}

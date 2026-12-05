@@ -717,7 +717,9 @@ class TestListToolRestApiWithToolSearch:
         ):
             mock_manager.get_allowed_mcp_servers = AsyncMock(return_value=["github"])
             mock_manager.filter_server_ids_by_ip_with_info = MagicMock(return_value=(["github"], 0))
-            mock_manager.get_mcp_server_by_id = MagicMock(return_value=MagicMock(name="github", server_id="github"))
+            mock_manager.get_mcp_server_by_id = MagicMock(
+                return_value=MagicMock(name="github", server_id="github", disabled=False)
+            )
             result = await list_fn(
                 request=mock_request,
                 server_id=None,
@@ -796,7 +798,9 @@ class TestListToolRestApiWithToolSearch:
         ):
             mock_manager.get_allowed_mcp_servers = AsyncMock(return_value=["github"])
             mock_manager.filter_server_ids_by_ip_with_info = MagicMock(return_value=(["github"], 0))
-            mock_manager.get_mcp_server_by_id = MagicMock(return_value=MagicMock(name="github", server_id="github"))
+            mock_manager.get_mcp_server_by_id = MagicMock(
+                return_value=MagicMock(name="github", server_id="github", disabled=False)
+            )
             result = await list_fn(
                 request=mock_request,
                 server_id=None,
