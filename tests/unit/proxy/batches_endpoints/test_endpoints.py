@@ -36,6 +36,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any, Dict, Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -47,6 +48,7 @@ from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFil
 import litellm
 import litellm.proxy.batches_endpoints.endpoints as endpoints
 import litellm.proxy.proxy_server as proxy_server
+from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.openai_files_endpoints.common_utils import (
@@ -1841,6 +1843,75 @@ async def test_retrieve__db_non_terminal_state_syncs_with_provider(retrieve_harn
     assert retrieve_harness.update_batch_in_db.call_count == 1
 
 
+def _hook_rewriting_the_batch_id_to(batch_id: str) -> Callable[..., LiteLLMBatch]:
+    def hook(*, response: LiteLLMBatch, **_: object) -> LiteLLMBatch:
+        response.id = batch_id
+        return response
+
+    return hook
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_endpoint", ["/v1/chat/completions", ""])
+async def test_retrieve__provider_sync_keeps_the_endpoint_the_batch_was_created_for(
+    retrieve_harness: RetrieveHarness, provider_endpoint: str
+) -> None:
+    stored: Final = make_batch(id="batch-unified-blob", status="validating").model_copy(
+        update={"endpoint": "/v1/embeddings"}
+    )
+    provider_batch: Final = make_batch(id="batch-raw-xyz", status="in_progress").model_copy(
+        update={"endpoint": provider_endpoint}
+    )
+    retrieve_harness.get_batch_from_db.return_value = (MagicMock(status="validating"), stored)
+    retrieve_harness.router.aretrieve_batch.return_value = provider_batch
+    retrieve_harness.logging.post_call_success_hook.side_effect = _hook_rewriting_the_batch_id_to("batch-unified-blob")
+
+    with patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
+        resp: Final = await call_retrieve(retrieve_harness, "batch-unified-blob")
+
+    assert (resp.endpoint, resp.status) == ("/v1/embeddings", "in_progress")
+    assert retrieve_harness.update_batch_in_db.call_args.kwargs["response"].endpoint == "/v1/embeddings"
+    assert retrieve_harness.logging.post_call_success_hook.call_args.kwargs["response"].endpoint == "/v1/embeddings"
+    assert (provider_batch.id, provider_batch.endpoint) == ("batch-unified-blob", "/v1/embeddings")
+    assert resp._hidden_params["unified_batch_id"] == UNIFIED_BATCH_ID
+
+
+@pytest.mark.asyncio
+async def test_retrieve__a_saved_batch_without_an_endpoint_keeps_the_providers(
+    retrieve_harness: RetrieveHarness,
+) -> None:
+    stored: Final = make_batch(id="batch-unified-blob", status="validating").model_copy(update={"endpoint": ""})
+    provider_batch: Final = make_batch(id="batch-raw-xyz", status="in_progress")
+    retrieve_harness.get_batch_from_db.return_value = (MagicMock(status="validating"), stored)
+    retrieve_harness.router.aretrieve_batch.return_value = provider_batch
+
+    with patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
+        resp: Final = await call_retrieve(retrieve_harness, "batch-unified-blob")
+
+    assert resp.endpoint == "/v1/chat/completions"
+    assert retrieve_harness.update_batch_in_db.call_args.kwargs["response"].endpoint == "/v1/chat/completions"
+
+
+@pytest.mark.asyncio
+async def test_retrieve__an_embeddings_endpoint_from_the_provider_corrects_a_saved_chat_endpoint(
+    retrieve_harness: RetrieveHarness,
+) -> None:
+    stored: Final = make_batch(id="batch-unified-blob", status="validating").model_copy(
+        update={"endpoint": "/v1/chat/completions"}
+    )
+    provider_batch: Final = make_batch(id="batch-raw-xyz", status="in_progress").model_copy(
+        update={"endpoint": "/v1/embeddings"}
+    )
+    retrieve_harness.get_batch_from_db.return_value = (MagicMock(status="validating"), stored)
+    retrieve_harness.router.aretrieve_batch.return_value = provider_batch
+
+    with patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
+        resp: Final = await call_retrieve(retrieve_harness, "batch-unified-blob")
+
+    assert resp.endpoint == "/v1/embeddings"
+    assert retrieve_harness.update_batch_in_db.call_args.kwargs["response"].endpoint == "/v1/embeddings"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["validating", "in_progress", "finalizing", "cancelling"])
 async def test_retrieve__executed_batch_served_from_db_in_every_status(retrieve_harness, status):
@@ -2596,6 +2667,32 @@ async def test_cancel__db_write_receives_caller_auth(cancel_harness):
 
 
 @pytest.mark.asyncio
+async def test_cancel__keeps_the_endpoint_the_batch_was_created_for(cancel_harness: CancelHarness) -> None:
+    stored: Final = make_batch(id="batch-unified-blob", status="in_progress").model_copy(
+        update={"endpoint": "/v1/embeddings"}
+    )
+    stored_row: Final = MagicMock(status="in_progress", file_object=stored.model_dump(mode="json"))
+    prisma_client: Final = AsyncMock()
+    prisma_client.db.litellm_managedobjecttable.find_first.return_value = stored_row
+    provider_batch: Final = make_batch(id="batch-raw-xyz", status="cancelling")
+    cancel_harness.router.acancel_batch.return_value = provider_batch
+    cancel_harness.logging.post_call_success_hook.side_effect = _hook_rewriting_the_batch_id_to("batch-unified-blob")
+    cancel_harness.logging.get_proxy_hook.return_value = object()
+
+    with (
+        patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID),
+        patch.object(proxy_server, "prisma_client", prisma_client),
+    ):
+        resp: Final = await call_cancel(cancel_harness, "batch-unified-blob")
+
+    assert (resp.endpoint, resp.status) == ("/v1/embeddings", "cancelling")
+    written: Final = cancel_harness.update_batch_in_db.call_args.kwargs
+    assert (written["response"].endpoint, written["db_batch_object"]) == ("/v1/embeddings", stored_row)
+    assert cancel_harness.logging.post_call_success_hook.call_args.kwargs["response"].endpoint == "/v1/embeddings"
+    assert (provider_batch.id, provider_batch.endpoint) == ("batch-unified-blob", "/v1/embeddings")
+
+
+@pytest.mark.asyncio
 async def test_cancel__unified_missing_model_id_400(cancel_harness):
     # unified id with no model_id segment -> get_model_id returns None -> 400.
     with patch.object(
@@ -3190,12 +3287,26 @@ async def test_retrieve__managed_batch_still_accounts_inline_without_a_poller(re
 
 
 @pytest.mark.asyncio
-async def test_retrieve__raw_batch_id_is_untouched_by_the_poller_handoff(retrieve_harness, openai_env_creds):
-    with patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)):
-        await call_retrieve(retrieve_harness, "batch-raw-xyz")
+@pytest.mark.parametrize(
+    ("poller_owns_it", "left_to_the_poller"),
+    ((True, True), (False, None)),
+    ids=("left_to_the_poller_that_bills_it", "accounted_inline_when_the_poller_does_not_bill_it"),
+)
+async def test_retrieve__unmanaged_batch_defers_cost_only_to_a_poller_that_bills_it(
+    retrieve_harness, poller_owns_it, left_to_the_poller
+):
+    retrieve_harness.litellm_aretrieve.return_value = make_batch(
+        id="batch-raw-xyz", status="completed", output_file_id="gs://bucket/out"
+    )
+    with (
+        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)),
+        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=poller_owns_it)),
+    ):
+        await call_retrieve(retrieve_harness, "batch-raw-xyz", provider="vertex_ai")
 
-    metadata = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
-    assert metadata.get("batch_ignore_default_logging") is None
+    metadata: Final = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
+    assert metadata.get("batch_ignore_default_logging") is left_to_the_poller
+    assert metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is left_to_the_poller
 
 
 def _key_restricted_to(*models: str) -> UserAPIKeyAuth:

@@ -2,7 +2,7 @@ import json
 import asyncio
 import datetime
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal, cast
 
@@ -14,7 +14,8 @@ from pydantic import BaseModel
 
 import litellm
 from litellm import TranscriptionResponse, model_cost
-from litellm.constants import REALTIME_METERED_USAGE_KEY
+from litellm.constants import REALTIME_METERED_USAGE_KEY, REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.cost_calculator import BaseTokenUsageProcessor, RealtimeAPITokenUsageProcessor, ResponsesWebSocketTokenUsageProcessor, batch_cost_calculator, completion_cost, cost_per_token, handle_realtime_stream_cost_calculation, response_cost_calculator
 from litellm.litellm_core_utils.llm_cost_calc.utils import parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
@@ -31,6 +32,8 @@ from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUs
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.fireworks_ai.cost_calculator import get_base_model_for_pricing
 from litellm.llms.together_ai.cost_calculator import get_model_params_and_category
+from litellm.llms.xai.common_utils import USD_TICKS_PER_DOLLAR
+from litellm.proxy.common_request_processing import cost_headers
 from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.llms.openai import OpenAIRealtimeStreamList, ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.llms.xai import RealtimeMeteredUsage
@@ -9027,6 +9030,286 @@ def test_streamed_custom_pricing_cost_matches_non_streamed_cost() -> None:
     assert streamed_cost == pytest.approx(non_streamed._hidden_params["response_cost"])
 
 
+@pytest.mark.usefixtures("isolated_pricing_registry")
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_wrapper_response_cost_updated_after_exhaustion(async_mode: bool) -> None:
+    respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_custom_pricing_upstream)
+    request: Final = {
+        "model": f"openai/{_CUSTOM_PRICING_MODEL}",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "api_key": "sk-test",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        **_CUSTOM_PRICING_RATES,
+    }
+
+    stream: Final = await litellm.acompletion(**request) if async_mode else litellm.completion(**request)
+    assert stream._hidden_params["response_cost"] == 0.0
+
+    _ = [chunk async for chunk in stream] if async_mode else list(stream)
+
+    assert stream._hidden_params["response_cost"] == pytest.approx(_CUSTOM_PRICING_EXPECTED_COST)
+
+
+@pytest.mark.usefixtures("isolated_pricing_registry")
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_wrapper_prices_the_recovered_usage_when_the_stream_build_fails(async_mode: bool) -> None:
+    respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_custom_pricing_upstream)
+    request: Final = {
+        "model": f"openai/{_CUSTOM_PRICING_MODEL}",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "api_key": "sk-test",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        **_CUSTOM_PRICING_RATES,
+    }
+
+    with patch.object(litellm, "stream_chunk_builder", side_effect=Exception("assembly failed")):
+        stream: Final = await litellm.acompletion(**request) if async_mode else litellm.completion(**request)
+        _ = [chunk async for chunk in stream] if async_mode else list(stream)
+
+    assert stream._hidden_params["response_cost"] == pytest.approx(_CUSTOM_PRICING_EXPECTED_COST)
+
+
+@pytest.mark.usefixtures("isolated_pricing_registry")
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_wrapper_unpriced_model_leaves_response_cost_none() -> None:
+    respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_custom_pricing_upstream)
+    request: Final = {
+        "model": "openai/totally-unpriced-model-xyz",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "api_key": "sk-test",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+
+    stream: Final = await litellm.acompletion(**request)
+    async for _ in stream:
+        pass
+
+    assert stream._hidden_params.get("response_cost") is None
+
+
+@pytest.mark.usefixtures("isolated_pricing_registry")
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_wrapper_keeps_the_proxy_cost_headers_at_stream_start() -> None:
+    respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_custom_pricing_upstream)
+    stream: Final = await litellm.acompletion(
+        model=f"openai/{_CUSTOM_PRICING_MODEL}",
+        messages=[{"role": "user", "content": "Hi"}],
+        api_key="sk-test",
+        stream=True,
+        stream_options={"include_usage": True},
+        **_CUSTOM_PRICING_RATES,
+    )
+
+    headers: Final = cost_headers(stream._hidden_params.get("response_cost") or "", stream.logging_obj)
+
+    assert all(
+        headers[name] is not None
+        for name in (
+            "x-litellm-response-cost-input",
+            "x-litellm-response-cost-output",
+            "x-litellm-response-cost-original",
+            "x-litellm-response-cost-tool-usage",
+        )
+    )
+
+
+def _primary_overloaded(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(500, json={"error": {"message": "overloaded", "type": "server_error", "code": "500"}})
+
+
+@pytest.mark.usefixtures("isolated_pricing_registry")
+@pytest.mark.parametrize("primary_fails", [False, True])
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+@respx.mock
+async def test_router_stream_takes_the_serving_streams_final_cost(async_mode: bool, primary_fails: bool) -> None:
+    respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_custom_pricing_upstream)
+    respx.post("https://primary.example/v1/chat/completions").mock(side_effect=_primary_overloaded)
+    priced: Final = {"model": f"openai/{_CUSTOM_PRICING_MODEL}", "api_key": "sk-test", **_CUSTOM_PRICING_RATES}
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": (
+                    {"model": "openai/primary-fails", "api_key": "sk-test", "api_base": "https://primary.example/v1"}
+                    if primary_fails
+                    else priced
+                ),
+            },
+            {"model_name": "fallback", "litellm_params": priced},
+        ],
+        fallbacks=[{"primary": ["fallback"]}],
+        num_retries=0,
+    )
+    request: Final = {
+        "model": "primary",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+
+    stream: Final = await router.acompletion(**request) if async_mode else router.completion(**request)
+    assert stream._hidden_params["response_cost"] == 0.0
+    _ = [chunk async for chunk in stream] if async_mode else list(stream)
+
+    assert stream._hidden_params["additional_headers"]["x-litellm-attempted-fallbacks"] == int(primary_fails)
+    assert stream._hidden_params["response_cost"] == pytest.approx(_CUSTOM_PRICING_EXPECTED_COST)
+
+
+_ROLE_ONLY_CHUNK: Final = _custom_pricing_chunk(
+    [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]
+).encode()
+
+
+class _StreamThatDiesBeforeAnyContent(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __iter__(self) -> Iterator[bytes]:
+        yield _ROLE_ONLY_CHUNK
+        raise httpx.RemoteProtocolError("peer closed connection mid-stream")
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield _ROLE_ONLY_CHUNK
+        raise httpx.RemoteProtocolError("peer closed connection mid-stream")
+
+
+def _primary_dies_mid_stream(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, stream=_StreamThatDiesBeforeAnyContent()
+    )
+
+
+@pytest.mark.usefixtures("isolated_pricing_registry")
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+@respx.mock
+async def test_router_stream_that_falls_back_mid_stream_bills_the_fallbacks_final_cost(
+    async_mode: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    callback: Final = ResponseCostCapture()
+    monkeypatch.setattr(litellm, "_async_success_callback" if async_mode else "success_callback", [callback])
+    respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_custom_pricing_upstream)
+    respx.post("https://primary.example/v1/chat/completions").mock(side_effect=_primary_dies_mid_stream)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": "openai/primary-dies",
+                    "api_key": "sk-test",
+                    "api_base": "https://primary.example/v1",
+                },
+            },
+            {
+                "model_name": "fallback",
+                "litellm_params": {
+                    "model": f"openai/{_CUSTOM_PRICING_MODEL}",
+                    "api_key": "sk-test",
+                    **_CUSTOM_PRICING_RATES,
+                },
+            },
+        ],
+        fallbacks=[{"primary": ["fallback"]}],
+        num_retries=0,
+    )
+    request: Final = {
+        "model": "primary",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+
+    stream: Final = await router.acompletion(**request) if async_mode else router.completion(**request)
+    chunks: Final = [chunk async for chunk in stream] if async_mode else list(stream)
+
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "I am ready to help."
+    assert await asyncio.to_thread(callback.success_event.wait, 10.0)
+    assert callback.success_cost == pytest.approx(_CUSTOM_PRICING_EXPECTED_COST)
+    assert stream._hidden_params["response_cost"] == pytest.approx(_CUSTOM_PRICING_EXPECTED_COST)
+
+
+@pytest.mark.usefixtures("isolated_pricing_registry")
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+@respx.mock
+async def test_provider_billed_stream_wrapper_takes_the_reported_cost(async_mode: bool) -> None:
+    reported_ticks: Final = 1_234_000
+    respx.post("https://api.x.ai/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            text="".join(
+                (
+                    _custom_pricing_chunk(
+                        [{"index": 0, "delta": {"role": "assistant", "content": "Hi."}, "finish_reason": None}]
+                    ),
+                    _custom_pricing_chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+                    _custom_pricing_chunk(
+                        [],
+                        {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11, "cost_in_usd_ticks": reported_ticks},
+                    ),
+                    "data: [DONE]\n\n",
+                )
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+    request: Final = {
+        "model": "xai/grok-4.3",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "api_key": "xai-test",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+
+    stream: Final = await litellm.acompletion(**request) if async_mode else litellm.completion(**request)
+    _ = [chunk async for chunk in stream] if async_mode else list(stream)
+
+    assert stream._hidden_params["response_cost"] == pytest.approx(reported_ticks / USD_TICKS_PER_DOLLAR)
+
+
+@pytest.mark.usefixtures("isolated_pricing_registry")
+@pytest.mark.asyncio
+@respx.mock
+async def test_cached_stream_wrapper_stays_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache: Final = litellm.Cache(type="local")
+    monkeypatch.setattr(litellm, "cache", cache)
+    upstream: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=_custom_pricing_upstream
+    )
+    request: Final = {
+        "model": f"openai/{_CUSTOM_PRICING_MODEL}",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "api_key": "sk-test",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "caching": True,
+        **_CUSTOM_PRICING_RATES,
+    }
+    first: Final = await litellm.acompletion(**request)
+    async for _ in first:
+        pass
+    await GLOBAL_LOGGING_WORKER.flush()
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    assert cache.cache.cache_dict
+
+    cached: Final = await litellm.acompletion(**request)
+    assert cached._hidden_params["response_cost"] == 0.0
+    async for _ in cached:
+        pass
+
+    assert upstream.call_count == 1
+    assert cached._hidden_params["response_cost"] == 0.0
+
+
 @pytest.mark.parametrize(
     ("model", "provider"),
     [
@@ -9441,6 +9724,48 @@ def _live_logging_object(
     if metered_usage is not None:
         model_call_details[REALTIME_METERED_USAGE_KEY] = metered_usage
     return cast(Logging, SimpleNamespace(model_call_details=model_call_details))
+
+
+_SCRIBE_CLIP_SECONDS: Final = (60.0, 30.0)
+_SCRIBE_KEYTERMS_ADDON: Final = "elevenlabs/scribe_v2_realtime/keyterms"
+
+
+def _scribe_session_cost(addon_models: tuple[str, ...]) -> float:
+    return handle_realtime_stream_cost_calculation(
+        results=_live_session_results(
+            {
+                "type": "session.created",
+                "session": {
+                    "type": "transcription",
+                    "audio": {"input": {"transcription": {"model": "scribe_v2_realtime"}}},
+                },
+            },
+            *(
+                {
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "usage": {"type": "duration", "seconds": seconds},
+                }
+                for seconds in _SCRIBE_CLIP_SECONDS
+            ),
+        ),
+        combined_usage_object=Usage(),
+        custom_llm_provider="elevenlabs",
+        litellm_model_name="scribe_v2_realtime",
+        litellm_logging_obj=cast(
+            Logging, SimpleNamespace(model_call_details={REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY: addon_models})
+        ),
+    )
+
+
+def test_realtime_transcription_addons_bill_their_rate_on_every_transcribed_second(_local_model_cost_map: None) -> None:
+    addon_rate: Final = litellm.get_model_info(_SCRIBE_KEYTERMS_ADDON)["input_cost_per_second"] or 0.0
+    base_cost: Final = _scribe_session_cost(())
+
+    assert addon_rate > 0
+    assert base_cost > 0
+    assert _scribe_session_cost((_SCRIBE_KEYTERMS_ADDON,)) - base_cost == pytest.approx(
+        sum(_SCRIBE_CLIP_SECONDS) * addon_rate
+    )
 
 
 def test_realtime_keeps_first_reported_session_model_for_pricing(_local_model_cost_map: None) -> None:
@@ -10443,3 +10768,114 @@ def test_cost_failure_for_an_unpriced_response_echoes_only_a_text_search_respons
         )
 
     assert (image_data in str(exc_info.value)) is echoes_response
+
+
+_FOUNDRY_RESPONSES_API_BASE: Final = "https://myproject.services.ai.azure.com"
+
+
+def _bridged_foundry_response_cost(base_model: str) -> float:
+    with respx.mock(assert_all_called=True) as foundry:
+        foundry.post(f"{_FOUNDRY_RESPONSES_API_BASE}/openai/v1/responses").respond(
+            json={
+                "id": "resp_foundry",
+                "object": "response",
+                "created_at": 1789852145,
+                "status": "completed",
+                "model": "qa-prod-reasoner",
+                "output": [
+                    {
+                        "id": "fc_1",
+                        "type": "function_call",
+                        "status": "completed",
+                        "arguments": '{"city":"Paris"}',
+                        "call_id": "call_1",
+                        "name": "get_weather",
+                    }
+                ],
+                "usage": {"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500},
+            }
+        )
+        response: Final = litellm.completion(
+            model="azure_ai/qa-prod-reasoner",
+            messages=[{"role": "user", "content": "What is the weather in Paris? Use the tool."}],
+            tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+            reasoning_effort="high",
+            api_base=_FOUNDRY_RESPONSES_API_BASE,
+            api_key="fake-foundry-key",
+            model_info={"base_model": base_model},
+        )
+    response_cost: Final = response._hidden_params["response_cost"]
+    assert isinstance(response_cost, float)
+    return response_cost
+
+
+def test_a_nested_base_model_prices_a_bridged_foundry_request_like_the_plain_form(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    nested_cost: Final = _bridged_foundry_response_cost("azure_ai/openai/gpt-5.6-terra")
+
+    assert nested_cost > 0
+    assert nested_cost == pytest.approx(_bridged_foundry_response_cost("azure_ai/gpt-5.6-terra"))
+
+
+def test_a_nested_base_model_with_its_own_cost_map_row_keeps_that_rows_price(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    input_rate: Final = 1e-06
+    output_rate: Final = 2e-06
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "azure_ai/openai/lit-nested-row",
+        {
+            "litellm_provider": "azure_ai",
+            "mode": "chat",
+            "input_cost_per_token": input_rate,
+            "output_cost_per_token": output_rate,
+        },
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "lit-nested-row",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 5e-06, "output_cost_per_token": 7e-06},
+    )
+    litellm.utils._invalidate_model_cost_lowercase_map()
+
+    cost: Final = completion_cost(
+        completion_response=ModelResponse(
+            model="qa-prod-reasoner", usage=Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+        ),
+        model="azure_ai/qa-prod-reasoner",
+        custom_llm_provider="azure_ai",
+        base_model="azure_ai/openai/lit-nested-row",
+    )
+
+    assert cost == pytest.approx(1000 * input_rate + 500 * output_rate)
+
+
+@pytest.mark.parametrize(
+    ("case", "pricing", "expected"),
+    [
+        ("per-query", {"input_cost_per_query": 0.002}, 0.002),
+        ("per-query-unset-token", {"input_cost_per_query": 0.002, "input_cost_per_token": None}, 0.002),
+        ("per-token", {"input_cost_per_token": 0.00005}, 42 * 0.00005),
+        ("both", {"input_cost_per_query": 0.002, "input_cost_per_token": 0.00005}, 42 * 0.00005),
+        ("free-tokens", {"input_cost_per_query": 0.002, "input_cost_per_token": 0.0}, 0.002),
+        ("free-everything", {"input_cost_per_query": 0.0, "input_cost_per_token": 0.0}, 0.0),
+    ],
+)
+def test_hosted_vllm_rerank_cost_preserves_configured_pricing_mode(
+    case: str, pricing: dict[str, float | None], expected: float
+) -> None:
+    model: Final = f"hosted_vllm/test-rerank-pricing-mode-{case}"
+    litellm.register_model({model: {"litellm_provider": "hosted_vllm", "mode": "rerank", **pricing}})
+    response: Final = RerankResponse(
+        id="rerank-pricing-mode", results=[], meta={"billed_units": {"search_units": 1, "total_tokens": 42}}
+    )
+
+    cost: Final = completion_cost(
+        completion_response=response, model=model, custom_llm_provider="hosted_vllm", call_type="rerank"
+    )
+
+    assert cost == pytest.approx(expected)

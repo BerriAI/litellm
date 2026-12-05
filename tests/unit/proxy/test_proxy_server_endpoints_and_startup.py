@@ -19,11 +19,13 @@ import click
 import fastapi.routing
 import httpx
 import pytest
+import respx
 import yaml
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
+from starlette.routing import Mount
 
 import litellm
 import litellm.proxy.proxy_server as proxy_server_module
@@ -612,6 +614,48 @@ def test_text_completion_without_a_prompt_returns_400_naming_prompt(client_no_au
     assert response.json()["error"]["param"] == "prompt", response.text
 
 
+@pytest.mark.usefixtures("httpx_transport")
+def test_text_completion_backend_400_answers_with_an_openai_error_type_and_the_backend_param(
+    client_no_auth, monkeypatch
+):
+    from litellm import Router
+
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "vllm-qwen",
+                    "litellm_params": {
+                        "model": "hosted_vllm/Qwen/Qwen2.5-7B-Instruct",
+                        "api_base": "https://vllm-backend.example.com/v1",
+                        "api_key": "sk-vllm-key",
+                    },
+                }
+            ]
+        ),
+    )
+    backend_error: Final = {
+        "error": {
+            "object": "error",
+            "message": "max_tokens must be at least 1, got -5.",
+            "type": "BadRequestError",
+            "param": "max_tokens",
+            "code": 400,
+        }
+    }
+    with respx.mock(assert_all_called=True) as backend:
+        _ = backend.post("https://vllm-backend.example.com/v1/completions").mock(
+            return_value=httpx.Response(400, json=backend_error)
+        )
+        response: Final = client_no_auth.post("/v1/completions", json={"model": "vllm-qwen", "prompt": "hi"})
+
+    error: Final = response.json()["error"]
+    assert (response.status_code, error["type"], error["param"]) == (400, "invalid_request_error", "max_tokens"), (
+        response.text
+    )
+
+
 @pytest.mark.parametrize(
     "ui_logo_path",
     [
@@ -788,6 +832,29 @@ def test_admin_ui_export_serves_nested_extensionless_routes():
     landed = client.get("/ui/mcp/oauth/callback?code=abc&state=xyz")
     assert landed.status_code == 200
     assert "<html" in landed.text.lower()
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_location"),
+    (
+        ("/ui", "/ui/"),
+        ("/ui/connect?connect_flow=x%2By&state=z", "/ui/connect/?connect_flow=x%2By&state=z"),
+    ),
+)
+def test_ui_slash_redirects_stay_on_the_public_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, expected_location: str
+) -> None:
+    (tmp_path / "connect").mkdir()
+    (tmp_path / "connect" / "index.html").write_text("Connect")
+    (tmp_path / "index.html").write_text("Dashboard")
+    ui: Final = Mount("/ui", app=StaticFiles(directory=tmp_path, html=True))
+    monkeypatch.setattr(app.router, "routes", [ui, *app.routes])
+    client: Final = TestClient(app, base_url="http://dashboard.example")
+
+    response: Final = client.head(path, headers={"Host": "internal.example"}, follow_redirects=False)
+
+    assert response.status_code == 307
+    assert response.headers["location"] == expected_location
 
 
 def test_restructure_always_happens(monkeypatch):
@@ -8336,6 +8403,87 @@ async def test_batch_cost_poller_is_confirmed_before_serving(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("input_bucket_name", "deployment_params", "poller_owns_it"),
+    (
+        ("batch-bucket", {}, True),
+        ("logs-bucket", {}, False),
+        ("team-bucket", {"gcs_bucket_name": "team-bucket"}, True),
+    ),
+    ids=(
+        "input_in_the_batch_bucket",
+        "input_in_the_logging_bucket_the_batch_bucket_overrides",
+        "input_in_the_deployment_bucket",
+    ),
+)
+async def test_the_started_batch_cost_poller_owns_a_vertex_batch_only_in_the_bucket_its_output_read_uses(
+    monkeypatch, input_bucket_name, deployment_params, poller_owns_it
+):
+    monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
+    monkeypatch.setenv("GCS_BUCKET_NAME", "logs-bucket")
+    monkeypatch.setenv("GCS_BATCH_BUCKET_NAME", "batch-bucket")
+    from litellm.files.main import vertex_ai_files_instance
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.router import Router
+    from litellm.types.utils import LiteLLMBatch
+
+    mock_prisma_client = MagicMock()
+    mock_prisma_client.db.litellm_config.find_first = AsyncMock(return_value=None)
+    mock_prisma_client.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=None)
+    mock_proxy_logging = MagicMock(spec=ProxyLogging)
+    mock_proxy_logging.slack_alerting_instance = MagicMock()
+    mock_proxy_logging.db_spend_update_writer = MagicMock()
+    vertex_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gemini-3.5-flash-lite",
+                "litellm_params": {"model": "vertex_ai/gemini-3.5-flash-lite", **deployment_params},
+                "model_info": {"id": "batch-deployment"},
+            }
+        ]
+    )
+    batch_row: Final = MagicMock()
+    batch_row.unified_object_id = "8823717160934178816"
+    batch_row.file_purpose = "batch"
+    batch_row.batch_processed = False
+    batch_row.status = "validating"
+    batch_row.created_at = datetime.now(timezone.utc)
+    batch_row.file_object = LiteLLMBatch(
+        id="8823717160934178816",
+        completion_window="24h",
+        created_at=1,
+        endpoint="/v1/chat/completions",
+        input_file_id=(
+            f"gs://{input_bucket_name}/litellm-vertex-files/publishers/google/models/gemini-3.5-flash-lite/batch-input"
+        ),
+        object="batch",
+        status="validating",
+    ).model_dump_json()
+
+    with (
+        patch("litellm.proxy.proxy_server.proxy_config", _mock_scheduled_proxy_config()),
+        patch("litellm.proxy.proxy_server.store_model_in_db", False),
+        patch("litellm.proxy.proxy_server.llm_router", vertex_router),
+        patch("litellm.proxy.proxy_server.PROXY_BATCH_POLLING_ENABLED", True),
+        patch("litellm.constants.PROXY_BATCH_POLLING_ENABLED", True),
+        patch("litellm.proxy.proxy_server.get_secret_bool", return_value=False),
+        patch.object(vertex_ai_files_instance, "BUCKET_NAME", "logs-bucket"),
+    ):
+        await ProxyStartupEvent.initialize_scheduled_background_jobs(
+            general_settings={"track_unmanaged_batch_cost": True},
+            prisma_client=mock_prisma_client,
+            proxy_budget_rescheduler_min_time=1,
+            proxy_budget_rescheduler_max_time=2,
+            proxy_batch_write_at=5,
+            proxy_logging_obj=mock_proxy_logging,
+        )
+
+        poller = proxy_server_module.scheduler.get_job("check_batch_cost_job").func.__self__
+        assert poller.owns_unmanaged_batch_cost(batch_row) is poller_owns_it
+
+
+@pytest.mark.asyncio
 async def test_store_model_in_db_db_override_when_config_false():
     """
     Verify the early DB check in initialize_scheduled_background_jobs
@@ -14181,6 +14329,66 @@ async def test_moderations_reraises_proxy_exception_unwrapped():
     assert exc_info.value.code == "400"
     assert exc_info.value.param == "metadata"
     mock_logging.post_call_failure_hook.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("carried_param", "relayed_param"),
+    [("sk-test-fake-0123456789abcdefghijklmn", "REDACTED"), ("input", "input"), (None, None)],
+)
+async def test_moderations_error_never_relays_a_credential_in_its_param(
+    carried_param: str | None, relayed_param: str | None
+) -> None:
+    import httpx
+    import openai
+
+    from litellm.proxy._types import ProxyException
+
+    upstream = openai.BadRequestError(
+        message="rejected",
+        response=httpx.Response(400, request=httpx.Request("POST", "https://upstream.test/v1/moderations")),
+        body={"message": "rejected", "param": carried_param},
+    )
+    request = MagicMock()
+    request.body = AsyncMock(return_value=b'{"input": "hi"}')
+
+    with (
+        patch.object(proxy_server_module, "add_litellm_data_to_request", new=AsyncMock(side_effect=upstream)),
+        patch.object(proxy_server_module, "proxy_logging_obj") as mock_logging,
+    ):
+        mock_logging.post_call_failure_hook = AsyncMock()
+        with pytest.raises(ProxyException) as caught:
+            await proxy_server_module.moderations(
+                request=request,
+                fastapi_response=MagicMock(),
+                user_api_key_dict=MagicMock(),
+            )
+
+    assert caught.value.param == relayed_param
+
+
+@pytest.mark.asyncio
+async def test_moderations_error_without_a_param_keeps_its_wire_value() -> None:
+    from litellm.proxy._types import ProxyException
+
+    request = MagicMock()
+    request.body = AsyncMock(return_value=b'{"input": "hi"}')
+
+    with (
+        patch.object(
+            proxy_server_module, "add_litellm_data_to_request", new=AsyncMock(side_effect=ValueError("rejected"))
+        ),
+        patch.object(proxy_server_module, "proxy_logging_obj") as mock_logging,
+    ):
+        mock_logging.post_call_failure_hook = AsyncMock()
+        with pytest.raises(ProxyException) as caught:
+            await proxy_server_module.moderations(
+                request=request,
+                fastapi_response=MagicMock(),
+                user_api_key_dict=MagicMock(),
+            )
+
+    assert caught.value.param == "None"
 
 
 @pytest.mark.asyncio

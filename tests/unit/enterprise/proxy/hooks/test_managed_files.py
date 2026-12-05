@@ -17,6 +17,7 @@ from openai import APIConnectionError
 if TYPE_CHECKING:
     from litellm.types.utils import LiteLLMBatch
 
+from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
 from litellm_enterprise.proxy.hooks.managed_files import (
     PROXY_LiteLLMManagedFiles,
     _provider_file_retrieve_credentials,
@@ -4006,6 +4007,37 @@ async def test_list_batches_from_managed_objects_table():
 
 
 @pytest.mark.asyncio
+async def test_list_batches_hides_the_output_location_a_create_stored():
+    from litellm.llms.base_llm.batches.transformation import BATCH_OUTPUT_URI_HIDDEN_PARAM
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    prisma_client = AsyncMock()
+    batch_record = MagicMock()
+    batch_record.unified_object_id = "arn:aws:bedrock:us-west-2:123456789012:model-invocation-job/abc1234567"
+    batch_record.file_object = json.dumps(
+        {
+            "id": "arn:aws:bedrock:us-west-2:123456789012:model-invocation-job/abc1234567",
+            "object": "batch",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "status": "in_progress",
+            "created_at": 1234567890,
+            "input_file_id": "file-input-1",
+            BATCH_OUTPUT_URI_HIDDEN_PARAM: "s3://request-out/litellm-batch-outputs/job-1/",
+        }
+    )
+    prisma_client.db.litellm_managedobjecttable.find_many.return_value = [batch_record]
+
+    result = await PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=prisma_client).list_user_batches(
+        user_api_key_dict=UserAPIKeyAuth(user_id="test-user"),
+        limit=10,
+    )
+
+    assert [batch.id for batch in result["data"]] == [batch_record.unified_object_id]
+    assert BATCH_OUTPUT_URI_HIDDEN_PARAM not in result["data"][0].model_dump()
+
+
+@pytest.mark.asyncio
 async def test_list_batches_from_managed_objects_table_empty_list():
     from litellm.proxy._types import UserAPIKeyAuth
 
@@ -5421,7 +5453,7 @@ def _owned_record(created_by, team_id):
     return record
 
 
-def _batch_response(batch_id, output_file_id=None, is_create=False):
+def _batch_response(batch_id, output_file_id=None, is_create=False, status="completed"):
     from litellm.types.utils import LiteLLMBatch
 
     batch = LiteLLMBatch(
@@ -5431,7 +5463,7 @@ def _batch_response(batch_id, output_file_id=None, is_create=False):
         endpoint="/v1/chat/completions",
         input_file_id="file-input789",
         object="batch",
-        status="completed",
+        status=status,
         output_file_id=output_file_id,
     )
     if is_create:
@@ -5726,6 +5758,54 @@ async def test_post_call_batch_sync_updates_existing_row():
     assert update_call.kwargs["where"] == {"unified_object_id": MODEL_ENCODED_BATCH_ID}
     assert update_call.kwargs["data"]["status"] == "completed"
     prisma_client.db.litellm_managedobjecttable.upsert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("billed_by_cost_poller", "reported_status", "stored_statuses"),
+    (
+        (True, "cancelled", []),
+        (True, "expired", []),
+        (True, "failed", []),
+        (True, "completed", ["completed"]),
+        (False, "cancelled", ["cancelled"]),
+    ),
+    ids=(
+        "cancelled_stays_for_the_poller",
+        "expired_stays_for_the_poller",
+        "failed_stays_for_the_poller",
+        "completed_is_stored",
+        "cancelled_is_stored_when_the_retrieve_bills_it",
+    ),
+)
+async def test_a_retrieve_never_hides_an_unmanaged_batch_from_the_cost_poller_that_bills_it(
+    billed_by_cost_poller: bool, reported_status: str, stored_statuses: list[str]
+):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    prisma_client = AsyncMock()
+    prisma_client.db.litellm_managedobjecttable.update_many.return_value = 1
+    prisma_client.db.litellm_managedobjecttable.find_first.return_value = _owned_record(
+        created_by="user_a", team_id="team_a"
+    )
+    proxy_managed_files = PROXY_LiteLLMManagedFiles(MagicMock(async_set_cache=AsyncMock()), prisma_client=prisma_client)
+
+    await proxy_managed_files.async_post_call_success_hook(
+        data={
+            "batch_id": RAW_PROVIDER_BATCH_ID,
+            "litellm_metadata": {UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: billed_by_cost_poller},
+        },
+        user_api_key_dict=UserAPIKeyAuth(user_id="user_b", team_id="team_a", parent_otel_span=MagicMock()),
+        response=_batch_response(RAW_PROVIDER_BATCH_ID, status=reported_status),
+    )
+
+    row_writes: Final = [
+        call.kwargs["data"]
+        for call in prisma_client.db.litellm_managedobjecttable.update_many.await_args_list
+        if "file_object" in call.kwargs["data"]
+    ]
+    assert [write["status"] for write in row_writes if "status" in write] == stored_statuses
+    assert [json.loads(write["file_object"])["status"] for write in row_writes] == [reported_status]
 
 
 @pytest.mark.asyncio
@@ -6177,6 +6257,95 @@ def _gemini_batch_output_row() -> LiteLLM_ManagedFileTable:
         created_by="owner",
         team_id="team-owner",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["v1", "v1beta"])
+@pytest.mark.parametrize(
+    ("role", "media"),
+    [
+        ("user", "file"),
+        ("user", "image_url"),
+        ("user", "input_image"),
+        ("user", "video_url"),
+        ("tool", "file"),
+        ("tool", "image_url"),
+        ("tool", "input_image"),
+        ("assistant", "image_url"),
+        ("assistant", "image_string"),
+        ("assistant-content", "video_url"),
+        ("system", "file"),
+        ("system", "image_url"),
+    ],
+)
+@pytest.mark.parametrize("has_access", [True, False], ids=["owner", "different-key"])
+async def test_chat_file_references_use_managed_file_access(
+    version: str, role: str, media: str, has_access: bool
+) -> None:
+    managed_files, _ = _managed_files_with_fake_prisma(_gemini_batch_output_row())
+    caller: Final = (
+        UserAPIKeyAuth(user_id="owner", team_id="team-owner")
+        if has_access
+        else UserAPIKeyAuth(user_id="other", team_id="team-other")
+    )
+    uri: Final = f"https://generativelanguage.googleapis.com/{version}/files/batch-out1"
+    part: Final = (
+        {"type": "file", "file": {"file_id": uri, "format": "application/pdf"}}
+        if media == "file"
+        else {"type": media, "video_url": {"url": uri, "format": "video/mp4"}}
+        if media == "video_url"
+        else {"image_url": uri}
+        if media == "image_string"
+        else {"type": media, "image_url": {"url": uri, "format": "image/png"}}
+    )
+    content_key: Final = "images" if role == "assistant" else "content"
+    message: Final = {"role": role.removesuffix("-content"), content_key: [part]}
+    request: Final = {"model": "gemini/gemini-4-argon", "messages": [message]}
+    if has_access:
+        result: Final = await managed_files.async_pre_call_hook(caller, DualCache(), request, "acompletion")
+        assert result == request
+    else:
+        with pytest.raises(HTTPException) as denied:
+            await managed_files.async_pre_call_hook(caller, DualCache(), request, "acompletion")
+        assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "message-content"])
+async def test_responses_input_checks_managed_file_access(nested: bool) -> None:
+    managed_files, _ = _managed_files_with_fake_prisma(_gemini_batch_output_row())
+    caller: Final = UserAPIKeyAuth(user_id="other", team_id="team-other")
+    file: Final = {"type": "input_file", "file_id": "https://generativelanguage.googleapis.com/v1/files/batch-out1"}
+    item: Final = {"role": "user", "content": [file]} if nested else file
+    request: Final = {"model": "gemini/gemini-4-argon", "input": [item]}
+
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(caller, DualCache(), request, "aresponses")
+
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["v1", "v1beta"])
+@pytest.mark.parametrize(("media_type", "field"), [("input_image", "image_url"), ("input_file", "file_url")])
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "message-content"])
+async def test_responses_media_urls_check_file_ownership(
+    version: str, media_type: str, field: str, nested: bool
+) -> None:
+    managed_files, _ = _managed_files_with_fake_prisma(_gemini_batch_output_row())
+    owner: Final = UserAPIKeyAuth(user_id="owner", team_id="team-owner")
+    other: Final = UserAPIKeyAuth(user_id="other", team_id="team-other")
+    uri: Final = f"https://generativelanguage.googleapis.com/{version}/files/batch-out1"
+    media: Final = {"type": media_type, field: uri}
+    item: Final = {"role": "user", "content": [media]} if nested else media
+    request: Final = {"model": "gemini/gemini-4-argon", "input": [item]}
+
+    result: Final = await managed_files.async_pre_call_hook(owner, DualCache(), request, "aresponses")
+
+    assert isinstance(result, dict) and result["input"] == request["input"]
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(other, DualCache(), request, "aresponses")
+    assert denied.value.status_code == 403
 
 
 @pytest.mark.asyncio

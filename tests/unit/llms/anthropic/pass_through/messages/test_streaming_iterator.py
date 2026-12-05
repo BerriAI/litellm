@@ -2,7 +2,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import datetime
-from typing import Final, Literal
+from typing import Final, Literal, cast
 from unittest.mock import patch
 
 import pytest
@@ -24,6 +24,8 @@ from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
     is_message_stop_chunk,
     is_provider_error_chunk,
     parse_anthropic_error_event,
+    sse_frames,
+    sse_frames_by_read,
 )
 from litellm.llms.anthropic.pass_through.safeguards import SafeguardsEvaluator
 from litellm.types.utils import Choices, Message, ModelResponse
@@ -253,6 +255,29 @@ def test_decoded_sse_data_line_swallows_invalid_json():
     malformed_frame = b"event: error\ndata: {not valid json\n\n"
     assert parse_anthropic_error_event(malformed_frame) is None
     assert is_provider_error_chunk(malformed_frame) is False
+
+
+@pytest.mark.parametrize(
+    "deep_payload",
+    [b"[" * 100_000 + b"]" * 100_000, b'{"a": ' * 100_000 + b"1" + b"}" * 100_000],
+    ids=["array", "object"],
+)
+def test_a_deeply_nested_data_line_does_not_hide_the_error_event_after_it(deep_payload: bytes):
+    deep_array_frame: Final = b"data: " + deep_payload + b"\n\n"
+    error_frame: Final = (
+        b'event: error\ndata: {"type": "error", "error": {"type": "internal_server_error", "message": "boom"}}\n\n'
+    )
+
+    assert parse_anthropic_error_event(deep_array_frame + error_frame) == ("internal_server_error", "boom", 500)
+    assert is_provider_error_chunk(deep_array_frame) is False
+
+
+def test_parse_anthropic_error_event_from_sse_bytearray():
+    sse_chunk: Final = bytearray(
+        b'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}\n\n'
+    )
+
+    assert parse_anthropic_error_event(sse_chunk) == ("overloaded_error", "Overloaded", 503)
 
 
 class TestIsAnthropicContentDeltaChunk:
@@ -1682,3 +1707,25 @@ async def test_safeguarded_sse_stream_reports_upstream_buffering_and_closes_the_
     assert SafeguardedAnthropicSSEStream(
         _chunked(b"", 1), _safeguards_evaluator(_OneVerdictClassifier("{}"))
     ).has_buffered_provider_output is False
+
+
+async def _reads(*chunks: bytes) -> AsyncIterator[bytes]:
+    for chunk in chunks:
+        yield chunk
+
+
+@pytest.mark.asyncio
+async def test_sse_frames_by_read_groups_the_frames_each_read_completes_and_ends_with_an_unterminated_tail():
+    reads: Final = [
+        frames
+        async for frames in sse_frames_by_read(_reads(b"event: a\n\nevent: b\n\nevent: c", b"\n\n", b"data: tail"))
+    ]
+    assert reads == [(b"event: a\n\n", b"event: b\n\n"), (b"event: c\n\n",), (b"data: tail",)]
+
+
+@pytest.mark.asyncio
+async def test_sse_frames_passes_a_parsed_event_through_after_the_partial_frame_read_before_it():
+    event: Final = {"type": "message_start", "message": {"id": "msg_1"}}
+    bridged_chunks: Final = (b"event: ping\n", event, b"data: x\n\n")
+    chunks: Final = cast("tuple[bytes, ...]", bridged_chunks)  # cast-ok: bridged streams yield events
+    assert [frame async for frame in sse_frames(_reads(*chunks))] == [b"event: ping\n", event, b"data: x\n\n"]

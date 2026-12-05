@@ -2,7 +2,8 @@ import importlib.util
 import os
 import re
 import sys
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping
+from contextlib import contextmanager
 from functools import lru_cache
 from itertools import accumulate, chain, repeat
 from logging import Logger
@@ -17,6 +18,7 @@ from litellm import Router, constants, provider_list
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     ADMIN_ONLY_BATCH_LIMIT_METADATA_KEYS,
+    AUTHENTICATION_FAILURE_MARKER,
     EMPTY_MAPPING,
     INVALID_VIRTUAL_KEY_ERROR_MARKER,
     MINIMUM_CUSTOM_KEY_LENGTH,
@@ -71,6 +73,25 @@ def is_invalid_virtual_key_error(exception: BaseException | None) -> bool:
     return getattr(exception, INVALID_VIRTUAL_KEY_ERROR_MARKER, False) is True
 
 
+def mark_authentication_failure(exception: BaseException) -> None:
+    """Stamp a refusal made before the caller's credential authenticated, so it leaves no spend log row."""
+    setattr(exception, AUTHENTICATION_FAILURE_MARKER, True)
+
+
+def is_authentication_failure(exception: BaseException) -> bool:
+    return getattr(exception, AUTHENTICATION_FAILURE_MARKER, False) is True
+
+
+@contextmanager
+def refusals_fail_authentication() -> Generator[None, None, None]:
+    """Marks whatever the block raises, for code that runs before the caller's credential authenticates."""
+    try:
+        yield
+    except Exception as e:
+        mark_authentication_failure(e)
+        raise
+
+
 def log_model_access_denial(exc: BaseException) -> None:
     if not isinstance(exc, ModelAccessDeniedProxyException):
         return
@@ -92,6 +113,12 @@ def mark_invalid_virtual_key_error(exception: ProxyException, is_invalid_virtual
     )
     setattr(marked_exception, INVALID_VIRTUAL_KEY_ERROR_MARKER, True)
     return marked_exception
+
+
+def bearer_credential(authorization: str) -> str | None:
+    scheme, _, credential = authorization.partition(" ")
+    token: Final = credential.strip()
+    return token if scheme.lower() == "bearer" and token else None
 
 
 def get_request_ip_address(request: Request, use_x_forwarded_for: bool | None = False) -> str | None:
@@ -491,6 +518,7 @@ _BANNED_REQUEST_BODY_PARAMS: Final[tuple[str, ...]] = (
     # stored credential's values and the caller's connection by the proxy's own
     # secret_fields, so a body-supplied value could only spoof either.
     "github_copilot_auth_type",
+    "github_copilot_host",
     "user_provider_credentials",
     "github_copilot_user_session",
     # Observability credentials, hosts, and project identifiers: derived

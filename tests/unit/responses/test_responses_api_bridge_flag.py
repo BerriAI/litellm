@@ -158,7 +158,7 @@ class TestUseResponsesApiBridgeFlag:
         )
 
         call_kwargs = mock_bridge_handler.call_args
-        all_kwargs = call_kwargs.kwargs if call_kwargs.kwargs else {}
+        all_kwargs = call_kwargs.kwargs["request_kwargs"]
         assert "use_chat_completions_api" not in all_kwargs
 
     @patch.object(
@@ -737,8 +737,7 @@ class TestUseResponsesApiBridgeFlag:
             "and follow-up with tool results"
         )
         for call in mock_bridge_handler.call_args_list:
-            all_kwargs = call.kwargs if call.kwargs else {}
-            assert "use_chat_completions_api" not in all_kwargs
+            assert "use_chat_completions_api" not in call.kwargs["request_kwargs"]
         assert result is not None
         assert result.id is not None
 
@@ -887,3 +886,13 @@ def test_registered_gpt_5_6_default_none_function_tools_stay_on_chat(monkeypatch
         model=model, custom_llm_provider="openai", tools=[_FUNCTION_TOOL], api_base="https://api.openai.com/v1"
     )
     assert info.get("mode") == "chat"
+
+
+@pytest.mark.parametrize(
+    ("model", "bridged"), [("chat-latest", True), ("gpt-chat-latest", False), ("my-gpt-chat-latest", False)]
+)
+def test_only_openais_own_chat_latest_sends_a_reasoning_summary_to_the_responses_api(model: str, bridged: bool) -> None:
+    info, _ = responses_api_bridge_check(
+        model=model, custom_llm_provider="openai", reasoning_effort="medium", reasoning_summary="auto"
+    )
+    assert (info.get("mode") == "responses") is bridged

@@ -3,9 +3,12 @@ Tests for VertexAIFilesConfig transformation methods (Issues 5-7).
 Includes tests for Vertex AI batch output transformation to OpenAI format.
 """
 
+import base64
+import io
 import json
 import re
 import urllib.parse
+import wave
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
@@ -34,48 +37,48 @@ def config():
 
 
 class TestParseGcsUri:
-    """Tests for the _parse_gcs_uri helper used by retrieve / content / delete."""
+    """Tests for the parse_gcs_uri helper used by retrieve / content / delete."""
 
     def test_should_parse_standard_gs_uri(self, config):
         file_id = "gs://my-bucket/litellm-vertex-files/path/to/object.jsonl"
-        bucket, encoded = config._parse_gcs_uri(file_id, litellm_params={"gcs_bucket_name": "my-bucket"})
+        bucket, encoded = config.parse_gcs_uri(file_id, litellm_params={"gcs_bucket_name": "my-bucket"})
         assert bucket == "my-bucket"
         assert encoded == urllib.parse.quote("litellm-vertex-files/path/to/object.jsonl", safe="")
 
     def test_should_parse_uri_with_nested_publisher_path(self, config):
         uri = "gs://litellm-local/litellm-vertex-files/publishers/google/models/gemini-2.0-flash-001/abc-123"
-        bucket, encoded = config._parse_gcs_uri(uri, litellm_params={"gcs_bucket_name": "litellm-local"})
+        bucket, encoded = config.parse_gcs_uri(uri, litellm_params={"gcs_bucket_name": "litellm-local"})
         assert bucket == "litellm-local"
         expected_path = "litellm-vertex-files/publishers/google/models/gemini-2.0-flash-001/abc-123"
         assert encoded == urllib.parse.quote(expected_path, safe="")
 
     def test_should_handle_url_encoded_input(self, config):
         encoded_uri = urllib.parse.quote("gs://my-bucket/litellm-vertex-files/some/path", safe="")
-        bucket, encoded = config._parse_gcs_uri(encoded_uri, litellm_params={"gcs_bucket_name": "my-bucket"})
+        bucket, encoded = config.parse_gcs_uri(encoded_uri, litellm_params={"gcs_bucket_name": "my-bucket"})
         assert bucket == "my-bucket"
         assert encoded == urllib.parse.quote("litellm-vertex-files/some/path", safe="")
 
     def test_should_reject_bucket_only(self, config):
         with pytest.raises(ValueError, match="object name"):
-            config._parse_gcs_uri("gs://my-bucket", litellm_params={"gcs_bucket_name": "my-bucket"})
+            config.parse_gcs_uri("gs://my-bucket", litellm_params={"gcs_bucket_name": "my-bucket"})
 
     def test_should_reject_no_gs_prefix(self, config):
         with pytest.raises(ValueError, match="gs://"):
-            config._parse_gcs_uri(
+            config.parse_gcs_uri(
                 "my-bucket/litellm-vertex-files/object.txt",
                 litellm_params={"gcs_bucket_name": "my-bucket"},
             )
 
     def test_should_reject_unmanaged_object_path(self, config):
         with pytest.raises(ValueError, match="LiteLLM-managed"):
-            config._parse_gcs_uri(
+            config.parse_gcs_uri(
                 "gs://my-bucket/private/object.txt",
                 litellm_params={"gcs_bucket_name": "my-bucket"},
             )
 
     def test_should_reject_request_supplied_legacy_flag(self, config):
         with pytest.raises(ValueError, match="LiteLLM-managed"):
-            config._parse_gcs_uri(
+            config.parse_gcs_uri(
                 "gs://my-bucket/private/object.txt",
                 litellm_params={
                     "gcs_bucket_name": "my-bucket",
@@ -85,7 +88,7 @@ class TestParseGcsUri:
 
     def test_should_allow_legacy_object_path_with_trusted_server_flag(self, config):
         trusted_credentials = MappingProxyType({"allow_legacy_cloud_file_ids": True})
-        bucket, encoded = config._parse_gcs_uri(
+        bucket, encoded = config.parse_gcs_uri(
             "gs://my-bucket/private/object.txt",
             litellm_params={
                 "gcs_bucket_name": "my-bucket",
@@ -98,7 +101,7 @@ class TestParseGcsUri:
 
     def test_should_reject_user_supplied_legacy_flag_snapshot(self, config):
         with pytest.raises(ValueError, match="LiteLLM-managed"):
-            config._parse_gcs_uri(
+            config.parse_gcs_uri(
                 "gs://my-bucket/private/object.txt",
                 litellm_params={
                     "gcs_bucket_name": "my-bucket",
@@ -108,7 +111,7 @@ class TestParseGcsUri:
 
     def test_should_keep_configured_prefix_for_legacy_object_path(self, config):
         trusted_credentials = MappingProxyType({"allow_legacy_cloud_file_ids": True})
-        bucket, encoded = config._parse_gcs_uri(
+        bucket, encoded = config.parse_gcs_uri(
             "gs://my-bucket/team-a/private/object.txt",
             litellm_params={
                 "gcs_bucket_name": "my-bucket/team-a",
@@ -122,7 +125,7 @@ class TestParseGcsUri:
     def test_should_reject_legacy_object_outside_configured_prefix(self, config):
         trusted_credentials = MappingProxyType({"allow_legacy_cloud_file_ids": True})
         with pytest.raises(ValueError, match="configured storage prefix"):
-            config._parse_gcs_uri(
+            config.parse_gcs_uri(
                 "gs://my-bucket/team-b/private/object.txt",
                 litellm_params={
                     "gcs_bucket_name": "my-bucket/team-a",
@@ -132,7 +135,7 @@ class TestParseGcsUri:
 
     def test_should_reject_unconfigured_bucket(self, config):
         with pytest.raises(ValueError, match="configured storage bucket"):
-            config._parse_gcs_uri(
+            config.parse_gcs_uri(
                 "gs://other-bucket/litellm-vertex-files/object.txt",
                 litellm_params={"gcs_bucket_name": "my-bucket"},
             )
@@ -584,6 +587,69 @@ class TestVertexBatchOutputTransformation:
         assert "message" in choice
         assert "content" in choice["message"]
         assert "Hello! How can I help you today?" in choice["message"]["content"]
+
+    @pytest.mark.parametrize(
+        ("request_body", "keeps_wav"),
+        [
+            (
+                {
+                    "generationConfig": {
+                        "responseModalities": ["AUDIO"],
+                        "responseFormat": {"audio": {"mimeType": "AUDIO_WAV"}},
+                    }
+                },
+                True,
+            ),
+            ({"generationConfig": {"responseModalities": ["AUDIO"]}}, False),
+            (
+                {
+                    "generationConfig": None,
+                    "generation_config": {
+                        "response_modalities": ["AUDIO"],
+                        "response_format": {"audio": {"mime_type": "AUDIO_WAV"}},
+                    },
+                },
+                True,
+            ),
+            (None, False),
+        ],
+        ids=["wav-asked", "no-mime-type", "wav-asked-under-snake-case-beside-null", "null-request"],
+    )
+    def test_tts_batch_output_audio_follows_the_mime_type_its_request_named(
+        self, config: VertexAIFilesConfig, request_body: Mapping[str, object] | None, keeps_wav: bool
+    ) -> None:
+        frames: Final = bytes(range(256)) * 8
+        wav: Final = io.BytesIO()
+        with wave.open(wav, "wb") as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(24000)
+            writer.writeframes(frames)
+        wav_base64: Final = base64.b64encode(wav.getvalue()).decode()
+        vertex_output: Final = {
+            "status": "",
+            "processed_time": "2026-11-17T08:00:00.000000+00:00",
+            "request": request_body,
+            "response": {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [{"inlineData": {"mimeType": "audio/wav", "data": wav_base64}}],
+                        },
+                        "finishReason": "STOP",
+                    }
+                ],
+                "modelVersion": "gemini-3.8-flash-tts",
+                "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 10, "totalTokenCount": 13},
+            },
+        }
+
+        transformed: Final = config._try_transform_vertex_batch_output_to_openai(json.dumps(vertex_output).encode())
+        result: Final = json.loads(transformed)
+
+        audio_data: Final = result["response"]["body"]["choices"][0]["message"]["audio"]["data"]
+        assert base64.b64decode(audio_data) == (wav.getvalue() if keeps_wav else frames)
 
     def test_transform_error_vertex_batch_output(self, config):
         """Test transformation of an error Vertex AI batch output"""
@@ -1240,6 +1306,11 @@ def _embeddings_entry(**overrides):
     return entry
 
 
+def _clip_entry(custom_id: str, video_metadata: Mapping[str, object], **body: object) -> dict[str, object]:
+    clip: Final = {"type": "file", "file": {"file_id": "gs://my-bucket/clip.mp4", "video_metadata": dict(video_metadata)}}
+    return _embeddings_entry(custom_id=custom_id, body={"model": "gemini-embedding-2", "input": [clip], **body})
+
+
 class TestVertexEmbeddingsBatchInputTranslation:
     """
     /v1/embeddings batch lines must be translated to Vertex's Gemini Embedding batch
@@ -1328,6 +1399,19 @@ class TestVertexEmbeddingsBatchInputTranslation:
                 "video_metadata": {"startOffset": "3s", "endOffset": "6s"},
             }
         ]
+
+    def test_should_refuse_the_upload_naming_the_line_whose_window_samples_no_frames(
+        self, config: VertexAIFilesConfig
+    ) -> None:
+        from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+        entries: Final = (
+            _clip_entry("request-1", {"start_offset": "0s", "end_offset": "10s"}),
+            _clip_entry("request-2", {"fps": 0.2, "start_offset": "0s", "end_offset": "1s"}),
+        )
+        with pytest.raises(VertexAIError, match=r"line 2 .*\(1s\) at 0\.2 fps rounds to 0 frames") as exc_info:
+            _uploaded_rows(config, {"gcs_bucket_name": "my-bucket", "model": "vertex_ai/gemini-embedding-2"}, entries)
+        assert exc_info.value.status_code == 400
 
     def test_should_translate_multimodal_gcs_input(self):
         (row,) = _wrap_entries(
@@ -2847,6 +2931,398 @@ def test_drop_params_keeps_json_schema_literals_whole_while_dropping_annotations
         "type": "object",
         "properties": {"answer": answer},
     }
+
+
+_OPTIONAL_TAGS: Final = MappingProxyType(
+    {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}], "title": "Tags"}
+)
+_OPTIONAL_TAGS_ALIGNED: Final = MappingProxyType(
+    {
+        "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null", "items": {"type": "string"}}],
+        "title": "Tags",
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("field", "uploaded_field"),
+    [
+        (_OPTIONAL_TAGS, _OPTIONAL_TAGS_ALIGNED),
+        (
+            {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+            {"anyOf": [{"type": "string", "items": {"type": "string"}}, {"type": "array", "items": {"type": "string"}}]},
+        ),
+        (
+            {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]},
+            {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "null", "format": "date-time"}]},
+        ),
+        (
+            {"oneOf": [{"type": "integer", "minimum": 0}, {"type": "string", "maxLength": 3}]},
+            {
+                "oneOf": [
+                    {"type": "integer", "minimum": 0, "maxLength": 3},
+                    {"type": "string", "maxLength": 3, "minimum": 0},
+                ]
+            },
+        ),
+        (
+            {"type": "array", "prefixItems": [{"type": "string", "format": "date"}, {"type": "integer", "minimum": 1}]},
+            {
+                "type": "array",
+                "prefixItems": [
+                    {"type": "string", "format": "date", "minimum": 1},
+                    {"type": "integer", "minimum": 1, "format": "date"},
+                ],
+            },
+        ),
+        (
+            {
+                "anyOf": [
+                    {
+                        "type": "array",
+                        "items": {"anyOf": [{"type": "array", "items": {"type": "integer", "minimum": 1}}, {"type": "null"}]},
+                    },
+                    {"type": "null"},
+                ]
+            },
+            {
+                "anyOf": [
+                    {
+                        "type": "array",
+                        "items": {
+                            "anyOf": [
+                                {"type": "array", "items": {"type": "integer", "minimum": 1}},
+                                {"type": "null", "items": {"type": "integer", "minimum": 1}},
+                            ]
+                        },
+                    },
+                    {"type": "null", "items": {}},
+                ]
+            },
+        ),
+        (
+            {"anyOf": [{"type": "string", "description": "a name"}, {"type": "integer", "description": "an id"}]},
+            {"anyOf": [{"type": "string", "description": "a name"}, {"type": "integer", "description": "an id"}]},
+        ),
+        (
+            {"anyOf": [{"type": "string", "default": None}, {"type": "object", "default": {"city": "Paris"}}]},
+            {"anyOf": [{"type": "string", "default": None}, {"type": "object", "default": {"city": "Paris"}}]},
+        ),
+        (
+            {"anyOf": [{"type": "array", "prefixItems": None}, {"type": "array", "prefixItems": [{"type": "string"}]}]},
+            {"anyOf": [{"type": "array", "prefixItems": None}, {"type": "array", "prefixItems": [{"type": "string"}]}]},
+        ),
+        (
+            {"anyOf": [{"type": "string", "format": "date", "title": "Due", "description": "A date"}, {"type": "integer"}]},
+            {
+                "anyOf": [
+                    {"type": "string", "format": "date", "title": "Due", "description": "A date"},
+                    {"type": "integer", "format": "date", "title": "", "description": ""},
+                ]
+            },
+        ),
+        (
+            {"anyOf": [{"type": "string", "readOnly": True, "nullable": True}, {"type": "integer"}]},
+            {
+                "anyOf": [
+                    {"type": "string", "readOnly": True, "nullable": True},
+                    {"type": "integer", "readOnly": False, "nullable": False},
+                ]
+            },
+        ),
+        (
+            {"anyOf": [{"type": "array", "contains": {"type": "string"}, "minContains": 1, "maxContains": 3}, {"type": "null"}]},
+            {
+                "anyOf": [
+                    {"type": "array", "contains": {"type": "string"}, "minContains": 1, "maxContains": 3},
+                    {"type": "null", "minContains": 1, "maxContains": 3},
+                ]
+            },
+        ),
+    ],
+    ids=[
+        "optional_list",
+        "string_or_list",
+        "optional_datetime",
+        "integer_or_string",
+        "tuple_items",
+        "nested_optional_lists",
+        "already_aligned",
+        "null_beside_object",
+        "null_beside_schema_list",
+        "annotations_beside_another_type",
+        "read_only_and_nullable",
+        "contains_bounds",
+    ],
+)
+def test_a_json_schema_union_gives_each_branch_the_keys_its_siblings_set_that_do_not_apply_to_it(
+    config: VertexAIFilesConfig, field: Mapping[str, object], uploaded_field: Mapping[str, object]
+) -> None:
+    """Vertex loads a batch file into BigQuery, which merges the keys of every anyOf branch, so one Optional[list[str]]
+    field failed its row with 'schema at properties.tags.anyOf.1.items must be a boolean or an object'"""
+    assert _uploaded_json_schema(
+        config, _GEMINI_DEPLOYMENT, {"type": "object", "properties": {"tags": dict(field)}}
+    ) == {"type": "object", "properties": {"tags": uploaded_field}}
+
+
+@pytest.mark.parametrize(
+    ("branches", "uploaded_branches"),
+    [
+        (
+            [{"type": "string", "format": "date-time"}, {"type": "string"}],
+            [{"type": "string", "format": "date-time"}, {"type": "string", "format": ""}],
+        ),
+        (
+            [{"type": "string", "format": "uri", "minLength": 1}, {"type": "string"}],
+            [{"type": "string", "format": "uri", "minLength": 1}, {"type": "string", "format": "", "minLength": 0}],
+        ),
+        (
+            [{"type": "string", "pattern": "^[A-Z]+$"}, {"type": "string"}],
+            [{"type": "string", "pattern": "^[A-Z]+$"}, {"type": "string", "pattern": ""}],
+        ),
+        (
+            [
+                {"type": "array", "items": {"type": "string"}, "uniqueItems": True, "minItems": 1},
+                {"type": "array", "items": {"type": "string"}},
+            ],
+            [
+                {"type": "array", "items": {"type": "string"}, "uniqueItems": True, "minItems": 1},
+                {"type": "array", "items": {"type": "string"}, "uniqueItems": False, "minItems": 0},
+            ],
+        ),
+        (
+            [{"type": "string", "format": "date-time"}, {"type": "string"}, {"type": "null"}],
+            [{"type": "string", "format": "date-time"}, {"type": "string", "format": ""}, {"type": "null", "format": ""}],
+        ),
+    ],
+    ids=["datetime_or_string", "url_or_string", "pattern_or_string", "set_or_list", "optional_datetime_or_string"],
+)
+def test_a_json_schema_union_gives_a_branch_of_the_same_type_the_value_that_changes_nothing(
+    config: VertexAIFilesConfig, branches: list[dict[str, object]], uploaded_branches: list[dict[str, object]]
+) -> None:
+    """A `datetime | str` field still failed its row with 'value at properties.when.anyOf.1 must be a string', since a
+    copied `format` would stop the plain string branch from taking any string"""
+    assert _uploaded_json_schema(
+        config, _GEMINI_DEPLOYMENT, {"type": "object", "properties": {"when": {"anyOf": branches}}}
+    ) == {"type": "object", "properties": {"when": {"anyOf": uploaded_branches}}}
+
+
+def test_a_json_schema_optional_object_gives_its_null_branch_the_objects_keys_but_not_its_required_list(
+    config: VertexAIFilesConfig,
+) -> None:
+    address_keys: Final = {
+        "title": "Address",
+        "description": "A mailing address",
+        "properties": {
+            "city": {"type": "string", "title": "City"},
+            "zip": {"type": "string", "pattern": "^[0-9]{5}$", "examples": ["94133"]},
+        },
+        "additionalProperties": False,
+    }
+    address: Final = {"type": "object", **address_keys, "required": ["city"]}
+    schema: Final = {"type": "object", "properties": {"address": {"anyOf": [address, {"type": "null"}]}}}
+
+    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == {
+        "type": "object",
+        "properties": {
+            "address": {
+                "anyOf": [
+                    address,
+                    {
+                        "type": "null",
+                        "title": "",
+                        "description": "",
+                        "properties": {
+                            "city": {"type": "string", "title": ""},
+                            "zip": {"type": "string", "pattern": "^[0-9]{5}$"},
+                        },
+                        "additionalProperties": False,
+                    },
+                ]
+            }
+        },
+    }
+
+
+def test_a_responses_row_json_schema_union_gives_each_branch_the_keys_its_siblings_set(
+    config: VertexAIFilesConfig,
+) -> None:
+    entry: Final = _responses_entry(
+        {
+            "model": "gemini-2.5-flash",
+            "input": "hi",
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "post",
+                    "schema": {"type": "object", "properties": {"tags": dict(_OPTIONAL_TAGS)}},
+                }
+            },
+        }
+    )
+
+    (row,) = TypeAdapter(tuple[dict[str, object]]).validate_python(_uploaded_rows(config, _GEMINI_DEPLOYMENT, [entry]))
+
+    assert TypeAdapter(dict[str, object]).validate_python(_request_of(row)["generation_config"])[
+        "response_json_schema"
+    ] == {"type": "object", "properties": {"tags": _OPTIONAL_TAGS_ALIGNED}}
+
+
+_UNMERGEABLE_PET: Final = MappingProxyType(
+    {
+        "anyOf": [
+            {"type": "object", "properties": {"bark": {"type": "boolean"}}},
+            {"type": "object", "properties": {"meow": {"type": "boolean"}}},
+        ]
+    }
+)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        dict(_UNMERGEABLE_PET),
+        {"anyOf": [{}, {"type": "null"}]},
+        {"anyOf": [{"type": ["string", "null"]}, {"type": "integer"}]},
+        {"anyOf": [{"type": "array", "items": True}, {"type": "array", "items": {"type": "string"}}]},
+        {"anyOf": [True, {"type": "string"}]},
+        {"anyOf": [{"type": "string", "maxLength": 3}, {"type": "string"}]},
+        {
+            "anyOf": [
+                {"type": "object", "properties": {"format": {"type": "string"}}},
+                {"type": "object", "properties": {}},
+            ]
+        },
+    ],
+    ids=[
+        "objects_with_different_properties",
+        "untyped_branch",
+        "type_list_beside_type_name",
+        "boolean_items_beside_schema_items",
+        "boolean_branch_beside_schema_branch",
+        "bound_with_no_value_that_changes_nothing",
+        "objects_with_a_property_named_like_a_keyword",
+    ],
+)
+def test_a_json_schema_union_bigquery_cannot_merge_goes_as_is_even_with_drop_params(
+    config: VertexAIFilesConfig, field: Mapping[str, object]
+) -> None:
+    schema: Final = {"type": "object", "properties": {"pet": field}}
+
+    assert _uploaded_json_schema(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, schema) == schema
+
+
+def test_a_file_with_a_json_schema_union_bigquery_cannot_merge_still_uploads_every_row(
+    config: VertexAIFilesConfig,
+) -> None:
+    unmergeable: Final = {"type": "object", "properties": {"pet": dict(_UNMERGEABLE_PET)}}
+    optional_tags: Final = {"type": "object", "properties": {"tags": dict(_OPTIONAL_TAGS)}}
+    entries: Final = (
+        dict(_chat_entry("gemini-2.5-flash", {})),
+        _schema_entry(unmergeable),
+        _schema_entry(optional_tags),
+    )
+
+    rows: Final = TypeAdapter(tuple[dict[str, object], ...]).validate_python(
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    )
+
+    assert [
+        TypeAdapter(dict[str, object]).validate_python(_request_of(row).get("generation_config", {})).get(
+            "response_json_schema"
+        )
+        for row in rows
+    ] == [None, unmergeable, {"type": "object", "properties": {"tags": _OPTIONAL_TAGS_ALIGNED}}]
+
+
+def test_a_json_schema_union_that_grows_past_the_inlining_budget_once_aligned_goes_as_is(
+    config: VertexAIFilesConfig,
+) -> None:
+    lines: Final = {f"line_{index}": {"type": "string", "description": "x" * 100} for index in range(1000)}
+    address: Final = {"type": "object", "properties": lines}
+    schema: Final = {"type": "object", "properties": {"address": {"anyOf": [address, *[{"type": "null"}] * 300]}}}
+
+    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == schema
+
+
+def test_a_json_schema_union_counts_escaped_json_bytes_against_the_growth_budget(
+    config: VertexAIFilesConfig,
+) -> None:
+    from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
+
+    fields: Final = {f"{'я' * 100}{index}": {"type": "string"} for index in range(1000)}
+    null_branches: Final = DEFS_MAX_INLINED_BYTES // len(json.dumps({"properties": fields})) + 1
+    branches: Final = [{"type": "object", "properties": fields}, *[{"type": "null"}] * null_branches]
+    schema: Final = {"type": "object", "properties": {"value": {"anyOf": branches}}}
+
+    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == schema
+
+
+def test_a_small_json_schema_union_that_would_grow_past_the_budget_goes_as_is_without_building_it(
+    config: VertexAIFilesConfig,
+) -> None:
+    import tracemalloc
+
+    fields: Final = {f"field_{index}": {"type": "string"} for index in range(1500)}
+    branches: Final = [{"type": "object", "properties": fields}, *[{"type": "null", "properties": {}}] * 1500]
+    schema: Final = {"type": "object", "properties": {"value": {"anyOf": branches}}}
+
+    tracemalloc.start()
+    try:
+        uploaded: Final = _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert uploaded == schema
+    assert peak_bytes < 32 * 1024 * 1024
+
+
+def test_a_json_schema_nested_past_the_recursion_cap_goes_as_is(config: VertexAIFilesConfig) -> None:
+    from functools import reduce
+
+    from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+
+    nested: Final = reduce(
+        lambda inner, _: {"type": "array", "items": inner}, range(DEFAULT_MAX_RECURSE_DEPTH), dict(_OPTIONAL_TAGS)
+    )
+    schema: Final = {"type": "object", "properties": {"grid": nested}}
+
+    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == schema
+
+
+def _many_fields_union(seed: int, field_count: int, null_branches: int) -> dict[str, object]:
+    fields: Final = {f"field_{seed}_{index}": {"type": "string"} for index in range(field_count)}
+    return {
+        "type": "object",
+        "properties": {"value": {"anyOf": [{"type": "object", "properties": fields}, *[{"type": "null"}] * null_branches]}},
+    }
+
+
+@pytest.mark.parametrize(
+    ("field_count", "null_branches"),
+    [(8000, 1), (200, 100)],
+    ids=["large_schema", "small_schema_that_grows_large_once_aligned"],
+)
+def test_aligned_json_schemas_a_worker_keeps_between_uploads_stay_small(
+    config: VertexAIFilesConfig, field_count: int, null_branches: int
+) -> None:
+    import gc
+    import tracemalloc
+
+    _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _many_fields_union(-1, field_count, null_branches))
+    gc.collect()
+    tracemalloc.start(16)
+    try:
+        for seed in range(8):
+            _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _many_fields_union(seed, field_count, null_branches))
+        gc.collect()
+        snapshot: Final = tracemalloc.take_snapshot()
+    finally:
+        tracemalloc.stop()
+
+    vertex_files_code: Final = tracemalloc.Filter(True, "*/litellm/llms/vertex_ai/files/*", all_frames=True)
+    assert sum(trace.size for trace in snapshot.filter_traces((vertex_files_code,)).traces) < 1024 * 1024
 
 
 _DEEPWIKI_SERVER: Final = {"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"}

@@ -17,7 +17,7 @@ following the OpenAI Response API format.
 import asyncio
 import json
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Final, Optional
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -25,6 +25,10 @@ from fastapi import Request
 from pydantic import ValidationError
 
 from litellm.proxy.response_polling.polling_handler import ResponsePollingHandler
+from litellm.responses.litellm_completion_transformation.transformation import (
+    _redacted_history_error,
+    previous_response_not_found,
+)
 
 
 class TestResponsePollingHandler:
@@ -1759,6 +1763,68 @@ class TestBackgroundStreamingTerminalEvents:
         final_call = handler.update_state.call_args_list[-1]
         assert final_call.kwargs["status"] == "completed"
         assert final_call.kwargs["usage"] == {"input_tokens": 13, "output_tokens": 10}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "refusal, reason",
+        [
+            pytest.param(
+                previous_response_not_found(("resp_unknown",), "claude-sonnet-4-6", "anthropic"),
+                "not found.",
+                id="unknown_id",
+            ),
+            pytest.param(
+                _redacted_history_error(("resp_unknown",), "claude-sonnet-4-6", "anthropic"),
+                "cannot be replayed.",
+                id="turns_stored_redacted",
+            ),
+        ],
+    )
+    async def test_a_request_refused_before_streaming_polls_failed_with_its_reason(
+        self, refusal: Exception, reason: str
+    ):
+        from litellm.proxy.response_polling.background_streaming import (
+            background_streaming_task,
+        )
+
+        handler: Final = AsyncMock(spec=ResponsePollingHandler)
+        kwargs: Final = _make_background_streaming_kwargs("poll_refused", handler)
+
+        with patch(  # test-quality-ok: the processor is built inside the task, same idiom as the sibling tests
+            "litellm.proxy.response_polling.background_streaming.ProxyBaseLLMRequestProcessing"
+        ) as MockProcessor:
+            MockProcessor.return_value.base_process_llm_request = AsyncMock(side_effect=refusal)
+            await background_streaming_task(**kwargs)
+
+        final_call: Final = handler.update_state.call_args_list[-1]
+        assert final_call.kwargs["status"] == "failed"
+        assert final_call.kwargs["error"]["code"] == "previous_response_not_found"
+        assert final_call.kwargs["error"]["message"].startswith(f"Previous response with id 'resp_unknown' {reason}")
+
+    @pytest.mark.asyncio
+    async def test_any_other_failure_before_streaming_keeps_its_background_error_shape(self):
+        from litellm.exceptions import RateLimitError
+        from litellm.proxy.response_polling.background_streaming import (
+            background_streaming_task,
+        )
+
+        failure: Final = RateLimitError(message="slow down", llm_provider="openai", model="gpt-5.4-mini")
+        handler: Final = AsyncMock(spec=ResponsePollingHandler)
+        kwargs: Final = _make_background_streaming_kwargs("poll_rate_limited", handler)
+
+        with patch(  # test-quality-ok: the processor is built inside the task, same idiom as the sibling tests
+            "litellm.proxy.response_polling.background_streaming.ProxyBaseLLMRequestProcessing"
+        ) as MockProcessor:
+            MockProcessor.return_value.base_process_llm_request = AsyncMock(side_effect=failure)
+            await background_streaming_task(**kwargs)
+
+        final_call: Final = handler.update_state.call_args_list[-1]
+        assert final_call.kwargs["status"] == "failed"
+        assert final_call.kwargs["error"] == {
+            "type": "internal_error",
+            "message": str(failure),
+            "code": "background_streaming_error",
+        }
 
 
 class TestEdgeCases:

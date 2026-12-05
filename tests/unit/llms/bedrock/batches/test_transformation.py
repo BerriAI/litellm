@@ -14,11 +14,15 @@ URL/ARN handling, and the error class. AWS auth/sigv4 is the only external seam
 we mock; everything else runs for real.
 """
 
+import json
+from collections.abc import Callable, Mapping
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 
+import litellm
 from litellm.llms.bedrock.batches.transformation import BedrockBatchesConfig
 from litellm.types.utils import LlmProviders
 
@@ -138,6 +142,45 @@ def test_create_request_defaults_output_bucket_to_input_bucket(config):
         bedrock_request["outputDataConfig"]["s3OutputDataConfig"]["s3Uri"]
         == "s3://same-bucket/litellm-batch-outputs/litellm-batch-cafef00d/"
     )
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "output_bucket_env", "expected_output_prefix"),
+    (
+        ({"s3_output_bucket_name": "deployment-out"}, "env-out", "s3://deployment-out/litellm-batch-outputs/"),
+        ({}, "env-out", "s3://env-out/litellm-batch-outputs/"),
+        ({"s3_output_bucket_name": ""}, "env-out", "s3://env-out/litellm-batch-outputs/"),
+        ({}, None, "s3://in-bucket/litellm-batch-outputs/"),
+    ),
+    ids=("deployment_output_bucket", "env_output_bucket", "blank_deployment_output_bucket", "next_to_the_input"),
+)
+def test_create_request_writes_the_output_where_the_output_bucket_settings_point(
+    config, monkeypatch, litellm_params, output_bucket_env, expected_output_prefix
+):
+    monkeypatch.delenv("AWS_S3_BUCKET_OWNER", raising=False)
+    monkeypatch.delenv("AWS_S3_ENCRYPTION_KEY_ID", raising=False)
+    if output_bucket_env is None:
+        monkeypatch.delenv("AWS_S3_OUTPUT_BUCKET_NAME", raising=False)
+    else:
+        monkeypatch.setenv("AWS_S3_OUTPUT_BUCKET_NAME", output_bucket_env)
+
+    result = config.transform_create_batch_request(
+        model="m",
+        create_batch_data={"input_file_id": "s3://in-bucket/litellm-bedrock-files-m.jsonl"},
+        optional_params={},
+        litellm_params={
+            **litellm_params,
+            "aws_batch_role_arn": "arn:aws:iam::1:role/r",
+            "aws_access_key_id": "AKIAEXAMPLE",
+            "aws_secret_access_key": "secret",
+            "aws_region_name": "us-west-2",
+        },
+    )
+
+    body = json.loads(result["data"])
+    assert body["outputDataConfig"] == {
+        "s3OutputDataConfig": {"s3Uri": f"{expected_output_prefix}{body['jobName']}/"}
+    }
 
 
 def test_create_request_adds_kms_encryption_key_when_provided(config):
@@ -573,6 +616,58 @@ def test_create_response_default_endpoint_when_no_original_request(config):
     assert out.completion_window == "24h"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", (False, True), ids=("sync", "async"))
+async def test_create_batch_keeps_the_output_location_it_sent_out_of_the_user_response(config, monkeypatch, is_async):
+    from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
+    from litellm.llms.base_llm.batches.transformation import BATCH_OUTPUT_URI_HIDDEN_PARAM
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+    from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+
+    monkeypatch.setenv("AWS_S3_OUTPUT_BUCKET_NAME", "env-out")
+    monkeypatch.delenv("AWS_S3_BUCKET_OWNER", raising=False)
+    monkeypatch.delenv("AWS_S3_ENCRYPTION_KEY_ID", raising=False)
+    client: Final = MagicMock(spec=AsyncHTTPHandler if is_async else HTTPHandler)
+    client.post.return_value = httpx.Response(
+        status_code=200,
+        json={"jobArn": ARN, "status": "Submitted"},
+        request=httpx.Request("POST", "https://bedrock.us-west-2.amazonaws.com/model-invocation-job"),
+    )
+
+    created = BaseLLMHTTPHandler().create_batch(
+        create_batch_data={
+            "input_file_id": "s3://in-bucket/litellm-bedrock-files-m.jsonl",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "metadata": {"user": "alice"},
+        },
+        litellm_params={
+            "s3_output_bucket_name": "request-out",
+            "aws_batch_role_arn": "arn:aws:iam::1:role/r",
+            "aws_access_key_id": "AKIAEXAMPLE",
+            "aws_secret_access_key": "secret",
+            "aws_region_name": "us-west-2",
+        },
+        provider_config=config,
+        headers={},
+        api_base=None,
+        api_key=None,
+        logging_obj=MagicMock(),
+        _is_async=is_async,
+        client=client,
+        model="m",
+    )
+    batch = await created if is_async else created
+
+    sent_output_uri: Final = json.loads(client.post.call_args.kwargs["data"])["outputDataConfig"][
+        "s3OutputDataConfig"
+    ]["s3Uri"]
+    assert sent_output_uri.startswith("s3://request-out/litellm-batch-outputs/")
+    assert getattr(batch, HIDDEN_PARAMS_ATTR)[BATCH_OUTPUT_URI_HIDDEN_PARAM] == sent_output_uri
+    assert batch.metadata == {"user": "alice"}
+    assert "request-out" not in batch.model_dump_json()
+
+
 def test_create_response_raises_on_unparseable_body(config):
     bad = httpx.Response(status_code=200, text="not-json")
     with pytest.raises(ValueError, match="Failed to parse Bedrock batch response"):
@@ -803,6 +898,61 @@ def test_retrieve_response_no_errors_when_no_message(config):
         litellm_params={},
     )
     assert out.errors is None
+
+
+@pytest.mark.parametrize(
+    "job_model_id,expected_endpoint",
+    [
+        ("amazon.titan-embed-text-v2:0", "/v1/embeddings"),
+        ("arn:aws:bedrock:us-west-2::foundation-model/amazon.titan-embed-text-v2:0", "/v1/embeddings"),
+        ("anthropic.claude-3-5-sonnet-20240620-v1:0", "/v1/chat/completions"),
+        ("a-model-the-cost-map-does-not-list", "/v1/chat/completions"),
+        (None, "/v1/chat/completions"),
+    ],
+)
+def test_retrieve_response_endpoint_follows_the_job_models_mode(
+    config: BedrockBatchesConfig, job_model_id: str | None, expected_endpoint: str
+) -> None:
+    out: Final = config.transform_retrieve_batch_response(
+        model=None,
+        raw_response=_raw({"jobArn": ARN, "status": "InProgress", "modelId": job_model_id}),
+        logging_obj=MagicMock(),
+        litellm_params={},
+    )
+    assert out.endpoint == expected_endpoint
+
+
+def _is_bedrock_embedding_model(cost_map_entry: Mapping[str, object]) -> bool:
+    return cost_map_entry.get("litellm_provider") == "bedrock" and cost_map_entry.get("mode") == "embedding"
+
+
+def _with_batch_mode(entry: Mapping[str, object]) -> dict[str, object]:
+    return {**entry, "mode": "batch"}
+
+
+def _without_vector_size(entry: Mapping[str, object]) -> dict[str, object]:
+    return {key: value for key, value in entry.items() if key != "output_vector_size"}
+
+
+@pytest.mark.parametrize("edit_row", [_with_batch_mode, _without_vector_size])
+@pytest.mark.parametrize(
+    "job_model_id",
+    sorted(model_id for model_id, entry in litellm.model_cost.items() if _is_bedrock_embedding_model(entry)),
+)
+def test_retrieve_response_endpoint_stays_embeddings_while_the_row_keeps_either_embedding_signal(
+    config: BedrockBatchesConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    job_model_id: str,
+    edit_row: Callable[[Mapping[str, object]], dict[str, object]],
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, job_model_id, edit_row(litellm.model_cost[job_model_id]))
+    out: Final = config.transform_retrieve_batch_response(
+        model=None,
+        raw_response=_raw({"jobArn": ARN, "status": "InProgress", "modelId": job_model_id}),
+        logging_obj=MagicMock(),
+        litellm_params={},
+    )
+    assert out.endpoint == "/v1/embeddings"
 
 
 def test_retrieve_response_enriches_metadata(config):

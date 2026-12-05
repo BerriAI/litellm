@@ -92,6 +92,8 @@ ignored_function_names = [
     "_wait_for_scheduler_turn",  # Tested through prioritized acompletion and atext_completion in test_router.py
     "arm_routing_read_prefetch",  # Tested in tests/unit/caching/test_request_redis_batch_pre_call.py (file lacks "router" in name)
     "_deployment_params_base_model",  # Tested through log_retry in test_router_helper_utils.py
+    "_deployment_usage_keys",  # Tested through image_generation and aimage_generation in test_router_helper_utils.py
+    "_count_sync_image_answer_usage",  # Tested through image_generation in test_router_helper_utils.py
     "_configured_model_info",  # Tested through get_configured_service_tiers in test_router.py
     "_routable_deployments",  # Tested through get_configured_service_tiers and get_routable_upstream_model in test_router.py
     "_async_get_available_deployment",  # Body of the `route {model}` phase wrapper, exercised through async_get_available_deployment in test_router.py
@@ -134,6 +136,24 @@ ignored_function_names = [
     "_provider_model_id",  # Tested through get_router_model_info in test_router_model_cost_isolation.py
     "_names_route_model",  # Tested through get_router_model_info in test_router_model_cost_isolation.py
     "_declared_base_model",  # Tested through get_router_model_info in test_router_model_cost_isolation.py
+    "_is_sse_comment_frame",  # Tested through the keepalive sharing a read with the retry's message_start test in test_router.py
+    "_is_keepalive_frame",  # Tested through the keepalive sharing a read with the retry's message_start test in test_router.py
+    "_stands_apart",  # Tested through the keepalive sharing a read with the retry's message_start test in test_router.py
+    "_message_start_apart",  # Tested through the keepalive sharing a read with the retry's message_start test in test_router.py
+    "_opens_message_start",  # Tested through every live message_start retry test in test_router.py
+    "_whole_frames_by_read",  # Tested through every live message_start retry test in test_router.py
+    "_goes_out_live_while_held",  # Tested through the live and held message_start tests in test_router.py
+    "_is_whole_message_start",  # Tested through the first attempt cut inside its message_start test in test_router.py
+    "_message_start_id",  # Tested through the retry tests that log the message id the client saw in test_router.py
+    "_anthropic_stream_logging",  # Tested through the retry tests that log the message id the client saw in test_router.py
+    "_keep_client_message_id",  # Tested through the retry tests that log the message id the client saw in test_router.py
+    "note_client_message_start",  # Tested through the retry tests that log the message id the client saw in test_router.py
+    "adopt_client_message_id",  # Tested through the retry tests that log the message id the client saw in test_router.py
+    "source_logging",  # Tested through the retry tests that log the message id the client saw in test_router.py
+    "_anthropic_replayed_stream",  # Tested through the retry answering without streaming test in test_router.py
+    "_anthropic_messages_other_fallback_available",  # Tested through the fallback-held and fallbacks-off tests in test_router.py
+    "adopt_final_response_cost",  # Tested through the router stream final cost tests in test_cost_calculator.py
+    "_adopt_final_response_cost",  # Tested through the router stream final cost tests in test_cost_calculator.py
 ]
 
 
