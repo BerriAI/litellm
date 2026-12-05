@@ -902,18 +902,25 @@ def _remove_thought_signatures_from_messages(messages: list, thought_signature_s
 
 
 def messages_without_foreign_thought_signatures(
-    model: str, messages: Sequence[Mapping[str, object]], custom_llm_provider: object
+    messages: Sequence[Mapping[str, object]], targets: Callable[[], Iterable[tuple[str | None, str | None]]]
 ) -> Sequence[object] | None:
-    """Messages with Gemini thought signatures cut from tool call ids, or None when the target keeps them."""
-    from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+    """Messages with Gemini thought signatures cut from tool call ids, or None unless every target drops them."""
     from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 
     given: Final = list(messages)
     unsigned: Final = _remove_thought_signatures_from_messages(given, THOUGHT_SIGNATURE_SEPARATOR)
-    declared: Final = custom_llm_provider if isinstance(custom_llm_provider, str) and custom_llm_provider else None
-    if unsigned == given or _is_gemini_model(model, declared or inferred_provider(model)):
+    if unsigned == given:
+        return None
+    resolved: Final = tuple(targets())
+    if not resolved or any(_keeps_thought_signatures(model, provider) for model, provider in resolved):
         return None
     return unsigned
+
+
+def _keeps_thought_signatures(model: str | None, custom_llm_provider: str | None) -> bool:
+    from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+
+    return model is None or _is_gemini_model(model, custom_llm_provider or inferred_provider(model))
 
 
 _THOUGHT_SIGNED_RESPONSES_ITEM_KEYS: Final = frozenset({"id", "call_id"})

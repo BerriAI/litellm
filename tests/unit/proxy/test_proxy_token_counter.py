@@ -2046,7 +2046,11 @@ async def test_google_count_tokens_keeps_the_thought_signature_while_the_gemini_
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "requested_model",
-    [pytest.param("agent", id="model_group"), pytest.param("fast", id="alias_of_the_group")],
+    [
+        pytest.param("agent", id="model_group"),
+        pytest.param("fast", id="alias_of_the_group"),
+        pytest.param("reserved-pro", id="deployment_id"),
+    ],
 )
 async def test_google_count_tokens_keeps_the_thought_signature_for_a_gemini_deployment_reserved_for_ptu_teams(
     monkeypatch: pytest.MonkeyPatch, requested_model: str
@@ -2060,7 +2064,7 @@ async def test_google_count_tokens_keeps_the_thought_signature_for_a_gemini_depl
                     "model_name": "agent",
                     "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"},
                     "model_info": {
-                        "id": "gemini-agent",
+                        "id": "reserved-pro",
                         "ptu_count": 1,
                         "cost_per_ptu_per_hour": 1.0,
                         "ptu_effective_from": "2026-01-01T00:00:00Z",
@@ -2079,41 +2083,88 @@ async def test_google_count_tokens_keeps_the_thought_signature_for_a_gemini_depl
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "gemini_model_info",
+    "other_deployment",
     [
         pytest.param(
             {
-                "id": "gemini-agent",
-                "ptu_count": 1,
-                "cost_per_ptu_per_hour": 1.0,
-                "ptu_effective_from": "2026-01-01T00:00:00Z",
-                "ptu_shares": {"team-a": 1},
+                "model_name": "agent",
+                "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"},
+                "model_info": {
+                    "id": "other-agent",
+                    "ptu_count": 1,
+                    "cost_per_ptu_per_hour": 1.0,
+                    "ptu_effective_from": "2026-01-01T00:00:00Z",
+                    "ptu_shares": {"team-a": 1},
+                },
             },
-            id="ptu_shares",
+            id="ptu_shares_gemini",
         ),
-        pytest.param({"id": "gemini-agent", "team_id": "team-a"}, id="team_owned"),
+        pytest.param(
+            {
+                "model_name": "agent",
+                "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"},
+                "model_info": {"id": "other-agent", "team_id": "team-a"},
+            },
+            id="team_owned_gemini",
+        ),
+        pytest.param(
+            {
+                "model_name": "agent",
+                "litellm_params": {"model": "openai/gpt-5.6"},
+                "model_info": {"id": "other-agent"},
+            },
+            id="second_openai",
+        ),
     ],
 )
-async def test_google_count_tokens_drops_the_thought_signature_when_routing_skips_the_reserved_gemini_deployment(
-    monkeypatch: pytest.MonkeyPatch, gemini_model_info: dict[str, object]
+@pytest.mark.parametrize(
+    "requested_model", [pytest.param("agent", id="model_group"), pytest.param("fast", id="alias_of_the_group")]
+)
+async def test_google_count_tokens_drops_the_thought_signature_when_every_deployment_routing_can_pick_drops_it(
+    monkeypatch: pytest.MonkeyPatch, other_deployment: dict[str, object], requested_model: str
+):
+    router: Final = Router(
+        model_list=[
+            other_deployment,
+            {
+                "model_name": "agent",
+                "litellm_params": {"model": "openai/gpt-5.6"},
+                "model_info": {"id": "openai-agent"},
+            },
+        ],
+        model_group_alias={"fast": "agent"},
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    for model_id in ("other-agent", "openai-agent"):
+        router.cooldown_cache.add_deployment_to_cooldown(
+            model_id=model_id,
+            original_exception=Exception("rate limited"),
+            exception_status=429,
+            cooldown_time=60,
+        )
+
+    signed, unsigned = await _google_counts_with_and_without_a_thought_signature(requested_model)
+
+    assert signed == unsigned
+
+
+@pytest.mark.asyncio
+async def test_google_count_tokens_drops_the_thought_signature_when_routing_picks_openai_next_to_a_cooling_gemini(
+    monkeypatch: pytest.MonkeyPatch,
 ):
     router: Final = Router(
         model_list=[
             {
                 "model_name": "agent",
                 "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"},
-                "model_info": gemini_model_info,
+                "model_info": {"id": "gemini-agent"},
             },
-            {
-                "model_name": "agent",
-                "litellm_params": {"model": "openai/gpt-5.6"},
-                "model_info": {"id": "openai-agent"},
-            },
+            {"model_name": "agent", "litellm_params": {"model": "openai/gpt-5.6"}},
         ]
     )
     monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
     router.cooldown_cache.add_deployment_to_cooldown(
-        model_id="openai-agent",
+        model_id="gemini-agent",
         original_exception=Exception("rate limited"),
         exception_status=429,
         cooldown_time=60,
@@ -2122,6 +2173,54 @@ async def test_google_count_tokens_drops_the_thought_signature_when_routing_skip
     signed, unsigned = await _google_counts_with_and_without_a_thought_signature("agent")
 
     assert signed == unsigned
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "gemini_deployment",
+    [
+        pytest.param(
+            {
+                "model_name": "agent",
+                "litellm_params": {"model": "gemini/gemini-3.1-pro-preview"},
+                "model_info": {"id": "gemini-agent", "blocked": True},
+            },
+            id="blocked_gemini",
+        ),
+        pytest.param(
+            {
+                "model_name": "agent",
+                "litellm_params": {"model": "gemini/gemini-3.1-pro-preview", "order": 2},
+                "model_info": {"id": "gemini-agent"},
+            },
+            id="order_2_gemini",
+        ),
+    ],
+)
+@pytest.mark.parametrize("gemini_first", [pytest.param(True, id="gemini_first"), pytest.param(False, id="openai_first")])
+async def test_google_count_tokens_keeps_the_thought_signature_while_a_group_mixing_gemini_and_openai_is_cooling_down(
+    monkeypatch: pytest.MonkeyPatch, gemini_deployment: dict[str, object], gemini_first: bool
+):
+    openai_deployment: Final = {
+        "model_name": "agent",
+        "litellm_params": {"model": "openai/gpt-5.6", "order": 1},
+        "model_info": {"id": "openai-agent"},
+    }
+    router: Final = Router(
+        model_list=[gemini_deployment, openai_deployment] if gemini_first else [openai_deployment, gemini_deployment]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    for model_id in ("gemini-agent", "openai-agent"):
+        router.cooldown_cache.add_deployment_to_cooldown(
+            model_id=model_id,
+            original_exception=Exception("rate limited"),
+            exception_status=429,
+            cooldown_time=60,
+        )
+
+    signed, unsigned = await _google_counts_with_and_without_a_thought_signature("agent")
+
+    assert signed > unsigned
 
 
 @pytest.mark.asyncio
@@ -2138,12 +2237,19 @@ async def test_count_for_a_model_routing_cannot_pick_reads_secrets_on_the_loop_o
     monkeypatch.setattr(litellm, "secret_manager_client", routing_vault)
     with pytest.raises(litellm.BadRequestError):
         await router.async_get_available_deployment(model="gpt-5.6", request_kwargs={})
-    count_vault: Final = _VaultRecordingReadThreads(threading.get_ident())
-    monkeypatch.setattr(litellm, "secret_manager_client", count_vault)
 
-    await count_request_tokens(request=TokenCountRequest(model="gpt-5.6", messages=[{"role": "user", "content": "hi"}]))
+    async def count_reads(messages: list[dict[str, object]]) -> list[tuple[str, bool]]:
+        count_vault: Final = _VaultRecordingReadThreads(threading.get_ident())
+        monkeypatch.setattr(litellm, "secret_manager_client", count_vault)
+        await count_request_tokens(request=TokenCountRequest(model="gpt-5.6", messages=messages))
+        return count_vault.reads
 
-    assert [read for read in count_vault.reads if read[1]] == [read for read in routing_vault.reads if read[1]]
+    await count_reads([{"role": "user", "content": "warm caches"}])
+    unsigned_reads: Final = await count_reads([{"role": "user", "content": "hi"}])
+    signed_reads: Final = await count_reads(_openai_weather_tool_loop(_SIGNED_WEATHER_CALL_ID, {}))
+
+    assert unsigned_reads == routing_vault.reads
+    assert [read for read in signed_reads if read[1]] == [read for read in routing_vault.reads if read[1]]
 
 
 def _openai_weather_tool_loop(

@@ -14699,15 +14699,19 @@ _TOKEN_COUNT_DEPLOYMENT: Final = TypeAdapter(_TokenCountDeployment)
 _TOKEN_COUNT_DEPLOYMENTS: Final = TypeAdapter(tuple[_TokenCountDeployment, ...])
 
 
-def _first_routable_deployment(router: Router | None, model: str) -> Mapping[str, object] | None:
+def _model_group_deployment(router: Router | None, model_group: str) -> Mapping[str, object] | None:
+    group: Final = () if router is None else router.get_all_deployments(model_name=model_group)
+    return group[0] if group else None
+
+
+def _team_less_routable_deployments(router: Router | None, model: str) -> tuple[_TokenCountDeployment, ...]:
     if router is None:
-        return None
-    team_less: Final = tuple(
+        return ()
+    return tuple(
         deployment
         for deployment in _TOKEN_COUNT_DEPLOYMENTS.validate_python(router.get_routable_deployments(model))
         if deployment.get("model_info", {}).get("team_id") is None
     )
-    return next(iter(team_less or router.get_all_deployments(model_name=router.routable_model_group(model))), None)
 
 
 def _messages_count_bridges(deployment: _TokenCountDeployment, request_model: str) -> bool:
@@ -14769,19 +14773,22 @@ def _count_drops_params(deployment: Mapping[str, object] | None, sent_params: Ma
 _COUNTED_MESSAGES: Final = TypeAdapter(list[dict[str, object]])
 
 
+def _model_and_provider(deployment: _TokenCountDeployment) -> tuple[str | None, str | None]:
+    params: Final = deployment.get("litellm_params", {})
+    return _non_empty_str(params.get("model")), _non_empty_str(params.get("custom_llm_provider"))
+
+
 def _counted_request_messages(
     messages: Sequence[dict[str, object]] | None,  # mutable-ok: TokenCountRequest.messages is typed list[dict]
     messages_format: TokenCountMessagesFormat,
     drops: bool,
-    deployment: _TokenCountDeployment,
-    request_model: str,
+    targets: Callable[[], Iterable[_TokenCountDeployment]],
 ) -> list[dict[str, object]] | None:  # mutable-ok: BaseTokenCounter.count_tokens takes list messages
     if messages is None:
         return None
     if messages_format != "anthropic":
-        params: Final = deployment.get("litellm_params", {})
         unsigned: Final = messages_without_foreign_thought_signatures(
-            _non_empty_str(params.get("model")) or request_model, messages, params.get("custom_llm_provider")
+            messages, lambda: map(_model_and_provider, targets())
         )
         return list(messages) if unsigned is None else _COUNTED_MESSAGES.validate_python(unsigned)
     user_text_error: Final = None if drops else non_string_user_text_error(messages)
@@ -14942,7 +14949,7 @@ async def count_request_tokens(
         litellm_model_name if isinstance(litellm_model_name, str) and litellm_model_name else request.model
     )
     deployment_view: Final = _TOKEN_COUNT_DEPLOYMENT.validate_python(
-        deployment or await asyncify(_first_routable_deployment)(llm_router, request.model) or {}
+        deployment or _model_group_deployment(llm_router, request.model) or {}
     )
     settings: Final = await asyncify(resolve_token_count_settings)(
         configured=deployment_view.get("model_info", {}),
@@ -14972,8 +14979,13 @@ async def count_request_tokens(
         {} if llm_router is None else _router_default_litellm_params(llm_router)
     )
     count_drops: Final = _count_drops_params(deployment, {**router_defaults, **request_litellm_params})
+    strip_targets: Final[Callable[[], Iterable[_TokenCountDeployment]]] = (
+        partial(_team_less_routable_deployments, llm_router, request.model)
+        if deployment is None
+        else lambda: (deployment_view,)
+    )
     request_messages: Final = await asyncify(_counted_request_messages)(
-        messages, messages_format, count_drops, deployment_view, request.model
+        messages, messages_format, count_drops, strip_targets
     )
     request_system: Final = _counted_request_system(system, messages_format, count_drops)
     bridged_system: Final = (
