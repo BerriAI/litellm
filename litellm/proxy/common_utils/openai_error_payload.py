@@ -9,15 +9,19 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final, Literal
 
+import httpx
 from fastapi import HTTPException, status
 from pydantic import TypeAdapter
 
+import litellm
 from litellm._logging import (
     redact_internal_details_from_client_fields,
     redact_internal_details_from_client_message,
 )
 from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE, STRINGIFIED_NONE
-from litellm.litellm_core_utils.core_helpers import error_status_code, http_error_status
+from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, error_status_code, http_error_status
+from litellm.litellm_core_utils.exception_mapping_utils import get_error_message
 from litellm.llms.openai.common_utils import create_may_already_exist
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, proxy_exception_status_code
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
@@ -230,6 +234,45 @@ def _is_failover_refusal(exc: Exception) -> bool:
 
 def answered_status_code(message: str, status_code: int) -> int:
     return int(proxy_exception_status_code(message, str(status_code)))
+
+
+def public_bad_request_message(exc: Exception, message: str, status_code: int) -> str:
+    if litellm.expose_router_debug_in_errors or status_code != status.HTTP_400_BAD_REQUEST:
+        return message
+    if type(exc) is not BadRequestError or attribute_of(exc, "llm_provider") not in (
+        "hosted_vllm",
+        "openai",
+        "custom_openai",
+        "text-completion-openai",
+    ):
+        return message
+    response: Final = attribute_of(exc, "response")
+    if not isinstance(response, httpx.Response) or response.status_code != status_code:
+        return message
+
+    structured_message: Final = get_error_message(exc)
+    if structured_message:
+        if not message.rstrip().endswith(structured_message.rstrip()):
+            return message
+        return redact_internal_details_from_client_message(structured_message)
+
+    carried_headers: Final = as_str_mapping(attribute_of(exc, "litellm_response_headers"))
+    carried_content_type: Final = carried_headers.get("content-type") if carried_headers else None
+    content_type: Final = response.headers.get("content-type") or (
+        carried_content_type if isinstance(carried_content_type, str) else ""
+    )
+    if content_type.partition(";")[0].strip().lower() != "text/plain":
+        return message
+    try:
+        text_message: Final = response.text.strip()
+    except httpx.ResponseNotRead:
+        return message
+    if not text_message or not message.rstrip().endswith((text_message, f"Error code: {status_code}")):
+        return message
+    redacted: Final = redact_internal_details_from_client_message(text_message)
+    if answered_status_code(redacted, status_code) != answered_status_code(message, status_code):
+        return message
+    return redacted
 
 
 def route_failure_proxy_exception(
