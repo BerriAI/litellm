@@ -12128,9 +12128,9 @@ async def test_list_team_v1_batches_key_queries():
         user_id="admin_user",
     )
 
-    # Two teams
     team1 = LiteLLM_TeamTable(team_id="team-1", team_alias="Team One")
     team2 = LiteLLM_TeamTable(team_id="team-2", team_alias="Team Two")
+    team3: Final = LiteLLM_TeamTable(team_id="team-3", team_alias="Team Without Keys")
 
     # Mock keys belonging to different teams
     key1 = MagicMock()
@@ -12139,13 +12139,15 @@ async def test_list_team_v1_batches_key_queries():
     key2.team_id = "team-1"
     key3 = MagicMock()
     key3.team_id = "team-2"
+    key_of_unlisted_team: Final = MagicMock(team_id="team-not-listed")
+    all_keys: Final = (key1, key3, key2, key_of_unlisted_team)
 
     with (
         patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma_client,
         patch(
             "litellm.proxy.management_endpoints.team_endpoints._authorize_and_filter_teams",
             new_callable=AsyncMock,
-            return_value=[team1, team2],
+            return_value=[team1, team2, team3],
         ),
         patch(
             "litellm.proxy.management_endpoints.team_endpoints.get_all_team_memberships",
@@ -12154,31 +12156,31 @@ async def test_list_team_v1_batches_key_queries():
         ),
     ):
 
-        async def filtered_find_many(**kwargs):
-            where = kwargs.get("where", {})
-            tid = where.get("team_id")
-            if tid == "team-1":
-                return [key1, key2]
-            elif tid == "team-2":
-                return [key3]
-            return [key1, key2, key3]
+        async def find_many_like_the_db(**kwargs):
+            team_filter: Final = kwargs.get("where", {}).get("team_id")
+            if isinstance(team_filter, dict):
+                return [key for key in all_keys if key.team_id in team_filter.get("in", [])]
+            return [key for key in all_keys if key.team_id == team_filter]
 
-        mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(
-            side_effect=filtered_find_many
-        )
+        find_many: Final = AsyncMock(side_effect=find_many_like_the_db)
+        mock_prisma_client.db.litellm_verificationtoken.find_many = find_many
 
         result = await list_team(
             http_request=mock_request,
             user_api_key_dict=mock_user_api_key_dict,
         )
 
+        assert find_many.await_count == 1
+
         # Verify keys are correctly distributed
-        assert len(result) == 2
+        assert len(result) == 3
         # Results are sorted by team_alias
         assert result[0].team_id == "team-1"
         assert result[0].keys == [key1, key2]
         assert result[1].team_id == "team-2"
         assert result[1].keys == [key3]
+        assert result[2].team_id == "team-3"
+        assert result[2].keys == []
 
 
 def test_new_team_request_accepts_team_member_budget_duration():
