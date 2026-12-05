@@ -236,12 +236,12 @@ class TestEncryptedReasoningRoundTrip:
         ]
         assert len(messages[0]["tool_calls"]) == 1
 
-    def test_tool_call_turn_with_several_blocks_replays_only_the_newest(self):
-        blocks = [
+    def test_tool_call_turn_with_several_blocks_replays_only_the_newest(self) -> None:
+        blocks: Final = [
             {"type": "thinking", "thinking": "", "signature": "sig-before-call-1"},
             {"type": "thinking", "thinking": "", "signature": "sig-before-call-2"},
         ]
-        messages = _transform_input(
+        messages: Final = _transform_input(
             [
                 {"role": "user", "content": "What is the weather in Lisbon?"},
                 {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
@@ -254,14 +254,13 @@ class TestEncryptedReasoningRoundTrip:
                 {"type": "function_call_output", "call_id": "call_1", "output": "22 C, sunny"},
             ]
         )
-        assistants = [message for message in messages if message["role"] == "assistant"]
+        assistants: Final = [message for message in messages if message["role"] == "assistant"]
         assert len(assistants) == 1
         assert assistants[0]["thinking_blocks"] == [blocks[-1]]
         assert len(assistants[0]["tool_calls"]) == 1
 
-    def test_merge_keeps_only_the_newest_block(self):
-        """Blocks from separate turns would otherwise sit side by side on one message."""
-        messages = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
+    def test_merge_keeps_only_the_newest_block(self) -> None:
+        messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
             [
                 {
                     "role": "assistant",
@@ -291,11 +290,11 @@ class TestEncryptedReasoningRoundTrip:
         ],
     )
     def test_turn_with_server_tool_calls_keeps_every_block_the_factory_can_place(
-        self, content, call_id, kept, blocks_from_reasoning_item
-    ):
-        first = {"type": "thinking", "thinking": "find a weather tool", "signature": "a"}
-        second = {"type": "thinking", "thinking": "call it", "signature": "b"}
-        tool_call_turn = {
+        self, content: object, call_id: str, kept: list[str], blocks_from_reasoning_item: bool
+    ) -> None:
+        first: Final = {"type": "thinking", "thinking": "find a weather tool", "signature": "a"}
+        second: Final = {"type": "thinking", "thinking": "call it", "signature": "b"}
+        tool_call_turn: Final = {
             "role": "assistant",
             "content": content,
             "tool_calls": [
@@ -306,7 +305,7 @@ class TestEncryptedReasoningRoundTrip:
                 }
             ],
         }
-        turns = (
+        turns: Final = (
             [
                 {"role": "assistant", "content": None, "thinking_blocks": [first]},
                 {**tool_call_turn, "thinking_blocks": [second]},
@@ -314,7 +313,7 @@ class TestEncryptedReasoningRoundTrip:
             if blocks_from_reasoning_item
             else [{**tool_call_turn, "thinking_blocks": [first, second]}]
         )
-        messages = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(turns)
+        messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(turns)
         assert len(messages) == 1
         assert [block["signature"] for block in messages[0]["thinking_blocks"]] == kept
 
@@ -357,19 +356,18 @@ class TestEncryptedReasoningRoundTrip:
 
     @pytest.mark.parametrize("block_count", [2, 3])
     @pytest.mark.parametrize("answer_first", [True, False], ids=["answer_before_searches", "searches_before_answer"])
-    def test_web_search_turn_replays_only_its_last_thinking_block(self, answer_first, block_count):
-        """Claude rejects a follow-up whose replay puts blocks it wrote apart side by side."""
-        blocks = [
+    def test_web_search_turn_replays_only_its_last_thinking_block(self, answer_first: bool, block_count: int) -> None:
+        blocks: Final = [
             {"type": "thinking", "thinking": "", "signature": f"sig-{position}"} for position in range(block_count)
         ]
-        answer = {
+        answer: Final = {
             "type": "message",
             "id": "msg_1",
             "role": "assistant",
             "status": "completed",
             "content": [{"type": "output_text", "text": "Paul Haggis.", "annotations": []}],
         }
-        searches = [
+        searches: Final = [
             {
                 "type": "web_search_call",
                 "id": "ws_1",
@@ -383,7 +381,7 @@ class TestEncryptedReasoningRoundTrip:
                 "action": {"type": "search", "query": "Crash 2004 film director"},
             },
         ]
-        messages = _transform_input(
+        messages: Final = _transform_input(
             [
                 {"role": "user", "content": "Who directed the 2006 Best Picture winner?"},
                 {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
@@ -391,16 +389,15 @@ class TestEncryptedReasoningRoundTrip:
                 {"role": "user", "content": "Summarize that in one sentence."},
             ]
         )
-        assistants = [message for message in messages if message["role"] == "assistant"]
+        assistants: Final = [message for message in messages if message["role"] == "assistant"]
         assert list(chain.from_iterable(message.get("thinking_blocks") or [] for message in assistants)) == [blocks[-1]]
         assert "Paul Haggis." in json.dumps([message["content"] for message in assistants])
         assert messages[-1]["role"] == "user"
 
     @pytest.mark.parametrize("ends_on_user_turn", [True, False], ids=["before_user_turn", "trailing"])
-    def test_consecutive_reasoning_items_replay_one_block_in_one_message(self, ends_on_user_turn):
-        """A stateless replay must not leave blocks side by side either, before a user turn or at the end."""
-        user_turn = {"role": "user", "content": "and now?"}
-        messages = _transform_input(
+    def test_consecutive_reasoning_items_replay_one_block_in_one_message(self, ends_on_user_turn: bool) -> None:
+        user_turn: Final = {"role": "user", "content": "and now?"}
+        messages: Final = _transform_input(
             [
                 {
                     "type": "reasoning",
@@ -422,7 +419,7 @@ class TestEncryptedReasoningRoundTrip:
                 *([user_turn] if ends_on_user_turn else []),
             ]
         )
-        expected_roles = ["assistant", "user"] if ends_on_user_turn else ["assistant"]
+        expected_roles: Final = ["assistant", "user"] if ends_on_user_turn else ["assistant"]
         assert [message["role"] for message in messages] == expected_roles
         assert messages[0]["reasoning_content"] == "first\nsecond"
         assert messages[0]["thinking_blocks"] == [{"type": "thinking", "thinking": "c", "signature": "sig-c"}]
