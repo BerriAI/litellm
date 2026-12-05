@@ -199,6 +199,8 @@ _CONNECTION_ENVIRONMENT: Final = (
     "DATABRICKS_API_BASE",
     "DATABRICKS_API_KEY",
     "DATABRICKS_TOKEN",
+    "NADIR_API_BASE",
+    "NADIR_API_KEY",
 )
 
 
@@ -245,6 +247,8 @@ _CONNECTION_ENVIRONMENT: Final = (
             None,
         ),
         ({**_DATABRICKS, "api_base": "https://workspace.test/serving-endpoints", "api_key": "workspace-key"}, {}, None),
+        ({"provider": "nadir"}, {}, None),
+        ({"provider": "nadir", "api_base": "https://nadir.test"}, {}, None),
     ],
 )
 def test_classifier_connection_write_check_agrees_with_router_load(

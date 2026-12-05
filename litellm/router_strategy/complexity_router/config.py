@@ -746,7 +746,7 @@ class OpenSourceClassifierConfig(LiteLLMBaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     deployment_name: str | None = Field(default=None, min_length=1)
-    provider: Literal["jev", "laya", "bespoke", "databricks"] = "jev"
+    provider: Literal["jev", "laya", "bespoke", "databricks", "nadir"] = "jev"
     model: str = "jev-latest"
     api_key: str | None = Field(default=None, description="Provider API key; optional for self-hosted providers")
     api_base: str | None = Field(
@@ -765,6 +765,18 @@ class OpenSourceClassifierConfig(LiteLLMBaseModel):
     @classmethod
     def _normalize_provider_alias(cls, value: object) -> object:
         return "jev" if value == "typesafe" else value
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_nadir_model(cls, data: object) -> object:
+        if not isinstance(data, Mapping):
+            return data
+        fields: Final = TypeAdapter(Mapping[str, object]).validate_python(data)
+        if fields.get("provider") != "nadir" or "model" in fields:
+            return fields
+        from litellm.llms.nadir.decisions.transformation import NADIR_CLASSIFIER_MODEL
+
+        return {**fields, "model": NADIR_CLASSIFIER_MODEL}
 
     @field_validator("instructions")
     @classmethod
@@ -809,6 +821,14 @@ class OpenSourceClassifierConfig(LiteLLMBaseModel):
                     f"{DATABRICKS_AI_DECIDE_MODEL!r} or a serving endpoint name, e.g. databricks-openjev-qwen35-4b"
                 )
             _ = validate_databricks_decisions_model(self.model)
+        if self.provider == "nadir":
+            if self.instructions is not None:
+                raise ValueError(
+                    "opensource_classifier_config.instructions has no effect for provider 'nadir', "
+                    "which classifies with its own model"
+                )
+            # NADIR_DECISIONS_CONFIG keeps NADIR_API_KEY on NADIR_API_BASE; a keyless call is anonymous.
+            return self
         if self.api_base is not None and self.api_key is None:
             raise ValueError(
                 "opensource_classifier_config.api_base requires opensource_classifier_config.api_key: "
@@ -829,7 +849,7 @@ CLASSIFIER_FALLBACK_DEFAULT_MODEL_REQUIRED: Final = (
 
 @dataclass(frozen=True, slots=True)
 class OpenSourceClassifierConnection:
-    provider: Literal["jev", "laya", "bespoke", "databricks"]
+    provider: Literal["jev", "laya", "bespoke", "databricks", "nadir"]
     api_base: str
     api_key: str | None = dataclasses.field(repr=False)
 
@@ -862,6 +882,11 @@ def resolve_open_source_classifier_connection(
         except ValueError as exc:
             return OpenSourceClassifierConnectionError(str(exc))
         return OpenSourceClassifierConnection("databricks", databricks.api_base, databricks.api_key)
+    if config.provider == "nadir":
+        from litellm.llms.nadir.decisions.transformation import NADIR_DECISIONS_CONFIG
+
+        nadir_base, nadir_key = NADIR_DECISIONS_CONFIG.resolve_connection(config.api_base, config.api_key)
+        return OpenSourceClassifierConnection("nadir", nadir_base, nadir_key)
     api_key: Final = (
         get_secret_str(config.api_key)
         if config.api_key is not None and config.api_key.startswith("os.environ/")
