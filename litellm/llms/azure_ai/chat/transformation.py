@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     audio_or_image_in_message_content,
     convert_content_list_to_str,
     filter_value_from_dict,
+    tool_reference_parts_as_text_in_tool_messages,
 )
 from litellm.llms.azure.common_utils import BaseAzureLLM
 from litellm.llms.azure_ai.common_utils import (
@@ -449,8 +450,9 @@ class AzureAIStudioConfig(OpenAIConfig):
         Operates on a deep copy so the caller's messages keep their thinking blocks
         and provider metadata, which a fallback to another provider still needs.
         """
-        stripped_messages: Final = copy.deepcopy(messages)
-        for message in stripped_messages:
+        copied_messages: Final = copy.deepcopy(messages)
+        stripped_messages: Final = tool_reference_parts_as_text_in_tool_messages(copied_messages)
+        for unrendered_message, message in zip(copied_messages, stripped_messages, strict=True):
             message_dict = cast(dict, message)  # cast-ok: TypedDict is a runtime dict stripped on our copy
             for field in _message_fields_to_strip(model, base_model):
                 filter_value_from_dict(message_dict, field)
@@ -459,7 +461,7 @@ class AzureAIStudioConfig(OpenAIConfig):
             if audio_or_image_in_message_content(message):
                 continue
 
-            texts = convert_content_list_to_str(message=message)
+            texts = convert_content_list_to_str(message=unrendered_message)
             if texts:
                 message["content"] = texts
         return stripped_messages

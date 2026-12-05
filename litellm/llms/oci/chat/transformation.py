@@ -21,6 +21,7 @@ from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_OCI_CHAT_MAX_TOKENS
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
+from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_results_as_str_in_tool_messages
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
@@ -687,7 +688,9 @@ class OCIChatConfig(BaseConfig):
             chat_request: Final = CohereChatRequest(
                 apiFormat="COHERE",
                 message=extract_text_content(user_messages[-1]["content"]),
-                chatHistory=adapt_messages_to_cohere_standard([m for m in messages if m.get("role") != "system"]),
+                chatHistory=adapt_messages_to_cohere_standard(
+                    [m for m in tool_reference_results_as_str_in_tool_messages(messages) if m.get("role") != "system"]
+                ),
                 preambleOverride=preamble_override,
                 **self._get_optional_params(OCIVendors.COHERE, optional_params, model),
             )
@@ -702,7 +705,9 @@ class OCIChatConfig(BaseConfig):
                 servingMode=serving_mode,
                 chatRequest=OCIChatRequestPayload(
                     apiFormat=vendor.value,
-                    messages=adapt_messages_to_generic_oci_standard(messages),
+                    messages=adapt_messages_to_generic_oci_standard(
+                        tool_reference_results_as_str_in_tool_messages(messages)
+                    ),
                     **self._get_optional_params(vendor, optional_params, model),
                 ),
             )

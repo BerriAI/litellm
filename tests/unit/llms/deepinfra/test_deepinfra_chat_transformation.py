@@ -1,12 +1,14 @@
 import asyncio
 import json
 import os
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 # Add litellm to path
 import litellm
+from litellm.litellm_core_utils.prompt_templates.common_utils import TOOL_RESULT_IMAGE_PLACEHOLDER
 
 
 def test_deepseek_supported_openai_params(monkeypatch):
@@ -200,3 +202,43 @@ async def test_deepinfra_tool_message_content_transformation_async():
     print(f"✓ Async test passed: {tool_message['content']}")
 
     print("\n✅ DeepInfra async tool message transformation test passed!")
+
+
+_TOOL_IMAGE: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+
+
+@pytest.mark.parametrize(
+    ("content", "sent_content"),
+    (
+        ([{"type": "tool_reference", "tool_name": "get_weather"}], "Loaded tool get_weather."),
+        (
+            [{"type": "text", "text": "Found it."}, {"type": "tool_reference", "tool_name": "get_weather"}],
+            "Found it.\nLoaded tool get_weather.",
+        ),
+        (
+            [{"type": "tool_reference", "tool_name": "get_weather"}, _TOOL_IMAGE],
+            f"Loaded tool get_weather.\n{TOOL_RESULT_IMAGE_PLACEHOLDER}",
+        ),
+        (
+            [{"type": "text", "text": "Found it."}, {"type": "tool_reference", "tool_name": "get_weather"}, _TOOL_IMAGE],
+            "Found it.\nLoaded tool get_weather.",
+        ),
+    ),
+    ids=("references-only", "text-then-reference", "reference-beside-image", "text-reference-and-image"),
+)
+def test_deepinfra_sends_a_tool_search_result_as_plain_text(content: list[dict[str, object]], sent_content: str):
+    from litellm.llms.deepinfra.chat.transformation import DeepInfraConfig
+
+    messages: Final = [
+        {"role": "user", "content": "Load the weather tool"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "ToolSearch", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": content},
+    ]
+
+    transformed: Final = DeepInfraConfig().transform_messages(messages=messages, model="deepinfra/Qwen/Qwen3-235B-A22B")
+
+    assert transformed[2]["content"] == sent_content

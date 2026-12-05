@@ -1,4 +1,5 @@
 import json
+from typing import Final, cast
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -13,6 +14,7 @@ from litellm.llms.github_copilot.chat.transformation import GithubCopilotConfig
 from litellm.llms.github_copilot.common_utils import (
     GetAccessTokenError,
 )
+from litellm.types.llms.openai import AllMessageValues
 
 
 def test_github_copilot_config_get_openai_compatible_provider_info():
@@ -161,6 +163,39 @@ def test_transform_messages_disable_copilot_system_to_assistant(monkeypatch):
     finally:
         # Restore original value
         litellm.disable_copilot_system_to_assistant = original_flag
+
+
+def test_tool_search_result_names_each_loaded_tool_for_copilot() -> None:
+    messages: Final = [
+        {"role": "user", "content": "load the web tools"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "ToolSearch", "arguments": "{}"}}],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [
+                {"type": "tool_reference", "tool_name": "WebFetch"},
+                {"type": "tool_reference", "tool_name": "WebSearch"},
+            ],
+        },
+    ]
+
+    request: Final = GithubCopilotConfig().transform_request(
+        model="gpt-5",
+        messages=cast(list[AllMessageValues], messages),
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["messages"][2] == {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "Loaded tool WebFetch.\nLoaded tool WebSearch.",
+    }
 
 
 def test_x_initiator_header_user_request():

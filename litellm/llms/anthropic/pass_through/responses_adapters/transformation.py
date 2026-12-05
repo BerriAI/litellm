@@ -21,6 +21,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_IMAGE_PLACEHOLDER,
     encrypted_reasoning_signature,
     responses_reasoning_items_from_thinking_blocks,
+    tool_reference_text,
     with_prompt_cache_breakpoint,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import (
@@ -28,6 +29,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     reasoning_effort_from_thinking_budget,
 )
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
+from litellm.llms.anthropic.pass_through.convertible_blocks import tool_result_text_part
 from litellm.llms.anthropic.pass_through.deferred_tools import (
     DeferredToolsMode,
     client_tool_search_name,
@@ -420,6 +422,11 @@ def _tool_reference_names(tool_result: Mapping[str, object]) -> Iterator[str]:
     for block in _content_dicts(tool_result.get("content")):
         if block.get("type") == "tool_reference" and isinstance(name := block.get("tool_name"), str):
             yield name
+
+
+def _tool_result_output_part(block: object) -> str | None:
+    reference: Final = tool_reference_text(block)
+    return tool_result_text_part(block) if reference is None else reference
 
 
 def _tool_search_text_block(text: str) -> dict[str, str]:  # mutable-ok: API input content block
@@ -875,9 +882,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                             elif isinstance(inner, str):
                                 output_text = inner
                             elif isinstance(inner, list):
-                                parts = [
-                                    c.get("text", "") for c in inner if isinstance(c, dict) and c.get("type") == "text"
-                                ]
+                                parts = [part for part in map(_tool_result_output_part, inner) if part is not None]
                                 output_text = "\n".join(parts)
                                 if covered_image_parts or later_image_parts:
                                     output_text = (

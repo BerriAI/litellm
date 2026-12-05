@@ -24,11 +24,11 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     drop_non_python_regex_patterns,
-    drop_tool_reference_parts_from_tool_messages,
     flatten_combinators_and_drop_non_python_regex_patterns,
     get_tool_call_names,
     hoist_images_from_tool_messages,
     system_messages_first,
+    tool_reference_parts_as_text_in_tool_messages,
     tool_with_sanitized_parameters,
     without_prompt_cache_breakpoints,
 )
@@ -385,8 +385,9 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         self, messages: list[AllMessageValues], model: str, is_async: bool = False
     ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:
         """OpenAI no longer supports image_url as a string, so we need to convert it to a dict"""
-        stripped_messages: Final = drop_tool_reference_parts_from_tool_messages(messages)
-        hoisted_messages: Final = hoist_images_from_tool_messages(stripped_messages)
+        hoisted_messages: Final = tool_reference_parts_as_text_in_tool_messages(
+            hoist_images_from_tool_messages(messages)
+        )
 
         async def _async_transform():
             for message in hoisted_messages:

@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.bridged_audio_output import (
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.anthropic.common_utils import (
     AnthropicError,
     strip_provider_specific_fields_from_anthropic_messages,
@@ -683,7 +684,7 @@ def anthropic_messages_handler(
             drops_deferred_tools_setting,
         )
         request_messages: Final = cast("list[dict[str, object]]", messages)  # cast-ok: the handler takes untyped dicts
-        from ..deferred_tool_emulation import deferred_tool_emulation, deferred_tools_messages
+        from ..deferred_tool_emulation import deferred_tool_emulation, deferred_tools_messages, unchanged_tool_name
 
         emulation: Final = deferred_tool_emulation(
             deployment_model_info, tools=request_tools, tool_choice=tool_choice, messages=request_messages
@@ -691,12 +692,20 @@ def anthropic_messages_handler(
         _refuse_deferred_tools(
             None if emulation is None else emulation.strict_input_refusal(), drops_deferred_tools_setting
         )
-        bridged_messages: Final = list(deferred_tools_messages(request_messages, emulation, deferred_tools))
+        bridges_to_responses_api: Final = kwargs.get("compaction") is None and routes_to_responses_api
+        bridged_messages: Final = list(
+            deferred_tools_messages(
+                request_messages,
+                emulation,
+                deferred_tools,
+                routed_tool_name=unchanged_tool_name if bridges_to_responses_api else truncate_tool_name,
+            )
+        )
         bridged_tools: Final = (
             request_tools if emulation is None or request_tools is None else list(emulation.tools(request_tools))
         )
         bridged_tool_choice: Final = tool_choice if emulation is None else emulation.tool_choice(tool_choice)
-        if kwargs.get("compaction") is None and routes_to_responses_api:
+        if bridges_to_responses_api:
             responses_result: Final = LiteLLMMessagesToResponsesAPIHandler.anthropic_messages_handler(
                 max_tokens=max_tokens,
                 messages=bridged_messages,

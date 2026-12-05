@@ -24,7 +24,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.litellm_core_utils.core_helpers import safe_deep_copy
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
-    convert_content_list_to_str,
+    convert_text_parts_to_str,
 )
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
@@ -584,7 +584,7 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
         but a turn sent as content-parts (``[{"type": "text", ...}]``) stays a
         list. The before_prompt webhook reads ``content`` as a string and drops
         non-string content, so we flatten text parts here (images skipped, per
-        ``convert_content_list_to_str``) -- otherwise block-content prompts
+        ``convert_text_parts_to_str``) -- otherwise block-content prompts
         would pass through unmoderated. Builds a new list; never mutates the
         shared ``structured_messages``.
         """
@@ -604,7 +604,7 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
         fc: Final = message.get("function_call")
         return (
             # Base text content (flattens Anthropic content-part arrays)
-            convert_content_list_to_str(message),  # pyright: ignore[reportArgumentType]  # dict[str,Any] is AllMessageValues at runtime
+            convert_text_parts_to_str(message),  # pyright: ignore[reportArgumentType]  # dict[str,Any] is AllMessageValues at runtime
             *(
                 str((tc.get("function") or _EMPTY_MAPPING).get("arguments") or "")
                 for tc in message.get("tool_calls") or ()

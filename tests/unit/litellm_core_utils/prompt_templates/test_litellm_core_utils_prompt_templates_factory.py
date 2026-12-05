@@ -7,7 +7,7 @@ import time
 import traceback
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
-from typing import Final, List, TypeAlias
+from typing import Final, List, TypeAlias, cast
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -16,6 +16,8 @@ import respx
 
 import litellm
 from litellm.litellm_core_utils.prompt_templates.factory import (
+    azure_text_pt,
+    custom_prompt,
     BEDROCK_DOCUMENT_PLACEHOLDER_TEXT,
     EMPTY_TEXT_PLACEHOLDER,
     BedrockConverseMessagesProcessor,
@@ -331,6 +333,17 @@ def _ollama_tool_turn(*results: object) -> list[dict]:
             ([{"type": "text", "text": ""}, {"type": "text", "text": "clear skies"}],),
             "clear skies",
             id="empty-text-part-adds-no-blank-line",
+        ),
+        pytest.param(
+            (
+                [
+                    {"type": "text", "text": "Matches:"},
+                    {"type": "tool_reference", "tool_name": "get_weather"},
+                    {"type": "tool_reference"},
+                ],
+            ),
+            "Matches:\nLoaded tool get_weather.",
+            id="tool-search-result-names-each-loaded-tool",
         ),
     ],
 )
@@ -5546,15 +5559,48 @@ def test_convert_to_bedrock_tool_call_result_maps_tool_references_to_text() -> N
     assert tool_reference_result == {
         "toolResult": {
             "toolUseId": "toolu_1",
-            "content": [{"text": "WebFetch"}, {"text": "WebSearch"}],
+            "content": [{"text": "Loaded tool WebFetch."}, {"text": "Loaded tool WebSearch."}],
         }
     }
     assert mixed_result == {
         "toolResult": {
             "toolUseId": "toolu_2",
-            "content": [{"text": "Loaded tools:"}, {"text": "WebSearch"}],
+            "content": [{"text": "Loaded tools:"}, {"text": "Loaded tool WebSearch."}],
         }
     }
+
+
+@pytest.mark.parametrize(
+    "nameless_reference",
+    [{"type": "tool_reference"}, {"type": "tool_reference", "tool_name": ""}],
+    ids=["no_tool_name_key", "empty_tool_name"],
+)
+def test_convert_to_bedrock_tool_call_result_answers_a_result_holding_only_a_nameless_tool_reference(
+    nameless_reference: dict[str, str],
+) -> None:
+    nameless_message: Final = cast(
+        ChatCompletionToolMessage,
+        {"role": "tool", "tool_call_id": "toolu_1", "content": [nameless_reference]},
+    )
+
+    result: Final = _convert_to_bedrock_tool_call_result(nameless_message)
+
+    assert result == {"toolResult": {"toolUseId": "toolu_1", "content": [{"text": ""}]}}
+
+
+@pytest.mark.parametrize(
+    "content",
+    [[], [{"type": "input_audio", "input_audio": {"data": "", "format": "wav"}}]],
+    ids=["empty_list", "only_unsupported_parts"],
+)
+def test_convert_to_bedrock_tool_call_result_adds_no_text_block_to_a_result_without_tool_references(
+    content: list[object],
+) -> None:
+    message: Final = cast(ChatCompletionToolMessage, {"role": "tool", "tool_call_id": "toolu_1", "content": content})
+
+    result: Final = _convert_to_bedrock_tool_call_result(message, drop_params=True)
+
+    assert result == {"toolResult": {"toolUseId": "toolu_1", "content": []}}
 
 
 def test_bedrock_converse_messages_pt_document_various_formats():
@@ -6287,14 +6333,15 @@ def test_convert_to_anthropic_tool_result_keeps_tool_reference_blocks():
 
 
 def test_convert_gemini_tool_call_result_answers_tool_reference_only_result():
-    """Every Gemini function call needs a function response, even when the tool result carries no text.
-    Fixes: https://github.com/BerriAI/litellm/issues/37462
+    """Every Gemini function call needs a function response, and a tool_reference names the tool it
+    loaded so the model can read it, while a nameless reference adds no text.
+    Fixes: https://github.com/BerriAI/litellm/issues/37462 and https://github.com/BerriAI/litellm/issues/36540
     """
     result = convert_to_gemini_tool_call_result(
         message=ChatCompletionToolMessage(
             role="tool",
             tool_call_id="toolu_01",
-            content=[{"type": "tool_reference", "tool_name": "WebFetch"}],
+            content=[{"type": "tool_reference", "tool_name": "WebFetch"}, {"type": "tool_reference", "tool_name": ""}],
         ),
         last_message_with_tool_calls={
             "role": "assistant",
@@ -6308,7 +6355,72 @@ def test_convert_gemini_tool_call_result_answers_tool_reference_only_result():
         },
     )
 
-    assert result == {"function_response": {"name": "ToolSearch", "response": {"content": ""}}}
+    assert result == {"function_response": {"name": "ToolSearch", "response": {"content": "Loaded tool WebFetch."}}}
+
+
+@pytest.mark.parametrize(
+    ("content", "sent_text"),
+    [
+        pytest.param(
+            [
+                {"type": "text", "text": "Found 2 tools."},
+                {"type": "tool_reference", "tool_name": "WebFetch"},
+                {"type": "tool_reference", "tool_name": "WebSearch"},
+            ],
+            "Found 2 tools.\nLoaded tool WebFetch.\nLoaded tool WebSearch.",
+            id="text-then-references",
+        ),
+        pytest.param(
+            [{"type": "tool_reference", "tool_name": "WebFetch"}, {"type": "text", "text": "after"}],
+            "Loaded tool WebFetch.\nafter",
+            id="reference-then-text",
+        ),
+        pytest.param(
+            [
+                {"type": "text", "text": "a"},
+                {"type": "text", "text": "b"},
+                {"type": "tool_reference", "tool_name": "WebFetch"},
+            ],
+            "ab\nLoaded tool WebFetch.",
+            id="split-text-then-reference",
+        ),
+    ],
+)
+def test_convert_gemini_tool_call_result_puts_each_loaded_tool_on_its_own_line(
+    content: list[object], sent_text: str
+):
+    result: Final = convert_to_gemini_tool_call_result(
+        message=cast(ChatCompletionToolMessage, {"role": "tool", "tool_call_id": "toolu_01", "content": content}),
+        last_message_with_tool_calls={
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "toolu_01",
+                    "type": "function",
+                    "function": {"name": "ToolSearch", "arguments": '{"query": "web"}'},
+                }
+            ],
+        },
+    )
+
+    assert result == {"function_response": {"name": "ToolSearch", "response": {"content": sent_text}}}
+
+
+@pytest.mark.parametrize(
+    "render",
+    [
+        pytest.param(azure_text_pt, id="azure_text_pt"),
+        pytest.param(lambda messages: custom_prompt(role_dict={}, messages=messages), id="custom_prompt"),
+    ],
+)
+def test_a_text_prompt_names_each_loaded_tool_after_the_tool_result_text(render: Callable[[list], str]):
+    tool_search_result: Final = {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": [{"type": "text", "text": "Matches:"}, {"type": "tool_reference", "tool_name": "get_weather"}],
+    }
+
+    assert render([tool_search_result]) == "Matches:\nLoaded tool get_weather."
 
 
 def test_convert_to_anthropic_tool_invoke_degrades_unpaired_server_tool_use():

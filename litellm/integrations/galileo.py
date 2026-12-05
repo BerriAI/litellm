@@ -16,7 +16,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
-    convert_content_list_to_str,
+    convert_text_parts_to_str,
     get_content_from_model_response,
 )
 from litellm.llms.custom_httpx.http_handler import (
@@ -241,7 +241,7 @@ class GalileoObserve(CustomLogger):
             galileo_messages.append(
                 {
                     "role": str(role),
-                    "content": convert_content_list_to_str(message=cast(AllMessageValues, message)),
+                    "content": convert_text_parts_to_str(message=cast(AllMessageValues, message)),
                 }
             )
 

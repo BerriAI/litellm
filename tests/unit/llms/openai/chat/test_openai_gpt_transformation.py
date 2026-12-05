@@ -15,7 +15,10 @@ import respx
 from httpx import Request, Response
 
 import litellm
-from litellm.litellm_core_utils.prompt_templates.common_utils import TOOL_RESULT_IMAGE_BOUNDARY
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    TOOL_RESULT_IMAGE_BOUNDARY,
+    TOOL_RESULT_IMAGE_PLACEHOLDER,
+)
 from litellm.litellm_core_utils.prompt_templates.image_handling import in_memory_cache
 from litellm.llms.bedrock.chat.chat_completions.transformation import AmazonBedrockRuntimeChatCompletionsConfig
 from litellm.llms.deepinfra.chat.transformation import DeepInfraConfig
@@ -2018,10 +2021,9 @@ class TestToolMessageImageHoisting:
         assert result[3]["content"] == self.HOISTED_USER_CONTENT
 
 
-class TestToolReferenceStripping:
-    """transform_request drops tool_reference parts from tool messages: OpenAI's
-    chat API rejects them, and the reference names an already-declared tool
-    rather than carrying content (#37462 round trip)."""
+class TestToolReferenceAsText:
+    """transform_request rewrites tool_reference parts in tool messages as text, since OpenAI's
+    chat API rejects them (#37462) and the model still needs to read which tools loaded (#36540)."""
 
     def setup_method(self):
         self.config = OpenAIGPTConfig()
@@ -2043,20 +2045,49 @@ class TestToolReferenceStripping:
             },
         ]
 
-    def test_transform_request_keeps_text_and_drops_reference(self):
+    @pytest.mark.parametrize(
+        "text_parts",
+        [
+            pytest.param(({"type": "text", "text": "loaded"},), id="one-text-part"),
+            pytest.param(({"type": "text", "text": "foo"}, {"type": "text", "text": "bar"}), id="split-text"),
+        ],
+    )
+    def test_transform_request_keeps_each_text_part_and_names_the_loaded_tool(self, text_parts):
         request = self.config.transform_request(
             model="gpt-4.1",
-            messages=self._messages_with_tool_reference(extra_parts=({"type": "text", "text": "loaded"},)),
+            messages=self._messages_with_tool_reference(extra_parts=text_parts),
             optional_params={},
             litellm_params={},
             headers={},
         )
 
         tool_message = request["messages"][2]
-        assert tool_message["content"] == [{"type": "text", "text": "loaded"}]
+        assert tool_message["content"] == [*text_parts, {"type": "text", "text": "Loaded tool WebFetch."}]
         assert tool_message["tool_call_id"] == "call_1"
 
-    def test_transform_request_reference_only_keeps_tool_message_with_empty_text(self):
+    def test_transform_request_names_the_loaded_tool_beside_a_hoisted_image(self):
+        image_part: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+
+        request = self.config.transform_request(
+            model="gpt-4.1",
+            messages=self._messages_with_tool_reference(extra_parts=(image_part,)),
+            optional_params={},
+            litellm_params={},
+            headers={},
+        )
+
+        assert request["messages"][2] == {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [
+                {"type": "text", "text": "Loaded tool WebFetch."},
+                {"type": "text", "text": TOOL_RESULT_IMAGE_PLACEHOLDER},
+            ],
+        }
+        assert request["messages"][3]["role"] == "user"
+        assert image_part in request["messages"][3]["content"]
+
+    def test_transform_request_reference_only_result_names_the_loaded_tool(self):
         request = self.config.transform_request(
             model="gpt-4.1",
             messages=self._messages_with_tool_reference(),
@@ -2066,10 +2097,10 @@ class TestToolReferenceStripping:
         )
 
         assert [m.get("role") for m in request["messages"]] == ["user", "assistant", "tool"]
-        assert request["messages"][2]["content"] == ""
+        assert request["messages"][2]["content"] == "Loaded tool WebFetch."
 
     @pytest.mark.asyncio
-    async def test_async_transform_request_drops_reference(self):
+    async def test_async_transform_request_names_the_loaded_tool(self):
         request = await self.config.async_transform_request(
             model="gpt-4.1",
             messages=self._messages_with_tool_reference(),
@@ -2078,7 +2109,7 @@ class TestToolReferenceStripping:
             headers={},
         )
 
-        assert request["messages"][2]["content"] == ""
+        assert request["messages"][2]["content"] == "Loaded tool WebFetch."
 
 
 class TestSystemMessagesFirst:

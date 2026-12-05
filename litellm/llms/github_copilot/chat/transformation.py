@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # spread dict los
 import httpx
 
 from litellm.exceptions import AuthenticationError
+from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_parts_as_text_in_tool_messages
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.openai.openai import OpenAIConfig
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallChunk
@@ -76,15 +77,16 @@ class GithubCopilotConfig(OpenAIConfig):
     ):
         import litellm
 
+        text_messages: Final = tool_reference_parts_as_text_in_tool_messages(messages)
         # Check if system-to-assistant conversion is disabled
         if litellm.disable_copilot_system_to_assistant:
             # GitHub Copilot API now supports system prompts for all models (Claude, GPT, etc.)
             # No conversion needed - just return messages as-is
-            return messages
+            return text_messages
 
         # Default behavior: convert system messages to assistant for compatibility
         transformed_messages: Final = []
-        for message in messages:
+        for message in text_messages:
             if message.get("role") == "system":
                 # Convert system message to assistant message
                 transformed_messages.append(

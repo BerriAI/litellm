@@ -135,6 +135,7 @@ _KEPT_INSIDE_TOOL_RESULT: Final[tuple[tuple[Mapping[str, object], str], ...]] = 
     ({"type": "text", "text": "forty-two"}, "forty-two"),
     ({"type": "image", "source": _PNG}, _PNG["data"]),
     ({"type": "document", "source": _PDF}, _PDF["data"]),
+    ({"type": "tool_reference", "tool_name": "find_docs"}, "Loaded tool find_docs."),
 )
 
 _DROPPED_INSIDE_TOOL_RESULT: Final[tuple[tuple[Mapping[str, object], str, str], ...]] = (
@@ -153,7 +154,6 @@ _DROPPED_INSIDE_TOOL_RESULT: Final[tuple[tuple[Mapping[str, object], str, str], 
         "text-notes",
         "document with a text source inside a tool_result",
     ),
-    ({"type": "tool_reference", "tool_name": "find_docs"}, "find_docs", "tool_reference inside a tool_result"),
 )
 
 

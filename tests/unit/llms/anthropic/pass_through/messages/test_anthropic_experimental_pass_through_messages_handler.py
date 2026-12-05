@@ -5,7 +5,7 @@ import logging
 import os
 import uuid
 from pathlib import Path
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from itertools import chain
 from typing import Any, Dict, Final, List
 
@@ -23,6 +23,7 @@ import litellm
 from litellm.anthropic_interface import messages
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.router import Router
@@ -3661,15 +3662,15 @@ async def test_emulated_deferred_tools_stream_the_loaded_tool_call_under_its_own
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "model_info, search_result",
+    "model_info",
     [
-        ({"deferred_tools": "passthrough"}, "Loaded tool mcp__weather__get_forecast.Tool loaded."),
-        ({"deferred_tools": "drop"}, "Tool loaded."),
+        {"deferred_tools": "passthrough"},
+        {"deferred_tools": "drop"},
     ],
     ids=["passthrough", "drop"],
 )
-async def test_a_chat_backend_reads_which_tools_a_passthrough_tool_search_loaded(
-    model_info: Mapping[str, object], search_result: str, monkeypatch: pytest.MonkeyPatch
+async def test_a_chat_backend_reads_which_tools_a_tool_search_loaded(
+    model_info: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
 
@@ -3681,8 +3682,83 @@ async def test_a_chat_backend_reads_which_tools_a_passthrough_tool_search_loaded
         message for message in body["messages"] if message.get("tool_call_id") == "toolu_search"
     ]
     assert len(search_results) == 1
-    content: Final = search_results[0]["content"]
-    assert (content if isinstance(content, str) else "".join(part["text"] for part in content)) == search_result
+    assert search_results[0]["content"] == [
+        {"type": "text", "text": "Loaded tool mcp__weather__get_forecast."},
+        {"type": "text", "text": "Tool loaded."},
+    ]
+
+
+_LONG_FORECAST_TOOL_NAME: Final = "mcp__weather_forecasts_for_every_city__get_the_daily_forecast_for_one_city"
+
+
+def _chat_completions_search_result(request_body: bytes) -> tuple[str, object]:
+    body: Final = json.loads(request_body)
+    search_result: Final = next(
+        message["content"] for message in body["messages"] if message.get("tool_call_id") == "toolu_search"
+    )
+    return body["tools"][-1]["function"]["name"], search_result
+
+
+def _responses_search_result(request_body: bytes) -> tuple[str, object]:
+    body: Final = json.loads(request_body)
+    search_result: Final = next(
+        item["output"]
+        for item in body["input"]
+        if item["type"] == "function_call_output" and item["call_id"] == "toolu_search"
+    )
+    return body["tools"][-1]["name"], search_result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model, read_search_result, declared_name",
+    [
+        (
+            "fireworks_ai/accounts/fireworks/models/kimi-k3",
+            _chat_completions_search_result,
+            truncate_tool_name(_LONG_FORECAST_TOOL_NAME),
+        ),
+        ("perplexity/perplexity/sonar", _responses_search_result, _LONG_FORECAST_TOOL_NAME),
+    ],
+    ids=["chat_completions_shortens_the_name", "responses_keeps_the_full_name"],
+)
+async def test_a_passthrough_tool_search_names_a_long_loaded_tool_as_the_route_declares_it(
+    model: str,
+    read_search_result: Callable[[bytes], tuple[str, object]],
+    declared_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    long_forecast_tool: Final = {**_FORECAST_TOOL, "name": _LONG_FORECAST_TOOL_NAME}
+    conversation: Final = [
+        *_TOOL_LOADED_CONVERSATION[:2],
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_search",
+                    "content": [{"type": "tool_reference", "tool_name": _LONG_FORECAST_TOOL_NAME}],
+                }
+            ],
+        },
+    ]
+
+    with respx.mock(assert_all_called=True) as respx_mock:
+        upstream: Final = respx_mock.route().mock(side_effect=httpx.ConnectError("cut at the wire"))
+        with pytest.raises((litellm.exceptions.APIConnectionError, litellm.exceptions.InternalServerError)):
+            await litellm.anthropic.messages.acreate(
+                max_tokens=100,
+                messages=conversation,
+                model=model,
+                api_key="deployment-key",
+                tools=[*_CLAUDE_CODE_TOOL_SEARCH_TOOLS, long_forecast_tool],
+                model_info={"deferred_tools": "passthrough"},
+            )
+        request_body: Final = upstream.calls[0].request.content
+
+    assert read_search_result(request_body) == (declared_name, f"Loaded tool {declared_name}.")
 
 
 @pytest.mark.asyncio
