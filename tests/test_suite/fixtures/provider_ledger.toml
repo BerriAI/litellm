@@ -595,7 +595,7 @@ task = "P4 OD-2（待设计方补写），P5 不实现"
 tier = "-"
 status = "n/a"
 deferred_to = "P4"
-note = ""
+note = "delivered by P4 as a built-in provider passthrough route (UD-28 closed table), not as a provider adapter, so the row stays n/a: tests api_http::passthrough_routes::builtin_provider_routes_serve_the_group_the_request_names_after_authentication and domain::passthrough::provider::prefixes_map_to_exactly_one_handler_and_cover_the_legacy_routes (docs closeout 2026-12-05)"
 
 [[row]]
 id = "custom_openai"
@@ -750,7 +750,7 @@ task = "P7（sandbox-runner，§8.10.13），P5 不实现；P9 起为 sandbox-ru
 tier = "-"
 status = "n/a"
 deferred_to = "P7"
-note = ""
+note = "delivered as a sandbox-runner code sandbox backend, not as a gateway provider adapter, so the row stays n/a: test sandbox_runner::backends_hosted::e2b_and_opensandbox_pass_the_backend_conformance_suite_against_their_fakes (docs closeout 2026-12-05)"
 
 [[row]]
 id = "edenai"
@@ -1685,7 +1685,7 @@ task = "P7（sandbox-runner，§8.10.13），P5 不实现；P9 起为 sandbox-ru
 tier = "-"
 status = "n/a"
 deferred_to = "P7"
-note = ""
+note = "delivered as a sandbox-runner code sandbox backend, not as a gateway provider adapter, so the row stays n/a: test sandbox_runner::backends_hosted::e2b_and_opensandbox_pass_the_backend_conformance_suite_against_their_fakes (docs closeout 2026-12-05)"
 
 [[row]]
 id = "opensearch"
@@ -2307,7 +2307,7 @@ task = "P4 Task 25（passthrough 用量解析），P5 不实现"
 tier = "-"
 status = "n/a"
 deferred_to = "P4"
-note = ""
+note = "delivered by P4 as a built-in provider passthrough route (UD-28 closed table), not as a provider adapter, so the row stays n/a: tests api_http::passthrough_routes::builtin_provider_routes_serve_the_group_the_request_names_after_authentication and domain::passthrough::provider::prefixes_map_to_exactly_one_handler_and_cover_the_legacy_routes (docs closeout 2026-12-05)"
 
 [[row]]
 id = "triton"
