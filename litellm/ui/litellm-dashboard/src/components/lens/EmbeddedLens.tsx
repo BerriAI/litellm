@@ -22,8 +22,23 @@ const gatewayUrl = (path: string): string =>
   `${resolveApiBase({ explicitBase: getProxyBaseUrl(), serverRootPath })}${path}`;
 
 const workspaceParameters = [
-  "tab", "company_scope", "skill_date", "days", "start", "end", "group_by", "match",
-  "from", "to", "trace", "trace_ref", "span", "agent", "signal", "view", "span_tab",
+  "tab",
+  "company_scope",
+  "skill_date",
+  "days",
+  "start",
+  "end",
+  "group_by",
+  "match",
+  "from",
+  "to",
+  "trace",
+  "trace_ref",
+  "span",
+  "agent",
+  "signal",
+  "view",
+  "span_tab",
 ] as const;
 
 function reflectWorkspaceLocation(search: string) {

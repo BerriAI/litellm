@@ -8,6 +8,14 @@ export type LensWorkspaceAvailability =
   | { state: "unconfigured" | "unavailable" | "signedOut" | "forbidden" }
   | { state: "unsupported"; browserUrl: string };
 
+function unavailable(error: unknown): LensWorkspaceAvailability {
+  if (error instanceof ApiError) {
+    if (error.status === 401) return { state: "signedOut" };
+    if (error.status === 403) return { state: "forbidden" };
+  }
+  return { state: "unavailable" };
+}
+
 export const lensWorkspaceAvailability = async (
   url: string,
   { accessToken, headerName }: LensCredentials,
@@ -44,9 +52,7 @@ export const lensWorkspaceAvailability = async (
     }
     return { state: "unsupported", browserUrl: connection.browser_url ?? "" };
   } catch (error) {
-    if (error instanceof ApiError && error.status === 401) return { state: "signedOut" };
-    if (error instanceof ApiError && error.status === 403) return { state: "forbidden" };
-    return { state: "unavailable" };
+    return unavailable(error);
   } finally {
     clearTimeout(timeout);
     signal.removeEventListener("abort", abortProbe);

@@ -53,14 +53,27 @@ it("restores the selected Lens audience, date and trace when reopening the gatew
   const frame = await screen.findByTitle<HTMLIFrameElement>("Lens");
   const child = frame.contentWindow!;
   act(() => {
-    window.dispatchEvent(new MessageEvent("message", {
-      source: child, origin: window.location.origin,
-      data: { channel: "litellm-lens:v1", type: "location", search: "tab=opportunities&company_scope=team%3ADesign&skill_date=2024-04-03&trace=example-run&frame_only=private" },
-    }));
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: child,
+        origin: window.location.origin,
+        data: {
+          channel: "litellm-lens:v1",
+          type: "location",
+          search:
+            "tab=opportunities&company_scope=team%3ADesign&skill_date=2024-04-03&trace=example-run&frame_only=private",
+        },
+      }),
+    );
   });
-  expect(Object.fromEntries(new URLSearchParams(window.location.search))).toEqual({
-    tab: "opportunities", host_setting: "kept", company_scope: "team:Design", skill_date: "2024-04-03", trace: "example-run",
-  });
+  const expectedLocation = {
+    tab: "opportunities",
+    host_setting: "kept",
+    company_scope: "team:Design",
+    skill_date: "2024-04-03",
+    trace: "example-run",
+  };
+  expect(Object.fromEntries(new URLSearchParams(window.location.search))).toEqual(expectedLocation);
   first.unmount();
   ready();
   render();
@@ -352,13 +365,16 @@ it("sends the access key only to the ready iframe and leaves browser credentials
   send(window, window.location.origin);
   send(child, "https://other.example.test");
   send(child, window.location.origin, "other-channel");
-  const credentialMessages = () => postMessage.mock.calls.filter(([message]) => JSON.stringify(message).includes(bridgeKey));
+  const credentialMessages = () =>
+    postMessage.mock.calls.filter(([message]) => JSON.stringify(message).includes(bridgeKey));
   expect(credentialMessages()).toEqual([]);
   send(child, window.location.origin);
-  expect(credentialMessages()).toEqual([[
-    { channel: "litellm-lens:v1", command: { type: "auth", accessToken: bridgeKey, headerName: "X-Gateway-Key" } },
-    window.location.origin,
-  ]]);
+  expect(credentialMessages()).toEqual([
+    [
+      { channel: "litellm-lens:v1", command: { type: "auth", accessToken: bridgeKey, headerName: "X-Gateway-Key" } },
+      window.location.origin,
+    ],
+  ]);
   const frameUrl = new URL(iframe.src);
   expect(frameUrl.search).toBe(window.location.search);
   expect(frameUrl.searchParams.getAll("gateway-auth")).toEqual(["cookie", "other"]);

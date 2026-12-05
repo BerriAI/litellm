@@ -22,20 +22,34 @@ function bundledLogoSrc(baseUrl: string, { dark, monogram }: { dark: boolean; mo
   return `${baseUrl}/get_image${query ? `?${query}` : ""}`;
 }
 
-function SidebarLogo({ custom, base, dark, collapsed }: {
-  custom: (string | null | undefined)[]; base: string; dark: boolean; collapsed: boolean;
+function SidebarLogo({
+  custom,
+  base,
+  dark,
+  collapsed,
+}: {
+  custom: (string | null | undefined)[];
+  base: string;
+  dark: boolean;
+  collapsed: boolean;
 }) {
   const [failed, setFailed] = useState<string[]>([]);
   const file = collapsed ? "litellm_monogram" : "litellm_logo";
   const bundled = uiHref(`assets/logos/${file}${dark ? "_dark" : ""}.${collapsed ? "svg" : "png"}`);
-  const src = [...custom, bundledLogoSrc(base, { dark, monogram: collapsed }), bundled].find(value => value && !failed.includes(value));
+  const src = [...custom, bundledLogoSrc(base, { dark, monogram: collapsed }), bundled].find(
+    (value) => value && !failed.includes(value),
+  );
   const visibility = dark ? "hidden dark:block" : "dark:hidden";
   if (!src) return <span className={cn("font-semibold", visibility)}>{collapsed ? "L" : productNames.liteLLM}</span>;
-  return <img
-    src={src} alt={dark ? "" : productNames.liteLLM} aria-hidden={dark || undefined}
-    onError={() => setFailed(previous => previous.includes(src) ? previous : [...previous, src])}
-    className={cn(LOGO_CLASS_NAME, visibility)}
-  />;
+  return (
+    <img
+      src={src}
+      alt={dark ? "" : productNames.liteLLM}
+      aria-hidden={dark || undefined}
+      onError={() => setFailed((previous) => (previous.includes(src) ? previous : [...previous, src]))}
+      className={cn(LOGO_CLASS_NAME, visibility)}
+    />
+  );
 }
 
 export function SidebarBrand({
