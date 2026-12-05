@@ -448,22 +448,23 @@ class KeyManagementEventHooks:
                 if isinstance(litellm.secret_manager_client, BaseSecretManager):
                     team_settings_cache: Final[dict[str | None, dict[object, object] | None]] = {}
                     for key in keys_being_deleted:
-                        if key.key_alias is not None:
-                            team_id = getattr(key, "team_id", None)
-                            if team_id not in team_settings_cache:
-                                team_settings_cache[
-                                    team_id
-                                ] = await KeyManagementEventHooks._get_secret_manager_optional_params(team_id)
-                            optional_params = team_settings_cache[team_id]
-                            await litellm.secret_manager_client.async_delete_secret(
-                                secret_name=KeyManagementEventHooks._get_secret_name(key.key_alias),
-                                optional_params=optional_params,
-                            )
-                        else:
+                        if not key.key_alias and not key.token:
                             verbose_proxy_logger.warning(
-                                "KeyManagementEventHooks._delete_virtual_key_from_secret_manager: Key alias not found for key %s. Skipping deletion from secret manager.",
-                                key.token,
+                                "Skipping deletion from secret manager because the key has no alias or token ID."
                             )
+                            continue
+                        team_id = getattr(key, "team_id", None)
+                        if team_id not in team_settings_cache:
+                            team_settings_cache[
+                                team_id
+                            ] = await KeyManagementEventHooks._get_secret_manager_optional_params(team_id)
+                        optional_params = team_settings_cache[team_id]
+                        await litellm.secret_manager_client.async_delete_secret(
+                            secret_name=KeyManagementEventHooks._get_secret_name(
+                                key.key_alias or f"virtual-key-{key.token}"
+                            ),
+                            optional_params=optional_params,
+                        )
 
     @staticmethod
     async def _get_secret_manager_optional_params(
