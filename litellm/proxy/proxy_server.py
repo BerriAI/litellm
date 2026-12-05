@@ -16864,17 +16864,17 @@ async def _count_request_tokens(
         else list(_with_strict_by_default(count_tools) if strict_by_default else count_tools)
     )
     count_policy: Final = _count_drop_policy(deployment_view, {**request_litellm_params, **(responses_request or {})})
+    host_tool_choice: Final = None if "tool_choice" in count_policy.additional_drop_params else request.tool_choice
     sent_tool_choice: Final = (
-        request.tool_choice
-        if isinstance(request.tool_choice, (str, Mapping))
-        and "tool_choice" not in count_policy.additional_drop_params
+        host_tool_choice
+        if isinstance(host_tool_choice, (str, Mapping))
         and not _xai_tool_choice_off_xai(
             template_model, tool_section, _deployment_served_model(deployment_view, request.model, responses_request)
         )
         else None
     )
     host_omits_tools: Final = _host_omits_tools(
-        tool_section, _deployment_served_model(deployment_view, request.model, responses_request), request.tool_choice
+        tool_section, _deployment_served_model(deployment_view, request.model, responses_request), host_tool_choice
     )
     counted_carries_tools: Final = provider_carries_tools and not host_omits_tools
     chat_params: Final[Mapping[str, JsonValue]] = (

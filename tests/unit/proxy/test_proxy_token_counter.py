@@ -9262,9 +9262,17 @@ async def test_xai_provider_count_adds_the_tool_choice_tokens_only_when_xai_serv
             },
             True,
         ),
+        (
+            {
+                **_AZURE_GROK,
+                "litellm_params": {**_AZURE_GROK["litellm_params"], "additional_drop_params": ["tool_choice"]},
+                "model_info": {"token_count_model": {"model": "grok-4-1-fast-reasoning", "litellm_provider": "xai"}},
+            },
+            False,
+        ),
         ({"litellm_params": {"model": "xai/grok-4.3", "api_key": "xai-deployment-key"}}, False),
     ],
-    ids=["azure", "xai"],
+    ids=["azure", "azure-dropping-tool-choice", "xai"],
 )
 async def test_tool_choice_none_counts_without_tools_only_where_the_host_drops_them(
     monkeypatch: pytest.MonkeyPatch,

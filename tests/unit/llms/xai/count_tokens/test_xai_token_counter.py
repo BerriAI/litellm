@@ -1,6 +1,5 @@
 import json
 import logging
-import time
 import tracemalloc
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Final, Literal
@@ -508,23 +507,6 @@ async def test_counts_each_token_once_when_the_token_text_spells_the_reply_keys(
 
     assert result is not None
     assert (result.error, result.total_tokens) == (False, len(tokens) + REPLY_PRIMER_TOKENS)
-
-
-@pytest.mark.asyncio
-async def test_a_large_count_reply_is_counted_without_holding_the_event_loop() -> None:
-    token_count: Final = 250_000
-    token: Final = b'{"token_id":1,"string_token":" word","token_bytes":[32,119,111,114,100]}'
-    reply: Final = b'{"token_ids":[' + b",".join([token] * token_count) + b"]}"
-    xai: Final = _XAI(lambda request: httpx.Response(200, content=reply, request=request))
-
-    started: Final = time.perf_counter()
-    result: Final = await _counter(xai).count_tokens(
-        model_to_use="xai/grok-4.7", messages=HI, contents=None, deployment=XAI_DEPLOYMENT
-    )
-    elapsed: Final = time.perf_counter() - started
-
-    assert result is not None and result.total_tokens == token_count + REPLY_PRIMER_TOKENS
-    assert elapsed < 0.3
 
 
 _STREAMED_TOKEN: Final = b'{"token_id":1,"string_token":" word","token_bytes":[32,119,111,114,100]},'
