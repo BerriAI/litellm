@@ -8,6 +8,7 @@ import sys
 import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -221,6 +222,32 @@ ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV = [
         / "migration.sql"
     ),
 ]
+MCP_ACCESS_REQUEST_INDEXES_ARGV: Final = [
+    "db",
+    "execute",
+    "--schema",
+    "schema.prisma",
+    "--file",
+    str(
+        importlib.resources.files("litellm_proxy_extras")
+        / "migrations"
+        / "20261205120000_mcp_access_requests"
+        / "migration.sql"
+    ),
+]
+
+
+def test_db_push_installs_pending_mcp_access_request_indexes(fake_prisma_cli, unset_database_url: None) -> None:
+    assert PrismaManager.setup_database(use_migrate=False) is True
+
+    assert fake_prisma_cli.calls[-1] == MCP_ACCESS_REQUEST_INDEXES_ARGV
+    sql: Final = Path(fake_prisma_cli.calls[-1][-1]).read_text()
+    for target, field in (("user", "target_user_id"), ("team", "team_id")):
+        assert (
+            f'CREATE UNIQUE INDEX IF NOT EXISTS "LiteLLM_MCPAccessRequest_pending_{target}_server_idx" '
+            f'ON "LiteLLM_MCPAccessRequest" ("{field}", "server_id") '
+            f"""WHERE "status" = 'pending' AND "target_type" = '{target}';"""
+        ) in sql
 
 
 def test_db_push_applies_replica_identity_full_when_requested(monkeypatch, fake_prisma_cli, unset_database_url):
@@ -240,7 +267,11 @@ def test_db_push_applies_replica_identity_full_when_requested(monkeypatch, fake_
 
     assert PrismaManager.setup_database(use_migrate=False) is True
 
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
+    assert fake_prisma_cli.calls == [
+        DB_PUSH_ARGV,
+        ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV,
+        MCP_ACCESS_REQUEST_INDEXES_ARGV,
+    ]
     assert applied == [True]
 
 
@@ -254,9 +285,7 @@ def test_db_push_is_rejected_when_spend_logs_is_partitioned(monkeypatch, fake_pr
         ProxyExtrasDBManager,
     )
 
-    monkeypatch.setattr(
-        ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: True)
-    )
+    monkeypatch.setattr(ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: True))
     with pytest.raises(RuntimeError) as err:
         PrismaManager.setup_database(use_migrate=False)
 
@@ -268,12 +297,14 @@ def test_db_push_proceeds_when_spend_logs_is_not_partitioned(monkeypatch, fake_p
     from litellm.proxy.db.prisma_client import PrismaManager
     from litellm_proxy_extras.utils import ProxyExtrasDBManager
 
-    monkeypatch.setattr(
-        ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: False)
-    )
+    monkeypatch.setattr(ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: False))
     assert PrismaManager.setup_database(use_migrate=False) is True
 
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
+    assert fake_prisma_cli.calls == [
+        DB_PUSH_ARGV,
+        ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV,
+        MCP_ACCESS_REQUEST_INDEXES_ARGV,
+    ]
 
 
 def _entra_jwt(expires_in_seconds: int) -> str:
@@ -763,7 +794,7 @@ def test_db_push_timeout_takes_its_process_tree_with_it(fake_prisma_cli, unset_d
     monkeypatch.setenv("FAKE_PRISMA_HANG_FIRST", "1")
 
     assert PrismaManager.setup_database(use_migrate=False) is True
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
+    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV, MCP_ACCESS_REQUEST_INDEXES_ARGV]
     assert fake_prisma_cli.grandchild_is_gone(within_seconds=5)
 
 

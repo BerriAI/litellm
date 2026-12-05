@@ -215,6 +215,7 @@ if TYPE_CHECKING:
 
 
 _ENVIRONMENT_VARIABLES_REVISION_MIGRATION: Final = "20261015120000_add_environment_variables_revision_trigger"
+_MCP_ACCESS_REQUESTS_MIGRATION: Final = "20261205120000_mcp_access_requests"
 
 __all__ = (
     "IAMEndpoint",
@@ -1348,6 +1349,17 @@ class PrismaManager:
                         stderr=None,
                     )
                     PrismaManager._apply_environment_variables_revision_trigger()
+                    migration: Final = (
+                        importlib.resources.files("litellm_proxy_extras")
+                        / "migrations"
+                        / _MCP_ACCESS_REQUESTS_MIGRATION
+                        / "migration.sql"
+                    )
+                    run_prisma(
+                        ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", str(migration)],
+                        timeout=prisma_command_timeout(),
+                        env=os.environ.copy(),
+                    )
                     PrismaManager._apply_replica_identity_full_if_requested()
                     return True
             except subprocess.TimeoutExpired as e:
