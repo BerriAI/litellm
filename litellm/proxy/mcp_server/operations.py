@@ -2033,6 +2033,14 @@ def _resolve_display_name_to_original(
     return name
 
 
+async def resolve_aggregate_mcp_tool_target(
+    name: str, user_api_key_auth: UserAPIKeyAuth | None, client_ip: str | None
+) -> MCPServer | None:
+    enabled: Final = await _get_allowed_mcp_servers(user_api_key_auth, None, client_ip)
+    original: Final = _resolve_display_name_to_original(name, enabled)
+    return global_mcp_server_manager.server_owning_tool_name_prefix(original)
+
+
 def resolve_native_tool_name_for_server(
     name: str,
     server: MCPServer,
