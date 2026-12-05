@@ -805,9 +805,6 @@ def completion_cost(
                     # for unmapped replicate model, default to replicate's time tracking logic
                     return get_replicate_completion_pricing(completion_response, response_time_ms)
 
-                if model is None:
-                    raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
-
                 if custom_llm_provider is not None and custom_llm_provider == "vertex_ai":
                     # Calculate the prompt characters + response characters
                     if len(messages) > 0:

@@ -1,12 +1,12 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Final, TypeAlias
 
 from litellm.cost.shared.constants import A2A_CALL_TYPES, MCP_CALL_TYPE
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
-else:
-    LitellmLoggingObject = Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,7 +30,7 @@ class UnroutedCall:
     """A call type that has no route of its own yet and is still priced by the shared body of `completion_cost`"""
 
 
-CostRoute = A2ARoute | McpRoute | UnroutedCall
+CostRoute: TypeAlias = A2ARoute | McpRoute | UnroutedCall
 
 _A2A_ROUTE: Final = A2ARoute()
 _MCP_ROUTE: Final = McpRoute()
