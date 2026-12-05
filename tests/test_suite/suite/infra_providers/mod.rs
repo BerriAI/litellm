@@ -21,6 +21,7 @@ mod google;
 mod manus;
 mod manus_files;
 mod media_gate;
+mod meta_realtime;
 mod microsoft_365_copilot;
 mod nvidia_riva;
 mod ollama;
