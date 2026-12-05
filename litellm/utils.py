@@ -9080,24 +9080,51 @@ def validate_and_fix_thinking_param(
 _ROUTES_SENDING_ANTHROPIC_THINKING: Final = frozenset(
     ("anthropic", "azure_ai", "bedrock", "bedrock_mantle", "databricks", "snowflake", "vertex_ai")
 )
+_ROUTES_TURNING_THINKING_OFF_WITH_EFFORT_NONE: Final = frozenset(("openrouter",))
+_ROUTES_FORWARDING_THINKING_FALSE: Final = frozenset(("litellm_proxy",))
 
 
-def thinking_with_false_as_disabled(
+def _false_leaves_thinking_on(
     thinking: AnthropicThinkingParam | Literal[False] | None,
     reasoning_effort: str | None,
     *,
-    model: str,
+    models: tuple[str, ...],
     custom_llm_provider: str,
-) -> AnthropicThinkingParam | None:
-    if thinking is not False:
+) -> bool:
+    return (
+        thinking is False
+        and reasoning_effort in (None, "none")
+        and any(litellm.AnthropicModelInfo.thinks_unless_disabled(model, custom_llm_provider) for model in models)
+    )
+
+
+def thinking_with_false_resolved(
+    thinking: AnthropicThinkingParam | Literal[False] | None,
+    reasoning_effort: str | None,
+    *,
+    models: tuple[str, ...],
+    custom_llm_provider: str,
+) -> AnthropicThinkingParam | Literal[False] | None:
+    if thinking is not False or custom_llm_provider in _ROUTES_FORWARDING_THINKING_FALSE:
         return thinking
     disabled: Final[AnthropicThinkingParam] = {"type": "disabled"}
-    omitting_thinking_keeps_it_on: Final = (
-        custom_llm_provider in _ROUTES_SENDING_ANTHROPIC_THINKING
-        and reasoning_effort in (None, "none")
-        and litellm.AnthropicModelInfo.thinks_unless_disabled(model, custom_llm_provider)
+    omitting_thinking_keeps_it_on: Final = custom_llm_provider in _ROUTES_SENDING_ANTHROPIC_THINKING and (
+        _false_leaves_thinking_on(thinking, reasoning_effort, models=models, custom_llm_provider=custom_llm_provider)
     )
     return disabled if omitting_thinking_keeps_it_on else None
+
+
+def reasoning_effort_with_false_as_none(
+    thinking: AnthropicThinkingParam | Literal[False] | None,
+    reasoning_effort: str | None,
+    *,
+    models: tuple[str, ...],
+    custom_llm_provider: str,
+) -> str | None:
+    effort_none_turns_thinking_off: Final = custom_llm_provider in _ROUTES_TURNING_THINKING_OFF_WITH_EFFORT_NONE and (
+        _false_leaves_thinking_on(thinking, reasoning_effort, models=models, custom_llm_provider=custom_llm_provider)
+    )
+    return "none" if effort_none_turns_thinking_off else reasoning_effort
 
 
 def cleanup_none_field_in_message(message: AllMessageValues):

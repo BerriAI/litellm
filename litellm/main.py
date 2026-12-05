@@ -204,9 +204,10 @@ from litellm.utils import (
     mock_completion_streaming_obj,
     pre_process_non_default_params,
     read_config_args,
+    reasoning_effort_with_false_as_none,
     should_run_mock_completion,
     supports_httpx_timeout,
-    thinking_with_false_as_disabled,
+    thinking_with_false_resolved,
     validate_and_fix_openai_messages,
     validate_and_fix_openai_tools,
     validate_and_fix_thinking_param,
@@ -5990,6 +5991,12 @@ def completion(
             if bridges_to_responses_api
             else kwargs.get("allowed_openai_params")
         )
+        thinking_models: Final = tuple(
+            name for name in ((base_model if isinstance(base_model, str) else None), model) if name
+        )
+        reasoning_effort_for_route: Final = reasoning_effort_with_false_as_none(
+            thinking, reasoning_effort, models=thinking_models, custom_llm_provider=custom_llm_provider
+        )
         optional_param_args: Final = {
             "functions": functions,
             "function_call": function_call,
@@ -6021,13 +6028,10 @@ def completion(
             "api_version": api_version,
             "parallel_tool_calls": parallel_tool_calls,
             "messages": messages,
-            "reasoning_effort": reasoning_effort,
+            "reasoning_effort": reasoning_effort_for_route,
             "verbosity": verbosity,
-            "thinking": thinking_with_false_as_disabled(
-                thinking,
-                reasoning_effort,
-                model=(base_model if isinstance(base_model, str) else None) or model,
-                custom_llm_provider=custom_llm_provider,
+            "thinking": thinking_with_false_resolved(
+                thinking, reasoning_effort, models=thinking_models, custom_llm_provider=custom_llm_provider
             ),
             "web_search_options": web_search_options,
             "include_server_side_tool_invocations": (
@@ -6043,7 +6047,7 @@ def completion(
             "base_model": base_model,
         }
         provider_reasoning_effort: Final = reasoning_effort_with_summary_alias(
-            reasoning_effort,
+            reasoning_effort_for_route,
             non_default_params,
             accepts_summary=provider_config is not None
             and provider_config.accepts_reasoning_summary_in_reasoning_effort,
