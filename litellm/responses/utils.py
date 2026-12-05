@@ -1717,7 +1717,11 @@ def _openai_catalog_model(model: str, base_model: str | None, names_wrap_models:
 
 
 def _default_reasoning_field_values(
-    model: str, base_model: str | None, responses_config: BaseResponsesAPIConfig | None
+    model: str,
+    base_model: str | None,
+    responses_config: BaseResponsesAPIConfig | None,
+    *,
+    judges_unresolved_models: bool,
 ) -> ReasoningFieldValues | None:
     declared: Final = None if responses_config is None else responses_config.reasoning_field_values()
     if declared is not None:
@@ -1726,7 +1730,9 @@ def _default_reasoning_field_values(
     catalog_model: Final = _openai_catalog_model(model, base_model, names_wrap_models)
     if catalog_model is not None:
         return _openai_reasoning_field_values(catalog_model)
-    return None if responses_config is None else responses_config.unresolved_model_reasoning_field_values(model)
+    if responses_config is None or not judges_unresolved_models:
+        return None
+    return responses_config.unresolved_model_reasoning_field_values(model)
 
 
 def _reasoning_field_values(
@@ -1735,8 +1741,12 @@ def _reasoning_field_values(
     custom_llm_provider: str,
     responses_config: BaseResponsesAPIConfig | None,
     deployment_model_info: Mapping[str, object] | None,
+    *,
+    judges_unresolved_models: bool,
 ) -> ReasoningFieldValues | None:
-    defaults: Final = _default_reasoning_field_values(model, base_model, responses_config)
+    defaults: Final = _default_reasoning_field_values(
+        model, base_model, responses_config, judges_unresolved_models=judges_unresolved_models
+    )
     return _with_declared_reasoning_values(defaults, model, custom_llm_provider, deployment_model_info)
 
 
@@ -1807,7 +1817,12 @@ def bridge_reasoning(
         custom_llm_provider, model, api_base
     )
     values_by_field: Final = _reasoning_field_values(
-        model, base_model, custom_llm_provider, responses_config, deployment_model_info
+        model,
+        base_model,
+        custom_llm_provider,
+        responses_config,
+        deployment_model_info,
+        judges_unresolved_models=not collapses_to_effort,
     )
     accepted: Final = sent if values_by_field is None else _accepted_reasoning(sent, values_by_field)
     refused: Final = tuple(
