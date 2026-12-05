@@ -1527,12 +1527,15 @@ def _mistral_metadata_to_forward(
     url: str,
     has_pre_call_guardrails: Callable[[Mapping[str, object]], bool],
 ) -> Mapping[str, object] | None:
-    if not metadata or not mistral_upstream_accepts_metadata(url):
+    if not mistral_upstream_accepts_metadata(url):
+        return None
+    accepted: Final = {key: value for key, value in metadata.items() if isinstance(value, str)}
+    if not accepted:
         return None
     if has_pre_call_guardrails(hooked_body):
         verbose_proxy_logger.debug("Not forwarding metadata to Mistral because a pre-call guardrail cannot scan it")
         return None
-    return metadata
+    return accepted
 
 
 def _client_metadata_to_forward(
