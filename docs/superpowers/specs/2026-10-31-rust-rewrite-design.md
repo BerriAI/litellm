@@ -4404,6 +4404,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
         不可重试的单事件失败 → 写 integration_dlq 并推进
 ```
 
+- **[用户裁定 2026-12-05：排序器空闲时不分配事务号，空 outbox 先用无锁读判定]**（裁定 43）：每次轮询先在事务外做一次普通读 `SELECT high, NOT EXISTS (SELECT 1 FROM event_outbox) FROM event_log_watermark`（不加行锁、不写），outbox 为空即返回零结果并等待 `EMPTY_POLL`（100 ms），不开锁事务；只有 outbox 有行时才进入原有锁事务（`fence` 的 `job_runs FOR SHARE`、水位 `FOR UPDATE`、epoch 校验、搬运），锁事务内容不变。原实现每次空轮询都因 `FOR SHARE`/`FOR UPDATE` 行锁分配一个事务号（约 10 个/秒/leader），加速 xid 回卷冻结。取舍：① 被罢免的 leader 空闲时不再从排序器得知 `Fenced`，要等 outbox 出现行时的锁事务才得知；它空闲时什么也不写，可接受。② 新 leader 的 epoch 不再在空闲时写入水位，而是随首个锁事务（有行时）写入：旧 leader 任何写入都需要先过 `fence`（`job_runs` 当前 epoch 已是新值），水位 epoch 只是第二道围栏，延后写入不放宽围栏。
 - **为什么需要单写者排序器**：并发事务提交顺序与 `nextval` 顺序不一致，消费者若直接按序列读会跳过"已分配但未提交"的号。排序器是唯一写 `event_log` 的事务，seq 在一个事务内分配并一次可见，因此 `(cursor, watermark]` 区间不会出现事后补入的空洞。排序器每批 5000 行，单事务预计 < 50 ms（待 §10 基准），足以覆盖 §10 的目标吞吐；leader 切换期间事件只在 `event_outbox` 堆积，不丢失。
 - **作用域索引**：`event_log` 按日 RANGE 分区，主键 `(seq)`（分区键为 `event_day`，唯一约束含分区键，因此主键实为 `(event_day, seq)`），另建索引 `(org_id, seq)`。组织级目的地沿 `(org_id, seq)` 读取，只扫描本组织事件，读成本与组织数无关；全局目的地按 seq 读取，并按 `plugin_consents` 过滤未同意的组织（§8.6）。team 级目的地在组织流内过滤 `team_id`。
 - **独立退避与熔断**：每个目的地维护 `consecutive_failures`、`next_attempt_at`、熔断状态（`closed / open / half_open`，连续 10 次失败或 5 分钟内失败率 > 50% 打开，打开 60s 后半开，放行 1 批探测）。熔断只影响该目的地。驱动把错误分为：`Retryable`（超时、连接错误、429、5xx，遵守 `Retry-After`）、`PermanentBatch`（401/403/404：配置错误，暂停目的地并告警 `integration_misconfigured`，不推进）、`PermanentEvent`（单条 400/413 等：该事件入 DLQ，批次去掉该事件后重发）。
