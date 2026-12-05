@@ -175,7 +175,7 @@ async fn manus_upload_creates_the_record_with_the_key_then_puts_the_bytes_to_the
         Some(&json!(1_796_378_400_i64))
     );
     assert!(
-        view.extra.get("upload_url").is_none(),
+        !view.extra.contains_key("upload_url"),
         "the upload URL is not returned to the client"
     );
 }

@@ -837,7 +837,7 @@ impl AnalyticsQuery for PgAnalytics {
         };
         let pattern = search.map(like_contains);
         let mut tx = self.begin().await?;
-        let rows: Vec<(i64, Option<uuid::Uuid>, Option<String>, Option<i64>)> = match kind {
+        let rows: Vec<RankedRow> = match kind {
             RequesterKind::User => sqlx::query!(
                 r#"WITH g AS (
                      SELECT r.user_id AS id, u.email AS label, sum(r.requests)::bigint AS requests
@@ -1057,6 +1057,9 @@ impl AnalyticsQuery for PgAnalytics {
         })
     }
 }
+
+/// One row of a requester ranking: the total count, then the requester id, label and requests.
+type RankedRow = (i64, Option<uuid::Uuid>, Option<String>, Option<i64>);
 
 fn empty_ranking<T>() -> Ranked<T> {
     Ranked {

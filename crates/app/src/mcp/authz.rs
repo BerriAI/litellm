@@ -186,12 +186,12 @@ fn visible<'a>(
 /// The active servers a scope of `org` (and `team`, `project`) sees before the network filter:
 /// the organization's own servers, then the gateway-wide servers visible to every key or granted
 /// to the scope. The network filter is per request and stays with [`visible`].
-fn scope_servers<'a>(
-    snapshot: &'a Snapshot,
+fn scope_servers(
+    snapshot: &Snapshot,
     org: OrgId,
     team: Option<TeamId>,
     project: Option<ProjectId>,
-) -> impl Iterator<Item = &'a McpServerRow> {
+) -> impl Iterator<Item = &McpServerRow> {
     let config = snapshot.orgs.get(&org);
     let grants = config
         .map(|config| config.mcp.grants.as_slice())

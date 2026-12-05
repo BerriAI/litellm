@@ -125,8 +125,13 @@ pub fn transcription_body(
         "model": model,
         "input": [{"type": "audio", "data": STANDARD.encode(audio), "mime_type": media_type}]
     });
-    if !config.is_empty() {
-        body["generation_config"] = json!({"transcription_config": config});
+    if !config.is_empty()
+        && let Some(object) = body.as_object_mut()
+    {
+        object.insert(
+            "generation_config".to_owned(),
+            json!({"transcription_config": config}),
+        );
     }
     body
 }

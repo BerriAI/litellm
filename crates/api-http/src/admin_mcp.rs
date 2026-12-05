@@ -202,8 +202,11 @@ fn input_schema(tool: &AdminTool) -> Value {
         "if_match": {"type": "string"},
         "idempotency_key": {"type": "string"},
     });
-    if tool.method != Method::GET && tool.method != Method::DELETE {
-        properties["body"] = json!({});
+    if tool.method != Method::GET
+        && tool.method != Method::DELETE
+        && let Some(object) = properties.as_object_mut()
+    {
+        object.insert("body".to_owned(), json!({}));
     }
     let required: Vec<&str> = if tool.params.is_empty() {
         Vec::new()
@@ -497,37 +500,42 @@ fn license_refusal() -> Response {
 async fn admitted<Au: AdminAuthority>(
     st: &AdminMcpState<Au>,
     parts: &mut Parts,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     if st.gate.runtime(FeatureId::AdminMcp, "platform") == RuntimeDecision::Block {
-        return Err(license_refusal());
+        return Err(Box::new(license_refusal()));
     }
     parts.headers.remove(COOKIE);
     parts.headers.remove(SESSION_HEADER);
     st.config
         .host_origin
         .check(&parts.headers, parts.uri.authority())
-        .map_err(|refused| match refused {
-            OriginRefusal::Host => refusal(StatusCode::FORBIDDEN, "host_not_allowed"),
-            OriginRefusal::Origin => refusal(StatusCode::FORBIDDEN, "origin_not_allowed"),
+        .map_err(|refused| {
+            Box::new(match refused {
+                OriginRefusal::Host => refusal(StatusCode::FORBIDDEN, "host_not_allowed"),
+                OriginRefusal::Origin => refusal(StatusCode::FORBIDDEN, "origin_not_allowed"),
+            })
         })?;
     if let Some(version) = parts.headers.get(PROTOCOL_VERSION_HEADER)
         && !version
             .to_str()
             .is_ok_and(|version| st.config.protocol.serves(version))
     {
-        return Err(refusal(
+        return Err(Box::new(refusal(
             StatusCode::BAD_REQUEST,
             "unsupported_protocol_version",
-        ));
+        )));
     }
     if !matches!(credentials(&parts.headers), Ok(Some(_))) {
-        return Err(refusal(StatusCode::UNAUTHORIZED, "unauthenticated"));
+        return Err(Box::new(refusal(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+        )));
     }
     st.auth
         .authenticate(parts)
         .await
         .map(drop)
-        .map_err(IntoResponse::into_response)
+        .map_err(|refused| Box::new(refused.into_response()))
 }
 
 async fn serve<Au: AdminAuthority>(
@@ -536,7 +544,7 @@ async fn serve<Au: AdminAuthority>(
 ) -> Response {
     let (mut parts, body) = request.into_parts();
     if let Err(response) = admitted(&st, &mut parts).await {
-        return response;
+        return *response;
     }
     let body: Bytes = match Limited::new(body, st.config.max_message_bytes)
         .collect()

@@ -2258,8 +2258,10 @@ fn tool_entry(server: &str, tool: &AgentMcpTool) -> Value {
         "server_url": format!("litellm_proxy/mcp/{server}"),
         "require_approval": if tool.auto_execute { "never" } else { "always" },
     });
-    if let Some(names) = &tool.allowed_tools {
-        entry["allowed_tools"] = json!(names);
+    if let Some(names) = &tool.allowed_tools
+        && let Some(object) = entry.as_object_mut()
+    {
+        object.insert("allowed_tools".to_owned(), json!(names));
     }
     entry
 }
@@ -2539,7 +2541,9 @@ fn completion_delta(completion: &Value) -> (Value, Value) {
                 call
             })
             .collect();
-        delta["tool_calls"] = Value::Array(indexed);
+        if let Some(object) = delta.as_object_mut() {
+            object.insert("tool_calls".to_owned(), Value::Array(indexed));
+        }
     }
     let finish = completion
         .pointer("/choices/0/finish_reason")
