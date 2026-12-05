@@ -12003,12 +12003,23 @@ async def test_personal_key_mcp_servers_are_the_union_of_its_owner_team_grants(
     assert set(await MCPRequestHandler.get_allowed_mcp_servers(personal_key_owner_teams)) == expected_servers
 
 
+async def _cache_user_mcp_permission(
+    monkeypatch: pytest.MonkeyPatch, user_id: str, permission: LiteLLM_ObjectPermissionTable
+) -> None:
+    from litellm.proxy import proxy_server
+
+    cache = UserApiKeyCache()
+    await cache.async_set_cache(key=AuthObject.user_object_permission(user_id), value=permission.object_permission_id)
+    await cache.async_set_cache(key=AuthObject.object_permission(permission.object_permission_id), value=permission)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("team_id", "key_servers", "expected_servers"),
     [
         (None, None, {"personal-server"}),
-        ("team-1", None, {"personal-server", "team-server"}),
+        ("team-1", None, {"personal-server", "shared-server"}),
         ("team-1", ["team-server"], set()),
         ("team-1", ["shared-server"], {"shared-server"}),
     ],
@@ -12031,7 +12042,7 @@ async def test_virtual_key_inherits_personal_mcp_grants_without_widening_key_sco
         server_id: MCPServer(server_id=server_id, name=server_id, transport="http")
         for server_id in ("personal-server", "team-server", "shared-server", "ungranted-server")
     }
-    user_servers = ["personal-server", "shared-server"] if key_servers else ["personal-server"]
+    user_servers = ["personal-server", "shared-server"] if team_id else ["personal-server"]
     key_permission = (
         LiteLLM_ObjectPermissionTable(object_permission_id="key-permission", mcp_servers=key_servers)
         if key_servers is not None
@@ -12047,16 +12058,14 @@ async def test_virtual_key_inherits_personal_mcp_grants_without_widening_key_sco
     monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", False)
     monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
     monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
-    monkeypatch.setattr(
-        MCPRequestHandler,
-        "_get_user_object_permission",
-        AsyncMock(
-            return_value=LiteLLM_ObjectPermissionTable(object_permission_id="user-permission", mcp_servers=user_servers)
-        ),
+    await _cache_user_mcp_permission(
+        monkeypatch,
+        "dev-alice",
+        LiteLLM_ObjectPermissionTable(object_permission_id="user-permission", mcp_servers=user_servers),
     )
     team_permission = LiteLLM_ObjectPermissionTable(
         object_permission_id="team-permission",
-        mcp_servers=["team-server", "shared-server"] if key_servers else ["team-server"],
+        mcp_servers=["team-server", "shared-server"],
     )
     monkeypatch.setattr(
         auth_checks,
@@ -12070,7 +12079,7 @@ async def test_virtual_key_inherits_personal_mcp_grants_without_widening_key_sco
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("personal_key_owner_teams", "expected_servers"),
-    [((), {"srv-c"}), (("team-a",), {"srv-a", "srv-c"})],
+    [((), {"srv-c"}), (("team-a",), {"srv-c"})],
     indirect=["personal_key_owner_teams"],
 )
 async def test_team_inheriting_personal_key_can_use_direct_user_grants(
@@ -12081,7 +12090,7 @@ async def test_team_inheriting_personal_key_can_use_direct_user_grants(
         mcp_servers=["srv-c"],
         mcp_tool_permissions={"srv-c": ["read"]},
     )
-    monkeypatch.setattr(MCPRequestHandler, "_get_user_object_permission", AsyncMock(return_value=user_permission))
+    await _cache_user_mcp_permission(monkeypatch, "alice", user_permission)
     assert set(await MCPRequestHandler.get_allowed_mcp_servers(personal_key_owner_teams)) == expected_servers
     assert await MCPRequestHandler.get_allowed_tools_for_server("srv-c", personal_key_owner_teams) == ["read"]
     assert await MCPRequestHandler.get_allowed_tools_for_server("srv-b", personal_key_owner_teams) == []
