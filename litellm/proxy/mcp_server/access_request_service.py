@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import groupby
 from typing import TYPE_CHECKING, Final
 from uuid import uuid4
 
@@ -165,7 +166,7 @@ def _matches(server: "MCPServer", search: str) -> bool:
 def _catalog_item(
     server: "MCPServer",
     granted: bool,
-    pending: MCPAccessRequestRecord | None,
+    pending: tuple["prisma_models.LiteLLM_MCPAccessRequest", ...],
     tool_names: tuple[str, ...],
 ) -> MCPCatalogServerItem:
     status: Final[MCPCatalogAccessStatus] = "granted" if granted else "pending" if pending else "not_granted"
@@ -179,7 +180,9 @@ def _catalog_item(
         transport=server.transport,
         auth_type=server.auth_type,
         access_status=status,
-        pending_request_id=pending.request_id if pending and not granted else None,
+        pending_request_id=pending[0].request_id if pending and not granted else None,
+        personal_request_pending=any(row.target_type == "user" for row in pending),
+        pending_request_team_ids=tuple(sorted({row.team_id for row in pending if row.team_id is not None})),
     )
 
 
@@ -389,8 +392,11 @@ class MCPAccessRequestService:
                 where={"target_type": "team", "status": "pending"},
             )
         pending_by_server: Final = {
-            row.server_id: MCPAccessRequestRecord.model_validate(row)
-            for row in sorted((*pending, *team_pending), key=lambda row: row.created_at)
+            server_id: tuple(rows)
+            for server_id, rows in groupby(
+                sorted((*pending, *team_pending), key=lambda row: (row.server_id, row.created_at), reverse=True),
+                key=lambda row: row.server_id,
+            )
         }
         async with self.manager.catalog.operation() as snapshot:
             target_grants: Final = await self._granted(prisma_client, team=team, user=user)
@@ -421,7 +427,7 @@ class MCPAccessRequestService:
                 *(self._catalog_tool_names(server, snapshot.tools) for server in visible_servers)
             )
             servers: Final = tuple(
-                _catalog_item(server, server.server_id in granted, pending_by_server.get(server.server_id), names)
+                _catalog_item(server, server.server_id in granted, pending_by_server.get(server.server_id, ()), names)
                 for server, names in zip(visible_servers, tool_names, strict=True)
             )
         return MCPCatalogResponse(servers=servers, team_id=team_id, total=len(servers))

@@ -21,6 +21,8 @@ class MCPCatalogServerItem(BaseModel):
     auth_type: str | None
     access_status: MCPCatalogAccessStatus
     pending_request_id: str | None
+    personal_request_pending: bool = False
+    pending_request_team_ids: tuple[str, ...] = ()
 
 
 class MCPCatalogResponse(BaseModel):

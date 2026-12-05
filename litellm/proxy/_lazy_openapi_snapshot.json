@@ -45903,6 +45903,19 @@
               ],
               "title": "Pending Request Id"
             },
+            "pending_request_team_ids": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Pending Request Team Ids",
+              "type": "array"
+            },
+            "personal_request_pending": {
+              "default": false,
+              "title": "Personal Request Pending",
+              "type": "boolean"
+            },
             "server_id": {
               "title": "Server Id",
               "type": "string"
