@@ -2435,6 +2435,8 @@ if MCP_AVAILABLE:
         allowed_server_ids: Set[str] | None,
         raw_headers: Mapping[str, str] | None,
     ) -> None:
+        if scope.get("method") == "DELETE":
+            return
         if not defer_upstream_probes and not targets_disabled_capability:
             await _raise_preemptive_401_for_unauthenticated_servers(
                 scope=scope,
@@ -2545,12 +2547,15 @@ if MCP_AVAILABLE:
 
     @catalog_operation(lambda: operations.global_mcp_server_manager)
     async def _reject_disabled_streamable_target(
+        scope: Scope,
         user_api_key_auth: UserAPIKeyAuth | None,
         mcp_servers: Sequence[str] | None,
         client_ip: str | None,
         body: bytes,
         peek: _LazyPeekedBody | None,
     ) -> None:
+        if scope.get("method") == "DELETE":
+            return
         manager: Final = operations.global_mcp_server_manager
         if not any(server.disabled for server in manager.get_registry().values()):
             return
@@ -2649,7 +2654,7 @@ if MCP_AVAILABLE:
                 )
                 toolset_allowed_server_ids = await _toolset_server_ids(active_toolset_id)
 
-            await _reject_disabled_streamable_target(user_api_key_auth, mcp_servers, _client_ip, body, peek)
+            await _reject_disabled_streamable_target(scope, user_api_key_auth, mcp_servers, _client_ip, body, peek)
 
             # https://datatracker.ietf.org/doc/html/rfc9728#name-www-authenticate-response
             # Must run after toolset scoping so the challenge set is derived
