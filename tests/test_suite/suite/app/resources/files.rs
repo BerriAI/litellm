@@ -1263,7 +1263,7 @@ async fn every_file_entry_point_judges_ownership_on_the_row() {
         }
         assert_eq!(
             f.files
-                .list(&owner, None, 100, None)
+                .list(&owner, None, Some(100), None)
                 .await
                 .unwrap()
                 .data
@@ -1668,7 +1668,7 @@ async fn an_inline_upstream_refuses_the_whole_file_naming_the_line_with_a_custom
         }
         let listed = f
             .files
-            .list(&owner, None, 100, Some("batch"))
+            .list(&owner, None, Some(100), Some("batch"))
             .await
             .unwrap();
         assert_eq!(listed.data.len(), 1, "only the valid file was stored");

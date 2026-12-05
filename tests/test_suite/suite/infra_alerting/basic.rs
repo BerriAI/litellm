@@ -731,7 +731,7 @@ async fn a_new_key_mail_goes_only_to_the_active_owner_and_names_the_key_by_id() 
         let secrets = BTreeMap::new();
         let egress = Capture::answering(200);
         let call = cx(&config, &secrets, egress.as_ref());
-        let key = ApiKeyId::from_ulid(ids.key);
+        let key = ApiKeyId::new(ids.key);
         let mut created = message(AlertType::NewVirtualKeyCreated);
         created.key = Some(key);
         channel.send(&call, &created).await.unwrap();
@@ -758,7 +758,7 @@ async fn a_new_key_mail_goes_only_to_the_active_owner_and_names_the_key_by_id() 
             reason: "no_recipients",
         });
         let mut unknown = created.clone();
-        unknown.key = Some(ApiKeyId::from_ulid(Ulid::new()));
+        unknown.key = Some(ApiKeyId::new(Ulid::new()));
         assert_eq!(channel.send(&call, &unknown).await, no_recipients);
         let mut unnamed = created.clone();
         unnamed.key = None;

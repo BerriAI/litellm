@@ -159,7 +159,7 @@ impl GeminiAdapter {
         &self,
         call: Call<'_, CreateRequest>,
     ) -> Result<Created<Agent>, UpstreamError> {
-        let request = call.request;
+        let request = &call.request;
         if request.id.is_some() || request.name.is_some() || !request.extra.is_empty() {
             return Err(bad_request());
         }
@@ -168,7 +168,7 @@ impl GeminiAdapter {
             self.sender.deps.ids.ulid().to_string().to_lowercase()
         );
         let Value::Object(mut body) =
-            serde_json::to_value(&request).map_err(|_| refused(UpstreamErrorClass::Server))?
+            serde_json::to_value(request).map_err(|_| refused(UpstreamErrorClass::Server))?
         else {
             return Err(refused(UpstreamErrorClass::Server));
         };
