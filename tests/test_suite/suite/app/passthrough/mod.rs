@@ -14,7 +14,7 @@ pub(crate) mod ws;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::Router;
 use axum::body::Body;
@@ -33,14 +33,15 @@ use litellm_app::passthrough::{
     PassthroughParts, PassthroughRequest, PassthroughResponse, PassthroughService,
     PassthroughTarget, RouteTable,
 };
-use litellm_domain::ids::{CredentialId, OrgId, RequestId};
+use litellm_domain::ids::{CredentialId, DeploymentId, OrgId, RequestId};
 use litellm_domain::passthrough::route::HttpMethod;
 use litellm_infra_http::{ClientTimeouts, HttpClients, HttpConfig};
 use litellm_infra_postgres::passthrough::PgPassthroughRepo;
 use litellm_ports::passthrough::{
     CredentialRefusal, EndpointAuth, EndpointDraft, PassthroughCredentials, PassthroughRepo,
 };
-use litellm_ports::provider::ResolvedCredentials;
+use litellm_ports::config::DeploymentRow;
+use litellm_ports::provider::{AwsCredentials, AwsSessionKeys, ResolvedCredentials, SigningError};
 use litellm_test_suite::http_fixture::StaticResolver;
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
@@ -55,6 +56,7 @@ use super::inference::rig::Rig;
 
 pub(crate) const SECRET: &str = "gateway-held-credential-7f3a";
 pub(crate) const CLIENT_KEY: &str = "client-presented-key";
+pub(crate) const SIGNATURE: &str = "AWS4-HMAC-SHA256 test-signature";
 
 #[derive(Clone)]
 pub(crate) struct Seen {
@@ -188,10 +190,71 @@ impl Drop for Capture {
 }
 
 /// The credential stub: a fixed header for the credentials that exist, and the origins it was
-/// asked about.
+/// asked about. A cloud provider route's deployment credential is the kind `cloud` says, and the
+/// deployments it was asked for are recorded.
 pub(crate) struct Creds {
     pub(crate) origins: Mutex<Vec<String>>,
     pub(crate) owners: Mutex<Vec<(Option<OrgId>, CredentialId)>>,
+    pub(crate) cloud: Mutex<CloudCred>,
+    pub(crate) deployments: Mutex<Vec<(DeploymentId, Option<OrgId>, String)>>,
+}
+
+/// What the stub resolves a cloud provider route's deployment credential to.
+#[derive(Clone)]
+pub(crate) enum CloudCred {
+    Header,
+    AzureAd,
+    SigV4(Arc<Signer>),
+    Refused(CredentialRefusal),
+}
+
+/// A SigV4 identity that records what it signed and adds a fixed signature.
+#[derive(Default)]
+pub(crate) struct Signer {
+    pub(crate) signed: Mutex<Vec<Signed>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Signed {
+    pub(crate) service: String,
+    pub(crate) region: String,
+    pub(crate) uri: String,
+    pub(crate) headers: Vec<String>,
+}
+
+impl AwsCredentials for Signer {
+    fn sign<'a>(
+        &'a self,
+        req: &'a mut http::Request<Bytes>,
+        service: &'a str,
+        region: &'a str,
+        _: SystemTime,
+    ) -> BoxFuture<'a, Result<(), SigningError>> {
+        Box::pin(async move {
+            self.signed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Signed {
+                    service: service.to_owned(),
+                    region: region.to_owned(),
+                    uri: req.uri().to_string(),
+                    headers: req.headers().keys().map(|n| n.as_str().to_owned()).collect(),
+                });
+            req.headers_mut().insert(
+                "authorization",
+                http::HeaderValue::from_static(SIGNATURE),
+            );
+            req.headers_mut()
+                .insert("x-amz-date", http::HeaderValue::from_static("20261205T000000Z"));
+            Ok(())
+        })
+    }
+
+    fn session_keys(&self) -> BoxFuture<'_, Result<AwsSessionKeys, SigningError>> {
+        Box::pin(std::future::ready(Err(SigningError(
+            "the test signer only signs".to_owned(),
+        ))))
+    }
 }
 
 impl PassthroughCredentials for Creds {
@@ -213,6 +276,31 @@ impl PassthroughCredentials for Creds {
             name: HeaderName::from_static("x-api-key"),
             value: SecretValue::new(SECRET),
         })))
+    }
+
+    fn resolve_deployment<'a>(
+        &'a self,
+        deployment: &'a DeploymentRow,
+        origin: &'a str,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, CredentialRefusal>> {
+        self.deployments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((deployment.id, deployment.owner_org, origin.to_owned()));
+        let kind = self
+            .cloud
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Box::pin(std::future::ready(match kind {
+            CloudCred::Header => Ok(ResolvedCredentials::Header {
+                name: HeaderName::from_static("api-key"),
+                value: SecretValue::new(SECRET),
+            }),
+            CloudCred::AzureAd => Ok(ResolvedCredentials::AzureAd(SecretValue::new(SECRET))),
+            CloudCred::SigV4(signer) => Ok(ResolvedCredentials::AwsSigV4(signer)),
+            CloudCred::Refused(refusal) => Err(refusal),
+        }))
     }
 }
 
@@ -263,6 +351,8 @@ pub(crate) fn wire(rig: &Rig, anonymous_per_minute: u64) -> Wiring {
     let creds = Arc::new(Creds {
         origins: Mutex::new(Vec::new()),
         owners: Mutex::new(Vec::new()),
+        cloud: Mutex::new(CloudCred::Header),
+        deployments: Mutex::new(Vec::new()),
     });
     let upstream = litellm_infra_http::passthrough::HttpPassthroughUpstream::new(
         HttpClients::with_resolver(

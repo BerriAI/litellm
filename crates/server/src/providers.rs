@@ -879,6 +879,37 @@ impl ProductionCredentials {
     pub(crate) fn provider_count(&self) -> usize {
         self.creds.provider_count()
     }
+
+    /// The credential `credential` among those of `owner` (the gateway-wide ones for `None`),
+    /// never another owner's or a user's own, when it may be sent to `origin`.
+    fn owned_row(
+        &self,
+        owner: Option<OrgId>,
+        credential: CredentialId,
+        origin: &str,
+    ) -> Result<CredentialRow, CredentialRefusal> {
+        let row = {
+            let snapshot = self.snapshot.load();
+            let rows = match owner {
+                None => &snapshot.global.credentials,
+                Some(org) => {
+                    &snapshot
+                        .orgs
+                        .get(&org)
+                        .ok_or(CredentialRefusal::NotOwned)?
+                        .credentials
+                }
+            };
+            rows.iter()
+                .find(|row| row.id == credential && row.owner_user_id.is_none())
+                .cloned()
+                .ok_or(CredentialRefusal::NotOwned)?
+        };
+        if !row.allowed_origins.is_empty() && !row.allowed_origins.iter().any(|o| o == origin) {
+            return Err(CredentialRefusal::OriginNotAllowed);
+        }
+        Ok(row)
+    }
 }
 
 impl CredentialResolver for ProductionCredentials {
@@ -911,26 +942,7 @@ impl PassthroughCredentials for ProductionCredentials {
         origin: &'a str,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, CredentialRefusal>> {
         Box::pin(async move {
-            let row = {
-                let snapshot = self.snapshot.load();
-                let rows = match owner {
-                    None => &snapshot.global.credentials,
-                    Some(org) => {
-                        &snapshot
-                            .orgs
-                            .get(&org)
-                            .ok_or(CredentialRefusal::NotOwned)?
-                            .credentials
-                    }
-                };
-                rows.iter()
-                    .find(|row| row.id == credential && row.owner_user_id.is_none())
-                    .cloned()
-                    .ok_or(CredentialRefusal::NotOwned)?
-            };
-            if !row.allowed_origins.is_empty() && !row.allowed_origins.iter().any(|o| o == origin) {
-                return Err(CredentialRefusal::OriginNotAllowed);
-            }
+            let row = self.owned_row(owner, credential, origin)?;
             let payload = self
                 .creds
                 .open(&row)
@@ -963,6 +975,36 @@ impl PassthroughCredentials for ProductionCredentials {
                     value: SecretValue::new(format!("Bearer {}", key.expose())),
                 }),
             }
+        })
+    }
+
+    /// The deployment's own credential through the same resolver the inference calls use (the
+    /// provider adapter's key format and the token sources of its credential kind). The credential
+    /// is first found among the deployment owner's own, its origins checked; an Azure AD token is
+    /// sent only to an Azure resource host.
+    fn resolve_deployment<'a>(
+        &'a self,
+        deployment: &'a DeploymentRow,
+        origin: &'a str,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, CredentialRefusal>> {
+        Box::pin(async move {
+            let credential = deployment
+                .credential_id
+                .ok_or(CredentialRefusal::NotOwned)?;
+            self.owned_row(deployment.owner_org, credential, origin)?;
+            let resolved = CredentialResolver::resolve(&self.creds, deployment, None)
+                .await
+                .map_err(|error| {
+                    tracing::error!(deployment = %deployment.id, %error, "passthrough_deployment_credential_unusable");
+                    CredentialRefusal::Unusable
+                })?;
+            if matches!(resolved, ResolvedCredentials::AzureAd(_)) {
+                let target = url::Url::parse(origin).map_err(|_| CredentialRefusal::Unusable)?;
+                if !azure::ad_host_allowed(&target) {
+                    return Err(CredentialRefusal::OriginNotAllowed);
+                }
+            }
+            Ok(resolved)
         })
     }
 }

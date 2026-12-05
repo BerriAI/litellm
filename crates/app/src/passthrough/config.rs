@@ -174,6 +174,7 @@ impl PassthroughTarget {
             deployment: None,
             group: None,
             response_id_fields: Vec::new(),
+            cloud: None,
         })
     }
 }
