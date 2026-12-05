@@ -168,10 +168,9 @@ def test_transform_request_hoists_tool_message_image():
     ]
 
 
-def test_transform_request_drops_tool_reference_parts():
-    """Azure's transform_request shares the tool-message sanitizing with OpenAI:
-    tool_reference parts are dropped, a reference-only result keeps its tool
-    message with empty text (#37462 round trip)."""
+def test_transform_request_names_the_loaded_tool_for_tool_reference_parts():
+    """Azure's transform_request shares OpenAI's tool-message rewrite, so a reference-only
+    result reaches the model as text naming the loaded tool (#36540)."""
     messages = [
         {"role": "user", "content": "load the WebFetch tool"},
         {
@@ -194,7 +193,7 @@ def test_transform_request_drops_tool_reference_parts():
         headers={},
     )
 
-    assert request["messages"][2]["content"] == ""
+    assert request["messages"][2]["content"] == "Loaded tool WebFetch."
 
 
 def test_transform_request_leaves_the_caller_messages_untouched() -> None:

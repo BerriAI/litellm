@@ -9,10 +9,10 @@ from litellm.integrations.anthropic_cache_control_hook import deployment_prompt_
 from litellm.litellm_core_utils.allowed_tools_tool_choice import azure_api_version_takes_tool_choice
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
-    drop_tool_reference_parts_from_tool_messages,
     fill_empty_content_on_reasoning_only_assistant_messages,
     hoist_images_from_tool_messages,
     system_messages_first,
+    tool_reference_parts_as_text_in_tool_messages,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_azure_openai_messages,
@@ -307,9 +307,11 @@ class AzureOpenAIConfig(BaseConfig):
             if drops_unsupported_params(litellm_params.get("drop_params"))
             else ordered_messages
         )
-        stripped_messages: Final = drop_tool_reference_parts_from_tool_messages(wire_messages)
-        filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(stripped_messages)
-        azure_messages: Final = convert_to_azure_openai_messages(hoist_images_from_tool_messages(filled_messages))
+        rendered_messages: Final = tool_reference_parts_as_text_in_tool_messages(
+            hoist_images_from_tool_messages(wire_messages)
+        )
+        filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(rendered_messages)
+        azure_messages: Final = convert_to_azure_openai_messages(filled_messages)
         request_params: Final = MappingProxyType(
             {
                 key: value

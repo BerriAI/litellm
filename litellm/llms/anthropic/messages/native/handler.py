@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     model_group_from_metadata,
     resolve_deployment_reasoning_effort,
 )
+from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.anthropic.common_utils import (
     AnthropicError,
     AnthropicModelInfo,
@@ -943,7 +944,7 @@ def anthropic_messages_handler(
             native_stop_sequences_refusal(deferred_tools, stop_sequences, request_tools), drops_deferred_tools_setting
         )
         request_messages: Final = cast("list[dict[str, object]]", messages)  # cast-ok: the handler takes untyped dicts
-        from ..deferred_tool_emulation import deferred_tool_emulation, deferred_tools_messages
+        from ..deferred_tool_emulation import deferred_tool_emulation, deferred_tools_messages, unchanged_tool_name
 
         emulation: Final = deferred_tool_emulation(
             deployment_model_info, tools=request_tools, tool_choice=tool_choice, messages=request_messages
@@ -951,19 +952,27 @@ def anthropic_messages_handler(
         _refuse_deferred_tools(
             None if emulation is None else emulation.strict_input_refusal(), drops_deferred_tools_setting
         )
-        bridged_messages: Final = list(deferred_tools_messages(request_messages, emulation, deferred_tools))
-        bridged_tools: Final = (
-            request_tools if emulation is None or request_tools is None else list(emulation.tools(request_tools))
-        )
-        bridged_tool_choice: Final = tool_choice if emulation is None else emulation.tool_choice(tool_choice)
-        if kwargs.get("compaction") is None and _should_route_to_responses_api(
+        routes_to_responses_api: Final = kwargs.get("compaction") is None and _should_route_to_responses_api(
             custom_llm_provider,
             original_model,
             model,
             deployment_model_info,
             stop_sequences=stop_sequences,
             native_deferred_tools=native_deferred_tools,
-        ):
+        )
+        bridged_messages: Final = list(
+            deferred_tools_messages(
+                request_messages,
+                emulation,
+                deferred_tools,
+                routed_tool_name=unchanged_tool_name if routes_to_responses_api else truncate_tool_name,
+            )
+        )
+        bridged_tools: Final = (
+            request_tools if emulation is None or request_tools is None else list(emulation.tools(request_tools))
+        )
+        bridged_tool_choice: Final = tool_choice if emulation is None else emulation.tool_choice(tool_choice)
+        if routes_to_responses_api:
             responses_result: Final = LiteLLMMessagesToResponsesAPIHandler.anthropic_messages_handler(
                 max_tokens=max_tokens,
                 messages=bridged_messages,

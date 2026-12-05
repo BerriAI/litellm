@@ -68,7 +68,7 @@ GROK_4_7_TOOL_SEARCH_TEST_CASE: Final = replace(
                     }
                 ],
             },
-            {"role": "tool", "tool_call_id": "call_tool_search_1", "content": ""},
+            {"role": "tool", "tool_call_id": "call_tool_search_1", "content": "Loaded tool WebSearch."},
         ],
         "max_completion_tokens": 1024,
         "tools": [

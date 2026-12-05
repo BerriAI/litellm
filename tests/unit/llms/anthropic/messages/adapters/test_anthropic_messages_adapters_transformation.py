@@ -5473,6 +5473,27 @@ def test_tool_result_tool_reference_is_carried_through_untouched():
     assert result[1]["content"] == [{"type": "tool_reference", "tool_name": "WebFetch"}]
 
 
+def test_tool_reference_to_a_long_tool_name_matches_the_name_sent_in_tools():
+    long_name = "mcp__internal_docs_server__search_architecture_decision_records_by_topic"
+    adapter = LiteLLMAnthropicMessagesAdapter()
+    request, _ = adapter.translate_anthropic_to_openai(
+        AnthropicMessagesRequest(
+            model="gpt-4.1",
+            max_tokens=64,
+            messages=[
+                _anthropic_tool_use_turn("toolu_01"),
+                _anthropic_tool_result_turn({"toolu_01": [_tool_reference_block(long_name)]}),
+            ],
+            tools=[{"name": long_name, "input_schema": {"type": "object", "properties": {}}}],
+        )
+    )
+
+    sent_tool_names = {tool["function"]["name"] for tool in request["tools"]}
+    referenced_name = request["messages"][1]["content"][0]["tool_name"]
+    assert len(long_name) > 64
+    assert referenced_name in sent_tool_names
+
+
 def test_tool_result_text_beside_tool_reference_keeps_both_parts_in_order():
     adapter = LiteLLMAnthropicMessagesAdapter()
 

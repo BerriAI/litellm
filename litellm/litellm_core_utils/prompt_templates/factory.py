@@ -84,10 +84,14 @@ from .common_utils import (
     inline_refs_outside_root_defs,
     is_encrypted_reasoning_block,
     is_non_content_values_set,
+    is_tool_reference_part,
     is_unsignable_thinking_block,
     native_redacted_thinking_data,
     parse_tool_call_arguments,
     salvage_concatenated_tool_arguments,
+    text_with_tool_reference_lines,
+    tool_reference_result_text,
+    tool_reference_text,
 )
 from .image_handling import convert_url_to_base64, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
@@ -287,6 +291,8 @@ def _ollama_content_part(model: str, message: AllMessageValues, part: object, ms
                 msg_i,
                 "has an image_url part with no image_url; image_url must be a URL string or an object with a url",
             )
+        case {"type": "tool_reference"}:
+            return tool_reference_text(part) or "", ""
         case Mapping():
             return "", ""
         case _:
@@ -1710,6 +1716,14 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
     )
 
 
+def _gemini_tool_result_text(part: object) -> str | None:
+    match part:
+        case {"type": "text", "text": str() as text}:
+            return text
+        case _:
+            return None
+
+
 def _gemini_tool_media_part(
     content: Mapping[str, object],
     custom_llm_provider: str | None,
@@ -1896,7 +1910,11 @@ def convert_to_gemini_tool_call_result(
     """
     from litellm.types.llms.vertex_ai import BlobType
 
-    content_str: str = ""
+    content_str: str = (
+        text_with_tool_reference_lines(tool_content, _gemini_tool_result_text)
+        if isinstance(tool_content := message.get("content"), list)
+        else ""
+    )
     media_parts: Final[list[VertexPartType]] = []
 
     if "content" in message:
@@ -1918,10 +1936,9 @@ def convert_to_gemini_tool_call_result(
         elif isinstance(message["content"], list):
             content_list: Final = message["content"]
             for content in content_list:
-                content_type = content.get("type", "")
-                if content_type == "text":
-                    content_str += content.get("text", "")
-                elif (
+                if content.get("type", "") == "text" or is_tool_reference_part(content):
+                    continue
+                if (
                     media_part := _gemini_tool_media_part(
                         content,
                         custom_llm_provider,
@@ -4502,6 +4519,8 @@ def azure_text_pt(messages: Sequence[Mapping[str, object]]):
     for message in messages:
         if isinstance(message["content"], str):
             prompt += message["content"]
+        elif (reference_text := tool_reference_result_text(message)) is not None:
+            prompt += reference_text
         elif isinstance(message["content"], list):
             # see https://docs.litellm.ai/docs/providers/openai#openai-vision-models
             for element in message["content"]:
@@ -5142,11 +5161,10 @@ def _parse_bedrock_tool_result_content_list(
             _append_bedrock_tool_result_image_url_block(tool_result_content_blocks, content, drop_params=drop_params)
         elif content["type"] == "file":
             _append_bedrock_tool_result_file_block(tool_result_content_blocks, content, drop_params=drop_params)
-        elif content["type"] == "tool_reference":
-            content_map = cast(dict[str, object], content)  # cast-ok: untyped anthropic json
-            tool_name = content_map.get("tool_name")
-            if isinstance(tool_name, str):
-                tool_result_content_blocks.append(BedrockToolResultContentBlock(text=tool_name))
+        elif (
+            reference_text := tool_reference_text(cast(object, content))  # cast-ok: widens an untyped list item
+        ) is not None:
+            tool_result_content_blocks.append(BedrockToolResultContentBlock(text=reference_text))
     return tool_result_content_blocks
 
 
@@ -5177,7 +5195,10 @@ def _build_bedrock_tool_result_content_blocks(
     if isinstance(message_content, str):
         return [BedrockToolResultContentBlock(text=message_content)], False
     if isinstance(message_content, list):
-        return _parse_bedrock_tool_result_content_list(message_content, drop_params=drop_params), False
+        content_blocks: Final = _parse_bedrock_tool_result_content_list(message_content, drop_params=drop_params)
+        if content_blocks or not any(map(is_tool_reference_part, message_content)):
+            return content_blocks, False
+        return [BedrockToolResultContentBlock(text="")], False
     return [], False
 
 
@@ -7056,6 +7077,12 @@ def custom_prompt(
         )
         if isinstance(message["content"], str):
             prompt += pre_message_str + message["content"] + post_message_str
+        elif (
+            reference_text := tool_reference_result_text(
+                cast("Mapping[str, object]", message)  # cast-ok: custom_prompt takes untyped chat message dicts
+            )
+        ) is not None:
+            prompt += pre_message_str + reference_text + post_message_str
         elif isinstance(message["content"], list):
             text_str = ""
             for content in message["content"]:

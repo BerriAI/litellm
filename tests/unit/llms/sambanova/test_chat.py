@@ -4,6 +4,7 @@ Unit tests for SambaNova chat message transformation
 
 import asyncio
 import importlib
+from typing import Final
 
 import pytest
 
@@ -108,6 +109,51 @@ class TestSambanovaContentListHandling:
         assert transformed_messages[1]["content"] == "What is the weather?"
         assert transformed_messages[2]["content"] == "I need your location."
         assert transformed_messages[3]["content"] == "I'm in San Francisco"
+
+    @pytest.mark.parametrize(
+        ("content", "sent_content"),
+        [
+            pytest.param(
+                [
+                    {"type": "tool_reference", "tool_name": "WebFetch"},
+                    {"type": "tool_reference", "tool_name": "WebSearch"},
+                ],
+                "Loaded tool WebFetch.\nLoaded tool WebSearch.",
+                id="references-only",
+            ),
+            pytest.param(
+                [
+                    {"type": "text", "text": "foo"},
+                    {"type": "text", "text": "bar"},
+                    {"type": "tool_reference", "tool_name": "WebFetch"},
+                ],
+                "foobar\nLoaded tool WebFetch.",
+                id="split-text-then-reference",
+            ),
+        ],
+    )
+    def test_tool_search_result_names_each_loaded_tool(self, content, sent_content):
+        messages: Final = [
+            {"role": "user", "content": "load the web tools"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "ToolSearch", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": content},
+        ]
+
+        transformed_messages: Final = SambanovaConfig().transform_messages(
+            messages=messages, model="sambanova/gpt-oss-120b", is_async=False
+        )
+
+        assert transformed_messages[2] == {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": sent_content,
+        }
 
 
 @pytest.fixture(autouse=True)

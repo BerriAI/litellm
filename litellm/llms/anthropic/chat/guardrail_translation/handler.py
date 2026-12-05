@@ -427,8 +427,29 @@ def _tool_use_name(block: object) -> str | None:
     return anthropic_tool_name(fields)
 
 
-def _tool_use_names(message: object) -> tuple[str, ...]:
-    return tuple(name for name in map(_tool_use_name, list_field(message, "content")) if name is not None)
+def _tool_reference_name(part: object) -> str | None:
+    fields: Final = as_str_mapping(part)
+    if fields is None or fields.get("type") != "tool_reference":
+        return None
+    name: Final = fields.get("tool_name")
+    return name if isinstance(name, str) else None
+
+
+def _tool_result_parts(block: object) -> Sequence[object]:
+    fields: Final = as_str_mapping(block)
+    if fields is None or fields.get("type") != "tool_result":
+        return ()
+    return list_field(fields, "content")
+
+
+def _tool_reference_parts(message: object) -> Iterator[object]:
+    return chain.from_iterable(map(_tool_result_parts, list_field(message, "content")))
+
+
+def _tool_names_used(message: object) -> tuple[str, ...]:
+    tool_uses: Final = map(_tool_use_name, list_field(message, "content"))
+    references: Final = map(_tool_reference_name, _tool_reference_parts(message))
+    return tuple(name for name in chain(tool_uses, references) if name is not None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -451,15 +472,18 @@ def _restorable_names(names: Iterable[str]) -> Mapping[str, str]:
 def _original_tool_names(request: Mapping[str, object]) -> _OriginalToolNames:
     return _OriginalToolNames(
         declared=_restorable_names(chain.from_iterable(map(anthropic_tool_names, list_field(request, "tools")))),
-        used=_restorable_names(chain.from_iterable(map(_tool_use_names, list_field(request, "messages")))),
+        used=_restorable_names(chain.from_iterable(map(_tool_names_used, list_field(request, "messages")))),
     )
 
 
-def _restore_tool_use_names(messages: Sequence[object], original_names: Mapping[str, str]) -> None:
+def _restore_tool_names(messages: Sequence[object], original_names: Mapping[str, str]) -> None:
     for message in messages:
         for block in list_field(message, "content"):
             if (name := _tool_use_name(block)) is not None and name in original_names and isinstance(block, dict):
                 block["name"] = original_names[name]
+        for part in _tool_reference_parts(message):
+            if (name := _tool_reference_name(part)) is not None and name in original_names and isinstance(part, dict):
+                part["tool_name"] = original_names[name]
 
 
 def _with_original_name(tool: ChatCompletionToolParam, original_names: Mapping[str, str]) -> ChatCompletionToolParam:
@@ -1499,7 +1523,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                 for block in content:
                     if isinstance(block, dict) and block.get("type") == "thinking":
                         block.pop("cache_control", None)
-        _restore_tool_use_names(
+        _restore_tool_names(
             cast(Sequence[object], converted),  # cast-ok: Anthropic message payload
             original_tool_names,
         )

@@ -278,3 +278,33 @@ def test_a_response_keeps_a_dispatcher_call_to_a_tool_the_request_did_not_defer(
     }
 
     assert _EMULATION.restored(response) == response
+
+
+def test_a_tool_search_result_keeps_its_other_parts_and_sends_each_run_of_loaded_tools_as_one_text_part() -> None:
+    reference_parts: Final = [
+        {"type": "tool_reference", "tool_name": "Grep"},
+        {"type": "tool_reference", "tool_name": "Delete"},
+    ]
+    history: Final = _tool_search_history()
+    tool_result_turn: Final = {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_0",
+                "content": [{"type": "text", "text": "foo"}, {"type": "text", "text": "bar"}, *reference_parts],
+            }
+        ],
+    }
+    messages: Final = [*history[:2], tool_result_turn]
+    emulation: Final = deferred_tool_emulation(
+        _EMULATE, tools=[_TOOL_SEARCH, _GREP_TOOL, _DELETE_TOOL], tool_choice=None, messages=messages
+    )
+    assert emulation is not None
+
+    sent_content: Final = emulation.messages(messages)[2]["content"][0]["content"]
+
+    assert sent_content[:2] == [{"type": "text", "text": "foo"}, {"type": "text", "text": "bar"}]
+    assert len(sent_content) == 3
+    loaded_lines: Final = sent_content[2]["text"].split("\n")
+    assert [line.split(":")[0] for line in loaded_lines] == ["Loaded tool Grep", "Loaded tool Delete"]

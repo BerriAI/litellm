@@ -39,7 +39,7 @@ from litellm.integrations.datadog.datadog_mock_client import (
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
-    convert_content_list_to_str,
+    convert_text_parts_to_str,
     handle_any_messages_to_chat_completion_str_messages_conversion,
 )
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
@@ -405,7 +405,7 @@ def _to_dd_message(message: object, tool_call_names: Mapping[str, str]) -> Messa
         converted: Final = handle_any_messages_to_chat_completion_str_messages_conversion(message)
         return converted[0] if converted else _EMPTY_MESSAGE
 
-    text: Final = convert_content_list_to_str(message)  # pyright: ignore[reportArgumentType]  # caller-supplied dict
+    text: Final = convert_text_parts_to_str(message)  # pyright: ignore[reportArgumentType]  # caller-supplied dict
     original_content: Final = message.get("content")
     content: Final = (
         text if text or not isinstance(original_content, list) or not original_content else original_content

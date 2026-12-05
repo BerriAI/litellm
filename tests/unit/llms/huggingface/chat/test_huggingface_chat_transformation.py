@@ -271,6 +271,40 @@ def test_transform_request(model, expected_model):
     assert transformed_request["messages"] == messages
 
 
+def test_transform_request_with_api_base_names_each_loaded_tool() -> None:
+    from litellm.llms.huggingface.chat.transformation import HuggingFaceChatConfig
+
+    messages: Final = [
+        {"role": "user", "content": "load the web tools"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "ToolSearch", "arguments": "{}"}}],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [
+                {"type": "tool_reference", "tool_name": "WebFetch"},
+                {"type": "tool_reference", "tool_name": "WebSearch"},
+            ],
+        },
+    ]
+
+    transformed_request: Final = HuggingFaceChatConfig().transform_request(
+        model="tgi",
+        messages=messages,
+        optional_params={},
+        litellm_params={"api_base": "https://custom.huggingface.test"},
+        headers={},
+    )
+
+    assert transformed_request["messages"] == [
+        *messages[:2],
+        {"role": "tool", "tool_call_id": "call_1", "content": "Loaded tool WebFetch.\nLoaded tool WebSearch."},
+    ]
+
+
 @pytest.mark.usefixtures("fake_provider_credentials")
 def test_validate_environment():
     """Test that the environment is validated correctly"""

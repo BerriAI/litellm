@@ -308,6 +308,39 @@ def test_system_text_blocks_flatten_without_losing_cache_control(
     assert messages == original
 
 
+def test_tool_search_result_names_each_loaded_tool_for_copilot() -> None:
+    messages: Final = [
+        {"role": "user", "content": "load the web tools"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "ToolSearch", "arguments": "{}"}}],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [
+                {"type": "tool_reference", "tool_name": "WebFetch"},
+                {"type": "tool_reference", "tool_name": "WebSearch"},
+            ],
+        },
+    ]
+
+    request: Final = GithubCopilotConfig().transform_request(
+        model="gpt-5",
+        messages=cast(list[AllMessageValues], messages),
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["messages"][2] == {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "Loaded tool WebFetch.\nLoaded tool WebSearch.",
+    }
+
+
 def test_x_initiator_header_user_request():
     """Test that user-only messages result in X-Initiator: user header"""
     config = GithubCopilotConfig()

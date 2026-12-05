@@ -54,7 +54,11 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
 )
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params
-from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block_without_text
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    is_unrendered_block_without_text,
+    tool_reference_parts_as_text_in_tool_messages,
+    tool_reference_text,
+)
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     prompt_cache_breakpoint_with_readable_mode,
     whole_prompt_cache_breakpoint_or_none,
@@ -147,6 +151,11 @@ def _bridged_prompt_cache_breakpoint(marker: object, drop_params: bool, target_t
     if target_trims_breakpoints:
         return prompt_cache_breakpoint_with_readable_mode(marker, drop_params)
     return whole_prompt_cache_breakpoint_or_none(marker) if drop_params else marker
+
+
+def _tool_reference_as_text(item: object) -> object:
+    reference_text: Final = tool_reference_text(item)
+    return item if reference_text is None else reference_text
 
 
 def _strip_prompt_cache_breakpoint_from_content_block(value: object) -> object:
@@ -1322,7 +1331,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             len(messages),
         )
 
-        for index, msg in enumerate(messages):
+        for index, msg in enumerate(tool_reference_parts_as_text_in_tool_messages(messages)):
             role = msg.get("role")
             content = msg.get("content", "")
             tool_calls = msg.get("tool_calls")
@@ -2115,7 +2124,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             return result
         elif isinstance(content, list):
             result = []
-            for i, item in enumerate(content):
+            for i, item in enumerate(map(_tool_reference_as_text, content)):
                 verbose_logger.debug("Chat provider: Processing content item %s: %s = %s", i, type(item), item)
                 if isinstance(item, str):
                     converted = self._convert_content_str_to_input_text(item, role)
@@ -2178,9 +2187,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                             result.append(converted)
                             verbose_logger.debug("Chat provider:   file -> %s", converted)
                         elif item_type == "tool_reference":
-                            verbose_logger.debug(
-                                "Chat provider:   tool_reference has no responses API equivalent; skipped"
-                            )
+                            verbose_logger.debug("Chat provider:   tool_reference without a tool_name; skipped")
                         elif item_type in [
                             "input_text",
                             "input_image",

@@ -10,8 +10,8 @@ import litellm
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import SupportsGet, as_object_list, as_str_mapping, require_get
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
-    convert_content_list_to_str,
     extract_search_results_text,
+    message_with_str_content,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE, warn_dropped_reasoning
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
@@ -197,11 +197,7 @@ class DeepSeekChatConfig(OpenAIGPTConfig):
             and self._is_vision_forwardable_content(message=message, content=content)
         ):
             return self._with_search_results_text_block(message=message, content=content)
-        collapsed: Final = convert_content_list_to_str(message=message)
-        if not collapsed or collapsed == content:
-            return message
-        collapsed_message: Final = {**message, "content": collapsed}
-        return cast(AllMessageValues, collapsed_message)  # cast-ok: TypedDict spread narrows to dict
+        return message_with_str_content(message)
 
     def _is_vision_forwardable_content(self, message: AllMessageValues, content: Sequence[object]) -> bool:
         """

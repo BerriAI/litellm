@@ -17,6 +17,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_MEDIA_BOUNDARY,
     TOOL_RESULT_MEDIA_PLACEHOLDER,
     add_system_prompt_to_messages,
+    convert_content_list_to_str,
     defs_unpacked,
     get_content_from_model_response,
     get_semantic_cache_prompt_from_messages,
@@ -739,45 +740,171 @@ class TestCustomToolFormatShapeConversion:
 # --- x-litellm-model upload-path decoding (litellm #29830) -------------------
 
 
-def test_drop_tool_reference_parts_keeps_text_parts():
+_CACHED_TEXT: Final = {"type": "text", "text": "loaded", "cache_control": {"type": "ephemeral"}}
+
+
+@pytest.mark.parametrize(
+    ("content", "expected_content"),
+    [
+        pytest.param(
+            [
+                {"type": "text", "text": "WebFetch tool loaded successfully."},
+                {"type": "tool_reference", "tool_name": "WebFetch"},
+            ],
+            [
+                {"type": "text", "text": "WebFetch tool loaded successfully."},
+                {"type": "text", "text": "Loaded tool WebFetch."},
+            ],
+            id="text-then-reference",
+        ),
+        pytest.param(
+            [
+                {"type": "text", "text": "foo"},
+                {"type": "text", "text": "bar"},
+                {"type": "tool_reference", "tool_name": "get_weather"},
+            ],
+            [
+                {"type": "text", "text": "foo"},
+                {"type": "text", "text": "bar"},
+                {"type": "text", "text": "Loaded tool get_weather."},
+            ],
+            id="split-text-then-reference",
+        ),
+        pytest.param(
+            [{"type": "tool_reference", "tool_name": "WebFetch"}, _CACHED_TEXT],
+            [{"type": "text", "text": "Loaded tool WebFetch."}, _CACHED_TEXT],
+            id="reference-then-cached-text",
+        ),
+        pytest.param(
+            [{"type": "tool_reference", "tool_name": ""}, {"type": "text", "text": "1 tool found"}],
+            [{"type": "text", "text": "1 tool found"}],
+            id="nameless-reference-beside-text",
+        ),
+    ],
+)
+def test_a_tool_result_with_other_parts_keeps_its_list_with_each_reference_in_place(
+    content: list[object], expected_content: list[object]
+):
     from litellm.litellm_core_utils.prompt_templates.common_utils import (
-        drop_tool_reference_parts_from_tool_messages,
+        tool_reference_parts_as_text_in_tool_messages,
+    )
+
+    messages: Final = [_assistant_tool_call_msg("call_1"), _tool_msg(content)]
+
+    result: Final = tool_reference_parts_as_text_in_tool_messages(messages)
+
+    assert result[1] == {"role": "tool", "tool_call_id": "call_1", "content": expected_content}
+
+
+def test_reference_only_tool_result_names_each_loaded_tool():
+    from litellm.litellm_core_utils.prompt_templates.common_utils import (
+        tool_reference_parts_as_text_in_tool_messages,
     )
 
     messages = [
         _assistant_tool_call_msg("call_1"),
         _tool_msg(
             [
-                {"type": "text", "text": "WebFetch tool loaded successfully."},
                 {"type": "tool_reference", "tool_name": "WebFetch"},
+                {"type": "tool_reference", "tool_name": "WebSearch"},
             ]
         ),
     ]
 
-    result = drop_tool_reference_parts_from_tool_messages(messages)
+    result = tool_reference_parts_as_text_in_tool_messages(messages)
 
-    assert result[1]["content"] == [{"type": "text", "text": "WebFetch tool loaded successfully."}]
-    assert result[1]["tool_call_id"] == "call_1"
+    assert result[1] == {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "Loaded tool WebFetch.\nLoaded tool WebSearch.",
+    }
 
 
-def test_drop_tool_reference_parts_reference_only_becomes_empty_text():
+def test_nameless_tool_references_leave_an_empty_tool_result():
     from litellm.litellm_core_utils.prompt_templates.common_utils import (
-        drop_tool_reference_parts_from_tool_messages,
+        tool_reference_parts_as_text_in_tool_messages,
     )
 
     messages = [
         _assistant_tool_call_msg("call_1"),
-        _tool_msg([{"type": "tool_reference", "tool_name": "WebFetch"}]),
+        _tool_msg([{"type": "tool_reference", "tool_name": ""}, {"type": "tool_reference"}]),
     ]
 
-    result = drop_tool_reference_parts_from_tool_messages(messages)
+    result = tool_reference_parts_as_text_in_tool_messages(messages)
 
     assert result[1] == {"role": "tool", "tool_call_id": "call_1", "content": ""}
 
 
-def test_drop_tool_reference_parts_without_references_passes_through():
+@pytest.mark.parametrize(
+    ("content", "flattened"),
+    [
+        pytest.param(
+            [
+                {"type": "text", "text": "Matches:"},
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "tool_reference", "tool_name": "get_forecast"},
+            ],
+            "Matches:\nLoaded tool get_weather.\nLoaded tool get_forecast.",
+            id="text-then-references",
+        ),
+        pytest.param(
+            [
+                {"type": "tool_reference", "tool_name": "WebFetch"},
+                {"type": "text", "text": "loaded", "cache_control": {"type": "ephemeral"}},
+            ],
+            "Loaded tool WebFetch.\nloaded",
+            id="reference-then-cached-text",
+        ),
+        pytest.param(
+            [
+                {"type": "text", "text": "Matches:", "cache_control": {"type": "ephemeral"}},
+                {"type": "tool_reference", "tool_name": "get_weather"},
+            ],
+            "Matches:\nLoaded tool get_weather.",
+            id="cached-text-then-reference",
+        ),
+        pytest.param(
+            [
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "text", "text": "a"},
+                {"type": "text", "text": "b"},
+                {"type": "tool_reference", "tool_name": "get_forecast"},
+            ],
+            "Loaded tool get_weather.\nab\nLoaded tool get_forecast.",
+            id="references-around-split-text",
+        ),
+        pytest.param(
+            [{"type": "tool_reference", "tool_name": ""}, {"type": "tool_reference"}],
+            "",
+            id="nameless-references",
+        ),
+    ],
+)
+def test_a_tool_result_flattened_to_text_names_each_loaded_tool(content: list[object], flattened: str):
+    assert convert_content_list_to_str(cast(AllMessageValues, _tool_msg(content))) == flattened
+
+
+@pytest.mark.parametrize(
+    "text_parts",
+    [
+        pytest.param([{"type": "text", "text": "kept"}], id="one-text-part"),
+        pytest.param([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}], id="two-text-parts"),
+        pytest.param([{"type": "input_text", "text": "kept?"}], id="input-text-part"),
+    ],
+)
+def test_a_tool_reference_leaves_the_flattened_text_of_the_other_parts_unchanged(text_parts: list[object]):
+    reference: Final = {"type": "tool_reference", "tool_name": "get_weather"}
+    text_only: Final = convert_content_list_to_str(cast(AllMessageValues, _tool_msg(text_parts)))
+
+    flattened: Final = convert_content_list_to_str(cast(AllMessageValues, _tool_msg([*text_parts, reference])))
+
+    assert text_only
+    assert flattened == f"{text_only}\nLoaded tool get_weather."
+
+
+def test_tool_messages_without_references_pass_through():
     from litellm.litellm_core_utils.prompt_templates.common_utils import (
-        drop_tool_reference_parts_from_tool_messages,
+        tool_reference_parts_as_text_in_tool_messages,
     )
 
     messages = [
@@ -785,12 +912,12 @@ def test_drop_tool_reference_parts_without_references_passes_through():
         _tool_msg([{"type": "text", "text": "plain result"}]),
     ]
 
-    assert drop_tool_reference_parts_from_tool_messages(messages) is messages
+    assert tool_reference_parts_as_text_in_tool_messages(messages) is messages
 
 
-def test_drop_tool_reference_parts_leaves_non_tool_messages_alone():
+def test_tool_reference_rewrite_leaves_non_tool_messages_alone():
     from litellm.litellm_core_utils.prompt_templates.common_utils import (
-        drop_tool_reference_parts_from_tool_messages,
+        tool_reference_parts_as_text_in_tool_messages,
     )
 
     user_message = {"role": "user", "content": [{"type": "tool_reference", "tool_name": "WebFetch"}]}
@@ -800,10 +927,10 @@ def test_drop_tool_reference_parts_leaves_non_tool_messages_alone():
         _tool_msg([{"type": "tool_reference", "tool_name": "WebFetch"}]),
     ]
 
-    result = drop_tool_reference_parts_from_tool_messages(messages)
+    result = tool_reference_parts_as_text_in_tool_messages(messages)
 
     assert result[0] == user_message
-    assert result[2]["content"] == ""
+    assert result[2]["content"] == "Loaded tool WebFetch."
 
 
 class TestSystemMessagesFirst:

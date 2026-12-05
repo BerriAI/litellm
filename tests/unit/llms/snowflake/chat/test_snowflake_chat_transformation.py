@@ -74,6 +74,39 @@ class TestSnowflakeToolTransformation:
         assert transformed_request["tools"] == tools
         assert "tool_spec" not in json.dumps(transformed_request)
 
+    def test_transform_request_names_each_loaded_tool_for_a_non_claude_model(self):
+        messages: Final = [
+            {"role": "user", "content": "load the web tools"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "ToolSearch", "arguments": "{}"}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [
+                    {"type": "tool_reference", "tool_name": "WebFetch"},
+                    {"type": "tool_reference", "tool_name": "WebSearch"},
+                ],
+            },
+        ]
+
+        transformed_request: Final = SnowflakeConfig().transform_request(
+            model="llama3.1-70b",
+            messages=messages,
+            optional_params={},
+            litellm_params={},
+            headers={},
+        )
+
+        assert transformed_request["messages"] == [
+            *messages[:2],
+            {"role": "tool", "tool_call_id": "call_1", "content": "Loaded tool WebFetch.\nLoaded tool WebSearch."},
+        ]
+
     def test_transform_request_with_tool_choice(self):
         """
         Test that OpenAI tool_choice format is passed through as-is to the native endpoint.

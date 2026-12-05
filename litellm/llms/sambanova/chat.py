@@ -9,6 +9,7 @@ from typing import Final, Literal, overload
 
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
+    tool_reference_parts_as_text_in_tool_messages,
 )
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.openai import AllMessageValues
@@ -123,11 +124,13 @@ class SambanovaConfig(OpenAIGPTConfig):
         SambaNova API doesn't support content as a list - only string content.
         This converts content lists like [{"type": "text", "text": "..."}] to strings.
         """
+        str_messages: Final = tool_reference_parts_as_text_in_tool_messages(
+            handle_messages_with_content_list_to_str_conversion(messages)
+        )
 
         async def _async_transform():
-            return handle_messages_with_content_list_to_str_conversion(messages)
+            return str_messages
 
         if is_async:
             return _async_transform()
-        messages = handle_messages_with_content_list_to_str_conversion(messages)
-        return messages
+        return str_messages

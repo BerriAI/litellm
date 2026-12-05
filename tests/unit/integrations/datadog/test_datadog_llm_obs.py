@@ -248,6 +248,41 @@ def test_tool_result_without_a_matching_call_still_reports_its_id(logger: DataDo
     ]
 
 
+
+@pytest.mark.parametrize(
+    ("content", "logged_content"),
+    (
+        (
+            [
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            ],
+            [
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            ],
+        ),
+        (
+            [{"type": "text", "text": "Found it."}, {"type": "tool_reference", "tool_name": "get_weather"}],
+            "Found it.",
+        ),
+    ),
+    ids=("reference-beside-image", "reference-beside-text"),
+)
+def test_tool_result_with_a_tool_reference_logs_what_the_caller_sent(
+    logger: DataDogLLMObsLogger, content: list[dict[str, Any]], logged_content: object
+) -> None:
+    """A provider reads a reference as a Loaded tool line, but the logged input keeps the caller's own content."""
+    payload = build(
+        logger,
+        messages=[
+            {"role": "assistant", "content": None, "tool_calls": [ASSISTANT_TOOL_CALL]},
+            {"role": "tool", "tool_call_id": "call_abc123", "content": content},
+        ],
+    )
+
+    assert payload["meta"]["input"]["messages"][1]["content"] == logged_content
+
 def test_cache_tokens_are_reported_as_span_metrics(logger: DataDogLLMObsLogger) -> None:
     """
     Datadog charts cache savings from span metrics; nested usage_object is not read for it.
