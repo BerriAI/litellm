@@ -122,6 +122,10 @@ from litellm.litellm_core_utils.mock_functions import (
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response as get_content_from_model_response,  # noqa: PLC0414  # public re-export
 )
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    message_has_gemini_slices,
+    message_without_gemini_slices,
+)
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
 from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
@@ -402,6 +406,22 @@ def _resolve_control_options(kwargs: Mapping[str, object], model: str) -> Contro
             raise litellm.BadRequestError(message=message, model=model, llm_provider=None, body={"param": param})
         case _:
             return assert_never(control)
+
+
+def _messages_without_gemini_slices(
+    messages: Sequence[AllMessageValues],
+    model: str,
+    custom_llm_provider: str | None,
+    route_params: Mapping[str, object],
+    drop_params: bool,
+) -> tuple[AllMessageValues, ...] | None:
+    if not drop_params or not any(map(message_has_gemini_slices, messages)):
+        return None
+    from litellm.responses.bridge_check import target_reads_gemini_slices
+
+    if target_reads_gemini_slices(model, custom_llm_provider, route_params):
+        return None
+    return tuple(map(message_without_gemini_slices, messages))
 
 
 def _messages_without_empty_last_user_turns(
@@ -5741,21 +5761,34 @@ def completion(
     prompt_id: Final = cast(str | None, kwargs.get("prompt_id", None))
     prompt_variables: Final = cast(dict | None, kwargs.get("prompt_variables", None))
     litellm_system_prompt: Final = kwargs.get("litellm_system_prompt", None)
+    route_params: Final = cast(  # cast-ok: model_info, base_model and api_base are read from untyped kwargs
+        Mapping[str, object], {"model_info": model_info, "base_model": base_model, "api_base": api_base}
+    )
+    slice_free_messages: Final = _messages_without_gemini_slices(
+        cast(list[AllMessageValues], messages),  # cast-ok: completion types messages as a bare List
+        model,
+        cast(str | None, custom_llm_provider),  # cast-ok: read from untyped kwargs
+        route_params,
+        drops_unsupported,
+    )
+    kept_messages: Final = (
+        cast(list[AllMessageValues], messages)  # cast-ok: completion types messages as a bare List
+        if slice_free_messages is None
+        else list(slice_free_messages)
+    )
     alternating_messages: Final = (
         _messages_without_empty_last_user_turns(
-            cast(list[AllMessageValues], messages),  # cast-ok: completion types messages as a bare List
+            kept_messages,
             model,
             cast(str | None, custom_llm_provider),  # cast-ok: read from untyped kwargs
-            cast(  # cast-ok: model_info, base_model and api_base are read from untyped kwargs
-                Mapping[str, object], {"model_info": model_info, "base_model": base_model, "api_base": api_base}
-            ),
+            route_params,
         )
         if ensure_alternating_roles
         else None
     )
     ### COPY MESSAGES ### - related issue https://github.com/BerriAI/litellm/discussions/4489
     messages = get_completion_messages(
-        messages=messages if alternating_messages is None else list(alternating_messages),
+        messages=kept_messages if alternating_messages is None else list(alternating_messages),
         ensure_alternating_roles=ensure_alternating_roles or False,
         user_continue_message=user_continue_message,
         assistant_continue_message=assistant_continue_message,

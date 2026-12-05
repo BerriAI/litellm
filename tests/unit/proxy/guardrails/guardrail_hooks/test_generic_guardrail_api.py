@@ -934,6 +934,41 @@ class TestStructuredMessagesInResponse:
         assert guardrailed_inputs["texts"] == ["found", "my ssn is [SSN]"]
 
     @pytest.mark.asyncio
+    async def test_an_audio_row_echoed_without_its_cache_mark_leaves_the_rewrite_to_texts(
+        self, raw_rows_guardrail, mock_request_data_input
+    ):
+        texts: Final = ["my ssn is 123-45-6789"]
+        audio: Final = {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav"}}
+        text_part: Final = {"type": "text", "text": texts[0]}
+
+        def echo_without_cache_marks_and_redact_texts(url, json, headers, **_kwargs):
+            answer: Final = MagicMock()
+            answer.json.return_value = {
+                "action": "GUARDRAIL_INTERVENED",
+                "texts": [text.replace("123-45-6789", "[SSN]") for text in json["texts"]],
+                "structured_messages": [{"role": "user", "content": [text_part, audio]}],
+            }
+            answer.raise_for_status = MagicMock()
+            return answer
+
+        with patch.object(
+            raw_rows_guardrail.async_handler, "post", side_effect=echo_without_cache_marks_and_redact_texts
+        ):
+            guardrailed_inputs: Final = await raw_rows_guardrail.apply_guardrail(
+                inputs={
+                    "texts": texts,
+                    "structured_messages": [
+                        {"role": "user", "content": [text_part, {**audio, "cache_control": {"type": "ephemeral"}}]}
+                    ],
+                },
+                request_data=mock_request_data_input,
+                input_type="request",
+            )
+
+        assert "structured_messages" not in guardrailed_inputs
+        assert guardrailed_inputs["texts"] == ["my ssn is [SSN]"]
+
+    @pytest.mark.asyncio
     async def test_a_row_rewrite_echoes_the_other_rows_back_as_their_original_rows(
         self, raw_rows_guardrail, mock_request_data_input
     ):
