@@ -23,7 +23,9 @@ from litellm.integrations.lens.exporter import (
     encode_record,
     lens_export_counters,
 )
+from litellm.integrations.lens.proxy.privacy_endpoints import add_lens_exclusion
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
@@ -292,6 +294,7 @@ async def test_unavailable_privacy_counts_lost_owned_records_and_delivers_unowne
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     query: Final = AsyncMock(side_effect=OSError("writer unavailable"))
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
     )
@@ -314,7 +317,8 @@ async def test_unavailable_privacy_counts_lost_owned_records_and_delivers_unowne
 async def test_spend_retry_respects_an_opt_out_committed_after_the_first_attempt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    query: Final = AsyncMock(side_effect=([], [{"user_id": "owner"}]))
+    query: Final = AsyncMock(side_effect=([], [{"opted_out": False, "excluded": True}], [{"user_id": "owner"}]))
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
     )
@@ -325,7 +329,7 @@ async def test_spend_retry_respects_an_opt_out_committed_after_the_first_attempt
         return httpx.Response(503 if requests.qsize() == 1 else 204)
 
     async def retry(_seconds: float) -> None:
-        return None
+        await add_lens_exclusion("owner")
 
     async with httpx.AsyncClient(base_url="https://lens.example", transport=httpx.MockTransport(receive)) as client:
         exporter: Final = LensExporter(client, sleep=retry)

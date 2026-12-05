@@ -285,6 +285,7 @@ async fn redis_ttl(raw: &RedisClient, key: &str) -> Duration {
     "team_member_default_budget:b-1"
 )]
 #[case(AuthObject::Tag("prod".to_owned()), "tag:prod")]
+#[case(AuthObject::LensUserPrivacy("user-1".to_owned()), "lens_user_privacy:\0c6c289e49e9c05b2145860387b73bcb18df43fb09a1e4a4a9713c76c88bb541b")]
 #[case(AuthObject::TagRegistry, "tag_registry")]
 #[case(AuthObject::ModelAccessGroup("beta".to_owned()), "model_access_group:beta")]
 #[case(AuthObject::ModelAccessGroupRegistry, "model_access_group_registry")]

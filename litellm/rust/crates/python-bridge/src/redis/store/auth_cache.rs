@@ -45,6 +45,11 @@ impl PyAuthObject {
     }
 
     #[staticmethod]
+    fn lens_user_privacy(user_id: String) -> Self {
+        Self(AuthObject::LensUserPrivacy(user_id))
+    }
+
+    #[staticmethod]
     fn team(team_id: String) -> Self {
         Self(AuthObject::Team(team_id))
     }
