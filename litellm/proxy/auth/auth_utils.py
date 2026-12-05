@@ -140,7 +140,7 @@ def mark_invalid_virtual_key_error(exception: ProxyException, is_invalid_virtual
 def bearer_credential(authorization: str) -> str | None:
     scheme, _, credential = authorization.partition(" ")
     token: Final = credential.strip()
-    return token if scheme.lower() == "bearer" and token else None
+    return token if scheme.lower() in ("bearer", "dpop") and token else None
 
 
 def get_request_ip_address(request: Request, use_x_forwarded_for: bool | None = False) -> str | None:
@@ -2051,6 +2051,40 @@ def enforce_batch_limits_are_admin_only(
         status_code=403,
         detail={"error": f"Only proxy admins can set {changed} on a {entity}. {reason}"},
     )
+
+
+class BudgetThrottleRequest(BatchLimitRequest, Protocol):
+    @property
+    def throttle_on_budget_exceeded(self) -> bool | None: ...
+
+
+BUDGET_THROTTLE_METADATA_KEY: Final = "throttle_on_budget_exceeded"
+
+
+def enforce_budget_throttle_is_admin_only(
+    data: BudgetThrottleRequest,
+    stored_throttle: object,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    """Only a proxy admin may turn on throttle_on_budget_exceeded, as a request field or inside metadata.
+
+    The flag keeps an over-budget key serving at a reduced rate instead of blocking it, so a
+    holder-writable copy would let a caller spend past the key's budget.
+    """
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
+        return
+    if stored_throttle is True:
+        return
+    in_metadata: Final = (
+        (data.metadata or EMPTY_MAPPING).get(BUDGET_THROTTLE_METADATA_KEY)
+        if "metadata" in data.model_fields_set
+        else None
+    )
+    if data.throttle_on_budget_exceeded is True or in_metadata is True:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."},
+        )
 
 
 VECTOR_STORE_INDEX_GRANTS_METADATA_KEY: Final = "allowed_vector_store_indexes"

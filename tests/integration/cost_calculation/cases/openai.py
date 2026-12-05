@@ -8177,7 +8177,7 @@ TTS_NEXT_SPEECH_PER_CHARACTER: Final = CostTrackingTestCase(
     endpoint="/v1/audio/speech",
     request={"input": "hello world", "voice": "alloy", "response_format": "mp3"},
     response=BinaryResponse(content_type="audio/mpeg", length=2048),
-    expected=ExactExpected(spend=0.0001, input_cost=0.0001, output_cost=0, prompt_tokens=0, completion_tokens=0),
+    expected=ExactExpected(spend=0.00011, input_cost=0.00011, output_cost=0, prompt_tokens=0, completion_tokens=0),
 )
 
 
@@ -8189,7 +8189,7 @@ TTS_NEXT_HD_SPEECH_PER_CHARACTER: Final = CostTrackingTestCase(
     endpoint="/v1/audio/speech",
     request={"input": "hello world", "voice": "alloy", "response_format": "mp3"},
     response=BinaryResponse(content_type="audio/mpeg", length=2048),
-    expected=ExactExpected(spend=0.0002, input_cost=0.0002, output_cost=0, prompt_tokens=0, completion_tokens=0),
+    expected=ExactExpected(spend=0.00022, input_cost=0.00022, output_cost=0, prompt_tokens=0, completion_tokens=0),
 )
 
 

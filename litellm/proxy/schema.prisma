@@ -303,11 +303,13 @@ model LiteLLM_AgentIdentity {
   tenant_id String
   client_id String
   service_principal_id String?
+  workload_principal_id String?
   required_roles String[] @default([])
   required_scopes String[] @default(["user_impersonation"])
   revision String @default(uuid())
   last_authenticated_at DateTime?
   @@unique([provider, tenant_id, client_id])
+  @@unique([provider, tenant_id, workload_principal_id], map: "LiteLLM_AgentIdentity_provider_tenant_workload_principal_key")
   @@unique([issuer, service_principal_id])
 }
 
@@ -498,6 +500,8 @@ model LiteLLM_DeletedTeamTable {
 
 // Track spend, rate limit, budget Users
 model LiteLLM_UserTable {
+    lens_self_opted_out Boolean @default(false) @ignore
+    lens_admin_excluded Boolean @default(false) @ignore
     rollover_max_budget Float?
     rollover_credit Float?
     budget_limits Json?
@@ -618,6 +622,7 @@ model LiteLLM_MCPServerTable {
   oauth_passthrough Boolean @default(false)
   dcr_bridge Boolean?
   per_server_oauth_discovery Boolean @default(false)
+  forward_client_meta Boolean @default(false)
   is_byok               Boolean  @default(false)
   byok_description      String[] @default([])
   byok_api_key_help_url String?

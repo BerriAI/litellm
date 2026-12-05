@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import AsyncIterator, Callable, Container, Coroutine, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -135,6 +136,15 @@ HOST_ONLY_ENVIRONMENT: Final = frozenset(
 
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+
+
+def run_in_utc() -> None:
+    os.environ["TZ"] = "UTC"  # test-quality-ok: the clock zone must be set before litellm imports
+    time.tzset()
+
+
+run_in_utc()
+
 
 import litellm  # noqa: E402  # litellm reads LITELLM_LOCAL_MODEL_COST_MAP at import
 from litellm.litellm_core_utils.model_cost_table import publish  # noqa: E402  # same import-time dependency
