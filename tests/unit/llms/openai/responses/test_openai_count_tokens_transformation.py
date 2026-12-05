@@ -397,7 +397,7 @@ def test_messages_to_responses_input_keeps_the_text_of_a_tool_call_payload(
     ),
     ids=("chat-shape", "flat-with-empty-custom"),
 )
-def test_transform_custom_tool_uses_the_flat_responses_shape(tool):
+def test_transform_custom_tool_uses_the_flat_responses_shape(tool: dict[str, object]) -> None:
     result: Final = OpenAICountTokensConfig().transform_request_to_count_tokens(
         model="gpt-4o", input="Run it", tools=[tool]
     )
@@ -425,7 +425,9 @@ def test_transform_custom_tool_uses_the_flat_responses_shape(tool):
     ),
     ids=("chat-shape-int", "chat-shape-list", "flat-int", "flat-list", "chat-shape-str", "chat-shape-false", "flat-empty"),
 )
-def test_transform_custom_tool_keeps_a_malformed_format_for_openai_to_reject(tool, bad_format):
+def test_transform_custom_tool_keeps_a_malformed_format_for_openai_to_reject(
+    tool: dict[str, object], bad_format: object
+) -> None:
     result: Final = OpenAICountTokensConfig().transform_request_to_count_tokens(
         model="gpt-4o", input="Run it", tools=[tool]
     )

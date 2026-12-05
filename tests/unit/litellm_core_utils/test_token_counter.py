@@ -637,7 +637,9 @@ def test_token_counter_counts_custom_tool_definition_description_and_grammar():
 
 
 @pytest.mark.parametrize("type_field", ({"type": "function"}, {}), ids=("function-typed", "typeless"))
-def test_token_counter_counts_a_flat_function_tool_with_a_stray_custom_key_like_without_it(type_field):
+def test_token_counter_counts_a_flat_function_tool_with_a_stray_custom_key_like_without_it(
+    type_field: dict[str, str],
+) -> None:
     messages = [{"role": "user", "content": "run the code"}]
     flat_tool = {
         **type_field,
