@@ -1200,10 +1200,6 @@ STRICT_TOOL_SCHEMAS_COHERE_REFUSES: Final = [
         id="nested-optional-only-object",
     ),
     pytest.param(_object_schema({"place": {"type": "object", "required": ["city"]}}), id="object-without-properties"),
-    pytest.param(_object_schema({"place": {"$ref": "https://example.com/place.json"}}), id="remote-ref"),
-    pytest.param(
-        _place_schema({"$ref": "https://example.com/schemas/Place"}), id="remote-ref-ending-in-a-definition-name"
-    ),
     pytest.param(
         _place_schema({"$ref": "#/properties/other/Place"}), id="ref-to-another-path-ending-in-a-definition-name"
     ),
@@ -1301,6 +1297,10 @@ def test_cohere_v2_strict_tool_schema_cohere_refuses_drops_strict_with_drop_para
             id="ref-in-default",
         ),
         pytest.param(_object_schema({"kind": {"type": "string", "enum": ["$ref"]}}), id="ref-in-enum"),
+        pytest.param(_object_schema({"place": {"$ref": "https://example.com/place.json"}}), id="remote-ref"),
+        pytest.param(
+            _place_schema({"$ref": "https://example.com/schemas/Place"}), id="remote-ref-ending-in-a-definition-name"
+        ),
     ],
 )
 def test_cohere_v2_strict_tool_schema_cohere_accepts_keeps_strict_tools(

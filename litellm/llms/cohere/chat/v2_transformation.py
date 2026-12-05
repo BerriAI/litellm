@@ -411,7 +411,10 @@ def _strict_tool_schema_node_rejection(fields: Mapping[str, object]) -> str | No
 
 
 def _ref_node_rejection(fields: Mapping[str, object]) -> str | None:
-    return "Cohere's strict tool schema does not support '$ref'." if "$ref" in fields else None
+    ref: Final = fields.get("$ref")
+    if not isinstance(ref, str) or not ref.startswith("#"):
+        return None
+    return "Cohere's strict tool schema does not support a local '$ref' that LiteLLM cannot inline."
 
 
 def _checked_schema_nodes(
