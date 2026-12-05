@@ -28,6 +28,7 @@ pub fn database_endpoint() -> Result<Endpoint, Box<dyn StdError>> {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
+        search_path: None,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {

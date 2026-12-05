@@ -3,7 +3,7 @@ use std::{path::PathBuf, time::Duration};
 use litellm_secret_value::SecretValue;
 use serde::Deserialize;
 use sqlx::{
-    PgPool,
+    PgConnection, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
 
@@ -23,6 +23,8 @@ pub struct Endpoint {
     pub ssl_root_cert: Option<PathBuf>,
     pub ssl_client: Option<ClientIdentity>,
     pub application_name: Option<String>,
+    /// Set by a statement on each new connection. A pooler refuses or drops it as a startup parameter.
+    pub search_path: Option<String>,
     pub options: Vec<(String, String)>,
     pub statement_cache_capacity: usize,
     pub pool: PoolLimits,
@@ -111,11 +113,18 @@ impl Endpoint {
 
     pub fn pool_options(&self) -> Result<PgPoolOptions, Error> {
         let limits = self.pool;
-        Ok(PgPoolOptions::new()
+        let options = PgPoolOptions::new()
             .min_connections(0)
             .max_connections(limits.max_connections)
             .acquire_timeout(seconds(limits.acquire_timeout_seconds)?.unwrap_or(WAIT_FOREVER))
-            .idle_timeout(seconds(limits.idle_timeout_seconds)?))
+            .idle_timeout(seconds(limits.idle_timeout_seconds)?);
+        Ok(match self.search_path.clone() {
+            None => options,
+            Some(search_path) => options.after_connect(move |connection, _| {
+                let search_path = search_path.clone();
+                Box::pin(async move { set_search_path(connection, &search_path).await })
+            }),
+        })
     }
 
     pub fn pool(&self) -> Result<PgPool, Error> {
@@ -131,6 +140,26 @@ impl Endpoint {
     pub fn socket_timeout(&self) -> Result<Option<Duration>, Error> {
         seconds(self.pool.socket_timeout_seconds)
     }
+}
+
+async fn set_search_path(
+    connection: &mut PgConnection,
+    search_path: &str,
+) -> Result<(), sqlx::Error> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "A session setting is not part of the compile-checked schema"
+    )]
+    let statement = sqlx::query("SELECT set_config('search_path', $1, false)");
+    // A transaction pooler can move or reset the server connection between a statement's prepare and its
+    // execute, and holds it for the length of a transaction.
+    let mut transaction = sqlx::Connection::begin(connection).await?;
+    statement
+        .bind(search_path)
+        .persistent(false)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await
 }
 
 fn seconds(value: Option<f64>) -> Result<Option<Duration>, Error> {
@@ -171,6 +200,7 @@ mod tests {
             ssl_root_cert: None,
             ssl_client: None,
             application_name: Some("litellm-native".to_owned()),
+            search_path: None,
             options: vec![("statement_timeout".to_owned(), "30000".to_owned())],
             statement_cache_capacity: 100,
             pool: LIMITS,
@@ -228,9 +258,14 @@ mod tests {
     }
 
     #[rstest]
+    #[case::no_session_settings(None)]
+    #[case::custom_schema(Some("\"tenant\""))]
     #[tokio::test]
-    async fn sends_only_startup_parameters_pgbouncer_accepts() -> Result<(), Box<dyn StdError>> {
+    async fn sends_only_startup_parameters_pgbouncer_accepts(
+        #[case] search_path: Option<&str>,
+    ) -> Result<(), Box<dyn StdError>> {
         let names = startup_parameter_names(Endpoint {
+            search_path: search_path.map(str::to_owned),
             options: Vec::new(),
             ..endpoint()
         })
@@ -346,12 +381,10 @@ mod tests {
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn applies_session_options() -> Result<(), Box<dyn StdError>> {
         let pool = Endpoint {
+            search_path: Some("\"Other Schema\", public".to_owned()),
             options: vec![
                 ("statement_timeout".to_owned(), "1234".to_owned()),
-                (
-                    "search_path".to_owned(),
-                    "\"Other Schema\", public".to_owned(),
-                ),
+                ("search_path".to_owned(), "overridden".to_owned()),
             ],
             application_name: Some("litellm-native".to_owned()),
             ..database_endpoint()?

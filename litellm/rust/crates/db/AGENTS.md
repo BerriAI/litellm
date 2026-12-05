@@ -11,7 +11,7 @@ Database integration tests are ignored by default, but still compile in workspac
 DATABASE_URL=postgresql://... cargo test -p litellm-db --locked -- --include-ignored
 ```
 
-A pooler in front of Postgres refuses startup parameters a direct connection accepts, so the pool's startup packet is judged by real poolers. `crates/auth-store/tests/pooler.rs` reads a virtual key through PgBouncer 1.19.1 with no `ignore_startup_parameters` and through Supavisor, each in session and transaction mode, on containers from `litellm-db-testing`. Run it after a sqlx bump or a change to `connect_options`:
+A pooler in front of Postgres refuses startup parameters a direct connection accepts, so the pool's startup packet is judged by real poolers. `crates/auth-store/tests/pooler.rs` reads a virtual key through PgBouncer 1.19.1 with no `ignore_startup_parameters` and through Supavisor, each in session and transaction mode, on containers from `litellm-db-testing`, with the tables in `public` and in a custom `schema`. Run it after a sqlx bump or a change to `connect_options`:
 
 ```sh
 cargo test -p litellm-auth-store --test pooler --locked
@@ -39,7 +39,7 @@ Python and SQLx run side by side until every repository operation is native, so 
 | `socket_timeout` | `proxy_cli.py` | `PoolLimits::socket_timeout_seconds`, a deadline on each native operation |
 | `connect_timeout` | `proxy_cli.py` | Not carried over: SQLx has no per-connect timeout, so a black-holed connect fails at `pool_timeout` |
 | `options` (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`) | `proxy_cli.py` | `Endpoint::options`, sent as startup `-c` settings. Tokens that are not `-c name=value` are logged at boot and dropped |
-| `schema` | URL param | `search_path` startup setting when not `public`; a custom schema behind PgBouncer is rejected by PgBouncer |
+| `schema` | URL param | `Endpoint::search_path` when not `public`, set by a statement on each new connection and never sent at startup, where a pooler refuses or drops it. It runs in its own transaction, so a transaction pooler cannot move or reset the server connection between its prepare and its execute, and it wins over a `search_path` in `options`, the way Prisma named `schema` in its own queries. The setting holds on direct Postgres and behind a session pooler. Behind a transaction pooler no client can hold a schema, since each transaction gets any server connection, so the operator sets it on the role (`ALTER ROLE ... SET search_path`), as was already needed with Prisma under load |
 | `statement_cache_size`, `pgbouncer=true`, `DATABASE_DISABLE_PREPARED_STATEMENTS` | URL params, `db_url_settings.py` | `statement_cache_capacity`: `statement_cache_size` (Prisma's default 100), 0 under `pgbouncer=true`. Repositories run every query through `Statements::new(executor, endpoint.names_statements())`, via `Session::executor`, so a 0 capacity sends unnamed statements like Prisma, until a sqlx release carries transact-rs/sqlx#4337 |
 | `application_name` | URL param | A value the operator set is used on both pools; Prisma's `litellm-prisma` default becomes `litellm-native` |
 | Rotating RDS IAM / Entra token | `token_auth.py`, `PrismaWrapper` | Python mints per side, `RustDatabase.set_writer_password` / `set_reader_password` swap connect options |

@@ -115,6 +115,11 @@ pub(crate) fn endpoint(
     let params = &location.params;
     let limits = &overlay.limits;
     let (ssl_mode, ssl_root_cert) = Tls::read(params).ssl(tls_offered);
+    let search_path = params
+        .schema
+        .as_deref()
+        .filter(|schema| *schema != DEFAULT_SCHEMA)
+        .map(|schema| format!("\"{schema}\""));
     let (options, unsent) = session_options(params, &overlay.session_timeouts);
     let connection_limit = pinned!(params, connection_limit);
     let max_connections = match (limits.max_connections, connection_limit.text) {
@@ -164,6 +169,7 @@ pub(crate) fn endpoint(
             Some(name) if name != PRISMA_APPLICATION_NAME => name.to_owned(),
             _ => NATIVE_APPLICATION_NAME.to_owned(),
         }),
+        search_path,
         options,
         statement_cache_capacity,
         pool: PoolLimits {
@@ -220,11 +226,6 @@ fn session_options(
     params: &Params,
     timeouts: &[(&'static str, i64)],
 ) -> (Vec<(String, String)>, Vec<String>) {
-    let search_path = params
-        .schema
-        .as_deref()
-        .filter(|schema| *schema != DEFAULT_SCHEMA)
-        .map(|schema| ("search_path".to_owned(), format!("\"{schema}\"")));
     let pinned = params.options.as_deref().unwrap_or_default();
     let (settings, unsent): (Vec<(String, String)>, Vec<String>) = match shlex::split(pinned) {
         Some(tokens) => {
@@ -245,12 +246,7 @@ fn session_options(
         .filter(|timeout| !settings.iter().any(|(name, _)| name.as_str() == timeout.0))
         .map(|(name, milliseconds)| ((*name).to_owned(), milliseconds.to_string()))
         .collect();
-    let options = search_path
-        .into_iter()
-        .chain(settings)
-        .chain(configured)
-        .collect();
-    (options, unsent)
+    (settings.into_iter().chain(configured).collect(), unsent)
 }
 
 fn fold(tokens: &[String]) -> Vec<String> {
