@@ -15895,6 +15895,7 @@
     "wrapped": {
       "open": "LiteLLM Wrapped",
       "announcement": "See your {{year}} Wrapped",
+      "homeBadge": "New",
       "banner": {
         "description": "Revisit your gateway’s year in requests, models, and more.",
         "open": "Open Wrapped",
@@ -15903,13 +15904,29 @@
       "release": "Installed v{{version}}",
       "version": "v{{version}}",
       "cardTitle": "My {{year}}",
+      "insights": {
+        "growth": "Request growth",
+        "growthMonths": "{{first}} to {{last}}",
+        "tool": "Top AI tool",
+        "multiple": "{{value}}×",
+        "cacheBaseline": "of estimated pre-cache spend"
+      },
       "title": "Your gateway’s {{year}}, wrapped.",
-      "description": "See what your team routed through this LiteLLM gateway this year. Download your recap to share it.",
+      "description": "See what your team routed through this LiteLLM gateway this year. Share your stats or download the recap.",
+      "share": {
+        "linkedIn": "Share on LinkedIn",
+        "x": "Share on X",
+        "tokensText": "My {{year}} LiteLLM Wrapped: {{requests}} requests and {{value}} tokens.",
+        "spendText": "My {{year}} LiteLLM Wrapped: {{requests}} requests and {{value}} in spend."
+      },
       "releaseNotes": "Read the release notes",
       "download": "Download PNG",
       "downloading": "Downloading PNG",
       "downloadFailed": "Couldn’t download the image. Try again.",
-      "hideSpend": "Hide spend $",
+      "metric": {
+        "label": "Recap metric",
+        "spend": "Spend"
+      },
       "close": "Close",
       "requests": "Requests",
       "tokens": "Tokens",

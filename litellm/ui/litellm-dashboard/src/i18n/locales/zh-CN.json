@@ -15895,6 +15895,7 @@
     "wrapped": {
       "open": "LiteLLM 年度回顾",
       "announcement": "查看你的 {{year}} 年度回顾",
+      "homeBadge": "新",
       "banner": {
         "description": "回顾你的网关这一年的请求、模型和更多使用数据。",
         "open": "打开年度回顾",
@@ -15903,13 +15904,29 @@
       "release": "已安装 v{{version}}",
       "version": "v{{version}}",
       "cardTitle": "我的 {{year}}",
+      "insights": {
+        "growth": "请求增长",
+        "growthMonths": "{{first}}至{{last}}",
+        "tool": "最常用的 AI 工具",
+        "multiple": "{{value}} 倍",
+        "cacheBaseline": "占预计未使用缓存时支出的比例"
+      },
       "title": "你的网关 {{year}} 年度回顾",
-      "description": "查看团队今年通过此 LiteLLM 网关处理的用量，下载并分享回顾。",
+      "description": "查看团队今年通过此 LiteLLM 网关处理的用量。你可以分享统计数据或下载年度回顾。",
+      "share": {
+        "linkedIn": "分享到 LinkedIn",
+        "x": "分享到 X",
+        "tokensText": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，{{value}} 个令牌。",
+        "spendText": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，总费用 {{value}}。"
+      },
       "releaseNotes": "阅读发行说明",
       "download": "下载 PNG",
       "downloading": "正在下载 PNG",
       "downloadFailed": "无法下载图片，请重试。",
-      "hideSpend": "隐藏费用",
+      "metric": {
+        "label": "回顾指标",
+        "spend": "费用"
+      },
       "close": "关闭",
       "requests": "请求",
       "tokens": "令牌",
