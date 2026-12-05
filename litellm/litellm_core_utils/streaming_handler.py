@@ -40,6 +40,7 @@ from litellm.constants import (
     STREAM_FINISH_CHOICE_FIELDS,
     VLLM_FINISH_CHOICE_FIELDS,
 )
+from litellm.cost.shared.guardrail_cost import object_items
 from litellm.integrations.agent_tracing import is_agent_tracing_active
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
@@ -66,7 +67,6 @@ from litellm.litellm_core_utils.hidden_params import (
     set_hidden_param,
     stored_attribute,
 )
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_items
 from litellm.litellm_core_utils.model_response_utils import (
     is_model_response_stream_empty,
 )

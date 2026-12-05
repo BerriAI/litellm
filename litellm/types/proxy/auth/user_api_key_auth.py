@@ -231,6 +231,9 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     # resolve_model_budget validates the single entry a request actually needs.
     user_model_max_budget: Mapping[str, object] | None = None
     team_member_model_max_budget: Mapping[str, object] | None = Field(default=None, exclude=True)
+    organization_model_max_budgets: Mapping[str, Mapping[str, object]] | None = Field(default=None, exclude=True)
+    project_model_max_budgets: Mapping[str, Mapping[str, object]] | None = Field(default=None, exclude=True)
+    tag_model_max_budgets: Mapping[str, Mapping[str, object]] | None = Field(default=None, exclude=True)
     request_route: str | None = None
     is_session_token: bool = False
     # Server-only marker set exclusively by the MCP gateway admission path

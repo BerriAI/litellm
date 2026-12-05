@@ -30,6 +30,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 from fastapi import HTTPException
+from litellm_enterprise.proxy.common_utils.check_batch_cost import UNPOLLED_BATCH_STATUSES
 from litellm_enterprise.proxy.common_utils.managed_object_attribution import creator_billing_context
 from openai import APIConnectionError, AsyncOpenAI
 from openai.types.file_deleted import FileDeleted
@@ -48,6 +49,7 @@ from litellm.constants import (
     MANAGED_OBJECT_STALENESS_CUTOFF_DAYS,
     MAX_FILE_LIST_LIMIT,
     PENDING_RESPONSE_STATUSES,
+    UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
 )
 from litellm.files.types import FileRetrieveCallOptions, FileRetrieveProvider
 from litellm.integrations.custom_logger import CustomLogger
@@ -157,6 +159,15 @@ else:
     Span = Any
     InternalUsageCache = Any
     PrismaClient = Any
+
+
+def _status_would_hide_batch_from_cost_poller(request_metadata: object, batch: LiteLLMBatch) -> bool:
+    metadata: Final = as_str_mapping(request_metadata)
+    return (
+        metadata is not None
+        and metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is True
+        and batch.status in UNPOLLED_BATCH_STATUSES
+    )
 
 
 def _sanitized_parse_error(e: Exception) -> str:
@@ -1111,6 +1122,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         create_if_missing: bool = True,
         batch_processed: bool = False,
         creating_model_id: str | None = None,
+        keep_stored_status: bool = False,
     ) -> None:
         """Persist a managed object row, caching it and upserting it in the DB.
 
@@ -1139,6 +1151,10 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         batch_processed is set by callers that have already billed the batch
         themselves, so CheckBatchCost skips the row instead of billing it twice.
         It is written only in the upsert create branch.
+
+        keep_stored_status leaves the status column alone on update while file_object
+        still takes the new status, for an ended batch the cost poller has yet to bill,
+        since the poll query skips rows whose status column says the batch ended.
         """
         verbose_logger.info(f"Storing LiteLLM Managed {file_purpose} object with id={unified_object_id} in cache")
         managed_database: Final = _managed_database(self.prisma_client)
@@ -1181,7 +1197,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         # FIX: Update status and file_object on every operation to keep state in sync
         update_columns: Final = {
             "file_object": postgres_storable_json(stored_object),
-            "status": file_object.status,
+            **({} if keep_stored_status else {"status": file_object.status}),
             "updated_by": user_api_key_dict.user_id,
         }
         if not create_if_missing:
@@ -2731,7 +2747,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                             owner=user_api_key_dict,
                             litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
                         )
-            request_metadata: Final = data.get("litellm_metadata")
+            request_metadata: Final = cast(object, data.get("litellm_metadata"))
+            keep_stored_status: Final = _status_would_hide_batch_from_cost_poller(request_metadata, response)
             await self.store_unified_object_id(
                 unified_object_id=response.id,
                 file_object=response,
@@ -2739,10 +2756,13 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 model_object_id=original_response_id,
                 file_purpose="batch",
                 user_api_key_dict=user_api_key_dict,
-                request_tags=request_tags_from_metadata(request_metadata if isinstance(request_metadata, dict) else {}),
+                request_tags=request_tags_from_metadata(
+                    request_metadata if isinstance(request_metadata, dict) else {}
+                ),
                 persist_attribution=is_batch_create,
                 create_if_missing=is_batch_create,
                 creating_model_id=model_id if is_batch_create else None,
+                keep_stored_status=keep_stored_status,
             )
             if not is_batch_create:
                 await self.store_batch_output_file_ownership(

@@ -354,7 +354,7 @@ def record_route_cost(
     if receipt is None:
         logger.record_route_metering()
         return
-    from litellm.cost_calculator import store_receipt_breakdown
+    from litellm.cost.shared.rust_pricing import store_receipt_breakdown
 
     store_receipt_breakdown(logger, receipt, service_tier, data_residency, vertex_location)
     logger.record_route_cost(receipt.total)

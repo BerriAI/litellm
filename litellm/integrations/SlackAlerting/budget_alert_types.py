@@ -129,3 +129,22 @@ def get_budget_alert_type(
         return alert_types[type]
     else:
         return ProxyBudgetAlert()
+
+
+def get_budget_entity_id(user_info: CallInfo) -> str:
+    """Resolve one entity identity for structured delivery, independent of the triggering check."""
+    match user_info.event_group:
+        case Litellm_EntityType.PROXY:
+            return ProxyBudgetAlert().get_id(user_info)
+        case Litellm_EntityType.USER:
+            return UserBudgetAlert().get_id(user_info)
+        case Litellm_EntityType.TEAM:
+            return TeamBudgetAlert().get_id(user_info)
+        case Litellm_EntityType.ORGANIZATION:
+            return OrganizationBudgetAlert().get_id(user_info)
+        case Litellm_EntityType.PROJECT:
+            return ProjectBudgetAlert().get_id(user_info)
+        case Litellm_EntityType.TAG | Litellm_EntityType.MODEL_ACCESS_GROUP:
+            return SoftBudgetAlert().get_id(user_info)
+        case _:
+            return TokenBudgetAlert().get_id(user_info)

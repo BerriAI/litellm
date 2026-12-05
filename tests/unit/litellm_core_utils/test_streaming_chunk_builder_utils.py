@@ -1316,7 +1316,7 @@ def test_anthropic_speed_and_geo_survive_stream_assembly():
     """Anthropic prices fast mode and non-global regions with a multiplier read off
     ``usage.speed`` / ``usage.inference_geo``. Dropping them while reassembling a stream
     bills streamed fast-mode calls at the standard rate."""
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
 
     def _usage(**extra):
         usage = Usage(completion_tokens=100, prompt_tokens=1000, total_tokens=1100)
@@ -3108,7 +3108,7 @@ def test_anthropic_fallback_attempts_survive_stream_assembly():
     """Anthropic bills each server-side fallback attempt on its own, so a streamed call that ends in an unbilled
     refusal is only free when ``usage.iterations`` shows a single attempt. Dropping the list while reassembling
     the stream would zero the earlier attempts' charges."""
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import Choices, Message, ModelResponse
 
     attempt: Final = {"type": "message", "input_tokens": 1000, "output_tokens": 0}
