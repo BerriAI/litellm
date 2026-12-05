@@ -30,6 +30,7 @@ export interface Guardrail {
     guardrail: string;
     mode: GuardrailMode;
     default_on: boolean;
+    shadow_mode?: boolean;
     pii_entities_config?: { [key: string]: string };
     [key: string]: any;
   };

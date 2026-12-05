@@ -5,7 +5,7 @@ import { TabsContent } from "@/components/ui/tabs";
 import { PageContent, PageTabs, PageTabsBar, PageTabsTrigger } from "@/components/shared/Page";
 import { PageHeader, PageHeaderControls, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
 import { ChevronDown, Code, Plus, Shield } from "lucide-react";
-import { getGuardrailsList } from "@/components/networking";
+import { getGuardrailsList, updateGuardrailCall } from "@/components/networking";
 import { buttonVariants } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -67,6 +67,18 @@ const GuardrailsPanel: React.FC<GuardrailsPanelProps> = ({ accessToken, userRole
   useEffect(() => {
     fetchGuardrails();
   }, [accessToken]);
+
+  const updateShadowMode = async (guardrailId: string, shadowMode: boolean) => {
+    if (!accessToken || !isAdmin) return;
+    await updateGuardrailCall(accessToken, guardrailId, { litellm_params: { shadow_mode: shadowMode } });
+    setGuardrailsList((guardrails) =>
+      guardrails.map((guardrail) =>
+        guardrail.guardrail_id === guardrailId
+          ? { ...guardrail, litellm_params: { ...guardrail.litellm_params, shadow_mode: shadowMode } }
+          : guardrail,
+      ),
+    );
+  };
 
   const closeGuardrailDetail = () => {
     void setSelectedGuardrailId(null, { history: "replace" });
@@ -172,6 +184,7 @@ const GuardrailsPanel: React.FC<GuardrailsPanelProps> = ({ accessToken, userRole
                 <GuardrailTable
                   guardrailsList={guardrailsList}
                   isLoading={isLoading}
+                  onShadowModeChange={isAdmin && accessToken ? updateShadowMode : undefined}
                   onDeleteClick={handleDeleteClick}
                   onGuardrailClick={(id) => void setSelectedGuardrailId(id)}
                 />
