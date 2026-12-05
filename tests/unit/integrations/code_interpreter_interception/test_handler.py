@@ -11,7 +11,7 @@ import math
 import time
 from datetime import datetime, timezone
 from collections.abc import Callable, Mapping, Sequence
-from typing import Final
+from typing import Final, cast
 
 import httpx
 import pytest
@@ -1842,11 +1842,17 @@ class _LogRecorder(CustomLogger):
         self.logged: tuple[tuple[object, StandardLoggingPayload], ...] = ()
         self.failed: tuple[tuple[object, StandardLoggingPayload], ...] = ()
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        self.logged = (*self.logged, (kwargs.get("litellm_call_id"), kwargs["standard_logging_object"]))
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        payload: Final = cast(StandardLoggingPayload, kwargs["standard_logging_object"])
+        self.logged = (*self.logged, (kwargs.get("litellm_call_id"), payload))
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
-        self.failed = (*self.failed, (kwargs.get("litellm_call_id"), kwargs["standard_logging_object"]))
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        payload: Final = cast(StandardLoggingPayload, kwargs["standard_logging_object"])
+        self.failed = (*self.failed, (kwargs.get("litellm_call_id"), payload))
 
     async def success_logs_of(self, litellm_call_id: str) -> tuple[StandardLoggingPayload, ...]:
         await drain_logging_tasks(timeout=math.inf)

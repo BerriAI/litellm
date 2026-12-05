@@ -2342,7 +2342,7 @@ def _router_retrying_twice() -> litellm.Router:
 def _router_falling_back_once() -> litellm.Router:
     deployment: Final = {
         "model": "openai/gpt-5.6",
-        "api_key": "sk-mcp-rounds",
+        "api_key": "<API_KEY>",
         "api_base": "https://mcp-rounds.example.com/v1",
     }
     return litellm.Router(

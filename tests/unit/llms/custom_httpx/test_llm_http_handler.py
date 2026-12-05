@@ -7616,7 +7616,7 @@ async def test_router_context_window_fallback_answers_a_non_streamed_response_th
     router: Final = litellm.Router(
         model_list=[
             {"model_name": "gpt-oss-20b", "litellm_params": dict(_MANTLE_GPT_OSS_PARAMS)},
-            {"model_name": "gpt-5.4-nano", "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "sk-test"}},
+            {"model_name": "gpt-5.4-nano", "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "<API_KEY>"}},
         ],
         context_window_fallbacks=[{"gpt-oss-20b": ["gpt-5.4-nano"]}],
     )

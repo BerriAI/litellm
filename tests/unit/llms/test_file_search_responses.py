@@ -1093,6 +1093,25 @@ _FILE_SEARCH_CALL: Final = {
 }
 
 
+def _vector_store_search(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> respx.Route:
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "api_base", None)
+    return respx_mock.post("https://api.openai.com/v1/vector_stores/vs_kb/search").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "vector_store.search_results.page",
+                "search_query": ["what is X?"],
+                "data": [],
+                "has_more": False,
+                "next_page": None,
+            },
+        )
+    )
+
+
 class _FailureRowRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -1122,10 +1141,9 @@ async def test_emulated_file_search_bills_both_rounds_when_the_follow_up_answers
         )
     )
 
-    with (
-        patch("litellm.vector_stores.main.asearch", new=AsyncMock(return_value={"data": []})),
-        pytest.raises(litellm.InternalServerError, match="The model stopped mid-answer"),
-    ):
+    search: Final = _vector_store_search(respx_mock, monkeypatch)
+
+    with pytest.raises(litellm.InternalServerError, match="The model stopped mid-answer"):
         await litellm.aresponses(
             model="fireworks_ai/kimi-k3",
             input="what is X?",
@@ -1136,6 +1154,7 @@ async def test_emulated_file_search_bills_both_rounds_when_the_follow_up_answers
         )
 
     response_cost, prompt_tokens, completion_tokens = await asyncio.wait_for(recorder.failure_rows.get(), timeout=5)
+    assert search.call_count == 1
     assert response_cost == pytest.approx((100 * 0.001 + 10 * 0.002) + 300 * 0.001)
     assert (prompt_tokens, completion_tokens) == (100 + 300, 10)
 
@@ -1165,7 +1184,7 @@ async def test_emulated_file_search_whose_follow_up_answers_status_failed_is_not
     provider: Final = respx_mock.post("https://api.fireworks.ai/inference/v1/responses").mock(
         side_effect=[*attempt(), *attempt(), *attempt()]
     )
-    vector_search: Final = AsyncMock(return_value={"data": []})
+    search: Final = _vector_store_search(respx_mock, monkeypatch)
     router: Final = litellm.Router(
         model_list=[
             {"model_name": "kimi-k3", "litellm_params": {"model": "fireworks_ai/kimi-k3", "api_key": "fw-test-key"}}
@@ -1174,16 +1193,13 @@ async def test_emulated_file_search_whose_follow_up_answers_status_failed_is_not
         retry_after=0,
     )
 
-    with (
-        patch("litellm.vector_stores.main.asearch", new=vector_search),
-        pytest.raises(litellm.InternalServerError, match="The model stopped mid-answer"),
-    ):
+    with pytest.raises(litellm.InternalServerError, match="The model stopped mid-answer"):
         await router.aresponses(
             model="kimi-k3", input="what is X?", tools=[{"type": "file_search", "vector_store_ids": ["vs_kb"]}]
         )
 
     assert provider.call_count == 2
-    assert vector_search.await_count == 1
+    assert search.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -1201,7 +1217,7 @@ async def test_emulated_file_search_whose_follow_up_answers_http_500_is_retried(
             _fireworks_round("completed", [answer], input_tokens=300, output_tokens=20),
         ]
     )
-    vector_search: Final = AsyncMock(return_value={"data": []})
+    search: Final = _vector_store_search(respx_mock, monkeypatch)
     router: Final = litellm.Router(
         model_list=[
             {"model_name": "kimi-k3", "litellm_params": {"model": "fireworks_ai/kimi-k3", "api_key": "fw-test-key"}}
@@ -1210,11 +1226,10 @@ async def test_emulated_file_search_whose_follow_up_answers_http_500_is_retried(
         retry_after=0,
     )
 
-    with patch("litellm.vector_stores.main.asearch", new=vector_search):
-        response: Final = await router.aresponses(
-            model="kimi-k3", input="what is X?", tools=[{"type": "file_search", "vector_store_ids": ["vs_kb"]}]
-        )
+    response: Final = await router.aresponses(
+        model="kimi-k3", input="what is X?", tools=[{"type": "file_search", "vector_store_ids": ["vs_kb"]}]
+    )
 
     assert response.status == "completed"
     assert provider.call_count == 4
-    assert vector_search.await_count == 2
+    assert search.call_count == 2
