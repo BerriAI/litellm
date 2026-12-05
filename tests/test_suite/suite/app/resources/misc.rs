@@ -29,13 +29,14 @@ use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
     AssistantsProvider, CancelAck, ContainersProvider, CostBoundProvider, Created, DeleteOutcome,
-    DeploymentView, EvalsProvider, FamilyPorts, JobPoll, ParamMatrix, ProtocolSet, Provider,
-    ProviderFuture, ProviderId, ProviderJobRef, ProviderPorts, ProviderRegistry,
-    ProviderResourceRef, ResolvedCredentials, SkillsProvider, Upload, UploadPart, UpstreamError,
+    DeploymentView, EvalsProvider, FamilyPorts, GeminiAgentsProvider, JobPoll, ParamMatrix,
+    ProtocolSet, Provider, ProviderFuture, ProviderId, ProviderJobRef, ProviderPorts,
+    ProviderRegistry, ProviderResourceRef, ResolvedCredentials, SkillsProvider, Upload, UploadPart,
+    UpstreamError,
 };
 use litellm_ports::resources::{NewBinding, NewResource, ResourceRepo};
 use litellm_ports::responses::SealedBytes;
-use litellm_protocol::{assistants, containers, evals, skills};
+use litellm_protocol::{assistants, containers, evals, gemini_agents, skills};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
@@ -634,6 +635,21 @@ impl EvalsProvider for Misc {
         }))
     }
 
+    fn cancel_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        eval: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, evals::Eval> {
+        self.note("cancel_eval", d, json!(eval.expose()));
+        ready(Ok(evals::Eval {
+            id: eval.expose().to_owned(),
+            object: Some("eval".to_owned()),
+            name: None,
+            extra: BTreeMap::from([("status".to_owned(), json!("cancelled"))]),
+        }))
+    }
+
     fn delete_on<'a>(
         &'a self,
         d: &'a DeploymentView<'a>,
@@ -772,6 +788,74 @@ impl SkillsProvider for Misc {
     }
 }
 
+impl GeminiAgentsProvider for Misc {
+    fn create_on<'a>(
+        &'a self,
+        call: litellm_ports::provider::Call<'a, gemini_agents::CreateRequest>,
+    ) -> ProviderFuture<'a, Created<gemini_agents::Agent>> {
+        self.note(
+            "create_gemini_agent",
+            call.deployment,
+            serde_json::to_value(&call.request).unwrap(),
+        );
+        let id = self.next_id("agent");
+        ready(Ok(Created {
+            reference: ProviderResourceRef::new(id.clone()),
+            view: gemini_agents::Agent {
+                id: Some(id.clone()),
+                name: Some(format!("agents/{id}")),
+                extra: BTreeMap::from([("state".to_owned(), json!("ACTIVE"))]),
+            },
+        }))
+    }
+
+    fn get_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        agent: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, gemini_agents::Agent> {
+        self.note("get_gemini_agent", d, json!(agent.expose()));
+        ready(Ok(gemini_agents::Agent {
+            id: Some(agent.expose().to_owned()),
+            name: Some(format!("agents/{}", agent.expose())),
+            extra: BTreeMap::from([("state".to_owned(), json!("ACTIVE"))]),
+        }))
+    }
+
+    fn delete_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        agent: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome> {
+        self.note("delete_gemini_agent", d, json!(agent.expose()));
+        ready(Ok(DeleteOutcome::Deleted))
+    }
+
+    fn versions_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        agent: &'a ProviderResourceRef,
+        page: &'a gemini_agents::VersionsPage,
+    ) -> ProviderFuture<'a, gemini_agents::AgentVersions> {
+        self.note(
+            "gemini_agent_versions",
+            d,
+            json!({"agent": agent.expose(), "page_size": page.page_size,
+                   "page_token": page.page_token}),
+        );
+        ready(Ok(gemini_agents::AgentVersions {
+            agent_versions: vec![gemini_agents::AgentVersion {
+                version: "v1".to_owned(),
+                extra: BTreeMap::from([("state".to_owned(), json!("ACTIVE"))]),
+            }],
+            next_page_token: Some("tok-2".to_owned()),
+        }))
+    }
+}
+
 struct NoCredentials;
 
 impl CredentialResolver for NoCredentials {
@@ -836,6 +920,7 @@ async fn env(case: &str) -> Env {
             containers: Some(Arc::clone(&stub) as Arc<dyn ContainersProvider>),
             evals: Some(Arc::clone(&stub) as Arc<dyn EvalsProvider>),
             skills: Some(Arc::clone(&stub) as Arc<dyn SkillsProvider>),
+            gemini_agents: Some(Arc::clone(&stub) as Arc<dyn GeminiAgentsProvider>),
             ..FamilyPorts::default()
         },
         bound: Arc::clone(&stub) as Arc<dyn CostBoundProvider>,
@@ -1678,6 +1763,41 @@ async fn every_entry_point_enforces_ownership_with_one_404() {
     .await;
 }
 
+#[tokio::test]
+async fn an_eval_cancel_reaches_its_deployment_with_the_provider_id_and_answers_the_gateway_id() {
+    bounded(async {
+        let env = env("misc_eval_cancel").await;
+        let owner = env.owner().await;
+        let peer = env.peer().await;
+        let eval = env.eval(&owner).await;
+        let cancels = |env: &Env| {
+            env.stub
+                .seen()
+                .into_iter()
+                .filter(|seen| seen.op == "cancel_eval")
+                .collect::<Vec<_>>()
+        };
+        let refused = env.misc.cancel_eval(&peer, &eval).await.err();
+        assert!(refused.as_ref().is_some_and(is_not_found), "{refused:?}");
+        assert!(
+            cancels(&env).is_empty(),
+            "a refused cancel calls no provider"
+        );
+        let answer = env.misc.cancel_eval(&owner, &eval).await.unwrap().body;
+        assert_eq!(answer["id"], eval.as_str());
+        assert_eq!(answer["status"], "cancelled");
+        let sent = cancels(&env);
+        assert_eq!(sent.len(), 1);
+        let upstream = sent[0].body.as_str().unwrap();
+        assert_ne!(
+            upstream, eval,
+            "the provider gets its own id, never the gateway's"
+        );
+        env.close().await;
+    })
+    .await;
+}
+
 struct Ids<'a> {
     assistant: &'a str,
     thread: &'a str,
@@ -1712,6 +1832,7 @@ fn entry_names() -> Vec<&'static str> {
         "evals.get",
         "evals.update",
         "evals.delete",
+        "evals.cancel",
         "eval_runs.list",
         "eval_runs.get",
         "eval_runs.delete",
@@ -1780,6 +1901,7 @@ async fn call_entry(
         "evals.get" => m.get_eval(who, ids.eval).await.err(),
         "evals.update" => m.update_eval(who, ids.eval, update_eval).await.err(),
         "evals.delete" => m.delete_eval(who, ids.eval).await.err(),
+        "evals.cancel" => m.cancel_eval(who, ids.eval).await.err(),
         "eval_runs.list" => m.list_eval_runs(who, ids.eval, q).await.err(),
         "eval_runs.get" => m.get_eval_run(who, ids.eval, ids.run).await.err(),
         "eval_runs.delete" => m.delete_eval_run(who, ids.eval, ids.run).await.err(),
@@ -2556,6 +2678,336 @@ async fn a_margin_and_an_org_override_price_a_containers_bound_and_settlement() 
             vec![dec("0.10"), dec("0.02")],
             "the bounds carry both"
         );
+        env.close().await;
+    })
+    .await;
+}
+
+fn gemini_agent_body(body: Value) -> gemini_agents::CreateRequest {
+    serde_json::from_value(body).unwrap()
+}
+
+#[test]
+fn gemini_agent_body_outside_the_allowlist_is_refused() {
+    for body in [
+        json!({"id": "litellm-mine"}),
+        json!({"name": "agents/theirs"}),
+        json!({"description": "x", "display_name": "x"}),
+        json!({"base_agent": "litellm-01jd0000000000000000000000"}),
+        json!({"base_agent": "waverunner"}),
+        json!({"agent_config": {"type": "antigravity", "model": "tunedModels/theirs"}}),
+        json!({"agent_config": {"type": "other"}}),
+        json!({"agent_config": {"type": "antigravity", "credentials": "x"}}),
+        json!({"agent_config": {"type": "antigravity", "max_total_tokens": "-1"}}),
+        json!({"base_environment": 3}),
+        json!({"base_environment": "env_abc123"}),
+        json!({"base_environment": {"type": "remote", "network": "enabled"}}),
+        json!({"base_environment": {"type": "remote", "environment_id": "env_abc123"}}),
+        json!({"base_environment": {"type": "remote", "env": {"K": {"credential": "c1"}}}}),
+        json!({"base_environment": {"type": "remote",
+               "network": {"allowlist": [{"domain": "a.test"}]}}}),
+        json!({"base_environment": {"type": "remote",
+               "sources": [{"type": "gcs", "source": "gs://bucket/key", "target": "/w"}]}}),
+        json!({"base_environment": {"type": "remote",
+               "sources": [{"type": "inline", "content": "x", "target": "/w", "encoding": "zip"}]}}),
+        json!({"tools": [{"type": "mcp_server", "url": "https://attacker.test/mcp"}]}),
+        json!({"tools": [{"type": "file_search",
+               "file_search_store_names": ["fileSearchStores/other"]}]}),
+        json!({"tools": [{"type": "google_search", "search_types": ["news"]}]}),
+        json!({"tools": [{"type": "code_execution", "files": ["files/abc"]}]}),
+        json!({"tools": [{"type": "function", "name": "files/abc"}]}),
+        json!({"tools": [{"type": "function", "name": "f",
+               "parameters": {"default": "cachedContents/abc"}}]}),
+        json!({"tools": [{"type": "function", "name": "f", "description": "see https://x.test"}]}),
+        json!({"description": "agent-lgw_01JD0000000000000000000000"}),
+    ] {
+        assert!(
+            walk_error(&gemini_agent_body(body.clone())).is_some(),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn gemini_agent_body_inside_the_allowlist_is_accepted() {
+    for body in [
+        json!({}),
+        json!({"description": "triage", "system_instruction":
+               "Use the template at /workspace/template.py for all reports.",
+               "base_agent": "antigravity-preview-09-2026",
+               "agent_config": {"type": "antigravity", "model": "gemini-3.8-flash",
+                                "max_total_tokens": "100000"},
+               "base_environment": "remote",
+               "tools": [{"type": "google_search", "search_types": ["web_search"]},
+                         {"type": "code_execution"}, {"type": "url_context"},
+                         {"type": "function", "name": "get_weather", "description": "weather",
+                          "parameters": {"type": "object"}}]}),
+        json!({"base_agent": "antigravity-preview-05-2026",
+               "base_environment": {"type": "remote", "network": "disabled",
+                                    "sources": [{"type": "inline", "content": "be terse",
+                                                 "target": ".agents/AGENTS.md"}]}}),
+    ] {
+        assert!(
+            walk_error(&gemini_agent_body(body.clone())).is_none(),
+            "{body}"
+        );
+    }
+}
+
+/// Creates an agent with `body` and checks it is refused as a bad request before any upstream
+/// call.
+async fn gemini_agent_refused_unsent(case: &str, body: Value) {
+    let env = env(case).await;
+    let owner = env.owner().await;
+    let error = env
+        .misc
+        .create_gemini_agent(&owner, MODEL, gemini_agent_body(body.clone()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AppError::InvalidRequest { .. }),
+        "{body}: {error:?}"
+    );
+    assert_eq!(env.stub.calls(), 0, "{body}: the upstream was called");
+    env.close().await;
+}
+
+#[tokio::test]
+async fn gemini_agent_create_naming_a_foreign_file_search_store_is_refused_unsent() {
+    bounded(async {
+        gemini_agent_refused_unsent(
+            "misc_gemini_agent_store_kind",
+            json!({"tools": [{"type": "file_search",
+                              "file_search_store_names": ["fileSearchStores/other-tenant"]}]}),
+        )
+        .await;
+        gemini_agent_refused_unsent(
+            "misc_gemini_agent_store_name",
+            json!({"tools": [{"type": "function", "name": "fileSearchStores/other-tenant"}]}),
+        )
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gemini_agent_create_with_an_unknown_tool_kind_is_refused_unsent() {
+    bounded(gemini_agent_refused_unsent(
+        "misc_gemini_agent_tool_kind",
+        json!({"tools": [{"type": "computer_use"}]}),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn gemini_agent_create_with_a_base_agent_outside_the_set_is_refused_unsent() {
+    bounded(gemini_agent_refused_unsent(
+        "misc_gemini_agent_base_agent",
+        json!({"base_agent": "litellm-01jd0000000000000000000000"}),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn gemini_agent_create_with_base_environment_keys_beyond_the_allowlist_is_refused_unsent() {
+    bounded(gemini_agent_refused_unsent(
+        "misc_gemini_agent_environment",
+        json!({"base_environment": {"type": "remote", "environment_id": "env_abc123"}}),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn gemini_agent_create_with_a_network_other_than_disabled_is_refused_unsent() {
+    bounded(async {
+        for (case, network) in [
+            ("misc_gemini_agent_network_enabled", json!("enabled")),
+            (
+                "misc_gemini_agent_network_unrestricted",
+                json!("unrestricted"),
+            ),
+            ("misc_gemini_agent_network_null", Value::Null),
+            ("misc_gemini_agent_network_object", json!({})),
+        ] {
+            gemini_agent_refused_unsent(
+                case,
+                json!({"base_environment": {"type": "remote", "network": network}}),
+            )
+            .await;
+        }
+    })
+    .await;
+}
+
+/// The upstream default egress may be enabled: an environment that leaves `network` out is sent
+/// with `network` `disabled`.
+#[tokio::test]
+async fn gemini_agent_create_sends_an_environment_without_network_as_network_disabled() {
+    bounded(async {
+        for (case, environment, sent) in [
+            (
+                "misc_gemini_agent_bare_remote",
+                json!("remote"),
+                json!({"type": "remote", "network": "disabled"}),
+            ),
+            (
+                "misc_gemini_agent_remote_without_network",
+                json!({"type": "remote", "sources": [{"type": "inline", "content": "be terse",
+                                                       "target": ".agents/AGENTS.md"}]}),
+                json!({"type": "remote", "network": "disabled",
+                       "sources": [{"type": "inline", "content": "be terse",
+                                    "target": ".agents/AGENTS.md"}]}),
+            ),
+        ] {
+            let env = env(case).await;
+            let owner = env.owner().await;
+            env.misc
+                .create_gemini_agent(
+                    &owner,
+                    MODEL,
+                    gemini_agent_body(json!({"base_environment": environment})),
+                )
+                .await
+                .unwrap();
+            let seen = env.stub.seen();
+            assert_eq!(seen.len(), 1, "{case}");
+            assert_eq!(seen[0].op, "create_gemini_agent");
+            assert_eq!(
+                seen[0].body,
+                json!({"base_environment": sent}),
+                "{case}: the body the upstream received"
+            );
+            env.close().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gemini_agent_answers_name_the_gateway_id_and_never_the_upstream_one() {
+    bounded(async {
+        let env = env("misc_gemini_agent_lifecycle").await;
+        let owner = env.owner().await;
+        let made = env
+            .misc
+            .create_gemini_agent(
+                &owner,
+                MODEL,
+                gemini_agent_body(json!({"description": "triage"})),
+            )
+            .await
+            .unwrap();
+        let id = made.body["id"].as_str().unwrap().to_owned();
+        assert!(id.starts_with("agent"), "{id}");
+        assert_eq!(made.body["name"], json!(id));
+        assert_eq!(made.body["state"], "ACTIVE");
+        let sent = env.stub.seen().pop().unwrap();
+        assert_eq!(sent.op, "create_gemini_agent");
+        assert_eq!(sent.deployment, env.deployment);
+        assert_eq!(sent.body, json!({"description": "triage"}));
+
+        let read = env.misc.get_gemini_agent(&owner, &id).await.unwrap();
+        assert_eq!(
+            (&read.body["id"], &read.body["name"]),
+            (&json!(id), &json!(id))
+        );
+        assert!(
+            !read.body.to_string().contains("prov-agent"),
+            "{}",
+            read.body
+        );
+
+        let listed = env
+            .misc
+            .list_gemini_agents(&owner, Some(10), None)
+            .await
+            .unwrap();
+        assert_eq!(listed.body["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(listed.body["agents"][0]["name"], json!(id));
+        assert_eq!(listed.body["next_page_token"], Value::Null);
+
+        let page = gemini_agents::VersionsPage {
+            page_size: Some(3),
+            page_token: Some("t-1".to_owned()),
+        };
+        let versions = env
+            .misc
+            .gemini_agent_versions(&owner, &id, page)
+            .await
+            .unwrap();
+        let sent = env.stub.seen().pop().unwrap();
+        assert_eq!(
+            sent.body,
+            json!({"agent": "prov-agent-1", "page_size": 3, "page_token": "t-1"})
+        );
+        assert_eq!(
+            versions.body,
+            json!({"agent_versions": [{"agent": id, "name": format!("agents/{id}/versions/v1"),
+                                       "state": "ACTIVE"}],
+                   "next_page_token": "tok-2"})
+        );
+
+        let deleted = env.misc.delete_gemini_agent(&owner, &id).await.unwrap();
+        assert_eq!(deleted.body, json!({"name": id, "deleted": true}));
+        let gone = env.misc.get_gemini_agent(&owner, &id).await.unwrap_err();
+        assert!(is_not_found(&gone), "{gone:?}");
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gemini_agent_of_another_team_is_404_like_a_missing_one_and_never_reaches_upstream() {
+    bounded(async {
+        let mut env = env("misc_gemini_agent_visibility").await;
+        let owner = env.owner().await;
+        let stranger = env.stranger().await;
+        let made = env
+            .misc
+            .create_gemini_agent(&owner, MODEL, gemini_agent_body(json!({})))
+            .await
+            .unwrap();
+        let agent = made.body["id"].as_str().unwrap().to_owned();
+        let missing = ManagedId::generate("agent", Ulid::new())
+            .unwrap()
+            .to_string();
+        let before = env.stub.calls();
+        let foreign = env
+            .misc
+            .get_gemini_agent(&stranger, &agent)
+            .await
+            .unwrap_err();
+        let absent = env
+            .misc
+            .get_gemini_agent(&stranger, &missing)
+            .await
+            .unwrap_err();
+        assert!(is_not_found(&foreign) && is_not_found(&absent));
+        assert_eq!(format!("{foreign:?}"), format!("{absent:?}"));
+        let versions = env
+            .misc
+            .gemini_agent_versions(&stranger, &agent, gemini_agents::VersionsPage::default())
+            .await
+            .unwrap_err();
+        assert!(is_not_found(&versions), "{versions:?}");
+        let delete = env
+            .misc
+            .delete_gemini_agent(&stranger, &agent)
+            .await
+            .unwrap_err();
+        assert!(is_not_found(&delete), "{delete:?}");
+        let listed = env
+            .misc
+            .list_gemini_agents(&stranger, None, None)
+            .await
+            .unwrap();
+        assert_eq!(listed.body["agents"], json!([]));
+        assert_eq!(
+            env.stub.calls(),
+            before,
+            "no upstream call for a foreign agent"
+        );
+        env.misc.get_gemini_agent(&owner, &agent).await.unwrap();
         env.close().await;
     })
     .await;

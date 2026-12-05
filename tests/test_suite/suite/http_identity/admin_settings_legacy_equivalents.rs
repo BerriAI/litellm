@@ -126,16 +126,15 @@ async fn websearch_interception_settings_need_a_tool_when_enabled_and_bump_the_r
 }
 
 #[tokio::test]
-async fn release_check_setting_is_off_by_default_and_reaches_only_a_configured_https_url() {
+async fn release_check_setting_is_off_by_default_and_refuses_a_url_field() {
     let rig = AdminRig::new("settings_legacy_release_check").await;
     rig.bootstrap().await;
     let admin = rig.admin_browser().await;
     let path = "/admin/v1/settings/release-check";
     for body in [
         json!({"enabled": true, "url": null}),
-        json!({"enabled": true, "url": "http://releases.example.test/latest"}),
-        json!({"enabled": false, "url": "ftp://releases.example.test/latest"}),
-        json!({"enabled": true, "url": "https://"}),
+        json!({"enabled": true, "url": "https://releases.example.test/latest"}),
+        json!({"enabled": "yes"}),
     ] {
         let resp = admin
             .write(Method::PUT, path)
@@ -147,9 +146,9 @@ async fn release_check_setting_is_off_by_default_and_reaches_only_a_configured_h
     assert_eq!(
         admin.get(path).send(&rig.app).await.status(),
         StatusCode::NOT_FOUND,
-        "a refused write stores nothing: no outbound check is configured"
+        "a refused write stores nothing: the check stays off"
     );
-    let enabled = json!({"enabled": true, "url": "https://releases.example.test/latest"});
+    let enabled = json!({"enabled": true});
     let stored = admin
         .write(Method::PUT, path)
         .json(&enabled)

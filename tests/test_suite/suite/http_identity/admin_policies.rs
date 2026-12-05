@@ -504,6 +504,408 @@ async fn a_production_version_cannot_be_deleted_and_a_seed_policy_cannot_be_chan
     .await;
 }
 
+fn platform_viewer() -> Actor {
+    actor(RoleGrant {
+        role: Role::PlatformViewer,
+        scope: RoleScope::Platform,
+    })
+}
+
+async fn status_of(router: &axum::Router, id: &str) -> StatusCode {
+    Req::get(&format!("/admin/v1/policies/{id}"))
+        .send(router)
+        .await
+        .status()
+}
+
+fn id_of(created: &Value) -> String {
+    created["policy"]["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn deleting_all_versions_removes_every_version_of_the_name_with_one_audit_row() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_all_versions").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        let r = routes(&w);
+        let first = create(&r.admin, &policy_body(&w, "p", &["g"])).await;
+        move_to(&r.admin, &first, &["published"]).await;
+        let second = create(&r.admin, &policy_body(&w, "p", &["g"])).await;
+        assert_eq!(second["policy"]["version_no"], 2);
+        let other = create(&r.admin, &policy_body(&w, "q", &["g"])).await;
+        let (first, second, other) = (id_of(&first), id_of(&second), id_of(&other));
+
+        let deleted = Req::new(
+            Method::DELETE,
+            &format!("/admin/v1/policies/{first}/versions"),
+        )
+        .send(&r.admin)
+        .await;
+        assert_eq!(deleted.status(), StatusCode::OK);
+        assert_eq!(body_json(deleted).await, json!({"deleted": 2}));
+        assert_eq!(status_of(&r.admin, &first).await, StatusCode::NOT_FOUND);
+        assert_eq!(status_of(&r.admin, &second).await, StatusCode::NOT_FOUND);
+        assert_eq!(status_of(&r.admin, &other).await, StatusCode::OK);
+        let audited = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "count!" FROM audit_log
+                WHERE action = 'policy.delete_versions' AND target_id = $1"#,
+            first
+        )
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        assert_eq!(audited, 1);
+        let again = Req::new(
+            Method::DELETE,
+            &format!("/admin/v1/policies/{first}/versions"),
+        )
+        .send(&r.admin)
+        .await;
+        assert_eq!(again.status(), StatusCode::NOT_FOUND);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn deleting_all_versions_is_refused_whole_while_one_is_in_production_or_seed_managed() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_all_versions_protected").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        let r = routes(&w);
+        let first = create(&r.admin, &policy_body(&w, "p", &["g"])).await;
+        let promoted = move_to(&r.admin, &first, &["published", "production"]).await;
+        let second = id_of(&create(&r.admin, &policy_body(&w, "p", &["g"])).await);
+        let first = id_of(&first);
+
+        let refused = Req::new(
+            Method::DELETE,
+            &format!("/admin/v1/policies/{second}/versions"),
+        )
+        .send(&r.admin)
+        .await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(code_of(refused).await, "production_version");
+        assert_eq!(status_of(&r.admin, &first).await, StatusCode::OK);
+        assert_eq!(status_of(&r.admin, &second).await, StatusCode::OK);
+
+        let version = promoted["version"].as_u64().unwrap().to_string();
+        let demoted = Req::new(Method::PUT, &format!("/admin/v1/policies/{first}/status"))
+            .header("if-match", &version)
+            .json(&json!({"status": "published"}))
+            .send(&r.admin)
+            .await;
+        assert_eq!(demoted.status(), StatusCode::OK);
+        sqlx::query!(
+            "UPDATE policies SET managed_by = 'seed' WHERE id = $1",
+            to_uuid(Ulid::from_string(&second).unwrap())
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        let seeded = Req::new(
+            Method::DELETE,
+            &format!("/admin/v1/policies/{first}/versions"),
+        )
+        .send(&r.admin)
+        .await;
+        assert_eq!(seeded.status(), StatusCode::CONFLICT);
+        assert_eq!(code_of(seeded).await, "seed_managed");
+        assert_eq!(status_of(&r.admin, &first).await, StatusCode::OK);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn deleting_all_versions_is_not_found_to_another_org_and_forbidden_to_a_platform_viewer() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_all_versions_refused").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        let r = routes(&w);
+        let viewer = routes_for(&w, platform_viewer());
+        let id = id_of(&create(&r.admin, &policy_body(&w, "p", &["g"])).await);
+        let uri = format!("/admin/v1/policies/{id}/versions");
+
+        let hidden = Req::new(Method::DELETE, &uri).send(&r.other).await;
+        assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+        let forbidden = Req::new(Method::DELETE, &uri).send(&viewer).await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert_eq!(code_of(forbidden).await, "forbidden");
+        assert_eq!(status_of(&r.admin, &id).await, StatusCode::OK);
+        w.close().await;
+    })
+    .await;
+}
+
+async fn delete_versions_audit_rows(w: &GuardrailWorld) -> i64 {
+    sqlx::query_scalar!(
+        r#"SELECT count(*) AS "count!" FROM audit_log WHERE action = 'policy.delete_versions'"#
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap()
+}
+
+/// The soft delete is scoped to the owner of the addressed policy: another org's policy of the
+/// same name stays live when this org deletes its own, and addressing the other org's policy is
+/// answered exactly as a missing id, with nothing written.
+#[tokio::test]
+async fn deleting_all_versions_never_touches_another_orgs_policy_of_the_same_name() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_all_versions_owner").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        guard(&w, "gb", Some(w.b.org)).await;
+        let r = routes(&w);
+        let mine = id_of(&create(&r.admin, &policy_body(&w, "p", &["g"])).await);
+        let theirs = id_of(
+            &create(
+                &r.other,
+                &json!({"owner_org_id": w.b.org, "name": "p", "guardrails_add": ["gb"]}),
+            )
+            .await,
+        );
+        let missing = Ulid::new().to_string();
+
+        // Addressing the other org's policy: the same answer as an id that does not exist.
+        let foreign = Req::new(
+            Method::DELETE,
+            &format!("/admin/v1/policies/{theirs}/versions"),
+        )
+        .send(&r.admin)
+        .await;
+        let absent = Req::new(
+            Method::DELETE,
+            &format!("/admin/v1/policies/{missing}/versions"),
+        )
+        .send(&r.admin)
+        .await;
+        assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+        assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(foreign).await, body_json(absent).await);
+        assert_eq!(status_of(&r.other, &theirs).await, StatusCode::OK);
+        assert_eq!(
+            delete_versions_audit_rows(&w).await,
+            0,
+            "nothing was written"
+        );
+
+        // Deleting this org's own `p` leaves the other org's `p` live.
+        let deleted = Req::new(
+            Method::DELETE,
+            &format!("/admin/v1/policies/{mine}/versions"),
+        )
+        .send(&r.admin)
+        .await;
+        assert_eq!(deleted.status(), StatusCode::OK);
+        assert_eq!(body_json(deleted).await, json!({"deleted": 1}));
+        assert_eq!(status_of(&r.admin, &mine).await, StatusCode::NOT_FOUND);
+        assert_eq!(status_of(&r.other, &theirs).await, StatusCode::OK);
+        let live = sqlx::query_scalar!(
+            r#"SELECT deleted_at IS NULL AS "live!" FROM policies WHERE id = $1"#,
+            to_uuid(Ulid::from_string(&theirs).unwrap())
+        )
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        assert!(live, "the other org's row is not soft-deleted");
+        assert_eq!(delete_versions_audit_rows(&w).await, 1);
+        w.close().await;
+    })
+    .await;
+}
+
+async fn validated(router: &axum::Router, body: &Value) -> (StatusCode, Value) {
+    let reply = Req::post("/admin/v1/policies/validate")
+        .json(body)
+        .send(router)
+        .await;
+    let status = reply.status();
+    (status, body_json(reply).await)
+}
+
+/// A validation of `policies` owned by organization A.
+fn validation(w: &GuardrailWorld, policies: &[Value]) -> Value {
+    json!({"owner_org_id": w.a.org, "policies": policies})
+}
+
+/// `(policy, code)` of every error of a validation reply, in order.
+fn findings(reply: &Value) -> Vec<(String, String)> {
+    reply["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["policy"].as_str().unwrap().to_owned(),
+                e["code"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn validate_collects_every_finding_of_every_policy_and_stores_nothing() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_validate").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        let r = routes(&w);
+
+        // A set whose child inherits from a parent validated with it is valid; a removal of a
+        // guardrail that does not exist is a warning.
+        let (status, reply) = validated(
+            &r.admin,
+            &validation(
+                &w,
+                &[
+                    json!({"name": "base", "guardrails_add": ["g"]}),
+                    json!({"name": "child", "inherit": "base", "guardrails_remove": ["gone"]}),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["valid"], true);
+        assert_eq!(reply["errors"], json!([]));
+        assert_eq!(reply["warnings"][0]["policy"], "child");
+
+        // Every finding, not the first: two unknown guardrails, a parent nobody has, a pipeline
+        // step outside the policy's adds, and a cycle through the set.
+        let (status, reply) = validated(
+            &r.admin,
+            &validation(
+                &w,
+                &[
+                    json!({"name": "two", "guardrails_add": ["m1", "m2"]}),
+                    json!({"name": "orphan", "inherit": "nobody"}),
+                    json!({"name": "piped", "guardrails_add": ["g"],
+                           "pipeline": {"mode": "pre_call", "steps": [{"guardrail": "g"}, {"guardrail": "other"}]}}),
+                    json!({"name": "a", "inherit": "b"}),
+                    json!({"name": "b", "inherit": "a"}),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["valid"], false);
+        let found = findings(&reply);
+        let has = |policy: &str, code: &str| found.contains(&(policy.to_owned(), code.to_owned()));
+        assert_eq!(
+            found
+                .iter()
+                .filter(|(p, c)| p == "two" && c == "unknown_guardrail")
+                .count(),
+            2,
+            "{found:?}"
+        );
+        assert!(has("orphan", "unknown_parent_policy"), "{found:?}");
+        assert!(has("piped", "pipeline_guardrail_not_added"), "{found:?}");
+        assert!(has("piped", "unknown_guardrail"), "{found:?}");
+        assert!(has("a", "inheritance_cycle") && has("b", "inheritance_cycle"), "{found:?}");
+
+        // A malformed policy ends the validation after the store-free pass, like a parse failure.
+        let (_, reply) = validated(
+            &r.admin,
+            &validation(
+                &w,
+                &[
+                    json!({"name": "bad", "pipeline": {"mode": "pre_call", "steps": []}}),
+                    json!({"name": "fine", "guardrails_add": ["missing"]}),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(findings(&reply), vec![("bad".to_owned(), "invalid_pipeline".to_owned())]);
+
+        let listed = body_json(Req::get("/admin/v1/policies").send(&r.admin).await).await;
+        assert!(listed["items"].as_array().unwrap().is_empty(), "nothing was stored");
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn validate_reports_a_chain_of_one_hundred_parents_as_too_deep_and_ninety_nine_as_valid() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_validate_depth").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        let r = routes(&w);
+        let root = create(&r.admin, &policy_body(&w, "root", &["g"])).await;
+        move_to(&r.admin, &root, &["published", "production"]).await;
+
+        // `p0 -> p1 -> ... -> p99 -> root`: p0 climbs 100 parents, p1 climbs 99.
+        let chain: Vec<Value> = (0..100)
+            .map(|i| {
+                let parent = if i == 99 {
+                    "root".to_owned()
+                } else {
+                    format!("p{}", i + 1)
+                };
+                json!({"name": format!("p{i}"), "inherit": parent})
+            })
+            .collect();
+        let (status, reply) = validated(&r.admin, &validation(&w, &chain)).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(
+            findings(&reply),
+            vec![("p0".to_owned(), "inheritance_too_deep".to_owned())]
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn validate_refuses_an_empty_oversized_or_repeated_set_and_unknown_fields() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_validate_shape").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        let r = routes(&w);
+        let many: Vec<Value> = (0..101).map(|i| json!({"name": format!("p{i}")})).collect();
+        for body in [
+            validation(&w, &[]),
+            validation(&w, &many),
+            validation(&w, &[json!({"name": "p"}), json!({"name": "p"})]),
+            validation(&w, &[json!({"name": "p", "unknown_field": 1})]),
+            policy_body(&w, "p", &["g"]),
+        ] {
+            let (status, reply) = validated(&r.admin, &body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        }
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn validate_is_forbidden_to_a_caller_that_may_not_write_the_policy() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_http_validate_refused").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        guard(&w, "global-g", None).await;
+        let r = routes(&w);
+        let viewer = routes_for(&w, platform_viewer());
+        let body = validation(&w, &[json!({"name": "p", "guardrails_add": ["g"]})]);
+        for router in [&r.other, &viewer] {
+            let (status, reply) = validated(router, &body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(reply["error"]["code"], "forbidden");
+        }
+        let (status, _) = validated(
+            &r.admin,
+            &json!({"policies": [{"name": "gp", "guardrails_add": ["global-g"]}]}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "global policies are the platform's"
+        );
+        w.close().await;
+    })
+    .await;
+}
+
 fn attachment_body(w: &GuardrailWorld, policy: &str) -> Value {
     json!({"owner_org_id": w.a.org, "policy": policy, "tags": ["eu"], "priority": 3})
 }

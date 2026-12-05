@@ -620,7 +620,7 @@ const NAMED: [Builtin; 10] = [
 
 /// The routes whose request carries no model the gateway can read; each is refused with a 400
 /// before anything is sent (UD-28 clause 1).
-const UNNAMED: [(&str, &str); 17] = [
+const UNNAMED: [(&str, &str); 18] = [
     ("POST", "/assemblyai/v2/transcript"),
     ("GET", "/assemblyai/v2/transcript/abc"),
     ("POST", "/eu.assemblyai/v2/transcript"),
@@ -634,6 +634,7 @@ const UNNAMED: [(&str, &str); 17] = [
     ("POST", "/tinyfish/v1/run"),
     ("POST", "/transcribe/StartTranscriptionJob"),
     ("PUT", "/cursor/v1/files/abc"),
+    ("GET", "/cursor/v1/batches/abc"),
     ("DELETE", "/fal_ai/requests/abc"),
     ("POST", "/bedrock/agents/a/agentAliases/b/sessions/s/text"),
     ("POST", "/watsonx/ml/v1/text/chat"),

@@ -336,7 +336,7 @@ fn decode_entities(text: &str) -> String {
 }
 
 /// The text of an element, with CDATA unwrapped and entities decoded.
-fn element_text(inner: &str) -> String {
+pub(crate) fn element_text(inner: &str) -> String {
     let inner = inner.trim();
     match inner
         .strip_prefix("<![CDATA[")
@@ -349,7 +349,7 @@ fn element_text(inner: &str) -> String {
 
 /// The inner text of every `<name>` element of `block`, in order. A `<name` followed by anything
 /// but `>`, a space or `/` is another element.
-fn elements<'a>(block: &'a str, name: &str) -> Vec<&'a str> {
+pub(crate) fn elements<'a>(block: &'a str, name: &str) -> Vec<&'a str> {
     let open = format!("<{name}");
     let close = format!("</{name}>");
     let mut found = Vec::new();

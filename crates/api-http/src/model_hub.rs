@@ -308,9 +308,13 @@ fn hub_query(raw: Option<&str>, allowed: &[&str]) -> Result<HubQuery, Box<Respon
     }
     let value = |name: &str| only(&pairs, name);
     let page = value("page").map_or(Ok(1), |raw| positive("page", raw))?;
-    let page_size = value("page_size")
-        .map_or(Ok(PAGE_SIZE_DEFAULT), |raw| positive("page_size", raw))?
-        .min(PAGE_SIZE_MAX);
+    let page_size =
+        value("page_size").map_or(Ok(PAGE_SIZE_DEFAULT), |raw| positive("page_size", raw))?;
+    if page_size > PAGE_SIZE_MAX {
+        return Err(Box::new(invalid(format!(
+            "'page_size' must be at most {PAGE_SIZE_MAX}."
+        ))));
+    }
     let sort = match value("sort") {
         Some(raw) => sort_keys(raw)?,
         None => vec![SortKey {

@@ -192,3 +192,33 @@ async fn legacy_capture_rate_route_parity() {
     let (status, _) = get(&rig, &billing, "/admin/v1/spend/capture-rate").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+#[tokio::test]
+async fn a_billing_operations_limit_of_zero_or_above_the_cap_is_a_bad_request_not_clamped() {
+    let rig = AdminRig::new("billing_ops_limit_cap").await;
+    rig.bootstrap().await;
+    let billing = rig
+        .browser_with("b@example.test", Some(Role::BillingAdmin), false)
+        .await;
+    for limit in ["0", "201", "100000"] {
+        let (status, body) = get(
+            &rig,
+            &billing,
+            &format!("/admin/v1/billing-operations?{WINDOW}&limit={limit}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "limit={limit}: {body}");
+        assert_eq!(code(&body), "invalid_request", "limit={limit}");
+    }
+    let (status, _) = get(
+        &rig,
+        &billing,
+        &format!("/admin/v1/billing-operations?{WINDOW}&limit=200"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the cap itself is a valid page size"
+    );
+}

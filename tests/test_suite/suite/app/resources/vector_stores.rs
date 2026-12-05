@@ -2407,3 +2407,39 @@ async fn a_file_id_or_another_kind_of_resource_is_not_a_vector_store_to_the_mana
 mod query_embedding;
 mod rag_ingest;
 mod rag_retrieval;
+
+#[tokio::test]
+async fn a_vector_store_list_limit_of_zero_or_above_one_hundred_is_a_bad_request_not_clamped() {
+    bounded(async {
+        let v = vs_world("vs_list_limit", 1, true).await;
+        let owner = v.w.owner().await;
+        let resources = litellm_app::resources::vector_store_api::VectorStoreResources::with_stores(
+            Arc::clone(&v.w.rig.svc),
+            VectorStores::new(
+                Arc::clone(&v.w.rig.svc.resources),
+                Arc::new(VectorStoresEndpoint::new(Arc::clone(&v.upstream))),
+                Arc::new(VectorStoreFilesEndpoint::new(Arc::clone(&v.upstream))),
+                Arc::clone(&v.upstream),
+                None,
+            ),
+        );
+        let query = |limit| litellm_app::resources::misc::ListQuery {
+            after: None,
+            limit: Some(limit),
+        };
+        for limit in [0, 101] {
+            let refused = resources.list(&owner, &query(limit)).await;
+            assert!(
+                matches!(refused, Err(AppError::InvalidRequest { .. })),
+                "limit {limit}: {:?}",
+                refused.map(drop)
+            );
+        }
+        assert!(
+            resources.list(&owner, &query(100)).await.is_ok(),
+            "the cap is served"
+        );
+        v.close().await;
+    })
+    .await;
+}

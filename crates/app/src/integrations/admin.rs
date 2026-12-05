@@ -68,6 +68,7 @@ pub enum InvalidReason {
     Policy,
     Categories,
     RewindAhead,
+    Limit,
 }
 
 impl InvalidReason {
@@ -90,6 +91,7 @@ impl InvalidReason {
             InvalidReason::Policy => "invalid_logging_policy",
             InvalidReason::Categories => "invalid_data_categories",
             InvalidReason::RewindAhead => "rewind_ahead_of_cursor",
+            InvalidReason::Limit => "invalid_limit",
         }
     }
 
@@ -122,6 +124,7 @@ impl InvalidReason {
             InvalidReason::Policy => "the logging policy is not valid",
             InvalidReason::Categories => "the data categories are not valid",
             InvalidReason::RewindAhead => "the target is ahead of the cursor",
+            InvalidReason::Limit => "the page size is outside the allowed range",
         }
     }
 }
@@ -522,8 +525,14 @@ fn narrows(old: &IntegrationRecord, new: &IntegrationRecord) -> bool {
         && (!new.enabled || old.enabled)
 }
 
-fn page_limit(requested: Option<u32>, max: u32) -> u32 {
-    requested.unwrap_or(PAGE_DEFAULT).clamp(1, max)
+/// The page size of a list: `PAGE_DEFAULT` when none is given, a size outside 1 to `max`
+/// refused (never clamped).
+fn page_limit(requested: Option<u32>, max: u32) -> Result<u32, AdminError> {
+    match requested {
+        None => Ok(PAGE_DEFAULT),
+        Some(limit) if (1..=max).contains(&limit) => Ok(limit),
+        Some(_) => Err(invalid("limit", InvalidReason::Limit)),
+    }
 }
 
 /// The storage the management use cases run on: destinations, the management reads and writes,
@@ -636,7 +645,7 @@ impl<S: AdminStore> IntegrationAdmin<S> {
         after: Option<IntegrationId>,
         limit: Option<u32>,
     ) -> Result<Page<IntegrationRecord, IntegrationId>, AdminError> {
-        let limit = page_limit(limit, PAGE_MAX);
+        let limit = page_limit(limit, PAGE_MAX)?;
         let rows = self
             .store
             .page(&visibility(actor), after, limit)
@@ -876,7 +885,7 @@ impl<S: AdminStore> IntegrationAdmin<S> {
         limit: Option<u32>,
     ) -> Result<Vec<DeadLetterView>, AdminError> {
         self.managed_record(actor, id).await?;
-        let entries = DlqRepo::list(&self.store, id, page_limit(limit, DLQ_PAGE_MAX))
+        let entries = DlqRepo::list(&self.store, id, page_limit(limit, DLQ_PAGE_MAX)?)
             .await
             .map_err(store_failure)?;
         Ok(entries
@@ -945,7 +954,7 @@ impl<S: AdminStore> IntegrationAdmin<S> {
         after: Option<ExportCursor>,
         limit: Option<u32>,
     ) -> Result<Page<ExportRun, ExportCursor>, AdminError> {
-        let limit = page_limit(limit, PAGE_MAX);
+        let limit = page_limit(limit, PAGE_MAX)?;
         let rows = self
             .store
             .export_runs(&visibility(actor), after, limit)

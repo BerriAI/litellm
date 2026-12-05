@@ -14,6 +14,7 @@ mod files;
 mod fine_tuning;
 pub mod gcs;
 pub mod gemini;
+mod gemini_agents;
 mod gemini_batches;
 mod gemini_files;
 pub mod gemini_transcription;

@@ -314,14 +314,15 @@ async fn v1_list_pages_sorts_searches_and_filters_public_groups() {
         all["meta"],
         json!({"page": 1, "page_size": 50, "has_more": false})
     );
-    // Paging, with the cap on the size.
+    // Paging; a size above the cap is refused (see the problems test), the cap itself is served.
     let (_, first, _) = v1(&app, "/public/v1/model_hub?page_size=2").await;
     assert_eq!(names(&first), ["alpha", "bravo"]);
     assert_eq!(first["meta"]["has_more"], true);
     let (_, second, _) = v1(&app, "/public/v1/model_hub?page_size=2&page=2").await;
     assert_eq!(names(&second), ["charlie"]);
     assert_eq!(second["meta"]["has_more"], false);
-    let (_, capped, _) = v1(&app, "/public/v1/model_hub?page_size=1000").await;
+    let (status, capped, _) = v1(&app, "/public/v1/model_hub?page_size=100").await;
+    assert_eq!(status, StatusCode::OK, "{capped}");
     assert_eq!(capped["meta"]["page_size"], 100);
     // Sort, search, filters (bracket names arrive percent-encoded).
     let (_, desc, _) = v1(&app, "/public/v1/model_hub?sort=-model_group").await;
@@ -352,6 +353,10 @@ async fn v1_refuses_unknown_repeated_and_malformed_parameters_with_problem_docum
         ("/public/v1/model_hub?page=two", "invalid-query-parameter"),
         (
             "/public/v1/model_hub?page_size=0",
+            "invalid-query-parameter",
+        ),
+        (
+            "/public/v1/model_hub?page_size=101",
             "invalid-query-parameter",
         ),
         (

@@ -233,7 +233,7 @@ const FAMILIES: &[Family] = &[
     },
     Family {
         tag: "batches",
-        prefixes: &["/v1/batches", "/batches"],
+        prefixes: &["/v1/batches", "/batches", "/{provider}/v1/batches"],
         operations: &[
             ("POST", ""),
             ("GET", ""),
@@ -275,6 +275,17 @@ const FAMILIES: &[Family] = &[
             ("GET", "/{id}"),
             ("DELETE", "/{id}"),
             ("POST", "/{id}/cancel"),
+        ],
+    },
+    Family {
+        tag: "gemini_agents",
+        prefixes: &["/v1beta/agents"],
+        operations: &[
+            ("POST", ""),
+            ("GET", ""),
+            ("GET", "/{name}"),
+            ("DELETE", "/{name}"),
+            ("GET", "/{name}/versions"),
         ],
     },
     Family {
@@ -358,6 +369,7 @@ const FAMILIES: &[Family] = &[
             ("GET", "/evals/{id}"),
             ("POST", "/evals/{id}"),
             ("DELETE", "/evals/{id}"),
+            ("POST", "/evals/{id}/cancel"),
             ("POST", "/evals/{id}/runs"),
             ("GET", "/evals/{id}/runs"),
             ("GET", "/evals/{id}/runs/{run}"),

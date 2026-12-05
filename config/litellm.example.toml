@@ -405,12 +405,32 @@ blog_posts_url = "https://docs.litellm.ai/blog/rss.xml"
 # The auto-router preset catalog of /public/autorouter_presets, fetched once per process; empty (or a
 # fetch that fails or is not a preset catalog) serves the bundled one.
 autorouter_presets_url = "https://raw.githubusercontent.com/BerriAI/litellm/main/litellm/proxy/public_endpoints/autorouter_presets.json"
+# The two documents of GET /admin/v1/system/latest-release, read only while settings/release-check is
+# enabled, at most once an hour (every 5 minutes after a failure): the release-notes RSS feed (newest
+# version) and the release list (the bullets of that minor line). The URLs are fixed here, never
+# taken from a request or a setting; empty turns the check off. https only, public addresses only.
+release_feed_url = "https://docs.litellm.ai/release_notes/rss.xml"
+release_notes_url = "https://api.github.com/repos/BerriAI/litellm/releases?per_page=100"
 # The longest one remote fetch may take, and the largest answer accepted.
 remote_timeout = "5s"
 remote_max_bytes = 4194304
 # The largest /public/litellm_model_cost_map may be, serialized; a larger table is answered 503, never
 # cut. The table is built once per catalog and override version and kept in memory.
 cost_map_max_bytes = 16777216
+
+[admin_mcp]
+# The hosted MCP server at POST /admin/v1/mcp: one tool per management API operation, each call an
+# in-process request to that route with the caller's credential header (never the session cookie),
+# so the route's own authorization and audit apply. Needs the admin_mcp license feature; host,
+# origin, protocol versions and message size follow [mcp].
+enabled = false
+# true exposes the read (GET) operations only.
+read_only = false
+# The tools exposed (operation ids of the management document); empty exposes them all. A name the
+# document lacks stops the start.
+allowed_tools = []
+# The largest management reply one tool call reads; a larger one is the error result_too_large.
+max_result_bytes = 1048576
 
 [console]
 # false serves no console routes (/ui, /, /swagger, /redoc, /robots.txt); the management API stays.

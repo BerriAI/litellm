@@ -406,7 +406,7 @@ fn authz_config(cfg: &BootstrapConfig) -> McpAuthzConfig {
     }
 }
 
-fn protocol_policy(cfg: &BootstrapConfig) -> ProtocolPolicy {
+pub(crate) fn protocol_policy(cfg: &BootstrapConfig) -> ProtocolPolicy {
     let versions: BTreeSet<String> = if cfg.mcp.protocol_versions.is_empty() {
         KNOWN_VERSIONS.iter().map(|v| (*v).to_owned()).collect()
     } else {
