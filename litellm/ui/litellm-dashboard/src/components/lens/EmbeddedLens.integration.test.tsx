@@ -128,7 +128,12 @@ it("renders the connected frame's Lens navigation in the gateway sidebar and kee
       tabs: [
         { value: "traces", label: "Traces" },
         { value: "findings", label: "Findings", group: "Monitor", badge: "9+", badgeLabel: "12 unread findings" },
-        { value: "alerts", label: "Alerts", group: "Monitor" },
+        {
+          value: "alerts",
+          label: "Alerts",
+          group: "Monitor",
+          disabledReason: "Set up your models to start using Lens",
+        },
         { value: "datasets", label: "Datasets", group: "Improve" },
       ],
       currentAgent: "support_agent",
@@ -165,6 +170,14 @@ it("renders the connected frame's Lens navigation in the gateway sidebar and kee
     expect(sidebar.getByRole("button", { name: "Findings" })).toHaveAccessibleDescription("12 unread findings");
     expect(within(sidebar.getByRole("button", { name: "Findings" })).getByText("9+")).toBeVisible();
     expect(within(sidebar.getByRole("button", { name: "Alerts" })).queryByText("9+")).not.toBeInTheDocument();
+    const locked = sidebar.getByRole("button", { name: "Alerts" });
+    expect(locked).toHaveAttribute("aria-disabled", "true");
+    expect(locked).toHaveAccessibleDescription("Set up your models to start using Lens");
+    await user.click(locked);
+    expect(postMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ command: { type: "tab", value: "alerts" } }),
+      window.location.origin,
+    );
     expect(sidebar.getByRole("link", { name: "Lens documentation" })).toBeVisible();
     await user.click(sidebar.getByRole("button", { name: "Findings" }));
     expect(postMessage).toHaveBeenLastCalledWith(

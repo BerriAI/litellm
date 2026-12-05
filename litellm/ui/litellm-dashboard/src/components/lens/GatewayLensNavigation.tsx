@@ -37,6 +37,7 @@ export const LENS_FRAME_CHANNEL = "litellm-lens:v1";
 const option = z.object({ value: z.string(), label: z.string() });
 const tabFields = {
   status: z.string().optional(),
+  disabledReason: z.string().optional(),
   group: z.string().optional(),
   badge: z.string().optional(),
   badgeLabel: z.string().optional(),
@@ -144,9 +145,9 @@ export function GatewayLensNavigation({ collapsed }: { collapsed: boolean }) {
             </Combobox>
           </SidebarMenuItem>
         )}
-        {tabs.map(({ value, label, status, group, badge, badgeLabel }, index) => {
+        {tabs.map(({ value, label, status, group, badge, badgeLabel, disabledReason }, index) => {
           const Icon = tabIcons.get(value) ?? Activity;
-          const description = [badgeLabel, status].filter(Boolean).join(". ") || undefined;
+          const description = disabledReason || [badgeLabel, status].filter(Boolean).join(". ") || undefined;
           return (
             <Fragment key={value}>
               {group && group !== tabs[index - 1]?.group && (
@@ -165,9 +166,15 @@ export function GatewayLensNavigation({ collapsed }: { collapsed: boolean }) {
                   aria-current={value === activeTab ? "page" : undefined}
                   aria-description={description}
                   title={description}
-                  tooltip={label}
-                  className={buttonClassName}
-                  onClick={() => select({ type: "tab", value })}
+                  aria-disabled={disabledReason ? true : undefined}
+                  tooltip={disabledReason ? { children: disabledReason, hidden: false } : label}
+                  className={cn(
+                    buttonClassName,
+                    disabledReason && "aria-disabled:pointer-events-auto cursor-default hover:bg-transparent",
+                  )}
+                  onClick={() => {
+                    if (!disabledReason) select({ type: "tab", value });
+                  }}
                 >
                   <Icon aria-hidden />
                   <span className={collapsed ? "sr-only" : undefined}>{label}</span>
