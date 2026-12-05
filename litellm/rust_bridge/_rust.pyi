@@ -2438,7 +2438,7 @@ class RustBudgetScopeRepository:
         org_id: str | None = None,
         user_ids: Sequence[str] | None = None,
         ai_tools: Sequence[str] | None = None,
-        excluded_users: Sequence[str] = (),
+        excluded_users: Sequence[str],
         untagged: bool = False,
     ) -> Future[builtins.list[str]]: ...
 
@@ -2892,6 +2892,7 @@ __all__ = [
     "RustAuthStep",
     "RustBridgeDeclined",
     "RustBudgetRepository",
+    "RustBudgetScopeRepository",
     "RustCacheInvalidation",
     "RustCallContext",
     "RustClaimIdentity",
@@ -2968,6 +2969,11 @@ __all__ = [
     "billable_route_passthrough_prefixes",
     "billable_service_tier",
     "budget_check_decision",
+    "budget_scope_ai_tool_id",
+    "budget_scope_counters",
+    "budget_scope_match",
+    "budget_scope_valid_duration",
+    "budget_scope_window",
     "bundled_model_cost_map",
     "classify_billable_route",
     "claude_code_listed_id",
