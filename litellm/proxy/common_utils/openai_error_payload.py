@@ -305,16 +305,20 @@ def with_litellm_call_id(exc: ProxyException, litellm_call_id: str | None) -> Pr
     return exc
 
 
-_CREATE_MAY_EXIST_NOTICES: Final[Mapping[Literal["file", "batch"], str]] = MappingProxyType(
+_CREATE_MAY_EXIST_NOTICES: Final[Mapping[Literal["file", "batch", "fine_tuning_job"], str]] = MappingProxyType(
     {
         "file": "The provider may already have created this file, so check your newest files before you send it again",
         "batch": "The provider may already have created this batch, so check your newest batches before you send it again",
+        "fine_tuning_job": (
+            "The provider may already have created this fine-tuning job, "
+            "so check your newest fine-tuning jobs before you send it again"
+        ),
     }
 )
 
 
 def with_notice_when_the_create_may_exist(
-    exc: ProxyException, error: BaseException, created: Literal["file", "batch"]
+    exc: ProxyException, error: BaseException, created: Literal["file", "batch", "fine_tuning_job"]
 ) -> ProxyException:
     if not create_may_already_exist(error):
         return exc
