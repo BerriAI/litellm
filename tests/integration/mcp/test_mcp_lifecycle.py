@@ -70,6 +70,12 @@ def test_mcp_kill_switch_stops_upstream_traffic_and_preserves_tool_permissions(g
         (aggregate_name,) = aggregate_tools.tools
         upfront_call: Final = aggregate.call(aggregate_name, {"a": 1, "b": 2})
         assert upfront_call.ok and upfront_call.text == "3", upfront_call.raw
+        initialized: Final = caller.rpc(
+            "initialize",
+            {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
+        )
+        assert initialized.status_code == 200, initialized.text
+        session_id: Final = initialized.headers["mcp-session-id"]
         assert peer.drain()
 
         forbidden: Final = gateway.request("PUT", switch, {"disabled": True}, key=key)
@@ -81,7 +87,10 @@ def test_mcp_kill_switch_stops_upstream_traffic_and_preserves_tool_permissions(g
         edited: Final = gateway.request(
             "PUT",
             "/v1/mcp/server",
-            {"server_id": identity, "mcp_info": {"tool_allowlist_enforced": True, "description": "Edited while disabled"}},
+            {
+                "server_id": identity,
+                "mcp_info": {"tool_allowlist_enforced": True, "description": "Edited while disabled"},
+            },
         )
         assert edited.status_code == 202, edited.text
         assert edited.json()["mcp_info"]["disabled"] is True
@@ -118,6 +127,15 @@ def test_mcp_kill_switch_stops_upstream_traffic_and_preserves_tool_permissions(g
         )
         assert aggregate_call.status_code == 400, aggregate_call.text
         assert "mcp_server_disabled" in aggregate_call.text
+        closed: Final = gateway.client.delete(
+            f"/{alias}/mcp", headers={"x-litellm-api-key": key, "mcp-session-id": session_id}
+        )
+        assert closed.status_code in {200, 204}, closed.text
+        closed_again: Final = gateway.client.delete(
+            f"/{alias}/mcp", headers={"x-litellm-api-key": key, "mcp-session-id": session_id}
+        )
+        assert closed_again.status_code == 200, closed_again.text
+        assert closed_again.json() == {"message": "Session terminated successfully"}
         denied: Final = call_tool(gateway, key, identity, "add", {"a": 1, "b": 2})
         assert denied.status_code == 400, denied.text
         listed: Final = gateway.request("GET", "/mcp-rest/tools/list", key=key, params={"server_id": identity})
@@ -130,6 +148,32 @@ def test_mcp_kill_switch_stops_upstream_traffic_and_preserves_tool_permissions(g
         result_after_enable: Final = call_tool(gateway, key, identity, "add", {"a": 1, "b": 2})
         assert result_after_enable.status_code == 200, result_after_enable.text
         assert tool_calls(peer.drain())
+
+
+@pytest.mark.parametrize("mixed_scope", [False, True])
+def test_enabled_display_name_can_start_with_a_disabled_server_prefix(gateway: Gateway, mixed_scope: bool) -> None:
+    with mcp_peer() as blocked, mcp_peer() as enabled, gateway.scenario() as scenario:
+        prefix: Final = "blocked" + uuid.uuid4().hex[:8]
+        display_name: Final = f"{prefix}-addition"
+        blocked_id: Final = register_mcp(scenario, blocked, prefix)
+        enabled_id: Final = register_mcp(
+            scenario, enabled, f"{prefix}other", tool_name_to_display_name={"add": display_name}
+        )
+        disabled: Final = gateway.request("PUT", f"/v1/mcp/server/{blocked_id}/disabled", {"disabled": True})
+        assert disabled.status_code == 200, disabled.text
+        blocked.drain()
+        key: Final = scenario.key(object_permission={"mcp_servers": [blocked_id, enabled_id]})
+        caller: Final = McpCaller(
+            gateway, key, "mcp", headers={"x-mcp-servers": f"{prefix},{prefix}other"} if mixed_scope else {}
+        )
+        listed: Final = caller.list_tools()
+        assert display_name in listed.tools, listed.raw
+        result: Final = caller.call(display_name, {"a": 1, "b": 2})
+        assert result.ok and result.text == "3", result.raw
+        rejected: Final = caller.call(f"{prefix}-add", {"a": 1, "b": 2})
+        assert rejected.status == 400 and "mcp_server_disabled" in rejected.raw, rejected.raw
+        assert len(tool_calls(enabled.drain())) == 1
+        assert blocked.drain() == ()
 
 
 @pytest.mark.timeout(30)

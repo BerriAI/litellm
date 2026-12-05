@@ -2528,7 +2528,10 @@ if MCP_AVAILABLE:
         return mcp_servers[0] if reauthorizes else None
 
     async def _named_mcp_target(
-        body: bytes, user_api_key_auth: UserAPIKeyAuth | None, client_ip: str | None
+        body: bytes,
+        user_api_key_auth: UserAPIKeyAuth | None,
+        mcp_servers: Sequence[str] | None,
+        client_ip: str | None,
     ) -> MCPServer | None:
         try:
             request: Final = JSONRPCRequest.model_validate_json(body)
@@ -2539,7 +2542,7 @@ if MCP_AVAILABLE:
             return None
         manager: Final = operations.global_mcp_server_manager
         if request.method == "tools/call":
-            return await operations.resolve_aggregate_mcp_tool_target(name, user_api_key_auth, client_ip)
+            return await operations.resolve_aggregate_mcp_tool_target(name, user_api_key_auth, mcp_servers, client_ip)
         if request.method == "prompts/get":
             _, prefix = split_server_prefix_from_name(name)
             return manager.get_mcp_server_by_name(prefix) if prefix else None
@@ -2559,7 +2562,7 @@ if MCP_AVAILABLE:
         manager: Final = operations.global_mcp_server_manager
         if not any(server.disabled for server in manager.get_registry().values()):
             return
-        if mcp_servers:
+        if mcp_servers and len(mcp_servers) == 1:
             await operations.reject_disabled_mcp_target(user_api_key_auth, mcp_servers, client_ip)
             return
         target_body: Final = (
@@ -2569,7 +2572,7 @@ if MCP_AVAILABLE:
             user_api_key_auth,
             mcp_servers,
             client_ip,
-            await _named_mcp_target(target_body, user_api_key_auth, client_ip),
+            await _named_mcp_target(target_body, user_api_key_auth, mcp_servers, client_ip),
         )
 
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:

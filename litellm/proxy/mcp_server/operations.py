@@ -776,9 +776,12 @@ async def _get_allowed_mcp_servers_from_mcp_server_names(
                     verbose_logger.debug("Could not resolve '%s' as access group: %s", server_or_group, e)
 
     if filtered_server:
-        if mcp_servers and any(
-            server.disabled and any(_server_answers_to(server, name) for name in mcp_servers)
-            for server in filtered_server.values()
+        if (
+            mcp_servers
+            and len(mcp_servers) == 1
+            and any(
+                server.disabled and _server_answers_to(server, mcp_servers[0]) for server in filtered_server.values()
+            )
         ):
             raise MCPServerDisabledError()
         return [server for server in filtered_server.values() if not server.disabled]
@@ -1018,13 +1021,18 @@ async def reject_disabled_mcp_target(
     client_ip: str | None,
     target: MCPServer | None = None,
 ) -> None:
+    named_scope: Final = mcp_servers if mcp_servers and len(mcp_servers) == 1 else ()
     disabled_targets: Final = frozenset(
         server.server_id
         for server in global_mcp_server_manager.get_registry().values()
         if server.disabled
         and (
-            (target is not None and target.server_id == server.server_id)
-            or any(_server_answers_to(server, name) for name in mcp_servers or ())
+            (
+                target is not None
+                and target.server_id == server.server_id
+                and (not mcp_servers or any(_server_answers_to(server, name) for name in mcp_servers))
+            )
+            or any(_server_answers_to(server, name) for name in named_scope)
         )
         and global_mcp_server_manager.is_server_accessible_from_ip(server, client_ip)
     )
@@ -2034,9 +2042,9 @@ def _resolve_display_name_to_original(
 
 
 async def resolve_aggregate_mcp_tool_target(
-    name: str, user_api_key_auth: UserAPIKeyAuth | None, client_ip: str | None
+    name: str, user_api_key_auth: UserAPIKeyAuth | None, mcp_servers: Sequence[str] | None, client_ip: str | None
 ) -> MCPServer | None:
-    enabled: Final = await _get_allowed_mcp_servers(user_api_key_auth, None, client_ip)
+    enabled: Final = await _get_allowed_mcp_servers(user_api_key_auth, mcp_servers, client_ip)
     original: Final = _resolve_display_name_to_original(name, enabled)
     return global_mcp_server_manager.server_owning_tool_name_prefix(original)
 
