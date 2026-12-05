@@ -5,8 +5,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, TypeAlias
 
 from litellm.cost.image.dispatch import CostCalculatorUtils
-from litellm.cost.shared.constants import A2A_CALL_TYPES, MCP_CALL_TYPE, SEARCH_CALL_TYPES, VIDEO_CALL_TYPES
-from litellm.types.utils import ImageResponse
+from litellm.cost.shared.constants import (
+    A2A_CALL_TYPES,
+    AREALTIME_CALL_TYPE,
+    MCP_CALL_TYPE,
+    SEARCH_CALL_TYPES,
+    VIDEO_CALL_TYPES,
+)
+from litellm.types.utils import ImageResponse, LiteLLMRealtimeStreamLoggingObject, ModelInfo
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
@@ -31,6 +37,7 @@ class CostRequest:
     size: str | None = None
     quality: str | None = None
     n: int | None = None
+    requested_model_info_override: ModelInfo | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,11 +66,16 @@ class VideoRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class RealtimeRoute:
+    response: LiteLLMRealtimeStreamLoggingObject
+
+
+@dataclass(frozen=True, slots=True)
 class UnroutedCall:
     """A call type that has no route of its own yet and is still priced by the shared body of `completion_cost`"""
 
 
-CostRoute: TypeAlias = A2ARoute | McpRoute | SearchRoute | ImageRoute | VideoRoute | UnroutedCall
+CostRoute: TypeAlias = A2ARoute | McpRoute | SearchRoute | ImageRoute | VideoRoute | RealtimeRoute | UnroutedCall
 
 _A2A_ROUTE: Final = A2ARoute()
 _MCP_ROUTE: Final = McpRoute()
@@ -85,4 +97,8 @@ def cost_route(request: CostRequest) -> CostRoute:
         return ImageRoute(request.completion_response)
     if request.call_type in VIDEO_CALL_TYPES:
         return _VIDEO_ROUTE
+    if request.call_type == AREALTIME_CALL_TYPE and isinstance(
+        request.completion_response, LiteLLMRealtimeStreamLoggingObject
+    ):
+        return RealtimeRoute(request.completion_response)
     return _UNROUTED_CALL
