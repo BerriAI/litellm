@@ -1,4 +1,4 @@
-import { detectSSOProvider, diffSSOSettingsPayload, processSSOSettingsPayload } from "./utils";
+import { detectSSOProvider, diffSSOSettingsPayload, getAuthentikOrigin, processSSOSettingsPayload } from "./utils";
 import { describe, it, expect } from "vitest";
 import type { SSOSettingsValues } from "@/app/(dashboard)/hooks/sso/useSSOSettings";
 
@@ -505,5 +505,59 @@ describe("diffSSOSettingsPayload", () => {
     expect(diffSSOSettingsPayload({ saml_allow_unsolicited: "true" }, { saml_allow_unsolicited: "false" })).toEqual({
       saml_allow_unsolicited: "false",
     });
+  });
+});
+
+describe("Authentik preset", () => {
+  const origin = "https://identity.example.com";
+  const settings = {
+    generic_client_id: "litellm",
+    generic_authorization_endpoint: origin + "/application/o/authorize/",
+    generic_token_endpoint: origin + "/application/o/token/",
+    generic_userinfo_endpoint: origin + "/application/o/userinfo/",
+  };
+
+  it("derives Generic OIDC settings and keeps the existing role and team mapping formats", () => {
+    const payload = processSSOSettingsPayload({
+      sso_provider: "authentik",
+      authentik_origin: origin + "/",
+      generic_client_id: settings.generic_client_id,
+      use_role_mappings: true,
+      group_claim: "groups",
+      proxy_admin_teams: "admins",
+      use_team_mappings: true,
+      team_ids_jwt_field: "teams",
+    });
+
+    expect(payload).toMatchObject({
+      ...settings,
+      sso_provider: "generic",
+      generic_scope: "openid profile email",
+      role_mappings: { provider: "generic", group_claim: "groups", roles: { proxy_admin: ["admins"] } },
+      team_mappings: { team_ids_jwt_field: "teams" },
+    });
+    expect(payload).not.toHaveProperty("authentik_origin");
+  });
+
+  it.each([
+    "http://identity.example.com",
+    "https:identity.example.com",
+    "https://identity.example.com/application/o",
+    "https://identity.example.com?query=1",
+    "https://identity.example.com/#fragment",
+    "https://user@identity.example.com",
+  ])("rejects %s as an Authentik origin", (value) => {
+    expect(getAuthentikOrigin(value)).toBeUndefined();
+  });
+
+  it("recognizes Authentik only when all endpoints match the preset on the same origin", () => {
+    expect(detectSSOProvider(settings)).toBe("authentik");
+    expect(
+      detectSSOProvider({
+        ...settings,
+        generic_token_endpoint: "https://other.example.com/application/o/token/",
+      }),
+    ).toBe("generic");
+    expect(detectSSOProvider({ ...settings, generic_userinfo_endpoint: origin + "/userinfo" })).toBe("generic");
   });
 });
