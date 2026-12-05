@@ -35,10 +35,11 @@ use litellm_ports::alerting::{
 use litellm_ports::clock::Clock;
 use litellm_ports::integration::{
     ClaimedCursor, CursorError, CursorRepo, DeferredBacklogRepo, DeferredEviction, DeferredLimits,
-    DlqEntry, DlqRepo, FailureRecord, Gap, GapReason, GapRepo, IntegrationRecord, IntegrationRepo,
-    LEASE_TTL, RepoError,
+    DlqEntry, DlqRepo, ExternalLogRecord, ExternalLogRepo, ExternalScopeRefusal, FailureRecord,
+    Gap, GapReason, GapRepo, IntegrationRecord, IntegrationRepo, LEASE_TTL, RepoError,
 };
 use litellm_ports::jobs::{JobError, LeaderLease};
+use litellm_ports::tenancy::AuditEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -49,6 +50,7 @@ use crate::error::DbError;
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::jobs::fence;
 use crate::pools::PgPools;
+use crate::tenancy::{Audited, write_audit_details};
 
 pub(crate) type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -1379,5 +1381,99 @@ impl litellm_ports::integration::RequestEndWriter for PgRequestEndWriter {
             .map(drop)
             .map_err(|e| RepoError::Db(e.to_string()))
         })
+    }
+}
+
+/// [`ExternalLogRepo`]: the records of `POST /v1/rust_control_plane/logs` (design §8.19.5), one
+/// transaction per request. Each accepted record is an `external_log` outbox row without a dedup
+/// key; the audit row and its `admin_audit` event go in the same transaction, so a failure leaves
+/// nothing behind. Nothing here touches the ledger.
+#[derive(Debug, Clone)]
+pub struct PgExternalLogRepo {
+    pool: PgPool,
+}
+
+impl PgExternalLogRepo {
+    pub fn new(pools: &PgPools) -> PgExternalLogRepo {
+        PgExternalLogRepo {
+            pool: pools.admin().clone(),
+        }
+    }
+}
+
+/// Why `record`'s scope is refused, if it is: the organization must be live, and a team must be a
+/// live team of that organization.
+async fn external_scope_refusal(
+    conn: &mut sqlx::PgConnection,
+    record: &ExternalLogRecord,
+) -> Result<Option<ExternalScopeRefusal>, sqlx::Error> {
+    let org_live = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM organizations WHERE id = $1 AND deleted_at IS NULL) AS "live!""#,
+        to_uuid(record.org.ulid())
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !org_live {
+        return Ok(Some(ExternalScopeRefusal::OrgUnknown));
+    }
+    let Some(team) = record.team else {
+        return Ok(None);
+    };
+    let team_live = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM teams WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL) AS "live!""#,
+        to_uuid(team.ulid()),
+        to_uuid(record.org.ulid())
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok((!team_live).then_some(ExternalScopeRefusal::TeamUnknown))
+}
+
+impl ExternalLogRepo for PgExternalLogRepo {
+    async fn ingest(
+        &self,
+        audit: &AuditEntry,
+        records: &[ExternalLogRecord],
+        refused_before: usize,
+    ) -> Result<Vec<(usize, ExternalScopeRefusal)>, RepoError> {
+        let db = |e: sqlx::Error| RepoError::Db(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut refused = Vec::new();
+        for record in records {
+            if let Some(refusal) = external_scope_refusal(&mut tx, record).await.map_err(db)? {
+                refused.push((record.index, refusal));
+                continue;
+            }
+            sqlx::query!(
+                "INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata)
+                 VALUES ($1, 'external_log', $2, $3, $4)",
+                to_uuid(Ulid::new()),
+                to_uuid(record.org.ulid()),
+                record.team.map(|team| to_uuid(team.ulid())),
+                record.metadata
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
+        write_audit_details(
+            &mut tx,
+            audit,
+            Audited {
+                action: "external_logs.ingest",
+                target_kind: "external_logs",
+                target_id: audit.id.to_string(),
+                org: None,
+                team: None,
+            },
+            &json!({
+                "processed": records.len() - refused.len(),
+                "failed": refused_before + refused.len(),
+            }),
+        )
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(refused)
     }
 }

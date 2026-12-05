@@ -28,6 +28,7 @@ pub mod diagnostics;
 pub mod error;
 pub mod etag;
 pub mod exports;
+pub mod external_logs;
 pub mod extract;
 pub mod health;
 pub mod identity;

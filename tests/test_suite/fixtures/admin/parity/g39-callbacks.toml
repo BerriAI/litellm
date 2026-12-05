@@ -1,6 +1,6 @@
 # Legacy callback and integration management routes (appendix A.2 g39) and where they went
-# (design 8.19, integrations resource table) and the pod discovery route of g31. `/v1/rust_control_plane/logs` has no mapping: the
-# design names no contract for it (design gap).
+# (design 8.19, integrations resource table) and the pod discovery route of g31. `/v1/rust_control_plane/logs` maps to
+# POST /admin/v1/external-logs (design 8.19.5, ruling 53).
 rows = [
   ["GET", "/active/callbacks", "route", "GET /admin/v1/integrations"],
   ["GET", "/callbacks/configs", "route", "GET /admin/v1/integration-kinds"],
@@ -12,4 +12,5 @@ rows = [
   ["DELETE", "/team/{team_id:path}/callback/{callback_name}", "route", "DELETE /admin/v1/integrations/{id}"],
   ["POST", "/team/{team_id}/disable_logging", "route", "PUT /admin/v1/teams/{id}/logging-policy"],
   ["GET", "/model/{model_id}/kubernetes_pods", "route", "GET /admin/v1/deployments/{id}/k8s-pods"],
+  ["POST", "/v1/rust_control_plane/logs", "route", "POST /admin/v1/external-logs"],
 ]
