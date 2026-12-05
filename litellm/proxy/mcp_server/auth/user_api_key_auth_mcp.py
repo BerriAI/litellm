@@ -418,6 +418,49 @@ def _agent_capped_servers(
     )
 
 
+def key_team_server_ceiling(
+    key_servers: AbstractSet[str],
+    team_servers: AbstractSet[str],
+    group_servers: AbstractSet[str],
+    *,
+    require_key_access: bool,
+) -> AbstractSet[str]:
+    """An empty level does not restrict. A key with no servers of its own inherits the team's,
+    unless ``require_key_access`` makes the team a ceiling rather than a default. The key's
+    access-group servers are added on top of that ceiling."""
+    if not team_servers:
+        return key_servers | group_servers
+    if not key_servers:
+        return group_servers if require_key_access else team_servers | group_servers
+    return (key_servers & team_servers) | group_servers
+
+
+def org_capped_servers(servers: Sequence[str], org_servers: Sequence[str], *, intersect_only: bool) -> list[str]:
+    """An org list intersects lower-level restrictions, and without any it becomes the ceiling."""
+    if intersect_only:
+        return [s for s in servers if s in org_servers]
+    return list(org_servers)
+
+
+def grant_reachable_servers(
+    *,
+    key_servers: AbstractSet[str],
+    team_servers: AbstractSet[str],
+    group_servers: AbstractSet[str],
+    org_servers: Sequence[str] | None,
+    require_key_access: bool,
+) -> frozenset[str]:
+    """The servers a key with these expanded server sets is admitted to, for checking its grants."""
+    ceiling: Final = key_team_server_ceiling(
+        key_servers, team_servers, group_servers, require_key_access=require_key_access
+    )
+    restricts: Final = bool(key_servers or team_servers or group_servers)
+    capped: Final = (
+        org_capped_servers(tuple(ceiling), org_servers, intersect_only=restricts) if org_servers else ceiling
+    )
+    return frozenset(capped)
+
+
 def _intersect_tool_ceiling(own: Sequence[str] | None, ceiling: Sequence[str] | None) -> Sequence[str] | None:
     """The agent's own tool grants capped by its access-group ceiling, ``None`` only when neither bounds."""
     if ceiling is None:
@@ -2056,6 +2099,7 @@ class MCPRequestHandler:
         *,
         keyless_source: bool = False,
         require_readable_team_policy: bool = False,
+        require_readable_org_policy: bool = False,
     ) -> MCPServerAccess:
         """
         Get list of allowed MCP servers for the given user/key based on permissions.
@@ -2130,33 +2174,20 @@ class MCPRequestHandler:
                 await MCPRequestHandler._key_or_team_declares_toolsets(user_api_key_auth)
             )
 
-            # 1. Key/team ceiling. An empty set means "this level does not restrict".
-            if not team_set:
-                base = key_set  # no team restriction
-            elif not key_set:
-                # A key that grants no MCP servers of its own inherits the
-                # team's by default. With require_key_mcp_access_defined the
-                # team is a ceiling rather than a default, so the key must
-                # grant servers explicitly (or via an access group) to reach
-                # any — it inherits none. That ceiling is for VIRTUAL KEYS that
-                # can declare their own access; a keyless gateway/bridge-admitted
-                # user has no key to declare access on — team membership IS their
-                # only access path — so the flag must not zero their team grants.
-                # A keyless admitted subject returned above and never reaches this virtual-key ceiling,
-                # so require_key_mcp_access_defined can only ever zero a real key's inherited team grants.
-                # ``keyless_source`` marks one grant source of an admitted subject, which has no key
-                # to declare access on, so the flag must not zero its team grants.
-                require_key_access: Final = (
-                    general_settings.get("require_key_mcp_access_defined", False) and not keyless_source
-                )
-                base = team_set if not require_key_access else set()
-            else:
-                base = key_set & team_set  # both restrict → intersect
+            # require_key_mcp_access_defined is for VIRTUAL KEYS that can declare their own access.
+            # A keyless admitted subject returned above and never reaches this virtual-key ceiling,
+            # and ``keyless_source`` marks one grant source of an admitted subject, which has no key
+            # to declare access on, so the flag must not zero its team grants.
+            from litellm.litellm_core_utils.core_helpers import as_str_mapping
+            from litellm.proxy import proxy_server
 
-            # 2. Add the key's access-group grants on top. These are additive:
-            # attaching a group to the key grants its servers regardless of the
-            # team ceiling.
-            allowed_mcp_servers: list[str] = list(base | grants_set)
+            settings_map: Final = as_str_mapping(getattr(proxy_server, "general_settings", None))
+            require_key_access: Final[bool] = (
+                bool(settings_map.get("require_key_mcp_access_defined", False)) if settings_map is not None else False
+            ) and not keyless_source
+            allowed_mcp_servers = list(
+                key_team_server_ceiling(key_set, team_set, grants_set, require_key_access=require_key_access)
+            )
 
             #########################################################
             # Check end_user permissions if end_user_id is set
@@ -2228,12 +2259,16 @@ class MCPRequestHandler:
             #########################################################
             # Apply org-level ceiling if org_id is set
             #########################################################
-            allowed_mcp_servers, org_restricts = await MCPRequestHandler._apply_primary_org_ceiling(
+            org_ceiling: Final = await MCPRequestHandler._apply_primary_org_ceiling(
                 allowed_mcp_servers,
                 user_api_key_auth,
                 has_lower_level_mcp_restrictions,
                 keyless_source=keyless_source,
+                require_readable_org_policy=require_readable_org_policy,
             )
+            if org_ceiling is None:
+                return MCPServerAccess(server_ids=(), scope="unresolved")
+            allowed_mcp_servers, org_restricts = org_ceiling
 
             declares_key_mcp_scope: Final = getattr(key_object_permission, "mcp_servers", None) is not None
             return MCPServerAccess(
@@ -2257,7 +2292,8 @@ class MCPRequestHandler:
         user_api_key_auth: UserAPIKeyAuth | None,
         has_lower_level_mcp_restrictions: bool,
         keyless_source: bool = False,
-    ) -> tuple[list[str], bool]:
+        require_readable_org_policy: bool = False,
+    ) -> tuple[list[str], bool] | None:
         """Cap the resolved server list by this caller's org ceiling: an explicit org list intersects
         lower-level restrictions (else becomes the ceiling); no org or an empty list leaves it unchanged.
 
@@ -2274,6 +2310,8 @@ class MCPRequestHandler:
             return allowed_mcp_servers, False
         allowed_mcp_servers_for_org: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_org(user_api_key_auth)
         if allowed_mcp_servers_for_org is None:
+            if require_readable_org_policy:
+                return None
             verbose_logger.warning(
                 "MCP org ceiling unresolved for org_id=%r; %s",
                 user_api_key_auth.org_id,
@@ -2282,13 +2320,13 @@ class MCPRequestHandler:
             return ([] if keyless_source else allowed_mcp_servers), False
         if len(allowed_mcp_servers_for_org) == 0:
             return allowed_mcp_servers, False
-        if has_lower_level_mcp_restrictions or keyless_source:
-            # Org can only cap lower-level restrictions. A keyless admitted source ALWAYS takes this
-            # arm: its model unions GRANTS, so an org list may only narrow a source, never become one.
-            capped = [s for s in allowed_mcp_servers if s in allowed_mcp_servers_for_org]
-        else:
-            # No lower-level restrictions → org list becomes the ceiling.
-            capped = allowed_mcp_servers_for_org
+        # A keyless admitted source always intersects: its model unions GRANTS, so an org list may
+        # only narrow a source, never become one.
+        capped: Final = org_capped_servers(
+            allowed_mcp_servers,
+            allowed_mcp_servers_for_org,
+            intersect_only=has_lower_level_mcp_restrictions or keyless_source,
+        )
         verbose_logger.debug("Applied org ceiling filter. Final allowed servers: %s", capped)
         return capped, True
 
@@ -3491,6 +3529,87 @@ class MCPRequestHandler:
         elif server_name in allowed_mcp_servers:
             return True
         return False
+
+    @staticmethod
+    async def _grant_reach_org_id(org_id: str | None, team_id: str | None) -> str | None:
+        if org_id is not None or team_id is None:
+            return org_id
+        from litellm.proxy.auth.auth_checks import get_team_object
+        from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+        team_obj: Final = await get_team_object(
+            team_id=team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            check_db_only=True,
+        )
+        return team_obj.organization_id
+
+    @staticmethod
+    async def grant_reach(
+        permission: LiteLLM_ObjectPermissionTable,
+        requested: AbstractSet[str],
+        *,
+        team_id: str | None = None,
+        org_id: str | None = None,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+        access_group_ids: Sequence[str] = (),
+        agent_access_group_ids: Sequence[str] = (),
+    ) -> frozenset[str]:
+        """Servers this holder reaches under the same runtime admission rules as ``get_mcp_server_access``,
+        plus open ``allow_all_keys`` servers when permitted."""
+        from litellm.litellm_core_utils.core_helpers import as_str_mapping
+        from litellm.proxy import proxy_server
+        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+        if SpecialMCPServerNames.no_mcp_servers.value in (permission.mcp_servers or ()):
+            return frozenset()
+        try:
+            effective_org_id: Final = await MCPRequestHandler._grant_reach_org_id(org_id, team_id)
+        except Exception:  # noqa: BLE001  # fail closed if the team's organization ceiling cannot be read
+            return frozenset()
+        carrier: Final = UserAPIKeyAuth(
+            api_key="grant-reach" if (user_id is not None and team_id is None and not agent_access_group_ids) else None,
+            object_permission=permission,
+            team_id=team_id,
+            org_id=effective_org_id,
+            user_id=user_id,
+            agent_id=agent_id,
+            access_group_ids=list(access_group_ids),
+            requires_fresh_policy=True,
+        )
+        try:
+            access: Final = await MCPRequestHandler.get_mcp_server_access(
+                carrier, require_readable_team_policy=True, require_readable_org_policy=True
+            )
+        except Exception:  # noqa: BLE001  # fail closed if team or org policy cannot be read
+            return frozenset()
+        if access.scope == "unresolved":
+            return frozenset()
+        if agent_access_group_ids:
+            if bool(permission.mcp_toolsets) and not access.server_ids:
+                return frozenset()
+            agent_carrier: Final = UserAPIKeyAuth(
+                access_group_ids=list(agent_access_group_ids),
+                requires_fresh_policy=True,
+            )
+            agent_group_ceiling: Final = frozenset(
+                await MCPRequestHandler._get_key_access_group_mcp_server_extras(agent_carrier)
+            )
+            if access.scope == "scoped":
+                return frozenset(access.server_ids) & agent_group_ceiling
+            return agent_group_ceiling
+        settings: Final = as_str_mapping(getattr(proxy_server, "general_settings", None))
+        respects_scope: Final = (
+            bool(settings.get("mcp_allow_all_keys_respects_mcp_scope", False)) if settings is not None else False
+        )
+        open_servers: Final[frozenset[str]] = (
+            frozenset()
+            if respects_scope and access.scope == "scoped"
+            else frozenset(global_mcp_server_manager.get_allow_all_keys_server_ids())
+        )
+        return frozenset(access.server_ids) | open_servers
 
     @staticmethod
     async def _get_key_access_group_mcp_server_extras(
