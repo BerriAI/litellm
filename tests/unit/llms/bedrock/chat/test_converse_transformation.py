@@ -502,14 +502,14 @@ def test_bedrock_json_schema_description_is_sent_in_request(respx_mock: respx.Ro
             {"thinking": {"type": "enabled", "budget_tokens": 1024}},
             "The capital of a country",
             False,
-            True,
+            False,
         ),
         (
             "anthropic.claude-3-7-sonnet-20250219-v1:0",
             {"thinking": {"type": "adaptive"}},
             "The capital of a country",
             False,
-            True,
+            False,
         ),
         ("us.anthropic.claude-3-7-sonnet-20250219-v1:0", {}, "The capital of a country", True, False),
         ("us.anthropic.claude-opus-4-7", {"thinking": {"type": "adaptive"}}, "The capital of a country", True, False),
@@ -527,7 +527,7 @@ def test_bedrock_json_schema_description_is_sent_in_request(respx_mock: respx.Ro
         "claude-adaptive-thinking-forced",
     ],
 )
-def test_json_tool_asks_to_be_called_unless_claude_is_forced_to_call_it(
+def test_json_tool_asks_to_be_called_unless_the_model_is_claude(
     set_native_structured_output: Callable[[str, None], None],
     model: str,
     request_params: Mapping[str, object],

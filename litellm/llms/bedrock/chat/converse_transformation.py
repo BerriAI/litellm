@@ -1710,19 +1710,11 @@ class AmazonConverseConfig(BaseConfig):
                 and not AnthropicModelInfo.forced_tool_use_unsupported(model)
             )
             schema_description: Final = description if isinstance(description, str) else None
-            adaptive_thinking_unforces_tool: Final = (
-                thinking_requested and not AnthropicConfig.is_adaptive_thinking_model(model, "bedrock")
-            )
-            claude_follows_forced_tool: Final = (
-                tool_is_forced
-                and not adaptive_thinking_unforces_tool
-                and BedrockModelInfo.get_base_model(model).startswith("anthropic")
-            )
             _tool: Final = self._create_json_tool_call_for_response_format(
                 json_schema=json_schema,
                 description=(
                     schema_description
-                    if claude_follows_forced_tool
+                    if BedrockModelInfo.get_base_model(model).startswith("anthropic")
                     else " ".join(filter(None, (RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION, schema_description)))
                 ),
             )
