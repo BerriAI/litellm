@@ -52,6 +52,7 @@ from litellm.cost.shared.model_resolution import (
     pricing_provider_for_cost_candidate,
     request_api_base,
     request_api_key,
+    resolve_model_provider_for_cost,
     routed_model_pricing_provider,
     select_model_name_for_cost_calc,
     serving_provider,
@@ -618,7 +619,7 @@ def completion_cost(
                     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
                 if custom_llm_provider is None:
                     try:
-                        model, custom_llm_provider, _, _ = litellm.get_llm_provider(
+                        model, custom_llm_provider = resolve_model_provider_for_cost(
                             model=model
                         )  # strip the llm provider from the model name -> for image gen cost calculation
                     except Exception as e:
