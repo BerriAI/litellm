@@ -50,6 +50,7 @@ from litellm.llms.black_forest_labs.image_edit.handler import bfl_image_edit
 from litellm.llms.black_forest_labs.image_generation.handler import bfl_image_generation
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
 from litellm.llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
+from litellm.llms.wavespeed.image_generation.handler import wavespeed_image_generation
 from litellm.main import (
     azure_chat_completions,
     base_llm_aiohttp_handler,
@@ -577,6 +578,21 @@ def image_generation(
                     if custom_llm_provider == litellm.LlmProviders.VOLCENGINE
                     else 0
                 ),
+            )
+        elif custom_llm_provider == "wavespeed":
+            litellm_params_dict["api_key"] = api_key or dynamic_api_key
+            litellm_params_dict["api_base"] = api_base or litellm.api_base
+            return wavespeed_image_generation.image_generation(
+                model=model,
+                prompt=prompt,
+                model_response=model_response,
+                optional_params=optional_params,
+                litellm_params=litellm_params_dict,  # pyright: ignore[reportUnknownArgumentType]  # get_litellm_params returns a bare `dict`
+                logging_obj=litellm_logging_obj,
+                timeout=timeout,
+                extra_headers=require_attributes(extra_headers, dict[str, str], "keys") if extra_headers else None,
+                client=http_client_of(client),
+                aimg_generation=bool(aimg_generation),
             )
         elif custom_llm_provider == "black_forest_labs":
             # Route to BFL-specific handler (polling required)
