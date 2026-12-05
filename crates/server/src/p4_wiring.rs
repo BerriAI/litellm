@@ -693,12 +693,7 @@ where
     let extractor = match &cfg.rag.pdf_worker_path {
         Some(program) => extractor.with_worker(litellm_infra_documents::PdfWorker {
             program: program.clone(),
-            args: vec![
-                "--max-pages".to_owned(),
-                cfg.rag.pdf_max_pages.to_string(),
-                "--max-chars".to_owned(),
-                cfg.rag.pdf_max_chars.to_string(),
-            ],
+            args: Vec::new(),
             memory_limit_kib: cfg.rag.pdf_worker_memory_mib.saturating_mul(1024),
             cpu_seconds: cfg.rag.pdf_worker_cpu_seconds,
             sandbox: cfg.rag.pdf_worker_sandbox(),
