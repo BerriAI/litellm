@@ -270,18 +270,18 @@ def get_image_dimensions(
     Returns:
         Tuple[int, int]: The width and height of the image.
     """
-    img_data = None
     if data.startswith(("http://", "https://")):
-        try:
-            img_data = fetch_remote_image(get_httpx_client().client, data).content
-        except Exception:
-            pass
-    if img_data is None:
-        # Not a URL or fetch failed — assume base64
-        _header, encoded = data.split(",", 1)
-        img_data = base64.b64decode(encoded)
+        return _image_dimensions_from_bytes(_remote_image_bytes(data))
+    _header, encoded = data.split(",", 1)
+    return _image_dimensions_from_bytes(base64.b64decode(encoded))
 
-    return _image_dimensions_from_bytes(img_data)
+
+def _remote_image_bytes(url: str) -> bytes:
+    try:
+        return fetch_remote_image(get_httpx_client().client, url).content
+    except Exception as e:
+        verbose_logger.debug("Counting %s at the default image size because its download failed: %s", url, e)
+        return b""
 
 
 def _image_dimensions_from_bytes(img_data: bytes) -> tuple[int, int]:

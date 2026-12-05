@@ -8,7 +8,7 @@ from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
-from httpx import HTTPStatusError, Request, Response
+from httpx import HTTPStatusError, Request, Response, TooManyRedirects
 
 import litellm
 from litellm.caching.in_memory_cache import InMemoryCache
@@ -786,6 +786,52 @@ async def test_fetch_remote_image_stops_reading_at_the_size_limit(probe_server, 
 
     assert await asyncio.to_thread(finished.wait, 30)
     assert probe_server.sent[path] < LARGE_IMAGE_REPEATS * MEBIBYTE // 4
+
+
+def _redirect_with_a_large_body(location: str, finished: threading.Event) -> Served:
+    return Served(
+        status=302,
+        content_type="text/html",
+        body=b"0" * MEBIBYTE,
+        honors_range=False,
+        repeats=LARGE_IMAGE_REPEATS,
+        chunked=True,
+        location=location,
+        finished=finished,
+    )
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_fetch_remote_image_follows_a_redirect_without_reading_the_redirect_body(probe_server, mode):
+    finished = threading.Event()
+    image = probe_server.serve(_image_path(), Served(content_type="image/png", body=PNG_BODY))
+    path = _image_path()
+    url = probe_server.serve(path, _redirect_with_a_large_body(image, finished))
+
+    assert (await _fetch_remote_image(mode, url)).content == PNG_BODY
+    assert await asyncio.to_thread(finished.wait, 30)
+    assert probe_server.sent[path] < LARGE_IMAGE_REPEATS * MEBIBYTE // 4
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_serves_pdf_follows_a_redirect_without_reading_the_redirect_body(probe_server, mode):
+    finished = threading.Event()
+    pdf = probe_server.serve("/files/report.pdf", Served(content_type="application/pdf"))
+    url = probe_server.serve("/moved/report.pdf", _redirect_with_a_large_body(pdf, finished))
+
+    assert await _serves_pdf(mode, url) is True
+    assert await asyncio.to_thread(finished.wait, 30)
+    assert probe_server.sent["/moved/report.pdf"] < LARGE_IMAGE_REPEATS * MEBIBYTE // 4
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_fetch_remote_image_stops_after_too_many_redirects(probe_server, mode):
+    url = probe_server.serve("/loop.png", Served(status=302, body=b"", location="/loop.png"))
+
+    with pytest.raises(TooManyRedirects):
+        await _fetch_remote_image(mode, url)
+
+    assert len(probe_server.seen) == litellm.module_level_client.client.max_redirects + 1
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))

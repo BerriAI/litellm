@@ -2,7 +2,6 @@
 #    This tests litellm.token_counter.token_counter() function
 import asyncio
 import base64
-import contextlib
 import copy
 import importlib
 import io
@@ -63,6 +62,7 @@ from tests.large_text import text
 from tests.unit.litellm_core_utils.image_probe_server import (
     LARGE_IMAGE_REPEATS,
     MEBIBYTE,
+    PNG_BODY,
     Served,
     large_chunked_image,
 )
@@ -1096,12 +1096,20 @@ def test_get_image_dimensions_stops_reading_a_remote_image_at_the_size_limit(pro
     monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 1)
     finished = threading.Event()
     url: Final = probe_server.serve("/large-image.png", large_chunked_image(finished))
+    missing: Final = probe_server.serve("/missing.png", Served(status=404, content_type="text/plain", body=b"missing"))
 
-    with contextlib.suppress(ValueError):
-        get_image_dimensions(data=url)
-
+    assert get_image_dimensions(data=url) == get_image_dimensions(data=missing)
     assert finished.wait(30)
     assert probe_server.sent["/large-image.png"] < LARGE_IMAGE_REPEATS * MEBIBYTE // 4
+
+
+def test_high_detail_count_of_an_image_the_proxy_refuses_to_decompress_matches_a_missing_image(probe_server):
+    brotli: Final = probe_server.serve(
+        "/brotli.png", Served(content_type="image/png", body=PNG_BODY, content_encoding="br")
+    )
+    missing: Final = probe_server.serve("/missing.png", Served(status=404, content_type="text/plain", body=b"missing"))
+
+    assert calculate_img_tokens(brotli, mode="high") == calculate_img_tokens(missing, mode="high")
 
 
 def test_token_encode_disallowed_special():
@@ -3678,9 +3686,9 @@ def test_inline_auto_images_read_supported_formats(image_format: str) -> None:
 )
 def test_auto_image_fallback_does_not_fetch_urls_or_raise(data: str) -> None:
     # The unit suite disables sockets; a fetch must also not be attempted and swallowed.
-    with patch("httpx.Client.get", side_effect=AssertionError("auto counting must not fetch URLs")) as get:
+    with patch("httpx.Client.send", side_effect=AssertionError("auto counting must not fetch URLs")) as send:
         assert calculate_img_tokens(data) == 85
-    get.assert_not_called()
+    send.assert_not_called()
 
 
 def test_auto_image_decode_respects_size_limit(monkeypatch: pytest.MonkeyPatch) -> None:

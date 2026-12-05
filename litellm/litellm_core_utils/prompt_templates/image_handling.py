@@ -5,8 +5,9 @@ Helper functions to handle images passed in messages
 import asyncio
 import base64
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing, closing
 from dataclasses import dataclass
 from functools import partial
 from itertools import accumulate, chain, takewhile, tee
@@ -171,15 +172,17 @@ def convert_url_to_base64(
     )
 
 
-def fetch_remote_image(client: httpx.Client, url: str) -> Response:
+def fetch_remote_image(client: httpx.Client, url: str, timeout: float | httpx.Timeout | None = None) -> Response:
     _ensure_downloads_enabled(url)
-    response: Final = safe_get(_ImageBodyReader(client, url), url)
+    response: Final = safe_get(_ImageBodyReader(client, url), url, timeout=timeout)
     return _within_size_limit(response, url, None)
 
 
-async def async_fetch_remote_image(client: httpx.AsyncClient, url: str) -> Response:
+async def async_fetch_remote_image(
+    client: httpx.AsyncClient, url: str, timeout: float | httpx.Timeout | None = None
+) -> Response:
     _ensure_downloads_enabled(url)
-    response: Final = await async_safe_get(_AsyncImageBodyReader(client, url), url)
+    response: Final = await async_safe_get(_AsyncImageBodyReader(client, url), url, timeout=timeout)
     return _within_size_limit(response, url, None)
 
 
@@ -323,6 +326,51 @@ def _sends_image_body(response: Response, source_url: str, budget: int | None) -
     return True
 
 
+def _get_request(
+    client: httpx.Client | httpx.AsyncClient,
+    url: str,
+    headers: Mapping[str, str] | None,
+    timeout: float | httpx.Timeout | None,
+) -> httpx.Request:
+    return client.build_request("GET", url, headers=headers, timeout=USE_CLIENT_DEFAULT if timeout is None else timeout)
+
+
+def _with_identity_encoding(headers: Mapping[str, str] | None) -> Mapping[str, str]:
+    return {**(headers or {}), "Accept-Encoding": "identity"}
+
+
+def _read_last_hop(
+    client: httpx.Client,
+    request: httpx.Request,
+    follow_redirects: bool,
+    read: Callable[[Response], Response],
+    redirects_left: int,
+) -> Response:
+    with closing(client.send(request, stream=True, follow_redirects=False)) as response:
+        next_request: Final = response.next_request if follow_redirects else None
+        if next_request is None:
+            return read(response)
+    if redirects_left == 0:
+        raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=next_request)
+    return _read_last_hop(client, next_request, follow_redirects, read, redirects_left - 1)
+
+
+async def _async_read_last_hop(
+    client: httpx.AsyncClient,
+    request: httpx.Request,
+    follow_redirects: bool,
+    read: Callable[[Response], Awaitable[Response]],
+    redirects_left: int,
+) -> Response:
+    async with aclosing(await client.send(request, stream=True, follow_redirects=False)) as response:
+        next_request: Final = response.next_request if follow_redirects else None
+        if next_request is None:
+            return await read(response)
+    if redirects_left == 0:
+        raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=next_request)
+    return await _async_read_last_hop(client, next_request, follow_redirects, read, redirects_left - 1)
+
+
 @dataclass(frozen=True, slots=True)
 class _BodyPrefixReader:
     client: httpx.Client
@@ -337,15 +385,12 @@ class _BodyPrefixReader:
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
     ) -> Response:
-        with self.client.stream(
-            "GET",
-            url,
-            headers=headers,
-            follow_redirects=follow_redirects,
-            timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
-        ) as response:
-            prefix: Final = b"".join(_signature_window_chunks(response.iter_bytes(), self.deadline))
-            return _with_body_prefix(response, prefix[:_PDF_SIGNATURE_WINDOW])
+        request: Final = _get_request(self.client, url, headers, timeout)
+        return _read_last_hop(self.client, request, follow_redirects, self._read_prefix, self.client.max_redirects)
+
+    def _read_prefix(self, response: Response) -> Response:
+        prefix: Final = b"".join(_signature_window_chunks(response.iter_bytes(), self.deadline))
+        return _with_body_prefix(response, prefix[:_PDF_SIGNATURE_WINDOW])
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,16 +408,13 @@ class _ImageBodyReader:
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
     ) -> Response:
-        with self.client.stream(
-            "GET",
-            url,
-            headers={**(headers or {}), "Accept-Encoding": "identity"},
-            follow_redirects=follow_redirects,
-            timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
-        ) as response:
-            sends_body: Final = _sends_image_body(response, self.source_url, self.budget)
-            body: Final = next(response.iter_bytes(_download_limit(self.budget) + 1), b"") if sends_body else b""
-            return _with_body_prefix(response, body)
+        request: Final = _get_request(self.client, url, _with_identity_encoding(headers), timeout)
+        return _read_last_hop(self.client, request, follow_redirects, self._read_body, self.client.max_redirects)
+
+    def _read_body(self, response: Response) -> Response:
+        sends_body: Final = _sends_image_body(response, self.source_url, self.budget)
+        body: Final = next(response.iter_bytes(_download_limit(self.budget) + 1), b"") if sends_body else b""
+        return _with_body_prefix(response, body)
 
 
 @dataclass(frozen=True, slots=True)
@@ -390,18 +432,15 @@ class _AsyncImageBodyReader:
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
     ) -> Response:
-        async with self.client.stream(
-            "GET",
-            url,
-            headers={**(headers or {}), "Accept-Encoding": "identity"},
-            follow_redirects=follow_redirects,
-            timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
-        ) as response:
-            sends_body: Final = _sends_image_body(response, self.source_url, self.budget)
-            body: Final = (
-                await anext(response.aiter_bytes(_download_limit(self.budget) + 1), b"") if sends_body else b""
-            )
-            return _with_body_prefix(response, body)
+        request: Final = _get_request(self.client, url, _with_identity_encoding(headers), timeout)
+        return await _async_read_last_hop(
+            self.client, request, follow_redirects, self._read_body, self.client.max_redirects
+        )
+
+    async def _read_body(self, response: Response) -> Response:
+        sends_body: Final = _sends_image_body(response, self.source_url, self.budget)
+        body: Final = await anext(response.aiter_bytes(_download_limit(self.budget) + 1), b"") if sends_body else b""
+        return _with_body_prefix(response, body)
 
 
 @dataclass(frozen=True, slots=True)
@@ -417,14 +456,14 @@ class _AsyncBodyPrefixReader:
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
     ) -> Response:
-        async with self.client.stream(
-            "GET",
-            url,
-            headers=headers,
-            follow_redirects=follow_redirects,
-            timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
-        ) as response:
-            return _with_body_prefix(response, await anext(response.aiter_bytes(max_response_bytes), b""))
+        request: Final = _get_request(self.client, url, headers, timeout)
+        read_prefix: Final = partial(self._read_prefix, max_response_bytes=max_response_bytes)
+        return await _async_read_last_hop(
+            self.client, request, follow_redirects, read_prefix, self.client.max_redirects
+        )
+
+    async def _read_prefix(self, response: Response, max_response_bytes: int | None) -> Response:
+        return _with_body_prefix(response, await anext(response.aiter_bytes(max_response_bytes), b""))
 
 
 def _cached_pdf_verdict(url: str) -> bool | None:

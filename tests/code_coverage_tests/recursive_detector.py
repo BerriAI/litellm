@@ -119,6 +119,7 @@ IGNORE_FUNCTIONS = [
     "_context_chain",  # router_rust core: max depth set (_LONGEST_CONTEXT_CHAIN links of __context__).
     "_schema_rejection",  # cohere v2 response_format schema check: max depth set (_SCHEMA_DEPTH_CHECKED); returns a rejection at the cap.
     "_without_token_data",  # guardrail fingerprint: max depth set (DEFAULT_MAX_RECURSE_DEPTH); hashes the subtree as is at the cap.
+    "_read_last_hop",  # image downloads: max depth set (the client's max_redirects); raises TooManyRedirects at the cap.
 ]
 
 
