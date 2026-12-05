@@ -13283,6 +13283,12 @@ def thinking_rows(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str, str]:
         **default_thinker_on_every_route,
         "claude-thinks-by-default": {**row, "thinking_on_by_default": True},
         "claude-thinks-on-request": row,
+        "openrouter/anthropic/claude-thinks-by-default": {
+            **row,
+            "litellm_provider": "openrouter",
+            "thinking_on_by_default": True,
+        },
+        "openrouter/anthropic/claude-thinks-on-request": {**row, "litellm_provider": "openrouter"},
         "databricks/databricks-always-thinks": {
             **row,
             "litellm_provider": "databricks",
@@ -13315,15 +13321,49 @@ def test_thinking_false_sends_no_thinking_to_a_claude_model_that_thinks_only_on_
     )
 
 
-@pytest.mark.parametrize("route", ["openai", "openrouter/anthropic", "litellm_proxy"])
-def test_thinking_false_sends_no_thinking_where_the_route_does_not_build_anthropic_thinking(
-    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, route: str
+def test_thinking_false_sends_no_thinking_where_the_route_has_no_way_to_turn_it_off(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
 ) -> None:
-    model: Final = f"{route}/{thinking_rows[0]}"
+    model: Final = f"openai/{thinking_rows[0]}"
 
     assert _chat_body_sent(respx_mock, model, None, None, thinking=False) == _chat_body_sent(
         respx_mock, model, None, None
     )
+
+
+def test_thinking_false_turns_off_default_thinking_on_openrouter_with_reasoning_effort_none(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"openrouter/anthropic/{thinking_rows[0]}"
+
+    turned_off: Final = _chat_body_sent(respx_mock, model, None, None, thinking=False)
+
+    assert turned_off["reasoning_effort"] == "none"
+    assert turned_off == _chat_body_sent(respx_mock, model, "none", None)
+
+
+@pytest.mark.parametrize(
+    "row, reasoning_effort", [(1, None), (0, "high")], ids=["model-thinks-only-on-request", "level-set"]
+)
+def test_thinking_false_leaves_openrouter_alone_unless_the_model_thinks_by_default_and_no_level_is_set(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, row: int, reasoning_effort: str | None
+) -> None:
+    model: Final = f"openrouter/anthropic/{thinking_rows[row]}"
+
+    assert _chat_body_sent(respx_mock, model, reasoning_effort, None, thinking=False) == _chat_body_sent(
+        respx_mock, model, reasoning_effort, None
+    )
+
+
+@pytest.mark.parametrize("reasoning_effort", [None, "high"])
+def test_thinking_false_is_forwarded_unchanged_to_a_downstream_litellm_proxy(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, reasoning_effort: str | None
+) -> None:
+    sent: Final = _chat_body_sent(
+        respx_mock, f"litellm_proxy/{thinking_rows[0]}", reasoning_effort, None, thinking=False
+    )
+
+    assert sent["thinking"] is False
 
 
 def test_thinking_false_beside_a_reasoning_effort_level_keeps_the_level_on_a_model_that_thinks_by_default(
@@ -13336,11 +13376,16 @@ def test_thinking_false_beside_a_reasoning_effort_level_keeps_the_level_on_a_mod
     ) == _anthropic_chat_body_sent(respx_mock, None, model, reasoning_effort="high")
 
 
-def test_thinking_false_turns_off_thinking_on_a_deployment_that_names_its_model_in_base_model(
-    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+@pytest.mark.parametrize(
+    "deployed, base_row",
+    [("my-deployment", 0), ("claude-thinks-by-default", 1)],
+    ids=["base-model-thinks-by-default", "model-thinks-by-default"],
+)
+def test_thinking_false_turns_off_thinking_when_the_model_or_its_base_model_thinks_by_default(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, deployed: str, base_row: int
 ) -> None:
     sent: Final = _anthropic_chat_body_sent(
-        respx_mock, {"base_model": thinking_rows[0]}, "anthropic/my-deployment", thinking=False
+        respx_mock, {"base_model": thinking_rows[base_row]}, f"anthropic/{deployed}", thinking=False
     )
 
     assert sent["thinking"] == {"type": "disabled"}

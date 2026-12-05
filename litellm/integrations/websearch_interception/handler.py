@@ -488,8 +488,6 @@ def _reasoning_effort_the_deployment_is_sent(
         _requested_thinking(kwargs.get("thinking")),
         str_keyed_mapping(kwargs.get("output_config")),
         model=model.removeprefix(f"{custom_llm_provider}/"),
-        base_model=_optional_str(kwargs.get("base_model"))
-        or _optional_str(model_info.get("base_model") if model_info is not None else None),
         custom_llm_provider=custom_llm_provider,
         deployment_model_info=model_info,
         model_group=model_group_from_metadata(kwargs.get("metadata"), kwargs.get("litellm_metadata")),
