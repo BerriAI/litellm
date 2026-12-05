@@ -4163,6 +4163,7 @@ class SpendLogsMetadata(TypedDict):
 
 
 class SpendLogsPayload(TypedDict):
+    ai_tool: NotRequired[ReadOnly[str | None]]
     accounting_payload: NotRequired[Mapping[str, object]]  # writable-ok: capture before buffering
     accounting_log_disabled: NotRequired[bool]  # writable-ok: capture logging mode before buffering
     accounting_delivery_id: NotRequired[str]  # writable-ok: assigned once before buffering
@@ -5690,6 +5691,8 @@ class BaseDailySpendTransaction(TypedDict):
 
 class DailyTeamSpendTransaction(BaseDailySpendTransaction):
     team_id: str
+    user_id: NotRequired[ReadOnly[str]]
+    ai_tool: NotRequired[ReadOnly[str]]
 
 
 class DailyOrganizationSpendTransaction(BaseDailySpendTransaction):

@@ -5,18 +5,16 @@ from contextlib import AbstractContextManager, ExitStack, asynccontextmanager, c
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType, SimpleNamespace
-from typing import Final, Optional, cast
-from unittest.mock import _Call, AsyncMock, MagicMock, PropertyMock, call, patch
+from typing import Final, cast
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, _Call, call, patch
 
 import httpx
-import litellm
-from tests.unit.proxy.db.fake_prisma_engine import statement_timeout_error, statement_timeout_reads
 import pytest
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from litellm._uuid import uuid
+import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.azure.ptu_capacity import AZURE_PTU_CAPACITY
 from litellm.proxy._types import (
@@ -50,19 +48,18 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
     SUPPORTED_TEAM_ADMIN_EDITABLE_TEAM_FIELDS,
     SUPPORTED_TEAM_ADMIN_PERMISSIONS,
 )
+from litellm.repositories.budget_scope_repository import DELETE_TEAM_SCOPES_SQL
 from litellm.proxy.management_endpoints.team_endpoints import (
-    raise_on_invalid_team_logging_shape,
     _LOCK_DELETED_TEAM_MEMBERS_SQL,
     _STRIP_DELETED_TEAMS_FROM_USERS_SQL,
     DeletedTeams,
-    _enrich_team_list_with_caller_membership,
-    _TeamListCallerIdentity,
-    GetTeamMemberPermissionsResponse,
     UpdateTeamMemberPermissionsRequest,
     _build_team_list_where_conditions,
+    _enrich_team_list_with_caller_membership,
     _get_org_admin_org_ids,
     _persist_deleted_team_records,
     _save_deleted_team_records,
+    _TeamListCallerIdentity,
     _transform_teams_to_deleted_records,
     _update_model_table,
     _validate_and_populate_member_user_info,
@@ -73,9 +70,9 @@ from litellm.proxy.management_endpoints.team_endpoints import (
     delete_validated_teams,
     list_available_teams,
     new_team,
+    raise_on_invalid_team_logging_shape,
     reset_team_member_budget_fn,
     reset_team_member_spend_fn,
-    router,
     team_member_add_duplication_check,
     team_member_delete,
     team_member_update,
@@ -90,6 +87,9 @@ from litellm.proxy.management_helpers.team_member_permission_checks import (
     TeamMemberPermissionChecks,
 )
 from litellm.proxy.proxy_server import app
+from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.router import Router
 from litellm.types.proxy.management_endpoints.team_endpoints import (
     BulkTeamMemberAddRequest,
@@ -100,19 +100,18 @@ from litellm.types.proxy.management_endpoints.team_endpoints import (
 )
 from litellm.types.utils import StandardAuditLogPayload
 from tests._master_key import MASTER_KEY
+from tests.unit.proxy.db.fake_prisma_engine import statement_timeout_error, statement_timeout_reads
 from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     CascadingJWTMappingTable,
     JWTMappingRow,
 )
-from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores
-from litellm.redis.stores.auth_cache import AuthObject
-from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
-from litellm.redis.stores.connection import connect
-from litellm.redis.stores.spend_counters import SpendCounterStore
 from tests.unit.proxy.rust_auth_stores import (
     FakeOrganizationStore,
     FakeTeamStore,
+    RustAuthStores,
+    install_rust_auth_stores,
 )
+from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
 
 # Setup TestClient
 client = TestClient(app)
@@ -1021,8 +1020,6 @@ async def test_team_update_object_permissions_existing_permission(monkeypatch):
     """
     from unittest.mock import AsyncMock, MagicMock
 
-    import pytest
-
     from litellm.proxy._types import LiteLLM_ObjectPermissionBase, LiteLLM_TeamTable
     from litellm.proxy.management_endpoints.team_endpoints import (
         handle_update_object_permission,
@@ -1093,8 +1090,6 @@ async def test_team_update_object_permissions_no_existing_permission(monkeypatch
     """
     from unittest.mock import AsyncMock, MagicMock
 
-    import pytest
-
     from litellm.proxy._types import LiteLLM_ObjectPermissionBase, LiteLLM_TeamTable
     from litellm.proxy.management_endpoints.team_endpoints import (
         handle_update_object_permission,
@@ -1152,8 +1147,6 @@ async def test_team_update_object_permissions_missing_permission_record(monkeypa
     a new entry is created in the LiteLLM_ObjectPermissionTable with the new permissions.
     """
     from unittest.mock import AsyncMock, MagicMock
-
-    import pytest
 
     from litellm.proxy._types import LiteLLM_ObjectPermissionBase, LiteLLM_TeamTable
     from litellm.proxy.management_endpoints.team_endpoints import (
@@ -1431,7 +1424,7 @@ def test_add_new_models_to_team():
 
 
 def _make_team_member_add_request(
-    member_user_id: Optional[str] = "regular-user",
+    member_user_id: str | None = "regular-user",
     role: str = "user",
     team_id: str = "test-team-123",
 ):
@@ -2356,7 +2349,6 @@ def test_add_new_models_to_team_with_existing_models():
     """
     Test add_new_models_to_team function with existing models
     """
-    from litellm.proxy._types import SpecialModelNames
     from litellm.proxy.management_endpoints.team_endpoints import add_new_models_to_team
 
     team_obj = MagicMock(spec=LiteLLM_TeamTable)
@@ -2752,12 +2744,12 @@ async def test_team_write_404s_when_row_vanishes_before_update(endpoint_name):
     from fastapi import Request
 
     from litellm.proxy._types import (
+        BlockTeamRequest,
         LitellmUserRoles,
         TeamModelAddRequest,
         TeamModelDeleteRequest,
         UserAPIKeyAuth,
     )
-    from litellm.proxy._types import BlockTeamRequest
     from litellm.proxy.management_endpoints.team_endpoints import (
         block_team,
         team_model_add,
@@ -3730,7 +3722,6 @@ async def test_bulk_team_member_add_success():
     from litellm.proxy._types import (
         LiteLLM_TeamMembership,
         LiteLLM_UserTable,
-        TeamAddMemberResponse,
     )
     from litellm.proxy.management_endpoints.team_endpoints import bulk_team_member_add
 
@@ -3889,7 +3880,7 @@ async def test_bulk_team_member_add_all_users_flag():
     """
     Test bulk_team_member_add with all_users flag set to True
     """
-    from litellm.proxy._types import LiteLLM_UserTable, TeamAddMemberResponse
+    from litellm.proxy._types import TeamAddMemberResponse
     from litellm.proxy.management_endpoints.team_endpoints import bulk_team_member_add
 
     bulk_request = BulkTeamMemberAddRequest(
@@ -4595,9 +4586,7 @@ def _team_where_matches(team, where) -> bool:
             if not isinstance(cond, dict):
                 if value != cond:
                     return False
-            elif "in" in cond and value not in cond["in"]:
-                return False
-            elif "contains" in cond and cond["contains"].lower() not in (value or "").lower():
+            elif "in" in cond and value not in cond["in"] or "contains" in cond and cond["contains"].lower() not in (value or "").lower():
                 return False
     return True
 
@@ -5107,7 +5096,6 @@ async def test_list_team_v2_search_composes_with_user_id_filter():
     the resulting where clause should AND `team_id IN <user's teams>` with
     the search OR clause, so users still only see their own teams.
     """
-    from datetime import datetime
     from unittest.mock import AsyncMock, Mock, patch
 
     from fastapi import Request
@@ -7264,7 +7252,6 @@ async def test_new_team_org_scoped_models_not_in_org_models():
     from fastapi import Request
 
     from litellm.proxy._types import (
-        LiteLLM_BudgetTable,
         NewTeamRequest,
         ProxyException,
         UserAPIKeyAuth,
@@ -9367,7 +9354,6 @@ async def test_update_team_guardrails_with_org_id(
 
 
 def test_transform_teams_to_deleted_records():
-    from datetime import datetime, timezone
 
     user_api_key_dict = UserAPIKeyAuth(
         user_id="user-123",
@@ -9754,7 +9740,10 @@ async def test_delete_team_sweeps_references_outside_members_with_roles(
         "runs under it (the same lock member_add takes) so a member_add that wrote its "
         "reference just before losing the lock is still reaped"
     )
-    assert mock_lock_tx.execute_raw.await_args_list == [call(_STRIP_DELETED_TEAMS_FROM_USERS_SQL, ["team-doomed"])]
+    assert mock_lock_tx.execute_raw.await_args_list == [
+        call(_STRIP_DELETED_TEAMS_FROM_USERS_SQL, ["team-doomed"]),
+        call(DELETE_TEAM_SCOPES_SQL, ["team-doomed"]),
+    ]
 
     assert fresh_cache.get_cache(key=AuthObject.team("team-doomed")) is None
     assert fresh_cache.get_cache(key=AuthObject.team_alias("doomed-team")) is None
@@ -12126,10 +12115,8 @@ async def test_list_team_v1_batches_key_queries():
     from fastapi import Request
 
     from litellm.proxy._types import (
-        LiteLLM_TeamMembership,
         LiteLLM_TeamTable,
         LitellmUserRoles,
-        TeamListResponseObject,
         UserAPIKeyAuth,
     )
     from litellm.proxy.management_endpoints.team_endpoints import list_team
@@ -13251,7 +13238,6 @@ async def test_update_team_blocks_non_admin_passthrough_routes(mock_db_client):
 
 
 def test_check_disable_global_guardrails_caller_permission_team():
-    from litellm.proxy._types import NewTeamRequest
     from litellm.proxy.management_endpoints.common_utils import (
         check_disable_global_guardrails_caller_permission,
     )
@@ -16892,7 +16878,6 @@ class _FakeMirrorDb:
 
             async def __aexit__(self, *_exc_info):
                 outer._open = False
-                return None
 
         return _Tx()
 
@@ -19206,7 +19191,9 @@ async def test_team_window_write_preserves_initialization_unless_a_reset_committ
     reset_drift: bool, guarded: bool,
 ) -> None:
     from litellm.proxy.management_endpoints.team_endpoints import (
-        _MaxBudgetGuard, _set_budget_reset_at, _write_team_update,
+        _MaxBudgetGuard,
+        _set_budget_reset_at,
+        _write_team_update,
     )
 
     original: Final = {"budget_duration": "1d", "max_budget": 10.0, "reset_at": "2030-01-02T00:00:00+00:00"}
@@ -20384,6 +20371,7 @@ async def test_team_duration_edits_use_the_writers_current_schedule(
     stored_duration: str, stored_reset: str, expected: str,
 ) -> None:
     import time_machine
+
     from litellm.proxy.management_endpoints.team_endpoints import _write_team_update
     from litellm.proxy.utils import PrismaClient
 

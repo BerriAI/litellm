@@ -2938,11 +2938,11 @@ router_settings:",
     }
 
     #[rstest]
-    #[case::a_team(Read::Team, team_object(), json!({"team_id": "team"}))]
+    #[case::a_team(Read::Team, team_object(), json!({"team_id": "team", "budget_scopes": []}))]
     #[case::a_team_by_alias(
         Read::TeamByAlias,
         alias_object(),
-        json!({"team_id": "team", "team_alias": "alpha"})
+        json!({"team_id": "team", "team_alias": "alpha", "budget_scopes": []})
     )]
     #[case::a_membership(
         Read::Membership,
