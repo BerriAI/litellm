@@ -123,6 +123,17 @@ pub trait RealtimeProvider: Provider {
         open: SessionOpen,
     ) -> BoxFuture<'a, Result<UpstreamSession, UpstreamError>>;
 
+    /// The seconds of input audio (rounded up) the adapter sends upstream itself for a response
+    /// the client starts with `response.create` before it has sent any audio of its own, apart
+    /// from the client's frames: Nova Sonic's trigger audio, which the model must hear before it
+    /// answers text. It is part of the session shape the provider declares (user ruling
+    /// 2026-12-04, ruling 30): the session engine adds it to every window's bound and to the
+    /// estimated input of a window that saw such a `response.create`. Zero for an adapter that
+    /// sends only what the client sent.
+    fn injected_response_audio_seconds(&self) -> u64 {
+        0
+    }
+
     /// One of the HTTP helpers. A provider that does not serve them refuses every one.
     fn helper<'a>(
         &'a self,

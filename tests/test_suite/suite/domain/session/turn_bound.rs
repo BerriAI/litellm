@@ -47,6 +47,8 @@ struct Window {
     context: Option<u64>,
     output_cap: Option<u64>,
     transcription: bool,
+    /// Seconds of audio the provider sends itself per window.
+    injected: u64,
 }
 
 fn window(context: u64, output_cap: u64) -> Window {
@@ -54,6 +56,7 @@ fn window(context: u64, output_cap: u64) -> Window {
         context: Some(context),
         output_cap: Some(output_cap),
         transcription: false,
+        injected: 0,
     }
 }
 
@@ -68,6 +71,7 @@ fn run(prices: &Prices, w: &Window) -> Result<Money, Unboundable> {
         audio_tokens_per_second: 5,
         max_output_tokens: w.output_cap,
         transcription: w.transcription,
+        injected_audio_seconds: w.injected,
     };
     bound(&ctx, &version()).map(|b| b.amount)
 }
@@ -120,6 +124,7 @@ fn turn_bound_of_a_transcription_window_is_its_seconds_at_the_price_per_second()
         context: None,
         output_cap: None,
         transcription: true,
+        injected: 0,
     };
     assert_eq!(run(&p, &transcription).unwrap().amount(), dec(10 * 100));
     let seconds_only = prices(&[(SECONDS_IN, 7)]);
@@ -229,4 +234,60 @@ fn turn_bound_of_a_message_priced_table_without_a_second_price_is_refused_under_
             .unwrap_err()
             .refused_under_every_scope()
     );
+}
+
+#[test]
+fn turn_bound_adds_the_audio_the_provider_injects_to_the_window_audio() {
+    let p = prices(&[(TEXT_IN, 3), (AUDIO_IN, 7), (TEXT_OUT, 2), (AUDIO_OUT, 4)]);
+    let plain = run(&p, &window(1000, 20)).unwrap().amount();
+    let injected = run(
+        &p,
+        &Window {
+            injected: 4,
+            ..window(1000, 20)
+        },
+    )
+    .unwrap()
+    .amount();
+    // 4 more seconds of input audio at 5 audio tokens a second and the audio price 7.
+    assert_eq!(injected - plain, dec(4 * 5 * 7));
+}
+
+#[test]
+fn turn_bound_of_a_transcription_window_bills_the_injected_seconds_too() {
+    let seconds_only = prices(&[(SECONDS_IN, 7)]);
+    let transcription = Window {
+        context: None,
+        output_cap: None,
+        transcription: true,
+        injected: 4,
+    };
+    assert_eq!(
+        run(&seconds_only, &transcription).unwrap().amount(),
+        dec((10 + 4) * 7)
+    );
+}
+
+#[test]
+fn turn_bound_with_injected_audio_past_the_counter_is_refused_under_every_scope() {
+    let p = prices(&[
+        (TEXT_IN, 1),
+        (AUDIO_IN, 1),
+        (TEXT_OUT, 1),
+        (AUDIO_OUT, 1),
+        (SECONDS_IN, 1),
+    ]);
+    for transcription in [false, true] {
+        let refused = run(
+            &p,
+            &Window {
+                injected: u64::MAX,
+                transcription,
+                ..window(100, 10)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(refused.reason, "bound_required", "{transcription}");
+        assert!(refused.refused_under_every_scope(), "{refused:?}");
+    }
 }

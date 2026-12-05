@@ -60,6 +60,13 @@ const TRIGGER_PCM: &[u8] = include_bytes!("nova_sonic_trigger.pcm");
 const TRIGGER_RATE: u64 = 16_000;
 const TRIGGER_CHUNK: usize = 1024;
 const TRIGGER_BYTES_PER_SECOND: usize = 32_000;
+/// The silence sent before (0.5 s) and after (3 s) the trigger utterance.
+const TRIGGER_LEAD_BYTES: usize = TRIGGER_BYTES_PER_SECOND / 2;
+const TRIGGER_TAIL_BYTES: usize = TRIGGER_BYTES_PER_SECOND * 3;
+/// The seconds of input audio one trigger sends, rounded up: the session engine bounds and
+/// settles every window with them (`RealtimeProvider::injected_response_audio_seconds`).
+const TRIGGER_SECONDS: u64 = (TRIGGER_LEAD_BYTES + TRIGGER_PCM.len() + TRIGGER_TAIL_BYTES)
+    .div_ceil(TRIGGER_BYTES_PER_SECOND) as u64;
 /// OpenAI's code for a `response.create` sent while a response is in progress.
 const ACTIVE_RESPONSE: &str = "conversation_already_has_active_response";
 
@@ -461,9 +468,9 @@ impl NovaSession {
             Some((content, _)) => content.clone(),
             None => self.open_audio(TRIGGER_RATE, out),
         };
-        let mut pcm = vec![0_u8; TRIGGER_BYTES_PER_SECOND / 2];
+        let mut pcm = vec![0_u8; TRIGGER_LEAD_BYTES];
         pcm.extend_from_slice(TRIGGER_PCM);
-        pcm.extend(std::iter::repeat_n(0_u8, TRIGGER_BYTES_PER_SECOND * 3));
+        pcm.extend(std::iter::repeat_n(0_u8, TRIGGER_TAIL_BYTES));
         for chunk in pcm.chunks(TRIGGER_CHUNK) {
             out.push(nova("audioInput", json!({
                 "promptName": self.prompt, "contentName": content, "content": STANDARD.encode(chunk),
@@ -1030,5 +1037,10 @@ impl RealtimeProvider for BedrockAdapter {
         open: SessionOpen,
     ) -> BoxFuture<'a, Result<UpstreamSession, UpstreamError>> {
         Box::pin(self.connect_session(d, c, open))
+    }
+
+    /// The trigger audio a `response.create` sends before any client audio (`NovaSession::client`).
+    fn injected_response_audio_seconds(&self) -> u64 {
+        TRIGGER_SECONDS
     }
 }
