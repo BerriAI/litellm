@@ -4739,7 +4739,9 @@ async def update_key_fn(
         await _enforce_custom_key_update_policy(hook=_custom_key_update_hook(proxy_server), data=data)
 
         # Enforce upperbound key params on update (don't fill defaults)
-        _enforce_upperbound_key_params(data, fill_defaults=False, existing_key_row=existing_key_row, check_duration=False)
+        _enforce_upperbound_key_params(
+            data, fill_defaults=False, existing_key_row=existing_key_row, check_duration=False
+        )
         non_default_values: Final = await prepare_key_update_data(
             data=data,
             existing_key_row=existing_key_row,
