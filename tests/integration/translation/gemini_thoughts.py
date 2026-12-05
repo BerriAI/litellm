@@ -10,10 +10,10 @@ from integration._support.process import OwnedProxy, owned_proxy_process
 from integration._support.wire import Request
 from pydantic import JsonValue
 
-GEMINI_2_5_FLASH_DEPLOYMENT: Final[Mapping[str, JsonValue]] = {
-    "model_name": "gemini/gemini-2.5-flash",
+GEMINI_2_5_FLASH_LITE_DEPLOYMENT: Final[Mapping[str, JsonValue]] = {
+    "model_name": "gemini/gemini-2.5-flash-lite",
     "litellm_params": {
-        "model": "gemini/gemini-2.5-flash",
+        "model": "gemini/gemini-2.5-flash-lite",
         "api_base": "http://127.0.0.1:8191",
         "api_key": "synthetic-gemini-key",
     },
@@ -45,7 +45,7 @@ def gemini_thoughts_proxy(
         yaml.safe_dump(
             {
                 **stock,
-                "model_list": [*list_value(stock["model_list"]), dict(GEMINI_2_5_FLASH_DEPLOYMENT)],
+                "model_list": [*list_value(stock["model_list"]), dict(GEMINI_2_5_FLASH_LITE_DEPLOYMENT)],
                 "litellm_settings": {
                     **object_value(stock["litellm_settings"]),
                     "gemini_include_thoughts_default": default,
