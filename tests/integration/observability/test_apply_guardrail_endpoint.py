@@ -7,6 +7,7 @@ from typing import Final
 import httpx
 import yaml
 from integration._support.client import Gateway, string_value
+from integration._support.database import write_rows
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
@@ -338,6 +339,37 @@ def test_registered_python_class_loads_when_created_via_api(gateway: Gateway, tm
     )
     with owned_proxy(gateway, tmp_path, {}, config=config_path) as candidate, ExitStack() as cleanups:
         assert not marker.exists()
+        params: Final = {"guardrail": "order_mask.OrderMask", "mode": "pre_call", "mask_value": "DEMO-123"}
+        saved_id: Final = str(uuid.uuid4())
+        untouched_id: Final = str(uuid.uuid4())
+        for row_id in (saved_id, untouched_id):
+            write_rows(
+                'INSERT INTO "LiteLLM_GuardrailsTable" (guardrail_id, guardrail_name, litellm_params, updated_at) '
+                "VALUES (%s, %s, %s::jsonb, now())",
+                (row_id, row_id, json.dumps(params)),
+                database_url=candidate.database_url,
+            )
+        apply_saved: Final = {"guardrail_name": saved_id, "text": "Order DEMO-123 is ready"}
+        assert candidate.request("POST", "/guardrails/apply_guardrail", apply_saved).status_code == 404
+        metadata: Final = candidate.request(
+            "PATCH", f"/guardrails/{saved_id}", {"guardrail_info": {"description": "reviewed"}}
+        )
+        assert metadata.status_code == 200, metadata.text
+        assert "activated_mounted_class" not in metadata.json()
+        invalid: Final = {
+            "guardrail": {"guardrail_name": saved_id, "litellm_params": {**params, "guardrail": "order_mask.Missing"}}
+        }
+        failed: Final = candidate.request("PUT", f"/guardrails/{saved_id}", invalid)
+        assert failed.status_code == 422, failed.text
+        assert candidate.request("POST", "/guardrails/apply_guardrail", apply_saved).status_code == 404
+        assert not marker.exists()
+        update: Final = candidate.request(
+            "PUT", f"/guardrails/{saved_id}", {"guardrail": {"guardrail_name": saved_id, "litellm_params": params}}
+        )
+        assert update.status_code == 200, update.text
+        assert "activated_mounted_class" not in update.json()
+        failed_active: Final = candidate.request("PUT", f"/guardrails/{saved_id}", invalid)
+        assert failed_active.status_code == 422, failed_active.text
         name: Final = _create_guardrail(
             candidate,
             cleanups,
@@ -349,3 +381,17 @@ def test_registered_python_class_loads_when_created_via_api(gateway: Gateway, tm
         )
         assert response.status_code == 200, response.text
         assert _ApplyResponse.model_validate_json(response.content).response_text == "Order [MASKED] is ready"
+
+        assert candidate.database_url is not None
+        restarted_dir: Final = tmp_path / "restarted"
+        restarted_dir.mkdir()
+        with owned_proxy(
+            candidate, restarted_dir, {"DATABASE_URL": candidate.database_url}, config=config_path
+        ) as restarted:
+            restored: Final = restarted.request("POST", "/guardrails/apply_guardrail", apply_saved)
+            assert restored.status_code == 200, restored.text
+            assert _ApplyResponse.model_validate_json(restored.content).response_text == "Order [MASKED] is ready"
+            untouched: Final = restarted.request(
+                "POST", "/guardrails/apply_guardrail", {"guardrail_name": untouched_id, "text": "Order DEMO-123"}
+            )
+            assert untouched.status_code == 404, untouched.text

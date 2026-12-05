@@ -54,7 +54,7 @@ resource "litellm_guardrail" "order_mask" {
 
 The declaration only registers the class name. The proxy loads the file when it creates or restores the rule from the database. The constructor receives the settings in `litellm_params`.
 
-Before restarting, review any saved rules that use this class. The proxy restores active rules on startup, including those with `default_on` enabled.
+Rules saved before their class was registered stay inactive after a restart, including rules with `default_on` enabled. To activate one, change its Terraform configuration and apply, or explicitly replace the resource with `terraform apply -replace=litellm_guardrail.order_mask`. An apply with no changes sends no update. After a successful create or update, other workers can restore the rule from the database.
 
 ## Argument Reference
 

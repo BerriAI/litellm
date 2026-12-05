@@ -181,7 +181,7 @@ MOCK_CONFIG_GUARDRAIL = {
     "guardrail_id": "test-config-guardrail",
     "guardrail_name": "Test Config Guardrail",
     "litellm_params": {
-        "guardrail": "custom_guardrail.myCustomGuardrail",
+        "guardrail": "hide-secrets",
         "mode": "during_call",
     },
     "guardrail_info": {"description": "Test guardrail from config"},
@@ -197,7 +197,7 @@ MOCK_CREATE_REQUEST = CreateGuardrailRequest(guardrail=MOCK_GUARDRAIL)
 MOCK_UPDATE_REQUEST = UpdateGuardrailRequest(guardrail=MOCK_GUARDRAIL)
 MOCK_PATCH_REQUEST = PatchGuardrailRequest(
     guardrail_name="Updated Test Guardrail",
-    litellm_params={"guardrail": "updated.guardrail", "mode": "post_call"},
+    litellm_params={"guardrail": "presidio", "mode": "post_call"},
     guardrail_info={"description": "Updated test guardrail"},
 )
 

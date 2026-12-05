@@ -5,6 +5,8 @@ import importlib
 import inspect
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain, count
 from types import MappingProxyType
@@ -238,13 +240,50 @@ def decrypt_guardrail_litellm_params(litellm_params: Mapping[str, object]) -> di
     return {key: _decrypted_param(key, value) for key, value in litellm_params.items()}
 
 
+class MountedGuardrailError(ValueError):
+    pass
+
+
+class _StoredGuardrail(dict[str, object]):
+    def __init__(self, fields: Mapping[str, object], activation: object) -> None:
+        super().__init__(fields)
+        self.activated_mounted_class: Final = activation if isinstance(activation, str) else None
+
+
+def _activation(guardrail: object) -> str | None:
+    return guardrail.activated_mounted_class if isinstance(guardrail, _StoredGuardrail) else None
+
+
+def mounted_guardrail_class(guardrail: Guardrail) -> str | None:
+    params: Final = guardrail["litellm_params"]
+    mapping: Final = as_str_mapping(params)
+    provider: Final = mapping.get("guardrail") if mapping is not None else params.guardrail
+    return (
+        provider
+        if isinstance(provider, str) and "." in provider and provider not in guardrail_initializer_registry
+        else None
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedMountedGuardrail:
+    class_name: str
+    params: LitellmParams
+    callback: CustomGuardrail
+
+
 def guardrail_from_db_row(row: Iterable[tuple[str, object]]) -> Guardrail:
-    """Build a Guardrail from a guardrails table row with its litellm_params decrypted."""
     fields: Final = dict(row)
     stored_params: Final = _as_json_object(fields.get("litellm_params"))
-    if stored_params is None:
-        return Guardrail(**fields)
-    return Guardrail(**{**fields, "litellm_params": decrypt_guardrail_litellm_params(stored_params)})
+    public_fields: Final = {key: value for key, value in fields.items() if key != "activated_mounted_class"}
+    decrypted: Final = (
+        {**public_fields, "litellm_params": decrypt_guardrail_litellm_params(stored_params)}
+        if stored_params is not None
+        else public_fields
+    )
+    return cast(
+        Guardrail, _StoredGuardrail(decrypted, fields.get("activated_mounted_class"))
+    )  # cast-ok: Prisma stores Guardrail fields and separate server-owned activation
 
 
 async def _rotate_guardrail_row(
@@ -485,7 +524,9 @@ class GuardrailRegistry:
     ###########################################################
     ########### DB management helpers for guardrails ###########
     ############################################################
-    async def add_guardrail_to_db(self, guardrail: Guardrail, prisma_client: PrismaClient):
+    async def add_guardrail_to_db(
+        self, guardrail: Guardrail, prisma_client: PrismaClient, *, activated_mounted_class: str | None = None
+    ):
         """
         Add a guardrail to the database
         """
@@ -504,6 +545,11 @@ class GuardrailRegistry:
             created_guardrail: Final[_GuardrailRowLike] = await _guardrail_table(prisma_client).create(
                 data={
                     "guardrail_name": guardrail_name,
+                    **(
+                        {"activated_mounted_class": activated_mounted_class}
+                        if activated_mounted_class is not None
+                        else {}
+                    ),
                     "litellm_params": litellm_params,
                     "guardrail_info": guardrail_info,
                     "created_at": datetime.now(timezone.utc),
@@ -531,10 +577,19 @@ class GuardrailRegistry:
         except Exception as e:
             raise Exception(f"Error deleting guardrail from DB: {e}")
 
-    async def update_guardrail_in_db(self, guardrail_id: str, guardrail: Guardrail, prisma_client: PrismaClient):
+    async def update_guardrail_in_db(
+        self,
+        guardrail_id: str,
+        guardrail: Guardrail,
+        prisma_client: PrismaClient,
+        *,
+        activated_mounted_class: str | None = None,
+        preserve_activation: bool = False,
+    ):
         """
         Update a guardrail in the database
         """
+        activation: Final = activated_mounted_class or _activation(guardrail)
         try:
             guardrail_name: Final = guardrail.get("guardrail_name")
             # Properly serialize LitellmParams Pydantic model to dict
@@ -551,6 +606,7 @@ class GuardrailRegistry:
                 where={"guardrail_id": guardrail_id},
                 data={
                     "guardrail_name": guardrail_name,
+                    **({} if preserve_activation else {"activated_mounted_class": activation}),
                     "litellm_params": litellm_params,
                     "guardrail_info": guardrail_info,
                     "updated_at": datetime.now(timezone.utc),
@@ -559,7 +615,7 @@ class GuardrailRegistry:
             if updated_guardrail is None:
                 raise ValueError(f"Guardrail not found, passed guardrail_id={guardrail_id}")
 
-            return dict(guardrail_from_db_row(updated_guardrail))
+            return guardrail_from_db_row(updated_guardrail)
         except Exception as e:
             raise Exception(f"Error updating guardrail in DB: {e}")
 
@@ -902,30 +958,7 @@ class InMemoryGuardrailHandler:
             self._sources[guardrail_id] = source
             return self.IN_MEMORY_GUARDRAILS[guardrail_id]
 
-        litellm_params_data: Final = guardrail["litellm_params"]
-        verbose_proxy_logger.debug("litellm_params= %s", litellm_params_data)
-
-        if isinstance(litellm_params_data, dict):
-            if reject_invalid_logging_only_scope:
-                litellm_params = LitellmParams(**with_tolerated_stream_scope(litellm_params_data))
-            else:
-                litellm_params = parse_tolerant_litellm_params(
-                    with_tolerated_stream_scope(litellm_params_data), guardrail["guardrail_name"]
-                )
-        else:
-            litellm_params = litellm_params_data
-
-        if "category_thresholds" in litellm_params_data and litellm_params_data["category_thresholds"]:
-            lakera_category_thresholds: Final = LakeraCategoryThresholds(
-                **_CategoryThresholdFields(
-                    **keyword_arguments(subscript(litellm_params_data, "category_thresholds"), LakeraCategoryThresholds)
-                )
-            )
-            litellm_params.category_thresholds = lakera_category_thresholds
-
-        litellm_params.api_key = resolve_secret_reference(litellm_params.api_key)
-        litellm_params.api_base = resolve_secret_reference(litellm_params.api_base)
-
+        litellm_params: Final = self._runtime_params(guardrail, reject_invalid_logging_only_scope)
         guardrail_type: Final = litellm_params.guardrail
 
         if guardrail_type is None:
@@ -952,8 +985,46 @@ class InMemoryGuardrailHandler:
                 litellm.logging_callback_manager.remove_callback_from_all_lists(custom_guardrail_callback)
             raise
 
+        return self._store_guardrail(guardrail_id, guardrail, litellm_params, created_callbacks, source)
+
+    @staticmethod
+    def _runtime_params(guardrail: Guardrail, reject_invalid_logging_only_scope: bool) -> LitellmParams:
+        litellm_params_data: Final = guardrail["litellm_params"]
+        verbose_proxy_logger.debug("litellm_params= %s", litellm_params_data)
+
+        if isinstance(litellm_params_data, dict):
+            if reject_invalid_logging_only_scope:
+                litellm_params = LitellmParams(**with_tolerated_stream_scope(litellm_params_data))
+            else:
+                litellm_params = parse_tolerant_litellm_params(
+                    with_tolerated_stream_scope(litellm_params_data), guardrail["guardrail_name"]
+                )
+        else:
+            litellm_params = litellm_params_data
+
+        if "category_thresholds" in litellm_params_data and litellm_params_data["category_thresholds"]:
+            lakera_category_thresholds: Final = LakeraCategoryThresholds(
+                **_CategoryThresholdFields(
+                    **keyword_arguments(subscript(litellm_params_data, "category_thresholds"), LakeraCategoryThresholds)
+                )
+            )
+            litellm_params.category_thresholds = lakera_category_thresholds
+
+        litellm_params.api_key = resolve_secret_reference(litellm_params.api_key)
+        litellm_params.api_base = resolve_secret_reference(litellm_params.api_base)
+
+        return litellm_params
+
+    def _store_guardrail(
+        self,
+        guardrail_id: str,
+        guardrail: Guardrail,
+        litellm_params: LitellmParams,
+        created_callbacks: GuardrailCallbacks,
+        source: Literal["db", "config"],
+    ) -> Guardrail:
         parsed_guardrail: Final = Guardrail(
-            guardrail_id=guardrail.get("guardrail_id"),
+            guardrail_id=guardrail_id,
             guardrail_name=guardrail["guardrail_name"],
             litellm_params=litellm_params,
             guardrail_info=guardrail.get("guardrail_info"),
@@ -988,19 +1059,9 @@ class InMemoryGuardrailHandler:
             return _as_callback_tuple(initializer(litellm_params, guardrail))
         if isinstance(guardrail_type, str) and "." in guardrail_type:
             if source == "db":
-                module_path: Final = self._mounted_classes.get(guardrail_type)
-                if module_path is None:
-                    raise ValueError(f"Register {guardrail_type!r} in config.yaml under custom_guardrail_classes")
-                module_name, _, attribute = guardrail_type.rpartition(".")
-                try:
-                    module: Final = load_local_module(module_name, module_path)
-                    cls: Final = attribute_or_none(module, attribute)
-                    if not isinstance(cls, type) or not issubclass(cls, CustomGuardrail):
-                        raise TypeError("Expected a CustomGuardrail subclass")
-                    callback: Final = self._instantiate_custom_guardrail(guardrail, cls, litellm_params)
-                except Exception as exc:
-                    raise ValueError(f"Unable to initialize registered guardrail class {guardrail_type!r}") from exc
-                return _as_callback_tuple(callback)
+                callback: Final = self._make_mounted_callback(guardrail, guardrail_type, litellm_params)
+                litellm.logging_callback_manager.add_litellm_callback(callback)
+                return (callback,)
             return _as_callback_tuple(
                 self.initialize_custom_guardrail(
                     guardrail=guardrail,
@@ -1010,6 +1071,57 @@ class InMemoryGuardrailHandler:
                 )
             )
         raise ValueError(f"Unsupported guardrail: {guardrail_type}")
+
+    def _make_mounted_callback(self, guardrail: Guardrail, class_name: str, params: LitellmParams) -> CustomGuardrail:
+        module_path: Final = self._mounted_classes.get(class_name)
+        if module_path is None:
+            raise MountedGuardrailError(f"Register {class_name!r} in config.yaml under custom_guardrail_classes")
+        module_name, _, attribute = class_name.rpartition(".")
+        try:
+            cls: Final = attribute_or_none(load_local_module(module_name, module_path), attribute)
+            if not isinstance(cls, type) or not issubclass(cls, CustomGuardrail):
+                raise TypeError("Expected a CustomGuardrail subclass")
+            return self._instantiate_custom_guardrail(guardrail, cls, params)
+        except Exception as exc:
+            raise MountedGuardrailError(f"Unable to initialize registered guardrail class {class_name!r}") from exc
+
+    def prepare_mounted_guardrail(
+        self, guardrail: Guardrail, *, guardrail_id: str | None = None
+    ) -> _PreparedMountedGuardrail | None:
+        class_name: Final = mounted_guardrail_class(guardrail)
+        if class_name is None:
+            return None
+        try:
+            params: Final = self._runtime_params(deepcopy(guardrail), True)
+            previous: Final = (
+                self.guardrail_id_to_custom_guardrail.get(guardrail_id) if guardrail_id is not None else None
+            )
+            reusable: Final = (
+                previous is not None
+                and guardrail_id is not None
+                and class_name in self._mounted_classes
+                and self.get_source(guardrail_id) == "db"
+                and not self._has_guardrail_params_changed(guardrail_id, guardrail)
+            )
+            callback: Final = (
+                previous
+                if reusable and previous is not None
+                else self._make_mounted_callback(guardrail, class_name, params)
+            )
+            _configure_callback_scoping(
+                callback, guardrail["guardrail_name"], params, reject_invalid_logging_only_scope=True
+            )
+            return _PreparedMountedGuardrail(class_name, params, callback)
+        except ValueError as exc:
+            raise MountedGuardrailError(str(exc)) from exc
+
+    def install_mounted_guardrail(
+        self, guardrail_id: str, guardrail: Guardrail, prepared: _PreparedMountedGuardrail
+    ) -> None:
+        if self.guardrail_id_to_custom_guardrail.get(guardrail_id) is not prepared.callback:
+            self.delete_in_memory_guardrail(guardrail_id)
+            litellm.logging_callback_manager.add_litellm_callback(prepared.callback)
+        self._store_guardrail(guardrail_id, guardrail, prepared.params, (prepared.callback,), "db")
 
     def _tracked_callbacks(self, guardrail_id: str) -> GuardrailCallbacks:
         primary: Final = self.guardrail_id_to_custom_guardrail.get(guardrail_id)
@@ -1070,7 +1182,9 @@ class InMemoryGuardrailHandler:
         if path_error is not None:
             raise path_error
 
-        return self._instantiate_custom_guardrail(guardrail, _guardrail_class, litellm_params)
+        callback: Final = self._instantiate_custom_guardrail(guardrail, _guardrail_class, litellm_params)
+        litellm.logging_callback_manager.add_litellm_callback(callback)
+        return callback
 
     @staticmethod
     def _instantiate_custom_guardrail(
@@ -1099,7 +1213,6 @@ class InMemoryGuardrailHandler:
             default_on=default_on,
             **extra_params,
         )
-        litellm.logging_callback_manager.add_litellm_callback(_guardrail_callback)
 
         return _guardrail_callback
 
@@ -1382,6 +1495,12 @@ class InMemoryGuardrailHandler:
         guardrail_id: Final = guardrail.get("guardrail_id")
         if not guardrail_id:
             verbose_proxy_logger.error("Cannot sync guardrail without guardrail_id")
+            return None
+
+        mounted: Final = mounted_guardrail_class(guardrail)
+        if mounted is not None and _activation(guardrail) != mounted:
+            if self.get_source(guardrail_id) == "db":
+                self.delete_in_memory_guardrail(guardrail_id)
             return None
 
         synced: Final = self._with_loaded_values_where_undecryptable(guardrail_id, guardrail)
