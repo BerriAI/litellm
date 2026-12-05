@@ -416,5 +416,11 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "novai": {
+    "base_url": "https://aiapi-pro.com/v1",
+    "api_key_env": "NOVAI_API_KEY",
+    "api_base_env": "NOVAI_API_BASE",
+    "supported_endpoints": ["/v1/chat/completions"]
   }
 }
