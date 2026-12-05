@@ -7,7 +7,7 @@ import json
 import os
 import random
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from datetime import timedelta
 from functools import partial
 from types import MappingProxyType
@@ -114,6 +114,7 @@ def _proxy_llm_router() -> Router | None:
 
 
 _DAILY_REPORT_TARGET: Final = "daily_report_schedule"
+_MAX_DIGEST_RETRY_DELAY: Final = 300.0
 
 
 async def _model_deprecations_enabled() -> bool:
@@ -170,6 +171,7 @@ class SlackAlerting(CustomBatchLogger):
             for key, val in alert_type_config.items():
                 self.alert_type_config[key] = AlertTypeConfig(**val) if isinstance(val, dict) else val
         self.digest_buckets: dict[str, DigestEntry] = {}
+        self._digest_retry: Final[dict[str, tuple[float, float]]] = {}  # mutable-ok: webhook -> (retry at, delay)
         self.digest_lock = asyncio.Lock()
         self._budget_chat_delivery: Final[Mapping[_BudgetChatTransport, BudgetDelivery]] = MappingProxyType(
             {
@@ -1802,8 +1804,20 @@ Model Info:
             ttl=self.alerting_args.budget_alert_ttl,
             lease=RedisDeliveryLease(redis) if redis is not None else None,
         )
+        webhook: Final = receipt.rsplit(":", 1)[-1]
+        retry_at, delay = self._digest_retry.get(webhook, (0.0, self.flush_interval / 2))
         if outcome == "sent" or await delivery.already_sent(receipt):
             self.digest_buckets.pop(receipt, None)
+            self._digest_retry.pop(webhook, None)
+        elif outcome == "failed" and receipt in self.digest_buckets:
+            self.digest_buckets[receipt] = self.digest_buckets.pop(receipt)
+            if time.time() >= retry_at:
+                doubled: Final = min(delay * 2, _MAX_DIGEST_RETRY_DELAY)
+                self._digest_retry[webhook] = (time.time() + doubled, doubled)
+
+    def _budget_digest_waits(self, webhook: str, probing: Collection[str]) -> bool:
+        """A failing webhook gets one digest per backoff, so it cannot take the delivery slots of healthy webhooks."""
+        return webhook in self._digest_retry and (webhook in probing or time.time() < self._digest_retry[webhook][0])
 
     async def _flush_digest_buckets(self):
         """Flush any digest buckets whose interval has expired.
@@ -1815,6 +1829,7 @@ Model Info:
 
         now: Final = datetime.now()
         flushed_keys: Final[list[str]] = []
+        probing: Final[set[str]] = set()  # mutable-ok: failing webhooks already given their one digest this flush
 
         async with self.digest_lock:
             for key, entry in self.digest_buckets.items():
@@ -1825,6 +1840,14 @@ Model Info:
                 elapsed = (now - entry["start_time"]).total_seconds()
                 if elapsed < _atc.digest_interval:
                     continue
+                webhook = key.rsplit(":", 1)[-1]
+                if entry.get("receipt") and elapsed >= _atc.digest_interval + self.alerting_args.budget_alert_ttl:
+                    verbose_proxy_logger.warning("Dropping a budget Slack digest its webhook never accepted")
+                    flushed_keys.append(key)
+                    continue
+                if entry.get("receipt") and self._budget_digest_waits(webhook, probing):
+                    continue
+                probing.add(webhook)
 
                 # Build digest summary message
                 start_ts = entry["start_time"].strftime("%H:%M:%S")

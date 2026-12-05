@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import pytest_asyncio
-from time_machine import travel
+from time_machine import TimeMachineFixture, travel
 from openai import APIError
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
@@ -192,11 +192,8 @@ async def test_budget_delivery_preserves_endpoint_entity_and_event_identity(budg
             assert sum(f"*{field}:* `{name}`" in text and message in text for text in texts) == 1
 
 
-@pytest.mark.parametrize("flush,posts", [("accepted", 1), ("rejected", 3), ("lost", 1)])
-async def test_digest_alerts_are_receipted_only_when_slack_accepts_the_flush(
-    budget_io: _BudgetIO, flush: str, posts: int
-) -> None:
-    budget_io.status = 500 if flush == "rejected" else 200
+@pytest.mark.parametrize("flush", ["accepted", "lost"])
+async def test_digest_alerts_are_receipted_only_when_slack_accepts_the_flush(budget_io: _BudgetIO, flush: str) -> None:
     alerts: Final = budget_io.alerts(["slack"])
     alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
     for attempt in range(2):
@@ -206,11 +203,30 @@ async def test_digest_alerts_are_receipted_only_when_slack_accepts_the_flush(
             alerts.digest_buckets.clear()
         await alerts._flush_digest_buckets()
         await alerts.async_send_batch()
-    budget_io.status = 200
-    await alerts._flush_digest_buckets()
-    await alerts.async_send_batch()
-    assert [json.loads(post.content)["text"].count("Count: `1`") for post in budget_io.requests] == [1] * posts
+    assert [json.loads(post.content)["text"].count("Count: `1`") for post in budget_io.requests] == [1]
     assert not alerts.digest_buckets
+
+
+@pytest.mark.parametrize("ending,posts", [("recovers", 7), ("expires", 4)])
+async def test_a_failing_digest_webhook_gets_one_retry_per_backoff_until_the_reminder_window_ends(
+    budget_io: _BudgetIO, ending: str, posts: int, time_machine: TimeMachineFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    time_machine.move_to("2026-12-01T12:00:00Z", tick=False)
+    budget_io.status = 500
+    alerts: Final = budget_io.alerts(["slack"])
+    alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
+    for index in range(3):
+        await alerts.budget_alerts("team_budget", _TEAM.model_copy(update={"team_id": f"team-{index}"}))
+    for wait, sent in ((5, 3), (0, 4), (10, 4), (0, posts - 2 * (ending == "recovers")), (0, posts)):
+        await alerts._flush_digest_buckets()
+        await alerts.async_send_batch()
+        assert len(budget_io.requests) == sent
+        time_machine.shift(wait)
+        if wait == 10:
+            budget_io.status = 200 if ending == "recovers" else 500
+            time_machine.shift(alerts.alerting_args.budget_alert_ttl * (ending == "expires"))
+    assert not alerts.digest_buckets
+    assert caplog.text.count("its webhook never accepted") == 3 * (ending == "expires")
 
 
 async def test_digest_alerts_beyond_the_delivery_bound_wait_for_the_next_flush(budget_io: _BudgetIO) -> None:
