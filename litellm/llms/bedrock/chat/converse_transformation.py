@@ -3306,6 +3306,7 @@ class AmazonConverseConfig(BaseConfig):
         message: Message,
         tools: Sequence[Mapping[str, object]] | None = None,
         initial_finish_reason: str | None = None,
+        json_mode: bool = False,
     ) -> tuple[Message, str | None]:
         """
         Apply tool call transformation to a message.
@@ -3327,11 +3328,11 @@ class AmazonConverseConfig(BaseConfig):
                     and json_content.get("type") == "function"
                     and json_content.get("name") in tool_call_names
                 ):
-                    tool_calls: Final = [
-                        ChatCompletionMessageToolCall(
-                            function=Function(**_TOOL_CALL_IN_CONTENT.validate_python(json_content))
-                        )
-                    ]
+                    function: Final = Function(**_TOOL_CALL_IN_CONTENT.validate_python(json_content))
+                    if json_mode and function.name == RESPONSE_FORMAT_TOOL_NAME:
+                        answer: Final = self._unwrap_bedrock_properties(function.arguments)
+                        return message.model_copy(update={"content": answer}), returned_finish_reason
+                    tool_calls: Final = [ChatCompletionMessageToolCall(function=function)]
 
                     message.tool_calls = tool_calls
                     message.content = None
@@ -3703,6 +3704,7 @@ class AmazonConverseConfig(BaseConfig):
             message=_message,
             tools=None if sent_tools is None else _TOOLS_AS_SENT.validate_python(sent_tools),
             initial_finish_reason=initial_finish_reason,
+            json_mode=resolved_json_mode is True,
         )
         model_response.choices = [
             litellm.Choices(
