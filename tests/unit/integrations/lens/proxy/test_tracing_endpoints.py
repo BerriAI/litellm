@@ -323,6 +323,49 @@ def test_agent_spans_are_retried_later_when_lens_cannot_be_reached(client: TestC
     )
 
 
+@pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
+@pytest.mark.parametrize(
+    ("media_type", "empty_response"),
+    (("application/json", b"{}"), ("application/x-protobuf", b"")),
+)
+@pytest.mark.parametrize(
+    ("key_policy", "team_policy", "enabled"),
+    (
+        pytest.param({}, {"lens_enabled": False}, False, id="inherits-disabled-team"),
+        pytest.param({"lens_enabled": None}, {"lens_enabled": True}, True, id="inherits-enabled-team"),
+        pytest.param({"lens_enabled": False}, {"lens_enabled": True}, False, id="key-disabled"),
+        pytest.param({"lens_enabled": True}, {"lens_enabled": False}, True, id="key-enabled"),
+    ),
+)
+def test_agent_otlp_forwarding_respects_key_and_team_policy(
+    client: TestClient,
+    path: str,
+    media_type: str,
+    empty_response: bytes,
+    key_policy: dict[str, bool | None],
+    team_policy: dict[str, bool],
+    enabled: bool,
+) -> None:
+    received: Final = Queue[tuple[str, bytes]]()
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        received.put_nowait((request.url.path, request.content))
+        return httpx.Response(200, content=b"stored")
+
+    client.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        metadata=key_policy, team_metadata=team_policy
+    )
+    response: Final = _forward_agent_spans(client, httpx.MockTransport(accept), {"content-type": media_type}, path)
+
+    assert (response.status_code, response.content, response.headers["content-type"]) == (
+        200,
+        b"stored" if enabled else empty_response,
+        media_type,
+    )
+    assert (None if received.empty() else received.get_nowait()) == ((path, AGENT_SPANS) if enabled else None)
+    assert received.empty()
+
+
 def test_agent_spans_larger_than_the_forwarding_limit_are_refused_before_lens_sees_them(client: TestClient) -> None:
     received: Final = Queue[httpx.Request]()
 
