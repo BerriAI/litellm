@@ -45,6 +45,7 @@ from litellm.litellm_core_utils.ptu_pricing import (
 )
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
+from litellm.llms.custom_httpx.upstream_proxy import UPSTREAM_PROXY_PARAM, is_upstream_proxy_name
 from litellm.proxy._types import (
     BlockModelRequest,
     CommonProxyErrors,
@@ -3071,6 +3072,33 @@ class ModelManagementAuthChecks:
             )
 
     @staticmethod
+    def _reject_non_admin_named_upstream_proxy(
+        *,
+        incoming_params: Mapping[str, object] | None,
+        stored_params: GenericLiteLLMParams | None,
+        user_api_key_dict: UserAPIKeyAuth,
+    ) -> None:
+        if incoming_params is None or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+            return
+        proxy_name: Final = incoming_params.get(UPSTREAM_PROXY_PARAM)
+        if not is_upstream_proxy_name(proxy_name):
+            return
+        if (
+            stored_params is not None
+            and _decrypted_litellm_params(stored_params).get(UPSTREAM_PROXY_PARAM) == proxy_name
+        ):
+            return
+        raise ProxyException(
+            message=(
+                f"Only proxy admins can attach a proxy from Upstream Proxies to a model ({UPSTREAM_PROXY_PARAM!r}), "
+                "because the request then leaves with the credentials stored on that proxy. Set a proxy URL instead."
+            ),
+            type=ProxyErrorTypes.auth_error.value,
+            code=status.HTTP_403_FORBIDDEN,
+            param=UPSTREAM_PROXY_PARAM,
+        )
+
+    @staticmethod
     def _reject_team_inline_api_key_secret_reference(
         *,
         model_params: Deployment,
@@ -3157,6 +3185,11 @@ class ModelManagementAuthChecks:
             incoming_params=incoming_params,
             user_api_key_dict=user_api_key_dict,
             prisma_client=prisma_client,
+        )
+        ModelManagementAuthChecks._reject_non_admin_named_upstream_proxy(
+            incoming_params=incoming_params,
+            stored_params=model_params.litellm_params if member_operation == "update" else None,
+            user_api_key_dict=user_api_key_dict,
         )
 
         ## Check team model auth

@@ -11861,15 +11861,15 @@ class TestWifBoundaryReadsTheResultingDeployment:
         with pytest.raises(Exception, match="Only proxy admins can change 'ssl_verify'"):
             await self._patch_as_team_admin(updateLiteLLMParams.model_validate({"ssl_verify": False}))
 
-    @pytest.mark.asyncio
-    async def test_team_admin_can_still_pick_a_proxy_for_a_deployment_without_admin_owned_credentials(self):
-        """The gate protects admin-owned credentials, not the field: a team admin routing a model
-        they own with their own key keeps working, the same way changing its api_base does."""
+    @staticmethod
+    async def _patch_proxy_on_a_team_owned_model(upstream_proxy: str, *, stored_upstream_proxy: str | None = None):
         from litellm.proxy.management_endpoints.model_management_endpoints import patch_model
 
         team_admin, mock_prisma, existing_row = TestNonAdminCannotPersistWifFieldsOnModel._team_admin_patch_fixtures(
             server_owned_oauth=False
         )
+        if stored_upstream_proxy is not None:
+            existing_row.litellm_params["upstream_proxy"] = stored_upstream_proxy
 
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: proxy wiring under test
@@ -11890,15 +11890,50 @@ class TestWifBoundaryReadsTheResultingDeployment:
         ):
             result = await patch_model(
                 model_id="oauth-client-patch-1",
-                patch_data=updateDeployment(litellm_params=updateLiteLLMParams(upstream_proxy="http://egress.jp:3128")),
+                patch_data=updateDeployment(litellm_params=updateLiteLLMParams(upstream_proxy=upstream_proxy)),
                 user_api_key_dict=team_admin,
             )
+        return result, existing_row, mock_prisma
+
+    @staticmethod
+    def _saved_upstream_proxy(mock_prisma: MagicMock) -> object:
+        return json.loads(mock_prisma.db.litellm_proxymodeltable.update.await_args.kwargs["data"]["litellm_params"])[
+            "upstream_proxy"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_team_admin_can_still_pick_a_proxy_for_a_deployment_without_admin_owned_credentials(self):
+        """The gate protects admin-owned credentials, not the field: a team admin routing a model
+        they own with their own key keeps working, the same way changing its api_base does."""
+        result, existing_row, mock_prisma = await self._patch_proxy_on_a_team_owned_model("http://egress.jp:3128")
 
         assert result is existing_row
-        saved_params = json.loads(
-            mock_prisma.db.litellm_proxymodeltable.update.await_args.kwargs["data"]["litellm_params"]
+        assert self._saved_upstream_proxy(mock_prisma) == "http://egress.jp:3128"
+
+    @pytest.mark.asyncio
+    async def test_team_admin_cannot_attach_a_named_proxy(self):
+        """A named proxy sends the request with the username and password a proxy admin stored on it,
+        so attaching one lends that egress access to a model whose api_base the team chose."""
+        with pytest.raises(ProxyException, match="Only proxy admins can attach a proxy from Upstream Proxies") as denied:
+            await self._patch_proxy_on_a_team_owned_model("tokyo-egress")
+
+        assert denied.value.code == "403"
+        assert denied.value.param == "upstream_proxy"
+
+    @pytest.mark.asyncio
+    async def test_team_admin_cannot_swap_the_named_proxy_an_admin_attached(self):
+        with pytest.raises(ProxyException, match="Only proxy admins can attach a proxy from Upstream Proxies"):
+            await self._patch_proxy_on_a_team_owned_model("frankfurt-egress", stored_upstream_proxy="tokyo-egress")
+
+    @pytest.mark.asyncio
+    async def test_team_admin_edit_can_resend_the_named_proxy_an_admin_attached(self):
+        """The edit form sends every field back, so an unchanged name must not turn each team edit into a 403."""
+        result, existing_row, mock_prisma = await self._patch_proxy_on_a_team_owned_model(
+            "tokyo-egress", stored_upstream_proxy="tokyo-egress"
         )
-        assert saved_params["upstream_proxy"] == "http://egress.jp:3128"
+
+        assert result is existing_row
+        assert self._saved_upstream_proxy(mock_prisma) == "tokyo-egress"
 
 
 class TestFederationGateScopesToWhatTheWriteTouches:

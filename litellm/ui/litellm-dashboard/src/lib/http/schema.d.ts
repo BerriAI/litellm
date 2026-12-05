@@ -20383,7 +20383,10 @@ export interface paths {
         /** List Upstream Proxies */
         get: operations["list_upstream_proxies_upstream_proxies_get"];
         put?: never;
-        /** Create Upstream Proxy */
+        /**
+         * Create Upstream Proxy
+         * @description Registers a named upstream proxy that models and credentials can select by name.
+         */
         post: operations["create_upstream_proxy_upstream_proxies_post"];
         delete?: never;
         options?: never;

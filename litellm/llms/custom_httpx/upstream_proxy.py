@@ -85,6 +85,10 @@ def validate_upstream_proxy_name(value: str) -> str:
     return value
 
 
+def is_upstream_proxy_name(value: object) -> bool:
+    return isinstance(value, str) and _PROXY_NAME.fullmatch(value) is not None
+
+
 def validate_upstream_proxy_host(value: str) -> str:
     host: Final = value.strip().removeprefix("[").removesuffix("]")
     try:

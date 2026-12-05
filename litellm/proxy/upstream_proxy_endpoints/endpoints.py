@@ -27,6 +27,8 @@ router: Final = APIRouter(prefix="/upstream_proxies", tags=["upstream proxy mana
 
 
 class UpstreamProxyView(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
     name: str
     protocol: UpstreamProxyProtocol
     host: str
@@ -39,6 +41,8 @@ class UpstreamProxyView(LiteLLMBaseModel):
 
 
 class UpstreamProxyList(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
     proxies: tuple[UpstreamProxyView, ...]
 
 
@@ -152,6 +156,7 @@ async def create_upstream_proxy(
     repository: Annotated[ConfigRowStore, Depends(config_repository)],
     references: Annotated[ProxyReferences, Depends(current_references)],
 ) -> UpstreamProxyList:
+    """Registers a named upstream proxy that models and credentials can select by name."""
     stored: Final = await load_stored_upstream_proxies(repository)
     if any(existing.name == proxy.name for existing in stored.proxies):
         raise HTTPException(status_code=409, detail=f"Upstream proxy {proxy.name!r} already exists.")

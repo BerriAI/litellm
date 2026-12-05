@@ -2635,7 +2635,7 @@ def client(original_function):
             clamp_max_tokens(model, args, kwargs, call_type)
             # MODEL CALL
             try:
-                with upstream_proxy_scope(kwargs.get(UPSTREAM_PROXY_PARAM), lambda: False):
+                with upstream_proxy_scope(kwargs.get(UPSTREAM_PROXY_PARAM), lambda: False):  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # kwargs is the untyped request dict
                     result = original_function(*args, **kwargs)
             except Exception as deployment_error:
                 report_failed_sync_fallback_attempt(kwargs, call_type, deployment_error)
@@ -2950,7 +2950,7 @@ def client(original_function):
                 else kwargs
             )
             try:
-                with upstream_proxy_scope(call_kwargs.get(UPSTREAM_PROXY_PARAM), _aiohttp_transport_in_use):
+                with upstream_proxy_scope(call_kwargs.get(UPSTREAM_PROXY_PARAM), _aiohttp_transport_in_use):  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # kwargs is the untyped request dict
                     async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                         result = await original_function(*args, **call_kwargs)
             except Exception as deployment_error:
