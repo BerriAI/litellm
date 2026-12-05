@@ -16,7 +16,7 @@ from litellm.anthropic_interface.exceptions import (
     AnthropicExceptionMapping,
 )
 from litellm.integrations.custom_guardrail import ModifyResponseException
-from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
+from litellm.litellm_core_utils.agentic_followup_failure import bills_served_rounds
 from litellm.litellm_core_utils.tool_fields import first_validation_error
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.anthropic.count_tokens.transformation import COUNT_TOKEN_OPTION_NAMES, without_dropped_paths
@@ -270,9 +270,7 @@ async def anthropic_response(
             model_id=model_id,
             version=version,
             response_cost=(
-                failure_row_response_cost(base_llm_response_processor.data)
-                if is_agentic_followup_failure(answered)
-                else 0
+                failure_row_response_cost(base_llm_response_processor.data) if bills_served_rounds(answered) else 0
             ),
             model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
             request_data=data,
