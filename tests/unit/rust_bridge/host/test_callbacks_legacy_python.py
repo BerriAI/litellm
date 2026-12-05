@@ -14,7 +14,7 @@ import litellm
 from litellm._internal_context import is_internal_call
 from litellm.cost.shared.pricing_bridge import AdjustFacts, CallFacts, price, priced_usage
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.litellm_logging import Logging, billed_at_call_start
 from litellm.rust_bridge.host import callbacks_legacy_python as legacy
 from litellm.rust_bridge.host.callbacks_legacy_python import failure_handler, setup
 from litellm.types.utils import ModelResponse, Usage
@@ -611,15 +611,16 @@ def test_a_route_priced_messages_call_is_logged_as_main_prices_it_and_never_repr
         adjust=AdjustFacts(provider="anthropic", model=None, region=None),
     )
     assert receipt is not None
-    priced_by_python: Final = _routed_messages_logger()
-    expected_cost: Final = litellm.completion_cost(
-        completion_response=ModelResponse(model="claude-opus-5-5", usage=_route_usage()),
-        model="claude-opus-5-5",
-        custom_llm_provider="anthropic",
-        call_type="anthropic_messages",
-        litellm_logging_obj=priced_by_python,
-    )
     logger: Final = _routed_messages_logger()
+    priced_by_python: Final = _routed_messages_logger()
+    with billed_at_call_start(logger.priced_start_time):
+        expected_cost: Final = litellm.completion_cost(
+            completion_response=ModelResponse(model="claude-opus-5-5", usage=_route_usage()),
+            model="claude-opus-5-5",
+            custom_llm_provider="anthropic",
+            call_type="anthropic_messages",
+            litellm_logging_obj=priced_by_python,
+        )
 
     legacy.record_route_cost(logger, receipt, None, None, None)
 

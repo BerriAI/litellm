@@ -355,8 +355,10 @@ def record_route_cost(
         logger.record_route_metering()
         return
     from litellm.cost.shared.rust_pricing import store_receipt_breakdown
+    from litellm.litellm_core_utils.litellm_logging import billed_at_call_start
 
-    store_receipt_breakdown(logger, receipt, service_tier, data_residency, vertex_location)
+    with billed_at_call_start(logger.priced_start_time):
+        store_receipt_breakdown(logger, receipt, service_tier, data_residency, vertex_location)
     logger.record_route_cost(receipt.total)
 
 
