@@ -506,11 +506,17 @@ def _with_file_data_placeholders(message: AllMessageValues) -> AllMessageValues:
     return swapped  # pyright: ignore[reportReturnType]  # the same message with its remote file_data swapped
 
 
-def with_remote_media_placeholders(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+def with_inlined_media_placeholders(
+    messages: Sequence[AllMessageValues], should_inline: Callable[[RemoteMedia], bool]
+) -> tuple[AllMessageValues, ...]:
     placeholders: Final = MappingProxyType(
-        dict.fromkeys(_remote_urls_to_inline(messages, inline_every_remote_url), _REMOTE_MEDIA_PLACEHOLDER)
+        dict.fromkeys(_remote_urls_to_inline(messages, should_inline), _REMOTE_MEDIA_PLACEHOLDER)
     )
-    inlined: Final = (_inline_message(message, placeholders, inline_every_remote_url) for message in messages)
+    return tuple(_inline_message(message, placeholders, should_inline) for message in messages)
+
+
+def with_remote_media_placeholders(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+    inlined: Final = with_inlined_media_placeholders(messages, inline_every_remote_url)
     return tuple(_with_file_data_placeholders(message) for message in inlined)
 
 

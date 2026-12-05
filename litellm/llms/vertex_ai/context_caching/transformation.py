@@ -5,7 +5,7 @@ Why separate file? Make it easy to see how transformation works
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType
@@ -152,45 +152,65 @@ def _marked_block(messages: Sequence[AllMessageValues]) -> _MarkedBlock | None:
 
 def cached_block_ttl(messages: Sequence[AllMessageValues]) -> str | None:
     """
-    The TTL the caller marked on the first continuous cached block, read before separate_cached_messages trims a
-    later system run off either end of it, so a reminder that carries the only TTL still sets how long the cache
-    lives.
+    The TTL the caller marked on the leading system run or the first continuous cached block, read before
+    separate_cached_messages trims a later system run off either end of that block, so a reminder that carries
+    the only TTL still sets how long the cache lives.
     """
     marked: Final = _marked_block(messages)
     if marked is None:
         return None
-    return extract_ttl_from_cached_messages(messages[marked.block.start : marked.block.stop])
+    return extract_ttl_from_cached_messages(
+        [*messages[: marked.leading_run_end], *(messages[idx] for idx in marked.block)]
+    )
+
+
+def _the_next_turn_reads_only_the_system_run(
+    messages: Sequence[AllMessageValues], marked: _MarkedBlock, block_start: int, block_cached_end: int
+) -> bool:
+    return all(is_system_message(message) for message in messages[block_cached_end:]) and any(
+        not is_system_message(message) for message in messages[marked.leading_run_end : block_start]
+    )
 
 
 def separate_cached_messages(
     messages: list[AllMessageValues],
+    cache_accepts: Callable[[Sequence[AllMessageValues]], bool],
     supports_system_message: bool = True,
 ) -> tuple[list[AllMessageValues], list[AllMessageValues]]:
     """
-    Returns the first continuous block of cached messages and the remaining messages.
+    Returns the messages that go into the cachedContent and the remaining messages.
 
-    The leading run of system messages outside that block stays as it is in the remaining messages, so it still
-    becomes the system_instruction. Every later system message comes back already converted to a user turn in
-    place, so a reminder added each turn is never hoisted into a system_instruction beside the cachedContent. A
-    later system run that starts or ends the cached block stays out of it too, since the cache would put it
-    ahead of the turns it follows, or let a block that ends on a model turn reach the cache only because a
-    reminder follows it. A model without system message support gets its later system messages back as they
-    are, so the request renders them the way it does without a cache.
+    Gemini reads a cachedContent as a prefix of contents, so the cached set is the whole conversation prefix
+    ending at the first continuous block of cached messages. A later system message inside that prefix stays in
+    its place and becomes a user turn there. A later system run that ends the cached block stays out of the
+    cached set, since it would let a block that ends on a model turn reach the cache only because a reminder
+    follows it, and a block made only of such a run caches nothing, so a reminder added each turn changes
+    neither the cached set nor its cache key. A block that would leave only system messages uncached caches the
+    leading system run alone when an unmarked turn comes before the block, since a client that marks each newest
+    turn never reads a cache of the whole conversation again, while it reads the system run every turn.
+    Otherwise the whole marked prefix is cached, so a repeat of the same request reads it. A prefix the cache
+    does not accept caches the leading system run alone, and its turns go out uncached. The leading run of
+    system messages outside the cached set stays as it is in the remaining messages, so it still becomes the
+    system_instruction, and every later system message there comes back already converted to a user turn in
+    place. A model without system message support gets its later system messages back as they are, so the
+    request renders them the way it does without a cache.
     """
     marked: Final = _marked_block(messages)
     if marked is None:
         return [], messages
 
     block_start: Final = _cached_block_start(messages, marked.leading_run_end, marked.block.start, marked.block.stop)
-    cached_block: Final = range(
-        block_start, _cached_block_end(messages, marked.leading_run_end, block_start, marked.block.stop)
-    )
-    uncached: Final = tuple((idx, message) for idx, message in enumerate(messages) if idx not in cached_block)
-    later_messages: Final = tuple(message for idx, message in uncached if idx >= marked.leading_run_end)
+    block_end: Final = _cached_block_end(messages, marked.leading_run_end, block_start, marked.block.stop)
+    block_cached_end: Final = max(marked.leading_run_end, block_end) if block_start < block_end else 0
+    caches_the_system_run_alone: Final = (
+        block_cached_end > 0 and not cache_accepts(messages[:block_cached_end])
+    ) or _the_next_turn_reads_only_the_system_run(messages, marked, block_start, block_cached_end)
+    cached_end: Final = marked.leading_run_end if caches_the_system_run_alone else block_cached_end
+    later_messages: Final = messages[max(cached_end, marked.leading_run_end) :]
     return (
-        messages[cached_block.start : cached_block.stop],
+        messages[:cached_end],
         [
-            *(message for idx, message in uncached if idx < marked.leading_run_end),
+            *messages[cached_end : marked.leading_run_end],
             *(
                 place_mid_conversation_system(later_messages, supports_mid_conversation_system=False)
                 if supports_system_message
@@ -236,6 +256,7 @@ def transform_openai_messages_to_gemini_context_caching(
     vertex_project: str | None,
     vertex_location: str | None,
     drop_params: bool = False,
+    litellm_params: Mapping[str, object] | None = None,
 ) -> CachedContentRequestBody:
     supports_system_message: Final = get_supports_system_message(model=model, custom_llm_provider=custom_llm_provider)
 
@@ -250,7 +271,7 @@ def transform_openai_messages_to_gemini_context_caching(
     transformed_messages: Final = gemini_convert_messages_with_history(
         messages=new_messages,
         model=model,
-        litellm_params={"drop_params": drop_params},
+        litellm_params={**(litellm_params or {}), "drop_params": drop_params},
         custom_llm_provider=custom_llm_provider,
         ends_request=False,
     )

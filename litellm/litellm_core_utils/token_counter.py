@@ -394,9 +394,11 @@ class _MessageCountParams:
         self,
         model: str,
         custom_tokenizer: dict | SelectTokenizerResponse | None,
+        unreadable_block_tokens: int | None = None,
     ):
         from litellm.utils import print_verbose
 
+        self.unreadable_block_tokens = unreadable_block_tokens
         actual_model: Final = _fix_model_name(model)
         if uses_legacy_message_accounting(model):
             self.tokens_per_message = 4  # every message follows <|start|>{role/name}\n{content}<|end|>\n
@@ -486,12 +488,14 @@ def messages_reach_token_count(
     threshold: int,
     tools: list[ChatCompletionToolParam] | None = None,
     use_default_image_token_count: bool = False,
+    unreadable_block_tokens: int | None = None,
 ) -> bool:
     """Whether ``messages`` plus ``tools`` hold at least ``threshold`` prompt tokens for ``model``.
 
     Same arithmetic as ``token_counter(messages=..., tools=...) >= threshold``, counted one message
     at a time and stopped at the first message that crosses the threshold, so a prompt far above it
-    costs the tokenizer a few messages rather than the whole conversation.
+    costs the tokenizer a few messages rather than the whole conversation. ``unreadable_block_tokens``,
+    when set, is what each top-level content block the counter cannot read adds instead of raising.
     """
     from litellm.utils import convert_list_message_to_dict
 
@@ -500,7 +504,7 @@ def messages_reach_token_count(
     new_messages: Final = cast(  # cast-ok: convert_list_message_to_dict is untyped, same as token_counter
         list[AllMessageValues], convert_list_message_to_dict(messages)
     )
-    params: Final = _MessageCountParams(model, None)
+    params: Final = _MessageCountParams(model, None, unreadable_block_tokens)
     includes_system_message: Final = any(message.get("role", None) == "system" for message in new_messages)
     per_message_counts: Final = (
         _count_messages(params, [message], use_default_image_token_count, None) for message in new_messages
@@ -577,6 +581,7 @@ def _count_messages(
                     value,
                     use_default_image_token_count,
                     default_token_count,
+                    unreadable_block_tokens=params.unreadable_block_tokens,
                 )
             elif key == "search_results" and isinstance(value, list):
                 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -950,6 +955,18 @@ def _count_anthropic_content(
     return tokens
 
 
+_ContentBlock = (
+    str
+    | OpenAIMessageContentListBlock
+    | ChatCompletionThinkingBlock
+    | ChatCompletionRedactedThinkingBlock
+    | AnthropicMessagesTextParam
+    | AnthropicMessagesImageParam
+    | AnthropicMessagesDocumentParam
+    | AnthropicSearchResultParam
+)
+
+
 def _count_content_list(
     count_function: TokenCounterFunction,
     content_list: str
@@ -964,70 +981,17 @@ def _count_content_list(
     ],
     use_default_image_token_count: bool,
     default_token_count: int | None,
+    *,
+    unreadable_block_tokens: int | None = None,
 ) -> int:
     """Recursively count tokens from a list of content blocks."""
     try:
-        num_tokens = 0
-        for c in content_list:
-            if isinstance(c, str):
-                num_tokens += count_function(c)
-            elif c["type"] in ("text", "fallback"):
-                num_tokens += count_function(str(text)) if (text := c.get("text", "")) or c["type"] == "text" else 0
-            elif c["type"] == "image_url":
-                image_url = c.get("image_url")
-                num_tokens += _count_image_tokens(image_url, use_default_image_token_count)
-            elif c["type"] == "image":
-                num_tokens += calculate_img_tokens(
-                    data=_anthropic_image_source_data(c["source"]),
-                    mode="auto",
-                    use_default_image_token_count=use_default_image_token_count,
-                )
-            elif c["type"] == "document":
-                num_tokens += _count_document_tokens(
-                    c,
-                    count_function,
-                    use_default_image_token_count,
-                    default_token_count,
-                )
-            elif c["type"] == "file":
-                num_tokens += _count_file_tokens(
-                    c.get("file"),
-                    count_function,
-                    use_default_image_token_count,
-                )
-            elif c["type"] in ("tool_use", "tool_result", "search_result"):
-                num_tokens += _count_anthropic_content(
-                    c,
-                    count_function,
-                    use_default_image_token_count,
-                    default_token_count,
-                )
-            elif c["type"] in ("thinking", "redacted_thinking"):
-                # Claude extended thinking content block
-                # Count the thinking text and skip the opaque blobs (signature, redacted data)
-                thinking_text = str(c.get("thinking", ""))
-                if thinking_text:
-                    num_tokens += count_function(thinking_text)
-            elif c["type"] == "tool_reference":
-                # Anthropic tool-search reference block: a lightweight pointer to
-                # a deferred tool, e.g. {"type": "tool_reference", "tool_name": ...}.
-                # The full tool definition is counted via the `tools` param, so we
-                # only count the referenced name here. Without this branch,
-                # token_counter raises on tool-search traffic; on the streaming
-                # anthropic_messages path that nulls response_cost and causes the
-                # proxy to drop the SpendLogs row entirely (silent cost undercount).
-                tool_name = str(c.get("tool_name") or "")
-                if tool_name:
-                    num_tokens += count_function(tool_name)
-            else:
-                content_type = c.get("type", type(c).__name__) if isinstance(c, dict) else type(c).__name__
-                raise UnsupportedContentTypeError(
-                    f"Invalid content item type: {content_type}. "
-                    f"Expected str or dict with 'type' field "
-                    f"(text, image_url, image, document, file, tool_use, tool_result, thinking, redacted_thinking, "
-                    f"tool_reference, search_result, fallback)."
-                )
-        return num_tokens
+        return sum(
+            _content_block_tokens_or_unreadable(
+                count_function, c, use_default_image_token_count, default_token_count, unreadable_block_tokens
+            )
+            for c in content_list
+        )
     except Exception as e:
         if default_token_count is not None:
             return default_token_count
@@ -1035,6 +999,83 @@ def _count_content_list(
         raise error_type(
             f"Error getting number of tokens from content list: {e}, default_token_count={default_token_count}"
         )
+
+
+def _content_block_tokens_or_unreadable(
+    count_function: TokenCounterFunction,
+    c: _ContentBlock,
+    use_default_image_token_count: bool,
+    default_token_count: int | None,
+    unreadable_block_tokens: int | None,
+) -> int:
+    try:
+        return _content_block_tokens(count_function, c, use_default_image_token_count, default_token_count)
+    except Exception:
+        if unreadable_block_tokens is None:
+            raise
+        return unreadable_block_tokens
+
+
+def _content_block_tokens(
+    count_function: TokenCounterFunction,
+    c: _ContentBlock,
+    use_default_image_token_count: bool,
+    default_token_count: int | None,
+) -> int:
+    if isinstance(c, str):
+        return count_function(c)
+    if c["type"] in ("text", "fallback"):
+        return count_function(str(text)) if (text := c.get("text", "")) or c["type"] == "text" else 0
+    if c["type"] == "image_url":
+        return _count_image_tokens(c.get("image_url"), use_default_image_token_count)
+    if c["type"] == "image":
+        return calculate_img_tokens(
+            data=_anthropic_image_source_data(c["source"]),
+            mode="auto",
+            use_default_image_token_count=use_default_image_token_count,
+        )
+    if c["type"] == "document":
+        return _count_document_tokens(
+            c,
+            count_function,
+            use_default_image_token_count,
+            default_token_count,
+        )
+    if c["type"] == "file":
+        return _count_file_tokens(
+            c.get("file"),
+            count_function,
+            use_default_image_token_count,
+        )
+    if c["type"] in ("tool_use", "tool_result", "search_result"):
+        return _count_anthropic_content(
+            c,
+            count_function,
+            use_default_image_token_count,
+            default_token_count,
+        )
+    if c["type"] in ("thinking", "redacted_thinking"):
+        # Claude extended thinking content block
+        # Count the thinking text and skip the opaque blobs (signature, redacted data)
+        thinking_text: Final = str(c.get("thinking", ""))
+        return count_function(thinking_text) if thinking_text else 0
+    if c["type"] == "tool_reference":
+        # Anthropic tool-search reference block: a lightweight pointer to
+        # a deferred tool, e.g. {"type": "tool_reference", "tool_name": ...}.
+        # The full tool definition is counted via the `tools` param, so we
+        # only count the referenced name here. Without this branch,
+        # token_counter raises on tool-search traffic; on the streaming
+        # anthropic_messages path that nulls response_cost and causes the
+        # proxy to drop the SpendLogs row entirely (silent cost undercount).
+        tool_name: Final = str(c.get("tool_name") or "")
+        return count_function(tool_name) if tool_name else 0
+    content_type: Final = c.get("type", type(c).__name__) if isinstance(c, dict) else type(c).__name__
+    raise UnsupportedContentTypeError(
+        f"Invalid content item type: {content_type}. "
+        f"Expected str or dict with 'type' field "
+        f"(text, image_url, image, document, file, tool_use, tool_result, thinking, redacted_thinking, "
+        f"tool_reference, search_result, fallback)."
+    )
 
 
 def _format_function_definitions(tools: Sequence[object]) -> str:

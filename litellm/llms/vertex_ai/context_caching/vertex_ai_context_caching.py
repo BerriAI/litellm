@@ -1,4 +1,5 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from functools import partial
 from typing import Final, Literal
 
 import httpx
@@ -9,22 +10,38 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.caching.caching import Cache, LiteLLMCacheType
 from litellm.constants import MINIMUM_PROMPT_CACHE_TOKEN_COUNT
+from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.prompt_templates.image_handling import (
+    async_inline_remote_media,
+    inline_remote_media,
+    with_inlined_media_placeholders,
+)
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
+    split_leading_system_run,
+)
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
     get_async_httpx_client,
 )
 from litellm.llms.openai.openai import AllMessageValues
+from litellm.types.llms.openai import ChatCompletionToolParam
 from litellm.utils import is_prompt_caching_valid_prompt
 
 from ..common_utils import (
+    GEMINI_FILES_API_URI_PREFIXES,
     VertexAIError,
     gemini_creates_explicit_context_caches,
     get_supports_system_message,
     get_vertex_base_url,
 )
-from ..gemini.transformation import reject_system_message_videos
+from ..gemini.transformation import (
+    openai_messages_may_need_sync_gcs_metadata_fetch,
+    reject_system_message_videos,
+    should_inline_remote_media,
+    web_media_gemini_fetches,
+)
 from ..vertex_llm_base import VertexBase
 from .transformation import (
     cached_block_ttl,
@@ -83,6 +100,92 @@ class _CreatedCachedContentRoot(RootModel[_CreatedCachedContent]):
 def _record_cache_creation_tokens(logging_obj: Logging, created: _CreatedCachedContent) -> None:
     tokens: Final = (created.get("usageMetadata") or {}).get("totalTokenCount") or 0
     logging_obj.vertex_ai_cache_creation_input_tokens = max(tokens, 0)  # rebind-ok: set provider count
+
+
+def _clears_the_cache_floor(
+    messages: Sequence[AllMessageValues],
+    model: str,
+    tools: Sequence[ChatCompletionToolParam] | None,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+) -> bool:
+    return is_prompt_caching_valid_prompt(
+        model=model,
+        messages=list(messages),
+        tools=None if tools is None else list(tools),
+        custom_llm_provider=custom_llm_provider,
+        unreadable_block_tokens=0,
+    )
+
+
+def _conversation_turns_start(
+    cached_messages: Sequence[AllMessageValues],
+    model: str,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+) -> int:
+    if not get_supports_system_message(model=model, custom_llm_provider=custom_llm_provider):
+        return 0
+    leading_system_run, _ = split_leading_system_run(cached_messages)
+    return len(leading_system_run)
+
+
+def _links_web_media_gemini_fetches(
+    cached_messages: Sequence[AllMessageValues],
+    model: str,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+) -> bool:
+    turns: Final = with_inlined_media_placeholders(
+        cached_messages[_conversation_turns_start(cached_messages, model, custom_llm_provider) :],
+        should_inline_remote_media(custom_llm_provider),
+    )
+    return any(not url.startswith(GEMINI_FILES_API_URI_PREFIXES) for url in web_media_gemini_fetches(turns))
+
+
+def _cached_contents_accepts(
+    cached_messages: Sequence[AllMessageValues],
+    model: str,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+) -> bool:
+    return cached_messages_end_on_supported_turn(cached_messages) and not _links_web_media_gemini_fetches(
+        cached_messages, model, custom_llm_provider
+    )
+
+
+def _cached_turns_link_web_media(
+    cached_messages: Sequence[AllMessageValues],
+    model: str,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+) -> bool:
+    if not _links_web_media_gemini_fetches(cached_messages, model, custom_llm_provider):
+        return False
+    verbose_logger.debug(
+        "Vertex AI context caching: a cached turn links web media that Gemini fetches itself, which the "
+        "cachedContents API does not take. Skipping context caching."
+    )
+    return True
+
+
+def _inline_cached_turns(
+    cached_messages: Sequence[AllMessageValues],
+    model: str,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+) -> tuple[AllMessageValues, ...]:
+    turns_start: Final = _conversation_turns_start(cached_messages, model, custom_llm_provider)
+    turns: Final = inline_remote_media(
+        list(cached_messages[turns_start:]), should_inline=should_inline_remote_media(custom_llm_provider)
+    )
+    return (*cached_messages[:turns_start], *turns)
+
+
+async def _async_inline_cached_turns(
+    cached_messages: Sequence[AllMessageValues],
+    model: str,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+) -> tuple[AllMessageValues, ...]:
+    turns_start: Final = _conversation_turns_start(cached_messages, model, custom_llm_provider)
+    turns: Final = await async_inline_remote_media(
+        list(cached_messages[turns_start:]), should_inline=should_inline_remote_media(custom_llm_provider)
+    )
+    return (*cached_messages[:turns_start], *turns)
 
 
 def _reject_system_message_videos_gemini_would_drop(
@@ -345,6 +448,7 @@ class ContextCachingEndpoints(VertexBase):
         extra_headers: dict | None = None,
         cached_content: str | None = None,
         drop_params: bool = False,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> tuple[list[AllMessageValues], dict, str | None]:
         """
         Receives
@@ -362,11 +466,19 @@ class ContextCachingEndpoints(VertexBase):
         supports_system_message: Final = get_supports_system_message(
             model=model, custom_llm_provider=custom_llm_provider
         )
+        clears_the_cache_floor: Final = partial(
+            _clears_the_cache_floor,
+            model=model,
+            tools=optional_params.get("tools"),
+            custom_llm_provider=custom_llm_provider,
+        )
         cached_messages, non_cached_messages = separate_cached_messages(
-            messages=messages, supports_system_message=supports_system_message
+            messages=messages,
+            cache_accepts=partial(_cached_contents_accepts, model=model, custom_llm_provider=custom_llm_provider),
+            supports_system_message=supports_system_message,
         )
 
-        if len(cached_messages) == 0:
+        if len(cached_messages) == 0 or _cached_turns_link_web_media(cached_messages, model, custom_llm_provider):
             return messages, optional_params, None
 
         if not gemini_creates_explicit_context_caches(model, custom_llm_provider):
@@ -386,12 +498,7 @@ class ContextCachingEndpoints(VertexBase):
 
         # Gemini requires a minimum of 1024 tokens for context caching.
         # Skip caching if the cached content is too small to avoid API errors.
-        if not is_prompt_caching_valid_prompt(
-            model=model,
-            messages=cached_messages,
-            tools=optional_params.get("tools"),
-            custom_llm_provider=custom_llm_provider,
-        ):
+        if not clears_the_cache_floor(cached_messages):
             verbose_logger.debug(
                 "Vertex AI context caching: cached content is below minimum token "
                 "count (%d). Skipping context caching.",
@@ -459,13 +566,14 @@ class ContextCachingEndpoints(VertexBase):
         ## TRANSFORM REQUEST
         cached_content_request_body: Final = transform_openai_messages_to_gemini_context_caching(
             model=model,
-            messages=cached_messages,
+            messages=list(_inline_cached_turns(cached_messages, model, custom_llm_provider)),
             cache_key=generated_cache_key,
             ttl=ttl,
             custom_llm_provider=custom_llm_provider,
             vertex_project=vertex_project,
             vertex_location=vertex_location,
             drop_params=drop_params,
+            litellm_params=litellm_params,
         )
 
         cached_content_request_body["tools"] = tools
@@ -521,6 +629,7 @@ class ContextCachingEndpoints(VertexBase):
         extra_headers: dict | None = None,
         cached_content: str | None = None,
         drop_params: bool = False,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> tuple[list[AllMessageValues], dict, str | None]:
         """
         Receives
@@ -538,11 +647,19 @@ class ContextCachingEndpoints(VertexBase):
         supports_system_message: Final = get_supports_system_message(
             model=model, custom_llm_provider=custom_llm_provider
         )
+        clears_the_cache_floor: Final = partial(
+            _clears_the_cache_floor,
+            model=model,
+            tools=optional_params.get("tools"),
+            custom_llm_provider=custom_llm_provider,
+        )
         cached_messages, non_cached_messages = separate_cached_messages(
-            messages=messages, supports_system_message=supports_system_message
+            messages=messages,
+            cache_accepts=partial(_cached_contents_accepts, model=model, custom_llm_provider=custom_llm_provider),
+            supports_system_message=supports_system_message,
         )
 
-        if len(cached_messages) == 0:
+        if len(cached_messages) == 0 or _cached_turns_link_web_media(cached_messages, model, custom_llm_provider):
             return messages, optional_params, None
 
         if not gemini_creates_explicit_context_caches(model, custom_llm_provider):
@@ -562,12 +679,7 @@ class ContextCachingEndpoints(VertexBase):
 
         # Gemini requires a minimum of 1024 tokens for context caching.
         # Skip caching if the cached content is too small to avoid API errors.
-        if not is_prompt_caching_valid_prompt(
-            model=model,
-            messages=cached_messages,
-            tools=optional_params.get("tools"),
-            custom_llm_provider=custom_llm_provider,
-        ):
+        if not clears_the_cache_floor(cached_messages):
             verbose_logger.debug(
                 "Vertex AI context caching: cached content is below minimum token "
                 "count (%d). Skipping context caching.",
@@ -629,15 +741,23 @@ class ContextCachingEndpoints(VertexBase):
             return non_cached_messages, optional_params, google_cache_name
 
         ## TRANSFORM REQUEST
-        cached_content_request_body: Final = transform_openai_messages_to_gemini_context_caching(
+        inlined_turns: Final = list(await _async_inline_cached_turns(cached_messages, model, custom_llm_provider))
+        transform: Final = partial(
+            transform_openai_messages_to_gemini_context_caching,
             model=model,
-            messages=cached_messages,
+            messages=inlined_turns,
             cache_key=generated_cache_key,
             ttl=ttl,
             custom_llm_provider=custom_llm_provider,
             vertex_project=vertex_project,
             vertex_location=vertex_location,
             drop_params=drop_params,
+            litellm_params=litellm_params,
+        )
+        cached_content_request_body: Final = (
+            await asyncify(transform)()
+            if openai_messages_may_need_sync_gcs_metadata_fetch(inlined_turns)
+            else transform()
         )
 
         cached_content_request_body["tools"] = tools

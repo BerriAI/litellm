@@ -1,11 +1,17 @@
+import asyncio
+import base64
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from itertools import chain
 from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import respx
+import responses
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -16,7 +22,14 @@ from litellm.llms.vertex_ai.context_caching.transformation import transform_open
 from litellm.llms.vertex_ai.context_caching.vertex_ai_context_caching import (
     ContextCachingEndpoints,
 )
-from litellm.types.llms.openai import AllMessageValues
+from litellm.types.llms.openai import (
+    AllMessageValues,
+    ChatCompletionAssistantMessage,
+    ChatCompletionImageUrlObject,
+    ChatCompletionSystemMessage,
+    ChatCompletionToolParam,
+    ChatCompletionUserMessage,
+)
 
 
 @pytest.fixture
@@ -1759,6 +1772,97 @@ class TestContextCachingEndpoints:
         self.mock_async_client.post.assert_not_called()
 
 
+def _marked_user(text: str) -> ChatCompletionUserMessage:
+    return {"role": "user", "content": [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]}
+
+
+_SYSTEM: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "sys"}
+_Q1: Final[ChatCompletionUserMessage] = {"role": "user", "content": "Q1"}
+_A1: Final[ChatCompletionAssistantMessage] = {"role": "assistant", "content": "A1"}
+_A2: Final[ChatCompletionAssistantMessage] = {"role": "assistant", "content": "A2"}
+_Q3: Final[ChatCompletionUserMessage] = {"role": "user", "content": "Q3"}
+_MARKED_Q2: Final = _marked_user("Q2")
+_MARKED_SYSTEM: Final[ChatCompletionSystemMessage] = {
+    "role": "system",
+    "content": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}],
+}
+
+
+@pytest.mark.parametrize(
+    ("messages", "cache_accepts", "expected_cached", "expected_non_cached"),
+    [
+        pytest.param(
+            [_SYSTEM, _Q1, _A1, _MARKED_Q2],
+            True,
+            [_SYSTEM],
+            [_Q1, _A1, _MARKED_Q2],
+            id="marked-latest-turn",
+        ),
+        pytest.param(
+            [_MARKED_SYSTEM, _MARKED_Q2],
+            True,
+            [_MARKED_SYSTEM, _MARKED_Q2],
+            [],
+            id="fully-marked",
+        ),
+        pytest.param(
+            [_SYSTEM, _MARKED_Q2],
+            True,
+            [_SYSTEM, _MARKED_Q2],
+            [],
+            id="one-marked-turn",
+        ),
+        pytest.param(
+            [_MARKED_Q2],
+            True,
+            [_MARKED_Q2],
+            [],
+            id="one-marked-turn-without-system",
+        ),
+        pytest.param(
+            [_Q1, _A1, _MARKED_Q2],
+            True,
+            [],
+            [_Q1, _A1, _MARKED_Q2],
+            id="marked-latest-turn-without-system",
+        ),
+        pytest.param(
+            [_Q1, _A1, _MARKED_Q2, _A2, _Q3],
+            True,
+            [_Q1, _A1, _MARKED_Q2],
+            [_A2, _Q3],
+            id="marked-middle-turn",
+        ),
+        pytest.param(
+            [_SYSTEM, _Q1, _A1, _MARKED_Q2, _A2, _Q3],
+            False,
+            [_SYSTEM],
+            [_Q1, _A1, _MARKED_Q2, _A2, _Q3],
+            id="marked-middle-turn-the-cache-does-not-accept",
+        ),
+        pytest.param(
+            [_MARKED_SYSTEM, _Q1],
+            True,
+            [_MARKED_SYSTEM],
+            [_Q1],
+            id="marked-system",
+        ),
+    ],
+)
+def test_separate_cached_messages_caches_prefix_through_marked_block(
+    messages: list[AllMessageValues],
+    cache_accepts: bool,
+    expected_cached: list[AllMessageValues],
+    expected_non_cached: list[AllMessageValues],
+) -> None:
+    from litellm.llms.vertex_ai.context_caching.transformation import separate_cached_messages
+
+    cached_messages, non_cached_messages = separate_cached_messages(messages, lambda _: cache_accepts)
+
+    assert cached_messages == expected_cached
+    assert non_cached_messages == expected_non_cached
+
+
 def test_cached_messages_end_on_supported_turn():
     from litellm.llms.vertex_ai.context_caching.transformation import (
         cached_messages_end_on_supported_turn,
@@ -2472,6 +2576,28 @@ def _recording_gemini_client(calls: list[httpx.Request]) -> HTTPHandler:
     return HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_recording_gemini_route(calls))))
 
 
+async def _gemini_calls(
+    messages: list[AllMessageValues], use_async: bool, model: str = "gemini/gemini-flash-latest"
+) -> list[httpx.Request]:
+    calls: Final[list[httpx.Request]] = []
+    transport: Final = httpx.MockTransport(_recording_gemini_route(calls))
+    if use_async:
+        await litellm.acompletion(
+            model=model,
+            messages=messages,
+            api_key="test-key",
+            client=AsyncHTTPHandler(transport=transport),
+        )
+    else:
+        litellm.completion(
+            model=model,
+            messages=messages,
+            api_key="test-key",
+            client=HTTPHandler(client=httpx.Client(transport=transport)),
+        )
+    return calls
+
+
 def _cached_conversation_with_tool_arguments(arguments: str) -> list[Mapping[str, object]]:
     return [
         {
@@ -2519,7 +2645,9 @@ async def test_cache_creation_drops_tool_call_arguments_gemini_cannot_use_when_d
     )
 
     created: Final = next(
-        json.loads(call.content) for call in calls if call.method == "POST" and call.url.path.endswith("/cachedContents")
+        json.loads(call.content)
+        for call in calls
+        if call.method == "POST" and call.url.path.endswith("/cachedContents")
     )
     function_call: Final = created["contents"][1]["parts"][0]["function_call"]
     assert (function_call["name"], function_call["args"]) == ("get_weather", {})
@@ -2540,6 +2668,799 @@ async def test_a_strict_request_rejects_tool_call_arguments_even_when_a_lenient_
 
     with pytest.raises(litellm.BadRequestError, match="get_weather"):
         await complete({**request, "drop_params": False}, calls)
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_mark_on_the_latest_turn_sends_the_whole_conversation_uncached_in_order(
+    local_model_cost_map: None, use_async: bool
+) -> None:
+    calls: Final = await _gemini_calls(
+        [
+            {"role": "system", "content": "You are terse."},
+            {"role": "user", "content": "What's the weather in Tokyo today?"},
+            {"role": "assistant", "content": "Sunny."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "And Nagoya tomorrow? " * 3000, "cache_control": {"type": "ephemeral"}},
+                ],
+            },
+        ],
+        use_async,
+    )
+
+    generated: Final = next(json.loads(call.content) for call in calls if call.url.path.endswith(":generateContent"))
+    assert not any(call.url.path.endswith("/cachedContents") for call in calls)
+    assert "cachedContent" not in generated
+    assert generated["system_instruction"] == {"parts": [{"text": "You are terse."}]}
+    assert [content["role"] for content in generated["contents"]] == ["user", "model", "user"]
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_reminder_after_the_marked_latest_turn_still_sends_the_conversation_uncached_in_order(
+    local_model_cost_map, use_async: bool
+) -> None:
+    calls: Final = await _gemini_calls(
+        [
+            {"role": "system", "content": "You are terse."},
+            {"role": "user", "content": "What's the weather in Tokyo today?"},
+            {"role": "assistant", "content": "Sunny."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "And Nagoya tomorrow? " * 3000, "cache_control": {"type": "ephemeral"}},
+                ],
+            },
+            {"role": "system", "content": "2 of 8 turns used"},
+        ],
+        use_async,
+    )
+
+    generated: Final = next(json.loads(call.content) for call in calls if call.url.path.endswith(":generateContent"))
+    assert not any(call.url.path.endswith("/cachedContents") for call in calls)
+    assert "cachedContent" not in generated
+    assert generated["system_instruction"] == {"parts": [{"text": "You are terse."}]}
+    assert generated["contents"][-1]["parts"][-1] == {"text": "2 of 8 turns used"}
+    assert [content["role"] for content in generated["contents"]] == ["user", "model", "user"]
+
+
+async def _complete_each_turn(
+    turns: Sequence[list[AllMessageValues]], use_async: bool, tools: list[ChatCompletionToolParam] | None = None
+) -> list[httpx.Request]:
+    calls: Final[list[httpx.Request]] = []
+    transport: Final = httpx.MockTransport(_recording_gemini_route(calls))
+    for messages in turns:
+        if use_async:
+            await litellm.acompletion(
+                model="gemini/gemini-flash-latest",
+                messages=messages,
+                tools=tools,
+                api_key="test-key",
+                client=AsyncHTTPHandler(transport=transport),
+            )
+        else:
+            litellm.completion(
+                model="gemini/gemini-flash-latest",
+                messages=messages,
+                tools=tools,
+                api_key="test-key",
+                client=HTTPHandler(client=httpx.Client(transport=transport)),
+            )
+    return calls
+
+
+def _created_caches(calls: Sequence[httpx.Request]) -> list[dict[str, object]]:
+    return [
+        json.loads(call.content)
+        for call in calls
+        if call.method == "POST" and call.url.path.endswith("/cachedContents")
+    ]
+
+
+def _generate_requests(calls: Sequence[httpx.Request]) -> list[dict[str, object]]:
+    return [json.loads(call.content) for call in calls if call.url.path.endswith(":generateContent")]
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_mark_on_each_newest_turn_caches_the_system_prompt_from_the_second_turn_and_the_third_turn_reads_it(
+    local_model_cost_map, use_async: bool
+) -> None:
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+    first_turn: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "What's the weather in Tokyo today?"},
+        {"role": "assistant", "content": "Sunny."},
+    ]
+    second_turn: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "And Nagoya tomorrow?"},
+        {"role": "assistant", "content": "Cloudy."},
+    ]
+
+    calls: Final = await _complete_each_turn(
+        (
+            [system, _marked_user("What's the weather in Tokyo today?")],
+            [system, *first_turn, _marked_user("And Nagoya tomorrow?")],
+            [system, *first_turn, *second_turn, _marked_user("And Osaka on Friday?")],
+        ),
+        use_async,
+    )
+
+    created: Final = _created_caches(calls)
+    generated: Final = _generate_requests(calls)
+    assert [cache["system_instruction"] for cache in created] == [{"parts": [{"text": "house rules " * 3000}]}] * 2
+    assert "Tokyo" in json.dumps(created[0]["contents"])
+    assert "Tokyo" not in json.dumps(created[1].get("contents", []))
+    assert [request["cachedContent"] for request in generated] == ["cachedContents/created"] * 3
+    assert [[content["role"] for content in request["contents"]] for request in generated[1:]] == [
+        ["user", "model", "user"],
+        ["user", "model", "user", "model", "user"],
+    ]
+    assert generated[2]["contents"][-1]["parts"] == [{"text": "And Osaka on Friday?"}]
+
+
+@pytest.mark.parametrize(
+    "system_prompt", ["You are terse.", "house rules " * 3000], ids=["short-system-prompt", "big-system-prompt"]
+)
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_repeat_of_one_marked_turn_under_an_unmarked_system_prompt_reads_the_gemini_cache_it_made(
+    local_model_cost_map, system_prompt: str, use_async: bool
+) -> None:
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "system", "content": system_prompt},
+        _marked_user("contract clause " * 3000),
+    ]
+
+    calls: Final = await _complete_each_turn((messages, messages), use_async)
+
+    created: Final = _created_caches(calls)
+    generated: Final = _generate_requests(calls)
+    assert len(created) == 1
+    assert created[0]["system_instruction"] == {"parts": [{"text": system_prompt}]}
+    assert "contract clause" in json.dumps(created[0]["contents"])
+    assert [request["cachedContent"] for request in generated] == ["cachedContents/created"] * 2
+    assert all("contract clause" not in json.dumps(request["contents"]) for request in generated)
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_one_marked_turn_without_a_system_prompt_goes_into_the_gemini_cache_beside_tools_that_clear_the_floor(
+    local_model_cost_map, use_async: bool
+) -> None:
+    tools: Final[list[ChatCompletionToolParam]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": f"archive_lookup_{index}",
+                "description": "Looks up one archive record. " * 200,
+                "parameters": {"type": "object", "properties": {"record_id": {"type": "string"}}},
+            },
+        }
+        for index in range(4)
+    ]
+    messages: Final[list[AllMessageValues]] = [_marked_user("Which archive holds the Tokyo station logs?")]
+
+    calls: Final = await _complete_each_turn((messages, messages), use_async, tools=tools)
+
+    created: Final = _created_caches(calls)
+    generated: Final = _generate_requests(calls)
+    assert len(created) == 1
+    assert "Tokyo station logs" in json.dumps(created[0]["contents"])
+    assert [request["cachedContent"] for request in generated] == ["cachedContents/created"] * 2
+    assert all("Tokyo station logs" not in json.dumps(request["contents"]) for request in generated)
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_repeat_of_a_marked_system_prompt_and_marked_turn_reads_one_gemini_cache_of_both_with_the_turn_ttl(
+    local_model_cost_map, use_async: bool
+) -> None:
+    messages: Final[list[AllMessageValues]] = [
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": "house rules " * 3000, "cache_control": {"type": "ephemeral"}}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "Which archive holds the Tokyo station logs?",
+                    "cache_control": {"type": "ephemeral", "ttl": "300s"},
+                }
+            ],
+        },
+    ]
+
+    calls: Final = await _complete_each_turn((messages, messages), use_async)
+
+    created: Final = _created_caches(calls)
+    generated: Final = _generate_requests(calls)
+    assert len(created) == 1
+    assert created[0]["ttl"] == "300s"
+    assert "Tokyo station logs" in json.dumps(created[0]["contents"])
+    assert [request["cachedContent"] for request in generated] == ["cachedContents/created"] * 2
+    assert all("Tokyo station logs" not in json.dumps(request.get("contents", [])) for request in generated)
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_reminder_inside_the_cached_prefix_stays_in_its_place_in_the_gemini_cache(
+    local_model_cost_map, use_async: bool
+) -> None:
+    calls: Final = await _gemini_calls(
+        [
+            {"role": "system", "content": "shared policy " * 3000},
+            {"role": "user", "content": "question 1"},
+            {"role": "system", "content": "1 of 8 turns used"},
+            {"role": "assistant", "content": "answer 1"},
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "question 2", "cache_control": {"type": "ephemeral"}}],
+            },
+            {"role": "assistant", "content": "answer 2"},
+            {"role": "user", "content": "question 3"},
+        ],
+        use_async,
+    )
+
+    created: Final = next(
+        json.loads(call.content)
+        for call in calls
+        if call.method == "POST" and call.url.path.endswith("/cachedContents")
+    )
+    generated: Final = next(json.loads(call.content) for call in calls if call.url.path.endswith(":generateContent"))
+    assert created["system_instruction"] == {"parts": [{"text": "shared policy " * 3000}]}
+    assert created["contents"] == [
+        {
+            "role": "user",
+            "parts": [{"text": "question 1"}, {"text": CONVERTED_SYSTEM_NOTE}, {"text": "1 of 8 turns used"}],
+        },
+        {"role": "model", "parts": [{"text": "answer 1"}]},
+        {"role": "user", "parts": [{"text": "question 2"}]},
+    ]
+    assert generated["cachedContent"] == "cachedContents/created"
+    assert generated["contents"] == [
+        {"role": "model", "parts": [{"text": "answer 2"}]},
+        {"role": "user", "parts": [{"text": "question 3"}]},
+    ]
+
+
+_SERVED_IMAGE: Final = b"\x89PNG\r\n\x1a\nserved"
+
+
+def _serve_images(monkeypatch: pytest.MonkeyPatch, status_code: int) -> list[str]:
+    fetched: Final[list[str]] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        fetched.append(str(request.url))
+        return httpx.Response(status_code, content=_SERVED_IMAGE, headers={"content-type": "image/png"})
+
+    transport: Final = httpx.MockTransport(serve)
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=transport)))
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(transport=transport))
+    return fetched
+
+
+@pytest.fixture
+def served_images(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    return _serve_images(monkeypatch, 200)
+
+
+@pytest.fixture
+def missing_images(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    return _serve_images(monkeypatch, 404)
+
+
+_CACHED_NOTES: Final[AllMessageValues] = {
+    "role": "user",
+    "content": [{"type": "text", "text": "Background notes. " * 3000, "cache_control": {"type": "ephemeral"}}],
+}
+
+
+def _conversation_cached_through_notes(*opening: AllMessageValues) -> list[AllMessageValues]:
+    return [
+        *opening,
+        _CACHED_NOTES,
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "What color was the button?"},
+    ]
+
+
+def _button_question(image_url: ChatCompletionImageUrlObject) -> AllMessageValues:
+    return {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does this button say?"},
+            {"type": "image_url", "image_url": image_url},
+        ],
+    }
+
+
+def _button_link_opening(url: str) -> tuple[AllMessageValues, ...]:
+    return _button_question({"url": url}), {"role": "assistant", "content": "Deploy."}
+
+
+def _system_link_opening(url: str) -> tuple[AllMessageValues, ...]:
+    return (
+        {
+            "role": "system",
+            "content": [
+                {"type": "text", "text": "Match our house style."},
+                {"type": "image_url", "image_url": {"url": url}},
+            ],
+        },
+    )
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_image_before_the_mark_reaches_the_gemini_cache_inlined(
+    local_model_cost_map: None, served_images: list[str], use_async: bool
+) -> None:
+    image_url: Final = f"https://images.example.com/button-{use_async}.png"
+    calls: Final = await _gemini_calls(
+        _conversation_cached_through_notes(
+            _button_question({"url": image_url}), {"role": "assistant", "content": "Deploy."}
+        ),
+        use_async,
+    )
+
+    created: Final = next(
+        json.loads(call.content)
+        for call in calls
+        if call.method == "POST" and call.url.path.endswith("/cachedContents")
+    )
+    generated: Final = next(json.loads(call.content) for call in calls if call.url.path.endswith(":generateContent"))
+    assert served_images == [image_url]
+    assert created["contents"][0]["parts"][1] == {
+        "inline_data": {"data": base64.b64encode(_SERVED_IMAGE).decode(), "mime_type": "image/png"}
+    }
+    assert generated["cachedContent"] == "cachedContents/created"
+    assert [content["role"] for content in generated["contents"]] == ["model", "user"]
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_image_the_proxy_cannot_fetch_fails_the_gemini_request_after_one_fetch(
+    local_model_cost_map: None, missing_images: list[str], use_async: bool
+) -> None:
+    image_url: Final = f"https://images.example.com/missing-{use_async}.png"
+
+    with pytest.raises(litellm.BadRequestError):
+        await _gemini_calls(
+            _conversation_cached_through_notes(
+                _button_question({"url": image_url}), {"role": "assistant", "content": "Deploy."}
+            ),
+            use_async,
+        )
+
+    assert missing_images == [image_url]
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_an_image_in_a_cached_system_message_is_never_downloaded(
+    local_model_cost_map: None, missing_images: list[str], use_async: bool
+) -> None:
+    calls: Final = await _gemini_calls(
+        _conversation_cached_through_notes(
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": "You are terse."},
+                    {"type": "image_url", "image_url": {"url": f"https://images.example.com/logo-{use_async}.png"}},
+                ],
+            }
+        ),
+        use_async,
+    )
+
+    created: Final = next(
+        json.loads(call.content)
+        for call in calls
+        if call.method == "POST" and call.url.path.endswith("/cachedContents")
+    )
+    generated: Final = next(json.loads(call.content) for call in calls if call.url.path.endswith(":generateContent"))
+    assert missing_images == []
+    assert created["system_instruction"] == {"parts": [{"text": "You are terse."}]}
+    assert generated["cachedContent"] == "cachedContents/created"
+    assert [content["role"] for content in generated["contents"]] == ["model", "user"]
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_system_image_is_inlined_into_the_gemini_cache_when_the_system_prompt_is_sent_as_a_turn(
+    local_model_cost_map: None, served_images: list[str], use_async: bool
+) -> None:
+    image_url: Final = f"https://images.example.com/house-style-{use_async}.png"
+    calls: Final = await _gemini_calls(
+        _conversation_cached_through_notes(*_system_link_opening(image_url)),
+        use_async,
+        model="gemini/house-style-tuned-model",
+    )
+
+    created: Final = next(
+        json.loads(call.content)
+        for call in calls
+        if call.method == "POST" and call.url.path.endswith("/cachedContents")
+    )
+    assert served_images == [image_url]
+    assert "system_instruction" not in created
+    assert created["contents"][0]["parts"][1] == {
+        "inline_data": {"data": base64.b64encode(_SERVED_IMAGE).decode(), "mime_type": "image/png"}
+    }
+
+
+@pytest.mark.parametrize("api_version", ["v1beta", "v1"])
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_files_api_file_before_the_mark_reaches_the_gemini_cache_as_a_link(
+    local_model_cost_map: None, served_images: list[str], use_async: bool, api_version: str
+) -> None:
+    file_uri: Final = f"https://generativelanguage.googleapis.com/{api_version}/files/button-{use_async}"
+    calls: Final = await _gemini_calls(
+        _conversation_cached_through_notes(
+            _button_question({"url": file_uri, "format": "image/png"}), {"role": "assistant", "content": "Deploy."}
+        ),
+        use_async,
+    )
+
+    created: Final = next(
+        json.loads(call.content)
+        for call in calls
+        if call.method == "POST" and call.url.path.endswith("/cachedContents")
+    )
+    assert served_images == []
+    assert created["contents"][0]["parts"][1] == {"file_data": {"mime_type": "image/png", "file_uri": file_uri}}
+
+
+async def _vertex_cache_check(
+    messages: list[AllMessageValues],
+    optional_params: dict[str, object],
+    model: str,
+    use_async: bool,
+    litellm_params: Mapping[str, object] | None = None,
+) -> tuple[tuple[list[AllMessageValues], dict, str | None], list[httpx.Request]]:
+    calls: Final[list[httpx.Request]] = []
+    transport: Final = httpx.MockTransport(_recording_gemini_route(calls))
+    request: Final = {
+        "messages": messages,
+        "optional_params": optional_params,
+        "api_key": "",
+        "api_base": None,
+        "model": model,
+        "timeout": 30.0,
+        "logging_obj": MagicMock(),
+        "custom_llm_provider": "vertex_ai",
+        "vertex_project": "test-project",
+        "vertex_location": "us-central1",
+        "vertex_auth_header": "test-token",
+        "litellm_params": litellm_params,
+    }
+    result: Final = (
+        await ContextCachingEndpoints().async_check_and_create_cache(
+            client=AsyncHTTPHandler(transport=transport), **request
+        )
+        if use_async
+        else ContextCachingEndpoints().check_and_create_cache(
+            client=HTTPHandler(client=httpx.Client(transport=transport)), **request
+        )
+    )
+    return result, calls
+
+
+_PRIVATE_BUTTON_METADATA: Final = {"host": "storage.googleapis.com", "path": "/storage/v1/b/private-bucket/o/button"}
+
+
+def _service_account_credentials() -> str:
+    key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return json.dumps(
+        {
+            "type": "service_account",
+            "project_id": "request-project",
+            "private_key_id": "request-key",
+            "private_key": key.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+            ).decode(),
+            "client_email": "cache@request-project.iam.gserviceaccount.com",
+            "token_uri": "https://oauth2.googleapis.com/token",
+        }
+    )
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_private_extensionless_gs_image_before_the_mark_is_typed_with_the_request_credentials(
+    use_async: bool,
+) -> None:
+    with responses.RequestsMock() as google_auth, respx.mock(using="httpcore") as gcs:
+        google_auth.add(
+            responses.POST,
+            "https://oauth2.googleapis.com/token",
+            json={"access_token": "request-token", "expires_in": 3600, "token_type": "Bearer"},
+        )
+        metadata: Final = gcs.get(**_PRIVATE_BUTTON_METADATA).respond(json={"contentType": "image/png"})
+        _, calls = await _vertex_cache_check(
+            _conversation_cached_through_notes(
+                _button_question({"url": "gs://private-bucket/button"}), {"role": "assistant", "content": "Deploy."}
+            ),
+            {},
+            "gemini-2.5-flash",
+            use_async,
+            litellm_params={"vertex_project": "request-project", "vertex_credentials": _service_account_credentials()},
+        )
+
+    created: Final = next(
+        json.loads(call.content)
+        for call in calls
+        if call.method == "POST" and call.url.path.endswith("/cachedContents")
+    )
+    assert [call.request.headers.get("Authorization") for call in metadata.calls] == ["Bearer request-token"]
+    assert created["contents"][0]["parts"][1] == {
+        "file_data": {"mime_type": "image/png", "file_uri": "gs://private-bucket/button"}
+    }
+
+
+def _runs_on_an_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+async def test_an_async_gemini_cache_types_an_extensionless_gs_image_off_the_event_loop() -> None:
+    lookups_on_the_loop: Final[list[bool]] = []
+
+    def serve_metadata(request: httpx.Request) -> httpx.Response:
+        lookups_on_the_loop.append(_runs_on_an_event_loop())
+        return httpx.Response(200, json={"contentType": "image/png"})
+
+    with respx.mock(using="httpcore") as gcs:
+        gcs.get(**_PRIVATE_BUTTON_METADATA).mock(side_effect=serve_metadata)
+        (_, _, cache_name), _ = await _vertex_cache_check(
+            _conversation_cached_through_notes(
+                _button_question({"url": "gs://private-bucket/button"}), {"role": "assistant", "content": "Deploy."}
+            ),
+            {},
+            "gemini-2.5-flash",
+            use_async=True,
+        )
+
+    assert cache_name == "cachedContents/created"
+    assert lookups_on_the_loop == [False]
+
+
+@pytest.mark.parametrize(
+    ("model", "opening"),
+    [
+        ("gemini-2.5-flash", _button_link_opening("https://images.example.com/button.png")),
+        (
+            "gemini-2.5-flash",
+            (
+                _button_question({"url": "https://www.youtube.com/watch?v=jNQXAC9IVRw", "format": "video/mp4"}),
+                {"role": "assistant", "content": "Deploy."},
+            ),
+        ),
+        (
+            "gemini-2.5-flash",
+            (
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Summarize this spec."},
+                        {"type": "file", "file": {"file_id": "https://docs.example.com/spec.pdf"}},
+                    ],
+                },
+                {"role": "assistant", "content": "Deploy."},
+            ),
+        ),
+        ("house-style-tuned-model", _system_link_opening("https://images.example.com/house-style.png")),
+    ],
+    ids=["image-link", "typed-video-link", "pdf-file-link", "system-image-link-sent-as-a-turn"],
+)
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_link_vertex_fetches_itself_leaves_the_request_uncached_with_its_tools(
+    local_model_cost_map: None,
+    served_images: list[str],
+    model: str,
+    opening: tuple[AllMessageValues, ...],
+    use_async: bool,
+) -> None:
+    messages: Final = _conversation_cached_through_notes(*opening)
+    tools: Final = [{"function_declarations": [{"name": "get_weather", "parameters": {"type": "object"}}]}]
+
+    result, calls = await _vertex_cache_check(messages, {"tools": tools}, model, use_async)
+
+    assert result == (messages, {"tools": tools}, None)
+    assert served_images == []
+    assert calls == []
+
+
+def _talk_question(part: Mapping[str, object]) -> AllMessageValues:
+    return cast(AllMessageValues, {"role": "user", "content": [{"type": "text", "text": "Summarize this talk."}, part]})
+
+
+@pytest.mark.parametrize(
+    ("question", "link_host"),
+    [
+        (_button_question({"url": "https://images.example.com/button.png"}), "images.example.com"),
+        (
+            _talk_question({"type": "video_url", "video_url": {"url": "https://www.youtube.com/watch?v=jNQXAC9IVRw"}}),
+            "www.youtube.com",
+        ),
+        (
+            _talk_question({"type": "video_url", "video_url": {"url": "https://videos.example.com/talk.mp4"}}),
+            "videos.example.com",
+        ),
+        (
+            _talk_question(
+                {"type": "video_url", "video_url": {"url": "https://videos.example.com/talk", "format": "video/mp4"}}
+            ),
+            "videos.example.com",
+        ),
+        (
+            _talk_question({"type": "file", "file": {"file_data": "https://www.youtube.com/watch?v=jNQXAC9IVRw"}}),
+            "www.youtube.com",
+        ),
+    ],
+    ids=["image-link", "youtube-video-part", "web-video-part", "typed-web-video-part", "youtube-file-data-part"],
+)
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_link_vertex_fetches_itself_leaves_the_turns_uncached_and_caches_the_system_prompt_alone(
+    local_model_cost_map: None,
+    served_images: list[str],
+    question: AllMessageValues,
+    link_host: str,
+    use_async: bool,
+) -> None:
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+    turns: Final = _conversation_cached_through_notes(question, {"role": "assistant", "content": "Deploy."})
+
+    (uncached, _, cache_name), calls = await _vertex_cache_check([system, *turns], {}, "gemini-2.5-flash", use_async)
+
+    created: Final = [json.loads(call.content) for call in calls if call.method == "POST"]
+    assert cache_name == "cachedContents/created"
+    assert uncached == turns
+    assert [cache["system_instruction"] for cache in created] == [{"parts": [{"text": "house rules " * 3000}]}]
+    assert link_host not in json.dumps(created)
+    assert served_images == []
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_image_link_in_an_earlier_assistant_reply_leaves_the_turns_uncached(
+    local_model_cost_map: None, served_images: list[str], use_async: bool
+) -> None:
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+    drawn_button: Final = cast(
+        AllMessageValues,
+        {
+            "role": "assistant",
+            "content": "Here is the button.",
+            "images": [
+                {"type": "image_url", "index": 0, "image_url": {"url": "https://images.example.com/button.png"}}
+            ],
+        },
+    )
+    turns: Final = _conversation_cached_through_notes({"role": "user", "content": "Draw a button."}, drawn_button)
+
+    (uncached, _, cache_name), calls = await _vertex_cache_check([system, *turns], {}, "gemini-2.5-flash", use_async)
+
+    created: Final = _created_caches(calls)
+    assert cache_name == "cachedContents/created"
+    assert uncached == turns
+    assert [cache["system_instruction"] for cache in created] == [{"parts": [{"text": "house rules " * 3000}]}]
+    assert "images.example.com" not in json.dumps(created)
+    assert served_images == []
+
+
+_AUDIO_CLIP: Final = base64.b64encode(b"RIFF$\x00\x00\x00WAVEfmt ").decode()
+_AUDIO_PART: Final = {"type": "input_audio", "input_audio": {"data": _AUDIO_CLIP, "format": "wav"}}
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [
+        _conversation_cached_through_notes(
+            {"role": "user", "content": [{"type": "text", "text": "Transcribe this."}, _AUDIO_PART]},
+            {"role": "assistant", "content": "Done."},
+        ),
+        [
+            {"role": "user", "content": [*_CACHED_NOTES["content"], _AUDIO_PART]},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": "What color was the button?"},
+        ],
+    ],
+    ids=["audio-turn-before-the-mark", "audio-beside-the-marked-text"],
+)
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_audio_before_the_mark_is_cached_with_the_turns_through_it(
+    local_model_cost_map: None, turns: list[AllMessageValues], use_async: bool
+) -> None:
+    (uncached, _, cache_name), calls = await _vertex_cache_check(turns, {}, "gemini-2.5-flash", use_async)
+
+    assert cache_name == "cachedContents/created"
+    assert uncached == turns[-2:]
+    assert _AUDIO_CLIP in json.dumps(_created_caches(calls))
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_image_in_a_tool_result_is_downloaded_into_the_cache_with_the_turns(
+    local_model_cost_map: None, served_images: list[str], use_async: bool
+) -> None:
+    image_url: Final = "https://images.example.com/button.png"
+    turns: Final = _conversation_cached_through_notes(
+        {"role": "user", "content": "Take a screenshot of the button."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "image_url", "image_url": {"url": image_url}}]},
+    )
+
+    (uncached, _, cache_name), calls = await _vertex_cache_check(turns, {}, "gemini-2.5-flash", use_async)
+
+    created: Final = json.dumps(_created_caches(calls))
+    assert cache_name == "cachedContents/created"
+    assert uncached == turns[-2:]
+    assert served_images == [image_url]
+    assert "images.example.com" not in created
+    assert base64.b64encode(_SERVED_IMAGE).decode() in created
+
+
+@pytest.mark.parametrize(
+    ("video_part", "link_host"),
+    [
+        ({"type": "video_url", "video_url": {"url": "https://www.youtube.com/watch?v=jNQXAC9IVRw"}}, "www.youtube.com"),
+        ({"type": "video_url", "video_url": {"url": "https://videos.example.com/talk.mp4"}}, "videos.example.com"),
+        ({"type": "file", "file": {"file_data": "https://www.youtube.com/watch?v=jNQXAC9IVRw"}}, "www.youtube.com"),
+    ],
+    ids=["youtube-video-part", "web-video-part", "youtube-file-part"],
+)
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_video_before_the_mark_on_ai_studio_caches_the_system_prompt_alone(
+    local_model_cost_map: None,
+    served_images: list[str],
+    video_part: dict[str, object],
+    link_host: str,
+    use_async: bool,
+) -> None:
+    calls: Final = await _gemini_calls(
+        [
+            {"role": "system", "content": "house rules " * 3000},
+            *_conversation_cached_through_notes(_talk_question(video_part), {"role": "assistant", "content": "Deploy."}),
+        ],
+        use_async,
+    )
+
+    created: Final = _created_caches(calls)
+    generate: Final = next(call for call in calls if call.url.path.endswith(":generateContent"))
+    assert [cache["system_instruction"] for cache in created] == [{"parts": [{"text": "house rules " * 3000}]}]
+    assert link_host not in json.dumps(created)
+    assert link_host in generate.content.decode()
+    assert served_images == []
+
+
+@pytest.mark.parametrize(
+    ("opening_for", "url_template", "downloads"),
+    [
+        (_system_link_opening, "https://images.example.com/vertex-house-style-{}.png", 0),
+        (_button_link_opening, "http://images.example.com/plain-button-{}.png", 1),
+        (_button_link_opening, "https://images.example.com/untyped-button-{}", 1),
+    ],
+    ids=["system-image-link", "plain-http-image-link", "untyped-image-link"],
+)
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_vertex_caches_a_prefix_whose_web_media_it_downloads_or_reads_as_instruction(
+    local_model_cost_map: None,
+    served_images: list[str],
+    opening_for: Callable[[str], tuple[AllMessageValues, ...]],
+    url_template: str,
+    downloads: int,
+    use_async: bool,
+) -> None:
+    url: Final = url_template.format(use_async)
+
+    result, _ = await _vertex_cache_check(
+        _conversation_cached_through_notes(*opening_for(url)), {}, "gemini-2.5-flash", use_async
+    )
+
+    assert result[2] == "cachedContents/created"
+    assert served_images == [url] * downloads
 
 
 @pytest.mark.parametrize("empty_content", [pytest.param("", id="empty_string"), pytest.param(None, id="null")])
@@ -2690,8 +3611,15 @@ def test_a_reminder_after_the_cached_block_stays_out_of_the_gemini_cache_and_rea
     ]
 
 
+@pytest.mark.parametrize(
+    "system_prompt",
+    [
+        pytest.param("You are terse.", id="short_system_prompt"),
+        pytest.param("house rules " * 3000, id="big_system_prompt"),
+    ],
+)
 def test_a_cache_mark_on_the_last_reminder_makes_no_gemini_cache_and_keeps_the_reminder_in_place(
-    local_model_cost_map,
+    local_model_cost_map, system_prompt: str
 ) -> None:
     calls: Final[list[httpx.Request]] = []
     reminder: Final = "remaining budget " * 3000
@@ -2699,7 +3627,7 @@ def test_a_cache_mark_on_the_last_reminder_makes_no_gemini_cache_and_keeps_the_r
     litellm.completion(
         model="gemini/gemini-flash-latest",
         messages=[
-            {"role": "system", "content": "You are terse."},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": "question 1"},
             {"role": "system", "content": reminder},
         ],
@@ -2710,13 +3638,13 @@ def test_a_cache_mark_on_the_last_reminder_makes_no_gemini_cache_and_keeps_the_r
 
     generated: Final = next(json.loads(call.content) for call in calls if call.url.path.endswith(":generateContent"))
     assert [call for call in calls if call.url.path.endswith("/cachedContents")] == []
-    assert generated["system_instruction"] == {"parts": [{"text": "You are terse."}]}
+    assert generated["system_instruction"] == {"parts": [{"text": system_prompt}]}
     assert generated["contents"] == [
         {"role": "user", "parts": [{"text": "question 1"}, {"text": CONVERTED_SYSTEM_NOTE}, {"text": reminder}]}
     ]
 
 
-def test_an_uncached_leading_system_message_stays_a_system_message_beside_the_converted_reminder():
+def test_the_leading_system_message_goes_into_the_cache_and_a_later_reminder_comes_back_converted():
     from litellm.llms.vertex_ai.context_caching.transformation import separate_cached_messages
 
     leading: Final = {"role": "system", "content": "You are terse."}
@@ -2726,18 +3654,34 @@ def test_an_uncached_leading_system_message_stays_a_system_message_beside_the_co
     }
 
     cached, remaining = separate_cached_messages(
-        [leading, cached_doc, {"role": "system", "content": "1 of 8 turns used"}, {"role": "user", "content": "question 2"}]
+        [leading, cached_doc, {"role": "system", "content": "1 of 8 turns used"}, {"role": "user", "content": "question 2"}],
+        lambda _: True,
     )
 
-    assert cached == [cached_doc]
+    assert cached == [leading, cached_doc]
     assert remaining == [
-        leading,
         {
             "role": "user",
             "content": [{"type": "text", "text": CONVERTED_SYSTEM_NOTE}, {"type": "text", "text": "1 of 8 turns used"}],
         },
         {"role": "user", "content": "question 2"},
     ]
+
+
+def test_a_mark_inside_the_leading_system_run_caches_the_whole_run():
+    from litellm.llms.vertex_ai.context_caching.transformation import separate_cached_messages
+
+    run: Final = [
+        {"role": "system", "content": "You are terse."},
+        {"role": "system", "content": [{"type": "text", "text": "policy", "cache_control": {"type": "ephemeral"}}]},
+        {"role": "system", "content": "Answer in English."},
+    ]
+    question: Final = {"role": "user", "content": "question 1"}
+
+    cached, remaining = separate_cached_messages([*run, question], lambda _: True)
+
+    assert cached == run
+    assert remaining == [question]
 
 
 def _cached_question_then_a_reminder_marked(
@@ -2778,7 +3722,7 @@ async def test_a_ttl_on_a_reminder_that_ends_the_cached_block_still_sets_how_lon
     assert [(body["contents"], body.get("ttl")) for body in created] == [
         ([{"role": "user", "parts": [{"text": "question 1"}]}], "300s")
     ]
-    assert generated[1]["cachedContent"] == "cachedContents/created"
+    assert [request["cachedContent"] for request in generated] == ["cachedContents/created"] * 2
 
 
 @pytest.mark.asyncio
@@ -2791,7 +3735,7 @@ async def test_a_reminder_ttl_gets_its_own_gemini_cache_beside_one_made_without_
         await complete(
             {
                 "model": "gemini/gemini-flash-latest",
-                "messages": _cached_question_then_a_reminder_marked(reminder_mark, 1),
+                "messages": _cached_question_then_a_reminder_marked(reminder_mark, 2),
                 "api_key": "test-key",
             },
             calls,
@@ -2802,6 +3746,61 @@ async def test_a_reminder_ttl_gets_its_own_gemini_cache_beside_one_made_without_
     )
     assert [body.get("ttl") for body in created] == [None, "300s"]
     assert created[0]["displayName"] != created[1]["displayName"]
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_ttl_on_a_later_mark_in_the_system_prompt_sets_how_long_the_gemini_cache_lives(
+    local_model_cost_map, use_async: bool
+) -> None:
+    calls: Final = await _gemini_calls(
+        [
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": "house rules " * 3000, "cache_control": {"type": "ephemeral"}}],
+            },
+            {"role": "system", "content": "Answer in English."},
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral", "ttl": "600s"}}
+                ],
+            },
+            {"role": "user", "content": "question 1"},
+        ],
+        use_async,
+    )
+
+    assert [body.get("ttl") for body in _created_caches(calls)] == ["600s"]
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_mark_on_a_model_turn_caches_the_system_prompt_alone_and_sends_the_turns_uncached(
+    local_model_cost_map, use_async: bool
+) -> None:
+    calls: Final = await _gemini_calls(
+        [
+            {"role": "system", "content": "house rules " * 3000},
+            {"role": "user", "content": "question 1"},
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "answer 1", "cache_control": {"type": "ephemeral"}}],
+            },
+            {"role": "user", "content": "question 2"},
+        ],
+        use_async,
+    )
+
+    created: Final = _created_caches(calls)
+    generated: Final = _generate_requests(calls)
+    assert len(created) == 1
+    assert created[0]["system_instruction"] == {"parts": [{"text": "house rules " * 3000}]}
+    assert "answer 1" not in json.dumps(created[0]["contents"])
+    assert [request["cachedContent"] for request in generated] == ["cachedContents/created"]
+    assert generated[0]["contents"] == [
+        {"role": "user", "parts": [{"text": "question 1"}]},
+        {"role": "model", "parts": [{"text": "answer 1"}]},
+        {"role": "user", "parts": [{"text": "question 2"}]},
+    ]
 
 
 def test_a_cached_block_from_a_later_turn_that_ends_on_a_reminder_goes_out_uncached_and_in_order(
@@ -2937,36 +3936,6 @@ def _conversation_with_a_cached_prefix() -> list[AllMessageValues]:
     ]
 
 
-async def _vertex_cache_check(
-    messages: list[AllMessageValues], model: str, use_async: bool
-) -> tuple[tuple[list[AllMessageValues], dict, str | None], list[httpx.Request]]:
-    calls: Final[list[httpx.Request]] = []
-    transport: Final = httpx.MockTransport(_recording_gemini_route(calls))
-    request: Final = {
-        "messages": messages,
-        "optional_params": {},
-        "api_key": "",
-        "api_base": None,
-        "model": model,
-        "timeout": 30.0,
-        "logging_obj": MagicMock(),
-        "custom_llm_provider": "vertex_ai",
-        "vertex_project": "test-project",
-        "vertex_location": "us-central1",
-        "vertex_auth_header": "test-token",
-    }
-    result: Final = (
-        await ContextCachingEndpoints().async_check_and_create_cache(
-            client=AsyncHTTPHandler(transport=transport), **request
-        )
-        if use_async
-        else ContextCachingEndpoints().check_and_create_cache(
-            client=HTTPHandler(client=httpx.Client(transport=transport)), **request
-        )
-    )
-    return result, calls
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "catalog_flag", "creates_cache"),
@@ -3007,7 +3976,7 @@ async def test_a_model_the_catalog_marks_as_implicit_caching_only_never_asks_goo
 
     if provider == "vertex_ai":
         (sent_messages, _, cache_name), calls = await _vertex_cache_check(
-            messages, model, use_async=complete is _complete_async
+            messages, {}, model, use_async=complete is _complete_async
         )
         assert (sent_messages == messages) is not creates_cache
         assert (cache_name is None) is not creates_cache
