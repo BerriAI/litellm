@@ -11,7 +11,7 @@ use std::net::IpAddr;
 use http::{HeaderMap, HeaderName};
 use ipnet::IpNet;
 use litellm_domain::authz::AuthMethod;
-use litellm_domain::ids::{AgentId, EndUserId, McpServerId, McpToolsetId};
+use litellm_domain::ids::{AgentId, EndUserId, McpServerId, McpToolsetId, OrgId, ProjectId, TeamId};
 use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::exposure::{
     ClientAllowlist, ClientDenied, client_allowed, visible_by_network,
@@ -97,10 +97,22 @@ impl Visible<'_> {
 }
 
 fn covers(grantee: &Grantee, principal: &Principal) -> bool {
+    covers_scope(grantee, principal.org, Some(principal.team), principal.project)
+}
+
+/// Whether a grant to `grantee` reaches a scope of `org` (and `team`, `project`): the one grantee
+/// predicate of key visibility and of stored agent definitions (§8.23.7.1). A scope with no team
+/// (an organization-wide owner) is reached by organization grants only.
+fn covers_scope(
+    grantee: &Grantee,
+    org: OrgId,
+    team: Option<TeamId>,
+    project: Option<ProjectId>,
+) -> bool {
     match grantee {
-        Grantee::Org(org) => *org == principal.org,
-        Grantee::Team(team) => *team == principal.team,
-        Grantee::Project(project) => principal.project == Some(*project),
+        Grantee::Org(granted) => *granted == org,
+        Grantee::Team(granted) => team == Some(*granted),
+        Grantee::Project(granted) => project == Some(*granted),
     }
 }
 
@@ -140,16 +152,6 @@ fn visible<'a>(
             .iter()
             .any(|grant| grant.target == target && covers(&grant.grantee, principal))
     };
-    let owned_servers = org
-        .map(|config| config.mcp.servers.as_slice())
-        .unwrap_or_default()
-        .iter()
-        .filter(|row| row.def.owner_org == Some(principal.org));
-    let global_servers = snapshot.global.mcp.servers.iter().filter(|row| {
-        row.def.owner_org.is_none()
-            && (row.def.visibility == Visibility::AllKeys
-                || granted(McpGrantTarget::Server(row.id)))
-    });
     let owned_toolsets = org
         .map(|config| config.mcp.toolsets.as_slice())
         .unwrap_or_default()
@@ -162,15 +164,66 @@ fn visible<'a>(
         .iter()
         .filter(|row| row.owner_org.is_none() && granted(McpGrantTarget::Toolset(row.id)));
     Visible {
-        servers: owned_servers
-            .chain(global_servers)
-            .filter(|row| {
-                row.def.approval_status == ApprovalStatus::Active
-                    && visible_by_network(row.def.network_exposure, client_ip, internal_cidrs)
-            })
+        servers: scope_servers(snapshot, principal.org, Some(principal.team), principal.project)
+            .filter(|row| visible_by_network(row.def.network_exposure, client_ip, internal_cidrs))
             .collect(),
         toolsets: owned_toolsets.chain(global_toolsets).collect(),
     }
+}
+
+/// The active servers a scope of `org` (and `team`, `project`) sees before the network filter:
+/// the organization's own servers, then the gateway-wide servers visible to every key or granted
+/// to the scope. The network filter is per request and stays with [`visible`].
+fn scope_servers<'a>(
+    snapshot: &'a Snapshot,
+    org: OrgId,
+    team: Option<TeamId>,
+    project: Option<ProjectId>,
+) -> impl Iterator<Item = &'a McpServerRow> {
+    let config = snapshot.orgs.get(&org);
+    let grants = config
+        .map(|config| config.mcp.grants.as_slice())
+        .unwrap_or_default();
+    let owned = config
+        .map(|config| config.mcp.servers.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .filter(move |row| row.def.owner_org == Some(org));
+    let global = snapshot.global.mcp.servers.iter().filter(move |row| {
+        row.def.owner_org.is_none()
+            && (row.def.visibility == Visibility::AllKeys
+                || grants.iter().any(|grant| {
+                    grant.target == McpGrantTarget::Server(row.id)
+                        && covers_scope(&grant.grantee, org, team, project)
+                }))
+    });
+    owned
+        .chain(global)
+        .filter(|row| row.def.approval_status == ApprovalStatus::Active)
+}
+
+/// The server `id` when a scope of `org` (and `team`) reaches it (§8.23.7.1): the same predicate
+/// as a key's visibility, so a stored agent definition never names a server its owner or its
+/// caller would not see. A deleted, pending or ungranted server is none. The per-request network
+/// filter still applies when the caller's tool loop expands the server.
+pub fn reachable_server(
+    snapshot: &Snapshot,
+    org: OrgId,
+    team: Option<TeamId>,
+    project: Option<ProjectId>,
+    id: McpServerId,
+) -> Option<&McpServerRow> {
+    scope_servers(snapshot, org, team, project).find(|row| row.id == id)
+}
+
+/// [`reachable_server`] for a gateway-wide owner: an active gateway-wide server. Whether a caller
+/// reaches it is judged again, under the caller, at the call.
+pub fn reachable_global_server(snapshot: &Snapshot, id: McpServerId) -> Option<&McpServerRow> {
+    snapshot.global.mcp.servers.iter().find(|row| {
+        row.id == id
+            && row.def.owner_org.is_none()
+            && row.def.approval_status == ApprovalStatus::Active
+    })
 }
 
 fn requested_servers(headers: &HeaderMap) -> Option<Vec<String>> {
