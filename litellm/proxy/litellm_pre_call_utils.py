@@ -3297,10 +3297,11 @@ async def add_litellm_data_to_request(
         if "user" not in data:
             data["user"] = user
 
-    if litellm.overwrite_user_with_key_hash is True:
-        stampable_hash: Final = _stampable_key_hash(user_api_key_dict)
-        if stampable_hash is not None:
-            data["user"] = stampable_hash
+    stampable_hash: Final = (
+        _stampable_key_hash(user_api_key_dict) if litellm.overwrite_user_with_key_hash is True else None
+    )
+    if stampable_hash is not None:
+        data["user"] = stampable_hash  # rebind-ok: data is an out-param
 
     data["secret_fields"] = SecretFields(raw_headers=_raw_headers)
 
@@ -3706,6 +3707,13 @@ async def add_litellm_data_to_request(
         user_api_key_dict=user_api_key_dict,
         premium_user=premium_user,
     )
+
+    if (
+        stampable_hash is not None
+        and (get_request_route_template(request) or get_request_route(request)) == "/v1/messages"
+    ):
+        provider_metadata: Final = as_str_mapping(data.get("metadata"))
+        data["metadata"] = {**(provider_metadata or {}), "user_id": stampable_hash}  # rebind-ok: data is an out-param
 
     end_time: Final = time.time()
     asyncio.create_task(
