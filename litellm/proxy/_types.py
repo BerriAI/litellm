@@ -538,6 +538,10 @@ class LiteLLMRoutes(enum.Enum):
 
     # MCP server CRUD routes — control-plane. Gated by DISABLE_ADMIN_ENDPOINTS.
     mcp_management_routes = [
+        "/v1/mcp/catalog",
+        "/v1/mcp/access_requests",
+        "/v1/mcp/access_requests/{request_id}/approve",
+        "/v1/mcp/access_requests/{request_id}/deny",
         "/v1/mcp/server",
         "/v1/mcp/server/{path:path}",
         "/v1/mcp/sessions",
@@ -1512,6 +1516,7 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     dcr_bridge: bool | None = None
     per_server_oauth_discovery: bool = False
     forward_client_meta: bool = False
+    discoverable: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default_factory=list)
     byok_api_key_help_url: str | None = None
@@ -1630,6 +1635,7 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     dcr_bridge: bool | None = None
     per_server_oauth_discovery: bool = False
     forward_client_meta: bool = False
+    discoverable: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default_factory=list)
     byok_api_key_help_url: str | None = None

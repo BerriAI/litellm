@@ -1573,6 +1573,8 @@ async def test_add_update_server_with_alias():
     mock_mcp_server.server_id = "test-server-123"
     mock_mcp_server.alias = "my_alias"
     mock_mcp_server.server_name = "Test Server"
+    mock_mcp_server.discoverable = True
+    mock_mcp_server.created_by = "server-owner"
     mock_mcp_server.url = "https://test-server.com/mcp"
     mock_mcp_server.transport = MCPTransport.http
     mock_mcp_server.auth_type = None
@@ -1623,6 +1625,8 @@ async def test_add_update_server_with_alias():
     assert added_server.name == "my_alias"
     assert added_server.alias == "my_alias"
     assert added_server.server_name == "Test Server"
+    assert added_server.discoverable is True
+    assert added_server.created_by == "server-owner"
 
 
 @pytest.mark.asyncio
@@ -1698,6 +1702,7 @@ async def test_add_update_server_fallback_to_server_id():
 
     # Create a mock LiteLLM_MCPServerTable without alias or server_name
     mock_mcp_server = MagicMock()
+    del mock_mcp_server.discoverable
     mock_mcp_server.server_id = "test-server-123"
     mock_mcp_server.alias = None
     mock_mcp_server.server_name = None
@@ -1751,6 +1756,8 @@ async def test_add_update_server_fallback_to_server_id():
     assert added_server.name == "test-server-123"
     assert added_server.alias is None
     assert added_server.server_name is None
+    assert added_server.discoverable is False
+    assert added_server.created_by is None
 
 
 def test_normalize_server_name():
