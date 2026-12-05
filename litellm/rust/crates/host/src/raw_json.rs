@@ -163,7 +163,7 @@ fn is_string_literal(raw: &str) -> bool {
     true
 }
 
-fn unescaped(escape: CharEscape) -> char {
+fn unescape(escape: CharEscape) -> char {
     match escape {
         CharEscape::Quote => '"',
         CharEscape::ReverseSolidus => '\\',
@@ -247,7 +247,7 @@ impl Formatter for RawLeaves {
                 CompactFormatter.write_char_escape(writer, escape)
             }
             Text::Marked(held) => {
-                held.push(unescaped(escape));
+                held.push(unescape(escape));
                 Ok(())
             }
             Text::Plain | Text::Closed => CompactFormatter.write_char_escape(writer, escape),

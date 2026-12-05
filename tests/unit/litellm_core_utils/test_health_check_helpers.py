@@ -535,6 +535,12 @@ class _FakeWebsocketConnect:
     async def __aenter__(self):
         return self
 
+    async def send(self, message):
+        return None
+
+    async def recv(self):
+        return '{"setupComplete": {}}'
+
     async def __aexit__(self, exc_type, exc, tb):
         return False
 

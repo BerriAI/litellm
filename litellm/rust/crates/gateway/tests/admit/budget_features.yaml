@@ -1,4 +1,4 @@
-# The budgets the native app does not check send the request to Python before anything is
+# The budgets the Rust app does not check send the request to Python before anything is
 # counted: a request that names tags, which a tag budget may hold, and a key that names a model
 # access group, which a group budget may hold.
 config:

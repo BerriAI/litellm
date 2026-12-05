@@ -693,6 +693,51 @@ _TWO_TOOLS: Final = [
 ]
 
 
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        None,
+        "auto",
+        {"type": "function", "function": {"name": "get_weather"}},
+        _RESPONSES_LAYOUT_ALLOWED_TOOLS_TOOL_CHOICE,
+    ],
+    ids=["no_tool_choice", "auto", "named_function", "allowed_tools"],
+)
+@pytest.mark.parametrize(
+    "routing",
+    [
+        {"fallbacks": ["openai/gpt-5.5"]},
+        {"model_list": [{"model_name": "openai/gpt-5.5", "litellm_params": {"model": "openai/gpt-5.5"}}]},
+    ],
+    ids=["fallbacks", "model_list"],
+)
+def test_fallbacks_and_model_list_send_the_provider_the_body_a_direct_call_sends(
+    respx_mock: respx.MockRouter,
+    openai_api_response: dict[str, object],
+    routing: Mapping[str, object],
+    tool_choice: object,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("http://localhost:12346/v1/chat/completions").mock(
+        return_value=httpx.Response(status_code=200, json=openai_api_response)
+    )
+    request: Final = {
+        "model": "openai/gpt-5.5",
+        "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+        "tools": _TWO_TOOLS,
+        "tool_choice": tool_choice,
+        "api_base": "http://localhost:12346/v1",
+        "api_key": "fake_api_key",
+    }
+
+    litellm.completion(**request)
+    litellm.completion(**request, **routing)
+
+    direct_body, routed_body = (json.loads(call.request.content) for call in respx_mock.calls)
+    assert routed_body == direct_body
+
+
 @pytest.mark.parametrize("tool_choice", [_ALLOWED_TOOLS_TOOL_CHOICE, _RESPONSES_LAYOUT_ALLOWED_TOOLS_TOOL_CHOICE])
 @pytest.mark.parametrize("model", ["openai/gpt-5.5", "azure/my-gpt-deployment"])
 def test_completion_forwards_allowed_tools_tool_choice_to_openai_compatible_chat(
@@ -6368,6 +6413,18 @@ async def test_mock_acompletion_stream_reports_zero_admission_input_tokens_witho
     assert len(usage_chunks) == 1
     assert _usage_triple(usage_chunks[0]) == (0, usage_chunks[0].completion_tokens, usage_chunks[0].completion_tokens)
     assert _prompt_token_counter_calls(token_counter) == []
+
+
+@pytest.mark.parametrize("prompt", [{"not": "a prompt"}, 7, [], [{"not": "a prompt"}]])
+def test_text_completion_prompt_of_the_wrong_type_is_a_400_naming_prompt(prompt: object):
+    with pytest.raises(litellm.MalformedRequestFieldError, match="'prompt'") as exc_info:
+        litellm.text_completion(
+            model="hosted_vllm/Qwen/Qwen3-0.6B", prompt=prompt, api_base="http://127.0.0.1:9", mock_response="ok"
+        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.param == "prompt"
+    assert exc_info.value.model == "hosted_vllm/Qwen/Qwen3-0.6B"
+    assert exc_info.value.llm_provider == "hosted_vllm"
 
 
 def test_mock_text_completion_stream_and_non_stream_report_the_same_zero_admission_usage():
@@ -14510,6 +14567,96 @@ async def test_bedrock_strict_tools_limit_rejection_is_not_sent_again_when_no_to
 
     assert error is not None and "Too many strict tools" in str(error)
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize(
+    ("model", "tier_field", "rejection", "stream"),
+    [
+        ("converse/us.anthropic.claude-sonnet-4-6", "serviceTier", "converse", False),
+        ("converse/us.anthropic.claude-sonnet-4-6", "serviceTier", "converse", True),
+        ("chat_completions/global.openai.gpt-5.6-terra", "service_tier", "native", False),
+        ("invoke/us.amazon.nova-2-lite-v1:0", "X-Amzn-Bedrock-Service-Tier", "converse", True),
+    ],
+)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("drop_params", [False, True], ids=["preserve", "drop"])
+async def test_bedrock_retries_rejected_service_tier_only_when_dropping_params(
+    model: str,
+    tier_field: str,
+    rejection: str,
+    stream: bool,
+    asynchronous: bool,
+    drop_params: bool,
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_rate: Final = 0.001
+    if not stream and rejection == "converse":
+        monkeypatch.setitem(
+            litellm.model_cost,
+            model.removeprefix("converse/"),
+            {
+                "litellm_provider": "bedrock_converse",
+                "mode": "chat",
+                "input_cost_per_token": base_rate,
+                "output_cost_per_token": base_rate,
+                "input_cost_per_token_priority": 0.01,
+                "output_cost_per_token_priority": 0.01,
+            },
+        )
+    sent: Final[list[object]] = []  # mutable-ok: capture requests at the transport boundary
+    error_body: Final = (
+        {"error": {"message": "'priority' is not supported for 'service_tier' on this model"}}
+        if rejection == "native"
+        else {"message": "The provided service tier is not supported for this model."}
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(
+            request.headers.get(tier_field)
+            if model.startswith("invoke/")
+            else json.loads(request.content).get(tier_field)
+        )
+        if len(sent) == 1:
+            return httpx.Response(400, json=error_body)
+        if rejection == "native":
+            return httpx.Response(200, json={**_openai_chat_answer().json(), "service_tier": "default"})
+        return httpx.Response(200, content=b"" if stream else CONVERSE_ANSWER)
+
+    kwargs: Final = {
+        "model": f"bedrock/{model}",
+        "messages": [{"role": "user", "content": "hi"}],
+        "aws_access_key_id": "<ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-west-2",
+        "num_retries": 0,
+        "drop_params": drop_params,
+        "service_tier": "PrIoRiTy",
+        "stream": stream,
+    }
+    transport: Final = httpx.MockTransport(respond)
+
+    async def complete() -> object:
+        if asynchronous:
+            return await litellm.acompletion(client=AsyncHTTPHandler(transport=transport), **kwargs)
+        return litellm.completion(client=HTTPHandler(client=httpx.Client(transport=transport)), **kwargs)
+
+    expected_tier: Final = {"type": "priority"} if tier_field == "serviceTier" else "priority"
+    if not drop_params:
+        with pytest.raises(litellm.BadRequestError, match="not supported"):
+            await complete()
+        assert sent == [expected_tier]
+        return
+
+    response: Final = await complete()
+    assert sent == [expected_tier, None]
+    if rejection == "native":
+        assert isinstance(response, litellm.ModelResponse)
+        assert response.service_tier == "default"
+    elif not stream:
+        assert isinstance(response, litellm.ModelResponse)
+        assert response.choices[0].message.content == "hi"
+        assert response._hidden_params["response_cost"] == pytest.approx(2 * base_rate)
 
 
 def test_supplied_openai_client_base_url_decides_data_residency(monkeypatch: pytest.MonkeyPatch) -> None:

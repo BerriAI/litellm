@@ -28,6 +28,7 @@ from litellm.litellm_core_utils.sensitive_data_masker import mask_sensitive_keys
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+from litellm.proxy.common_utils.rerank_shortlist import rerank_model_warning
 from litellm.proxy.common_utils.validation_error_body import public_validation_errors
 from litellm.proxy.config_resolvers import FieldSource, SettingsStore, source_for
 from litellm.proxy.config_resolvers.settings_store import ConfigOwnedKeyError
@@ -382,6 +383,11 @@ class UISettings(LiteLLMBaseModel):
         description="If true, shows the Chat page in the UI sidebar, letting users chat with an LLM and connect their own MCP server credentials via OAuth.",
     )
 
+    enable_moyai_ui: bool = Field(
+        default=True,
+        description="Enables the Moyai page and its connection link in Admin Settings.",
+    )
+
     disable_aria: bool = Field(
         default=False,
         description="Hides Aria for everyone on this deployment.",
@@ -450,6 +456,7 @@ ALLOWED_UI_SETTINGS_FIELDS: Final = {
     "disable_custom_api_keys",
     "disable_key_generate_for_org_admin",
     "enable_chat_ui",
+    "enable_moyai_ui",
     "disable_aria",
     "aria_internal_user_access",
     "moyai_url",
@@ -604,7 +611,7 @@ class WebSearchInterceptionSettings(LiteLLMBaseModel):
 
     enabled_providers: list[str] = Field(
         default_factory=list,
-        description="LLM providers to intercept for (e.g. 'bedrock', 'vertex_ai'). Empty intercepts Bedrock only.",
+        description="LLM providers to intercept for (e.g. 'bedrock', 'vertex_ai'), or '*' for every provider. Empty intercepts Bedrock only.",
     )
 
     search_tool_name: str | None = Field(
@@ -1835,12 +1842,16 @@ async def update_mcp_tool_search_settings(
             detail="Only proxy admins can update MCP tool search settings.",
         )
 
-    return await _update_litellm_setting(
+    from litellm.proxy.proxy_server import llm_router
+
+    saved: Final = await _update_litellm_setting(
         settings=settings,
         settings_key=MCP_TOOL_SEARCH_SETTINGS_KEY,
         success_message="MCP tool search settings updated successfully. Changes will be applied across all pods within 10 seconds.",
         user_api_key_dict=user_api_key_dict,
     )
+    warning: Final = None if settings.rerank_model is None else rerank_model_warning(llm_router, settings.rerank_model)
+    return saved if warning is None else {**saved, "warning": warning}
 
 
 UI_SETTINGS_CACHE_KEY: Final = "ui_settings:settings_dict"
@@ -2114,6 +2125,7 @@ async def update_ui_settings(
     from litellm.proxy.proxy_server import (
         create_config_audit_log,
         prisma_client,
+        proxy_config,
         store_model_in_db,
     )
 
@@ -2182,6 +2194,10 @@ async def update_ui_settings(
 
     # Enforce allowlist and drop anything unexpected
     incoming: Final = {k: v for k, v in settings_dict.items() if k in ALLOWED_UI_SETTINGS_FIELDS}
+    proxy_config.reject_config_owned_writes(
+        section_name="general_settings",
+        changed_keys={k: v for k, v in incoming.items() if k == "enable_moyai_ui"},
+    )
 
     # Merge with existing persisted settings so a partial PATCH doesn't
     # overwrite fields the caller didn't send.

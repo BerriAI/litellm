@@ -1631,9 +1631,9 @@ class _NativePanic(BaseException):
 
 
 def _fork_guard_error() -> BaseException:
-    from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted
+    from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted
 
-    return ForkedAfterNativeRuntimeStarted("native runtime started before fork")
+    return ForkedAfterRustRuntimeStarted("native runtime started before fork")
 
 
 def _native_panic() -> BaseException:
@@ -1731,14 +1731,14 @@ def test_retry_thread_that_cannot_start_answers_the_count_and_retries_after_the_
 
 
 def test_fork_guard_error_while_loading_a_tokenizer_is_raised_and_not_remembered():
-    from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted
+    from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted
 
     _HUGGINGFACE_TOKENIZER_LOAD_OUTCOMES.flush_cache()
     model: Final = "databricks/databricks-meta-llama-3-3-70b-instruct"
-    forked: Final = ForkedAfterNativeRuntimeStarted("native runtime started before fork")
+    forked: Final = ForkedAfterRustRuntimeStarted("native runtime started before fork")
     try:
         with patch("litellm.utils.tokenizer_dispatch.from_pretrained", side_effect=forked):
-            with pytest.raises(ForkedAfterNativeRuntimeStarted):
+            with pytest.raises(ForkedAfterRustRuntimeStarted):
                 _select_tokenizer_helper(model)
         with patch("litellm.utils.tokenizer_dispatch.from_pretrained", return_value=sentinel.tokenizer):
             loaded: Final = _select_tokenizer_helper(model)

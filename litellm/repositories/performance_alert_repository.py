@@ -243,13 +243,20 @@ class PerformanceAlertRepository:
         """Take this deployment's next run, at most one per `interval` across every worker and pod. A worker whose
         timer fires up to 30 seconds early still takes it, so the claim's own delay never pushes a run back a whole
         interval."""
+        from prisma.errors import RawQueryError
+
         owner: Final = uuid.uuid4().hex
-        async with self._transaction() as transaction:
-            if not (await self._monitoring(transaction)).active:
+        try:
+            async with self._transaction() as transaction:
+                if not (await self._monitoring(transaction)).active:
+                    return None
+                rows: Final = _STATE_ROWS.validate_python(
+                    await transaction.query_raw(_CLAIM, owner, f"{int(interval.total_seconds())} seconds")
+                )
+        except RawQueryError as exc:
+            if PrismaDBExceptionHandler.is_lock_timeout_error(exc):
                 return None
-            rows: Final = _STATE_ROWS.validate_python(
-                await transaction.query_raw(_CLAIM, owner, f"{int(interval.total_seconds())} seconds")
-            )
+            raise
         if not rows:
             return None
         row: Final = rows[0]

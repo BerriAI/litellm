@@ -76,7 +76,9 @@ from litellm.constants import (
     TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS,
     VLLM_CHOICE_FIELDS,
 )
-from litellm.cost_calculator import BaseTokenUsageProcessor, base_model_for_pricing
+from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
+from litellm.cost.shared.model_resolution import base_model_for_pricing
+from litellm.decisions.call import log_caller_request
 from litellm.integrations.otel.runtime import background_job_span, seed_request_identity
 from litellm.litellm_core_utils.bug_report import (
     bug_report_notice,
@@ -91,6 +93,7 @@ from litellm.proxy._types import (
     SpendLogsMetadata,
     SpendLogsPayload,
 )
+from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
 from litellm.proxy.auth.password_policy import MIN_ALLOWED_LENGTH
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 from litellm.proxy.common_utils.fips import fips_mode_active
@@ -149,6 +152,8 @@ from litellm._logging import redact_string, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
+from litellm.cost.shared.utils import generic_cost_per_token
 from litellm.exceptions import (
     BlockedPiiEntityError,
     GuardrailRaisedException,
@@ -191,6 +196,7 @@ from litellm.integrations.custom_logger_v2.patches import LiveFields, apply_patc
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.integrations.SlackAlerting.utils import add_langfuse_trace_id_to_alert
+from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
@@ -198,6 +204,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_or_create_metadata_bucket,
     has_attributes,
     independent_snapshot,
+    int_of,
     is_expected_client_error,
     iter_items,
     json_contains,
@@ -206,19 +213,19 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.deployment_pricing import pricing_models
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
 from litellm.litellm_core_utils.env_utils import get_env_float, get_env_int
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsDispatch,
     Logging,
     deployment_pricing_model_info,
     registered_model_info,
 )
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
-from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
     TokenDataCheckedFields,
     drop_token_ids,
+    should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
     without_hidden_token_data,
 )
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
@@ -255,7 +262,11 @@ from litellm.proxy.db.create_views import (
     should_create_missing_views,
 )
 from litellm.proxy.db.db_span import db_span
-from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.db.db_spend_update_writer import (
+    DBSpendUpdateWriter,
+    _is_settle_once_cost_row,  # pyright: ignore[reportPrivateUsage]  # mirror the legacy writer's settlement policy
+    legacy_cost_receipt,
+)
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
 from litellm.proxy.db.db_url_settings import (
     DatabaseURLSettings,
@@ -302,6 +313,7 @@ from litellm.proxy.db.token_auth import (
 )
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
+    A2A_CALL_TYPES,
     UnifiedLLMGuardrails,
     resolve_endpoint_translation,
 )
@@ -368,6 +380,7 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
+from litellm.router_attempt import for_requested_model
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.integrations.slack_alerting import DEFAULT_ALERT_TYPES
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -409,10 +422,6 @@ else:
     Span = Any
 
 _T = TypeVar("_T")
-
-
-class _RelTuplesRow(TypedDict):
-    reltuples: ReadOnly[int]
 
 
 class _DualCacheGetKwargs(TypedDict, total=False, extra_items=object):
@@ -496,7 +505,9 @@ def _end_user_spend_transaction(
 
 unified_guardrail: Final = UnifiedLLMGuardrails()
 
-NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES: "frozenset[CallTypes]" = frozenset({CallTypes.anthropic_messages})
+NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES: "frozenset[CallTypes]" = frozenset(
+    {CallTypes.anthropic_messages, CallTypes.asend_message, CallTypes.send_message}
+)
 
 
 def print_verbose(print_statement: object):
@@ -1671,7 +1682,26 @@ def _priced_input_cost(pricing_model: str, custom_llm_provider: str | None, prom
     except Exception as exc:  # noqa: BLE001  # cost_per_token raises BadRequestError for an unmapped model and the row must still be written
         verbose_proxy_logger.debug("failure spend estimate: could not price %s: %s", pricing_model, exc)
         return None
+    if estimated_input_cost == 0.0 and not _cost_map_knows(pricing_model, custom_llm_provider):
+        return None
     return estimated_input_cost
+
+
+def _cost_map_knows(model: str, custom_llm_provider: str | None) -> bool:
+    """The router registers every deployment model in the cost map with no rates, and ``get_model_info``
+    fills absent rates with 0, so only a raw entry that declares an input rate counts as known."""
+    model_info: Final = _published_model_info(model, custom_llm_provider)
+    if model_info is None:
+        return False
+    registered: Final = _as_str_mapping(model_cost_table.published().get(model_info["key"]))
+    return registered.get("input_cost_per_token") is not None
+
+
+def _published_model_info(model: str, custom_llm_provider: str | None) -> ModelInfo | None:
+    try:
+        return litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    except Exception:  # noqa: BLE001  # get_model_info raises for a model the cost map does not know
+        return None
 
 
 def _estimated_input_cost(
@@ -1681,30 +1711,99 @@ def _estimated_input_cost(
     base_model: str | None,
 ) -> float:
     """A rerank model the provider prices per query bills the one query sent, the way the success path
-    bills one search unit per query; every other estimate is priced per token."""
+    bills one search unit per query; every other estimate is priced per token, at the routed deployment's
+    model or, when the cost map cannot price that, at the logged model."""
     priced_base_model: Final = base_model_for_pricing(base_model)
-    if str(model_call_details.get("call_type")) not in _RERANK_CALL_TYPES:
-        return _estimated_token_input_cost(model_call_details, prompt_tokens, deployment_id, priced_base_model)
     pricing_details: Final = _routed_deployment_pricing_details(model_call_details, deployment_id)
-    query_rate: Final = _input_cost_per_query(pricing_details, deployment_id, priced_base_model)
+    query_rate: Final = (
+        _input_cost_per_query(pricing_details, deployment_id, priced_base_model)
+        if str(model_call_details.get("call_type")) in _RERANK_CALL_TYPES
+        else None
+    )
     if query_rate is not None:
         return query_rate
-    return _estimated_token_input_cost(pricing_details, prompt_tokens, deployment_id, priced_base_model)
+    token_costs: Final = (
+        _estimated_token_input_cost(details, prompt_tokens, deployment_id, priced_base_model)
+        for details in (pricing_details, model_call_details)
+    )
+    return next((cost for cost in token_costs if cost is not None), 0.0)
 
 
 def _routed_deployment_pricing_details(
     model_call_details: Mapping[str, object], deployment_id: str | None
 ) -> Mapping[str, object]:
-    """The failure handler logs the model group as the model, so price the deployment the router picked,
-    inferring its provider from that deployment's model as ``_record_pricing`` does."""
+    """The failure handler logs the requested model group as the model, so price the deployment the router
+    picked, a wildcard deployment at the model the request's model group names through it, under its
+    ``pricing_provider`` the way a successful call is priced, else under the provider a call to it resolves.
+    After a fallback the model group is the one that took over and the requested group is the original one.
+    A logged model other than either group is the attempt's own and is priced as logged."""
     from litellm.proxy.proxy_server import llm_router
 
     deployment: Final = (
-        llm_router.registry().deployment(deployment_id) if llm_router is not None and deployment_id else None
+        llm_router.registry().deployment_dict(deployment_id) if llm_router is not None and deployment_id else None
     )
-    if deployment is None or deployment.litellm_params.model == model_call_details.get("model"):
+    if deployment is None:
         return model_call_details
-    return {**model_call_details, "model": deployment.litellm_params.model, "custom_llm_provider": None}
+    pricing_provider: Final = _pricing_provider(deployment.get("model_info"))
+    attempt_details: Final = (
+        model_call_details
+        if pricing_provider is None
+        else {**model_call_details, "custom_llm_provider": pricing_provider}
+    )
+    logged_model: Final = model_call_details.get("model")
+    model_group: Final = _request_metadata_name(model_call_details, "model_group")
+    request_groups: Final = (model_group, _request_metadata_name(model_call_details, "original_model_group"))
+    if model_group is not None and logged_model not in request_groups:
+        return _attempt_priced_under(pricing_provider, attempt_details, logged_model, deployment)
+    routed_name: Final = (
+        resolve_model_group_alias(llm_router.registry().aliases(), model_group) or model_group
+        if llm_router is not None and model_group is not None
+        else model_group
+    )
+    routed_params: Final = _as_str_mapping(for_requested_model(deployment, routed_name).get("litellm_params"))
+    routed_model: Final = routed_params.get("model")
+    if not isinstance(routed_model, str) or "*" in routed_model:
+        return attempt_details
+    resolved_model, resolved_provider = _deployment_model_and_provider(routed_model, routed_params)
+    if pricing_provider is not None:
+        return {**attempt_details, "model": resolved_model}
+    return {**model_call_details, "model": routed_model, "custom_llm_provider": resolved_provider}
+
+
+def _attempt_priced_under(
+    pricing_provider: str | None,
+    attempt_details: Mapping[str, object],
+    logged_model: object,
+    deployment: Mapping[str, object],
+) -> Mapping[str, object]:
+    if pricing_provider is None or not isinstance(logged_model, str):
+        return attempt_details
+    attempt_model, _ = _deployment_model_and_provider(logged_model, _as_str_mapping(deployment.get("litellm_params")))
+    return {**attempt_details, "model": attempt_model}
+
+
+def _pricing_provider(model_info: object) -> str | None:
+    pricing_provider: Final = _as_str_mapping(model_info).get("pricing_provider")
+    return pricing_provider if isinstance(pricing_provider, str) and pricing_provider else None
+
+
+def _deployment_model_and_provider(model: str, litellm_params: Mapping[str, object]) -> tuple[str, str | None]:
+    declared: Final = litellm_params.get("custom_llm_provider")
+    declared_provider: Final = declared if isinstance(declared, str) else None
+    api_base: Final = litellm_params.get("api_base")
+    try:
+        return resolve_model_and_provider_for_metadata(
+            model, custom_llm_provider=declared_provider, api_base=api_base if isinstance(api_base, str) else None
+        )
+    except Exception:  # noqa: BLE001  # get_llm_provider raises for a model whose provider it cannot infer
+        return model, declared_provider
+
+
+def _request_metadata_name(model_call_details: Mapping[str, object], key: str) -> str | None:
+    litellm_params: Final = _as_str_mapping(model_call_details.get("litellm_params"))
+    buckets: Final = (_as_str_mapping(litellm_params.get(bucket)) for bucket in ("litellm_metadata", "metadata"))
+    names: Final = (bucket.get(key) for bucket in buckets)
+    return next((name for name in names if isinstance(name, str)), None)
 
 
 def _input_cost_per_query(
@@ -1718,7 +1817,11 @@ def _input_cost_per_query(
         return declared_rate
     if deployment_pricing_model_info(model_id=deployment_id, deployment_model=model) is not None:
         return None
-    published_rates: Final = map(_cost_per_query, pricing_models(base_model, model))
+    custom_llm_provider: Final = str(model_call_details.get("custom_llm_provider") or "") or None
+    published_rates: Final = (
+        _published_cost_per_query(pricing_model, custom_llm_provider)
+        for pricing_model in pricing_models(base_model, model)
+    )
     return next((rate for rate in published_rates if rate is not None), None)
 
 
@@ -1730,18 +1833,23 @@ def _cost_per_query(model_cost_key: str) -> float | None:
     return model_info.get("input_cost_per_query")
 
 
+def _published_cost_per_query(model: str, custom_llm_provider: str | None) -> float | None:
+    model_info: Final = _published_model_info(model, custom_llm_provider)
+    return None if model_info is None else model_info.get("input_cost_per_query")
+
+
 def _estimated_token_input_cost(
     model_call_details: Mapping[str, object],
     prompt_tokens: int,
     deployment_id: str | None,
     base_model: str | None,
-) -> float:
+) -> float | None:
     """Input price for the estimated prompt: the deployment's registered rates when it has any (the id
     is ``Logging.get_router_model_id()``, never the flattened ``model_call_details`` copy a request body
     key can overwrite), else the cost map's rate for ``base_model``, else the deployment model, the same
     candidate order ``completion_cost`` walks (an Azure deployment name is not in the cost map, its
     ``base_model`` is; a ``base_model`` the cost map does not know falls through to the deployment
-    model). A model no candidate can price keeps the row at $0 rather than dropping the failure row."""
+    model). None when no candidate can price the model."""
     model: Final = str(model_call_details.get("model") or "")
     custom_llm_provider: Final = str(model_call_details.get("custom_llm_provider") or "") or None
     deployment_pricing: Final = deployment_pricing_model_info(model_id=deployment_id, deployment_model=model)
@@ -1751,7 +1859,7 @@ def _estimated_token_input_cost(
     candidate_costs: Final = (
         _priced_input_cost(pricing_model, custom_llm_provider, prompt_tokens) for pricing_model in pricing_models_to_try
     )
-    return next((cost for cost in candidate_costs if cost is not None), 0.0)
+    return next((cost for cost in candidate_costs if cost is not None), None)
 
 
 def _failure_usage_to_lift(
@@ -1847,7 +1955,7 @@ def _deployment_attribution_for_model_group(model_group: object, team_id: str | 
     ``custom_llm_provider`` when every deployment in the group resolves to the same
     provider, plus ``model_info`` and ``deployment`` when the group has exactly one.
     ``team_id`` picks the key's team deployments over a global group of the same public name."""
-    if not isinstance(model_group, str):
+    if not isinstance(model_group, str) or model_name_holds_a_newline(model_group):
         return _EMPTY_LIFT
 
     from litellm.proxy.proxy_server import llm_router
@@ -1946,6 +2054,22 @@ _PROMPT_FIELD_BY_SETUP_CALL_TYPE: Final[Mapping[str | None, str]] = {
     CallTypes.atext_completion.value: "prompt",
     CallTypes.aembedding.value: "input",
 }
+_CALLER_REQUEST_FIELDS_BY_CALL_TYPE: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        CallTypes.adecisions.value: (
+            "input",
+            "questions",
+            "audio",
+            "videos",
+            "prompt_cache_key",
+            "prompt_cache_options",
+            "state",
+            "images",
+            "assets",
+        ),
+        CallTypes.asystemone.value: ("state", "questions", "images", "assets", "audio", "videos"),
+    }
+)
 _LOG_DB_METRICS_CALL_TYPES: Final = frozenset(("get_data", "insert_data", "update_data", "delete_data"))
 
 
@@ -1979,6 +2103,40 @@ def _asks_for_message_redaction(request_data: Mapping[str, object]) -> bool:
     return any(
         _has_redaction_header(request_data.get(key)) for key in ("metadata", "litellm_metadata", "proxy_server_request")
     )
+
+
+def _metadata_turns_off_message_logging(request_fields: Mapping[str, object]) -> bool:
+    flags: Final = tuple(
+        cast(Mapping[str, object], holder).get("turn_off_message_logging")  # cast-ok: request bodies are str-keyed JSON
+        for holder in (request_fields.get("metadata"), request_fields.get("litellm_metadata"))
+        if isinstance(holder, Mapping)
+    )
+    return any(flag is True or (isinstance(flag, str) and str_to_bool(flag) is True) for flag in flags)
+
+
+def _log_rejected_caller_input(logging_obj: Logging, request_fields: Mapping[str, object]) -> str | None:
+    """Logs a rejected decisions or systemone request as the messages an accepted one logs, and returns the text
+    input of a rejected responses request for the input callbacks. Does neither when message logging is off."""
+    if (
+        _asks_for_message_redaction(request_fields)
+        or _metadata_turns_off_message_logging(request_fields)
+        or should_redact_message_logging(logging_obj.model_call_details)
+    ):
+        return None
+    caller_request: Final = dict(
+        (field, request_fields[field])
+        for field in _CALLER_REQUEST_FIELDS_BY_CALL_TYPE.get(logging_obj.call_type, ())
+        if field in request_fields
+    )
+    if caller_request:
+        try:
+            log_caller_request(request_fields, caller_request)
+        except ValueError:
+            verbose_proxy_logger.debug("the rejected request cannot be logged as messages")
+    responses_text: Final = request_fields.get("input")
+    if logging_obj.call_type == CallTypes.aresponses.value and isinstance(responses_text, str) and responses_text:
+        return responses_text
+    return None
 
 
 _EXCEPTION_CHAIN_MAX_DEPTH: Final = 16
@@ -3501,6 +3659,7 @@ class ProxyLogging:
                     client_input=client_messages,
                     merged_input=messages,
                 )
+                litellm_logging_obj.update_messages(data["input"])
             else:
                 data["messages"] = messages
             # prevent re-processing the prompt template
@@ -4266,14 +4425,14 @@ class ProxyLogging:
     _callback_capabilities = callback_capabilities
 
     @staticmethod
-    def _stream_requires_guardrail_translation(user_api_key_dict: UserAPIKeyAuth) -> bool:
+    def _stream_call_type(user_api_key_dict: UserAPIKeyAuth) -> CallTypes | None:
         route: Final = user_api_key_dict.request_route
-        if not route:
-            return False
-        call_types: Final = get_call_types_for_route(route)
-        if not call_types:
-            return False
-        return call_types[0] in NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES
+        call_types: Final = get_call_types_for_route(route) if route else None
+        return call_types[0] if call_types else None
+
+    @staticmethod
+    def _stream_requires_guardrail_translation(user_api_key_dict: UserAPIKeyAuth) -> bool:
+        return ProxyLogging._stream_call_type(user_api_key_dict) in NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES
 
     @staticmethod
     def has_post_call_response_headers_callbacks() -> bool:
@@ -4457,27 +4616,46 @@ class ProxyLogging:
         is_team_percentage_email: Final = (
             type == "max_budget_alert" and user_info.event_group == Litellm_EntityType.TEAM
         )
-        if (
+        should_send_generic: Final = (
             not is_team_percentage_email
             and self.alerting is not None
-            and ("slack" in self.alerting or "ms_teams" in self.alerting or "webhook" in self.alerting)
-        ):
-            if self.slack_alerting_instance is not None:
-                await self.slack_alerting_instance.budget_alerts(
-                    type=type,
-                    user_info=user_info,
+            and any(channel in self.alerting for channel in ("slack", "ms_teams", "webhook", "email"))
+        )
+        should_send_email: Final = (
+            self.alerting is not None and "email" in self.alerting
+        ) or is_soft_budget_with_alert_emails
+        deliveries: Final = (
+            *(
+                (
+                    self.slack_alerting_instance.budget_alerts(
+                        type=type,
+                        user_info=user_info,
+                        owner_email_is_dedicated=type == "max_budget_alert"
+                        and self.email_logging_instance is not None
+                        and "100" in (user_info.max_budget_alert_emails or {}),
+                    ),
                 )
-
-        # Call email_logging_instance if:
-        # 1. "email" is in alerting config, OR
-        # 2. It's a soft_budget alert with team-specific alert_emails (bypasses global alerting config)
-        should_send_email = (self.alerting is not None and "email" in self.alerting) or is_soft_budget_with_alert_emails
-
-        if should_send_email and self.email_logging_instance is not None:
-            await self.email_logging_instance.budget_alerts(
-                type=type,
-                user_info=user_info,
-            )
+                if should_send_generic and self.slack_alerting_instance is not None
+                else ()
+            ),
+            *(
+                (self.email_logging_instance.budget_alerts(type=type, user_info=user_info),)
+                if should_send_email and self.email_logging_instance is not None
+                else ()
+            ),
+            *(
+                (self.email_logging_instance.budget_alerts(type="soft_budget", user_info=user_info),)
+                if should_send_email
+                and self.email_logging_instance is not None
+                and type != "soft_budget"
+                and user_info.soft_budget is not None
+                else ()
+            ),
+        )
+        results: Final = await asyncio.gather(*deliveries, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                verbose_proxy_logger.warning("Budget alert dispatch failed (%s)", result.__class__.__name__)
 
     async def alerting_handler(
         self,
@@ -4533,6 +4711,7 @@ class ProxyLogging:
                 alert_type=alert_type,
                 user_info=None,
                 alerting_metadata=alerting_metadata,
+                include_budget_email=True,
                 **extra_kwargs,
             )
         if "sentry" in self.alerting:
@@ -4599,6 +4778,7 @@ class ProxyLogging:
         traceback_str: str | None = None,
         dispatched_call_type: str | None = None,
         reply_logs_success: bool = False,
+        logging_safe_proxy_server_request: Mapping[str, object] | None = None,
     ) -> HTTPException | None:
         """
         Allows users to raise custom exceptions/log when a call fails, without having to deal with parsing Request body.
@@ -4616,6 +4796,7 @@ class ProxyLogging:
             - error_type: Optional[ProxyErrorTypes] - The error type.
             - route: Optional[str] - The route.
             - traceback_str: Optional[str] - The traceback string, sometimes upstream endpoints might need to send the upstream traceback. In which case we use this
+            - logging_safe_proxy_server_request: Optional[Mapping] - The request's url, method and logging-safe headers, built by the proxy for a request refused before request setup, so failure logs keep the caller's custom headers.
             - reply_logs_success: bool - True when the caller answers a guardrail's reply-style block through a stream that logs the reply as a success event, so the block is not also logged as a failure.
 
         Returns:
@@ -4671,6 +4852,7 @@ class ProxyLogging:
                 original_exception=original_exception,
                 error_type=error_type,
                 dispatched_call_type=dispatched_call_type,
+                logging_safe_proxy_server_request=logging_safe_proxy_server_request,
             )
 
         request_data.update(
@@ -4794,6 +4976,7 @@ class ProxyLogging:
         original_exception: Exception | None = None,
         error_type: ProxyErrorTypes | None = None,
         dispatched_call_type: str | None = None,
+        logging_safe_proxy_server_request: Mapping[str, object] | None = None,
     ):
         """
         Handle logging for proxy only errors by calling `litellm_logging_obj.async_failure_handler`
@@ -4859,6 +5042,11 @@ class ProxyLogging:
             )
             litellm_params: Final = {
                 **_litellm_params,
+                **(
+                    {"proxy_server_request": dict(logging_safe_proxy_server_request)}
+                    if logging_safe_proxy_server_request is not None
+                    else {}
+                ),
                 "metadata": {
                     **_as_str_mapping(existing.get("metadata")),
                     **_as_str_mapping(_litellm_params.get("metadata")),
@@ -4926,8 +5114,13 @@ class ProxyLogging:
             # this runs inside the live ``auth`` phase span, would otherwise nest it
             # under auth). The marker tells them to skip span creation.
             litellm_logging_obj.model_call_details[LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL] = True
+            responses_text: Final = (
+                _log_rejected_caller_input(litellm_logging_obj, request_fields)
+                if isinstance(litellm_logging_obj, Logging)
+                else None
+            )
             litellm_logging_obj.pre_call(
-                input=input,
+                input=input if responses_text is None else responses_text,
                 api_key="",
             )
             if isinstance(litellm_logging_obj, Logging) and _is_refused_stream(litellm_logging_obj):
@@ -5461,13 +5654,11 @@ class ProxyLogging:
                         _callback = callback
                     if _callback is not None and isinstance(_callback, CustomLogger):
                         _drop_token_ids_ahead_of_chunk_check(_callback, response, data)
-                        if str_so_far is not None:
-                            complete_response = str_so_far + response_str
-                        else:
-                            complete_response = response_str
+                        if not response_str:
+                            continue
                         callback_response = await _callback.async_post_call_streaming_hook(
                             user_api_key_dict=user_api_key_dict,
-                            response=complete_response,
+                            response=(str_so_far or "") + response_str,
                         )
                         if callback_response is not None:
                             response = callback_response
@@ -5513,7 +5704,8 @@ class ProxyLogging:
         # Merge model-level guardrails before checking which guardrails to run
         request_data = check_and_merge_model_level_guardrails(data=request_data, llm_router=llm_router)
 
-        stream_needs_translation: Final = ProxyLogging._stream_requires_guardrail_translation(user_api_key_dict)
+        stream_call_type: Final = ProxyLogging._stream_call_type(user_api_key_dict)
+        stream_needs_translation: Final = stream_call_type in NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES
 
         pipeline_gated_names: Final = _pipeline_step_guardrail_names(post_call_pipelines)
         running_overrides: Final = tuple(
@@ -5561,6 +5753,7 @@ class ProxyLogging:
                     request_data=request_data,
                     guardrail_to_apply=resolved_callback,
                     buffer_until_moderated_default=(kind == "override"),
+                    moderate_each_chunk_default=stream_call_type in A2A_CALL_TYPES,
                 )
             )
             current_response = self._wrap_streaming_iterator_with_enrichment(
@@ -6131,7 +6324,7 @@ async def query_raw_within_statement_timeout(
 
     Prisma's HTTP client gives up on a statement after 30s anyway, so without
     this the Admin UI's error is the same but Postgres keeps running the scan.
-    A cancelled read surfaces as a 503 carrying ``hint``.
+    Whichever of the two limits fires first, the read surfaces as a 503 carrying ``hint``.
     """
     try:
         async with prisma_client.read_db.tx(
@@ -6140,7 +6333,7 @@ async def query_raw_within_statement_timeout(
             await transaction.execute_raw(f"SET LOCAL statement_timeout = {int(timeout / timedelta(milliseconds=1))}")
             return await transaction.query_raw(sql, *params)
     except Exception as e:
-        if not PrismaDBExceptionHandler.is_statement_timeout_error(e):
+        if not (PrismaDBExceptionHandler.is_statement_timeout_error(e) or isinstance(e, httpx.ReadTimeout)):
             raise
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -6728,7 +6921,7 @@ class PrismaClient:
         self,
         key: str,
         value: object,
-        table_name: Literal["users", "keys", "config", "spend"],
+        table_name: Literal["users", "keys", "config"],
     ):
         """
         Generic implementation of get data.
@@ -6751,8 +6944,6 @@ class PrismaClient:
                     "TableActions[prisma_models.LiteLLM_Config]", ConfigRepository(self).table
                 )
                 return await config_table.find_first(where={key: value})
-            elif table_name == "spend":
-                return await self.db.l.find_first(where={key: value})
             return None
 
         try:
@@ -8765,8 +8956,8 @@ class PrismaClient:
             FROM pg_class
             WHERE oid = '"LiteLLM_SpendLogs"'::regclass;
             """
-            result: Final[Sequence[_RelTuplesRow]] = await self.db.query_raw(query=sql_query)
-            return result[0]["reltuples"]
+            result: Final = await self.db.query_raw(query=sql_query)
+            return int_of(result[0]["reltuples"])
 
         try:
             return await _fetch_row_count()
@@ -9290,7 +9481,7 @@ class ProxyUpdateSpend:
         prisma_client: PrismaClient,
         db_writer_client: AsyncHTTPHandler | None,
         proxy_logging_obj: ProxyLogging,
-        logs_to_process: list[dict[str, object]] | None = None,
+        logs_to_process: Sequence[Mapping[str, object]] | None = None,
     ):
         BATCH_SIZE: Final = 1000  # Preferred size of each batch to write to the database
         MAX_LOGS_PER_INTERVAL: Final = 10000  # Maximum number of logs to flush in a single interval
@@ -9647,7 +9838,7 @@ async def _write_spend_logs_in_python(
 ) -> None:
     n_retry_times: Final = 3
 
-    logs_to_process: Final = await dequeue_spend_logs(prisma_client, max_logs)
+    logs_to_process: Final = _spend_logs_allowed_at_flush(await dequeue_spend_logs(prisma_client, max_logs))
 
     try:
         await ProxyUpdateSpend.update_spend_logs(
@@ -9972,6 +10163,23 @@ def accounting_only_spend_log(row: Mapping[str, object]) -> Mapping[str, object]
         **{key: value for key, value in row.items() if key in _ACCOUNTING_ONLY_KEYS},
         "accounting_log_disabled": True,
     }
+
+
+def _spend_logs_allowed_at_flush(rows: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    from litellm.proxy.proxy_server import current_general_settings, disable_spend_logs
+
+    disable_error_logs: Final = current_general_settings().get("disable_error_logs") is True
+    if not disable_spend_logs and not disable_error_logs:
+        return rows
+
+    def row_for_flush(row: Mapping[str, object]) -> Mapping[str, object] | None:
+        if not (disable_spend_logs or row.get("status") == "failure"):
+            return row
+        if _carries_a_charge(row):
+            return accounting_only_spend_log(row)
+        return legacy_cost_receipt(row) if _is_settle_once_cost_row(row) else None
+
+    return tuple(allowed for row in rows if (allowed := row_for_flush(row)) is not None)
 
 
 async def _keep_charges_of_dropped_logs(repo: SpendLogsRepository, rows: Sequence[Mapping[str, object]]) -> None:

@@ -31,7 +31,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.rust_bridge._native import NativeReceipt
+    from litellm.rust_bridge._rust import RustReceipt
 
 
 class MetadataUpdater(Protocol):
@@ -344,7 +344,7 @@ def record_response(
 
 def record_route_cost(
     logger: Logging,
-    receipt: NativeReceipt | None,
+    receipt: RustReceipt | None,
     service_tier: str | None,
     data_residency: str | None,
     vertex_location: str | None,
@@ -354,7 +354,7 @@ def record_route_cost(
     if receipt is None:
         logger.record_route_metering()
         return
-    from litellm.cost_calculator import store_receipt_breakdown
+    from litellm.cost.shared.rust_pricing import store_receipt_breakdown
 
     store_receipt_breakdown(logger, receipt, service_tier, data_residency, vertex_location)
     logger.record_route_cost(receipt.total)

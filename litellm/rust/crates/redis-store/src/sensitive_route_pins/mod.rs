@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// The model each session is pinned to: memory per worker, Redis shared by every pod. Like
-/// `SensitiveDataRoutingHandler` on `main`, it reaches past `DualCache` to Redis first.
+/// `SensitiveDataRoutingHandler` in Python, it reaches past `DualCache` to Redis first.
 pub struct SensitiveRoutePins {
     pins: DualCache<String>,
 }

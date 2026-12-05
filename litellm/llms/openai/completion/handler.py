@@ -15,6 +15,7 @@ from litellm.utils import ProviderConfigManager
 from ..common_utils import BaseOpenAILLM, OpenAIError, upstream_error_body, upstream_error_response
 from ..workload_identity import build_async_openai_client, build_openai_client
 from .transformation import OpenAITextCompletionConfig
+from .utils import as_create_arguments
 
 
 class OpenAITextCompletion(BaseLLM):
@@ -65,13 +66,14 @@ class OpenAITextCompletion(BaseLLM):
                 provider=LlmProviders(custom_llm_provider),
             )
 
-            data: Final = provider_config.transform_text_completion_request(
+            request: Final = provider_config.transform_text_completion_request(
                 model=model,
                 messages=messages,
                 optional_params=optional_params,
                 headers=headers,
             )
-            max_retries: Final = data.pop("max_retries", 2)
+            max_retries: Final = request.pop("max_retries", 2)
+            data: Final = as_create_arguments(request)
             ## LOGGING
             logging_obj.pre_call(
                 input=messages,

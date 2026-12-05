@@ -37,7 +37,7 @@ impl KeyOwnersRepository {
     pub async fn find(&self, ids: KeyOwnerIds<'_>) -> Result<KeyOwners, litellm_db::Error> {
         self.database
             .run(PREFETCH_AUTH_OBJECTS, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::find_key_owners(
                     session.executor(),
                     ids.user_id,

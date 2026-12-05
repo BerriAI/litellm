@@ -98,6 +98,22 @@ resource "litellm_team" "model_dependent_team" {
 }
 ```
 
+### Team with Concurrent Budget Windows
+
+```hcl
+resource "litellm_team" "budget_windows" {
+  team_alias = "budget-windows"
+  max_budget = 1000.0
+
+  budget_limits = [
+    { budget_duration = "1d", max_budget = 10.0 },
+    { budget_duration = "1mo", max_budget = 50.0 },
+  ]
+}
+```
+
+The team has a lifetime cap of $1,000 and separate daily and monthly caps.
+
 ### Team with Per-Member Model Budgets
 
 ```hcl
@@ -150,6 +166,8 @@ The following arguments are supported:
   * `weekly`
   * `monthly`
   * `yearly`
+
+* `budget_limits` - (Optional) List of concurrent team budget windows. Each entry requires a `budget_duration` (for example `1d` or `1mo`) and a `max_budget` in USD. The proxy manages each window's reset time. Remove the argument or set it to `[]` to clear the windows.
 
 * `team_member_permissions` - (Optional) List of permissions granted to team members. This controls what actions team members can perform within the team context.
 
