@@ -16748,7 +16748,9 @@ async def _count_request_tokens(
     prompt_as_message: Final = prompt_as_turn or (
         prompt_only and custom_llm_provider in _PROVIDERS_COUNTING_WITHOUT_MESSAGES
     )
-    request_messages: Final = _counted_request_messages(messages, messages_format, count_deployment, request.model)
+    request_messages: Final = await asyncify(_counted_request_messages)(
+        messages, messages_format, count_deployment, request.model
+    )
     request_system: Final = _counted_request_system(system, messages_format, count_deployment)
     local_count_error: Final = malformed_text_count_error(request_messages, messages_format, count_deployment)
     malformed_messages: Final = (

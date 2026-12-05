@@ -3179,6 +3179,65 @@ async def test_google_count_tokens_sends_openai_the_call_id_without_its_gemini_t
     assert sent_call_ids == ["call_get_weather", "call_get_weather"]
 
 
+class _VaultRecordingEventLoopReads:
+    def __init__(self, loop_thread: int) -> None:
+        self._loop_thread = loop_thread
+        self.read_on_loop: list[str] = []  # mutable-ok: records what the fake secret manager is asked
+
+    def sync_read_secret(self, secret_name: str) -> None:
+        if threading.get_ident() == self._loop_thread:
+            self.read_on_loop.append(secret_name)
+
+
+@pytest.mark.asyncio
+async def test_google_count_tokens_strips_a_signed_history_without_more_secret_reads_on_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "gpt",
+                    "litellm_params": {
+                        "model": "openai/gpt-5.5",
+                        "api_key": "sk-count",
+                        "api_base": "https://count.test/v1",
+                    },
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.HASHICORP_VAULT)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+
+    def count_peer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 9}, request=request)
+
+    async def secrets_read_on_loop_counting(call_id: str) -> tuple[str, ...]:
+        vault: Final = _VaultRecordingEventLoopReads(threading.get_ident())
+        monkeypatch.setattr(litellm, "secret_manager_client", vault)
+        with patch.object(
+            openai_count_tokens_http,
+            "get_async_httpx_client",
+            return_value=AsyncHTTPHandler(transport=httpx.MockTransport(count_peer)),
+        ):
+            result: Final = await count_request_tokens(
+                request=_google_count_tokens_request("gpt", {"contents": _weather_tool_loop(call_id)}),
+                call_endpoint=True,
+            )
+        assert (result.error, result.total_tokens) == (False, 9)
+        return tuple(vault.read_on_loop)
+
+    unsigned_reads: Final = await secrets_read_on_loop_counting("call_get_weather")
+    signed_reads: Final = await secrets_read_on_loop_counting(
+        f"call_get_weather{THOUGHT_SIGNATURE_SEPARATOR}{'CiQBjz1rX' * 30}"
+    )
+
+    assert signed_reads == unsigned_reads
+
+
 _WEATHER_CONTENTS: Final = ({"role": "user", "parts": [{"text": "What is the weather in Paris?"}]},)
 
 
