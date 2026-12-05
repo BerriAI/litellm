@@ -15,6 +15,7 @@ from redis.asyncio.connection import SSLConnection
 
 from litellm.caching.evicted_client_closer import EvictedClientCloser
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.caching.loop_scoped_clients import LoopScopedClients
 from litellm.caching.redis_cache import RedisCache
 from litellm.caching.redis_cluster_cache import ClusterConnectionGate, RedisClusterCache
 
@@ -324,6 +325,30 @@ def test_disconnect_closes_derived_pubsub_connections_even_when_pool_close_fails
     asyncio.run(exercise())
 
 
+def test_expired_pubsub_client_closes_connections_after_eviction() -> None:
+    cache = _isolated_redis_cache("cluster-pubsub-expired")
+    cache.init_async_client = MagicMock(return_value=_cluster_for_pubsub())
+    clients = LLMClientCache(evicted_client_closer=EvictedClientCloser(grace_seconds=0))
+
+    async def exercise() -> None:
+        client = cache.init_pubsub_client()
+        closed = asyncio.Event()
+        connection = AsyncMock()
+        connection.disconnect.side_effect = closed.set
+        client.connection_pool._available_connections.append(connection)
+        cache_key = clients.update_cache_key_with_event_loop(f"{cache._get_async_client_cache_key()}-pubsub")
+        clients.ttl_dict[cache_key] = 0
+
+        replacement = cache.init_pubsub_client()
+        await asyncio.wait_for(closed.wait(), timeout=1)
+
+        assert replacement is not client
+        connection.disconnect.assert_awaited_once()
+
+    with patch("litellm.in_memory_llm_clients_cache", clients):
+        asyncio.run(exercise())
+
+
 def test_init_async_client_returns_one_cluster_client_per_event_loop() -> None:
     clients = LLMClientCache()
     with (
@@ -358,14 +383,8 @@ def test_init_async_client_returns_one_cluster_client_per_event_loop() -> None:
             loop_b.close()
 
 
-@pytest.mark.parametrize("pubsub", [False, True], ids=["cluster-client", "node-pubsub-client"])
 @pytest.mark.parametrize("cache_churn", ["every-entry-expired", "provider-clients-fill-the-cache"])
-def test_cluster_clients_outlive_the_llm_client_cache(pubsub: bool, cache_churn: str) -> None:
-    """Every Redis call on a loop reuses its one cluster client however the LLM client cache churns.
-
-    Swapping it out rebuilt the cluster's connections and freed the old client without
-    closing it, which redis-py logs as "Unclosed RedisCluster client".
-    """
+def test_cluster_client_outlives_the_llm_client_cache(cache_churn: str) -> None:
     clients: Final = LLMClientCache(evicted_client_closer=EvictedClientCloser(grace_seconds=0))
     with (
         patch("litellm.in_memory_llm_clients_cache", clients),
@@ -373,10 +392,9 @@ def test_cluster_clients_outlive_the_llm_client_cache(pubsub: bool, cache_churn:
         patch("redis.Redis", return_value=MagicMock()),
     ):
         cache: Final = RedisClusterCache(startup_nodes=[{"host": "127.0.0.1", "port": 7000}])
-        get_client: Final = cache.init_pubsub_client if pubsub else cache.init_async_client
 
         async def exercise() -> None:
-            client: Final = get_client()
+            client: Final = cache.init_async_client()
             client.aclose = AsyncMock()
             if cache_churn == "every-entry-expired":
                 clients.ttl_dict.update(dict.fromkeys(clients.ttl_dict, 0))
@@ -384,10 +402,42 @@ def test_cluster_clients_outlive_the_llm_client_cache(pubsub: bool, cache_churn:
                 for index in range(clients.max_size_in_memory + 1):
                     clients.set_cache(key=f"provider-client-{index}", value=object(), ttl=3600)
 
-            assert get_client() is client
+            assert cache.init_async_client() is client
             for _ in range(3):
                 await asyncio.sleep(0)
             client.aclose.assert_not_awaited()
+
+        asyncio.run(exercise())
+
+
+def test_a_replaced_cluster_client_is_closed_and_scripts_run_on_its_replacement() -> None:
+    clock: Final = MagicMock(return_value=0.0)
+    kept_clients: Final = LoopScopedClients[RedisCluster](lifetime_seconds=600.0, close_delay_seconds=0, clock=clock)
+    with (
+        patch("litellm.caching.redis_cache._KEPT_CLUSTER_CLIENTS", kept_clients),
+        patch("redis.RedisCluster", return_value=MagicMock()),
+        patch("redis.Redis", return_value=MagicMock()),
+    ):
+        cache: Final = RedisClusterCache(startup_nodes=[{"host": "127.0.0.1", "port": 7000}])
+        script: Final = cache.async_register_script("return 1")
+
+        async def exercise() -> None:
+            first: Final = cache.init_async_client()
+            first_closed: Final = asyncio.Event()
+            first.aclose = AsyncMock(side_effect=first_closed.set)
+            first.evalsha = AsyncMock(return_value="first")
+            assert await script(keys=["{k}:a"], args=[1]) == "first"
+
+            clock.return_value = 600.0
+            replacement: Final = cache.init_async_client()
+            replacement.aclose = AsyncMock()
+            replacement.evalsha = AsyncMock(return_value="replacement")
+
+            assert replacement is not first
+            assert await script(keys=["{k}:a"], args=[1]) == "replacement"
+            await asyncio.wait_for(first_closed.wait(), timeout=5)
+            first.evalsha.assert_awaited_once()
+            replacement.aclose.assert_not_awaited()
 
         asyncio.run(exercise())
 

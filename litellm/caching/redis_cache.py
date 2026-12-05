@@ -72,7 +72,6 @@ else:
     Span = Any
 
 _KEPT_CLUSTER_CLIENTS: Final[LoopScopedClients[async_redis_cluster_client]] = LoopScopedClients()
-_KEPT_PUBSUB_CLIENTS: Final[LoopScopedClients[async_redis_client]] = LoopScopedClients()
 
 
 class _AsyncRedisCommands(Protocol):
@@ -807,9 +806,6 @@ class RedisCache(BaseCache):
         if not isinstance(client, RedisCluster):
             return client  # pyright: ignore[reportUnknownVariableType]  # redis generics
         cache_key: Final = f"{self._get_async_client_cache_key()}-pubsub"
-        kept_client: Final = _KEPT_PUBSUB_CLIENTS.get(cache_key)
-        if kept_client is not None:
-            return kept_client
         cached_client: Final = in_memory_llm_clients_cache.get_cache(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # untyped in-memory client cache
             key=cache_key
         )
@@ -820,12 +816,6 @@ class RedisCache(BaseCache):
         pubsub_client: Final = _cluster_node_pubsub_client(  # pyright: ignore[reportUnknownVariableType]  # redis generics
             cluster=client
         )
-        kept_pubsub_client: Final = _KEPT_PUBSUB_CLIENTS.keep(
-            cache_key,
-            pubsub_client,  # pyright: ignore[reportUnknownArgumentType]  # redis generics
-        )
-        if kept_pubsub_client is not None:
-            return kept_pubsub_client
         in_memory_llm_clients_cache.set_cache(key=cache_key, value=pubsub_client, litellm_owned_client=True)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped in-memory client cache
         return pubsub_client  # pyright: ignore[reportUnknownVariableType]  # redis generics
 
@@ -1116,7 +1106,11 @@ class RedisCache(BaseCache):
                 client: object = None,
             ) -> object:
                 namespaced_keys: Final = tuple(self.check_and_fix_namespace(key=key) for key in keys)
-                return await registered_script(keys=namespaced_keys, args=args, client=client)
+                return await registered_script(
+                    keys=namespaced_keys,
+                    args=args,
+                    client=client if client is not None else self._async_client_object(),
+                )
 
             return standalone_executor
 
@@ -2005,17 +1999,11 @@ class RedisCache(BaseCache):
 
         if self.async_redis_conn_pool is not None:
             await self.async_redis_conn_pool.disconnect(inuse_connections=True)
-        pubsub_cache_key: Final = f"{self._get_async_client_cache_key()}-pubsub"
-        kept_pubsub_client: Final = _KEPT_PUBSUB_CLIENTS.get(pubsub_cache_key)
-        cached_pubsub_client: Final = (
-            kept_pubsub_client
-            if kept_pubsub_client is not None
-            else cast(  # cast-ok: only this module stores clients under this key  # pyright: ignore[reportUnknownVariableType]  # redis generics
-                async_redis_client | None,
-                in_memory_llm_clients_cache.get_cache(  # pyright: ignore[reportUnknownMemberType]  # untyped in-memory client cache
-                    key=pubsub_cache_key
-                ),
-            )
+        cached_pubsub_client: Final = cast(  # cast-ok: only this module stores clients under this key  # pyright: ignore[reportUnknownVariableType]  # redis generics
+            async_redis_client | None,
+            in_memory_llm_clients_cache.get_cache(  # pyright: ignore[reportUnknownMemberType]  # untyped in-memory client cache
+                key=f"{self._get_async_client_cache_key()}-pubsub"
+            ),
         )
         if cached_pubsub_client is not None:
             try:
