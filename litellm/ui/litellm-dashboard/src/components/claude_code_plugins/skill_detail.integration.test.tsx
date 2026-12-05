@@ -341,6 +341,10 @@ it("offers the indexed public skill name and discards its availability when reop
   expect(screen.getByLabelText("Install command")).toHaveTextContent(
     `DISABLE_TELEMETRY=1 npx skills@1.7.6 add '${getProxyBaseUrl()}' --skill 'my-skill-2' -a codex`,
   );
+  await chooseSelectOption(userEvent.setup(), screen.getByRole("combobox", { name: "Coding agent" }), "OpenCode");
+  expect(screen.getByLabelText("Install command")).toHaveTextContent(
+    `DISABLE_TELEMETRY=1 npx skills@1.7.6 add '${getProxyBaseUrl()}' --skill 'my-skill-2' -a opencode`,
+  );
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   const refreshedIndex = Promise.withResolvers<Response>();
   skillRequestMock.mockReturnValueOnce(refreshedIndex.promise);
