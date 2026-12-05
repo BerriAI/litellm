@@ -1729,7 +1729,8 @@ describe("CreateKey", () => {
       expect(payload).toHaveProperty("allowed_mcp_servers_and_groups");
     });
 
-    it("registers no Optional Settings field while a team choice is still required", async () => {
+    it("registers no Optional Settings field while an internal user still needs to choose a team", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
       vi.mocked(modelAvailableCall).mockResolvedValue({ data: [{ id: "no-default-models" }] });
       renderCreateKey();
       await userEvent.click(screen.getByTestId("create-key-button"));
