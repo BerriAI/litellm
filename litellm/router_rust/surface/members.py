@@ -22,7 +22,7 @@ from litellm.types.router import Deployment
 
 if TYPE_CHECKING:
     from litellm.router_python_host import PythonHost
-    from litellm.router_rust.core import RustCore
+    from litellm.router_rust.core import Resolved, RustCore
 
 _COUNTER_VALUE: Final = TypeAdapter(object)
 
@@ -58,6 +58,7 @@ class RustRegistryMembers:
     total_calls: Final = _CallCounter("total_calls")
     success_calls: Final = _CallCounter("success_calls")
     fail_calls: Final = _CallCounter("fail_calls")
+    _resolved: "Resolved"
 
     @property
     def _registry_state(self) -> HostRegistry:
@@ -147,6 +148,7 @@ class RustRegistryMembers:
             input_token_count,
             skip_inline_token_count,
             request_deployments,
+            router_defaults=self._resolved.default_litellm_params,
         )
 
     def print_deployment(self, deployment: Mapping[str, object]) -> Mapping[str, object]:

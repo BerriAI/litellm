@@ -1059,6 +1059,49 @@ async def test_count_tokens_keeps_claude_code_malformed_tools_when_operator_sets
     counter.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("router_defaults", "expected"),
+    [({}, (400, ())), ({"drop_params": True}, (200, (False,)))],
+    ids=["strict-deployment", "router-default-drops-over-a-strict-deployment"],
+)
+def test_claude_code_count_tokens_drops_malformed_tools_only_when_a_router_default_overrides_a_strict_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    router_defaults: dict[str, object],
+    expected: tuple[int, tuple[bool, ...]],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "claude-sonnet",
+                    "litellm_params": {
+                        "model": "anthropic/claude-sonnet-5-5",
+                        "api_key": "<API_KEY>",
+                        "drop_params": False,
+                    },
+                }
+            ],
+            default_litellm_params=router_defaults,
+        ),
+    )
+    app: Final = FastAPI()
+    app.include_router(messages_router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
+    with respx.mock(assert_all_called=False) as upstream:
+        count: Final = upstream.route().mock(return_value=httpx.Response(200, json={"input_tokens": 7}))
+        response: Final = TestClient(app).post(
+            "/v1/messages/count_tokens",
+            headers={"user-agent": "claude-cli/2.1.0 (external, cli)"},
+            json={"model": "claude-sonnet", "messages": [{"role": "user", "content": "hi"}], "tools": 5},
+        )
+
+    sent_bodies: Final = tuple(json.loads(call.request.content) for call in count.calls)
+    assert (response.status_code, tuple("tools" in body for body in sent_bodies)) == expected, response.text
+
+
 @pytest.mark.asyncio
 async def test_count_tokens_drops_malformed_tools_the_counted_deployment_drops_even_with_fallbacks() -> None:
     import litellm.proxy.anthropic_endpoints.endpoints as ep

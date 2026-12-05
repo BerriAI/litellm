@@ -30,6 +30,7 @@ from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging
 from litellm._uuid import uuid
 from litellm.constants import (
+    AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY,
     BAGGAGE_MAPPED_TAGS_METADATA_KEY,
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     CALLER_SESSION_ID_METADATA_KEY,
@@ -731,6 +732,7 @@ ROUTER_RESERVED_METADATA_FIELDS: Final = frozenset(
         "previous_models",
         "rate_limit_fallback",
         "request_retry_count",
+        AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY,
         CLIENT_OUTPUT_CEILING_METADATA_KEY,
         ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
         USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
@@ -1405,7 +1407,7 @@ def should_auto_drop_params_for_agentic_cli(
     """drop_params defaults to on for agentic coding clients so their client-specific
     params (e.g. Claude Code's thinking, Codex's service_tier, Copilot Chat's cot_id
     on old assistant turns, opencode's configured model options) don't fail requests routed to providers that reject them.
-    A drop_params from the caller wins over this default, and the operator's
+    A drop_params from the caller or the deployment wins over this default, and the operator's
     ``litellm_settings`` turns it off only with a value that reads as false."""
     from litellm.llms.anthropic.common_utils import is_claude_code_user_agent
 
@@ -3598,6 +3600,7 @@ async def add_litellm_data_to_request(
 
     if should_auto_drop_params_for_agentic_cli(user_agent, "drop_params" in data, proxy_config):
         data["drop_params"] = True
+        data[_metadata_variable_name][AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY] = True  # rebind-ok: out-param
 
     # Merge caller-supplied tags (x-litellm-tags header, data["tags"] root-level)
     # into request metadata for tag-based routing and spend attribution.

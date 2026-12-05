@@ -22,7 +22,13 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 from litellm._logging import verbose_router_logger
 from litellm.constants import PDF_DATA_URL_PREFIX
-from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
+    as_str_mapping,
+    drop_params_defers_to_deployment,
+    normalize_drop_params,
+    request_settings_for_deployment,
+)
 from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
@@ -383,12 +389,23 @@ def _lacks_params(deployment: Mapping[str, object], group: str, params: frozense
 
 
 def _rejects_params(
-    deployment: Mapping[str, object], group: str, params: frozenset[str], request_kwargs: Mapping[str, object]
+    deployment: Mapping[str, object],
+    group: str,
+    params: frozenset[str],
+    request_kwargs: Mapping[str, object],
+    router_defaults: Mapping[str, object],
 ) -> bool:
     """``_deployment_rejects_params``: lacks a param neither the deployment nor the request drops or allows."""
+    deployment_params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    router_drop_params: Final = normalize_drop_params(router_defaults.get("drop_params"))
     call_settings: Final[Mapping[str, object]] = {
-        **(as_str_mapping(deployment.get("litellm_params")) or {}),
-        **request_kwargs,
+        **deployment_params,
+        **(
+            {"drop_params": router_drop_params}
+            if router_drop_params is not None and drop_params_defers_to_deployment(request_kwargs, deployment_params)
+            else {}
+        ),
+        **request_settings_for_deployment(request_kwargs, deployment_params),
     }
     if call_settings.get("drop_params") is True:
         return False
@@ -428,6 +445,7 @@ class PreCallFacts:
         request: Mapping[str, object] | None,
         messages: object,
         input: object,  # the request field's name
+        router_defaults: Mapping[str, object],
     ) -> None:
         self._host: Final = host
         self._model: Final = str(step.get("model_group"))
@@ -436,6 +454,7 @@ class PreCallFacts:
         self._pool: Final = [str(id) for id in _items(step.get("pool"))]
         self._records: Final = records
         self._request: Final = request
+        self._router_defaults: Final = router_defaults
         self._messages: Final = messages
         self._embedding_text: Final = input if isinstance(input, EmbeddingText) else None
         self._input: Final = input.text if isinstance(input, EmbeddingText) else input
@@ -655,7 +674,8 @@ class PreCallFacts:
             "input_tokens": count.tokens if count is not None else None,
             "estimated": count is not None and count.estimated,
             "lacks_params": bool(params) and id in self._candidates and _lacks_params(record, self._model, params),
-            "rejects_params": bool(params) and _rejects_params(record, self._model, params, request),
+            "rejects_params": bool(params)
+            and _rejects_params(record, self._model, params, request, self._router_defaults),
         }
 
     def answer(self) -> Mapping[str, object]:
@@ -694,6 +714,8 @@ def pre_call_checks(
     input_token_count: int | None = None,
     skip_inline_token_count: bool = False,
     request_deployments: Sequence[Mapping[str, object]] | None = None,
+    *,
+    router_defaults: Mapping[str, object],
 ) -> Sequence[Mapping[str, object]]:
     """``_pre_call_checks`` over the given deployments, as ``router-core/src/precall/mod.rs`` decides it."""
     import litellm.exceptions as litellm_exceptions
@@ -707,7 +729,9 @@ def pre_call_checks(
     group: Final = {f"pool-{index}": record for index, record in enumerate(pool)}
     records: Final = {**candidates, **group}
     step: Final = {"model_group": model, "model": model, "candidates": list(candidates), "pool": list(group)}
-    facts: Final = PreCallFacts(host, registry, step, records.__getitem__, request_kwargs, messages, input)
+    facts: Final = PreCallFacts(
+        host, registry, step, records.__getitem__, request_kwargs, messages, input, router_defaults
+    )
     counts: Final[Mapping[str, _DeploymentCount]] = (
         {id: _DeploymentCount(input_token_count, estimated=False) for id in candidates}
         if input_token_count is not None

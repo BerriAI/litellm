@@ -45,6 +45,7 @@ from starlette.types import Message
 import litellm
 from litellm import Router
 from litellm._logging import JsonFormatter, verbose_logger, verbose_proxy_logger
+from litellm.constants import AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY
 from litellm.litellm_core_utils.get_model_cost_map import (
     GetModelCostMap,
     ModelCostMapReloaded,
@@ -88,6 +89,7 @@ from litellm.proxy.common_utils.token_count_settings import (
 )
 from litellm.proxy.google_endpoints.endpoints import _google_count_tokens_request
 from litellm.proxy.proxy_server import (
+    _deployment_with_request_drop_settings,
     _estimate_or_provider_error,
     _provider_token_count,
     _try_provider_token_count,
@@ -2369,6 +2371,62 @@ async def test_anthropic_count_tokens_answers_the_inference_400_before_any_provi
     assert response.status_code == 400
     assert json.loads(bytes(response.body))["error"] == {"type": "invalid_request_error", "message": error}
     assert upstream.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_anthropic_count_tokens_answers_claude_code_the_inference_400_when_the_deployment_sets_drop_params_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "strict-count",
+                "litellm_params": {"model": "anthropic/claude-sonnet-5-5", "api_key": "<API_KEY>", "drop_params": False},
+            }
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_server.ProxyConfig())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    with respx.mock(assert_all_called=False) as upstream_mock:
+        upstream: Final = upstream_mock.route().mock(return_value=httpx.Response(200, json={"input_tokens": 7}))
+        response: Final = await anthropic_count_tokens(
+            _json_request(
+                {"model": "strict-count", "messages": _prompt_beside({"type": "text", "text": None})},
+                "claude-cli/2.1.0 (external, cli)",
+            ),
+            Response(),
+            UserAPIKeyAuth(),
+        )
+
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 400
+    assert json.loads(bytes(response.body))["error"] == {
+        "type": "invalid_request_error",
+        "message": _non_string_text_error("messages.0.content.1.text"),
+    }
+    assert upstream.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "request_params",
+    [{"drop_params": True, "metadata": {AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY: True}}, {}],
+    ids=["claude-code-default", "plain-request"],
+)
+def test_the_counted_deployment_takes_the_router_default_drop_params_over_a_strict_deployment(
+    request_params: dict[str, object],
+) -> None:
+    counted: Final = _deployment_with_request_drop_settings(
+        {"litellm_params": {"model": "anthropic/claude-sonnet-5-5", "drop_params": False}},
+        {"drop_params": True},
+        request_params,
+    )
+
+    assert counted is not None
+    assert counted["litellm_params"]["drop_params"] is True
 
 
 def _weather_tool(description: str) -> dict[str, object]:
@@ -5596,6 +5654,41 @@ async def test_messages_count_tokens_for_a_model_with_no_deployment_drops_an_inv
         response, _ = await _count_through_the_messages_endpoint(
             Router(model_list=[_gemini_deployment("gemini-agent", {})], default_litellm_params=router_defaults),
             {**request_options, "model": "gemini/gemini-3.8-pro", "context_management": _INVALID_COMPACT_EDIT},
+        )
+
+    assert (response.status_code if isinstance(response, JSONResponse) else None) == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_params", "expected_status"),
+    (({"drop_params": False}, 400), ({}, None)),
+    ids=("strict-deployment", "deployment-without-drop-params"),
+)
+async def test_claude_code_count_tokens_drops_an_invalid_edit_unless_the_deployment_sets_drop_params_false(
+    monkeypatch: pytest.MonkeyPatch, deployment_params: dict[str, JsonValue], expected_status: int | None
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
+
+    monkeypatch.setattr(
+        proxy_server, "llm_router", Router(model_list=[_gemini_deployment("gemini-agent", deployment_params)])
+    )
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_server.ProxyConfig())
+    monkeypatch.setattr(litellm, "drop_params", False)
+    body: Final[dict[str, JsonValue]] = {
+        "model": "gemini-agent",
+        "messages": _agent_turns_with_tool_results(3),
+        "tools": [_READ_FILE_TOOL],
+        "context_management": _INVALID_COMPACT_EDIT,
+    }
+    with patch.object(
+        gemini_count_tokens_handler,
+        "get_async_httpx_client",
+        return_value=AsyncHTTPHandler(transport=httpx.MockTransport(_GeminiCountTokensPeer())),
+    ):
+        response: Final = await anthropic_count_tokens(
+            _json_request(body, "claude-cli/2.1.0 (external, cli)"), Response(), UserAPIKeyAuth()
         )
 
     assert (response.status_code if isinstance(response, JSONResponse) else None) == expected_status

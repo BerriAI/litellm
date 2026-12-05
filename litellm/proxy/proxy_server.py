@@ -433,6 +433,7 @@ from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     json_contains,
     normalize_drop_params,
+    request_settings_for_deployment,
     require_attributes,
     sum_of,
     unpackable_mapping,
@@ -15614,10 +15615,14 @@ def _count_options_with_defaults(
 
 def _deployment_with_request_drop_settings(
     deployment: dict[str, object] | None,  # mutable-ok: BaseTokenCounter.count_tokens takes a dict deployment
-    sent_params: Mapping[str, object],
+    router_defaults: Mapping[str, object],
+    request_params: Mapping[str, object],
 ) -> dict[str, object] | None:  # mutable-ok: BaseTokenCounter.count_tokens takes a dict deployment
+    resolved_deployment: Final = deployment or {}
+    litellm_params: Final = _DEPLOYMENT_LITELLM_PARAMS.validate_python(resolved_deployment.get("litellm_params") or {})
+    sent: Final = {**router_defaults, **request_settings_for_deployment(request_params, litellm_params)}
     overrides: Final = {
-        name: sent_params[name]
+        name: sent[name]
         for name in (
             *_REQUEST_DROP_SETTINGS,
             "store",
@@ -15626,12 +15631,10 @@ def _deployment_with_request_drop_settings(
             "conversation",
             "truncation",
         )
-        if name in sent_params
+        if name in sent
     }
     if not overrides:
         return deployment
-    resolved_deployment: Final = deployment or {}
-    litellm_params: Final = _DEPLOYMENT_LITELLM_PARAMS.validate_python(resolved_deployment.get("litellm_params") or {})
     return {**resolved_deployment, "litellm_params": {**litellm_params, **overrides}}
 
 
@@ -16187,7 +16190,8 @@ def _count_context_management(
         )
     )
     sent_params: Final = tuple(
-        {**params, **router_defaults, **request_litellm_params} for params in deployment_params or ({},)
+        {**params, **router_defaults, **request_settings_for_deployment(request_litellm_params, params)}
+        for params in deployment_params or ({},)
     )
     if any(context_management_explicitly_dropped(params.get("additional_drop_params")) for params in sent_params):
         return None
@@ -16349,7 +16353,9 @@ def _inference_params(
 
 def _count_drop_policy(deployment: Mapping[str, object] | None, responses_request: Mapping[str, object]) -> DropPolicy:
     litellm_params: Final = as_str_mapping(None if deployment is None else deployment.get("litellm_params")) or {}
-    return drop_policy(_inference_params(litellm_params, responses_request))
+    return drop_policy(
+        _inference_params(litellm_params, request_settings_for_deployment(responses_request, litellm_params))
+    )
 
 
 def _native_responses_count(
@@ -16750,8 +16756,10 @@ async def _count_request_tokens(
         if _model is not None:
             model_to_use = _model
 
-    sent_params: Final[Mapping[str, object]] = {**_router_default_litellm_params(llm_router), **request_litellm_params}
-    count_deployment: Final = _deployment_with_request_drop_settings(deployment, sent_params)
+    router_defaults: Final = _router_default_litellm_params(llm_router)
+    count_deployment: Final = _deployment_with_request_drop_settings(
+        deployment, router_defaults, request_litellm_params
+    )
     count_litellm_params: Final = _DEPLOYMENT_LITELLM_PARAMS.validate_python(
         (count_deployment or {}).get("litellm_params") or {}
     )

@@ -26,7 +26,12 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import KUBERNETES_POD_ROUTING_KEY
+from litellm.constants import (
+    AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY,
+    KUBERNETES_POD_ROUTING_KEY,
+    LITELLM_METADATA_FIELD,
+    OLD_LITELLM_METADATA_FIELD,
+)
 from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_attributes
 from litellm.litellm_core_utils.hidden_params import set_extra_attribute
 from litellm.litellm_core_utils.llm_response_utils.get_headers import get_provider_request_id
@@ -426,6 +431,23 @@ def normalize_drop_params(value: object) -> bool | None:
 
 def drops_unsupported_params(drop_params: object) -> bool:
     return litellm.drop_params is True or normalize_drop_params(drop_params) is True
+
+
+def drop_params_defers_to_deployment(request: Mapping[str, object], deployment_params: Mapping[str, object]) -> bool:
+    """Whether the request's ``drop_params`` is the proxy's agentic-client default, which a deployment's own value
+    overrides."""
+    return normalize_drop_params(deployment_params.get("drop_params")) is not None and any(
+        (as_str_mapping(request.get(bucket)) or {}).get(AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY) is True
+        for bucket in (OLD_LITELLM_METADATA_FIELD, LITELLM_METADATA_FIELD)
+    )
+
+
+def request_settings_for_deployment(
+    request: Mapping[str, _Value], deployment_params: Mapping[str, object]
+) -> Mapping[str, _Value]:
+    """The request's call settings to merge over this deployment's, without the agentic-client ``drop_params`` default
+    when the deployment sets its own."""
+    return without(request, "drop_params") if drop_params_defers_to_deployment(request, deployment_params) else request
 
 
 DROP_PARAMS_ENV_VAR: Final = "LITELLM_DROP_PARAMS"

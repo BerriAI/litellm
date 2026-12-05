@@ -3,6 +3,7 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.constants import AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY
 from litellm.router_utils.request_priority import (
     InvalidPriority,
     parse_default_priority,
@@ -77,6 +78,35 @@ def test_the_global_drop_params_wins_then_the_request_then_the_router_defaults_t
     assert request_drops_params({}, {"drop_params": False}, ()) is True
     assert request_drops_params({}, {}, ({"drop_params": False},)) is True
     assert request_drops_params({"drop_params": "not-a-flag"}, {}, ()) is True
+
+
+@pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
+def test_the_agentic_cli_default_yields_to_a_deployments_own_drop_params(
+    monkeypatch: pytest.MonkeyPatch, bucket: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    agent_default: Final = {"drop_params": True, bucket: {AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY: True}}
+    unset: Final = {"model": "openai/gpt-5.4-nano"}
+    assert request_drops_params(agent_default, {}, ({"drop_params": False},)) is False
+    assert request_drops_params(agent_default, {}, ({"drop_params": False}, {"drop_params": True})) is True
+    assert request_drops_params(agent_default, {}, ({"drop_params": False}, unset)) is True
+    assert request_drops_params(agent_default, {}, (unset,)) is True
+    assert request_drops_params(agent_default, {}, ()) is True
+    assert request_drops_params({"drop_params": True}, {}, ({"drop_params": False},)) is True
+
+
+@pytest.mark.parametrize("router_flag", [True, False])
+@pytest.mark.parametrize("deployment_flag", [True, False])
+def test_a_router_default_settles_the_agentic_cli_default_as_it_settles_a_plain_request(
+    monkeypatch: pytest.MonkeyPatch, router_flag: bool, deployment_flag: bool
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    agent_default: Final = {"drop_params": True, "metadata": {AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY: True}}
+    router_defaults: Final = {"drop_params": router_flag}
+    deployments: Final = ({"drop_params": deployment_flag},)
+
+    assert request_drops_params(agent_default, router_defaults, deployments) is router_flag
+    assert request_drops_params({}, router_defaults, deployments) is router_flag
 
 
 def test_a_priority_named_in_additional_drop_params_at_any_level_is_dropped(monkeypatch: pytest.MonkeyPatch) -> None:

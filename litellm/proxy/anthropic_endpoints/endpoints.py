@@ -15,6 +15,7 @@ import litellm
 from litellm.anthropic_interface.exceptions import (
     AnthropicExceptionMapping,
 )
+from litellm.constants import AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY, OLD_LITELLM_METADATA_FIELD
 from litellm.integrations.custom_guardrail import ModifyResponseException
 from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
 from litellm.litellm_core_utils.tool_fields import first_validation_error
@@ -66,6 +67,9 @@ from litellm.types.utils import TokenCountResponse
 router: Final = APIRouter()
 
 _NO_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
+_AGENT_DEFAULT_DROP_PARAMS: Final[Mapping[str, JsonValue]] = MappingProxyType(
+    {"drop_params": True, OLD_LITELLM_METADATA_FIELD: {AGENT_DEFAULT_DROP_PARAMS_METADATA_KEY: True}}
+)
 
 
 def _anthropic_error_json_response(exc: ProxyException, request: Request) -> JSONResponse:
@@ -93,7 +97,7 @@ def _token_count_fields(
     fields: Final = {
         name: data[name] for name in (*_TOKEN_COUNT_FIELDS, "drop_params", "additional_drop_params") if name in data
     }
-    resolving: Final = {**fields, "drop_params": True} if auto_drop_params else fields
+    resolving: Final = {**fields, **_AGENT_DEFAULT_DROP_PARAMS} if auto_drop_params else fields
     return resolve_counted_tool_fields(resolving, llm_router, team_id)
 
 
@@ -329,7 +333,7 @@ def _count_tokens_body_options(data: Mapping[str, JsonValue], auto_drop_params: 
         "output_format": _requested_output_format(data),
         "context_management": data.get("context_management"),
         "request_litellm_params": MappingProxyType(
-            {"drop_params": True, **sent_params} if auto_drop_params else sent_params
+            {**_AGENT_DEFAULT_DROP_PARAMS, **sent_params} if auto_drop_params else sent_params
         ),
         "count_options": MappingProxyType(
             without_dropped_paths(

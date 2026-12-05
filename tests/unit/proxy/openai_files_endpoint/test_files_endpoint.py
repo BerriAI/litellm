@@ -1241,13 +1241,15 @@ def test_batch_upload_without_a_model_gives_a_null_files_settings_drop_params_th
     assert provider_upload.call_args.kwargs["drop_params"] is True
 
 
-def test_batch_upload_keeps_the_callers_drop_params_over_the_deployment(batch_upload_seams):
+def test_batch_upload_from_an_agentic_cli_takes_the_deployments_drop_params_over_the_client_default(
+    batch_upload_seams,
+):
     _, provider_upload, _ = batch_upload_seams
 
     response = _upload_batch_file({"x-litellm-model": "vertex-batch-keep", "user-agent": "claude-cli/2.1.0"}, {})
 
     assert response.status_code == 200, response.text
-    assert provider_upload.call_args.kwargs["drop_params"] is True
+    assert provider_upload.call_args.kwargs["drop_params"] is False
 
 
 _ANTHROPIC_FILES_SETTINGS: Final = [{"custom_llm_provider": "anthropic", "api_key": "<API_KEY>"}]
