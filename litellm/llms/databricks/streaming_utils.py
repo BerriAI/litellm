@@ -1,12 +1,14 @@
 import json
+from collections.abc import Mapping
 from typing import Final
 
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
 from litellm import verbose_logger
-from litellm.llms.base_llm.base_model_iterator import raise_on_upstream_abort
+from litellm.llms.base_llm.base_model_iterator import InBodyStreamError, raise_on_upstream_abort, stream_error_frame
 from litellm.llms.custom_httpx.sse_lines import is_sse_payload_line
+from litellm.llms.openai_like.common_utils import OpenAILikeError
 from litellm.types.llms.openai import (
     ChatCompletionToolCallChunk,
     ChatCompletionToolCallFunctionChunk,
@@ -28,6 +30,14 @@ def _usage_block(usage: Usage) -> ChatCompletionUsageBlock:
 
 
 _JSON_CHUNK: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True))
+
+
+def _raise_on_error_frame(chunk: Mapping[str, object]) -> None:
+    error_frame: Final = stream_error_frame(chunk)
+    if error_frame is not None:
+        raise OpenAILikeError(
+            status_code=error_frame.status_code, message=error_frame.message, body=error_frame.body
+        ) from InBodyStreamError(error_frame)
 
 
 class ModelResponseIterator:
@@ -107,6 +117,7 @@ class ModelResponseIterator:
         chunk: Final = self._next_sse_data()
         try:
             json_chunk: Final = _JSON_CHUNK.validate_python(json.loads(chunk))
+            _raise_on_error_frame(json_chunk)
             raise_on_upstream_abort(json_chunk)
             return self.chunk_parser(chunk=json_chunk)
         except ValueError as e:
@@ -135,6 +146,7 @@ class ModelResponseIterator:
             raise StopAsyncIteration
         try:
             json_chunk: Final = _JSON_CHUNK.validate_python(json.loads(chunk))
+            _raise_on_error_frame(json_chunk)
             raise_on_upstream_abort(json_chunk)
             return self.chunk_parser(chunk=json_chunk)
         except ValueError as e:
