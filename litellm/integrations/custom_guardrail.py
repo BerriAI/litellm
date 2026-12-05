@@ -2136,12 +2136,24 @@ def _original_inputs_for(
     copy taken before the hook runs: the whole ``inputs`` dict for ``apply_guardrail``, the
     prompt-bearing request keys for pre-call hooks.
     """
+    def _copy_or_ref(key: str, value: object) -> object:
+        try:
+            return copy.deepcopy(value)
+        except Exception:  # noqa: BLE001  # runtime state (spans, locks, clients) cannot be copied; keep the reference
+            return value
+
     if func_name == "apply_guardrail":
         inputs: Final = kwargs.get("inputs")
-        return copy.deepcopy(inputs) if isinstance(inputs, dict) else None
+        if not isinstance(inputs, dict):
+            return None
+        return {key: _copy_or_ref(key, value) for key, value in inputs.items()}
     if event_type != GuardrailEventHooks.pre_call:
         return None
-    return {key: copy.deepcopy(value) for key, value in request_data.items() if key in _PRE_CALL_CONTENT_KEYS}
+    return {
+        key: _copy_or_ref(key, value)
+        for key, value in request_data.items()
+        if key in _PRE_CALL_CONTENT_KEYS
+    }
 
 
 def log_guardrail_information(func):
