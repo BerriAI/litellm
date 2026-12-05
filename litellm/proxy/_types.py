@@ -3832,6 +3832,8 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     system: Any | None = None
     thinking: JsonValue = None
     reasoning_effort: JsonValue = None
+    chat_template_kwargs: JsonValue = None
+    extra_body: JsonValue = None
     parallel_tool_calls: JsonValue = None
     response_format: JsonValue = None
     web_search_options: JsonValue = None

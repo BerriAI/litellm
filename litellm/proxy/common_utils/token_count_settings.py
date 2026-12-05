@@ -59,19 +59,28 @@ class TokenCountSettings:
     tool_framing: int | None = None
     responses_framing: int | None = None
     responses_tool_framing: int | None = None
+    thinking_framing: int | None = None
+    thinks_by_default: bool = False
 
     @property
     def frames_counts(self) -> bool:
         return any(
             framing is not None
-            for framing in (self.framing, self.tool_framing, self.responses_framing, self.responses_tool_framing)
+            for framing in (
+                self.framing,
+                self.tool_framing,
+                self.responses_framing,
+                self.responses_tool_framing,
+                self.thinking_framing,
+            )
         )
 
-    def hidden_prompt_tokens(self, carries_tools: bool, responses_api: bool) -> int:
+    def hidden_prompt_tokens(self, carries_tools: bool, responses_api: bool, thinking: bool) -> int:
         chat: Final = self.tool_framing if carries_tools else None
         responses: Final = self.responses_tool_framing if carries_tools else self.responses_framing
         narrower: Final = responses if responses_api else chat
-        return (narrower if narrower is not None else self.framing) or 0
+        request_framing: Final = (narrower if narrower is not None else self.framing) or 0
+        return request_framing + ((self.thinking_framing or 0) if thinking else 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +137,10 @@ def _first_framing(source: Mapping[str, object], keys: tuple[str, ...]) -> int |
 def _configured_framing(configured: Mapping[str, object], default: Mapping[str, object], *keys: str) -> int | None:
     operator_sets_one: Final = _first_framing(configured, (*keys, "token_count_framing")) is not None
     return _first_framing(configured if operator_sets_one else default, keys)
+
+
+def _thinks_by_default(configured: object, default: object) -> bool:
+    return configured if isinstance(configured, bool) else default is True
 
 
 def _non_blank(value: object) -> str | None:
@@ -214,6 +227,10 @@ def resolve_token_count_settings(
             "token_count_responses_tool_framing",
             "token_count_responses_framing",
             "token_count_tool_framing",
+        ),
+        thinking_framing=_configured_framing(configured, default, "token_count_thinking_framing"),
+        thinks_by_default=_thinks_by_default(
+            configured.get("thinking_on_by_default"), default.get("thinking_on_by_default")
         ),
     )
 

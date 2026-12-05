@@ -144,6 +144,7 @@ from litellm.litellm_core_utils.on_end_byte_stream import (
     StreamEnd,
     StreamFailed,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import turns_reasoning_off
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
 from litellm.litellm_core_utils.tool_fields import (
@@ -6193,14 +6194,6 @@ _DROP_UNREAD_OUTPUT_CONFIG_WARNING: Final = (
 )
 
 
-def _turns_reasoning_off(value: object) -> bool:
-    match value:
-        case "none" | {"effort": "none"} | {"type": "disabled"}:
-            return True
-        case _:
-            return False
-
-
 def is_known_non_reasoning_model(model: str, custom_llm_provider: str | None) -> bool:
     info: Final = lookup_catalog_model_info(model, custom_llm_provider)
     if isinstance(info, ModelInfoLookupMiss) or info.get("supports_reasoning") is True:
@@ -6231,7 +6224,7 @@ def _dropped_reasoning_warning(model: str, custom_llm_provider: str | None) -> s
 
 
 def _warns_on_dropped_reasoning(value: object, model: str, custom_llm_provider: str | None) -> bool:
-    return not (_turns_reasoning_off(value) and is_known_non_reasoning_model(model, custom_llm_provider))
+    return not (turns_reasoning_off(value) and is_known_non_reasoning_model(model, custom_llm_provider))
 
 
 def get_optional_params(
@@ -8378,6 +8371,7 @@ def _look_up_model_info(
                 token_count_tool_framing=_model_info.get("token_count_tool_framing", None),
                 token_count_responses_framing=_model_info.get("token_count_responses_framing", None),
                 token_count_responses_tool_framing=_model_info.get("token_count_responses_tool_framing", None),
+                token_count_thinking_framing=_model_info.get("token_count_thinking_framing", None),
                 token_count_model=_model_info.get("token_count_model", None),
                 token_count_tokenizer=_model_info.get("token_count_tokenizer", None),
                 vertex_ai_audio_api=_model_info.get("vertex_ai_audio_api", None),

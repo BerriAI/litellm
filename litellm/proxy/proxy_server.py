@@ -202,6 +202,15 @@ from litellm.proxy.common_utils.token_count_settings import (
     cost_map_entry,
     resolve_token_count_settings,
 )
+from litellm.proxy.common_utils.token_count_thinking import (
+    THINKING_SWITCHES,
+    ChatCount,
+    CountedDeployment,
+    CountedRequest,
+    MessagesCount,
+    ResponsesCount,
+    thinks,
+)
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
@@ -16635,6 +16644,40 @@ async def route_count(
     )
 
 
+def _counted_thinking_request(
+    request: TokenCountRequest,
+    messages_format: TokenCountMessagesFormat,
+    count_options: Mapping[str, JsonValue],
+    request_litellm_params: Mapping[str, JsonValue],
+    responses_request: Mapping[str, object] | None,
+    native_responses: bool,
+) -> CountedRequest:
+    if responses_request is not None:
+        return ResponsesCount(request=responses_request, native=native_responses)
+    if messages_format == "anthropic":
+        return MessagesCount(options=count_options, params=request_litellm_params)
+    return ChatCount(params=request.model_dump(include=set(THINKING_SWITCHES), exclude_none=True))
+
+
+def _counted_thinking_deployment(
+    deployment: _TokenCountDeployment,
+    params: Mapping[str, object],
+    request_model: str,
+    responses_request: Mapping[str, object] | None,
+    policy: DropPolicy,
+    thinks_by_default: bool,
+) -> CountedDeployment:
+    resolved: Final = _deployment_llm_provider(deployment, request_model, responses_request)
+    return CountedDeployment(
+        model=request_model if resolved is None else resolved[0],
+        custom_llm_provider=None if resolved is None else resolved[1],
+        params=params,
+        model_info=deployment.get("model_info"),
+        additional_drop_params=tuple(sorted(policy.additional_drop_params)),
+        thinks_by_default=thinks_by_default,
+    )
+
+
 def _with_chat_timeout(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     if llm_router is None:
         return litellm_params
@@ -16934,7 +16977,27 @@ async def _count_request_tokens(
         0
         if counted_messages is None
         else settings.hidden_prompt_tokens(
-            carries_tools=sends_function_tools(counted_tools), responses_api=native_responses
+            carries_tools=sends_function_tools(counted_tools),
+            responses_api=native_responses,
+            thinking=bool(settings.thinking_framing)
+            and thinks(
+                _counted_thinking_request(
+                    request,
+                    messages_format,
+                    forwarded_count_options,
+                    request_litellm_params,
+                    responses_request,
+                    native_responses,
+                ),
+                _counted_thinking_deployment(
+                    deployment_view,
+                    deployment_defaults,
+                    request.model,
+                    responses_request,
+                    count_policy,
+                    settings.thinks_by_default,
+                ),
+            ),
         )
     )
     kimi_k3_messages: Final = counted_messages if settings.tokenizer == "kimi_k3" else None

@@ -120,6 +120,7 @@ attributes! {
     token_count_model: TokenCountModel,
     token_count_responses_framing: u64 as NumericCount,
     token_count_responses_tool_framing: u64 as NumericCount,
+    token_count_thinking_framing: u64 as NumericCount,
     token_count_tokenizer: TokenCountTokenizer,
     token_count_tool_framing: u64 as NumericCount,
     token_count_tool_template: TokenCountToolTemplate,
@@ -348,6 +349,8 @@ mod tests {
     #[case::responses_framing_as_a_flag("token_count_responses_framing", json!(false), false)]
     #[case::responses_tool_framing("token_count_responses_tool_framing", json!(267), true)]
     #[case::responses_tool_framing_written_as_text("token_count_responses_tool_framing", json!("267"), false)]
+    #[case::thinking_framing("token_count_thinking_framing", json!(24), true)]
+    #[case::thinking_framing_as_a_flag("token_count_thinking_framing", json!(true), false)]
     #[case::tool_template("token_count_tool_template", json!("grok-4.3"), true)]
     #[case::unknown_tool_template("token_count_tool_template", json!("grok-9"), false)]
     fn each_attribute_reads_its_own_type(

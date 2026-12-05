@@ -27,6 +27,7 @@ _NON_STRING_EFFORT_REASON: Final = (
     "it is not a string. Send reasoning_effort as a level name such as 'high' to set a reasoning level."
 )
 _REASONING_PARAMS: Final = ("reasoning", "reasoning_effort", "thinking")
+_CHAT_TEMPLATE_THINKING_SWITCHES: Final = ("thinking", "enable_thinking")
 OPAQUE_VALUE: Final = TypeAdapter(object)
 
 
@@ -119,6 +120,50 @@ def reasoning_effort_from_thinking_silently(
 
 def requested_reasoning_effort_or(fallback: str | None, requested: object) -> str | None:
     return requested if isinstance(requested, str) and requested not in ("", DEFAULT_REASONING_EFFORT) else fallback
+
+
+def turns_reasoning_off(value: object) -> bool:
+    match value:
+        case "none" | {"effort": "none"} | {"type": "disabled"}:
+            return True
+        case _:
+            return False
+
+
+def _switch_thinking(value: object) -> bool | None:
+    match value:
+        case {"enabled": bool(enabled)}:
+            return enabled
+        case True | {"type": "enabled" | "adaptive"}:
+            return True
+        case _ if turns_reasoning_off(value):
+            return False
+        case _:
+            return None if reasoning_effort_level(value) is None else True
+
+
+def _first_decided(states: tuple[bool | None, ...]) -> bool | None:
+    return False if False in states else (True if True in states else None)
+
+
+def _template_thinking(chat_template_kwargs: object) -> bool | None:
+    switches: Final = as_str_mapping(chat_template_kwargs) or {}
+    return _first_decided(
+        tuple(value for name in _CHAT_TEMPLATE_THINKING_SWITCHES if isinstance(value := switches.get(name), bool))
+    )
+
+
+def _body_thinking(body: Mapping[str, object]) -> bool | None:
+    return _first_decided(
+        (
+            *(_switch_thinking(body.get(name)) for name in _REASONING_PARAMS),
+            _template_thinking(body.get("chat_template_kwargs")),
+        )
+    )
+
+
+def requested_thinking(params: Mapping[str, object]) -> bool | None:
+    return _first_decided((_body_thinking(params), _body_thinking(as_str_mapping(params.get("extra_body")) or {})))
 
 
 def reasoning_effort_level(reasoning_effort: object) -> str | None:

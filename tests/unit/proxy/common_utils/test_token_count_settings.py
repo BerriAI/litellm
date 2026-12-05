@@ -140,6 +140,7 @@ _ABSENT: Final = object()
         ("token_count_tool_framing", "tool_framing"),
         ("token_count_responses_framing", "responses_framing"),
         ("token_count_responses_tool_framing", "responses_tool_framing"),
+        ("token_count_thinking_framing", "thinking_framing"),
     ],
 )
 @pytest.mark.parametrize(
@@ -165,12 +166,12 @@ def test_each_request_kind_framing_reads_its_value_like_framing(
     assert getattr(settings, field) == expected
 
 
-def _hidden_prompts(settings: TokenCountSettings) -> tuple[int, int, int, int]:
+def _hidden_prompts(settings: TokenCountSettings, thinking: bool = False) -> tuple[int, int, int, int]:
     return (
-        settings.hidden_prompt_tokens(carries_tools=False, responses_api=False),
-        settings.hidden_prompt_tokens(carries_tools=True, responses_api=False),
-        settings.hidden_prompt_tokens(carries_tools=False, responses_api=True),
-        settings.hidden_prompt_tokens(carries_tools=True, responses_api=True),
+        settings.hidden_prompt_tokens(carries_tools=False, responses_api=False, thinking=thinking),
+        settings.hidden_prompt_tokens(carries_tools=True, responses_api=False, thinking=thinking),
+        settings.hidden_prompt_tokens(carries_tools=False, responses_api=True, thinking=thinking),
+        settings.hidden_prompt_tokens(carries_tools=True, responses_api=True, thinking=thinking),
     )
 
 
@@ -230,6 +231,67 @@ def test_an_operator_framing_applies_to_every_request_kind_the_cost_map_splits_m
         configured=configured, default=_PER_API_COST_MAP, deployment_region=_in_us_west_2
     )
     assert _hidden_prompts(settings) == expected
+
+
+@pytest.mark.parametrize(
+    ("default", "without_thinking", "with_thinking"),
+    [
+        ({"token_count_thinking_framing": 24}, (0, 0, 0, 0), (24, 24, 24, 24)),
+        (
+            {"token_count_framing": 23, "token_count_tool_framing": 93, "token_count_thinking_framing": 23},
+            (23, 93, 23, 93),
+            (46, 116, 46, 116),
+        ),
+        ({"token_count_framing": 149, "token_count_thinking_framing": 0}, (149, 149, 149, 149), (149, 149, 149, 149)),
+    ],
+)
+def test_thinking_framing_adds_to_every_request_kind_only_while_the_model_thinks(
+    default: dict[str, object],
+    without_thinking: tuple[int, int, int, int],
+    with_thinking: tuple[int, int, int, int],
+) -> None:
+    settings: Final = resolve_token_count_settings(configured={}, default=default, deployment_region=_in_us_west_2)
+    assert (_hidden_prompts(settings), _hidden_prompts(settings, thinking=True)) == (without_thinking, with_thinking)
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        ({}, ((0, 0, 0, 0), (23, 23, 23, 23))),
+        ({"token_count_framing": 0}, ((0, 0, 0, 0), (0, 0, 0, 0))),
+        ({"token_count_framing": 30}, ((30, 30, 30, 30), (30, 30, 30, 30))),
+        ({"token_count_thinking_framing": 10}, ((0, 0, 0, 0), (10, 10, 10, 10))),
+    ],
+)
+def test_an_operator_framing_replaces_the_cost_map_thinking_framing(
+    configured: dict[str, object], expected: tuple[tuple[int, int, int, int], tuple[int, int, int, int]]
+) -> None:
+    settings: Final = resolve_token_count_settings(
+        configured=configured, default={"token_count_thinking_framing": 23}, deployment_region=_in_us_west_2
+    )
+    assert (_hidden_prompts(settings), _hidden_prompts(settings, thinking=True)) == expected
+
+
+@pytest.mark.parametrize(
+    ("configured", "default", "expected"),
+    [
+        ({}, {"thinking_on_by_default": True}, True),
+        ({}, {}, False),
+        ({"thinking_on_by_default": False}, {"thinking_on_by_default": True}, False),
+        ({"thinking_on_by_default": True}, {}, True),
+        ({"thinking_on_by_default": "yes"}, {"thinking_on_by_default": True}, True),
+        ({}, {"thinking_on_by_default": "yes"}, False),
+    ],
+)
+def test_whether_the_model_thinks_by_default_comes_from_the_deployment_before_the_cost_map(
+    configured: dict[str, object], default: dict[str, object], expected: bool
+) -> None:
+    assert (
+        resolve_token_count_settings(
+            configured=configured, default=default, deployment_region=_in_us_west_2
+        ).thinks_by_default
+        is expected
+    )
 
 
 def test_no_setting_anywhere_means_the_model_counts_itself_without_framing() -> None:
