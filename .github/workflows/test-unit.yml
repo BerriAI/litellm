@@ -1364,6 +1364,30 @@ jobs:
       - name: Put the checked-out source on the venv's import path
         run: printf '%s\n' "$GITHUB_WORKSPACE" > "$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/litellm-workspace.pth"
 
+      - name: Set up Go for the Terraform endpoint audit
+        if: needs.plan.outputs.release-base != 'true'
+        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        with:
+          go-version-file: litellm/deploy/terraform/provider/go.mod
+          cache: false
+
+      - name: Cache the Go build for the Terraform endpoint audit
+        if: needs.plan.outputs.release-base != 'true'
+        uses: ./.github/actions/cache-go-build
+        with:
+          dependency-path: litellm/deploy/terraform/provider/go.sum
+
+      - name: Generate proxy OpenAPI schema for the Terraform endpoint audit
+        if: needs.plan.outputs.release-base != 'true'
+        env:
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
+        run: uv run --no-sync python litellm/deploy/terraform/provider/tools/dump_openapi.py "${RUNNER_TEMP}/openapi.json"
+
+      - name: Audit Terraform provider endpoints against the schema
+        if: needs.plan.outputs.release-base != 'true'
+        working-directory: litellm/deploy/terraform/provider
+        run: go run ./tools/endpointaudit -provider-dir ./litellm -spec "${RUNNER_TEMP}/openapi.json" -coverage-allowlist ./tools/endpointaudit/coverage_allowlist.txt
+
       - name: Run the code-quality checks that import litellm
         if: needs.plan.outputs.release-base != 'true'
         run: |
