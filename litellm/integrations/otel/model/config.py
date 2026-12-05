@@ -233,6 +233,9 @@ class OpenTelemetryV2Config(BaseSettings):
         default=False,
         validation_alias=AliasChoices("LITELLM_OTEL_INTEGRATION_ENABLE_EVENTS"),
     )
+    capture_root_messages: bool = Field(
+        default=False, validation_alias=AliasChoices("LITELLM_OTEL_CAPTURE_ROOT_MESSAGES")
+    )
     capture_message_content: str = Field(
         default=CaptureMessageContent.NO_CONTENT,
         validation_alias=AliasChoices("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"),
