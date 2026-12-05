@@ -3933,6 +3933,26 @@ def test_azure_chat_sends_the_effort_of_a_mode_no_row_refuses_without_drop_param
     assert json.loads(azure_chat_route.calls[0].request.content)["reasoning_effort"] == "low"
 
 
+@pytest.mark.parametrize(
+    "reasoning_effort, drop_params, sent",
+    [
+        (_SUMMARY_REASONING, False, _SUMMARY_REASONING),
+        (_SUMMARY_REASONING, True, "low"),
+        (_ACCEPTED_REASONING, True, "low"),
+    ],
+    ids=["summary-without-drop-params", "summary-under-drop-params", "accepted-fields-under-drop-params"],
+)
+def test_azure_o_series_chat_sends_a_reasoning_object_as_its_effort_only_under_drop_params(
+    reasoning_effort: dict[str, str],
+    drop_params: bool,
+    sent: str | dict[str, str],
+    azure_chat_route: respx.Route,
+):
+    _azure_chat("o_series/o9", reasoning_effort=reasoning_effort, drop_params=drop_params)
+
+    assert json.loads(azure_chat_route.calls[0].request.content)["reasoning_effort"] == sent
+
+
 @pytest.mark.parametrize("drop_params", [False, True])
 @pytest.mark.parametrize(
     "model, route_kwargs, chat_url",
