@@ -350,6 +350,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) public_catalog: PublicCatalogSection,
     #[serde(default)]
+    pub(crate) admin_mcp: AdminMcpSection,
+    #[serde(default)]
     pub(crate) tokenizers: TokenizersSection,
     #[serde(default)]
     pub(crate) console: ConsoleSection,
@@ -514,6 +516,7 @@ impl BootstrapConfig {
         self.sandbox_client.check()?;
         self.mcp.check()?;
         self.public_catalog.check()?;
+        self.admin_mcp.check()?;
         self.oauth.check()?;
         self.router.check()?;
         self.http.check_record()?;
@@ -2508,6 +2511,44 @@ impl PublicCatalogSection {
             },
             self.tracked_addresses,
         )
+    }
+}
+
+/// `[admin_mcp]` (design §8.17.4, ruling 53): the hosted MCP server at `/admin/v1/mcp` that exposes
+/// the management API as tools. Off by default; host, origin, protocol and message size follow
+/// `[mcp]`. A tool name in `allowed_tools` that the catalog lacks is refused at startup.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AdminMcpSection {
+    pub(crate) enabled: bool,
+    /// `true` exposes the read (GET) operations only.
+    pub(crate) read_only: bool,
+    /// The tools exposed; empty exposes the whole catalog.
+    pub(crate) allowed_tools: Vec<String>,
+    /// The largest management reply one tool call reads, in bytes.
+    pub(crate) max_result_bytes: usize,
+}
+
+impl Default for AdminMcpSection {
+    fn default() -> Self {
+        AdminMcpSection {
+            enabled: false,
+            read_only: false,
+            allowed_tools: Vec::new(),
+            max_result_bytes: 1 << 20,
+        }
+    }
+}
+
+impl AdminMcpSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within(
+            "admin_mcp.max_result_bytes",
+            self.max_result_bytes,
+            1024,
+            16 << 20,
+        )?;
+        Ok(())
     }
 }
 

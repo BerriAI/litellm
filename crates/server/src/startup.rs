@@ -221,7 +221,7 @@ use crate::config::{
 };
 use crate::console_assets;
 use crate::hot_reload::ConfigWatcher;
-use crate::identity_wiring::{self, Api, Identity, IdentityParts, PgGate};
+use crate::identity_wiring::{self, Api, Identity, IdentityParts, PgAdminAuth, PgGate};
 use crate::mcp_gateway;
 use crate::mcp_wiring;
 use crate::models_wiring;
@@ -1406,6 +1406,10 @@ async fn start(
     let supervised = spawn_tasks(&boot, &pools, jobs, loops, &readiness, life.tasks());
     life.task_names.extend(supervised);
     life.completed(SCHEDULER);
+    let admin_mcp = cfg.admin_mcp.enabled.then(|| AdminMcpMount {
+        auth: identity.admin_auth(),
+        gate: Arc::new(identity.gate.clone()),
+    });
     life.http = Some(
         http_listen(
             cfg,
@@ -1413,6 +1417,7 @@ async fn start(
             readiness.handle.clone(),
             serving,
             search_routes,
+            admin_mcp,
             identity
                 .surfaces()
                 .merge(p8.surfaces())
@@ -3406,6 +3411,7 @@ async fn http_listen(
     readiness: ReadinessHandle,
     inference: Option<Inference>,
     search: Option<(Router, Arc<dyn SkillEdge>)>,
+    admin_mcp: Option<AdminMcpMount>,
     identity: Router,
 ) -> Result<(CancellationToken, JoinHandle<()>), StartupError> {
     let listener = TcpListener::bind(cfg.server.listen).await.map_err(fail(
@@ -3482,6 +3488,11 @@ async fn http_listen(
             .merge(routes),
         Role::DataPlane => routes,
     };
+    let stop = CancellationToken::new();
+    let routes = match (role, admin_mcp) {
+        (Role::All | Role::Admin, Some(mount)) => mount.attach(cfg, routes, &stop)?,
+        _ => routes,
+    };
     // The Claude Code gateway aliases hand their requests to this whole router, so the canonical
     // authentication, admission and billing run; only an instance that serves inference has them.
     let routes = if serves_inference {
@@ -3490,7 +3501,6 @@ async fn http_listen(
         routes
     };
     let router = inbound::apply(routes, ops::router(readiness), &inbound_config, plane);
-    let stop = CancellationToken::new();
     let task = tokio::spawn(serve(
         listener,
         router,
@@ -3500,6 +3510,51 @@ async fn http_listen(
         stop.clone(),
     ));
     Ok((stop, task))
+}
+
+/// What the hosted admin MCP takes from the identity side (design §8.17.4, ruling 53); present
+/// only when `[admin_mcp] enabled`.
+struct AdminMcpMount {
+    auth: PgAdminAuth,
+    gate: Arc<dyn RuntimeGate>,
+}
+
+impl AdminMcpMount {
+    /// Mounts `POST /admin/v1/mcp` over `routes`, the whole router of the instance: a tool call
+    /// reaches the same management route a direct request does. Host, origin, protocol and
+    /// message size follow `[mcp]`. An `allowed_tools` name the catalog lacks stops the start.
+    fn attach(
+        self,
+        cfg: &BootstrapConfig,
+        routes: Router,
+        stop: &CancellationToken,
+    ) -> Result<Router, StartupError> {
+        let section = &cfg.admin_mcp;
+        let mounted = litellm_api_http::admin_mcp::router(
+            self.auth,
+            self.gate,
+            routes.clone(),
+            litellm_api_http::admin_mcp::AdminMcpConfig {
+                read_only: section.read_only,
+                allowed_tools: section.allowed_tools.clone(),
+                max_result_bytes: section.max_result_bytes,
+                host_origin: litellm_api_http::mcp::HostOriginPolicy {
+                    allowed_hosts: cfg.mcp.allowed_hosts.clone(),
+                    allowed_origins: cfg.mcp.allowed_origins.clone(),
+                },
+                protocol: mcp_gateway::protocol_policy(cfg),
+                max_message_bytes: cfg.mcp.max_message_bytes,
+                shutdown: stop.clone(),
+            },
+        )
+        .map_err(fail(HTTP_LISTEN, Exit::Config, "admin_mcp_invalid"))?;
+        tracing::info!(
+            read_only = section.read_only,
+            allowed_tools = section.allowed_tools.len(),
+            "admin_mcp_mounted"
+        );
+        Ok(mounted.merge(routes))
+    }
 }
 
 /// Binds the dedicated metrics port and serves `/metrics`, `/health/live` and `/health/ready`

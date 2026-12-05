@@ -75,6 +75,9 @@ const SESSION_COOKIE: &str = "__Host-litellm_session";
 pub(super) struct AdminRig {
     pub(super) base: Base,
     pub(super) app: Router,
+    /// The management routes with the hosted admin MCP mounted under another configuration
+    /// (`app` mounts it with `admin_mcp::config()`).
+    pub(super) admin_mcp: super::admin_mcp::Mount,
     pub(super) delivery: Recording,
     pub(super) plugins: super::admin_ui_plugins::Handles,
     /// The gateway authorization server's grants and keys; its admission is attached to the
@@ -863,7 +866,23 @@ impl AdminRig {
                 public_edge.clone(),
             ))
             .merge(public);
+        let admin_mcp: super::admin_mcp::Mount = {
+            let auth = admin_auth.clone();
+            let gate: Arc<dyn litellm_app::license::RuntimeGate> = Arc::new(gate());
+            let management = app.clone();
+            Arc::new(move |config| {
+                litellm_api_http::admin_mcp::router(
+                    auth.clone(),
+                    Arc::clone(&gate),
+                    management.clone(),
+                    config,
+                )
+                .map(|mounted| mounted.merge(management.clone()))
+            })
+        };
+        let app = admin_mcp(super::admin_mcp::config()).unwrap();
         AdminRig {
+            admin_mcp,
             base,
             app,
             delivery,

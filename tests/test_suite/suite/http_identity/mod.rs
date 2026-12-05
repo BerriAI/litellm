@@ -27,6 +27,7 @@ mod admin_keys;
 mod admin_legacy_login_license;
 mod admin_legacy_management_routes;
 pub(crate) mod admin_license;
+mod admin_mcp;
 mod admin_mcp_stdio;
 mod admin_me;
 mod admin_models;
