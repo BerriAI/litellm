@@ -116,6 +116,7 @@ const OPENAI_COMPATIBLE_PROVIDERS: &[&str] = &[
     "scx-ai",
     "zerogpu",
     "lyceum",
+    "inpherio",
 ];
 
 impl ExceptionFamily {
