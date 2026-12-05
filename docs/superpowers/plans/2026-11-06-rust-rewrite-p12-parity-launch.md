@@ -918,6 +918,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 | §13 对等基线冻结 | 基线 `a713ed6bab`，冻结日 | 1（基线提交核对）、29（排期）、OD-7 |
 | §13 对等基线冻结（[用户裁定 2026-12-05：ruling 58]） | 冻结日 2026-12-31，切换日 2027-01-29，严格门禁 2027-01-28，录制窗口 2027-01-01 至 2027-01-25 减 `T_review` | 29（`docs/release/replay-schedule.md` 日历）、39（runbook 与检查单日期）、40b（live 欠账环境 2027-01-25 前到位）、31 至 32（演练 2027-01-27 前） |
 | §13 门禁 3（live 欠账，最终审计 2026-12-05） | 每条 live 欠账有 owner 与 reason；P5、P7、P8 已写用例入 `live_debts.toml`；必需演练 id 为完整测试路径 | 8（`live_debts` 与 `drill_records` 阶段）、31、32、40b |
+| §8.13 `secret://file/` 宿主文件引用与 §8.27.4 compose（[用户裁定 2026-12-05：compose 用 secret://file/ 挂载密钥文件]，ruling 54） | 只由 `Resolver::bootstrap()` 读引导配置中的文件引用；运行期解析、`SecretProbe` 与凭证写入（admin API、种子，所有作用域）拒绝；绝对路径、无 `.` `..` 空段；去一个结尾换行；缺失 `NotFound`、空 `Malformed`、不回显内容；compose 以 Docker secrets 挂到 `/run/secrets/<name>`，删除 `.env.example` | 不在原任务表内：协调者授权由 ops-evidence 车道补建（提交 `f481aae0cf` 设计、`78b79b5e8a` 后端与用例、`912ef75f82` compose）；用例见 progress.md「ops-evidence」节 |
 | §13 上线 | 不做迁移，不可回头点与中止判据 | D9、39 |
 | §13 回滚 | Rust 内版本、开关、配置三层 | D8、34 |
 | §13 清理 | 无 Python 实例、镜像、配置、脚本 | 39、41 |
