@@ -117,6 +117,14 @@ class BedrockConverseReasoningContentBlock(TypedDict, total=False):
     redactedContent: str
 
 
+@dataclass(frozen=True, slots=True)
+class BedrockConverseReasoningSigner:
+    name: str
+
+
+BedrockConverseReasoningTarget: TypeAlias = Literal["claude", "other"] | BedrockConverseReasoningSigner
+
+
 class BedrockConverseReasoningContentBlockDelta(TypedDict, total=False):
     signature: str
     redactedContent: str
