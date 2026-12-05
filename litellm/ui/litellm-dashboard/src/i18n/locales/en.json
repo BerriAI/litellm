@@ -13151,6 +13151,11 @@
     }
   },
   "mcpServers": {
+    "toolCallRateLimits": {
+      "label": "Tool call rate limits",
+      "description": "Set requests per minute by upstream tool name, authenticated user, or authenticated team. Clear the field to remove these limits.",
+      "invalid": "Enter a JSON object with per_tool_rpm, per_user_rpm, or per_team_rpm. Limits must be nonnegative integers."
+    },
     "duplicateServerCheck": {
       "duplicateIdentifier": "An MCP server with this name/alias already exists."
     },

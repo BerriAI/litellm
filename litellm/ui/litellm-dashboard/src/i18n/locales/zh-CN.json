@@ -13151,6 +13151,11 @@
     }
   },
   "mcpServers": {
+    "toolCallRateLimits": {
+      "label": "工具调用速率限制",
+      "description": "按上游工具名称、已认证用户或已认证团队设置每分钟请求数。清空此字段可移除这些限制。",
+      "invalid": "请输入包含 per_tool_rpm、per_user_rpm 或 per_team_rpm 的 JSON 对象。限制必须为非负整数。"
+    },
     "duplicateServerCheck": {
       "duplicateIdentifier": "已存在使用此名称/别名的 MCP 服务器。"
     },

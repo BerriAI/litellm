@@ -15,6 +15,7 @@ import {
   preservedAdminCredentials,
 } from "@/components/mcp_tools/types";
 import { AUTH_TYPES_REQUIRING_CREDENTIALS, reduceStaticHeaders } from "./createServerPayload";
+import { parseToolCallRateLimits } from "./toolCallRateLimits";
 import { TOOL_DISPLAY_NAME_PATTERN, normalizeEnvVars } from "./utils";
 
 export type MCPAccessGroupValue = string | { readonly name?: string };
@@ -94,7 +95,8 @@ export type BuildEditPayloadResult =
   | { readonly kind: "invalid_stdio_json" }
   | { readonly kind: "invalid_stdio_env_json" }
   | { readonly kind: "stdio_command_required" }
-  | { readonly kind: "invalid_token_validation_json" };
+  | { readonly kind: "invalid_token_validation_json" }
+  | { readonly kind: "invalid_tool_call_rate_limits" };
 
 interface StdioFields {
   readonly command: string;
@@ -132,6 +134,8 @@ export const editPayloadErrorMessage = (
       return t("mcpServers.editServerPayload.errors.stdioCommandRequired");
     case "invalid_token_validation_json":
       return t("mcpServers.editServerPayload.errors.invalidTokenValidationJson");
+    case "invalid_tool_call_rate_limits":
+      return t("mcpServers.toolCallRateLimits.invalid");
     default:
       return assertNever(result);
   }
@@ -300,8 +304,12 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     oauth_passthrough: oauthPassthroughRaw,
     dcr_bridge: dcrBridgeRaw,
     token_validation_json: rawTokenValidationJson,
+    tool_call_rate_limits_json: rawToolCallRateLimits,
     ...rawRestValues
   } = values;
+
+  const toolCallRateLimits = parseToolCallRateLimits(rawToolCallRateLimits);
+  if (toolCallRateLimits.kind === "invalid") return { kind: "invalid_tool_call_rate_limits" };
 
   const accessGroups = (rawRestValues.mcp_access_groups || []).map((g) =>
     typeof g === "string" ? g : g.name || String(g),
@@ -369,6 +377,7 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
 
   const payload: EditServerPayload = {
     ...restValues,
+    ...(toolCallRateLimits.value === undefined ? {} : { tool_call_rate_limits: toolCallRateLimits.value }),
     ...stdio.fields,
     // Remove UI-only fields
     stdio_config: undefined,

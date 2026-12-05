@@ -39784,6 +39784,58 @@
           "title": "MCPServerEventsConfig",
           "type": "object"
         },
+        "MCPToolCallRateLimits": {
+          "additionalProperties": false,
+          "properties": {
+            "per_team_rpm": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647.0,
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Requests per minute across this server's tools for each authenticated team.",
+              "title": "Per Team Rpm"
+            },
+            "per_tool_rpm": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "maximum": 2147483647.0,
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Requests per minute by upstream tool name, shared across callers.",
+              "title": "Per Tool Rpm"
+            },
+            "per_user_rpm": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647.0,
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Requests per minute across this server's tools for each authenticated user.",
+              "title": "Per User Rpm"
+            }
+          },
+          "title": "MCPToolCallRateLimits",
+          "type": "object"
+        },
         "NewMCPServerRequest": {
           "properties": {
             "alias": {
@@ -40245,6 +40297,16 @@
                 }
               ],
               "title": "Token Url"
+            },
+            "tool_call_rate_limits": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPToolCallRateLimits"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "tool_name_to_description": {
               "anyOf": [
@@ -42193,6 +42255,16 @@
               ],
               "title": "Token Url"
             },
+            "tool_call_rate_limits": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPToolCallRateLimits"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "tool_name_to_description": {
               "anyOf": [
                 {
@@ -42689,6 +42761,58 @@
           "title": "MCPServerEventsConfig",
           "type": "object"
         },
+        "MCPToolCallRateLimits": {
+          "additionalProperties": false,
+          "properties": {
+            "per_team_rpm": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647.0,
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Requests per minute across this server's tools for each authenticated team.",
+              "title": "Per Team Rpm"
+            },
+            "per_tool_rpm": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "maximum": 2147483647.0,
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Requests per minute by upstream tool name, shared across callers.",
+              "title": "Per Tool Rpm"
+            },
+            "per_user_rpm": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647.0,
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Requests per minute across this server's tools for each authenticated user.",
+              "title": "Per User Rpm"
+            }
+          },
+          "title": "MCPToolCallRateLimits",
+          "type": "object"
+        },
         "NewMCPServerRequest": {
           "properties": {
             "alias": {
@@ -43150,6 +43274,16 @@
                 }
               ],
               "title": "Token Url"
+            },
+            "tool_call_rate_limits": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPToolCallRateLimits"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "tool_name_to_description": {
               "anyOf": [
@@ -45461,6 +45595,16 @@
               ],
               "title": "Token Url"
             },
+            "tool_call_rate_limits": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPToolCallRateLimits"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "tool_name_to_description": {
               "anyOf": [
                 {
@@ -46557,6 +46701,58 @@
           "title": "MCPSubmissionsSummary",
           "type": "object"
         },
+        "MCPToolCallRateLimits": {
+          "additionalProperties": false,
+          "properties": {
+            "per_team_rpm": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647.0,
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Requests per minute across this server's tools for each authenticated team.",
+              "title": "Per Team Rpm"
+            },
+            "per_tool_rpm": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "maximum": 2147483647.0,
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Requests per minute by upstream tool name, shared across callers.",
+              "title": "Per Tool Rpm"
+            },
+            "per_user_rpm": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647.0,
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Requests per minute across this server's tools for each authenticated user.",
+              "title": "Per User Rpm"
+            }
+          },
+          "title": "MCPToolCallRateLimits",
+          "type": "object"
+        },
         "MCPToolsetTool": {
           "properties": {
             "server_id": {
@@ -47263,6 +47459,16 @@
               ],
               "title": "Token Url"
             },
+            "tool_call_rate_limits": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPToolCallRateLimits"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "tool_name_to_description": {
               "anyOf": [
                 {
@@ -47806,6 +48012,16 @@
                 }
               ],
               "title": "Token Url"
+            },
+            "tool_call_rate_limits": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPToolCallRateLimits"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "tool_name_to_description": {
               "anyOf": [
@@ -50340,6 +50556,58 @@
           "title": "MCPServerEventsConfig",
           "type": "object"
         },
+        "MCPToolCallRateLimits": {
+          "additionalProperties": false,
+          "properties": {
+            "per_team_rpm": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647.0,
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Requests per minute across this server's tools for each authenticated team.",
+              "title": "Per Team Rpm"
+            },
+            "per_tool_rpm": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "maximum": 2147483647.0,
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Requests per minute by upstream tool name, shared across callers.",
+              "title": "Per Tool Rpm"
+            },
+            "per_user_rpm": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647.0,
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Requests per minute across this server's tools for each authenticated user.",
+              "title": "Per User Rpm"
+            }
+          },
+          "title": "MCPToolCallRateLimits",
+          "type": "object"
+        },
         "NewMCPServerRequest": {
           "properties": {
             "alias": {
@@ -50801,6 +51069,16 @@
                 }
               ],
               "title": "Token Url"
+            },
+            "tool_call_rate_limits": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPToolCallRateLimits"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "tool_name_to_description": {
               "anyOf": [

@@ -6260,11 +6260,13 @@ class ProxyLogging:
         self,
         user_api_key_dict: UserAPIKeyAuth | None,
         server: "MCPServer",
+        *,
+        tool_name: str | None = None,
     ) -> None:
         limiter: Final = self.get_proxy_hook("parallel_request_limiter")
         if not isinstance(limiter, ParallelRequestLimiterHook):
             return
-        await _enforce_mcp_server_rate_limits(limiter, user_api_key_dict, server)
+        await _enforce_mcp_server_rate_limits(limiter, user_api_key_dict, server, tool_name=tool_name)
 
     def _init_response_taking_too_long_task(self, data: dict[str, object] | None = None):
         """

@@ -41,6 +41,7 @@ describe("edit root: transport gates", () => {
       "transport",
       "max_concurrent_requests",
       "rpm",
+      "tool_call_rate_limits_json",
       "command",
       "args",
       "env_json",
@@ -211,7 +212,15 @@ describe("create root: where it diverges from edit", () => {
   });
 });
 
-const ALWAYS = ["server_name", "alias", "description", "transport", "max_concurrent_requests", "rpm"];
+const ALWAYS = [
+  "server_name",
+  "alias",
+  "description",
+  "transport",
+  "max_concurrent_requests",
+  "rpm",
+  "tool_call_rate_limits_json",
+];
 const PERMS = [
   "allow_all_keys",
   "available_on_public_internet",

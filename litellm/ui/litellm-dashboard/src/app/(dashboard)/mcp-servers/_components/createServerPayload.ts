@@ -8,6 +8,7 @@ import {
   isClientForwardedTokenMode,
   preservedAdminCredentials,
 } from "@/components/mcp_tools/types";
+import { parseToolCallRateLimits } from "./toolCallRateLimits";
 import { TOOL_DISPLAY_NAME_PATTERN, normalizeEnvVars } from "./utils";
 
 export const AUTH_TYPES_REQUIRING_AUTH_VALUE = [
@@ -48,7 +49,8 @@ export type BuildCreatePayloadResult =
   | { readonly kind: "ok"; readonly payload: Record<string, unknown> }
   | { readonly kind: "invalid_tool_display_name"; readonly displayName: string }
   | { readonly kind: "invalid_stdio_json" }
-  | { readonly kind: "invalid_token_validation_json" };
+  | { readonly kind: "invalid_token_validation_json" }
+  | { readonly kind: "invalid_tool_call_rate_limits" };
 
 export type StdioParseResult =
   | { readonly kind: "ok"; readonly fields: Record<string, unknown>; readonly derivedServerName?: string }
@@ -146,8 +148,12 @@ export const buildCreateServerPayload = (
     oauth_passthrough: oauthPassthroughRaw,
     dcr_bridge: dcrBridgeRaw,
     token_validation_json: rawTokenValidationJson,
+    tool_call_rate_limits_json: rawToolCallRateLimits,
     ...restValues
   } = values;
+
+  const toolCallRateLimits = parseToolCallRateLimits(rawToolCallRateLimits);
+  if (toolCallRateLimits.kind === "invalid") return { kind: "invalid_tool_call_rate_limits" };
 
   const stdio: StdioParseResult =
     rawStdioConfig && ui.transportType === "stdio"
@@ -194,6 +200,7 @@ export const buildCreateServerPayload = (
     kind: "ok",
     payload: {
       ...restValues,
+      ...(toolCallRateLimits.value === undefined ? {} : { tool_call_rate_limits: toolCallRateLimits.value }),
       ...stdio.fields,
       ...(serverName === restValues.server_name ? {} : { server_name: serverName }),
       ...(transport === restValues.transport ? {} : { transport }),
