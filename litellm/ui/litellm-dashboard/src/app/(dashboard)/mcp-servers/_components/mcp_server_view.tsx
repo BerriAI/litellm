@@ -331,43 +331,63 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
                   </p>
                   <div className="col-span-2">{getAuthBadge(handleAuth(mcpServer.auth_type))}</div>
                 </div>
-                {mcpServer.auth_type === AUTH_TYPE.TRUE_PASSTHROUGH &&
-                  Boolean(mcpServer.accepted_audiences?.length || mcpServer.required_scopes?.length) && (
-                    <>
+                {(mcpServer.auth_type === AUTH_TYPE.OAUTH_DELEGATE ||
+                  mcpServer.auth_type === AUTH_TYPE.TRUE_PASSTHROUGH) && (
+                  <>
+                    {mcpServer.auth_type === AUTH_TYPE.OAUTH_DELEGATE && (
                       <div className="grid grid-cols-3 gap-4 py-3">
                         <p className="text-sm font-medium text-muted-foreground">
-                          {t("mcpServers.jwtValidation.acceptedAudiences.label")}
+                          {t("mcpServers.forwardAuthorizedToken.toggle.label")}
                         </p>
-                        <div className="col-span-2 font-mono text-sm">
-                          {mcpServer.accepted_audiences?.length ? (
-                            mcpServer.accepted_audiences.join(", ")
-                          ) : (
-                            <span className="text-muted-foreground">-</span>
-                          )}
+                        <div className="col-span-2 text-sm">
+                          {mcpServer.forward_authorized_token
+                            ? t("mcpServers.serverView.settings.status.enabled")
+                            : t("mcpServers.serverView.settings.status.disabled")}
                         </div>
                       </div>
-                      <div className="grid grid-cols-3 gap-4 py-3">
-                        <p className="text-sm font-medium text-muted-foreground">
-                          {t("mcpServers.jwtValidation.requiredScopes.label")}
-                        </p>
-                        <div className="col-span-2 font-mono text-sm">
-                          {mcpServer.required_scopes?.length ? (
-                            mcpServer.required_scopes.join(", ")
-                          ) : (
-                            <span className="text-muted-foreground">-</span>
-                          )}
+                    )}
+                    {(mcpServer.forward_authorized_token ||
+                      (mcpServer.auth_type === AUTH_TYPE.TRUE_PASSTHROUGH &&
+                        Boolean(
+                          mcpServer.accepted_audiences?.length || mcpServer.required_scopes?.length,
+                        ))) && (
+                      <>
+                        <div className="grid grid-cols-3 gap-4 py-3">
+                          <p className="text-sm font-medium text-muted-foreground">
+                            {t("mcpServers.forwardAuthorizedToken.acceptedAudiences.label")}
+                          </p>
+                          <div className="col-span-2 font-mono text-sm">
+                            {mcpServer.accepted_audiences?.length ? (
+                              mcpServer.accepted_audiences.join(", ")
+                            ) : (
+                              <span className="text-muted-foreground">—</span>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                      <div className="grid grid-cols-3 gap-4 py-3">
-                        <p className="text-sm font-medium text-muted-foreground">
-                          {t("mcpServers.jwtValidation.scopesJwtField.label")}
-                        </p>
-                        <div className="col-span-2 font-mono text-sm">
-                          {mcpServer.scopes_jwt_field || DEFAULT_SCOPES_JWT_FIELD}
+                        <div className="grid grid-cols-3 gap-4 py-3">
+                          <p className="text-sm font-medium text-muted-foreground">
+                            {t("mcpServers.forwardAuthorizedToken.requiredScopes.label")}
+                          </p>
+                          <div className="col-span-2 font-mono text-sm">
+                            {mcpServer.required_scopes?.length ? (
+                              mcpServer.required_scopes.join(", ")
+                            ) : (
+                              <span className="text-muted-foreground">—</span>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    </>
-                  )}
+                        <div className="grid grid-cols-3 gap-4 py-3">
+                          <p className="text-sm font-medium text-muted-foreground">
+                            {t("mcpServers.forwardAuthorizedToken.scopesJwtField.label")}
+                          </p>
+                          <div className="col-span-2 font-mono text-sm">
+                            {mcpServer.scopes_jwt_field || DEFAULT_SCOPES_JWT_FIELD}
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </>
+                )}
                 <div className="grid grid-cols-3 gap-4 py-3">
                   <p className="text-sm font-medium text-muted-foreground">
                     {t("mcpServers.serverView.settings.fields.extraHeaders")}

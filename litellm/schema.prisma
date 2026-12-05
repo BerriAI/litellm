@@ -621,6 +621,7 @@ model LiteLLM_MCPServerTable {
   delegate_auth_to_upstream Boolean @default(false)
   oauth_passthrough Boolean @default(false)
   dcr_bridge Boolean?
+  forward_authorized_token Boolean @default(false)
   accepted_audiences String[] @default([])
   required_scopes String[] @default([])
   scopes_jwt_field String @default("scp")

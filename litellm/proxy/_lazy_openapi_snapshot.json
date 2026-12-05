@@ -40035,6 +40035,11 @@
               ],
               "title": "Extra Headers"
             },
+            "forward_authorized_token": {
+              "default": false,
+              "title": "Forward Authorized Token",
+              "type": "boolean"
+            },
             "forward_client_meta": {
               "default": false,
               "title": "Forward Client Meta",
@@ -41905,6 +41910,11 @@
               "title": "Extra Headers",
               "type": "array"
             },
+            "forward_authorized_token": {
+              "default": false,
+              "title": "Forward Authorized Token",
+              "type": "boolean"
+            },
             "forward_client_meta": {
               "default": false,
               "title": "Forward Client Meta",
@@ -42991,6 +43001,11 @@
                 }
               ],
               "title": "Extra Headers"
+            },
+            "forward_authorized_token": {
+              "default": false,
+              "title": "Forward Authorized Token",
+              "type": "boolean"
             },
             "forward_client_meta": {
               "default": false,
@@ -45225,6 +45240,11 @@
               "title": "Extra Headers",
               "type": "array"
             },
+            "forward_authorized_token": {
+              "default": false,
+              "title": "Forward Authorized Token",
+              "type": "boolean"
+            },
             "forward_client_meta": {
               "default": false,
               "title": "Forward Client Meta",
@@ -47156,6 +47176,11 @@
               ],
               "title": "Extra Headers"
             },
+            "forward_authorized_token": {
+              "default": false,
+              "title": "Forward Authorized Token",
+              "type": "boolean"
+            },
             "forward_client_meta": {
               "default": false,
               "title": "Forward Client Meta",
@@ -47758,6 +47783,11 @@
                 }
               ],
               "title": "Extra Headers"
+            },
+            "forward_authorized_token": {
+              "default": false,
+              "title": "Forward Authorized Token",
+              "type": "boolean"
             },
             "forward_client_meta": {
               "default": false,
@@ -50760,6 +50790,11 @@
                 }
               ],
               "title": "Extra Headers"
+            },
+            "forward_authorized_token": {
+              "default": false,
+              "title": "Forward Authorized Token",
+              "type": "boolean"
             },
             "forward_client_meta": {
               "default": false,

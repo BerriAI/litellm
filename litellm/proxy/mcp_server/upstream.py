@@ -257,10 +257,20 @@ async def prepare_upstream_client(
             if isinstance(spec.config, PassthroughConfig)
             else (subject_token, extra_headers)
         )
+        locked_to_verified_inbound: Final = (
+            server.forward_authorized_token
+            and user_api_key_auth is not None
+            and user_api_key_auth.mcp_forwards_caller_authorization
+            and server.server_id in user_api_key_auth.mcp_authorized_forward_server_ids
+        )
         per_server_token: Final = (
-            passthrough_token_from_mcp_auth_header(mcp_auth_header)
-            if isinstance(spec.config, PassthroughConfig)
-            else None
+            None
+            if locked_to_verified_inbound
+            else (
+                passthrough_token_from_mcp_auth_header(mcp_auth_header)
+                if isinstance(spec.config, PassthroughConfig)
+                else None
+            )
         )
         effective_subject_token: Final = per_server_token if per_server_token is not None else inbound_token
         if server.auth_type == MCPAuth.true_passthrough and (server.accepted_audiences or server.required_scopes):
@@ -268,7 +278,7 @@ async def prepare_upstream_client(
                 MCPRequestHandler,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
             )
 
-            await MCPRequestHandler.validate_single_true_passthrough_server(
+            await MCPRequestHandler._validate_single_true_passthrough_server(
                 server,
                 raw_credential=effective_subject_token,
             )
@@ -345,14 +355,10 @@ async def prepare_upstream_client(
         )
 
         outbound_auth_header: Final = next(
-            (
-                v
-                for k, v in client._get_auth_headers().items()  # pyright: ignore[reportPrivateUsage]  # MCPClient._get_auth_headers is the canonical header builder
-                if k.lower() == "authorization"
-            ),
+            (v for k, v in client._get_auth_headers().items() if k.lower() == "authorization"),
             None,
         )
-        await MCPRequestHandler.validate_single_true_passthrough_server(
+        await MCPRequestHandler._validate_single_true_passthrough_server(
             server,
             raw_credential=outbound_auth_header,
         )

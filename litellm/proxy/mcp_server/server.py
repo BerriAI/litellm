@@ -2115,10 +2115,18 @@ if MCP_AVAILABLE:
                     headers={"www-authenticate": www_authenticate},
                 )
 
+            authorized_forward_for_server: Final = (
+                user_api_key_auth is not None
+                and user_api_key_auth.mcp_forwards_caller_authorization
+                and server is not None
+                and server.forward_authorized_token is True
+                and server.server_id in user_api_key_auth.mcp_authorized_forward_server_ids
+            )
             if (
                 server
                 and server.is_oauth_delegate
                 and len(mcp_servers or []) == 1
+                and not authorized_forward_for_server
                 and _get_forwarded_auth_from_scope(scope) is None
                 and not operations._client_has_per_server_auth_header(server, mcp_server_auth_headers)
             ):

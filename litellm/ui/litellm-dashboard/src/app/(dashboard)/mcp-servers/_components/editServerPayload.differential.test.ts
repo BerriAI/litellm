@@ -51,9 +51,6 @@ const legacyBuild = (values: Record<string, any>, ui: EditServerUiState) => {
     delegate_auth_to_upstream: delegateAuthToUpstreamRaw,
     oauth_passthrough: oauthPassthroughRaw,
     dcr_bridge: dcrBridgeRaw,
-    accepted_audiences: acceptedAudiencesRaw,
-    required_scopes: requiredScopesRaw,
-    scopes_jwt_field: scopesJwtFieldRaw,
     token_validation_json: rawTokenValidationJson,
     ...restValues
   } = values;
@@ -269,25 +266,21 @@ const legacyBuild = (values: Record<string, any>, ui: EditServerUiState) => {
     dcr_bridge: isClientForwardedTokenMode(restValues.auth_type)
       ? Boolean(dcrBridgeRaw ?? mcpServer.dcr_bridge)
       : false,
-    ...(restValues.auth_type === AUTH_TYPE.TRUE_PASSTHROUGH
-      ? {
-          accepted_audiences: Array.isArray(acceptedAudiencesRaw ?? mcpServer.accepted_audiences)
-            ? (acceptedAudiencesRaw ?? mcpServer.accepted_audiences ?? [])
-                .filter((item: unknown): item is string => typeof item === "string" && item.trim() !== "")
-                .map((item: string) => item.trim())
-            : [],
-          required_scopes: Array.isArray(requiredScopesRaw ?? mcpServer.required_scopes)
-            ? (requiredScopesRaw ?? mcpServer.required_scopes ?? [])
-                .filter((item: unknown): item is string => typeof item === "string" && item.trim() !== "")
-                .map((item: string) => item.trim())
-            : [],
-          scopes_jwt_field:
-            typeof (scopesJwtFieldRaw ?? mcpServer.scopes_jwt_field) === "string" &&
-            String(scopesJwtFieldRaw ?? mcpServer.scopes_jwt_field).trim() !== ""
-              ? String(scopesJwtFieldRaw ?? mcpServer.scopes_jwt_field).trim()
-              : "scp",
-        }
-      : {}),
+    ...(() => {
+      if (isClientForwardedTokenMode(restValues.auth_type)) {
+        return {
+          ...(restValues.auth_type === AUTH_TYPE.OAUTH_DELEGATE
+            ? { forward_authorized_token: Boolean(mcpServer.forward_authorized_token) }
+            : mcpServer.forward_authorized_token
+              ? { forward_authorized_token: false }
+              : {}),
+          accepted_audiences: mcpServer.accepted_audiences ?? [],
+          required_scopes: mcpServer.required_scopes ?? [],
+          scopes_jwt_field: mcpServer.scopes_jwt_field ?? "scp",
+        };
+      }
+      return mcpServer.forward_authorized_token ? { forward_authorized_token: false } : {};
+    })(),
     ...(restValues.auth_type === AUTH_TYPE.OAUTH2 && restValues.oauth_flow_type
       ? {
           oauth2_flow:

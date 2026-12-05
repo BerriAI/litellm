@@ -145,6 +145,7 @@ export const buildCreateServerPayload = (
     delegate_auth_to_upstream: delegateAuthToUpstreamRaw,
     oauth_passthrough: oauthPassthroughRaw,
     dcr_bridge: dcrBridgeRaw,
+    forward_authorized_token: forwardAuthorizedTokenRaw,
     accepted_audiences: acceptedAudiencesRaw,
     required_scopes: requiredScopesRaw,
     scopes_jwt_field: scopesJwtFieldRaw,
@@ -223,7 +224,8 @@ export const buildCreateServerPayload = (
       // toggle is shown; force false for any other auth type so a stale
       // ``true`` is never persisted. Mirrors the sibling flags above.
       dcr_bridge: isClientForwardedTokenMode(authType) ? Boolean(dcrBridgeRaw ?? true) : false,
-      ...(authType === AUTH_TYPE.TRUE_PASSTHROUGH
+      forward_authorized_token: authType === AUTH_TYPE.OAUTH_DELEGATE ? Boolean(forwardAuthorizedTokenRaw) : false,
+      ...(isClientForwardedTokenMode(authType)
         ? {
             accepted_audiences: Array.isArray(acceptedAudiencesRaw)
               ? acceptedAudiencesRaw

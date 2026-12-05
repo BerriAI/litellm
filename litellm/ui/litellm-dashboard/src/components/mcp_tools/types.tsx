@@ -469,6 +469,7 @@ export interface MCPServer {
   delegate_auth_to_upstream?: boolean;
   oauth_passthrough?: boolean;
   dcr_bridge?: boolean | null;
+  forward_authorized_token?: boolean;
   accepted_audiences?: string[] | null;
   required_scopes?: string[] | null;
   scopes_jwt_field?: string | null;
