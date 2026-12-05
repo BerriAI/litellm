@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import HTTPException
 
-from litellm.proxy._types import LiteLLMRoutes, UserAPIKeyAuth
+from litellm.proxy._types import PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES, LiteLLMRoutes, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.auth.managed_authorization import (
     actor_admission_failure,
     admit_managed_actor,
@@ -602,14 +602,19 @@ async def test_ordinary_agent_admission_preserves_legacy_authentication(
     "route",
     tuple(
         dict.fromkeys(
-            LiteLLMRoutes.openai_routes.value + LiteLLMRoutes.anthropic_routes.value + LiteLLMRoutes.google_routes.value
+            LiteLLMRoutes.openai_routes.value
+            + list(PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES)
+            + LiteLLMRoutes.anthropic_routes.value
+            + LiteLLMRoutes.google_routes.value
         )
     ),
 )
 def test_registered_inference_routes_have_an_explicit_managed_access_decision(route: str) -> None:
     from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_route_allowed
 
-    normalized: Final = route.removeprefix("/openai").removeprefix("/v1beta").removeprefix("/v1")
+    normalized: Final = (
+        route.removeprefix("/{provider}").removeprefix("/openai").removeprefix("/v1beta").removeprefix("/v1")
+    )
     unsupported: Final = normalized.startswith(
         (
             "/videos",
@@ -637,5 +642,10 @@ def test_registered_inference_routes_have_an_explicit_managed_access_decision(ro
             "/live/sessions/{",
         )
     ) or normalized in ("/models", "/cursor/models", "/cursor/v1/models", "/claude_code_gateway/v1/models")
-    concrete: Final = route.split("?")[0].replace("{model}", "model").replace("{model_name:path}", "model")
+    concrete: Final = (
+        route.split("?")[0]
+        .replace("{model}", "model")
+        .replace("{model_name:path}", "model")
+        .replace("{provider}", "hosted_vllm")
+    )
     assert managed_agent_route_allowed(concrete, None) is not unsupported, route
