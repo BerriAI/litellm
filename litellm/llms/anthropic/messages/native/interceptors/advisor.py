@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import litellm
 import litellm.constants as _c
+from litellm.litellm_core_utils.core_helpers import normalize_drop_params
 from litellm.litellm_core_utils.url_utils import validate_url
 from litellm.llms.anthropic.common_utils import strip_advisor_blocks_from_messages
 from litellm.router_api import mark_advisor_orchestration_failure
@@ -95,7 +96,9 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
             (synthetic_advisor_tool if t.get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE else t) for t in (tools or [])
         ]
 
-        advisor_drop_params: Final[Mapping[str, object]] = {"drop_params": True} if drop_params is True else {}
+        advisor_drop_params: Final[Mapping[str, object]] = (
+            {"drop_params": True} if normalize_drop_params(drop_params) is True else {}
+        )
 
         # Strip prior advisor blocks from history, preserving advice text as context.
         current_messages: list[dict[str, object]] = strip_advisor_blocks_from_messages(
