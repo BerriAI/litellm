@@ -669,7 +669,16 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
             return Err(conflict_or_missing(&mut tx, id).await?);
         };
         bump_scope(&mut tx, None).await?;
-        audit(&mut tx, entry, "agent.make_public", id, None, None, &json!({})).await?;
+        audit(
+            &mut tx,
+            entry,
+            "agent.make_public",
+            id,
+            None,
+            None,
+            &json!({}),
+        )
+        .await?;
         tx.commit().await.map_err(db)?;
         u64::try_from(version).map_err(db)
     }
@@ -713,7 +722,16 @@ impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
         .map_err(db)?
         .map(|team| TeamId::new(from_uuid(team)));
         bump_scope(&mut tx, owner).await?;
-        audit(&mut tx, entry, "agent.delete", id, owner, owner_team, &json!({})).await?;
+        audit(
+            &mut tx,
+            entry,
+            "agent.delete",
+            id,
+            owner,
+            owner_team,
+            &json!({}),
+        )
+        .await?;
         tx.commit().await.map_err(db)
     }
 

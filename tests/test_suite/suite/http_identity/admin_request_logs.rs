@@ -2758,7 +2758,10 @@ async fn agent_key_breakdown_sums_to_the_unsplit_key_spend_of_the_same_window() 
         ),
         "billable money only, user requests only, every attributed event's tokens"
     );
-    assert_eq!(of_planner["items"][0]["requests"], 1, "a judge call is not a request");
+    assert_eq!(
+        of_planner["items"][0]["requests"], 1,
+        "a judge call is not a request"
+    );
 
     let of_scribe = page(format!("&agent_id={scribe}")).await;
     assert_eq!(field_of(&of_scribe, "key_id"), vec![beta.to_string()]);

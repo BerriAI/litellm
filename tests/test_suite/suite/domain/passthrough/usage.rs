@@ -1785,9 +1785,8 @@ fn usage_parser_watsonx_extracts_tokens_or_units() {
 
     let sent = headers(&[]);
     let request = r#"{"model_id":"ibm/granite-3-8b-instruct"}"#;
-    let parse = |path: &str, body: &[u8]| {
-        parser(Handler::Watsonx).parse(&post(path, request, &sent), body)
-    };
+    let parse =
+        |path: &str, body: &[u8]| parser(Handler::Watsonx).parse(&post(path, request, &sent), body);
     let chat = facts(parse(
         "/ml/v1/text/chat",
         br#"{"model_id":"ibm/granite-3-8b-instruct","choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}"#,

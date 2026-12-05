@@ -31,8 +31,8 @@ use litellm_ports::provider::{
     CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenRequest,
     ImageStreamEvent, ImagesProvider, MessagesProvider, ModelListingProvider, OcrProvider,
     Protocol, ProtocolSet, Provider, ProviderId, ProviderPorts, RerankProvider,
-    ResolvedCredentials, ResponsesProvider, UnaryResult, Upload, UpstreamError, VectorStoresProvider,
-    upstream_model_of,
+    ResolvedCredentials, ResponsesProvider, UnaryResult, Upload, UpstreamError,
+    VectorStoresProvider, upstream_model_of,
 };
 use litellm_protocol::{chat, embeddings, images, messages, ocr, rerank, responses};
 use litellm_util::secret::SecretValue;

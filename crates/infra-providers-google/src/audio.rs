@@ -435,7 +435,10 @@ fn gemini_voice_of(
 ) -> Result<Value, UpstreamError> {
     let (language, name) = match voice {
         Value::Null => (DEFAULT_LANGUAGE.to_owned(), DEFAULT_GEMINI_VOICE.to_owned()),
-        Value::String(name) => (DEFAULT_LANGUAGE.to_owned(), gemini_voice_name(name, policy)?),
+        Value::String(name) => (
+            DEFAULT_LANGUAGE.to_owned(),
+            gemini_voice_name(name, policy)?,
+        ),
         Value::Object(fields) => {
             let unknown = fields
                 .keys()
@@ -520,7 +523,10 @@ fn le_bytes<const N: usize>(data: &[u8], at: usize) -> Option<[u8; N]> {
 fn wave_length(audio: &[u8]) -> Option<(u64, u64)> {
     let format = find(audio, b"fmt ", 12)?;
     let data = find(audio, b"data", 12)?;
-    let rate = u64::from(u32::from_le_bytes(le_bytes(audio, format.checked_add(16)?)?));
+    let rate = u64::from(u32::from_le_bytes(le_bytes(
+        audio,
+        format.checked_add(16)?,
+    )?));
     let size = u64::from(u32::from_le_bytes(le_bytes(audio, data.checked_add(4)?)?));
     let room = u64::try_from(audio.len().checked_sub(data.checked_add(8)?)?).ok()?;
     (rate > 0 && size <= room).then_some((size, rate))
@@ -565,7 +571,11 @@ pub fn gemini_audio_tokens(audio: &[u8], encoding: &str) -> Option<u64> {
 /// call settles on.
 fn gemini_input_tokens(request: &audio::SpeechRequest) -> u64 {
     let prompt = request.instructions.as_deref().unwrap_or_default();
-    let joined = if prompt.is_empty() { 0 } else { prompt.len() + 1 };
+    let joined = if prompt.is_empty() {
+        0
+    } else {
+        prompt.len() + 1
+    };
     u64::try_from(request.input.len().saturating_add(joined)).unwrap_or(u64::MAX)
 }
 

@@ -15,7 +15,8 @@ use litellm_ports::provider::{
 use litellm_util::secret::SecretValue;
 use url::Url;
 
-pub const DEFAULT_API_VERSION: &str = litellm_domain::passthrough::provider::AZURE_DEFAULT_API_VERSION;
+pub const DEFAULT_API_VERSION: &str =
+    litellm_domain::passthrough::provider::AZURE_DEFAULT_API_VERSION;
 pub const DEFAULT_RESPONSES_API_VERSION: &str = "preview";
 const API_VERSION_PARAM: &str = litellm_domain::passthrough::provider::AZURE_API_VERSION_QUERY;
 const VERSION_KEY: &str = litellm_domain::passthrough::provider::PARAM_API_VERSION;

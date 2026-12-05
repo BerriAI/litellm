@@ -223,7 +223,11 @@ pub fn valid_azure_deployment(name: &str) -> bool {
 /// and the action. A path without both is not a model route.
 fn bedrock_model_span(segments: &[&str]) -> Option<(usize, usize)> {
     let start = segments.iter().position(|s| *s == "model")? + 1;
-    let end = start + segments.get(start..)?.iter().position(|s| BEDROCK_ACTIONS.contains(s))?;
+    let end = start
+        + segments
+            .get(start..)?
+            .iter()
+            .position(|s| BEDROCK_ACTIONS.contains(s))?;
     (end > start).then_some((start, end))
 }
 

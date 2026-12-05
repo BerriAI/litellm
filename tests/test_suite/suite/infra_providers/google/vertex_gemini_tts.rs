@@ -92,13 +92,19 @@ async fn gemini_tts_sends_the_model_a_gemini_voice_and_the_prompt_and_bills_audi
 async fn gemini_tts_without_a_voice_speaks_kore_and_a_voice_object_keeps_its_language() {
     let upstream = Upstream::start(Reply::json(200, &synthesized(&one_second_mp3()))).await;
     let target = Target::vertex(&upstream.base(), GEMINI_TTS, &[]);
-    speech(&target, speech_request(json!({"voice": null, "response_format": "mp3"})))
-        .await
-        .unwrap();
+    speech(
+        &target,
+        speech_request(json!({"voice": null, "response_format": "mp3"})),
+    )
+    .await
+    .unwrap();
     let voice = json!({"languageCode": "de-DE", "voiceName": "shimmer"});
-    speech(&target, speech_request(json!({"voice": voice, "response_format": "mp3"})))
-        .await
-        .unwrap();
+    speech(
+        &target,
+        speech_request(json!({"voice": voice, "response_format": "mp3"})),
+    )
+    .await
+    .unwrap();
     let seen = upstream.seen.lock().unwrap().clone();
     assert_eq!(
         seen[0].body["voice"],
@@ -146,9 +152,12 @@ async fn under_the_drop_policy_a_cloud_voice_becomes_kore_and_extra_voice_fields
     let mut target = Target::vertex(&upstream.base(), GEMINI_TTS, &[]);
     target.row.params.unsupported_params = UnsupportedPolicy::Drop;
     let voice = json!({"name": "en-US-Studio-O", "multiSpeakerVoiceConfig": {}});
-    speech(&target, speech_request(json!({"voice": voice, "response_format": "mp3"})))
-        .await
-        .unwrap();
+    speech(
+        &target,
+        speech_request(json!({"voice": voice, "response_format": "mp3"})),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         upstream.only_request().body["voice"],
         json!({"languageCode": "en-US", "modelName": GEMINI_TTS, "name": "Kore"})
@@ -168,7 +177,10 @@ async fn unmeasured_or_overlong_gemini_tts_audio_settles_at_bound_and_a_404_is_a
     let (_, usage) = speech(&target, speech_request(json!({"response_format": "mp3"})))
         .await
         .unwrap();
-    assert_eq!(usage, at_bound, "unmeasured audio settles at the longest audio, never at zero");
+    assert_eq!(
+        usage, at_bound,
+        "unmeasured audio settles at the longest audio, never at zero"
+    );
     let mut overlong = b"ID3".to_vec();
     overlong.resize(4000 * 656, 0);
     let upstream = Upstream::start(Reply::json(200, &synthesized(&overlong))).await;
@@ -176,7 +188,10 @@ async fn unmeasured_or_overlong_gemini_tts_audio_settles_at_bound_and_a_404_is_a
     let (_, usage) = speech(&target, speech_request(json!({"response_format": "mp3"})))
         .await
         .unwrap();
-    assert_eq!(usage, at_bound, "audio longer than the bound settles at the reservation");
+    assert_eq!(
+        usage, at_bound,
+        "audio longer than the bound settles at the reservation"
+    );
 
     let missing = Upstream::start(Reply::json(
         404,
@@ -253,7 +268,10 @@ fn the_gemini_tts_host_follows_the_vertex_location_and_a_location_without_one_is
         "https://eu-texttospeech.googleapis.com",
         "https://northamerica-northeast1-texttospeech.googleapis.com",
     ] {
-        assert!(is_speech_endpoint(&Url::parse(allowed).unwrap()), "{allowed}");
+        assert!(
+            is_speech_endpoint(&Url::parse(allowed).unwrap()),
+            "{allowed}"
+        );
     }
     for denied in [
         "https://asia-texttospeech.googleapis.com",
@@ -261,7 +279,10 @@ fn the_gemini_tts_host_follows_the_vertex_location_and_a_location_without_one_is
         "http://us-texttospeech.googleapis.com",
         "https://us-texttospeech.googleapis.com.attacker.net",
     ] {
-        assert!(!is_speech_endpoint(&Url::parse(denied).unwrap()), "{denied}");
+        assert!(
+            !is_speech_endpoint(&Url::parse(denied).unwrap()),
+            "{denied}"
+        );
     }
 }
 

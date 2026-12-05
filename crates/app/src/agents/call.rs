@@ -2477,11 +2477,10 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             Ok(body) => body,
             Err(refusal) => return Ok(plain(refusal.rpc(&id))),
         };
-        let waits_for_approval = agent
-            .spec
-            .definition
-            .as_ref()
-            .is_some_and(|definition| definition.mcp_tools.iter().any(|tool| !tool.auto_execute));
+        let waits_for_approval =
+            agent.spec.definition.as_ref().is_some_and(|definition| {
+                definition.mcp_tools.iter().any(|tool| !tool.auto_execute)
+            });
         if waits_for_approval {
             return Ok(plain(DefinitionRefusal::ApprovalUnservable.rpc(&id)));
         }

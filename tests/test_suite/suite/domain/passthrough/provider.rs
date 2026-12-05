@@ -66,7 +66,10 @@ fn prefixes_map_to_exactly_one_handler_and_cover_the_legacy_routes() {
         ("/transcribe/StartTranscriptionJob", Handler::Transcribe),
         ("/vertex_ai/v1/projects/p", Handler::Vertex),
         ("/vertex-ai/v1/projects/p", Handler::Vertex),
-        ("/azure/openai/deployments/d/chat/completions", Handler::Azure),
+        (
+            "/azure/openai/deployments/d/chat/completions",
+            Handler::Azure,
+        ),
         ("/azure_ai/models/chat/completions", Handler::AzureAi),
         ("/bedrock/model/m/converse", Handler::Bedrock),
         ("/mistral/v1/chat/completions", Handler::Mistral),
@@ -418,7 +421,12 @@ fn cloud_routes_read_the_model_where_their_provider_names_it() {
             Handler::Bedrock,
             Some("arn:aws:bedrock:us-east-1:1:inference-profile/x"),
         ),
-        ("/bedrock/model/m/unknown-action", "{}", Handler::Bedrock, None),
+        (
+            "/bedrock/model/m/unknown-action",
+            "{}",
+            Handler::Bedrock,
+            None,
+        ),
         (
             "/mistral/v1/chat/completions",
             r#"{"model":"mi-group"}"#,
@@ -511,8 +519,14 @@ fn bedrock_model_path_round_trips_as_one_encoded_segment() {
 fn only_an_official_bedrock_runtime_host_has_a_region() {
     for (host, region) in [
         ("bedrock-runtime.us-east-1.amazonaws.com", Some("us-east-1")),
-        ("bedrock-runtime-fips.us-gov-west-1.amazonaws.com", Some("us-gov-west-1")),
-        ("bedrock-runtime.cn-north-1.amazonaws.com.cn", Some("cn-north-1")),
+        (
+            "bedrock-runtime-fips.us-gov-west-1.amazonaws.com",
+            Some("us-gov-west-1"),
+        ),
+        (
+            "bedrock-runtime.cn-north-1.amazonaws.com.cn",
+            Some("cn-north-1"),
+        ),
         ("bedrock-runtime.us-east-1.amazonaws.com.evil.example", None),
         ("bedrock-agent-runtime.us-east-1.amazonaws.com", None),
         ("bedrock-runtime.US-EAST-1.amazonaws.com", None),
@@ -540,12 +554,18 @@ fn nvidia_nim_group_is_one_segment_followed_by_a_path() {
 #[test]
 fn a_client_api_version_is_used_only_when_the_deployment_lists_it() {
     let allowed: BTreeSet<String> = ["2024-06-01".to_owned()].into();
-    assert_eq!(chosen_api_version("2024-10-21", None, &allowed), Some("2024-10-21"));
+    assert_eq!(
+        chosen_api_version("2024-10-21", None, &allowed),
+        Some("2024-10-21")
+    );
     assert_eq!(
         chosen_api_version("2024-10-21", Some("2024-06-01"), &allowed),
         Some("2024-06-01")
     );
-    assert_eq!(chosen_api_version("2024-10-21", Some("2099-01-01"), &allowed), None);
+    assert_eq!(
+        chosen_api_version("2024-10-21", Some("2099-01-01"), &allowed),
+        None
+    );
     assert_eq!(
         chosen_api_version("2024-10-21", Some("2024-10-21"), &BTreeSet::new()),
         None,

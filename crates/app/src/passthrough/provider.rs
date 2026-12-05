@@ -129,7 +129,10 @@ fn cloud_route(
         status: 0,
     });
     if req.method != HttpMethod::Get && !metered {
-        tracing::warn!(event = "passthrough_provider_route_unmetered", handler = handler.name());
+        tracing::warn!(
+            event = "passthrough_provider_route_unmetered",
+            handler = handler.name()
+        );
         return Err(price_required());
     }
     if snapshot

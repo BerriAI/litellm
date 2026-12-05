@@ -1321,9 +1321,7 @@ impl GeminiAdapter {
                 interactions: Some(
                     Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::InteractionsProvider>
                 ),
-                audio: Some(
-                    Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::AudioProvider>
-                ),
+                audio: Some(Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::AudioProvider>),
                 vector_stores: Some(
                     Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::VectorStoresProvider>
                 ),

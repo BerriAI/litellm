@@ -11,7 +11,9 @@ use std::net::IpAddr;
 use http::{HeaderMap, HeaderName};
 use ipnet::IpNet;
 use litellm_domain::authz::AuthMethod;
-use litellm_domain::ids::{AgentId, EndUserId, McpServerId, McpToolsetId, OrgId, ProjectId, TeamId};
+use litellm_domain::ids::{
+    AgentId, EndUserId, McpServerId, McpToolsetId, OrgId, ProjectId, TeamId,
+};
 use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::exposure::{
     ClientAllowlist, ClientDenied, client_allowed, visible_by_network,
@@ -97,7 +99,12 @@ impl Visible<'_> {
 }
 
 fn covers(grantee: &Grantee, principal: &Principal) -> bool {
-    covers_scope(grantee, principal.org, Some(principal.team), principal.project)
+    covers_scope(
+        grantee,
+        principal.org,
+        Some(principal.team),
+        principal.project,
+    )
 }
 
 /// Whether a grant to `grantee` reaches a scope of `org` (and `team`, `project`): the one grantee
@@ -164,9 +171,14 @@ fn visible<'a>(
         .iter()
         .filter(|row| row.owner_org.is_none() && granted(McpGrantTarget::Toolset(row.id)));
     Visible {
-        servers: scope_servers(snapshot, principal.org, Some(principal.team), principal.project)
-            .filter(|row| visible_by_network(row.def.network_exposure, client_ip, internal_cidrs))
-            .collect(),
+        servers: scope_servers(
+            snapshot,
+            principal.org,
+            Some(principal.team),
+            principal.project,
+        )
+        .filter(|row| visible_by_network(row.def.network_exposure, client_ip, internal_cidrs))
+        .collect(),
         toolsets: owned_toolsets.chain(global_toolsets).collect(),
     }
 }

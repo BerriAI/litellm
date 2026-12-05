@@ -303,11 +303,7 @@ async fn peer_poll(State(state): State<Arc<PeerState>>) -> axum::response::Respo
 
 async fn peer_cancel(State(state): State<Arc<PeerState>>) -> axum::response::Response {
     state.cancels.fetch_add(1, Ordering::SeqCst);
-    state
-        .batch
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .0 = "cancelling".to_owned();
+    state.batch.lock().unwrap_or_else(PoisonError::into_inner).0 = "cancelling".to_owned();
     peer_json(StatusCode::OK, &batch_body("cancelling", None))
 }
 
@@ -335,11 +331,7 @@ async fn peer_responses(State(state): State<Arc<PeerState>>) -> axum::response::
 impl OpenAiPeer {
     async fn start() -> OpenAiPeer {
         let state = Arc::new(PeerState::default());
-        state
-            .batch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .0 = "in_progress".to_owned();
+        state.batch.lock().unwrap_or_else(PoisonError::into_inner).0 = "in_progress".to_owned();
         let app = Router::new()
             .route("/v1/files", post(peer_upload))
             .route("/v1/files/{id}", axum::routing::delete(peer_delete))
@@ -371,7 +363,8 @@ impl OpenAiPeer {
             .state
             .batch
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = (status.to_owned(), output.map(str::to_owned));
+            .unwrap_or_else(PoisonError::into_inner) =
+            (status.to_owned(), output.map(str::to_owned));
     }
 }
 
@@ -663,7 +656,10 @@ async fn realtime_turn_billing_matrix() {
     .await;
     assert_eq!(
         window_view(&boundary),
-        vec![(0, "settled", Some("authoritative")), (1, "dispatched", None)],
+        vec![
+            (0, "settled", Some("authoritative")),
+            (1, "dispatched", None)
+        ],
         "window 1 is armed by the transaction that settles window 0"
     );
 
@@ -676,10 +672,7 @@ async fn realtime_turn_billing_matrix() {
     ws.send_json(&turn_done("resp_2", 60_000, 10)).await;
     next_event(&mut socket, "response.done").await;
     let refusal = next_event(&mut socket, "error").await;
-    assert_eq!(
-        refusal["error"]["code"], "insufficient_quota",
-        "{refusal}"
-    );
+    assert_eq!(refusal["error"]["code"], "insufficient_quota", "{refusal}");
     assert!(
         ws.wait_closed().await,
         "the gateway closed the upstream of the refused session"
@@ -1527,7 +1520,12 @@ async fn responses_failed_is_stored_readable_and_not_continuable() {
     .await;
     let id = id_of(&made);
     assert_eq!(made.json()["status"], "failed", "{}", made.body);
-    assert_eq!(made.json()["error"]["code"], "server_error", "{}", made.body);
+    assert_eq!(
+        made.json()["error"]["code"],
+        "server_error",
+        "{}",
+        made.body
+    );
     assert_eq!(OpenAiPeer::count(&peer.state.responses), 1);
 
     let got = read(port, &key, &id).await;

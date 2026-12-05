@@ -80,7 +80,8 @@ impl PlatformError {
             | PlatformError::HarnessInstallFailed
             | PlatformError::NoDeploymentsWithProviderBudgetRouting { .. } => 503,
             PlatformError::SmartRouteTargetForbidden => 403,
-            PlatformError::SessionStateLost | PlatformError::TurnInProgress
+            PlatformError::SessionStateLost
+            | PlatformError::TurnInProgress
             | PlatformError::AgentBackendUnavailable => 409,
             PlatformError::AgentBackendNotServed => 501,
             PlatformError::PdfTooLargeForInlineExtraction => 413,

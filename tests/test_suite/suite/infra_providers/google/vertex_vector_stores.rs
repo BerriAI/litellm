@@ -76,11 +76,13 @@ fn searched() -> Value {
 
 #[tokio::test]
 async fn a_rag_engine_create_posts_a_corpus_and_keeps_the_corpus_id_of_its_operation() {
-    let operation = json!({"name": "projects/123/locations/us-central1/ragCorpora/456/operations/789"});
+    let operation =
+        json!({"name": "projects/123/locations/us-central1/ragCorpora/456/operations/789"});
     let upstream = Upstream::start(Reply::json(200, &operation)).await;
     let target = rag(&upstream.base());
     let (view, span, creds) = (target.view(), tracing::Span::none(), bearer());
-    let request = serde_json::from_value(json!({"name": "docs", "metadata": {"team": "a"}})).unwrap();
+    let request =
+        serde_json::from_value(json!({"name": "docs", "metadata": {"team": "a"}})).unwrap();
     let created = VertexAdapter::new(deps())
         .create_on(call(request, &view, &creds, &span))
         .await
@@ -102,7 +104,11 @@ async fn a_rag_engine_create_posts_a_corpus_and_keeps_the_corpus_id_of_its_opera
 
 #[tokio::test]
 async fn a_rag_engine_create_that_asks_for_an_ingest_or_answers_no_corpus_fails() {
-    let upstream = Upstream::start(Reply::json(200, &json!({"name": "projects/1/locations/x/ragCorpora/../y"}))).await;
+    let upstream = Upstream::start(Reply::json(
+        200,
+        &json!({"name": "projects/1/locations/x/ragCorpora/../y"}),
+    ))
+    .await;
     let target = rag(&upstream.base());
     let (view, span, creds) = (target.view(), tracing::Span::none(), bearer());
     let adapter = VertexAdapter::new(deps());
@@ -133,7 +139,10 @@ async fn a_rag_engine_create_that_asks_for_an_ingest_or_answers_no_corpus_fails(
         (error.class, error.sent),
         (UpstreamErrorClass::Server, true)
     );
-    assert_eq!(upstream.only_request().body["display_name"], json!("litellm-vector-store"));
+    assert_eq!(
+        upstream.only_request().body["display_name"],
+        json!("litellm-vector-store")
+    );
 }
 
 #[tokio::test]
@@ -144,7 +153,12 @@ async fn a_rag_engine_search_retrieves_contexts_of_the_corpus_and_names_gateway_
     let (response, usage) = VertexAdapter::new(deps())
         .search_on(
             &ProviderResourceRef::new(CORPUS),
-            call(search_request(json!({"max_num_results": 3})), &view, &creds, &span),
+            call(
+                search_request(json!({"max_num_results": 3})),
+                &view,
+                &creds,
+                &span,
+            ),
         )
         .await
         .unwrap();
@@ -244,7 +258,10 @@ async fn a_search_refuses_filters_extra_fields_caps_and_a_foreign_host_before_se
         )
         .await
         .unwrap_err();
-    assert_eq!((error.class, error.sent), (UpstreamErrorClass::Server, false));
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, false)
+    );
     assert_eq!(upstream.requests(), 0);
 }
 
@@ -257,13 +274,19 @@ async fn attaching_a_gateway_file_imports_its_object_from_the_configured_bucket(
     let request = attach(json!({"chunking_strategy": {"type": "static",
         "static": {"max_chunk_size_tokens": 800, "chunk_overlap_tokens": 400}}}));
     let created = VertexAdapter::new(deps())
-        .create_file_on(&ProviderResourceRef::new(CORPUS), call(request, &view, &creds, &span))
+        .create_file_on(
+            &ProviderResourceRef::new(CORPUS),
+            call(request, &view, &creds, &span),
+        )
         .await
         .unwrap();
     assert_eq!(created.reference.expose(), FILE);
     assert_eq!(created.view.status.as_deref(), Some("in_progress"));
     let seen = upstream.only_request();
-    assert_eq!(seen.path, format!("{LOCATIONS}/ragCorpora/456/ragFiles:import"));
+    assert_eq!(
+        seen.path,
+        format!("{LOCATIONS}/ragCorpora/456/ragFiles:import")
+    );
     assert_eq!(
         seen.body,
         json!({"import_rag_files_config": {
@@ -347,15 +370,24 @@ async fn an_attached_file_reports_its_rag_file_status_and_deleting_it_deletes_th
     let target = rag(&upstream.base());
     let (view, creds) = (target.view(), bearer());
     let adapter = VertexAdapter::new(deps());
-    let (store, file) = (ProviderResourceRef::new(CORPUS), ProviderResourceRef::new(FILE));
-    let got = adapter.get_file_on(&view, &creds, &store, &file).await.unwrap();
+    let (store, file) = (
+        ProviderResourceRef::new(CORPUS),
+        ProviderResourceRef::new(FILE),
+    );
+    let got = adapter
+        .get_file_on(&view, &creds, &store, &file)
+        .await
+        .unwrap();
     assert_eq!(got.status.as_deref(), Some("failed"));
     assert_eq!(
         serde_json::to_value(&got).unwrap()["last_error"],
         json!({"code": "server_error", "message": "unsupported file type"})
     );
     assert_eq!(
-        adapter.delete_file_on(&view, &creds, &store, &file).await.unwrap(),
+        adapter
+            .delete_file_on(&view, &creds, &store, &file)
+            .await
+            .unwrap(),
         DeleteOutcome::Deleted
     );
     let missing = ProviderResourceRef::new("litellm/files/gone");
@@ -363,12 +395,22 @@ async fn an_attached_file_reports_its_rag_file_status_and_deleting_it_deletes_th
         .get_file_on(&view, &creds, &store, &missing)
         .await
         .unwrap_err();
-    assert_eq!((error.class, error.status), (UpstreamErrorClass::NotFound, Some(404)));
     assert_eq!(
-        adapter.delete_file_on(&view, &creds, &store, &missing).await.unwrap(),
+        (error.class, error.status),
+        (UpstreamErrorClass::NotFound, Some(404))
+    );
+    assert_eq!(
+        adapter
+            .delete_file_on(&view, &creds, &store, &missing)
+            .await
+            .unwrap(),
         DeleteOutcome::AlreadyGone
     );
-    assert_eq!(upstream.requests(), 5, "two lookups, one delete, two lookups");
+    assert_eq!(
+        upstream.requests(),
+        5,
+        "two lookups, one delete, two lookups"
+    );
 }
 
 #[tokio::test]
@@ -417,11 +459,20 @@ async fn a_search_api_store_is_registered_and_searched_on_its_data_store() {
         .await
         .unwrap();
     assert_eq!(created.reference.expose(), "ds-1");
-    assert_eq!(upstream.requests(), 0, "a registration writes nothing upstream");
+    assert_eq!(
+        upstream.requests(),
+        0,
+        "a registration writes nothing upstream"
+    );
     let (response, _) = adapter
         .search_on(
             &created.reference,
-            call(search_request(json!({"max_num_results": 3})), &view, &creds, &span),
+            call(
+                search_request(json!({"max_num_results": 3})),
+                &view,
+                &creds,
+                &span,
+            ),
         )
         .await
         .unwrap();
@@ -429,10 +480,15 @@ async fn a_search_api_store_is_registered_and_searched_on_its_data_store() {
     let seen = upstream.only_request();
     assert_eq!(
         seen.path,
-        format!("{LOCATIONS}/collections/default_collection/dataStores/ds-1/servingConfigs/default_config:search")
+        format!(
+            "{LOCATIONS}/collections/default_collection/dataStores/ds-1/servingConfigs/default_config:search"
+        )
     );
     assert_eq!(seen.headers["authorization"], format!("Bearer {TOKEN}"));
-    assert_eq!(seen.body, json!({"query": "what is the refund policy", "pageSize": 3}));
+    assert_eq!(
+        seen.body,
+        json!({"query": "what is the refund policy", "pageSize": 3})
+    );
 }
 
 #[tokio::test]
@@ -440,7 +496,10 @@ async fn a_search_api_deployment_with_an_engine_searches_through_the_app_of_its_
     let upstream = Upstream::start(Reply::json(200, &searched())).await;
     let target = search_api(
         &upstream.base(),
-        &[("vertex_engine_id", "app-1"), ("vertex_collection_id", "coll_2")],
+        &[
+            ("vertex_engine_id", "app-1"),
+            ("vertex_collection_id", "coll_2"),
+        ],
     );
     let (view, span, creds) = (target.view(), tracing::Span::none(), bearer());
     VertexAdapter::new(deps())
@@ -453,7 +512,9 @@ async fn a_search_api_deployment_with_an_engine_searches_through_the_app_of_its_
     let seen = upstream.only_request();
     assert_eq!(
         seen.path,
-        format!("{LOCATIONS}/collections/coll_2/engines/app-1/servingConfigs/default_serving_config:search")
+        format!(
+            "{LOCATIONS}/collections/coll_2/engines/app-1/servingConfigs/default_serving_config:search"
+        )
     );
     assert_eq!(seen.body["pageSize"], json!(10));
     let steered = search_api(&upstream.base(), &[("vertex_engine_id", "../x")]);
@@ -465,7 +526,10 @@ async fn a_search_api_deployment_with_an_engine_searches_through_the_app_of_its_
         )
         .await
         .unwrap_err();
-    assert_eq!((error.class, error.sent), (UpstreamErrorClass::Server, false));
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, false)
+    );
 }
 
 #[test]
@@ -479,12 +543,18 @@ fn a_google_endpoint_searches_on_discovery_engine_and_its_multi_region_host() {
             "vertex_ai",
             "https://aiplatform.googleapis.com",
             "search_api",
-            &[("project", "proj-1"), ("location", location), ("vector_store_id", "ds-1")],
+            &[
+                ("project", "proj-1"),
+                ("location", location),
+                ("vector_store_id", "ds-1"),
+            ],
         ));
         let url = search_url(&target.view(), "ds-1").unwrap();
         assert_eq!(
             url.as_str(),
-            format!("{host}/v1/projects/proj-1/locations/{location}/collections/default_collection/dataStores/ds-1/servingConfigs/default_config:search")
+            format!(
+                "{host}/v1/projects/proj-1/locations/{location}/collections/default_collection/dataStores/ds-1/servingConfigs/default_config:search"
+            )
         );
     }
 }
@@ -507,7 +577,12 @@ fn search_api_results_read_documents_in_the_reference_order_and_chunks_by_releva
              "content": [{"type": "text", "text": "chunk text"}]}
         ])
     );
-    assert_eq!(search_api_results(searched().to_string().as_bytes(), 2).unwrap().len(), 2);
+    assert_eq!(
+        search_api_results(searched().to_string().as_bytes(), 2)
+            .unwrap()
+            .len(),
+        2
+    );
     assert!(search_api_results(b"not json", 10).is_err());
 }
 
@@ -522,10 +597,23 @@ async fn a_search_api_store_takes_no_files_and_deleting_it_only_unregisters() {
         .create_file_on(&store, call(attach(json!({})), &view, &creds, &span))
         .await
         .unwrap_err();
-    assert_eq!((error.class, error.sent), (UpstreamErrorClass::BadRequest, false));
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::BadRequest, false)
+    );
     let file = ProviderResourceRef::new(FILE);
-    assert!(adapter.get_file_on(&view, &creds, &store, &file).await.is_err());
-    assert!(adapter.delete_file_on(&view, &creds, &store, &file).await.is_err());
+    assert!(
+        adapter
+            .get_file_on(&view, &creds, &store, &file)
+            .await
+            .is_err()
+    );
+    assert!(
+        adapter
+            .delete_file_on(&view, &creds, &store, &file)
+            .await
+            .is_err()
+    );
     assert_eq!(
         adapter.delete_on(&view, &creds, &store).await.unwrap(),
         DeleteOutcome::Deleted
@@ -537,7 +625,10 @@ async fn a_search_api_store_takes_no_files_and_deleting_it_only_unregisters() {
 fn corpus_names_ids_and_chunking_follow_their_grammar() {
     let named = |name: &str| corpus_of(json!({"name": name}).to_string().as_bytes());
     assert_eq!(named("projects/p/locations/l/ragCorpora/42").unwrap(), "42");
-    assert_eq!(named("projects/p/locations/l/ragCorpora/42/operations/7").unwrap(), "42");
+    assert_eq!(
+        named("projects/p/locations/l/ragCorpora/42/operations/7").unwrap(),
+        "42"
+    );
     for name in [
         "projects/p/locations/l/ragCorpora/",
         "projects/p/locations/l/ragCorpora/a.b",
@@ -552,12 +643,18 @@ fn corpus_names_ids_and_chunking_follow_their_grammar() {
     let defaults = (DEFAULT_CHUNK_SIZE, DEFAULT_CHUNK_OVERLAP);
     assert_eq!(chunking(None).unwrap(), defaults);
     assert_eq!(chunking(Some(&json!({"type": "auto"}))).unwrap(), defaults);
-    let static_of = |size: u64, overlap: u64| {
-        json!({"type": "static", "static": {"max_chunk_size_tokens": size, "chunk_overlap_tokens": overlap}})
-    };
-    assert_eq!(chunking(Some(&static_of(4096, 2048))).unwrap(), (4096, 2048));
+    let static_of = |size: u64, overlap: u64| json!({"type": "static", "static": {"max_chunk_size_tokens": size, "chunk_overlap_tokens": overlap}});
+    assert_eq!(
+        chunking(Some(&static_of(4096, 2048))).unwrap(),
+        (4096, 2048)
+    );
     assert_eq!(chunking(Some(&static_of(100, 0))).unwrap(), (100, 0));
-    for refused in [static_of(4097, 0), static_of(100, 51), json!({"type": "other"}), json!("auto")] {
+    for refused in [
+        static_of(4097, 0),
+        static_of(100, 51),
+        json!({"type": "other"}),
+        json!("auto"),
+    ] {
         assert!(chunking(Some(&refused)).is_err(), "{refused}");
     }
 }
@@ -566,6 +663,13 @@ fn corpus_names_ids_and_chunking_follow_their_grammar() {
 fn a_search_api_model_declares_no_model_protocol_and_vertex_declares_vector_stores() {
     let target = search_api("http://127.0.0.1:1", &[]);
     let adapter = VertexAdapter::new(deps());
-    assert!(adapter.capabilities(&target.view()).native.iter().next().is_none());
+    assert!(
+        adapter
+            .capabilities(&target.view())
+            .native
+            .iter()
+            .next()
+            .is_none()
+    );
     assert!(adapter.ports().families.vector_stores.is_some());
 }

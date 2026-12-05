@@ -178,10 +178,7 @@ fn put_aspect_ratio(
 
 /// The reference images of an edit: each uploaded image as a raw reference, numbered from 1 in
 /// upload order, then the mask, if one was uploaded. No image or more than one mask is refused.
-fn reference_images(
-    images: &[Bytes],
-    mask: Option<&Bytes>,
-) -> Result<Vec<Value>, UpstreamError> {
+fn reference_images(images: &[Bytes], mask: Option<&Bytes>) -> Result<Vec<Value>, UpstreamError> {
     if images.is_empty() {
         return Err(bad_request());
     }
@@ -313,7 +310,10 @@ impl VertexAdapter {
         let mut parameters = serde_json::Map::new();
         parameters.insert("sampleCount".to_owned(), json!(samples(fields.n)?));
         parameters.insert("editMode".to_owned(), json!(EDIT_MODE));
-        parameters.insert("editConfig".to_owned(), json!({"baseSteps": EDIT_BASE_STEPS}));
+        parameters.insert(
+            "editConfig".to_owned(),
+            json!({"baseSteps": EDIT_BASE_STEPS}),
+        );
         put_aspect_ratio(&mut parameters, fields.size.as_deref())?;
         parameters.insert("guidanceScale".to_owned(), json!(EDIT_GUIDANCE_SCALE));
         let parts = read_parts(files, &EDIT_FIELDS, MAX_EDIT_UPLOAD_BYTES).await?;
