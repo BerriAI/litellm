@@ -4,7 +4,8 @@
 //! language and word timestamps in `generation_config.transcription_config`. The transcript is
 //! the text content of every step; word annotations become `words`. A call is billed on the
 //! tokens the interaction reports (audio input at the audio rate) and bounded by the model's
-//! input window and output limit.
+//! input window and output limit. An answer without usage is unreadable and fails closed: the
+//! adapter has no price to settle it at its bound and never settles it at zero.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -198,36 +199,38 @@ pub fn transcription(bytes: &[u8]) -> Result<(audio::TranscriptionResponse, Usag
     } else {
         Some(RawValue::from_string(Value::Array(words).to_string()).map_err(|_| malformed())?)
     };
-    let usage = answer.usage.as_ref().map(usage_of).transpose()?;
-    let reported = answer.usage.as_ref().map(|reported| {
-        let audio = usage.as_ref().map_or(0, |usage| usage.audio_in);
-        audio::TranscriptionUsage {
-            kind: Some("tokens".to_owned()),
-            seconds: None,
-            input_tokens: reported.total_input_tokens,
-            output_tokens: reported.total_output_tokens,
-            total_tokens: reported.total_tokens,
-            input_token_details: Some(audio::InputTokenDetails {
-                text_tokens: reported
-                    .total_input_tokens
-                    .map(|input| input.saturating_sub(audio)),
-                audio_tokens: Some(audio),
-                extra: Extra::new(),
-            }),
+    let Some(reported) = answer.usage.as_ref() else {
+        tracing::error!("gemini_transcription_answer_without_usage");
+        return Err(malformed());
+    };
+    let usage = usage_of(reported)?;
+    let audio = usage.audio_in;
+    let reported = audio::TranscriptionUsage {
+        kind: Some("tokens".to_owned()),
+        seconds: None,
+        input_tokens: reported.total_input_tokens,
+        output_tokens: reported.total_output_tokens,
+        total_tokens: reported.total_tokens,
+        input_token_details: Some(audio::InputTokenDetails {
+            text_tokens: reported
+                .total_input_tokens
+                .map(|input| input.saturating_sub(audio)),
+            audio_tokens: Some(audio),
             extra: Extra::new(),
-        }
-    });
+        }),
+        extra: Extra::new(),
+    };
     let mut extra = Extra::new();
     extra.insert("task".to_owned(), json!("transcribe"));
     let response = audio::TranscriptionResponse {
         text,
-        usage: reported,
+        usage: Some(reported),
         duration,
         words,
         segments: None,
         extra,
     };
-    Ok((response, usage.unwrap_or_else(Usage::estimated)))
+    Ok((response, usage))
 }
 
 fn fail(unit: &'static str, reason: &'static str) -> Unboundable {

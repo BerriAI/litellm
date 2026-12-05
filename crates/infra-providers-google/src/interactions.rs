@@ -239,13 +239,14 @@ fn audio_tokens(usage: &interactions::Usage) -> Result<u64, UpstreamError> {
     })
 }
 
-/// The usage of a whole answer: its reported usage, else the endpoint's estimate (the call settles
-/// on its bound).
+/// The usage of a whole answer: its reported usage. An answer without one is unreadable and fails
+/// closed, since a unary answer is never re-estimated and would otherwise settle at zero.
 fn answer_usage(response: &interactions::Response) -> Result<Usage, UpstreamError> {
-    response
-        .usage
-        .as_ref()
-        .map_or_else(|| Ok(Usage::estimated()), usage_of)
+    let Some(usage) = response.usage.as_ref() else {
+        tracing::error!("interaction_answer_without_usage");
+        return Err(malformed());
+    };
+    usage_of(usage)
 }
 
 /// An interaction answer, which must carry an id that can be addressed again.

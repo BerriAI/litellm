@@ -174,19 +174,19 @@ async fn a_transcription_refuses_what_it_cannot_express_before_sending() {
 }
 
 #[test]
-fn an_interaction_that_did_not_complete_fails_and_one_without_usage_settles_on_the_bound() {
+fn an_interaction_that_did_not_complete_or_reports_no_usage_is_unreadable() {
     let mut running = completed();
     running["status"] = json!("in_progress");
-    let error = transcription(running.to_string().as_bytes()).unwrap_err();
-    assert_eq!(
-        (error.class, error.sent),
-        (UpstreamErrorClass::Server, true)
-    );
     let mut bare = completed();
     bare.as_object_mut().unwrap().remove("usage");
-    let (response, usage) = transcription(bare.to_string().as_bytes()).unwrap();
-    assert!(response.usage.is_none());
-    assert_eq!(usage, Usage::estimated());
+    for answer in [running, bare] {
+        let error = transcription(answer.to_string().as_bytes()).unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "never settled at zero"
+        );
+    }
 }
 
 fn frozen_transcription() -> FrozenRequest {
