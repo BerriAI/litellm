@@ -467,7 +467,7 @@ class CatalogSnapshots:
             for key, value in self.manager.config_mcp_servers.items()
         }
         visible_config: Final = next_config.keys() - self.manager.registry.keys()
-        openapi_retries: Final = self._pending_config_openapi if retry_openapi else frozenset()
+        openapi_retries: Final[frozenset[str]] = self._pending_config_openapi if retry_openapi else frozenset()
         refreshed: Final = tuple(
             server
             for key, server in next_config.items()
