@@ -38,8 +38,9 @@ use crate::bidi::BidiTarget;
 use crate::transport::{Host, endpoint_allowed, region_of};
 use crate::{BedrockAdapter, malformed, refused};
 
-/// The Nova Sonic models of the runtime endpoint, also behind an inference profile.
-const MODEL_PREFIXES: [&str; 2] = ["amazon.nova-sonic-", "amazon.nova-2-sonic-"];
+/// The Nova Sonic models of the runtime endpoint, also behind an inference profile: Nova 2 Sonic
+/// only ([用户裁定 2026-12-05：去掉 amazon.nova-sonic-v1:0，保留 nova-2-sonic]).
+const MODEL_PREFIX: &str = "amazon.nova-2-sonic-";
 const DEFAULT_MAX_TOKENS: u64 = 1024;
 const TOP_P: f64 = 0.9;
 const DEFAULT_TEMPERATURE: f64 = 0.7;
@@ -63,7 +64,7 @@ const TRIGGER_BYTES_PER_SECOND: usize = 32_000;
 const ACTIVE_RESPONSE: &str = "conversation_already_has_active_response";
 
 pub(crate) fn serves(model: &str) -> bool {
-    let bare = |name: &str| MODEL_PREFIXES.iter().any(|prefix| name.starts_with(prefix));
+    let bare = |name: &str| name.starts_with(MODEL_PREFIX);
     bare(model) || model.split_once('.').is_some_and(|(_, rest)| bare(rest))
 }
 
