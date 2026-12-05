@@ -14,12 +14,14 @@ from codex.compat_results import CellResult, Failed, KnownGap, NotTested, Outcom
 from codex.matrix_builder import (
     OUT_OF_ORDER_EXIT_CODE,
     REGRESSION_EXIT_CODE,
+    UNMERGED_EXIT_CODE,
     Matrix,
     MatrixRow,
     aggregate,
     build_matrix,
     find_regressions,
     git_is_ancestor,
+    git_is_merged,
     main,
     setup_columns,
 )
@@ -33,6 +35,9 @@ JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 JSON_OBJECTS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 PUBLISHED_COMMIT: Final = "1.0.0"
 NEWER_COMMIT: Final = "1.1.0"
+UNFETCHED_COMMIT: Final = "unfetched"
+UNMERGED_COMMIT: Final = "1.1.0-branch"
+ORIGIN_DOWN_COMMIT: Final = "1.1.0-origin-down"
 GIT_IDENTITY: Final = MappingProxyType(
     {
         **os.environ,
@@ -276,7 +281,15 @@ def test_cli_refuses_a_baseline_table_that_does_not_exist(tmp_path: Path) -> Non
 
 
 def _only_newer_commits(older: str, newer: str) -> bool | None:
+    if UNFETCHED_COMMIT in (older, newer):
+        return None
     return (older, newer) in ((PUBLISHED_COMMIT, NEWER_COMMIT), (PUBLISHED_COMMIT, PUBLISHED_COMMIT))
+
+
+def _merged_unless_a_branch(commit: str) -> bool | None:
+    if commit == ORIGIN_DOWN_COMMIT:
+        return None
+    return commit != UNMERGED_COMMIT
 
 
 def _publish(tmp_path: Path, published: Matrix, new: Matrix, *flags: str) -> tuple[int, Path]:
@@ -285,7 +298,9 @@ def _publish(tmp_path: Path, published: Matrix, new: Matrix, *flags: str) -> tup
     _ = published_path.write_text(published.model_dump_json())
     _ = new_path.write_text(new.model_dump_json())
     published_code: Final = main(
-        ("publish", "--new", str(new_path), "--published", str(published_path), *flags), _only_newer_commits
+        ("publish", "--new", str(new_path), "--published", str(published_path), *flags),
+        _only_newer_commits,
+        _merged_unless_a_branch,
     )
     return published_code, published_path
 
@@ -335,9 +350,15 @@ def test_publish_writes_an_accepted_regression_and_still_lists_it(
     ]
 
 
-@pytest.mark.parametrize("new_commit", ("0.9.0", "unfetched"))
+@pytest.mark.parametrize(
+    ("new_commit", "refusal"),
+    (
+        ("0.9.0", "which does not come after the published table's 1.0.0"),
+        (UNFETCHED_COMMIT, "cannot tell whether LiteLLM unfetched comes after 1.0.0"),
+    ),
+)
 def test_publish_refuses_a_table_whose_litellm_commit_does_not_come_after_the_published_one(
-    tmp_path: Path, new_commit: str
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], new_commit: str, refusal: str
 ) -> None:
     published_table: Final = _matrix(MappingProxyType({("vision", "openai"): Failed(error="no image")}))
     newer_looking: Final = _matrix(MappingProxyType({("vision", "openai"): Passed()}), litellm_version=new_commit)
@@ -346,6 +367,27 @@ def test_publish_refuses_a_table_whose_litellm_commit_does_not_come_after_the_pu
 
     assert code == OUT_OF_ORDER_EXIT_CODE
     assert Matrix.model_validate_json(published.read_bytes()) == published_table
+    assert refusal in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("new_commit", "refusal"),
+    (
+        (UNMERGED_COMMIT, "which is not on origin's default branch"),
+        (ORIGIN_DOWN_COMMIT, "cannot tell whether LiteLLM 1.1.0-origin-down is on origin's default branch"),
+    ),
+)
+def test_publish_refuses_a_table_whose_litellm_commit_is_not_on_the_default_branch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], new_commit: str, refusal: str
+) -> None:
+    published_table: Final = _matrix(MappingProxyType({("vision", "openai"): Failed(error="no image")}))
+    branch_table: Final = _matrix(MappingProxyType({("vision", "openai"): Passed()}), litellm_version=new_commit)
+
+    code, published = _publish(tmp_path, published_table, branch_table, "--accept-regressions")
+
+    assert code == UNMERGED_EXIT_CODE
+    assert Matrix.model_validate_json(published.read_bytes()) == published_table
+    assert refusal in capsys.readouterr().err
 
 
 def test_publish_refuses_a_published_table_that_does_not_exist(tmp_path: Path) -> None:
@@ -354,7 +396,9 @@ def test_publish_refuses_a_published_table_that_does_not_exist(tmp_path: Path) -
 
     with pytest.raises(ValidationError, match="published"):
         _ = main(
-            ("publish", "--new", str(new), "--published", str(tmp_path / "missing.json")), _only_newer_commits
+            ("publish", "--new", str(new), "--published", str(tmp_path / "missing.json")),
+            _only_newer_commits,
+            _merged_unless_a_branch,
         )
     assert not (tmp_path / "missing.json").exists()
 
@@ -382,3 +426,42 @@ def test_git_says_whether_the_published_commit_comes_before_the_new_one(tmp_path
     )
 
     assert answers == (True, True, False, None)
+
+
+def _git(repo: Path, *args: str) -> None:
+    _ = subprocess.run(("git", "-C", str(repo), *args), check=True, capture_output=True, env=GIT_IDENTITY)
+
+
+def test_git_cannot_tell_the_order_in_a_shallow_clone(tmp_path: Path) -> None:
+    origin: Final = tmp_path / "origin"
+    _ = subprocess.run(("git", "init", "-q", str(origin)), check=True)
+    first: Final = _commit(origin, "first")
+    second: Final = _commit(origin, "second")
+    _git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+    shallow: Final = tmp_path / "shallow"
+    _ = subprocess.run(("git", "clone", "-q", "--depth", "1", origin.as_uri(), str(shallow)), check=True)
+    _git(shallow, "fetch", "-q", "--depth", "1", "origin", first)
+
+    assert git_is_ancestor(first, second, repo=shallow) is None
+
+
+def test_git_says_whether_a_commit_is_on_origins_default_branch(tmp_path: Path) -> None:
+    origin: Final = tmp_path / "origin"
+    _ = subprocess.run(("git", "init", "-q", "-b", "main", str(origin)), check=True)
+    merged: Final = _commit(origin, "merged")
+    clone: Final = tmp_path / "clone"
+    _ = subprocess.run(("git", "clone", "-q", origin.as_uri(), str(clone)), check=True)
+    _git(origin, "checkout", "-q", "-b", "feature")
+    branch_only: Final = _commit(origin, "branch only")
+    _git(origin, "checkout", "-q", "main")
+    merged_after_the_clone: Final = _commit(origin, "merged after the clone")
+    _git(clone, "fetch", "-q", "origin", "feature")
+    no_origin: Final = tmp_path / "no-origin"
+    _ = subprocess.run(("git", "init", "-q", str(no_origin)), check=True)
+
+    answers: Final = tuple(
+        git_is_merged(commit, repo=clone) for commit in (merged, merged_after_the_clone, branch_only)
+    )
+
+    assert answers == (True, True, False)
+    assert git_is_merged(merged, repo=no_origin) is None

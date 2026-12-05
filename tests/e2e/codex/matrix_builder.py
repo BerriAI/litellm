@@ -19,10 +19,12 @@ from codex.setups import SETUPS
 SCHEMA_VERSION: Final = "1"
 REGRESSION_EXIT_CODE: Final = 3
 OUT_OF_ORDER_EXIT_CODE: Final = 4
+UNMERGED_EXIT_CODE: Final = 5
 MISSING: Final = "missing"
 CODEX_DIR: Final = Path(__file__).resolve().parent
 
 type IsAncestor = Callable[[str, str], bool | None]
+type IsMerged = Callable[[str], bool | None]
 
 
 class _Frozen(BaseModel):
@@ -212,9 +214,13 @@ def _regressions(args: RegressionArgs) -> int:
     return REGRESSION_EXIT_CODE if _report_regressions(_read(args.old), _read(args.new)) else 0
 
 
-def _publish(args: PublishArgs, is_ancestor: IsAncestor) -> int:
+def _publish(args: PublishArgs, is_ancestor: IsAncestor, is_merged: IsMerged) -> int:
     published: Final = _read(args.published)
     new: Final = _read(args.new)
+    unmerged: Final = _unmerged(new, is_merged)
+    if unmerged is not None:
+        _ = sys.stderr.write(unmerged + "\n")
+        return UNMERGED_EXIT_CODE
     out_of_order: Final = _out_of_order(published, new, is_ancestor)
     if out_of_order is not None:
         _ = sys.stderr.write(out_of_order + "\n")
@@ -223,6 +229,19 @@ def _publish(args: PublishArgs, is_ancestor: IsAncestor) -> int:
         return REGRESSION_EXIT_CODE
     _write(new, args.published)
     return 0
+
+
+def _unmerged(new: Matrix, is_merged: IsMerged) -> str | None:
+    match is_merged(new.litellm_version):
+        case True:
+            return None
+        case False:
+            return f"The new table tested LiteLLM {new.litellm_version}, which is not on origin's default branch"
+        case None:
+            return (
+                f"This checkout cannot tell whether LiteLLM {new.litellm_version} is on origin's default branch. "
+                "Check that origin is reachable and run publish again"
+            )
 
 
 def _out_of_order(published: Matrix, new: Matrix, is_ancestor: IsAncestor) -> str | None:
@@ -237,7 +256,8 @@ def _out_of_order(published: Matrix, new: Matrix, is_ancestor: IsAncestor) -> st
         case None:
             return (
                 f"This checkout cannot tell whether LiteLLM {new.litellm_version} comes after "
-                f"{published.litellm_version}. Fetch both commits and run publish again"
+                f"{published.litellm_version}. Fetch both commits with their history, unshallowing a shallow clone, "
+                "and run publish again"
             )
 
 
@@ -249,9 +269,27 @@ def git_is_ancestor(older: str, newer: str, *, repo: Path) -> bool | None:
         case 0:
             return True
         case 1:
-            return False
+            return False if _git(repo, "rev-parse", "--is-shallow-repository") == "false" else None
         case _:
             return None
+
+
+def git_is_merged(commit: str, *, repo: Path) -> bool | None:
+    remote_head: Final = _git(repo, "ls-remote", "--symref", "origin", "HEAD") or ""
+    branch: Final = next(
+        (line.split()[1].removeprefix("refs/heads/") for line in remote_head.splitlines() if line.startswith("ref: ")),
+        None,
+    )
+    if branch is None:
+        return None
+    if _git(repo, "fetch", "--quiet", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}") is None:
+        return None
+    return git_is_ancestor(commit, f"origin/{branch}", repo=repo)
+
+
+def _git(repo: Path, *args: str) -> str | None:
+    result: Final = subprocess.run(("git", "-C", str(repo), *args), capture_output=True, text=True, check=False)
+    return result.stdout.strip() if result.returncode == 0 else None
 
 
 def _read(path: Path) -> Matrix:
@@ -269,7 +307,11 @@ def _report_regressions(old: Matrix, new: Matrix) -> tuple[Regression, ...]:
     return regressions
 
 
-def main(argv: tuple[str, ...], is_ancestor: IsAncestor = partial(git_is_ancestor, repo=CODEX_DIR)) -> int:
+def main(
+    argv: tuple[str, ...],
+    is_ancestor: IsAncestor = partial(git_is_ancestor, repo=CODEX_DIR),
+    is_merged: IsMerged = partial(git_is_merged, repo=CODEX_DIR),
+) -> int:
     parser: Final = ArgumentParser(prog="python -m codex.matrix_builder")
     commands: Final = parser.add_subparsers(dest="command", required=True)
     build: Final = commands.add_parser("build")
@@ -290,7 +332,7 @@ def main(argv: tuple[str, ...], is_ancestor: IsAncestor = partial(git_is_ancesto
         case RegressionArgs() as regression_args:
             return _regressions(regression_args)
         case PublishArgs() as publish_args:
-            return _publish(publish_args, is_ancestor)
+            return _publish(publish_args, is_ancestor, is_merged)
 
 
 if __name__ == "__main__":

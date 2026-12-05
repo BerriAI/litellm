@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ast
 import os
 import re
+import textwrap
 from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from itertools import chain
@@ -21,6 +23,7 @@ _ROW_CLASS_PREFIX: Final = "TestCodex"
 _WORD_BOUNDARY: Final = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _RUN_DUMP_PREFIX: Final = f"{CodexRun.__name__}("
 _STDERR_TAIL: Final = 400
+_WARNING_PREFIX: Final = "WARNING:"
 
 
 class _Frozen(BaseModel):
@@ -149,15 +152,34 @@ def _exception_failure(item: pytest.Item, excinfo: pytest.ExceptionInfo[BaseExce
     stops: Final = tuple(dict.fromkeys(_stop_cause(run) for run in runs if run.exit_code != 0))
     if stops:
         return "; ".join(stops)
-    if test_entries and str(excinfo.value).startswith(_RUN_DUMP_PREFIX):
-        return f"This check failed: {' '.join(str(test_entries[-1].statement).split())}"
+    if not test_entries:
+        return excinfo.exconly()
+    statement: Final = str(test_entries[-1].statement)
+    raised_by_assert: Final = isinstance(excinfo.value, AssertionError) and excinfo.traceback[-1].path == item.path
+    if str(excinfo.value).startswith(_RUN_DUMP_PREFIX) or (raised_by_assert and _asserts_with_a_dump(statement)):
+        return f"This check failed: {' '.join(statement.split())}"
     return excinfo.exconly()
+
+
+def _asserts_with_a_dump(statement: str) -> bool:
+    try:
+        tree: Final = ast.parse(textwrap.dedent(statement))
+    except SyntaxError:
+        return False
+    match tree.body:
+        case [ast.Assert(msg=None | ast.Constant(value=str()) | ast.JoinedStr())]:
+            return False
+        case [ast.Assert()]:
+            return True
+        case _:
+            return False
 
 
 def _stop_cause(run: CodexRun) -> str:
     if run.errors:
         return f"Codex stopped with the error: {run.errors[-1].message}"
-    stderr_tail: Final = " ".join(run.stderr.split())[-_STDERR_TAIL:]
+    output: Final = (line for line in run.stderr.splitlines() if not line.lstrip().startswith(_WARNING_PREFIX))
+    stderr_tail: Final = " ".join(" ".join(output).split())[-_STDERR_TAIL:]
     return f"Codex exited with code {run.exit_code}: {stderr_tail}".removesuffix(": ")
 
 

@@ -124,7 +124,10 @@ from codex.run import CodexError, CodexRun
 
 RATE_LIMITED = CodexError(message="exceeded retry limit, last status: 429 Too Many Requests", status_code=429)
 RECONNECTING = CodexError(message="Reconnecting... 1/5", status_code=None)
-PANIC = "Reading prompt from stdin...\\nthread 'main' panicked at src/main.rs:9:5:\\n  boom\\n"
+WARNING = "WARNING: proceeding, even though we could not create PATH aliases under /tmp/codex-cli-home-k3j9x2/.codex"
+PANIC = "thread 'main' panicked at src/main.rs:9:5:\\n  boom\\n"
+SHORT_STDERR = WARNING + "\\nReading prompt from stdin...\\n" + PANIC
+LONG_STDERR = "Reading prompt from stdin...\\n" + "retrying the request\\n" * 30 + PANIC
 
 
 def codex_run(exit_code, errors=(), stderr=""):
@@ -143,7 +146,7 @@ def codex_run(exit_code, errors=(), stderr=""):
 """
 FAILURES_ROW: Final = """
 import pytest
-from codex_runs import PANIC, RATE_LIMITED, RECONNECTING, codex_run
+from codex_runs import LONG_STDERR, RATE_LIMITED, RECONNECTING, SHORT_STDERR, codex_run
 from codex.setups import require_feature
 
 
@@ -153,7 +156,8 @@ from codex.setups import require_feature
         pytest.param((1, (RECONNECTING, RATE_LIMITED, RATE_LIMITED)), id="openai"),
         pytest.param((0, ()), id="vertex_ai"),
         pytest.param((0, (RECONNECTING,)), id="azure_openai"),
-        pytest.param((101, (), PANIC), id="bedrock_runtime"),
+        pytest.param((101, (), SHORT_STDERR), id="bedrock_runtime"),
+        pytest.param((101, (), LONG_STDERR), id="bedrock_mantle"),
     ),
 )
 class TestCodexFailures:
@@ -167,6 +171,20 @@ class TestCodexMissingFeature:
     def test_cell(self, deployment):
         run = codex_run(0)
         require_feature(run.answer == "the marker", run)
+
+
+@pytest.mark.parametrize("deployment", (pytest.param("subagent", id="openai"), pytest.param("logs", id="vertex_ai")))
+class TestCodexDumps:
+    def test_cell(self, deployment):
+        run = codex_run(0)
+        subagents = ("forked",)
+        rows = ()
+        if deployment == "subagent":
+            assert not subagents, (subagents, run)
+        assert len(rows) >= 2, (
+            "the gateway logged fewer requests than one command round trip makes",
+            rows,
+        )
 """
 LATER_STEP_ROW: Final = """
 import subprocess
@@ -189,7 +207,7 @@ class TestCodexLaterStep:
         if deployment == "times_out":
             raise subprocess.TimeoutExpired(cmd="codex exec resume", timeout=600)
         if deployment == "no_thread":
-            _ = {}["thread_id"]
+            assert {}["thread_id"] is not None, run
         assert run.answer == "the marker", "the answer lacked the marker"
 """
 RECORDED_PHASES: Final = 8
@@ -267,9 +285,15 @@ def test_a_failed_cell_gives_why_codex_stopped_or_the_failed_check_instead_of_th
     _ = (pytester.path / "test_failures_e2e.py").write_text(FAILURES_ROW)
     _ = (pytester.path / "test_later_step_e2e.py").write_text(LATER_STEP_ROW)
 
-    pytester.runpytest_inprocess(*INNER_PLUGINS_OFF).assert_outcomes(failed=8)
+    pytester.runpytest_inprocess(*INNER_PLUGINS_OFF).assert_outcomes(failed=11)
 
-    assert {(result.row_name, result.setup): result.outcome for result in read_results(results)} == {
+    outcomes: Final = {(result.row_name, result.setup): result.outcome for result in read_results(results)}
+    long_stderr: Final = outcomes[("Failures", "bedrock_mantle")]
+    assert isinstance(long_stderr, Failed)
+    assert long_stderr.error.startswith("Codex exited with code 101: ")
+    assert long_stderr.error.endswith("retrying the request thread 'main' panicked at src/main.rs:9:5: boom")
+    assert "Reading prompt from stdin" not in long_stderr.error
+    assert {key: outcome for key, outcome in outcomes.items() if key != ("Failures", "bedrock_mantle")} == {
         ("Failures", "openai"): Failed(
             error="Codex stopped with the error: exceeded retry limit, last status: 429 Too Many Requests"
         ),
@@ -278,6 +302,11 @@ def test_a_failed_cell_gives_why_codex_stopped_or_the_failed_check_instead_of_th
         ("Failures", "bedrock_runtime"): Failed(
             error="Codex exited with code 101: Reading prompt from stdin... thread 'main' panicked at "
             + "src/main.rs:9:5: boom"
+        ),
+        ("Dumps", "openai"): Failed(error="This check failed: assert not subagents, (subagents, run)"),
+        ("Dumps", "vertex_ai"): Failed(
+            error='This check failed: assert len(rows) >= 2, ( "the gateway logged fewer requests than one command '
+            + 'round trip makes", rows, )'
         ),
         ("Missing feature", "openai"): Failed(
             error='This check failed: require_feature(run.answer == "the marker", run)'
