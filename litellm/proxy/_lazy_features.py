@@ -58,6 +58,13 @@ def _include_skill_hub(app: "FastAPI", module: object) -> None:
     app.include_router(scan_router)
 
 
+def _include_mcp_management(app: "FastAPI", module: object) -> None:
+    from litellm.proxy.management_endpoints.mcp_access_request_endpoints import router
+
+    _include_router()(app, module)
+    app.include_router(router)
+
+
 @dataclass(frozen=True)
 class LazyFeature:
     name: str
@@ -164,6 +171,7 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         name="mcp_management",
         module_path="litellm.proxy.management_endpoints.mcp_management_endpoints",
         path_prefixes=("/v1/mcp/",),
+        register_fn=_include_mcp_management,
     ),
     LazyFeature(
         # Serves OAuth dance endpoints (/authorize, /token, /callback,

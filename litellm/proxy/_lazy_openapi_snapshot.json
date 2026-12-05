@@ -39953,6 +39953,11 @@
               ],
               "title": "Description"
             },
+            "discoverable": {
+              "default": false,
+              "title": "Discoverable",
+              "type": "boolean"
+            },
             "env": {
               "additionalProperties": {
                 "type": "string"
@@ -41804,6 +41809,11 @@
               ],
               "title": "Description"
             },
+            "discoverable": {
+              "default": false,
+              "title": "Discoverable",
+              "type": "boolean"
+            },
             "env": {
               "additionalProperties": {
                 "type": "string"
@@ -42857,6 +42867,11 @@
                 }
               ],
               "title": "Description"
+            },
+            "discoverable": {
+              "default": false,
+              "title": "Discoverable",
+              "type": "boolean"
             },
             "env": {
               "additionalProperties": {
@@ -44861,6 +44876,46 @@
   "mcp_management": {
     "components": {
       "schemas": {
+        "CreateMCPAccessRequestBody": {
+          "properties": {
+            "reason": {
+              "anyOf": [
+                {
+                  "maxLength": 4000,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reason"
+            },
+            "server_id": {
+              "maxLength": 256,
+              "minLength": 1,
+              "title": "Server Id",
+              "type": "string"
+            },
+            "team_id": {
+              "anyOf": [
+                {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Team Id"
+            }
+          },
+          "required": [
+            "server_id"
+          ],
+          "title": "CreateMCPAccessRequestBody",
+          "type": "object"
+        },
         "HTTPValidationError": {
           "properties": {
             "detail": {
@@ -45071,6 +45126,11 @@
                 }
               ],
               "title": "Description"
+            },
+            "discoverable": {
+              "default": false,
+              "title": "Discoverable",
+              "type": "boolean"
             },
             "env": {
               "additionalProperties": {
@@ -45538,6 +45598,344 @@
             "transport"
           ],
           "title": "LiteLLM_MCPServerTable",
+          "type": "object"
+        },
+        "MCPAccessRequestListResponse": {
+          "properties": {
+            "approved_count": {
+              "title": "Approved Count",
+              "type": "integer"
+            },
+            "denied_count": {
+              "title": "Denied Count",
+              "type": "integer"
+            },
+            "pending_count": {
+              "title": "Pending Count",
+              "type": "integer"
+            },
+            "requests": {
+              "items": {
+                "$ref": "#/components/schemas/MCPAccessRequestRecord"
+              },
+              "title": "Requests",
+              "type": "array"
+            },
+            "total": {
+              "title": "Total",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "requests",
+            "total",
+            "pending_count",
+            "approved_count",
+            "denied_count"
+          ],
+          "title": "MCPAccessRequestListResponse",
+          "type": "object"
+        },
+        "MCPAccessRequestRecord": {
+          "properties": {
+            "can_review": {
+              "default": false,
+              "title": "Can Review",
+              "type": "boolean"
+            },
+            "created_at": {
+              "format": "date-time",
+              "title": "Created At",
+              "type": "string"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reason"
+            },
+            "request_id": {
+              "title": "Request Id",
+              "type": "string"
+            },
+            "requested_by": {
+              "title": "Requested By",
+              "type": "string"
+            },
+            "requested_by_email": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Requested By Email"
+            },
+            "review_notes": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Review Notes"
+            },
+            "reviewed_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reviewed At"
+            },
+            "reviewed_by": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reviewed By"
+            },
+            "server_id": {
+              "title": "Server Id",
+              "type": "string"
+            },
+            "server_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Server Name"
+            },
+            "status": {
+              "enum": [
+                "pending",
+                "approved",
+                "denied"
+              ],
+              "title": "Status",
+              "type": "string"
+            },
+            "target_type": {
+              "enum": [
+                "user",
+                "team"
+              ],
+              "title": "Target Type",
+              "type": "string"
+            },
+            "target_user_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Target User Id"
+            },
+            "team_alias": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Team Alias"
+            },
+            "team_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Team Id"
+            },
+            "updated_at": {
+              "format": "date-time",
+              "title": "Updated At",
+              "type": "string"
+            }
+          },
+          "required": [
+            "request_id",
+            "server_id",
+            "server_name",
+            "target_type",
+            "target_user_id",
+            "team_id",
+            "team_alias",
+            "requested_by",
+            "requested_by_email",
+            "reason",
+            "status",
+            "reviewed_by",
+            "reviewed_at",
+            "review_notes",
+            "created_at",
+            "updated_at"
+          ],
+          "title": "MCPAccessRequestRecord",
+          "type": "object"
+        },
+        "MCPCatalogResponse": {
+          "properties": {
+            "servers": {
+              "items": {
+                "$ref": "#/components/schemas/MCPCatalogServerItem"
+              },
+              "title": "Servers",
+              "type": "array"
+            },
+            "team_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Team Id"
+            },
+            "total": {
+              "title": "Total",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "servers",
+            "team_id",
+            "total"
+          ],
+          "title": "MCPCatalogResponse",
+          "type": "object"
+        },
+        "MCPCatalogServerItem": {
+          "properties": {
+            "access_status": {
+              "enum": [
+                "granted",
+                "pending",
+                "not_granted"
+              ],
+              "title": "Access Status",
+              "type": "string"
+            },
+            "alias": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Alias"
+            },
+            "auth_type": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Auth Type"
+            },
+            "description": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Description"
+            },
+            "owner": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Owner"
+            },
+            "pending_request_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Pending Request Id"
+            },
+            "server_id": {
+              "title": "Server Id",
+              "type": "string"
+            },
+            "server_name": {
+              "title": "Server Name",
+              "type": "string"
+            },
+            "tool_names": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Tool Names",
+              "type": "array"
+            },
+            "transport": {
+              "title": "Transport",
+              "type": "string"
+            }
+          },
+          "required": [
+            "server_id",
+            "server_name",
+            "alias",
+            "description",
+            "owner",
+            "tool_names",
+            "transport",
+            "auth_type",
+            "access_status",
+            "pending_request_id"
+          ],
+          "title": "MCPCatalogServerItem",
           "type": "object"
         },
         "MCPConnectorEntry": {
@@ -46970,6 +47368,11 @@
               ],
               "title": "Description"
             },
+            "discoverable": {
+              "default": false,
+              "title": "Discoverable",
+              "type": "boolean"
+            },
             "env": {
               "additionalProperties": {
                 "type": "string"
@@ -47383,6 +47786,24 @@
           "title": "RejectMCPServerRequest",
           "type": "object"
         },
+        "ReviewMCPAccessRequestBody": {
+          "properties": {
+            "review_notes": {
+              "anyOf": [
+                {
+                  "maxLength": 4000,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Review Notes"
+            }
+          },
+          "title": "ReviewMCPAccessRequestBody",
+          "type": "object"
+        },
         "UpdateMCPServerRequest": {
           "properties": {
             "alias": {
@@ -47539,6 +47960,11 @@
                 }
               ],
               "title": "Description"
+            },
+            "discoverable": {
+              "default": false,
+              "title": "Discoverable",
+              "type": "boolean"
             },
             "env": {
               "additionalProperties": {
@@ -47975,6 +48401,347 @@
             }
           ],
           "summary": "Get Mcp Access Groups",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/access_requests": {
+        "get": {
+          "description": "List the requests the caller submitted, owns, or can see through team membership.",
+          "operationId": "list_mcp_access_requests_v1_mcp_access_requests_get",
+          "parameters": [
+            {
+              "in": "query",
+              "name": "status",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "pending",
+                      "approved",
+                      "denied"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Status"
+              }
+            },
+            {
+              "in": "query",
+              "name": "team_id",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Team Id"
+              }
+            },
+            {
+              "in": "query",
+              "name": "server_id",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Server Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/MCPAccessRequestListResponse"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "List Mcp Access Requests",
+          "tags": [
+            "mcp_management"
+          ]
+        },
+        "post": {
+          "description": "Request access to a discoverable MCP server for yourself or a team you administer.",
+          "operationId": "create_mcp_access_request_v1_mcp_access_requests_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateMCPAccessRequestBody"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "201": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/MCPAccessRequestRecord"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Create Mcp Access Request",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/access_requests/{request_id}/approve": {
+        "post": {
+          "description": "Approve a pending request and grant the target user or team access to the MCP server.",
+          "operationId": "approve_mcp_access_request_v1_mcp_access_requests__request_id__approve_post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "request_id",
+              "required": true,
+              "schema": {
+                "title": "Request Id",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewMCPAccessRequestBody"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/MCPAccessRequestRecord"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Approve Mcp Access Request",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/access_requests/{request_id}/deny": {
+        "post": {
+          "description": "Deny a pending request without changing any grants.",
+          "operationId": "deny_mcp_access_request_v1_mcp_access_requests__request_id__deny_post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "request_id",
+              "required": true,
+              "schema": {
+                "title": "Request Id",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewMCPAccessRequestBody"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/MCPAccessRequestRecord"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Deny Mcp Access Request",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/catalog": {
+        "get": {
+          "description": "List opted-in MCP servers and their access status without granting tool access.",
+          "operationId": "list_mcp_catalog_v1_mcp_catalog_get",
+          "parameters": [
+            {
+              "in": "query",
+              "name": "team_id",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Team Id"
+              }
+            },
+            {
+              "in": "query",
+              "name": "search",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Search"
+              }
+            },
+            {
+              "in": "query",
+              "name": "only_ungranted",
+              "required": false,
+              "schema": {
+                "default": false,
+                "title": "Only Ungranted",
+                "type": "boolean"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/MCPCatalogResponse"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "List Mcp Catalog",
           "tags": [
             "mcp_management"
           ]
@@ -50508,6 +51275,11 @@
                 }
               ],
               "title": "Description"
+            },
+            "discoverable": {
+              "default": false,
+              "title": "Discoverable",
+              "type": "boolean"
             },
             "env": {
               "additionalProperties": {
