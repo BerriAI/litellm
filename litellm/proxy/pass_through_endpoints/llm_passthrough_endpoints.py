@@ -682,12 +682,12 @@ async def _enforce_gemini_passthrough_file_ownership(
     return hook if isinstance(hook, _ProviderFileListGuard) and lists_files else None
 
 
-def _is_batch_create(method: str, target_url: str) -> bool | None:
+def _is_batch_create(method: str, path: str) -> bool | None:
     if method.upper() != "POST":
         return False
     decode_rounds: Final = tuple(
         accumulate(
-            range(_MAX_PATH_DECODE_ROUNDS), lambda current, _: unquote(current), initial=urlsplit(target_url).path
+            range(_MAX_PATH_DECODE_ROUNDS), lambda current, _: unquote(current), initial=re.split("[?#]", path, 1)[0]
         )
     )
     if unquote(decode_rounds[-1]) != decode_rounds[-1]:
@@ -695,15 +695,13 @@ def _is_batch_create(method: str, target_url: str) -> bool | None:
     return any(posixpath.normpath(path).lower().endswith("/batches") for path in decode_rounds)
 
 
-async def _enforce_batch_input_file_ownership(
-    request: Request, target_url: str, user_api_key_dict: UserAPIKeyAuth
-) -> None:
+async def _enforce_batch_input_file_ownership(request: Request, path: str, user_api_key_dict: UserAPIKeyAuth) -> None:
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     hook: Final = proxy_logging_obj.get_proxy_hook("managed_files")
     if not isinstance(hook, _ProviderFileAccessGuard):
         return
-    is_batch_create: Final = _is_batch_create(request.method, target_url)
+    is_batch_create: Final = _is_batch_create(request.method, path)
     if is_batch_create is None:
         raise HTTPException(status_code=400, detail=_OVER_ENCODED_PATH_DETAIL)
     if not is_batch_create:
@@ -4586,7 +4584,7 @@ class BaseOpenAIPassThroughHandler:
         extra_headers: Mapping[str, str] | None = None,
     ):
         updated_url: Final = BaseOpenAIPassThroughHandler.target_url(endpoint, base_target_url, custom_llm_provider)
-        await _enforce_batch_input_file_ownership(request, updated_url, user_api_key_dict)
+        await _enforce_batch_input_file_ownership(request, urlsplit(updated_url).path, user_api_key_dict)
 
         ## check for streaming
         is_streaming_request = False

@@ -1494,6 +1494,23 @@ async def test_pass_through_batch_create_refuses_an_input_file_another_team_uplo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["/azgroup:prod/chat/completions", "/azgroup:prod/openai/batches"])
+async def test_azure_model_group_relays_a_double_slash_path_whose_first_segment_has_a_colon(
+    endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    response, router = await _create_batch_through_azure_model_group(
+        endpoint,
+        UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"),
+        monkeypatch,
+        input_file_id="file-notTracked",
+        model_group="azgroup:prod",
+    )
+
+    assert response.status_code == 200
+    assert len(router.relayed) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("caller_fields", "input_file_id"),
     [
@@ -1541,6 +1558,7 @@ async def _create_batch_through_azure_model_group(
     caller: UserAPIKeyAuth,
     monkeypatch: pytest.MonkeyPatch,
     input_file_id: str = _TEAM_A_BATCH_INPUT_FILE,
+    model_group: str = "azgroup",
 ) -> tuple[object, _RecordingAzureRouter]:
     """What ``caller`` gets back, and what the router relayed, creating a batch on the ``azgroup`` model group"""
     from fastapi import Request, Response
@@ -1563,7 +1581,7 @@ async def _create_batch_through_azure_model_group(
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "get_proxy_hook", lambda name: hook)
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(
-        llm_passthrough_endpoints, "is_azure_router_model_group", lambda llm_router, part: part == "azgroup"
+        llm_passthrough_endpoints, "is_azure_router_model_group", lambda llm_router, part: part == model_group
     )
     monkeypatch.setattr(llm_passthrough_endpoints, "foreign_azure_deployment", lambda *args: None)
     body: Final = json.dumps(
@@ -1606,6 +1624,8 @@ async def _create_batch_through_azure_model_group(
         "azgroup/openai/batches/x%2F../..",
         "openai/deployments/azgroup/batches/x%2F../..",
         "azgroup/openai/batches/x%252F../..",
+        "/batches/azgroup/..",
+        "/batches/openai/deployments/azgroup/../../..",
     ],
 )
 async def test_azure_model_group_batch_create_refuses_an_input_file_another_team_uploaded(
@@ -1649,6 +1669,23 @@ async def test_azure_model_group_batch_create_rejects_a_path_encoded_too_many_ti
 
     assert rejected.value.status_code == 400
     assert proxy_server.llm_router.relayed == (), "the batch must not reach the provider"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["/azgroup:prod/chat/completions", "/azgroup:prod/openai/batches"])
+async def test_azure_model_group_relays_a_double_slash_path_whose_first_segment_has_a_colon(
+    endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    response, router = await _create_batch_through_azure_model_group(
+        endpoint,
+        UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"),
+        monkeypatch,
+        input_file_id="file-notTracked",
+        model_group="azgroup:prod",
+    )
+
+    assert response.status_code == 200
+    assert len(router.relayed) == 1
 
 
 @pytest.mark.asyncio
