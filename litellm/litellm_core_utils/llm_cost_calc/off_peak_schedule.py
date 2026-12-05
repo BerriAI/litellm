@@ -53,5 +53,5 @@ def weekday_number(value: object) -> int | None:
 def named_timezone(name: str) -> ZoneInfo | None:
     try:
         return ZoneInfo(name.strip())
-    except (ValueError, ZoneInfoNotFoundError):
+    except (OSError, ValueError, ZoneInfoNotFoundError):
         return None

@@ -10357,6 +10357,8 @@ async def test_pre_call_deployment_hook_hands_responses_compact_its_call_type(mo
         ),
         ({"weekday_timezone": " "}, None),
         ({"weekday_timezone": "Europe/Amsterdm"}, "weekday_timezone"),
+        ({"weekday_timezone": "America"}, "weekday_timezone"),
+        ({"weekday_timezone": "A" * 300}, "weekday_timezone"),
         (
             {"windows": [{"hours_utc": "00:00-00:00", "weekdays": [0, 8]}]},
             "windows.0.weekdays.0, windows.0.weekdays.1",
@@ -10377,6 +10379,8 @@ async def test_pre_call_deployment_hook_hands_responses_compact_its_call_type(mo
         "valid_weekend_schedule",
         "blank_timezone",
         "unknown_timezone",
+        "timezone_folder",
+        "timezone_longer_than_a_file_name",
         "weekdays_out_of_range",
         "weekday_not_in_english",
         "weekday_not_a_number",

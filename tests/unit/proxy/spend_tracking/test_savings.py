@@ -1464,3 +1464,66 @@ def test_prompt_caching_savings_read_the_window_at_the_start_the_spend_was_price
     )
 
     assert saved == pytest.approx(60 * saved_per_read)
+
+
+@pytest.mark.parametrize(
+    ("deployment_block", "saved_per_read"),
+    (
+        ({"hours_utc": "23:00-00:00", "input_cost_per_token": 0.004, "cache_read_input_token_cost": 0.0004}, 0.0036),
+        ({"hours_utc": "23:00-00:00", "priced_at": "request_start", "input_cost_per_token": 0.004}, 0.01 - 0.001),
+        (None, 0.01 - 0.001),
+    ),
+    ids=("own block priced at the finish", "own block priced at the start", "cost map row's block"),
+)
+def test_prompt_caching_savings_read_the_off_peak_block_the_deployment_is_billed_with(
+    monkeypatch: pytest.MonkeyPatch, deployment_block: dict[str, str | float] | None, saved_per_read: float
+) -> None:
+    model: Final = "off-peak-savings-deployment-block-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "input_cost_per_token": 0.01,
+            "output_cost_per_token": 0.02,
+            "cache_read_input_token_cost": 0.001,
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "off_peak_pricing": {
+                "hours_utc": "23:00-00:00",
+                "priced_at": "request_start",
+                "input_cost_per_token": 0.002,
+                "cache_read_input_token_cost": 0.0002,
+            },
+        },
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "off-peak-deployment",
+                "litellm_params": {"model": f"openai/{model}", "api_key": "test-key"},
+                "model_info": {
+                    "id": "off-peak-deployment",
+                    **({} if deployment_block is None else {"off_peak_pricing": deployment_block}),
+                },
+            }
+        ]
+    )
+    usage: Final = Usage(
+        prompt_tokens=100,
+        completion_tokens=10,
+        total_tokens=110,
+        prompt_tokens_details={"text_tokens": 40, "cached_tokens": 60, "cache_creation_tokens": 0},
+    )
+
+    saved: Final = prompt_caching_savings_for_request(
+        model=model,
+        custom_llm_provider="openai",
+        usage_object=usage.model_dump(),
+        model_id="off-peak-deployment",
+        llm_router=lambda: router,
+        cost_breakdown={"priced_start": "2026-12-02T22:59:55+00:00"},
+        billed_at="2026-12-02T23:00:05+00:00",
+        started_at="2026-12-02T22:59:55+00:00",
+    )
+
+    assert saved == pytest.approx(60 * saved_per_read)
