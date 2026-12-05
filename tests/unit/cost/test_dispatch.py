@@ -7668,9 +7668,7 @@ def test_completion_cost_ocr_reads_deployment_pricing_from_logging_metadata(meta
         custom_llm_provider="azure_ai",
         call_type="ocr",
         custom_pricing=True,
-        litellm_logging_obj=SimpleNamespace(
-            litellm_params={"metadata": {"model_info": {"output_cost_per_video_per_second": deployment_price}}}
-        ),
+        litellm_logging_obj=logging_obj,
     )
     assert cost == pytest.approx(0.004 * 3)
 
@@ -7703,9 +7701,7 @@ def test_completion_cost_ocr_bills_request_level_pricing_for_direct_sdk_call():
         custom_llm_provider="azure_ai",
         call_type="ocr",
         custom_pricing=True,
-        litellm_logging_obj=SimpleNamespace(
-            litellm_params={"metadata": {"model_info": {"output_cost_per_video_per_second": deployment_price}}}
-        ),
+        litellm_logging_obj=logging_obj,
     )
     assert cost == pytest.approx(0.05 * 3)
 
@@ -7719,9 +7715,7 @@ def test_completion_cost_ocr_request_level_pricing_fills_in_deployment_model_inf
         custom_llm_provider="azure_ai",
         call_type="ocr",
         custom_pricing=True,
-        litellm_logging_obj=SimpleNamespace(
-            litellm_params={"metadata": {"model_info": {"output_cost_per_video_per_second": deployment_price}}}
-        ),
+        litellm_logging_obj=logging_obj,
     )
     assert cost == pytest.approx(0.05 * 3)
 
@@ -15553,3 +15547,31 @@ def test_cache_hit_and_header_stated_cost_still_win_over_the_video_route(_per_se
     )
 
     assert (from_header, from_cache) == (pytest.approx(stated), 0.0)
+
+
+def test_video_call_bills_the_base_models_price_and_the_requested_models_input_image_price(
+    _per_second_priced_video_model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_model: Final = "unit-test-per-second-video-base-model"
+    base_price: Final = 0.4
+    image_price: Final = 0.03
+    monkeypatch.setitem(
+        litellm.model_cost,
+        base_model,
+        {"mode": "video_generation", "litellm_provider": "openai", "output_cost_per_video_per_second": base_price},
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        _per_second_priced_video_model,
+        {**litellm.model_cost[_per_second_priced_video_model], "input_cost_per_image": image_price},
+    )
+
+    cost: Final = completion_cost(
+        completion_response=_video_response(None, duration_seconds=_VIDEO_SECONDS, billable_input_image_count=2),
+        model=_per_second_priced_video_model,
+        base_model=base_model,
+        custom_llm_provider="openai",
+        call_type="create_video",
+    )
+
+    assert cost == pytest.approx(_VIDEO_SECONDS * base_price + 2 * image_price)
