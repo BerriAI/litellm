@@ -543,6 +543,15 @@ impl EvalsProvider for StubRuns {
         refuse!()
     }
 
+    fn cancel_on<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        _: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, evals::Eval> {
+        refuse!()
+    }
+
     fn delete_on<'a>(
         &'a self,
         _: &'a DeploymentView<'a>,

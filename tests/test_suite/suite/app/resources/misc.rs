@@ -634,6 +634,21 @@ impl EvalsProvider for Misc {
         }))
     }
 
+    fn cancel_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        eval: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, evals::Eval> {
+        self.note("cancel_eval", d, json!(eval.expose()));
+        ready(Ok(evals::Eval {
+            id: eval.expose().to_owned(),
+            object: Some("eval".to_owned()),
+            name: None,
+            extra: BTreeMap::from([("status".to_owned(), json!("cancelled"))]),
+        }))
+    }
+
     fn delete_on<'a>(
         &'a self,
         d: &'a DeploymentView<'a>,
@@ -1678,6 +1693,41 @@ async fn every_entry_point_enforces_ownership_with_one_404() {
     .await;
 }
 
+#[tokio::test]
+async fn an_eval_cancel_reaches_its_deployment_with_the_provider_id_and_answers_the_gateway_id() {
+    bounded(async {
+        let env = env("misc_eval_cancel").await;
+        let owner = env.owner().await;
+        let peer = env.peer().await;
+        let eval = env.eval(&owner).await;
+        let cancels = |env: &Env| {
+            env.stub
+                .seen()
+                .into_iter()
+                .filter(|seen| seen.op == "cancel_eval")
+                .collect::<Vec<_>>()
+        };
+        let refused = env.misc.cancel_eval(&peer, &eval).await.err();
+        assert!(refused.as_ref().is_some_and(is_not_found), "{refused:?}");
+        assert!(
+            cancels(&env).is_empty(),
+            "a refused cancel calls no provider"
+        );
+        let answer = env.misc.cancel_eval(&owner, &eval).await.unwrap().body;
+        assert_eq!(answer["id"], eval.as_str());
+        assert_eq!(answer["status"], "cancelled");
+        let sent = cancels(&env);
+        assert_eq!(sent.len(), 1);
+        let upstream = sent[0].body.as_str().unwrap();
+        assert_ne!(
+            upstream, eval,
+            "the provider gets its own id, never the gateway's"
+        );
+        env.close().await;
+    })
+    .await;
+}
+
 struct Ids<'a> {
     assistant: &'a str,
     thread: &'a str,
@@ -1712,6 +1762,7 @@ fn entry_names() -> Vec<&'static str> {
         "evals.get",
         "evals.update",
         "evals.delete",
+        "evals.cancel",
         "eval_runs.list",
         "eval_runs.get",
         "eval_runs.delete",
@@ -1780,6 +1831,7 @@ async fn call_entry(
         "evals.get" => m.get_eval(who, ids.eval).await.err(),
         "evals.update" => m.update_eval(who, ids.eval, update_eval).await.err(),
         "evals.delete" => m.delete_eval(who, ids.eval).await.err(),
+        "evals.cancel" => m.cancel_eval(who, ids.eval).await.err(),
         "eval_runs.list" => m.list_eval_runs(who, ids.eval, q).await.err(),
         "eval_runs.get" => m.get_eval_run(who, ids.eval, ids.run).await.err(),
         "eval_runs.delete" => m.delete_eval_run(who, ids.eval, ids.run).await.err(),
