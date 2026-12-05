@@ -9,6 +9,7 @@ gate, the URL construction for both paths, and the shared Bearer auth.
 
 import copy
 import logging
+from collections.abc import Mapping
 from typing import Final, Literal
 
 import pytest
@@ -591,6 +592,50 @@ class TestBedrockMantleSamplingParams:
         )
 
         assert mapped == request, mapped
+
+    @pytest.mark.parametrize(
+        ("mantle_allows_none", "bare_allows_none", "kept"),
+        [
+            (True, False, {"temperature": 0.2, "reasoning": {"effort": "none"}}),
+            (False, True, {"reasoning": {"effort": "none"}}),
+        ],
+        ids=["mantle-row-allows-effort-none", "only-the-bare-name-row-allows-it"],
+    )
+    def test_effort_none_keeps_sampling_only_when_the_mantle_row_allows_it(
+        self,
+        local_cost_map: None,
+        monkeypatch: pytest.MonkeyPatch,
+        mantle_allows_none: bool,
+        bare_allows_none: bool,
+        kept: Mapping[str, object],
+    ) -> None:
+        rows: Final = litellm.model_cost
+        monkeypatch.setitem(
+            rows,
+            "bedrock_mantle/openai.sampling-test-model",
+            {
+                "litellm_provider": "bedrock_mantle",
+                "mode": "responses",
+                "supports_sampling_params": False,
+                "supports_none_reasoning_effort": mantle_allows_none,
+            },
+        )
+        monkeypatch.setitem(
+            rows,
+            "sampling-test-model",
+            {"litellm_provider": "openai", "mode": "responses", "supports_none_reasoning_effort": bare_allows_none},
+        )
+        monkeypatch.setattr(
+            litellm, "open_ai_chat_completion_models", {*litellm.open_ai_chat_completion_models, "sampling-test-model"}
+        )
+
+        mapped: Final = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"temperature": 0.2, "reasoning": {"effort": "none"}},
+            model="openai.sampling-test-model",
+            drop_params=True,
+        )
+
+        assert mapped == kept, mapped
 
 
 class TestBedrockMantleResponsesWebSearch:

@@ -35,6 +35,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bedrock_bearer_token
+from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_RUNTIME_OPENAI_RESPONSES_ROUTE_SUFFIXES,
     BedrockError,
@@ -67,8 +68,9 @@ CHAT_COMPLETIONS_REFUSED_PARAMS_BY_FAMILY: Final = MappingProxyType(
         "xai.": frozenset(("frequency_penalty", "presence_penalty")),
     }
 )
-GPT_CHAT_COMPLETIONS_PARAMS_REFUSED_WHILE_REASONING: Final = frozenset(
-    ("temperature", "top_p", "frequency_penalty", "presence_penalty", "logprobs", "top_logprobs")
+SAMPLING_PARAMS: Final = frozenset(("temperature", "top_p"))
+GPT_CHAT_COMPLETIONS_PARAMS_REFUSED_WHILE_REASONING: Final = SAMPLING_PARAMS | frozenset(
+    ("frequency_penalty", "presence_penalty", "logprobs", "top_logprobs")
 )
 
 
@@ -85,14 +87,20 @@ def chat_completions_params_refused_for(model: str) -> frozenset[str]:
 
 
 def chat_completions_params_refused_while_reasoning(model: str, params: Mapping[str, object]) -> frozenset[str]:
-    """The params of this request that AWS ties to ``reasoning_effort: "none"`` on the GPT-5.x and GPT-6.x families.
+    """The params of this request that AWS ties to ``reasoning_effort: "none"``.
 
-    AWS answers ``temperature``, ``top_p``, the penalties, and logprobs with a 400 while the model reasons, which
-    is every effort but ``"none"`` and the default when none is set, and accepts all of them under ``"none"``.
+    On the GPT-5.x and GPT-6.x families AWS answers ``temperature``, ``top_p``, the penalties, and logprobs with a 400
+    while the model reasons, which is every effort but ``"none"`` and the default when none is set, and accepts all of
+    them under ``"none"``. Any other model whose Converse row sets ``supports_sampling_params: false`` gets the same
+    treatment for ``temperature`` and ``top_p``.
     """
-    if params.get("reasoning_effort") == "none" or not bedrock_model_is_openai_gpt(model):
+    if params.get("reasoning_effort") == "none":
         return frozenset()
-    return GPT_CHAT_COMPLETIONS_PARAMS_REFUSED_WHILE_REASONING & frozenset(params)
+    if bedrock_model_is_openai_gpt(model):
+        return GPT_CHAT_COMPLETIONS_PARAMS_REFUSED_WHILE_REASONING & frozenset(params)
+    if not AmazonConverseConfig.supports_sampling_params(split_bedrock_region_path(model)[1]):
+        return SAMPLING_PARAMS & frozenset(params)
+    return frozenset()
 
 
 def _without_params(params: Mapping[str, object], dropped: frozenset[str]) -> Mapping[str, object]:
