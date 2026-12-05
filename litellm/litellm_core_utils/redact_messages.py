@@ -379,17 +379,20 @@ def _redacted_proxy_server_request(request: Mapping[str, object], *, redact_body
 
 
 def _redact_hidden_provider_specific_fields(params: Mapping[str, object]) -> None:
-    """Redact the provider_specific_fields copied into metadata hidden_params, keeping each metadata dict."""
+    """Redact metadata hidden_params' provider_specific_fields and drop its layout, keeping each metadata dict."""
     for metadata in (params.get("metadata"), params.get("litellm_metadata")):
         if (
             (readable := _as_mapping(metadata)) is not None
             and (hidden_params := _as_mapping(readable.get("hidden_params"))) is not None
-            and (fields := _as_mapping(hidden_params.get("provider_specific_fields"))) is not None
             and isinstance(metadata, dict)
         ):
             metadata["hidden_params"] = {
-                **hidden_params,
-                "provider_specific_fields": _redacted_provider_specific_fields(fields),
+                **{key: value for key, value in hidden_params.items() if key != THINKING_TEXT_LAYOUT_KEY},
+                **(
+                    {"provider_specific_fields": _redacted_provider_specific_fields(fields)}
+                    if (fields := _as_mapping(hidden_params.get("provider_specific_fields"))) is not None
+                    else {}
+                ),
             }
 
 
