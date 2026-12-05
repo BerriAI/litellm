@@ -183,6 +183,24 @@ pub fn messages_route_capabilities(
     )
 }
 
+/// The cost map row a messages call to `model` reads, found as its capabilities are.
+pub fn messages_model_info(
+    catalog: &Catalog,
+    model: &str,
+    custom_llm_provider: Option<&str>,
+) -> Option<Fields> {
+    let (name, provider) = get_custom_llm_provider(model, custom_llm_provider)
+        .map_or((model, "anthropic"), |resolved| {
+            (resolved.model, resolved.custom_llm_provider)
+        });
+    catalog.model_info(
+        &candidate_names(name, provider)
+            .each_ref()
+            .map(String::as_str),
+        provider,
+    )
+}
+
 pub fn bedrock_model_capabilities(
     catalog: &Catalog,
     model: &str,

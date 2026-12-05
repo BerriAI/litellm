@@ -343,6 +343,10 @@ fn spend_log_input(entries: &CallState) -> Option<Value> {
         deployment_tags: &deployment_tags,
         call: entries.served_call()?,
         cache_key: entries.attempt.as_ref().and_then(AttemptRecord::cache_key),
+        injected_cache: entries
+            .attempt
+            .as_ref()
+            .and_then(AttemptRecord::injected_cache),
     })
 }
 

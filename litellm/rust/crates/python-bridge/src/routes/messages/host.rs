@@ -843,6 +843,8 @@ impl MessagesPythonHost {
         let shaping = MessagesShaping {
             capabilities,
             vertex,
+            cache_policy: Default::default(),
+            cache_limits: Default::default(),
             settings: MessagesSettings {
                 whole_sse_frames: settings.stream_cost_model.is_some(),
                 inject_stream_cost: settings.stream_cost_model.is_some()
