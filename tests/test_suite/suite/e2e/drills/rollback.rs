@@ -140,13 +140,15 @@ async fn disabling_one_capability_affects_only_that_capability() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let logged = request_log_rows(&gateway).await;
     let settled = ledger_totals(gateway.pool()).await.spend_events;
 
     // The request log switched off through the bootstrap configuration and a restart.
     gateway
         .restart("e2e_drills_capability_switch_off", request_log_off)
         .await;
+    // Counted once the first instance has exited: it drains its writer on shutdown, so every row
+    // it logs (the call and the requests of its start) is in the baseline.
+    let logged = request_log_rows(&gateway).await;
     let (status, _, body) = chat(gateway.port(), &key).await;
     assert_eq!(status, 200, "inference with the request log off: {body}");
     let deadline = Instant::now() + Duration::from_secs(20);
