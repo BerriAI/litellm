@@ -1124,9 +1124,9 @@ class TestAnthropicMessagesHandlerInputProcessing:
 
     @pytest.mark.asyncio
     async def test_messages_without_a_valid_role_are_still_guardrailed_and_left_for_the_bridge_to_reject(self):
-        handler = AnthropicMessagesHandler()
-        guardrail = MockMaskingGuardrail()
-        data = {
+        handler: Final = AnthropicMessagesHandler()
+        guardrail: Final = MockMaskingGuardrail()
+        data: Final = {
             "model": "fireworks_ai/accounts/fireworks/models/kimi-k3",
             "messages": [
                 {"content": "no role"},
@@ -1146,28 +1146,82 @@ class TestAnthropicMessagesHandlerInputProcessing:
         ]
 
     @pytest.mark.asyncio
-    async def test_a_structured_rewrite_keeps_messages_without_a_valid_role_in_place_for_the_bridge_to_reject(self):
-        handler = AnthropicMessagesHandler()
-        data = {
-            "model": "fireworks_ai/accounts/fireworks/models/kimi-k3",
+    @pytest.mark.parametrize(
+        "model", ["fireworks_ai/accounts/fireworks/models/kimi-k3", "anthropic/claude-opus-4-5"]
+    )
+    async def test_a_structured_rewrite_masks_messages_without_a_valid_role_and_keeps_them_in_place(self, model: str):
+        data: Final = {
+            "model": model,
             "messages": [
                 {"role": "user", "content": "mail bob@example.com"},
-                {"content": "no role"},
+                {"content": "no role bob@example.com"},
                 {"role": "assistant", "content": "Sure."},
-                {"role": "bogus", "content": "made up role"},
+                {"role": "bogus", "content": [{"type": "text", "text": "made up role bob@example.com"}]},
                 {"role": "user", "content": "thanks bob@example.com"},
             ],
         }
 
-        await handler.process_input_messages(data=data, guardrail_to_apply=MockStructuredMaskingGuardrail())
+        await AnthropicMessagesHandler().process_input_messages(
+            data=data, guardrail_to_apply=MockStructuredMaskingGuardrail()
+        )
 
         assert data["messages"] == [
             {"role": "user", "content": [{"type": "text", "text": "mail <EMAIL>"}]},
-            {"content": "no role"},
+            {"content": "no role <EMAIL>"},
             {"role": "assistant", "content": [{"type": "text", "text": "Sure."}]},
-            {"role": "bogus", "content": "made up role"},
+            {"role": "bogus", "content": [{"type": "text", "text": "made up role <EMAIL>"}]},
             {"role": "user", "content": [{"type": "text", "text": "thanks <EMAIL>"}]},
         ]
+
+    @pytest.mark.asyncio
+    async def test_a_structured_rewrite_whose_texts_cannot_be_matched_rejects_a_message_without_a_valid_role(self):
+        class StructuredMaskingGuardrailReturningOneTextTooFew(MockStructuredMaskingGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict,
+                input_type: Literal["request", "response"],
+                logging_obj: Optional[Any] = None,
+            ) -> GenericGuardrailAPIInputs:
+                masked: Final = await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+                return GenericGuardrailAPIInputs(
+                    texts=masked.get("texts", [])[:-1], structured_messages=masked.get("structured_messages", [])
+                )
+
+        data: Final = {
+            "model": "anthropic/claude-opus-4-5",
+            "messages": [
+                {"role": "user", "content": "mail bob@example.com"},
+                {"content": "no role bob@example.com"},
+            ],
+        }
+
+        with pytest.raises(UnappliableRequestRewrite):
+            await AnthropicMessagesHandler().process_input_messages(
+                data=data, guardrail_to_apply=StructuredMaskingGuardrailReturningOneTextTooFew()
+            )
+
+        assert data["messages"][1] == {"content": "no role bob@example.com"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("guardrail", "sent", "rewritten"),
+        [
+            (MockMaskingGuardrail(), "prohibited correction", "[MASKED]"),
+            (MockStructuredMaskingGuardrail(), "mail bob@example.com", [{"type": "text", "text": "mail <EMAIL>"}]),
+        ],
+    )
+    async def test_a_message_that_is_not_an_object_is_left_for_the_bridge_to_reject(
+        self, guardrail: CustomGuardrail, sent: str, rewritten: object
+    ):
+        data: Final = {
+            "model": "fireworks_ai/accounts/fireworks/models/kimi-k3",
+            "messages": ["hi bob@example.com", {"role": "user", "content": sent}],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+        assert data["messages"] == ["hi bob@example.com", {"role": "user", "content": rewritten}]
 
     @pytest.mark.asyncio
     async def test_provider_native_tools_survive_guardrail_round_trip(self):

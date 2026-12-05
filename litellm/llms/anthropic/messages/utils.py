@@ -743,15 +743,19 @@ def messages_with_valid_roles(
     if first_malformed is None:
         return messages
     kept: Final = tuple(message for message, error in zip(messages, malformed, strict=True) if error is None)
-    all_droppable: Final = all(error.droppable for error in malformed if error is not None)
-    if kept and all_droppable and drops_unsupported_params(drop_params):
+    drops: Final = drops_unsupported_params(drop_params)
+    first_undroppable: Final = next(
+        (error for error in malformed if error is not None and not (drops and error.droppable)), None
+    )
+    if kept and first_undroppable is None:
         litellm.verbose_logger.warning(
             _DROP_MALFORMED_MESSAGES_WARNING, len(messages) - len(kept), model, first_malformed.param
         )
         return kept
+    rejected: Final = first_undroppable or first_malformed
     raise litellm.MissingMessageRoleError(
-        message=first_malformed.message,
+        message=rejected.message,
         model=model,
         llm_provider=custom_llm_provider,
-        body={"type": "invalid_request_error", "param": first_malformed.param},
+        body={"type": "invalid_request_error", "param": rejected.param},
     )

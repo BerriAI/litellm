@@ -4449,9 +4449,9 @@ async def test_bridged_messages_with_drop_params_answer_400_when_no_message_has_
 @pytest.mark.parametrize(
     ("message", "error"),
     [
-        ({"content": "no role"}, "messages.1.role: Field required"),
-        ({"role": None, "content": "hi"}, "messages.1.role: Input should be 'user', 'assistant', 'system'"),
-        ("hi", "messages.1: Input does not match the expected shape."),
+        ({"content": "no role"}, "messages.2.role: Field required"),
+        ({"role": None, "content": "hi"}, "messages.2.role: Input should be 'user', 'assistant', 'system'"),
+        ("hi", "messages.2: Input does not match the expected shape."),
     ],
     ids=["no_role", "null_role", "not_an_object"],
 )
@@ -4463,7 +4463,12 @@ async def test_bridged_messages_with_drop_params_still_answer_400_for_a_message_
 
     rejected, provider_calls = await _bridged_messages_rejection(
         model,
-        [{"role": "user", "content": "hi"}, message, {"role": "developer", "content": "hi"}],
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "developer", "content": "hi"},
+            message,
+            {"role": "developer", "content": "hi"},
+        ],
         is_async=True,
         stream=False,
     )
