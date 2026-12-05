@@ -103,9 +103,8 @@ def _parse_path_segments(path: str) -> list[str]:
 
     # Match field names OR bracket expressions
     # Pattern: field_name (anything except . or [) | [anything_in_brackets except [ or ]]
-    pattern: Final = r"[^\.\[]+|\[[^\]\[]*\]"
-    segments: Final = re.findall(pattern, path)
-    return segments
+    pattern: Final = r"(?:\\\.|[^\.\[])+|\[[^\]\[]*\]"
+    return [segment.replace("\\.", ".") for segment in re.findall(pattern, path)]
 
 
 def _delete_nested_value_custom(
