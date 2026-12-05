@@ -2,7 +2,9 @@
 
 from collections.abc import Sequence
 from datetime import date
-from typing import Final, LiteralString, Protocol
+from typing import Final, Protocol
+
+from typing_extensions import LiteralString
 
 from litellm.proxy.spend_tracking.budget_scopes import ScopeMatch, ScopePolicy, ToolSpend
 from litellm.repositories import rust_database
