@@ -4,7 +4,10 @@ from typing import Final, Literal, cast, overload
 
 import litellm
 from litellm.constants import MIN_NON_ZERO_TEMPERATURE
-from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_results_as_str_in_tool_messages
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    hoist_images_from_tool_messages,
+    tool_reference_results_as_str_in_tool_messages,
+)
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
@@ -173,12 +176,15 @@ class DeepInfraConfig(OpenAIGPTConfig):
         Transform messages for DeepInfra compatibility.
         Handles both sync and async transformations.
         """
+        string_tool_results: Final = tool_reference_results_as_str_in_tool_messages(
+            hoist_images_from_tool_messages(messages)
+        )
         if is_async:
             # For async case, create an async function that awaits parent and applies our transformation
             async def _async_transform():
                 # Call parent with is_async=True (literal) for async case
                 parent_result: Final = super(DeepInfraConfig, self)._transform_messages(
-                    messages=tool_reference_results_as_str_in_tool_messages(messages),
+                    messages=string_tool_results,
                     model=model,
                     is_async=cast(Literal[True], True),
                 )
@@ -189,7 +195,7 @@ class DeepInfraConfig(OpenAIGPTConfig):
         else:
             # Call parent with is_async=False (literal) for sync case
             parent_result: Final = super()._transform_messages(
-                messages=tool_reference_results_as_str_in_tool_messages(messages),
+                messages=string_tool_results,
                 model=model,
                 is_async=cast(Literal[False], False),
             )
