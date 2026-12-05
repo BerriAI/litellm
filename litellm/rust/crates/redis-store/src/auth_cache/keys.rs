@@ -12,6 +12,8 @@ pub enum AuthObject {
     /// A virtual key, cached under its bare `hash_token` digest.
     Key(String),
     User(String),
+    /// The budget scopes of a user's own keys, those with no team and no project.
+    UserBudgetScopes(String),
     LensUserPrivacy(String),
     Team(String),
     TeamAlias(String),
@@ -79,6 +81,7 @@ impl AuthObject {
         match self {
             Self::Key(hashed_token) => hashed_token.clone(),
             Self::User(user_id) => user_id.clone(),
+            Self::UserBudgetScopes(user_id) => format!("user_budget_scopes:{user_id}"),
             // Bare Postgres user IDs cannot contain NUL. A digest also keeps Redis hash tags out of the ID.
             Self::LensUserPrivacy(user_id) => format!(
                 "{LENS_PRIVACY_PREFIX}{:x}",

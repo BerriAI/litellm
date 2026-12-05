@@ -41,6 +41,13 @@ class BudgetScopeRepository:
     async def for_team(self, team_id: str, org_id: str | None) -> tuple[ScopePolicy, ...]:
         return _scopes(await _rust().of_team(team_id, org_id))
 
+    async def for_user(self, user_id: str) -> tuple[ScopePolicy, ...]:
+        return _scopes(await _rust().of_user(user_id))
+
+    async def for_user_when_connected(self, user_id: str) -> tuple[ScopePolicy, ...] | None:
+        """The scopes of a user without a team, or None while no database is open to read them from."""
+        return None if rust_database.current() is None else await self.for_user(user_id)
+
     async def for_team_when_connected(self, team_id: str, org_id: str | None) -> tuple[ScopePolicy, ...] | None:
         """The team's scopes, or None while no database is open to read them from."""
         return None if rust_database.current() is None else await self.for_team(team_id, org_id)
@@ -124,6 +131,19 @@ class BudgetScopeRepository:
         )
         return tuple(ToolSpend.model_validate_json(row) for row in rows)
 
+    async def personal_spend(
+        self, *, start: date, end: date, user_id: str, ai_tools: tuple[str, ...] | None
+    ) -> tuple[ToolSpend, ...]:
+        """Daily spend over ``[start, end)`` per AI tool on ``user_id``'s keys with no team and no project."""
+        rows: Final = await _rust().personal_spend(
+            start.isoformat(),
+            end.isoformat(),
+            user_id,
+            ai_tools=None if ai_tools is None else list(ai_tools),
+            untagged=ai_tools is None,
+        )
+        return tuple(ToolSpend.model_validate_json(row) for row in rows)
+
     async def scope_spend(
         self,
         policy: ScopePolicy,
@@ -133,6 +153,13 @@ class BudgetScopeRepository:
         user_id: str | None = None,
         excluded_users: tuple[str, ...] = (),
     ) -> tuple[ToolSpend, ...]:
+        if policy.match.team_id is None and policy.match.user_id:
+            return await self.personal_spend(
+                start=start,
+                end=end,
+                user_id=policy.match.user_id[0],
+                ai_tools=policy.match.ai_tool,
+            )
         return await self.tool_spend(
             start=start,
             end=end,

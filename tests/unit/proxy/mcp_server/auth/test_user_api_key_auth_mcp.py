@@ -5746,7 +5746,7 @@ def _patch_proxy_server_globals_for_mcp():
     """Non-None mocks so the helper's None-guard doesn't short-circuit."""
     return [
         patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
-        patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
         patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock()),
     ]
 
@@ -6708,7 +6708,7 @@ class TestMCPDcrBridgeDelegateAdmission:
         with (
             patch("litellm.proxy.auth.auth_checks.get_user_object", get_user_object),
             patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
             patch(
                 "litellm.proxy.auth.user_api_key_auth.get_team_membership",
                 AsyncMock(return_value=None),
@@ -8628,7 +8628,7 @@ class TestGatewaySessionAdmission:
             patch("litellm.proxy.auth.auth_checks.get_user_object", get_user_object),
             patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
             patch("litellm.proxy.proxy_server.should_load_db_object", return_value=False),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
         ):
             yield get_user_object
 
@@ -8897,7 +8897,7 @@ class TestUserSubjectTeamUnion:
             patch("litellm.proxy.auth.auth_checks.get_mcp_server_ids_from_access_groups", AsyncMock(return_value=[])),
             patch("litellm.proxy.proxy_server.get_current_spend", _spend_from_fallback),
             patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
             patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock()),
         ):
             yield
@@ -9766,7 +9766,7 @@ class TestAdmittedSubjectPerTeamOrgCap:
                 AsyncMock(return_value=[]),
             ),
             patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
             patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock()),
         ]
         if registry is not None:
@@ -10949,7 +10949,7 @@ class TestScopedSessionAdmission:
             patch("litellm.proxy.auth.auth_checks.get_user_object", get_user_object),
             patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
             patch("litellm.proxy.proxy_server.should_load_db_object", return_value=False),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
         ):
             auth_result, *_rest = await MCPRequestHandler.process_mcp_request(scope_dict)
         assert auth_result.mcp_admitted_user_subject is True

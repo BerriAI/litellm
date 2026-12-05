@@ -194,7 +194,7 @@ from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401  # legacy 
     _realtime_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     realtime_request_body,
 )
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, get_management_object_ttl
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.litellm_pre_call_utils import (
@@ -204,7 +204,12 @@ from litellm.proxy.litellm_pre_call_utils import (
     sanitize_for_log,
 )
 from litellm.proxy.request_auth_context import REQUEST_AUTH
-from litellm.proxy.spend_tracking.budget_scopes import read_scope_counter, scope_counters
+from litellm.proxy.spend_tracking.budget_scopes import (
+    ScopePolicy,
+    UserBudgetScopes,
+    read_scope_counter,
+    scope_counters,
+)
 from litellm.proxy.spend_tracking.carried_budget_state import (
     carry_committed_budget_spend,
     carry_team_and_user_budget_state,
@@ -3263,6 +3268,38 @@ async def run_centralized_common_checks(
 _run_centralized_common_checks: Final = run_centralized_common_checks
 
 
+async def _personal_budget_scopes(user_id: str) -> tuple[ScopePolicy, ...]:
+    from litellm.proxy.proxy_server import user_api_key_cache
+
+    cache_key: Final = AuthObject.user_budget_scopes(user_id)
+    cached: Final = await user_api_key_cache.async_get_cache(key=cache_key, model_type=UserBudgetScopes)
+    if cached is not None:
+        return cached.scopes
+    scopes: Final = await BudgetScopeRepository().for_user_when_connected(user_id)
+    if scopes is None:
+        return ()
+    await user_api_key_cache.async_set_cache(
+        key=cache_key,
+        value=UserBudgetScopes(scopes=scopes),
+        model_type=UserBudgetScopes,
+        ttl=get_management_object_ttl(user_api_key_cache),
+    )
+    return scopes
+
+
+async def _request_budget_scopes(
+    identity: UserAPIKeyAuth, team: LiteLLM_TeamTable | None
+) -> tuple[str | None, Sequence[ScopePolicy]]:
+    if identity.team_id:
+        org_id: Final = team.organization_id if team is not None else identity.org_id
+        if isinstance(team, LiteLLM_TeamTableCachedObj) and team.budget_scopes is not None:
+            return org_id, team.budget_scopes
+        return org_id, await BudgetScopeRepository().for_team(identity.team_id, org_id)
+    if identity.user_id and not identity.project_id:
+        return None, await _personal_budget_scopes(identity.user_id)
+    return None, ()
+
+
 async def _check_budget_scopes(
     identity: UserAPIKeyAuth,
     request: Request,
@@ -3273,16 +3310,11 @@ async def _check_budget_scopes(
         "Mapping[str, str]", safe_get_request_headers(request)
     )
     tool: Final = ai_tool_id(headers.get("user-agent"))
-    if not identity.team_id or prisma_client is None:
+    if prisma_client is None:
         return
-    org_id: Final = team.organization_id if team is not None else identity.org_id
-    scopes: Final = (
-        team.budget_scopes
-        if isinstance(team, LiteLLM_TeamTableCachedObj) and team.budget_scopes is not None
-        else await BudgetScopeRepository().for_team(identity.team_id, org_id)
-    )
+    org_id, scopes = await _request_budget_scopes(identity, team)
     counters: Final = scope_counters(
-        scopes, identity.team_id, org_id, identity.user_id, tool, datetime.now(timezone.utc)
+        scopes, identity.team_id or None, org_id, identity.user_id, tool, datetime.now(timezone.utc)
     )
     identity.budget_scope_counters = counters  # rebind-ok: carry the matched scope counters into request accounting
     bind_spend_counter_keys(frozenset(counter.counter_key for counter in counters))
@@ -3293,8 +3325,8 @@ async def _check_budget_scopes(
             subject = ", ".join(
                 (
                     *((f"AI tool {tool}",) if tool else ()),
-                    f"team {identity.team_id}",
-                    *((f"user {identity.user_id}",) if member else ()),
+                    *((f"team {identity.team_id}",) if identity.team_id else ()),
+                    *((f"user {identity.user_id}",) if member or not identity.team_id else ()),
                 )
             )
             raise litellm.BudgetExceededError(

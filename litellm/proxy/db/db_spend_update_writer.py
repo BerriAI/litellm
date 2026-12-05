@@ -860,10 +860,9 @@ def _iso_timestamp(value: datetime | str) -> str:
     return value.isoformat() if isinstance(value, datetime) else value
 
 
-def _ai_tool(payload: SpendLogsPayload) -> str:
-    if "ai_tool" not in payload:
-        return ""
-    return payload["ai_tool"] or ""
+def _ai_tool(payload: Mapping[str, object]) -> str:
+    tool: Final = payload.get("ai_tool")
+    return tool if isinstance(tool, str) else ""
 
 
 class DBSpendUpdateWriter:
@@ -3687,8 +3686,14 @@ class DBSpendUpdateWriter:
             return
 
         endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
-        daily_transaction_key = f"{payload['user']}_{base_daily_transaction['date']}_{payload['api_key']}_{payload['model']}_{payload['custom_llm_provider']}_{endpoint_str}"
-        daily_transaction: Final = DailyUserSpendTransaction(user_id=payload["user"], **base_daily_transaction)
+        ai_tool: Final = _ai_tool(
+            cast(SpendLogsPayload, payload)  # cast-ok: callers pass SpendLogsPayload rows typed as plain dicts
+        )
+        tool_suffix: Final = f"_{ai_tool}" if ai_tool else ""
+        daily_transaction_key = f"{payload['user']}_{base_daily_transaction['date']}_{payload['api_key']}_{payload['model']}_{payload['custom_llm_provider']}_{endpoint_str}{tool_suffix}"
+        daily_transaction: Final = DailyUserSpendTransaction(
+            user_id=payload["user"], ai_tool=ai_tool, **base_daily_transaction
+        )
         await self.daily_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
     async def add_spend_log_transaction_to_daily_team_transaction(

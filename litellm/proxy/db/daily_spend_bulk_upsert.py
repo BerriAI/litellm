@@ -51,7 +51,9 @@ DAILY_SPEND_TABLES: Final[Mapping[DailySpendEntity, DailySpendTable]] = MappingP
             hashed_identity=True,
             records_cache_cost=True,
         ),
-        "user": DailySpendTable(name="LiteLLM_DailyUserSpend", entity_id_column="user_id"),
+        "user": DailySpendTable(
+            name="LiteLLM_DailyUserSpend", entity_id_column="user_id", parent_id_columns=("ai_tool",)
+        ),
         "team": DailySpendTable(
             name="LiteLLM_DailyTeamSpend",
             entity_id_column="team_id",

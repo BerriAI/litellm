@@ -15,7 +15,8 @@ const DIMENSIONS: [&str; 4] = ["team_id", "ai_tool", "org_id", "user_id"];
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeMatch {
-    pub team_id: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_tool: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -29,6 +30,7 @@ pub struct ScopeMatch {
 pub enum Anchor<'a> {
     Team(&'a str),
     Org(&'a str),
+    User(&'a str),
 }
 
 impl<'a> Anchor<'a> {
@@ -36,24 +38,28 @@ impl<'a> Anchor<'a> {
         match self {
             Self::Team(_) => "team",
             Self::Org(_) => "org",
+            Self::User(_) => "user",
         }
     }
 
     pub fn id(self) -> &'a str {
         match self {
-            Self::Team(id) | Self::Org(id) => id,
+            Self::Team(id) | Self::Org(id) | Self::User(id) => id,
         }
     }
 }
 
 impl ScopeMatch {
-    /// The organization when the scope names one, else its team. `None` only for a match
-    /// [`validate_match`] refuses.
+    /// The organization when the scope names one, else its team, else the one user a scope
+    /// without a team is for. `None` only for a match [`validate_match`] refuses.
     pub fn anchor(&self) -> Option<Anchor<'_>> {
-        match self.org_id.as_deref().and_then(<[String]>::first) {
-            Some(org) => Some(Anchor::Org(org)),
-            None => self.team_id.first().map(|team| Anchor::Team(team)),
+        fn first(values: Option<&[String]>) -> Option<&str> {
+            values.and_then(<[String]>::first).map(String::as_str)
         }
+        first(self.org_id.as_deref())
+            .map(Anchor::Org)
+            .or_else(|| first(self.team_id.as_deref()).map(Anchor::Team))
+            .or_else(|| first(self.user_id.as_deref()).map(Anchor::User))
     }
 }
 
@@ -67,18 +73,28 @@ pub fn validate_match(mut dimensions: BTreeMap<String, Vec<String>>) -> Result<S
     if !unsupported.is_empty() {
         return Err(Error::Unsupported(unsupported.join(", ")));
     }
-    let team_id = dimensions
-        .remove("team_id")
-        .filter(|teams| !teams.is_empty())
-        .ok_or(Error::NoTeam)?;
+    let team_id = dimensions.remove("team_id");
+    if team_id.as_ref().is_some_and(Vec::is_empty)
+        || (team_id.is_none()
+            && (dimensions.contains_key("org_id") || !dimensions.contains_key("user_id")))
+    {
+        return Err(Error::NoTeam);
+    }
     let blank = |values: &Vec<String>| {
         values.is_empty() || values.iter().any(|value| value.trim().is_empty())
     };
-    if blank(&team_id) || dimensions.values().any(blank) {
+    if team_id.as_ref().is_some_and(blank) || dimensions.values().any(blank) {
         return Err(Error::EmptyValue);
     }
     let org_id = dimensions.remove("org_id");
-    let anchors: BTreeSet<&String> = org_id.as_ref().unwrap_or(&team_id).iter().collect();
+    let user_id = dimensions.remove("user_id");
+    let anchors: BTreeSet<&String> = org_id
+        .as_ref()
+        .or(team_id.as_ref())
+        .or(user_id.as_ref())
+        .into_iter()
+        .flatten()
+        .collect();
     if anchors.len() != 1 {
         return Err(Error::SeveralAnchors);
     }
@@ -86,7 +102,7 @@ pub fn validate_match(mut dimensions: BTreeMap<String, Vec<String>>) -> Result<S
         team_id,
         org_id,
         ai_tool: dimensions.remove("ai_tool"),
-        user_id: dimensions.remove("user_id"),
+        user_id,
     })
 }
 
@@ -143,6 +159,8 @@ mod tests {
     #[case::no_tool_values(&[("team_id", &["t"][..]), ("ai_tool", &[][..])], Error::EmptyValue)]
     #[case::two_teams(&[("team_id", &["a", "b"][..])], Error::SeveralAnchors)]
     #[case::two_orgs(&[("team_id", &["a"][..]), ("org_id", &["x", "y"][..])], Error::SeveralAnchors)]
+    #[case::org_without_team(&[("user_id", &["u"][..]), ("org_id", &["x"][..])], Error::NoTeam)]
+    #[case::two_users_without_team(&[("user_id", &["u", "v"][..]), ("ai_tool", &["codex"][..])], Error::SeveralAnchors)]
     fn a_match_no_counter_could_be_rebuilt_for_is_refused(
         #[case] submitted: &[(&str, &[&str])],
         #[case] error: Error,
@@ -166,6 +184,17 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(scope.anchor(), Some(Anchor::Org("org")));
+    }
+
+    #[rstest]
+    fn one_user_without_a_team_is_a_scope_anchored_on_the_user() {
+        let scope = validate_match(dimensions(&[
+            ("user_id", &["alice"]),
+            ("ai_tool", &["claude-code"]),
+        ]))
+        .unwrap();
+        assert_eq!(scope.anchor(), Some(Anchor::User("alice")));
+        assert_eq!(scope.team_id, None);
     }
 
     #[rstest]
