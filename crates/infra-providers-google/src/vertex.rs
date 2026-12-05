@@ -271,18 +271,22 @@ pub(crate) fn resource_url(
     Ok(endpoint(d.base_url, &path, None))
 }
 
-fn media_protocol(model: &str) -> Option<Protocol> {
-    if crate::rerank::serves(model) {
-        Some(Protocol::Rerank)
+/// The media protocols a Google model serves instead of chat: Imagen generates and edits.
+fn media_protocols(model: &str) -> Option<ProtocolSet> {
+    let protocols = if crate::rerank::serves(model) {
+        ProtocolSet::EMPTY.with(Protocol::Rerank)
     } else if crate::images::serves(model) {
-        Some(Protocol::ImageGeneration)
+        ProtocolSet::EMPTY
+            .with(Protocol::ImageGeneration)
+            .with(Protocol::ImageEdit)
     } else if crate::audio::serves_transcription(model) {
-        Some(Protocol::Transcription)
+        ProtocolSet::EMPTY.with(Protocol::Transcription)
     } else if crate::audio::serves_speech(model) {
-        Some(Protocol::Speech)
+        ProtocolSet::EMPTY.with(Protocol::Speech)
     } else {
-        None
-    }
+        return None;
+    };
+    Some(protocols)
 }
 
 fn embedding_batch(model: &str) -> u32 {
@@ -772,11 +776,14 @@ impl Provider for VertexAdapter {
         match publisher_of(d) {
             Publisher::Google => {
                 let model = upstream_model_of(d.row, d.captured_model);
-                if let Some(protocol) = media_protocol(&model) {
+                if let Some(protocols) = media_protocols(&model) {
                     return Capabilities {
-                        native: ProtocolSet::EMPTY.with(protocol),
+                        native: protocols,
                         params: ParamMatrix::default(),
-                        usage_source: BTreeMap::from([(protocol, UsageSource::Estimated)]),
+                        usage_source: protocols
+                            .iter()
+                            .map(|protocol| (protocol, UsageSource::Estimated))
+                            .collect(),
                         max_batch: None,
                         tokenizer: None,
                         count_tokens_native: false,
