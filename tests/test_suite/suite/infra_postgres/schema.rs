@@ -848,12 +848,18 @@ async fn credential_kind_check_matches_domain_all_seventeen() {
     let pool = db.pool().await.unwrap();
     assert_eq!(CredentialKind::ALL.len(), 17);
     for kind in CredentialKind::ALL {
+        // [用户裁定 2026-12-05：ruling 47] `oauth_device` is only a personal connection template:
+        // its row must be marked `per_user_oauth` for a personal-connection provider.
+        let personal = kind == CredentialKind::OauthDevice;
         sqlx::query!(
-            "INSERT INTO credentials (id, name, credential_kind, ciphertext, wrapped_dek, kek_id)
-             VALUES ($1, $2, $3, decode('01', 'hex'), decode('02', 'hex'), 'k1')",
+            "INSERT INTO credentials (id, name, credential_kind, allowed_provider, per_user_oauth,
+                                      ciphertext, wrapped_dek, kek_id)
+             VALUES ($1, $2, $3, $4, $5, decode('01', 'hex'), decode('02', 'hex'), 'k1')",
             to_uuid(Ulid::new()),
             kind.name(),
-            kind.name()
+            kind.name(),
+            personal.then_some("github_copilot"),
+            personal
         )
         .execute(&pool)
         .await

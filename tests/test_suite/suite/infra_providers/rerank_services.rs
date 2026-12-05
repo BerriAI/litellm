@@ -202,7 +202,8 @@ async fn huggingface_rerank_refuses_what_its_wire_cannot_carry_before_sending() 
     assert!(rig.server.requests().is_empty());
 }
 
-const NIM_MODEL: &str = "nvidia/llama-3.2-nv-rerankqa-1b-v2";
+/// The retrieval route names the model with `_` as the catalog keys it; the body reads it as `.`.
+const NIM_MODEL: &str = "nvidia/llama-3_2-nv-rerankqa-1b-v2";
 
 #[tokio::test]
 async fn nvidia_nim_rerank_posts_passages_at_the_retrieval_route_with_the_dotted_model_and_bills_one_query()

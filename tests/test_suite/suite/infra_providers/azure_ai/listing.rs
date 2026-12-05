@@ -177,16 +177,18 @@ async fn a_bearer_credential_is_sent_as_it_is() {
 #[test]
 fn an_api_key_on_an_azure_host_stays_the_api_key_header_and_an_ad_token_becomes_a_bearer() {
     let foundry = Url::parse("https://res.services.ai.azure.com/openai/v1/models").unwrap();
-    let Some(ResolvedCredentials::Header { name, value }) = chat_credentials(
-        &foundry,
-        &ResolvedCredentials::Header {
-            name: http::HeaderName::from_static("api-key"),
-            value: SecretValue::new(KEY),
-        },
-    ) else {
-        panic!("a header credential");
-    };
-    assert_eq!((name.as_str(), value.expose()), ("api-key", KEY));
+    // `None` is "send the credential as it is": the `api-key` header stays.
+    assert!(
+        chat_credentials(
+            &foundry,
+            &ResolvedCredentials::Header {
+                name: http::HeaderName::from_static("api-key"),
+                value: SecretValue::new(KEY),
+            },
+        )
+        .is_none(),
+        "an api key on an Azure host is not remapped"
+    );
     let Some(ResolvedCredentials::Header { name, value }) = chat_credentials(
         &foundry,
         &ResolvedCredentials::AzureAd(SecretValue::new("ad-token")),
