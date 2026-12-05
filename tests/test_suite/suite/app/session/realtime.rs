@@ -124,6 +124,18 @@ async fn next_turn_is_admitted_before_settle_commits() {
     .await;
 }
 
+/// The dispatched operations the stub's connect hook counted. Window 0 is visible before the
+/// gateway connects, so this waits for the hook to have stored its count (`-1` until then).
+async fn armed_at_connect(seen: &AtomicI64) -> i64 {
+    loop {
+        let armed = seen.load(Ordering::SeqCst);
+        if armed >= 0 {
+            return armed;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn server_vad_auto_reply_turn_already_has_committed_intent() {
     bounded(async {
@@ -148,7 +160,7 @@ async fn server_vad_auto_reply_turn_already_has_committed_intent() {
         w.until(run.request, "window 0 armed", |r| r.len() == 1)
             .await;
         assert_eq!(
-            seen.load(Ordering::SeqCst),
+            armed_at_connect(&seen).await,
             1,
             "the window was armed and dispatched before the upstream was connected"
         );
@@ -540,7 +552,7 @@ async fn every_entry_point_arms_before_connect_and_keeps_the_cap() {
             seen.store(-1, Ordering::SeqCst);
             let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
             w.until(run.request, "armed", |r| r.len() == 1).await;
-            assert_eq!(seen.load(Ordering::SeqCst), 1, "{ask}");
+            assert_eq!(armed_at_connect(&seen).await, 1, "{ask}");
             let opened = w.stub().opened.lock().unwrap().clone().unwrap();
             assert_eq!(opened.cap, Some(CAP));
             assert!(opened.query.contains(&("model".to_owned(), "realtime".to_owned())));
