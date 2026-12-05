@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Final
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, get_llm_provider
-from litellm.proxy._types import UserAPIKeyAuth, user_api_key_has_admin_view
+from litellm.proxy._types import UserAPIKeyAuth, user_api_key_has_uncapped_admin_view
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -91,7 +91,7 @@ def undiscoverable_model_names(
     user_api_key_dict: UserAPIKeyAuth,
     team_id: str | None,
 ) -> frozenset[str]:
-    if llm_router is None or user_api_key_has_admin_view(user_api_key_dict):
+    if llm_router is None or user_api_key_has_uncapped_admin_view(user_api_key_dict):
         return frozenset()
     registry: Final = llm_router.registry()
     undiscoverable_rows: Final = tuple(row for row in registry.deployments() or () if is_undiscoverable_deployment(row))
@@ -112,7 +112,7 @@ def undiscoverable_model_groups(
     user_api_key_dict: UserAPIKeyAuth,
     team_id: str | None,
 ) -> frozenset[str]:
-    if llm_router is None or user_api_key_has_admin_view(user_api_key_dict):
+    if llm_router is None or user_api_key_has_uncapped_admin_view(user_api_key_dict):
         return frozenset()
     return frozenset(
         row["model_name"]
@@ -125,6 +125,6 @@ def discoverable_rows(
     rows: Iterable[Mapping[str, object]],
     user_api_key_dict: UserAPIKeyAuth,
 ) -> tuple[Mapping[str, object], ...]:
-    if user_api_key_has_admin_view(user_api_key_dict):
+    if user_api_key_has_uncapped_admin_view(user_api_key_dict):
         return tuple(rows)
     return tuple(row for row in rows if not is_undiscoverable_deployment(row))

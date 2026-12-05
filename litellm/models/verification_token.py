@@ -39,6 +39,7 @@ class LiteLLM_VerificationToken(LiteLLMPydanticObjectBase):
     allowed_cache_controls: list[object] | None = []
     allowed_routes: list | None = []
     key_type: str | None = None
+    allowed_scope: str | None = None
     permissions: dict = {}
     model_spend: dict = {}
     model_max_budget: dict = {}

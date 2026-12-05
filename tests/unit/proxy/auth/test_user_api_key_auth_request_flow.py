@@ -3797,6 +3797,28 @@ async def test_centralized_common_checks_admin_name_ignores_its_row_window_budge
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("allowed_scope", "teams"), [("personal", ["owner-team"]), (None, [])])
+async def test_centralized_common_checks_admin_name_keeps_its_row_teams_only_on_a_scoped_key(
+    allowed_scope: str | None, teams: list[str]
+) -> None:
+    db_user: Final = LiteLLM_UserTable.model_validate(
+        {
+            "user_id": "admin",
+            "user_role": "proxy_admin",
+            "teams": ["owner-team"],
+            "budget_limits": [{"budget_duration": "1h", "max_budget": 0.0}],
+        }
+    )
+    token: Final = UserAPIKeyAuth(
+        api_key="sk-ui-session", user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN, allowed_scope=allowed_scope
+    )
+    with patch("litellm.proxy.auth.user_api_key_auth.common_checks", new_callable=AsyncMock) as checks:
+        await _run_checks_for_cached_user(db_user, token)
+    checked_user: Final = checks.await_args.kwargs["user_object"]
+    assert (checked_user.teams, checked_user.budget_limits) == (teams, None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("row_models", [["no-default-models"], ["claude-haiku-4-5"]])
 async def test_centralized_common_checks_proxy_admin_token_ignores_row_model_list(row_models):
     """A proxy_admin token keeps every model when its DB row carries a personal
@@ -12577,7 +12599,7 @@ async def test_early_rate_limit_check_still_refuses_other_limits_when_the_team_i
     )
     limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
     await limiter.async_pre_call_hook(
-        UserAPIKeyAuth(api_key=hash_token(api_key), team_rpm_limit=1000, **scopes),
+        UserAPIKeyAuth.model_validate({"api_key": hash_token(api_key), "team_rpm_limit": 1000, **scopes}),
         DualCache(),
         {"model": "gpt-5.6", "messages": []},
         "acompletion",
@@ -12585,7 +12607,9 @@ async def test_early_rate_limit_check_still_refuses_other_limits_when_the_team_i
     user_api_key_cache: Final = DualCache()
     await cache_key_object(
         hashed_token=hash_token(api_key),
-        user_api_key_obj=UserAPIKeyAuth(token=hash_token(api_key), team_rpm_limit=1, models=["gpt-5.6"], **scopes),
+        user_api_key_obj=UserAPIKeyAuth.model_validate(
+            {"token": hash_token(api_key), "team_rpm_limit": 1, "models": ["gpt-5.6"], **scopes}
+        ),
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=None,
     )

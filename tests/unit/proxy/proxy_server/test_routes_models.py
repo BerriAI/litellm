@@ -395,6 +395,26 @@ def test_anthropic_description_uses_team_eligible_deployment(client: TestClient,
     assert (row["id"], row.get("description")) == ("shared", "A shared description")
 
 
+@pytest.mark.usefixtures("router_with_model_descriptions")
+@pytest.mark.parametrize(
+    ("role", "allowed_scope", "description"),
+    [
+        (LitellmUserRoles.INTERNAL_USER, None, "A shared description"),
+        (LitellmUserRoles.PROXY_ADMIN, "personal", "A shared description"),
+        (LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, "personal", "A shared description"),
+        (LitellmUserRoles.PROXY_ADMIN, None, "Another team's description"),
+    ],
+)
+def test_anthropic_description_of_a_personal_key_is_the_one_an_internal_user_sees(
+    client: TestClient, auth_as: _AuthAs, role: LitellmUserRoles, allowed_scope: str | None, description: str
+) -> None:
+    with auth_as(role, models=["shared"], allowed_scope=allowed_scope):
+        response = client.get("/v1/models", headers={"anthropic-version": "2023-06-01"})
+
+    assert response.status_code == 200, response.text
+    assert [(row["id"], row.get("description")) for row in response.json()["data"]] == [("shared", description)]
+
+
 @pytest.mark.parametrize("path", ["/v1/models", "/models"])
 def test_get_models_invalid_scope_returns_400(client, auth_as, patched_models, path):
     """Pins: ``GET /v1/models``, ``GET /models`` (error path: invalid scope)."""
