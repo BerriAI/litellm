@@ -58,6 +58,10 @@ struct ScriptedHost {
     pre_call_facts: PreCallFacts,
     callback_filter_runs: Mutex<usize>,
     text_only_ids: &'static [&'static str],
+    /// The next attempt's preparation fails this way.
+    prepare_failure: Mutex<Option<AttemptError>>,
+    /// Each attempt's `prepare`, `release` and `attempt`, in the order the core asked for them.
+    phases: Mutex<Vec<&'static str>>,
 }
 
 impl ScriptedHost {
@@ -247,7 +251,20 @@ impl RouterHost for ScriptedHost {
     type Failure = Raised;
     type Cache = RecordingCache;
 
+    async fn prepare(&self, attempt: &Attempt) -> Result<(), AttemptFailure<Raised>> {
+        self.phases.lock().push("prepare");
+        match self.prepare_failure.lock().take() {
+            Some(failure) => Err(Self::raised(attempt, failure)),
+            None => Ok(()),
+        }
+    }
+
+    async fn release(&self, _attempt: &Attempt) {
+        self.phases.lock().push("release");
+    }
+
     async fn attempt(&self, attempt: &Attempt) -> Result<Served<String>, AttemptFailure<Raised>> {
+        self.phases.lock().push("attempt");
         let params = attempt.params.as_deref().cloned().map(Value::Object);
         self.params_sent.lock().push(params);
         if let Some(failure) = self.first_failure.lock().take() {
@@ -5852,6 +5869,48 @@ async fn a_refused_request_counts_against_no_usage_window() {
             .await
             .unwrap(),
         (10, 1)
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_refused_attempt_is_released_after_its_preparation_and_never_sent() {
+    let host = Arc::new(ScriptedHost::default());
+    let router = rate_limiting(json!({"rpm": 1}), true, host.clone());
+
+    router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        *host.phases.lock(),
+        ["prepare", "attempt", "prepare", "release"]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_attempt_that_fails_its_preparation_is_charged_to_no_request_window() {
+    let host = Arc::new(ScriptedHost {
+        prepare_failure: Mutex::new(Some(failure(FailureKind::BadRequest, 400))),
+        ..ScriptedHost::default()
+    });
+    let router = rate_limiting(json!({"rpm": 1}), true, host.clone());
+
+    let unprepared = router.call(Op::from("acompletion"), request()).await;
+    let next = router.call(Op::from("acompletion"), request()).await;
+
+    assert_eq!(
+        (
+            unprepared.is_err(),
+            next.map(|served| served.output.response).ok()
+        ),
+        (true, Some("p1".to_owned()))
     );
 }
 
