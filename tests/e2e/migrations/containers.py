@@ -63,6 +63,15 @@ class Replica:
         assert result.returncode == 0, result.stderr
         return result.stdout + result.stderr
 
+    @step("Pause the proxy container")
+    @contextmanager
+    def paused(self) -> Generator[None]:
+        docker("pause", self.name)
+        try:
+            yield
+        finally:
+            docker("unpause", self.name)
+
     @step("Kill the proxy container")
     def kill(self) -> None:
         if self.state().Running:
@@ -133,6 +142,7 @@ def failed(replicas: tuple[Replica, ...], marker: str) -> None:
         assert marker in replica.logs(), f"Startup failed outside the expected migration: {marker}"
 
 
+@step("Check that no proxy container exited or served early")
 def assert_contending(replicas: tuple[Replica, ...]) -> None:
     assert all(item.exit_code is None and not item.ready for item in (replica.observe() for replica in replicas)), (
         "Contending replica exited or served early"

@@ -1,5 +1,6 @@
 import hashlib
 import re
+from collections.abc import Callable
 from contextlib import ExitStack
 from typing import Final
 from uuid import uuid4
@@ -8,7 +9,7 @@ from e2e_metadata import step
 from psycopg import sql
 
 from .containers import Containers, Replica, assert_contending, failed, until, waiting
-from .database import GATE_KEY, PRISMA_LOCK, Database
+from .database import COORDINATOR_LOCK, GATE_KEY, PRISMA_LOCK, Database
 from .startup_models import Migration
 
 COMPLETE_SQL: Final = "CREATE TABLE migration_effect (id int PRIMARY KEY); INSERT INTO migration_effect VALUES (1);"
@@ -26,6 +27,9 @@ GATED_WITH_SHORT_LOCK_TIMEOUT: Final = Migration(COMPLETE.name, f"SET LOCAL lock
 RETRY: Final = re.compile(
     "timed out waiting for a table lock|was already rolled back or completed by a concurrent migrate deploy"
 )
+LOCKED: Final = "Acquired the Prisma migration lock"
+RECOVERING: Final = "Waiting for the v2 migration coordinator lock"
+ROLLED_BACK: Final = "timed out waiting for a table lock, rolling its ledger row back and retrying"
 
 
 @step("Start {count} proxy containers on the test database")
@@ -35,19 +39,47 @@ def start_replicas(
     return tuple(stack.enter_context(containers.start(database, migrations)) for _ in range(count))
 
 
-def relocked_after_two_retries(replica: Replica) -> bool:
+def _contending_until(description: str, replicas: tuple[Replica, ...], condition: Callable[[], bool]) -> None:
+    def contending() -> bool:
+        assert_contending(replicas)
+        return condition()
+
+    until(description, contending)
+
+
+@step("Pause the first proxy container to fail a migration attempt, so another one rolls that attempt back")
+def rolled_back_by_another_replica(database: Database, replicas: tuple[Replica, ...]) -> None:
+    _contending_until(
+        "a replica taking the Prisma migration lock",
+        replicas,
+        lambda: any(LOCKED in replica.logs() for replica in replicas),
+    )
+    owner: Final = next(replica for replica in replicas if LOCKED in replica.logs())
+    others: Final = tuple(replica for replica in replicas if replica is not owner)
+    with ExitStack() as pause:
+        with database.lock(COORDINATOR_LOCK):
+            _contending_until("that replica's failed attempt", replicas, lambda: RECOVERING in owner.logs())
+            pause.enter_context(owner.paused())
+        _contending_until(
+            "another replica rolling back the paused replica's attempt",
+            replicas,
+            lambda: any(ROLLED_BACK in replica.logs() for replica in others),
+        )
+
+
+def _relocked_after_two_retries(replica: Replica) -> bool:
     logs: Final = replica.logs()
     retries: Final = tuple(match.end() for match in RETRY.finditer(logs))
-    return len(retries) >= 2 and "Acquired the Prisma migration lock" in logs[retries[1] :]
+    return len(retries) >= 2 and LOCKED in logs[retries[1] :]
 
 
 @step("Keep the migration blocked until a proxy container retries twice, then hold the Prisma lock for 20s")
 def blocked_through_two_retries(database: Database, replicas: tuple[Replica, ...]) -> None:
-    def relocked() -> bool:
-        assert_contending(replicas)
-        return any(relocked_after_two_retries(replica) for replica in replicas)
-
-    until("a replica taking the Prisma migration lock again after its second retry", relocked)
+    _contending_until(
+        "a replica taking the Prisma migration lock again after its second retry",
+        replicas,
+        lambda: any(_relocked_after_two_retries(replica) for replica in replicas),
+    )
     with database.lock(PRISMA_LOCK):
         waiting(replicas, 20)
 

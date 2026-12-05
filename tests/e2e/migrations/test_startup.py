@@ -11,6 +11,7 @@ from .checks import (
     assert_completed,
     assert_completed_after_lock_timeouts,
     blocked_through_two_retries,
+    rolled_back_by_another_replica,
     start_replicas,
 )
 from .containers import Containers, failed, ready, until
@@ -62,6 +63,7 @@ class TestMigrationStartup:
                         "every replica waiting for the Prisma migration lock",
                         lambda: all("Waiting for the Prisma migration lock" in replica.logs() for replica in replicas),
                     )
+                rolled_back_by_another_replica(database, replicas)
                 blocked_through_two_retries(database, replicas)
             ready(replicas, database)
             assert_completed_after_lock_timeouts(database, GATED)
