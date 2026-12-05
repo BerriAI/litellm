@@ -86,6 +86,7 @@ def okta_agent(
     enabled: bool = True,
     active: bool = True,
     client: str = APP,
+    workload_principal_id: str | None = None,
     scopes: tuple[str, ...] = (),
 ) -> AgentResponse:
     binding: Final = AgentIdentityBinding(
@@ -95,6 +96,7 @@ def okta_agent(
         issuer=CUSTOM,
         tenant_id=ORG,
         client_id=client,
+        workload_principal_id=workload_principal_id,
         required_scopes=scopes,
         revision="r1",
     )
@@ -142,6 +144,9 @@ class Gateway:
         self.identities[identity.client_id] = identity
 
         async def find_identity(where: Mapping[str, Mapping[str, str]]) -> AgentIdentityBinding | None:
+            if "provider_tenant_id_workload_principal_id" in where:
+                workload_id: Final = where["provider_tenant_id_workload_principal_id"]["workload_principal_id"]
+                return next((b for b in self.identities.values() if b.workload_principal_id == workload_id), None)
             return self.identities.get(where["provider_tenant_id_client_id"]["client_id"])
 
         async def find_agent(where: Mapping[str, str], include: object = None) -> AgentResponse | None:
@@ -948,6 +953,21 @@ async def test_row_03_actor_token_without_a_person_is_sorted_as_if_act_were_abse
     machine: Final = {**CLIENT_CREDENTIALS, "act": {"sub": "wlp1agent", "sub_profile": "ai_agent"}}
 
     assert await gateway.outcome(machine) == ("admitted", "invoice-bot", "autonomous", None)
+
+
+@pytest.mark.asyncio
+async def test_actor_token_matches_workload_principal_with_same_binding_client_id(gateway: Gateway) -> None:
+    gateway.bind(okta_agent(mode="delegated", workload_principal_id="wlp1agent"))
+    _person(gateway)
+
+    admitted: Final = await gateway.send({**SIGN_IN, "cid": APP, "act": {"sub": "wlp1agent"}})
+    assert (admitted.agent_id, admitted.user_id) == ("invoice-bot", MARIA)
+    assert admitted.managed_agent_context is not None
+    assert admitted.managed_agent_context.actor_chain == ("wlp1agent",)
+
+    mismatched: Final = await gateway.outcome({**SIGN_IN, "cid": "0oa-other", "act": {"sub": "wlp1agent"}})
+    assert mismatched[:2] == ("refused", "403")
+    assert "Token actor does not match its client" in str(mismatched[2])
 
 
 @pytest.mark.asyncio
