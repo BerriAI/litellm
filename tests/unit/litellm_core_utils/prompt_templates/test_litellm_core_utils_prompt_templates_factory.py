@@ -4142,6 +4142,18 @@ def test_load_image_from_url_stops_reading_a_remote_image_at_the_size_limit(prob
     assert probe_server.sent[path] < LARGE_IMAGE_REPEATS * MEBIBYTE // 4
 
 
+def test_convert_to_ollama_image_refuses_a_remote_image_over_the_size_limit_as_a_bad_request(probe_server, monkeypatch):
+    monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 1)
+    finished: Final = threading.Event()
+    url: Final = probe_server.serve(f"/{uuid.uuid4()}.png", large_chunked_image(finished))
+
+    with pytest.raises(litellm.ImageFetchError, match=r"exceeds maximum allowed size \(1MB\)") as excinfo:
+        convert_to_ollama_image(url)
+
+    assert excinfo.value.status_code == 400
+    assert finished.wait(30)
+
+
 def test_bedrock_image_processor_content_type_with_query_params():
     """
     Test that _post_call_image_processing correctly extracts extension from URL with query parameters

@@ -218,6 +218,8 @@ def convert_to_ollama_image(openai_image_url: str):
             base64_data = openai_image_url
 
         return base64_data
+    except litellm.ImageFetchError:
+        raise
     except Exception as e:
         if "Error: Unable to fetch image from URL" in str(e):
             raise e
