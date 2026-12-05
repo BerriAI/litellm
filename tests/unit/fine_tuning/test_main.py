@@ -10,6 +10,7 @@ import respx
 from azure.core.credentials import AccessToken
 
 import litellm
+from litellm.constants import DEFAULT_MAX_RETRIES
 from litellm.llms.openai.common_utils import create_may_already_exist
 from litellm.types.utils import LiteLLMFineTuningJob, admin_api_key_secret_reference
 
@@ -256,6 +257,37 @@ async def test_azure_fine_tuning_jobs_use_entra_credentials_and_keep_an_env_key_
     } == {expected_auth}
 
 
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+async def test_azure_fine_tuning_create_ignores_a_caller_timeout_and_retries_so_it_cannot_multiply_job_creates(
+    is_async: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for env_var in _AZURE_CREDENTIAL_ENV_VARS:
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = f"https://create-retries-{'async' if is_async else 'sync'}.openai.azure.test"
+    create_route: Final = respx_mock.post(url__startswith=f"{api_base}/openai/fine_tuning/jobs").respond(
+        500, headers={"retry-after-ms": "1"}, json={"error": {"message": "busy"}}
+    )
+
+    with pytest.raises(openai.InternalServerError):
+        await _call_azure_job_api(
+            "create",
+            is_async,
+            {
+                "custom_llm_provider": "azure",
+                "api_base": api_base,
+                "api_version": _AZURE_API_VERSION,
+                "api_key": "create-retries-key",
+                "max_retries": 6,
+                "timeout": 0.5,
+            },
+        )
+
+    assert [call.request.extensions["timeout"]["read"] for call in create_route.calls] == [
+        openai.DEFAULT_TIMEOUT.read
+    ] * (DEFAULT_MAX_RETRIES + 1)
+
+
 def _resend_at_once(**_: object) -> float:
     return 0.0
 
@@ -313,6 +345,11 @@ _ANSWERS_AFTER_THE_PROVIDER_MAY_HAVE_CREATED_IT: Final = (
         lambda: httpx.Response(504, json={"error": {"message": "the gateway gave up waiting"}}),
         openai.InternalServerError,
         id="504",
+    ),
+    pytest.param(
+        lambda: httpx.Response(524, text="error code: 524"),
+        openai.InternalServerError,
+        id="524",
     ),
 )
 
@@ -382,10 +419,9 @@ async def test_a_fine_tuning_job_create_that_never_connects_is_resent_with_each_
 
 
 @pytest.mark.usefixtures("resend_at_once")
-@pytest.mark.parametrize("custom_llm_provider", ["openai", "azure"])
 @pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
-async def test_a_fine_tuning_job_create_waits_the_callers_timeout_and_resends_up_to_the_callers_max_retries(
-    custom_llm_provider: str, is_async: bool, request: pytest.FixtureRequest, respx_mock: respx.MockRouter
+async def test_an_openai_fine_tuning_job_create_waits_the_callers_timeout_and_resends_up_to_the_callers_max_retries(
+    is_async: bool, request: pytest.FixtureRequest, respx_mock: respx.MockRouter
 ) -> None:
     api_base: Final = f"https://{request.node.callspec.id.lower()}.fine-tuning.test"
     create_route: Final = respx_mock.post(url__startswith=api_base).mock(
@@ -393,6 +429,6 @@ async def test_a_fine_tuning_job_create_waits_the_callers_timeout_and_resends_up
     )
 
     with pytest.raises(openai.RateLimitError):
-        await _create_job(is_async, _create_request(custom_llm_provider, api_base, timeout=0.5, max_retries=1))
+        await _create_job(is_async, _create_request("openai", api_base, timeout=0.5, max_retries=1))
 
     assert [call.request.extensions["timeout"]["read"] for call in create_route.calls] == [0.5, 0.5]

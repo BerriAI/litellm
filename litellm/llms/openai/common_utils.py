@@ -115,7 +115,7 @@ _CAUSES_THAT_CANNOT_HAVE_CREATED_ANYTHING: Final = (
 _METHODS_THAT_CREATE_NOTHING: Final = frozenset({"GET", "HEAD", "OPTIONS"})
 _STATUSES_THE_SDK_RETRIES: Final = frozenset({408, 409, 429})
 _REQUEST_TIMEOUT: Final = 408
-_GATEWAY_TIMEOUT: Final = 504
+_GATEWAY_TIMEOUTS: Final = frozenset({504, 524})
 _LONGEST_CAUSE_CHAIN: Final = 10
 _WIRE_FAILURES: Final = (httpx.TransportError, httpx.HTTPStatusError, openai.APIStatusError)
 
@@ -145,7 +145,7 @@ def _provider_asks_for_a_retry(response: httpx.Response) -> bool:
     if asked is not None:
         return asked
     return response.status_code in _STATUSES_THE_SDK_RETRIES or (
-        response.status_code >= 500 and response.status_code != _GATEWAY_TIMEOUT
+        response.status_code >= 500 and response.status_code not in _GATEWAY_TIMEOUTS
     )
 
 
@@ -159,7 +159,7 @@ def _answer_says_it_may_exist(response: httpx.Response) -> bool:
     asked: Final = _retry_the_provider_asked_for(response)
     if asked is not None:
         return not asked
-    return response.status_code == _GATEWAY_TIMEOUT
+    return response.status_code in _GATEWAY_TIMEOUTS
 
 
 def _error_it_wraps(error: BaseException) -> BaseException | None:

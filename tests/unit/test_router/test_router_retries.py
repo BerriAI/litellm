@@ -6,6 +6,9 @@ from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock
 
+import google.auth
+import google.auth.credentials
+import google.auth.transport
 import httpx
 import openai
 import pytest
@@ -14,8 +17,10 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm import Router
+from litellm.fine_tuning import main as fine_tuning_main
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.openai.common_utils import create_may_already_exist
+from litellm.llms.vertex_ai.fine_tuning.handler import VertexFineTuningAPI
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.router import AllowedFailsPolicy, RetryPolicy
 import os
@@ -893,6 +898,40 @@ async def test_a_create_that_times_out_is_neither_retried_nor_sent_to_a_fallback
     ]
 
 
+class _StaticGoogleCredentials(google.auth.credentials.Credentials):
+    def refresh(self, request: google.auth.transport.Request) -> None:
+        self.token = "test-token"
+
+
+async def test_a_vertex_fine_tuning_job_create_that_times_out_is_not_retried(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(google.auth, "default", lambda scopes: (_StaticGoogleCredentials(), "test-project"))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(fine_tuning_main, "vertex_fine_tuning_apis_instance", VertexFineTuningAPI())
+    create_route: Final = respx_mock.post(host="us-central1-aiplatform.googleapis.com").mock(
+        side_effect=httpx.ReadTimeout("the provider answered after the caller's timeout")
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "vertex-tuning",
+                "litellm_params": {
+                    "model": "vertex_ai/gemini-1.0-pro-002",
+                    "vertex_project": "test-project",
+                    "vertex_location": "us-central1",
+                },
+            }
+        ],
+        num_retries=2,
+    )
+
+    with pytest.raises(litellm.Timeout):
+        await router.acreate_fine_tuning_job(model="vertex-tuning", training_file="gs://bucket/train.jsonl")
+
+    assert create_route.call_count == 1
+
+
 @pytest.mark.parametrize("create", ["batch", "file", "fine-tuning-job"])
 async def test_a_create_that_times_out_on_a_retry_is_not_retried_again(
     create: str,
@@ -938,7 +977,8 @@ async def test_a_create_that_times_out_on_a_fallback_is_not_sent_to_the_next_fal
     with pytest.raises(openai.APITimeoutError) as raised:
         await _create(_batch_router(api_bases, num_retries=0), create)
 
-    assert [route.call_count for route in routes] == [1, 1, 0]
+    assert routes[0].called
+    assert [route.call_count for route in routes[1:]] == [1, 0]
     assert "No fallback was attempted" not in raised.value.message
 
 

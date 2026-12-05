@@ -11,6 +11,7 @@ seam stayed untouched, so a guard that raises after the provider call would stil
 """
 
 import base64
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Final
@@ -118,6 +119,12 @@ class Seams:
             assert getattr(self.router, name).call_count == 0, f"router.{name} was called"
 
 
+async def _request_data_unchanged(
+    processing: ProxyBaseLLMRequestProcessing, **_: object
+) -> tuple[dict[str, object], MagicMock]:
+    return processing.data, MagicMock()
+
+
 @pytest.fixture
 def seams():
     logging = MagicMock(spec=ProxyLogging)
@@ -138,11 +145,7 @@ def seams():
 
     with ExitStack() as stack:
         stack.enter_context(
-            patch.object(
-                ProxyBaseLLMRequestProcessing,
-                "common_processing_pre_call_logic",
-                AsyncMock(side_effect=lambda self=None, **kw: (self.data if self else {}, MagicMock())),
-            )
+            patch.object(ProxyBaseLLMRequestProcessing, "common_processing_pre_call_logic", _request_data_unchanged)
         )
         stack.enter_context(patch.object(ProxyBaseLLMRequestProcessing, "get_custom_headers", MagicMock(return_value={})))
         for name, mock in litellm_calls.items():
@@ -380,10 +383,6 @@ async def test_list__returns_the_jobs_the_configured_provider_lists(seams):
     assert page.has_more is False
 
 
-async def _request_data_unchanged(processing: ProxyBaseLLMRequestProcessing, **_: object):
-    return processing.data, MagicMock()
-
-
 _FINE_TUNING_JOB_MAY_EXIST_NOTICE: Final = (
     "\n\nThe provider may already have created this fine-tuning job, "
     "so check your newest fine-tuning jobs before you send it again"
@@ -407,7 +406,12 @@ _FINE_TUNING_JOB_MAY_EXIST_NOTICE: Final = (
     ],
 )
 async def test_create__tells_the_caller_not_to_resend_only_a_job_the_provider_may_have_created(
-    seams, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, answer, should_retry, notice
+    seams: Seams,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: Callable[[], httpx.Response | httpx.TimeoutException],
+    should_retry: str | None,
+    notice: str,
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     seams.litellm_calls["acreate_fine_tuning_job"].side_effect = acreate_fine_tuning_job
@@ -420,7 +424,6 @@ async def test_create__tells_the_caller_not_to_resend_only_a_job_the_provider_ma
 
     with (
         patch.object(endpoints, "fine_tuning_config", [provider_config]),
-        patch.object(ProxyBaseLLMRequestProcessing, "common_processing_pre_call_logic", _request_data_unchanged),
         pytest.raises(ProxyException) as raised,
     ):
         await _create(RAW_FILE_ID)

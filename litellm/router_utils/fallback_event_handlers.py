@@ -1,4 +1,4 @@
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial, reduce
@@ -351,7 +351,7 @@ PROVIDER_SCOPED_CREATION_FUNCTION_NAMES: Final = frozenset({"_acreate_file"})
 NON_IDEMPOTENT_CREATE_FUNCTION_NAMES: Final = frozenset({"_acreate_file", "_acreate_batch", "acreate_fine_tuning_job"})
 
 
-def is_create_that_may_already_exist(function_names: Iterable[str], error: BaseException) -> bool:
+def is_create_that_may_already_exist(function_names: tuple[str, ...], error: BaseException) -> bool:
     return not NON_IDEMPOTENT_CREATE_FUNCTION_NAMES.isdisjoint(function_names) and create_may_already_exist(error)
 
 
