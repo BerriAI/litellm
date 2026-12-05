@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
 
 import httpx
@@ -15,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 from websockets.exceptions import InvalidStatus
 
 from tests.integration._support.client import JSON_OBJECT, Gateway, Scenario, object_value, string_value
+from tests.integration._support.process import owned_proxy
 from tests.integration._support.upstream import delete_scenario, register_scenario
 from tests.integration.cost_calculation.cost_tracking_case import (
     JsonResponse,
@@ -86,13 +89,19 @@ def _ws_base(gateway: Gateway) -> str:
     return str(gateway.client.base_url).rstrip("/").replace("http://", "ws://", 1)
 
 
-async def _open(url: str, authorization: str) -> Handshake:
+async def _open_with_headers(
+    url: str, headers: Mapping[str, str], subprotocols: tuple[websockets.Subprotocol, ...] | None = None
+) -> Handshake:
     try:
-        async with websockets.connect(url, additional_headers={"Authorization": authorization}) as socket:
+        async with websockets.connect(url, additional_headers=headers, subprotocols=subprotocols) as socket:
             first: Final = JSON_OBJECT.validate_json(await asyncio.wait_for(socket.recv(), 30))
             return Handshake(None, string_value(first["type"]))
     except InvalidStatus as refusal:
         return Handshake(refusal.response.status_code, None)
+
+
+async def _open(url: str, authorization: str) -> Handshake:
+    return await _open_with_headers(url, {"Authorization": authorization})
 
 
 async def _upgrade(url: str, authorization: str) -> int | None:
@@ -111,9 +120,19 @@ def _handshake(gateway: Gateway, path: str, model: str, authorization: str) -> H
     return asyncio.run(_open(f"{_ws_base(gateway)}{path}?model={model}", authorization))
 
 
-def _realtime_deployment(gateway: Gateway, scenario: Scenario) -> RealtimeDeployment:
+def _realtime_deployment(
+    gateway: Gateway,
+    scenario: Scenario,
+    *,
+    control_url: str | None = None,
+    response: RealtimeResponse = RealtimeResponse(content_type="application/x-realtime", events=()),
+) -> RealtimeDeployment:
     scenario_id: Final = f"bearer-case-{uuid.uuid4().hex[:12]}"
-    handle: Final = register_scenario(scenario_id, RealtimeResponse(content_type="application/x-realtime", events=()))
+    handle: Final = (
+        register_scenario(scenario_id, response, control_url=control_url)
+        if control_url is not None
+        else register_scenario(scenario_id, response)
+    )
     scenario.cleanups.callback(delete_scenario, handle)
     model: Final = scenario.model(
         model=f"openai/{REALTIME_MODEL}", api_key=scenario_id, api_base=gateway.upstream_url.rstrip("/")
@@ -149,7 +168,7 @@ def _client_secret(raw: str) -> dict[str, JsonValue]:
     }
 
 
-def _webrtc_deployment(gateway: Gateway, scenario: Scenario) -> WebrtcDeployment:
+def _webrtc_deployment(gateway: Gateway, scenario: Scenario, *, control_url: str | None = None) -> WebrtcDeployment:
     scenario_id: Final = f"bearer-case-{uuid.uuid4().hex[:12]}"
     raw: Final = f"ek_raw_{uuid.uuid4().hex}"
     routed: Final = RoutedResponse(
@@ -159,7 +178,11 @@ def _webrtc_deployment(gateway: Gateway, scenario: Scenario) -> WebrtcDeployment
             "POST /v1/realtime/calls": TextResponse(content_type="application/jsonl", body=ANSWER, status=CALLS_STATUS),
         },
     )
-    handle: Final = register_scenario(scenario_id, routed)
+    handle: Final = (
+        register_scenario(scenario_id, routed, control_url=control_url)
+        if control_url is not None
+        else register_scenario(scenario_id, routed)
+    )
     scenario.cleanups.callback(delete_scenario, handle)
     model: Final = scenario.model(
         model=f"openai/{REALTIME_MODEL}",
@@ -230,6 +253,24 @@ def test_every_websocket_route_upgrades_a_lowercase_bearer_key_like_the_canonica
 
         assert canonical is None, canonical
         assert lowercase is None, lowercase
+
+
+@pytest.mark.parametrize("header", ("api-key", "sec-websocket-protocol"))
+def test_realtime_handshake_accepts_a_fallback_key_without_authorization(proxy: Gateway, header: str) -> None:
+    with proxy.scenario() as scenario:
+        deployment: Final = _realtime_deployment(proxy, scenario)
+        key: Final = scenario.key()
+        headers: Final = {"api-key": key} if header == "api-key" else {}
+        protocols: Final = (
+            (websockets.Subprotocol(f"openai-insecure-api-key.{key}"),) if header == "sec-websocket-protocol" else None
+        )
+
+        handshake: Final = asyncio.run(
+            _open_with_headers(f"{_ws_base(proxy)}/v1/realtime?model={deployment.model}", headers, protocols)
+        )
+
+        assert handshake == Handshake(None, "session.created"), handshake
+        assert len(_upgrades(proxy, deployment)) == 1
 
 
 def test_openai_sdk_async_realtime_session_opens_through_a_lowercase_bearer_gateway(proxy: Gateway) -> None:
@@ -347,6 +388,62 @@ def test_http_routes_accept_the_bearer_scheme_in_any_case(proxy: Gateway, scheme
         assert listed.status_code == 200, listed.text
         assert model in _listed_models(listed), listed.text
         assert chat.status_code == 200, chat.text
+
+
+@pytest.mark.parametrize("scheme", ("Bearer", "BEARER"))
+@pytest.mark.parametrize("header", ("Authorization", "x-litellm-api-key"))
+def test_http_rejects_an_extra_space_before_a_gateway_key(proxy: Gateway, scheme: str, header: str) -> None:
+    with proxy.scenario() as scenario:
+        model: Final = scenario.model(model=f"openai/{CHAT_MODEL}")
+        key: Final = scenario.key()
+        marker: Final = f"audit-{uuid.uuid4().hex}"
+        request: Final = {"model": model, "messages": [{"role": "user", "content": marker}]}
+
+        response: Final = proxy.client.post(
+            "/v1/chat/completions",
+            json=request,
+            headers={header: f"{scheme}  {key}"},
+        )
+
+        assert response.status_code == HTTP_UNAUTHORIZED, response.text
+        assert all(marker not in str(call["body"]) for call in _observed(proxy))
+
+
+def test_custom_key_header_takes_precedence_over_authorization(proxy: Gateway) -> None:
+    with proxy.scenario() as scenario:
+        model: Final = scenario.model(model=f"openai/{CHAT_MODEL}")
+        response: Final = proxy.client.post(
+            "/v1/chat/completions",
+            json={"model": model, "messages": [{"role": "user", "content": "audit custom header precedence"}]},
+            headers={
+                "Authorization": f"Bearer {uuid.uuid4().hex}",
+                "x-litellm-api-key": f"BEARER {scenario.key()}",
+            },
+        )
+
+        assert response.status_code == 200, response.text
+
+
+def test_operator_selected_key_header_uses_the_authorization_spacing_contract(proxy: Gateway, tmp_path: Path) -> None:
+    config: Final = tmp_path / "operator-header.yaml"
+    config.write_text(
+        "model_list: []\ngeneral_settings:\n"
+        "  master_key: os.environ/LITELLM_MASTER_KEY\n"
+        "  store_model_in_db: true\n"
+        "  litellm_key_header_name: x-integration-operator-key\n"
+    )
+    with owned_proxy(proxy, tmp_path, {}, config=config) as configured, configured.scenario() as scenario:
+        key: Final = scenario.key()
+        denied: Final = f"Bearer {uuid.uuid4().hex}"
+        for scheme in ("Bearer", "BEARER"):
+            accepted: Final = configured.client.get(
+                "/v1/models", headers={"Authorization": denied, "x-integration-operator-key": f"{scheme} {key}"}
+            )
+            rejected: Final = configured.client.get(
+                "/v1/models", headers={"Authorization": denied, "x-integration-operator-key": f"{scheme}  {key}"}
+            )
+            assert accepted.status_code == 200, accepted.text
+            assert rejected.status_code == HTTP_UNAUTHORIZED, rejected.text
 
 
 def test_a_doubled_bearer_scheme_keeps_authenticating_on_http_and_the_realtime_handshake(proxy: Gateway) -> None:

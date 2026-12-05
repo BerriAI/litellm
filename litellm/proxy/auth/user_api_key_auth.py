@@ -1044,8 +1044,8 @@ def _get_bearer_token_or_received_api_key(api_key: str) -> str:
         api_key = api_key.replace("Basic ", "")  # handle langfuse input
     elif api_key.startswith("bearer "):
         api_key = api_key.replace("bearer ", "")
-    elif (credential := bearer_credential(api_key)) is not None and not _is_master_key(api_key):
-        return credential
+    elif bearer_credential(api_key) is not None and not _is_master_key(api_key):
+        return get_bearer_token(api_key)
     elif api_key.startswith("AWS4-HMAC-SHA256"):
         # Handle AWS Signature V4 format from LangChain
         # Format: AWS4-HMAC-SHA256 Credential=Bearer $LITELLM_MASTER_KEY/date/region/service/aws4_request, SignedHeaders=..., Signature=...

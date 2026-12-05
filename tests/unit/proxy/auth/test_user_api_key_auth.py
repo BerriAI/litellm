@@ -2351,6 +2351,10 @@ async def test_jwt_authentication_failure_is_marked_while_authorization_failure_
         pytest.param("authorization", f"BEARER{MASTER_KEY}", "", id="scheme_glued_to_credential"),
         pytest.param("authorization", f"BEARER\t{MASTER_KEY}", "", id="tab_is_not_a_separator"),
         pytest.param("x-litellm-api-key", f"BEARER {MASTER_KEY}", MASTER_KEY, id="litellm_header_uppercase_bearer"),
+        pytest.param("x-litellm-api-key", f"Bearer  {MASTER_KEY}", f" {MASTER_KEY}", id="custom_canonical_extra_space"),
+        pytest.param("x-litellm-api-key", f"bearer  {MASTER_KEY}", f" {MASTER_KEY}", id="custom_lowercase_extra_space"),
+        pytest.param("x-litellm-api-key", f"BEARER  {MASTER_KEY}", f" {MASTER_KEY}", id="custom_uppercase_extra_space"),
+        pytest.param("x-litellm-api-key", f"bEaReR  {MASTER_KEY}", f" {MASTER_KEY}", id="custom_mixed_extra_space"),
         pytest.param(
             "x-litellm-api-key", f"Bearer Bearer {MASTER_KEY}", MASTER_KEY, id="litellm_header_doubled_scheme"
         ),
