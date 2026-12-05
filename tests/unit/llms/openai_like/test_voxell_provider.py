@@ -89,13 +89,14 @@ class TestVoxellProviderConfig:
     def test_voxell_api_base_override(self):
         from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 
-        model, provider, api_key, api_base = get_llm_provider(
+        resolved_model, provider, api_key, api_base = get_llm_provider(
             model="voxell/pro",
             custom_llm_provider=None,
             api_base="https://custom.voxell.example/v1",
             api_key="vx-test",
         )
 
+        assert resolved_model == "pro"
         assert provider == "voxell"
         assert api_base == "https://custom.voxell.example/v1"
         assert api_key == "vx-test"
@@ -103,12 +104,14 @@ class TestVoxellProviderConfig:
     def test_voxell_url_autodetection(self):
         from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 
-        model, provider, api_key, api_base = get_llm_provider(
+        resolved_model, provider, resolved_key, api_base = get_llm_provider(
             model="turbo",
             custom_llm_provider=None,
             api_base="https://api.voxell.ai/v1",
             api_key=None,
         )
+        assert resolved_model == "turbo"
+        assert resolved_key is None
         assert provider == "voxell"
         assert api_base == "https://api.voxell.ai/v1"
 
@@ -119,11 +122,16 @@ class TestVoxellEmbeddingDispatch:
         monkeypatch.setenv("VOXELL_API_KEY", "vx-env-key")
         route: Final = _mock_voxell_embedding_route(respx_mock, "turbo")
 
-        response: Final = litellm.embedding(model="voxell/turbo", input=["hello"])
+        response: Final = litellm.embedding(
+            model="voxell/turbo",
+            input=["hello"],
+            headers={"X-Voxell-Test": "1"},
+        )
 
         request: Final = route.calls.last.request
         body: Final = json.loads(request.read())
         assert request.headers["authorization"] == "Bearer vx-env-key"
+        assert request.headers["x-voxell-test"] == "1"
         assert body["model"] == "turbo"
         assert body["input"] == ["hello"]
         assert response.data[0]["embedding"] == [0.1, 0.2, 0.3]
@@ -184,6 +192,7 @@ class TestVoxellModelMetadata:
 
         response: Final = litellm.embedding(model="voxell/pro", input=["hello"], api_key="vx-test")
 
+        assert response.usage is not None
         expected: Final = response.usage.prompt_tokens * litellm.model_cost["voxell/pro"]["input_cost_per_token"]
         assert response._hidden_params["response_cost"] == pytest.approx(expected)
 

@@ -7319,7 +7319,7 @@ def embedding(
                 aembedding=aembedding,
                 litellm_params={},
             )
-        elif JSONProviderRegistry.supports_embeddings(custom_llm_provider):
+        elif custom_llm_provider is not None and JSONProviderRegistry.supports_embeddings(custom_llm_provider):
             if headers is not None and headers != {}:
                 optional_params["extra_headers"] = headers
 

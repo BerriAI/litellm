@@ -79,8 +79,10 @@ class JSONProviderRegistry:
         return "/v1/responses" in provider.supported_endpoints
 
     @classmethod
-    def supports_embeddings(cls, slug: str) -> bool:
+    def supports_embeddings(cls, slug: str | None) -> bool:
         """Check if a JSON provider supports the Embeddings API"""
+        if slug is None:
+            return False
         provider: Final = cls._providers.get(slug)
         if provider is None:
             return False
