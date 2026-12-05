@@ -14,6 +14,34 @@ For a scoped rollout, keep the previous source build serving the control pool an
 
 For rollback, stop sending new requests to the candidate pool, drain its in-flight operations, and return selected clients to the control pool. Clients must discard candidate cursors and start a fresh listing when crossing versions; older gateways do not validate these cursors. Keep the registry-revision migration installed when rolling back pagination. Verify a fresh listing and a tool call after switching pools
 
+## Load balancing across upstream replicas
+
+Set `load_balancing` on a YAML MCP server to distribute tool listings and calls across interchangeable Streamable HTTP replicas. Use the same tool schemas, permissions, authentication, and cursor format on every replica. The gateway opens a fresh upstream session for each attempt, so replicas must not depend on state from an earlier session. This option supports unauthenticated servers and shared static credentials, but not OAuth, caller-specific probe credentials, sampling, or elicitation. Other MCP operations continue to use the first replica.
+
+```yaml
+mcp_servers:
+  internal_tools:
+    transport: http
+    load_balancing:
+      strategy: weighted
+      upstreams:
+        - url: https://tools.example.com/mcp
+          weight: 9
+        - url: https://canary-tools.example.com/mcp
+          weight: 1
+      retries: 1
+      failure_threshold: 2
+      cooldown_seconds: 30
+      health_check_interval_seconds: 15
+      health_check_timeout_seconds: 3
+```
+
+`round_robin` is the default. `least_connections` selects the replica with the fewest in-flight operations on that worker. `weighted` distributes requests by relative weight. The example gives the canary about 10% of eligible traffic. If it fails, the gateway shifts traffic back to the stable replica. This does not roll back the underlying deployment.
+
+Connection failures and HTTP 5xx responses can retry on a different healthy replica. Tool calls retry only before the invocation is sent, since replaying a call after it might have run can duplicate side effects. Tool errors and upstream 4xx responses do not trip the circuit breaker. Once a circuit opens, the gateway waits for the cooldown and then allows one trial request to a healthy replica. Successful MCP ping probes readmit replicas that failed a probe. A probe cannot close an open circuit early. Probe failures and circuit openings emit warnings in the proxy logs. State and warnings are per worker.
+
+To add replicas to an existing YAML server without changing its generated ID, keep its existing `url` and put that URL first in `upstreams`. Apply YAML changes by restarting the proxy. Database and Admin UI management of replica pools are not supported.
+
 ## Elicitation
 
 Elicitation is disabled by default. Enable it per upstream in `config.yaml`; `allow_elicitation` is currently YAML-only and is not editable through the Admin UI or database-backed server API
