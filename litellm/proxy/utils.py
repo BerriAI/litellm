@@ -140,6 +140,7 @@ from litellm.caching.dual_cache import LimitedSizeOrderedDict
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.exceptions import (
     GuardrailRaisedException,
+    MissingMessageRoleError,
     RejectedRequestError,
     SensitiveDataRouteException,
     UnresolvablePreviousResponseError,
@@ -580,7 +581,7 @@ class _StreamIteratorHook(Protocol[_T]):
 
 
 def _is_client_error_exception(exc: Exception) -> bool:
-    if isinstance(exc, (*IMAGE_ANSWER_ERRORS, UnresolvablePreviousResponseError)):
+    if isinstance(exc, (*IMAGE_ANSWER_ERRORS, MissingMessageRoleError, UnresolvablePreviousResponseError)):
         return True
     if isinstance(exc, HTTPException):
         return exc.status_code < 500

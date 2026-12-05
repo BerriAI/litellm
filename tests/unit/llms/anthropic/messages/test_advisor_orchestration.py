@@ -8,10 +8,16 @@ Tests:
 4. strip_advisor_blocks_from_messages with replace_with_text=True
 """
 
-from typing import Dict
+import json
+from collections.abc import Awaitable, Callable
+from typing import Dict, Final
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
+import respx
+
+import litellm
 
 ADVISOR_TOOL = {
     "type": "advisor_20260301",
@@ -1333,3 +1339,185 @@ async def test_advisor_context_excludes_in_sequence_system_rows():
     assert advisor_messages[-1]["role"] == "user"
     executor_roles = [m["role"] for m in sub_calls[0]["messages"]]
     assert "system" in executor_roles
+
+
+def _chat_completion(message: dict[str, object], finish_reason: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "kimi-k3",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        },
+    )
+
+
+def _sent_roles(calls: respx.models.CallList) -> list[list[str]]:
+    return [[message["role"] for message in json.loads(call.request.content)["messages"]] for call in calls]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("through_router", [False, True], ids=["sdk", "router"])
+@pytest.mark.parametrize("drop_params", [True, "true", "yes", 1], ids=["bool", "string", "yes", "int"])
+async def test_advisor_drops_a_made_up_role_on_every_call_under_the_request_drop_params(
+    monkeypatch: pytest.MonkeyPatch, through_router: bool, drop_params: object
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.llms.anthropic.pass_through.messages.interceptors import advisor
+    from litellm.router import Router
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fireworks-key")
+    model: Final = "fireworks_ai/accounts/fireworks/models/kimi-k3"
+    router: Final = (
+        Router(model_list=[{"model_name": model, "litellm_params": {"model": model}}], num_retries=0)
+        if through_router
+        else None
+    )
+    advisor_call: Final = {"name": "advisor", "arguments": json.dumps({"question": "How should I approach this?"})}
+    replies: Final = iter(
+        (
+            _chat_completion(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "call_1", "type": "function", "function": advisor_call}],
+                },
+                "tool_calls",
+            ),
+            _chat_completion({"role": "assistant", "content": "Use trial division."}, "stop"),
+            _chat_completion({"role": "assistant", "content": "Final answer."}, "stop"),
+        )
+    )
+    with respx.mock() as upstream, patch.object(proxy_server, "llm_router", router):
+        provider: Final = upstream.route().mock(side_effect=replies)
+        result: Final = await advisor.AdvisorOrchestrationHandler().handle(
+            model=model,
+            messages=[{"role": "developer", "content": "Be terse."}, *MESSAGES],
+            tools=[{**ADVISOR_TOOL, "model": model}],
+            stream=False,
+            max_tokens=512,
+            custom_llm_provider="fireworks_ai",
+            drop_params=drop_params,
+        )
+        sent_roles: Final = _sent_roles(provider.calls)
+
+    assert result["content"][0]["text"] == "Final answer."
+    assert len(sent_roles) == 3
+    assert all(roles and "developer" not in roles for roles in sent_roles), sent_roles
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", [False, None], ids=["false", "unset"])
+async def test_advisor_rejects_a_made_up_role_before_any_provider_call_when_drop_params_is_off(
+    monkeypatch: pytest.MonkeyPatch, drop_params: object
+) -> None:
+    from litellm.llms.anthropic.pass_through.messages.interceptors import advisor
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fireworks-key")
+    model: Final = "fireworks_ai/accounts/fireworks/models/kimi-k3"
+    with respx.mock(assert_all_called=False) as upstream:
+        provider: Final = upstream.route().mock(
+            return_value=_chat_completion({"role": "assistant", "content": "Final answer."}, "stop")
+        )
+        with pytest.raises(litellm.MissingMessageRoleError):
+            await advisor.AdvisorOrchestrationHandler().handle(
+                model=model,
+                messages=[{"role": "developer", "content": "Be terse."}, *MESSAGES],
+                tools=[{**ADVISOR_TOOL, "model": model}],
+                stream=False,
+                max_tokens=512,
+                custom_llm_provider="fireworks_ai",
+                drop_params=drop_params,
+            )
+
+    assert provider.call_count == 0
+
+
+def _stub_executor_around_real_advisor(advisor_model: str) -> Callable[..., Awaitable[object]]:
+    from litellm.llms.anthropic.pass_through.messages.interceptors import advisor
+
+    real_call: Final = advisor._call_messages_handler
+    executor_replies: Final = iter([_make_advisor_tool_use_response(), _make_text_response("Final answer.")])
+
+    async def executor_or_real_advisor(model, messages, tools, stream, max_tokens, **kwargs):
+        if model == advisor_model:
+            return await real_call(model, messages, tools, stream, max_tokens, **kwargs)
+        return next(executor_replies)
+
+    return executor_or_real_advisor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", [False, None, "false", 0], ids=["false", "unset", "string", "int"])
+async def test_advisor_sub_call_rejects_a_made_up_role_when_the_request_turns_drop_params_off(
+    monkeypatch: pytest.MonkeyPatch, drop_params: object
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.llms.anthropic.pass_through.messages.interceptors import advisor
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fireworks-key")
+    advisor_model: Final = "fireworks_ai/accounts/fireworks/models/kimi-k3"
+    with (
+        respx.mock(assert_all_called=False) as upstream,
+        patch.object(advisor, "_call_messages_handler", side_effect=_stub_executor_around_real_advisor(advisor_model)),
+        patch.object(proxy_server, "llm_router", None),
+    ):
+        provider: Final = upstream.route().mock(
+            return_value=_chat_completion({"role": "assistant", "content": "Use trial division."}, "stop")
+        )
+        with pytest.raises(litellm.MissingMessageRoleError):
+            await advisor.AdvisorOrchestrationHandler().handle(
+                model="openai/gpt-4o-mini",
+                messages=[{"role": "developer", "content": "Be terse."}, *MESSAGES],
+                tools=[{**ADVISOR_TOOL, "model": advisor_model}],
+                stream=False,
+                max_tokens=512,
+                custom_llm_provider="openai",
+                drop_params=drop_params,
+            )
+
+    assert provider.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_advisor_sub_call_keeps_its_deployment_drop_params_when_the_request_turns_it_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.llms.anthropic.pass_through.messages.interceptors import advisor
+    from litellm.router import Router
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fireworks-key")
+    advisor_model: Final = "fireworks_ai/accounts/fireworks/models/kimi-k3"
+    router: Final = Router(
+        model_list=[{"model_name": advisor_model, "litellm_params": {"model": advisor_model, "drop_params": True}}],
+        num_retries=0,
+    )
+
+    with (
+        respx.mock() as upstream,
+        patch.object(advisor, "_call_messages_handler", side_effect=_stub_executor_around_real_advisor(advisor_model)),
+        patch.object(proxy_server, "llm_router", router),
+    ):
+        provider: Final = upstream.route().mock(
+            return_value=_chat_completion({"role": "assistant", "content": "Use trial division."}, "stop")
+        )
+        result: Final = await advisor.AdvisorOrchestrationHandler().handle(
+            model="openai/gpt-4o-mini",
+            messages=[{"role": "developer", "content": "Be terse."}, *MESSAGES],
+            tools=[{**ADVISOR_TOOL, "model": advisor_model}],
+            stream=False,
+            max_tokens=512,
+            custom_llm_provider="openai",
+            drop_params=False,
+        )
+        sent_roles: Final = _sent_roles(provider.calls)
+
+    assert (result["content"][0]["text"], sent_roles) == ("Final answer.", [["user", "user"]])

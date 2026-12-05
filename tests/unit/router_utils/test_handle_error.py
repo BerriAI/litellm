@@ -309,3 +309,33 @@ async def test_an_image_answer_without_an_image_sends_no_llm_exception_alert(
     await send_llm_exception_alert(router, {"model": "image-group", "prompt": "draw a tree"}, "traceback", exception)
 
     assert router.slack_alerting_logger.send_alert.called is alerted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exception", "alerted"),
+    (
+        pytest.param(
+            litellm.MissingMessageRoleError(
+                message="messages.0.role: Field required", model="m", llm_provider="openai"
+            ),
+            False,
+            id="role_less_message",
+        ),
+        pytest.param(
+            litellm.MalformedRequestFieldError(
+                message="tools: Input should be a valid list", model="m", llm_provider="openai"
+            ),
+            True,
+            id="malformed_tools",
+        ),
+    ),
+)
+async def test_send_llm_exception_alert_skips_only_a_role_less_request(exception: Exception, alerted: bool) -> None:
+    from litellm.router_utils.handle_error import send_llm_exception_alert
+
+    router: Final = SimpleNamespace(slack_alerting_logger=AsyncMock())
+
+    await send_llm_exception_alert(router, {"model": "m", "messages": [{"content": "hi"}]}, "traceback", exception)
+
+    assert router.slack_alerting_logger.send_alert.called is alerted
