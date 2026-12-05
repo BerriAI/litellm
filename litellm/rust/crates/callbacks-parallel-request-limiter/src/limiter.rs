@@ -276,6 +276,7 @@ pub struct PreCallInputs {
     pub phase: Phase,
     pub call_id: Option<String>,
     pub nested: bool,
+    pub admitted_mcp_rpm: Vec<Status>,
     pub identity: Option<String>,
     pub policy: PolicyFacts,
     pub metadata: AuthMetadata,
@@ -337,6 +338,35 @@ impl Default for CapSettings {
             responses_min_output_tokens: 16,
         }
     }
+}
+
+fn apply_mcp_rpm_admission(
+    descriptors: &mut [Descriptor],
+    admitted: &[Status],
+) -> Option<Response> {
+    for charged in admitted {
+        let limits = descriptors
+            .iter_mut()
+            .find(|descriptor| {
+                charged.descriptor_key == descriptor.key
+                    && charged.descriptor_value.as_ref() == Some(&descriptor.value)
+            })
+            .and_then(|descriptor| descriptor.rate_limit.as_mut());
+        if let Some(limit) = limits.and_then(|limits| limits.requests_per_unit.take()) {
+            let used = charged
+                .current_limit
+                .saturating_sub(charged.limit_remaining);
+            if used > limit {
+                return Some(Response::over(Status {
+                    code: Code::OverLimit,
+                    current_limit: limit,
+                    limit_remaining: limit.saturating_sub(used),
+                    ..charged.clone()
+                }));
+            }
+        }
+    }
+    None
 }
 
 fn non_empty(text: &str) -> Option<String> {
@@ -2044,7 +2074,7 @@ impl ParallelRequestLimiter {
                 }
                 Err(error) => return Err(CallbackError::Failed(error.to_string())),
             };
-            let descriptors: Vec<Descriptor> =
+            let mut descriptors: Vec<Descriptor> =
                 match serde_json::from_value(Value::Array(built.descriptors)) {
                     Ok(descriptors) => descriptors,
                     Err(error) => {
@@ -2057,6 +2087,19 @@ impl ParallelRequestLimiter {
                         };
                     }
                 };
+            if nested_tool_call
+                && let Some(over) =
+                    apply_mcp_rpm_admission(&mut descriptors, &inputs.admitted_mcp_rpm)
+                && let Some(abort) = refusal::rate_limited(
+                    &over,
+                    &descriptors,
+                    requested_model.as_deref(),
+                    self.engine.now(),
+                    self.engine.settings().window_size,
+                )
+            {
+                return Ok(Err(abort));
+            }
             (
                 PreCallFacts {
                     descriptors,

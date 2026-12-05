@@ -744,6 +744,68 @@ async def test_latest_alias_project_io_frame_reservations_charge_both_names() ->
             assert await handler.rate_limits.get(counter) == expected
 
 
+def _mcp_request_logger() -> LiteLLMLoggingObj:
+    return LiteLLMLoggingObj(
+        model="MCP: add",
+        messages=[],
+        stream=False,
+        call_type="call_mcp_tool",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="mcp-request",
+        function_id="mcp-request",
+    )
+
+
+@pytest.mark.asyncio
+async def test_mcp_dispatch_charges_the_resolved_team_and_reuses_the_key_charge_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    proxy: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    monkeypatch.setattr(litellm, "callbacks", [handler])
+    key: Final = hash_token("sk-mcp-dispatch")
+    caller: Final = UserAPIKeyAuth(api_key=key, rpm_limit=2)
+    team: Final = caller.model_copy(update={"team_id": "tools", "team_rpm_limit": 2})
+    logger: Final = _mcp_request_logger()
+    envelope: Final = {"litellm_logging_obj": logger, "litellm_call_id": logger.litellm_call_id}
+    dispatch: Final = {"litellm_logging_obj": logger, "mcp_tool_name": "add"}
+    await proxy.pre_call_hook(user_api_key_dict=caller, data=envelope, call_type="call_mcp_tool")
+    await proxy.pre_call_hook(user_api_key_dict=team, data=dispatch, call_type="call_mcp_tool")
+    assert _local(handler, _counter("api_key", key, "requests")) == 1
+    assert _local(handler, _counter("team", "tools", "requests")) == 1
+
+    await proxy.pre_call_hook(user_api_key_dict=team, data=dispatch, call_type="call_mcp_tool")
+    assert _local(handler, _counter("api_key", key, "requests")) == 2
+    assert _local(handler, _counter("team", "tools", "requests")) == 2
+    with pytest.raises(ProxyRateLimitError):
+        await proxy.pre_call_hook(user_api_key_dict=team, data=dispatch, call_type="call_mcp_tool")
+
+
+@pytest.mark.asyncio
+async def test_mcp_dispatch_enforces_a_stricter_limit_on_an_already_charged_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    proxy: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    monkeypatch.setattr(litellm, "callbacks", [handler])
+    key: Final = hash_token("sk-mcp-resolved-quota")
+    caller: Final = UserAPIKeyAuth(api_key=key, rpm_limit=2)
+    logger: Final = _mcp_request_logger()
+    await asyncio.create_task(proxy.pre_call_hook(user_api_key_dict=caller, data={}, call_type="call_mcp_tool"))
+    await proxy.pre_call_hook(
+        user_api_key_dict=caller,
+        data={"litellm_logging_obj": logger, "litellm_call_id": logger.litellm_call_id},
+        call_type="call_mcp_tool",
+    )
+    with pytest.raises(ProxyRateLimitError, match="api_key"):
+        await proxy.pre_call_hook(
+            user_api_key_dict=caller.model_copy(update={"rpm_limit": 1}),
+            data={"litellm_logging_obj": logger, "mcp_tool_name": "add"},
+            call_type="call_mcp_tool",
+        )
+    assert _local(handler, _counter("api_key", key, "requests")) == 2
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "description", [None, "Gateway metadata, not caller input. " * 100], ids=["unlisted", "listed"]
