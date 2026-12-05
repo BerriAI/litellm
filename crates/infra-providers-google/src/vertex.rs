@@ -28,7 +28,7 @@ use litellm_ports::provider::{
     FilesProvider, FineTuningProvider, FrozenBody, FrozenRequest, ImagesProvider,
     InteractionsProvider, MessagesProvider, NoBetaPlacements, Outcome, ParamMatrix, Protocol,
     ProtocolSet, Provider, ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials,
-    UpstreamError, VideoProvider, upstream_model_of,
+    UpstreamError, VectorStoresProvider, VideoProvider, upstream_model_of,
 };
 use litellm_protocol::{chat, embeddings, messages};
 use litellm_util::framer::sse::SseEvent;
@@ -271,7 +271,8 @@ pub(crate) fn resource_url(
     Ok(endpoint(d.base_url, &path, None))
 }
 
-/// The media protocols a Google model serves instead of chat: Imagen generates and edits.
+/// The media protocols a Google model serves instead of chat: Imagen generates and edits; a
+/// Vertex AI Search deployment serves no model protocol.
 fn media_protocols(model: &str) -> Option<ProtocolSet> {
     let protocols = if crate::rerank::serves(model) {
         ProtocolSet::EMPTY.with(Protocol::Rerank)
@@ -283,6 +284,8 @@ fn media_protocols(model: &str) -> Option<ProtocolSet> {
         ProtocolSet::EMPTY.with(Protocol::Transcription)
     } else if crate::audio::serves_speech(model) {
         ProtocolSet::EMPTY.with(Protocol::Speech)
+    } else if crate::vertex_vector_stores::serves_search(model) {
+        ProtocolSet::EMPTY
     } else {
         return None;
     };
@@ -530,7 +533,8 @@ impl VertexAdapter {
     }
 
     /// Chat (Gemini), Messages (Claude), embeddings, Claude's token count and the endpoint
-    /// families (images, audio, rerank, video, files, batches, fine-tuning, interactions).
+    /// families (images, audio, rerank, video, files, batches, fine-tuning, interactions, vector
+    /// stores).
     pub fn ports(self) -> ProviderPorts {
         let adapter = Arc::new(self);
         ProviderPorts {
@@ -550,6 +554,7 @@ impl VertexAdapter {
                 batches: Some(Arc::clone(&adapter) as Arc<dyn BatchesProvider>),
                 fine_tuning: Some(Arc::clone(&adapter) as Arc<dyn FineTuningProvider>),
                 interactions: Some(Arc::clone(&adapter) as Arc<dyn InteractionsProvider>),
+                vector_stores: Some(Arc::clone(&adapter) as Arc<dyn VectorStoresProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,
