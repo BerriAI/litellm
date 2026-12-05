@@ -393,6 +393,7 @@ class RequestBody(TypedDict, total=False):
     labels: dict[str, str]
     serviceTier: str
     continuationToken: str  # writable-ok: transform_request_body fills the body field by field
+    session_id: str  # writable-ok: transform_request_body forwards caller session affinity for Vertex Gemini
 
 
 class CachedContentRequestBody(TypedDict, total=False):
