@@ -75,6 +75,26 @@ describe("UserEditView", () => {
     cleanup();
   });
 
+  it("sends an empty window list only after the last stored budget window is removed", async () => {
+    const userData = {
+      ...MOCK_USER_DATA,
+      user_info: {
+        ...MOCK_USER_DATA.user_info,
+        budget_limits: [{ budget_duration: "7d", max_budget: 30 }],
+      },
+    };
+    renderWithProviders(<UserEditView {...defaultProps} userData={userData} />);
+    const save = screen.getByRole("button", { name: /save changes/i });
+    fireEvent.click(save);
+    await waitFor(() => expect(defaultProps.onSubmit).toHaveBeenCalledTimes(1));
+    expect(defaultProps.onSubmit.mock.lastCall?.[0]).not.toHaveProperty("budget_limits");
+    fireEvent.click(screen.getByRole("button", { name: "✕" }));
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(defaultProps.onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({ budget_limits: [] })),
+    );
+  });
+
   it("should render", async () => {
     renderWithProviders(<UserEditView {...defaultProps} />);
 

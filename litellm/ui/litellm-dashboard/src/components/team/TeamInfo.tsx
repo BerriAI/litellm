@@ -1,3 +1,5 @@
+import { budgetWindowFields, type BudgetWindowFields } from "@/components/key_team_helpers/budgetWindowFields";
+import { BudgetWindowsEditor } from "@/components/key_team_helpers/BudgetWindowsEditor";
 import { displayTimestamp } from "@/i18n/displayDate";
 import { LensControls, LensTabTrigger } from "@/components/lens/LensControls";
 import { readLensPolicy, type LensPolicy } from "@/components/lens/lensPolicy";
@@ -335,6 +337,7 @@ export interface TeamData {
     tpd_limit?: number | null;
     max_budget: number | null;
     soft_budget?: number | null;
+    budget_limits?: BudgetWindowFields | null;
     budget_duration: string | null;
     model_max_budget?: StoredModelMaxBudget | null;
     model_max_budget_usage?: Record<string, ModelBudgetUsage> | null;
@@ -416,6 +419,7 @@ const buildTeamUpdateFieldsSchema = (t: TFunction) => {
     models: z.array(z.string()).optional(),
     max_budget: numericInputSchema,
     soft_budget: numericInputSchema,
+    budget_limits: budgetWindowFields.optional(),
     max_budget_alert_emails: budgetAlertRowsSchema((issue) =>
       issue === "thresholdRange"
         ? t("teams.teamInfo.validation.thresholdRange")
@@ -586,6 +590,7 @@ const toTeamFormValues = (
   max_budget_alert_emails: [...budgetAlertRowsFromMetadata(info.metadata, KEY_MAX_BUDGET_ALERT_EMAILS_KEY)],
   soft_budget_alerting_emails: legacySoftBudgetRecipientsText(info.metadata?.soft_budget_alerting_emails),
   budget_duration: info.budget_duration,
+  budget_limits: info.budget_limits ?? [],
   tpm_limit: info.tpm_limit,
   rpm_limit: info.rpm_limit,
   tpd_limit: info.tpd_limit,
@@ -1231,6 +1236,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         model_rpm_limit: modelRpmLimit,
         max_budget: numberOrNull(values.max_budget),
         soft_budget: numberOrNull(values.soft_budget),
+        ...(form.getFieldState("budget_limits").isDirty && { budget_limits: values.budget_limits }),
         budget_duration: values.budget_duration ?? null,
         metadata: {
           ...parsedMetadata,
@@ -2204,6 +2210,12 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                         value={value}
                         onChange={(next) => onChange(next ?? null)}
                       />
+                    )}
+                  </FormField>
+
+                  <FormField control={form.control} name="budget_limits" label={t("createKey.budgetWindows.label")}>
+                    {({ value, onChange }) => (
+                      <BudgetWindowsEditor value={value ?? []} onChange={onChange} validateWindows />
                     )}
                   </FormField>
 

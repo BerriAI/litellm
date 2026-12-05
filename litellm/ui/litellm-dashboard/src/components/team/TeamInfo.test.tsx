@@ -1820,6 +1820,26 @@ describe("TeamInfoView", () => {
       return vi.mocked(networking.teamUpdateCall).mock.calls[0][1] as Record<string, unknown>;
     };
 
+    it("changes a stored team window without changing the other cap", async () => {
+      const user = userEvent.setup({ delay: null });
+      vi.mocked(networking.teamInfoCall).mockResolvedValue(
+        createMockTeamData({
+          budget_limits: [
+            { budget_duration: "1h", max_budget: 2 },
+            { budget_duration: "7d", max_budget: 30 },
+          ],
+        }),
+      );
+      renderWithProviders(<TeamInfoView {...defaultProps} />);
+      await openSettingsEditor(user);
+      fireEvent.change(screen.getByDisplayValue("30"), { target: { value: "42" } });
+      await user.click(screen.getByRole("button", { name: /save changes/i }));
+      expect((await savedPayload()).budget_limits).toEqual([
+        { budget_duration: "1h", max_budget: 2 },
+        { budget_duration: "7d", max_budget: 42 },
+      ]);
+    });
+
     it("shows the stored per-model budget and its current spend in the read-only settings view", async () => {
       const user = userEvent.setup({ delay: null });
       vi.mocked(networking.teamInfoCall).mockResolvedValue(teamWithModelBudget());
