@@ -1678,6 +1678,57 @@ async def test_patch_guardrail_rejects_invalid_logging_only_scope_with_422(mocke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ("create", "patch", "delete"))
+async def test_failed_guardrail_commit_keeps_the_previous_live_policy(
+    mocker, monkeypatch, mock_guardrail_registry, action: str
+) -> None:
+    handler, stored = _setup_patch_scope_guardrail(
+        mocker,
+        monkeypatch,
+        mock_guardrail_registry,
+        _PatchScopeSupportedGuardrail,
+        "failed_commit_policy",
+        {"mode": "pre_call", "default_on": True},
+    )
+    guardrail_id: Final = stored["guardrail_id"]
+    prior_callbacks: Final = tuple(litellm.callbacks)
+    prisma = _transactional_prisma(mocker.Mock())
+    prisma.tx.return_value.__aexit__.side_effect = RuntimeError("Commit rejected")
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", prisma)
+    new_guardrail: Final = Guardrail(
+        guardrail_id="rejected-create",
+        guardrail_name="Rejected create",
+        litellm_params={"guardrail": "failed_commit_policy", "mode": "post_call", "default_on": True},
+    )
+    mock_guardrail_registry.add_guardrail_to_db.return_value = new_guardrail
+    if action == "create":
+        write = create_guardrail(CreateGuardrailRequest(guardrail=new_guardrail), MOCK_ADMIN_USER)
+    elif action == "patch":
+        write = patch_guardrail(
+            guardrail_id,
+            PatchGuardrailRequest(litellm_params=BaseLitellmParams(mode="post_call")),
+            MOCK_ADMIN_USER,
+        )
+    else:
+        write = delete_guardrail(guardrail_id, MOCK_ADMIN_USER)
+
+    try:
+        with pytest.raises(HTTPException, match="Commit rejected") as rejected:
+            await write
+
+        assert rejected.value.status_code == 500
+        assert handler.get_guardrail_by_id("rejected-create") is None
+        callback = handler.guardrail_id_to_custom_guardrail[guardrail_id]
+        assert callback is not None
+        assert callback.should_run_guardrail(data={}, event_type=GuardrailEventHooks.pre_call)
+        assert not callback.should_run_guardrail(data={}, event_type=GuardrailEventHooks.post_call)
+        assert tuple(litellm.callbacks) == prior_callbacks
+    finally:
+        handler.delete_in_memory_guardrail(guardrail_id)
+        handler.delete_in_memory_guardrail("rejected-create")
+
+
+@pytest.mark.asyncio
 async def test_patch_guardrail_clears_scope_when_logging_only_mode_is_removed(
     mocker, monkeypatch, mock_guardrail_registry
 ):

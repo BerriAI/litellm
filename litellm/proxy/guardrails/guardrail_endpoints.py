@@ -564,6 +564,7 @@ async def create_guardrail(
 
             await write.record(str(guardrail_id), result)
 
+            write.preserve_runtime(IN_MEMORY_GUARDRAIL_HANDLER, str(guardrail_id))
             try:
                 IN_MEMORY_GUARDRAIL_HANDLER.initialize_guardrail(
                     guardrail=cast(Guardrail, result),  # cast-ok: registry returns the input guardrail plus its ID
@@ -708,6 +709,7 @@ async def _apply_guardrail_update(
 
             await write.record(guardrail_id, saved_guardrail, before=existing_guardrail)
 
+            write.preserve_runtime(IN_MEMORY_GUARDRAIL_HANDLER, guardrail_id)
             try:
                 IN_MEMORY_GUARDRAIL_HANDLER.sync_guardrail_from_db(
                     guardrail=cast(Guardrail, result),  # cast-ok: registry returns the saved Guardrail as a dict
@@ -801,6 +803,7 @@ async def delete_guardrail(
 
             guardrail_name: Final = result.get("guardrail_name", "Unknown")
 
+            write.preserve_runtime(IN_MEMORY_GUARDRAIL_HANDLER, guardrail_id)
             try:
                 IN_MEMORY_GUARDRAIL_HANDLER.delete_in_memory_guardrail(
                     guardrail_id=guardrail_id,
@@ -1568,6 +1571,7 @@ async def patch_guardrail(
 
             await write.record(guardrail_id, result, before=existing_guardrail)
 
+            write.preserve_runtime(IN_MEMORY_GUARDRAIL_HANDLER, guardrail_id)
             try:
                 IN_MEMORY_GUARDRAIL_HANDLER.sync_guardrail_from_db(
                     guardrail=guardrail,

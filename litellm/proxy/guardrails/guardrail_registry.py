@@ -1139,6 +1139,48 @@ class InMemoryGuardrailHandler:
         """
         return self._sources.get(guardrail_id)
 
+    def runtime_restore(self, guardrail_id: str) -> Callable[[], None]:
+        guardrail: Final = self.get_guardrail_by_id(guardrail_id)
+        source: Final = self.get_source(guardrail_id)
+        primary: Final = self.guardrail_id_to_custom_guardrail.get(guardrail_id)
+        siblings: Final = self.guardrail_id_to_sibling_callbacks.get(guardrail_id, ())
+        tracked: Final = self._tracked_callbacks(guardrail_id)
+        tracked_ids: Final = frozenset(map(id, tracked))
+        manager: Final = litellm.logging_callback_manager
+        with manager.callback_lists_lock:
+            callback_lists: Final = (
+                litellm.callbacks,
+                litellm.input_callback,
+                litellm.success_callback,
+                litellm.failure_callback,
+                litellm._async_success_callback,  # pyright: ignore[reportPrivateUsage]  # restore callback order
+                litellm._async_failure_callback,  # pyright: ignore[reportPrivateUsage]  # restore callback order
+            )
+            placements: Final = tuple(
+                tuple((index, callback) for index, callback in enumerate(callbacks) if id(callback) in tracked_ids)
+                for callbacks in callback_lists
+            )
+
+        def restore() -> None:
+            if (
+                self.get_guardrail_by_id(guardrail_id) is guardrail
+                and self.get_source(guardrail_id) == source
+                and self._tracked_callbacks(guardrail_id) == tracked
+            ):
+                return
+            with manager.callback_lists_lock:
+                self.delete_in_memory_guardrail(guardrail_id)
+                if guardrail is not None and source is not None:
+                    self.IN_MEMORY_GUARDRAILS[guardrail_id] = guardrail
+                    self._sources[guardrail_id] = source
+                    self.guardrail_id_to_custom_guardrail[guardrail_id] = primary
+                    self.guardrail_id_to_sibling_callbacks[guardrail_id] = siblings
+                    for callbacks, saved in zip(callback_lists, placements, strict=True):
+                        for index, callback in saved:
+                            callbacks.insert(index, callback)
+
+        return restore
+
     def list_config_guardrails(self) -> list[Guardrail]:
         """
         List in-memory guardrails owned by config.yaml.

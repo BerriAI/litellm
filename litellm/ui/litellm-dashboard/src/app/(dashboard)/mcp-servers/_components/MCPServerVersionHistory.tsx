@@ -25,7 +25,15 @@ export function MCPServerVersionHistory({ serverId }: { serverId: string }) {
   const [rollbackVersion, setRollbackVersion] = useState<number | null>(null);
   const [rolledBack, setRolledBack] = useState(false);
   const listParams = { params: { path: { server_id: serverId } } };
-  const history = $api.useQuery("get", versionsPath, listParams);
+  const history = $api.useInfiniteQuery("get", versionsPath, listParams, {
+    pageParamName: "before_version",
+    initialPageParam: null,
+    getNextPageParam: (page) => {
+      const oldest = page.at(-1)?.version;
+      return page.length === 100 && oldest !== undefined && oldest > 1 ? oldest : undefined;
+    },
+  });
+  const versions = history.data?.pages.flat() ?? [];
   const detail = $api.useQuery(
     "get",
     "/v1/mcp/server/{server_id}/versions/{version}",
@@ -59,8 +67,8 @@ export function MCPServerVersionHistory({ serverId }: { serverId: string }) {
       {rolledBack && <p role="status">{t("mcpServers.serverView.versions.restored")}</p>}
       {history.isPending && <p>{t("mcpServers.serverView.versions.loading")}</p>}
       {history.isError && <p role="alert">{t("mcpServers.serverView.versions.historyError")}</p>}
-      {history.data?.length === 0 && <p>{t("mcpServers.serverView.versions.empty")}</p>}
-      {!!history.data?.length && (
+      {history.isSuccess && versions.length === 0 && <p>{t("mcpServers.serverView.versions.empty")}</p>}
+      {versions.length > 0 && (
         <Table>
           <TableHeader>
             <TableRow>
@@ -72,7 +80,7 @@ export function MCPServerVersionHistory({ serverId }: { serverId: string }) {
             </TableRow>
           </TableHeader>
           <TableBody>
-            {history.data.map((entry) => (
+            {versions.map((entry) => (
               <TableRow key={entry.version}>
                 <TableCell>{entry.version}</TableCell>
                 <TableCell>{t(`mcpServers.serverView.versions.types.${entry.change_type}`)}</TableCell>
@@ -97,6 +105,11 @@ export function MCPServerVersionHistory({ serverId }: { serverId: string }) {
             ))}
           </TableBody>
         </Table>
+      )}
+      {history.hasNextPage && (
+        <Button variant="outline" disabled={history.isFetching} onClick={() => void history.fetchNextPage()}>
+          {t("mcpServers.serverView.versions.loadOlder")}
+        </Button>
       )}
       {selectedVersion !== null && (
         <section>

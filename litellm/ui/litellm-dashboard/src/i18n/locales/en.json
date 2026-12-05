@@ -14657,6 +14657,7 @@
         "scope": "Restore server names, descriptions, instructions, tool settings, and limits. Connections, access settings, and credentials are not restored.",
         "restored": "Version restored. A new history entry was added.",
         "loading": "Loading version history…",
+        "loadOlder": "Load older versions",
         "historyError": "Version history could not be loaded.",
         "detailError": "The version snapshot could not be loaded.",
         "empty": "No versions have been recorded yet.",

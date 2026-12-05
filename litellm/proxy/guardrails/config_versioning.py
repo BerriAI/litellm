@@ -1,5 +1,5 @@
 from collections.abc import AsyncGenerator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -13,6 +13,7 @@ from litellm.types.guardrails import Guardrail
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_GuardrailsTable
 
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
     from litellm.proxy.utils import PrismaClient
     from litellm.repositories.prisma_protocols import TableActions
 
@@ -57,6 +58,10 @@ class GuardrailConfigWrite:
     db: VersionDatabase
     change: ConfigChange
     table: "TableActions[LiteLLM_GuardrailsTable]"
+    undo_runtime: ExitStack
+
+    def preserve_runtime(self, handler: "InMemoryGuardrailHandler", guardrail_id: str) -> None:
+        self.undo_runtime.callback(handler.runtime_restore(guardrail_id))
 
     async def record(
         self, guardrail_id: str, guardrail: Mapping[str, object], *, before: Mapping[str, object] | None = None
@@ -70,12 +75,21 @@ class GuardrailConfigWrite:
 async def guardrail_config_write(
     prisma_client: "PrismaClient", change: ConfigChange, guardrail_id: str | None = None
 ) -> AsyncGenerator[GuardrailConfigWrite]:
-    async with prisma_client.tx() as tx:
-        if guardrail_id is not None:
-            rows: Final = await tx.query_raw(
-                'SELECT status FROM "LiteLLM_GuardrailsTable" WHERE guardrail_id = $1 FOR UPDATE', guardrail_id
-            )
-            if change.change_type == "rollback" and rows and _PARAMS.validate_python(rows[0]).get("status") != "active":
-                raise HTTPException(status_code=409, detail="Only active guardrails can be rolled back")
-        yield GuardrailConfigWrite(tx, change, tx.litellm_guardrailstable)
+    from litellm.proxy.guardrails.guardrail_registry import GUARDRAIL_RECONCILE_LOCK
+
+    async with GUARDRAIL_RECONCILE_LOCK:
+        with ExitStack() as undo_runtime:
+            async with prisma_client.tx() as tx:
+                if guardrail_id is not None:
+                    rows: Final = await tx.query_raw(
+                        'SELECT status FROM "LiteLLM_GuardrailsTable" WHERE guardrail_id = $1 FOR UPDATE', guardrail_id
+                    )
+                    if (
+                        change.change_type == "rollback"
+                        and rows
+                        and _PARAMS.validate_python(rows[0]).get("status") != "active"
+                    ):
+                        raise HTTPException(status_code=409, detail="Only active guardrails can be rolled back")
+                yield GuardrailConfigWrite(tx, change, tx.litellm_guardrailstable, undo_runtime)
+            undo_runtime.pop_all()
     await publish_config_change_for_object_type("litellm_guardrailstable")
