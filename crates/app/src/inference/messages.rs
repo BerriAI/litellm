@@ -15,13 +15,12 @@ use litellm_domain::router::commit::EventKind;
 
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
-use litellm_protocol::chat;
+use litellm_protocol::{chat, responses};
 
 use super::mock_stream::pieces;
 use super::{CallEndpoint, Identity, Join, MOCK_TEXT, SeamOutput, decode_values, encode_values};
-use crate::bridge::b3;
 use crate::bridge::b7::{ReplyCx, ResponseError, StreamFault, Streamed};
-use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport};
+use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport, b3, b4};
 use crate::error::AppError;
 
 pub struct MessagesEndpoint;
@@ -38,7 +37,7 @@ impl CallEndpoint for MessagesEndpoint {
     }
 
     fn serves_bridge(bridge: Bridge) -> bool {
-        bridge == Bridge::B3
+        matches!(bridge, Bridge::B3 | Bridge::B4)
     }
 
     fn to_chat(
@@ -60,6 +59,27 @@ impl CallEndpoint for MessagesEndpoint {
         cx: &ReplyCx<'_>,
     ) -> Option<BoxStream<'static, Result<Streamed<StreamEvent>, StreamFault>>> {
         Some(b3::stream(stream, cx).boxed())
+    }
+
+    fn to_responses(
+        req: &messages::Request,
+        cx: &BridgeCx<'_>,
+    ) -> Option<Result<(responses::Request, LossyReport), BridgeError>> {
+        Some(b4::request(req, cx))
+    }
+
+    fn from_responses_response(
+        resp: responses::Response,
+        cx: &ReplyCx<'_>,
+    ) -> Option<Result<(messages::Response, LossyReport), ResponseError>> {
+        Some(b4::response(resp, cx))
+    }
+
+    fn from_responses_stream(
+        stream: BoxStream<'static, Result<responses::StreamEvent, StreamFault>>,
+        cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<StreamEvent>, StreamFault>>> {
+        Some(b4::stream(stream, cx).boxed())
     }
 
     fn max_tokens(req: &messages::Request) -> Option<u64> {

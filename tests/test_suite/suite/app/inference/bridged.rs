@@ -464,26 +464,57 @@ async fn a_responses_request_the_bridge_refuses_is_the_clients_error() {
 }
 
 #[tokio::test]
-async fn a_deployment_that_needs_an_unserved_bridge_is_still_unavailable() {
+async fn messages_through_a_responses_deployment_is_answered_whole_and_streamed() {
     bounded(async {
-        let mut rig = Rig::open("bridged_unserved", Setup::default()).await;
-        let group = rig
-            .group("responses-only", ModelGroupKind::Exact, quick(|_| {}))
-            .await;
-        rig.deployment(group, STUB_RESPONSES, closed_base(), PRICED_MODEL)
-            .await;
-        rig.publish().await;
-        let body = json!({
-            "model": "responses-only", "max_tokens": 9,
-            "litellm": {"num_retries": 0, "disable_fallbacks": true},
-            "messages": [{"role": "user", "content": "hi"}],
-        });
-        let error = messages(&rig, body)
+        let rig = open_on("bridged_messages_responses", STUB_RESPONSES, PRICED_MODEL).await;
+        let response = messages(&rig, messages_body(false, json!({})))
             .await
-            .expect_err("no bridge serves this");
-        assert!(
-            matches!(error, AppError::BridgeUnavailable { .. }),
-            "{error:?}"
+            .unwrap();
+        let body = complete_json(response.body);
+        assert_eq!(body["type"], "message", "{body}");
+        assert_eq!(body["content"][0]["text"], "hello", "{body}");
+        assert_eq!(body["stop_reason"], "end_turn", "{body}");
+        let sent = only_sent(&rig.stub_responses.seen);
+        assert_eq!(sent["max_output_tokens"], 64, "{sent}");
+        settled_operations(&rig, 1).await;
+        assert_ledger_usage(&rig, &rig.stub_responses.usage);
+
+        let usage = reported();
+        rig.stub_responses
+            .script(responses_answer("streamed", &usage));
+        let response = messages(&rig, messages_body(true, json!({})))
+            .await
+            .unwrap();
+        let frames = all_frames(stream_of(response.body)).await;
+        let names = event_names(&frames);
+        assert_eq!(
+            names.first().map(String::as_str),
+            Some("message_start"),
+            "{frames:?}"
+        );
+        assert_eq!(
+            names.last().map(String::as_str),
+            Some("message_stop"),
+            "{frames:?}"
+        );
+        let events = payloads(&frames);
+        let text: String = events
+            .iter()
+            .filter_map(|event| event["delta"]["text"].as_str())
+            .collect();
+        assert_eq!(text, "streamed", "{frames:?}");
+        let delta = events
+            .iter()
+            .find(|event| event["type"] == "message_delta")
+            .unwrap_or_else(|| panic!("no message_delta: {frames:?}"));
+        assert_eq!(delta["usage"]["output_tokens"], 5, "{delta}");
+        settled_operations(&rig, 2).await;
+        let items = written(&rig);
+        assert_eq!(items.len(), 2, "one settlement per call");
+        let settled = usage_of(&items[1]);
+        assert_eq!(
+            (settled.input_uncached, settled.output_text),
+            (usage.input_uncached, usage.output_text)
         );
         rig.close().await;
     })
