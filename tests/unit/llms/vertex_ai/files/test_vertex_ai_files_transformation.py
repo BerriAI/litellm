@@ -9,7 +9,7 @@ import json
 import re
 import urllib.parse
 import wave
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import parse_qs, urlparse
@@ -3675,31 +3675,42 @@ def test_a_json_schema_nested_past_the_recursion_cap_goes_as_is(config: VertexAI
     assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == schema
 
 
-def _many_fields_union(seed: int, field_count: int, null_branches: int) -> dict[str, object]:
-    fields: Final = {f"field_{seed}_{index}": {"type": "string"} for index in range(field_count)}
+def _object_or_null_union(fields: Mapping[str, object], null_branches: int) -> dict[str, object]:
     return {
         "type": "object",
-        "properties": {"value": {"anyOf": [{"type": "object", "properties": fields}, *[{"type": "null"}] * null_branches]}},
+        "properties": {
+            "value": {"anyOf": [{"type": "object", "properties": dict(fields)}, *[{"type": "null"}] * null_branches]}
+        },
     }
 
 
+def _large_union(seed: int) -> dict[str, object]:
+    fields: Final = {f"field_{seed}_{index}": {"type": "string", "description": "x" * 4000} for index in range(100)}
+    return _object_or_null_union(fields, null_branches=1)
+
+
+def _small_union_that_grows_large_once_aligned(seed: int) -> dict[str, object]:
+    fields: Final = {f"field_{seed}_{index}".ljust(150, "_"): {"type": "string"} for index in range(40)}
+    return _object_or_null_union(fields, null_branches=100)
+
+
 @pytest.mark.parametrize(
-    ("field_count", "null_branches"),
-    [(8000, 1), (200, 100)],
+    "union",
+    [_large_union, _small_union_that_grows_large_once_aligned],
     ids=["large_schema", "small_schema_that_grows_large_once_aligned"],
 )
 def test_aligned_json_schemas_a_worker_keeps_between_uploads_stay_small(
-    config: VertexAIFilesConfig, field_count: int, null_branches: int
+    config: VertexAIFilesConfig, union: Callable[[int], dict[str, object]]
 ) -> None:
     import gc
     import tracemalloc
 
-    _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _many_fields_union(-1, field_count, null_branches))
+    _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, union(-1))
     gc.collect()
     tracemalloc.start(16)
     try:
         for seed in range(8):
-            _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _many_fields_union(seed, field_count, null_branches))
+            _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, union(seed))
         gc.collect()
         snapshot: Final = tracemalloc.take_snapshot()
     finally:
