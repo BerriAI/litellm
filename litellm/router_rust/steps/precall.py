@@ -40,7 +40,7 @@ from litellm.litellm_core_utils.token_counter import (
 from litellm.router_attempt import for_requested_model
 from litellm.router_python_host import python_host
 from litellm.router_strategy.complexity_router.context_compaction import compaction_pending
-from litellm.rust_bridge.tokenizer import get_encoding
+from litellm.rust_bridge.tokenizer import get_encoding, native_encoding
 from litellm.types.decisions import (
     DecisionsIRMessages,
     DecisionsIRState,
@@ -102,6 +102,11 @@ def _counter(host: "PythonHost", tokenizer: _Tokenizer) -> Callable[..., int]:
         model=tokenizer.model,
         custom_tokenizer=tokenizer.custom,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddingText:
+    text: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +237,26 @@ def _embedding_batch(text_input: object) -> _TextBatch | _TokenIdBatch | None:
 
 def _longest_text_tokens(counter: Callable[..., int], texts: Sequence[str], fits_within: int) -> int:
     return max(_text_tokens(counter, text, fits_within) for text in texts)
+
+
+def _embedding_text_counter(
+    host: "PythonHost", openai_model: str | None, counter: Callable[..., int]
+) -> Callable[..., int]:
+    import litellm
+
+    if openai_model is None or litellm.disable_token_counter is True or not _counts_with_litellm(host):
+        return counter
+    name: Final = openai_tokenizer_encoding_name(openai_model)
+    if name not in ("cl100k_base", "o200k_base"):
+        return counter
+    encoding: Final = native_encoding(name)
+    if encoding is None:
+        return counter
+
+    def count(*, text: str) -> int:
+        return encoding.count(text, fast=True)
+
+    return count
 
 
 def _offload_slices(texts: Sequence[str]) -> tuple[tuple[str, ...], ...]:
@@ -412,7 +437,8 @@ class PreCallFacts:
         self._records: Final = records
         self._request: Final = request
         self._messages: Final = messages
-        self._input: Final = input
+        self._embedding_text: Final = input if isinstance(input, EmbeddingText) else None
+        self._input: Final = input.text if isinstance(input, EmbeddingText) else input
         self._has_input: Final = messages is not None or input is not None
         self._registry: Final = registry
         self._model_infos: Final = {
@@ -460,9 +486,17 @@ class PreCallFacts:
     def _input_is_a_list(self) -> bool:
         return self._messages is None and _is_list(self._input)
 
+    def _count_embedding_text(self, text: str, openai_model: str | None, counter: Callable[..., int]) -> int:
+        text_input: Final = _text_input(text, self._candidate_records())
+        if not isinstance(text_input, str):
+            return 0
+        return _text_tokens(_embedding_text_counter(self._host, openai_model, counter), text_input, self._fits_within())
+
     def _count(self, openai_model: str | None) -> int | None:
         try:
             counter: Final = _counter(self._host, _tokenizer(openai_model))
+            if self._embedding_text is not None:
+                return self._count_embedding_text(self._embedding_text.text, openai_model, counter)
             if not self._input_is_a_list():
                 return _count_tokens(
                     self._host,
@@ -475,8 +509,14 @@ class PreCallFacts:
                 )
             text_input: Final = _text_input(self._input, self._candidate_records())
             match _embedding_batch(text_input):
-                case _TextBatch() if openai_model is None:
-                    return 0
+                case _TextBatch(texts):
+                    return (
+                        0
+                        if openai_model is None
+                        else _longest_text_tokens(
+                            _embedding_text_counter(self._host, openai_model, counter), texts, self._fits_within()
+                        )
+                    )
                 case _:
                     return _input_tokens(self._host, counter, text_input, self._request, self._fits_within())
         except Exception as e:  # noqa: BLE001  # best-effort: an uncountable prompt must not fail the request
@@ -488,6 +528,10 @@ class PreCallFacts:
     async def _count_async(self, openai_model: str | None) -> int | None:
         try:
             counter: Final = _counter(self._host, _tokenizer(openai_model))
+            if self._embedding_text is not None:
+                return await offload_token_count(self._count_embedding_text)(
+                    self._embedding_text.text, openai_model, counter
+                )
             if not self._input_is_a_list():
                 return await offload_token_count(_count_tokens)(
                     self._host,
@@ -504,14 +548,15 @@ class PreCallFacts:
                 else await offload_token_count(_text_input)(self._input, self._candidate_records())
             )
             match _embedding_batch(text_input):
-                case _TextBatch() if openai_model is None:
-                    return 0
                 case _TextBatch(texts):
+                    if openai_model is None:
+                        return 0
                     fits_within: Final = self._fits_within()
                     count_slice: Final = offload_token_count(_longest_text_tokens)
+                    exact_counter: Final = _embedding_text_counter(self._host, openai_model, counter)
                     return max(
                         [
-                            await count_slice(counter, texts_in_slice, fits_within)
+                            await count_slice(exact_counter, texts_in_slice, fits_within)
                             for texts_in_slice in _offload_slices(texts)
                         ]
                     )
@@ -528,6 +573,8 @@ class PreCallFacts:
     def _pdf_repriced(self, models: Mapping[str, str | None], counts: Mapping[str, _DeploymentCount]) -> frozenset[str]:
         """The stand-in counts over their window for a deployment that bills an inline PDF like one image. Only
         litellm's own counter prices a PDF the way the repricing assumes, so a custom one keeps its count."""
+        if self._embedding_text is not None:
+            return frozenset()
         if not counts or compaction_pending(self._request) or not _counts_with_litellm(self._host):
             return frozenset()
         if not _may_carry_an_inline_pdf(self._messages, self._input):

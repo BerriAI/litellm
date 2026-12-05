@@ -82,7 +82,7 @@ def _models_in(ctx: "RoutingContext", group_name: str) -> tuple[Baseline, ...]:
     straight at a provider model rather than at a configured group, and prices under
     its own name because there is no deployment to override it.
     """
-    from litellm.cost_calculator import base_model_for_pricing
+    from litellm.cost.shared.model_resolution import base_model_for_pricing
 
     deployments: Final = ctx.registry().deployments(group_name, source="named")
     if not deployments:
@@ -122,7 +122,7 @@ def _priced(ctx: "RoutingContext", candidate: Baseline) -> tuple[float, Baseline
     dimension to that engine. A candidate that prices to nothing there cannot stand in
     for what the traffic would have cost.
     """
-    from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
+    from litellm.cost.shared.utils import generic_cost_per_token
 
     provider, _, model_name = candidate.model.partition("/")
     try:

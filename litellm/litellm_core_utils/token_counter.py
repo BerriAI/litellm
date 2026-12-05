@@ -62,6 +62,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_custom_tool_format_to_responses_shape,
 )
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
 
 if TYPE_CHECKING:
@@ -1158,6 +1159,8 @@ def _count_messages(
                 pass
             elif key in ("tool_calls", "function_call"):
                 num_tokens += _count_function_call_tokens(key, value, message, params.count_function)
+            elif key == "tool_call_id" and isinstance(value, str):
+                num_tokens += params.count_function(value.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0])
             elif isinstance(value, str):
                 num_tokens += params.count_function(value)
                 if key == "name":

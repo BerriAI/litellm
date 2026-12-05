@@ -91,7 +91,6 @@ _SpendTransactionField: TypeAlias = Literal[
     "key_list_transactions",
     "team_list_transactions",
     "team_member_list_transactions",
-    "ai_tool_list_transactions",
     "org_list_transactions",
     "org_member_list_transactions",
     "project_list_transactions",
@@ -112,7 +111,6 @@ _SPEND_TRANSACTION_FIELDS: Final[tuple[_SpendTransactionField, ...]] = (
     "key_list_transactions",
     "team_list_transactions",
     "team_member_list_transactions",
-    "ai_tool_list_transactions",
     "org_list_transactions",
     "org_member_list_transactions",
     "project_list_transactions",
@@ -497,10 +495,6 @@ class RedisUpdateBuffer:
                 (
                     Litellm_EntityType.TEAM_MEMBER,
                     db_spend_update_transactions.get("team_member_list_transactions"),
-                ),
-                (
-                    Litellm_EntityType.TEAM_MEMBER_AI_TOOL,
-                    db_spend_update_transactions.get("ai_tool_list_transactions"),
                 ),
                 (
                     Litellm_EntityType.ORGANIZATION,
@@ -1132,11 +1126,6 @@ class RedisUpdateBuffer:
             team_list_transactions=_merged_entity_transactions(list_of_transactions, "team_list_transactions"),
             team_member_list_transactions=_merged_entity_transactions(
                 list_of_transactions, "team_member_list_transactions"
-            ),
-            **(
-                {"ai_tool_list_transactions": ai_tools}
-                if (ai_tools := _merged_entity_transactions(list_of_transactions, "ai_tool_list_transactions"))
-                else {}
             ),
             org_list_transactions=_merged_entity_transactions(list_of_transactions, "org_list_transactions"),
             org_member_list_transactions=_merged_entity_transactions(

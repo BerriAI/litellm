@@ -419,8 +419,11 @@ def test_transform_custom_tool_uses_the_flat_responses_shape(tool):
         ({"type": "custom", "custom": {"name": "code_exec", "format": ["grammar"]}}, ["grammar"]),
         ({"type": "custom", "custom": {}, "name": "code_exec", "format": 5}, 5),
         ({"type": "custom", "custom": {}, "name": "code_exec", "format": ["grammar"]}, ["grammar"]),
+        ({"type": "custom", "custom": {"name": "code_exec", "format": "text"}}, "text"),
+        ({"type": "custom", "custom": {"name": "code_exec", "format": False}}, False),
+        ({"type": "custom", "custom": {}, "name": "code_exec", "format": ""}, ""),
     ),
-    ids=("chat-shape-int", "chat-shape-list", "flat-int", "flat-list"),
+    ids=("chat-shape-int", "chat-shape-list", "flat-int", "flat-list", "chat-shape-str", "chat-shape-false", "flat-empty"),
 )
 def test_transform_custom_tool_keeps_a_malformed_format_for_openai_to_reject(tool, bad_format):
     result: Final = OpenAICountTokensConfig().transform_request_to_count_tokens(
