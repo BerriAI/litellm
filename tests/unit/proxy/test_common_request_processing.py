@@ -6233,6 +6233,48 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert proxy_exc.headers["retry-after"] == "3"
         assert not {"authorization", "x-busy-reason", "x-split"} & proxy_exc.headers.keys(), proxy_exc.headers
 
+    @pytest.mark.parametrize("freeze", [dict, MappingProxyType])
+    async def test_keeps_the_hook_headers_without_writing_into_the_raised_ones(
+        self, freeze: Callable[[dict[str, str]], Mapping[str, str]]
+    ) -> None:
+        raised_headers: Final = freeze({"retry-after": "3"})
+
+        proxy_exc: Final = await self._invoke(
+            HTTPException(status_code=429, detail="busy", headers=raised_headers), callback_headers={"x-pod": "pod-1"}
+        )
+
+        assert proxy_exc.headers["retry-after"] == "3"
+        assert proxy_exc.headers["x-pod"] == "pod-1"
+        assert dict(raised_headers) == {"retry-after": "3"}
+
+    async def test_keeps_credential_named_headers_the_hook_sets_and_drops_raised_ones(self) -> None:
+        raised: Final = HTTPException(
+            status_code=429, detail="busy", headers={"retry-after": "3", "x-api-key": "guardrail-secret"}
+        )
+
+        proxy_exc: Final = await self._invoke(raised, callback_headers={"authorization": "Bearer operator-set"})
+
+        assert proxy_exc.headers["authorization"] == "Bearer operator-set"
+        assert "x-api-key" not in proxy_exc.headers
+
+    def test_an_http_exceptions_relayable_headers_survive_the_conversion_under_the_callers(self) -> None:
+        from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
+
+        raised: Final = HTTPException(
+            status_code=429,
+            detail="busy",
+            headers={
+                "Retry-After": "3",
+                "Content-Length": "1",
+                "Authorization": "Bearer guardrail-secret",
+                "x-litellm-call-id": "raised",
+            },
+        )
+
+        converted: Final = proxy_exception_from_http_exception(raised, {"x-litellm-call-id": "call-1"})
+
+        assert converted.headers == {"Retry-After": "3", "x-litellm-call-id": "call-1"}
+
 
 class _FakeClock:
     """Hand-advanced stand-in for time.perf_counter, so the hook's cost is exact and no real time passes."""

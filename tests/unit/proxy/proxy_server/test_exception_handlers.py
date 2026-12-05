@@ -15,6 +15,7 @@ import gc
 import json
 import logging
 import weakref
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Final
@@ -852,6 +853,28 @@ async def test_http_exception_on_a_plain_http_request_keeps_the_default_json_bod
     assert response is not None
     assert response.status_code == 404
     assert json.loads(bytes(response.body)) == {"detail": "not found"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "connect",
+    [lambda: _make_request(path="/v1/models"), lambda: _websocket([])],
+    ids=["http", "connecting-websocket"],
+)
+async def test_http_exception_answers_with_only_the_raised_headers_http_can_carry(
+    connect: Callable[[], Request | WebSocket],
+) -> None:
+    raised: Final = HTTPException(
+        429, "busy", headers={"Retry-After": "3", "Content-Length": "1", "X-Busy-Reason": "queue full \u2192 retry"}
+    )
+
+    response: Final = await otlp_http_exception_handler(connect(), raised)
+
+    assert response is not None
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "3"
+    assert response.headers["content-length"] == str(len(bytes(response.body)))
+    assert "x-busy-reason" not in response.headers
 
 
 @pytest.mark.asyncio

@@ -21,6 +21,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_type,
     proxy_exception_for,
     relayed_provider_specific_fields,
+    route_failure_proxy_exception,
     status_typed_proxy_exception,
     with_litellm_call_id,
 )
@@ -293,7 +294,11 @@ def test_an_http_exceptions_detail_survives_the_wrapping() -> None:
 
 @pytest.mark.parametrize(
     "wrap",
-    [status_typed_proxy_exception, functools.partial(proxy_exception_for, default_status_code=500)],
+    [
+        status_typed_proxy_exception,
+        functools.partial(proxy_exception_for, default_status_code=500),
+        functools.partial(route_failure_proxy_exception, message="busy, retry later", default_status_code=500),
+    ],
 )
 def test_an_http_exceptions_safe_headers_survive_the_wrapping_without_touching_the_raised_ones(
     wrap: Callable[[HTTPException], ProxyException],
@@ -306,12 +311,19 @@ def test_an_http_exceptions_safe_headers_survive_the_wrapping_without_touching_t
         "X-Busy-Reason": "queue full \u2192 retry",
         "X-Split": "1\r\nSet-Cookie: session=stolen",
         "X Spaced": "1",
+        "X-Retry-At": "Wed, 21 Oct 2026 07:28:00 GMT",
+        "X-Busy-Note": "caf\xe9\tfull",
     }
     raised: Final = HTTPException(status_code=429, detail="busy, retry later", headers=dict(raised_headers))
 
     answered: Final = with_litellm_call_id(wrap(raised), "call-1")
 
-    assert answered.headers == {"Retry-After": "3", "x-litellm-call-id": "call-1"}, answered.headers
+    assert answered.headers == {
+        "Retry-After": "3",
+        "X-Retry-At": "Wed, 21 Oct 2026 07:28:00 GMT",
+        "X-Busy-Note": "caf\xe9\tfull",
+        "x-litellm-call-id": "call-1",
+    }, answered.headers
     assert raised.headers == raised_headers, raised.headers
 
 

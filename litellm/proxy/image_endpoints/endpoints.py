@@ -46,6 +46,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     litellm_call_id_headers,
     openai_error_param,
     openai_error_type,
+    relayable_raised_headers,
 )
 from litellm.proxy.route_llm_request import route_request
 from litellm.types.images.main import ImageEditRequestParams
@@ -340,7 +341,7 @@ async def image_generation(
                 message=getattr(e, "message", str(e)),
                 type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
-                headers=litellm_call_id_headers(litellm_call_id),
+                headers={**relayable_raised_headers(e), **(litellm_call_id_headers(litellm_call_id) or {})},
                 code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
             )
         else:

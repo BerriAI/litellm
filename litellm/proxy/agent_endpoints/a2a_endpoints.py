@@ -330,7 +330,7 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
             },
         },
         status_code=int(error.code),
-        headers=error.headers if isinstance(refusal, ProxyException) else refusal.headers,
+        headers=error.headers,
     )
 
 
