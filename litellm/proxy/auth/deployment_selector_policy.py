@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Final
 
 from starlette.requests import Request
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import DEPLOYMENT_SELECTOR_SCOPE_KEY
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -82,6 +83,21 @@ def _model_rate_limits(valid_token: UserAPIKeyAuth) -> Iterator[Mapping[str, obj
         yield as_str_mapping(limits) or {}
 
 
+def _has_dynamic_group_limit(names: frozenset[str], llm_router: RegistryReader) -> bool:
+    from litellm.proxy.hooks.dynamic_rate_limiter import PROXY_DynamicRateLimitHandler
+    from litellm.proxy.hooks.model_capacity_native import NativeDynamicRateLimiter
+
+    enabled: Final = any(
+        callback in ("dynamic_rate_limiter", "dynamic_rate_limiter_v3")
+        or isinstance(callback, (PROXY_DynamicRateLimitHandler, NativeDynamicRateLimiter))
+        for callback in litellm.callbacks
+    )
+    if not enabled:
+        return False
+    groups: Final = (llm_router.registry().group(name) for name in names)
+    return any(group is not None and (group.rpm is not None or group.tpm is not None) for group in groups)
+
+
 def _has_model_rate_limit(valid_token: UserAPIKeyAuth, name: str, llm_router: RegistryReader) -> bool:
     from litellm.proxy.hooks.parallel_request_limiter_v3 import (
         _resolve_ptu_team_ceiling_via_proxy_router,  # pyright: ignore[reportPrivateUsage]  # the limiter's own PTU ceiling lookup
@@ -90,6 +106,7 @@ def _has_model_rate_limit(valid_token: UserAPIKeyAuth, name: str, llm_router: Re
     names: Final = _rate_limited_names(name, llm_router)
     return (
         any(not names.isdisjoint(limits) for limits in _model_rate_limits(valid_token))
+        or _has_dynamic_group_limit(names, llm_router)
         or any(_get_deployment_default_limit(limited, "default_api_key_rpm_limit") is not None for limited in names)
         or any(_get_deployment_default_limit(limited, "default_api_key_tpm_limit") is not None for limited in names)
         or (

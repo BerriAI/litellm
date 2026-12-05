@@ -16,6 +16,7 @@ from litellm.proxy.auth.candidate_model_access import (
     router_candidate_access_check,
 )
 from litellm.proxy.auth.deployment_selector_policy import (
+    has_name_dependent_protection,
     refuse_ambiguous_model_policy,
     refuse_ambiguous_protected_selector,
     request_deployment_selector,
@@ -58,6 +59,21 @@ def _two_names(**params: object) -> Router:
         _deployment("name-a", OTHER, "a-other", "group-a", **params),
         _deployment("name-b", SHARED, "b-shared", "group-b", **params),
     )
+
+
+@pytest.mark.parametrize("callback", ["dynamic_rate_limiter", "dynamic_rate_limiter_v3"])
+@pytest.mark.parametrize("capacity", [{"rpm": 20}, {"tpm": 400}])
+def test_public_model_capacity_is_a_protection_only_with_the_dynamic_limiter(
+    callback: str, capacity: dict[str, int]
+) -> None:
+    router: Final = _router(_deployment("public", SHARED, "shared", "group", **capacity))
+    key: Final = UserAPIKeyAuth(models=["group"])
+    assert not has_name_dependent_protection("public", key, router)
+    litellm.logging_callback_manager.add_litellm_callback(callback)
+    try:
+        assert has_name_dependent_protection("public", key, router)
+    finally:
+        litellm.logging_callback_manager.remove_callback_from_all_lists(callback, require_self=True)
 
 
 def _chat_request(
