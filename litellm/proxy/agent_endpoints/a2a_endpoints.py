@@ -259,6 +259,18 @@ async def _resolve_backend_auth(
     )
 
 
+# Identity / hop headers LiteLLM mints itself. Drop client-supplied copies (any
+# casing) so they cannot sit beside the authenticated values. Other x-litellm-*
+# names, including an admin-allowlisted x-litellm-api-key, still pass through.
+_RESERVED_X_LITELLM_HEADERS: Final = frozenset(
+    {
+        "x-litellm-user-id",
+        "x-litellm-team-id",
+        "x-litellm-trace-id",
+    }
+)
+
+
 def _forwarding_headers(
     caller_identity: Mapping[str, str],
     request_data: Mapping[str, object],
@@ -267,10 +279,11 @@ def _forwarding_headers(
 ) -> dict[str, str] | None:
     backend_auth: Final = tuple(backend_auth_header.items()) if backend_auth_header else ()
     minted_names: Final = frozenset(name.lower() for name, _ in backend_auth)
+    blocked: Final = _RESERVED_X_LITELLM_HEADERS | minted_names
     passthrough: Final = tuple(
         (name, value)
         for name, value in (agent_extra_headers.items() if agent_extra_headers else ())
-        if not name.lower().startswith("x-litellm-") and name.lower() not in minted_names
+        if name.lower() not in blocked
     )
     trace_id: Final = request_data.get("litellm_trace_id")
     trace: Final = (("X-LiteLLM-Trace-Id", str(trace_id)),) if trace_id else ()
@@ -1034,12 +1047,14 @@ async def invoke_agent_a2a(
 
         # 2. Convention-based forwarding: x-a2a-{agent_id_or_name}-{header_name}
         #    Matches both agent_id (UUID) and agent_name (alias), case-insensitive.
+        #    Any client can use this path, so it never sets an x-litellm-* header. Those reach
+        #    the agent only when an admin names them in extra_headers or static_headers.
         for alias in (agent.agent_id.lower(), agent.agent_name.lower()):
             prefix = f"x-a2a-{alias}-"
             for key, val in normalized.items():
                 if key.startswith(prefix):
                     header_name = key[len(prefix) :]
-                    if header_name:
+                    if header_name and not header_name.startswith("x-litellm-"):
                         dynamic_headers[header_name] = val
 
         merged_agent_headers: Final = merge_agent_headers(
