@@ -24,7 +24,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Itera
 from concurrent import futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, Union, cast, get_args
@@ -156,13 +156,16 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, with_attribution_headers
+from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import (
+    BedrockError,
     BedrockModelInfo,
     NativeOutputFallback,
     bedrock_route_for_request,
     bedrock_strict_tools_fallback,
     deployment_model_info,
     for_bedrock_json_tool_retry,
+    is_bedrock_service_tier_rejection,
     without_bedrock_route_prefix,
 )
 from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
@@ -262,6 +265,7 @@ from .litellm_core_utils.core_helpers import (
     normalize_drop_params,
     require_attributes,
     safe_deep_copy,
+    str_param,
     subscript,
     without,
 )
@@ -294,7 +298,11 @@ from .llms.anthropic.common_utils import is_claude_tool_target
 from .llms.azure.audio_transcriptions import AzureAudioTranscription
 from .llms.azure.azure import AzureChatCompletion, check_dynamic_azure_params
 from .llms.azure.chat.o_series_handler import AzureOpenAIO1ChatCompletion
-from .llms.azure.common_utils import default_azure_api_version, uses_azure_entra_id_auth
+from .llms.azure.common_utils import (
+    default_azure_api_version,
+    has_explicit_azure_entra_credentials,
+    uses_azure_entra_id_auth,
+)
 from .llms.azure.completion.handler import AzureTextCompletion
 from .llms.azure_ai.anthropic.handler import AzureAnthropicChatCompletion
 from .llms.azure_ai.anthropic.transformation import azure_anthropic_messages_url
@@ -1662,14 +1670,30 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
     custom_llm_provider: Final = ctx.custom_llm_provider
     extra_headers: Final = ctx.extra_headers
     headers = ctx.headers
-    litellm_params: Final = ctx.litellm_params
+    caller_azure_ad_token: Final = str_param(
+        as_str_mapping((as_str_mapping(ctx.litellm_params.get("proxy_server_request")) or {}).get("body")) or {},
+        "azure_ad_token",
+    )
+    caller_sent_azure_ad_token: Final = (
+        caller_azure_ad_token is not None and caller_azure_ad_token == ctx.litellm_params.get("azure_ad_token")
+    )
+    litellm_params: Final = (
+        {**ctx.litellm_params, "azure_ad_token": None, "azure_ad_token_provider": None}
+        if api_key and not caller_sent_azure_ad_token and has_explicit_azure_entra_credentials(ctx.litellm_params)
+        else ctx.litellm_params
+    )
     logger_fn: Final = ctx.logger_fn
     logging: Final = ctx.logging
     max_retries: Final = ctx.max_retries
     messages: Final = ctx.messages
     model: Final = ctx.model
     model_response: Final = ctx.model_response
-    optional_params: Final = ctx.unnarrowed_optional_params
+    extra_body: Final = as_str_mapping(ctx.optional_params.get("extra_body"))
+    optional_params: Final = (
+        {**ctx.optional_params, "extra_body": without(extra_body, "azure_ad_token")}
+        if extra_body is not None and "azure_ad_token" in extra_body
+        else {**ctx.optional_params}
+    )
     timeout: Final = ctx.timeout
 
     dynamic_params = False
@@ -1691,17 +1715,16 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
         )
     )
 
-    api_key = (
-        api_key
-        or litellm.api_key
-        or litellm.azure_key
-        or get_secret_str("AZURE_OPENAI_API_KEY")
-        or get_secret_str("AZURE_API_KEY")
-    )
+    if not api_key and not has_explicit_azure_entra_credentials(litellm_params):
+        api_key = (
+            litellm.api_key
+            or litellm.azure_key
+            or get_secret_str("AZURE_OPENAI_API_KEY")
+            or get_secret_str("AZURE_API_KEY")
+        )
 
-    azure_ad_token: Final = optional_params.get("extra_body", {}).pop("azure_ad_token", None) or get_secret_str(
-        "AZURE_AD_TOKEN"
-    )
+    request_azure_ad_token: Final = str_param(extra_body, "azure_ad_token") if extra_body is not None else None
+    azure_ad_token: Final = None if ctx.api_key else request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
 
     azure_ad_token_provider_value: Final = litellm_params.get("azure_ad_token_provider", None)
     azure_ad_token_provider: Final = azure_ad_token_provider_value if callable(azure_ad_token_provider_value) else None
@@ -1935,7 +1958,9 @@ def _complete_deepseek(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
     return response
 
 
-def _complete_azure_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+def _complete_azure_ai(
+    ctx: CompletionDispatchContext,
+) -> _CompletionDispatchResult | AsyncIterator[ModelResponseStream]:
     acompletion: Final = ctx.acompletion
     api_base = ctx.api_base
     api_key = ctx.api_key
@@ -1957,6 +1982,8 @@ def _complete_azure_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
     from litellm.llms.azure_ai.common_utils import AzureFoundryModelInfo
 
     azure_ai_route: Final = AzureFoundryModelInfo.get_azure_ai_route(model)
+    if azure_ai_route == "agents" or not has_explicit_azure_entra_credentials(litellm_params):
+        api_key = AzureFoundryModelInfo.get_api_key(api_key)
 
     # Check if this is an agents route - model format: azure_ai/agents/<agent_id>
     if azure_ai_route == "agents":
@@ -1967,8 +1994,6 @@ def _complete_azure_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
             raise ValueError(
                 "Azure AI Agents requests require an api_base. Set `api_base` or the AZURE_AI_API_BASE env var."
             )
-        api_key = AzureFoundryModelInfo.get_api_key(api_key)
-
         response = AzureAIAgentsConfig.completion(
             model=model,
             messages=messages,
@@ -1992,8 +2017,6 @@ def _complete_azure_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
             raise ValueError(
                 "Azure Anthropic requests require an api_base. Set `api_base` or the AZURE_AI_API_BASE env var."
             )
-        api_key = AzureFoundryModelInfo.get_api_key(api_key)
-
         if api_base:
             api_base = azure_anthropic_messages_url(api_base)
 
@@ -2027,9 +2050,6 @@ def _complete_azure_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
     else:
         # Non-Claude models use standard Azure AI flow
         api_base = AzureFoundryModelInfo.get_api_base(api_base)
-        # set API KEY
-        api_key = AzureFoundryModelInfo.get_api_key(api_key)
-
         headers = headers or litellm.headers
 
         if extra_headers is not None:
@@ -4701,6 +4721,58 @@ def _native_output_attempt_timeout(
 
 
 def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    params: Final = ctx.optional_params
+    tier: Final = params.get("service_tier")
+    converse_params: Final = as_str_mapping(params.get("serviceTier"))
+    requested_tier: Final = converse_params.get("type") if converse_params is not None else tier
+    if not isinstance(requested_tier, str) or not drops_unsupported_params(ctx.litellm_params.get("drop_params")):
+        return _complete_bedrock_attempt(ctx)
+
+    def retry() -> _CompletionDispatchResult:
+        verbose_logger.warning(
+            "Bedrock rejected service_tier=%r for %s. Retrying without it.", requested_tier, ctx.model
+        )
+        ctx.logging.record_dropped_service_tier()
+        without_tier: Final = without(params, "service_tier", "serviceTier")
+
+        def remap_without_tier(model_info: Mapping[str, object] | None) -> dict[str, object]:
+            return without(ctx.optional_params_for_model_info(model_info), "service_tier", "serviceTier")
+
+        return _complete_bedrock_attempt(
+            replace(
+                ctx,
+                optional_params=without_tier,
+                unnarrowed_optional_params=without_tier,
+                optional_params_for_model_info=remap_without_tier,
+            )
+        )
+
+    try:
+        initial: Final = _complete_bedrock_attempt(replace(ctx, unnarrowed_optional_params=dict(params)))
+    except BedrockError as error:
+        if not is_bedrock_service_tier_rejection(error, requested_tier):
+            raise
+        return retry()
+    if isinstance(initial, Coroutine):
+        return _await_bedrock_service_tier_attempt(initial, requested_tier, retry)
+    return initial
+
+
+async def _await_bedrock_service_tier_attempt(
+    initial: Coroutine[object, object, ModelResponse | CustomStreamWrapper],
+    tier: str,
+    retry: Callable[[], _CompletionDispatchResult],
+) -> ModelResponse | CustomStreamWrapper:
+    try:
+        return await initial
+    except BedrockError as error:
+        if not is_bedrock_service_tier_rejection(error, tier):
+            raise
+    result: Final = retry()
+    return await result if isinstance(result, Coroutine) else result
+
+
+def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     acompletion: Final = ctx.acompletion
     api_base: Final = ctx.api_base
     api_key: Final = ctx.api_key
@@ -4799,7 +4871,8 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
         converse_uses_native_output: Final = AmazonConverseConfig().uses_native_output(
             converse_model, converse_params, litellm_params
         )
-        response = call_with_native_output_fallback(
+        converse_call: Final = partial(
+            call_with_native_output_fallback,
             converse_attempt,
             (
                 partial(_converse_native_output_fallback, ctx, converse_params, dict(litellm_params))
@@ -4818,24 +4891,33 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
                 else None
             ),
         )
+        response = call_with_unresolved_arn_thinking_hint(
+            converse_model, litellm_params.get("base_model"), converse_call
+        )
     elif bedrock_route == "converse_like":
-        model = model.replace("converse_like/", "")
-        response = base_llm_http_handler.completion(
-            model=model,
-            stream=stream,
-            messages=messages,
-            acompletion=acompletion,
-            api_base=api_base,
-            model_response=model_response,
-            optional_params=optional_params,
-            litellm_params=litellm_params,
-            custom_llm_provider="bedrock",
-            timeout=timeout,
-            headers=headers,
-            encoding=_get_encoding(),
-            api_key=api_key,
-            logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
-            client=client,
+        converse_like_model: Final = model.replace("converse_like/", "")
+
+        def converse_like_attempt() -> NativeOutputAttemptResult:
+            return base_llm_http_handler.completion(
+                model=converse_like_model,
+                stream=stream,
+                messages=messages,
+                acompletion=acompletion,
+                api_base=api_base,
+                model_response=model_response,
+                optional_params=optional_params,
+                litellm_params=litellm_params,
+                custom_llm_provider="bedrock",
+                timeout=timeout,
+                headers=headers,
+                encoding=_get_encoding(),
+                api_key=api_key,
+                logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
+                client=client,
+            )
+
+        response = call_with_unresolved_arn_thinking_hint(
+            converse_like_model, litellm_params.get("base_model"), converse_like_attempt
         )
     else:
 
@@ -6256,6 +6338,7 @@ def completion(
             api_base=api_base,
             api_key=api_key,
             litellm_params=supplemental_params.params,
+            azure_chat_has_explicit_entra=has_explicit_azure_entra_credentials(supplemental_params.params),
         )
         _record_agentic_loop_params(
             logging_obj=logging,
@@ -6644,6 +6727,7 @@ def completion(
                     *litellm.types.utils.provider_oauth_litellm_params,
                     *AGENTIC_LOOP_CONTROL_KWARGS_KEYS,
                     "github_copilot_auth_type",
+                    "litellm_credential_name",
                     "github_copilot_host",
                     "github_copilot_app_id",
                     "github_copilot_app_installation_id",

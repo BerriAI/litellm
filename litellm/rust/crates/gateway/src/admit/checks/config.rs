@@ -4,8 +4,8 @@
 
 use axum::http::request::Parts;
 use litellm_config::{
-    Config, Environment, GeneralSettings, LiteLlmSettings, PriorityReservationSettings,
-    RouterSettings,
+    CacheSettings, Config, Environment, GeneralSettings, IsTrueFlag, LiteLlmSettings,
+    PriorityReservationSettings, RouterSettings, Unread,
     db::switches::{DbObject, SupportedDbObjects},
 };
 
@@ -13,6 +13,7 @@ use super::{
     Admit, Reason, Refused,
     fields::{IsSet, other, unknown},
 };
+use crate::admit::{Companion, PythonEnforced};
 use crate::{
     StoredConfig,
     callbacks::{
@@ -27,10 +28,18 @@ const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 const UI_SETTINGS: &str = "ui_settings";
 /// The `general_settings` keys the config types do not name that the Rust app honors.
 /// `require_key_mcp_access_defined` only shapes which MCP servers a key reaches, which `admit` never admits.
-const HONORED_GENERAL_SETTINGS: [&str; 3] = [
+/// The spend log cleanup keys only tune the jobs a `PythonEnforced` setting starts.
+const HONORED_GENERAL_SETTINGS: [&str; 10] = [
     "supported_db_objects",
     "encryption_algorithm",
     "require_key_mcp_access_defined",
+    "maximum_spend_logs_cleanup_cron",
+    "maximum_spend_logs_cleanup_target_size",
+    "maximum_spend_logs_size_check_interval",
+    "maximum_spend_logs_cleanup_batch_size",
+    "maximum_spend_logs_cleanup_batch_timeout",
+    "maximum_spend_logs_cleanup_max_batches",
+    "maximum_spend_logs_cleanup_run_budget",
 ];
 
 /// The `litellm_settings` keys a variable can fill, as `Config::with_environment` layers them.
@@ -60,7 +69,7 @@ pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
         }
         StoredConfig::Unused | StoredConfig::Loaded(_) => {}
     }
-    unhonored_settings(&admit.config, &admit.environment)
+    unhonored_settings(&admit.config, &admit.environment, admit.companion)
         .chain(stored_objects(admit))
         .chain(forwarded_mcp_headers(admit))
         .next()
@@ -117,10 +126,12 @@ pub(super) fn messages_only(config: &Config) -> Option<Box<str>> {
 fn unhonored_settings<'a>(
     config: &'a Config,
     environment: &Environment,
+    companion: Companion,
 ) -> impl Iterator<Item = Box<str>> + 'a {
     unread(config)
         .chain(variables(environment))
         .chain(general(config))
+        .chain(unenforced(config, companion))
         .chain(router(&config.router_settings))
         .chain(litellm(config))
         .chain(registration::unserved_callbacks(config))
@@ -236,7 +247,8 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
-/// cannot resolve as Python does.
+/// cannot resolve as Python does. The settings that start the spend log cleanup jobs are
+/// [`unenforced`], and the interval and the `maximum_spend_logs_cleanup_*` keys only tune those jobs.
 fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let GeneralSettings {
         master_key: _,
@@ -282,9 +294,13 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         store_model_in_db: _,
         disable_error_logs,
         store_prompts_in_spend_logs,
-        maximum_spend_logs_retention_period,
-        maximum_spend_logs_retention_interval,
-        forward_client_headers_to_llm_api,
+        maximum_spend_logs_retention_period: _,
+        maximum_spend_logs_retention_interval: _,
+        maximum_autorouter_session_retention_period: _,
+        maximum_health_check_retention_period: _,
+        maximum_daily_tag_spend_retention_period: _,
+        maximum_spend_logs_size: _,
+        forward_client_headers_to_llm_api: _,
         cancel_on_disconnect,
         infer_model_from_keys,
         dangerously_permit_weak_or_unset_master_key,
@@ -315,10 +331,7 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             max_parallel_requests,
             global_max_parallel_requests,
             max_response_size_mb,
-            proxy_batch_write_at,
             disable_error_logs,
-            maximum_spend_logs_retention_period,
-            maximum_spend_logs_retention_interval,
             plugins,
             coordination_redis,
             pass_through_endpoints,
@@ -336,12 +349,14 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         ],
         on: [
             background_health_checks,
-            forward_client_headers_to_llm_api,
             cancel_on_disconnect,
             infer_model_from_keys,
             dangerously_permit_weak_or_unset_master_key,
         ],
-        by: [store_prompts_in_spend_logs => stores_prompts]
+        by: [
+            proxy_batch_write_at => unschedulable,
+            store_prompts_in_spend_logs => stores_prompts,
+        ]
     )
     .chain(other(
         "general_settings.",
@@ -349,6 +364,19 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         &HONORED_GENERAL_SETTINGS,
     ))
     .map(|key| to_origin_name(config, key))
+}
+
+/// The settings only the Python proxy enforces, which nothing enforces without it.
+fn unenforced(config: &Config, companion: Companion) -> impl Iterator<Item = Box<str>> + '_ {
+    PythonEnforced::set_in(config)
+        .filter(move |_| companion == Companion::Alone)
+        .map(|setting| <&str>::from(setting).into())
+}
+
+/// A `proxy_batch_write_at` Python cannot schedule: `null`, which fails its startup, or a negative
+/// or non-finite number of seconds.
+fn unschedulable(set: &Option<Option<f64>>) -> bool {
+    set.is_some_and(|seconds| seconds.and_then(crate::periodic::schedulable).is_none())
 }
 
 /// Python stores prompts only for a `general_settings` value of `True` or `"true"` in any case, which
@@ -437,8 +465,10 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
 /// [`messages_only`]. The three callback lists are left to [`registration::unserved`]. The
 /// dynamic rate limiter reads
 /// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
-/// unless [`s3_log::python_hosted`] names them. The others the Rust app does not read only shape
-/// another route or the UI.
+/// unless [`s3_log::python_hosted`] names them. The Prometheus logger reads
+/// `prometheus_emit_stream_label` unless it is written as a value `lax_bool` reads as on and the
+/// proxy's `is True` as off, where the two would label the same requests differently. The others
+/// the Rust app does not read only shape another route or the UI.
 fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let LiteLlmSettings {
         ssl_verify: _,
@@ -456,7 +486,9 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         json_logs: _,
         set_verbose: _,
         require_auth_for_metrics_endpoint: _,
+        prometheus_emit_stream_label,
         enable_redis_auth_cache: _,
+        store_audit_logs: _,
         use_chat_completions_url_for_anthropic_messages: _,
         route_all_chat_openai_to_responses: _,
         gemini_live_defer_setup: _,
@@ -484,23 +516,42 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         "litellm_settings.",
         [
             num_retries,
-            cache_params,
             anthropic_prompt_caching_ttl,
             anthropic_beta_headers_url,
         ],
-        on: [cache, modify_params, enable_anthropic_prompt_caching],
+        on: [modify_params, enable_anthropic_prompt_caching],
         by: [
             priority_reservation_settings => borrows,
             request_timeout => |_| unkept(config),
-            model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config)
+            model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config),
+            prometheus_emit_stream_label => |flag: &Option<IsTrueFlag>| {
+                flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
+            }
         ]
     )
+    .chain(response_cache(*cache, cache_params.as_ref()))
     .chain(other(
         "litellm_settings.",
         additional_fields.keys(),
         &[s3_log::PARAMS],
     ))
     .map(|key| to_origin_name(config, key))
+}
+
+/// A `type: redis` `cache_params` is served from its Redis (see `redis::response_caching`), with
+/// `cache: true` or alone, unless a value in it is not read as `litellm.Cache` reads it. Any other
+/// cache type, and `cache: true` with no `cache_params`, which Python points at `REDIS_*`, is
+/// Python's.
+fn response_cache(cache: Option<bool>, params: Option<&CacheSettings>) -> Option<Box<str>> {
+    match (cache, params) {
+        (_, Some(CacheSettings::Redis(redis))) => redis
+            .response_cache()
+            .err()
+            .map(|Unread(key)| format!("litellm_settings.cache_params.{key}").into()),
+        (_, Some(CacheSettings::Other(_))) => Some("litellm_settings.cache_params".into()),
+        (Some(true), None) => Some("litellm_settings.cache".into()),
+        (_, None) => None,
+    }
 }
 
 fn sections(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
@@ -565,7 +616,7 @@ mod tests {
     use crate::McpServers;
 
     fn found(config: &Config) -> Vec<String> {
-        unhonored_settings(config, &Environment::default())
+        unhonored_settings(config, &Environment::default(), Companion::Python)
             .map(String::from)
             .collect()
     }
@@ -622,12 +673,16 @@ mod tests {
         "general_settings:\n  required_customer_headers: [X-Tenant-ID]\n",
         "general_settings.required_customer_headers"
     )]
-    #[case::proxy_batch_write_at_is_zero(
-        "general_settings:\n  proxy_batch_write_at: 0\n",
+    #[case::proxy_batch_write_at_is_null(
+        "general_settings:\n  proxy_batch_write_at: null\n",
         "general_settings.proxy_batch_write_at"
     )]
-    #[case::proxy_batch_write_at_is_fractional(
-        "general_settings:\n  proxy_batch_write_at: 60.5\n",
+    #[case::proxy_batch_write_at_is_negative(
+        "general_settings:\n  proxy_batch_write_at: -1\n",
+        "general_settings.proxy_batch_write_at"
+    )]
+    #[case::proxy_batch_write_at_is_infinite(
+        "general_settings:\n  proxy_batch_write_at: .inf\n",
         "general_settings.proxy_batch_write_at"
     )]
     #[case::disable_error_logs_is_false(
@@ -650,6 +705,14 @@ mod tests {
         "general_settings:\n  store_prompts_in_spend_logs: 1\n",
         "general_settings.store_prompts_in_spend_logs"
     )]
+    #[case::prometheus_emit_stream_label_is_true_text(
+        "litellm_settings:\n  prometheus_emit_stream_label: \"true\"\n",
+        "litellm_settings.prometheus_emit_stream_label"
+    )]
+    #[case::prometheus_emit_stream_label_is_one(
+        "litellm_settings:\n  prometheus_emit_stream_label: 1\n",
+        "litellm_settings.prometheus_emit_stream_label"
+    )]
     #[case::use_redis_transaction_buffer_is_false(
         "general_settings:\n  use_redis_transaction_buffer: false\n",
         "general_settings.use_redis_transaction_buffer"
@@ -666,17 +729,29 @@ mod tests {
         "general_settings:\n  use_redis_transaction_buffer: null\n",
         "general_settings.use_redis_transaction_buffer"
     )]
-    #[case::maximum_spend_logs_retention_period_is_zero(
-        "general_settings:\n  maximum_spend_logs_retention_period: 0\n",
-        "general_settings.maximum_spend_logs_retention_period"
-    )]
-    #[case::maximum_spend_logs_retention_interval_is_null(
-        "general_settings:\n  maximum_spend_logs_retention_interval: null\n",
-        "general_settings.maximum_spend_logs_retention_interval"
-    )]
     #[case::a_flag_the_proxy_defaults_off(
-        "general_settings:\n  forward_client_headers_to_llm_api: true\n",
-        "general_settings.forward_client_headers_to_llm_api"
+        "general_settings:\n  cancel_on_disconnect: true\n",
+        "general_settings.cancel_on_disconnect"
+    )]
+    #[case::forwarding_provider_auth_headers_beside_client_headers(
+        "general_settings:\n  forward_client_headers_to_llm_api: true\n  forward_llm_provider_auth_headers: true\n",
+        "general_settings.forward_llm_provider_auth_headers"
+    )]
+    #[case::forwarding_provider_auth_headers_from_litellm_settings(
+        "general_settings:\n  forward_client_headers_to_llm_api: true\nlitellm_settings:\n  forward_llm_provider_auth_headers: true\n",
+        "litellm_settings.forward_llm_provider_auth_headers"
+    )]
+    #[case::a_custom_litellm_key_header_beside_client_headers(
+        "general_settings:\n  forward_client_headers_to_llm_api: true\n  litellm_key_header_name: x-my-key\n",
+        "general_settings.litellm_key_header_name"
+    )]
+    #[case::user_information_headers_beside_client_headers(
+        "general_settings:\n  forward_client_headers_to_llm_api: true\nlitellm_settings:\n  add_user_information_to_llm_headers: true\n",
+        "litellm_settings.add_user_information_to_llm_headers"
+    )]
+    #[case::client_headers_forwarded_by_model_group(
+        "litellm_settings:\n  model_group_settings:\n    forward_client_headers_to_llm_api: [claude]\n",
+        "litellm_settings.model_group_settings"
     )]
     #[case::a_flag_the_config_spells_as_text(
         "litellm_settings:\n  modify_params: \"true\"\n",
@@ -766,6 +841,12 @@ mod tests {
     #[case::a_request_timeout_beside_the_routers_timeout(
         "litellm_settings:\n  request_timeout: 30\nrouter_settings:\n  timeout: 10\n"
     )]
+    #[case::client_headers_forwarded(
+        "general_settings:\n  forward_client_headers_to_llm_api: true\n"
+    )]
+    #[case::client_headers_left_unforwarded(
+        "general_settings:\n  forward_client_headers_to_llm_api: false\n"
+    )]
     #[case::response_headers_on("litellm_settings:\n  return_response_headers: true\n")]
     #[case::response_headers_off("litellm_settings:\n  return_response_headers: false\n")]
     #[case::response_headers_on_as_text("litellm_settings:\n  return_response_headers: \"True\"\n")]
@@ -784,8 +865,21 @@ mod tests {
     }
 
     #[rstest]
+    #[case::whole_seconds("60")]
+    #[case::fractional_seconds("0.5")]
+    #[case::zero("0")]
+    fn a_batch_write_interval_python_schedules_is_not_named(#[case] seconds: &str) {
+        assert_eq!(
+            written(&format!(
+                "general_settings:\n  proxy_batch_write_at: {seconds}\n"
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[rstest]
     fn a_flag_written_off_is_not_named() {
-        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  use_chat_completions_url_for_anthropic_messages: false\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n";
+        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n";
 
         assert_eq!(
             (
@@ -825,9 +919,13 @@ mod tests {
             Config::from_yaml("general_settings:\n  store_prompts_in_spend_logs: false\n").unwrap();
 
         assert_eq!(
-            unhonored_settings(&config, &Environment::read(&lookup).unwrap())
-                .map(String::from)
-                .collect::<Vec<_>>(),
+            unhonored_settings(
+                &config,
+                &Environment::read(&lookup).unwrap(),
+                Companion::Python,
+            )
+            .map(String::from)
+            .collect::<Vec<_>>(),
             named
         );
     }
@@ -916,6 +1014,39 @@ mod tests {
         assert_eq!(found(&config), named);
     }
 
+    const PYTHON_ENFORCED: &str = "general_settings:\n  maximum_spend_logs_retention_period: 0\n  \
+                                   maximum_spend_logs_retention_interval: 1d\n";
+
+    const NOTHING_TO_ENFORCE: &str = "general_settings:\n  maximum_spend_logs_retention_interval: 1d\n  \
+                                      maximum_spend_logs_cleanup_cron: 0 3 * * *\n  \
+                                      maximum_spend_logs_cleanup_target_size: 5GB\n\
+                                      litellm_settings:\n  store_audit_logs: true\n";
+
+    #[rstest]
+    #[case::beside_python(Companion::Python, PYTHON_ENFORCED, vec![])]
+    #[case::alone(
+        Companion::Alone,
+        PYTHON_ENFORCED,
+        vec!["general_settings.maximum_spend_logs_retention_period"]
+    )]
+    #[case::alone_with_nothing_to_enforce(Companion::Alone, NOTHING_TO_ENFORCE, vec![])]
+    fn settings_python_enforces_are_named_only_without_python_to_enforce_them(
+        #[case] companion: Companion,
+        #[case] yaml: &str,
+        #[case] named: Vec<&str>,
+    ) {
+        assert_eq!(
+            unhonored_settings(
+                &Config::from_yaml(yaml).unwrap(),
+                &Environment::default(),
+                companion
+            )
+            .map(String::from)
+            .collect::<Vec<_>>(),
+            named
+        );
+    }
+
     #[rstest]
     fn a_variable_holding_a_word_that_is_no_flag_is_named() {
         assert_eq!(
@@ -937,9 +1068,13 @@ mod tests {
         };
 
         assert_eq!(
-            unhonored_settings(&Config::from_yaml(yaml).unwrap(), &environment)
-                .map(String::from)
-                .collect::<Vec<_>>(),
+            unhonored_settings(
+                &Config::from_yaml(yaml).unwrap(),
+                &environment,
+                Companion::Python,
+            )
+            .map(String::from)
+            .collect::<Vec<_>>(),
             named
         );
     }

@@ -25,13 +25,13 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.proxy._types import ProxyException
 from litellm.proxy.common_utils.http_parsing_utils import (
-    _is_form_content_type,
     _safe_get_request_parsed_body,
     coerce_numeric_form_fields,
     convert_upload_files_to_file_data,
     get_form_data,
     get_request_body,
     get_tags_from_request_body,
+    is_form_content_type,
     numeric_form_fields,
     populate_request_with_path_params,
     read_raw_json_body,
@@ -57,7 +57,7 @@ def _starlette_request(
         "method": "POST",
         "path": path,
         "headers": [
-            (b"content-type", content_type.encode()),
+            *(((b"content-type", content_type.encode()),) if content_type else ()),
             (b"content-encoding", content_encoding.encode()),
             (b"content-length", content_length.encode()),
         ],
@@ -240,6 +240,15 @@ async def test_read_raw_json_body_is_none_until_the_body_has_been_parsed():
 
     assert await read_raw_json_body(request) is None
     assert await read_raw_json_body(None) is None
+
+
+@pytest.mark.asyncio
+async def test_a_body_sent_without_a_content_type_is_parsed_as_json() -> None:
+    body: Final = b'{"model": "claude-sonnet-5"}'
+    request: Final = _starlette_request(body, "")
+
+    assert await read_request_body(request) == {"model": "claude-sonnet-5"}
+    assert await read_raw_json_body(request) == body
 
 
 @pytest.mark.asyncio
@@ -1285,7 +1294,7 @@ class TestIsFormContentType:
         ],
     )
     def test_form_types_match(self, content_type):
-        assert _is_form_content_type(content_type) is True
+        assert is_form_content_type(content_type) is True
 
     @pytest.mark.parametrize(
         "content_type",
@@ -1302,7 +1311,7 @@ class TestIsFormContentType:
         ],
     )
     def test_non_form_types_rejected(self, content_type):
-        assert _is_form_content_type(content_type) is False
+        assert is_form_content_type(content_type) is False
 
 
 class TestReadRequestBodyNonCanonicalContentType:
@@ -1369,6 +1378,34 @@ class TestReadRequestBodyFormParseFailure:
         with pytest.raises(ProxyException) as exc_info:
             await read_request_body(mock_request)
         assert str(exc_info.value.code) == "400"
+
+    @pytest.mark.asyncio
+    async def test_a_malformed_form_body_fails_with_its_parse_error_on_every_read(self):
+        delivered: Final = asyncio.Event()
+
+        async def receive() -> Message:
+            if delivered.is_set():
+                return {"type": "http.disconnect"}
+            delivered.set()
+            return {"type": "http.request", "body": b"--xyz\r\nnot a header\r\n\r\n{}\r\n--xyz--\r\n"}
+
+        request: Final = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/systemone",
+                "headers": [(b"content-type", b"multipart/form-data; boundary=xyz")],
+            },
+            receive,
+        )
+
+        with pytest.raises(ProxyException) as first_read:
+            await read_request_body(request)
+        with pytest.raises(ProxyException) as second_read:
+            await read_request_body(request)
+
+        assert "invalid character" in first_read.value.message
+        assert (second_read.value.code, second_read.value.message) == (first_read.value.code, first_read.value.message)
 
 
 class TestGetRequestBody:

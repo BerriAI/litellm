@@ -31,6 +31,7 @@ config:
   litellm_settings:
     drop_params: true
     cost_discount_config: {anthropic: 0.1, vertex_ai/claude-*: 0.2}
+    prometheus_emit_stream_label: true
   general_settings:
     master_key: gateway-key
     max_request_size_mb: 1

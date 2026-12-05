@@ -8,7 +8,8 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
     {
         "litellm": MappingProxyType(
             {
-                "completion_cost": (".cost_calculator", "completion_cost"),
+                "completion_cost": (".cost.entry", "completion_cost"),
+                "Router": (".router", "Router"),
                 "anthropic_messages": (".messages.dispatch", "anthropic_messages"),
                 "anthropic_messages_handler": (".messages.dispatch", "anthropic_messages_handler"),
                 "_arealtime": (".realtime_api.main", "_arealtime"),
@@ -68,8 +69,8 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "openai_files_instance": (".files.main", "openai_files_instance"),
                 "uuid_module": (".files.main", "uuid_module"),
                 "xai_batch_results_instance": (".files.main", "xai_batch_results_instance"),
-                "cost_per_token": (".cost_calculator", "cost_per_token"),
-                "response_cost_calculator": (".cost_calculator", "response_cost_calculator"),
+                "cost_per_token": (".cost.dispatch", "cost_per_token"),
+                "response_cost_calculator": (".cost.entry", "response_cost_calculator"),
                 "Logging": ("litellm.litellm_core_utils.litellm_logging", "Logging"),
                 "modify_integration": ("litellm.litellm_core_utils.litellm_logging", "modify_integration"),
                 "run_server": ("litellm.proxy.proxy_cli", "run_server"),
@@ -622,6 +623,10 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "SonioxAudioTranscriptionConfig": (
                     ".llms.soniox.audio_transcription.transformation",
                     "SonioxAudioTranscriptionConfig",
+                ),
+                "ZoomAIAudioTranscriptionConfig": (
+                    ".llms.zoom_ai.audio_transcription.transformation",
+                    "ZoomAIAudioTranscriptionConfig",
                 ),
                 "GuardrailItem": ("litellm.types.guardrails", "GuardrailItem"),
                 "DefaultTeamSSOParams": ("litellm.types.proxy.management_endpoints.ui_sso", "DefaultTeamSSOParams"),

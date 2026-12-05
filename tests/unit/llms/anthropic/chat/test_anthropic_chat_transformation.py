@@ -18,7 +18,6 @@ from httpx import Headers
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
-from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.constants import (
     ANTHROPIC_MIN_THINKING_BUDGET_TOKENS,
     DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS,
@@ -36,13 +35,14 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
 )
 from litellm.llms.anthropic.chat import ModelResponseIterator
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import (
     AnthropicError,
     anthropic_server_tool_call_params,
     process_anthropic_headers,
     validated_object_mapping,
 )
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
 )
@@ -209,7 +209,7 @@ def test_calculate_usage_aggregates_cache_creation_split_across_iterations():
 
     Regression for LIT-4868.
     """
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
 
     config = AnthropicConfig()
     usage_object = {
@@ -261,7 +261,7 @@ def test_calculate_usage_bills_undetailed_iteration_cache_writes_at_5m_rate():
 
     Regression for the Cursor Bugbot finding on the LIT-4868 fix.
     """
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
 
     config = AnthropicConfig()
     usage_object = {
@@ -2111,6 +2111,42 @@ def test_input_examples_empty_list_not_added():
 # ============ Effort Parameter Tests ============
 
 
+@pytest.mark.parametrize(
+    ("model", "sent_thinking"),
+    [
+        pytest.param("claude-sonnet-5-5", {"type": "between_tools"}, id="between_tools"),
+        pytest.param("claude-haiku-5-5", {"type": "disabled"}, id="disabled"),
+    ],
+)
+@pytest.mark.parametrize("modify_params", [False, True])
+def test_none_thinking_mode_survives_tool_results_without_thinking_blocks(
+    monkeypatch: pytest.MonkeyPatch, modify_params: bool, model: str, sent_thinking: dict[str, str]
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+    config: Final = AnthropicConfig()
+    optional_params: Final = config.map_openai_params(
+        {"reasoning_effort": "none"}, {}, model, False
+    )
+    result: Final = config.transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "Get the weather"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "call_weather", "type": "function", "function": {"name": "weather", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_weather", "content": "Sunny"},
+        ],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+    assert result["thinking"] == sent_thinking
+    assert "output_config" not in result
+
+
 def test_effort_output_config_preservation():
     """Test that output_config with effort is preserved in transformation."""
     config = AnthropicConfig()
@@ -2827,6 +2863,73 @@ def test_validate_effort_for_model_centralises_per_model_gating(model, effort, e
         assert model in err
     else:
         assert err is None
+
+
+def _request_for_reasoning_effort(config: AnthropicConfig, model: str, effort: str) -> Mapping[str, object]:
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": effort}, optional_params={}, model=model, drop_params=False
+    )
+    return config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+
+@pytest.mark.parametrize(
+    ("config_class", "model"),
+    [
+        (AnthropicConfig, "claude-newfamily-7"),
+        (AnthropicConfig, "claude-newfamily-7.1"),
+        (AzureAnthropicConfig, "claude-newfamily-7"),
+        (AmazonAnthropicClaudeConfig, "us.anthropic.claude-newfamily-7-v1:0"),
+        (VertexAIAnthropicConfig, "claude-newfamily-7@20270101"),
+    ],
+)
+def test_unmapped_claude_5_and_later_forwards_reasoning_effort_xhigh(
+    local_model_cost_map: None, config_class: type[AnthropicConfig], model: str
+) -> None:
+    assert model not in litellm.model_cost
+    request: Final = _request_for_reasoning_effort(config_class(), model, "xhigh")
+    assert request["output_config"] == {"effort": "xhigh"}
+
+
+def test_unmapped_claude_5_and_later_keeps_its_effort_when_drop_params_is_on(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    request: Final = _request_for_reasoning_effort(AnthropicConfig(), "claude-newfamily-7", "high")
+    assert request["output_config"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize(
+    ("model", "rows"),
+    [
+        ("claude-newfamily-4-6", {}),
+        (
+            "claude-newfamily-8",
+            {
+                "claude-newfamily-8": {
+                    "litellm_provider": "anthropic",
+                    "mode": "chat",
+                    "supports_xhigh_reasoning_effort": False,
+                }
+            },
+        ),
+    ],
+)
+def test_xhigh_stays_rejected_where_the_map_does_not_grant_it(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    rows: Mapping[str, Mapping[str, object]],
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, **rows})
+    litellm.get_model_info.cache_clear()
+    with pytest.raises(litellm.exceptions.BadRequestError, match="effort='xhigh' is not supported"):
+        _request_for_reasoning_effort(AnthropicConfig(), model, "xhigh")
 
 
 def test_transform_request_injects_dummy_tool_without_tools_param():
@@ -5158,7 +5261,7 @@ _FAST_MODE_ROW: Final = {
 def test_fast_mode_and_inference_geo_multiply_the_row_rates(served: Mapping[str, str], multiplier: float):
     """``speed: fast`` and ``inference_geo`` multiply both directions by the factors the row's
     ``provider_specific_entry`` lists for them."""
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
     from litellm.types.utils import ModelInfo, Usage
 
     row: Final = cast(ModelInfo, _FAST_MODE_ROW)
@@ -5178,7 +5281,7 @@ def test_fast_mode_and_inference_geo_multiply_the_row_rates(served: Mapping[str,
 def test_an_unreadable_provider_specific_entry_drops_both_uplifts():
     """Main's ``except Exception: pass`` around the uplifts: a geo factor ``float()`` rejects drops the speed
     uplift too, so the call bills at the plain row rates."""
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
     from litellm.types.utils import ModelInfo, Usage
 
     row: Final = cast(ModelInfo, {**_FAST_MODE_ROW, "provider_specific_entry": {"fast": 1.1, "us": "high"}})
@@ -5193,7 +5296,7 @@ def test_an_unreadable_provider_specific_entry_drops_both_uplifts():
 def test_a_reported_web_search_keeps_the_speed_uplift_of_an_overriding_row(monkeypatch: pytest.MonkeyPatch):
     """``cost_per_token`` never bills the search fee, so a web search the usage reports must not change the price,
     even when the catalog row the model names lists no search price."""
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
     from litellm.types.utils import ModelInfo, Usage
 
     monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, "claude-probe-unsearched": _FAST_MODE_ROW})
@@ -5215,11 +5318,11 @@ def test_a_reported_web_search_keeps_the_speed_uplift_of_an_overriding_row(monke
 
 def test_a_model_rust_leaves_to_python_still_bills_its_speed_uplift():
     """A model only a ``fallback_generalizations`` rule prices is left to Python, which applies the rule's uplift."""
+    from litellm.cost.chat.providers.anthropic import cost_per_token
     from litellm.litellm_core_utils.fallback_generalizations import (
         get_fallback_generalization_rules,
         set_fallback_generalizations,
     )
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
     from litellm.types.utils import Usage
 
     previous: Final = list(get_fallback_generalization_rules())
@@ -7223,29 +7326,26 @@ def test_is_anthropic_usage_object_rejects_responses_api_usage():
 
 
 @pytest.mark.parametrize(
-    "model, expected_dropped",
+    "model, expected",
     [
-        # always-on-thinking models reject thinking.type=disabled with a 400
-        ("claude-fable-5", True),
-        ("claude-fable-5-1", True),
-        ("claude-mythos-5", True),
-        # unmapped future family member -> claude-always-on-thinking fallback rule
-        ("claude-fable-6-1", True),
-        # adaptive-capable models that ACCEPT disabled must keep it verbatim
-        ("claude-opus-5", False),
-        ("claude-sonnet-5", False),
-        ("claude-opus-4-8", False),
-        # legacy models keep it verbatim
-        ("claude-sonnet-4-5-20250929", False),
+        ("claude-fable-5", None),
+        ("claude-fable-5-1", None),
+        ("claude-mythos-5", None),
+        ("claude-fable-6-1", None),
+        ("claude-opus-5-5", None),
+        ("claude-sonnet-5-5", {"type": "between_tools"}),
+        ("claude-sonnet-5-6", {"type": "between_tools"}),
+        ("claude-opus-5", {"type": "disabled"}),
+        ("claude-sonnet-5", {"type": "disabled"}),
+        ("claude-opus-4-8", {"type": "disabled"}),
+        ("claude-sonnet-4-5-20250929", {"type": "disabled"}),
     ],
 )
-def test_disabled_thinking_omitted_only_for_always_on_models(local_model_cost_map, model, expected_dropped):
-    """``thinking={"type": "disabled"}`` is omitted for always-on-thinking models
-    (Fable/Mythos, which 400 on it: the API remedy is to omit the param) and is
-    forwarded verbatim for every model that accepts it."""
-    config = AnthropicConfig()
-
-    request = config.transform_request(
+def test_disabled_thinking_becomes_between_tools_or_is_omitted_on_always_thinking_models(
+    local_model_cost_map, model, expected, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    request = AnthropicConfig().transform_request(
         model=model,
         messages=[{"role": "user", "content": "hi"}],
         optional_params={"max_tokens": 64, "thinking": {"type": "disabled"}},
@@ -7253,10 +7353,7 @@ def test_disabled_thinking_omitted_only_for_always_on_models(local_model_cost_ma
         headers={},
     )
 
-    if expected_dropped:
-        assert "thinking" not in request
-    else:
-        assert request["thinking"] == {"type": "disabled"}
+    assert request.get("thinking") == expected
 
 
 @pytest.mark.parametrize(
@@ -7470,7 +7567,7 @@ def test_response_format_tool_is_forced_only_when_the_model_will_not_think(
         },
         optional_params={},
         model=model,
-        drop_params=False,
+        drop_params=True,
     )
 
     request: Final = config.transform_request(
