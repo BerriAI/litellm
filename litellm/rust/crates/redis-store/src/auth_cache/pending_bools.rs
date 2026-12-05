@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use litellm_python_compat::Value;
 use uuid::Uuid;
 
-use super::{AuthCache, AuthObject};
+use super::{AuthCache, AuthObject, LocalValue};
 use crate::{Error, IntoValue};
 
 /// Keeps this batch registered until resolution or cancellation.
@@ -39,21 +39,19 @@ impl PendingBoolRead {
                 let key = object.key();
                 let memory = self.cache.partition(object).memory();
                 let pending = self.cache.pending_bools.lock();
-                if let Some(current @ Value::Bool(_)) = memory.get(&key)?.map(IntoValue::into_value)
-                {
-                    return Ok(Some(current));
-                }
-                let Some(decision @ Value::Bool(_)) = value else {
-                    return Ok(None);
+                let current = match value {
+                    Some(decision @ Value::Bool(_))
+                        if pending
+                            .get(&self.id)
+                            .is_some_and(|keys| keys.contains(&key)) =>
+                    {
+                        Some(memory.get_or_fill(&key, decision.into(), ttl, LocalValue::is_bool)?)
+                    }
+                    _ => memory.get(&key)?,
                 };
-                if pending
-                    .get(&self.id)
-                    .is_some_and(|keys| keys.contains(&key))
-                {
-                    memory.refresh(&key, decision.clone().into(), ttl)?;
-                    return Ok(Some(decision));
-                }
-                Ok(None)
+                Ok(current
+                    .filter(LocalValue::is_bool)
+                    .map(IntoValue::into_value))
             })
             .collect()
     }

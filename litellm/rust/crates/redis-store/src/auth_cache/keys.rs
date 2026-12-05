@@ -1,6 +1,8 @@
 use litellm_python_compat::{Value, json};
 use sha2::{Digest, Sha256};
 
+pub(super) const LENS_PRIVACY_PREFIX: &str = "lens_user_privacy:\0";
+
 /// One object the auth cache holds. `key` writes the bytes Python writes for it. Some of
 /// those spellings are ambiguous (a bare user id, `{team_id}_{user_id}`, a JWT claim value holding
 /// `:`), so a key is never parsed back: writers name the object, and evictions carry wire keys.
@@ -79,7 +81,7 @@ impl AuthObject {
             Self::User(user_id) => user_id.clone(),
             // Bare Postgres user IDs cannot contain NUL. A digest also keeps Redis hash tags out of the ID.
             Self::LensUserPrivacy(user_id) => format!(
-                "lens_user_privacy:\0{:x}",
+                "{LENS_PRIVACY_PREFIX}{:x}",
                 Sha256::digest(user_id.as_bytes())
             ),
             Self::Team(id) => format!("team_id:{id}"),
