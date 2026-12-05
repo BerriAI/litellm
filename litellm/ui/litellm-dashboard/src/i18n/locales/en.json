@@ -20323,6 +20323,8 @@
     "modelsTableColumns": {
       "unknownProvider": "Unknown provider",
       "information": {
+        "deploymentCount_one": "{{count}} deployment",
+        "deploymentCount_other": "{{count}} deployments",
         "publicModelName": "Public Model Name",
         "litellmModelName": "LiteLLM Model Name",
         "copyLitellmModelName": "Copy LiteLLM model name",
@@ -20361,6 +20363,7 @@
         "pause": "Pause model"
       },
       "columns": {
+        "apiBase": "API Base",
         "modelId": "Model ID",
         "modelInformation": "Model Information",
         "credentials": "Credentials",

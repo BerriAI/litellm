@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   all_admin_roles,
   availableRoleDisplayLabel,
+  canViewModelApiBase,
   effectiveSessionRole,
   hasProxyWideSpendView,
   isAdminRole,
@@ -75,6 +76,21 @@ describe("roles", () => {
       expect(isProxyAdminRole("Internal Viewer")).toBe(false);
       expect(isProxyAdminRole("regular_user")).toBe(false);
       expect(isProxyAdminRole("")).toBe(false);
+    });
+  });
+
+  describe("canViewModelApiBase", () => {
+    it.each([
+      ["proxy_admin", false, true],
+      ["Admin", false, true],
+      ["Admin", true, false],
+      ["proxy_admin_viewer", false, false],
+      ["Admin Viewer", false, false],
+      ["org_admin", false, false],
+      ["Internal User", false, false],
+      ["", false, false],
+    ])("returns API base visibility for %s with view-only set to %s", (role, isViewOnly, expected) => {
+      expect(canViewModelApiBase(role, isViewOnly)).toBe(expected);
     });
   });
 
