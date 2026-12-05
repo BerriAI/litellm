@@ -21,6 +21,10 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import REDACTED_BY_LITELLM, REDACTED_BY_LITELM_STRING
+from litellm.cost.shared.cache_tokens import (
+    extract_cache_creation_tokens,
+    extract_cache_read_tokens,
+)
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.integrations.datadog.datadog_handler import (
     get_datadog_base_url_from_env,
@@ -34,10 +38,6 @@ from litellm.integrations.datadog.datadog_mock_client import (
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
-from litellm.litellm_core_utils.llm_cost_calc.cache_tokens import (
-    extract_cache_creation_tokens,
-    extract_cache_read_tokens,
-)
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     handle_any_messages_to_chat_completion_str_messages_conversion,
@@ -51,6 +51,17 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.types.integrations.datadog_llm_obs import *
+from litellm.types.logged_response import (
+    LoggedChatResponse,
+    LoggedChoice,
+    LoggedEmbeddingResponse,
+    LoggedImageResponse,
+    LoggedItemsResponse,
+    LoggedOtherResponse,
+    LoggedRerankResponse,
+    LoggedTextResponse,
+    parse_logged_response,
+)
 from litellm.types.utils import (
     AUDIT_GUARDRAIL_FIELDS,
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
@@ -852,12 +863,22 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         ]:
             try:
                 # Safely extract message from response_obj, handle failure cases
-                if isinstance(response_obj, dict) and "choices" in response_obj:
-                    choices: Final[object] = response_obj["choices"]
-                    first_choice: Final = as_str_mapping(choices[0]) if isinstance(choices, list) and choices else None
-                    if first_choice is not None and "message" in first_choice:
-                        return _to_dd_messages([first_choice["message"]])
-                return ()
+                match parse_logged_response(response_obj):
+                    case LoggedChatResponse(choices=(LoggedChoice(message=message, extra=extra), *_)):
+                        if message is not None:
+                            return _to_dd_messages([message])
+                        return _to_dd_messages([extra["message"]]) if "message" in extra else ()
+                    case (
+                        LoggedChatResponse()
+                        | LoggedEmbeddingResponse()
+                        | LoggedImageResponse()
+                        | LoggedRerankResponse()
+                        | LoggedTextResponse()
+                        | LoggedItemsResponse()
+                        | LoggedOtherResponse()
+                        | None
+                    ):
+                        return ()
             except (KeyError, IndexError, TypeError):
                 # In case of any error accessing the response structure, return empty list
                 return ()

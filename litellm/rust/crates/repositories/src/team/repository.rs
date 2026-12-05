@@ -67,7 +67,7 @@ impl TeamRepository {
     ) -> Result<Option<Team>, litellm_db::Error> {
         self.database
             .run(FIND_TEAM, || async {
-                let mut session = self.database.session(side).await?;
+                let mut session = self.database.open_session(side).await?;
                 queries::find_team(session.executor(), team_id).await
             })
             .await
@@ -80,7 +80,7 @@ impl TeamRepository {
     ) -> Result<Vec<Team>, litellm_db::Error> {
         self.database
             .run(FIND_TEAMS_BY_ALIAS, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::find_teams_by_alias(session.executor(), alias).await
             })
             .await

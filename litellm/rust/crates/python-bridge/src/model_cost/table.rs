@@ -23,10 +23,10 @@ enum Served<'a> {
 }
 
 /// Every served key in dict order. An `alias_of` row repeats among the aliases and keeps its document position
-fn served(cost_map: &CostMap) -> impl Iterator<Item = (&str, Served<'_>)> {
+fn served_keys(cost_map: &CostMap) -> impl Iterator<Item = (&str, Served<'_>)> {
     let catalog = cost_map.catalog();
     let documented = catalog
-        .written()
+        .entries_as_written()
         .filter(|(key, _)| *key != FALLBACK_GENERALIZATIONS)
         .filter_map(|(key, written)| {
             let served = match written {
@@ -51,7 +51,7 @@ fn served(cost_map: &CostMap) -> impl Iterator<Item = (&str, Served<'_>)> {
 pub(crate) fn build<'py>(py: Python<'py>, cost_map: &CostMap) -> PyResult<Bound<'py, PyDict>> {
     let table = PyDict::new(py);
     let mut rows = HashMap::new();
-    for (key, served) in served(cost_map) {
+    for (key, served) in served_keys(cost_map) {
         let value = match served {
             Served::Model => row(py, cost_map, key, &mut rows)?,
             Served::AliasOf(owner) => row(py, cost_map, owner, &mut rows)?,
@@ -78,7 +78,7 @@ fn row<'a, 'py>(
     let fields = to_py(py, without_alias_list(fields).as_ref())?.into_bound(py);
     let row = match cost_map.names(owner) {
         [] => fields,
-        names => host::entry(fields, names)?,
+        names => host::build_entry(fields, names)?,
     };
     rows.insert(owner, row.clone());
     Ok(row)
@@ -130,7 +130,7 @@ pub(crate) fn registered_keys<'a>(
     cost_map: &'a CostMap,
     registered: impl Iterator<Item = &'a str>,
 ) -> Vec<String> {
-    let served: IndexSet<&str> = served(cost_map).map(|(key, _)| key).collect();
+    let served: IndexSet<&str> = served_keys(cost_map).map(|(key, _)| key).collect();
     let only_registered: Vec<&str> = registered.filter(|key| !served.contains(key)).collect();
     served
         .into_iter()
@@ -146,7 +146,7 @@ pub(crate) fn write<'py>(
     registration: &Bound<'py, PyAny>,
 ) -> PyResult<()> {
     let current = rows.get_item(&landing.key)?;
-    let row = host::merged(current.as_ref(), landing, registration)?;
+    let row = host::merge_registration(current.as_ref(), landing, registration)?;
     let names: Vec<String> = row.getattr("names")?.extract()?;
     let sharing: Vec<&String> = names
         .iter()

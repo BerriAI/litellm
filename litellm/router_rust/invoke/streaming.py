@@ -59,6 +59,7 @@ from typing import (
 
 import anyio
 
+import litellm
 import litellm.exceptions as litellm_exceptions
 from litellm._logging import verbose_router_logger
 from litellm.exceptions import MidStreamFallbackError
@@ -76,6 +77,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.on_end_byte_stream import StreamClosedEarly, StreamCompleted, StreamEnd, StreamFailed
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import chunk_has_reported_usage
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
@@ -665,6 +667,7 @@ def _apply_fallback_hidden_params_to_item(
         {
             **item_hidden_params,
             **fallback_hidden_params,
+            "response_cost": item_hidden_params.get("response_cost"),
             "additional_headers": {**cast("dict[str, object]", item_headers), **fallback_headers},  # cast-ok: checked
         },
     )
@@ -673,7 +676,7 @@ def _apply_fallback_hidden_params_to_item(
 def _combine_fallback_usage(fallback_item: ModelResponseStream, complete_response_object_usage: Usage | None) -> None:
     """Merge partial-stream usage with fallback-stream usage on the chunk. A usage given as a plain
     dict comes out all-zero: ``combine_usage_objects`` reads token counts as attributes."""
-    from litellm.cost_calculator import BaseTokenUsageProcessor
+    from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 
     usage: Final = cast("Usage | None", getattr(fallback_item, "usage", None))  # cast-ok: a chunk's usage
     usage_objects: Final = [usage] if usage is not None else []
@@ -836,7 +839,7 @@ def _build_completion_continuation_input(
 
 def _price_cut_partial(cut_stream: CustomStreamWrapper, partial_response: object) -> "ContinuedPartial | None":
     """Price the cut stream's partial, plus any partial it inherited, before a fallback can reuse its logging."""
-    from litellm.cost_calculator import BaseTokenUsageProcessor
+    from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
     from litellm.router_utils.pre_call_checks.continuation_prefill_check import ContinuedPartial
 
     cut_logging: Final = cut_stream.logging_obj
@@ -969,6 +972,32 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
             self._base_hidden_params = {**self._hidden_params, "response_cost": None}
         self.fallback_headers_adopted = True
 
+    def adopt_final_response_cost(self, served_stream: object) -> None:
+        served_hidden_params: Final = get_hidden_params(served_stream) or {}
+        if "response_cost" not in served_hidden_params:
+            return
+        served_cost: Final = served_hidden_params["response_cost"]
+        carried_cost: Final = (
+            0.0 if isinstance(served_stream, FallbackAwareStreamWrapper) else _continued_partial_cost(served_stream)
+        )
+        self._hidden_params["response_cost"] = (
+            served_cost + carried_cost if isinstance(served_cost, (int, float)) else served_cost
+        )
+
+
+def _continued_partial_cost(stream: object) -> float:
+    logging_obj: Final = _stream_logging(stream)
+    partial_cost: Final = (
+        logging_obj.model_call_details.get("continued_partial_cost") if logging_obj is not None else None
+    )
+    return partial_cost if isinstance(partial_cost, float) else 0.0
+
+
+def _adopt_final_response_cost(wrapper_ref: "weakref.ref[FallbackAwareStreamWrapper]", served_stream: object) -> None:
+    adopting_wrapper: Final = wrapper_ref()
+    if adopting_wrapper is not None:
+        adopting_wrapper.adopt_final_response_cost(served_stream)
+
 
 def _adopt_fallback_response_headers(
     wrapper_ref: "weakref.ref[FallbackAwareStreamWrapper]", fallback_response: object
@@ -1100,6 +1129,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
         try:
             async for item in _areported(attempt, _achunks_with_first(model_response, first_chunk), _chat_total_tokens):
                 yield item
+            _adopt_final_response_cost(wrapper_ref, model_response)
         except (MidStreamFallbackError, litellm_exceptions.ContextWindowExceededError) as stream_error:
             e: Final = (
                 _context_window_stream_fallback_error(
@@ -1152,6 +1182,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                                 continuation.usage if continuation is not None else None,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # a Usage
                             )
                         yield fallback_item
+                    _adopt_final_response_cost(wrapper_ref, fallback_response)
                 else:
                     # A fallback that answers without a stream yields None (an oddity kept as is).
                     yield None
@@ -1191,6 +1222,7 @@ def wrap_chat_stream_sync(
         fallback_response: object = None  # rebind-ok: tracked for cleanup
         try:
             yield from _reported(attempt, _chunks_with_first(model_response, first_chunk))
+            _adopt_final_response_cost(wrapper_ref, model_response)
         except (MidStreamFallbackError, litellm_exceptions.ContextWindowExceededError) as stream_error:
             e: Final = (
                 _context_window_stream_fallback_error(
@@ -1225,6 +1257,7 @@ def wrap_chat_stream_sync(
                         ):
                             _combine_fallback_usage(fallback_item, None)
                         yield fallback_item
+                    _adopt_final_response_cost(wrapper_ref, fallback_response)
                 else:
                     yield None
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
@@ -1866,7 +1899,12 @@ def _extract_partial_responses_usage(source_iterator: BaseResponsesAPIStreamingI
     )
 
     if isinstance(source_iterator, LiteLLMCompletionStreamingIterator):
-        chunks: Final = source_iterator.collected_chat_completion_chunks
+        collected: Final = source_iterator.collected_chat_completion_chunks
+        chunks: Final = (
+            collected
+            if litellm.disable_token_counter is not True or any(map(chunk_has_reported_usage, collected))
+            else None
+        )
         if chunks:
             try:
                 from litellm.main import (
@@ -2191,7 +2229,6 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
                 _raise_released_stream_error(
                     attempt, _responses_stream_fallback_error(stream_error, source_iterator, wrapper_ref)
                 )
-            _hold_primary_partial(wrapper_ref)
             async with contextlib.aclosing(
                 _responses_recover_stream_error(
                     attempt,
@@ -2310,6 +2347,20 @@ def _responses_stream_retries(
     return status_code is None or attempt.should_retry_status(status_code)
 
 
+def _responses_recovery_may_take_over(
+    attempt: StreamAttempt,
+    e: MidStreamFallbackError,
+    source_iterator: BaseResponsesAPIStreamingIterator,
+    output_started: bool,
+) -> bool:
+    if _responses_stream_retries(attempt, e, source_iterator, output_started):
+        return True
+    if output_started and _mid_stream_error_before_output(e):
+        return False
+    policy: Final = attempt.policy()
+    return any(policy.get(flag) is True for flag in ("can_fall_back", "refusal_fallback", "context_window_fallback"))
+
+
 async def _responses_recover_stream_error(
     attempt: StreamAttempt,
     e: MidStreamFallbackError,
@@ -2321,6 +2372,8 @@ async def _responses_recover_stream_error(
     """A Responses stream that broke before any output is retried in its own group, then falls back
     with the newest failure once the retries are spent. The primary's held lifecycle events are dropped
     when a retry or a fallback answers."""
+    if _responses_recovery_may_take_over(attempt, e, source_iterator, output_started):
+        _hold_primary_partial(wrapper_ref)
     last_error: MidStreamFallbackError = e  # rebind-ok: the newest failure once a retry also failed
     if _responses_stream_retries(attempt, e, source_iterator, output_started):
         if hasattr(source_iterator, "aclose"):

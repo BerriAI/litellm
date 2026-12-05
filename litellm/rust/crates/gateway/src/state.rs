@@ -26,7 +26,7 @@ use crate::{
     db,
     gateway_requests::GatewayRequests,
     host::{
-        self, NativeRows,
+        self, RustRows,
         auth::{AuthStore, JwtIo},
     },
     license::build_license,
@@ -47,7 +47,7 @@ pub struct AppState {
     /// Where a virtual key is read from: the auth cache in front of the proxy's database. `None`
     /// without a database.
     pub auth_store: Option<Arc<AuthStore>>,
-    /// HTTP client and document cache for native JWT verification (JWKS, OIDC discovery).
+    /// HTTP client and document cache for Rust JWT verification (JWKS, OIDC discovery).
     pub jwt_io: Arc<JwtIo>,
     pub entitlements: Arc<Entitlements>,
     /// The proxy's `parallel_request_limiter_v3`, which the inference routes' callback stage runs
@@ -99,16 +99,18 @@ impl AppState {
         let database_unread = matches!(connected, db::Connected::Unread);
         let connected = connected.pools();
         let auth_cache = Arc::new(auth_cache(config, &redis, system_clock()));
+        let batch_write_at = periodic::batch_write_at(&config.general_settings, environment);
         let spend_logs = connected.as_ref().map(|(_, repositories)| {
             Arc::new(SpendLog::start(
                 repositories,
                 &redis,
                 &variables,
+                batch_write_at,
                 auth_cache.clone(),
             ))
         });
         let flushes = FlushSupervisor::default();
-        let metrics = Metrics::new(&*resources.environment, &variables)?;
+        let metrics = Metrics::new(&*resources.environment, &variables, config)?;
         let mcp_servers = match &connected {
             Some((_, repositories)) => {
                 Box::pin(McpServers::read(
@@ -142,7 +144,7 @@ impl AppState {
                 let flush = gateway_requests_flush(
                     requests.clone(),
                     GatewayRequestRepository::new(repositories.clone()),
-                    environment,
+                    batch_write_at,
                 );
                 let spend_counters = spend_logs.spend_counters().clone();
                 let auth_store =
@@ -220,10 +222,10 @@ impl AppState {
         })
     }
 
-    /// Who the inference routes and `admit` authenticate, which the core decides over the native
+    /// Who the inference routes and `admit` authenticate, which the core decides over the Rust
     /// host: the master key of `config`, and with a database a virtual key it holds. A key's own
     /// budget is checked only with the spend logs, whose counters the budget checks read.
-    pub(crate) fn auth(&self, config: &Config) -> Auth<NativeRows> {
+    pub(crate) fn auth(&self, config: &Config) -> Auth<RustRows> {
         host::auth::auth_over(
             config,
             self.auth_store.clone(),
@@ -260,10 +262,10 @@ impl AppState {
 fn gateway_requests_flush(
     requests: Arc<GatewayRequests>,
     repository: GatewayRequestRepository,
-    environment: &Environment,
+    batch_write_at: Duration,
 ) -> PeriodicJob {
     let repository = Arc::new(repository);
-    PeriodicJob::start(periodic::batch_write_interval(environment), move || {
+    PeriodicJob::start(periodic::batch_write_interval(batch_write_at), move || {
         let (requests, repository) = (requests.clone(), repository.clone());
         async move { requests.flush(&repository).await }
     })
@@ -286,7 +288,7 @@ pub(crate) fn auth_store(
     AuthStore::new(cache, database)
 }
 
-/// Drops from this process's memory every key a pod evicts, Python or native, for as long as
+/// Drops from this process's memory every key a pod evicts, Python or Rust, for as long as
 /// `cache` lives. The store keeps a copy of each key it reads there, and without this a blocked
 /// key would keep answering from it until the copy expired. A spend reset's counter and floor
 /// reach `spend_counters`, so a spend read never answers the spend from before the reset.
@@ -502,8 +504,8 @@ mod tests {
 
         assert_eq!(
             (
-                keys.cached(&hash("sk-first")).await.is_some(),
-                keys.cached(&hash("sk-second")).await.is_some()
+                keys.find_cached_key(&hash("sk-first")).await.is_some(),
+                keys.find_cached_key(&hash("sk-second")).await.is_some()
             ),
             (first_kept, true)
         );
@@ -550,6 +552,52 @@ mod tests {
             (held == (Some(Number::Float(0.0)), Some(Number::Float(0.0)))).then_some(())
         })
         .await;
+        state.close().await;
+    }
+
+    #[rstest]
+    #[case::default("", 90)]
+    #[case::configured("  proxy_batch_write_at: 60\n", 190)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_committed_spend_counter_outlives_the_batch_write_that_holds_its_charges(
+        #[case] batch_write_at: &str,
+        #[case] ttl_seconds: u64,
+    ) {
+        let held = Held::start().await;
+        let redis = RedisServer::start().await.unwrap();
+        let config = Config::from_yaml(&format!(
+            "general_settings:\n  database_url: {}\n{batch_write_at}  coordination_redis:\n    host: 127.0.0.1\n    port: {}\n",
+            held.url(),
+            redis.port()
+        ))
+        .unwrap();
+        let state = AppState::build(&config, &Environment::default())
+            .await
+            .unwrap();
+        let counters = state.spend_logs.as_ref().unwrap().spend_counters().clone();
+        let committed = SpendCounter::Team {
+            team_id: "t".to_owned(),
+            window: None,
+        }
+        .committed_twin()
+        .unwrap();
+
+        counters
+            .increment(&committed, Number::Float(1.0))
+            .await
+            .unwrap();
+
+        let remaining: u64 = redis
+            .cli(&["TTL", &committed.key()])
+            .await
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            (ttl_seconds - 5..=ttl_seconds).contains(&remaining),
+            "{remaining}s left"
+        );
         state.close().await;
     }
 }

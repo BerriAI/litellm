@@ -20,7 +20,7 @@ import litellm
 from litellm._service_logger import ServiceLogging
 from litellm.caching.redis_cache import RedisCache, RedisCircuitBreakerOpenError, RedisHealth
 from litellm.redis.store_settings import RedisBreakerSettings
-from litellm.rust_bridge._native import NativeRedisBreaker
+from litellm.rust_bridge._rust import RedisBreaker
 
 
 @pytest.fixture
@@ -753,7 +753,7 @@ def _health(
 ) -> RedisHealth:
     """A breaker no other test shares, so one test opening it cannot fast-fail another."""
     return RedisHealth(
-        NativeRedisBreaker(
+        RedisBreaker(
             RedisBreakerSettings(
                 failure_threshold=failure_threshold,
                 recovery_timeout=recovery_timeout,
@@ -1146,7 +1146,7 @@ async def test_breaker_metrics_track_state_and_failure_class(monkeypatch: pytest
     closed_gauge_before: Final = state_counts_before.get("closed", 0)
 
     health: Final = RedisHealth(
-        NativeRedisBreaker(RedisBreakerSettings(failure_threshold=2, recovery_timeout=0.05, timeout_min_duration=5.0)),
+        RedisBreaker(RedisBreakerSettings(failure_threshold=2, recovery_timeout=0.05, timeout_min_duration=5.0)),
         service_logger,
     )
 
@@ -1240,7 +1240,7 @@ async def test_stale_success_during_the_recovery_probe_leaves_the_breaker_to_the
     stale = asyncio.ensure_future(_run_under_circuit_breaker(health, "op", stale_call))
     await stale_admitted.wait()
     for _ in range(_THRESHOLD):
-        health.breaker.failed(False)
+        health.breaker.record_failure(False)
     assert health.breaker.state == "open"
     await asyncio.sleep(0.06)
     probe = asyncio.ensure_future(_run_under_circuit_breaker(health, "op", probe_call))

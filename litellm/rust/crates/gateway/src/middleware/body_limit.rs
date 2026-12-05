@@ -102,7 +102,7 @@ impl Overflow {
 /// `RequestSizeLimitMiddleware`. `tower_http::limit` answers in plain text, so this wraps the body
 /// in the same `http_body_util::Limited` itself and replaces the response to a body that overflows
 /// before the response starts, see [`Overflow`]. Python's `_ROUTE_MAX_REQUEST_SIZE_MB` upload limits
-/// are not ported because those routes have no native route and are always served by Python.
+/// are not ported because those routes have no Rust route and are always served by Python.
 pub(super) async fn limit_body(
     State(limits): State<Arc<SizeLimits>>,
     Extension(entitlements): Extension<Arc<Entitlements>>,
