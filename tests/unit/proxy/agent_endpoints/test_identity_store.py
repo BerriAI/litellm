@@ -469,3 +469,29 @@ async def test_application_and_unregistered_clients_do_not_depend_on_human_subje
     else:
         assert result is None
     humans.find_unique.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unbound_okta_client_miss_is_negatively_cached_and_evicted_on_bind() -> None:
+    from litellm.proxy.agent_endpoints.identity_store import evict_cached_bindings
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    cache: Final = UserApiKeyCache()
+    store, _, identities, _ = setup_store(cache=cache)
+    identities.find_unique.return_value = None
+
+    first: Final = await store._bound_agent_id("okta", "acme", "0oa-ordinary-user-app", check_retired=False)
+    second: Final = await store._bound_agent_id("okta", "acme", "0oa-ordinary-user-app", check_retired=False)
+
+    assert first is None
+    assert second is None
+    assert identities.find_unique.await_count == 1
+
+    # Retired check still queries the DB rather than trusting the negative cache
+    await store._bound_agent_id("okta", "acme", "0oa-ordinary-user-app", check_retired=True)
+    assert identities.find_unique.await_count == 2
+
+    # Binding write evicts the negative cache entry so the next lookup sees the new binding
+    await evict_cached_bindings(cache, (("okta", "acme", "0oa-ordinary-user-app"),))
+    await store._bound_agent_id("okta", "acme", "0oa-ordinary-user-app", check_retired=False)
+    assert identities.find_unique.await_count == 3

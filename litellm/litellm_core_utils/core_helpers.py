@@ -599,6 +599,8 @@ _FINISH_REASON_MAP: Final[Mapping[str, OpenAIChatCompletionFinishReason]] = {
     "ESCALATION": "content_filter",
     "UNEXPECTED_TOOL_CALL": "stop",
     "MISSING_THOUGHT_SIGNATURE": "stop",
+    # Mistral
+    "model_length": "length",
     # Zhipu GLM
     "network_error": "stop",
     "sensitive": "content_filter",

@@ -26,6 +26,7 @@ from pydantic import BaseModel, ConfigDict
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
 from litellm.types.agents import AgentCaller, AgentResponse
 
@@ -1218,6 +1219,109 @@ async def test_subscribe_to_task_runs_post_call_streaming_guardrail():
     )
 
 
+def _v03_message_result(text: str) -> dict[str, object]:
+    return {"kind": "message", "parts": [{"kind": "text", "text": text}]}
+
+
+def _v1_artifact_update_result(text: str) -> dict[str, object]:
+    return {"artifactUpdate": {"taskId": "task-1", "artifact": {"artifactId": "a1", "parts": [{"text": text}]}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_result", [_v03_message_result, _v1_artifact_update_result], ids=["v0.3", "v1.0"])
+async def test_subscribe_to_task_streaming_hook_sees_the_reply_so_far(event_result: Callable[[str], object]):
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+
+    class _RecordingGuardrail(CustomGuardrail):
+        seen: tuple[str, ...] = ()
+
+        async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+            self.seen = (*self.seen, response)
+
+    guardrail: Final = _RecordingGuardrail(guardrail_name="record-a2a", default_on=True, event_hook="post_call")
+    events: Final = tuple(
+        "data: " + json.dumps({"jsonrpc": "2.0", "id": "req-1", "result": event_result(text)})
+        for text in ("Agatha", " Christie")
+    )
+    mock_async_client: Final = MagicMock()
+    mock_async_client.build_request = MagicMock(return_value=MagicMock())
+    mock_async_client.send = AsyncMock(return_value=_sse_upstream_response(*events))
+    mock_handler: Final = MagicMock()
+    mock_handler.client = mock_async_client
+
+    with ExitStack() as stack:
+        for p in _base_patches(_make_agent_mock()):
+            stack.enter_context(p)
+        stack.enter_context(
+            patch("litellm.llms.custom_httpx.http_handler.get_async_httpx_client", return_value=mock_handler)
+        )
+        stack.enter_context(patch.object(litellm, "callbacks", [guardrail]))
+
+        from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+
+        response: Final = await invoke_agent_a2a(
+            agent_id="test-agent",
+            request=_make_request_mock("tasks/resubscribe", {"id": "task-1"}),
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1"),
+        )
+        async for _ in response.body_iterator:
+            pass
+
+    assert guardrail.seen == ("Agatha", "Agatha Christie")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_result", [_v03_message_result, _v1_artifact_update_result], ids=["v0.3", "v1.0"])
+async def test_subscribe_to_task_ends_with_a_jsonrpc_error_when_a_streaming_hook_blocks_mid_reply(
+    event_result: Callable[[str], object],
+):
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+
+    class _KumquatBlocker(CustomGuardrail):
+        async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+            if "kumquat" in response:
+                raise HTTPException(status_code=400, detail={"error": "Keyword banned. Keyword=kumquat"})
+
+    guardrail: Final = _KumquatBlocker(guardrail_name="no-kumquat", default_on=True, event_hook="post_call")
+    agent_events: Final = tuple(
+        {"jsonrpc": "2.0", "id": "req-1", "result": event_result(text)} for text in ("I love kum", "quat", " pizza")
+    )
+    mock_async_client: Final = MagicMock()
+    mock_async_client.build_request = MagicMock(return_value=MagicMock())
+    mock_async_client.send = AsyncMock(
+        return_value=_sse_upstream_response(*("data: " + json.dumps(event) for event in agent_events))
+    )
+    mock_handler: Final = MagicMock()
+    mock_handler.client = mock_async_client
+
+    with ExitStack() as stack:
+        for p in _base_patches(_make_agent_mock()):
+            stack.enter_context(p)
+        stack.enter_context(
+            patch("litellm.llms.custom_httpx.http_handler.get_async_httpx_client", return_value=mock_handler)
+        )
+        stack.enter_context(patch.object(litellm, "callbacks", [guardrail]))
+
+        from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+
+        response: Final = await invoke_agent_a2a(
+            agent_id="test-agent",
+            request=_make_request_mock("tasks/resubscribe", {"id": "task-1"}),
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1"),
+        )
+        served: Final = [json.loads(frame.removeprefix("data: ")) async for frame in response.body_iterator]
+
+    assert len(served) == 2
+    assert "I love kum" in json.dumps(served[0]["result"])
+    assert served[1] == {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "error": {"code": -32000, "message": "Keyword banned. Keyword=kumquat", "data": {}},
+    }
+
+
 @pytest.mark.asyncio
 async def test_task_method_failure_hook_uses_enriched_request_data():
     from litellm.proxy._types import UserAPIKeyAuth
@@ -1429,6 +1533,48 @@ async def test_upstream_authentication_error_without_an_entra_rejection_stays_an
 
     assert response.status_code == 500
     assert json.loads(response.body.decode())["error"]["code"] == -32603
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["message/send", "message/stream"])
+async def test_a_guardrail_rewrite_the_agent_cannot_take_is_refused_and_logged_without_calling_the_agent(method: str):
+    mock_handler = MagicMock()
+    mock_handler.post = AsyncMock()
+    mock_handler.client.send = AsyncMock()
+    mock_proxy_logging = MagicMock()
+    mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=UnappliableRequestRewrite("drop-ssn"))
+    mock_proxy_logging.post_call_failure_hook = AsyncMock(return_value=None)
+    message: Final = {"role": "user", "parts": [{"kind": "text", "text": "123-45-6789"}], "messageId": "msg-1"}
+
+    with ExitStack() as stack:
+        for p in _base_patches(_make_agent_mock()):
+            stack.enter_context(p)
+        stack.enter_context(
+            patch(  # test-quality-ok: stands in for the upstream agent so the test can show it is never contacted
+                "litellm.llms.custom_httpx.http_handler.get_async_httpx_client", return_value=mock_handler
+            )
+        )
+        stack.enter_context(
+            patch(  # test-quality-ok: same proxy_logging_obj injection the sibling failure-hook tests use
+                "litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging
+            )
+        )
+
+        from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+
+        response = await invoke_agent_a2a(
+            agent_id="test-agent",
+            request=_make_request_mock(method, {"message": message}),
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1"),
+        )
+
+    body = json.loads(response.body.decode())
+    assert (response.status_code, body["id"], body["error"]["code"]) == (400, "req-1", -32000)
+    assert "'drop-ssn'" in body["error"]["message"]
+    mock_handler.post.assert_not_awaited()
+    mock_handler.client.send.assert_not_awaited()
+    mock_proxy_logging.post_call_failure_hook.assert_awaited_once()
 
 
 @pytest.mark.asyncio
