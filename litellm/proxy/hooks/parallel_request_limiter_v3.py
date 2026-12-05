@@ -68,6 +68,7 @@ from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
 from litellm.litellm_core_utils.ptu_pricing import is_ptu_cost_attribution_enabled
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
+from litellm.litellm_core_utils.socket_logging import wait_for_earlier_socket_turns_logged
 from litellm.litellm_core_utils.token_counter import (
     count_embedding_input_tokens,
     estimate_media_block_tokens,
@@ -1359,6 +1360,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         if not self.tpm_reservation_enabled or connection_stash is None:
             await self.enforce_token_limits_for_frame(user_api_key_dict, requested_model)
             return None
+        await wait_for_earlier_socket_turns_logged()
         try:
             scoped: Final = await run_scoped(
                 self,

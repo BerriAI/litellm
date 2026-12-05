@@ -20,6 +20,7 @@ from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
+from litellm.litellm_core_utils.socket_logging import collect_socket_logging
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.hooks import parallel_request_limiter_v3 as parallel_request_limiter_v3_module
@@ -57,6 +58,7 @@ from litellm.redis.stores.rate_limits import (
 from litellm.responses.streaming_iterator import (
     ResponsesWsTokenLimits,
     ResponsesWsTurnAdmission,
+    spawn_logging_task,
     with_token_limit_checks,
 )
 from litellm.types.mcp import MCPTransport
@@ -2399,6 +2401,30 @@ async def test_a_responses_websocket_turns_log_replaces_its_reservation_with_its
     )
 
     assert (reserved, _tokens(handler, "api_key", api_key)) == (500, 150)
+
+
+@pytest.mark.asyncio
+async def test_a_responses_websocket_turn_sent_before_the_last_turn_logged_is_checked_after_its_refund() -> None:
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    api_key: Final = hash_token("sk-ws-back-to-back-turns")
+
+    async def log_after_the_next_turn_arrives(admitted: Mapping[str, object]) -> None:
+        await asyncio.sleep(0.5)
+        await _log_success(
+            handler,
+            _responses_websocket_turn_kwargs(api_key, admitted),
+            _responses_websocket_turn_events(total_tokens=150),
+        )
+
+    with collect_socket_logging():
+        admit: Final = _admit_responses_websocket_turns(handler, api_key, tpm_limit=900)
+        first_turn: Final = await admit(_FIVE_HUNDRED_TOKEN_TURN)
+        _ = spawn_logging_task(
+            asyncio.get_running_loop(), log_after_the_next_turn_arrives(first_turn), task_name="first turn logging"
+        )
+        _ = await admit(_FIVE_HUNDRED_TOKEN_TURN)
+
+    assert _tokens(handler, "api_key", api_key) == 150 + 500
 
 
 @pytest.mark.asyncio
