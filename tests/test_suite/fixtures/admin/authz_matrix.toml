@@ -111,6 +111,15 @@ rows = [
   # own-object write; a call only ever uses the calling user's own connection (tests app::providers::p5_assembly)
   ["platform_viewer", "own_object", "ProviderConnections", "write", "allow"],
   ["platform_viewer", "other_object", "ProviderConnections", "write", "deny"],
+  # the platform roles are no exception (design 8.11 P10 write-back: a self-service resource, not a platform role's permission)
+  ["platform_admin", "own_object", "ProviderConnections", "read", "allow"],
+  ["platform_admin", "own_object", "ProviderConnections", "write", "allow"],
+  ["platform_admin", "other_object", "ProviderConnections", "read", "deny"],
+  ["platform_admin", "other_object", "ProviderConnections", "write", "deny"],
+  ["platform_viewer", "own_object", "ProviderConnections", "read", "allow"],
+  ["platform_viewer", "other_object", "ProviderConnections", "read", "deny"],
+  ["platform_admin", "platform", "ProviderConnections", "read", "deny"],
+  ["platform_viewer", "platform", "ProviderConnections", "read", "deny"],
   ["member", "own_team", "Projects", "read", "deny"],
   # viewer: read only
   ["viewer", "own_team", "Projects", "read", "allow"],
