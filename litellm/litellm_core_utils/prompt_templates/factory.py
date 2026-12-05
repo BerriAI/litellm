@@ -3048,6 +3048,15 @@ def _sanitize_empty_text_content(
     return _with_content(message, rewritten, "Replaced empty text block(s)")
 
 
+def missing_tool_result_message(tool_call_id: str, tool_name: str | None) -> ChatCompletionToolMessage:
+    name: Final = tool_name or "unknown_tool"
+    return ChatCompletionToolMessage(
+        role="tool",
+        tool_call_id=tool_call_id,
+        content=f"[System: Tool execution skipped/interrupted by user. No result provided for tool '{name}'.]",
+    )
+
+
 def _add_missing_tool_results(
     current_message: AllMessageValues,
     messages: Sequence[AllMessageValues],
@@ -3071,7 +3080,7 @@ def _add_missing_tool_results(
         return ([current_message], 0)
 
     # Collect all tool_call_ids from this assistant message
-    expected_tool_call_ids: Final = set()
+    expected_tool_call_ids: Final = set[str]()
     for tool_call in cast(list, tool_calls):
         tool_call_id = None
         if isinstance(tool_call, dict):
@@ -3082,7 +3091,7 @@ def _add_missing_tool_results(
             expected_tool_call_ids.add(tool_call_id)
 
     # Collect actual tool result messages that follow this assistant message
-    found_tool_call_ids: Final = set()
+    found_tool_call_ids: Final = set[str]()
     actual_tool_results: Final[list[AllMessageValues]] = []
     j = current_index + 1
 
@@ -3138,12 +3147,9 @@ def _add_missing_tool_results(
                             tool_name = getattr(function, "name", "unknown_tool")
                     break
 
-            dummy_tool_result: ChatCompletionToolMessage = {
-                "role": "tool",
-                "tool_call_id": tool_call_id,
-                "content": f"[System: Tool execution skipped/interrupted by user. No result provided for tool '{tool_name}'.]",
-            }
-            result_messages.append(dummy_tool_result)
+            result_messages.append(
+                missing_tool_result_message(tool_call_id, tool_name if isinstance(tool_name, str) else None)
+            )
 
         # Return the messages and the number of original messages to skip
         return (result_messages, len(actual_tool_results))
