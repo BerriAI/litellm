@@ -3044,6 +3044,7 @@ def estimate_tokens_and_unpriced_media(
         _is_embedding_request(request_data, call_type)
         or call_type in EXTRACTION_API_CALL_TYPES
         or call_type in SOCKET_OPEN_CALL_TYPES
+        or (call_type in RESPONSES_API_CALL_TYPES and request_data.get("generate") is False)
     )
 
     base_output_floor: Final = no_max_tokens_output_floor(min_configured_tpm_limit)

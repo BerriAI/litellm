@@ -19,7 +19,9 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 import respx
+from fastapi import HTTPException
 
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
 from litellm.llms.chatgpt.responses.transformation import ChatGPTResponsesAPIConfig
 from litellm.llms.custom_llm import CustomLLM
@@ -55,6 +57,8 @@ from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory
 from litellm.types.utils import GenericStreamingChunk
 
 if TYPE_CHECKING:
+    from opentelemetry.trace import Span
+
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.responses.streaming_iterator import ResponsesWsTurnAdmission
@@ -2145,6 +2149,22 @@ class _TokenLimits:
             raise outcome
 
 
+class _RoutingCheckBlockingEveryLaterTurn(CustomLogger):
+    """A custom routing callback that admits the socket's opening and blocks every later turn with a 403."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._outcomes: Final = itertools.chain((None,), itertools.repeat(HTTPException(403, {"error": "blocked"})))
+
+    async def async_pre_call_check(
+        self, deployment: dict[str, object], parent_otel_span: "Span | None"
+    ) -> dict[str, object] | None:
+        outcome: Final = next(self._outcomes)
+        if outcome is not None:
+            raise outcome
+        return None
+
+
 class _TurnTokenReservations:
     """A proxy hook that reserves each turn's tokens and notes which reservations it was asked to give back."""
 
@@ -2568,6 +2588,7 @@ def _retry_afters(websocket: _ClientSocket) -> list[object]:
 
 _FIVE_HUNDRED_TOKEN_FRAME: Final = {"type": "response.create", "input": "x" * 1600, "max_output_tokens": 100}
 _THREE_HUNDRED_TOKEN_FRAME: Final = {"type": "response.create", "input": "x" * 800, "max_output_tokens": 100}
+_FOUR_HUNDRED_INPUT_TOKENS: Final = {"input": "x" * 1600}
 _SERVED_TURN_USAGE: Final = (300, 200)
 _TPM_KEY: Final = "hashed-tpm-limited-key"
 _TPM_TEAM: Final = "tpm-limited-team"
@@ -3323,6 +3344,36 @@ class TestWebSocketTurnAdmission:
         assert [frame.get("metadata") for frame in provider.sent] == [client_metadata, client_metadata]
 
     @pytest.mark.asyncio
+    async def test_native_relay_answers_a_later_turn_a_routing_callback_blocks_with_its_status_and_detail(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        import litellm
+        from litellm import Router
+
+        monkeypatch.setenv("LITELLM_RUST", "false")
+        monkeypatch.setattr(litellm, "callbacks", [_RoutingCheckBlockingEveryLaterTurn()])
+        provider: Final = _ProviderResponsesSocket()
+        first, second, _ = _turn_frames()
+        client: Final = _ClientSocket(second)
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "ws-model",
+                    "litellm_params": {"model": "openai/gpt-5-mini", "api_key": "sk-fake"},
+                    "model_info": {"id": "ws-dep"},
+                }
+            ]
+        )
+
+        with patch("websockets.connect", provider.connect):
+            await router._aresponses_websocket(model="ws-model", websocket=client, first_message=first)
+
+        assert _errors(client) == [(403, {"type": "invalid_request_error", "message": "blocked"})]
+        assert [frame.get("input") for frame in provider.sent] == ["one"]
+
+    @pytest.mark.asyncio
     @_LATER_TURN_SHAPES
     async def test_native_relay_refuses_a_later_turn_whose_input_would_pass_the_itpm_limit_like_http(
         self, monkeypatch: pytest.MonkeyPatch, later_turn: str
@@ -3705,6 +3756,39 @@ class TestWebSocketTurnAdmission:
         assert [(status, error["type"]) for status, error in _errors(websocket)] == [(429, "rate_limit_exceeded")]
         assert _retry_afters(websocket) == [str(rate_limit_window_size())]
         assert (turns_sent, tokens_held) == (1, 300)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "frame, refused, outcome",
+        [
+            ({"type": "response.create", **_FOUR_HUNDRED_INPUT_TOKENS, "generate": False}, False, (1, 400)),
+            ({"type": "response.create", "response": {**_FOUR_HUNDRED_INPUT_TOKENS, "generate": False}}, False, (1, 400)),
+            ({"type": "response.create", **_FOUR_HUNDRED_INPUT_TOKENS}, True, (0, 0)),
+        ],
+        ids=["flat-warmup", "nested-warmup", "generating-turn"],
+    )
+    async def test_a_warmup_frame_reserves_its_input_and_no_output_allowance(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        frame: dict[str, object],
+        refused: bool,
+        outcome: tuple[int, float],
+    ) -> None:
+        websocket: Final = _ClientChainingOnEachReply()
+
+        relayed: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            _relay_natively,
+            websocket,
+            json.dumps(frame),
+            tpm_limit=600,
+            served_turn=partial(_turn_completed, 400, 0),
+        )
+
+        assert [(status, error["type"]) for status, error in _errors(websocket)] == (
+            [(429, "rate_limit_exceeded")] if refused else []
+        )
+        assert relayed == outcome
 
     @pytest.mark.asyncio
     @_RELAYS
