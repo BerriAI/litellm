@@ -2231,12 +2231,8 @@ class MCPRequestHandler:
             #########################################################
             # Apply the internal user's own ceiling (the entitlement attached to the human)
             #########################################################
-            capped, user_restricts = (
-                (caller_capped, False)
-                if personal_grants
-                else await MCPRequestHandler._apply_user_server_ceiling(
-                    caller_capped, user_api_key_auth, keyless_source=keyless_source
-                )
+            capped, user_restricts = await MCPRequestHandler._apply_user_server_ceiling(
+                caller_capped, user_api_key_auth, keyless_source=keyless_source
             )
             allowed_mcp_servers = list(capped)
             has_lower_level_mcp_restrictions = has_lower_level_mcp_restrictions or caller_restricts or user_restricts
