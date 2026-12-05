@@ -6,6 +6,20 @@ from litellm.constants import CLI_JWT_EXPIRATION_HOURS
 from litellm.proxy.auth.hosted_grant import HostedGrant
 
 
+def _consent_description(grant: HostedGrant | None) -> str:
+    if grant is HostedGrant.RESOURCES:
+        return (
+            "Moyai can use your team's models, call permitted MCP tools, read and upload skills under your "
+            "Gateway role, and message permitted A2A agents. Signing out stops the credential from being renewed."
+        )
+    if grant is HostedGrant.MODELS:
+        return "Moyai can use your team's models. Signing out stops the credential from being renewed."
+    return (
+        f"Approving issues it a personal credential that expires within {CLI_JWT_EXPIRATION_HOURS} hours. "
+        "<code>lite logout</code> stops it from being renewed."
+    )
+
+
 def render_native_client_consent_page(
     *,
     client_origin: str,
@@ -21,19 +35,6 @@ def render_native_client_consent_page(
     user-influenced and HTML-escaped; the flow handle travels only in the form body."""
     title: Final = "Authorize CLI access" if hosted_grant is None else "Authorize Moyai access"
     client: Final = "A command-line client" if hosted_grant is None else "Moyai"
-    access: Final[str]
-    if hosted_grant is HostedGrant.RESOURCES:
-        access = (
-            "Moyai can use your team's models, call permitted MCP tools, read and upload skills under your "
-            "Gateway role, and message permitted A2A agents. Signing out stops the credential from being renewed."
-        )
-    elif hosted_grant is HostedGrant.MODELS:
-        access = "Moyai can use your team's models. Signing out stops the credential from being renewed."
-    else:
-        access = (
-            f"Approving issues it a personal credential that expires within {CLI_JWT_EXPIRATION_HOURS} hours. "
-            "<code>lite logout</code> stops it from being renewed."
-        )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -76,7 +77,7 @@ button {{ flex: 1; padding: 10px; border-radius: 6px; font-size: 15px; cursor: p
 <div class="container">
 <h1>{title}</h1>
 <p>{client} at <code>{escape(client_origin)}</code> wants to call LiteLLM as <strong>{escape(user_id)}</strong>.</p>
-<p>{access} Only approve if you started this sign-in yourself.</p>
+<p>{_consent_description(hosted_grant)} Only approve if you started this sign-in yourself.</p>
 <form method="post" action="{escape(complete_url)}">
 <input type="hidden" name="flow" value="{escape(flow_handle)}">
 {team_select_field(teams)}
