@@ -53913,7 +53913,7 @@
           "properties": {
             "default": {
               "default": false,
-              "description": "Apply this attachment only when no non-default attachment matches the request.",
+              "description": "Apply this attachment only when no matching non-default attachment runs on the same hook. A policy whose guardrails are all steps of its pipeline and run only on the pipeline's mode runs only on that mode. Any other policy runs on every hook.",
               "title": "Default",
               "type": "boolean"
             },
@@ -54050,7 +54050,7 @@
             },
             "default": {
               "default": false,
-              "description": "Apply this attachment only when no non-default attachment matches the request.",
+              "description": "Apply this attachment only when no matching non-default attachment runs on the same hook. A policy whose guardrails are all steps of its pipeline and run only on the pipeline's mode runs only on that mode. Any other policy runs on every hook.",
               "title": "Default",
               "type": "boolean"
             },
@@ -56084,7 +56084,7 @@
           "properties": {
             "default": {
               "default": false,
-              "description": "Apply this attachment only when no non-default attachment matches the request.",
+              "description": "Apply this attachment only when no matching non-default attachment runs on the same hook. A policy whose guardrails are all steps of its pipeline and run only on the pipeline's mode runs only on that mode. Any other policy runs on every hook.",
               "title": "Default",
               "type": "boolean"
             },

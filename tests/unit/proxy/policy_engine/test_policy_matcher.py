@@ -13,12 +13,15 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+import litellm
 import litellm.proxy.policy_engine.attachment_registry as attachment_registry_module
 import litellm.proxy.policy_engine.policy_registry as policy_registry_module
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy.policy_engine.attachment_registry import AttachmentRegistry
 from litellm.proxy.policy_engine.policy_matcher import PolicyMatcher
 from litellm.proxy.policy_engine.policy_registry import PolicyRegistry
 from litellm.proxy.policy_engine.policy_resolver import PolicyResolver
+from litellm.types.guardrails import Mode
 from litellm.types.proxy.policy_engine import (
     Policy,
     PolicyCondition,
@@ -258,6 +261,47 @@ def _inherited_registries(monkeypatch, parent_condition=None):
     return policies
 
 
+PIPELINE_GUARDRAIL_HOOKS: Final = {
+    "input-scan": "pre_call",
+    "output-scan": "post_call",
+    "custom-input-scan": "pre_call",
+    "custom-output-scan": "post_call",
+}
+
+
+def _pipeline_registries(monkeypatch, policy_overrides=None, guardrail_hooks=None, extra_callbacks=()):
+    hooks = {**PIPELINE_GUARDRAIL_HOOKS, **(guardrail_hooks or {})}
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [CustomGuardrail(guardrail_name=name, event_hook=hook) for name, hook in hooks.items() if hook is not None]
+        + list(extra_callbacks),
+    )
+    policies = PolicyRegistry()
+    policies.load_policies(
+        {
+            "default-output": {
+                "guardrails": {"add": ["output-scan"]},
+                "pipeline": {"mode": "post_call", "steps": [{"guardrail": "output-scan"}]},
+            },
+            "custom-input": {
+                "guardrails": {"add": ["custom-input-scan"]},
+                "pipeline": {"mode": "pre_call", "steps": [{"guardrail": "custom-input-scan"}]},
+            },
+            **(policy_overrides or {}),
+        }
+    )
+    attachments = AttachmentRegistry()
+    attachments.load_attachments(
+        [
+            {"policy": "default-output", "scope": "*", "default": True},
+            {"policy": "custom-input", "tags": ["custom"]},
+        ]
+    )
+    monkeypatch.setattr(policy_registry_module, "get_policy_registry", lambda: policies)
+    monkeypatch.setattr(attachment_registry_module, "get_attachment_registry", lambda: attachments)
+
+
 class TestGetMatchingPoliciesFallback:
     def test_condition_failing_opt_in_falls_back_to_default(self, monkeypatch):
         _global_registries(monkeypatch)
@@ -270,6 +314,150 @@ class TestGetMatchingPoliciesFallback:
         context = PolicyMatchContext(team_alias="t", key_alias="k", model="claude-haiku", tags=["opt-in"])
 
         assert PolicyMatcher.get_matching_policies(context=context) == ["guardrail-x"]
+
+    def test_default_post_call_pipeline_survives_a_pre_call_opt_in(self, monkeypatch):
+        _pipeline_registries(monkeypatch)
+        context = PolicyMatchContext(team_alias="t", key_alias="k", model="gpt-5.5", tags=["custom"])
+
+        assert PolicyMatcher.get_matching_policies(context=context) == ["default-output", "custom-input"]
+
+    @pytest.mark.parametrize(
+        ("policy_overrides", "expected"),
+        [
+            pytest.param(
+                {
+                    "custom-input": {
+                        "guardrails": {"add": ["custom-input-scan", "custom-output-scan"]},
+                        "pipeline": {"mode": "pre_call", "steps": [{"guardrail": "custom-input-scan"}]},
+                    }
+                },
+                ["custom-input"],
+                id="override-runs-a-guardrail-outside-its-pipeline",
+            ),
+            pytest.param(
+                {
+                    "parent-input": {"guardrails": {"add": ["input-scan"]}},
+                    "default-output": {
+                        "inherit": "parent-input",
+                        "guardrails": {"add": ["output-scan"]},
+                        "pipeline": {"mode": "post_call", "steps": [{"guardrail": "output-scan"}]},
+                    },
+                },
+                ["custom-input"],
+                id="default-inherits-a-guardrail-outside-its-pipeline",
+            ),
+            pytest.param(
+                {
+                    "parent-input": {"guardrails": {"add": ["input-scan"]}},
+                    "default-output": {
+                        "inherit": "parent-input",
+                        "condition": {"model": "some-other-model"},
+                        "guardrails": {"add": ["output-scan"]},
+                        "pipeline": {"mode": "post_call", "steps": [{"guardrail": "output-scan"}]},
+                    },
+                },
+                ["custom-input"],
+                id="default-whose-own-condition-misses-still-runs-its-inherited-guardrail",
+            ),
+            pytest.param(
+                {
+                    "base": {"guardrails": {"add": ["custom-input-scan", "custom-output-scan"]}},
+                    "custom-input": {
+                        "inherit": "base",
+                        "guardrails": {"remove": ["custom-output-scan"]},
+                        "pipeline": {"mode": "pre_call", "steps": [{"guardrail": "custom-input-scan"}]},
+                    },
+                },
+                ["default-output", "custom-input"],
+                id="override-removes-the-inherited-guardrail-outside-its-pipeline",
+            ),
+            pytest.param(
+                {
+                    "parent-input": {"guardrails": {"add": ["input-scan"]}},
+                    "default-output": {
+                        "inherit": "parent-input",
+                        "condition": {"model": "some-other-model"},
+                        "guardrails": {"add": ["output-scan"], "remove": ["input-scan"]},
+                        "pipeline": {"mode": "post_call", "steps": [{"guardrail": "output-scan"}]},
+                    },
+                },
+                ["custom-input"],
+                id="default-removes-its-inherited-guardrail-behind-a-condition",
+            ),
+            pytest.param(
+                {
+                    "base": {"guardrails": {"add": ["custom-output-scan"]}},
+                    "custom-input": {
+                        "inherit": "base",
+                        "condition": {"model": "some-other-model"},
+                        "guardrails": {"add": ["custom-input-scan"], "remove": ["custom-output-scan"]},
+                        "pipeline": {"mode": "pre_call", "steps": [{"guardrail": "custom-input-scan"}]},
+                    },
+                },
+                ["custom-input"],
+                id="override-removes-its-inherited-guardrail-behind-a-condition",
+            ),
+        ],
+    )
+    def test_guardrails_outside_a_policys_pipeline_count_on_every_hook(self, monkeypatch, policy_overrides, expected):
+        _pipeline_registries(monkeypatch, policy_overrides)
+        context = PolicyMatchContext(team_alias="t", key_alias="k", model="gpt-5.5", tags=["custom"])
+
+        assert PolicyMatcher.get_matching_policies(context=context) == expected
+
+    @pytest.mark.parametrize(
+        "output_scan_hook",
+        [
+            pytest.param(["pre_call", "post_call"], id="step-guardrail-also-runs-on-another-hook"),
+            pytest.param("pre_call", id="step-guardrail-runs-on-the-other-hook"),
+            pytest.param(None, id="step-guardrail-not-initialized"),
+            pytest.param(
+                Mode(tags={"beta": "pre_call"}, default="post_call"), id="step-guardrail-tag-runs-on-the-other-hook"
+            ),
+        ],
+    )
+    def test_a_pipeline_step_not_limited_to_its_pipelines_mode_counts_on_every_hook(
+        self, monkeypatch, output_scan_hook
+    ):
+        _pipeline_registries(monkeypatch, guardrail_hooks={"output-scan": output_scan_hook})
+        context = PolicyMatchContext(team_alias="t", key_alias="k", model="gpt-5.5", tags=["custom"])
+
+        assert PolicyMatcher.get_matching_policies(context=context) == ["custom-input"]
+
+    @pytest.mark.parametrize(
+        ("first_callback_hook", "second_callback_hook"),
+        [
+            pytest.param("post_call", "pre_call", id="second-callback-on-the-other-hook"),
+            pytest.param("post_call", None, id="second-callback-on-every-hook"),
+            pytest.param("pre_call", "post_call", id="first-callback-on-the-other-hook"),
+        ],
+    )
+    def test_a_step_guardrail_with_a_callback_on_another_hook_counts_on_every_hook(
+        self, monkeypatch, first_callback_hook, second_callback_hook
+    ):
+        _pipeline_registries(
+            monkeypatch,
+            guardrail_hooks={"output-scan": first_callback_hook},
+            extra_callbacks=[CustomGuardrail(guardrail_name="output-scan", event_hook=second_callback_hook)],
+        )
+        context = PolicyMatchContext(team_alias="t", key_alias="k", model="gpt-5.5", tags=["custom"])
+
+        assert PolicyMatcher.get_matching_policies(context=context) == ["custom-input"]
+
+    @pytest.mark.parametrize(
+        "custom_input_scan_hook",
+        [
+            pytest.param(Mode(tags={}, default="pre_call"), id="default-only"),
+            pytest.param(Mode(tags={"beta": "pre_call"}, default=["pre_call"]), id="tag-and-default-on-the-same-hook"),
+        ],
+    )
+    def test_a_step_guardrail_whose_tag_based_mode_stays_on_its_pipelines_mode_counts_only_there(
+        self, monkeypatch, custom_input_scan_hook
+    ):
+        _pipeline_registries(monkeypatch, guardrail_hooks={"custom-input-scan": custom_input_scan_hook})
+        context = PolicyMatchContext(team_alias="t", key_alias="k", model="gpt-5.5", tags=["custom"])
+
+        assert PolicyMatcher.get_matching_policies(context=context) == ["default-output", "custom-input"]
 
     def test_policy_applies_reads_registry_once(self, monkeypatch):
         policies = _global_registries(monkeypatch)

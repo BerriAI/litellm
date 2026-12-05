@@ -29,10 +29,18 @@ Key concepts:
 - `condition`: Optional model condition for when guardrails apply
 """
 
+from typing import Final
+
 from pydantic import ConfigDict, Field
 
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline
+
+DEFAULT_ATTACHMENT_DESCRIPTION: Final = (
+    "Apply this attachment only when no matching non-default attachment runs on the same hook. "
+    "A policy whose guardrails are all steps of its pipeline and run only on the pipeline's mode "
+    "runs only on that mode. Any other policy runs on every hook."
+)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Policy Condition
@@ -297,7 +305,7 @@ class PolicyAttachment(LiteLLMBaseModel):
     )
     default: bool = Field(
         default=False,
-        description="Apply this attachment only when no non-default attachment matches the request.",
+        description=DEFAULT_ATTACHMENT_DESCRIPTION,
     )
 
     model_config = ConfigDict(extra="forbid")
