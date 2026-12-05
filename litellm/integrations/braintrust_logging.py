@@ -3,7 +3,7 @@
 
 import os
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Final, Protocol
 
 import httpx
@@ -45,7 +45,7 @@ def get_utc_datetime():
     if hasattr(dt, "UTC"):
         return datetime.now(dt.UTC)
     else:
-        return datetime.utcnow()
+        return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def _dict_or_none(value: object) -> Mapping[object, object] | None:

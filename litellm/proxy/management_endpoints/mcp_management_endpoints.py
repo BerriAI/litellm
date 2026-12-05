@@ -516,7 +516,7 @@ if MCP_AVAILABLE:
         if not _temporary_mcp_servers:
             return
 
-        now: Final = datetime.utcnow()
+        now: Final = datetime.now(timezone.utc).replace(tzinfo=None)
         expired_ids = [server_id for server_id, entry in _temporary_mcp_servers.items() if entry.expires_at <= now]
         for server_id in expired_ids:
             _temporary_mcp_servers.pop(server_id, None)
@@ -524,7 +524,7 @@ if MCP_AVAILABLE:
     def _cache_temporary_mcp_server(server: MCPServer, ttl_seconds: int) -> MCPServer:
         ttl_seconds = max(1, ttl_seconds)
         _prune_expired_temporary_mcp_servers()
-        expires_at: Final = datetime.utcnow() + timedelta(seconds=ttl_seconds)
+        expires_at: Final = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=ttl_seconds)
         _temporary_mcp_servers[server.server_id] = _TemporaryMCPServerEntry(
             server=server,
             expires_at=expires_at,
@@ -1043,7 +1043,7 @@ if MCP_AVAILABLE:
         created_by: str | None,
         server_id: str,
     ) -> LiteLLM_MCPServerTable:
-        now: Final = datetime.utcnow()
+        now: Final = datetime.now(timezone.utc).replace(tzinfo=None)
         server_name: Final = payload.server_name or payload.alias or server_id
         return LiteLLM_MCPServerTable(
             server_id=server_id,

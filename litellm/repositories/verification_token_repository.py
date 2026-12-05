@@ -4,7 +4,7 @@ VerificationToken repository for database operations on LiteLLM_VerificationToke
 
 import json
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -178,7 +178,7 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
         records: Final[Sequence[PrismaVerificationToken]] = await self.table.find_many(
             where={
                 "blocked": {"not": True},
-                "OR": [{"expires": None}, {"expires": {"gt": datetime.utcnow()}}],
+                "OR": [{"expires": None}, {"expires": {"gt": datetime.now(timezone.utc).replace(tzinfo=None)}}],
             }
         )
         return self._to_model_list(records)
@@ -393,7 +393,7 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
         archive_data["deleted_by"] = deleted_by
         archive_data["deleted_by_api_key"] = deleted_by_api_key
         archive_data["litellm_changed_by"] = litellm_changed_by
-        archive_data["deleted_at"] = datetime.utcnow()
+        archive_data["deleted_at"] = datetime.now(timezone.utc).replace(tzinfo=None)
 
         async with self._db.tx() as tx:
             await tx.litellm_deletedverificationtoken.create(data=archive_data)
@@ -436,7 +436,7 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
 
     async def update_last_active(self, token: str) -> LiteLLM_VerificationToken | None:
         """Update the last_active timestamp."""
-        return await self.update(token, {"last_active": datetime.utcnow()}, id_field="token")
+        return await self.update(token, {"last_active": datetime.now(timezone.utc).replace(tzinfo=None)}, id_field="token")
 
     async def block_token(self, token: str, updated_by: str | None = None) -> LiteLLM_VerificationToken | None:
         """Block a token."""
