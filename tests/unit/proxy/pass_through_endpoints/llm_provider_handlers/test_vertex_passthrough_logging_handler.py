@@ -835,6 +835,27 @@ def test_vertex_lyria_interaction_with_usage_keeps_the_usage_and_bills_per_clip(
     assert result["kwargs"]["custom_llm_provider"] == "vertex_ai"
 
 
+@pytest.mark.parametrize("use_steps", [False, True], ids=["outputs", "steps"])
+def test_vertex_lyria_bills_only_model_audio_with_a_payload(lyria_rate_card: None, use_steps: bool) -> None:
+    audio: Final = {"type": "audio", "data": _LYRIA_CLIP}
+    other_audio: Final = {"type": "audio", "uri": "gs://test-bucket/music.mp3"}
+    empty: Final = {"type": "audio"}
+    response_content: Final = (
+        {
+            "steps": [
+                {"type": "user_input", "content": [audio]},
+                {"type": "model_output", "content": [empty, audio]},
+                {"type": "model_output", "content": [other_audio]},
+            ]
+        }
+        if use_steps
+        else {"outputs": [empty, audio, other_audio]}
+    )
+    cost, _, _ = _lyria_logged(_INTERACTIONS_ROUTE, {"model": _LYRIA_MODEL, "status": "completed", **response_content})
+
+    assert cost == pytest.approx(2 * _LYRIA_CLIP_PRICE)
+
+
 def test_lyria_interaction_on_the_gemini_api_keeps_token_pricing(lyria_rate_card: None) -> None:
     logging_obj: Final = Logging(
         model="unknown",

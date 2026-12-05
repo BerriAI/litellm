@@ -150,18 +150,23 @@ def _generate_content_audio_clip_count(response_body: Mapping[str, object]) -> i
     return sum(1 for part in chain.from_iterable(map(_candidate_parts, candidates)) if _is_audio_part(part))
 
 
-def _is_audio_output(output: object) -> bool:
-    output_fields: Final = _dict_getter(output)
-    return output_fields is not None and output_fields.get("type") == "audio"
+def _has_audio_payload(output: object) -> bool:
+    fields: Final = as_str_mapping(output)
+    return fields is not None and fields.get("type") == "audio" and bool(fields.get("data") or fields.get("uri"))
+
+
+def _model_output_step_clips(value: object) -> int | None:
+    step: Final = as_str_mapping(value)
+    if step is None or step.get("type") != "model_output":
+        return None
+    return sum(map(_has_audio_payload, as_object_list(step.get("content")) or ()))
 
 
 def _interactions_audio_clip_count(response_body: Mapping[str, object]) -> int:
-    return sum(1 for output in as_object_list(response_body.get("outputs")) or () if _is_audio_output(output))
-
-
-def _has_audio_payload(output: object) -> bool:
-    fields: Final = as_str_mapping(output)
-    return fields is not None and _is_audio_output(fields) and bool(fields.get("data") or fields.get("uri"))
+    steps: Final = as_object_list(response_body.get("steps"))
+    if steps is not None:
+        return sum(_model_output_step_clips(step) or 0 for step in steps)
+    return sum(map(_has_audio_payload, as_object_list(response_body.get("outputs")) or ()))
 
 
 def _interaction_content_event(event: Mapping[str, object]) -> tuple[object, int | None, int | None]:
@@ -169,11 +174,7 @@ def _interaction_content_event(event: Mapping[str, object]) -> tuple[object, int
     raw_index: Final = event.get("index")
     index: Final = raw_index if isinstance(raw_index, int) else None
     if kind == "step.start":
-        step: Final = as_str_mapping(event.get("step"))
-        if step is None or step.get("type") != "model_output":
-            return kind, index, None
-        content: Final = as_object_list(step.get("content")) or ()
-        return kind, index, sum(map(_has_audio_payload, content))
+        return kind, index, _model_output_step_clips(event.get("step"))
     output: Final = event.get("content" if kind == "content.start" else "delta")
     return kind, index, int(_has_audio_payload(output))
 
