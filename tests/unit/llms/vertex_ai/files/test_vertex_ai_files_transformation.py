@@ -3798,6 +3798,47 @@ def test_one_400_names_every_json_schema_ref_not_into_defs(config: VertexAIFiles
         _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [_schema_entry(schema)])
 
 
+@pytest.mark.parametrize(
+    ("drop_params", "schema", "listed"),
+    [
+        (
+            True,
+            {
+                "type": "object",
+                "properties": {f"p{index:02}": {"$ref": f"#/properties/q{index:02}"} for index in range(25)},
+            },
+            tuple(f"#/properties/q{index:02}" for index in range(25)),
+        ),
+        (
+            False,
+            {
+                "type": "object",
+                "properties": {"city": {"$ref": "#/$defs/City", **{f"k{index:02}": 1 for index in range(25)}}},
+                "$defs": {"City": {"type": "string"}},
+            },
+            tuple(f"k{index:02}" for index in range(25)),
+        ),
+    ],
+    ids=["refs_not_into_defs", "keys_next_to_a_ref"],
+)
+def test_a_400_lists_at_most_10_json_schema_refs_or_keys_next_to_a_ref_and_counts_the_rest(
+    config: VertexAIFilesConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    drop_params: bool,
+    schema: Mapping[str, object],
+    listed: tuple[str, ...],
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": drop_params}, [_schema_entry(schema)])
+    message: Final = exc_info.value.message
+    assert [name for name in listed if repr(name) in message] == list(listed[:10])
+    assert "and 15 more" in message
+
+
 def test_rows_sharing_a_json_schema_each_follow_their_own_drop_params(
     config: VertexAIFilesConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
