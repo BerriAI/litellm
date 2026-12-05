@@ -300,7 +300,7 @@ pub fn nvidia_nim_group(path: &str) -> Option<String> {
         .iter()
         .find_map(|prefix| path.strip_prefix(prefix))
         .unwrap_or(path);
-    let mut segments = rest.trim_start_matches('/').split('/');
+    let mut segments = rest.strip_prefix('/').unwrap_or(rest).split('/');
     let group = segments.next().filter(|group| !group.is_empty())?;
     segments.next()?;
     Some(group.to_owned())
