@@ -1361,6 +1361,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | §7.3.2、§8.18.3 A 表：D 批 Call 形态非 chat 服务（edenai img、stt、tts，cometapi img，modelscope img，nvidia_nim rerank，hosted_vllm imgedit，litellm_proxy img、imgedit）[实现期回写 2026-12-05，按 Python 参考，最终车道 compat-endpoint-leftovers] | spec 的 `[services.*]` 加原生 `ImageFields` 字段白名单与 `nvidia_nim_rerank`；无目录价格的计量单位准入拒绝；nvidia_nim rerank 按目录 0.0 每 query 明示免费 | 33b（用例在 `infra_providers::{vendor_media_services, rerank_services, p5_s1}`） |
 | §7.3.2、§8.18.3 D 表：D 批 video（volcengine、edenai、hosted_vllm）[实现期回写 2026-12-05，按 Python 参考，最终车道 compat-endpoint-leftovers] | volcengine 原生任务 `volcengine_video`（档位与秒数从成功任务读取，不采信上游自报费用，裁定 23），hosted_vllm multipart `hosted_vllm_video`，edenai 走通用 videos 服务 | 33c（用例在 `infra_providers::video_tasks`） |
 | §7.3.2 Task 19b xai files 列表 [用户裁定 2026-12-05：xAI 文件保留上传、读取、内容与删除，按 Python 增加列表（visible-scope SSOT），UD-22 作废] | 列表由网关资源行 `FilesService::list` 提供，只列调用方可见的文件，不调上游 GET /v1/files | 19b（用例 `infra_providers::p5_s2b::xai_files_retrieve_and_content_read_the_file_by_its_upstream_id`，列表可见性由 `api_http::files_routes::a_file_is_invisible_to_another_team_over_http` 覆盖） |
+| §7.3.2 原生协议家族 gemini 与云鉴权家族 vertex_ai 的裁定 44 回写（E-P5T22-10 之后） **[用户裁定 2026-12-05：裁定 44]** | int（gemini、vertex Gemini）、model_info（gemini；vertex 不适用，参考未实现）、stt（gemini 经 Interactions）、tts（vertex Gemini TTS 经 Cloud TTS）、imgedit（vertex Imagen）、vs（gemini File Search、vertex RAG Engine 与 Vertex AI Search；RAG 附加文件不向租户计费，用户裁定 2026-12-05）；tts 输入按 UTF-8 字节上界、无 usage 的转写与一元交互应答失败关闭；gemini 的 img、imgedit、video 与 vertex 上 Gemini 模型的同三项不适用（已下线） | 22（裁定 44 跟进） |
 
 ### 反向（任务 → 设计条目）
 
@@ -1400,6 +1401,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | 25、28、29（收尾增补 2026-12-05，原为"24 至 29"范围行） | §7.3.2 纯配置家族 C2、C5、C6，A.1 对应行，用户裁定 2026-12-04 第 27 条（28 的 E-P5T28-4） |
 | native-listing 线（2026-12-05） | §8.4.2.4（原生 `ModelListingProvider`） |
 | 20b、33c、43 余项（native-vector-leftovers，2026-12-05） | §7.4.2 实现期回写（P5 Task 20b、33c、43 余项）①至④，A.1 的 manus、meta、ragflow 行，live 登记 §109 |
+| 22（裁定 44 跟进） | §7.3.2 gemini 与 vertex_ai 的裁定 44 回写、附录 A.2 gemini 与 vertex_ai 行、provider_ledger 两行 note、登记表 Google interactions 与媒体节 |
 
 ### 核对范围与结论
 
