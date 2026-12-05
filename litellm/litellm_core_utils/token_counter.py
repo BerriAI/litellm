@@ -2179,6 +2179,7 @@ _TEXT_FIELD_BY_BLOCK_TYPE: Final = MappingProxyType(
         "redacted_thinking": "thinking",
         "compaction": "content",
         "fallback": "text",
+        "refusal": "refusal",
     }
 )
 
