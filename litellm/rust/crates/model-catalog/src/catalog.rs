@@ -580,18 +580,19 @@ fn read_trusted_row(fields: &Fields) -> RowRead {
     }
 }
 
-fn rust_prices_chat_for(provider: &str) -> bool {
-    matches!(
-        provider,
-        "anthropic" | "azure_ai" | "bedrock" | "bedrock_converse"
-    ) || provider.starts_with("vertex_ai")
+fn billed_in_rust(provider: &str, model: &str) -> bool {
+    match provider {
+        "anthropic" | "azure_ai" | "bedrock" | "bedrock_converse" => true,
+        "bedrock_mantle" => model.to_ascii_lowercase().contains("claude"),
+        _ => provider.starts_with("vertex_ai"),
+    }
 }
 
 fn unbilled_web_search_tool_prices(model: &str, fields: &Fields) -> Vec<Error> {
     let Some(provider) = fields
         .get("litellm_provider")
         .and_then(Value::as_str)
-        .filter(|provider| rust_prices_chat_for(provider))
+        .filter(|provider| billed_in_rust(provider, model))
     else {
         return Vec::new();
     };
@@ -694,6 +695,10 @@ mod tests {
         format!(r#"{{{RULES},"m":{{"litellm_provider":"azure_ai","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
         vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
     )]
+    #[case::web_search_tool_price_on_a_bedrock_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"bedrock","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
     #[case::web_search_tool_price_on_a_bedrock_converse_row(
         format!(r#"{{{RULES},"m":{{"litellm_provider":"bedrock_converse","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
         vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
@@ -714,7 +719,11 @@ mod tests {
         format!(r#"{{{RULES},"m":{{"litellm_provider":"openai","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
         vec![]
     )]
-    #[case::web_search_tool_price_on_a_bedrock_mantle_row(
+    #[case::web_search_tool_price_on_a_bedrock_mantle_claude_row(
+        format!(r#"{{{RULES},"anthropic.Claude-m":{{"litellm_provider":"bedrock_mantle","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/anthropic.Claude-m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_on_a_bedrock_mantle_row_without_claude(
         format!(r#"{{{RULES},"m":{{"litellm_provider":"bedrock_mantle","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
         vec![]
     )]

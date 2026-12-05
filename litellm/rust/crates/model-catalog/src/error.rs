@@ -121,7 +121,7 @@ pub(crate) enum Repr {
     #[error("not a field litellm reads")]
     #[strum_discriminants(strum(serialize = "unread_field"))]
     UnreadField,
-    #[error("litellm bills {provider} chat and Messages calls without this price")]
+    #[error("litellm bills some {provider} calls in Rust, which never reads this price")]
     #[strum_discriminants(strum(serialize = "unbilled_price"))]
     UnbilledPrice { provider: String },
     #[error("has no rules")]
