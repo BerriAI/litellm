@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock, Mock
 
+import httpx
 import pytest
 import respx
 
@@ -1098,6 +1099,7 @@ _PATH_RULE_URLS = (
     "https://example.com/docs/intro",
     "https://example.com/docs-private/x",
     "https://example.com/other/y",
+    "https://[unparseable",
 )
 
 
@@ -1105,6 +1107,7 @@ _PATH_RULE_URLS = (
 @pytest.mark.parametrize(
     ("domain_field", "rule", "expected_urls"),
     [
+        ("allowed_domains", "example.com/other", ["https://example.com/other/y"]),
         ("allowed_domains", "example.com/docs/", ["https://example.com/docs/intro"]),
         ("allowed_domains", "example.com/docs", ["https://example.com/docs/intro"]),
         ("blocked_domains", "example.com/docs/", ["https://example.com/docs-private/x", "https://example.com/other/y"]),
@@ -1210,11 +1213,12 @@ async def test_router_chat_completion_web_search_honors_the_native_tool_domain_f
 _PROVIDER_DOMAIN_FIELDS = ("includeDomains", "domain", "siteSearch", "siteSearchFilter")
 
 
-def _sent_domain_fields(request) -> dict:
+def _sent_domain_fields(request: httpx.Request) -> dict[str, object]:
     import json
 
-    sent = dict(request.url.params) if request.method == "GET" else json.loads(request.content)
-    task = sent[0] if isinstance(sent, list) else sent
+    sent: object = dict(request.url.params) if request.method == "GET" else json.loads(request.content)
+    task: object = sent[0] if isinstance(sent, list) else sent
+    assert isinstance(task, dict)
     return {field: task[field] for field in _PROVIDER_DOMAIN_FIELDS if field in task}
 
 
@@ -1245,6 +1249,12 @@ def _sent_domain_fields(request) -> dict:
             ["example.org", "example.com"],
             {},
             id="dataforseo-single-domain-gets-no-list",
+        ),
+        pytest.param(
+            {"search_provider": "dataforseo", "api_key": "login:password"},
+            ["example.org"],
+            {"domain": "example.org"},
+            id="dataforseo-takes-one-allowed-domain-as-a-string",
         ),
         pytest.param(
             {"search_provider": "google_pse"},

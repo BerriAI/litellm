@@ -179,7 +179,11 @@ class DataForSEOSearchConfig(BaseSearchConfig):
 
         if "search_domain_filter" in optional_params and optional_params["search_domain_filter"]:
             # DataForSEO uses 'domain' parameter to filter by domain
-            task["domain"] = optional_params["search_domain_filter"]
+            task["domain"] = (
+                optional_params["search_domain_filter"]
+                if isinstance(optional_params["search_domain_filter"], str)
+                else optional_params["search_domain_filter"][0]
+            )
 
         # Add defaults if not specified
         if "language_code" not in task and "language_name" not in task:

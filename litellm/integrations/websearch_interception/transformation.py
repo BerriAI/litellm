@@ -47,6 +47,13 @@ def _url_matches_domain(url: str, domain: str) -> bool:
 
 
 def _url_passes_domain_filter(url: str, domains: WebSearchDomainFilter) -> bool:
+    try:
+        return _parsed_url_passes_domain_filter(url, domains)
+    except ValueError:
+        return False
+
+
+def _parsed_url_passes_domain_filter(url: str, domains: WebSearchDomainFilter) -> bool:
     allowed: Final = not domains.allowed or any(_url_matches_domain(url, domain) for domain in domains.allowed)
     return allowed and not any(_url_matches_domain(url, domain) for domain in domains.blocked)
 
