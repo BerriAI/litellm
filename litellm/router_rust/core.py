@@ -3615,7 +3615,16 @@ class RustCore(
         def record(id: str) -> Mapping[str, object]:
             return hosted._core_get_model_info(id) or as_str_mapping(self._handle.deployment(id)) or {}  # pyright: ignore[reportPrivateUsage]  # see __init__
 
-        return PreCallFacts(self._host, hosted, step, record, request, messages, input)  # pyright: ignore[reportArgumentType]  # the host registry serves the reads
+        return PreCallFacts(
+            self._host,
+            hosted,  # pyright: ignore[reportArgumentType]  # the host registry serves the reads
+            step,
+            record,
+            request,
+            messages,
+            input,
+            self._resolved.default_litellm_params,
+        )
 
     def _text_only(self, step: Mapping[str, object]) -> list[str]:  # mutable-ok: the step's answer
         """The candidates that declare no vision support (bridged: needs the cost map)."""

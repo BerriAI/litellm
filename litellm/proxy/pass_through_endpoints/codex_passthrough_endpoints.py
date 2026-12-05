@@ -49,6 +49,7 @@ from litellm.proxy.response_api_endpoints.endpoints import responses_api
 from litellm.responses.additional_tools import with_additional_tools_hoisted
 from litellm.responses.litellm_completion_transformation.reasoning_items import is_other_provider_reasoning_item
 from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.router_api import RoutingContext
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.router import Deployment
 from litellm.types.utils import LlmProviders
@@ -392,23 +393,26 @@ def _as_litellm_responses_request(request: Request, body: bytes, parsed_body: Ma
     )
 
 
-def _deployment_drops_params(deployment: Deployment, agent_default: bool) -> bool:
+def _deployment_drops_params(deployment: Deployment, agent_default: bool, router_default: bool | None) -> bool:
     configured: Final = normalize_drop_params(deployment.litellm_params.drop_params)
-    return agent_default if configured is None else configured
+    if configured is None:
+        return agent_default
+    return router_default if agent_default and router_default is not None else configured
 
 
 def _drop_params_decisions(
-    body: Mapping[str, object], deployments: tuple[Deployment, ...], agent_default: bool
+    body: Mapping[str, object], deployments: tuple[Deployment, ...], agent_default: bool, router_default: bool | None
 ) -> frozenset[bool]:
     if drops_unsupported_params(body.get("drop_params")):
         return frozenset({True})
-    return frozenset(_deployment_drops_params(deployment, agent_default) for deployment in deployments) or frozenset(
-        {agent_default}
-    )
+    return frozenset(
+        _deployment_drops_params(deployment, agent_default, router_default) for deployment in deployments
+    ) or frozenset({agent_default})
 
 
 def _drops_params(body: Mapping[str, object], model: str, llm_router: "Router", team_id: str | None) -> bool:
-    return _drop_params_decisions(body, _candidate_deployments(model, llm_router, team_id), False) == frozenset({True})
+    deployments: Final = _candidate_deployments(model, llm_router, team_id)
+    return _drop_params_decisions(body, deployments, False, None) == frozenset({True})
 
 
 def _deployment_supports_no_effort(deployment: Deployment) -> bool:
@@ -515,12 +519,15 @@ def _with_tools_the_targets_accept(
 
 
 def _drop_params_decisions_for_client(
-    body: Mapping[str, object], deployments: tuple[Deployment, ...], user_agent: str
+    body: Mapping[str, object], deployments: tuple[Deployment, ...], user_agent: str, llm_router: "Router"
 ) -> frozenset[bool]:
     from litellm.proxy.proxy_server import proxy_config
 
     return _drop_params_decisions(
-        body, deployments, should_auto_drop_params_for_agentic_cli(user_agent, "drop_params" in body, proxy_config)
+        body,
+        deployments,
+        should_auto_drop_params_for_agentic_cli(user_agent, "drop_params" in body, proxy_config),
+        normalize_drop_params(RoutingContext(llm_router).default_litellm_params().get("drop_params")),
     )
 
 
@@ -537,7 +544,7 @@ def _litellm_body(
     return _with_tools_the_targets_accept(
         _with_reasoning_the_targets_can_decrypt(wrapped, model, llm_router, deployments),
         deployments,
-        _drop_params_decisions_for_client(body, deployments, headers.get("user-agent", "")),
+        _drop_params_decisions_for_client(body, deployments, headers.get("user-agent", ""), llm_router),
     )
 
 

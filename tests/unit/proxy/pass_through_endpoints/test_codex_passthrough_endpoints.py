@@ -1911,14 +1911,26 @@ def test_codex_tool_list_repeated_on_every_turn_reaches_fireworks_merged_only_un
     assert json.loads(provider.calls.last.request.content)["tools"] == expected_tools
 
 
-def test_codex_tool_list_repeated_on_every_turn_reaches_fireworks_unmerged_when_the_deployment_turns_drop_params_off(
-    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("router_defaults", "expected_tools"),
+    (({}, [_CLOCK_NAMESPACE, _CLOCK_NAMESPACE]), ({"drop_params": True}, [_CLOCK_NAMESPACE])),
+    ids=("strict-deployment", "router-default-drops-over-a-strict-deployment"),
+)
+def test_codex_tool_list_repeated_on_every_turn_reaches_a_strict_fireworks_deployment_merged_only_under_a_router_default(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    router_defaults: dict[str, object],
+    expected_tools: list[object],
 ) -> None:
     open_weights: Final = _open_weights("open-weights")
     monkeypatch.setattr(
         proxy_server,
         "llm_router",
-        Router(model_list=[{**open_weights, "litellm_params": {**open_weights["litellm_params"], "drop_params": False}}]),
+        Router(
+            model_list=[{**open_weights, "litellm_params": {**open_weights["litellm_params"], "drop_params": False}}],
+            default_litellm_params=router_defaults,
+        ),
     )
     _account_catalog(respx_mock)
     provider: Final = _open_weights_provider(respx_mock)
@@ -1928,7 +1940,7 @@ def test_codex_tool_list_repeated_on_every_turn_reaches_fireworks_unmerged_when_
         headers=_ACCOUNT_HEADERS,
     )
     assert response.status_code == 200, response.text
-    assert json.loads(provider.calls.last.request.content)["tools"] == [_CLOCK_NAMESPACE, _CLOCK_NAMESPACE]
+    assert json.loads(provider.calls.last.request.content)["tools"] == expected_tools
 
 
 def test_codex_tool_list_repeated_on_every_turn_reaches_each_deployment_of_a_group_merged_by_its_own_drop_params(

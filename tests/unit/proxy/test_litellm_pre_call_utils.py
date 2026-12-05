@@ -7730,6 +7730,7 @@ def _coding_router(
     *deployments: tuple[str, Mapping[str, object]],
     model: str = "anthropic/claude-sonnet-5-5",
     enable_pre_call_checks: bool = False,
+    router_defaults: Mapping[str, object] | None = None,
 ) -> litellm.Router:
     return litellm.Router(
         model_list=[
@@ -7745,6 +7746,7 @@ def _coding_router(
             for api_base, deployment_params in deployments
         ],
         enable_pre_call_checks=enable_pre_call_checks,
+        default_litellm_params=router_defaults,
     )
 
 
@@ -7818,6 +7820,22 @@ async def test_agentic_cli_requests_skip_a_deployment_that_turns_drop_params_off
         await _logit_bias_request_through(router, response_format={"type": "json_object"})
     assert lax.call_count == 10
     assert not strict.called
+
+
+@pytest.mark.asyncio
+async def test_agentic_cli_requests_reach_a_deployment_that_turns_drop_params_off_under_a_router_default_that_drops(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    strict_base: Final = "https://strict-open-weights.test/v1"
+    strict: Final = respx_mock.post(f"{strict_base}/chat/completions").respond(json=_CHAT_COMPLETION_REPLY)
+    router: Final = _coding_router(
+        (strict_base, {"drop_params": False}),
+        model="featherless_ai/open-weights",
+        enable_pre_call_checks=True,
+        router_defaults={"drop_params": True},
+    )
+    await _logit_bias_request_through(router, response_format={"type": "json_object"})
+    assert "response_format" not in json.loads(strict.calls.last.request.content)
 
 
 @pytest.mark.asyncio
