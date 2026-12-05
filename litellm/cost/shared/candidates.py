@@ -128,7 +128,6 @@ def resolved_candidate(model: str, custom_llm_provider: str | None, region_name:
 
 
 def _price_from(
-    index: int,
     names: tuple[str | None, ...],
     tried_before_ai21: int,
     carried_provider: str | None,
@@ -138,29 +137,20 @@ def _price_from(
     litellm_logging_obj: LitellmLoggingObject | None,
     price: Callable[[Candidate], float],
 ) -> float:
-    name: Final = names[index]
-    custom_llm_provider: Final = provider_for(carried_provider)
-    candidate: Final = None if name is None else resolved_candidate(name, custom_llm_provider, region_name)
-    try:
-        if candidate is None:
-            raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
-        return price(candidate)
-    except Exception as e:
-        provider: Final = custom_llm_provider if candidate is None else candidate.custom_llm_provider
-        verbose_logger.debug("completion_cost() - Error calculating cost for model=%s - %s", name, e)
-        if index == len(names) - 1 or (index == tried_before_ai21 - 1 and provider != "ai21_chat"):
-            raise
-        return _price_from(
-            index + 1,
-            names,
-            tried_before_ai21,
-            provider,
-            region_name,
-            provider_for,
-            completion_response,
-            litellm_logging_obj,
-            price,
-        )
+    provider = carried_provider
+    for index, name in enumerate(names):
+        custom_llm_provider = provider_for(provider)
+        candidate = None if name is None else resolved_candidate(name, custom_llm_provider, region_name)
+        provider = custom_llm_provider if candidate is None else candidate.custom_llm_provider
+        try:
+            if candidate is None:
+                raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
+            return price(candidate)
+        except Exception as e:
+            verbose_logger.debug("completion_cost() - Error calculating cost for model=%s - %s", name, e)
+            if index == len(names) - 1 or (index == tried_before_ai21 - 1 and provider != "ai21_chat"):
+                raise
+    raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
 
 
 def price_first_candidate(
@@ -208,7 +198,6 @@ def price_first_candidate(
         ),
     )
     return _price_from(
-        0,
         names,
         len(candidates.names),
         custom_llm_provider,
