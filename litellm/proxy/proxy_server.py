@@ -689,6 +689,12 @@ from litellm.proxy.common_utils.token_count_log import (
     logged_token_count,
     rejected_token_count,
 )
+from litellm.proxy.common_utils.tripo_error_payload import (
+    tripo_error_json_response,
+    tripo_rate_limit_json_response,
+    uses_tripo_error_envelope,
+    uses_tripo_rate_limit_envelope,
+)
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, get_management_object_ttl
 from litellm.proxy.common_utils.validation_error_body import public_validation_errors
 from litellm.proxy.config_resolvers import (
@@ -2613,6 +2619,8 @@ async def openai_exception_handler(request: Request, exc: ProxyException):
     headers: Final = exc.headers
     if uses_anthropic_error_envelope(request):
         return anthropic_error_json_response(exc, request)
+    if uses_tripo_error_envelope(request, exc):
+        return tripo_error_json_response(exc, request)
     error_dict: Final = with_call_id(
         JSON_OBJECT.validate_python(exc.to_dict()),
         error_body_call_id(general_settings_view(), headers.get(LITELLM_CALL_ID_HEADER)),
@@ -2652,6 +2660,8 @@ async def otlp_http_exception_handler(connection: Request | WebSocket, exc: Star
         return anthropic_error_json_response(
             proxy_exception_from_http_exception(exc, dict(exc.headers or {})), connection
         )
+    if uses_tripo_rate_limit_envelope(connection, exc):
+        return tripo_rate_limit_json_response(connection, exc)
     return await http_exception_handler(connection, exc)
 
 

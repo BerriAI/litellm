@@ -6170,6 +6170,41 @@ def test_test_model_connection_accepts_decision_and_extraction_modes(
     assert upstream.called
 
 
+def test_test_model_connection_accepts_the_3d_generation_mode(monkeypatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    app = FastAPI()
+    app.include_router(_health_endpoints_module.router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    client = TestClient(app)
+
+    with (
+        patch(  # test-quality-ok: endpoint reads the proxy-global DB client and 500s when it is None; it has no injection seam
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        respx.mock(assert_all_called=True) as respx_mock,
+    ):
+        upstream = respx_mock.get("https://openapi.tripo3d.ai/v3/account/balance").respond(
+            json={"code": 0, "data": {"balance": 10}}
+        )
+        response = client.post(
+            "/health/test_connection",
+            json={
+                "mode": "3d_generation",
+                "litellm_params": {
+                    "model": "tripo/task",
+                    "api_key": "tripo-test-key",
+                    "api_base": "https://openapi.tripo3d.ai/v3",
+                },
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "success"
+    assert upstream.called
+
+
 def _pointfive_admin() -> UserAPIKeyAuth:
     return UserAPIKeyAuth(token="admin-token", user_id="admin-user", user_role=LitellmUserRoles.PROXY_ADMIN)
 

@@ -115,6 +115,7 @@ from .llm_provider_handlers.transcribe_passthrough_logging_handler import (
     PassThroughLogDispatch,
     TranscribePassthroughLoggingHandler,
 )
+from .llm_provider_handlers.tripo_passthrough_logging_handler import TripoPassthroughLoggingHandler
 from .llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
 )
@@ -318,6 +319,7 @@ class PassThroughEndpointLogging:
         self._agents_turn_biller: Final = (
             agents_turn_biller if agents_turn_biller is not None else openai_agents_turn_biller
         )
+        self.tripo_handler: Final = TripoPassthroughLoggingHandler()
         self.background_response_settlement: Final[BackgroundResponseSettlementStore] = (
             background_response_settlement
             if background_response_settlement is not None
@@ -1094,6 +1096,16 @@ class PassThroughEndpointLogging:
         **kwargs: object,
     ) -> None:
         logging_obj.model_call_details["passthrough_logging_payload"] = passthrough_logging_payload
+        if self.is_tripo_route(custom_llm_provider):
+            await self.tripo_handler.handle_response(
+                response=httpx_response,
+                response_body=response_body,
+                logging_obj=logging_obj,
+                start_time=start_time,
+                dispatch=self._log_dispatch,
+                kwargs=kwargs,
+            )
+            return
         if self.is_tinyfish_route(url_route, custom_llm_provider):
             # polls and cancels never write spend rows; run-async bills once from the background poller
             if not TinyFishPassthroughLoggingHandler.should_log_request(httpx_response.request.method, url_route):
@@ -1310,6 +1322,9 @@ class PassThroughEndpointLogging:
         if parsed_url.hostname == "api.assemblyai.com" or "/transcript" in parsed_url.path:
             return True
         return False
+
+    def is_tripo_route(self, custom_llm_provider: str | None) -> bool:
+        return custom_llm_provider == "tripo"
 
     def is_comprehend_medical_route(self, custom_llm_provider: str | None) -> bool:
         return custom_llm_provider == "comprehendmedical"

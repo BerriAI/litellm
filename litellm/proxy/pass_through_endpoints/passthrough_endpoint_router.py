@@ -1,7 +1,7 @@
 import json
 import os
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlparse
 
@@ -22,6 +22,7 @@ from litellm.secret_managers.main import (
     resolve_local_oidc_reference,
 )
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
+from litellm.types.passthrough_endpoints.tripo import tripo_region_from_url
 from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
 from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict
 from litellm.types.utils import DEPLOYMENT_SCOPED_PRICING_FIELDS, CustomPricingLiteLLMParams
@@ -34,6 +35,8 @@ if TYPE_CHECKING:
 class _PassThroughCredentials:
     api_key: str
     api_base: str | None
+    model_name: str | None = None
+    model_id: str | None = None
 
 
 def _get_proxy_llm_router() -> "Router | None":
@@ -63,6 +66,13 @@ def _declared_pricing(deployment: Mapping[str, object]) -> frozenset[tuple[str, 
         for field in _DEPLOYMENT_PRICING_FIELDS
         if declared.get(field) is not None
     )
+
+
+_PASS_THROUGH_ONLY_PROVIDERS: Final = frozenset({"tripo"})
+
+
+def _serves_pass_through(litellm_params: LiteLLMParamsTypedDict, custom_llm_provider: str) -> bool:
+    return custom_llm_provider in _PASS_THROUGH_ONLY_PROVIDERS or litellm_params.get("use_in_pass_through") is True
 
 
 def _deployment_id(deployment: Mapping[str, object]) -> str | None:
@@ -151,6 +161,37 @@ class PassthroughEndpointRouter:
         )
         return _resolve_oidc_reference(get_secret_str(_env_variable_name))
 
+    def get_credentials_with_api_base(
+        self,
+        custom_llm_provider: str,
+        region_name: str | None,
+    ) -> _PassThroughCredentials | None:
+        deployment_credentials: Final = self._get_deployment_credentials(
+            custom_llm_provider=custom_llm_provider,
+            region_name=region_name,
+            include_team_deployments=False,
+        )
+        if deployment_credentials is not None:
+            api_key: Final = _resolve_oidc_reference(deployment_credentials.api_key)
+            return replace(deployment_credentials, api_key=api_key) if api_key else None
+        return None
+
+    def get_proxy_wide_deployment_id(self, custom_llm_provider: str, region_name: str | None) -> str | None:
+        deployment_credentials: Final = self._get_deployment_credentials(
+            custom_llm_provider=custom_llm_provider,
+            region_name=region_name,
+            include_team_deployments=False,
+        )
+        return deployment_credentials.model_id if deployment_credentials is not None else None
+
+    def get_proxy_wide_model_name(self, custom_llm_provider: str, region_name: str | None) -> str | None:
+        deployment_credentials: Final = self._get_deployment_credentials(
+            custom_llm_provider=custom_llm_provider,
+            region_name=region_name,
+            include_team_deployments=False,
+        )
+        return deployment_credentials.model_name if deployment_credentials is not None else None
+
     def get_proxy_wide_credentials(self, custom_llm_provider: str) -> _PassThroughCredentials | None:
         deployment_credentials: Final = self._get_deployment_credentials(
             custom_llm_provider=custom_llm_provider,
@@ -209,7 +250,7 @@ class PassthroughEndpointRouter:
         deployments: Final = llm_router.registry().deployments() or ()
         return next(
             (
-                credentials
+                replace(credentials, model_name=deployment["model_name"], model_id=_deployment_id(deployment))
                 for deployment in deployments
                 if (include_team_deployments or not _is_team_deployment(deployment))
                 and (
@@ -230,7 +271,7 @@ class PassthroughEndpointRouter:
         custom_llm_provider: str,
         region_name: str | None,
     ) -> _PassThroughCredentials | None:
-        if litellm_params.get("use_in_pass_through") is not True:
+        if not _serves_pass_through(litellm_params, custom_llm_provider):
             return None
         if self._get_deployment_provider(litellm_params) != custom_llm_provider:
             return None
@@ -507,6 +548,8 @@ class PassthroughEndpointRouter:
         if custom_llm_provider == "assemblyai":
             if api_base and "eu" in api_base:
                 return "eu"
+        if custom_llm_provider == "tripo":
+            return tripo_region_from_url(api_base) if api_base else None
         return None
 
     @staticmethod
