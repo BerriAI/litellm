@@ -35,6 +35,9 @@ pub struct ObjectPermission {
     pub mcp_tool_search_enabled: Option<bool>,
     #[serde_as(as = "serde_with::DefaultOnNull")]
     pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde_as(as = "serde_with::DefaultOnNull")]
+    pub apps: Vec<String>,
     pub mcp_auth_profiles: Option<RawJson>,
 }
 
@@ -51,6 +54,18 @@ pub(super) async fn find_object_permission(
     .await?)
 }
 
+pub(super) async fn has_app_grants(
+    executor: impl PgExecutor<'_>,
+    object_permission_id: &str,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/object_permission/queries/has_app_grants.sql",
+        object_permission_id
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;
@@ -58,7 +73,7 @@ mod tests {
     use rstest::rstest;
     use sqlx::PgPool;
 
-    use super::{ObjectPermission, find_object_permission};
+    use super::{ObjectPermission, find_object_permission, has_app_grants};
     use crate::test_support::database_pool;
 
     #[rstest]
@@ -99,14 +114,16 @@ mod tests {
             INSERT INTO "LiteLLM_ObjectPermissionTable"
                 (object_permission_id, mcp_servers, mcp_access_groups, mcp_tool_permissions, vector_stores,
                  agents, agent_access_groups, models, blocked_tools, mcp_toolsets, search_tools,
-                 mcp_tool_search_enabled, skills, mcp_auth_profiles)
+                 mcp_tool_search_enabled, skills, apps, mcp_auth_profiles)
             VALUES ('perm-full', '{s1,s2}', '{g1}', '{"s1": ["t1"]}', '{v1}', '{a1}', '{ag1}', '{m1}', '{bt}',
-                    '{ts}', '{st}', true, '{sk}', '{"s1":"Build"}')
+                    '{ts}', '{st}', true, '{sk}', '{app}', '{"s1":"Build"}')
             "#,
         )
         .execute(&mut *tx)
         .await?;
 
+        assert!(has_app_grants(&mut *tx, "perm-full").await?);
+        assert!(!has_app_grants(&mut *tx, "perm-missing").await?);
         let found = find_object_permission(&mut *tx, "perm-full")
             .await?
             .ok_or("row missing")?;
@@ -127,6 +144,7 @@ mod tests {
                 "search_tools": ["st"],
                 "mcp_tool_search_enabled": true,
                 "skills": ["sk"],
+                "apps": ["app"],
                 "mcp_auth_profiles": {"s1": "Build"},
             })
         );
@@ -150,8 +168,8 @@ mod tests {
         )]
         sqlx::query(
             r#"
-            INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_servers, models, skills, mcp_auth_profiles)
-            VALUES ('perm-null', NULL, NULL, NULL, $1::text::jsonb)
+            INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_servers, models, skills, apps, mcp_auth_profiles)
+            VALUES ('perm-null', NULL, NULL, NULL, NULL, $1::text::jsonb)
             "#,
         )
         .bind(grants)
@@ -170,6 +188,8 @@ mod tests {
             (found.mcp_servers, found.models, found.skills),
             (vec![], vec![], vec![])
         );
+        assert!(found.apps.is_empty());
+        assert!(!has_app_grants(&mut *tx, "perm-null").await?);
         Ok(())
     }
 

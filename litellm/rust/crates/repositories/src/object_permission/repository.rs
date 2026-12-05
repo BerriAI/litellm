@@ -23,6 +23,18 @@ impl ObjectPermissionRepository {
         Self { database }
     }
 
+    pub async fn has_app_grants(
+        &self,
+        object_permission_id: &str,
+    ) -> Result<bool, litellm_db::Error> {
+        self.database
+            .run(FIND_OBJECT_PERMISSION, || async {
+                let mut session = self.database.open_session(Side::Writer).await?;
+                queries::has_app_grants(session.executor(), object_permission_id).await
+            })
+            .await
+    }
+
     /// The object permission with id `object_permission_id` read from `side`, or `None` when there is none.
     pub async fn find_by_object_permission_id(
         &self,

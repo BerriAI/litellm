@@ -30,6 +30,11 @@ class ObjectPermissionRepository(BaseRepository[LiteLLM_ObjectPermissionTable]):
     def model_class(self) -> type[LiteLLM_ObjectPermissionTable]:
         return LiteLLM_ObjectPermissionTable
 
+    async def has_app_grants(self, object_permission_id: str) -> bool:
+        return await rust_database.required_repository(RustObjectPermissionRepository).has_app_grants(
+            object_permission_id
+        )
+
     async def find_by_object_permission_id(
         self, object_permission_id: str, *, use_writer: bool = False
     ) -> LiteLLM_ObjectPermissionTable | None:
