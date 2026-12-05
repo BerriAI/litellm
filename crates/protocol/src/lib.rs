@@ -25,6 +25,7 @@ pub mod evals;
 mod extra;
 pub mod files;
 pub mod fine_tuning;
+pub mod gemini_agents;
 pub mod generate_content;
 pub mod images;
 pub mod interactions;
