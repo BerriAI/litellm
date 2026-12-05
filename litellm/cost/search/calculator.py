@@ -252,16 +252,15 @@ def search_cost(
                 provider = pricing_provider or require_attributes(hidden_params, SupportsGetWithDefault, "get").get(
                     "custom_llm_provider", provider or None
                 )
-            candidate_region: Final[str | None] = (
-                _hidden_region_name(hidden_params, region_name) if hidden_params is not None else region_name
-            )
             if candidate is None:
                 raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
             model, provider = _inferred_model_and_provider(candidate) if provider is None else (candidate, provider)
             return _priced_search_cost(
                 model=model,
-                custom_llm_provider=provider,
-                region_name=candidate_region,
+                custom_llm_provider=provider,  # pyright: ignore[reportArgumentType]  # hidden params are untyped
+                region_name=(
+                    _hidden_region_name(hidden_params, region_name) if hidden_params is not None else region_name
+                ),
                 completion_response=completion_response,
                 optional_params=optional_params,
                 configured_cost_per_query=configured_cost_per_query,
