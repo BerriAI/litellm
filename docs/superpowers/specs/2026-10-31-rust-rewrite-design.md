@@ -1917,6 +1917,12 @@ Redis 故障时只有限流可显式配置 `fail_open`，此时降级为进程�
 - **补价重算 `price_backfill`（D37、E-T27-1）**：`admin_only` 选主任务，每 10 分钟。读 `price_override_versions` 中比 `price_backfill_state` 更新的覆盖版本，对保留期内 `price_missing = true` 的 `spend_events` 生成 `kind = spend_adjustment` 事件（新 `event_id`，`adjusts_event_id` 指向原事件，沿用原事件的 `event_at`，原事件不改），同事务更新 rollup 与预算账户的 settled，以 `(adjusts_event_id, overrides_revision)` 在不分区表 `price_backfill_applied` 中保证幂等。只补不退：账本只追加，调整金额 `cost >= 0`，后一个版本只补与既有调整之差，补差入账不判断硬预算。每次运行除游标扫描外，另查最新版本下保留期内、`price_missing` 且无 applied 记录的事件，使在旧版本下准入、之后才结算的 operation 不被已越过的游标永久漏掉。通配部署的事件须记录被捕获的模型才能解析定价，缺失该字段的历史事件计入 `Unresolved` 并 WARN。永久失败的事件有失败次数上限，超限跳过并告警，不使整个版本无法收尾。所有按事件汇总 token 或费用的读者（用量日志、导出、对账）必须过滤 `kind = 'usage'`。补差金额跨预算阈值的 `budget_alert` 与调整事件的 `usage` 导出归 P8（outbox 事件）。
 - **推迟**：上游模型信息刷新（每实例 300 s，只作用于声明 `remote_model_info` 的 compat deployment）在 15 个样板 provider 中没有声明者，推迟到 P5（D35），不建无消费方的循环。
 
+**实现期回写（2026-12-05，原生模型列表，审计 §8.4.2.4 l.1907）** **[设计方决定]**：
+- **anthropic**：`GET /v1/models`，带 deployment 自己的 `anthropic-version`、经 bootstrap 白名单过滤的 deployment beta 与 deployment 凭证；`has_more` 且有 `last_id` 时以 `after_id` 取下一页，最多 20 页（参考实现 `_MODEL_LIST_PAGE_CAP`，`a713ed6bab:litellm/llms/anthropic/common_utils.py`），20 页内未结束即错误（不返回部分列表）。id 为上游原样，不加参考实现的 `anthropic/` 前缀：通配 group 自加前缀，discovery 按不可信数据清洗。
+- **bedrock**：控制面 `GET /inference-profiles?maxResults=1000&typeEquals=SYSTEM_DEFINED`（`nextToken` 翻页，最多 20 页，只取 `status = ACTIVE`）与 `GET /foundation-models?byInferenceType=ON_DEMAND` 的并集，去重后按 id 排序（参考实现 `BedrockModelLister.invocable_model_ids`，`a713ed6bab:litellm/llms/bedrock/model_listing.py`）。控制面 URL 由 runtime 端点派生（与批处理共用 `control_url`），组织私有 deployment 只能到其官方 runtime 端点所在区域的 `bedrock.<region>` 主机；SigV4（签名区域同其他 Bedrock 调用）或 Bedrock API key，组织 deployment 无凭证即拒绝。
+- **azure_ai（DESIGN-GAP，待用户裁定）**：参考实现 `AzureFoundryModelInfo.get_models`（`a713ed6bab:litellm/llms/azure_ai/common_utils.py`）返回空列表（Azure AI 无标准模型列表接口），因此不注册 `ModelListingProvider`：`discover` 为 `provider_api` 或 `both` 的 azure_ai 通配 group 没有 provider 来源，只有目录列出其模型。若要改用 Foundry 的列表接口，需用户裁定接口与凭证规则。
+- **可见范围不变**：发现任务按 deployment 凭证列出、结果只记在该 deployment 下（上文组织私有规则），适配器只向 deployment 自己的端点（或由其派生的同区域官方主机）发送，不扩大出站目标。gemini 与 vertex_ai 的列表由另一条线实现。
+
 ### 8.5 响应缓存（app::cache + infra）
 
 **缓存默认关闭，按 model group 显式开启 [设计方决定]**：对 `temperature > 0` 等非确定性请求默认缓存在语义上是错误的，因此由管理员按组判断是否适合缓存。L2（Redis）中的缓存内容用 team 级 DEK 加密存储（§8.13），Redis 中不保存明文提示与输出。
