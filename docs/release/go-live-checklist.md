@@ -1,6 +1,6 @@
 # Go-live checklist
 
-Draft. Dates, the maintenance window and the notification channel are not given yet. Each item is one check with the evidence that proves it. Items that `xtask release-gate --profile cutover` computes are named by their field in `docs/release/cutover-runbook.md`, and they are ticked only from that command's output, never by hand.
+Draft. The parity freeze is 2026-12-31 and the cut-over day is 2027-01-29 (ruling 58, calendar in `docs/release/replay-schedule.md`). The maintenance window and the notification channel are not given yet. Each item is one check with the evidence that proves it. Items that `xtask release-gate --profile cutover` computes are named by their field in `docs/release/cutover-runbook.md`, and they are ticked only from that command's output, never by hand.
 
 ## Gates
 
