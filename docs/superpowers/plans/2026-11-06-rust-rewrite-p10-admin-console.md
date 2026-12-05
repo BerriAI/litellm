@@ -1816,9 +1816,9 @@
 
 基线：`feature/p10-closeout`，自 `feature/integration` 的 `dd2f6ac37f` 切出。本节不运行任何 cargo、npm、vitest、playwright 命令，所有状态取自 P10 台账（`.superpowers/sdd/2026-11-06-rust-rewrite-p10-admin-console/progress.md`，下称台账）、`docs/superpowers/integration-notes-2026-12-01.md` 与当前树的源码核对。**任务状态里的"done"指代码与测试已写入并通过过集成检查点的筛选运行，不等于附录 A 行的"已验收"**：附录 A.2、A.3.11 的行状态保持"实现中"，直到 Task 48 Step 4b 的 `xtask parity --profile rc` 退出码 0（工具层依赖 P12 Task 5，未落地时顺延，见下文）。
 
-**写操作样例的静态数字（2026-12-03，audit-samples 车道，未编译未运行）：** 管理文档写操作 315 个，已有样例 267 个，仍待办 48 个（`samples_pending.toml` 逐组写明原因），样例步骤 328 个，分布在 48 个文件；运行数字仍待检查点。
+**写操作样例的静态数字（2026-12-03，audit-samples 车道，未编译未运行）：** 管理文档写操作 315 个，已有样例 267 个，仍待办 48 个（`samples_pending.toml` 逐组写明原因），样例步骤 328 个，分布在 48 个文件；运行数字仍待检查点。 **[收尾核对 2026-12-05]** `tests/test_suite/fixtures/admin/samples_pending.toml` 现为 `pending = []`，48 个待办已清零。
 
-**最终验证数字（待协调者在集成检查点后填写，本行为占位）：** `CLOSEOUT-NUMBERS-PENDING`：全量 `cargo test --profile release-fast --test test_suite` 通过 / 失败 / 跳过 = `__ / __ / __`；`console::` 三个 vitest 套件与 `console::e2e` = `__`；`cargo clippy --workspace --all-targets -D warnings` = `__`；`xtask sqlx-prepare --check`、`xtask openapi --check`、`xtask console-check`、`xtask zero-python`、`xtask deps` = `__`；`domain::request_log`、`domain::permissions`、`domain::admin::fallback_graph` 行覆盖率 = `__`；`dist/test_suite/skipped.tsv` 条数 = `__`。台账中已有的最近记录：2026-12-01 的最终门（HEAD `b4cd6ac4e7`）筛选集 1883 通过 0 失败；之后又合入多批，数字以检查点为准。
+**最终验证数字（待协调者在集成检查点后填写，本行为占位）：** `CLOSEOUT-NUMBERS-PENDING`：全量 `cargo test --profile release-fast --test test_suite` 通过 / 失败 / 跳过 = `__ / __ / __`；`console::` 三个 vitest 套件与 `console::e2e` = `__`；`cargo clippy --workspace --all-targets -D warnings` = `__`；`xtask sqlx-prepare --check`、`xtask openapi --check`、`xtask console-check`、`xtask zero-python`、`xtask deps` = `__`；`domain::request_log`、`domain::permissions`、`domain::admin::fallback_graph` 行覆盖率 = `__`；`dist/test_suite/skipped.tsv` 条数 = `__`。台账中已有的最近记录：2026-12-01 的最终门（HEAD `b4cd6ac4e7`）筛选集 1883 通过 0 失败；之后又合入多批，数字以检查点为准。 **[收尾核对 2026-12-05]** 本行数字不由文档 lane 填写（文档 lane 不运行 cargo）；协调方的编译槽在 rc 收尾运行后填写，见审计 §F 的 P10 Task 48。
 
 ### 每任务状态
 
@@ -1849,13 +1849,13 @@
 | 33 | done | org 覆盖仅 `request-logging`（只收紧）；从未写入的设置 404（D21） |
 | 34、35 | done | rust-embed 已加；`console/dist` 缺省 `allow_missing` |
 | 36 | done | 导航由 `/me` 的 `permissions` 与 `features` 驱动 |
-| 37 | partial | 见下表"控制台未提供的功能键"（`model_hub` 与 `model_hub_table` 三键、`moyai`） |
-| 38 | partial | `access-groups` 的 `group_budget`、`budgets` 的 `referrers_update_together`、`organizations` 的 `teams_under_org`、`projects` 的 `model_quota`、`teams` 的 `team_keys` |
-| 39 | partial | `admin-panel` 的 `plugin_list_and_enable`（`/ui-plugins` 无路由；`/plugins` 是请求插件） |
-| 40 | partial | `models-and-endpoints` 的 `smart_router_config_test_validate`（`router-profiles` 归 P9）；`api-reference` 读捆绑的两份文档，不读 `GET /admin/v1/openapi.json`（无此路由） |
-| 41 | partial | `usage` 的 `subscription_accounts`、`cost-optimization` 的 `router_benchmarks` 与 `shadow_eval`、`guardrails-monitor` 的 `compliance_checks`（`evaluation_settings` 按用户裁定 2026-12-04 改为只在浏览器保存的前端表单，`EvaluationSettings` 部件）；`lens` 只是基于请求日志的基础 trace 浏览，不读 `/v1/traces*` |
-| 42 | partial | `guardrails` 的 `cel_rule_test` 与 `realtime_test`、`vector-stores` 的 `rag_ingest`、`retrieval_test`、`credentials_selector`（`rag_ingest` 等 P9 Task 33，其余设计无路由或种类）、`mcp-servers` 以集成后的路由接线。已接线（vector-prompts 通道，2026-12-02）：`vector-stores.register_create_edit_delete` 为托管 store 的列表与删除（`GET` 列表与单条、`DELETE`，设计 §8.11.7 回写，外部索引登记为设计缺口），`prompts.external_source_sync_status` 为 `GET /admin/v1/prompts/sync-status`（P9 Task 54 的同步任务与 `prompt_sync_runs`） |
-| 43 | partial | `agents` 的 `identity_providers`、`agent_keys`、`agent_spend`，`memory`、`skills`、`workflows`、`claude-code-plugins` 的功能键，`model-hub-table` 的 `claude_code_plugin_toggle`；`playground` 的 agent builder、compliance、systemone、realtime 与 MCP、向量库挂接列为不可用 |
+| 37 | partial | 见下表"控制台未提供的功能键"（`model_hub` 与 `model_hub_table` 三键、`moyai`）；**[收尾核对 2026-12-05]** 控制台 `console/src/pages/specs/*.ts` 已无 `unavailable(...)` 调用，本行所列功能键均已接线（审计 2026-12-05 §F） |
+| 38 | partial | `access-groups` 的 `group_budget`、`budgets` 的 `referrers_update_together`、`organizations` 的 `teams_under_org`、`projects` 的 `model_quota`、`teams` 的 `team_keys`；**[收尾核对 2026-12-05]** 控制台 `console/src/pages/specs/*.ts` 已无 `unavailable(...)` 调用，本行所列功能键均已接线（审计 2026-12-05 §F） |
+| 39 | partial | `admin-panel` 的 `plugin_list_and_enable`（`/ui-plugins` 无路由；`/plugins` 是请求插件）；**[收尾核对 2026-12-05]** 控制台 `console/src/pages/specs/*.ts` 已无 `unavailable(...)` 调用，本行所列功能键均已接线（审计 2026-12-05 §F） |
+| 40 | partial | `models-and-endpoints` 的 `smart_router_config_test_validate`（`router-profiles` 归 P9）；`api-reference` 读捆绑的两份文档，不读 `GET /admin/v1/openapi.json`（无此路由）；**[收尾核对 2026-12-05]** 控制台 `console/src/pages/specs/*.ts` 已无 `unavailable(...)` 调用，本行所列功能键均已接线（审计 2026-12-05 §F） |
+| 41 | partial | `usage` 的 `subscription_accounts`、`cost-optimization` 的 `router_benchmarks` 与 `shadow_eval`、`guardrails-monitor` 的 `compliance_checks`（`evaluation_settings` 按用户裁定 2026-12-04 改为只在浏览器保存的前端表单，`EvaluationSettings` 部件）；`lens` 只是基于请求日志的基础 trace 浏览，不读 `/v1/traces*`；**[收尾核对 2026-12-05]** 控制台 `console/src/pages/specs/*.ts` 已无 `unavailable(...)` 调用，本行所列功能键均已接线（审计 2026-12-05 §F） |
+| 42 | partial | `guardrails` 的 `cel_rule_test` 与 `realtime_test`、`vector-stores` 的 `rag_ingest`、`retrieval_test`、`credentials_selector`（`rag_ingest` 等 P9 Task 33，其余设计无路由或种类）、`mcp-servers` 以集成后的路由接线。已接线（vector-prompts 通道，2026-12-02）：`vector-stores.register_create_edit_delete` 为托管 store 的列表与删除（`GET` 列表与单条、`DELETE`，设计 §8.11.7 回写，外部索引登记为设计缺口），`prompts.external_source_sync_status` 为 `GET /admin/v1/prompts/sync-status`（P9 Task 54 的同步任务与 `prompt_sync_runs`）；**[收尾核对 2026-12-05]** 控制台 `console/src/pages/specs/*.ts` 已无 `unavailable(...)` 调用，本行所列功能键均已接线（审计 2026-12-05 §F） |
+| 43 | partial | `agents` 的 `identity_providers`、`agent_keys`、`agent_spend`，`memory`、`skills`、`workflows`、`claude-code-plugins` 的功能键，`model-hub-table` 的 `claude_code_plugin_toggle`；`playground` 的 agent builder、compliance、systemone、realtime 与 MCP、向量库挂接列为不可用；**[收尾核对 2026-12-05]** 控制台 `console/src/pages/specs/*.ts` 已无 `unavailable(...)` 调用，本行所列功能键均已接线（审计 2026-12-05 §F） |
 | 44 | done（有限制） | 管理（变更）模式的邀请确认在无邮件传输的被测网关上无成功路径 |
 | 45 | done（待检查点运行） | 每个页面批一个 spec：`top`、`tenancy`、`admin-panel`、`models`、`usage`、`integrations`、`platform`（`console/e2e/<batch>.spec.ts`，共用 `support/pages.ts`，页面、权限与函数键取自 `pages.json` 与 `/admin/v1/me`），跨页 `routes.spec.ts`（`csp_has_zero_violations_on_every_route`、`color_contrast_and_focus_visibility`、`three_states_for_every_page`），Rust 侧 `console_e2e::{top, tenancy, admin_panel, models, usage, integrations, platform, csp_has_zero_violations_on_every_route, color_contrast_and_focus_visibility, three_states_for_every_page}`。未运行（无 node_modules）；写入流程只有 api-keys、credentials、cost-tracking、logs、prompts、spend-export、change-password、aria 有专门 spec |
 | 46 | done | 九个计划用例已写（`p10_wiring`）；`rbac_capabilities_replace_the_platform_table` 改写为 `app::inference::controls` 下的平台表形态用例（D28）；`/admin/v1/access-groups` 只挂租户路由（集成笔记 Second pass 2）；agent 路由挂在管理侧（D22） |
@@ -1865,6 +1865,8 @@
 
 ### 控制台未提供的功能键（来源：`console/src/pages/specs/*.ts` 中的 `unavailable(...)`）
 
+
+**[收尾核对 2026-12-05]** 本节已过期：`console/src/pages/specs/*.ts` 中已没有 `unavailable(...)` 调用（`helpers.ts` 只保留类型定义），下列功能键均已接线。
 这些功能键在页面里显示"not available"并写明缺少的路由，且各自计入欠账。`access-groups.group_budget`、`budgets.referrers_update_together`、`organizations.teams_under_org`、`projects.model_quota`、`teams.team_keys`、`admin-panel.plugin_list_and_enable`、`models-and-endpoints.smart_router_config_test_validate`、`usage.subscription_accounts`、`cost-optimization.router_benchmarks`、`cost-optimization.shadow_eval`、`guardrails-monitor.compliance_checks`、`guardrails.cel_rule_test`、`guardrails.realtime_test`、`vector-stores.rag_ingest`、`vector-stores.retrieval_test`、`vector-stores.credentials_selector`、`agents.identity_providers`、`agents.agent_keys`、`agents.agent_spend`、`memory.list_edit_delete_by_user_and_team`、`skills.hosted_skills`、`skills.plugin_marketplace_register_toggle_delete`、`model-hub-table.claude_code_plugin_toggle`、`workflows.runs_list_detail_events_messages`、`connect.client_config`、`mcp-oauth-callback.exchange_and_close`、`model_hub` 与 `model_hub_table` 的 `public_catalog_cards`、`table_view`、`works_without_login_when_enabled`。另有页面级缺口：`chat` 的 `mcp_attach`（无挂接契约）、`moyai` 与 `telemetry`（只做开关隐藏，OD-14）。每一项缺少的路由名在对应 spec 行与台账 pages-wiring 段（"Still not available"）里。
 
 ### live 欠账
@@ -1873,8 +1875,8 @@
 
 ### parity 状态
 
-- 夹具：`tests/test_suite/fixtures/admin/parity/` 已有 g11、g26、g27（两份）、g28（三份）、g29、g32、g33（四份）、g34、g35、g38、g42（两份）、g43、g48、g49（两份）共 22 份，各自配 `api_http::legacy_route_parity` 一类用例（行数、唯一性、处置值、`route` 目标在管理文档中存在）。**没有** g50 的文档与根路径夹具，没有 `fixtures/admin/samples/*.toml`，没有 `p10_closure` 聚合测试。
-- 附录 A.2、A.3.11 行状态：未改。回填 `docs/parity/ledger.toml`（现仅 31 字节）与运行 `xtask parity --profile rc` 依赖 P12 Task 5 的工具层，**工具层落地后补做**（Task 48 Step 4b 的顺延记录）；阶段退出条件含本步的顺延记录。
+- 夹具：`tests/test_suite/fixtures/admin/parity/` 已有 g11、g26、g27（两份）、g28（三份）、g29、g32、g33（四份）、g34、g35、g38、g42（两份）、g43、g48、g49（两份）共 22 份，各自配 `api_http::legacy_route_parity` 一类用例（行数、唯一性、处置值、`route` 目标在管理文档中存在）。**没有** g50 的文档与根路径夹具，没有 `fixtures/admin/samples/*.toml`，没有 `p10_closure` 聚合测试。 **[收尾核对 2026-12-05]** 本条已过期：`g50-docs.toml` 已存在（11 行运行时注册路由），`fixtures/admin/samples/` 已有样例文件，`tests/test_suite/suite/p10_closure.rs` 已写；夹具目录现有 41 份。
+- 附录 A.2、A.3.11 行状态：未改。回填 `docs/parity/ledger.toml`（现仅 31 字节）与运行 `xtask parity --profile rc` 依赖 P12 Task 5 的工具层，**工具层落地后补做**（Task 48 Step 4b 的顺延记录）；阶段退出条件含本步的顺延记录。 **[收尾核对 2026-12-05]** `docs/parity/ledger.toml` 已回填（约 290 KB），`xtask parity` 工具层已在树内；`--profile rc` 运行属审计 §F 的 P12 Task 43，未做。
 - 待复核的处置（台账原文）：`g33-spend.toml` 中 `aggregated/*` 与 spend logs 行；`/tag/{distinct,list,new,update,delete,info}` 指向 `branch:p10-tenancy`，合并后需核对目标存在；`/management/v1/teams/{id}/members/bulk_delete|bulk_update`、`/team/permissions_*`、`/team/metadata_schema`、`/access_group/{g}/budget`、`/budget/settings` 为 `not_applicable`；`/provider/budgets` 为 `other_phase`。
 
 ### 需要代码改动的项（2026-12-02 已写，等待检查点编译与运行）
