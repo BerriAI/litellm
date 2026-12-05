@@ -31,6 +31,7 @@ _OPENAI_DEFAULT_API_BASE: Final = "https://api.openai.com/v1"
 RESPONSES_WEB_SEARCH_PROVIDERS: Final = frozenset({"openai", "azure"})
 _OPENAI_API_HOST: Final = "api.openai.com"
 _SDK_MERGED_REASONING_KEYS: Final = ("reasoning",)
+_EXTRA_BODY_FOLDED_KEYS: Final = (*_SDK_MERGED_REASONING_KEYS, "reasoningSummary", "reasoning_summary")
 
 
 def _is_openai_backed_api_base(api_base: str) -> bool:
@@ -60,6 +61,10 @@ def str_keyed_mapping(value: object) -> Mapping[str, object] | None:
     )
 
 
+def _folded_into_dropped_extra_body(key: str, dropped: frozenset[str]) -> bool:
+    return key in _EXTRA_BODY_FOLDED_KEYS and ("extra_body" in dropped or f"extra_body.{key}" in dropped)
+
+
 def bridge_check_request_params(request_params: Mapping[str, object]) -> Mapping[str, object]:
     raw_dropped: Final = request_params.get("additional_drop_params")
     dropped_params: Final = (
@@ -68,7 +73,11 @@ def bridge_check_request_params(request_params: Mapping[str, object]) -> Mapping
         else ()
     )
     dropped: Final = frozenset(param for param in dropped_params if isinstance(param, str))
-    kept: Final = {key: value for key, value in request_params.items() if key not in dropped}
+    kept: Final = {
+        key: value
+        for key, value in request_params.items()
+        if key not in dropped and not _folded_into_dropped_extra_body(key, dropped)
+    }
     extra_body: Final = str_keyed_mapping(kept.get("extra_body"))
     if extra_body is None:
         return kept

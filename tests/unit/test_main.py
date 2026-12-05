@@ -10250,6 +10250,27 @@ def test_a_dropped_top_level_reasoning_object_keeps_function_tools_on_chat(
     assert "reasoning" not in json.loads(openai_chat_route.calls[0].request.content)
 
 
+@pytest.mark.parametrize("additional_drop_params", [["extra_body"], ["extra_body.reasoningSummary"]])
+def test_a_top_level_summary_alias_dropped_with_extra_body_does_not_bridge(
+    additional_drop_params: list[str],
+    openai_chat_route: respx.Route,
+    openai_responses_route: respx.Route,
+):
+    litellm.completion(
+        model="openai/gpt-5.4",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort="low",
+        reasoningSummary="auto",
+        additional_drop_params=additional_drop_params,
+        api_key="fake-key",
+    )
+
+    assert openai_responses_route.called is False
+    request_body: Final = json.loads(openai_chat_route.calls[0].request.content)
+    assert request_body["reasoning_effort"] == "low"
+    assert "reasoningSummary" not in request_body
+
+
 _WEB_SEARCH_TOOL: Final = {"type": "web_search", "search_context_size": "low"}
 
 
