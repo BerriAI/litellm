@@ -1370,15 +1370,11 @@ def test_make_agent_public_rejects_an_agent_published_only_in_the_db(monkeypatch
 def test_jwt_authentication_status_does_not_require_virtual_keys(
     monkeypatch: pytest.MonkeyPatch, enabled: bool, claim_field: str | None, expected: bool
 ) -> None:
-    from litellm.caching.dual_cache import DualCache
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_JWTAuth
-    from litellm.proxy.auth.handle_jwt import JWTHandler
 
-    handler: Final = JWTHandler()
-    handler.update_environment(None, DualCache(), LiteLLM_JWTAuth(agent_id_jwt_field=claim_field))
     monkeypatch.setattr(proxy_server, "general_settings", {"enable_jwt_auth": enabled})
-    monkeypatch.setattr(proxy_server, "jwt_handler", handler)
+    monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth(agent_id_jwt_field=claim_field))
     agent: Final = _sample_agent_response()
     response: Final = agent_endpoints._redact_sensitive_agent_fields(
         (agent,),
@@ -1390,14 +1386,10 @@ def test_jwt_authentication_status_does_not_require_virtual_keys(
 
 
 def test_identity_providers_require_configured_issuer_and_audience(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.caching.dual_cache import DualCache
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_JWTAuth
-    from litellm.proxy.auth.handle_jwt import JWTHandler
 
-    handler: Final = JWTHandler()
-    handler.update_environment(None, DualCache(), LiteLLM_JWTAuth())
-    monkeypatch.setattr(proxy_server, "jwt_handler", handler)
+    monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth())
     monkeypatch.setattr(proxy_server, "general_settings", {"enable_jwt_auth": True})
     monkeypatch.setenv("JWT_ISSUER", "https://issuer.example")
     monkeypatch.delenv("JWT_AUDIENCE", raising=False)
@@ -1449,19 +1441,30 @@ def test_identity_evidence_is_persisted_and_never_taken_from_runtime_metadata(mo
     assert client.get("/v1/agents/bound/identity").status_code == 503
 
 
+def test_identity_providers_trust_the_jwt_issuer_when_only_litellm_jwtauth_sets_the_audience(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_JWTAuth
+
+    monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth(audience="gateway"))
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_jwt_auth": True})
+    monkeypatch.setenv("JWT_ISSUER", "https://issuer.example")
+    monkeypatch.delenv("JWT_AUDIENCE", raising=False)
+
+    assert client.get("/v1/agents/identity/providers").json() == ["https://issuer.example"]
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_identity_providers_honor_issuer_specific_audiences_and_global_fallback(
     monkeypatch: pytest.MonkeyPatch, enabled: bool
 ) -> None:
-    from litellm.caching.dual_cache import DualCache
     from litellm.proxy import proxy_server
     from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth
-    from litellm.proxy.auth.handle_jwt import JWTHandler
 
-    handler: Final = JWTHandler()
-    handler.update_environment(
-        None,
-        DualCache(),
+    monkeypatch.setattr(
+        proxy_server,
+        "litellm_jwtauth",
         LiteLLM_JWTAuth(
             issuers=[
                 JWTIssuerConfig(issuer="https://scoped.example", audience="gateway"),
@@ -1469,7 +1472,6 @@ def test_identity_providers_honor_issuer_specific_audiences_and_global_fallback(
             ]
         ),
     )
-    monkeypatch.setattr(proxy_server, "jwt_handler", handler)
     monkeypatch.setattr(proxy_server, "general_settings", {"enable_jwt_auth": enabled})
     monkeypatch.setenv("JWT_ISSUER", "https://global.example")
     monkeypatch.setenv("JWT_AUDIENCE", "gateway")
@@ -1802,3 +1804,102 @@ def test_invalid_identity_and_untrusted_tenant_cannot_be_registered(
     with pytest.raises(HTTPException, match=message) as failure:
         agent_endpoints._validate_managed_identity_request(request)
     assert failure.value.status_code == 400
+
+
+def test_okta_identity_providers_list_only_opted_in_issuers_with_audience(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth, LiteLLMRoutes
+
+    issuers: Final = [
+        JWTIssuerConfig(issuer="https://b.okta.example", audience="api", agent_identity_provider="okta", okta_org="b"),
+        JWTIssuerConfig(
+            issuer="https://a.okta.example/oauth2/aus1", audience="api", agent_identity_provider="okta", okta_org="a"
+        ),
+        JWTIssuerConfig(issuer="https://login.example/v2.0", audience="api"),
+    ]
+    monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth(issuers=issuers))
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_jwt_auth": True})
+
+    response: Final = client.get("/v1/agents/identity/providers/okta")
+
+    assert response.status_code == 200
+    assert response.json() == ["https://a.okta.example/oauth2/aus1", "https://b.okta.example"]
+    assert _make_app_with_role(LitellmUserRoles.INTERNAL_USER).get("/v1/agents/identity/providers/okta").status_code == 403
+    assert "/v1/agents/identity/providers/okta" in LiteLLMRoutes.agent_management_routes.value
+    assert "/v1/agents/identity/providers/okta" in LiteLLMRoutes.agent_routes.value
+
+
+@pytest.mark.parametrize(
+    ("issuer", "status", "message"),
+    [
+        pytest.param(
+            "https://acme.okta.example/oauth2/aus1", 400, "agent_identity_provider: okta first", id="not_opted_in"
+        ),
+        pytest.param("https://acme.okta.example/path/aus1", 422, "string_pattern_mismatch", id="not_okta"),
+    ],
+)
+def test_okta_identity_that_cannot_resolve_is_refused_before_registration(
+    monkeypatch: pytest.MonkeyPatch, issuer: str, status: int, message: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_JWTAuth
+
+    database: Final = MagicMock()
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth())
+    body: Final = {
+        "agent_name": "okta-agent",
+        "agent_card_params": {},
+        "identity": {"provider": "okta", "issuer": issuer, "client_id": "0oa1"},
+    }
+
+    response: Final = client.post("/v1/agents", json=body)
+
+    assert response.status_code == status, response.text
+    assert message in response.text
+    database.db.litellm_agentstable.create.assert_not_called()
+
+
+def test_okta_registration_exercises_real_jwt_issuer_opt_in_without_stubbing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth
+
+    opted_in: Final = "https://acme.okta.example/oauth2/aus1"
+    not_opted_in: Final = "https://acme.okta.example/oauth2/aus2"
+    issuers: Final = [
+        JWTIssuerConfig(issuer=opted_in, audience="api", agent_identity_provider="okta", okta_org="acme"),
+        JWTIssuerConfig(issuer=not_opted_in, audience="api"),
+    ]
+    database: Final = MagicMock()
+    database.writer_db.litellm_retiredagentidentity.find_unique = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth(issuers=issuers))
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_jwt_auth": True})
+
+    agent_endpoints._validate_managed_identity_request(
+        {"identity": {"provider": "okta", "issuer": opted_in, "client_id": "0oa1"}, "execution_mode": "autonomous"}
+    )
+
+    not_opted_resp: Final = client.post(
+        "/v1/agents",
+        json={
+            "agent_name": "okta-not-opted",
+            "agent_card_params": {},
+            "identity": {"provider": "okta", "issuer": not_opted_in, "client_id": "0oa1"},
+        },
+    )
+    assert not_opted_resp.status_code == 400, not_opted_resp.text
+    assert "agent_identity_provider: okta first" in not_opted_resp.text
+
+    delegated_resp: Final = client.post(
+        "/v1/agents",
+        json={
+            "agent_name": "okta-delegated",
+            "agent_card_params": {},
+            "execution_mode": "delegated",
+            "identity": {"provider": "okta", "issuer": opted_in, "client_id": "0oa1"},
+        },
+    )
+    assert delegated_resp.status_code == 400, delegated_resp.text
+    assert "autonomous mode only" in delegated_resp.text
+    database.db.litellm_agentstable.create.assert_not_called()

@@ -54,9 +54,9 @@ class TestProvenanceSeparatesUnknownFromNonReasoning:
 
 class TestResolveSupportedReasoningEfforts:
     def test_a_reasoning_model_with_no_flags_at_all_resolves_to_unknown(self):
-        # 689 of the map's 854 reasoning entries carry no effort flag, and the o-series, xai and
-        # bedrock nova entries among them accept neither none nor minimal, so composing a set out of
-        # the opt-out defaults alone would advertise levels those providers reject.
+        # Most of the map's reasoning entries carry no effort flag, and the o1, o3-mini, o4-mini, xai
+        # and bedrock nova entries among them accept neither none nor minimal, so composing a set out
+        # of the opt-out defaults alone would advertise levels those providers reject.
         assert resolve_supported_reasoning_efforts({"supports_reasoning": True}, deployment_is_mapped=True) is None
 
     def test_explicit_false_removes_an_opt_out_level(self):
@@ -160,12 +160,12 @@ class TestNoneLevelPolarity:
 
     def test_none_stays_opt_out_on_an_azure_model_outside_the_gpt_5_family(self):
         """AzureOpenAIGPT5Config is selected by is_model_gpt_5_model, so an azure o-series or
-        anthropic deployment never reaches the gate that refuses none and must keep the level."""
+        anthropic deployment never reaches the gate that refuses none unless its row turns none off."""
         resolved = resolve_supported_reasoning_efforts(
             {
                 "supports_reasoning": True,
                 "litellm_provider": "azure",
-                "key": "azure/o3",
+                "key": "azure/o-series-deployment",
                 "supports_max_reasoning_effort": True,
             },
             deployment_is_mapped=True,
@@ -194,6 +194,38 @@ class TestNoneLevelPolarity:
             },
             deployment_is_mapped=True,
         )
+        assert resolved is not None and "none" in resolved
+
+    def test_an_always_thinking_model_advertises_none_only_with_between_tools_thinking(self):
+        always_thinking: Final = {
+            "supports_reasoning": True,
+            "litellm_provider": "anthropic",
+            "key": "claude-opus-5-5",
+            "thinking_always_on": True,
+            "supports_xhigh_reasoning_effort": True,
+            "supports_max_reasoning_effort": True,
+        }
+        refused: Final = resolve_supported_reasoning_efforts(always_thinking, deployment_is_mapped=True)
+        accepted: Final = resolve_supported_reasoning_efforts(
+            {**always_thinking, "supports_between_tools_thinking": True}, deployment_is_mapped=True
+        )
+        assert refused is not None and "none" not in refused
+        assert accepted is not None and "none" in accepted
+
+    @pytest.mark.parametrize(
+        ("provider", "model_key"),
+        [("kyma", "kyma/claude-fable-5"), ("github_copilot", "github_copilot/claude-fable-5")],
+    )
+    def test_a_provider_that_takes_reasoning_effort_as_is_keeps_none_on_an_always_thinking_model(
+        self, provider, model_key
+    ):
+        gateway_row: Final = {
+            "supports_reasoning": True,
+            "litellm_provider": provider,
+            "key": model_key,
+            "thinking_always_on": True,
+        }
+        resolved: Final = resolve_supported_reasoning_efforts(gateway_row, deployment_is_mapped=True)
         assert resolved is not None and "none" in resolved
 
     @pytest.mark.parametrize(
@@ -322,7 +354,6 @@ class TestDeclaredEffortList:
 
 
 KIMI_K3_PASSTHROUGH_KEYS = (
-    "azure_ai/FW-Kimi-K3",
     "moonshot/kimi-k3",
     "together_ai/moonshotai/Kimi-K3",
     "fireworks_ai/kimi-k3",
@@ -344,6 +375,21 @@ class TestKimiK3AdvertisesItsDocumentedLevels:
         entry = dict(litellm.model_cost[model_key], key=model_key)
 
         assert resolve_supported_reasoning_efforts(entry, deployment_is_mapped=True) == ("low", "high", "max")
+
+    def test_the_foundry_entry_advertises_every_level_foundry_takes(self, local_model_cost_map):
+        """Foundry's Kimi K3 answered 200 for every level from none to max on a live deployment,
+        checked on 2026-11-14 for PR #51747, so its row declares all seven."""
+        entry = dict(litellm.model_cost["azure_ai/FW-Kimi-K3"], key="azure_ai/FW-Kimi-K3")
+
+        assert resolve_supported_reasoning_efforts(entry, deployment_is_mapped=True) == (
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+        )
 
     def test_the_perplexity_entry_advertises_the_wider_set_it_maps_down(self, local_model_cost_map):
         """Perplexity's Agent API takes a six-value enum and maps it down internally, so this

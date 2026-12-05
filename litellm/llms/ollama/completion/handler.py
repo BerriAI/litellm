@@ -6,13 +6,16 @@ Ollama /chat/completion calls handled in llm_http_handler.py
 
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Final, Protocol, TypedDict
+from typing import Final, Protocol
 
 import httpx
-from typing_extensions import NotRequired, ReadOnly
+from pydantic import TypeAdapter
 
 import litellm
+from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import iter_items, require_get, subscript
 from litellm.litellm_core_utils.url_utils import ensure_api_route
+from litellm.llms.base_llm.embedding.transformation import split_extra_body
 from litellm.types.mcp import has_header
 from litellm.types.utils import EmbeddingResponse
 
@@ -23,11 +26,8 @@ class TokenEncoder(Protocol):
     def encode(self, text: str, /) -> Sequence[int]: ...
 
 
-class OllamaEmbeddingResponse(TypedDict):
-    """Body of an Ollama ``/api/embed`` response."""
-
-    embeddings: ReadOnly[list[list[float]]]
-    prompt_eval_count: ReadOnly[NotRequired[int]]
+_DECODED_JSON: Final = TypeAdapter(object)
+_TOKEN_COUNT: Final = TypeAdapter(int)
 
 
 def _prepare_ollama_embedding_payload(
@@ -36,41 +36,40 @@ def _prepare_ollama_embedding_payload(
     data: Final[dict[str, object]] = {"model": model, "input": prompts}
     special_optional_params: Final = ["truncate", "options", "keep_alive", "dimensions"]
 
-    for k, v in optional_params.items():
+    body_params, extra_body = split_extra_body(optional_params)
+    for k, v in body_params.items():
         if k in special_optional_params:
             data[k] = v
         else:
             data.setdefault("options", {})
             if isinstance(data["options"], dict):
                 data["options"].update({k: v})
-    return data
+    return {**extra_body, **data}
 
 
 def _process_ollama_embedding_response(
-    response_json: OllamaEmbeddingResponse,
+    response_json: object,
     prompts: list[str],
     model: str,
     model_response: EmbeddingResponse,
-    logging_obj: Any,
     encoding: TokenEncoder | None,
 ) -> EmbeddingResponse:
-    output_data: Final = []
-    embeddings: Final[list[list[float]]] = response_json["embeddings"]
+    output_data: Final[list[Mapping[str, object]]] = []
+    embeddings: Final = subscript(response_json, "embeddings")
 
-    for idx, emb in enumerate(embeddings):
+    for idx, emb in enumerate(iter_items(embeddings)):
         output_data.append({"object": "embedding", "index": idx, "embedding": emb})
 
-    input_tokens = response_json.get("prompt_eval_count", None)
+    reported_tokens: Final = require_get(response_json).get("prompt_eval_count", None)
+    input_tokens = None if reported_tokens is None else _TOKEN_COUNT.validate_python(reported_tokens or 0)
 
     if input_tokens is None:
         if encoding is not None:
             input_tokens = len(encoding.encode("".join(prompts)))
-            if logging_obj:
-                logging_obj.debug("Ollama response missing prompt_eval_count; estimated with encoding.")
+            verbose_logger.debug("Ollama response missing prompt_eval_count; estimated with encoding.")
         else:
             input_tokens = 0
-            if logging_obj:
-                logging_obj.warning("Missing prompt_eval_count and no encoding provided; defaulted to 0.")
+            verbose_logger.warning("Missing prompt_eval_count and no encoding provided; defaulted to 0.")
 
     model_response.object = "list"
     model_response.data = output_data
@@ -115,14 +114,13 @@ async def ollama_aembeddings(
         headers=dict(_ollama_embedding_headers(api_key, headers)),
         timeout=timeout,
     )
-    response_json: Final[OllamaEmbeddingResponse] = response.json()
+    response_json: Final = _DECODED_JSON.validate_python(response.json())
 
     return _process_ollama_embedding_response(
         response_json=response_json,
         prompts=prompts,
         model=model,
         model_response=model_response,
-        logging_obj=logging_obj,
         encoding=encoding,
     )
 
@@ -148,13 +146,12 @@ def ollama_embeddings(
         headers=dict(_ollama_embedding_headers(api_key, headers)),
         timeout=timeout,
     )
-    response_json: Final[OllamaEmbeddingResponse] = response.json()
+    response_json: Final = _DECODED_JSON.validate_python(response.json())
 
     return _process_ollama_embedding_response(
         response_json=response_json,
         prompts=prompts,
         model=model,
         model_response=model_response,
-        logging_obj=logging_obj,
         encoding=encoding,
     )
