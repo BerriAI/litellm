@@ -115,7 +115,10 @@ async fn serve_token<S: AsyncRead + AsyncWrite + Unpin>(
 impl FederationEndpoint {
     async fn start(status: u16) -> FederationEndpoint {
         let issued = rcgen::generate_simple_self_signed(
-            TOKEN_HOSTS.iter().map(|host| (*host).to_owned()).collect::<Vec<_>>(),
+            TOKEN_HOSTS
+                .iter()
+                .map(|host| (*host).to_owned())
+                .collect::<Vec<_>>(),
         )
         .unwrap();
         let key =
@@ -235,7 +238,11 @@ async fn anthropic_federation_exchanges_the_host_jwt_at_the_fixed_endpoint_and_r
     assert_eq!(again.token().await.unwrap().expose(), "wif-token-1");
 
     let exchanges = endpoint.exchanges();
-    assert_eq!(exchanges.len(), 1, "the cached token is not exchanged again");
+    assert_eq!(
+        exchanges.len(),
+        1,
+        "the cached token is not exchanged again"
+    );
     assert_eq!(exchanges[0].tunnel, "api.anthropic.com:443");
     assert!(
         exchanges[0]
