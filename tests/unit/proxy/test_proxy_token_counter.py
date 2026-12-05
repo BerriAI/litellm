@@ -1921,8 +1921,12 @@ async def test_google_count_tokens_keeps_the_thought_signature_for_a_gemini_prov
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "requested_model",
+    [pytest.param("agent", id="model_group"), pytest.param("fast", id="plain_alias_of_the_group")],
+)
 async def test_google_count_tokens_keeps_the_thought_signature_while_the_gemini_deployment_is_cooling_down(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, requested_model: str
 ):
     router: Final = Router(
         model_list=[
@@ -1931,7 +1935,8 @@ async def test_google_count_tokens_keeps_the_thought_signature_while_the_gemini_
                 "litellm_params": {"model": "gemini/gemini-3-pro-preview"},
                 "model_info": {"id": "gemini-agent"},
             }
-        ]
+        ],
+        model_group_alias={"fast": "agent"},
     )
     monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
     router.cooldown_cache.add_deployment_to_cooldown(
@@ -1941,7 +1946,7 @@ async def test_google_count_tokens_keeps_the_thought_signature_while_the_gemini_
         cooldown_time=60,
     )
 
-    signed, unsigned = await _google_counts_with_and_without_a_thought_signature("agent")
+    signed, unsigned = await _google_counts_with_and_without_a_thought_signature(requested_model)
 
     assert signed > unsigned
 

@@ -14699,7 +14699,9 @@ _TOKEN_COUNT_DEPLOYMENT: Final = TypeAdapter(_TokenCountDeployment)
 
 
 def _model_group_deployment(router: Router | None, model_group: str) -> Mapping[str, object] | None:
-    group: Final = () if router is None else router.get_all_deployments(model_name=model_group)
+    group: Final = (
+        () if router is None else router.get_all_deployments(model_name=router.routable_model_group(model_group))
+    )
     return group[0] if group else None
 
 
