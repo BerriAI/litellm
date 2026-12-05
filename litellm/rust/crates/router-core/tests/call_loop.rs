@@ -2711,6 +2711,28 @@ async fn a_provider_held_follow_up_falls_back_without_fallback_on_unsupported_pa
 }
 
 #[rstest]
+#[tokio::test]
+async fn a_provider_bad_request_on_a_fallback_hop_raises_without_fallback_on_unsupported_params(
+    mut config: RouterConfig,
+) {
+    config.fallback_on_unsupported_params = Some(false);
+    let host = Arc::new(ScriptedHost::scripted(vec![
+        ("primary", vec![failure(FailureKind::ServiceUnavailable, 503)]),
+        ("backup", vec![provider_bad_request()]),
+    ]));
+    let router = router(
+        config,
+        json!({"num_retries": 0, "fallbacks": [{"primary": ["backup", "context"]}]}),
+        host.clone(),
+    );
+    let refused = router.call(Op::from("acompletion"), request()).await;
+    assert!(
+        matches!(refused, Err(Error::Attempt { failure, .. }) if failure.kind == FailureKind::BadRequest)
+    );
+    assert_eq!(host.selected(), ["p1", "b1"]);
+}
+
+#[rstest]
 #[case::agentic_followup(agentic_followup())]
 #[case::over_every_tpm_limit(over_every_tpm_limit())]
 #[tokio::test]
