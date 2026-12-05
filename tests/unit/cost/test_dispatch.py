@@ -15921,13 +15921,17 @@ def _token_route_response(model: str) -> ModelResponse:
     return ModelResponse(model=model, choices=[], usage=_TOKEN_ROUTE_USAGE)
 
 
-def test_a_decisions_response_without_usage_is_refused_even_when_the_caller_set_prices() -> None:
+@pytest.mark.parametrize("call_type", (CallTypes.acompletion.value, CallTypes.arerank.value))
+def test_a_decisions_response_without_usage_is_refused_even_when_the_caller_set_prices(
+    call_type: Literal["acompletion", "arerank"],
+) -> None:
     response: Final = DecisionsResponse(model="gpt-4o", answers={})
 
     with pytest.raises(ValueError, match="provider did not report usage"):
         completion_cost(
             completion_response=response,
             model="gpt-4o",
+            call_type=call_type,
             custom_cost_per_token={"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06},
         )
 
@@ -15991,6 +15995,24 @@ def test_a_rerank_response_without_billed_units_is_billed_as_one_search_unit() -
     )
 
     assert cost == pytest.approx(2e-06)
+
+
+def test_a_rerank_call_answered_with_token_usage_is_billed_for_its_tokens() -> None:
+    cost: Final = completion_cost(
+        completion_response=_token_route_response("token-route-rerank-model"),
+        model="token-route-rerank-model",
+        custom_llm_provider="cohere",
+        call_type=CallTypes.arerank.value,
+        custom_cost_per_token={
+            "input_cost_per_token": _TOKEN_ROUTE_INPUT_RATE,
+            "output_cost_per_token": _TOKEN_ROUTE_OUTPUT_RATE,
+        },
+    )
+
+    assert cost == pytest.approx(
+        _TOKEN_ROUTE_USAGE.prompt_tokens * _TOKEN_ROUTE_INPUT_RATE
+        + _TOKEN_ROUTE_USAGE.completion_tokens * _TOKEN_ROUTE_OUTPUT_RATE
+    )
 
 
 def test_an_azure_model_router_priced_by_the_caller_is_billed_its_router_fee_once(
