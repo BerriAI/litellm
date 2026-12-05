@@ -1,5 +1,7 @@
 # P1 持久化、配置快照与基础设施 Implementation Plan
 
+> **收尾勾选（2026-12-05，docs-closeout）**：按审计 `audit-final-2026-12-05.md` §F 判为 DONE 的任务，其步骤复选框已全部勾选；PARTIAL、NOT DONE、WAIVED、BLOCKED 的任务保持未勾选。勾选只表示代码与本机用例已交付，live 验收欠账不由勾选表示，见 `docs/superpowers/live-acceptance-register.md`。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** `litellm-server` 按设计 §8.12 的启动顺序（授权评估除外，P6 插入）启动并 ready：引导配置 → secret 后端与 KEK → PG 与 `schema_meta` → Redis → LISTEN → 一致性快照（价格目录 last-good、业务配置、范围化 revision）→ 积压通知 → 选主调度器 → 监听端口；同时交付出站 HTTP 与 `UrlPolicy`、云凭证链、9 个 secret 后端、信封加密与 KEK 轮换、目录版本与刷新、Redis 基础、tokenizer、JSON 日志脱敏与 `/health/*`。
@@ -276,7 +278,7 @@
 
 另交付 `litellm_test_suite::pg::test_pool_sizes() -> litellm_infra_postgres::pools::PoolSizes` 的约定：函数本身在 Task 6（`PoolSizes` 出现时）加入 `pg.rs`，取值见 Global Constraints。
 
-- [ ] **Step 1: 写失败测试**（`suite/harness.rs`）
+- [x] **Step 1: 写失败测试**（`suite/harness.rs`）
 
 ```rust
 use litellm_test_suite::{env::TestEnv, live, pg::TestDb, redis::TestRedis};
@@ -347,10 +349,10 @@ fn skip_log_is_truncated_once_per_process() {
 }
 ```
 
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite harness` → FAIL（unresolved imports）。
-- [ ] **Step 3: 实现** support 四个模块与 `xtask::db` 的命名/建删函数，写 `ENVIRONMENT.md`；在 `suite/main.rs` 加 `mod harness;`。`TestDb`/`TestRedis` 的 case 名经 `dist_dir` 同一规则校验（单个普通路径分量）。`src/*.rs` 受 workspace lints 约束：不用 unwrap/expect/panic，错误经 `SupportError` 返回。测试中不得写 `assert_eq!(x, true|false)`（clippy `bool_assert_comparison`），用 `assert!(x)`/`assert!(!x)`。
-- [ ] **Step 4: 运行确认通过**（需要 controller 已按 `ENVIRONMENT.md` 启动 Redis 并导出两个环境变量）：同上 → passed。
-- [ ] **Step 5: Commit**：`test(suite): add local service environment, namespaced test databases and live gating`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite harness` → FAIL（unresolved imports）。
+- [x] **Step 3: 实现** support 四个模块与 `xtask::db` 的命名/建删函数，写 `ENVIRONMENT.md`；在 `suite/main.rs` 加 `mod harness;`。`TestDb`/`TestRedis` 的 case 名经 `dist_dir` 同一规则校验（单个普通路径分量）。`src/*.rs` 受 workspace lints 约束：不用 unwrap/expect/panic，错误经 `SupportError` 返回。测试中不得写 `assert_eq!(x, true|false)`（clippy `bool_assert_comparison`），用 `assert!(x)`/`assert!(!x)`。
+- [x] **Step 4: 运行确认通过**（需要 controller 已按 `ENVIRONMENT.md` 启动 Redis 并导出两个环境变量）：同上 → passed。
+- [x] **Step 5: Commit**：`test(suite): add local service environment, namespaced test databases and live gating`。
 
 ---
 
@@ -376,7 +378,7 @@ fn skip_log_is_truncated_once_per_process() {
 - 所有 `snake_case`；枚举外部标记（单元变体为字符串，数据变体为单键对象）。`deny_unknown_fields` 是容器属性：放在 `Usage`、`CostLine`、`CostBreakdown` 结构体与 `UsageDetail` 枚举上（对枚举即作用于全部结构体变体）。`default`：`Usage` 用容器级 `#[serde(default)]`（它实现 `Default`）；`UsageDetail` 各结构体变体**逐字段**写 `#[serde(default)]`（`default` 不能放在枚举变体上）；`CostBreakdown`/`CostLine` 不设 `default`：缺字段即错误，它们只由计价函数产生。所有字段总是序列化（不用 `skip_serializing_if`），使形态确定。
 - `ApiKeyState::from_parts`：`Blocked` 必须带非空原因，其余状态必须无原因；`to_parts` 原因按 `BlockReason` 排序。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```rust
 use std::collections::BTreeMap;
@@ -533,10 +535,10 @@ fn limit_policy_numeric_budget_still_parses() {
 
 （`Budget` 的 period 字段名与取值、`ResourceRef`/`TargetRef` 的变体名与 JSON 形态、各 id 类型的构造函数名以 P0 现有代码为准——实施时按实际名称写，不改断言的意图；上面只锁定"数字形式的金额在 `arbitrary_precision` 下仍可解析"、"四个变体全部往返"、"breakdown 金额为字符串且缺字段/多字段被拒"。`suite/domain/cost_apply.rs` 的 `cost`、`ctx`、`AT_PEAK` 改为 `pub(crate)` 供本文件复用，是本任务对该文件的唯一改动。）
 
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::persist` → FAIL。
-- [ ] **Step 3: 实现** derive 与 `serde_pairs`（把 `limits/policy.rs` 的 `resource_budget_pairs` 泛化迁入并删除原模块）；补 `name()`/`FromStr`；为四个 label newtype 加 `#[serde(transparent)]`；不改任何业务函数。
-- [ ] **Step 4: 运行确认通过**：`cargo test --profile release-fast --test test_suite domain` → 全部 passed（包含 P0 的 `price_literals_parse_exactly` 等，证明 `arbitrary_precision` 未破坏既有用例）。
-- [ ] **Step 5: Commit**：`feat(domain): pin persisted serde shapes and enable arbitrary precision json`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::persist` → FAIL。
+- [x] **Step 3: 实现** derive 与 `serde_pairs`（把 `limits/policy.rs` 的 `resource_budget_pairs` 泛化迁入并删除原模块）；补 `name()`/`FromStr`；为四个 label newtype 加 `#[serde(transparent)]`；不改任何业务函数。
+- [x] **Step 4: 运行确认通过**：`cargo test --profile release-fast --test test_suite domain` → 全部 passed（包含 P0 的 `price_literals_parse_exactly` 等，证明 `arbitrary_precision` 未破坏既有用例）。
+- [x] **Step 5: Commit**：`feat(domain): pin persisted serde shapes and enable arbitrary precision json`。
 
 ---
 
@@ -588,11 +590,11 @@ fn limit_policy_numeric_budget_still_parses() {
 
 规则（§8.13、§7.3.5）：`Url` 字段必须 `https`；aws 的 `access_key_id` 与 `secret_access_key` 必须同时存在或同时缺省；**宿主身份** = aws 无静态密钥（含只给 `role_arn` 的 assume-role）或 gcp 无 `service_account_json`；`Org` 作用域下任何 `Reference` 字段 → `ExternalReferenceNotAllowed`，宿主身份 → `HostIdentityNotAllowed`，`workload_identity` → `WorkloadIdentityNotAllowed`；`owner_user` 非空而作用域为 `Global` → `OwnerUserRequiresOrg`。
 
-- [ ] **Step 1: 写失败测试**：`secret_ref_grammar_round_trips`（上表每行一个合法例 `parse → to_string` 恒等；gcp-sm 带与不带 `/versions/` 各一例，不带时 `version == None`）、`secret_ref_rejects_malformed`（`secret://`、`secret://env/lower`、`secret://vault/kv/path`（缺 `#field`）、`secret://gcp-kms/...`（缺 `#`）、`secret://ftp/x`、`https://x`）、`each_kind_parses_minimal_payload`（14 例）、`unknown_payload_field_is_rejected`、`aws_half_key_pair_is_rejected`、`non_https_token_endpoint_is_rejected`、`org_scope_rejects_references_host_identity_and_workload_identity`、`global_scope_allows_references_and_host_identity`、`inline_secret_never_appears_in_debug`（`format!("{:?}", payload)` 不含内联明文）、`credential_aad_is_prefixed_ulid`（`credential_aad(id) == format!("credential:{id}").into_bytes()`）。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::credential` → FAIL。
-- [ ] **Step 3: 实现两个模块**（`SecretRef::parse` 手写分段解析，不用正则引擎以外的依赖）。
-- [ ] **Step 4: 运行确认通过** → passed。
-- [ ] **Step 5: Commit**：`feat(domain): add credential kinds, payload validation and secret reference grammar`。
+- [x] **Step 1: 写失败测试**：`secret_ref_grammar_round_trips`（上表每行一个合法例 `parse → to_string` 恒等；gcp-sm 带与不带 `/versions/` 各一例，不带时 `version == None`）、`secret_ref_rejects_malformed`（`secret://`、`secret://env/lower`、`secret://vault/kv/path`（缺 `#field`）、`secret://gcp-kms/...`（缺 `#`）、`secret://ftp/x`、`https://x`）、`each_kind_parses_minimal_payload`（14 例）、`unknown_payload_field_is_rejected`、`aws_half_key_pair_is_rejected`、`non_https_token_endpoint_is_rejected`、`org_scope_rejects_references_host_identity_and_workload_identity`、`global_scope_allows_references_and_host_identity`、`inline_secret_never_appears_in_debug`（`format!("{:?}", payload)` 不含内联明文）、`credential_aad_is_prefixed_ulid`（`credential_aad(id) == format!("credential:{id}").into_bytes()`）。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::credential` → FAIL。
+- [x] **Step 3: 实现两个模块**（`SecretRef::parse` 手写分段解析，不用正则引擎以外的依赖）。
+- [x] **Step 4: 运行确认通过** → passed。
+- [x] **Step 5: Commit**：`feat(domain): add credential kinds, payload validation and secret reference grammar`。
 
 ---
 
@@ -614,7 +616,7 @@ fn limit_policy_numeric_budget_still_parses() {
   - `cost::catalog::IntegrityLimits { pub min_entries: usize, pub max_shrink_ratio: rust_decimal::Decimal }`（`Default` = 50、0.5，来自 `REF/litellm-rust/crates/model-catalog-refresh/src/policy.rs`）、`cost::catalog::check_integrity(doc: &CatalogDocument, previous_loaded: Option<usize>, limits: &IntegrityLimits) -> Result<(), IntegrityError>`；`IntegrityError { TooFewEntries { loaded, min }, ShrankTooMuch { previous, loaded } }`（`loaded < previous × (1 − ratio)` 即收缩过多；恰好一半通过）
   - `litellm_util::compress::{gzip(bytes: &[u8]) -> Result<Vec<u8>, CompressError>, gunzip_limited(bytes: &[u8], max: usize) -> Result<Vec<u8>, CompressError>}`；`CompressError { Encode, Corrupt, TooLarge { max } }`（实现期裁定：`LoadReport` 另含 `malformed_capabilities: BTreeMap<String, Vec<String>>`，记录非整数 `max_*_tokens`，随 `load_report` 入库；gzip 不得吞错返回空；空输入与成员后的尾随字节判 `Corrupt`；Task 10/20 调用方以 `?` 传播）；目录解压上限常量 `cost::catalog::MAX_CATALOG_BYTES = 64 * 1024 * 1024`
 
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `embedded_catalog_loads_with_zero_failures`：真实文件 → `report.failed` 为空、`loaded() ≥ 50`、`content_sha256` = 文件 sha256。若真实文件出现失败条目，这是 P0 降级规则的缺口，修 `lower_entry` 而不是放宽断言。
   - `failing_entry_is_isolated_not_fatal`：真实 JSON 中把某模型的 `input_cost_per_token` 改为字符串 `"abc"` → 文档仍加载；`failed` 恰含该模型；`entry(该模型) == None`；其他模型可查。
   - `non_object_document_is_rejected`（`[]`、`"x"`）与 `invalid_json_is_rejected`。
@@ -622,10 +624,10 @@ fn limit_policy_numeric_budget_still_parses() {
   - `capabilities_come_from_entry_fields`：对 `claude-haiku-4-5` 断言 `max_output_tokens`、`provider` 等于原 JSON 字段值。
   - `integrity_rejects_small_or_shrunk_catalogs`：保留前 49 个可降级条目 → `TooFewEntries`；`previous = N`、新版保留 `N/2 − 1` → `ShrankTooMuch`；保留 `ceil(N/2)` → Ok；失败条目不计入 loaded。
   - `gzip_round_trip_and_size_cap`：真实文件压缩再解压等于原文；`gunzip_limited(…, 1024)` → `TooLarge`；截断的 gzip → `Corrupt`。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::catalog_doc` → FAIL。
-- [ ] **Step 3: 实现**。能力字段解析只读上表字段，其他非价格字段计入 `unrecognized_pricing` 的规则沿用 P0 `LoweringReport`。
-- [ ] **Step 4: 运行确认通过** → passed。
-- [ ] **Step 5: Commit**：`feat(domain): parse catalog documents with per-entry failure isolation and integrity limits`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::catalog_doc` → FAIL。
+- [x] **Step 3: 实现**。能力字段解析只读上表字段，其他非价格字段计入 `unrecognized_pricing` 的规则沿用 P0 `LoweringReport`。
+- [x] **Step 4: 运行确认通过** → passed。
+- [x] **Step 5: Commit**：`feat(domain): parse catalog documents with per-entry failure isolation and integrity limits`。
 
 ---
 ### Task 5: `scripts/schema.sql` 基础表、`schema_meta`、`xtask db-reset`/`sqlx-prepare` 与 `litellm-infra-postgres` 骨架（§9、§8.12，D3、D10、D11）
@@ -763,7 +765,7 @@ CREATE TABLE seed_imports (
 INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');
 ```
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
   - `xtask::db::embedded_schema_hash_matches_file`：`litellm_infra_postgres::schema::SCHEMA_SHA256 == xtask::db::schema_sha256(&workspace_root())`（防止 schema.sql 改了而二进制未重编）。
   - `xtask::db::reset_refuses_foreign_database`：`let t = DbTarget { admin_url: TestEnv::get()?.pg_admin_url.clone(), name: "litellm_rust_test".into() }; reset(&root, &t)` → `Err(ForeignDatabase("litellm_rust_test"))`，且未执行任何外部命令（之后以 `psql -Atc 'select 1' <t.url()>` 仍能连上维护库）。
   - `xtask::db::repository_has_no_migration_artifacts`：仓库无 `migrations/` 目录；运行 `cargo metadata --format-version 1 --locked`（**不带** `--no-deps`，以拿到 `resolve`）→ `resolve.nodes` 中 `sqlx`、`sqlx-macros`、`sqlx-macros-core` 三个节点（对外暴露 `migrate!`/`Migrator` 的包）的**已启用** `features` 都不含 `migrate`（实现期更正：sqlx-macros-core 0.8.6 对 sqlx-core/postgres/mysql/sqlite 无条件开启 `migrate`，只要用 `query!` 就无法关闭），且 `packages` 中不存在 `sqlx-migrate` 包（`xtask::repo` 现有的 `--no-deps` 元数据看不到依赖 feature，不能复用）。
@@ -775,10 +777,10 @@ INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');
   - `infra_postgres::schema::ulid_uuid_conversion_is_lossless`（随机 1000 个 ULID 往返）。
   - `infra_postgres::schema::timestamptz_round_trips_via_epoch_micros`：`query_scalar!(r#"SELECT (extract(epoch from (timestamptz 'epoch' + $1::bigint * interval '1 microsecond')) * 1000000)::bigint AS "v!""#, ts_to_micros(t))` 对 `2026-11-01T12:34:56.123456Z` 与 `1970-01-01T00:00:00Z` 返回原值，`ts_from_micros` 还原相等。
   - `domain::persist::persisted_types_round_trip_through_pg_jsonb`：`query_scalar!(r#"SELECT $1::jsonb AS "v!: serde_json::Value""#, value)` 往返 `Usage`、`CostBreakdown` 后反序列化与原值相等。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_postgres::schema` → FAIL。
-- [ ] **Step 3: 实现**：写 `schema.sql`；`build.rs` 读取 `../../scripts/schema.sql` 计算 sha256 并 `cargo:rustc-env=LITELLM_SCHEMA_SHA256=…`、`cargo:rerun-if-changed=../../scripts/schema.sql`；`verify_schema` 用 `query_scalar!("SELECT schema_sha256 FROM schema_meta WHERE id = 1")`；xtask 子命令；`.cargo/config.toml` 写 `[env] SQLX_OFFLINE = "true"`。然后 `cargo run --profile release-fast -p xtask -- sqlx-prepare` 生成 `.sqlx/`。
-- [ ] **Step 4: 运行确认通过**：`cargo test --profile release-fast --test test_suite -- infra_postgres::schema xtask::db domain::persist` → passed。
-- [ ] **Step 5: Commit**（DDL 与代码同一提交）：`chore(db): add p1 base schema with schema_meta hash and db reset tooling`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_postgres::schema` → FAIL。
+- [x] **Step 3: 实现**：写 `schema.sql`；`build.rs` 读取 `../../scripts/schema.sql` 计算 sha256 并 `cargo:rustc-env=LITELLM_SCHEMA_SHA256=…`、`cargo:rerun-if-changed=../../scripts/schema.sql`；`verify_schema` 用 `query_scalar!("SELECT schema_sha256 FROM schema_meta WHERE id = 1")`；xtask 子命令；`.cargo/config.toml` 写 `[env] SQLX_OFFLINE = "true"`。然后 `cargo run --profile release-fast -p xtask -- sqlx-prepare` 生成 `.sqlx/`。
+- [x] **Step 4: 运行确认通过**：`cargo test --profile release-fast --test test_suite -- infra_postgres::schema xtask::db domain::persist` → passed。
+- [x] **Step 5: Commit**（DDL 与代码同一提交）：`chore(db): add p1 base schema with schema_meta hash and db reset tooling`。
 
 ---
 
@@ -800,7 +802,7 @@ INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');
   - `durability::persist_probe(pool: &PgPool, timeout: Duration) -> Result<u64, PoolError>`（一个事务内 `SELECT pg_current_xact_id()::text::bigint` 后提交，返回 xid；超时 → `PoolError::ProbeTimeout`）
   - `PoolError { Connect(sqlx::Error), Acquire(sqlx::Error), ProbeTimeout, Db(sqlx::Error) }`
 
-- [ ] **Step 1: 写失败测试**（除 `pools_are_isolated` 外都以 `test_pool_sizes()` 构造，PF15）：
+- [x] **Step 1: 写失败测试**（除 `pools_are_isolated` 外都以 `test_pool_sizes()` 构造，PF15）：
   - `test_pool_sizes_stay_within_budget`：`test_pool_sizes()` 各池之和 ≤ 6。
   - `pools_are_isolated`：`sizes.admin = 1`、`acquire_timeout = 300ms`；持有 admin 唯一连接时 admin 再取连接在约 300ms 后失败（`PoolTimedOut`），同时 admission 取连接成功。
   - `analytics_pool_applies_statement_timeout`：`analytics_statement_timeout = 200ms`，analytics 池执行 `SELECT pg_sleep(0.5)` → SQLSTATE `57014`；admission 池同一语句成功。
@@ -808,10 +810,10 @@ INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');
   - `sync_replicated_on_single_node_is_unavailable`：本机 → `SyncReplicationUnavailable { reason }`，reason 含 `synchronous_standby_names`。
   - `single_node_dev_is_reported`：→ `SingleNodeDev`。
   - `persist_probe_commits_a_write_transaction`：返回的 xid 经 `SELECT pg_xact_status($1::text::xid8)` 为 `committed`。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_postgres::pools` → FAIL。
-- [ ] **Step 3: 实现**；之后 `xtask sqlx-prepare`。
-- [ ] **Step 4: 运行确认通过** → passed。
-- [ ] **Step 5: Commit**：`feat(infra-postgres): isolate connection pools and probe durable commits`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_postgres::pools` → FAIL。
+- [x] **Step 3: 实现**；之后 `xtask sqlx-prepare`。
+- [x] **Step 4: 运行确认通过** → passed。
+- [x] **Step 5: Commit**：`feat(infra-postgres): isolate connection pools and probe durable commits`。
 
 ---
 
@@ -834,7 +836,7 @@ INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');
   - `litellm_infra_postgres::revision::{ensure_org_scope(conn: &mut PgConnection, org: OrgId) -> Result<(), RevisionError> /* 幂等 INSERT … ON CONFLICT DO NOTHING；生产路径由 organizations 触发器建行（PF12），本函数只供测试 */, bump(conn: &mut PgConnection, scope: &ConfigScope) -> Result<u64, RevisionError>, read_all(conn: &mut PgConnection) -> Result<RevisionVector, RevisionError>}`；`RevisionError { UnknownScope(ConfigScope), Db(sqlx::Error) }`
   - `bump` 语义：`UPDATE config_revision SET revision = revision + 1, updated_at = now() WHERE org_id IS NOT DISTINCT FROM $1 RETURNING revision`（行锁；0 行 → `UnknownScope`），随后 `SELECT pg_notify($1, $2)`；调用方必须在写实体的同一事务中调用（§8.12），通知随提交投递、回滚即消失
 
-- [ ] **Step 1: 写失败测试**（使用 `sqlx::postgres::PgListener` 直接观察通知）：
+- [x] **Step 1: 写失败测试**（使用 `sqlx::postgres::PgListener` 直接观察通知）：
   - `bump_increments_only_its_scope`：两个组织 + global，bump A 两次、global 一次 → `read_all` = `{global: 1, A: 2, B: 0}`。
   - `rolled_back_bump_does_not_advance_or_notify`：事务中 bump A 后回滚 → `read_all` 不变；500ms 内监听器无通知；随后提交一次 bump → 收到 `revision = 原值 + 1`（无缺号）。
   - `notification_is_delivered_after_commit_with_scope_payload`：提交前监听器无通知，提交后收到；payload 解析为 `ConfigNotification { scope: Org(A), revision: 1 }`，JSON 只有 `scope`、`org_id`、`revision` 三个键。
@@ -843,10 +845,10 @@ INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');
   - `unknown_org_scope_is_an_error`（随机 OrgId、未插入 organizations → `UnknownScope(Org(id))`）。
   - `trigger_created_scope_is_bumpable_and_ensure_is_idempotent`：只 `INSERT INTO organizations`（不调 `ensure_org_scope`）后 `bump(Org(A))` → 1；随后 `ensure_org_scope(A)` 两次均 Ok，revision 仍为 1。
   - `revision_vector_serde_shape`：`to_value(RevisionVector { global: 3, orgs: {A: 2} })` = `{"global": 3, "orgs": {"<A>": 2}}`，往返相等；`from_payload("{\"scope\":\"tenant\",\"revision\":1}")` → `Err(UnknownScope(_))`。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_postgres::revision` → FAIL。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
-- [ ] **Step 4: 运行确认通过** → passed。
-- [ ] **Step 5: Commit**：`feat(ports): add config scopes and scoped revision bump with notify`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_postgres::revision` → FAIL。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [x] **Step 4: 运行确认通过** → passed。
+- [x] **Step 5: Commit**：`feat(ports): add config scopes and scoped revision bump with notify`。
 
 ---
 
@@ -874,7 +876,7 @@ INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');
   - `litellm_infra_postgres::snapshot::PgSnapshotSource::new(pools: &PgPools, listen_url: SecretValue, application_name: String) -> PgSnapshotSource`（构造不做 IO，§5.3）
 - 语义：`load_*` 在一个 `REPEATABLE READ READ ONLY` 事务中读 revision 与实体（同一快照）；软删除组织（`deleted_at IS NOT NULL`）不进入 `orgs`，软删除 team 同样过滤（`teams.deleted_at IS NULL`）；`subscribe` 建立新的直连（`application_name = <name>`）并执行 `LISTEN litellm_config`（自动提交，返回前已生效）；连接断开时 `next()` 返回 `Lost`，之后该订阅作废，调用方必须重新 `subscribe`（sqlx `PgListener::try_recv` 返回 `Ok(None)` 即断开）；无法解析的 payload 记 WARN 并当作 `Lost` 处理（迫使全量重载，不跳过）。
 
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `full_load_is_consistent_with_revision_vector`：建 org A（`ensure_org_scope`）、team、全局 model group 与 deployment，各自同事务 bump；`load_full` 包含全部实体且 `revisions` 等于 `read_revisions()`。
   - `partial_load_returns_requested_scopes_and_full_vector`：`load_scopes({Org(A)})` 只含 A，`revisions` 含全部作用域。
   - `deleted_org_is_reported_as_none`。
@@ -883,10 +885,10 @@ INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');
   - `invalid_stored_limit_policy_fails_decode_with_location`：org 的 `limit_policy = '{"budget":{"hard_limt":1}}'` → `SnapshotError::Decode { table: "organizations", id: A, .. }`。
   - `soft_deleted_team_is_excluded`：team 置 `deleted_at = now()` 并 bump → `load_full` 的 `orgs[A].teams` 不含它。
   - `catalog_load_document_of_unknown_id_is_not_found`：随机 `CatalogVersionId` → `NotFound(id)`（写入与 `Corrupt` 用例在 Task 10）。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_postgres::snapshot` → FAIL。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
-- [ ] **Step 4: 运行确认通过** → passed。
-- [ ] **Step 5: Commit**：`feat(infra-postgres): load consistent config snapshots and subscribe via listen`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_postgres::snapshot` → FAIL。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [x] **Step 4: 运行确认通过** → passed。
+- [x] **Step 5: Commit**：`feat(infra-postgres): load consistent config snapshots and subscribe via listen`。
 
 ---
 
@@ -929,7 +931,7 @@ periodic_check(): v = read_revisions()；v == applied -> sync_state = Synced(now
 任何加载失败：不改 snapshot 与 applied；sync_state = Stale(ReloadFailed)；run 循环按 1s、2s、4s… 至 30s 退避重试 full_reload
 ```
 
-- [ ] **Step 1: 写失败测试**（真实 PG，本文件全部用例 `#[serial_test::serial(pg_heavy)]`；`Reloader` 的 `K` 用 Task 8 的 `PgCatalogStore`；需要逐步驱动的用例直接调用 `handle`/`periodic_check`，通知取自测试自己的 `PgListener`，以控制"丢失"）：
+- [x] **Step 1: 写失败测试**（真实 PG，本文件全部用例 `#[serial_test::serial(pg_heavy)]`；`Reloader` 的 `K` 用 Task 8 的 `PgCatalogStore`；需要逐步驱动的用例直接调用 `handle`/`periodic_check`，通知取自测试自己的 `PgListener`，以控制"丢失"）：
   - `revision_increment_and_rollback_converge`：提交的变更经 `run` 循环出现在快照；回滚的变更不出现，`revisions` 不变。
   - `listen_reconnect_resubscribes_then_full_reloads`（退出条件，PF14：手动驱动以**保证** NOTIFY 确实丢失）：`start()` 后不运行 `run`；以 `pg_terminate_backend` 终止 Reloader 的监听连接（按其 `application_name`）；此时提交 org A 的变更并 bump（无人 LISTEN，其 NOTIFY 必然丢失）；另起任务订阅 `events()`，收到 `Lost` 时立即读取 `sync_state()` 与 `is_admissible(now, deadline)` 并保存；然后调用 `handle(SubscriptionEvent::Lost)`（重订阅发生在变更提交之后）→ 返回 `Full`；断言：事件序列为 `Lost`、`Subscribed`、`FullLoaded`（顺序如此）；收到 `Lost` 时状态为 `Stale(ListenLost)` 且 `is_admissible == false`；之后快照含 A 的变更、`revisions[A]` 等于 DB 值；失效通知收到 `All`；`check_interval = 1h`（排除定期校验兜底）。
   - `run_loop_reports_lost_when_listener_is_terminated`：`run` 运行中终止监听连接 → 5s 内依次收到 `Lost`、`Subscribed`、`FullLoaded`（`run` 自己把 `Lost` 交给 `handle`）。
@@ -941,10 +943,10 @@ periodic_check(): v = read_revisions()；v == applied -> sync_state = Synced(now
   - `failed_reload_does_not_advance_applied_revision`：写入非法 `limit_policy` 并 bump → `handle` 返回 `Err`，`revisions` 不变，`sync_state = Stale(ReloadFailed)`；修正后再 bump → 收敛。
   - `periodic_check_recovers_a_lost_notification`：提交 org A 变更但不喂通知 → `periodic_check` 返回 `Full`、快照含该变更；无变更时再调用 → `Ignored` 且 `sync_state` 为 `Synced` 且 `confirmed_at` 前进。
   - `startup_load_converges_under_concurrent_updates`（§11"启动加载期间并发更新"）：`start` 与 50 次并发 bump 同时进行；排空通知后 `snapshot.revisions == read_revisions()`。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite app::config_reload` → FAIL。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 运行确认通过** → passed。
-- [ ] **Step 5: Commit**：`feat(app): publish sharded config snapshots with subscribe-then-snapshot reloads`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite app::config_reload` → FAIL。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 运行确认通过** → passed。
+- [x] **Step 5: Commit**：`feat(app): publish sharded config snapshots with subscribe-then-snapshot reloads`。
 
 ---
 
@@ -964,7 +966,7 @@ periodic_check(): v = read_revisions()；v == applied -> sync_state = Synced(now
   - `ports::catalog::CatalogStore` 增加：`fn upsert_embedded(&self, kind: DocKind, raw: &[u8], doc: &CatalogDocument) -> impl Future<Output = Result<UpsertOutcome, CatalogStoreError>> + Send`（`UpsertOutcome { pub id: CatalogVersionId, pub activated: bool }`）、`fn active(&self, kind: DocKind) -> impl Future<Output = Result<Option<CatalogVersionMeta>, CatalogStoreError>> + Send`；`PgCatalogStore` 实现之（admin 池）
 - `upsert_embedded` 语义（一个事务）：先 `SELECT revision FROM config_revision WHERE org_id IS NULL FOR UPDATE`（串行化并发首次激活，D9）；`INSERT … ON CONFLICT (doc_kind, content_sha256) DO NOTHING`，查回 id；若该 `doc_kind` 无 active 行 → 置 active、`activated_at = now()`、bump `Global`；`content_gz = gzip(raw)`、`entry_count = doc.loaded()`、`load_report = to_value(doc.report)`。`load_document`（Task 8）解压上限 `MAX_CATALOG_BYTES`，再 `parse_document`，校验 sha256 与行内一致（不一致 → `Corrupt`）。
 
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `embedded_upsert_is_idempotent_by_content_hash`：调用两次，同一 id，行数 1，第二次 `activated = false`。
   - `first_upsert_activates_and_bumps_global_revision`。
   - `different_embedded_snapshot_does_not_change_active`：再 upsert 删除了一个条目的真实文件派生 → 新行 inactive，`active()` 仍是第一版（滚动发布不同二进制不会造成不同价格）。
@@ -973,10 +975,10 @@ periodic_check(): v = read_revisions()；v == applied -> sync_state = Synced(now
   - `corrupt_stored_content_is_detected`：测试 SQL 改写 `content_gz` 为另一份内容的 gzip → `Corrupt`。
   - `concurrent_first_upserts_activate_exactly_once`：两个任务同时对空库 `upsert_embedded` 两份不同内容（真实文件与删一条的派生）→ 都返回 Ok，恰一个 `activated = true`，`global` revision 恰 +1。
   - `app::config_reload::snapshot_carries_active_catalog_document`：`start` 后 `snapshot.catalog` 的 sha256 等于 active；再次全量重载（active 未变）后 `Arc::ptr_eq` 成立（不重复解析）。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite -- infra_postgres::catalog app::config_reload::snapshot_carries` → FAIL。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
-- [ ] **Step 4: 运行确认通过** → passed。
-- [ ] **Step 5: Commit**：`feat(infra-catalog): persist catalog versions and activate the embedded snapshot once`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite -- infra_postgres::catalog app::config_reload::snapshot_carries` → FAIL。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [x] **Step 4: 运行确认通过** → passed。
+- [x] **Step 5: Commit**：`feat(infra-catalog): persist catalog versions and activate the embedded snapshot once`。
 
 ---
 ### Task 11: `litellm-infra-http`：唯一出站客户端与 `UrlPolicy`（§8.14，§12 http 行，D19、D20）
@@ -1064,16 +1066,16 @@ periodic_check(): v = read_revisions()；v == applied -> sync_state = Synced(now
   - `cache::ReadCache`：`get(&self, key: &str, now: jiff::Timestamp) -> Option<SecretValue>`、`insert(&self, key: &str, v: SecretValue, now: jiff::Timestamp)`；只缓存成功结果（错误与 `NotFound` 不缓存，对等 `REF/litellm-rust/crates/secrets/PARITY.md` 的 `failed_or_missing_reads_are_not_cached`）
 - env 后端：读进程环境变量；不存在或非 UTF-8 → `NotFound`/`Malformed`；env 不经缓存（读进程内存即可）。
 
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `env_reference_resolves_process_variable`：`secret://env/CARGO_PKG_NAME` → `litellm-test-suite`（cargo 运行测试时设置）。
   - `missing_env_variable_is_not_found`：`secret://env/LITELLM_TEST_UNSET_VAR_7F3A` → `NotFound`。
   - `unconfigured_backend_is_explicit`：`secret://vault/kv/app#token` 在无 vault 配置时 → `BackendNotConfigured("vault")`。
   - `read_cache_ttl_rule`：`cache_ttl = 300s`，t0 写入，t0+299s 命中，t0+300s 未命中。
   - `error_display_never_contains_values`：`Malformed`、`Transport` 的 Display 不含传入的值文本。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_secrets::resolver` → FAIL。
-- [ ] **Step 3: 实现**（参考 `REF/litellm-rust/crates/secrets/src/{resolver.rs, source.rs}`、`REF/litellm-rust/crates/secrets-types/src/cache.rs`；删除 `compatibility.rs`、`PythonSecretRead`、`os.environ/` 协议，§12）。
-- [ ] **Step 4: 运行确认通过** → passed。
-- [ ] **Step 5: Commit**：`feat(infra-secrets): add secret resolver with env backend and success-only read cache`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_secrets::resolver` → FAIL。
+- [x] **Step 3: 实现**（参考 `REF/litellm-rust/crates/secrets/src/{resolver.rs, source.rs}`、`REF/litellm-rust/crates/secrets-types/src/cache.rs`；删除 `compatibility.rs`、`PythonSecretRead`、`os.environ/` 协议，§12）。
+- [x] **Step 4: 运行确认通过** → passed。
+- [x] **Step 5: Commit**：`feat(infra-secrets): add secret resolver with env backend and success-only read cache`。
 
 ---
 
@@ -1096,17 +1098,17 @@ periodic_check(): v = read_revisions()；v == applied -> sync_state = Synced(now
   - `credential_aad` 不在本任务：已在 Task 3 放入 `domain::credential`（PF2）
   - `app::secrets::PlaintextCache::new(ttl: Duration /*300s*/, capacity: u64 /*10_000*/)`（moka `future::Cache`，键 `(CredentialId, u64)`）；`async fn get(&self, id: CredentialId, version: u64) -> Option<Arc<Zeroizing<Vec<u8>>>>`、`async fn insert(&self, id: CredentialId, version: u64, plaintext: Arc<Zeroizing<Vec<u8>>>)`、`async fn evict_credential(&self, id: CredentialId)`（按 id 失效该凭证所有版本）
 
-- [ ] **Step 1: 写失败测试**（KEK 材料用 `rand::rngs::OsRng` 生成的随机 32 字节——这是密钥而非业务数据）：
+- [x] **Step 1: 写失败测试**（KEK 材料用 `rand::rngs::OsRng` 生成的随机 32 字节——这是密钥而非业务数据）：
   - `seal_open_round_trip`；`open_with_wrong_aad_fails`；`ciphertext_swapped_between_records_fails`（A、B 两条记录交换 `ciphertext` → `Decrypt`）；`wrapped_dek_bound_to_kek_id`（把 k1 包裹的 DEK 标成 k2 → `Decrypt`）；`unknown_kek_fails_with_kek_missing`。
   - `rewrap_preserves_plaintext_and_changes_kek`：k1 封装 → `rewrap(k1, …, k2)` → 只含 k2 的 KeyRing 能 `open`。
   - `kek_material_must_be_32_bytes`、`duplicate_kek_ids_are_rejected`。
   - `subkeys_are_deterministic_and_purpose_separated`：同 KEK 同用途两次相等；不同用途不等；不同 KEK 不等。
   - `app::credentials::plaintext_cache_is_keyed_by_version_and_evicts`（位于 `suite/app/credentials.rs`）：插入 (id, v1)；查 (id, v2) 未命中；插入 (id2, v1)；`evict_credential(id)` 后 (id, v1) 未命中、(id2, v1) 仍命中。
   - `util::secret::secret_value_zeroizes_on_drop`：`fn assert_zod<T: zeroize::ZeroizeOnDrop>() {}` 对 `SecretValue` 编译通过。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite -- infra_secrets::envelope util::secret app::credentials` → FAIL。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 运行确认通过** → passed。
-- [ ] **Step 5: Commit**：`feat(infra-secrets): add kek keyring, envelope encryption and versioned plaintext cache`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite -- infra_secrets::envelope util::secret app::credentials` → FAIL。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 运行确认通过** → passed。
+- [x] **Step 5: Commit**：`feat(infra-secrets): add kek keyring, envelope encryption and versioned plaintext cache`。
 
 ---
 
@@ -1124,7 +1126,7 @@ periodic_check(): v = read_revisions()；v == applied -> sync_state = Synced(now
   - `CredentialRepoError { DuplicateName, VersionConflict, Db(String) }`
   - `app::secrets::CredentialService<R: CredentialRepo, E: Envelope>`（持有 `PlaintextCache`）：`async fn create(&self, scope: ConfigScope, owner_user: Option<UserId>, name: &str, kind: CredentialKind, payload_json: &[u8], active_kek: &KekId) -> Result<CredentialId, CredentialServiceError>`（先 `parse_payload` + `validate_scope`，再 `seal(aad = credential_aad(id))`，再 insert；校验失败不写库）、`async fn update_payload(&self, id: CredentialId, expected_version: u64, kind: CredentialKind, scope: ConfigScope, owner_user: Option<UserId>, payload_json: &[u8], active_kek: &KekId) -> Result<u64, CredentialServiceError>`（同样先校验；成功后 `PlaintextCache::evict_credential`）、`async fn open(&self, row: &CredentialRow) -> Result<CredentialPayload, CredentialServiceError>`（缓存键 `(id, version)`）；`CredentialServiceError { Validation(CredentialError), Envelope(EnvelopeError), Repo(CredentialRepoError), Payload(CredentialError) }`
 
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `org_credential_with_external_reference_is_rejected_before_db`（返回 `Validation(ExternalReferenceNotAllowed)`，表中 0 行）。
   - `stored_ciphertext_does_not_contain_plaintext`：内联 `api_key = "sk-test-<随机 32 字符>"` → 表中 `ciphertext`、`wrapped_dek` 均不含该字节串。
   - `create_then_snapshot_then_open_round_trips`：经 Reloader 快照取 `CredentialRow` → `open` 得到相同 payload（比较 `expose()`）。
@@ -1132,10 +1134,10 @@ periodic_check(): v = read_revisions()；v == applied -> sync_state = Synced(now
   - `duplicate_name_in_same_owner_is_rejected`；`same_name_in_different_orgs_is_allowed`。
   - `owner_user_requires_org_is_enforced_by_db_and_domain`。
   - D41（执行期裁定）：app 层（`suite/app/credentials.rs`）`update_cannot_claim_another_scope_or_kind_for_a_stored_credential`（以另一作用域或 kind 更新已存凭证，含 `Global` 声称更新带 `secret://` 引用的组织凭证 → 拒绝，行与 revision 不变）；infra_postgres 层（`suite/infra_postgres/credentials.rs`）`replace_sealed_requires_the_stored_owner_and_kind`、`concurrent_replace_sealed_has_exactly_one_winner`（`replace_sealed(id, 1)` ×2 → 恰一个 `Ok(2)`、一个 `VersionConflict`，revision 只 bump 一次）。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite -- infra_postgres::credentials app::credentials` → FAIL。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
-- [ ] **Step 4: 运行确认通过** → passed。
-- [ ] **Step 5: Commit**：`feat(app): store envelope-encrypted credentials with scope validation`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite -- infra_postgres::credentials app::credentials` → FAIL。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [x] **Step 4: 运行确认通过** → passed。
+- [x] **Step 5: Commit**：`feat(app): store envelope-encrypted credentials with scope validation`。
 
 ---
 
@@ -1207,7 +1209,7 @@ periodic_check(): v = read_revisions()；v == applied -> sync_state = Synced(now
   - `app::jobs::{Schedule { Every(Duration), Continuous }, Job trait { fn name(&self) -> JobName; fn schedule(&self) -> Schedule; fn admin_only(&self) -> bool; fn run_once(&self, lease: &LeaderLease) -> impl Future<Output = Result<(), JobError>> + Send; }, JobScheduler<L: JobLock, R: JobRunRepo, C: Clock>}`；`JobScheduler::new(lock, runs, clock, role: Role, election_interval: Duration /*5s*/)`、`register(&mut self, job: Box<dyn DynJob>)`（`DynJob` 为 `Job` 的对象安全包装，`run_once` 返回 `BoxFuture`）、`run(self, shutdown: CancellationToken)`
 - 语义：时间列（`elected_at`、`last_started_at`、`last_success_at`）按 Global Constraints 的 epoch 微秒规则读写（PF6）；`try_acquire` 在锁连接上 `SELECT pg_try_advisory_lock($1)`；成功后在 jobs 池事务中 `INSERT INTO job_runs (job_name) VALUES ($1) ON CONFLICT DO NOTHING` + `UPDATE job_runs SET leader_epoch = leader_epoch + 1, leader_instance_id = $2, elected_at = now() WHERE job_name = $1 RETURNING leader_epoch`；锁连接每 5s `SELECT 1`，失败 → `lost` 置 true，此后所有租约作废，调度器取消运行中的任务（`CancellationToken`）并重建锁连接；`fence` = `SELECT leader_epoch FROM job_runs WHERE job_name = $1 FOR SHARE`，不等即 `Fenced`（调用方事务随之回滚）。调度器：`role` 不运行的任务不尝试选主；`Every(d)` 在上次开始后 d 到期才运行；`run_once` 前后调用 `record_start`/`record_success|record_failure`，失败只记录并等待下个周期，不退出循环。
 
-- [ ] **Step 1: 写失败测试**（本节两个文件的全部用例 `#[serial_test::serial(pg_heavy)]`，`PgPools` 用 `test_pool_sizes()`）：
+- [x] **Step 1: 写失败测试**（本节两个文件的全部用例 `#[serial_test::serial(pg_heavy)]`，`PgPools` 用 `test_pool_sizes()`）：
   - `lock_connections_have_per_instance_application_names`：A、B 两个 `PgJobLock` 的 `application_name()` 不同，均以 `litellm_jobs_` 开头且后缀为各自 ULID 小写。
   - `job_lock_key_is_stable`：`job_lock_key("heartbeat_cleanup")` 等于 `sha256("litellm-job:heartbeat_cleanup")` 前 8 字节大端 `i64`（测试内用 sha2 计算比对）。
   - `only_one_instance_wins_the_lock`：两个 `PgJobLock` → 一个 `Some`、一个 `None`。
@@ -1218,10 +1220,10 @@ periodic_check(): v = read_revisions()；v == applied -> sync_state = Synced(now
   - `app::scheduler::lock_loss_cancels_running_job_and_reelects`：任务体 sleep 5s；终止锁连接 → 任务 1s 内被取消；之后重新当选 epoch 增加。
   - `app::scheduler::data_plane_does_not_elect_admin_jobs`：`Role::DataPlane` 调度器运行 1s → `job_runs` 无该任务行。
   - `app::scheduler::failure_is_recorded_and_loop_continues`：任务返回 `Err(Job("boom"))` → `consecutive_failures = 1`、`last_error = "boom"`（无前缀），下个周期再次运行。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite -- infra_postgres::jobs app::scheduler` → FAIL。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
-- [ ] **Step 4: 运行确认通过** → passed。
-- [ ] **Step 5: Commit**：`feat(app): add leader-elected job scheduler fenced by leader epoch`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite -- infra_postgres::jobs app::scheduler` → FAIL。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [x] **Step 4: 运行确认通过** → passed。
+- [x] **Step 5: Commit**：`feat(app): add leader-elected job scheduler fenced by leader epoch`。
 
 ---
 
@@ -1266,7 +1268,7 @@ loop:
 
 快照一致性：rewrap 只改 `wrapped_dek` 与 `kek_id`，不改密文与 version；实例持有的旧 `SealedRecord` 仍可用旧 KEK 打开（旧 KEK 在轮换完成前必须保留在配置中——守卫注册（启动与心跳重注册，D42）保证），下次全量重载后拿到新包裹。
 
-- [ ] **Step 1: 写失败测试**（两个 `KeyRing` 各含 k1 或 k1+k2 的随机材料，凭证经 Task 15 用 k1 创建 20 条，另插 3 条 `team_deks`）：
+- [x] **Step 1: 写失败测试**（两个 `KeyRing` 各含 k1 或 k1+k2 的随机材料，凭证经 Task 15 用 k1 创建 20 条，另插 3 条 `team_deks`）：
   - 本文件全部用例 `#[serial_test::serial(pg_heavy)]`。
   - `rotation_waits_until_every_live_instance_has_new_kek`（退出条件）：心跳 A `{k1,k2}`、B `{k1}`，均 ready；`request_rotation(k2)`；运行任务 → phase `waiting_for_instances`、active 仍 k1、23 行 `kek_id` 全为 k1；B 心跳更新为 `{k1,k2}` → 再运行 → phase `idle`、active k2、23 行全为 k2；只含 k2 的 KeyRing 能打开全部 20 条凭证；任务期间每一时刻用含 k1+k2 的 KeyRing 都能打开全部凭证（每批后抽查）。
   - `stale_instances_are_ignored_by_gate`（Review Focus 4）：B 的 `last_seen_at` 早于 `now − ttl` → 门槛只看 A → 直接激活。
@@ -1278,10 +1280,10 @@ loop:
   - `heartbeat_cleanup_deletes_only_expired`（`infra_postgres::instances`）：三行 `last_seen_at` 分别为 now、now − 59s、now − 61s，`ttl = 60s` → 删除 1 行，剩余两行 id 正确；旧租约调用 → `Fenced`、无删除。
   - `heartbeat_round_trips_timestamps_and_revisions`（`infra_postgres::instances`）：`register` 后 `live_instances` 返回的 `started_at` 与写入值微秒级相等、`applied_revisions` 往返相等。
   - `heartbeat_loop_publishes_ready_from_watch`：`watch::channel(false)`，循环 `interval = 100ms`；500ms 内库中 `ready = false`；发送 `true` 后 500ms 内变为 `true`，`applied_revisions` 等于快照的 revisions。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite -- app::kek_rotation infra_postgres::instances` → FAIL。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
-- [ ] **Step 4: 运行确认通过** → passed。
-- [ ] **Step 5: Commit**：`feat(app): gate kek rotation on live instance heartbeats and rewrap deks in fenced batches`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite -- app::kek_rotation infra_postgres::instances` → FAIL。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [x] **Step 4: 运行确认通过** → passed。
+- [x] **Step 5: Commit**：`feat(app): gate kek rotation on live instance heartbeats and rewrap deks in fenced batches`。
 
 ---
 
@@ -1330,11 +1332,11 @@ loop:
   - CLI：`cargo run --profile release-fast -p xtask -- catalog-sync [--url URL] [--sha256 HEX] [--check]`（默认 URL = `DEFAULT_CATALOG_URL`，target = `crates/infra-catalog/data/model_prices_and_context_window.json`）；`--check` 时有差异退出码 1
 - 行为：previous = 现有文件 `loaded()`；完整性不过 → `XtaskError::Catalog(..)` 且不写文件；写入为同目录临时文件 + `rename`（原子）；打印 `LoadReport` 摘要（失败条目名单）。不放进 git hook（避免提交时访问网络，路线图不匹配项 6）。
 
-- [ ] **Step 1: 写失败测试**（target 指向 `dist_dir` 中的副本，本地服务器提供派生文件）：`sync_updates_file_when_valid`（文件字节等于服务器内容）、`sync_rejects_shrunk_catalog_and_leaves_file_untouched`（文件 sha 不变）、`check_mode_reports_without_writing`（`WouldUpdate`，文件不变）、`unchanged_when_identical`。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite xtask::catalog_sync` → FAIL。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 运行确认通过** → passed；`cargo run --profile release-fast -p xtask -- deps` → 退出码 0。
-- [ ] **Step 5: Commit**：`feat(xtask): add catalog-sync sharing the runtime integrity policy`。
+- [x] **Step 1: 写失败测试**（target 指向 `dist_dir` 中的副本，本地服务器提供派生文件）：`sync_updates_file_when_valid`（文件字节等于服务器内容）、`sync_rejects_shrunk_catalog_and_leaves_file_untouched`（文件 sha 不变）、`check_mode_reports_without_writing`（`WouldUpdate`，文件不变）、`unchanged_when_identical`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite xtask::catalog_sync` → FAIL。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 运行确认通过** → passed；`cargo run --profile release-fast -p xtask -- deps` → 退出码 0。
+- [x] **Step 5: Commit**：`feat(xtask): add catalog-sync sharing the runtime integrity policy`。
 
 ---
 
@@ -1380,11 +1382,11 @@ loop:
   - `ports::tokenizer::{trait Tokenizer: Send + Sync { fn count(&self, text: &str) -> Result<u64, TokenizerError>; fn name(&self) -> &'static str; }, TokenizerError { Encode(String) }}`
   - `litellm_infra_tokenizer::{Encoding { O200kBase, Cl100kBase }, TiktokenTokenizer::new(e: Encoding) -> Result<TiktokenTokenizer, TokenizerError>}`（特殊 token 的拼写按普通文本计数，对等 `REF/litellm-rust/crates/token-counter/README.md`）
 
-- [ ] **Step 1: 写失败测试**：`o200k_counts_match_reference_fixture`、`cl100k_counts_match_reference_fixture`（每行 `count(text) == tokens`，含空串与特殊 token 拼写行）、`names_are_stable`（`"o200k_base"`、`"cl100k_base"`）。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_tokenizer` → FAIL。
-- [ ] **Step 3: 实现**（移植 `REF/litellm-rust/crates/token-counter-tiktoken/src/{lib.rs, ranks.rs}` 的编码选择）。
-- [ ] **Step 4: 运行确认通过** → passed。
-- [ ] **Step 5: Commit**：`feat(infra-tokenizer): add tiktoken o200k and cl100k token counting`。
+- [x] **Step 1: 写失败测试**：`o200k_counts_match_reference_fixture`、`cl100k_counts_match_reference_fixture`（每行 `count(text) == tokens`，含空串与特殊 token 拼写行）、`names_are_stable`（`"o200k_base"`、`"cl100k_base"`）。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_tokenizer` → FAIL。
+- [x] **Step 3: 实现**（移植 `REF/litellm-rust/crates/token-counter-tiktoken/src/{lib.rs, ranks.rs}` 的编码选择）。
+- [x] **Step 4: 运行确认通过** → passed。
+- [x] **Step 5: Commit**：`feat(infra-tokenizer): add tiktoken o200k and cl100k token counting`。
 
 ---
 ### Task 24: `litellm-infra-telemetry`：tracing JSON 日志与 SecretRedactor（§8.9 日志，§12 util/tracing 行）
@@ -1403,11 +1405,11 @@ loop:
   - 输出：每行一个 JSON 对象，字段 `timestamp`（RFC 3339 UTC）、`level`、`target`、`message`、`fields`（事件字段）、`span`（当前 span 名与字段）；`message` 与全部字符串字段在格式化前经 `SecretRedactor::redact`（移植 `REF/litellm-rust/crates/tracing/src/{layer.rs, processing.rs}`）
   - `TelemetryError { Filter(String), Reload(String), Redactor(String) }`
 
-- [ ] **Step 1: 写失败测试**（writer 写入内存缓冲）：`json_lines_have_timestamp_level_target_message_and_fields`；`secret_value_fields_are_redacted`（`info!(key = ?SecretValue::new("sk-live-abc123def456ghi789"))` 输出不含 `sk-live`）；`sensitive_keys_and_bearer_tokens_are_redacted`（字段 `authorization = "Bearer sk-abc…"`、消息 `"api_key=sk-… failed"` → 不含原值）；`token_count_fields_are_kept`（`prompt_tokens = 123` 原样保留，对等 P0 redaction 规则）；`level_reload_takes_effect`（初始 `info` 时 `debug!` 不输出，`set_level("debug")` 后输出）。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_telemetry` → FAIL。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 运行确认通过** → passed。
-- [ ] **Step 5: Commit**：`feat(infra-telemetry): emit redacted json logs with reloadable level`。
+- [x] **Step 1: 写失败测试**（writer 写入内存缓冲）：`json_lines_have_timestamp_level_target_message_and_fields`；`secret_value_fields_are_redacted`（`info!(key = ?SecretValue::new("sk-live-abc123def456ghi789"))` 输出不含 `sk-live`）；`sensitive_keys_and_bearer_tokens_are_redacted`（字段 `authorization = "Bearer sk-abc…"`、消息 `"api_key=sk-… failed"` → 不含原值）；`token_count_fields_are_kept`（`prompt_tokens = 123` 原样保留，对等 P0 redaction 规则）；`level_reload_takes_effect`（初始 `info` 时 `debug!` 不输出，`set_level("debug")` 后输出）。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_telemetry` → FAIL。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 运行确认通过** → passed。
+- [x] **Step 5: Commit**：`feat(infra-telemetry): emit redacted json logs with reloadable level`。
 
 ---
 
@@ -1429,15 +1431,15 @@ loop:
   - `api_http::inbound::{InboundConfig { pub max_body_bytes: usize /*33_554_432*/, pub max_concurrency: usize /*4096*/, pub data_plane_cors_origins: Vec<http::HeaderValue>, pub admin_cors_origins: Vec<http::HeaderValue> /*配置加载时预解析，非法 origin 由 Task 26 的配置加载拒绝，E24*/ }, apply(router: axum::Router, health: axum::Router, cfg: &InboundConfig, plane: Plane { DataPlane, Admin }) -> axum::Router}`：body 上限（`Content-Length` 预检与流式均 413）；并发上限对 `health` 以外的路由生效（信号量中间件，许可持有到响应 body 结束，不是到响应头；E24），超限 503 `{"error":"overloaded"}` + `Retry-After: 1`；CORS 层按平面配置，作用于全部路由：列表为空时 CORS 层不产生任何 `Access-Control-Allow-Origin`/`-Credentials`/`-Headers`/`-Expose-Headers` 头（health OPTIONS 的固定 `Access-Control-Allow-Methods` 除外，见上）
 - server 侧（Task 26）每 5s 调用 `persist_probe` 并 `set_postgres`；启动 `run_publisher`；心跳 `ready` 字段取 `watch()` 当前值。
 
-- [ ] **Step 1: 写失败测试**（`tower::ServiceExt::oneshot`，真实 PG 驱动的 `SnapshotHandle`；时间相关用例用测试内可调的 `Clock` 实现）：
+- [x] **Step 1: 写失败测试**（`tower::ServiceExt::oneshot`，真实 PG 驱动的 `SnapshotHandle`；时间相关用例用测试内可调的 `Clock` 实现）：
   - `missing_active_kek_makes_instance_not_ready`（PF8）：`loaded_keks = {k1}`；DB `kek_state.active = k2` 并 bump global、快照重载 → `report()` 为 `NotReady`、`checks.kek = "active_not_loaded"`；`run_publisher` 运行时 `watch` 在 2s 内为 `false`，日志含 ERROR `kek_active_not_loaded`。
   - `publisher_feeds_watch`（PF9）：初始 `watch` 为 false；满足全部条件后 2s 内变 true；`set_shutting_down()` 后 200ms 内变 false。
   - `live_is_200_until_shutdown`；`ready_is_503_while_starting_and_200_after_sync`；`ready_requires_recent_postgres_probe`（探针时间早于 `probe_max_age` → 503，`checks.postgres = "probe_stale"`）；`sync_replication_unavailable_is_not_ready`；`redis_down_is_degraded_but_ready`；`stale_config_after_deadline_is_not_ready`（终止监听连接后超过 `config_deadline` → 503，`checks.config = "stale"`）；`shutting_down_makes_both_probes_503`；`options_return_allow_header`。
   - `body_over_limit_is_413`（PF14）：`max_body_bytes = 1024`；测试在 `apply` 之下注册一个**读取完整 body** 的路由 `POST /test/echo`（handler 以 `axum::body::Bytes` 提取器消费 body 并返回其长度）——GET-only 的 `/health/live` 不读 body，不能用来证明流式上限；`POST /test/echo` 带 `Content-Length: 1025` → 413（预检，handler 未执行）；无长度头、以 `Body::from_stream` 分 4 块共 2 KiB 发送 → 413；1024 字节 → 200 且返回 `1024`；`concurrency_limit_sheds_with_503_but_health_is_exempt`（`max_concurrency = 1`，一个挂起的非健康请求占用时，第二个非健康请求 503 且带 `Retry-After: 1`，`/health/live` 仍 200；非健康路由用测试内注册在 `apply` 之下的挂起处理器）；`cors_default_adds_no_headers_and_configured_origin_is_allowed`：CORS 列表为空时，带 `Origin: https://a.example` 的 `GET /test/echo` 与 `GET /health/live` 响应均无任何 `Access-Control-Allow-Origin`/`-Credentials`/`-Headers` 头，而 `OPTIONS /health/live` 仍带 `Allow` 与 `Access-Control-Allow-Methods: GET, OPTIONS`；`data_plane_cors_origins = ["https://a.example"]` 时同一 GET 带 `Access-Control-Allow-Origin: https://a.example`，`Origin: https://b.example` 则不带。
-- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite api_http` → FAIL。
-- [ ] **Step 3: 实现**。
-- [ ] **Step 4: 运行确认通过** → passed。
-- [ ] **Step 5: Commit**：`feat(api-http): add health probes backed by readiness state and inbound limits`。
+- [x] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite api_http` → FAIL。
+- [x] **Step 3: 实现**。
+- [x] **Step 4: 运行确认通过** → passed。
+- [x] **Step 5: Commit**：`feat(api-http): add health probes backed by readiness state and inbound limits`。
 
 ---
 
@@ -1479,7 +1481,7 @@ loop:
   - SIGTERM/SIGINT：`set_shutting_down` → 停止接受新连接（hyper-util auto builder 的 graceful shutdown，E25）→ 在 `shutdown_grace` 内等待在途请求 → 取消调度器与循环（释放 advisory lock）→ `PgPools::close` → 退出 0（P3 增加流与结算排空）；后台任务在 `shutdown_grace` 内未结束则 `abort_all` 并记 WARN；关停中再收到信号 → ERROR `shutdown_forced`、退出 1；启动期间收到信号 → 放弃剩余步骤、按同一顺序停止已启动的部分、记 `shutdown_started { during_startup, step }`、退出 0（E25）
   - `litellm_test_suite::server::{binary_path() -> Result<PathBuf, SupportError> /*StaleServerBinary { newest_source }*/, ServerProcess::spawn(case: &str, config_toml: &str, args: &[&str], env: &[(&str, &str)]) -> Result<ServerProcess, SupportError>, ServerProcess::{base_url, log_lines() -> Vec<serde_json::Value>, wait_for_log(pred, timeout), wait_ready(timeout), sigterm(), wait_exit(timeout) -> Result<std::process::ExitStatus, SupportError>}}`（端口取 `127.0.0.1:0` 绑定后释放的空闲端口；`sigterm` 调用系统 `kill -TERM <pid>`；进程在 `Drop` 时被 kill）
 
-- [ ] **Step 1: 写失败测试**（配置中 PG 指向 `TestDb::fresh`，`[postgres.pools]` 用与 `test_pool_sizes()` 相同的小值（PF15）；KEK 经 `secret://env/…` 由 `ServerProcess::spawn` 的 `env` 传入随机 base64；`durability = "single_node_dev"`，除非用例另行说明；`suite/server/**` 全部 `#[serial_test::serial(pg_heavy)]`）：
+- [x] **Step 1: 写失败测试**（配置中 PG 指向 `TestDb::fresh`，`[postgres.pools]` 用与 `test_pool_sizes()` 相同的小值（PF15）；KEK 经 `secret://env/…` 由 `ServerProcess::spawn` 的 `env` 传入随机 base64；`durability = "single_node_dev"`，除非用例另行说明；`suite/server/**` 全部 `#[serial_test::serial(pg_heavy)]`）：
   - `startup_steps_follow_section_8_12_order`：日志中 `startup_step` 序列恰为 `bootstrap_config, secrets_kek, postgres, redis, listen, snapshot_load, backlog_drain, scheduler, http_listen, ready` 这 10 个名字。
   - `ready_only_after_startup_completes`：轮询 `/health/ready`，第一次 200 出现在 `ready` 步骤日志之后。
   - `schema_mismatch_refuses_to_start`（退出条件）：启动前 `UPDATE schema_meta …` → 退出码 3、日志 `error_kind = "schema_mismatch"`、端口从未监听（连接被拒）。
@@ -1493,10 +1495,10 @@ loop:
   - `header_read_timeout_closes_slow_connections`：`header_read_timeout = "1s"`，原始 TCP 只发送 `GET /health/live HTTP/1.1\r\n` 后等待 → 2s 内连接被关闭。
   - `log_level_hot_reload_and_restart_required_warning`：改写配置文件 `log.level = "debug"` → 10s 内出现 debug 行；改 `server.listen` → WARN `config_change_requires_restart`，监听地址不变。
   - `schema_hash_subcommand_prints_embedded_hash`：输出等于 `xtask::db::schema_sha256`。
-- [ ] **Step 2: 运行确认失败**：`cargo build --profile release-fast -p litellm-server && cargo test --profile release-fast --test test_suite server::` → FAIL（build 失败或测试失败）。
-- [ ] **Step 3: 实现**（`main.rs` 只做 CLI 分派与 tokio runtime；装配全部在 `startup.rs`；配置结构在 `config.rs`，`SecretRef` 字段在 `secrets_kek` 步骤解析）。
-- [ ] **Step 4: 运行确认通过**：`cargo build --profile release-fast -p litellm-server && cargo test --profile release-fast --test test_suite server::` → passed。
-- [ ] **Step 5: Commit**：`feat(server): start the gateway in section 8.12 order with roles, health and graceful shutdown`。
+- [x] **Step 2: 运行确认失败**：`cargo build --profile release-fast -p litellm-server && cargo test --profile release-fast --test test_suite server::` → FAIL（build 失败或测试失败）。
+- [x] **Step 3: 实现**（`main.rs` 只做 CLI 分派与 tokio runtime；装配全部在 `startup.rs`；配置结构在 `config.rs`，`SecretRef` 字段在 `secrets_kek` 步骤解析）。
+- [x] **Step 4: 运行确认通过**：`cargo build --profile release-fast -p litellm-server && cargo test --profile release-fast --test test_suite server::` → passed。
+- [x] **Step 5: Commit**：`feat(server): start the gateway in section 8.12 order with roles, health and graceful shutdown`。
 
 ---
 
@@ -1515,17 +1517,17 @@ loop:
   - `import_once`：一个事务，先 `pg_advisory_xact_lock(job_lock_key("seed_import"))`；`seed_imports` 有同 hash → `AlreadyImported`；有不同 hash → `IgnoredDbInitialized`；为空 → 对每个凭证调用与 `CredentialRepo::insert` 共用的 `require_active_kek`（D42，`kek_state … FOR SHARE`）与 `insert_row`，再插入模型组、deployment、`seed_imports` 行，最后 bump `Global` 一次
   - `app::config::seed::SeedImporter<R: SeedRepo, E: Envelope>::import(&self, text: &str, active_kek: &KekId, instance: InstanceId) -> Result<SeedOutcome, SeedError>`（先 `validate`，再按 Task 15 的规则封装凭证）；`litellm-server check-config <file> --seed <seed>` 先做引导配置的离线检查，再只做 `parse_seed` + `validate`（不连 PG），任一失败 → 退出码 2，stderr 含凭证/实体名；引导配置增加 `[seed] path`（可选），启动时在 `bootstrap_config` 步骤读取并校验（失败 → 退出码 2），在 `postgres` 步骤的实例注册之后以 `KekStore::initialize` 返回的 active KEK 调用 `SeedImporter::import`
 
-- [ ] **Step 1: 写失败测试**：
+- [x] **Step 1: 写失败测试**：
   - `app::seed::validation_errors`：未知 `model_group` 引用、重复名、payload 校验失败（字段名带上 credential 名）。
   - `app::seed::same_seed_twice_imports_once`（第一次 `Imported`、第二次 `AlreadyImported`，各表行数不变，global revision 只增 1）、`different_seed_after_init_is_ignored`（第二次返回 `IgnoredDbInitialized { existing }` 且 `existing` 等于第一份的 hash，实体数不变，日志含 WARN `seed_ignored_db_initialized`）。
   - `app::seed::seeded_credentials_open_with_active_kek`：导入后经 Task 15 的 `CredentialService::open` 打开每个 seed 凭证，payload 与 seed 文本一致（比较 `expose()`）。
   - `server::seed::concurrent_instances_import_seed_once`（PF14）：seed 含 2 个凭证、1 个模型组、2 个 deployment；两个 server 进程同时以同一 seed 启动（测试配置 `heartbeat.interval = "1s"`）→ 两个进程都 ready；DB 断言：`seed_imports` 恰 1 行且 `seed_sha256 = seed_sha256(text)`，`credentials` 恰 2 行（名字集合等于 seed）、`model_groups` 恰 1 行、`deployments` 恰 2 行且 `model_group_id` 指向该组、带 `credential` 引用的 deployment 的 `credential_id` 指向同名凭证；可见性断言：等待至多 20s，直到两个实例 `instance_heartbeats.applied_revisions` 都等于 `revision::read_all()`（"global ≥ 1" 由首次目录激活即可满足，不足以证明 seed 可见，故比较完整向量，且该向量必须包含 seed 导入那次 bump——导入后 global revision 比导入前多 1）。
   - `server::seed::check_config_validates_seed_offline`：错误 seed → 退出码 2；不需要 PG（`LITELLM_TEST_PG_ADMIN_URL` 不传给子进程）。
   - 执行期补充（E26）：`app::seed::{parse_errors_never_quote_the_file, seed_sha256_is_the_hex_digest_of_the_bytes, import_under_a_stale_kek_writes_nothing}`、`server::seed::invalid_seed_refuses_to_start`；可见性测试先启动一个无 seed 的 server 取得基线 revision，再断言两个 seed 实例应用的 global revision 恰为基线 + 1。
-- [ ] **Step 2: 运行确认失败**：`cargo build --profile release-fast -p litellm-server && cargo test --profile release-fast --test test_suite seed` → FAIL。
-- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
-- [ ] **Step 4: 运行确认通过**：同 Step 2 命令 → passed。
-- [ ] **Step 5: Commit**：`feat(app): import the declarative seed exactly once under an advisory lock`。
+- [x] **Step 2: 运行确认失败**：`cargo build --profile release-fast -p litellm-server && cargo test --profile release-fast --test test_suite seed` → FAIL。
+- [x] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [x] **Step 4: 运行确认通过**：同 Step 2 命令 → passed。
+- [x] **Step 5: Commit**：`feat(app): import the declarative seed exactly once under an advisory lock`。
 
 ---
 
@@ -1681,3 +1683,61 @@ loop:
 - **复审（APPROVED）后的收尾**：Minor-1 被拒的重注册（任何 `KekNotLoaded`）使就绪 `kek = registration_refused`（NotReady），之后注册成功才清除（`ReadinessWriter::set_registration_refused`，E18）；Minor-2 计划 D16 理由与 Task 19 快照一致性两处改为"守卫注册（启动与心跳重注册）"；nit：被拒只在进入状态时记 ERROR、其后 DEBUG，`value_free_de_message` 去掉重复逗号，`RedisError::InvalidUrl` 列出 redis、rediss、redis+unix、unix；Task 29 Step 1–7 标记完成并记录结果。
 
 核对范围：终审报告的 I-1..I-4、M-1..M-9、缺失回写六项（D42、陈旧"尚未实现"、Task 19 裁定、PlaintextCache 取值来源、覆盖率命令、I-2 措辞）。结论：除 M-8（转 P2）外无未处理项；设计、计划、代码三者一致。
+
+## 设计 ↔ 计划对照表（逐节补行，2026-12-05）
+
+主表沿用上文，未改动。本表补齐 spec（`docs/superpowers/specs/2026-10-31-rust-rewrite-design.md`）每个 `##`/`###` 小节中主表没有以 `§<节号>` 列出的 38 节，每节一行。判定方法：在本计划正文（对照表以外）查找该节及其子节的 `§` 引用，按所在的任务标题归入"计划内"；没有引用的记"不在计划内"，并按路线图"设计 ↔ 计划对照表"的阶段列写明交付归属。"引用其他阶段已交付的内容"表示本计划在任务或说明中引用该节（接口、前置条件或约束），交付仍归路线图所列阶段。
+
+| 设计条目 | 本计划中的对应 | 归属与说明 |
+|---|---|---|
+| §1 意图与背景 | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §1 及其子节的引用） | 路线图 跨阶段→P12 |
+| §2 目标 / 非目标 / 反目标 | 计划内（跨阶段约束，本计划遵守）：「设计方决定（**[设计方决定]**，用户已授权；均在对应任务中落地，Task 28 回写设计或路线图）」一节、「审查结论」一节 | 路线图 跨阶段 |
+| §2.1 目标（V1 = 一刀切上线版本 = 全量能力对等） | 计划内（跨阶段约束，本计划遵守）：「设计方决定（**[设计方决定]**，用户已授权；均在对应任务中落地，Task 28 回写设计或路线图）」一节 | 路线图 跨阶段→P12 |
+| §2.2 非目标 | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §2.2 及其子节的引用） | 路线图 P11（+跨阶段约束） |
+| §2.3 反目标（技术上能跑但视为失败） | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §2.3 及其子节的引用） | 路线图 跨阶段 |
+| §2.4 零 Python 范围与许可证约束 | 计划内（引用其他阶段已交付的内容，不在本计划交付）：「设计方决定（**[设计方决定]**，用户已授权；均在对应任务中落地，Task 28 回写设计或路线图）」一节、「审查结论」一节 | 交付归属 P0（+P11、P12） |
+| §4.2 一次推理请求的生命周期 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §4.2 及其子节的引用） | 交付归属 P3（+P4） |
+| §4.3 请求标识与响应头 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §4.3 及其子节的引用） | 交付归属 P0（+P3） |
+| §6.1 租户与身份 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §6.1 及其子节的引用） | 交付归属 P0（+P2） |
+| §6.2 RBAC | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §6.2 及其子节的引用） | 交付归属 P0（+P6、P7、P10） |
+| §6.5 领域错误 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §6.5 及其子节的引用） | 交付归属 P0（+P3） |
+| §7.1 协议族 + 显式桥接 **[设计方决定]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.1 及其子节的引用） | 交付归属 P3 |
+| §7.2 Provider 端口（`litellm-ports::provider`） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.2 及其子节的引用） | 交付归属 P3 |
+| §7.4 声明式 provider spec | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.4 及其子节的引用） | 交付归属 P3 |
+| §7.5 网关级桥接矩阵 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.5 及其子节的引用） | 交付归属 P3 |
+| §8.3 Router（app::router） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.3 及其子节的引用） | 交付归属 P0（+P3） |
+| §8.4 推理管道（app::inference） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.4 及其子节的引用） | 交付归属 P3 |
+| §8.5 响应缓存（app::cache + infra） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.5 及其子节的引用） | 交付归属 P3（+P9） |
+| §8.6 插件扩展点（ports::plugin）**[设计方决定]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.6 及其子节的引用） | 交付归属 P3 |
+| §8.10 MCP 网关（app::mcp + infra-mcp） | 计划内（引用其他阶段已交付的内容，不在本计划交付）：「执行期裁定（回写）」一节、Task 28、「审查结论」一节 | 交付归属 P7 |
+| §8.11 管理 API（api-http::admin） | 计划内（引用其他阶段已交付的内容，不在本计划交付）：「设计方决定（**[设计方决定]**，用户已授权；均在对应任务中落地，Task 28 回写设计或路线图）」一节 | 交付归属 P10 |
+| §8.15 Responses 状态存储 **[决定，网关自存]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.15 及其子节的引用） | 交付归属 P4 |
+| §8.17 授权机制 **[决定：实现授权机制；细节为设计方决定]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.17 及其子节的引用） | 交付归属 P6 |
+| §8.18 端点族与管道形态 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.18 及其子节的引用） | 交付归属 P4 |
+| §8.19 callback 集成 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.19 及其子节的引用） | 交付归属 P8 |
+| §8.20 guardrail 框架 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.20 及其子节的引用） | 交付归属 P8 |
+| §8.21 身份与单点登录 **[设计方决定，除注明者外]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.21 及其子节的引用） | 交付归属 P6 |
+| §8.22 告警 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.22 及其子节的引用） | 交付归属 P8 |
+| §8.23 平台功能 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.23 及其子节的引用） | 交付归属 P9 |
+| §8.24 智能路由 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.24 及其子节的引用） | 交付归属 P9 |
+| §8.25 管理控制台 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.25 及其子节的引用） | 交付归属 P10 |
+| §8.26 请求与错误日志 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.26 及其子节的引用） | 交付归属 P10 |
+| §8.27 交付物（CLI、部署、扩展） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.27 及其子节的引用） | 交付归属 P11 |
+| §10 非功能需求 **[设计方决定，待基准验证]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §10 及其子节的引用） | 交付归属 P0-R（+P12） |
+| §15 风险 | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §15 及其子节的引用） | 路线图 跨阶段（P0-R） |
+| §16 设计 Review 记录（三轮） | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §16 及其子节的引用） | 路线图 不产生任务 |
+| §16.1 原待定事项及其决定 | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §16.1 及其子节的引用） | 路线图 跨阶段 |
+| §17 留给实现者的事项 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §17 及其子节的引用） | 交付归属 P0-R |
+
+### 双向审查结论
+
+**核对范围**（2026-12-05，docs-closeout lane）：spec 全部 `##`/`###` 小节；本计划全部 29 个任务标题；上文主表、反向表与本表；路线图对照表的阶段列。
+
+**正向（设计 → 计划）**：主表已覆盖的小节不变；本表补入 38 节，其中计划内 5 节（本阶段交付 0 节、跨阶段约束 2 节、引用其他阶段 3 节），不在计划内 33 节，每节写明原因与归属。计划内各行的归属由引用所在的任务标题或说明节得出，已逐行人工浏览确认引用指向该节；引用在任务以外的说明节（如 Global Constraints、裁定汇总）时记为该节。
+
+**反向（计划 → 设计）**：本计划每个任务标题的编号都出现在对照表的首列或末列（范围写法按"a 至 b"展开后核对），没有无法追溯到设计条目的任务，无超范围项。
+
+**不匹配清单与处理**：
+- 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
+
+结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。

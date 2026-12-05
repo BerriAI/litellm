@@ -13,7 +13,7 @@ Status: Accepted in part **[设计方决定，控制方签字，用户可否决]
 - **凭证存储（OD-5）**：macOS 与 Windows 用系统 keyring，Linux 默认 0600 文件存储，不用 Linux 内核 keyutils，Secret Service 在 musl 下的行为未实证前不引入（`crates/cli/Cargo.toml:42`，`crates/cli/src/store/`）。设计 §8.27.1 写的 Secret Service 据此收窄。
 - **探针子命令（OD-6）**：`litellm-server healthcheck [--ready]` 与 `drain`，见设计 §8.27.4 的回写。镜像的 `HEALTHCHECK` 用前者（`deploy/docker/Dockerfile:16`）。
 - **非 TLS 远端（OD-11）**：拒绝非回环主机的 `http://`，回环只认字面 `127.0.0.0/8`、`::1`、`localhost`，不做 DNS 判定（`crates/client/src/builder.rs:26`，裁定 E-T8-1，2026-11-12）。
-- **`db init` 幂等（OD-15）**：已初始化且 `schema_meta` 哈希等于本二进制时退出 0，不执行任何语句（`crates/server/src/startup.rs:378`）。计划另写了"事务内先取固定键 `pg_advisory_xact_lock`"，该锁在 `startup.rs` 中**未核对到**，不记为已决，见下。
+- **`db init` 幂等（OD-15）**：已初始化且 `schema_meta` 哈希等于本二进制时退出 0，不执行任何语句（`crates/server/src/startup.rs:378`）。检查与应用在一个事务内，先取固定键 `pg_advisory_xact_lock`（`crates/infra-postgres/src/schema.rs` 的 `apply_schema`，常量 `SCHEMA_INIT_LOCK_KEY`），两个实例并发安装时串行；非空且哈希不同时拒绝（`InitError::NotEmpty`）。2026-12-02 记的"该锁在 `startup.rs` 中未核对到"是找错了文件，2026-12-05 收尾核对更正。
 - **版本号（OD-12）**：P12 门禁前一律 `0.y.z`；GA 时 client 主版本等于 `/admin/v<N>` 的 N。`xtask release-check versions` 断言 workspace、chart `appVersion`、VS Code 扩展、provider 与 client 版本一致（`xtask/src/release_check.rs`，用例 `xtask::release_check::versions`）。provider 暂无版本文件，该项为 `None`。
 - **Windows（OD-13）**：只编译，不做运行测试，登记欠账 P11-G8。
 - **OpenAPI 到 client（OD-2）**：`typify` 生成 schema 类型，xtask 生成操作表，手写泛型调用层。
@@ -23,7 +23,7 @@ Status: Accepted in part **[设计方决定，控制方签字，用户可否决]
 ## 未裁定或与计划不一致（不是决定）
 
 - OD-1（CI 托管位置）：2026-11-12 用户裁定"CI later, not now"（E-OD1-1），CI 相关任务推迟。树里只有 `.github/workflows/saml-xmlsec1-crosscheck.yml`。
-- OD-8（cosign keyless 与 SBOM）：**需用户确认**，未确认。OD-10（`git-cliff`）：用户的 2026-12-04 裁定"计划内的都要做"之下，`cliff.toml` 已入库，`xtask release-check changelog --version <v> --file <notes>` 校验该配置与生成的更新日志含该版本的非空小节；git-cliff 本身未安装也未运行，发布工作流步骤（CI 推迟，OD-1）未写，引入该工具仍待用户确认。
+- OD-8（cosign keyless 与 SBOM）：**需用户确认**，未确认。OD-10（`git-cliff`）：**已裁定**（用户 2026-11-16，UD-55：引入 `git-cliff`，钉版本并校验 SHA-256，先下载到文件再校验、不用 curl|sh，只在 CI 的发布工作流里运行，`cliff.toml` 入库；2026-12-05 收尾核对更正本条原记的"仍待用户确认"）；`cliff.toml` 已入库，`xtask release-check changelog --version <v> --file <notes>` 校验该配置与生成的更新日志含该版本的非空小节；git-cliff 本身未安装也未运行，发布工作流步骤（CI 推迟，OD-1）未写；剩下的只是 CI 推迟带来的执行欠账（工作流步骤与首次运行），不是未决决定。
 - OD-14（AWS 与 GCP 计算目标）：计划要求先核对官方文档再定，核对结果见 Task 39、40 的账本，不在本记录里下结论。
 - OD-17（交付物 profile）：计划写 `release-fast`；用户 2026-11-24 的裁定改为只用 Cargo 内置 `release`，`deploy/docker/Dockerfile:8` 用 `--release`，以后者为准，计划条目作废。
 - OD-6 的 `drain` 实际从 `server.drain_token` 读取，不是计划写的环境变量 `LITELLM_DRAIN_TOKEN`。
