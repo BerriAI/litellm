@@ -2681,6 +2681,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         False,
         description="Return 400 for a request whose merged guardrails (request, key, team, project, policy and model level) name a guardrail that is not registered on the proxy, instead of serving it without that guardrail.",
     )
+    fail_startup_on_invalid_guardrail: bool = Field(
+        False,
+        description="Refuse to start the proxy when a guardrail in the config file fails to initialize, for example because its API key is missing or its mode is not supported, instead of logging the error and serving traffic without that guardrail.",
+    )
 
     request_tag_mappings: Sequence[RequestTagMapping] | None = Field(
         None,

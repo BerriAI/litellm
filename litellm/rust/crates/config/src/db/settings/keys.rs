@@ -61,6 +61,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "enable_public_model_hub",
     "enforce_fallback_model_access",
     "fail_closed_rate_limit_enforcement",
+    "fail_startup_on_invalid_guardrail",
     "failed_login_block_seconds",
     "failed_login_window_seconds",
     "forward_client_headers_to_llm_api",

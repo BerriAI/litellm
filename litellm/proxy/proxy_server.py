@@ -7191,7 +7191,7 @@ class ProxyConfig:
             initialize_sentry()
 
         typed_general_settings: Final = _GENERAL_SETTINGS_VIEW.validate_python(general_settings)
-        ConfigGeneralSettings.model_validate(
+        validated_general_settings: Final = ConfigGeneralSettings.model_validate(
             MappingProxyType(
                 {
                     name: typed_general_settings[name]
@@ -7204,6 +7204,7 @@ class ProxyConfig:
                         "access_group_rules",
                         "customer_org_alias_header",
                         "customer_member_id_header",
+                        "fail_startup_on_invalid_guardrail",
                     )
                     if name in typed_general_settings
                 }
@@ -7596,6 +7597,7 @@ class ProxyConfig:
                 all_guardrails=guardrails_v2,
                 config_file_path=config_file_path,
                 llm_router=router,
+                fail_on_invalid_guardrail=validated_general_settings.fail_startup_on_invalid_guardrail,
             )
 
         # Policy Engine settings

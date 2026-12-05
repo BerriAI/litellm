@@ -33485,6 +33485,12 @@ export interface components {
              */
             fail_closed_rate_limit_enforcement?: boolean | null;
             /**
+             * Fail Startup On Invalid Guardrail
+             * @description Refuse to start the proxy when a guardrail in the config file fails to initialize, for example because its API key is missing or its mode is not supported, instead of logging the error and serving traffic without that guardrail.
+             * @default false
+             */
+            fail_startup_on_invalid_guardrail: boolean;
+            /**
              * Failed Login Block Seconds
              * @description How long a blocked source address, or source address and username, stays blocked. Every attempt from a blocked key, right or wrong, is refused with 429 before the password is checked; the block is not extended by refused attempts. Set under `general_settings` in config.yaml. Defaults to 300
              */
