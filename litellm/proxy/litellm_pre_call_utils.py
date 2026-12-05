@@ -2635,7 +2635,7 @@ async def add_litellm_data_to_request(
     # into request metadata for tag-based routing and spend attribution.
     tags: Final = LiteLLMProxyRequestSetup.add_request_tag_to_metadata(
         llm_router=llm_router,
-        headers=_headers,
+        headers=_raw_headers,
         data=data,
     )
 
