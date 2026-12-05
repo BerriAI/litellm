@@ -9901,6 +9901,8 @@ def _get_valid_models_from_provider_api(
     custom_llm_provider: str,
     litellm_params: LiteLLM_Params | None = None,
 ) -> list[str]:
+    from litellm.llms.base_llm.auth.provider_oauth import OAuthTokenTimeout
+
     with _model_cache.listing_lock(custom_llm_provider, litellm_params):
         try:
             cached_result: Final = _model_cache.get_cached_model_info(custom_llm_provider, litellm_params)
@@ -9913,7 +9915,7 @@ def _get_valid_models_from_provider_api(
 
             _model_cache.set_cached_model_info(custom_llm_provider, litellm_params, models)
             return models
-        except httpx.TimeoutException as e:
+        except (httpx.TimeoutException, OAuthTokenTimeout) as e:
             verbose_logger.warning("Error getting valid models: %s", e)
             _model_cache.set_failed_model_listing(
                 custom_llm_provider, litellm_params, ttl_seconds=_FAILED_PROVIDER_LISTING_TTL_SECONDS
@@ -9931,6 +9933,18 @@ def bundled_provider_models(provider: str) -> tuple[str, ...]:
 
 
 AZURE_MODEL_PLACEHOLDER: Final = "Azure-LLM"
+
+
+def _resolve_check_provider_endpoint(
+    check_provider_endpoint: bool | None,
+    litellm_params: LiteLLM_Params,
+) -> bool:
+    if check_provider_endpoint is not None:
+        return bool(check_provider_endpoint or litellm.check_provider_endpoint)
+    deployment_setting: Final = getattr(litellm_params, "check_provider_endpoint", None)
+    if isinstance(deployment_setting, bool):
+        return deployment_setting
+    return bool(litellm.check_provider_endpoint)
 
 
 def get_valid_models(
@@ -9966,7 +9980,9 @@ def get_valid_models(
             litellm_params.api_base = api_base
         #################################
 
-        check_provider_endpoint = check_provider_endpoint or litellm.check_provider_endpoint
+        resolved_check_provider_endpoint: Final = _resolve_check_provider_endpoint(
+            check_provider_endpoint, litellm_params
+        )
         # get keys set in .env
 
         valid_providers: list[str] = []
@@ -9989,7 +10005,7 @@ def get_valid_models(
 
             if provider == "azure":
                 valid_models.append(AZURE_MODEL_PLACEHOLDER)
-            elif provider_config is not None and check_provider_endpoint and provider is not None:
+            elif provider_config is not None and resolved_check_provider_endpoint:
                 valid_models.extend(
                     _get_valid_models_from_provider_api(
                         provider_config,
