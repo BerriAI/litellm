@@ -159,6 +159,26 @@ def _interactions_audio_clip_count(response_body: Mapping[str, object]) -> int:
     return sum(1 for output in as_object_list(response_body.get("outputs")) or () if _is_audio_output(output))
 
 
+def _interaction_content_event(event: Mapping[str, object]) -> tuple[object, int | None, bool]:
+    kind: Final = event.get("event_type")
+    index: Final = event.get("index")
+    output: Final = as_str_mapping(event.get("content" if kind == "content.start" else "delta"))
+    has_audio: Final = output is not None and _is_audio_output(output) and bool(output.get("data") or output.get("uri"))
+    return kind, index if isinstance(index, int) else None, has_audio
+
+
+def _completed_interaction_audio_clips(chunks: Iterable[str]) -> Iterator[int]:
+    pending: Final[set[int | None]] = set()  # mutable-ok: interleaved content indices stay pending until their stop
+    for kind, index, has_audio in map(_interaction_content_event, _stream_events(chunks)):
+        if kind == "content.start":
+            pending.discard(index)
+        if kind in ("content.start", "content.delta") and has_audio:
+            pending.add(index)
+        elif kind == "content.stop" and index in pending:
+            pending.remove(index)
+            yield 1
+
+
 class GeminiSseChunkParser(VertexModelResponseIterator):
     def parse_sse_chunk(self, chunk: str) -> ModelResponseStream | None:
         return self._common_chunk_parsing_logic(chunk=chunk)
@@ -291,11 +311,7 @@ class VertexPassthroughLoggingHandler:
         model: Final = _interactions_model(interaction, request_body)
         if custom_llm_provider != "vertex_ai" or model is None or not _is_lyria(model):
             return result, kwargs
-        clips: Final = sum(
-            1
-            for event in _stream_events(all_chunks)
-            if event.get("event_type") == "content.start" and _is_audio_output(event.get("content"))
-        )
+        clips: Final = sum(_completed_interaction_audio_clips(all_chunks))
         return result, VertexPassthroughLoggingHandler._lyria_clip_cost_kwargs(
             logging_obj, model, kwargs, clips, streaming_response=result
         )

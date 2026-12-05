@@ -890,8 +890,16 @@ def test_vertex_lyria_stream_interactions_bills_audio_outputs_once_across_deltas
         function_id="fn",
     )
     logging_obj.update_environment_variables(litellm_params={}, optional_params={})
-    audio: Final = _interactions_sse("content.start", {"content": {"type": "audio"}})
-    delta: Final = _interactions_sse("content.delta", {"delta": {"type": "audio", "data": _LYRIA_CLIP}})
+
+    def start(index: int) -> bytes:
+        return _interactions_sse("content.start", {"index": index, "content": {"type": "audio"}})
+
+    def delta(index: int) -> bytes:
+        return _interactions_sse("content.delta", {"index": index, "delta": {"type": "audio", "data": _LYRIA_CLIP}})
+
+    def stop(index: int) -> bytes:
+        return _interactions_sse("content.stop", {"index": index})
+
     interaction: Final = {"model": _LYRIA_MODEL, **({"usage": _LYRIA_USAGE} if with_usage else {})}
     result, kwargs = PassThroughStreamingHandler._build_passthrough_logging_result(
         litellm_logging_obj=logging_obj,
@@ -904,11 +912,17 @@ def test_vertex_lyria_stream_interactions_bills_audio_outputs_once_across_deltas
         model=_LYRIA_MODEL,
         raw_bytes=[
             _interactions_sse("content.start", {"content": {"type": "text"}}),
-            audio,
-            delta,
-            delta,
-            audio,
-            delta,
+            start(1),
+            delta(1),
+            start(2),
+            delta(2),
+            delta(1),
+            stop(2),
+            stop(1),
+            start(3),
+            stop(3),
+            start(4),
+            delta(4),
             _interactions_sse("interaction.complete", {"interaction": interaction}),
         ],
     )
