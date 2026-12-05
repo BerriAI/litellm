@@ -10,8 +10,6 @@ import { DashboardCommunityLinks } from "@/components/Navbar/DashboardResources"
 import { NotificationsBell } from "@/components/Navbar/NotificationsBell/NotificationsBell";
 import WorkerDropdown from "@/components/Navbar/WorkerDropdown/WorkerDropdown";
 import { useWorker } from "@/hooks/useWorker";
-import { clearTokenCookies } from "@/utils/cookieUtils";
-import { clearStoredReturnUrl, getLoginUrl } from "@/utils/returnUrlUtils";
 
 export function DashboardHeader({
   accessToken,
@@ -30,15 +28,8 @@ export function DashboardHeader({
 }) {
   const term = useTerminology();
   const { title } = getBreadcrumb(usePathname());
-  const { isControlPlane, selectedWorker } = useWorker();
+  const { isControlPlane, selectedWorker, switchWorker } = useWorker();
   const showWorkerSelector = workspace === "gateway" && isControlPlane && selectedWorker !== null;
-  const handleWorkerSwitch = (workerId: string) => {
-    clearTokenCookies();
-    clearStoredReturnUrl();
-    localStorage.removeItem("litellm_selected_worker_id");
-    localStorage.removeItem("litellm_worker_url");
-    window.location.href = `${getLoginUrl()}?worker=${encodeURIComponent(workerId)}`;
-  };
   return (
     <header className="@container h-14 shrink-0 border-b border-border bg-background px-3 sm:px-5">
       <div className="flex h-full items-center gap-3">
@@ -54,10 +45,10 @@ export function DashboardHeader({
           {showWorkerSelector && (
             <>
               <div className="@min-[840px]:hidden">
-                <WorkerDropdown compact onWorkerSwitch={handleWorkerSwitch} />
+                <WorkerDropdown compact onWorkerSwitch={switchWorker} />
               </div>
               <div className="hidden @min-[840px]:block">
-                <WorkerDropdown onWorkerSwitch={handleWorkerSwitch} />
+                <WorkerDropdown onWorkerSwitch={switchWorker} />
               </div>
             </>
           )}
