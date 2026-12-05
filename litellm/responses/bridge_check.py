@@ -152,6 +152,10 @@ def _reaches_openai(custom_llm_provider: str, api_base: str | None) -> bool:
     return custom_llm_provider == "openai" and _targets_openai_api(api_base)
 
 
+def is_openai_compatible_backend(custom_llm_provider: str, api_base: str | None) -> bool:
+    return custom_llm_provider == "openai" and not _targets_openai_api(api_base)
+
+
 def _chat_refuses_effort_level(model: str, level: str) -> bool:
     if "reasoning_effort" not in (get_supported_openai_params(model=model, custom_llm_provider="openai") or ()):
         return True
