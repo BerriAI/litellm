@@ -7395,6 +7395,62 @@ async def test_bridge_refresh_upstream_invalid_grant_maps_to_invalid_grant():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server_client_id, expected_error",
+    [("gw-client", "invalid_grant"), (None, "unauthorized_client")],
+    ids=["gateway-client", "relayed-client"],
+)
+async def test_bridge_refresh_rejected_as_unauthorized_client_asks_a_gateway_client_to_reauthorize(
+    server_client_id: str | None, expected_error: str
+) -> None:
+    import httpx
+
+    from litellm.proxy.mcp_server.discoverable_endpoints import exchange_token_with_server
+    from litellm.types.mcp import MCPAuth
+
+    server = _bridge_server(auth_type=MCPAuth.oauth_delegate, client_id=server_client_id)
+    refresh_env = _mint_test_refresh_envelope(server_id=server.server_id, upstream_refresh="LIVE-ENVELOPE-REFRESH")
+    upstream_error: Final = {"error": "unauthorized_client", "error_description": "refresh_token is invalid"}
+
+    error_response = MagicMock()
+    error_response.status_code = 403
+    error_response.text = json.dumps(upstream_error)
+    error_response.json = MagicMock(return_value=upstream_error)
+    error_response.raise_for_status = MagicMock(
+        side_effect=httpx.HTTPStatusError("bad", request=MagicMock(), response=error_response)
+    )
+    fake_http_client = MagicMock()
+    fake_http_client.post = AsyncMock(return_value=error_response)
+
+    with (
+        patch(
+            "litellm.proxy.mcp_server.discoverable_endpoints.get_async_httpx_client",
+            return_value=fake_http_client,
+        ),
+        patch(
+            "litellm.proxy.mcp_server.bridge_token_flow._revalidate_active_subject",
+            new=AsyncMock(return_value=None),
+        ),
+        patch("litellm.proxy.proxy_server.master_key", _BRIDGE_MASTER_KEY),
+    ):
+        response = await exchange_token_with_server(
+            request=_bridge_mock_request(),
+            mcp_server=server,
+            grant_type="refresh_token",
+            code=None,
+            redirect_uri=None,
+            client_id="dcr-client-123",
+            client_secret=None,
+            code_verifier=None,
+            refresh_token=refresh_env,
+        )
+
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"] == expected_error
+    fake_http_client.post.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_bridge_refresh_upstream_error_detection_parses_json_not_substring():
     """The upstream invalid_grant detection reads the classified RFC 6749 5.2 error code, not a substring
     of the body. An upstream error whose code is not invalid_grant (here invalid_client, with the string
