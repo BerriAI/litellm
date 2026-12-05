@@ -83,6 +83,8 @@ mod _rust {
     #[pymodule_export]
     use crate::db::{DatabaseEndpoint, RustDatabase, RustDatabaseFailure};
     #[pymodule_export]
+    use crate::db::{prisma_url, prisma_url_root_cert};
+    #[pymodule_export]
     use crate::db_repository::{
         RustAccessGroupRepository, RustAgentIdentityRepository, RustAuditLogRepository,
         RustBudgetRepository, RustEndUserRepository, RustJwtKeyMappingRepository,
@@ -341,6 +343,8 @@ mod tests {
                 "process_state_started",
                 "reserve_process_for_forking",
                 "unsupported_tls_settings",
+                "prisma_url",
+                "prisma_url_root_cert",
                 "Budgets",
                 "billable_route_passthrough_prefixes",
                 "billable_service_tier",

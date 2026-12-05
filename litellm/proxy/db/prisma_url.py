@@ -13,9 +13,9 @@ from typing import Final, TypedDict
 
 from typing_extensions import ReadOnly
 
-from litellm.proxy.db.db_url_settings import translate_libpq_ssl_params
+from litellm.proxy.db.db_url_settings import DatabaseUrlSetting, translate_libpq_ssl_params
 
-PRISMA_CLI_URL_ENV_VARS: Final = ("DATABASE_URL", "DIRECT_URL")
+PRISMA_CLI_URL_ENV_VARS: Final[tuple[DatabaseUrlSetting, ...]] = ("DATABASE_URL", "DIRECT_URL")
 PRISMA_ENGINE_URL_ENV_VAR: Final = "DATABASE_URL"
 PRISMA_ENGINE_DATASOURCES_ENV_VAR: Final = "OVERWRITE_DATASOURCES"
 
@@ -26,7 +26,9 @@ def prisma_cli_environment(environ: Mapping[str, str]) -> Mapping[str, str]:
         {
             **environ,
             **{
-                name: translate_libpq_ssl_params(environ[name]) for name in PRISMA_CLI_URL_ENV_VARS if environ.get(name)
+                name: translate_libpq_ssl_params(environ[name], setting=name)
+                for name in PRISMA_CLI_URL_ENV_VARS
+                if environ.get(name)
             },
         }
     )
