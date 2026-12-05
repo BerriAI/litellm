@@ -18,8 +18,8 @@ from typing import Final
 
 from pydantic import JsonValue, TypeAdapter
 
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import iter_items
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
     changed_server_tool_call_arguments,

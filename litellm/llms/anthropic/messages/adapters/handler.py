@@ -1,4 +1,3 @@
-import re
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
@@ -23,19 +22,25 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     is_encrypted_reasoning_block,
+    rejects_encrypted_reasoning,
     thinking_blocks_with_encrypted_reasoning,
+    warn_resending_without_rejected_reasoning,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import (
     ROUTES_WITHOUT_MCP_SERVERS,
     drops_mcp_servers,
     tools_without_mcp_servers,
 )
 from litellm.llms.anthropic.common_utils import (
+    is_anthropic_tool_use_id_pattern_error,
+    messages_with_renamed_tool_use_ids,
     strip_encrypted_reasoning_blocks_from_anthropic_messages,
     strip_unsignable_thinking_blocks_for_claude,
 )
 from litellm.llms.anthropic.messages.adapters.transformation import (
     AnthropicAdapter,
+    LiteLLMAnthropicMessagesAdapter,
     openai_thinking_routes_to_responses,
 )
 from litellm.llms.anthropic.messages.context_management import (
@@ -92,7 +97,6 @@ class _CompletionKwargs(TypedDict, total=False, extra_items=object):
 
 
 _ANTHROPIC_MESSAGES: Final = TypeAdapter(list[dict[str, object]])
-_UNVERIFIED_ENCRYPTED_CONTENT: Final = re.compile(r"encrypted content \S+ could not be verified", re.IGNORECASE)
 _PrepareReplay: TypeAlias = "Callable[[_AnthropicMessages], _CompletionKwargs]"
 
 
@@ -108,28 +112,6 @@ def model_info_with_request_base_model(kwargs: Mapping[str, object]) -> Mapping[
     if not isinstance(base_model, str) or not base_model:
         return model_info
     return {**(model_info or {}), "base_model": base_model}
-
-
-def _provider_error_code(body: object) -> str | None:
-    mapping: Final = as_str_mapping(body)
-    if mapping is None:
-        return None
-    nested: Final = as_str_mapping(mapping.get("error"))
-    source: Final = nested if nested is not None else mapping
-    code: Final = source.get("code")
-    return code if isinstance(code, str) else None
-
-
-def _names_invalid_encrypted_content(error: litellm.BadRequestError) -> bool:
-    return (
-        error.code == "invalid_encrypted_content"
-        or _provider_error_code(error.body) == "invalid_encrypted_content"
-        or "invalid_encrypted_content" in str(error)
-    )
-
-
-def _logged_rejection_code(error: litellm.BadRequestError) -> str:
-    return "invalid_encrypted_content" if _names_invalid_encrypted_content(error) else "could_not_be_verified"
 
 
 def _completion_text(completion_kwargs: _CompletionKwargs, key: str) -> str:
@@ -153,7 +135,7 @@ def _sends_encrypted_reasoning(completion_kwargs: _CompletionKwargs) -> bool:
 
 
 def _rejects_encrypted_reasoning(error: litellm.BadRequestError) -> bool:
-    return _names_invalid_encrypted_content(error) or _UNVERIFIED_ENCRYPTED_CONTENT.search(str(error)) is not None
+    return rejects_encrypted_reasoning(error.code, error.body, str(error))
 
 
 def _is_rejected_reasoning(error: Exception) -> bool:
@@ -174,14 +156,8 @@ def messages_without_rejected_reasoning(
 ) -> "_AnthropicMessages | None":
     if not sent_encrypted_reasoning or not _rejects_encrypted_reasoning(error):
         return None
-    verbose_logger.warning(
-        "Backend rejected replayed encrypted reasoning, retrying once without it. "
-        "Enable the encrypted_content_affinity pre-call check to drop such blocks before the call. "
-        "provider=%s model=%s status=%s code=%s",
-        provider,
-        model,
-        error.status_code,
-        _logged_rejection_code(error),
+    warn_resending_without_rejected_reasoning(
+        provider=provider, model=model, status_code=error.status_code, code=error.code, body=error.body, text=str(error)
     )
     return _ANTHROPIC_MESSAGES.validate_python(
         strip_encrypted_reasoning_blocks_from_anthropic_messages([dict(message) for message in messages])
@@ -203,6 +179,32 @@ def _messages_without_rejected_reasoning(
     )
 
 
+def _messages_with_renamed_tool_use_ids(messages: _AnthropicMessages, error: Exception) -> "_AnthropicMessages | None":
+    renamed: Final = (
+        messages_with_renamed_tool_use_ids(messages)
+        if isinstance(error, litellm.BadRequestError) and is_anthropic_tool_use_id_pattern_error(str(error))
+        else None
+    )
+    return None if renamed is None else _ANTHROPIC_MESSAGES.validate_python(list(renamed))
+
+
+def _is_resent_rejection(messages: _AnthropicMessages, sent_encrypted_reasoning: bool, error: Exception) -> bool:
+    return (sent_encrypted_reasoning and _is_rejected_reasoning(error)) or (
+        _messages_with_renamed_tool_use_ids(messages, error) is not None
+    )
+
+
+def _replayed_messages(
+    messages: _AnthropicMessages,
+    error: litellm.BadRequestError,
+    completion_kwargs: _CompletionKwargs,
+    sent_encrypted_reasoning: bool,
+) -> "_AnthropicMessages | None":
+    return _messages_without_rejected_reasoning(
+        messages, error, completion_kwargs, sent_encrypted_reasoning
+    ) or _messages_with_renamed_tool_use_ids(messages, error)
+
+
 async def _acompletion_without_rejected_reasoning(
     completion_kwargs: _CompletionKwargs,
     messages: _AnthropicMessages,
@@ -210,12 +212,10 @@ async def _acompletion_without_rejected_reasoning(
 ) -> tuple[_CompletionKwargs, "ChatResult"]:
     sent_encrypted_reasoning: Final = _sends_encrypted_reasoning(completion_kwargs)
     try:
-        with resent_without_rejected_reasoning(sent_encrypted_reasoning):
+        with resent_on(partial(_is_resent_rejection, messages, sent_encrypted_reasoning)):
             return completion_kwargs, await litellm.acompletion(**completion_kwargs)
     except litellm.BadRequestError as error:
-        replayed_messages: Final = _messages_without_rejected_reasoning(
-            messages, error, completion_kwargs, sent_encrypted_reasoning
-        )
+        replayed_messages: Final = _replayed_messages(messages, error, completion_kwargs, sent_encrypted_reasoning)
         if replayed_messages is None:
             raise
         replay_kwargs: Final = prepare_replay(replayed_messages)
@@ -229,12 +229,10 @@ def _completion_without_rejected_reasoning(
 ) -> tuple[_CompletionKwargs, "ChatResult | Coroutine[object, object, ChatResult]"]:
     sent_encrypted_reasoning: Final = _sends_encrypted_reasoning(completion_kwargs)
     try:
-        with resent_without_rejected_reasoning(sent_encrypted_reasoning):
+        with resent_on(partial(_is_resent_rejection, messages, sent_encrypted_reasoning)):
             return completion_kwargs, litellm.completion(**completion_kwargs)
     except litellm.BadRequestError as error:
-        replayed_messages: Final = _messages_without_rejected_reasoning(
-            messages, error, completion_kwargs, sent_encrypted_reasoning
-        )
+        replayed_messages: Final = _replayed_messages(messages, error, completion_kwargs, sent_encrypted_reasoning)
         if replayed_messages is None:
             raise
         replay_kwargs: Final = prepare_replay(replayed_messages)
@@ -773,7 +771,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
 
         model: Final = completion_kwargs.get("model", "")
         custom_llm_provider: Final = completion_kwargs.get("custom_llm_provider")
-        deployment_model_info: Final = completion_kwargs.get("model_info")
+        deployment_model_info: Final = model_info_with_request_base_model(completion_kwargs)
 
         if isinstance(reasoning_effort, str):
             normalized = normalize_reasoning_effort_value(
@@ -890,6 +888,16 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         if "output_config" in extra_kwargs:
             request_data["output_config"] = extra_kwargs["output_config"]
 
+        deployment_model_info: Final = model_info_with_request_base_model(provider_kwargs)
+        deployment_effort: Final = reasoning_effort_level(extra_kwargs.get("reasoning_effort"))
+        drops_deployment_effort: Final = LiteLLMAnthropicMessagesAdapter.drops_deployment_effort(
+            request_data,
+            model,
+            custom_llm_provider=target_provider,
+            deployment_model_info=deployment_model_info,
+            drop_params=drop_params,
+            default_effort=deployment_effort,
+        )
         (
             openai_request,
             tool_name_mapping,
@@ -897,10 +905,11 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             request_data,
             custom_llm_provider=target_provider,
             api_base=api_base if isinstance(api_base, str) else None,
-            deployment_model_info=model_info_with_request_base_model(provider_kwargs),
+            deployment_model_info=deployment_model_info,
             reasoning_summary=peek_reasoning_summary_aliases(provider_kwargs),
             drop_params=drop_params,
             translate_bare_output_effort=extra_kwargs.get("reasoning_effort") is None,
+            default_effort=deployment_effort,
         )
 
         if openai_request is None:
@@ -948,7 +957,8 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             | ({"anthropic_messages", "mcp_servers"} if strips_mcp_servers else {"anthropic_messages"})
             | (
                 {"reasoning_effort"}
-                if LiteLLMMessagesToCompletionTransformationHandler._drops_client_off_switch(
+                if drops_deployment_effort
+                or LiteLLMMessagesToCompletionTransformationHandler._drops_client_off_switch(
                     request_data, model, target_provider, provider_kwargs, drop_params=drop_params
                 )
                 else set()

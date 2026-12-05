@@ -76,7 +76,7 @@ pub struct LimitCounter {
 
 pub trait RouterCache: Send + Sync {
     /// The stored cooldown of each of `ids`, in order, `None` for one without.
-    fn cooldowns(
+    fn get_cooldowns(
         &self,
         ids: &[String],
     ) -> impl Future<Output = Result<Vec<Option<CooldownValue>>, Error>> + Send;
@@ -108,7 +108,7 @@ pub trait RouterCache: Send + Sync {
     /// One more request on `window`.
     fn add_request(&self, window: &UsageWindow) -> impl Future<Output = Result<(), Error>> + Send;
 
-    fn usage(
+    fn get_usage(
         &self,
         window: &UsageWindow,
     ) -> impl Future<Output = Result<UsageCounts, Error>> + Send;
@@ -119,7 +119,7 @@ pub trait RouterCache: Send + Sync {
     ) -> impl Future<Output = Result<HashMap<String, HealthState>, Error>> + Send;
 
     /// `id`'s outcomes in this worker, which no other worker sees.
-    fn outcomes(&self, id: &str) -> impl Future<Output = Result<Outcomes, Error>> + Send;
+    fn get_outcomes(&self, id: &str) -> impl Future<Output = Result<Outcomes, Error>> + Send;
 
     fn count_success(&self, id: &str) -> impl Future<Output = Result<(), Error>> + Send;
 
@@ -210,7 +210,7 @@ impl InMemoryRouterCache {
         next
     }
 
-    pub fn counted(&self, window: &UsageWindow) -> UsageCounts {
+    pub fn usage_counts(&self, window: &UsageWindow) -> UsageCounts {
         UsageCounts {
             tokens: self.count(&Counter::Tokens(window.clone())),
             requests: self.count(&Counter::Requests(window.clone())),
@@ -223,7 +223,7 @@ impl InMemoryRouterCache {
 }
 
 impl RouterCache for InMemoryRouterCache {
-    async fn cooldowns(&self, ids: &[String]) -> Result<Vec<Option<CooldownValue>>, Error> {
+    async fn get_cooldowns(&self, ids: &[String]) -> Result<Vec<Option<CooldownValue>>, Error> {
         let mut state = self.state.lock();
         Ok(ids
             .iter()
@@ -273,15 +273,15 @@ impl RouterCache for InMemoryRouterCache {
         Ok(())
     }
 
-    async fn usage(&self, window: &UsageWindow) -> Result<UsageCounts, Error> {
-        Ok(self.counted(window))
+    async fn get_usage(&self, window: &UsageWindow) -> Result<UsageCounts, Error> {
+        Ok(self.usage_counts(window))
     }
 
     async fn health_states(&self) -> Result<HashMap<String, HealthState>, Error> {
         Ok(self.state.lock().health_states.clone())
     }
 
-    async fn outcomes(&self, id: &str) -> Result<Outcomes, Error> {
+    async fn get_outcomes(&self, id: &str) -> Result<Outcomes, Error> {
         let count = |counter: Counter| self.count(&counter).map_or(0, |count| count as u64);
         Ok(Outcomes {
             successes: count(Counter::Successes(id.to_owned())),

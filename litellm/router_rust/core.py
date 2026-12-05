@@ -1,5 +1,5 @@
 """
-``RustCore``: the router core served by litellm/rust/crates/router-core through ``_native``.
+``RustCore``: the router core served by litellm/rust/crates/router-core through ``_rust``.
 
 The Rust core owns the registry, selection, retries, fallbacks and cooldowns. It reaches outside
 itself only through its host, and the host never calls back into a Python router:
@@ -120,6 +120,7 @@ from litellm.router_rust.invoke.endpoints import (
     pinned_video_deployment,
     plan_for,
     python_handler_name,
+    realtime_session_refusal,
     reports_own_success,
     scoped_fallback_fields,
     selection_endpoint,
@@ -222,6 +223,7 @@ from litellm.router_rust.surface.registry import (
     default_deployment_call_error,
     default_deployment_copy,
     default_deployment_copy_error,
+    escaped_lone_surrogate_name,
     hosted_registry_view,
     index_document,
     served_default_deployment,
@@ -316,7 +318,7 @@ if TYPE_CHECKING:
     from litellm.router_api import UntypedDict
     from litellm.router_utils.cooldown_cache import CooldownCache
     from litellm.router_utils.health_state_cache import DeploymentHealthCache
-    from litellm.rust_bridge._native import (
+    from litellm.rust_bridge._rust import (
         AttemptShape,
         RouterCall,
         RouterCoreHandle,
@@ -351,7 +353,7 @@ _FAILURE_KINDS: Final = (
 )
 _IMAGE_ANSWERS_WITHOUT_AN_IMAGE: Final = frozenset({"ImageRefusalError", "UnservedImageError"})
 _DECLINED: Final = frozenset(
-    {"MalformedRequestFieldError", "UnsupportedEndpointError", *_IMAGE_ANSWERS_WITHOUT_AN_IMAGE}
+    {"MalformedRequestFieldError", "UnsupportedEndpointError", "DocumentFetchError", *_IMAGE_ANSWERS_WITHOUT_AN_IMAGE}
 )
 _BATCH_API_KINDS: Final = frozenset({"batch", "cancel_batch", "create_file"})
 _BATCH_API_HANDLERS: Final = frozenset(
@@ -1664,7 +1666,15 @@ class RustCore(
         self._rebuild()
         self._join_callback_holders()
         self._checks: Final = OptionalChecks(
-            self, host, self._cache, self._usage, self._session_pins, self._hosted, ctx, config.arguments
+            self,
+            host,
+            self._cache,
+            self._usage,
+            self._session_pins,
+            self._hosted,
+            ctx,
+            config.arguments,
+            self._prefetch_strategy_and_selector,
         )
         self._hosted.checks = self._checks
         strategies.ensure_affinity = self._checks.ensure_deployment_affinity_callback
@@ -1699,7 +1709,7 @@ class RustCore(
 
     @classmethod
     def build(cls, config: RouterConfig, host: PythonHost) -> "RustCore":
-        from litellm.rust_bridge._native import RustBridgeDeclined
+        from litellm.rust_bridge._rust import RustBridgeDeclined
 
         extra: Final = unsupported_arguments(config)
         if extra:
@@ -1791,7 +1801,7 @@ class RustCore(
     # -- building --------------------------------------------------------------------------------
 
     def _new_handle(self, model_list: Sequence[object]) -> "RouterCoreHandle":
-        from litellm.rust_bridge._native import RouterCoreHandle
+        from litellm.rust_bridge._rust import RouterCoreHandle
 
         names: Final = [
             str(name)
@@ -2053,7 +2063,7 @@ class RustCore(
 
     def _live_handle(self) -> "RouterCoreHandle | None":
         """The handle the live model_list reads, once the constructor made one."""
-        from litellm.rust_bridge._native import RouterCoreHandle
+        from litellm.rust_bridge._rust import RouterCoreHandle
 
         handle: Final[object] = self.__dict__.get("_handle")
         return handle if isinstance(handle, RouterCoreHandle) else None
@@ -2066,7 +2076,7 @@ class RustCore(
     def _sync_registry(self) -> None:
         """After a host registry write: router-core already holds it (the build installed what it
         added, a removal came as a changeset), so only the settings it feeds move."""
-        from litellm.rust_bridge._native import RouterCoreHandle
+        from litellm.rust_bridge._rust import RouterCoreHandle
 
         self._tag_filtering_models = None
         handle: Final[object] = self.__dict__.get("_handle")
@@ -2830,6 +2840,7 @@ class RustCore(
         name: Final = (
             model if isinstance(model, str) else self._no_model_name() if model is None else self.routed_name(model)
         )
+        _refuse_a_name_holding_a_lone_surrogate(name)
         field: Final = plan.prepare_field or "metadata"
         if request.get(field) is not None and not isinstance(request.get(field), Mapping):
             raise TypeError(f"{field} must be a mapping")
@@ -3461,7 +3472,7 @@ class RustCore(
                 else specific_deployment,
             )
             chosen: Final[object] = await answer if inspect.isawaitable(answer) else answer
-            return _custom_pick(chosen)
+            return _custom_pick(chosen, str(step.get("model")), self._handle.deployment)
         custom: Final = None if pass_through else self._custom_strategy
         if custom is not None:
             picked: Final[object] = await custom.async_get_available_deployment(  # pyright: ignore[reportUnknownMemberType]  # the strategy's untyped pick
@@ -3473,7 +3484,7 @@ class RustCore(
                 else specific_deployment,  # pyright: ignore[reportArgumentType]  # same
                 request_kwargs=request,  # pyright: ignore[reportArgumentType]  # the request kwargs, as given
             )
-            return _custom_pick(picked)
+            return _custom_pick(picked, str(step.get("model")), self._handle.deployment)
         if not isinstance(request, dict):
             return None
         depth: Final = step.get("fallback_depth")
@@ -3544,7 +3555,7 @@ class RustCore(
             else specific_deployment,  # pyright: ignore[reportArgumentType]  # same
             request_kwargs=request,  # pyright: ignore[reportArgumentType]  # same
         )
-        return _custom_pick(picked)
+        return _custom_pick(picked, str(step.get("model")), self._handle.deployment)
 
     # -- select steps ----------------------------------------------------------------------------
 
@@ -4293,6 +4304,19 @@ class _NotSynchronous(TypeError):
 _MEMBER_READ_PICKS: Final = frozenset({"healthy", "pass_through", "sync_pick"})
 
 
+def _refuse_a_name_holding_a_lone_surrogate(name: object) -> None:
+    shown: Final = escaped_lone_surrogate_name(name)
+    if shown is None:
+        return
+    import litellm.exceptions as litellm_exceptions
+
+    raise litellm_exceptions.BadRequestError(
+        message=f"You passed in model={shown}. {RouterErrors.no_healthy_deployments.value}",
+        model=shown,
+        llm_provider="",
+    )
+
+
 class _Selection:
     """One ``select``: the Rust selection call, its select and cache steps answered on the host."""
 
@@ -4317,6 +4341,7 @@ class _Selection:
         self._model: Final = (
             model if isinstance(model, str) else core.routed_name(model, read_as_member=kind in _MEMBER_READ_PICKS)
         )
+        _refuse_a_name_holding_a_lone_surrogate(self._model)
         self._request: Final = request
         self._kind: Final = kind
         self._messages: Final = messages
@@ -4376,9 +4401,7 @@ class _Selection:
 
     def _served(self, record: object) -> Mapping[str, object]:
         """A deployment as served: its record, with the litellm_params values JSON carries as text."""
-        return _with_live_params(
-            self._core, for_requested_model(typed_deployment(as_str_mapping(record) or {}), self._model)
-        )
+        return _with_live_params(self._core, typed_deployment(as_str_mapping(record) or {}))
 
     def _failed(self, step: Mapping[str, object], *, sync: bool) -> BaseException:
         core: Final = self._core
@@ -4414,7 +4437,7 @@ class _Selection:
                     outcome = await core._answer_cache(step)  # pyright: ignore[reportPrivateUsage]  # see above
                 case "select" if step.get("stage") == "callback_filters":
                     outcome, self._filter_error = await core._answer_callback_filters(  # pyright: ignore[reportPrivateUsage]  # see above
-                        step, self._request, self._messages
+                        step, self._request, self._messages, self._input
                     )
                 case "select":
                     outcome = await core._answer_select(  # pyright: ignore[reportPrivateUsage]  # see above
@@ -4548,12 +4571,28 @@ def _validate_deployment_guardrails(deployment: Mapping[str, object]) -> None:
         reject_unregistered_deployment_guardrails(guardrails)
 
 
-def _custom_pick(picked: object) -> Mapping[str, object]:
-    """A custom strategy's answer as the deployment document the Rust core serves."""
+def _custom_pick(
+    picked: object, requested: str, registered: Callable[[str], Mapping[str, object] | None]
+) -> Mapping[str, object]:
+    """A custom strategy's answer as the deployment document the Rust core serves as is, a wildcard
+    deployment's model filled in from ``requested`` unless the router already served it filled."""
     document: Final = as_str_mapping(picked)
     if document is None:
         raise TypeError(f"the custom routing strategy returned {type(picked).__name__}, not a deployment")
-    return _document(document)
+    if _model_differs_from_its_record(document, registered):
+        return _document(document)
+    return _document(for_requested_model(document, requested))
+
+
+def _model_differs_from_its_record(
+    document: Mapping[str, object], registered: Callable[[str], Mapping[str, object] | None]
+) -> bool:
+    model_id: Final = (as_str_mapping(document.get("model_info")) or {}).get("id")
+    record: Final = registered(str(model_id)) if model_id is not None else None
+    if record is None:
+        return False
+    model: Final = (as_str_mapping(document.get("litellm_params")) or {}).get("model")
+    return model != (as_str_mapping(record.get("litellm_params")) or {}).get("model")
 
 
 def _with_target_order(kwargs: Mapping[str, object], order: object) -> Mapping[str, object]:
@@ -5237,13 +5276,13 @@ class _Driver:
             # A default deployment whose id is not a string is called as Python copies it, id and all.
             as_str_mapping(default_deployment_copy(self._core._resolved.default_deployment, requested)) or {}  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             if step.get("deployment_id") == DEFAULT_DEPLOYMENT_COPIED_ID
-            else for_requested_model(typed_deployment(as_str_mapping(step.get("deployment")) or {}), requested)
+            else typed_deployment(as_str_mapping(step.get("deployment")) or {})
         )
         # The values its JSON record carries as text (an Exception `mock_response`) called as configured.
         deployment = _with_live_params(self._core, deployment)
         self._attempts += 1
         self._attempt_started = datetime.now()  # noqa: DTZ005  # naive to match the logging pipeline's api_call_start_time
-        from litellm.rust_bridge._native import AttemptShape
+        from litellm.rust_bridge._rust import AttemptShape
 
         shape: Final = step.get("shape")
         if not isinstance(shape, AttemptShape):
@@ -5421,10 +5460,10 @@ class _Driver:
             "uncounted_request": self._plan.sync
             or is_batch_retrieve_call_type(logged.get("call_type"))
             or _raised_before_provider(error),
-            "answered_tokens": self._billed_answer_tokens(call, error),
+            "billed_response_tokens": self._billed_response_tokens(call, error),
         }
 
-    def _billed_answer_tokens(self, call: "AttemptCall | None", error: BaseException) -> int:
+    def _billed_response_tokens(self, call: "AttemptCall | None", error: BaseException) -> int:
         billed_answer: Final[object] = getattr(error, "billed_answer", None)
         if call is None or billed_answer is None or not self._tracks_usage(call, billed_answer, False):
             return 0
@@ -5853,10 +5892,20 @@ class _Driver:
         # The session re-pin the Python core's success callback runs; a wrapped stream runs it when it ends.
         if not served.get("deferred") and self._core.outcome_callbacks(call.kwargs, sync=False).get("success", True):
             await self._core.repin_after_success(stream.logged(), response)
+        await self._count_realtime_session(call, stream)
+        return served
+
+    async def _count_realtime_session(self, call: AttemptCall, stream: StreamAttempt) -> None:
         session_deployment: Final = clean_realtime_session_deployment(call)
         if session_deployment is not None:
             await self._core.count_realtime_session_success(session_deployment)
-        return served
+        refusal: Final = realtime_session_refusal(call)
+        if refusal is not None:
+            await self._core.count_realtime_session_refusal(
+                stream.failure_logged(refusal),
+                self._core.outcome_callbacks(call.kwargs, sync=False),
+                sent=stream.request,
+            )
 
     def attempt_sync(self, step: Mapping[str, object]) -> Mapping[str, object]:
         step = self._resolve_pods_sync(step)  # rebind-ok: see attempt
@@ -5907,9 +5956,9 @@ class _Driver:
 
     async def select(self, step: Mapping[str, object]) -> object:
         request: Final = self._request
-        messages, input = self._plan.pick_input(request)
+        messages, input = self._plan.pick_input(request, for_context_window=step.get("stage") == "pre_call")
         if step.get("stage") == "callback_filters":
-            answer, error = await self._core._answer_callback_filters(step, request, messages)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+            answer, error = await self._core._answer_callback_filters(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             if isinstance(error, Exception):
                 # The try failed with the filter's error: the level raises it if nothing else serves.
                 _ = self._pick_raised(error, logged=True)
@@ -5921,8 +5970,9 @@ class _Driver:
 
     def select_sync(self, step: Mapping[str, object]) -> object:
         request: Final = self._request
+        messages, input = self._plan.pick_input(request, for_context_window=step.get("stage") == "pre_call")
         try:
-            return self._core._answer_select_sync(step, request, *self._plan.pick_input(request))  # pyright: ignore[reportPrivateUsage]  # see above
+            return self._core._answer_select_sync(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # see above
         except Exception as error:  # noqa: BLE001  # see select
             return self._pick_raised(error, logged=False)
 

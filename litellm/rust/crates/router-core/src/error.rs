@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Duration};
 pub enum ConfigError {
     /// The config reached a host step its host does not answer.
     #[error("the host does not answer {step}")]
-    Unanswered { step: &'static str },
+    NoResponse { step: &'static str },
     #[error("deployment `{model_name}` has invalid litellm_params")]
     InvalidDeployment {
         model_name: String,
@@ -143,7 +143,7 @@ impl From<AttemptError> for Error {
 
 impl Error {
     /// The refusal behind this error, when a pre-call check turned the picked deployment away.
-    pub fn refused(&self) -> Option<&Refused> {
+    pub fn as_refused(&self) -> Option<&Refused> {
         match self {
             Self::Attempt {
                 raised_by: RaisedBy::PreCallCheck(refused),
@@ -355,7 +355,7 @@ pub enum FailureKind {
     #[strum(serialize = "GuardrailIntervention")]
     GuardrailIntervention,
     /// litellm rejected the request before calling the deployment (`MalformedRequestFieldError`,
-    /// `UnsupportedEndpointError`): never cools the deployment down.
+    /// `UnsupportedEndpointError`, `DocumentFetchError`): never cools the deployment down.
     #[strum(serialize = "Declined")]
     Declined,
     /// The caller's own stored credential was rejected, not the deployment's
@@ -471,7 +471,7 @@ pub struct AttemptError {
     /// The failure counts against no per-minute requests: `async_deployment_callback_on_failure`
     /// does not run for a sync call, and returns at once for a batch retrieve.
     pub uncounted_request: bool,
-    pub answered_tokens: u32,
+    pub billed_response_tokens: u32,
 }
 
 impl AttemptError {
@@ -492,7 +492,7 @@ impl AttemptError {
             caller_scoped: false,
             status_absent: false,
             uncounted_request: false,
-            answered_tokens: 0,
+            billed_response_tokens: 0,
         }
     }
 
@@ -517,6 +517,10 @@ impl AttemptError {
     /// `isinstance(error, <class named name>)`.
     pub fn is_a(&self, name: &str) -> bool {
         self.class_names().contains(&name)
+    }
+
+    pub fn is_retried_refusal(&self) -> bool {
+        self.is_a("UnsupportedEndpointError") || self.is_a("DocumentFetchError")
     }
 
     /// No retry can clear the failure: a failed agentic follow-up reruns every paid round, a

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 from litellm._internal_context import with_service_target
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import AUTH_OBJECTS_TARGET
-from litellm.rust_bridge._native import NativeCacheInvalidation
+from litellm.rust_bridge._rust import RustCacheInvalidation
 
 if TYPE_CHECKING:
     from litellm.redis.stores.auth_cache import AuthCacheStore
@@ -55,6 +55,9 @@ class CacheInvalidation:
     def __init__(self, handle: CacheInvalidationHandle) -> None:
         self._handle: Final = handle
 
+    def flush_local(self) -> None:
+        """Holds nothing in memory, so there is nothing to drop."""
+
     @property
     def channel(self) -> str:
         return self._handle.channel
@@ -84,12 +87,12 @@ def connect_invalidation(
     spend_counters: SpendCounterStore,
     python_caches: PythonCaches,
 ) -> CacheInvalidation | None:
-    """None without a Redis client. ``namespace`` is ``RedisCache.namespace``, which prefixes the channel; the native
-    client's own namespace misses one assigned to the ``RedisCache`` after it was built. Both stores must be native,
+    """None without a Redis client. ``namespace`` is ``RedisCache.namespace``, which prefixes the channel even when
+    empty, as main spelled it, while the native client drops an empty namespace from keys. Both stores must be native,
     since Rust applies each message to them: one that is not raises, so a worker can never run with invalidation
     silently off."""
     if redis.client is None:
         return None
     return CacheInvalidation(
-        NativeCacheInvalidation(redis.client, namespace, auth_cache.native, spend_counters.native, python_caches)
+        RustCacheInvalidation(redis.client, namespace, auth_cache.native, spend_counters.native, python_caches)
     )

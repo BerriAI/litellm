@@ -31,21 +31,24 @@ litellm-gateway-inference = { path = "crates/gateway-inference" }
 litellm-gateway-auth = { path = "crates/gateway-auth" }
 litellm-gateway-auth-core = { path = "crates/gateway-auth-core" }
 litellm-auth-store = { path = "crates/auth-store" }
+litellm-budget-scopes = { path = "crates/budget-scopes" }
 litellm-call-scope = { path = "crates/call-scope" }
 litellm-coroutine = { path = "crates/coroutine" }
 litellm-host = { path = "crates/host" }
 litellm-host-http = { path = "crates/host-http" }
-litellm-host-native = { path = "crates/host-native" }
+litellm-host-rust = { path = "crates/host-rust" }
 litellm-callbacks = { path = "crates/callbacks" }
 litellm-callbacks-legacy-python = { path = "crates/callbacks-legacy-python" }
 litellm-callbacks-parallel-request-limiter = { path = "crates/callbacks-parallel-request-limiter" }
 litellm-callbacks-python = { path = "crates/callbacks-python" }
 litellm-callbacks-budgets = { path = "crates/callbacks-budgets" }
 litellm-callbacks-model-capacity = { path = "crates/callbacks-model-capacity" }
+litellm-callbacks-prometheus = { path = "crates/callbacks-prometheus" }
 litellm-callbacks-s3-log = { path = "crates/callbacks-s3-log" }
+litellm-spend-log-row = { path = "crates/spend-log-row" }
 litellm-callbacks-spend-log = { path = "crates/callbacks-spend-log" }
-litellm-callbacks-spend-logger = { path = "crates/callbacks-spend-logger" }
 litellm-framer = { path = "crates/framer" }
+litellm-claude = { path = "crates/claude" }
 litellm-fnmatch = { path = "crates/fnmatch" }
 litellm-starlette = { path = "crates/starlette" }
 litellm-auth = { path = "crates/auth" }
@@ -78,6 +81,7 @@ litellm-cache = { path = "crates/cache" }
 litellm-cache-azure-blob = { path = "crates/cache-azure-blob" }
 litellm-cache-memory = { path = "crates/cache-memory" }
 litellm-cache-s3 = { path = "crates/cache-s3" }
+litellm-cache-redis = { path = "crates/cache-redis" }
 litellm-s3 = { path = "crates/s3" }
 litellm-cache-gcs = { path = "crates/cache-gcs" }
 litellm-cache-disk = { path = "crates/cache-disk" }
@@ -90,6 +94,7 @@ litellm-token-counter-huggingface = { path = "crates/token-counter-huggingface" 
 litellm-token-counter-tiktoken = { path = "crates/token-counter-tiktoken" }
 litellm-host-python = { path = "crates/host-python" }
 litellm-python-compat = { path = "crates/python-compat" }
+litellm-standard-logging = { path = "crates/standard-logging" }
 litellm-circuit-breaker = { path = "crates/circuit-breaker" }
 litellm-redis-client = { path = "crates/redis-client" }
 litellm-redis-connect = { path = "crates/redis-connect" }
@@ -130,6 +135,7 @@ rstest = "0.26.1"
 wiremock = "0.6.5"
 rstest_reuse = "0.7.0"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+aws-lc-rs = { version = "1.17", default-features = false, features = ["aws-lc-sys"] }
 rustls-native-certs = "0.8"
 rustify = "=0.7.0"
 rustify_derive = "=0.5.5"
@@ -138,6 +144,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 serde_with = { version = "=3.21.0", default-features = false, features = ["std", "macros"] }
 sha2 = "0.10"
+hex = "0.4"
 sha1 = "0.10"
 zeroize = "1.9.0"
 syn = { version = "2", default-features = false }
@@ -172,6 +179,7 @@ criterion = "0.8.2"
 fancy-regex = "0.19.2"
 aho-corasick = "1.1.5"
 regex = "1.13.1"
+regex-automata = "0.4.18"
 veil = "0.3.0"
 prost = "0.14.4"
 opentelemetry-proto = "0.33"
