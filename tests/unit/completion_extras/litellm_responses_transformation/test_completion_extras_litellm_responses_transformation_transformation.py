@@ -32,6 +32,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
 )
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
+from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT, ResponsesAPIResponse
 from litellm.types.utils import ModelResponse, StandardLoggingPayload, TextCompletionResponse
@@ -3542,6 +3543,124 @@ def test_transform_response_preserves_annotations():
     assert result.usage.total_tokens == 30
 
     print("✓ Annotations from Responses API are correctly preserved in Chat Completions format")
+
+
+_URL_CITATION: Final = {
+    "type": "url_citation",
+    "start_index": 0,
+    "end_index": 5,
+    "title": "Paris",
+    "url": "https://example.com/paris",
+}
+_FILE_CITATION: Final = {"type": "file_citation", "file_id": "file-abc", "filename": "notes.txt", "index": 30}
+_CONTAINER_FILE_CITATION: Final = {
+    "type": "container_file_citation",
+    "container_id": "cntr_abc",
+    "file_id": "cfile_abc",
+    "filename": "chart.png",
+    "start_index": 0,
+    "end_index": 5,
+}
+_SINGLE_PART_ANNOTATION_CASES: Final = (
+    pytest.param([("Paris.", [_FILE_CITATION])], None, [_FILE_CITATION], id="file-citation"),
+    pytest.param(
+        [("Paris.", [_CONTAINER_FILE_CITATION])], None, [_CONTAINER_FILE_CITATION], id="container-file-citation"
+    ),
+    pytest.param(
+        [("Paris.", [_URL_CITATION, _FILE_CITATION])], [_URL_CITATION], [_FILE_CITATION], id="url-and-file-citation"
+    ),
+)
+_ANNOTATION_ARGS: Final = ("parts", "message_annotations", "other_annotations")
+
+
+def _output_message_item(parts: Sequence[tuple[str, list[Mapping[str, object]]]]) -> Mapping[str, object]:
+    return {
+        "type": "message",
+        "id": "msg_annotations",
+        "status": "completed",
+        "role": "assistant",
+        "content": [
+            {"type": "output_text", "text": text, "annotations": annotations, "logprobs": []}
+            for text, annotations in parts
+        ],
+    }
+
+
+_MANAGED_CONTAINER_FILE_CITATION: Final = {
+    **_CONTAINER_FILE_CITATION,
+    "container_id": ResponsesAPIRequestUtils.build_container_id(
+        custom_llm_provider="openai", model_id=None, container_id="cntr_abc"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    _ANNOTATION_ARGS,
+    [
+        pytest.param([("Paris.", [_FILE_CITATION])], None, [_FILE_CITATION], id="file-citation"),
+        pytest.param(
+            [("Paris.", [_CONTAINER_FILE_CITATION])],
+            None,
+            [_MANAGED_CONTAINER_FILE_CITATION],
+            id="container-file-citation",
+        ),
+        pytest.param(
+            [("Paris.", [_URL_CITATION, _FILE_CITATION])], [_URL_CITATION], [_FILE_CITATION], id="url-and-file-citation"
+        ),
+        pytest.param(
+            [("Paris.", [_URL_CITATION]), ("Chart.", [_CONTAINER_FILE_CITATION, _FILE_CITATION])],
+            [_URL_CITATION],
+            [{**_MANAGED_CONTAINER_FILE_CITATION, "start_index": 6, "end_index": 11}, _FILE_CITATION],
+            id="second-part",
+        ),
+    ],
+)
+def test_non_streamed_completion_moves_non_url_annotations_to_provider_specific_fields(
+    parts: Sequence[tuple[str, list[Mapping[str, object]]]],
+    message_annotations: list[Mapping[str, object]] | None,
+    other_annotations: list[Mapping[str, object]],
+) -> None:
+    response_body: Final = {
+        "id": "resp_annotations",
+        "object": "response",
+        "created_at": 1789788253,
+        "status": "completed",
+        "model": "gpt-4o",
+        "output": [_output_message_item(parts)],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post("https://api.openai.com/v1/responses").mock(return_value=httpx.Response(200, json=response_body))
+        response: Final = litellm.completion(
+            model="openai/responses/gpt-4o",
+            messages=[{"role": "user", "content": "What is the capital of France?"}],
+            tools=[{"type": "file_search", "vector_store_ids": ["vs_abc"]}],
+            api_key="sk-test",
+            cache={"no-cache": True},
+        )
+
+    message: Final = response.choices[0].message
+    assert message.content == "".join(text for text, _ in parts)
+    assert getattr(message, "annotations", None) == message_annotations
+    assert message.provider_specific_fields["annotations"] == other_annotations
+
+
+@pytest.mark.parametrize(_ANNOTATION_ARGS, _SINGLE_PART_ANNOTATION_CASES)
+def test_raw_dict_message_moves_non_url_annotations_to_provider_specific_fields(
+    parts: Sequence[tuple[str, list[Mapping[str, object]]]],
+    message_annotations: list[Mapping[str, object]] | None,
+    other_annotations: list[Mapping[str, object]],
+) -> None:
+    choices: Final = LiteLLMResponsesTransformationHandler._convert_response_output_to_choices(
+        [dict(_output_message_item(parts))],
+        handle_raw_dict_callback=LiteLLMResponsesTransformationHandler()._handle_raw_dict_response_item,
+    )
+
+    message: Final = choices[0].message
+    assert message.content == parts[0][0]
+    assert getattr(message, "annotations", None) == message_annotations
+    assert message.provider_specific_fields == {"annotations": other_annotations}
 
 
 def test_apply_patch_tool_call_converted_to_chat_completion_tool_call():

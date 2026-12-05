@@ -54,6 +54,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
 )
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params
+from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import partition_annotations
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block_without_text
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     prompt_cache_breakpoint_with_readable_mode,
@@ -766,6 +767,15 @@ def _message_annotations(message: "Message") -> Sequence[ChatCompletionAnnotatio
     return annotations or ()
 
 
+def _message_other_annotations(message: "Message") -> Sequence[ChatCompletionAnnotation]:
+    annotations: Final = _json_field(message.provider_specific_fields, "annotations")
+    return (
+        cast(Sequence[ChatCompletionAnnotation], annotations)  # cast-ok: annotation dicts are only re-indexed
+        if isinstance(annotations, list)
+        else ()
+    )
+
+
 def _message_reasoning_content(message: "Message") -> str | None:
     reasoning_content: str | None = getattr(message, "reasoning_content", None)
     return reasoning_content
@@ -776,9 +786,13 @@ def _message_reasoning_items(message: "Message") -> Sequence[ChatCompletionReaso
     return reasoning_items or ()
 
 
-def _shifted_annotations(messages: Sequence["Message"], offsets: Sequence[int]) -> Iterator[ChatCompletionAnnotation]:
+def _shifted_annotations(
+    messages: Sequence["Message"],
+    offsets: Sequence[int],
+    read: Callable[["Message"], Sequence[ChatCompletionAnnotation]] = _message_annotations,
+) -> Iterator[ChatCompletionAnnotation]:
     for message, offset in zip(messages, offsets):
-        for annotation in _message_annotations(message):
+        for annotation in read(message):
             yield _shift_annotation(annotation, offset)
 
 
@@ -802,6 +816,11 @@ def _fold_choices_into_one(
     texts: Final = tuple(str(message.content or "") for message in content_messages)
     offsets: Final = (0, *accumulate(len(text) for text in texts))
     annotations: Final = tuple(_shifted_annotations(content_messages, offsets))
+    other_annotations: Final = tuple(_shifted_annotations(content_messages, offsets, _message_other_annotations))
+    provider_fields: Final = {
+        **(_tool_search_provider_fields(tool_search_items) or {}),
+        **({"annotations": list(other_annotations)} if other_annotations else {}),
+    }
     reasoning_contents: Final = (*(_message_reasoning_content(m) for m in messages), trailing_reasoning_content)
     reasoning_items: Final = (
         *chain.from_iterable(_message_reasoning_items(m) for m in messages),
@@ -815,7 +834,7 @@ def _fold_choices_into_one(
             tool_calls=list(tool_calls) or None,
             reasoning_content=" ".join(value for value in reasoning_contents if value) or None,
             reasoning_items=_as_chat_reasoning_items(reasoning_items),
-            provider_specific_fields=_tool_search_provider_fields(tool_search_items),
+            provider_specific_fields=provider_fields or None,
         ),
         finish_reason="tool_calls" if tool_calls else "stop",
         index=0,
@@ -1235,14 +1254,19 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     if content_type == "output_text":
                         response_text = content_item.get("text", "")
                         # Extract annotations from content if present
-                        annotations = LiteLLMResponsesTransformationHandler._convert_annotations_to_chat_format(
-                            content_item.get("annotations", None)
+                        annotations, other_annotations = (
+                            LiteLLMResponsesTransformationHandler._convert_annotations_to_chat_format(
+                                content_item.get("annotations", None)
+                            )
                         )
                         choice = Choices(
                             message={
                                 "role": item.get("role", "assistant"),
                                 "content": response_text if response_text else "",
                                 "annotations": annotations,
+                                "provider_specific_fields": (
+                                    {"annotations": list(other_annotations)} if other_annotations else None
+                                ),
                             },
                             finish_reason="stop",
                             index=index,
@@ -1734,14 +1758,17 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     response_text = getattr(content, "text", "")
                     # Extract annotations from content if present
                     raw_annotations = getattr(content, "annotations", None)
-                    annotations = LiteLLMResponsesTransformationHandler._convert_annotations_to_chat_format(
-                        raw_annotations
+                    annotations, other_annotations = (
+                        LiteLLMResponsesTransformationHandler._convert_annotations_to_chat_format(raw_annotations)
                     )
                     msg = Message(
                         role=item.role,
                         content=response_text if response_text else "",
                         reasoning_content=reasoning_content,
                         annotations=annotations,
+                        provider_specific_fields={"annotations": list(other_annotations)}
+                        if other_annotations
+                        else None,
                         reasoning_items=cast(
                             list[ChatCompletionReasoningItem] | None,
                             (list(pending_reasoning_items) or None),
@@ -2383,15 +2410,15 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
     @staticmethod
     def _convert_annotations_to_chat_format(
         annotations: Iterable[object] | None,
-    ) -> list[ChatCompletionAnnotation] | None:
+    ) -> tuple[list[ChatCompletionAnnotation] | None, tuple[object, ...]]:
         """
         Convert annotations from Responses API to Chat Completions format.
 
-        Annotations are already in compatible format between both APIs,
-        so we just need to convert Pydantic models to dicts.
+        Chat Completions only has url_citation, so every other type (file_citation, container_file_citation,
+        file_path) comes back separately for provider_specific_fields["annotations"].
         """
         if not annotations:
-            return None
+            return None, ()
 
         result: Final[list[ChatCompletionAnnotation]] = []
         for annotation in annotations:
@@ -2414,7 +2441,13 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 verbose_logger.debug("Skipping malformed annotation: %s, error: %s", annotation, e)
                 continue
 
-        return result if result else None
+        chat_annotations, other_annotations = partition_annotations(result)
+        return (
+            cast(  # cast-ok: url_citation dicts pass through whole, like the plain Chat Completions path
+                list[ChatCompletionAnnotation] | None, chat_annotations or None
+            ),
+            other_annotations,
+        )
 
     def _map_responses_status_to_finish_reason(self, status: str | None) -> str:
         """Map responses API status to chat completion finish_reason"""
