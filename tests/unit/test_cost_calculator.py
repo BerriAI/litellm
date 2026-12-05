@@ -2032,6 +2032,50 @@ def test_a_chat_or_embedding_call_to_a_deployment_priced_only_per_character_bill
     )
 
 
+@pytest.mark.parametrize(
+    "model_info", [pytest.param({}, id="same-provider"), pytest.param({"litellm_provider": "azure"}, id="foreign")]
+)
+def test_an_embedding_deployment_priced_per_character_like_its_catalog_row_bills_its_own_character_price(
+    model_info: Mapping[str, str],
+) -> None:
+    catalog_rate: Final = litellm.get_model_info("text-embedding-005", custom_llm_provider="vertex_ai")[
+        "input_cost_per_character"
+    ]
+    assert isinstance(catalog_rate, float)
+    response: Final = EmbeddingResponse(
+        model="text-embedding-005",
+        data=[{"object": "embedding", "index": 0, "embedding": [0.1]}],
+        usage=Usage(
+            prompt_tokens=12,
+            completion_tokens=0,
+            total_tokens=12,
+            prompt_tokens_details=PromptTokensDetailsWrapper(character_count=44),
+        ),
+    )
+
+    def cost_on(prices: Mapping[str, float]) -> float:
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "vertex-embedding",
+                    "litellm_params": {"model": "vertex_ai/text-embedding-005", **prices},
+                    "model_info": dict(model_info),
+                }
+            ]
+        )
+        return completion_cost(
+            completion_response=response,
+            model="text-embedding-005",
+            custom_llm_provider="vertex_ai",
+            call_type="aembedding",
+            custom_pricing=bool(prices),
+            router_model_id=router.get_model_list()[0]["model_info"]["id"],
+        )
+
+    assert cost_on({}) == pytest.approx(44 * catalog_rate)
+    assert cost_on({"input_cost_per_character": catalog_rate * 40}) == pytest.approx(44 * catalog_rate * 40)
+
+
 def test_a_deployment_declaring_another_provider_still_describes_a_model_the_cost_map_lacks() -> None:
     litellm.Router(
         model_list=[

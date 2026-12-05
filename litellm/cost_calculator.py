@@ -1009,6 +1009,29 @@ def _cost_map_entry_prices_anything(entry: Mapping[str, object], call_type: str 
     )
 
 
+_CHARACTER_RATE_FIELDS: Final = ("input_cost_per_character", "output_cost_per_character")
+
+
+def _catalog_bills_by_character(
+    entry: Mapping[str, object], model: str | None, custom_llm_provider: str | None
+) -> bool:
+    character_fields: Final = tuple(field for field in _CHARACTER_RATE_FIELDS if entry.get(field) is not None)
+    if not character_fields or model is None:
+        return False
+    catalog: Final = lookup_catalog_model_info(model, custom_llm_provider)
+    return not isinstance(catalog, ModelInfoLookupMiss) and any(
+        catalog.get(field) is not None for field in character_fields
+    )
+
+
+def _deployment_entry_prices_call(
+    entry: Mapping[str, object], call_type: str | None, model: str | None, custom_llm_provider: str | None
+) -> bool:
+    return _cost_map_entry_prices_anything(entry, call_type) or _catalog_bills_by_character(
+        entry, model, custom_llm_provider
+    )
+
+
 def _bedrock_registration_has_prices(entry: Mapping[str, object]) -> bool:
     return _cost_map_entry_prices_anything(entry) or any(
         value is not None and field.startswith("cache_") and is_server_derived_pricing_key(field)
@@ -1152,7 +1175,7 @@ def select_model_name_for_cost_calc(
     if custom_pricing is True:
         if router_model_id is not None and router_model_id in litellm.model_cost:
             entry: Final = litellm.model_cost[router_model_id]
-            if _cost_map_entry_prices_anything(entry, call_type):
+            if _deployment_entry_prices_call(entry, call_type, model, custom_llm_provider):
                 return_model = router_model_id
             else:
                 return_model = model
@@ -1900,6 +1923,7 @@ def completion_cost(
                 custom_pricing,
                 request_pricing_provider or _serving_provider(completion_response, model),
                 call_type,
+                requested_model,
             )
             if custom_pricing is True
             and router_model_id is not None
@@ -2673,11 +2697,12 @@ def foreign_deployment_model_info(
     custom_pricing: bool | None,
     request_provider: str | None,
     call_type: str | None = None,
+    model: str | None = None,
 ) -> ModelInfo | None:
     if custom_pricing is not True or router_model_id is None:
         return None
     entry: Final = _raw_cost_map_entry(router_model_id)
-    if entry is None or not _cost_map_entry_prices_anything(entry, call_type):
+    if entry is None or not _deployment_entry_prices_call(entry, call_type, model, request_provider):
         return None
     declared_provider: Final = cost_map_entry_foreign_provider(entry, request_provider)
     if declared_provider is None:
