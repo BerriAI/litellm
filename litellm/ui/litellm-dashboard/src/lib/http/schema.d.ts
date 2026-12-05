@@ -15956,6 +15956,8 @@ export interface paths {
         /**
          * Test Sandbox Tool Connection
          * @description Create a sandbox with these credentials, run one line of code in it, and delete it.
+         *
+         *     With `sandbox_tool_id` and no `api_key`, the key stored for that tool is used.
          */
         post: operations["test_sandbox_tool_connection_sandbox_tools_test_connection_post"];
         delete?: never;
@@ -53536,6 +53538,8 @@ export interface components {
         /** TestSandboxToolConnectionRequest */
         TestSandboxToolConnectionRequest: {
             litellm_params: components["schemas"]["SandboxToolLiteLLMParams"];
+            /** Sandbox Tool Id */
+            sandbox_tool_id?: string | null;
         };
         /** TestSearchToolConnectionRequest */
         TestSearchToolConnectionRequest: {

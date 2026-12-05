@@ -89,6 +89,11 @@ export const Sandboxes: React.FC<SandboxesProps> = ({ accessToken, userRole }) =
     setFormOpen(true);
   };
 
+  const updateForm = (changes: Partial<SandboxToolFormValues>) => {
+    setForm((current) => ({ ...current, ...changes }));
+    setConnectionTest({ status: "idle" });
+  };
+
   const toggleFallback = (name: string, checked: boolean) =>
     setForm((current) => ({
       ...current,
@@ -101,7 +106,7 @@ export const Sandboxes: React.FC<SandboxesProps> = ({ accessToken, userRole }) =
     if (!accessToken) return;
     setConnectionTest({ status: "running" });
     try {
-      const result = await testSandboxToolConnection(accessToken, buildSandboxToolLiteLLMParams(form));
+      const result = await testSandboxToolConnection(accessToken, buildSandboxToolLiteLLMParams(form), editingId);
       setConnectionTest(
         result.status === "success"
           ? { status: "success", detail: String(result.stdout ?? "").trim() }
@@ -224,7 +229,7 @@ export const Sandboxes: React.FC<SandboxesProps> = ({ accessToken, userRole }) =
                 id="sandbox-tool-name"
                 value={form.sandbox_tool_name}
                 placeholder={t("sandboxes.form.namePlaceholder")}
-                onChange={(event) => setForm({ ...form, sandbox_tool_name: event.target.value })}
+                onChange={(event) => updateForm({ sandbox_tool_name: event.target.value })}
               />
             </div>
             <div className="space-y-2">
@@ -232,7 +237,7 @@ export const Sandboxes: React.FC<SandboxesProps> = ({ accessToken, userRole }) =
               <Select
                 items={providers.map((p) => ({ label: p.ui_friendly_name, value: p.provider_name }))}
                 value={form.sandbox_provider === "" ? null : form.sandbox_provider}
-                onValueChange={(provider: string | null) => setForm({ ...form, sandbox_provider: provider ?? "" })}
+                onValueChange={(provider: string | null) => updateForm({ sandbox_provider: provider ?? "" })}
               >
                 <SelectTrigger id="sandbox-provider" className="w-full">
                   <SelectValue placeholder={t("sandboxes.form.providerPlaceholder")} />
@@ -252,7 +257,7 @@ export const Sandboxes: React.FC<SandboxesProps> = ({ accessToken, userRole }) =
                 id="sandbox-api-key"
                 value={form.api_key ?? ""}
                 placeholder={t(editingId ? "sandboxes.form.apiKeyKeep" : "sandboxes.form.apiKeyPlaceholder")}
-                onChange={(event) => setForm({ ...form, api_key: event.target.value })}
+                onChange={(event) => updateForm({ api_key: event.target.value })}
               />
             </div>
             <div className="space-y-2">
@@ -261,7 +266,7 @@ export const Sandboxes: React.FC<SandboxesProps> = ({ accessToken, userRole }) =
                 id="sandbox-api-base"
                 value={form.api_base ?? ""}
                 placeholder={t("sandboxes.form.apiBasePlaceholder")}
-                onChange={(event) => setForm({ ...form, api_base: event.target.value })}
+                onChange={(event) => updateForm({ api_base: event.target.value })}
               />
             </div>
             <div className="space-y-2">

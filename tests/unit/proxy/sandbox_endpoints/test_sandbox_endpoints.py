@@ -132,3 +132,31 @@ def test_a_sandbox_id_that_was_not_issued_by_this_proxy_is_not_found() -> None:
     with _as(_OWNER):
         response: Final = client.post("/v1/sandboxes/not-a-real-id/run", json={"code": "print(1)"})
     assert response.status_code == 404, response.text
+
+
+@pytest.mark.parametrize(
+    ("typed_key", "expected_key"),
+    [(None, "stored-credential"), ("typed-credential", "typed-credential")],
+)
+def test_testing_a_saved_tool_uses_its_stored_key_unless_one_is_typed(
+    monkeypatch: pytest.MonkeyPatch, typed_key: str | None, expected_key: str
+) -> None:
+    from litellm.proxy.sandbox_endpoints import sandbox_tool_management as management
+
+    stored: Final = {
+        "sandbox_tool_id": "tool-1",
+        "sandbox_tool_name": "saved",
+        "litellm_params": {"sandbox_provider": "e2b", "api_key": "stored-credential"},
+    }
+    monkeypatch.setattr(management, "_prisma_client", lambda: object())
+    monkeypatch.setattr(management, "get_all_sandbox_tools_from_db", AsyncMock(return_value=(stored,)))
+    run: Final = AsyncMock(return_value=CodeExecutionResult(stdout="42\n", stderr="", exit_code=0))
+    params: Final = {"sandbox_provider": "e2b"} | ({"api_key": typed_key} if typed_key else {})
+
+    with _as(_ADMIN), patch.object(litellm, "acode_interpreter_tool", run):
+        response: Final = client.post(
+            "/sandbox_tools/test_connection", json={"litellm_params": params, "sandbox_tool_id": "tool-1"}
+        )
+
+    assert response.status_code == 200, response.text
+    assert run.await_args.kwargs["api_key"] == expected_key

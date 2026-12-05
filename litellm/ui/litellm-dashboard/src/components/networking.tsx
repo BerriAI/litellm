@@ -4871,8 +4871,14 @@ export const updateSandboxTool = async (accessToken: string, sandboxToolId: stri
 export const deleteSandboxTool = async (accessToken: string, sandboxToolId: string) =>
   apiClient.delete(`/sandbox_tools/${sandboxToolId}`, { accessToken });
 
-export const testSandboxToolConnection = async (accessToken: string, litellmParams: object) =>
-  apiClient.post(`/sandbox_tools/test_connection`, { accessToken, body: { litellm_params: litellmParams } });
+export const testSandboxToolConnection = async (
+  accessToken: string,
+  litellmParams: object,
+  sandboxToolId?: string | null,
+) => {
+  const body = { litellm_params: litellmParams, ...(sandboxToolId ? { sandbox_tool_id: sandboxToolId } : {}) };
+  return apiClient.post(`/sandbox_tools/test_connection`, { accessToken, body });
+};
 
 export const listMCPTools = async (
   accessToken: string,

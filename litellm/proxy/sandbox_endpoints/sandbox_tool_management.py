@@ -57,6 +57,7 @@ class TestSandboxToolConnectionRequest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     litellm_params: SandboxToolLiteLLMParams
+    sandbox_tool_id: str | None = None
 
 
 @router.get("/sandbox_tools/list", tags=["Sandbox Tools"], dependencies=[Depends(user_api_key_auth)])
@@ -135,21 +136,35 @@ async def delete_sandbox_tool(sandbox_tool_id: str) -> Mapping[str, str]:
 
 @router.post("/sandbox_tools/test_connection", tags=["Sandbox Tools"], dependencies=[Depends(user_api_key_auth)])
 async def test_sandbox_tool_connection(request: TestSandboxToolConnectionRequest) -> Mapping[str, object]:
-    """Create a sandbox with these credentials, run one line of code in it, and delete it."""
+    """Create a sandbox with these credentials, run one line of code in it, and delete it.
+
+    With `sandbox_tool_id` and no `api_key`, the key stored for that tool is used.
+    """
     params: Final = request.litellm_params
     _validate_provider(params["sandbox_provider"])
+    api_key: Final = params.get("api_key") or await _stored_api_key(request.sandbox_tool_id)
     try:
         result: Final = await litellm.acode_interpreter_tool(
             provider=params["sandbox_provider"],
             code="print(21 * 2)",
             timeout=_TEST_SANDBOX_TIMEOUT_SECONDS,
-            api_key=params.get("api_key"),
+            api_key=api_key,
             api_base=params.get("api_base"),
         )
     except Exception as e:  # noqa: BLE001  # whatever the provider raised is the test result shown to the admin
         verbose_proxy_logger.debug("sandbox test_connection failed: %s", type(e).__name__)
         return {"status": "error", "message": str(e), "error_type": type(e).__name__}
     return {"status": "success", "stdout": result.stdout, "stderr": result.stderr}
+
+
+async def _stored_api_key(sandbox_tool_id: str | None) -> str | None:
+    if sandbox_tool_id is None:
+        return None
+    stored: Final = await get_all_sandbox_tools_from_db(_prisma_client())
+    return next(
+        (tool["litellm_params"].get("api_key") for tool in stored if tool.get("sandbox_tool_id") == sandbox_tool_id),
+        None,
+    )
 
 
 @router.get("/sandbox_tools/ui/available_providers", tags=["Sandbox Tools"], dependencies=[Depends(user_api_key_auth)])

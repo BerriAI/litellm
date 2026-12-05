@@ -58814,6 +58814,17 @@
           "properties": {
             "litellm_params": {
               "$ref": "#/components/schemas/SandboxToolLiteLLMParams"
+            },
+            "sandbox_tool_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Sandbox Tool Id"
             }
           },
           "required": [
@@ -58951,7 +58962,7 @@
       },
       "/sandbox_tools/test_connection": {
         "post": {
-          "description": "Create a sandbox with these credentials, run one line of code in it, and delete it.",
+          "description": "Create a sandbox with these credentials, run one line of code in it, and delete it.\n\nWith `sandbox_tool_id` and no `api_key`, the key stored for that tool is used.",
           "operationId": "test_sandbox_tool_connection_sandbox_tools_test_connection_post",
           "requestBody": {
             "content": {
