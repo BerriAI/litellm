@@ -54,6 +54,11 @@ from litellm.constants import (
     BEDROCK_AGENT_RUNTIME_PASS_THROUGH_ROUTES,
     PASS_THROUGH_HEADER_PREFIX,
 )
+from litellm.cost.image.providers.fal_ai import (
+    fal_ai_passthrough_bills_from_result,
+    fal_ai_passthrough_cost,
+    fal_ai_queue_base,
+)
 from litellm.exceptions import (
     AuthenticationError,
     BlockedPiiEntityError,
@@ -94,11 +99,6 @@ from litellm.llms.deepgram.common_utils import (
     deepgram_speak_registry_key,
     deepgram_speak_requested_model,
     deepgram_speak_websocket_target,
-)
-from litellm.llms.fal_ai.cost_calculator import (
-    fal_ai_passthrough_bills_from_result,
-    fal_ai_passthrough_cost,
-    fal_ai_queue_base,
 )
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.llms.openai.common_utils import OpenAIError as LiteLLMOpenAIError
@@ -3107,6 +3107,7 @@ async def azure_proxy_route(
             is_vector_store_index = is_managed_search_index and part == search_index_name
 
             if is_router_model:
+                await _enforce_batch_input_file_ownership(request, f"/{endpoint}", user_api_key_dict)
                 request_body = await get_request_body(request)
                 is_streaming_request = is_passthrough_request_streaming(request_body)
                 return await open_sse_before_first_byte(
