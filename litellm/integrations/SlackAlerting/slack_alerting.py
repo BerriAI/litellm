@@ -7,7 +7,7 @@ import json
 import os
 import random
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import timedelta
 from functools import partial
 from types import MappingProxyType
@@ -1758,7 +1758,7 @@ Model Info:
             raise ValueError("Missing SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL from environment")
         self._queue_slack_text(slack_webhook_url, formatted_message, alert_type)
 
-    def _queue_slack_text(self, urls: str | list[str], text: str, alert_type: str) -> None:
+    def _queue_slack_text(self, urls: Sequence[str], text: str, alert_type: str) -> None:
         payload: Final[AlertText] = {"text": text}
         for url in (urls,) if isinstance(urls, str) else urls:
             self.log_queue.append(
