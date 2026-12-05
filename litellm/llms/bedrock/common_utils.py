@@ -1411,6 +1411,18 @@ def bedrock_converse_takes_reasoning_effort_block(model: str) -> bool:
     )
 
 
+def bedrock_chat_completions_takes_reasoning_effort(model: str, effort: str) -> bool:
+    """Whether AWS's native Chat Completions takes an effort level the model's Converse row turns off.
+
+    Data-driven from the price-map ``supports_bedrock_chat_completions_<level>_reasoning_effort`` flag. GPT 5.4 and
+    5.5 take ``minimal`` there while Converse answers it with a 400 (both checked live on 2026-12-05).
+    """
+    return any(
+        entry is not None and entry.get(f"supports_bedrock_chat_completions_{effort}_reasoning_effort") is True
+        for entry in _bedrock_inference_profile_entries(model)
+    )
+
+
 def bedrock_runtime_chat_completions_serves_tools_with_reasoning(model: str) -> bool:
     """Whether AWS's native Chat Completions serves this model's function tools with any ``reasoning_effort``.
 

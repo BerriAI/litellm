@@ -1178,7 +1178,11 @@ def test_supported_params_leave_out_what_each_family_refuses(local_cost_map, mod
 def test_sampling_params_follow_the_cost_map_row(
     local_cost_map, fake_aws_env, model, row_supports_sampling, sampling_kept
 ):
-    row = {"litellm_provider": "bedrock_converse", "mode": "chat", "supports_sampling_params": row_supports_sampling}
+    row: Final = {
+        "litellm_provider": "bedrock_converse",
+        "mode": "chat",
+        "supports_sampling_params": row_supports_sampling,
+    }
     litellm.register_model({model: row})
     requests, client = _recording_client(json=_chat_completion_json("ok", model))
     litellm.completion(
@@ -1189,7 +1193,7 @@ def test_sampling_params_follow_the_cost_map_row(
         drop_params=True,
         client=client,
     )
-    sent = json.loads(requests[0].content)
+    sent: Final = json.loads(requests[0].content)
     assert (sent.get("temperature"), sent.get("top_p")) == ((0.2, 0.9) if sampling_kept else (None, None))
 
 
@@ -1243,6 +1247,36 @@ def test_effort_levels_aws_takes_reach_it_on_chat_completions(local_cost_map, fa
     assert json.loads(requests[0].content)["reasoning_effort"] == reasoning_effort
 
 
+@pytest.mark.parametrize("row_takes_minimal_natively", [True, False])
+def test_chat_completions_minimal_follows_the_route_flag_on_the_row(
+    local_cost_map, fake_aws_env, row_takes_minimal_natively
+):
+    """A row that turns ``minimal`` off for Converse lets it through on the native route only when it sets
+    ``supports_bedrock_chat_completions_minimal_reasoning_effort``, whatever the model is called."""
+    model_id: Final = "us.example.reasoner-2"
+    litellm.register_model(
+        {
+            model_id: {
+                "litellm_provider": "bedrock_converse",
+                "mode": "chat",
+                "supports_reasoning": True,
+                "supports_minimal_reasoning_effort": False,
+                "supports_bedrock_chat_completions_minimal_reasoning_effort": row_takes_minimal_natively,
+            }
+        }
+    )
+    requests, client = _recording_client(json=_chat_completion_json("ok", model_id))
+    litellm.completion(
+        model=f"bedrock/chat_completions/{model_id}",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort="minimal",
+        drop_params=True,
+        client=client,
+    )
+    sent: Final = json.loads(requests[0].content)
+    assert sent.get("reasoning_effort") == ("minimal" if row_takes_minimal_natively else None)
+
+
 def test_amazon_ergo_sends_its_fixed_sampling_values_on_chat_completions(local_cost_map, fake_aws_env):
     """AWS's native endpoint takes Ergo's ``temperature`` only at 1 and ``top_p`` only at 0.99, so those values go
     through while any other is refused before sending."""
@@ -1254,7 +1288,7 @@ def test_amazon_ergo_sends_its_fixed_sampling_values_on_chat_completions(local_c
         top_p=0.99,
         client=client,
     )
-    sent = json.loads(requests[0].content)
+    sent: Final = json.loads(requests[0].content)
     assert (sent["temperature"], sent["top_p"]) == (1, 0.99)
 
 
