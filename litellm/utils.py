@@ -40,10 +40,12 @@ from io import StringIO
 from os.path import abspath, dirname, join
 from pathlib import PurePath
 from types import MappingProxyType
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import dotenv
 import httpx
 import openai
+from annotated_types import Predicate
 from httpx import Proxy
 from httpx._utils import get_environment_proxies
 from openai.lib import _parsing, _pydantic  # pyright: ignore[reportPrivateUsage]  # OpenAI parser module is private
@@ -55,6 +57,7 @@ from pydantic import (
     JsonValue,
     NonNegativeFloat,
     Strict,
+    StrictInt,
     StringConstraints,
     TypeAdapter,
     ValidationError,
@@ -309,6 +312,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     OffPeakPricing,
+    OffPeakWindow,
     ProviderField,
     ProviderSpecificModelInfo,
     RawRequestTypedDict,
@@ -373,7 +377,7 @@ from collections.abc import (
 )
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
-from typing_extensions import assert_never
+from typing_extensions import ReadOnly, TypedDict, assert_never
 
 FileTypes: TypeAlias = _FileTypes
 TextChoices: TypeAlias = _TextChoices
@@ -4722,7 +4726,64 @@ def _prices_tokens_without_cache_read_price(value: Mapping[str, object]) -> bool
     )
 
 
-_OFF_PEAK_PRICING: Final = TypeAdapter(OffPeakPricing)
+_OFF_PEAK_HOURS: Final = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]")
+_OFF_PEAK_DAY_NAMES: Final = frozenset(
+    {
+        "mon",
+        "monday",
+        "tue",
+        "tues",
+        "tuesday",
+        "wed",
+        "wednesday",
+        "thu",
+        "thur",
+        "thurs",
+        "thursday",
+        "fri",
+        "friday",
+        "sat",
+        "saturday",
+        "sun",
+        "sunday",
+    }
+)
+
+
+def _reads_as_off_peak_hours(hours: str | Sequence[str]) -> bool:
+    return all(_OFF_PEAK_HOURS.fullmatch(window) for window in ((hours,) if isinstance(hours, str) else hours))
+
+
+def _reads_as_weekday(day: int | str) -> bool:
+    return 1 <= day <= 7 if isinstance(day, int) else day.strip().lower() in _OFF_PEAK_DAY_NAMES
+
+
+def _reads_as_timezone(name: str) -> bool:
+    if not name.strip():
+        return True
+    try:
+        ZoneInfo(name.strip())
+    except (ZoneInfoNotFoundError, ValueError):
+        return False
+    return True
+
+
+_OffPeakHours: TypeAlias = Annotated[str | Sequence[str], Predicate(_reads_as_off_peak_hours)]
+
+
+class _ReadableOffPeakWindow(OffPeakWindow, total=False):
+    hours_utc: ReadOnly[_OffPeakHours]
+    weekdays: ReadOnly[Sequence[Annotated[StrictInt | str, Predicate(_reads_as_weekday)]]]
+
+
+@with_config(ConfigDict(extra="allow"))
+class _ReadableOffPeakPricing(OffPeakPricing, total=False):
+    hours_utc: ReadOnly[_OffPeakHours]
+    windows: ReadOnly[Sequence[_ReadableOffPeakWindow]]
+    weekday_timezone: ReadOnly[Annotated[str, Predicate(_reads_as_timezone)]]
+
+
+_OFF_PEAK_PRICING: Final = TypeAdapter(_ReadableOffPeakPricing)
 _OFF_PEAK_FIELDS: Final = OffPeakPricing.__required_keys__ | OffPeakPricing.__optional_keys__
 _OFF_PEAK_RATES: Final = "|".join(
     sorted(field for field in _OFF_PEAK_FIELDS if "cost" in field and "_above_" not in field)
@@ -4733,6 +4794,20 @@ _OFF_PEAK_BANDS: Final = TypeAdapter(
         Annotated[NonNegativeFloat, Strict(), AllowInfNan(False)],
     ]
 )
+
+
+_OFF_PEAK_WINDOW_FIELDS: Final = OffPeakWindow.__required_keys__ | OffPeakWindow.__optional_keys__
+
+
+def _off_peak_field(loc: tuple[int | str, ...]) -> str:
+    return (
+        ".".join(
+            str(part)
+            for index, part in enumerate(loc)
+            if index == 0 or isinstance(part, int) or part in _OFF_PEAK_WINDOW_FIELDS
+        )
+        or "off_peak_pricing"
+    )
 
 
 def _off_peak_problem(registration: Mapping[str, object]) -> ValidationError | None:
@@ -4755,10 +4830,7 @@ def _warn_unreadable_off_peak_pricing(
             verbose_logger.warning(
                 "register_model: model=%s has off_peak_pricing fields LiteLLM cannot read, and pricing ignores them: %s.%s",
                 warning_display_name or key,
-                ", ".join(
-                    ".".join(str(part) for part in error["loc"] if part != "[key]") or "off_peak_pricing"
-                    for error in problem.errors()
-                ),
+                ", ".join(dict.fromkeys(_off_peak_field(error["loc"]) for error in problem.errors())),
                 (
                     " An unknown priced_at prices the call at its completion time."
                     if any("priced_at" in error["loc"] for error in problem.errors())
@@ -7630,9 +7702,6 @@ def _check_provider_match(model_info: dict, custom_llm_provider: str | None) -> 
             return False
 
     return True
-
-
-from typing_extensions import ReadOnly, TypedDict
 
 
 @with_config(ConfigDict(extra="allow", strict=True, hide_input_in_errors=True))
