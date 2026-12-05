@@ -177,7 +177,7 @@ def _price_from(
         return _Attempt(name, candidate.custom_llm_provider, (candidate, counted))
 
     attempts: Final = islice(
-        accumulate(enumerate(names), next_attempt, initial=_Attempt[_Counted](None, carried_provider, None)),
+        accumulate(enumerate(names), next_attempt, initial=_Attempt(None, carried_provider, None)),
         1,
         None,
     )
