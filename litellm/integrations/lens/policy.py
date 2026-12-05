@@ -5,7 +5,8 @@ from typing import TYPE_CHECKING, Final, TypeVar
 
 from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
-from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS, PROXY_DB_LOOKUP_DEADLINE_SECONDS
+from litellm._internal_context import service_target
+from litellm.constants import AUTH_OBJECTS_TARGET, LITELLM_PROXY_MASTER_KEY_ALIAS, PROXY_DB_LOOKUP_DEADLINE_SECONDS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
@@ -138,11 +139,12 @@ async def lens_owner_restrictions(owners: frozenset[str]) -> Mapping[str, bool]:
         return local
 
     deadline: Final = asyncio.get_running_loop().time() + PROXY_DB_LOOKUP_DEADLINE_SECONDS
-    shared: Final[Mapping[AuthObject, object] | None] = (
-        await _before_privacy_deadline(user_api_key_cache.store.read_missing(tuple(pending.values())), deadline)
-        if user_api_key_cache.has_redis
-        else {}
-    )
+    with service_target(AUTH_OBJECTS_TARGET):
+        shared: Final[Mapping[AuthObject, object] | None] = (
+            await _before_privacy_deadline(user_api_key_cache.store.read_missing(tuple(pending.values())), deadline)
+            if user_api_key_cache.has_redis
+            else {}
+        )
     found: Final[Mapping[AuthObject, object]] = shared or {}
     cached: Final = {owner: decision for owner, key in pending.items() if isinstance(decision := found.get(key), bool)}
     known: Final = local | cached
