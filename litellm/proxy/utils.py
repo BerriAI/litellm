@@ -5237,7 +5237,11 @@ class ProxyLogging:
         if read_tap is not None:
             if not ProxyLogging._refuse_messages_stream(request_data, error):
                 return None
-            return partial(ProxyLogging._bill_read_messages_stream, request_data, read_tap=read_tap)
+            logging_obj: Final = request_data.get("litellm_logging_obj")
+            if not isinstance(logging_obj, Logging) or (stop_provider_stream := logging_obj.on_stream_refused) is None:
+                return partial(ProxyLogging._bill_read_messages_stream, request_data, read_tap=read_tap)
+            logging_obj.on_stream_refused = None
+            return lambda _: stop_provider_stream()
         if not ProxyLogging._refuse_cut_off_chat_stream(request_data, error, provider_stream):
             return None
         return partial(ProxyLogging._bill_cut_off_chat_stream, provider_stream)
@@ -5312,9 +5316,7 @@ class ProxyLogging:
         logging_obj: Final = request_data.get("litellm_logging_obj")
         if unlogged_billing is None or not isinstance(logging_obj, Logging):
             return
-        stop_provider_stream: Final = logging_obj.on_stream_refused
-        logging_obj.on_stream_refused = None
-        await (stop_provider_stream() if stop_provider_stream is not None else unlogged_billing(logging_obj))
+        await unlogged_billing(logging_obj)
 
     @staticmethod
     async def _bill_cut_off_chat_stream(provider_stream: object, logging_obj: Logging) -> None:
