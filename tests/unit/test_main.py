@@ -13229,7 +13229,10 @@ def test_an_undeclared_sibling_of_a_declaring_deployment_gets_the_request_untouc
 
 
 def _anthropic_chat_body_sent(
-    respx_mock: respx.MockRouter, model_info: Mapping[str, object] | None, **params: object
+    respx_mock: respx.MockRouter,
+    model_info: Mapping[str, object] | None,
+    model: str = "anthropic/claude-opus-5-5",
+    **params: object,
 ) -> Mapping[str, object]:
     route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
         return_value=httpx.Response(
@@ -13245,8 +13248,64 @@ def _anthropic_chat_body_sent(
             },
         )
     )
-    completion(model="anthropic/claude-opus-5-5", messages=_HELLO, model_info=model_info, max_tokens=4096, **params)
+    completion(model=model, messages=_HELLO, model_info=model_info, max_tokens=4096, **params)
     return json.loads(route.calls.last.request.content)
+
+
+@pytest.fixture
+def claude_thinking_rows(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
+    from litellm.litellm_core_utils.get_model_cost_map import (
+        GetModelCostMap,
+        ModelCostMapReloaded,
+        install_model_cost_map,
+    )
+
+    row: Final = {
+        "litellm_provider": "anthropic",
+        "mode": "chat",
+        "max_input_tokens": 200000,
+        "max_output_tokens": 64000,
+        "supports_reasoning": True,
+    }
+    monkeypatch.setattr(litellm, "model_cost", litellm.model_cost)
+    catalog: Final = {
+        **GetModelCostMap.load_local_model_cost_map(),
+        "claude-thinks-by-default": {**row, "thinking_on_by_default": True},
+        "claude-thinks-on-request": row,
+    }
+    assert isinstance(install_model_cost_map(json.dumps(catalog).encode()), ModelCostMapReloaded)
+    return "claude-thinks-by-default", "claude-thinks-on-request"
+
+
+def test_thinking_false_turns_off_the_thinking_a_claude_model_does_by_default(
+    claude_thinking_rows: tuple[str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"anthropic/{claude_thinking_rows[0]}"
+
+    turned_off: Final = _anthropic_chat_body_sent(respx_mock, None, model, thinking=False)
+
+    assert turned_off["thinking"] == {"type": "disabled"}
+    assert turned_off == _anthropic_chat_body_sent(respx_mock, None, model, thinking={"type": "disabled"})
+
+
+def test_thinking_false_sends_no_thinking_to_a_claude_model_that_thinks_only_on_request(
+    claude_thinking_rows: tuple[str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"anthropic/{claude_thinking_rows[1]}"
+
+    assert _anthropic_chat_body_sent(respx_mock, None, model, thinking=False) == _anthropic_chat_body_sent(
+        respx_mock, None, model
+    )
+
+
+def test_thinking_false_sends_no_thinking_where_the_provider_does_not_read_it(
+    claude_thinking_rows: tuple[str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"openai/{claude_thinking_rows[0]}"
+
+    assert _chat_body_sent(respx_mock, model, None, None, thinking=False) == _chat_body_sent(
+        respx_mock, model, None, None
+    )
 
 
 _OPUS_DECLARING_LOW_AND_HIGH: Final = {"id": "opus-1", "reasoning_effort_levels": ["low", "high"]}

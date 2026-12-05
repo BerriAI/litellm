@@ -27,7 +27,7 @@ it above.
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, TypeAlias, get_args
+from typing import Final, Literal, TypeAlias, get_args
 
 import litellm
 from litellm._logging import verbose_logger
@@ -183,6 +183,24 @@ def provider_reads_thinking(thinking: object, *, model: str, custom_llm_provider
     return "thinking" in (get_supported_openai_params(model=model, custom_llm_provider=custom_llm_provider) or ())
 
 
+def _thinking_with_false_as_disabled(
+    thinking: AnthropicThinkingParam | Literal[False] | None,
+    *,
+    model: str,
+    custom_llm_provider: str,
+    drop_params: bool,
+) -> AnthropicThinkingParam | None:
+    if thinking is not False:
+        return thinking
+    disabled: Final = AnthropicThinkingParam(type="disabled")
+    omitting_thinking_keeps_it_on: Final = AnthropicModelInfo.thinks_by_default(
+        model, custom_llm_provider
+    ) and provider_reads_thinking(
+        disabled, model=model, custom_llm_provider=custom_llm_provider, drop_params=drop_params
+    )
+    return disabled if omitting_thinking_keeps_it_on else None
+
+
 def adaptive_thinking_beside_effort(
     thinking: AnthropicThinkingParam | None,
     effort: object,
@@ -326,7 +344,7 @@ class ChatReasoning:
 
 def resolve_chat_reasoning(
     reasoning_effort: RequestedReasoningEffort,
-    thinking: AnthropicThinkingParam | None,
+    requested_thinking: AnthropicThinkingParam | Literal[False] | None,
     output_config: Mapping[str, object] | None,
     *,
     model: str,
@@ -345,6 +363,9 @@ def resolve_chat_reasoning(
             drop_params=drop_params,
         )
 
+    thinking: Final = _thinking_with_false_as_disabled(
+        requested_thinking, model=model, custom_llm_provider=custom_llm_provider, drop_params=drop_params
+    )
     explicit: Final = resolve(reasoning_effort)
     output: Final = resolve(output_config).value
     if thinking is None or deployment_reasoning_effort_levels(deployment_model_info) is None:

@@ -764,7 +764,7 @@ async def acompletion(
     model_list: Sequence[object] | None = None,  # pass in a list of api_base,keys, etc.
     extra_headers: Mapping[str, object] | None = None,
     # Optional liteLLM function params
-    thinking: AnthropicThinkingParam | None = None,
+    thinking: AnthropicThinkingParam | bool | None = None,
     web_search_options: OpenAIWebSearchOptions | None = None,
     include_server_side_tool_invocations: bool | None = None,
     # Session management
@@ -6011,7 +6011,7 @@ def completion(
     api_key: str | None = None,
     model_list: Sequence[object] | None = None,  # pass in a list of api_base,keys, etc.
     # Optional liteLLM function params
-    thinking: AnthropicThinkingParam | None = None,
+    thinking: AnthropicThinkingParam | bool | None = None,
     # Session management
     shared_session: Optional["ClientSession"] = None,
     # Per-request JSON schema validation (overrides litellm.enable_json_schema_validation)
