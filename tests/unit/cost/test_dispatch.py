@@ -15952,6 +15952,23 @@ def test_a_call_is_priced_from_the_pricing_providers_row_over_the_routing_provid
     assert cost > 0
 
 
+def test_a_name_whose_tokens_cannot_be_counted_does_not_lend_its_provider_to_the_ai21_catalog_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {"token-route-model": _token_priced_row("ai21")})
+    count_tokens: Final = litellm.utils.get_token_counter_new()
+
+    def refuse_ai21_chat_names(model: str, *args: object, **kwargs: object) -> int:
+        if model.startswith("ai21_chat/"):
+            raise ValueError(f"no tokenizer for {model}")
+        return count_tokens(model, *args, **kwargs)
+
+    monkeypatch.setattr(litellm.utils, "get_token_counter_new", lambda: refuse_ai21_chat_names)
+
+    with pytest.raises(ValueError, match="no tokenizer for ai21_chat/token-route-model"):
+        completion_cost(model="ai21_chat/token-route-model", prompt="a prompt priced by its tokens", completion="")
+
+
 def test_completion_text_without_a_response_is_billed_at_the_output_rate(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "model_cost", {"token-route-model": _token_priced_row("openai")})
     completion: Final = "the words the model wrote back"

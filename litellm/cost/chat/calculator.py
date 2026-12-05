@@ -17,7 +17,7 @@ from litellm.cost.shared.candidates import (
     Candidate,
     ModelNameCandidates,
     model_name_candidates,
-    price_first_candidate,
+    price_first_counted_candidate,
     response_carries_usage,
 )
 from litellm.cost.shared.constants import (
@@ -92,17 +92,23 @@ class _BilledUnits:
 def token_cost(request: CostRequest) -> float:
     """The cost of a call priced per token, or per character, second, or search unit where the model is priced so"""
     raise_for_decisions_response_without_usage(request.completion_response)
-    custom_llm_provider: Final = request.pricing_provider or request.custom_llm_provider
     if request.call_type == CallTypes.aresponses_websocket.value and isinstance(
         request.completion_response, LiteLLMRealtimeStreamLoggingObject
     ):
         tier_parts: Final = split_responses_ws_logging_object_by_service_tier(request.completion_response)
         if tier_parts is not None:
+            custom_llm_provider: Final = request.pricing_provider or request.custom_llm_provider
             return sum(
-                token_cost(replace(request, completion_response=part, custom_llm_provider=custom_llm_provider))
+                _single_tier_token_cost(
+                    replace(request, completion_response=part, custom_llm_provider=custom_llm_provider)
+                )
                 for part in tier_parts
             )
+    return _single_tier_token_cost(request)
 
+
+def _single_tier_token_cost(request: CostRequest) -> float:
+    custom_llm_provider: Final = request.pricing_provider or request.custom_llm_provider
     provider_usage: Final = get_usage_object(completion_response=request.completion_response)
     usage: Final = without_provider_stated_cost(provider_usage) if request.custom_pricing else provider_usage
     if is_unbilled_anthropic_refusal(
@@ -187,28 +193,29 @@ def token_cost(request: CostRequest) -> float:
             else None
         ),
     )
-    return price_first_candidate(
+    return price_first_counted_candidate(
         names,
         completion_response=request.completion_response,
         custom_llm_provider=custom_llm_provider,
         pricing_provider=request.pricing_provider,
         region_name=request.region_name,
         litellm_logging_obj=request.litellm_logging_obj,
-        price=lambda candidate: _candidate_cost(request, pricing, candidate),
+        count=lambda name: pricing.response_counts or _text_token_counts(request, name),
+        price=lambda candidate, counts: _candidate_cost(request, pricing, candidate, counts),
     )
 
 
-def _billed_units(request: CostRequest, pricing: _TokenPricing, candidate: Candidate) -> _BilledUnits:
-    counts: Final = pricing.response_counts or ResponseTokenCounts(
+def _text_token_counts(request: CostRequest, name: str) -> ResponseTokenCounts:
+    return ResponseTokenCounts(
         prompt_tokens=(
-            token_counter(model=candidate.name, messages=request.messages)
+            token_counter(model=name, messages=request.messages)
             if len(request.messages) > 0
-            else token_counter(model=candidate.name, text=request.prompt)
+            else token_counter(model=name, text=request.prompt)
             if len(request.prompt) > 0
             else 0
         ),
         completion_tokens=token_counter(
-            model=candidate.name,
+            model=name,
             text=request.completion
             if request.completion is None or isinstance(request.completion, str)
             else list(request.completion),
@@ -216,6 +223,9 @@ def _billed_units(request: CostRequest, pricing: _TokenPricing, candidate: Candi
         cache_creation_input_tokens=None,
         cache_read_input_tokens=None,
     )
+
+
+def _billed_units(request: CostRequest, counts: ResponseTokenCounts, candidate: Candidate) -> _BilledUnits:
     billed_units: Final[RerankBilledUnits | None] = (
         ((request.completion_response.meta or {}).get("billed_units") or {})
         if request.call_type in RERANK_CALL_TYPES and isinstance(request.completion_response, RerankResponse)
@@ -252,11 +262,13 @@ def _billed_units(request: CostRequest, pricing: _TokenPricing, candidate: Candi
     )
 
 
-def _candidate_cost(request: CostRequest, pricing: _TokenPricing, candidate: Candidate) -> float:
+def _candidate_cost(
+    request: CostRequest, pricing: _TokenPricing, candidate: Candidate, counts: ResponseTokenCounts
+) -> float:
     if verbose_logger.isEnabledFor(logging.DEBUG):
         verbose_logger.debug("selected model name for cost calculation: %s", candidate.name)
     custom_llm_provider: Final = candidate.custom_llm_provider
-    billed: Final = _billed_units(request, pricing, candidate)
+    billed: Final = _billed_units(request, counts, candidate)
     response_time_ms: Final = response_time_ms_for_cost(
         completion_response=request.completion_response,
         litellm_logging_obj=request.litellm_logging_obj,
