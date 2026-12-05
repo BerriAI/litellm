@@ -706,6 +706,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             ("project_id".to_owned(), identity.project_id.clone()),
         ];
         entities.extend(accounting.customer_entities);
+        entities.extend(accounting.budget_period_entities);
         entities.push(("agent_id".to_owned(), row.agent_id.clone()));
         entities.push((
             "proxy_budget_name".to_owned(),

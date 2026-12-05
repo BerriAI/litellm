@@ -360,3 +360,106 @@ async def test_queue_size_reduction_with_large_volume(monkeypatch, spend_queue):
     )
     assert aggregated["user_list_transactions"]["user1"] == 200 * 0.5
     assert aggregated["key_list_transactions"]["key1"] == 300 * 1.0
+
+
+_PERIOD_ONE_END: Final = "2026-11-01T00:00:00.000000"
+_PERIOD_TWO_END: Final = "2026-12-01T00:00:00.000000"
+
+
+@pytest.mark.asyncio
+async def test_charges_from_different_budget_periods_are_never_merged_and_the_total_keeps_every_charge(
+    spend_queue: SpendUpdateQueue,
+) -> None:
+    for update in (
+        SpendUpdateQueueItem(
+            entity_type=Litellm_EntityType.KEY,
+            entity_id="key",
+            response_cost=2.0,
+            budget_period_end=_PERIOD_ONE_END,
+            budget_duration="30d",
+        ),
+        SpendUpdateQueueItem(
+            entity_type=Litellm_EntityType.KEY,
+            entity_id="key",
+            response_cost=0.5,
+            budget_period_end=_PERIOD_ONE_END,
+            budget_duration="30d",
+        ),
+        SpendUpdateQueueItem(
+            entity_type=Litellm_EntityType.KEY,
+            entity_id="key",
+            response_cost=3.0,
+            budget_period_end=_PERIOD_TWO_END,
+            budget_duration="30d",
+        ),
+        SpendUpdateQueueItem(entity_type=Litellm_EntityType.KEY, entity_id="key", response_cost=5.0),
+        SpendUpdateQueueItem(
+            entity_type=Litellm_EntityType.TEAM,
+            entity_id="team",
+            response_cost=1.0,
+            budget_period_end=_PERIOD_ONE_END,
+            budget_duration="30d",
+        ),
+    ):
+        await spend_queue.update_queue.put(update)
+    await spend_queue.aggregate_queue_updates()
+
+    aggregated: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions()
+
+    assert aggregated["key_list_transactions"] == {"key": 10.5}
+    assert aggregated["team_list_transactions"] == {"team": 1.0}
+    assert sorted(
+        (charge["field"], charge["entity_id"], charge["budget_period_end"], charge["spend"])
+        for charge in aggregated["budget_period_charges"]
+    ) == [
+        ("key_list_transactions", "key", _PERIOD_ONE_END, 2.5),
+        ("key_list_transactions", "key", _PERIOD_TWO_END, 3.0),
+        ("team_list_transactions", "team", _PERIOD_ONE_END, 1.0),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "update",
+    [
+        SpendUpdateQueueItem(entity_type=Litellm_EntityType.KEY, entity_id="key", response_cost=2.0),
+        SpendUpdateQueueItem(
+            entity_type=Litellm_EntityType.KEY,
+            entity_id="key",
+            response_cost=2.0,
+            budget_period_end="not a time",
+            budget_duration="30d",
+        ),
+        SpendUpdateQueueItem(
+            entity_type=Litellm_EntityType.ORGANIZATION,
+            entity_id="key",
+            response_cost=2.0,
+            budget_period_end=_PERIOD_ONE_END,
+            budget_duration="30d",
+        ),
+        SpendUpdateQueueItem(
+            entity_type=Litellm_EntityType.KEY,
+            entity_id="key",
+            response_cost=0.0,
+            budget_period_end=_PERIOD_ONE_END,
+            budget_duration="30d",
+        ),
+        SpendUpdateQueueItem(
+            entity_type=Litellm_EntityType.KEY, entity_id="key", response_cost=2.0, budget_period_end=_PERIOD_ONE_END
+        ),
+    ],
+    ids=["no-period", "malformed-period", "entity-without-a-resettable-period", "zero-cost", "no-budget-duration"],
+)
+async def test_a_charge_without_a_usable_budget_period_keeps_the_legacy_payload_shape(
+    spend_queue: SpendUpdateQueue, update: SpendUpdateQueueItem
+) -> None:
+    await spend_queue.add_update(update)
+
+    aggregated: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions()
+
+    assert "budget_period_charges" not in aggregated
+    assert (
+        sum((aggregated["key_list_transactions"] or {}).values())
+        + sum((aggregated["org_list_transactions"] or {}).values())
+        == update["response_cost"]
+    )

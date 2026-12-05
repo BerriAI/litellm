@@ -111,6 +111,9 @@ pub struct Accounting {
     pub windows: Vec<AccountingWindow>,
     /// `customer_hierarchy_ids_from_request(...).entities()`.
     pub customer_entities: Vec<(String, Option<String>)>,
+    /// `ledger_period_entities(...)`: the key, user, and team budget period each charge completed in. Empty when the
+    /// host predates them, so the charge applies in full.
+    pub budget_period_entities: Vec<(String, Option<String>)>,
     pub customer_windows: Vec<CustomerWindow>,
     #[serde(deserialize_with = "counter_keys")]
     pub committed_tracked: Vec<SpendCounter>,

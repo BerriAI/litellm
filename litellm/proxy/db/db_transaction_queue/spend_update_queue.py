@@ -1,18 +1,50 @@
 import asyncio
+from collections.abc import Sequence
+from math import inf
 from typing import Final
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import LITELLM_ASYNCIO_QUEUE_MAXSIZE
 from litellm.proxy._types import (
+    BudgetPeriodCharge,
     DBSpendUpdateTransactions,
     Litellm_EntityType,
     SpendUpdateQueueItem,
+)
+from litellm.proxy.db.budget_period_charges import (
+    PERIOD_ENTITY_BY_TYPE,
+    budget_period,
+    summed_charges,
+    with_charges,
 )
 from litellm.proxy.db.db_transaction_queue.base_update_queue import (
     BaseUpdateQueue,
     service_logger_obj,
 )
 from litellm.types.services import ServiceTypes
+
+
+def _budget_period_charge(update: SpendUpdateQueueItem) -> BudgetPeriodCharge | None:
+    entity_type: Final = update.get("entity_type")
+    entity: Final = None if entity_type is None else PERIOD_ENTITY_BY_TYPE.get(entity_type)
+    period: Final = budget_period(update.get("budget_period_end"), update.get("budget_duration"))
+    entity_id: Final = update.get("entity_id")
+    spend: Final = update.get("response_cost")
+    if entity is None or period is None or not entity_id:
+        return None
+    if spend is None or not 0 < spend < inf:
+        return None
+    return BudgetPeriodCharge(
+        field=entity.field,
+        entity_id=entity_id,
+        budget_period_end=period.end,
+        budget_duration=period.duration,
+        spend=spend,
+    )
+
+
+def _budget_period_charges(updates: Sequence[SpendUpdateQueueItem]) -> tuple[BudgetPeriodCharge, ...]:
+    return summed_charges(charge for update in updates if (charge := _budget_period_charge(update)) is not None)
 
 
 class SpendUpdateQueue(BaseUpdateQueue):
@@ -113,7 +145,10 @@ class SpendUpdateQueue(BaseUpdateQueue):
         Value=SpendUpdateQueueItem
         """
         for update in updates:
-            _key = f"{update.get('entity_type')}:{update.get('entity_id')}"
+            _key = (
+                f"{update.get('entity_type')}:{update.get('entity_id')}"
+                f":{update.get('budget_period_end') or ''}:{update.get('budget_duration') or ''}"
+            )
             if _key not in _in_memory_map:
                 # avoid mutating caller-owned dicts while aggregating queue entries
                 _in_memory_map[_key] = update.copy()
@@ -133,7 +168,7 @@ class SpendUpdateQueue(BaseUpdateQueue):
     ) -> DBSpendUpdateTransactions:
         """Aggregate updates by entity type."""
         # Initialize all transaction lists as empty dicts
-        db_spend_update_transactions: Final = DBSpendUpdateTransactions(
+        fixed_transactions: Final = DBSpendUpdateTransactions(
             user_list_transactions={},
             end_user_list_transactions={},
             key_list_transactions={},
@@ -148,27 +183,28 @@ class SpendUpdateQueue(BaseUpdateQueue):
             customer_org_list_transactions={},
             customer_team_list_transactions={},
             customer_member_list_transactions={},
-            **(
-                {
-                    "app_list_transactions": dict[str, float](),
-                    "app_group_list_transactions": dict[str, float](),
-                    "app_group_customer_org_list_transactions": dict[str, float](),
-                    "app_customer_org_list_transactions": dict[str, float](),
-                    "app_customer_member_list_transactions": dict[str, float](),
-                }
-                if any(
-                    update.get("entity_type")
-                    in (
-                        Litellm_EntityType.APP,
-                        Litellm_EntityType.APP_GROUP,
-                        Litellm_EntityType.APP_GROUP_CUSTOMER_ORG,
-                        Litellm_EntityType.APP_CUSTOMER_ORG,
-                        Litellm_EntityType.APP_CUSTOMER_MEMBER,
-                    )
-                    for update in updates
+        )
+        db_spend_update_transactions: Final[DBSpendUpdateTransactions] = (
+            {
+                **fixed_transactions,
+                "app_list_transactions": dict[str, float](),
+                "app_group_list_transactions": dict[str, float](),
+                "app_group_customer_org_list_transactions": dict[str, float](),
+                "app_customer_org_list_transactions": dict[str, float](),
+                "app_customer_member_list_transactions": dict[str, float](),
+            }
+            if any(
+                update.get("entity_type")
+                in (
+                    Litellm_EntityType.APP,
+                    Litellm_EntityType.APP_GROUP,
+                    Litellm_EntityType.APP_GROUP_CUSTOMER_ORG,
+                    Litellm_EntityType.APP_CUSTOMER_ORG,
+                    Litellm_EntityType.APP_CUSTOMER_MEMBER,
                 )
-                else {}
-            ),
+                for update in updates
+            )
+            else fixed_transactions
         )
 
         # Map entity types to their corresponding transaction dictionary keys
@@ -267,7 +303,7 @@ class SpendUpdateQueue(BaseUpdateQueue):
 
             transactions_dict[entity_id] += response_cost or 0
 
-        return db_spend_update_transactions
+        return with_charges(db_spend_update_transactions, _budget_period_charges(updates))
 
     async def _emit_new_item_added_to_queue_event(
         self,
