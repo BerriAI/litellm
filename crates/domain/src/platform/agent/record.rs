@@ -409,6 +409,21 @@ impl AgentSpec {
         }
     }
 
+    /// Whether a caller of `team`, acting for `user`, is inside the owner scope of the agent: every
+    /// caller of the organization for an organization-owned agent, the team's callers for a
+    /// team-owned definition and only the owner's own keys for a user-owned one (§8.23.7.1). The
+    /// organization and grant visibility is judged before this, by the registry.
+    pub fn admits_caller(&self, team: TeamId, user: Option<UserId>) -> bool {
+        let Some(definition) = &self.definition else {
+            return true;
+        };
+        let team_ok = definition.owner_team.is_none_or(|owner| owner == team);
+        let user_ok = definition
+            .owner_user
+            .is_none_or(|owner| user == Some(owner));
+        team_ok && user_ok
+    }
+
     /// The hosts of the backend and kill switch addresses that are internal literals: a write
     /// that names one needs the platform administrator's explicit say.
     pub fn names_internal_host(&self) -> bool {

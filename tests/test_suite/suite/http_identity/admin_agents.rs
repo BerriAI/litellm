@@ -92,6 +92,7 @@ fn agent() -> Agent {
         guardrails: Vec::new(),
         limit_policy: None,
         bridge_config: None,
+        definition: None,
     };
     Agent {
         id: AgentId::new(Ulid::new()),

@@ -89,6 +89,7 @@ fn agent() -> Agent {
             guardrails: Vec::new(),
             limit_policy: None,
             bridge_config: None,
+            definition: None,
         },
         visibility: Publicity::Private,
         identity_managed: false,

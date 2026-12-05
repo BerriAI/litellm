@@ -15,10 +15,14 @@ use litellm_app::agents::{
     AgentError, AgentFlows, CredentialEdit, CredentialEdits, DiscoverRequest, DiscoveryMode, Fired,
     Grantee, IdempotencyRequest, MASK,
 };
-use litellm_domain::ids::{AgentId, CredentialId, GrantId, OrgId, ProjectId, TeamId};
+use litellm_domain::ids::{
+    AgentId, CredentialId, GrantId, McpServerId, ModelGroupId, OrgId, ProjectId, TeamId, UserId,
+};
 use litellm_domain::platform::agent::kill_switch::KillSwitchConfig;
 use litellm_domain::platform::agent::price::AgentPrice;
-use litellm_domain::platform::agent::record::{Agent, AgentSpec, CardVersion, ExecutionMode};
+use litellm_domain::platform::agent::record::{
+    Agent, AgentDefinition, AgentMcpTool, AgentSpec, CardVersion, ExecutionMode, ModelGroupRef,
+};
 
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
@@ -175,6 +179,7 @@ pub(crate) fn agent_json(agent: &Agent) -> Value {
         guardrails: spec.guardrails.clone(),
         limit_policy: spec.limit_policy.clone(),
         bridge_config: spec.bridge_config.clone(),
+        definition: spec.definition.as_ref().map(definition_view),
         visibility: agent.visibility.as_str().to_owned(),
         identity_managed: agent.identity_managed,
         created_at: agent.created_at.to_string(),
@@ -236,6 +241,71 @@ pub(crate) struct AgentBody {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     bridge_config: Option<Value>,
+    #[serde(default)]
+    definition: Option<AgentDefinitionBody>,
+}
+
+/// The stored definition of a `model_group` agent (§8.23.7.1): the model group by name or id (exactly
+/// one), the system prompt and the MCP servers. An owner team or user narrows who reaches it; the
+/// owner user must be the caller itself, and neither changes on an update.
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentDefinitionBody {
+    #[serde(default)]
+    model_group: Option<String>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    model_group_id: Option<ModelGroupId>,
+    #[serde(default)]
+    system_prompt: Option<String>,
+    #[serde(default)]
+    mcp_tools: Vec<AgentMcpToolBody>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    owner_team_id: Option<TeamId>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    owner_user_id: Option<UserId>,
+}
+
+/// One MCP server a definition offers, by id; `allowed_tools` absent offers every tool the caller
+/// may reach on it.
+#[derive(Deserialize, serde::Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentMcpToolBody {
+    #[schema(value_type = String)]
+    pub server_id: McpServerId,
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub auto_execute: bool,
+}
+
+fn definition_of(body: AgentDefinitionBody) -> Result<AgentDefinition, AdminError> {
+    let model_group = match (body.model_group, body.model_group_id) {
+        (Some(name), None) => ModelGroupRef::Named(name),
+        (None, Some(id)) => ModelGroupRef::Pinned(id),
+        _ => {
+            return Err(AdminError::bad_request(
+                "`definition` names its model group by exactly one of `model_group` and `model_group_id`",
+            ));
+        }
+    };
+    Ok(AgentDefinition {
+        owner_team: body.owner_team_id,
+        owner_user: body.owner_user_id,
+        model_group,
+        system_prompt: body.system_prompt,
+        mcp_tools: body
+            .mcp_tools
+            .into_iter()
+            .map(|tool| AgentMcpTool {
+                server_id: tool.server_id,
+                allowed_tools: tool.allowed_tools,
+                auto_execute: tool.auto_execute,
+            })
+            .collect(),
+    })
 }
 
 fn edit_of(sent: Option<Option<CredentialId>>) -> CredentialEdit {
@@ -298,6 +368,7 @@ fn spec_of(body: AgentBody) -> Result<(AgentSpec, CredentialEdits), AdminError> 
         guardrails: body.guardrails,
         limit_policy: body.limit_policy,
         bridge_config: body.bridge_config,
+        definition: body.definition.map(definition_of).transpose()?,
     };
     let edits = CredentialEdits {
         backend: edit_of(body.credential_id),
@@ -644,11 +715,43 @@ pub struct AgentView {
     pub limit_policy: Option<Value>,
     #[schema(value_type = Option<Object>)]
     pub bridge_config: Option<Value>,
+    pub definition: Option<AgentDefinitionView>,
     pub visibility: String,
     pub identity_managed: bool,
     pub created_at: String,
     pub updated_at: String,
     pub version: u64,
+}
+
+/// A stored definition as shown (§8.23.7.1): the model group by the id it is pinned to.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AgentDefinitionView {
+    pub model_group_id: Option<String>,
+    pub system_prompt: Option<String>,
+    pub mcp_tools: Vec<AgentMcpToolBody>,
+    pub owner_team_id: Option<String>,
+    pub owner_user_id: Option<String>,
+}
+
+fn definition_view(definition: &AgentDefinition) -> AgentDefinitionView {
+    AgentDefinitionView {
+        model_group_id: match &definition.model_group {
+            ModelGroupRef::Pinned(id) => Some(id.to_string()),
+            ModelGroupRef::Named(_) => None,
+        },
+        system_prompt: definition.system_prompt.clone(),
+        mcp_tools: definition
+            .mcp_tools
+            .iter()
+            .map(|tool| AgentMcpToolBody {
+                server_id: tool.server_id,
+                allowed_tools: tool.allowed_tools.clone(),
+                auto_execute: tool.auto_execute,
+            })
+            .collect(),
+        owner_team_id: definition.owner_team.map(|team| team.to_string()),
+        owner_user_id: definition.owner_user.map(|user| user.to_string()),
+    }
 }
 
 /// What firing an agent's kill switch got back; the status of this response is the vendor's.
