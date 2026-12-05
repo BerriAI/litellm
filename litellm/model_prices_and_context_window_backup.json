@@ -87735,6 +87735,8 @@
     },
     "together_ai/reflection/Beam-1.0-501B-A23B": {
         "cache_read_input_token_cost": 4e-08,
+        "deprecation_date": "2026-12-18",
+        "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "input_cost_per_token": 4e-07,
         "litellm_provider": "together_ai",
         "max_input_tokens": 1048576,
@@ -87742,6 +87744,7 @@
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
         "source": "https://api.together.ai/v1/models",
+        "successor_model": "together_ai/thinkingmachines/Inkling-2-Small",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true
