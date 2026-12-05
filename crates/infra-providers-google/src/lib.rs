@@ -18,6 +18,7 @@ mod gemini_batches;
 mod gemini_files;
 mod images;
 pub mod interactions;
+pub mod listing;
 mod live;
 mod native;
 pub mod rerank;
