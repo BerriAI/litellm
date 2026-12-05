@@ -1042,15 +1042,16 @@ fn converse_usage(ex: &Exchange<'_>, raw: Option<&Value>) -> Result<Usage, Unpar
 
 fn bedrock_facts(route: BedrockRoute, ex: &Exchange<'_>, body: &[u8]) -> Result<Facts, Unparsed> {
     let model = bedrock_model(ex.path);
-    let doc = parse_json(body)?;
     match route {
         BedrockRoute::Converse => {
+            let doc = parse_json(body)?;
             if doc.get("output").is_none() {
                 return Err(Unparsed::UnknownShape);
             }
             Ok(Facts::priced(model, converse_usage(ex, doc.get("usage"))?))
         }
         BedrockRoute::Invoke => {
+            let doc = parse_json(body)?;
             match text(&doc, "type") {
                 Some("message") => {}
                 Some("error") => return Err(Unparsed::UpstreamFailed),
@@ -1060,11 +1061,13 @@ fn bedrock_facts(route: BedrockRoute, ex: &Exchange<'_>, body: &[u8]) -> Result<
             Ok(Facts::priced(model, usage))
         }
         BedrockRoute::CountTokens => {
-            doc.get("inputTokens")
+            parse_json(body)?
+                .get("inputTokens")
                 .and_then(Value::as_u64)
                 .ok_or(Unparsed::UnknownShape)?;
             Ok(Facts::free(model))
         }
+        // An event stream is binary framing, not JSON: it settles at the declared bound.
         BedrockRoute::EventStream => Err(Unparsed::UnknownShape),
     }
 }
