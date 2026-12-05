@@ -1284,3 +1284,7 @@ class VertexBase:
             or get_secret_str("VERTEXAI_LOCATION")
             or get_secret_str("VERTEX_LOCATION")
         )
+
+    @staticmethod
+    def batch_vertex_ai_location(configured_location: str | None) -> str | None:
+        return configured_location or litellm.vertex_location or get_secret_str("VERTEXAI_LOCATION")

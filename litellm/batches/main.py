@@ -31,6 +31,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.openai.openai import OpenAIBatchesAPI
 from litellm.llms.vertex_ai.batches.handler import VertexAIBatchPrediction
+from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.llms.xai.batches.handler import XAIBatchesHandler
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
@@ -344,9 +345,7 @@ def create_batch(
             vertex_ai_project: Final = (
                 optional_params.vertex_project or litellm.vertex_project or get_secret_str("VERTEXAI_PROJECT")
             )
-            vertex_ai_location: Final = (
-                optional_params.vertex_location or litellm.vertex_location or get_secret_str("VERTEXAI_LOCATION")
-            )
+            vertex_ai_location: Final = VertexBase.batch_vertex_ai_location(optional_params.vertex_location)
             vertex_credentials: Final = optional_params.vertex_credentials or get_secret_str("VERTEXAI_CREDENTIALS")
 
             response = vertex_ai_batches_instance.create_batch(
@@ -508,9 +507,7 @@ def _handle_retrieve_batch_providers_without_provider_config(
         vertex_ai_project: Final = (
             optional_params.vertex_project or litellm.vertex_project or get_secret_str("VERTEXAI_PROJECT")
         )
-        vertex_ai_location: Final = (
-            optional_params.vertex_location or litellm.vertex_location or get_secret_str("VERTEXAI_LOCATION")
-        )
+        vertex_ai_location: Final = VertexBase.batch_vertex_ai_location(optional_params.vertex_location)
         vertex_credentials: Final = optional_params.vertex_credentials or get_secret_str("VERTEXAI_CREDENTIALS")
 
         response = vertex_ai_batches_instance.retrieve_batch(
@@ -856,9 +853,7 @@ def list_batches(
             vertex_ai_project: Final = (
                 optional_params.vertex_project or litellm.vertex_project or get_secret_str("VERTEXAI_PROJECT")
             )
-            vertex_ai_location: Final = (
-                optional_params.vertex_location or litellm.vertex_location or get_secret_str("VERTEXAI_LOCATION")
-            )
+            vertex_ai_location: Final = VertexBase.batch_vertex_ai_location(optional_params.vertex_location)
             vertex_credentials: Final = optional_params.vertex_credentials or get_secret_str("VERTEXAI_CREDENTIALS")
 
             response = vertex_ai_batches_instance.list_batches(
@@ -1055,9 +1050,7 @@ def cancel_batch(
             vertex_ai_project: Final = (
                 optional_params.vertex_project or litellm.vertex_project or get_secret_str("VERTEXAI_PROJECT")
             )
-            vertex_ai_location: Final = (
-                optional_params.vertex_location or litellm.vertex_location or get_secret_str("VERTEXAI_LOCATION")
-            )
+            vertex_ai_location: Final = VertexBase.batch_vertex_ai_location(optional_params.vertex_location)
             vertex_credentials: Final = optional_params.vertex_credentials or get_secret_str("VERTEXAI_CREDENTIALS")
 
             response = vertex_ai_batches_instance.cancel_batch(

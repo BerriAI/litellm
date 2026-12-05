@@ -1458,16 +1458,18 @@ class TestRetrieveBatchCostPassesModelIdentity:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("location", "host", "regional"),
+        ("location_env", "location", "host", "regional"),
         [
-            ("us-central1", "https://us-central1-aiplatform.googleapis.com", True),
-            ("global", "https://aiplatform.googleapis.com", False),
+            ({"VERTEXAI_LOCATION": "us-central1"}, "us-central1", "https://us-central1-aiplatform.googleapis.com", True),
+            ({"VERTEXAI_LOCATION": "global"}, "global", "https://aiplatform.googleapis.com", False),
+            ({"VERTEX_LOCATION": "global"}, "us-central1", "https://us-central1-aiplatform.googleapis.com", True),
         ],
     )
     async def test_a_finished_vertex_batch_retrieved_without_a_model_is_billed_in_the_region_it_was_read_from(
         self,
         monkeypatch: pytest.MonkeyPatch,
         respx_mock: respx.MockRouter,
+        location_env: Mapping[str, str],
         location: str,
         host: str,
         regional: bool,
@@ -1491,7 +1493,10 @@ class TestRetrieveBatchCostPassesModelIdentity:
         )
         monkeypatch.setattr(litellm, "vertex_location", None)
         monkeypatch.setenv("VERTEXAI_PROJECT", "mock-project")
-        monkeypatch.setenv("VERTEXAI_LOCATION", location)
+        monkeypatch.delenv("VERTEXAI_LOCATION", raising=False)
+        monkeypatch.delenv("VERTEX_LOCATION", raising=False)
+        for name, value in location_env.items():
+            monkeypatch.setenv(name, value)
         monkeypatch.setenv("GCS_BUCKET_NAME", "qa-bucket")
         monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
         monkeypatch.setattr(
@@ -1549,7 +1554,9 @@ class TestRetrieveBatchCostPassesModelIdentity:
             7 * batch_model["input_cost_per_token_batches"] + 1 * batch_model["output_cost_per_token_batches"]
         ) * uplift
         assert logged["response_cost"] == pytest.approx(expected_cost)
-        assert cast(StandardLoggingPayload, logged["standard_logging_object"])["total_tokens"] == 8
+        payload: Final = cast(StandardLoggingPayload, logged["standard_logging_object"])
+        assert payload["total_tokens"] == 8
+        assert payload["model"] == "fake-regional-batch-model"
 
 
 class _BatchSpendRecorder(CustomLogger):
