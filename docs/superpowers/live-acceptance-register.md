@@ -1509,3 +1509,18 @@ langgraph、langflow、databricks_agent 与 agentcore 的线格式来自参考�
 | azure_ai/agents chat | Azure AI Foundry 项目端点、agent id（`asst_...`）、服务主体或 AD token | threads/messages/runs 轮询流程、`api-version=2025-05-01` 是否仍被接受、令牌 scope `https://ai.azure.com/.default`、`url_citation` 注解形状、按次计费 |
 | vertex_ai/agent_engine chat | GCP 服务账号、project、location、reasoning engine id | `:streamQuery` 换行分隔 JSON 事件形状、无 `session_id` 时引擎是否接受、`usage_metadata` 字段名与每轮求和 |
 | agentcore search | AgentCore Gateway MCP 地址（web-search 连接器目标）、AWS 凭证或网关 JWT | `tools/call` 体、`MCP-Protocol-Version: 2025-03-26` 是否被网关接受、文本块 JSON 与 `structuredContent` 的结果形状、搜索价目录条目 |
+
+## (number at merge) Google interactions、模型列表与媒体（2026-12-05，用户裁定 44，Python 参考，未录制）
+
+线格式来自参考基线 `a713ed6bab` 与 Google 文档示例，用例只用 `google` 测试模块的本地 `Upstream` 桩，没有实机核对。缺凭证时不跑实机，验收行保持"实现中"。未实测的线格式事实登记待验，读不到的用量按准入上界结算，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| gemini / vertex_ai int | Gemini API key；GCP 服务账号、project、location | `api-revision` 头的取值、流式事件序列与 `interaction.completed` 的 usage 字段名、Vertex 取消用 `{id}:cancel` 而 Gemini 用 `{id}/cancel`、后台 agent 运行的轮询与删除状态码 |
+| gemini model_info | Gemini API key | `models` 列表分页（`pageSize` 1000、`nextPageToken`）与名称前缀 `models/` |
+| gemini stt（Interactions） | Gemini API key、转写模型 | `transcription_config` 的 `language_codes` 与 `mode`、`word_info` 注解的偏移格式（`"0.1s"`）、`input_tokens_by_modality` 的音频 token 数 |
+| vertex_ai tts（Gemini TTS） | GCP 服务账号、Cloud TTS 已启用 | `text:synthesize` 的 `modelName`、`prompt` 字段，区域主机表（`us`、`eu`、`northamerica-northeast1`），音频 token = ceil(时长秒 × 25) 与实际账单是否一致，单次音频上限 655 秒与 4000 字节输入上限 |
+| vertex_ai imgedit（Imagen） | GCP 服务账号、`imagen-3.0-capability-001` | `EDIT_MODE_INPAINT_INSERTION` 的 RAW 加 MASK 参考图、`maskMode` 与 `dilation`、`baseSteps`；目录暂无 Vertex Imagen 价格，准入拒绝 |
+| gemini vs（File Search） | Gemini API key、File Search store | `fileSearchStores` 创建与删除状态码、`groundingMetadata` 的 `retrievedContext` 形状；Gemini 目录行无每次检索价，准入拒绝 |
+| vertex_ai vs（RAG Engine） | GCP 服务账号、project、location、`gcs_bucket`（RAG 服务代理可读） | `ragCorpora` 创建回答为长时操作时的名称、`:retrieveContexts` 的 `contexts.contexts` 形状、`ragFiles:import` 的 `rag_file_transformation_config.rag_file_chunking_config.fixed_length_chunking` 字段（参考注明 REST 导入未必公开，用 SDK）、`ragFiles` 列表的 `gcsSource.uris` 与 `fileStatus.state`、`force=true` 删除；目录无 RAG Engine 检索价，准入拒绝 |
+| vertex_ai vs（Vertex AI Search） | GCP 服务账号、Discovery Engine 数据存储或 app | `discoveryengine.googleapis.com` 与 `us`/`eu` 多区域主机、`default_config` 与 `default_serving_config` 两种 serving config、文档与分块两种命中形状；按目录 `vertex_ai/search_api` 每次 0.0015 计价 |

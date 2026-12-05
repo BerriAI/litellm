@@ -1321,6 +1321,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | 路线图 P5 入口（凭证与录制、矩阵确认） | 两层退出 | 验收策略、OD-1、45 |
 | 路线图 P5 退出（A.1 全部行已验收或不适用，release 回放通过） | R 类 | 45，核心退出之外不可达（OD-1） |
 | live-acceptance-register G16 | provider 凭证 | 验收策略的分层，44 追加 G22 至 G25 |
+| §7.3.2 原生协议家族 gemini 与云鉴权家族 vertex_ai 的裁定 44 回写（E-P5T22-10 之后） **[用户裁定 2026-12-05：裁定 44]** | int（gemini、vertex Gemini）、model_info（gemini；vertex 不适用，参考未实现）、stt（gemini 经 Interactions）、tts（vertex Gemini TTS 经 Cloud TTS）、imgedit（vertex Imagen）、vs（gemini File Search、vertex RAG Engine 与 Vertex AI Search，GCS 桶只取部署配置）；gemini 的 img、imgedit、video 与 vertex 上 Gemini 模型的同三项不适用（已下线） | 22（裁定 44 跟进） |
 
 ### 反向（任务 → 设计条目）
 
@@ -1348,6 +1349,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | 38 至 43 | §7.3.2 媒体与工具类家族，§8.18.3 各表，A.1 对应行 |
 | 44 | §7.3 各节、§7.4.2、§8.2、§8.16、§17、附录 A.1，路线图 P5 节，登记表 |
 | 45 | 路线图 P5 退出，登记表，adr_010 |
+| 22（裁定 44 跟进） | §7.3.2 gemini 与 vertex_ai 的裁定 44 回写、附录 A.2 gemini 与 vertex_ai 行、provider_ledger 两行 note、登记表 Google interactions 与媒体节 |
 
 ### 核对范围与结论
 

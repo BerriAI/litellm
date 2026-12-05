@@ -2,7 +2,7 @@
 //! `generateContent` search with the `file_search` tool and the results the reference
 //! `litellm/llms/gemini/vector_stores/transformation.py` reads from the grounding metadata. Doc
 //! example (https://ai.google.dev/gemini-api/docs/file-search), not recorded; served by the parent
-//! module's `Upstream`. Live acceptance is debt in `docs/parity/live_debts.toml`.
+//! module's `Upstream`. Live acceptance is debt in `docs/superpowers/live-acceptance-register.md`.
 
 use litellm_infra_providers_google::gemini_vector_stores::{search_results, store_id};
 use litellm_ports::provider::{DeleteOutcome, ProviderResourceRef, VectorStoresProvider};

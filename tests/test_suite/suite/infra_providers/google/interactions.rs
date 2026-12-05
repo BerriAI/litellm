@@ -4,7 +4,7 @@
 //! `litellm/llms/{gemini,vertex_ai}/interactions/transformation.py` and the Interactions OpenAPI
 //! field list (https://ai.google.dev/static/api/interactions.openapi.json, Api-Revision
 //! 2026-05-20), doc example, not recorded; served by the parent module's `Upstream` (narrow D2
-//! exception). Live acceptance is debt in `docs/parity/live_debts.toml`.
+//! exception). Live acceptance is debt in `docs/superpowers/live-acceptance-register.md`.
 
 use litellm_domain::router::policy::UnsupportedPolicy;
 use litellm_infra_providers_google::interactions::{
