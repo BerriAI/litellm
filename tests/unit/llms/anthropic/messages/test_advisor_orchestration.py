@@ -8,10 +8,15 @@ Tests:
 4. strip_advisor_blocks_from_messages with replace_with_text=True
 """
 
-from typing import Dict
+import json
+from typing import Dict, Final
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
+import respx
+
+import litellm
 
 ADVISOR_TOOL = {
     "type": "advisor_20260301",
@@ -1333,3 +1338,61 @@ async def test_advisor_context_excludes_in_sequence_system_rows():
     assert advisor_messages[-1]["role"] == "user"
     executor_roles = [m["role"] for m in sub_calls[0]["messages"]]
     assert "system" in executor_roles
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("through_router", [False, True], ids=["sdk", "router"])
+async def test_advisor_sub_call_drops_a_made_up_role_under_the_request_drop_params(
+    monkeypatch: pytest.MonkeyPatch, through_router: bool
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.llms.anthropic.pass_through.messages.interceptors import advisor
+    from litellm.router import Router
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fireworks-key")
+    advisor_model: Final = "fireworks_ai/accounts/fireworks/models/kimi-k3"
+    router: Final = (
+        Router(
+            model_list=[{"model_name": advisor_model, "litellm_params": {"model": advisor_model}}],
+            num_retries=0,
+        )
+        if through_router
+        else None
+    )
+    real_call: Final = advisor._call_messages_handler
+    executor_replies: Final = iter([_make_advisor_tool_use_response(), _make_text_response("Final answer.")])
+
+    async def executor_or_real_advisor(model, messages, tools, stream, max_tokens, **kwargs):
+        if model == advisor_model:
+            return await real_call(model, messages, tools, stream, max_tokens, **kwargs)
+        return next(executor_replies)
+
+    advice: Final = {
+        "id": "chatcmpl-advice",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "kimi-k3",
+        "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": "Use trial division."}, "finish_reason": "stop"}
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+    with (
+        respx.mock() as upstream,
+        patch.object(advisor, "_call_messages_handler", side_effect=executor_or_real_advisor),
+        patch.object(proxy_server, "llm_router", router),
+    ):
+        provider: Final = upstream.route().mock(return_value=httpx.Response(200, json=advice))
+        result: Final = await advisor.AdvisorOrchestrationHandler().handle(
+            model="openai/gpt-4o-mini",
+            messages=[{"role": "developer", "content": "Be terse."}, *MESSAGES],
+            tools=[{**ADVISOR_TOOL, "model": advisor_model}],
+            stream=False,
+            max_tokens=512,
+            custom_llm_provider="openai",
+            drop_params=True,
+        )
+        sent_roles: Final = [message["role"] for message in json.loads(provider.calls[0].request.content)["messages"]]
+
+    assert (result["content"][0]["text"], sent_roles) == ("Final answer.", ["user", "user"])
