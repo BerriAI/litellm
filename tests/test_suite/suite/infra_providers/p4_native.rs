@@ -378,6 +378,27 @@ async fn evals_and_eval_runs_build_expected_requests_and_pass_status_literals() 
     assert_eq!(rig.server.requests().last().unwrap().method, "POST");
 }
 
+#[tokio::test]
+async fn an_eval_cancel_posts_an_empty_body_to_the_cancel_path_and_reads_the_eval() {
+    let rig = Rig::new().await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"id": "eval_1", "object": "eval", "status": "cancelled"}),
+    ));
+    let view = rig.target.view();
+    let eval = ProviderResourceRef::new("eval_1");
+    let answer = EvalsProvider::cancel_on(&rig.adapter, &view, &rig.creds, &eval)
+        .await
+        .unwrap();
+    assert_eq!(answer.id, "eval_1");
+    assert_eq!(answer.extra.get("status"), Some(&json!("cancelled")));
+    let requests = rig.server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/v1/evals/eval_1/cancel");
+    assert!(requests[0].body.is_empty(), "the cancel carries no body");
+}
+
 fn invocation(extra: Value, stream: bool) -> Invocation {
     let mut body = json!({
         "model": "the-clients-group", "stream": stream,

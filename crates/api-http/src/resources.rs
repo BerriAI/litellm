@@ -359,6 +359,7 @@ fn containers_routes<A: ApiAuthentication + 'static>(prefix: &str) -> Router<Arc
 fn evals_routes<A: ApiAuthentication + 'static>(prefix: &str) -> Router<Arc<Http<A>>> {
     let collection = leaked(prefix, "/evals");
     let one = leaked(prefix, "/evals/{id}");
+    let cancel = leaked(prefix, "/evals/{id}/cancel");
     let runs = leaked(prefix, "/evals/{id}/runs");
     let run = leaked(prefix, "/evals/{id}/runs/{run}");
     Router::new()
@@ -405,6 +406,16 @@ fn evals_routes<A: ApiAuthentication + 'static>(prefix: &str) -> Router<Arc<Http
                 move |State(http): State<Arc<Http<A>>>, Path(id): Path<String>, req: Request| {
                     serve(http, req, one, move |misc, p, _: Empty, _| async move {
                         misc.delete_eval(&p, &id).await
+                    })
+                },
+            ),
+        )
+        .route(
+            cancel,
+            post(
+                move |State(http): State<Arc<Http<A>>>, Path(id): Path<String>, req: Request| {
+                    serve(http, req, cancel, move |misc, p, _: Empty, _| async move {
+                        misc.cancel_eval(&p, &id).await
                     })
                 },
             ),

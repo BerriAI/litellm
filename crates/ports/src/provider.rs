@@ -1379,6 +1379,14 @@ pub trait EvalsProvider: Provider {
         request: &'a evals::UpdateRequest,
     ) -> ProviderFuture<'a, evals::Eval>;
 
+    /// `POST /v1/evals/{id}/cancel`: stops the eval's running work; the answer is the eval.
+    fn cancel_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        eval: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, evals::Eval>;
+
     fn delete_on<'a>(
         &'a self,
         d: &'a DeploymentView<'a>,

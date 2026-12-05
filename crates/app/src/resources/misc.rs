@@ -65,6 +65,14 @@ pub const EVAL: &str = "eval";
 pub const EVAL_RUN: &str = "eval_run";
 pub const SKILL: &str = "skill";
 
+/// One provider call on the binding of a resource: `ResourceEndpoint::get_on`, or an action such
+/// as an eval's cancel, answering a view of the resource.
+type BindingCall<E, V> = for<'a> fn(
+    &'a E,
+    &'a BindingTarget<'a>,
+    &'a ProviderResourceRef,
+) -> BoxFuture<'a, Result<V, UpstreamError>>;
+
 const PAIR_SEPARATOR: char = '\u{1f}';
 const MAX_REASON_NAME: usize = 64;
 const MAX_CONTAINER_NAME: usize = 256;
@@ -1340,6 +1348,24 @@ impl ResourceEndpoint for EvalsEndpoint {
     }
 }
 
+impl EvalsEndpoint {
+    /// Asks the provider to stop the eval's running work; it answers with the eval.
+    fn cancel_on<'a>(
+        &'a self,
+        target: &'a BindingTarget<'a>,
+        provider: &'a ProviderResourceRef,
+    ) -> BoxFuture<'a, Result<evals::Eval, UpstreamError>> {
+        Box::pin(async move {
+            let up = self
+                .access
+                .open(target, |f| f.evals.as_ref(), "evals.cancel")
+                .await?;
+            let view = up.view(target.deployment, None);
+            up.port.cancel_on(&view, &up.credentials, provider).await
+        })
+    }
+}
+
 impl ResourceEndpoint for EvalRunsEndpoint {
     type Create = Infallible;
     type Update = Infallible;
@@ -1969,6 +1995,22 @@ impl<A: ApiAuthentication + 'static> MiscResources<A> {
         self.update(&self.evals, p, id, patch, body).await
     }
 
+    /// `POST /v1/evals/{id}/cancel`: the caller's eval, cancelled on the deployment that holds
+    /// it, answered as the provider's eval with the gateway's ids (Python `cancel_eval`).
+    pub async fn cancel_eval(&self, p: &Principal, id: &str) -> Result<Read<Value>, AppError> {
+        let row = self.addressed(p, id, EvalsEndpoint::KIND, None).await?;
+        let group = placement_group(&row)?;
+        let (body, ratelimit) = counted_in_rate(
+            &*self.svc,
+            p,
+            AdmissionShape::OWNED_READ,
+            group,
+            self.view_with(&self.evals, p, &row, EvalsEndpoint::cancel_on),
+        )
+        .await?;
+        Ok(Read { body, ratelimit })
+    }
+
     pub async fn delete_eval(&self, p: &Principal, id: &str) -> Result<Read<Value>, AppError> {
         self.remove(&self.evals, p, id, None, "eval.deleted").await
     }
@@ -2191,6 +2233,21 @@ impl<A: ApiAuthentication + 'static> MiscResources<A> {
         E: ResourceEndpoint,
         E::View: Serialize,
     {
+        self.view_with(endpoint, p, row, E::get_on).await
+    }
+
+    /// What `call` answers on the active binding of `row`, rendered with the gateway's ids: the
+    /// provider's view of the resource (`get_on`) or the answer of an action on it.
+    async fn view_with<E, V>(
+        &self,
+        endpoint: &E,
+        p: &Principal,
+        row: &ResourceRow,
+        call: BindingCall<E, V>,
+    ) -> Result<Value, AppError>
+    where
+        V: Serialize,
+    {
         let mut raw = vec![row.id.to_string()];
         raw.extend(row.parent.iter().map(ToString::to_string));
         let set = self.svc.resources.resolve_refs(&raw, p).await?;
@@ -2207,7 +2264,7 @@ impl<A: ApiAuthentication + 'static> MiscResources<A> {
             deployment: found,
             org: row.owner.org,
         };
-        let view = endpoint.get_on(&target, &provider).await?;
+        let view = call(endpoint, &target, &provider).await?;
         let rewriter = IdRewriter::new(set.refs().iter().filter_map(|resolved| {
             let binding = resolved
                 .bindings
