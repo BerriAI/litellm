@@ -164,6 +164,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_surcharge_keeps_the_pricing_basis_the_cost_was_computed_on() {
+        let basis = json!({
+            "service_tier": "flex",
+            "vertex_location": "us-central1",
+            "priced_start": "2026-12-05T02:35:50.568000+00:00",
+        });
+        let mut breakdown = basis.clone();
+        breakdown["total_cost"] = json!(2.0);
+        let mut request = row(json!({ "cost_breakdown": breakdown }), Some(0.1), false);
+
+        on_success(&mut request, 2.0);
+
+        let recorded = &request.row["standard_logging_object"]["cost_breakdown"];
+        for (key, value) in basis.as_object().unwrap() {
+            assert_eq!(&recorded[key], value, "{key}");
+        }
+    }
+
     #[rstest]
     #[case::finalized(json!({"cost_breakdown": null}), true)]
     #[case::already_surcharged(json!({"cost_breakdown": {"customer_margin_amount": 1, "total_cost": 2.0}}), false)]

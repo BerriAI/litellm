@@ -462,6 +462,20 @@ async def test_a_grouped_completion_charges_its_app_and_group_with_or_without_a_
     assert totals["customer_org_list_transactions"] == ({customer_id: cost} if customer_id else {})
 
 
+def _breakdown(row: Mapping[str, object]) -> Mapping[str, object]:
+    return _SETTINGS.validate_python(_metadata(row)["cost_breakdown"])
+
+
+def _priced_start(row: Mapping[str, object]) -> datetime:
+    started: Final = _breakdown(row)["priced_start"]
+    assert isinstance(started, str)
+    return datetime.fromisoformat(started)
+
+
+def _unpriced(breakdown: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in breakdown.items() if key != "priced_start"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("margin", [0.1, 1])
 async def test_a_customer_success_is_charged_the_surcharge_main_applies(
@@ -479,7 +493,10 @@ async def test_a_customer_success_is_charged_the_surcharge_main_applies(
         float(margin),
     )
     assert surcharged["spend"] == expected.amount
-    assert _metadata(surcharged)["cost_breakdown"] == expected.logging_breakdown()
+    assert _priced_start(surcharged) > _priced_start(unsurcharged)
+    logged: Final = expected.logging_breakdown()
+    assert logged is not None
+    assert _unpriced(_breakdown(surcharged)) == _unpriced(logged)
     accounting: Final = surcharged["accounting_payload"]
     assert isinstance(accounting, dict)
     assert accounting["spend"] == expected.amount

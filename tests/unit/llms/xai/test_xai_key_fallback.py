@@ -18,6 +18,9 @@ class FakeLogging:
     def update_from_kwargs(self, **kwargs):
         pass
 
+    def set_priced_start(self, start_time):
+        pass
+
 
 def test_get_api_key_prefers_xai_key_over_environment_and_generic_key(monkeypatch):
     monkeypatch.setattr(litellm, "xai_key", "xai_key_value")

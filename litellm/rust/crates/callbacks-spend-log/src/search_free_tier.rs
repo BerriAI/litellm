@@ -11,12 +11,13 @@ use serde_json::{Map, Value as Json, json};
 const TTL_GRACE_SECONDS: i64 = 3600;
 /// `CostBreakdown`'s keys in declaration order, which its validation writes them in, keeping
 /// none other.
-const BREAKDOWN_KEYS: [&str; 20] = [
+const BREAKDOWN_KEYS: [&str; 21] = [
     "customer_margin_percent",
     "customer_margin_amount",
     "service_tier",
     "data_residency",
     "vertex_location",
+    "priced_start",
     "input_cost",
     "cache_read_cost",
     "cache_creation_cost",
@@ -33,7 +34,12 @@ const BREAKDOWN_KEYS: [&str; 20] = [
     "margin_fixed_amount",
     "margin_total_amount",
 ];
-const BREAKDOWN_TEXT_KEYS: [&str; 3] = ["service_tier", "data_residency", "vertex_location"];
+const BREAKDOWN_TEXT_KEYS: [&str; 4] = [
+    "service_tier",
+    "data_residency",
+    "vertex_location",
+    "priced_start",
+];
 const DEFAULT_COST_PER_QUERY: f64 = 0.035;
 
 /// The allowance one request draws from: the shared counter, how many units the request adds
