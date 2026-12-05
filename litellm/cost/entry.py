@@ -23,14 +23,14 @@ from litellm.cost.realtime.calculator import (
     handle_realtime_stream_cost_calculation,
     split_responses_ws_logging_object_by_service_tier,
 )
-from litellm.cost.routes import A2ARoute, McpRoute, UnroutedCall, cost_route
+from litellm.cost.routes import A2ARoute, McpRoute, SearchRoute, UnroutedCall, cost_route
+from litellm.cost.search.calculator import search_cost
 from litellm.cost.shared.constants import (
     AREALTIME_CALL_TYPE,
     ATTRIBUTE_VALUE,
     CALL_TYPES_WITH_DEDICATED_PRICING,
     NO_HIDDEN_VALUE,
     RERANK_CALL_TYPES,
-    SEARCH_CALL_TYPES,
     SPEECH_CALL_TYPES,
     TRANSCRIPTION_CALL_TYPES,
     VIDEO_CALL_TYPES,
@@ -42,7 +42,6 @@ from litellm.cost.shared.model_resolution import (
     base_model_for_pricing,
     base_model_pricing_provider,
     bedrock_pricing_info,
-    configured_search_cost_per_query,
     cost_map_entry_prices_anything,
     foreign_deployment_model_info,
     get_provider_for_cost_calc,
@@ -276,6 +275,22 @@ def _response_carries_usage(completion_response: object) -> bool:
     )
 
 
+def _cost_candidates(
+    potential_model_names: tuple[tuple[str | None, str | None], ...],
+    request_pricing_provider: str | None,
+    completion_response: object | None,
+) -> tuple[tuple[tuple[str | None, str | None], str | None], ...]:
+    return (
+        *((candidate, request_pricing_provider) for candidate in potential_model_names),
+        *(
+            (candidate, None)
+            for candidate in ai21_catalog_candidates(
+                potential_model_names, request_pricing_provider, completion_response
+            )
+        ),
+    )
+
+
 def completion_cost(
     completion_response: object | None = None,
     model: str | None = None,
@@ -431,9 +446,6 @@ def completion_cost(
             explicit_pricing or custom_cost_per_token is not None or custom_cost_per_second is not None
         )
         custom_priced_request_model: Final = model if custom_pricing is True else None
-        configured_cost_per_query: Final = (
-            configured_search_cost_per_query(litellm_logging_obj) if custom_pricing else None
-        )
         base_model_provider: Final = (
             base_model_pricing_provider(
                 priced_base_model,
@@ -506,6 +518,24 @@ def completion_cost(
                 if not has_model_candidate:
                     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
                 return MCPCostCalculator.calculate_mcp_tool_call_cost(litellm_logging_obj=litellm_logging_obj)
+            case SearchRoute():
+                search_candidates: Final = _cost_candidates(
+                    potential_model_names, request_pricing_provider, completion_response
+                )
+                return search_cost(
+                    model_candidates=tuple(candidate_model for (candidate_model, _), _ in search_candidates),
+                    primary_candidate_count=len(potential_model_names),
+                    completion_response=completion_response,
+                    response_carries_usage=response_carries_usage,
+                    custom_llm_provider=custom_llm_provider,
+                    pricing_provider=pricing_provider,
+                    region_name=region_name,
+                    optional_params=optional_params,
+                    custom_pricing=custom_pricing,
+                    service_tier=service_tier,
+                    data_residency=data_residency,
+                    litellm_logging_obj=litellm_logging_obj,
+                )
             case UnroutedCall():
                 pass
             case unreachable:  # pyright: ignore[reportUnnecessaryComparison]  # exhaustiveness check, never matches
@@ -540,15 +570,7 @@ def completion_cost(
             return rust_priced
 
         priced_response: Final[object] = completion_response
-        cost_candidates: Final = (
-            *((candidate, request_pricing_provider) for candidate in potential_model_names),
-            *(
-                (candidate, None)
-                for candidate in ai21_catalog_candidates(
-                    potential_model_names, request_pricing_provider, completion_response
-                )
-            ),
-        )
+        cost_candidates: Final = _cost_candidates(potential_model_names, request_pricing_provider, completion_response)
         for idx, ((candidate_model, candidate_pricing_provider), candidate_request_provider) in enumerate(
             cost_candidates
         ):
@@ -692,65 +714,6 @@ def completion_cost(
 
                         search_units = billed_units.get("search_units") or 1  # cohere charges per request by default.
                         completion_tokens = search_units
-                elif call_type in SEARCH_CALL_TYPES:
-                    from litellm.search import search_provider_cost_per_query
-
-                    # Extract number_of_queries from optional_params or default to 1
-                    number_of_queries = 1
-                    if optional_params is not None:
-                        # Check if query is a list (multiple queries)
-                        query = optional_params.get("query")
-                        if isinstance(query, list):
-                            number_of_queries = len(query)
-                        elif query is not None:
-                            number_of_queries = 1
-
-                    search_model = model or ""
-                    if custom_llm_provider and "/" not in search_model:
-                        # If model is like "tavily-search", construct "tavily/search" for cost lookup
-                        search_model = f"{custom_llm_provider}/search"
-
-                    (
-                        prompt_cost,
-                        completion_cost_result,
-                    ) = (
-                        (number_of_queries * configured_cost_per_query, 0.0)
-                        if configured_cost_per_query is not None
-                        else search_provider_cost_per_query(
-                            model=search_model,
-                            custom_llm_provider=custom_llm_provider,
-                            number_of_queries=number_of_queries,
-                            optional_params=optional_params,
-                            search_response=completion_response
-                            if isinstance(completion_response, SearchResponse)
-                            else None,
-                        )
-                    )
-
-                    # Return the total cost (prompt_cost + completion_cost, but for search it's just prompt_cost)
-                    _final_cost = prompt_cost + completion_cost_result
-
-                    return adjusted_stored_cost(
-                        original_cost=_final_cost,
-                        prompt_cost=prompt_cost,
-                        completion_cost=completion_cost_result,
-                        tool_cost=0.0,
-                        additional_costs=None,
-                        custom_llm_provider=custom_llm_provider,
-                        pricing_provider=custom_llm_provider,
-                        model=model,
-                        discount_model=model,
-                        region_name=region_name if isinstance(region_name, str) else None,
-                        litellm_logging_obj=litellm_logging_obj,
-                        usage=None,
-                        service_tier=service_tier,
-                        data_residency=data_residency,
-                        vertex_location=None,
-                        custom_cost_per_token=None,
-                        bedrock_model_info=None,
-                        api_base=None,
-                        api_key=None,
-                    )
                 elif call_type == AREALTIME_CALL_TYPE and isinstance(
                     completion_response, LiteLLMRealtimeStreamLoggingObject
                 ):

@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final, TypeAlias
 
-from litellm.cost.shared.constants import A2A_CALL_TYPES, MCP_CALL_TYPE
+from litellm.cost.shared.constants import A2A_CALL_TYPES, MCP_CALL_TYPE, SEARCH_CALL_TYPES
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,14 +17,20 @@ class McpRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class SearchRoute:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
 class UnroutedCall:
     """A call type that has no route of its own yet, priced by the shared flow in ``completion_cost``."""
 
 
-CostRoute: TypeAlias = A2ARoute | McpRoute | UnroutedCall
+CostRoute: TypeAlias = A2ARoute | McpRoute | SearchRoute | UnroutedCall
 
 _A2A: Final = A2ARoute()
 _MCP: Final = McpRoute()
+_SEARCH: Final = SearchRoute()
 _UNROUTED: Final = UnroutedCall()
 
 
@@ -33,4 +39,6 @@ def cost_route(call_type: str) -> CostRoute:
         return _A2A
     if call_type == MCP_CALL_TYPE:
         return _MCP
+    if call_type in SEARCH_CALL_TYPES:
+        return _SEARCH
     return _UNROUTED
