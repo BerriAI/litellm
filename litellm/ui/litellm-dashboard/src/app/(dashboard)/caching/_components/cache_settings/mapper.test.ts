@@ -28,6 +28,14 @@ describe("buildInitialValues", () => {
     expect(values.semantic_cache_scope).toBe("key");
     expect(values.ssl).toBe(false);
     expect(values.db).toBe("");
+    expect(values.mode).toBe("default_on");
+    expect(values.enabled).toBe(true);
+  });
+
+  it("should prefill a stored opt-in mode and a disabled cache", () => {
+    const values = buildInitialValues({ mode: "default_off", enabled: false });
+    expect(values.mode).toBe("default_off");
+    expect(values.enabled).toBe(false);
   });
 
   it("should stringify list values so they render in a textarea", () => {
@@ -51,6 +59,7 @@ describe("buildCachePayload", () => {
       port: "6379",
       ssl: false,
       ssl_check_hostname: false,
+      enabled: false,
     });
     expect(payload).not.toHaveProperty("redis_type");
     expect(payload).not.toHaveProperty("username");
@@ -107,6 +116,17 @@ describe("buildCachePayload", () => {
   it("should send a real new secret value the admin typed", () => {
     const payload = buildCachePayload("node", { password: "brandnewpw" }, { forTesting: false });
     expect(payload.password).toBe("brandnewpw");
+  });
+
+  it("should send the cache mode and enabled flag the form is showing", () => {
+    const payload = buildCachePayload(
+      "node",
+      { mode: "default_off", enabled: true, host: "localhost" },
+      { forTesting: false },
+    );
+    expect(payload.mode).toBe("default_off");
+    expect(payload.enabled).toBe(true);
+    expect(payload.host).toBe("localhost");
   });
 });
 
