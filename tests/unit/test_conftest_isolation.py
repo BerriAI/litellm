@@ -5,6 +5,7 @@ import sys
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Thread
 from typing import Final, Literal
 
@@ -226,3 +227,17 @@ def test_collection_model_metadata_is_not_replayed_into_a_test_catalog(monkeypat
     assert "collection-isolation-ledger" not in litellm.model_cost
     assert "collection-isolation-router" not in litellm.model_cost
     assert "unit-test-catalog-model" in litellm.model_cost
+
+
+def test_every_argument_that_names_no_path_is_missing_without_pyargs(tmp_path: Path) -> None:
+    (tmp_path / "test_real.py").touch()
+    arguments: Final = ("test_real.py::test_case", "litellm.router", "no_such_test_directory")
+    assert unit_harness.missing_test_locations(arguments, tmp_path, pyargs=False) == (
+        "litellm.router",
+        "no_such_test_directory",
+    )
+
+
+def test_a_module_name_is_a_test_location_under_pyargs(tmp_path: Path) -> None:
+    arguments: Final = ("litellm.router::test_case", "litellm.no_such_module")
+    assert unit_harness.missing_test_locations(arguments, tmp_path, pyargs=True) == ("litellm.no_such_module",)
