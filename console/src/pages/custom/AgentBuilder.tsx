@@ -101,6 +101,7 @@ export function AgentBuilder({ pg }: { pg: Session }) {
       const resp = await pg.call('/v1/chat/completions', {
         model: `${AGENT_PREFIX}${saved.name}`,
         messages: [{ role: 'user', content: message }],
+        stream: false,
       });
       setReply(answerOf(await resp.text()).slice(0, SHOWN_CHARS));
     } catch (error) {
