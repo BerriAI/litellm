@@ -186,8 +186,9 @@ def _completed_interaction_audio_clips(chunks: Iterable[str]) -> Iterator[int]:
                 pending.pop(index, None)
             else:
                 pending[index] = clips
-        elif clips and (kind == "content.delta" or (kind == "step.delta" and index in pending)):
-            pending[index] = max(pending.get(index, 0), clips)
+        elif kind in ("content.delta", "step.delta") and clips:
+            if kind == "content.delta" or index in pending:
+                pending[index] = max(pending.get(index, 0), clips)
         elif kind in ("content.stop", "step.stop"):
             yield pending.pop(index, 0)
 
