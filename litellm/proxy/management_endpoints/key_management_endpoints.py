@@ -67,7 +67,6 @@ from litellm.litellm_core_utils.duration_parser import (
     duration_in_seconds,
     duration_in_seconds_from,
     normalize_budget_window_start,
-    normalize_duration,
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.models.credentials import CredentialItem
@@ -1626,8 +1625,6 @@ def _enforce_duration_upperbound(
 
 def _requested_key_duration_is_shorter(requested: str | None, configured: str | None) -> bool:
     if requested is None or configured is None or requested == configured:
-        return False
-    if not all(re.fullmatch(r"\d+(?:mo|[smhdw])", normalize_duration(value)) for value in (requested, configured)):
         return False
     start: Final = datetime.now(timezone.utc).astimezone()
     try:

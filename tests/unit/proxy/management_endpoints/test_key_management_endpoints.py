@@ -10643,7 +10643,9 @@ async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_sto
     [
         pytest.param({"duration": "1mo"}, None, None, 28, id="shorter-calendar-month"),
         pytest.param({"duration": "35d"}, None, None, 30, id="longer"),
-        pytest.param({"duration": "1day"}, None, None, 30, id="malformed-with-valid-prefix"),
+        pytest.param({"duration": "1d"}, None, None, 1, id="shorter-than-team-long-form"),
+        pytest.param({"duration": "1day"}, None, None, 1, id="shorter-long-form-request"),
+        pytest.param({"duration": "tomorrow"}, None, None, 30, id="unparseable"),
         pytest.param({"duration": "-1"}, None, None, 30, id="unlimited"),
         pytest.param({}, "2d", None, 30, id="proxy-default"),
         pytest.param({"duration": None}, "2d", "60d", 30, id="null-with-default"),
@@ -10660,7 +10662,7 @@ async def test_explicit_shorter_member_duration_takes_precedence_at_generation(
     import time_machine
 
     now: Final = datetime(2026, 2, 1, 12, tzinfo=timezone.utc)
-    team: Final = LiteLLM_TeamTableCachedObj(team_id="team", metadata={"team_member_key_duration": "30d"})
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team", metadata={"team_member_key_duration": "30days"})
 
     async def check_expiry(request: CustomKeyPolicyRequest) -> dict[str, object]:
         assert request.effective_key.expires == now + timedelta(days=expected_days)
