@@ -22,7 +22,10 @@ pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// The largest single stream frame that is buffered; a larger one makes the stream unparsed.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
-/// The provider handlers of the legacy gateway (`llm_provider_handlers/`) a parser exists for.
+/// The provider handlers of the legacy gateway (`llm_provider_handlers/`) a parser exists for,
+/// and the cloud providers of `llm_passthrough_endpoints.py` whose routes take the deployment's
+/// own credential (user ruling 45 of 2026-12-05: azure, azure_ai, bedrock, mistral, nvidia_nim,
+/// openrouter, vllm, watsonx).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Handler {
     Anthropic,
@@ -42,6 +45,14 @@ pub enum Handler {
     Transcribe,
     VertexAiLive,
     Vertex,
+    Azure,
+    AzureAi,
+    Bedrock,
+    Mistral,
+    NvidiaNim,
+    Openrouter,
+    Vllm,
+    Watsonx,
 }
 
 persisted_names!(Handler, name, {
@@ -62,10 +73,18 @@ persisted_names!(Handler, name, {
     Transcribe => "transcribe",
     VertexAiLive => "vertex_ai_live",
     Vertex => "vertex",
+    Azure => "azure",
+    AzureAi => "azure_ai",
+    Bedrock => "bedrock",
+    Mistral => "mistral",
+    NvidiaNim => "nvidia_nim",
+    Openrouter => "openrouter",
+    Vllm => "vllm",
+    Watsonx => "watsonx",
 });
 
 impl Handler {
-    pub const ALL: [Handler; 17] = [
+    pub const ALL: [Handler; 25] = [
         Handler::Anthropic,
         Handler::Assembly,
         Handler::AzureSpeech,
@@ -83,9 +102,18 @@ impl Handler {
         Handler::Transcribe,
         Handler::VertexAiLive,
         Handler::Vertex,
+        Handler::Azure,
+        Handler::AzureAi,
+        Handler::Bedrock,
+        Handler::Mistral,
+        Handler::NvidiaNim,
+        Handler::Openrouter,
+        Handler::Vllm,
+        Handler::Watsonx,
     ];
 
-    /// The provider name the price catalog files the handler's models under.
+    /// The provider name the price catalog files the handler's models under. It is also the
+    /// provider id of the deployments a provider route of the handler is served by.
     pub fn catalog_provider(&self) -> &'static str {
         match self {
             Handler::Anthropic => "anthropic",
@@ -104,6 +132,14 @@ impl Handler {
             Handler::Tinyfish => "tinyfish",
             Handler::Transcribe => "transcribe",
             Handler::VertexAiLive | Handler::Vertex => "vertex_ai",
+            Handler::Azure => "azure",
+            Handler::AzureAi => "azure_ai",
+            Handler::Bedrock => "bedrock",
+            Handler::Mistral => "mistral",
+            Handler::NvidiaNim => "nvidia_nim",
+            Handler::Openrouter => "openrouter",
+            Handler::Vllm => "hosted_vllm",
+            Handler::Watsonx => "watsonx",
         }
     }
 }
@@ -340,11 +376,19 @@ pub fn parser(handler: Handler) -> &'static dyn UsageParser {
         Handler::FalAi => &unit::FalAi,
         Handler::Gemini => &token::Gemini,
         Handler::Laya => &token::SystemOne(Handler::Laya),
-        Handler::Openai => &token::Openai,
+        Handler::Openai => &token::Openai(Handler::Openai),
         Handler::Tinyfish => &unit::Tinyfish,
         Handler::Transcribe => &unit::Transcribe,
         Handler::VertexAiLive => &token::VertexAiLive,
         Handler::Vertex => &token::Vertex,
+        Handler::Azure => &token::Openai(Handler::Azure),
+        Handler::AzureAi => &token::Openai(Handler::AzureAi),
+        Handler::Bedrock => &token::Bedrock,
+        Handler::Mistral => &token::Openai(Handler::Mistral),
+        Handler::NvidiaNim => &token::Openai(Handler::NvidiaNim),
+        Handler::Openrouter => &token::Openai(Handler::Openrouter),
+        Handler::Vllm => &token::Openai(Handler::Vllm),
+        Handler::Watsonx => &token::Watsonx,
     }
 }
 

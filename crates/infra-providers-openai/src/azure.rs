@@ -15,10 +15,10 @@ use litellm_ports::provider::{
 use litellm_util::secret::SecretValue;
 use url::Url;
 
-pub const DEFAULT_API_VERSION: &str = "2025-02-01-preview";
+pub const DEFAULT_API_VERSION: &str = litellm_domain::passthrough::provider::AZURE_DEFAULT_API_VERSION;
 pub const DEFAULT_RESPONSES_API_VERSION: &str = "preview";
-const API_VERSION_PARAM: &str = "api-version";
-const VERSION_KEY: &str = "api_version";
+const API_VERSION_PARAM: &str = litellm_domain::passthrough::provider::AZURE_API_VERSION_QUERY;
+const VERSION_KEY: &str = litellm_domain::passthrough::provider::PARAM_API_VERSION;
 const RESPONSES_VERSION_KEY: &str = "responses_api_version";
 
 /// What a URL addresses: a model deployment (chat, completions, embeddings) or the resource
@@ -42,11 +42,9 @@ pub fn resolve_api_version(
     requested: Option<&str>,
     allowed: &BTreeSet<String>,
 ) -> Result<String, ApiVersionRefused> {
-    match requested {
-        None => Ok(deployment.to_owned()),
-        Some(version) if allowed.contains(version) => Ok(version.to_owned()),
-        Some(version) => Err(ApiVersionRefused(version.to_owned())),
-    }
+    litellm_domain::passthrough::provider::chosen_api_version(deployment, requested, allowed)
+        .map(str::to_owned)
+        .ok_or_else(|| ApiVersionRefused(requested.unwrap_or_default().to_owned()))
 }
 
 fn refused(class: UpstreamErrorClass) -> UpstreamError {
@@ -57,13 +55,6 @@ fn refused(class: UpstreamErrorClass) -> UpstreamError {
         retry_after: None,
         sent: false,
     }
-}
-
-fn valid_deployment_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// The base URL the compat adapter appends the protocol path to: the resource endpoint with the
@@ -94,7 +85,7 @@ pub(crate) fn base_url(
     let path = match target {
         Target::Deployment => {
             let model = upstream_model_of(d.row, d.captured_model);
-            if !valid_deployment_name(&model) {
+            if !litellm_domain::passthrough::provider::valid_azure_deployment(&model) {
                 tracing::error!(deployment = %d.row.id, "azure_deployment_name_invalid");
                 return Err(refused(UpstreamErrorClass::Server));
             }
