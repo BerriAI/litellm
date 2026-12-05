@@ -37,48 +37,48 @@ def config():
 
 
 class TestParseGcsUri:
-    """Tests for the _parse_gcs_uri helper used by retrieve / content / delete."""
+    """Tests for the parse_gcs_uri helper used by retrieve / content / delete."""
 
     def test_should_parse_standard_gs_uri(self, config):
         file_id = "gs://my-bucket/litellm-vertex-files/path/to/object.jsonl"
-        bucket, encoded = config._parse_gcs_uri(file_id, litellm_params={"gcs_bucket_name": "my-bucket"})
+        bucket, encoded = config.parse_gcs_uri(file_id, litellm_params={"gcs_bucket_name": "my-bucket"})
         assert bucket == "my-bucket"
         assert encoded == urllib.parse.quote("litellm-vertex-files/path/to/object.jsonl", safe="")
 
     def test_should_parse_uri_with_nested_publisher_path(self, config):
         uri = "gs://litellm-local/litellm-vertex-files/publishers/google/models/gemini-2.0-flash-001/abc-123"
-        bucket, encoded = config._parse_gcs_uri(uri, litellm_params={"gcs_bucket_name": "litellm-local"})
+        bucket, encoded = config.parse_gcs_uri(uri, litellm_params={"gcs_bucket_name": "litellm-local"})
         assert bucket == "litellm-local"
         expected_path = "litellm-vertex-files/publishers/google/models/gemini-2.0-flash-001/abc-123"
         assert encoded == urllib.parse.quote(expected_path, safe="")
 
     def test_should_handle_url_encoded_input(self, config):
         encoded_uri = urllib.parse.quote("gs://my-bucket/litellm-vertex-files/some/path", safe="")
-        bucket, encoded = config._parse_gcs_uri(encoded_uri, litellm_params={"gcs_bucket_name": "my-bucket"})
+        bucket, encoded = config.parse_gcs_uri(encoded_uri, litellm_params={"gcs_bucket_name": "my-bucket"})
         assert bucket == "my-bucket"
         assert encoded == urllib.parse.quote("litellm-vertex-files/some/path", safe="")
 
     def test_should_reject_bucket_only(self, config):
         with pytest.raises(ValueError, match="object name"):
-            config._parse_gcs_uri("gs://my-bucket", litellm_params={"gcs_bucket_name": "my-bucket"})
+            config.parse_gcs_uri("gs://my-bucket", litellm_params={"gcs_bucket_name": "my-bucket"})
 
     def test_should_reject_no_gs_prefix(self, config):
         with pytest.raises(ValueError, match="gs://"):
-            config._parse_gcs_uri(
+            config.parse_gcs_uri(
                 "my-bucket/litellm-vertex-files/object.txt",
                 litellm_params={"gcs_bucket_name": "my-bucket"},
             )
 
     def test_should_reject_unmanaged_object_path(self, config):
         with pytest.raises(ValueError, match="LiteLLM-managed"):
-            config._parse_gcs_uri(
+            config.parse_gcs_uri(
                 "gs://my-bucket/private/object.txt",
                 litellm_params={"gcs_bucket_name": "my-bucket"},
             )
 
     def test_should_reject_request_supplied_legacy_flag(self, config):
         with pytest.raises(ValueError, match="LiteLLM-managed"):
-            config._parse_gcs_uri(
+            config.parse_gcs_uri(
                 "gs://my-bucket/private/object.txt",
                 litellm_params={
                     "gcs_bucket_name": "my-bucket",
@@ -88,7 +88,7 @@ class TestParseGcsUri:
 
     def test_should_allow_legacy_object_path_with_trusted_server_flag(self, config):
         trusted_credentials = MappingProxyType({"allow_legacy_cloud_file_ids": True})
-        bucket, encoded = config._parse_gcs_uri(
+        bucket, encoded = config.parse_gcs_uri(
             "gs://my-bucket/private/object.txt",
             litellm_params={
                 "gcs_bucket_name": "my-bucket",
@@ -101,7 +101,7 @@ class TestParseGcsUri:
 
     def test_should_reject_user_supplied_legacy_flag_snapshot(self, config):
         with pytest.raises(ValueError, match="LiteLLM-managed"):
-            config._parse_gcs_uri(
+            config.parse_gcs_uri(
                 "gs://my-bucket/private/object.txt",
                 litellm_params={
                     "gcs_bucket_name": "my-bucket",
@@ -111,7 +111,7 @@ class TestParseGcsUri:
 
     def test_should_keep_configured_prefix_for_legacy_object_path(self, config):
         trusted_credentials = MappingProxyType({"allow_legacy_cloud_file_ids": True})
-        bucket, encoded = config._parse_gcs_uri(
+        bucket, encoded = config.parse_gcs_uri(
             "gs://my-bucket/team-a/private/object.txt",
             litellm_params={
                 "gcs_bucket_name": "my-bucket/team-a",
@@ -125,7 +125,7 @@ class TestParseGcsUri:
     def test_should_reject_legacy_object_outside_configured_prefix(self, config):
         trusted_credentials = MappingProxyType({"allow_legacy_cloud_file_ids": True})
         with pytest.raises(ValueError, match="configured storage prefix"):
-            config._parse_gcs_uri(
+            config.parse_gcs_uri(
                 "gs://my-bucket/team-b/private/object.txt",
                 litellm_params={
                     "gcs_bucket_name": "my-bucket/team-a",
@@ -135,7 +135,7 @@ class TestParseGcsUri:
 
     def test_should_reject_unconfigured_bucket(self, config):
         with pytest.raises(ValueError, match="configured storage bucket"):
-            config._parse_gcs_uri(
+            config.parse_gcs_uri(
                 "gs://other-bucket/litellm-vertex-files/object.txt",
                 litellm_params={"gcs_bucket_name": "my-bucket"},
             )
