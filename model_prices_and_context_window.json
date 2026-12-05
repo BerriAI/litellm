@@ -130658,13 +130658,6 @@
         "output_cost_per_billable_unit": 0.1,
         "source": "https://fal.ai/models/baidu/unlimited-svg"
     },
-    "fal_ai/fal-ai/rife/exr": {
-        "litellm_provider": "fal_ai",
-        "metadata": {"comment":"frame interpolation between OpenEXR frames; fal bills $0.00025 per megapixel of generated frames (source frames are not billed) and reports the megapixel count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"},
-        "mode": "image_generation",
-        "output_cost_per_billable_unit": 0.00025,
-        "source": "https://fal.ai/models/fal-ai/rife/exr"
-    },
     "fal_ai/kandinsky/image-sr/v2": {
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"image upscaling; fal bills $0.001 per output megapixel (1024x1024 pixels), rounded up to the next whole megapixel, and reports the megapixel count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"},
