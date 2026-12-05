@@ -540,6 +540,50 @@ class TestPostCallHook:
         assert exc_info.value.status_code == 400
         assert exc_info.value.detail["error"] == "Microsoft Purview DLP: Content blocked by policy"
 
+    @pytest.mark.asyncio
+    async def test_per_model_post_call_sends_every_ocr_page_to_purview_and_blocks(self):
+        from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse
+        from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+        from litellm.types.guardrails import GuardrailEventHooks
+        from litellm.types.utils import CallTypes
+
+        scanned: Final[list[str]] = []
+
+        def graph(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "login.microsoftonline.com":
+                return httpx.Response(200, json={"access_token": "graph-token", "expires_in": 3600})
+            if not request.url.path.endswith("/processContent"):
+                return httpx.Response(200, json={"value": []}, headers={"ETag": "scope-etag"})
+            text: Final = json.loads(request.content)["contentToProcess"]["contentEntries"][0]["content"]["data"]
+            scanned.append(text)
+            block: Final = {"@odata.type": "#microsoft.graph.restrictAccessAction", "restrictionAction": "block"}
+            actions: Final = [block] if "4532-6677-8521-3500" in text else []
+            return httpx.Response(200, json={"protectionScopeState": "unchanged", "policyActions": actions})
+
+        guardrail: Final = _make_guardrail(event_hook=GuardrailEventHooks.post_call)
+        guardrail.async_handler = AsyncHTTPHandler(transport=httpx.MockTransport(graph))
+        request_data: Final = {
+            "guardrails": ["test-purview"],
+            "metadata": {"user_api_key_user_id": "user-123", "user_api_key_request_route": "/v1/ocr"},
+            "litellm_metadata": {"model_group": "ocr-purview"},
+        }
+        response: Final = OCRResponse(
+            model="mistral-ocr-latest",
+            pages=[
+                OCRPage(index=0, markdown="Invoice 1042"),
+                OCRPage(index=1, markdown="   "),
+                OCRPage(index=2, markdown="Card on file: 4532-6677-8521-3500"),
+            ],
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.async_post_call_success_deployment_hook(
+                request_data=request_data, response=response, call_type=CallTypes.aocr
+            )
+
+        assert exc_info.value.status_code == 400
+        assert scanned == ["Invoice 1042\n\n---\n\nCard on file: 4532-6677-8521-3500"]
+
 
 class TestTextCompletionHooks:
     @pytest.mark.asyncio
