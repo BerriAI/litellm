@@ -3,6 +3,7 @@ Helper util for handling azure openai-specific cost calculation
 - e.g.: prompt caching, audio tokens
 """
 
+from collections.abc import Mapping
 from typing import Final
 
 from litellm.cost.shared.model_resolution import is_azure_model_router
@@ -19,12 +20,12 @@ def routing_fees(
     completion_response: object,
     prompt_tokens: int,
     completion_tokens: int,
-) -> dict[str, float] | None:
+) -> Mapping[str, float] | None:
     """The extra fees an Azure deployment bills on top of tokens, keyed by fee name, priced for the model the
     request named unless the response says a model router served it"""
     if custom_llm_provider not in ("azure_ai", "azure") or is_azure_model_router(model):
         return None
-    hidden_params: Final = getattr(completion_response, "_hidden_params", None) or {}
+    hidden_params: Final[Mapping[str, str | None]] = getattr(completion_response, "_hidden_params", None) or {}
     hidden_model: Final = (
         None if completion_response is None else hidden_params.get("model") or hidden_params.get("litellm_model_name")
     )

@@ -13,6 +13,7 @@ from litellm.cost.shared.constants import (
     VIDEO_CALL_TYPES,
 )
 from litellm.types.utils import (
+    CallTypesLiteral,
     CostPerToken,
     ImageResponse,
     LiteLLMRealtimeStreamLoggingObject,
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class CostRequest:
-    call_type: str
+    call_type: CallTypesLiteral
     litellm_logging_obj: LitellmLoggingObject | None
     completion_response: object = None
     model: str | None = None
@@ -46,7 +47,7 @@ class CostRequest:
     requested_model_info_override: ModelInfo | None = None
     prompt: str = ""
     messages: Sequence[object] = ()
-    completion: str | list[str] | None = ""
+    completion: str | Sequence[str] | None = ""
     total_time: float | None = 0.0
     custom_cost_per_token: CostPerToken | None = None
     custom_cost_per_second: float | None = None

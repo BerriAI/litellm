@@ -207,7 +207,12 @@ def _billed_units(request: CostRequest, pricing: _TokenPricing, candidate: Candi
             if len(request.prompt) > 0
             else 0
         ),
-        completion_tokens=token_counter(model=candidate.name, text=request.completion),
+        completion_tokens=token_counter(
+            model=candidate.name,
+            text=request.completion
+            if request.completion is None or isinstance(request.completion, str)
+            else list(request.completion),
+        ),
         cache_creation_input_tokens=None,
         cache_read_input_tokens=None,
     )
@@ -350,7 +355,7 @@ def _candidate_cost(request: CostRequest, pricing: _TokenPricing, candidate: Can
         prompt_cost=prompt_cost,
         completion_cost=completion_cost,
         tool_cost=tool_cost,
-        additional_costs=routing_fees,
+        additional_costs=None if routing_fees is None else dict(routing_fees),
         custom_llm_provider=custom_llm_provider,
         pricing_provider=pricing_provider,
         model=model,
