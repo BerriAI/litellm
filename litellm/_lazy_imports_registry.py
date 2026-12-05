@@ -398,6 +398,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 ),
                 "DeepInfraConfig": (".llms.deepinfra.chat.transformation", "DeepInfraConfig"),
                 "ClfAiGatewayConfig": (".llms.clf_ai_gateway.chat.transformation", "ClfAiGatewayConfig"),
+                "DulusConfig": (".llms.dulus.chat.transformation", "DulusConfig"),
                 "DeepgramAudioTranscriptionConfig": (
                     ".llms.deepgram.audio_transcription.transformation",
                     "DeepgramAudioTranscriptionConfig",
