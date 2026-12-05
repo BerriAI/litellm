@@ -356,7 +356,7 @@ class _S3MediaInBatchRecord(ValueError):
         )
 
 
-def _resolve_managed_s3_object(file_id: str, litellm_params: Mapping[str, object]) -> tuple[str, str]:
+def resolve_managed_s3_object(file_id: str, litellm_params: Mapping[str, object]) -> tuple[str, str]:
     configured_bucket_names: Final = get_configured_s3_bucket_names(litellm_params)
     allow_legacy_cloud_file_ids: Final = should_allow_legacy_cloud_file_ids(litellm_params)
     try:
@@ -1448,7 +1448,7 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         litellm_params: MutableMapping[str, object],
     ) -> tuple[str, dict[str, str]]:
         """Prepare a ranged S3 GET for file retrieval."""
-        bucket_name, object_key = _resolve_managed_s3_object(file_id=file_id, litellm_params=litellm_params)
+        bucket_name, object_key = resolve_managed_s3_object(file_id=file_id, litellm_params=litellm_params)
         relative_key: Final = _relative_s3_object_key(
             bucket_name=bucket_name,
             object_key=object_key,
@@ -1636,7 +1636,7 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         optional_params: Mapping[str, object],
         litellm_params: MutableMapping[str, object],
     ) -> tuple[str, dict[str, str]]:
-        bucket_name, object_key = _resolve_managed_s3_object(file_id=file_id, litellm_params=litellm_params)
+        bucket_name, object_key = resolve_managed_s3_object(file_id=file_id, litellm_params=litellm_params)
         target: Final = self._s3_request_target(optional_params=optional_params, litellm_params=litellm_params)
         url: Final = f"{target.endpoint_url}/{bucket_name}/{encode_s3_object_key_for_url(object_key)}"
         signed_headers: Final = self._sign_s3_request_without_body(
