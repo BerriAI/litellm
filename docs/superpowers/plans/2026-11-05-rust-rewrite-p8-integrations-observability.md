@@ -1768,6 +1768,10 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 | §8.26.3 Redis 会话摘要与 `GET /v1/sessions/{id}/summary`（P11 statusline 依赖，控制方裁定归 P8） | 写入、读取、授权与回源端口 | 17b |
 | 附录 A.3.13 的 13.5 | `x-litellm-disable-callbacks`、trace 命名与脱敏 | 16b |
 | 设计 ADR-031、ADR-035 | webhook 与 CEL 取代用户 Python、单写者排序器 | 72 |
+| §8.19.4 全部 attempt 失败请求的根 span，`event_outbox.kind = request_end`（实现期回写，协调方裁定 2026-12-02）（收尾增补 2026-12-05） | 重试与回退循环结束时写终结事件 | 21b |
+| §8.20.2 `logging_only` 行与 §8.20.5 实现形态（Task 43）：`logging_only` 消费者与实例 `price_override` 计费（收尾增补 2026-12-05） | 结算后检查，永不阻断；有价实例按 `GuardrailBilling` 计费 | 43（E-T43-5） |
+| §8.20 末尾回写：retrieve 工具注入（headroom `ccr` 与 `/v1/retrieve`、compresr `compresr_retrieve`，2026-12-04）（收尾增补 2026-12-05） | 受限 tool-append、`adds_tools` 声明、冻结前改写与 `rebound` | 57（E-T57-1）与本计划"推迟项"一节的 retrieve 行 |
+| §8.18.10 用户裁定 2026-12-04 与 §8.19.7 映射：请求计数与时延的 `endpoint_family` 标签、准入拒绝的 `shape` 标签（收尾增补 2026-12-05） | 封闭集合，不取租户文本 | 32 至 37 |
 
 ### 反向：任务 -> 设计条目（无凭空新增）
 
@@ -1797,12 +1801,19 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 | 70 | §8.12 启动顺序，§8.16 |
 | 71 | §16.1 #7，A.3.3 key_management_event_hooks |
 | 72 | §11，adr_007 G6，附录 A.3.1、A.3.2、A.3.8，设计回写 |
+| 17b（收尾增补 2026-12-05） | §8.26.3 Redis 会话摘要与 `GET /v1/sessions/{id}/summary`，P11 statusline 依赖 |
+| 21b（收尾增补 2026-12-05） | §8.19.4 根 span 与 `request_end` 终结事件 |
+| 43（收尾增补 2026-12-05） | §8.20.5 实现形态，§8.20.2 `logging_only` 行，实例 `price_override` |
+| 57（收尾增补 2026-12-05） | §8.20.5 E-T57-1，§8.20 末尾 retrieve 工具注入回写 |
 
 ### 核对范围与结论
 
 **核对范围**：路线图 P8 节全文（覆盖、入口、退出、conduct 契约退出条目、P0-R 转来联调项、P3 转来项）、设计 §8.9、§8.11.6、§8.11.9、§8.14.1、§8.17.13、§8.19 全部九节、§8.20 全部十一节、§8.22 全部六节、§8.6、§16.1 #7、§11 的相关行、附录 A.3.1、A.3.2、A.3.8、A.3.13 的 13.5、P3 计划（D17、D20、D29、P-13、E-T27-1、E-T28-1、E-T45-1 与回写备忘）、P4 计划（Task 6、10、23）、P6 计划（D26、D33、E-T24-1、E-T27-3、Task 29、31）、P7 计划的"与 P4、P8、P9 的接口点"一节、`docs/superpowers/live-acceptance-register.md`，以及真实代码（trackb 的 `ports::{telemetry, plugin, health, jobs, partitions}`、`app::{plugins, jobs, inference}`、`infra-{telemetry, http, redis, postgres, cloud-auth}`、`scripts/schema.sql`、`tests/test_suite/src`，trackc 的 `app::license::gate`、`domain::identity::webhook`、`ports::identity`）。
 
 **结论**：正反向各条均有对应，无遗漏、无超范围。显式说明的偏差与拆出：（1）§8.9 平台日志与审计在 P1 已落地，P8 不改。（2）`mcp_catalog_snapshots`：设计 §9 列了该表用于 MCP 告警去重，但 P7 计划沿用 `event_outbox.dedup_key`（kind `mcp`，漂移签名去重），D12 让 outbox 去重在排序器之后仍持久成立，因此**不建该表**（免得死 schema），设计 §9 在 Task 72 回写。（3）`policies`、`policy-attachments`、`policies/resolve`、`policies/test-pipeline` 与 pipeline 步骤语义归 P9（OD-1）。（4）MCP 三模式的端到端验收等 P7 的 `ToolCallPipeline` 接入 `McpCallHooks`，P8 交付 `GuardrailMcpHooks` 与 `apply_guardrail` 路径的验证（Task 61、44）。（5）OTLP gRPC 传输未实现（OD-2）。（6）§8.17.13 的延迟标记改在游标级，修正 P6 D26 预留两列的预期（D17）。（7）`usage_failed` 按设计 §8.19.4 启用（控制方裁定，Task 17）；（8）守门项见"匹配性审查与修订记录"。
+
+
+**[收尾核对 2026-12-05]** 补核：反向表原先用范围覆盖（"20 至 31""38 至 46""47 至 60"），17b 只有正向行；上两表的"收尾增补"行补齐 17b 的反向行，以及 2026-12-02 之后的设计回写（`request_end` 根 span、`logging_only` 消费者与 `price_override` 计费、retrieve 工具注入、`endpoint_family` 标签）。核对范围：设计 §8.19.4、§8.19.7、§8.20.2、§8.20.5 中标"实现期回写"的段落与本计划 Task 17b、21b、43、57。结论：双向无未处理项。
 
 **路线图登记给 P8 的项逐条处理**：
 
