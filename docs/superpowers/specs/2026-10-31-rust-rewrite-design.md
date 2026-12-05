@@ -9658,7 +9658,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | gcs_pubsub | Literal | 已验收（用例 `infra_integrations::gcp_azure::pubsub_payload_is_base64_of_the_mapped_record`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | generic_api | Literal | 已验收（用例 `infra_integrations::generic_api::json_array_ndjson_single_formats`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | gitlab | Literal | 已验收（用例 `app::prompts::sources::a_gitlab_file_is_requested_by_its_encoded_project_path_ref_and_token`） |
-| humanloop | Literal | 已实现，待编译槽位验收（旧 `HumanloopLogger` 只做 prompt 管理，归 §8.23.1 外部源 `humanloop`；用例 `app::prompts::sources::a_humanloop_prompt_is_read_by_id_with_the_api_key_header_and_keeps_only_numeric_parameters`；真实 Humanloop 响应核对为 live 债务） |
+| humanloop | Literal | 实现中（已实现，待编译槽位验收；旧 `HumanloopLogger` 只做 prompt 管理，归 §8.23.1 外部源 `humanloop`；用例 `app::prompts::sources::a_humanloop_prompt_is_read_by_id_with_the_api_key_header_and_keeps_only_numeric_parameters`；真实 Humanloop 响应核对为 live 债务） |
 | lago | Literal | 已验收（用例 `infra_integrations::usage_billing::lago_transaction_id_equals_event_id_and_redelivery_is_identical`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | langfuse | Literal | 已验收（用例 `infra_integrations::otlp_presets::langfuse_masking_applies_to_every_destination_not_only_langfuse`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | langfuse_otel | Literal | 已验收（用例 `infra_integrations::otlp_presets::request_construction_matches_manifest`；驱动已在 `infra-integrations-core/manifest.toml`） |
@@ -9682,7 +9682,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | s3_v2 | Literal | 已验收（用例 `infra_integrations::aws_sinks::s3_batch_ndjson_object_contains_every_event_once`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | sendgrid_email [ENT] | Literal | 已验收（用例 `infra_alerting::gated::sendgrid_and_resend_request_shapes`） |
 | signoz | Literal | 已验收（用例 `infra_integrations::otlp_presets::signoz_key_is_required_for_tenants_only`；驱动已在 `infra-integrations-core/manifest.toml`） |
-| smtp_email [ENT] | Literal | 已实现，待编译槽位验收（§8.22.3 SMTP 渠道：预算告警邮件、邀请邮件与 key 创建邮件；用例 `infra_alerting::basic::a_new_key_mail_goes_only_to_the_active_owner_and_names_the_key_by_id`、`infra_alerting::basic::budget_email_goes_only_to_configured_recipients_up_to_the_cap`、`app::alerting::invitation::link_goes_only_to_the_invited_address`；key 轮换邮件见 §8.22.3 用户裁定 2026-12-05，用例 `app::alerting::key_mail::a_claim_sends_one_rotated_mail_to_the_active_owner_and_rotation_pending_sends_none`） |
+| smtp_email [ENT] | Literal | 实现中（已实现，待编译槽位验收；§8.22.3 SMTP 渠道：预算告警邮件、邀请邮件与 key 创建邮件；用例 `infra_alerting::basic::a_new_key_mail_goes_only_to_the_active_owner_and_names_the_key_by_id`、`infra_alerting::basic::budget_email_goes_only_to_configured_recipients_up_to_the_cap`、`app::alerting::invitation::link_goes_only_to_the_invited_address`；key 轮换邮件见 §8.22.3 用户裁定 2026-12-05，用例 `app::alerting::key_mail::a_claim_sends_one_rotated_mail_to_the_active_owner_and_rotation_pending_sends_none`） |
 | ternary | Literal | 已验收（用例 `infra_integrations::finops_exports::ternary_two_step_upload`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | vantage | Literal | 已验收（用例 `infra_integrations::finops_exports::vantage_chunks_at_10k_rows_or_2mb`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | vector_store_pre_call_hook | Literal | 未开始 |
@@ -9947,7 +9947,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 
 #### A.3.5 Secret / 密钥管理（9）
 
-共 11 项（9 个后端加 2 个云凭证项）。
+共 12 项（旧系统 9 个后端、新增的宿主文件后端 file，加 2 个云凭证项）。
 
 google_kms、azure_key_vault、aws_secret_manager（v1/v2）、google_secret_manager、hashicorp_vault、cyberark、local、aws_kms、custom；另有 Azure AD token provider、RDS IAM token。Rust 归属 `infra-secrets`（§8.13）。
 
@@ -10088,7 +10088,7 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | `ops_alert_channel_down` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType::OpsAlertChannelDown` 已定义并由 `app::alerting::channels` 产生） |
 | `license_feature_skipped` | 运维告警（`ops_*` 组） | 已验收（用例 `app::license::gate_write_and_runtime_semantics`；`AlertType::LicenseFeatureSkipped`，P6 作为 outbox 事件产生，类别与级别照 `license_feature_blocked`，见 §8.22.2 表） |
 | `license_usage_drift` | 运维告警（`ops_*` 组） | 已验收（用例 `app::license::usage_reconcile_alerts_on_drift`；`AlertType::LicenseUsageDrift`，P6 作为 outbox 事件产生，类别与级别照 `license_feature_blocked`，去重窗口日，见 §8.22.2 表） |
-| `key_rotated` | key 告警（用户裁定 2026-12-05，裁定 61） | 已实现，待编译槽位验收（`AlertType::KeyRotated`，`key_lifecycle` 的 `claim` 事件产生；用例 `app::alerting::key_mail::a_claim_sends_one_rotated_mail_to_the_active_owner_and_rotation_pending_sends_none`、`infra_alerting::gated::the_key_rotated_mail_is_on_until_switched_off_and_switched_off_sends_none`） |
+| `key_rotated` | key 告警（用户裁定 2026-12-05，裁定 61） | 实现中（已实现，待编译槽位验收；`AlertType::KeyRotated`，`key_lifecycle` 的 `claim` 事件产生；用例 `app::alerting::key_mail::a_claim_sends_one_rotated_mail_to_the_active_owner_and_rotation_pending_sends_none`、`infra_alerting::gated::the_key_rotated_mail_is_on_until_switched_off_and_switched_off_sends_none`） |
 
 **授权与 SCIM 告警类型的状态（实现期回写，P6 Task 12 至 15、26、30，D33、E-T12-1、E-T13-1）**：授权类告警在业务事务或选主任务事务内作为 `event_outbox` 事件产生（`kind = license`，`metadata.alert_type` 为下列名字，`dedup_key` 见 §8.17.10 与 §8.17.12），SCIM 熔断告警 `scim_change_guard_tripped` 的 `kind = identity`；路由、静默与投递在 P8。P6 实际产生的授权类型为 `license_expiring`、`license_grace`、`license_over_limit`、`license_lapsed`、`license_clock_rollback`、`license_feature_blocked`，以及两个设计原清单之外的类型：`license_feature_skipped`（`skip_with_alert` 特性在运行时被跳过，与 `license_feature_blocked` 同样按 `(feature, scope)` 与 UTC 小时去重）与 `license_usage_drift`（每日对账发现 `license_usage` 与实际计数不一致，`dedup_key = license_usage_drift:<counter>:<UTC 日期>`），二者在 P8 并入 `AlertType` 的 `ops_*` 组。
 
