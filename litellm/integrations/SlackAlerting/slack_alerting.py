@@ -13,6 +13,7 @@ from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias
 
+import httpx
 from cachetools import TTLCache
 from openai import APIError
 from pydantic import TypeAdapter
@@ -75,12 +76,12 @@ from litellm.types.proxy.model_deprecation import (
 from ..email_alerting import budget_email_recipients, render_budget_email
 from ..email_templates.templates import *
 from .batching_handler import send_to_webhook, squash_payloads
-from .budget_delivery import BudgetDelivery, DeliveryOutcome, DestinationSender, RedisDeliveryLease
+from .budget_delivery import BudgetDelivery, DeliveryOutcome, DestinationSender, RateLimited, RedisDeliveryLease
+from .budget_digest import BudgetDigestQueue
+from .budget_email import send_budget_reminder
 from .ms_teams import (
     MS_TEAMS_ALERT_HEADERS,
     MS_TEAMS_ALERTING_DESTINATION,
-    MSTeamsAlertText,
-    MSTeamsQueueItem,
     build_ms_teams_payload,
     get_ms_teams_webhook_url,
 )
@@ -116,9 +117,21 @@ def _proxy_llm_router() -> Router | None:
 _DAILY_REPORT_TARGET: Final = "daily_report_schedule"
 
 
-def _alert_queue(queue: list[AlertQueueItem]) -> list[AlertQueueItem]:  # mutable-ok: the batch logger's queue
-    """The batch logger declares its queue untyped; this reads it as the alerts SlackAlerting puts on it."""
-    return queue
+def _digest_text(
+    alert_type: str,
+    level: str,
+    start: datetime.datetime,
+    message: str,
+    *,
+    end: datetime.datetime | None = None,
+    count: int = 1,
+) -> str:
+    text: Final = (
+        f"Alert type: `{alert_type}` (Digest)\nLevel: `{level}`\nStart: `{start:%Y-%m-%d %H:%M:%S}`\n"
+        f"End: `{end or start:%Y-%m-%d %H:%M:%S}`\nCount: `{count}`\n\nMessage: {message}"
+    )
+    url: Final = os.getenv("PROXY_BASE_URL")
+    return f"{text}\n\nProxy URL: `{url}`" if url is not None else text
 
 
 async def _model_deprecations_enabled() -> bool:
@@ -193,6 +206,8 @@ class SlackAlerting(CustomBatchLogger):
         self._budget_email_slots: Final = asyncio.Semaphore(4)
         self._budget_email_events: Final[set[str]] = set()  # mutable-ok: coalesce active email work, removed in finally
         super().__init__(**kwargs, flush_lock=self.flush_lock)
+        self.log_queue: list[AlertQueueItem]  # mutable-ok: CustomBatchLogger owns and trims this queue
+        self._budget_digests: Final = BudgetDigestQueue(self.internal_usage_cache, self._budget_chat_delivery["slack"])
 
     def _ensure_periodic_flush_task(self) -> None:
         if self.periodic_started and (self._periodic_flush_task is None or not self._periodic_flush_task.done()):
@@ -1484,8 +1499,6 @@ Model Info:
             )
             for channel, url, headers, payload in endpoints
             if channel in alerting
-        ) + (
-            await self._budget_slack_destinations(chat_message, message, level, identity) if "slack" in alerting else ()
         )
         await asyncio.gather(
             *(
@@ -1497,47 +1510,58 @@ Model Info:
                 )
                 for delivery, destination, send in destinations
             ),
+            *(
+                (self._deliver_budget_slack(chat_message, message, level, identity, lease),)
+                if "slack" in alerting
+                else ()
+            ),
             *((self._deliver_budget_emails(event, identity, lease),) if include_email and "email" in alerting else ()),
         )
 
-    async def _budget_slack_destinations(
-        self, chat_message: str, message: str, level: Literal["Low", "Medium", "High"], identity: str
-    ) -> tuple[tuple[BudgetDelivery, str, DestinationSender], ...]:
-        """Digest alerts wait in their bucket and are receipted when Slack accepts the flush, so this returns none."""
+    def _budget_webhooks(self) -> tuple[str, ...]:
+        if "slack" not in (self.alerting or ()) or AlertType.budget_alerts not in self.alert_types:
+            return ()
         urls: Final = self._slack_webhook_url(AlertType.budget_alerts)
+        return tuple(urls) if isinstance(urls, list) else (urls,) if urls else ()
+
+    async def _deliver_budget_slack(
+        self,
+        chat_message: str,
+        message: str,
+        level: Literal["Low", "Medium", "High"],
+        identity: str,
+        lease: RedisDeliveryLease | None,
+    ) -> None:
+        urls: Final = self._budget_webhooks()
+        if not urls:
+            verbose_proxy_logger.warning("Budget Slack destination has no configured webhook URL")
+            return
         config: Final = self.alert_type_config.get(AlertType.budget_alerts.value)
         if config is not None and config.digest:
-            due: Final = time.time() + config.digest_interval
-            for url in tuple(urls) if isinstance(urls, list) else (urls,):
-                receipt = f"{identity}:slack_digest:{_destination_digest(url or '')}"
-                if url is None:
-                    verbose_proxy_logger.warning("Budget Slack digest destination has no configured webhook URL")
-                elif receipt in self.digest_buckets:
-                    continue
-                elif await self._budget_chat_delivery["slack"].sent_until(receipt) <= due:
-                    await self._enqueue_slack_alert(
-                        chat_message,
-                        message,
-                        level,
-                        AlertType.budget_alerts,
-                        None,
-                        None,
-                        digest_receipt=(identity, url),
-                    )
-            return ()
-        return tuple(
-            (
-                self._budget_chat_delivery["slack"],
-                "slack:" + _destination_digest(url or ""),
-                partial(
-                    self._post_budget_alert,
-                    url,
-                    {"Content-type": "application/json"},
-                    json.dumps({"text": chat_message}),
-                    chat_message,
-                ),
+            text: Final = _digest_text("budget_alerts", level, datetime.datetime.now(), message)
+            await asyncio.gather(
+                *(
+                    self._budget_digests.enqueue(identity, url, text, config.digest_interval, self.max_queue_size)
+                    for url in urls
+                )
             )
-            for url in (tuple(urls) if isinstance(urls, list) else (urls,))
+            return
+        await asyncio.gather(
+            *(
+                self._budget_chat_delivery["slack"].deliver(
+                    key=f"{identity}:slack:{_destination_digest(url)}",
+                    send=partial(
+                        self._post_budget_alert,
+                        url,
+                        {"Content-type": "application/json"},
+                        json.dumps({"text": chat_message}),
+                        chat_message,
+                    ),
+                    ttl=self.alerting_args.budget_alert_ttl,
+                    lease=lease,
+                )
+                for url in urls
+            )
         )
 
     async def _deliver_budget_emails(
@@ -1592,12 +1616,15 @@ Model Info:
             os.getenv("EMAIL_SUPPORT_CONTACT"),
         )
         subject, html = render_budget_email(event)
-        window: Final = int(time.time() // max(self.alerting_args.budget_alert_ttl, 1))
-        accepted: Final = await send_email(
-            receiver_email=address,
-            subject=subject,
-            html=html,
-            message_id=f"<{_destination_digest(f'{identity}:{address}:{window}')}@alerts.litellm.ai>",
+
+        async def send(message_id: str) -> bool:
+            return await send_email(receiver_email=address, subject=subject, html=html, message_id=message_id)
+
+        accepted: Final = await send_budget_reminder(
+            self.internal_usage_cache,
+            f"{identity}:email:{_destination_digest(address)}",
+            self.alerting_args.budget_alert_ttl,
+            send,
         )
         return "sent" if accepted else "failed"
 
@@ -1651,7 +1678,7 @@ Model Info:
             self._enqueue_ms_teams_alert(formatted_message=formatted, alert_type=alert_type)
         if "slack" in self.alerting:
             await self._enqueue_slack_alert(formatted, message, level, alert_type, request_model, api_base)
-        if sum(not item.get("receipt") for item in self._queued_alerts()) >= self.batch_size:
+        if len(self.log_queue) >= self.batch_size:
             await self.flush_queue()
 
     def _format_chat_message(
@@ -1693,8 +1720,6 @@ Model Info:
         alert_type: AlertType,
         request_model: str | None,
         api_base: str | None,
-        *,
-        digest_receipt: tuple[str, str] | None = None,
     ) -> None:
         from datetime import datetime
 
@@ -1702,16 +1727,11 @@ Model Info:
         alert_type_name_str: Final = getattr(alert_type, "value", str(alert_type))
         _atc: Final = self.alert_type_config.get(alert_type_name_str)
         if _atc is not None and _atc.digest:
-            _digest_webhook: Final = digest_receipt[1] if digest_receipt else self._slack_webhook_url(alert_type)
+            _digest_webhook: Final = self._slack_webhook_url(alert_type)
             if _digest_webhook is None:
                 raise ValueError("Missing SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL from environment")
 
-            digest_key: Final = (
-                f"{digest_receipt[0]}:slack_digest:{_destination_digest(digest_receipt[1])}"
-                if digest_receipt
-                else f"{alert_type_name_str}:{request_model or ''}:{api_base or ''}"
-            )
-
+            digest_key: Final = f"{alert_type_name_str}:{request_model or ''}:{api_base or ''}"
             async with self.digest_lock:
                 now: Final = datetime.now()
                 if digest_key in self.digest_buckets:
@@ -1728,7 +1748,6 @@ Model Info:
                         start_time=now,
                         last_time=now,
                         webhook_url=_digest_webhook,
-                        receipt=digest_key if digest_receipt else None,
                     )
             return  # Suppress immediate alert; will be emitted by _flush_digest_buckets
 
@@ -1773,8 +1792,8 @@ Model Info:
                 alert_type,
             )
             return
-        payload: Final[MSTeamsAlertText] = {"text": formatted_message}
-        item: Final[MSTeamsQueueItem] = {
+        payload: Final[AlertText] = {"text": formatted_message}
+        item: Final[AlertQueueItem] = {
             "url": ms_teams_webhook_url,
             "headers": MS_TEAMS_ALERT_HEADERS,
             "payload": payload,
@@ -1783,49 +1802,40 @@ Model Info:
         }
         self.log_queue.append(item)
 
-    def _queued_alerts(self) -> list[AlertQueueItem]:  # mutable-ok: the batch logger's queue, changed in place
-        return _alert_queue(self.log_queue)
-
-    async def async_send_batch(self):
-        """The batch logger then trims what this flush took and keeps what was added meanwhile, so a budget digest
-        Slack did not accept is added back for the next flush."""
-        queue: Final = self._queued_alerts()
-        if not queue:
-            return
-
-        taken: Final = tuple(queue)
-        unaccepted: Final = await asyncio.gather(
-            *(self._send_budget_digest(item, receipt) for item in taken if (receipt := item.get("receipt"))),
+    async def async_send_batch(self) -> None:
+        await asyncio.gather(
             *(
-                send_to_webhook(slackAlertingInstance=self, item=squashed.item, count=squashed.count)
-                for squashed in squash_payloads(tuple(item for item in taken if not item.get("receipt")))
-            ),
+                send_to_webhook(slackAlertingInstance=self, item=entry.item, count=entry.count)
+                for entry in squash_payloads(self.log_queue)
+            )
         )
-        retry: Final = sorted((kept for kept in unaccepted if kept), key=lambda kept: kept[0] == "failed")
-        queue.extend(item for _, item in retry)
-        if any(outcome == "failed" for outcome, _ in retry):
-            del queue[: len(taken)]
-            raise RuntimeError("Slack rejected a budget digest; the batch logger retries it on the next flush")
 
-    async def _send_budget_digest(
-        self, item: AlertQueueItem, receipt: str
-    ) -> tuple[DeliveryOutcome, AlertQueueItem] | None:
-        """Returns a digest that is not yet sent, with why: Slack rejected it, or it could not be attempted now."""
-        redis: Final = self.internal_usage_cache.redis_cache
-        delivery: Final = self._budget_chat_delivery["slack"]
-        outcome: Final = await delivery.deliver(
-            key=receipt,
-            send=partial(
-                self._post_budget_alert,
-                item["url"],
-                item["headers"],
-                json.dumps(item["payload"]),
-                item["payload"]["text"],
+    async def flush_queue(self) -> None:
+        await asyncio.gather(
+            super().flush_queue(),
+            self._budget_digests.flush(
+                self._budget_webhooks(), self._post_budget_digest, self.alerting_args.budget_alert_ttl
             ),
-            ttl=self.alerting_args.budget_alert_ttl,
-            lease=RedisDeliveryLease(redis) if redis is not None else None,
         )
-        return None if outcome == "sent" or await delivery.already_sent(receipt) else (outcome, item)
+
+    async def _post_budget_digest(self, url: str, text: str) -> DeliveryOutcome:
+        try:
+            return await self._post_budget_alert(
+                url, {"Content-type": "application/json"}, json.dumps({"text": text}), text
+            )
+        except httpx.HTTPStatusError as exc:
+            status: Final = exc.response.status_code
+            if status == 429:
+                seconds: Final = exc.response.headers["retry-after"] if "retry-after" in exc.response.headers else ""
+                return (
+                    RateLimited(int(seconds))
+                    if seconds.isascii() and seconds.isdigit() and len(seconds) <= 10 and int(seconds) > 0
+                    else "failed"
+                )
+            if status == 408 or status >= 500:
+                return "failed"
+            verbose_proxy_logger.warning("Dropping budget digest after permanent Slack HTTP %s rejection", status)
+            return "rejected"
 
     async def _flush_digest_buckets(self):
         """Flush any digest buckets whose interval has expired.
@@ -1837,7 +1847,6 @@ Model Info:
 
         now: Final = datetime.now()
         flushed_keys: Final[list[str]] = []
-        retrying: Final = frozenset(item.get("receipt") for item in self._queued_alerts())
 
         async with self.digest_lock:
             for key, entry in self.digest_buckets.items():
@@ -1849,23 +1858,14 @@ Model Info:
                 if elapsed < _atc.digest_interval:
                     continue
 
-                # Build digest summary message
-                start_ts = entry["start_time"].strftime("%H:%M:%S")
-                end_ts = entry["last_time"].strftime("%H:%M:%S")
-                start_date = entry["start_time"].strftime("%Y-%m-%d")
-                end_date = entry["last_time"].strftime("%Y-%m-%d")
-                formatted_message = (
-                    f"Alert type: `{alert_type_name}` (Digest)\n"
-                    f"Level: `{entry['level']}`\n"
-                    f"Start: `{start_date} {start_ts}`\n"
-                    f"End: `{end_date} {end_ts}`\n"
-                    f"Count: `{entry['count']}`\n\n"
-                    f"Message: {entry['first_message']}"
+                formatted_message: Final = _digest_text(
+                    alert_type_name,
+                    entry["level"],
+                    entry["start_time"],
+                    entry["first_message"],
+                    end=entry["last_time"],
+                    count=entry["count"],
                 )
-                _proxy_base_url = os.getenv("PROXY_BASE_URL", None)
-                if _proxy_base_url is not None:
-                    formatted_message += f"\n\nProxy URL: `{_proxy_base_url}`"
-
                 payload = {"text": formatted_message}
                 headers = {"Content-type": "application/json"}
                 webhook_url = entry["webhook_url"]
@@ -1880,14 +1880,13 @@ Model Info:
                                 "alert_type": alert_type_name,
                             }
                         )
-                elif entry.get("receipt") is None or entry.get("receipt") not in retrying:
+                else:
                     self.log_queue.append(
                         {
                             "url": webhook_url,
                             "headers": headers,
                             "payload": payload,
                             "alert_type": alert_type_name,
-                            "receipt": entry.get("receipt"),
                         }
                     )
                 flushed_keys.append(key)

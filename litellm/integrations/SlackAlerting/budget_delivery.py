@@ -14,7 +14,13 @@ from litellm._internal_context import service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.redis_cache import RedisCache
 
-DeliveryOutcome: TypeAlias = Literal["sent", "skipped", "failed"]
+
+@dataclass(frozen=True, slots=True)
+class RateLimited:
+    seconds: int
+
+
+DeliveryOutcome: TypeAlias = Literal["sent", "skipped", "failed", "rejected"] | RateLimited
 DestinationSender: TypeAlias = Callable[[], Awaitable[DeliveryOutcome]]
 LeaseOutcome: TypeAlias = Literal["acquired", "contended", "unavailable"]
 RenewalOutcome: TypeAlias = Literal["renewed", "lost", "unavailable"]
