@@ -42,6 +42,7 @@ from litellm.constants import (
 )
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import exception_mapping_utils
+from litellm.litellm_core_utils.completion_timeout import chunk_read_timeout_message
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     drops_unsupported_params,
@@ -757,7 +758,6 @@ _mock_response: Final = cast(  # cast-ok: the handler's mock builder takes untyp
 _exception_type: Final = cast(  # cast-ok: the legacy public exception mapper is untyped
     Callable[..., Exception], exception_mapping_utils.exception_type
 )
-_BODY_READ_TIMEOUT: Final = "Timeout on reading data from socket"  # aiohttp's SocketTimeoutError text
 _UNREACHABLE: Final = "could not reach the provider: "
 _UNSENDABLE_HEADER: Final = "invalid request: failed to parse header value"
 _AIOHTTP_UNSENDABLE_HEADER: Final = "Forbidden control character detected in headers. Potential header injection attack."  # aiohttp's `_safe_header` text
@@ -1357,10 +1357,10 @@ def map_failure(
         if stream_error is not None:
             return stream_error
     if getattr(error, "messages_timeout", None) == "Body":
-        # Python reads a stream's body outside its HTTP client's error mapping, so the transport's
-        # own timeout reaches the caller unmapped.
+        # A stream body is read outside the HTTP client's error mapping, so this stays a ReadTimeout
+        # and the public mapper turns it into litellm.Timeout.
         return _with_deployment_debug_info(
-            httpx.ReadTimeout(_BODY_READ_TIMEOUT if http_transport.uses_aiohttp_transport() else ""),
+            httpx.ReadTimeout(chunk_read_timeout_message(request.get("timeout"), request.get("stream_timeout"))),
             request,
             request_provider,
         )
