@@ -1,11 +1,16 @@
 import json
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final, Literal
 
 import httpx
+import openai
 import pytest
 import respx
+from azure.core.credentials import AccessToken
 
 import litellm
+from litellm.constants import DEFAULT_MAX_RETRIES
 from litellm.types.utils import LiteLLMFineTuningJob, admin_api_key_secret_reference
 
 API_BASE: Final = "https://fine-tuning.test"
@@ -114,3 +119,169 @@ async def test_list_jobs_sends_the_token_behind_an_admin_oidc_env_api_key(
     await litellm.alist_fine_tuning_jobs(**request) if is_async else litellm.list_fine_tuning_jobs(**request)
 
     assert listed.calls.last.request.headers["Authorization"] == "Bearer env-token"
+
+
+_AZURE_API_VERSION: Final = "2024-10-21"
+_AZURE_CREDENTIAL_ENV_VARS: Final = (
+    "AZURE_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_AD_TOKEN",
+    "AZURE_OPENAI_AD_TOKEN",
+    "AZURE_TENANT_ID",
+    "AZURE_CLIENT_ID",
+    "AZURE_CLIENT_SECRET",
+    "AZURE_USERNAME",
+    "AZURE_PASSWORD",
+    "AZURE_FEDERATED_TOKEN_FILE",
+)
+
+
+class _EntraClientSecretCredential:
+    def __init__(self, tenant_id: str, client_id: str, client_secret: str) -> None:
+        self.issued_token: Final = f"entra-token-{tenant_id}-{client_id}-{client_secret}"
+
+    def get_token(self, *scopes: str, **options: object) -> AccessToken:
+        return AccessToken(self.issued_token, 4102444800)
+
+
+_STATIC_TOKEN_CREDENTIALS: Final = MappingProxyType({"azure_ad_token": "static-entra-token"})
+_CLIENT_SECRET_CREDENTIALS: Final = MappingProxyType(
+    {"tenant_id": "fine-tuning-tenant", "client_id": "fine-tuning-client", "client_secret": "fine-tuning-secret"}
+)
+_ENV_API_KEY: Final = MappingProxyType({"AZURE_API_KEY": "env-api-key"})
+_NO_ENV: Final = MappingProxyType({})
+
+_AZURE_AUTH_CASES: Final = (
+    pytest.param(_STATIC_TOKEN_CREDENTIALS, "static-entra-token", _NO_ENV, (True, None), id="azure-ad-token"),
+    pytest.param(
+        _CLIENT_SECRET_CREDENTIALS,
+        "entra-token-fine-tuning-tenant-fine-tuning-client-fine-tuning-secret",
+        _NO_ENV,
+        (True, None),
+        id="client-secret",
+    ),
+    pytest.param(
+        _STATIC_TOKEN_CREDENTIALS, "static-entra-token", _ENV_API_KEY, (True, None), id="azure-ad-token-over-env-key"
+    ),
+    pytest.param(
+        _CLIENT_SECRET_CREDENTIALS,
+        "entra-token-fine-tuning-tenant-fine-tuning-client-fine-tuning-secret",
+        _ENV_API_KEY,
+        (False, "env-api-key"),
+        id="env-key-over-client-secret",
+    ),
+)
+
+_AZURE_JOB_CALLS: Final = (
+    pytest.param("create", "POST", "/openai/fine_tuning/jobs", PROVIDER_JOB, id="create"),
+    pytest.param("retrieve", "GET", "/openai/fine_tuning/jobs/ftjob-abc123", PROVIDER_JOB, id="retrieve"),
+    pytest.param(
+        "cancel",
+        "POST",
+        "/openai/fine_tuning/jobs/ftjob-abc123/cancel",
+        {**PROVIDER_JOB, "status": "cancelled"},
+        id="cancel",
+    ),
+    pytest.param(
+        "list",
+        "GET",
+        "/openai/fine_tuning/jobs",
+        {"object": "list", "data": [PROVIDER_JOB], "has_more": False},
+        id="list",
+    ),
+)
+
+
+async def _call_azure_job_api(operation: str, is_async: bool, call_kwargs: Mapping[str, object]) -> tuple[str, ...]:
+    match operation, is_async:
+        case "create", True:
+            created: Final = await litellm.acreate_fine_tuning_job(
+                model=BASE_MODEL, training_file="file-abc123", **call_kwargs
+            )
+            return (created.id,)
+        case "create", False:
+            return (litellm.create_fine_tuning_job(model=BASE_MODEL, training_file="file-abc123", **call_kwargs).id,)
+        case "retrieve", True:
+            return ((await litellm.aretrieve_fine_tuning_job(fine_tuning_job_id="ftjob-abc123", **call_kwargs)).id,)
+        case "retrieve", False:
+            return (litellm.retrieve_fine_tuning_job(fine_tuning_job_id="ftjob-abc123", **call_kwargs).id,)
+        case "cancel", True:
+            return ((await litellm.acancel_fine_tuning_job(fine_tuning_job_id="ftjob-abc123", **call_kwargs)).id,)
+        case "cancel", False:
+            return (litellm.cancel_fine_tuning_job(fine_tuning_job_id="ftjob-abc123", **call_kwargs).id,)
+        case "list", True:
+            return tuple(job.id for job in (await litellm.alist_fine_tuning_jobs(**call_kwargs)).data)
+        case _:
+            return tuple(job.id for job in litellm.list_fine_tuning_jobs(**call_kwargs).data)
+
+
+@pytest.mark.parametrize("credentials, bearer_token, env, expected_auth", _AZURE_AUTH_CASES)
+@pytest.mark.parametrize("operation, method, path, answer", _AZURE_JOB_CALLS)
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+async def test_azure_fine_tuning_jobs_use_entra_credentials_and_keep_an_env_key_over_a_client_secret(
+    is_async: bool,
+    operation: str,
+    method: str,
+    path: str,
+    answer: Mapping[str, object],
+    credentials: Mapping[str, str],
+    bearer_token: str,
+    env: Mapping[str, str],
+    expected_auth: tuple[bool, str | None],
+    request: pytest.FixtureRequest,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for env_var in _AZURE_CREDENTIAL_ENV_VARS:
+        monkeypatch.delenv(env_var, raising=False)
+    for env_var, value in env.items():
+        monkeypatch.setenv(env_var, value)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr("azure.identity.ClientSecretCredential", _EntraClientSecretCredential)
+    api_base: Final = f"https://{request.node.callspec.id.lower()}.openai.azure.test"
+    azure_route: Final = respx_mock.route(method=method, url__startswith=f"{api_base}{path}").respond(
+        200, json=dict(answer)
+    )
+
+    job_ids: Final = await _call_azure_job_api(
+        operation,
+        is_async,
+        {"custom_llm_provider": "azure", "api_base": api_base, "api_version": _AZURE_API_VERSION, **credentials},
+    )
+
+    assert job_ids == ("ftjob-abc123",)
+    assert {
+        (call.request.headers.get("authorization") == f"Bearer {bearer_token}", call.request.headers.get("api-key"))
+        for call in azure_route.calls
+    } == {expected_auth}
+
+
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+async def test_azure_fine_tuning_create_ignores_a_caller_timeout_and_retries_so_it_cannot_multiply_job_creates(
+    is_async: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for env_var in _AZURE_CREDENTIAL_ENV_VARS:
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = f"https://create-retries-{'async' if is_async else 'sync'}.openai.azure.test"
+    create_route: Final = respx_mock.post(url__startswith=f"{api_base}/openai/fine_tuning/jobs").respond(
+        500, headers={"retry-after-ms": "1"}, json={"error": {"message": "busy"}}
+    )
+
+    with pytest.raises(openai.InternalServerError):
+        await _call_azure_job_api(
+            "create",
+            is_async,
+            {
+                "custom_llm_provider": "azure",
+                "api_base": api_base,
+                "api_version": _AZURE_API_VERSION,
+                "api_key": "create-retries-key",
+                "max_retries": 6,
+                "timeout": 0.5,
+            },
+        )
+
+    assert [call.request.extensions["timeout"]["read"] for call in create_route.calls] == [
+        openai.DEFAULT_TIMEOUT.read
+    ] * (DEFAULT_MAX_RETRIES + 1)

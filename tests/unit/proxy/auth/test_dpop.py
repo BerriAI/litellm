@@ -37,6 +37,22 @@ def test_a_valid_proof_answers_the_thumbprint_of_the_key_that_signed_it():
     assert _open(dpop_proof(OTHER_KEY)).jkt == rfc7638_thumbprint(OTHER_KEY.public_key())
 
 
+@pytest.mark.parametrize(
+    "server_url, proof_url, accepted",
+    [
+        ("http://llm.example.com/v1/responses", "https://llm.example.com/v1/responses", True),
+        ("http://llm.example.com:8443/v1/responses", "https://llm.example.com:8443/v1/responses", True),
+        ("https://llm.example.com/v1/responses", "http://llm.example.com/v1/responses", False),
+        ("http://llm.example.com/v1/responses", "https://other.example.com/v1/responses", False),
+        ("http://llm.example.com/v1/responses", "https://llm.example.com/v1/models", False),
+        ("http://llm.example.com/v1/responses", "https://llm.example.com:8443/v1/responses", False),
+    ],
+)
+def test_a_server_behind_a_tls_ending_proxy_accepts_only_the_https_form_of_its_own_url(server_url, proof_url, accepted):
+    opened = open_dpop_proof(dpop_proof(url=proof_url), method="POST", url=server_url, now=time.time())
+    assert (opened is not None) is accepted
+
+
 def _signed_by_another_key():
     header, payload, _ = dpop_proof().split(".")
     return ".".join((header, payload, dpop_proof(OTHER_KEY).split(".")[2]))

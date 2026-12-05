@@ -15,11 +15,13 @@ pub use mapping::{
     NO_MAPPING_SENTINEL, PROXY_ADMIN_SENTINEL,
 };
 pub(crate) use operator::custom_validate;
-pub(crate) use userinfo::decode;
 pub use userinfo::oidc_userinfo;
+pub(crate) use userinfo::{decode, decode_with_audience};
+#[cfg(test)]
+pub(crate) use verify::tests::test_rs256_token_and_jwks;
 pub use verify::{
     Claims, Expected, ID_JAG_TYP, install_crypto_provider, is_jwt, managed_issuer_is_trusted,
-    presents_claims, unverified_claims, verify, verify_assertion,
+    presents_claims, unverified_claims, verify, verify_assertion, verify_with_audience,
 };
 
 use crate::{

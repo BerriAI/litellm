@@ -101,6 +101,7 @@ from litellm.proxy.mcp_server.outbound_credentials.session_token import (
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.proxy.agent_identity import AgentStamp
 
 _DCR_CLAIMS_TARGET: Final = "mcp_dcr_claims"
 
@@ -201,6 +202,7 @@ class MintedProxyCredential(LiteLLMBaseModel):
     expires_in: int = Field(gt=0)
     user_id: str = Field(min_length=1)
     team_id: str | None = None
+    user_role: str | None = None
 
 
 class MintProxyCredential(Protocol):
@@ -217,6 +219,7 @@ class MintProxyCredential(Protocol):
         allowed_routes: Sequence[str] | None = None,
         expires_in: int | None = None,
         dpop_jkt: str | None = None,
+        agent: AgentStamp | None = None,
     ) -> Awaitable[MintedProxyCredential | ProxyCredentialMintFailure]: ...
 
 
@@ -282,6 +285,7 @@ class AssertionIdentity(SubjectIdentity):
     replay_ttl_seconds: int = Field(gt=0)
     scope: str | None = None
     allowed_routes: tuple[str, ...] | None = None
+    agent: AgentStamp | None = None
 
 
 class ExchangeSubjectToken(Protocol):
@@ -321,6 +325,7 @@ async def _refuse_proxy_credential(
     allowed_routes: Sequence[str] | None = None,
     expires_in: int | None = None,
     dpop_jkt: str | None = None,
+    agent: AgentStamp | None = None,
 ) -> ProxyCredentialMintFailure:
     return "unresolvable"
 
@@ -1571,8 +1576,10 @@ class _ProxyCredentialTokenResponse(TypedDict):
     refresh_token: NotRequired[ReadOnly[str]]
     user_id: ReadOnly[str]
     team_id: ReadOnly[str | None]
+    user_role: ReadOnly[str | None]
     issued_token_type: NotRequired[ReadOnly[_IssuedTokenType]]
     scope: NotRequired[ReadOnly[str]]
+    agent_id: NotRequired[ReadOnly[str]]
 
 
 def proxy_credential_response(
@@ -1587,7 +1594,8 @@ def proxy_credential_response(
     login`` stores (accepted on every proxy route with user and team attribution), and
     the refresh token is a gateway-sealed rotating token bound to the team the credential
     was minted for, so a renewal keeps the team the user consented to, and to the rotation
-    chain (``family``) the presented token belonged to. A token exchange also states
+    chain (``family``) the presented token belonged to. ``user_role`` is the role the credential
+    carries, so an application that signs people in here can follow it. A token exchange also states
     ``issued_token_type``, which RFC 8693 section 2.2.1 requires."""
     bound_principal: Final = principal.model_copy(update=MappingProxyType({"team_id": minted.team_id}))
     refresh: Final = mint_session_refresh_token(bound_principal, signing.keys, signing.now, family=family)
@@ -1600,6 +1608,7 @@ def proxy_credential_response(
         "refresh_token": refresh.token.get_secret_value(),
         "user_id": minted.user_id,
         "team_id": minted.team_id,
+        "user_role": minted.user_role,
     }
     credential: Final[_ProxyCredentialTokenResponse] = renewable if scope is None else {**renewable, "scope": scope}
     if issued_token_type is None:
@@ -1608,17 +1617,23 @@ def proxy_credential_response(
     return JSONResponse(status_code=200, content=exchanged, headers=TOKEN_NO_CACHE_HEADERS)
 
 
-def assertion_credential_response(minted: MintedProxyCredential, scope: str | None) -> Response:
+def assertion_credential_response(
+    minted: MintedProxyCredential, scope: str | None, agent: AgentStamp | None = None
+) -> Response:
     """The proxy-API token response for an assertion grant: the same access token, with the
-    scope the assertion carried, and no refresh token."""
+    scope the assertion carried, the agent it was stamped for, and no refresh token."""
     unscoped: Final[_ProxyCredentialTokenResponse] = {
         "access_token": minted.key,
         "token_type": "Bearer",
         "expires_in": minted.expires_in,
         "user_id": minted.user_id,
         "team_id": minted.team_id,
+        "user_role": minted.user_role,
     }
-    credential: Final[_ProxyCredentialTokenResponse] = unscoped if scope is None else {**unscoped, "scope": scope}
+    scoped: Final[_ProxyCredentialTokenResponse] = unscoped if scope is None else {**unscoped, "scope": scope}
+    credential: Final[_ProxyCredentialTokenResponse] = (
+        scoped if agent is None else {**scoped, "agent_id": agent.agent_id}
+    )
     return JSONResponse(status_code=200, content=credential, headers=TOKEN_NO_CACHE_HEADERS)
 
 
@@ -1929,11 +1944,11 @@ class _GrantIssuer:
         if refused is not None:
             return refused
         minted: Final = await self._mint_proxy_credential(
-            identity.user_id, identity.team_id, allowed_routes=identity.allowed_routes
+            identity.user_id, identity.team_id, allowed_routes=identity.allowed_routes, agent=identity.agent
         )
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)
-        return assertion_credential_response(minted, identity.scope)
+        return assertion_credential_response(minted, identity.scope, identity.agent)
 
     def _assertion_target_refusal(self) -> Response | None:
         """An ID-JAG names the proxy origin or its MCP resource (``{base}/mcp``) as ``aud``, and an RFC
