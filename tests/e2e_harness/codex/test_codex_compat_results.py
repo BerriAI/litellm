@@ -173,18 +173,27 @@ class TestCodexMissingFeature:
         require_feature(run.answer == "the marker", run)
 
 
-@pytest.mark.parametrize("deployment", (pytest.param("subagent", id="openai"), pytest.param("logs", id="vertex_ai")))
-class TestCodexDumps:
+def wait_for_spend_logs():
+    raise TimeoutError("no spend log row")
+
+
+@pytest.mark.parametrize(
+    "deployment",
+    (pytest.param("subagent", id="openai"), pytest.param("effort", id="vertex_ai"), pytest.param("stopped", id="azure_openai")),
+)
+class TestCodexOtherChecks:
     def test_cell(self, deployment):
-        run = codex_run(0)
+        run = codex_run(1, (RATE_LIMITED,)) if deployment == "stopped" else codex_run(0)
         subagents = ("forked",)
-        rows = ()
+        requested = ("high", "medium", None)
+        if deployment == "stopped":
+            wait_for_spend_logs()
         if deployment == "subagent":
-            assert not subagents, (subagents, run)
-        assert len(rows) >= 2, (
-            "the gateway logged fewer requests than one command round trip makes",
-            rows,
-        )
+            assert not subagents, (
+                subagents,
+                run,
+            )
+        assert all(effort == "high" for effort in requested), requested
 """
 LATER_STEP_ROW: Final = """
 import subprocess
@@ -199,6 +208,7 @@ from codex_runs import codex_run
         pytest.param("times_out", id="openai"),
         pytest.param("no_thread", id="vertex_ai"),
         pytest.param("wrong_answer", id="azure_openai"),
+        pytest.param("no_message", id="bedrock_runtime"),
     ),
 )
 class TestCodexLaterStep:
@@ -208,6 +218,8 @@ class TestCodexLaterStep:
             raise subprocess.TimeoutExpired(cmd="codex exec resume", timeout=600)
         if deployment == "no_thread":
             assert {}["thread_id"] is not None, run
+        if deployment == "no_message":
+            assert run.web_searches > 0
         assert run.answer == "the marker", "the answer lacked the marker"
 """
 RECORDED_PHASES: Final = 8
@@ -226,7 +238,7 @@ def _suite(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _cells(results: Path) -> MappingProxyType[tuple[str, str], Outcome]:
     matrix: Final = build_matrix(
-        read_results(results),
+        (read_results(results),),
         columns=COLUMNS,
         litellm_version="1.0.0",
         codex_version="0.1.0",
@@ -285,7 +297,7 @@ def test_a_failed_cell_gives_why_codex_stopped_or_the_failed_check_instead_of_th
     _ = (pytester.path / "test_failures_e2e.py").write_text(FAILURES_ROW)
     _ = (pytester.path / "test_later_step_e2e.py").write_text(LATER_STEP_ROW)
 
-    pytester.runpytest_inprocess(*INNER_PLUGINS_OFF).assert_outcomes(failed=11)
+    pytester.runpytest_inprocess(*INNER_PLUGINS_OFF).assert_outcomes(failed=13)
 
     outcomes: Final = {(result.row_name, result.setup): result.outcome for result in read_results(results)}
     long_stderr: Final = outcomes[("Failures", "bedrock_mantle")]
@@ -303,10 +315,10 @@ def test_a_failed_cell_gives_why_codex_stopped_or_the_failed_check_instead_of_th
             error="Codex exited with code 101: Reading prompt from stdin... thread 'main' panicked at "
             + "src/main.rs:9:5: boom"
         ),
-        ("Dumps", "openai"): Failed(error="This check failed: assert not subagents, (subagents, run)"),
-        ("Dumps", "vertex_ai"): Failed(
-            error='This check failed: assert len(rows) >= 2, ( "the gateway logged fewer requests than one command '
-            + 'round trip makes", rows, )'
+        ("Other checks", "openai"): Failed(error="This check failed: assert not subagents, ( subagents, run, )"),
+        ("Other checks", "vertex_ai"): Failed(error="AssertionError: ('high', 'medium', None)"),
+        ("Other checks", "azure_openai"): Failed(
+            error="Codex stopped with the error: exceeded retry limit, last status: 429 Too Many Requests"
         ),
         ("Missing feature", "openai"): Failed(
             error='This check failed: require_feature(run.answer == "the marker", run)'
@@ -316,6 +328,7 @@ def test_a_failed_cell_gives_why_codex_stopped_or_the_failed_check_instead_of_th
         ),
         ("Later step", "vertex_ai"): Failed(error="KeyError: 'thread_id'"),
         ("Later step", "azure_openai"): Failed(error="AssertionError: the answer lacked the marker"),
+        ("Later step", "bedrock_runtime"): Failed(error="AssertionError: assert 0 > 0"),
     }
 
 

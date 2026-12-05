@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from argparse import ArgumentParser
 from collections.abc import Callable, Iterator, Mapping
 from itertools import chain
 from datetime import datetime, timezone
-from functools import partial
+from functools import partial, reduce
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Final, Literal
@@ -20,6 +21,7 @@ SCHEMA_VERSION: Final = "1"
 REGRESSION_EXIT_CODE: Final = 3
 OUT_OF_ORDER_EXIT_CODE: Final = 4
 UNMERGED_EXIT_CODE: Final = 5
+_COMMIT_SHA: Final = re.compile(r"[0-9a-f]{40}")
 MISSING: Final = "missing"
 CODEX_DIR: Final = Path(__file__).resolve().parent
 
@@ -88,17 +90,23 @@ def setup_columns(results: tuple[CellResult, ...]) -> tuple[str, ...]:
     return (*declared, *extra)
 
 
-def latest_attempts(results: tuple[CellResult, ...]) -> tuple[CellResult, ...]:
+def latest_attempts(attempts: tuple[tuple[CellResult, ...], ...]) -> tuple[CellResult, ...]:
+    results: Final = tuple(chain.from_iterable(attempts))
     first_failures: Final = MappingProxyType(
         {result.nodeid: result.outcome.error for result in reversed(results) if isinstance(result.outcome, Failed)}
     )
-    decided: Final = (result for result in results if not _skipped_after_failure(result, first_failures))
-    latest: Final = MappingProxyType({result.nodeid: result for result in decided})
-    return tuple(_note_rerun(result, first_failures.get(result.nodeid)) for result in latest.values())
+    finals: Final = (MappingProxyType({result.nodeid: result for result in attempt}) for attempt in attempts)
+    merged: Final = reduce(_merge_retry, finals, MappingProxyType[str, CellResult]({}))
+    return tuple(_note_rerun(result, first_failures.get(result.nodeid)) for result in merged.values())
 
 
-def _skipped_after_failure(result: CellResult, first_failures: Mapping[str, str]) -> bool:
-    return isinstance(result.outcome, NotTested) and result.nodeid in first_failures
+def _merge_retry(earlier: Mapping[str, CellResult], retry: Mapping[str, CellResult]) -> Mapping[str, CellResult]:
+    kept: Final = {nodeid: result for nodeid, result in retry.items() if not _hides_a_failure(result, earlier.get(nodeid))}
+    return MappingProxyType({**earlier, **kept})
+
+
+def _hides_a_failure(retry: CellResult, earlier: CellResult | None) -> bool:
+    return isinstance(retry.outcome, NotTested | KnownGap) and earlier is not None and isinstance(earlier.outcome, Failed)
 
 
 def _note_rerun(result: CellResult, first_failure: str | None) -> CellResult:
@@ -131,15 +139,15 @@ def _first_attempt_errors(outcomes: tuple[Outcome, ...]) -> tuple[str, ...]:
 
 
 def build_matrix(
-    results: tuple[CellResult, ...],
+    attempts: tuple[tuple[CellResult, ...], ...],
     *,
     columns: tuple[str, ...],
     litellm_version: str,
     codex_version: str,
     generated_at: datetime,
 ) -> Matrix:
-    attempts: Final = latest_attempts(results)
-    names: Final = MappingProxyType({result.row: result.row_name for result in attempts})
+    latest: Final = latest_attempts(attempts)
+    names: Final = MappingProxyType({result.row: result.row_name for result in latest})
     return Matrix(
         schema_version=SCHEMA_VERSION,
         generated_at=generated_at.isoformat(),
@@ -150,7 +158,7 @@ def build_matrix(
             MatrixRow(
                 id=row,
                 name=names[row],
-                providers=MappingProxyType({column: _cell(attempts, row, column) for column in columns}),
+                providers=MappingProxyType({column: _cell(latest, row, column) for column in columns}),
             )
             for row in sorted(names, key=lambda row: names[row])
         ),
@@ -198,10 +206,10 @@ def _detail(outcome: Outcome | None) -> str:
 
 
 def _build(args: BuildArgs) -> int:
-    results: Final = tuple(chain.from_iterable(read_results(path) for path in args.results))
+    attempts: Final = tuple(read_results(path) for path in args.results)
     matrix: Final = build_matrix(
-        results,
-        columns=setup_columns(results),
+        attempts,
+        columns=setup_columns(tuple(chain.from_iterable(attempts))),
         litellm_version=args.litellm_version,
         codex_version=args.codex_version,
         generated_at=datetime.now(timezone.utc),
@@ -232,6 +240,8 @@ def _publish(args: PublishArgs, is_ancestor: IsAncestor, is_merged: IsMerged) ->
 
 
 def _unmerged(new: Matrix, is_merged: IsMerged) -> str | None:
+    if _COMMIT_SHA.fullmatch(new.litellm_version) is None:
+        return f"The new table names LiteLLM {new.litellm_version}, which is not a full commit SHA"
     match is_merged(new.litellm_version):
         case True:
             return None
@@ -240,7 +250,8 @@ def _unmerged(new: Matrix, is_merged: IsMerged) -> str | None:
         case None:
             return (
                 f"This checkout cannot tell whether LiteLLM {new.litellm_version} is on origin's default branch. "
-                "Check that origin is reachable and run publish again"
+                "Check that origin is reachable and this clone has the commit with its history, unshallowing a "
+                "shallow clone, and run publish again"
             )
 
 

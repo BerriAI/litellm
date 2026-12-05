@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import ast
 import os
 import re
-import textwrap
 from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from itertools import chain
@@ -142,7 +140,7 @@ def _outcome(item: pytest.Item, call: pytest.CallInfo[None], report: pytest.Test
 
 def _failure(item: pytest.Item, call: pytest.CallInfo[None], report: pytest.TestReport) -> str:
     text: Final = _exception_failure(item, call.excinfo) if call.excinfo is not None else report.longreprtext
-    first_line: Final = next((line.strip() for line in text.splitlines() if line.strip()), f"{report.when} failed")
+    first_line: Final = _first_line(text) or f"{report.when} failed"
     return first_line if len(first_line) <= DETAIL_LIMIT else f"{first_line[: DETAIL_LIMIT - 3]}..."
 
 
@@ -152,27 +150,14 @@ def _exception_failure(item: pytest.Item, excinfo: pytest.ExceptionInfo[BaseExce
     stops: Final = tuple(dict.fromkeys(_stop_cause(run) for run in runs if run.exit_code != 0))
     if stops:
         return "; ".join(stops)
-    if not test_entries:
-        return excinfo.exconly()
-    statement: Final = str(test_entries[-1].statement)
-    raised_by_assert: Final = isinstance(excinfo.value, AssertionError) and excinfo.traceback[-1].path == item.path
-    if str(excinfo.value).startswith(_RUN_DUMP_PREFIX) or (raised_by_assert and _asserts_with_a_dump(statement)):
-        return f"This check failed: {' '.join(statement.split())}"
-    return excinfo.exconly()
+    detail: Final = excinfo.exconly()
+    if test_entries and _RUN_DUMP_PREFIX in (_first_line(detail) or ""):
+        return f"This check failed: {' '.join(str(test_entries[-1].statement).split())}"
+    return detail
 
 
-def _asserts_with_a_dump(statement: str) -> bool:
-    try:
-        tree: Final = ast.parse(textwrap.dedent(statement))
-    except SyntaxError:
-        return False
-    match tree.body:
-        case [ast.Assert(msg=None | ast.Constant(value=str()) | ast.JoinedStr())]:
-            return False
-        case [ast.Assert()]:
-            return True
-        case _:
-            return False
+def _first_line(text: str) -> str | None:
+    return next((line.strip() for line in text.splitlines() if line.strip()), None)
 
 
 def _stop_cause(run: CodexRun) -> str:

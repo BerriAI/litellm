@@ -33,11 +33,13 @@ CLAUDE_CODE_SAMPLE: Final = (
 GENERATED_AT: Final = datetime(2026, 1, 2, tzinfo=timezone.utc)
 JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 JSON_OBJECTS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
-PUBLISHED_COMMIT: Final = "1.0.0"
-NEWER_COMMIT: Final = "1.1.0"
-UNFETCHED_COMMIT: Final = "unfetched"
-UNMERGED_COMMIT: Final = "1.1.0-branch"
-ORIGIN_DOWN_COMMIT: Final = "1.1.0-origin-down"
+PUBLISHED_COMMIT: Final = "a" * 40
+NEWER_COMMIT: Final = "b" * 40
+OLDER_COMMIT: Final = "9" * 40
+UNFETCHED_COMMIT: Final = "c" * 40
+UNMERGED_COMMIT: Final = "d" * 40
+ORIGIN_DOWN_COMMIT: Final = "e" * 40
+VISION_OPENAI: Final = "test_vision_e2e.py::TestCodexVision::test_cell[openai]"
 GIT_IDENTITY: Final = MappingProxyType(
     {
         **os.environ,
@@ -103,20 +105,24 @@ def test_a_cell_is_as_bad_as_its_worst_test(outcomes: tuple[Outcome, ...], expec
 @pytest.mark.parametrize(
     ("attempts", "expected"),
     (
-        ((Failed(error="502"), Passed()), Passed(first_attempt_error="502")),
+        (((Failed(error="502"), Passed()),), Passed(first_attempt_error="502")),
+        (((Failed(error="502"),), (Passed(),)), Passed(first_attempt_error="502")),
         (
-            (Failed(error="codex exited 101"), KnownGap(reason="drops search")),
+            ((Failed(error="codex exited 101"), KnownGap(reason="drops search")),),
             KnownGap(reason="drops search", first_attempt_error="codex exited 101"),
         ),
-        ((Passed(), Failed(error="timed out")), Failed(error="timed out")),
-        ((Failed(error="429"), NotTested(reason="no AWS credentials")), Failed(error="429")),
-        ((Failed(error="429"), NotTested(), Passed()), Passed(first_attempt_error="429")),
-        ((Passed(),), Passed()),
+        (((Failed(error="codex exited 101"),), (KnownGap(reason="drops search"),)), Failed(error="codex exited 101")),
+        (((Passed(),), (Failed(error="timed out"),)), Failed(error="timed out")),
+        (((Failed(error="429"),), (NotTested(reason="no AWS credentials"),)), Failed(error="429")),
+        (((Failed(error="429"),), (NotTested(),), (Passed(),)), Passed(first_attempt_error="429")),
+        (((Passed(),),), Passed()),
     ),
 )
-def test_the_last_attempt_of_a_test_decides_its_cell(attempts: tuple[Outcome, ...], expected: Outcome) -> None:
+def test_the_last_attempt_of_a_test_decides_its_cell(
+    attempts: tuple[tuple[Outcome, ...], ...], expected: Outcome
+) -> None:
     matrix: Final = build_matrix(
-        tuple(_result("test_vision_e2e.py::TestCodexVision::test_cell[openai]", outcome) for outcome in attempts),
+        tuple(tuple(_result(VISION_OPENAI, outcome) for outcome in attempt) for attempt in attempts),
         columns=("openai", "vertex_ai"),
         litellm_version="1.0.0",
         codex_version="0.1.0",
@@ -143,7 +149,7 @@ def test_rows_are_sorted_by_the_name_the_table_shows() -> None:
     )
 
     matrix: Final = build_matrix(
-        results, columns=("openai",), litellm_version="1.0.0", codex_version="0.1.0", generated_at=GENERATED_AT
+        (results,), columns=("openai",), litellm_version="1.0.0", codex_version="0.1.0", generated_at=GENERATED_AT
     )
 
     assert tuple(row.name for row in matrix.features) == ("Reasoning effort", "Under the real model name")
@@ -217,7 +223,7 @@ def test_regressions_are_cells_that_were_green_and_are_not_anymore() -> None:
 def test_the_matrix_has_the_claude_code_matrix_shape() -> None:
     sample: Final = JSON_OBJECT.validate_json(CLAUDE_CODE_SAMPLE.read_bytes())
     matrix: Final = build_matrix(
-        (_result("a", Passed()), _result("b", Failed(error="boom"), setup="vertex_ai")),
+        ((_result("a", Passed()), _result("b", Failed(error="boom"), setup="vertex_ai")),),
         columns=("openai", "vertex_ai"),
         litellm_version="1.0.0",
         codex_version="0.1.0",
@@ -353,8 +359,8 @@ def test_publish_writes_an_accepted_regression_and_still_lists_it(
 @pytest.mark.parametrize(
     ("new_commit", "refusal"),
     (
-        ("0.9.0", "which does not come after the published table's 1.0.0"),
-        (UNFETCHED_COMMIT, "cannot tell whether LiteLLM unfetched comes after 1.0.0"),
+        (OLDER_COMMIT, f"which does not come after the published table's {PUBLISHED_COMMIT}"),
+        (UNFETCHED_COMMIT, f"cannot tell whether LiteLLM {UNFETCHED_COMMIT} comes after {PUBLISHED_COMMIT}"),
     ),
 )
 def test_publish_refuses_a_table_whose_litellm_commit_does_not_come_after_the_published_one(
@@ -374,7 +380,9 @@ def test_publish_refuses_a_table_whose_litellm_commit_does_not_come_after_the_pu
     ("new_commit", "refusal"),
     (
         (UNMERGED_COMMIT, "which is not on origin's default branch"),
-        (ORIGIN_DOWN_COMMIT, "cannot tell whether LiteLLM 1.1.0-origin-down is on origin's default branch"),
+        (ORIGIN_DOWN_COMMIT, f"cannot tell whether LiteLLM {ORIGIN_DOWN_COMMIT} is on origin's default branch"),
+        ("unknown", "The new table names LiteLLM unknown, which is not a full commit SHA"),
+        ("HEAD", "The new table names LiteLLM HEAD, which is not a full commit SHA"),
     ),
 )
 def test_publish_refuses_a_table_whose_litellm_commit_is_not_on_the_default_branch(
