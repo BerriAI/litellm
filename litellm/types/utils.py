@@ -3062,6 +3062,8 @@ class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
 
 
 class TranscriptionUsageDurationObject(LiteLLMBaseModel):
+    model_config = ConfigDict(extra="allow")
+
     type: Literal["duration"]
     seconds: float
 
@@ -3072,6 +3074,8 @@ class TranscriptionUsageInputTokenDetailsObject(LiteLLMBaseModel):
 
 
 class TranscriptionUsageTokensObject(LiteLLMBaseModel):
+    model_config = ConfigDict(extra="allow")
+
     type: Literal["tokens"]
     input_tokens: int
     output_tokens: int
