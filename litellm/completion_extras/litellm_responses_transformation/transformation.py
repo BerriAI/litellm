@@ -7,7 +7,7 @@ import json
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import accumulate, chain, count
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypedDict, TypeVar, Union, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, Union, cast
 
 from openai.types.responses.custom_tool_param import CustomToolParam
 from openai.types.responses.response_input_param import (
@@ -20,6 +20,7 @@ from openai.types.responses.tool_choice_custom_param import ToolChoiceCustomPara
 from openai.types.responses.tool_choice_function_param import ToolChoiceFunctionParam
 from openai.types.responses.tool_param import FunctionToolParam
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm import ModelResponse
@@ -776,6 +777,11 @@ def _message_reasoning_items(message: "Message") -> Sequence[ChatCompletionReaso
     return reasoning_items or ()
 
 
+def _message_refusal(message: "Message") -> str:
+    refusal: Final[str | None] = getattr(message, "refusal", None)
+    return refusal or ""
+
+
 def _shifted_annotations(messages: Sequence["Message"], offsets: Sequence[int]) -> Iterator[ChatCompletionAnnotation]:
     for message, offset in zip(messages, offsets):
         for annotation in _message_annotations(message):
@@ -807,6 +813,7 @@ def _fold_choices_into_one(
         *chain.from_iterable(_message_reasoning_items(m) for m in messages),
         *trailing_reasoning_items,
     )
+    refusal: Final = "".join(_message_refusal(message) for message in messages)
     return Choices(
         message=Message(
             role=messages[0].role if messages else "assistant",
@@ -816,6 +823,7 @@ def _fold_choices_into_one(
             reasoning_content=" ".join(value for value in reasoning_contents if value) or None,
             reasoning_items=_as_chat_reasoning_items(reasoning_items),
             provider_specific_fields=_tool_search_provider_fields(tool_search_items),
+            **(_RefusalField(refusal=refusal) if refusal else _RefusalField()),
         ),
         finish_reason="tool_calls" if tool_calls else "stop",
         index=0,
@@ -1153,6 +1161,35 @@ def _without_dropped_defer_loading(
         return tool
     kept: Final = _defer_loading_field(tool, {}, tool_search=tool_search, drop_params=drop_params)
     return {**{key: value for key, value in tool.items() if key != "defer_loading"}, **kept}
+
+
+_CHAT_PARAMS_MAPPED_TO_RESPONSES_FIELDS: Final = frozenset(
+    {
+        "max_tokens",
+        "max_completion_tokens",
+        "tools",
+        "response_format",
+        "verbosity",
+        "tool_choice",
+        "stream_options",
+        "reasoning_effort",
+        "web_search_options",
+    }
+)
+
+
+def responses_bridge_carries_chat_param(key: str) -> bool:
+    return key in _CHAT_PARAMS_MAPPED_TO_RESPONSES_FIELDS or key in ResponsesAPIOptionalRequestParams.__annotations__
+
+
+class _RefusalField(TypedDict, total=False):
+    refusal: ReadOnly[str]
+
+
+def _refusal_field(content: object) -> _RefusalField:
+    from openai.types.responses import ResponseOutputRefusal
+
+    return _RefusalField(refusal=content.refusal) if isinstance(content, ResponseOutputRefusal) else _RefusalField()
 
 
 class _ModelDumpable(Protocol):
@@ -1746,6 +1783,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                             list[ChatCompletionReasoningItem] | None,
                             (list(pending_reasoning_items) or None),
                         ),
+                        **_refusal_field(content),
                     )
 
                     choices.append(

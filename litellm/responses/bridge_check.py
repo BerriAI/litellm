@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from typing import Final, cast  # noqa: TID251  # moved unchanged from litellm/main.py
 from urllib.parse import urlsplit
 
+from pydantic import TypeAdapter
+
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
@@ -20,6 +22,7 @@ from litellm.llms.azure_ai.common_utils import (
     foundry_chat_rejects_function_tools_while_reasoning,
     is_foundry_project_agent,
 )
+from litellm.llms.base_llm.responses.transformation import ReasoningFieldValues
 from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
 from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute, get_vertex_ai_model_route
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
@@ -202,6 +205,34 @@ class _OpenAIReasoningJudge:
             )
         )
 
+    def chat_refuses(self, requested: Mapping[str, object], additional_drop_params: object) -> bool:
+        from litellm.responses.utils import RefusedReasoningFields, chat_reasoning_effort
+
+        return isinstance(
+            chat_reasoning_effort(
+                requested=requested,
+                model=self.model,
+                base_model=self.base_model,
+                custom_llm_provider="openai",
+                api_base=self.api_base,
+                deployment_model_info=self.deployment_model_info,
+                drop_params=False,
+                additional_drop_params=additional_drop_params,
+            ),
+            RefusedReasoningFields,
+        )
+
+    def declared_values(self) -> ReasoningFieldValues:
+        from litellm.responses.utils import declared_reasoning_field_values
+
+        return declared_reasoning_field_values(
+            model=self.model,
+            base_model=self.base_model,
+            custom_llm_provider="openai",
+            api_base=self.api_base,
+            deployment_model_info=self.deployment_model_info,
+        )
+
     def _with_effort_checked(self, nested: Mapping[str, object]) -> Mapping[str, object]:
         return _without_refused_effort(
             nested,
@@ -364,6 +395,111 @@ def settle_chat_reasoning_effort(
     return {key: value for key, value in chat_params.items() if key != "reasoning_effort"}
 
 
+_RESPONSES_ONLY_REASONING_FIELDS: Final = ("mode", "context")
+
+
+def _backend_serves_responses(shared_model_info: Mapping[str, object]) -> bool:
+    supported_endpoints: Final = shared_model_info.get("supported_endpoints")
+    if not isinstance(supported_endpoints, Sequence) or isinstance(supported_endpoints, str):
+        return True
+    return "/v1/responses" in supported_endpoints
+
+
+def _only_responses_carries(value: object, allowed: frozenset[str | None] | None, *, drop_params: bool) -> bool:
+    if value is None:
+        return False
+    if allowed is None:
+        return not drop_params
+    return len(allowed) > 1
+
+
+def _openai_needs_responses_for_reasoning(
+    reasoning_effort: str | Mapping[str, object] | None,
+    *,
+    model_info: Mapping[str, object],
+    custom_llm_provider: str,
+    model: str,
+    base_model: str | None,
+    api_base: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+    drop_params: bool,
+    additional_drop_params: object,
+) -> bool:
+    if model_info.get("mode") == "responses" or not _reaches_openai(custom_llm_provider, api_base):
+        return False
+    requested: Final = str_keyed_mapping(reasoning_effort)
+    if requested is None or not _backend_serves_responses(model_info):
+        return False
+    judge: Final = _OpenAIReasoningJudge(model, base_model, api_base, deployment_model_info)
+    accepted: Final = judge.accepted(requested, additional_drop_params)
+    if accepted is None or (not drop_params and judge.chat_refuses(requested, additional_drop_params)):
+        return False
+    allowed_by_field: Final = judge.declared_values()
+    return any(
+        _only_responses_carries(accepted.get(field), allowed_by_field.get(field), drop_params=drop_params)
+        for field in _RESPONSES_ONLY_REASONING_FIELDS
+    )
+
+
+_TRANSPORT_PARAMS: Final = frozenset({"extra_headers", "max_retries"})
+_RESPONSES_USER_MAX_LENGTH: Final = 64
+_SUPPORTED_CHAT_PARAMS: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
+
+
+def _sends_a_value(key: str, value: object) -> bool:
+    if key == "n":
+        return isinstance(value, int) and value > 1
+    return value is not None and value is not False and value not in ([], {})
+
+
+def _below_the_responses_token_floor(value: object) -> bool:
+    from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
+
+    return isinstance(value, int) and 0 < value < OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
+
+
+def _what_the_reasoning_bridge_cannot_send(chat_params: Mapping[str, object], model: str) -> str | None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        responses_bridge_carries_chat_param,
+    )
+
+    uncarried: Final = frozenset(
+        key
+        for key in _SUPPORTED_CHAT_PARAMS.validate_python(
+            get_supported_openai_params(model=model, custom_llm_provider="openai") or ()
+        )
+        if key not in _TRANSPORT_PARAMS and not responses_bridge_carries_chat_param(key)
+    )
+    dropped: Final = next(
+        (key for key, value in chat_params.items() if key in uncarried and _sends_a_value(key, value)), None
+    )
+    if dropped is not None:
+        return f"LiteLLM can't send `{dropped}` there"
+    if any(_below_the_responses_token_floor(chat_params.get(key)) for key in ("max_tokens", "max_completion_tokens")):
+        return "the Responses API needs `max_tokens` of at least 16"
+    user: Final = chat_params.get("user")
+    if isinstance(user, str) and len(user) > _RESPONSES_USER_MAX_LENGTH:
+        return f"the Responses API takes a `user` of at most {_RESPONSES_USER_MAX_LENGTH} characters"
+    return None
+
+
+def _raise_if_the_reasoning_bridge_cannot_send_a_chat_param(
+    chat_params: Mapping[str, object] | None, *, model: str, drop_params: bool
+) -> None:
+    reason: Final = (
+        None if drop_params or chat_params is None else _what_the_reasoning_bridge_cannot_send(chat_params, model)
+    )
+    if reason is None:
+        return
+    raise litellm.UnsupportedParamsError(
+        message=f"openai/{model} goes to the Responses API to send reasoning_effort's mode or context, and "
+        f"{reason}. To drop or adjust it, set `litellm.drop_params=True`, pass `drop_params=True`, or for proxy: "
+        "`litellm_settings: drop_params: true`.",
+        model=model,
+        llm_provider="openai",
+    )
+
+
 def backend_serves_chat_completions(shared_model_info: Mapping[str, object]) -> bool:
     """Whether the shared cost-map row lets a deployment pin ``mode: chat``. Responses-only backends
     (``gpt-5.1-codex``, ``o3-pro``, ``gpt-5.4-pro``) list only ``/v1/responses`` and must stay bridged, and
@@ -411,6 +547,10 @@ def responses_api_bridge_check(
     api_base: str | None = None,
     deployment_model_info: Mapping[str, object] | None = None,
     base_model: str | None = None,
+    drop_params: bool = False,
+    additional_drop_params: object = None,
+    chat_params: Mapping[str, object] | None = None,
+    reached_api_base: str | None = None,
 ) -> tuple[dict[str, object], str]:
     model_info: dict[str, object] = {}
 
@@ -537,6 +677,20 @@ def responses_api_bridge_check(
     ):
         model_info["mode"] = "responses"
         model = model.replace("responses/", "")
+
+    if _openai_needs_responses_for_reasoning(
+        reasoning_effort,
+        model_info=model_info,
+        custom_llm_provider=custom_llm_provider,
+        model=model,
+        base_model=base_model,
+        api_base=reached_api_base or api_base,
+        deployment_model_info=deployment_model_info,
+        drop_params=drop_params,
+        additional_drop_params=additional_drop_params,
+    ):
+        _raise_if_the_reasoning_bridge_cannot_send_a_chat_param(chat_params, model=model, drop_params=drop_params)
+        model_info["mode"] = "responses"
 
     return model_info, model
 

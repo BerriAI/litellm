@@ -6837,6 +6837,10 @@ def completion(
                 api_base=api_base,
                 deployment_model_info=typed_deployment_model_info,
                 base_model=deployment_base_model,
+                drop_params=drop_unsupported_reasoning,
+                additional_drop_params=routing_kwargs.get("additional_drop_params"),
+                chat_params=optional_params,
+                reached_api_base=reached_api_base,
             )
             if (
                 responses_api_model_info.get("mode") == "responses"
