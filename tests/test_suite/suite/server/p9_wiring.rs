@@ -263,6 +263,7 @@ async fn p9_admin_routes_answer_the_platform_admin_and_refuse_everyone_else() {
     assert_eq!(
         providers["items"],
         serde_json::json!([
+            "agentcore",
             "apiserpent",
             "brave",
             "dataforseo",
