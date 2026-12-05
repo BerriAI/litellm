@@ -217,7 +217,7 @@ PG 准入和结算均在成功响应的关键路径上。流式内容可以在�
 │   ├── infra-providers-azure-ai/ # azure_ai（含 doc-intelligence、agents）
 │   ├── infra-providers-native/   # 自有协议的 provider：cohere、ai21、replicate、huggingface、watsonx、oci、snowflake、databricks、cloudflare 等
 │   ├── infra-providers-media/    # 媒体类：图像、音频（转写/TTS）、视频、OCR、rerank、embeddings 专用 provider
-│   ├── infra-providers-search/   # search provider（tavily、serper、exa 等 18 个）
+│   ├── infra-providers-search/   # search provider（tavily、serper、exa 等 18 个）（2026-12-05 收尾核对：未建该 crate，search provider 由 `infra-providers-compat` 的 spec 与 `[services.search]` 承接）
 │   ├── infra-providers-vector/   # 向量库与 RAG：milvus、pg_vector、mongodb、valkey、opensearch、ragflow
 │   ├── infra-providers-agents/   # A2A 与 agent 框架类 provider（langgraph、langflow 等，§7.3.2）
 │   │                             # （拆分理由：按家族隔离编译单元与依赖。[设计方决定] 发布与测试只针对一个全量构件，
@@ -234,7 +234,7 @@ PG 准入和结算均在成功响应的关键路径上。流式内容可以在�
 │   ├── infra-sandbox-client/     # sandbox-runner 的 mTLS 客户端（§8.10.13、§8.23.6）
 │   ├── infra-cache-semantic/     # redis/valkey/qdrant 语义缓存（§8.5）
 │   ├── infra-cache-object/       # s3、gcs、azure-blob 缓存（§8.5）
-│   ├── infra-clickhouse/         # ClickHouse spend 存储（对等 clickhouse 集成）
+│   ├── infra-clickhouse/         # ClickHouse spend 存储（对等 clickhouse 集成）（2026-12-05 收尾核对：未建该 crate，ClickHouse sink 在 `infra-integrations-sinks::clickhouse`）
 │   ├── infra-cloud-auth/         # AWS SigV4 / GCP / Azure AD 凭证链
 │   ├── infra-postgres/           # 业务 repository、预算结算事务与 outbox
 │   ├── infra-redis/              # 计数器、限流、cooldown、缓存、pub/sub
@@ -360,7 +360,7 @@ infra 内部允许依赖 `infra-http`、`infra-cloud-auth`、`infra-secrets`，�
 | `SecretResolver` / `Envelope` | secret 引用解析、DEK/KEK 加解密 | infra-secrets |
 | `Tokenizer` | token 估算 | infra-tokenizer |
 | `CatalogSource` | 价格目录远程拉取 | infra-catalog |
-| `SpendSink` | ClickHouse spend 存储（对等 clickhouse 集成） | infra-clickhouse |
+| `SpendSink` | ClickHouse spend 存储（对等 clickhouse 集成） | infra-integrations-sinks（`clickhouse` 驱动；原计划的 infra-clickhouse 未建，2026-12-05 收尾核对） |
 | `Plugin` | 推理管道插件（只有管道 hook，§8.6） | infra-plugins |
 | `Clock` / `IdGen` | 时间与 ID | app 内默认实现，测试可替换 |
 | `InstanceRegistry` / `KekStore` / `WrappedDekRepo` / `SeedRepo` / `JobRunRepo` / `CredentialRepo` | **实现期回写（P1，计划 D15、D41）**：实例心跳注册与过期清理（`instance_heartbeats`，§8.13、§8.16）；active KEK 状态与轮换阶段（`kek_state`）；wrapped DEK 的分批取行与 CAS 替换（rewrap，`credentials`、`team_deks`）；seed 一次性导入（`seed_imports`）；任务最近执行记录（`job_runs`，带 `leader_epoch` 围栏）；凭证密文的 `insert` 与带所有者守卫的 `replace_sealed(id, expected_version, owner: &CredentialOwner, sealed)`（上表管理面行中的 `CredentialRepo` 在 P1 落地的是这一子集，其余管理面方法在 P2 起补充） | infra-postgres |
@@ -7614,7 +7614,7 @@ Redis 键空间统一前缀 `lgw:`，同一限流作用域使用 hash tag `{scop
 | util | error、secret-value、tracing（redactor 部分）、framer | PORT |
 | protocol | llms-types | PORT，补 embeddings；去掉 `serde_compat` 中的 Python 兼容 |
 | infra-http | http | PORT |
-| infra-providers-{core,openai,compat,anthropic,aws,google,azure-ai,native,media,search,vector,agents} | llms（按 provider 家族拆分，§7.3） | REWORK：去 `host`/`coroutine`/`python-compat`，改实现 ports trait |
+| infra-providers-{core,openai,compat,anthropic,aws,google,azure-ai,native,media,vector,agents}（原列的 `search` 未建，search provider 由 compat spec 承接，2026-12-05 收尾核对） | llms（按 provider 家族拆分，§7.3） | REWORK：去 `host`/`coroutine`/`python-compat`，改实现 ports trait |
 | infra-cloud-auth | auth、auth-types、auth-aws、auth-gcp、auth-azure | PORT |
 | infra-secrets | secrets、secrets-types、secrets-{aws,google,azure,hashicorp} | REWORK：删 `compatibility.rs`、`PythonSecretRead`、`os.environ/` 协议 |
 | infra-redis | redis-client、cache-redis | PORT/REWORK |
@@ -7628,7 +7628,7 @@ Redis 键空间统一前缀 `lgw:`，同一限流作用域使用 hash tag `{scop
 | app::inference + infra-providers-* | inference、inference-chat、inference-messages、inference-responses | REWORK：provider 分发逻辑并入适配器与 Router；`inference-responses/src/ids.rs` 的 id 编码思路参考用于 §8.15 的来源编码；`websocket.rs`（Responses WebSocket）按 §8.18.4.3 的 Session 形态重写 |
 | infra-cache-semantic | cache-redis-semantic、cache-valkey-semantic、cache-qdrant-semantic | REWORK：按 §8.5 的新缓存接口重写外壳，保留向量检索逻辑（全量对等需要） |
 | infra-cache-object | cache-s3、cache-gcs、cache-azure-blob | REWORK（同上） |
-| infra-clickhouse | storage-clickhouse、spend-clickhouse | REWORK：作为 spend sink 集成（§8.19），不替代 PG 账本 |
+| infra-integrations-sinks（原计划 infra-clickhouse，未建，2026-12-05 收尾核对） | storage-clickhouse、spend-clickhouse | REWORK：作为 spend sink 集成（§8.19），不替代 PG 账本 |
 | sandbox-runner | —（官方无对应 crate） | 新写（§8.10.13）；`gateway-mcp/examples/stdio_proxy.rs` 依赖 Python 测试夹具，DROP |
 | infra-secrets | secrets-cyberark | PORT（全量对等需要） |
 | app::inference（ocr、transcription） | inference-ocr、inference-transcription | REWORK：按 §8.18 端点族重写外壳，保留 provider 转换逻辑（旧系统 OCR 已由 `litellm/rust_bridge` 调用该 crate，§7.3.1） |
