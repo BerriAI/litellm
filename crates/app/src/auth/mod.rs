@@ -49,6 +49,7 @@ use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::keys::{KeyHash, KeyPrefix, ParsedKey, hash_matches, hash_token, parse_key};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::{LimitPolicy, LimitScope, ScopeKind};
+use litellm_domain::platform::agent::record::ModelGroupRef;
 use litellm_domain::platform::prompt::allowance::PromptAllowance;
 use litellm_domain::platform::search::SearchToolAllowance;
 use litellm_domain::ratelimit::{LimitCheck, RetryAfter};
@@ -1694,9 +1695,19 @@ struct ModelNames {
 
 impl ModelNames {
     fn new(snap: &Snapshot, org: &OrgConfig, team: TeamId, project: Option<ProjectId>) -> Self {
+        ModelNames::scoped(snap, org, Some(team), project)
+    }
+
+    /// As [`ModelNames::new`] for a scope that may have no team (an organization-wide owner).
+    fn scoped(
+        snap: &Snapshot,
+        org: &OrgConfig,
+        team: Option<TeamId>,
+        project: Option<ProjectId>,
+    ) -> Self {
         let grantees = [
             Some(Grantee::Org(org.org.id)),
-            Some(Grantee::Team(team)),
+            team.map(Grantee::Team),
             project.map(Grantee::Project),
         ];
         let granted = |id: ModelGroupId| {
@@ -1802,6 +1813,21 @@ impl ModelNames {
             .collect();
         resolve_model_group(requested, &team_aliases, self.org, &exact, &self.wildcards)
     }
+
+    /// The exact group `name` names without team aliases or wildcards: the organization's private
+    /// groups, then the granted global ones. A group whose settings do not load is none.
+    fn exact_group(&self, name: &str) -> Option<ModelGroupId> {
+        let exact: Vec<ModelCandidate> = self
+            .candidates
+            .iter()
+            .filter(|c| !self.wildcards.iter().any(|w| w.id == c.id))
+            .cloned()
+            .collect();
+        match resolve_model_group(name, &BTreeMap::new(), self.org, &exact, &[]) {
+            Resolution::Resolved(resolved) => Some(resolved.group),
+            Resolution::Unavailable(_) | Resolution::NotFound => None,
+        }
+    }
 }
 
 /// Resolves the `model` of a request for `p` against `snap`.
@@ -1838,4 +1864,53 @@ pub fn key_allows_model(
             .group()
             .is_some_and(|group| groups.contains(&group)),
     }
+}
+
+/// The exact model group a stored reference reaches for an owner or a caller in `org` (and in
+/// `team`), with its current name (§8.23.7.1). It is the predicate of name resolution
+/// (`resolve_model_group` without team aliases or wildcards), not a second one: a group reaches
+/// when resolving its own name lands on it, so the organization's own groups and the gateway-wide
+/// groups granted to the organization or the team reach, a gateway-wide group that a private group
+/// of the same name hides does not, and a wildcard group, a group whose settings do not load and a
+/// deleted group never do.
+pub fn reachable_exact_group(
+    snap: &Snapshot,
+    org: OrgId,
+    team: Option<TeamId>,
+    group: &ModelGroupRef,
+) -> Option<(ModelGroupId, String)> {
+    let config = snap.orgs.get(&org)?;
+    let names = ModelNames::scoped(snap, config, team, None);
+    let id = match group {
+        ModelGroupRef::Named(name) => names.exact_group(name)?,
+        ModelGroupRef::Pinned(id) => *id,
+    };
+    let row = snap
+        .global
+        .model_groups
+        .iter()
+        .chain(&config.model_groups)
+        .find(|g| g.id == id)?;
+    (names.exact_group(&row.name) == Some(id)).then(|| (id, row.name.clone()))
+}
+
+/// [`reachable_exact_group`] for a gateway-wide owner: a gateway-wide exact group whose settings
+/// load, by name or id. Whether a caller reaches it is judged again, under the caller, at the call.
+pub fn reachable_global_group(
+    snap: &Snapshot,
+    group: &ModelGroupRef,
+) -> Option<(ModelGroupId, String)> {
+    snap.global
+        .model_groups
+        .iter()
+        .find(|g| {
+            g.owner_org.is_none()
+                && g.kind != ModelGroupKind::Wildcard
+                && g.settings.is_some()
+                && match group {
+                    ModelGroupRef::Named(name) => g.name == *name,
+                    ModelGroupRef::Pinned(id) => g.id == *id,
+                }
+        })
+        .map(|g| (g.id, g.name.clone()))
 }
