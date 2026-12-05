@@ -71,7 +71,6 @@ from litellm.proxy.db.db_url_settings import (
     add_missing_query_params,
     connection_params_from_url,
     idle_lifetime_params,
-    translate_libpq_ssl_params,
 )
 if os.environ.get("USE_AWS_KMS") == "True":
     from litellm.secret_managers.aws_secret_manager import decrypt_env_var
@@ -80,8 +79,8 @@ settings = DatabaseURLSettings.from_env()
 settings.apply_writer_url_to_env()
 reader = settings.build_reader_url()
 if reader:
-    os.environ["DATABASE_URL_READ_REPLICA"] = translate_libpq_ssl_params(
-        add_missing_query_params(reader, connection_params_from_url(os.environ.get("DATABASE_URL", "")))
+    os.environ["DATABASE_URL_READ_REPLICA"] = add_missing_query_params(
+        reader, connection_params_from_url(os.environ.get("DATABASE_URL", ""))
     )
 if settings.max_idle_connection_lifetime is not None:
     lifetime = idle_lifetime_params(settings.max_idle_connection_lifetime)

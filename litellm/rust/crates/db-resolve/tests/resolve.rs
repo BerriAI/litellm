@@ -246,25 +246,30 @@ async fn a_malformed_configured_timeout_is_refused_by_name() {
     SslMode::VerifyCa,
     Some("/ca.pem")
 )]
-#[case::libpq_verify_ca_kept_through_the_prisma_rewrite(
-    "?sslmode=require&sslaccept=strict&sslcert=/ca.pem&libpq_sslmode=verify-ca",
-    SslMode::VerifyCa,
-    Some("/ca.pem")
-)]
 #[case::libpq_verify_ca_under_pinned_strict(
     "?sslmode=verify-ca&sslaccept=strict&sslrootcert=/ca.pem",
     SslMode::VerifyCa,
-    Some("/ca.pem")
-)]
-#[case::libpq_verify_full_kept_through_the_prisma_rewrite(
-    "?sslmode=require&sslaccept=strict&sslcert=/ca.pem&libpq_sslmode=verify-full",
-    SslMode::VerifyFull,
     Some("/ca.pem")
 )]
 #[case::libpq_root_cert(
     "?sslmode=verify-full&sslrootcert=/ca.pem",
     SslMode::VerifyFull,
     Some("/ca.pem")
+)]
+#[case::libpq_require_with_a_root_cert(
+    "?sslmode=require&sslrootcert=/ca.pem",
+    SslMode::VerifyFull,
+    Some("/ca.pem")
+)]
+#[case::libpq_verify_full_under_pinned_accept_invalid_certs(
+    "?sslmode=verify-full&sslrootcert=/ca.pem&sslaccept=accept_invalid_certs",
+    SslMode::Require,
+    None
+)]
+#[case::prisma_cert_over_libpq_root_cert(
+    "?sslmode=verify-full&sslrootcert=/ignored.pem&sslcert=/pinned.pem",
+    SslMode::VerifyFull,
+    Some("/pinned.pem")
 )]
 #[case::prisma_strict(
     "?sslmode=require&sslaccept=strict&sslcert=/ca.pem",
@@ -291,6 +296,7 @@ async fn tls_settings_are_read_in_both_dialects(
 async fn strict_tls_under_prefer_asks_the_server_once(
     #[case] reply_byte: u8,
     #[case] ssl_mode: SslMode,
+    #[values("sslaccept=strict", "sslrootcert=/ca.pem")] strict: &str,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -302,10 +308,8 @@ async fn strict_tls_under_prefer_asks_the_server_once(
         request
     });
 
-    let database = resolve_url(&format!(
-        "postgresql://app:secret@127.0.0.1:{port}/proxy?sslaccept=strict"
-    ))
-    .await;
+    let server_url = WRITER.replace("db.internal", &format!("127.0.0.1:{port}"));
+    let database = resolve_url(&format!("{server_url}?{strict}")).await;
 
     assert_eq!(database.writer.ssl_mode, ssl_mode);
     assert_eq!(
