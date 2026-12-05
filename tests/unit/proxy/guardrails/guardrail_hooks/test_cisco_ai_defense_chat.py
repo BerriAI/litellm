@@ -2069,6 +2069,7 @@ class TestCiscoAIDefenseToolDefinitionBypass:
 
         assert post_mock.called, "Pre-call scan skipped tool definitions."
         sent = post_mock.call_args.kwargs["json"]
+        assert sent["messages"][-1]["role"] == "user"
         joined = " ".join(m.get("content", "") for m in (sent.get("messages") or []))
         assert "4111-1111-1111-1111" in joined, (
             "Tool-definition description was forwarded to the model but never "
@@ -2102,6 +2103,7 @@ class TestCiscoAIDefenseToolDefinitionBypass:
             )
 
         sent = post_mock.call_args.kwargs["json"]
+        assert sent["messages"][-1]["role"] == "user"
         joined = " ".join(m.get("content", "") for m in (sent.get("messages") or []))
         assert (
             "123-45-6789" in joined
