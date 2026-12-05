@@ -12614,6 +12614,7 @@ class TestStreamingClientDisconnectBilling:
 
         logging_obj: Final = MagicMock(spec=LiteLLMLoggingObj)
         logging_obj.model_call_details = {}
+        logging_obj.stream_success_refused = False
         stream: Final = _SlowPartialStream()
         other_request: Final = asyncio.create_task(_serve_other_request())
 
