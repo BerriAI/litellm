@@ -595,7 +595,7 @@ def completion_cost(
 
                 if model is None:
                     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
-                resolved: Final = resolved_candidate(model, custom_llm_provider, None)
+                resolved = resolved_candidate(model, custom_llm_provider, None)
                 model, custom_llm_provider = resolved.model, resolved.custom_llm_provider
                 if CostCalculatorUtils.call_type_has_image_response(call_type) and isinstance(
                     completion_response, ImageResponse
