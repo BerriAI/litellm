@@ -36,8 +36,8 @@ pub(crate) async fn authenticate<H: AuthHost>(
         Verified::MasterKey { hash, end_user } => Ok(KeyIdentity::MasterKey { hash, end_user }),
         Verified::CachedAdmin { key, end_user } => Ok(KeyIdentity::CachedAdmin { key, end_user }),
         Verified::VirtualKey { key, end_user } => {
-            let principal = identity::key::principal(host, key, end_user).await?;
-            let admitted = crate::admission::key(host, principal, request, settings).await?;
+            let principal = identity::key::resolve_principal(host, key, end_user).await?;
+            let admitted = crate::admission::admit_key(host, principal, request, settings).await?;
             Ok(KeyIdentity::VirtualKey(Box::new(KeyContext::from(
                 admitted,
             ))))
@@ -149,7 +149,7 @@ mod tests {
             row: "mapped".to_owned(),
         };
         let credential = KeySource::Resolved {
-            key: resolved,
+            key: Box::new(resolved),
             end_user_id: None,
         };
         authenticate(host, &request, settings, credential).await
@@ -278,7 +278,7 @@ mod tests {
         };
         assert_eq!(
             run(&host, "sk-1", "/chat/completions", &settings).await,
-            Err(Error::BudgetExceeded(over_budget()))
+            Err(Error::EndUserBudgetExceeded(over_budget()))
         );
         assert_eq!(host.calls(), ["prefetch_identity - unread", "end_user -"]);
     }
@@ -330,10 +330,10 @@ mod tests {
         let credential = match credential_end_user {
             None => KeySource::Presented(Some(&token)),
             Some(end_user_id) => KeySource::Resolved {
-                key: Keyed {
+                key: Box::new(Keyed {
                     record: virtual_key(),
                     row: "mapped".to_owned(),
-                },
+                }),
                 end_user_id: Some(end_user_id),
             },
         };
@@ -545,11 +545,20 @@ mod tests {
             db: Some(KeyRecord {
                 user_id: Some("u".to_owned()),
                 team_id: Some("t".to_owned()),
+                org_id: Some("o".to_owned()),
                 project_id: Some("p".to_owned()),
                 ..virtual_key()
             }),
             key_owner: Some(false),
             key_team_found: true,
+            orgs: [(
+                "o",
+                crate::identity::jwt::Org {
+                    organization_id: "o".to_owned(),
+                    row: "organization o".to_owned(),
+                },
+            )]
+            .into(),
             ..ScriptedHost::default()
         };
         assert_eq!(
@@ -560,9 +569,9 @@ mod tests {
                     holder: Holder::Member {
                         user: Named::Stored("owner u".to_owned()),
                         team: Team::Row("team t".to_owned()),
-                        membership: None,
+                        membership: Some("membership u t".to_owned()),
                     },
-                    org: None,
+                    org: Some(Named::Stored("organization o".to_owned())),
                     project: Some(Named::Stored("project p".to_owned())),
                 },
                 end_user: "end-user".to_owned(),
@@ -578,6 +587,8 @@ mod tests {
                 "prefetch db end-user",
                 "key_owner u",
                 "key_team t",
+                "org o",
+                "membership u t",
                 "project p",
                 "temp_budget db",
                 "normalize db+prepared",
@@ -886,7 +897,7 @@ mod tests {
             ..ScriptedHost::default()
         };
         let context = context(run(&host, "sk-1", "/chat/completions", &settings).await);
-        let owner = context.affiliation.holder.user().and_then(Named::stored);
+        let owner = context.affiliation.holder.user().and_then(Named::as_stored);
         assert_eq!((context.key.as_str(), owner), (key, None));
     }
 
@@ -907,12 +918,12 @@ mod tests {
                 ..virtual_key()
             }),
             team_refreshed_at: Some(at(2)),
-            failing: HashMap::from([(declining, Error::HostDeclined)]),
+            failing: HashMap::from([(declining, Error::NeedsPython)]),
             ..ScriptedHost::default()
         };
         assert_eq!(
             run(&host, "sk-1", "/chat/completions", &settings).await,
-            Err(Error::HostDeclined)
+            Err(Error::NeedsPython)
         );
     }
 
@@ -961,6 +972,22 @@ mod tests {
                 "normalize mapped+prepared"
             ]
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_resolved_key_refused_for_its_end_users_budget_is_a_key_budget_refusal(
+        settings: KeySettings,
+    ) {
+        let host = ScriptedHost {
+            end_user_over_budget: Some(over_budget()),
+            ..ScriptedHost::default()
+        };
+        let refused = run_resolved(&host, virtual_key(), &settings)
+            .await
+            .unwrap_err();
+        assert_eq!(*refused.error, Error::BudgetExceeded(over_budget()));
+        assert_eq!(refused.key.as_deref(), Some("mapped"));
     }
 
     #[rstest]

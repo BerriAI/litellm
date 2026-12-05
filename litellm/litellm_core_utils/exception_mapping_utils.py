@@ -369,7 +369,9 @@ def _decoded_openai_error(text: str) -> Mapping[str, object] | None:
         return None
     if decoded is None or decoded.get("type") == "error":
         return None
-    relayed: Final = as_str_mapping(decoded.get("error"))
+    wrapped: Final = as_str_mapping(decoded.get("error"))
+    flat: Final = decoded if decoded.get("object") == "error" else None
+    relayed: Final = flat if wrapped is None else wrapped
     return relayed if relayed is not None and isinstance(relayed.get("message"), str) else None
 
 

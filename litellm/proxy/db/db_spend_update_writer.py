@@ -36,10 +36,10 @@ from litellm.constants import (
     DB_SPEND_UPDATE_JOB_NAME,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
 )
+from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost, require_attributes, single_log_line
 from litellm.litellm_core_utils.litellm_logging import coerce_model_access_groups
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import guardrail_share_of_spend
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.proxy._types import (
     DB_RETRY_SAFE_ERROR_TYPES,
@@ -216,7 +216,7 @@ async def _track_guardrail_usage_of_cost_row(
         )
 
 
-def _is_settle_once_cost_row(payload: SpendLogsPayload) -> bool:
+def _is_settle_once_cost_row(payload: Mapping[str, object]) -> bool:
     """A poll of a job whose cost is charged once, by the first poll that sees it, however often it is polled.
 
     A batch's cost is known only when a retrieve sees it finished (LIT-7048). A video's cost is
@@ -228,13 +228,19 @@ def _is_settle_once_cost_row(payload: SpendLogsPayload) -> bool:
     if payload.get("status") != "success":
         return False
     call_type: Final = payload.get("call_type")
-    request_id: Final = payload["request_id"]
+    request_id: Final = payload.get("request_id")
+    if not isinstance(request_id, str):
+        return False
     if call_type == CallTypes.aretrieve_batch.value:
         return request_id.endswith(BATCH_COST_REQUEST_ID_SUFFIX)
     return call_type in VIDEO_STATUS_CALL_TYPES and request_id.endswith(VIDEO_COST_REQUEST_ID_SUFFIX)
 
 
 _COST_CLAIM_FIELDS: Final = frozenset({"request_id", "call_type", "spend", "startTime", "endTime", "status"})
+
+
+def legacy_cost_receipt(payload: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({field: value for field, value in payload.items() if field in _COST_CLAIM_FIELDS})
 
 
 def _cost_row_to_write(payload: SpendLogsPayload, disable_spend_logs: bool) -> Mapping[str, object]:
@@ -254,7 +260,7 @@ def _cost_row_to_write(payload: SpendLogsPayload, disable_spend_logs: bool) -> M
             "accounting_payload": payload["accounting_payload"],
             "accounting_log_disabled": True,
         }
-    return MappingProxyType({field: value for field, value in payload.items() if field in _COST_CLAIM_FIELDS})
+    return legacy_cost_receipt(payload)
 
 
 class _SpendIncrement(TypedDict):
@@ -754,7 +760,7 @@ def _org_members_in_key_order(spend_by_member_key: Mapping[str, float]) -> tuple
     return tuple(sorted(decoded))
 
 
-def _charged_team_ids(updates: DBSpendUpdateTransactions) -> tuple[str, ...]:
+def charged_team_ids(updates: DBSpendUpdateTransactions) -> tuple[str, ...]:
     members: Final = updates.get("team_member_list_transactions") or {}
     return tuple(
         sorted(
@@ -2656,7 +2662,7 @@ class DBSpendUpdateWriter:
     ) -> None:
         """Every team advisory lock is taken before the first row lock, the order the team roster writers use, so
         applying a batch of charges cannot deadlock with a concurrent roster change."""
-        for team_id in _charged_team_ids(updates):
+        for team_id in charged_team_ids(updates):
             _ = await transaction.execute_raw(_TEAM_ADVISORY_LOCK_SQL, team_id)
         await self._commit_spend_updates_to_db(
             prisma_client, 0, proxy_logging_obj, updates, outer_transaction=transaction

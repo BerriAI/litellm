@@ -1,7 +1,9 @@
-//! What each provider branch of main's `cost_per_token` adds on top of `generic_cost_per_token`: which uplifts the
+//! What each provider branch of Python's `cost_per_token` adds on top of `generic_cost_per_token`: which uplifts the
 //! total carries and how the web search tool is billed. Anthropic multiplies speed then geo
 //! (`llms/anthropic/cost_calculation.py`), Bedrock multiplies geo when it looked the row up by name
-//! (`llms/bedrock/cost_calculation.py`), Vertex multiplies its regional endpoint uplift, Azure AI nothing
+//! (`llms/bedrock/cost_calculation.py`), Vertex multiplies its regional endpoint uplift, Azure AI nothing. Bedrock
+//! Mantle has no branch of its own, so Python prices it with `generic_cost_per_token` alone and bills its web search per
+//! call, as Bedrock does for a row it did not look up by name
 
 use std::num::NonZeroU64;
 
@@ -25,7 +27,7 @@ pub(super) enum Lookup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Rule {
     Anthropic,
-    /// `geo` is false when main priced a registered or caller-given row through `generic_cost_per_token`
+    /// `geo` is false when Python priced a registered or caller-given row through `generic_cost_per_token`
     Bedrock {
         geo: bool,
     },
@@ -65,6 +67,7 @@ impl Rule {
             Provider::Bedrock => Ok(Self::Bedrock {
                 geo: lookup == Lookup::Catalog && at.provenance != Provenance::Registered,
             }),
+            Provider::BedrockMantle => Ok(Self::Bedrock { geo: false }),
             Provider::VertexAi
                 if !VERTEX_TOKEN_PRICED.iter().any(|name| model.contains(name))
                     || prices_above_128k(row)
@@ -87,7 +90,7 @@ impl Rule {
         }
     }
 
-    /// The call facts the total is priced with. `None` where main raises reading the geo multiplier
+    /// The call facts the total is priced with. `None` where Python raises reading the geo multiplier
     pub(super) fn call(
         self,
         basis: &Basis,
@@ -132,7 +135,7 @@ impl Rule {
 
     /// The web search tool fee. Anthropic, Vertex and Azure AI bill each reported request at the medium context
     /// price. Bedrock bills per call at the requested context size, and a response reporting zero requests still
-    /// bills one. `Err` where main would read the price off the served model's row instead
+    /// bills one. `Err` where Python would read the price off the served model's row instead
     pub(super) fn web_search_fee(self, quote: &Quote<'_>, usage: &TokenUsage) -> Result<Usd, Kind> {
         let Some(used) = usage.web_search else {
             return Ok(Usd::ZERO);

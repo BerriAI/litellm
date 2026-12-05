@@ -109,6 +109,7 @@ __all__ = ("anthropic_messages", "anthropic_messages_handler")
 _SAFEGUARD_KWARGS: Final = TypeAdapter(Mapping[str, object])
 _SAFEGUARD_MESSAGES: Final = TypeAdapter(Sequence[Mapping[str, object]])
 _DROP_PATHS: Final = TypeAdapter(list[object])
+_FORWARDED_KWARGS: Final = TypeAdapter(dict[str, object])
 
 
 def additional_drop_paths(kwargs: Mapping[str, object]) -> tuple[str, ...]:
@@ -602,7 +603,7 @@ async def anthropic_messages(
     api_base: str | None = None,
     client: AsyncHTTPHandler | None = None,
     custom_llm_provider: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> AnthropicMessagesResponse | Iterator[bytes] | AsyncIterator[object]:
     """
     Async: Make llm api request in Anthropic /messages API spec.
@@ -613,7 +614,7 @@ async def anthropic_messages(
         messages, system, kwargs, model=model, custom_llm_provider=custom_llm_provider, tools=tools, api_base=api_base
     )
 
-    original_stream: Final = stream or kwargs.get("_websearch_interception_converted_stream", False)
+    original_stream: Final = stream or bool(kwargs.get("_websearch_interception_converted_stream", False))
 
     # Execute pre-request hooks to allow CustomLoggers to modify request.
     # tool_choice is forwarded explicitly (it is a named param, not in kwargs)
@@ -879,7 +880,7 @@ def anthropic_messages_handler(
             api_base=bridge.api_base,
             client=client,
             custom_llm_provider=custom_llm_provider,
-            **kwargs,
+            **_FORWARDED_KWARGS.validate_python(kwargs),
         )
 
     anthropic_messages_provider_config: Final = _native_messages_config(
