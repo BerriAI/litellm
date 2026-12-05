@@ -393,6 +393,18 @@ _BASETEN_THINKING_ROW: Final = {"token_count_thinking_framing": 24, "token_count
         ({"token_count_tool_framing": 50}, _BASETEN_THINKING_ROW, ((0, 50, 0, 50), (0, 50, 0, 50)), False),
         ({"token_count_responses_framing": 40}, _BASETEN_THINKING_ROW, ((0, 0, 40, 40), (0, 0, 40, 40)), False),
         ({"token_count_thinking_framing": "30"}, _BASETEN_THINKING_ROW, ((0, 0, 0, 0), (24, 24, 24, 24)), True),
+        (
+            {"token_count_framing": 30, "token_count_thinking_framing": 50},
+            _BASETEN_THINKING_ROW,
+            ((30, 30, 30, 30), (50, 50, 50, 50)),
+            True,
+        ),
+        (
+            {"token_count_framing": 30, "token_count_non_thinking_framing": 12, "token_count_thinking_framing": 50},
+            {},
+            ((12, 12, 12, 12), (50, 50, 50, 50)),
+            False,
+        ),
     ],
 )
 def test_a_deployment_thinking_key_takes_the_rest_from_the_cost_map_and_an_older_key_alone_replaces_it(
