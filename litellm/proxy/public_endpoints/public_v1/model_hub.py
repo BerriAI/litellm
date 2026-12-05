@@ -270,7 +270,7 @@ async def public_model_hub_list(
         raise
     except Exception as e:  # noqa: BLE001  # a router error answers as a problem document, not the OpenAI error shape
         verbose_proxy_logger.exception(
-            "litellm.proxy.public_endpoints.public_v1.model_hub.public_model_hub_list(): Exception occured - %s", e
+            "litellm.proxy.public_endpoints.public_v1.model_hub.public_model_hub_list(): Exception occurred - %s", e
         )
         raise ManagementProblem(
             ProblemDetail(
@@ -320,7 +320,7 @@ async def public_model_hub_facet(
         raise
     except Exception as e:  # noqa: BLE001  # a router error answers as a problem document, not the OpenAI error shape
         verbose_proxy_logger.exception(
-            "litellm.proxy.public_endpoints.public_v1.model_hub.public_model_hub_facet(): Exception occured - %s", e
+            "litellm.proxy.public_endpoints.public_v1.model_hub.public_model_hub_facet(): Exception occurred - %s", e
         )
         raise ManagementProblem(
             ProblemDetail(

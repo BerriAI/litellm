@@ -2260,7 +2260,7 @@ class CustomStreamWrapper:
                                 self.tool_call = True
                         except Exception as e:
                             verbose_logger.exception(
-                                "litellm.CustomStreamWrapper.chunk_creator(): Exception occured - %s", e
+                                "litellm.CustomStreamWrapper.chunk_creator(): Exception occurred - %s", e
                             )
                             model_response.choices[0].delta = Delta()
                     elif self._has_any_special_delta_attributes(delta):

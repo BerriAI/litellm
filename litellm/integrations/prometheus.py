@@ -3136,7 +3136,7 @@ class PrometheusLogger(CustomLogger):
                 committed_spend=failure_committed.org,
             )
         except Exception as e:
-            verbose_logger.exception("prometheus Layer Error(): Exception occured - %s", e)
+            verbose_logger.exception("prometheus Layer Error(): Exception occurred - %s", e)
 
     def _extract_status_code(
         self,
@@ -3460,7 +3460,7 @@ class PrometheusLogger(CustomLogger):
             self._increment_billed_image_failure_metrics(request_data, enum_values)
 
         except Exception as e:
-            verbose_logger.exception("prometheus Layer Error(): Exception occured - %s", e)
+            verbose_logger.exception("prometheus Layer Error(): Exception occurred - %s", e)
 
     def _increment_billed_image_failure_metrics(
         self, request_data: Mapping[str, object], enum_values: UserAPIKeyLabelValues
@@ -3775,7 +3775,7 @@ class PrometheusLogger(CustomLogger):
             )
 
         except Exception as e:
-            verbose_logger.debug("Prometheus Error: set_llm_deployment_failure_metrics. Exception occured - %s", e)
+            verbose_logger.debug("Prometheus Error: set_llm_deployment_failure_metrics. Exception occurred - %s", e)
 
     def _set_deployment_tpm_rpm_limit_metrics(
         self,
@@ -3903,7 +3903,7 @@ class PrometheusLogger(CustomLogger):
                 )
                 self.litellm_remaining_requests_metric.labels(**_labels).set(remaining_requests)
         except Exception as e:
-            verbose_logger.exception("Prometheus Error: _async_set_router_remaining_metrics. Exception occured - %s", e)
+            verbose_logger.exception("Prometheus Error: _async_set_router_remaining_metrics. Exception occurred - %s", e)
 
     def set_llm_deployment_success_metrics(
         self,
@@ -4059,7 +4059,7 @@ class PrometheusLogger(CustomLogger):
                 self.litellm_deployment_latency_per_output_token.labels(**_labels).observe(latency_per_token)
 
         except Exception as e:
-            verbose_logger.exception("Prometheus Error: set_llm_deployment_success_metrics. Exception occured - %s", e)
+            verbose_logger.exception("Prometheus Error: set_llm_deployment_success_metrics. Exception occurred - %s", e)
             return
 
     def _record_guardrail_metrics(

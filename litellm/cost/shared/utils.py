@@ -214,7 +214,7 @@ def generic_cost_per_character(
         prompt_cost = prompt_characters * custom_prompt_cost
     except Exception as e:
         verbose_logger.exception(
-            "litellm.cost.shared.utils.py::cost_per_character(): Exception occured - %s\nDefaulting to None",
+            "litellm.cost.shared.utils.py::cost_per_character(): Exception occurred - %s\nDefaulting to None",
             e,
         )
 
@@ -230,7 +230,7 @@ def generic_cost_per_character(
         completion_cost = completion_characters * custom_completion_cost
     except Exception as e:
         verbose_logger.exception(
-            "litellm.cost.shared.utils.py::cost_per_character(): Exception occured - %s\nDefaulting to None",
+            "litellm.cost.shared.utils.py::cost_per_character(): Exception occurred - %s\nDefaulting to None",
             e,
         )
 
@@ -364,7 +364,7 @@ def get_cost_per_unit(model_info: ModelInfo, cost_key: str, default_value: float
             return float(cost_per_unit)
         except ValueError:
             verbose_logger.exception(
-                "litellm.cost.shared.utils.py::calculate_cost_per_component(): Exception occured - %s\nDefaulting to 0.0",
+                "litellm.cost.shared.utils.py::calculate_cost_per_component(): Exception occurred - %s\nDefaulting to 0.0",
                 cost_per_unit,
             )
 
@@ -385,7 +385,7 @@ def get_cost_per_unit(model_info: ModelInfo, cost_key: str, default_value: float
                         return float(fallback_cost)
                     except ValueError:
                         verbose_logger.exception(
-                            "litellm.cost.shared.utils.py::get_cost_per_unit(): Exception occured - %s\nDefaulting to 0.0",
+                            "litellm.cost.shared.utils.py::get_cost_per_unit(): Exception occurred - %s\nDefaulting to 0.0",
                             fallback_cost,
                         )
                 break  # Only try the first matching suffix

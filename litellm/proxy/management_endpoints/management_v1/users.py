@@ -174,7 +174,7 @@ async def bulk_delete_users_action(
         raise
     except Exception as e:  # noqa: BLE001  # a driver error answers as a problem document, not the OpenAI error shape
         verbose_proxy_logger.exception(
-            "litellm.proxy.management_endpoints.management_v1.users.bulk_delete_users_action(): Exception occured - %s",
+            "litellm.proxy.management_endpoints.management_v1.users.bulk_delete_users_action(): Exception occurred - %s",
             e,
         )
         raise ManagementProblem(

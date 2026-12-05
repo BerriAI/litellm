@@ -2828,7 +2828,7 @@ def log_llm_api_exception(e: Exception, litellm_call_id: str | None) -> None:
         else verbose_proxy_logger.exception
     )
     log_fn(
-        "litellm.proxy.proxy_server._handle_llm_api_exception(): Exception occured - litellm_call_id=%s - %s",
+        "litellm.proxy.proxy_server._handle_llm_api_exception(): Exception occurred - litellm_call_id=%s - %s",
         litellm_call_id,
         e,
         extra=MappingProxyType({"litellm_call_id": litellm_call_id}),
@@ -6166,7 +6166,7 @@ class ProxyBaseLLMRequestProcessing:
             raise
         except Exception as e:
             verbose_proxy_logger.exception(
-                "litellm.proxy.proxy_server.async_data_generator(): Exception occured - %s", e
+                "litellm.proxy.proxy_server.async_data_generator(): Exception occurred - %s", e
             )
             answered: Final = e if answer_status is None else answer_status(e)
             already_reported: Final = (

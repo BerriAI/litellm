@@ -278,7 +278,7 @@ async def list_team_members(
         raise
     except Exception as e:  # noqa: BLE001  # a driver error answers as a problem document, not the OpenAI error shape
         verbose_proxy_logger.exception(
-            "litellm.proxy.management_endpoints.management_v1.teams.list_team_members(): Exception occured - %s", e
+            "litellm.proxy.management_endpoints.management_v1.teams.list_team_members(): Exception occurred - %s", e
         )
         if PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(e):
             raise ManagementProblem(
@@ -358,7 +358,7 @@ async def bulk_delete_team_members_action(
     except Exception as e:  # noqa: BLE001  # a driver error answers as a problem document, not the OpenAI error shape
         verbose_proxy_logger.exception(
             "litellm.proxy.management_endpoints.management_v1.teams.bulk_delete_team_members_action(): "
-            "Exception occured - %s",
+            "Exception occurred - %s",
             e,
         )
         raise ManagementProblem(
@@ -443,7 +443,7 @@ async def bulk_update_team_member_budgets_action(
     except Exception as e:  # noqa: BLE001  # a driver error answers as a problem document, not the OpenAI error shape
         verbose_proxy_logger.exception(
             "litellm.proxy.management_endpoints.management_v1.teams.bulk_update_team_member_budgets_action(): "
-            "Exception occured - %s",
+            "Exception occurred - %s",
             e,
         )
         raise ManagementProblem(
