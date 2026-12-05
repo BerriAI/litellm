@@ -4,8 +4,10 @@ from typing import TYPE_CHECKING
 
 import httpx
 
+from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.chat.chat_completions.transformation import AmazonBedrockRuntimeChatCompletionsConfig
 from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import AmazonInvokeConfig
+from litellm.llms.mistral.common_utils import with_mistral_tool_call_ids
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
@@ -16,6 +18,12 @@ if TYPE_CHECKING:
 
 def _without_model(body: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: BaseConfig request body
     return {key: value for key, value in body.items() if key != "model"}
+
+
+def _messages_for(model: str, messages: list[AllMessageValues]) -> list[AllMessageValues]:  # mutable-ok: BaseConfig API
+    if BaseAWSLLM.get_bedrock_invoke_provider(model) != "mistral":
+        return messages
+    return [with_mistral_tool_call_ids(message) for message in messages]
 
 
 class AmazonInvokeOpenAIChatConfig(AmazonInvokeConfig):
@@ -55,7 +63,7 @@ class AmazonInvokeOpenAIChatConfig(AmazonInvokeConfig):
         return _without_model(
             self._chat_body.transform_request(
                 model=model,
-                messages=messages,
+                messages=_messages_for(model, messages),
                 optional_params=optional_params,
                 litellm_params=litellm_params,
                 headers=headers,
@@ -73,7 +81,7 @@ class AmazonInvokeOpenAIChatConfig(AmazonInvokeConfig):
         return _without_model(
             await self._chat_body.async_transform_request(
                 model=model,
-                messages=messages,
+                messages=_messages_for(model, messages),
                 optional_params=optional_params,
                 litellm_params=litellm_params,
                 headers=headers,

@@ -135,3 +135,71 @@ def test_logit_bias_reaches_aws_for_models_that_take_it(fake_aws_env: None, mode
     )
 
     assert json.loads(requests[0].content)["logit_bias"] == {"1": 1}
+
+
+def _tool_result_turn(tool_call_id: str) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": tool_call_id, "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": tool_call_id, "content": "18C and sunny"},
+    ]
+
+
+def _sent_tool_call_ids(request: httpx.Request) -> tuple[str, str]:
+    assistant, tool = json.loads(request.content)["messages"][1:]
+    return assistant["tool_calls"][0]["id"], tool["tool_call_id"]
+
+
+@pytest.mark.parametrize("tool_call_id", ["ab", "abc-defgh", "toolu_01AbCdEfGhIjKlMnOpQrStUv"])
+def test_mistral_gets_tool_call_ids_it_accepts(fake_aws_env: None, tool_call_id: str) -> None:
+    requests: Final[list[httpx.Request]] = []
+    model_id: Final = "mistral.mistral-large-3-675b-instruct"
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_handle_recording(requests, model_id))))
+
+    litellm.completion(
+        model=f"bedrock/invoke/{model_id}",
+        messages=_tool_result_turn(tool_call_id),
+        aws_region_name="us-east-1",
+        client=client,
+    )
+
+    assistant_id, tool_result_id = _sent_tool_call_ids(requests[0])
+    assert assistant_id == tool_result_id
+    assert len(assistant_id) == 9
+    assert assistant_id.isascii() and assistant_id.isalnum()
+
+
+def test_mistral_keeps_tool_call_ids_it_already_accepts(fake_aws_env: None) -> None:
+    requests: Final[list[httpx.Request]] = []
+    model_id: Final = "mistral.ministral-3-8b-instruct"
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_handle_recording(requests, model_id))))
+
+    litellm.completion(
+        model=f"bedrock/invoke/us.{model_id}",
+        messages=_tool_result_turn("Ab3dE6gH9"),
+        aws_region_name="us-east-1",
+        client=client,
+    )
+
+    assert _sent_tool_call_ids(requests[0]) == ("Ab3dE6gH9", "Ab3dE6gH9")
+
+
+def test_qwen_keeps_the_callers_tool_call_ids(fake_aws_env: None) -> None:
+    requests: Final[list[httpx.Request]] = []
+    model_id: Final = "qwen.qwen3-32b-v1:0"
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_handle_recording(requests, model_id))))
+
+    litellm.completion(
+        model=f"bedrock/invoke/{model_id}",
+        messages=_tool_result_turn("ab"),
+        aws_region_name="us-east-1",
+        client=client,
+    )
+
+    assert _sent_tool_call_ids(requests[0]) == ("ab", "ab")
