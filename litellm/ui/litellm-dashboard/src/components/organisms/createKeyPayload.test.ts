@@ -122,6 +122,16 @@ const payloadOf = (result: KeyPayloadResult): Record<string, unknown> => {
   return result.payload;
 };
 
+it("serializes MCP server RPM rows as API limits and never sends the editor's draft", () => {
+  const payload = payloadOf(build({ mcp_rate_limits: [{ id: "row", server: "docs-api", rpm: 0 }] }));
+  expect(payload.mcp_rpm_limit).toEqual({ "docs-api": 0 });
+  expect(payload).not.toHaveProperty("mcp_rate_limits");
+});
+
+it("leaves MCP RPM limits unset when a new key has no rows", () => {
+  expect(payloadOf(build({ mcp_rate_limits: [] }))).not.toHaveProperty("mcp_rpm_limit");
+});
+
 const wireKeys = (payload: Record<string, unknown>): string[] =>
   Object.keys(JSON.parse(JSON.stringify(payload)) as Record<string, unknown>);
 

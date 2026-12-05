@@ -1076,6 +1076,7 @@ if MCP_AVAILABLE:
             timeout=payload.timeout,
             max_concurrent_requests=payload.max_concurrent_requests,
             rpm=payload.rpm,
+            tool_call_rate_limits=payload.tool_call_rate_limits,
             events=payload.events,
         )
 

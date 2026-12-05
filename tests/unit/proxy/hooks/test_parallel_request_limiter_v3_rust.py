@@ -91,7 +91,7 @@ from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.extraction import ExtractionResponse
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.mcp import MCPPreCallRequestObject, MCPTransport
-from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.mcp_server.mcp_server_manager import MCPServer, MCPToolCallRateLimits
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.types.utils import (
@@ -2778,7 +2778,9 @@ async def test_post_call_failure_hook_settles_reservation_at_a_billed_image_refu
     ("first_hop_error", "first_hop_usage", "first_hop_tokens"),
     [
         (
-            litellm.InternalServerError(message="upstream outage", llm_provider="gemini", model="gemini-3.1-flash-image"),
+            litellm.InternalServerError(
+                message="upstream outage", llm_provider="gemini", model="gemini-3.1-flash-image"
+            ),
             None,
             0,
         ),
@@ -4254,6 +4256,64 @@ async def test_mcp_server_rpm_zero_rejects_first_request_v3() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("limits", "dimension", "blocked_user", "blocked_team", "allowed_user", "allowed_team", "allowed_tool"),
+    [
+        (MCPToolCallRateLimits(per_tool_rpm={"search": 1}), "tool", "b", "two", "b", "two", "read"),
+        (MCPToolCallRateLimits(per_user_rpm=1), "user", "a", "two", "b", "one", "search"),
+        (MCPToolCallRateLimits(per_team_rpm=1), "team", "b", "one", "b", "two", "search"),
+    ],
+)
+async def test_mcp_tool_call_rpm_is_shared_only_within_its_dimension(
+    limits: MCPToolCallRateLimits,
+    dimension: str,
+    blocked_user: str,
+    blocked_team: str,
+    allowed_user: str,
+    allowed_team: str,
+    allowed_tool: str,
+) -> None:
+    handler, _ = _make_mcp_handler()
+    server: Final = MCPServer(
+        server_id="docs-id", name="docs", transport=MCPTransport.http, tool_call_rate_limits=limits
+    )
+    first: Final = UserAPIKeyAuth(api_key="first-key", user_id="a", team_id="one")
+    blocked: Final = UserAPIKeyAuth(api_key="another-key", user_id=blocked_user, team_id=blocked_team)
+    allowed: Final = UserAPIKeyAuth(api_key="third-key", user_id=allowed_user, team_id=allowed_team)
+
+    await enforce_mcp_server_rate_limits(handler, first, server)
+    await enforce_mcp_server_rate_limits(handler, first, server, tool_name="search")
+
+    with pytest.raises(ProxyRateLimitError, match=f"Rate limit exceeded for mcp_{dimension}") as error:
+        await enforce_mcp_server_rate_limits(
+            handler, blocked, server, tool_name="read" if dimension != "tool" else "search"
+        )
+
+    assert error.value.status_code == 429
+    await enforce_mcp_server_rate_limits(handler, allowed, server, tool_name=allowed_tool)
+
+
+@pytest.mark.asyncio
+async def test_mcp_rejected_tool_call_does_not_consume_server_or_user_quota() -> None:
+    handler, _ = _make_mcp_handler()
+    server: Final = MCPServer(
+        server_id="docs-id",
+        name="docs",
+        transport=MCPTransport.http,
+        rpm=1,
+        tool_call_rate_limits=MCPToolCallRateLimits(per_tool_rpm={"search": 0}, per_user_rpm=1),
+    )
+    caller: Final = UserAPIKeyAuth(user_id="a")
+
+    with pytest.raises(ProxyRateLimitError, match="Rate limit exceeded for mcp_tool"):
+        await enforce_mcp_server_rate_limits(handler, caller, server, tool_name="search")
+
+    await enforce_mcp_server_rate_limits(handler, caller, server, tool_name="read")
+    with pytest.raises(ProxyRateLimitError, match="Rate limit exceeded for mcp_server"):
+        await enforce_mcp_server_rate_limits(handler, caller, server, tool_name="read")
+
+
+@pytest.mark.asyncio
 async def test_mcp_server_without_any_rate_limits_skips_cache_v3() -> None:
     handler, local_cache = _make_mcp_handler()
     server: Final = MCPServer(
@@ -4436,7 +4496,11 @@ async def test_failed_mcp_tool_calls_keep_their_requests_parallel_slot_and_reser
     for tool_call_id in ("call_1", "call_2"):
         if tools_reached_their_pre_calls:
             await pre_call(
-                {"model": "MCP: add", "messages": [{"role": "user", "content": "Tool: add"}], "mcp_server_name": "math"},
+                {
+                    "model": "MCP: add",
+                    "messages": [{"role": "user", "content": "Tool: add"}],
+                    "mcp_server_name": "math",
+                },
                 CallTypes.call_mcp_tool.value,
             )
         with nested_tool_call_failure():

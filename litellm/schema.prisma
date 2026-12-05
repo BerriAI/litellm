@@ -630,6 +630,7 @@ model LiteLLM_MCPServerTable {
   timeout               Float?
   max_concurrent_requests Int?
   rpm                   Int?
+  tool_call_rate_limits Json?
   events                Json?
   // BYOM submission lifecycle
   approval_status  String?   @default("active")

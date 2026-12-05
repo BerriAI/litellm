@@ -59,6 +59,8 @@ import { useTranslation } from "react-i18next";
 import i18n from "@/i18n/i18n";
 import { useFieldArray } from "react-hook-form";
 import { z } from "zod";
+import { McpRateLimitEditor } from "../key_team_helpers/McpRateLimitEditor";
+import { mcpLimitsToRows, mcpRateLimitRowsSchema, mcpRowsToLimits } from "../key_team_helpers/mcpRateLimits";
 import GuardrailsSelect from "./GuardrailsSelect";
 import {
   type CallerEditAccess,
@@ -438,6 +440,7 @@ const buildTeamUpdateFieldsSchema = (t: TFunction) => {
     budget_duration: z.string().nullish(),
     tpm_limit: numericInputSchema,
     rpm_limit: numericInputSchema,
+    mcp_rate_limits: mcpRateLimitRowsSchema,
     tpd_limit: numericInputSchema,
     modelLimits: z
       .array(
@@ -528,6 +531,7 @@ const EMPTY_TEAM_UPDATE_VALUES: TeamUpdateFormValues = {
   budget_duration: undefined,
   tpm_limit: undefined,
   rpm_limit: undefined,
+  mcp_rate_limits: [],
   tpd_limit: undefined,
   modelLimits: [],
   default_estimated_output_tokens: undefined,
@@ -589,6 +593,7 @@ const toTeamFormValues = (
   budget_duration: info.budget_duration,
   tpm_limit: info.tpm_limit,
   rpm_limit: info.rpm_limit,
+  mcp_rate_limits: mcpLimitsToRows(info.metadata?.mcp_rpm_limit),
   tpd_limit: info.tpd_limit,
   modelLimits: Array.from(
     new Set([
@@ -1230,6 +1235,9 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         tpd_limit: numberOrNull(values.tpd_limit),
         model_tpm_limit: modelTpmLimit,
         model_rpm_limit: modelRpmLimit,
+        ...(form.getFieldState("mcp_rate_limits").isDirty
+          ? { mcp_rpm_limit: mcpRowsToLimits(values.mcp_rate_limits) }
+          : {}),
         max_budget: numberOrNull(values.max_budget),
         soft_budget: numberOrNull(values.soft_budget),
         budget_duration: values.budget_duration ?? null,
@@ -1813,6 +1821,16 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                   </div>
                 );
               })()}
+              {mcpLimitsToRows(info.metadata?.mcp_rpm_limit).length > 0 && (
+                <div className="mt-3">
+                  <p className="text-muted-foreground">{t("mcpRateLimits.label")}</p>
+                  {mcpLimitsToRows(info.metadata?.mcp_rpm_limit).map((row) => (
+                    <p key={row.id} className="text-xs">
+                      {t("mcpRateLimits.summary", { server: row.server, rpm: row.rpm })}
+                    </p>
+                  ))}
+                </div>
+              )}
               <p>
                 {t("teams.teamInfo.rateLimits.estimatedOutputTokens")}
                 {info.metadata?.default_estimated_output_tokens ?? t("teams.teamInfo.rateLimits.default")}
@@ -2356,6 +2374,15 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                       {t("teams.teamInfo.editForm.addModelLimit")}
                     </Button>
                   </Field>
+
+                  <FormField
+                    control={form.control}
+                    name="mcp_rate_limits"
+                    label={t("mcpRateLimits.label")}
+                    description={t("mcpRateLimits.teamHint")}
+                  >
+                    {({ ref: _ref, ...field }) => <McpRateLimitEditor {...field} teamId={teamId} />}
+                  </FormField>
 
                   <FormField
                     control={form.control}

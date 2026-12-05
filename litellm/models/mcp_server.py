@@ -19,6 +19,7 @@ from litellm.types.mcp import MCPAuthType, MCPCredentials, MCPTransportType
 from litellm.types.mcp_server.mcp_server_manager import (
     MCPInfo,
     MCPServerEventsConfig,
+    MCPToolCallRateLimits,
     PinnedMCPTool,
     parse_pinned_tools,
 )
@@ -119,6 +120,7 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     timeout: float | None = None
     max_concurrent_requests: int | None = None
     rpm: int | None = None
+    tool_call_rate_limits: MCPToolCallRateLimits | None = None
     events: MCPServerEventsConfig | None = None
     approval_status: str | None = Field(
         default="active",
@@ -129,9 +131,9 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     reviewed_at: datetime | None = None
     review_notes: str | None = None
 
-    @field_validator("events", mode="before")
+    @field_validator("events", "tool_call_rate_limits", mode="before")
     @classmethod
-    def decode_stored_events(cls, value: object) -> object:
+    def decode_stored_config(cls, value: object) -> object:
         return json.loads(value) if isinstance(value, str) and value else value
 
     @field_validator("pinned_tools", mode="before")

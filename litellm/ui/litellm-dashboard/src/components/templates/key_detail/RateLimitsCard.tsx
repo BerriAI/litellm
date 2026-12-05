@@ -98,6 +98,19 @@ export function RateLimitsCard({ limits, accessGroupNames }: RateLimitsCardProps
           ) : null}
         </div>
       ) : null}
+      {limits.perMcp.length > 0 && (
+        <div className="border-t border-border pt-3">
+          <LimitTable
+            title={t("mcpRateLimits.label")}
+            searchLabel={t("mcpRateLimits.search")}
+            columns={[t("mcpRateLimits.serverColumn"), t("mcpRateLimits.rpmPlaceholder")]}
+            rows={limits.perMcp.map((row) => ({
+              key: row.server,
+              cells: [<span key="server">{row.server}</span>, <LimitValue key="rpm" value={row.rpm} />],
+            }))}
+          />
+        </div>
+      )}
     </SectionCard>
   );
 }

@@ -470,6 +470,11 @@ export interface MCPServer {
   oauth_passthrough?: boolean;
   dcr_bridge?: boolean | null;
   max_concurrent_requests?: number | null;
+  tool_call_rate_limits?: {
+    per_tool_rpm?: Record<string, number> | null;
+    per_user_rpm?: number | null;
+    per_team_rpm?: number | null;
+  } | null;
   rpm?: number | null;
   /** Redacted to null in server responses; present when constructing a server locally. */
   credentials?: Record<string, unknown> | null;

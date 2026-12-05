@@ -26,6 +26,14 @@ describe("tpd_limit round trip", () => {
 });
 
 describe("keyEditFormSchema", () => {
+  it("hydrates saved MCP limits into editable rows and rejects an incomplete row", () => {
+    const values = toKeyEditFormValues({
+      models: [],
+      metadata: { mcp_rpm_limit: { "docs-api": 0 } },
+    } as unknown as KeyResponse);
+    expect(values.mcp_rate_limits).toEqual([{ id: "docs-api", server: "docs-api", rpm: 0 }]);
+    expect(parse({ mcp_rate_limits: [{ id: "new", server: "docs-api", rpm: null }] }).success).toBe(false);
+  });
   it("accepts an empty form", () => {
     expect(parse({}).success).toBe(true);
   });

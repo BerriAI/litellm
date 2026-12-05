@@ -1572,6 +1572,7 @@ async def test_add_update_server_with_alias():
     mock_mcp_server = MagicMock()
     mock_mcp_server.server_id = "test-server-123"
     mock_mcp_server.alias = "my_alias"
+    mock_mcp_server.tool_call_rate_limits = None
     mock_mcp_server.server_name = "Test Server"
     mock_mcp_server.url = "https://test-server.com/mcp"
     mock_mcp_server.transport = MCPTransport.http
@@ -1636,6 +1637,7 @@ async def test_add_update_server_without_alias():
     mock_mcp_server = MagicMock()
     mock_mcp_server.server_id = "test-server-123"
     mock_mcp_server.alias = None
+    mock_mcp_server.tool_call_rate_limits = None
     mock_mcp_server.server_name = "Test Server"
     mock_mcp_server.url = "https://test-server.com/mcp"
     mock_mcp_server.transport = MCPTransport.http
@@ -1700,6 +1702,7 @@ async def test_add_update_server_fallback_to_server_id():
     mock_mcp_server = MagicMock()
     mock_mcp_server.server_id = "test-server-123"
     mock_mcp_server.alias = None
+    mock_mcp_server.tool_call_rate_limits = None
     mock_mcp_server.server_name = None
     mock_mcp_server.url = "https://test-server.com/mcp"
     mock_mcp_server.transport = MCPTransport.http

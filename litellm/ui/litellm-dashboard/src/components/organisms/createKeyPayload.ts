@@ -12,6 +12,7 @@ import type { BudgetWindowEntry } from "../key_team_helpers/BudgetWindowsEditor"
 import type { ModelMaxBudget } from "../key_team_helpers/ModelMaxBudgetEditor";
 import { modelRowsToLimits, type ModelRateLimitEntry } from "../key_team_helpers/ModelRateLimitEditor";
 import { tagRowsToLimits, type TagRateLimitEntry } from "../key_team_helpers/TagRateLimitEditor";
+import { mcpRowsToLimits } from "../key_team_helpers/mcpRateLimits";
 
 export interface KeyLoggingSetting {
   callback_name?: string;
@@ -173,6 +174,7 @@ const consumedSourceKeys = (
 ): ReadonlySet<string> =>
   new Set<string>([
     "mcp_tool_permissions",
+    "mcp_rate_limits",
     "allowed_skills",
     KEY_MAX_BUDGET_ALERT_EMAILS_KEY,
     ...(values.disable_global_guardrails ? [] : ["disable_global_guardrails"]),
@@ -213,6 +215,7 @@ export const buildKeyCreatePayload = (input: KeyCreateInput): KeyPayloadResult =
   );
   const { tag_rpm_limit } = tagRowsToLimits(input.tagRateLimits);
   const { model_tpm_limit, model_rpm_limit } = modelRowsToLimits(input.modelRateLimits);
+  const mcp_rpm_limit = mcpRowsToLimits(values.mcp_rate_limits);
   const routerSettings = input.routerSettings?.router_settings;
   const configuredRouterSettings =
     routerSettings &&
@@ -239,6 +242,7 @@ export const buildKeyCreatePayload = (input: KeyCreateInput): KeyPayloadResult =
       ...(Object.keys(tag_rpm_limit).length > 0 && { tag_rpm_limit }),
       ...(Object.keys(model_tpm_limit).length > 0 && { model_tpm_limit }),
       ...(Object.keys(model_rpm_limit).length > 0 && { model_rpm_limit }),
+      ...(Object.keys(mcp_rpm_limit).length > 0 && { mcp_rpm_limit }),
       ...(Object.keys(input.budgetFallbacks).length > 0 && { budget_fallbacks: input.budgetFallbacks }),
       ...(Object.keys(input.modelMaxBudget).length > 0 && { model_max_budget: input.modelMaxBudget }),
       ...(values.budget_duration === NEVER_RESETS_BUDGET_DURATION && { budget_duration: null }),

@@ -1953,17 +1953,21 @@ async def enforce_mcp_server_rate_limits(
     limiter: ParallelRequestLimiterHook,
     user_api_key_dict: UserAPIKeyAuth | None,
     server: MCPServer,
+    *,
+    tool_name: str | None = None,
 ) -> None:
     """Charge one MCP tool call to the key's, the teams' and the server's per-server RPM.
 
     MCP tool calls have no token usage, so only requests are counted. A keyless MCP-admitted subject
     reaches servers through several teams at once, so every team that grants the server is charged.
     """
+    from litellm.proxy.mcp_server.tool_call_rate_limits import tool_call_scope
+
     scoped: Final = await run_scoped(
         limiter,
         user_api_key_dict,
         MappingProxyType({}),
-        {"kind": "mcp", **_mcp_scope(user_api_key_dict, server)},
+        {"kind": "mcp", **_mcp_scope(user_api_key_dict, server), **tool_call_scope(server, tool_name)},
         {"kind": "charge", "requests": 1},
         lookups=False,
     )

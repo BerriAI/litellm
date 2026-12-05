@@ -15,6 +15,7 @@ const ALWAYS_MOUNTED_ROOT = [
   "transport",
   "max_concurrent_requests",
   "rpm",
+  "tool_call_rate_limits_json",
 ] as const;
 
 const PERMISSION_SECTION_ROOT = [
