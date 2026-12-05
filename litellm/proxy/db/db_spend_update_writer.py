@@ -102,6 +102,7 @@ from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.accounting_delivery_repository import GroupLockTimeout
 from litellm.repositories.prisma_protocols import BatchTable
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.proxy.auth.customer_hierarchy import (
@@ -768,6 +769,16 @@ def charged_team_ids(updates: DBSpendUpdateTransactions) -> tuple[str, ...]:
             {*(updates.get("team_list_transactions") or {}), *(key.split("::")[1] for key in members)},
         )
     )
+
+
+async def lock_teams(transaction: _SpendTransaction, team_ids: tuple[str, ...]) -> None:
+    for team_id in team_ids:
+        try:
+            _ = await transaction.execute_raw(_TEAM_ADVISORY_LOCK_SQL, team_id)
+        except Exception as error:
+            if PrismaDBExceptionHandler.is_lock_timeout_error(error):
+                raise GroupLockTimeout(team_id) from error
+            raise
 
 
 async def _write_team_member_spend(transaction: _SpendTransaction, spend_by_member_key: Mapping[str, float]) -> None:
@@ -2669,8 +2680,7 @@ class DBSpendUpdateWriter:
     ) -> None:
         """Every team advisory lock is taken before the first row lock, the order the team roster writers use, so
         applying a batch of charges cannot deadlock with a concurrent roster change."""
-        for team_id in charged_team_ids(updates):
-            _ = await transaction.execute_raw(_TEAM_ADVISORY_LOCK_SQL, team_id)
+        await lock_teams(transaction, charged_team_ids(updates))
         await self._commit_spend_updates_to_db(
             prisma_client, 0, proxy_logging_obj, updates, outer_transaction=transaction
         )
