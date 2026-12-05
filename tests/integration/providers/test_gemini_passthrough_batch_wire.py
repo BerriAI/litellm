@@ -97,7 +97,8 @@ def test_file_batch_created_through_gemini_passthrough_is_registered_for_the_cal
         assert [(request.method, request.target.split("?")[0]) for request in upstream] == [
             ("POST", f"/v1beta/models/{_MODEL}:batchGenerateContent")
         ], upstream
-        assert f"key={_API_KEY}" in upstream[0].target, upstream[0].target
+        assert upstream[0].headers.get("x-goog-api-key") == _API_KEY, upstream[0].headers
+        assert "key=" not in upstream[0].target, upstream[0].target
         assert key not in upstream[0].target and key.encode() not in upstream[0].body, upstream[0]
         assert key not in upstream[0].headers.values(), upstream[0].headers
 

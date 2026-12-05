@@ -10,10 +10,11 @@ import respx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
+from starlette.types import Message
 
 import litellm
 from litellm import Router
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.router import Deployment, LiteLLM_Params
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -217,7 +218,7 @@ async def test_gemini_pass_through_endpoint_forwards_key_and_body(
         "state": {},
     }
 
-    async def receive() -> dict:
+    async def receive() -> Message:
         return {"type": "http.request", "body": body, "more_body": False}
 
     response: Final = await gemini_proxy_route(
@@ -231,7 +232,9 @@ async def test_gemini_pass_through_endpoint_forwards_key_and_body(
     assert upstream.call_count == 1
     outbound: Final = upstream.calls[0].request
     assert outbound.url.path == f"/{endpoint}"
-    assert outbound.url.params["key"] == "gemini-test-key"
+    assert outbound.headers["x-goog-api-key"] == "gemini-test-key"
+    assert "key" not in outbound.url.params
+    assert "sk-9876" not in str(outbound.url)
     assert json.loads(outbound.content) == json.loads(body)
 
 
@@ -247,7 +250,11 @@ class _DenyingFileAccessGuard:
 
 
 async def _call_gemini_pass_through(
-    method: str, endpoint: str, override_header: str | None = None, body: bytes | None = None
+    method: str,
+    endpoint: str,
+    override_header: str | None = None,
+    body: bytes | None = None,
+    content_type: bytes = b"application/json",
 ) -> object:
     from fastapi import Request, Response
 
@@ -263,7 +270,7 @@ async def _call_gemini_pass_through(
         "root_path": "",
         "query_string": b"key=sk-9876",
         "headers": [
-            (b"content-type", b"application/json"),
+            (b"content-type", content_type),
             *([(override_header.encode(), b"DELETE")] if override_header else []),
         ],
         "client": ("127.0.0.1", 51234),
@@ -271,7 +278,7 @@ async def _call_gemini_pass_through(
         "state": {},
     }
 
-    async def receive() -> dict:
+    async def receive() -> Message:
         default_body: Final = b"{}" if method == "POST" else b""
         return {"type": "http.request", "body": default_body if body is None else body, "more_body": False}
 
@@ -1260,6 +1267,213 @@ def test_vertex_gemini_pass_through_drops_a_callers_labels_header_where_it_write
         "env": "prod",
         **_VERTEX_SPEND_LOGS_LABELS,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_key_in_header", [False, True])
+async def test_gemini_pass_through_endpoint_keeps_provider_key_out_of_url(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    client_key_in_header: bool,
+) -> None:
+    """The provider key goes in x-goog-api-key, the LiteLLM key is not forwarded, other query params pass through."""
+    import httpx
+    from fastapi import Request, Response
+
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        gemini_proxy_route,
+    )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    endpoint: Final = "v1beta/models/gemini-2.5-flash:streamGenerateContent"
+    upstream: Final = respx_mock.get(url__startswith=f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
+    # No content-type: the request's own query string is the only source of query params.
+    headers: Final = [(b"x-goog-api-key", b"sk-9876")] if client_key_in_header else []
+    query_string: Final = b"alt=sse" if client_key_in_header else b"alt=sse&key=sk-9876"
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": f"/gemini/{endpoint}",
+        "raw_path": f"/gemini/{endpoint}".encode(),
+        "root_path": "",
+        "query_string": query_string,
+        "headers": headers,
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    response: Final = await gemini_proxy_route(
+        endpoint=endpoint,
+        request=Request(scope, receive),
+        fastapi_response=Response(),
+    )
+
+    assert response.status_code == 200
+    assert upstream.call_count == 1
+    outbound: Final = upstream.calls[0].request
+    assert outbound.headers["x-goog-api-key"] == "gemini-test-key"
+    assert dict(outbound.url.params) == {"alt": "sse"}
+    assert "sk-9876" not in str(outbound.url)
+    assert "sk-9876" not in str(outbound.headers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api_base", "location", "key_follows"),
+    [
+        ("https://generativelanguage.googleapis.com", "https://redirect-target.test/landing", False),
+        ("https://generativelanguage.googleapis.com", "https://generativelanguage.googleapis.com/landing", True),
+        ("https://generativelanguage.googleapis.com", "https://generativelanguage.googleapis.com:8443/landing", False),
+        ("http://gateway.test", "https://gateway.test/landing", True),
+        ("https://gateway.test", "http://gateway.test/landing", False),
+    ],
+)
+async def test_gemini_pass_through_follows_a_redirect_sending_the_key_only_to_its_origin(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    api_base: str,
+    location: str,
+    key_follows: bool,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.setenv("GEMINI_API_BASE", api_base)
+    endpoint: Final = "v1beta/models/gemini-2.5-flash"
+    respx_mock.get(f"{api_base}/{endpoint}").mock(return_value=httpx.Response(302, headers={"location": location}))
+    redirect_target: Final = respx_mock.get(location).mock(return_value=httpx.Response(200, json={"ok": True}))
+
+    response: Final = await _call_gemini_pass_through("GET", endpoint)
+
+    assert response.status_code == 200
+    assert redirect_target.call_count == 1
+    assert redirect_target.calls[0].request.headers.get("x-goog-api-key") == (
+        "gemini-test-key" if key_follows else None
+    )
+
+
+def _multipart_upload() -> tuple[bytes, bytes]:
+    import httpx
+
+    upload: Final = httpx.Request("POST", "https://unused.test", files={"file": ("a.txt", b"hello", "text/plain")})
+    return upload.read(), upload.headers["content-type"].encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multipart", [False, True])
+@pytest.mark.parametrize(
+    ("status", "location", "key_follows"),
+    [
+        (302, "https://redirect-target.test/landing", False),
+        (307, "https://generativelanguage.googleapis.com/landing", True),
+    ],
+)
+async def test_gemini_streaming_pass_through_follows_a_redirect_sending_the_key_only_to_its_origin(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    multipart: bool,
+    status: int,
+    location: str,
+    key_follows: bool,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    endpoint: Final = "v1beta/models/gemini-2.5-flash:streamGenerateContent"
+    respx_mock.post(f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        return_value=httpx.Response(status, headers={"location": location})
+    )
+    redirect_target: Final = respx_mock.route(url=location).mock(return_value=httpx.Response(200, content=b"data: {}\n\n"))
+    body, content_type = _multipart_upload() if multipart else (b'{"contents": []}', b"application/json")
+
+    response: Final = await _call_gemini_pass_through("POST", endpoint, body=body, content_type=content_type)
+
+    assert response.status_code == 200
+    assert redirect_target.call_count == 1
+    assert redirect_target.calls[0].request.headers.get("x-goog-api-key") == (
+        "gemini-test-key" if key_follows else None
+    )
+
+
+@pytest.mark.asyncio
+async def test_gemini_pass_through_stops_following_a_redirect_loop(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    endpoint: Final = "v1beta/models/gemini-2.5-flash"
+    loop: Final = respx_mock.get(f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        return_value=httpx.Response(302, headers={"location": f"/{endpoint}"})
+    )
+
+    with pytest.raises(ProxyException) as raised:
+        await _call_gemini_pass_through("GET", endpoint)
+
+    assert raised.value.code == "500"
+    assert raised.value.message == "Exceeded maximum allowed redirects."
+    assert loop.call_count == httpx.AsyncClient().max_redirects + 1
+
+
+@pytest.mark.asyncio
+async def test_pass_through_route_keeps_following_redirects_after_the_gemini_route_ran(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Routes on the default client follow redirects themselves after the Gemini route used its own client."""
+    import httpx
+    from unittest.mock import MagicMock
+
+    from fastapi import Request
+    from starlette.datastructures import Headers, QueryParams
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import pass_through_request
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    endpoint: Final = "v1beta/models/gemini-2.5-flash"
+    respx_mock.get(f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        return_value=httpx.Response(302, headers={"location": "https://redirect-target.test/landing"})
+    )
+    respx_mock.get("https://redirect-target.test/landing").mock(return_value=httpx.Response(200, json={"ok": True}))
+    respx_mock.get("https://upstream.test/redirect/1").mock(
+        return_value=httpx.Response(302, headers={"location": "/get"})
+    )
+    final: Final = respx_mock.get("https://upstream.test/get").mock(return_value=httpx.Response(200, json={"ok": True}))
+    _ = await _call_gemini_pass_through("GET", endpoint)
+    request: Final = MagicMock(spec=Request)
+    request.method = "GET"
+    request.headers = Headers({})
+    request.query_params = QueryParams("")
+
+    async def body() -> bytes:
+        return b""
+
+    request.body = body
+
+    response: Final = await pass_through_request(
+        request=request,
+        target="https://upstream.test/redirect/1",
+        custom_headers={},
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+
+    assert response.status_code == 200
+    assert final.call_count == 1
 
 
 @pytest.mark.asyncio

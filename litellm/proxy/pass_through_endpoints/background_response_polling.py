@@ -24,6 +24,7 @@ from .background_response_creator import (
     LeaseRenewed,
     LeaseUnrecorded,
 )
+from .origin_bound_redirects import follow_redirects_keeping_headers_on_origin
 
 BACKGROUND_RESPONSE_POLL_SCHEDULE: Final = PollSchedule(
     initial_interval_seconds=5.0, max_interval_seconds=60.0, timeout_seconds=7800.0
@@ -46,6 +47,8 @@ _HEADERS_NOT_SENT_ON_POLL: Final = frozenset(
 )
 
 _RETRYABLE_STATUS_CODES: Final = frozenset({408, 409, 429})
+
+_ORIGIN_BOUND_POLL_HEADERS: Final = ("x-goog-api-key",)
 
 _RESPONSE_BODY: Final = TypeAdapter(dict[str, object])
 
@@ -172,8 +175,14 @@ class HttpxBackgroundResponseFetch:
                 return outcome
 
     async def _get(self, url: httpx.URL, headers: tuple[tuple[str, str], ...]) -> FetchOutcome:
+        client: Final = self.client()
         try:
-            response: Final = await self.client().get(url, headers=list(headers), timeout=self.timeout_seconds)
+            response: Final = await follow_redirects_keeping_headers_on_origin(
+                client,
+                _ORIGIN_BOUND_POLL_HEADERS,
+                await client.get(url, headers=list(headers), timeout=self.timeout_seconds, follow_redirects=False),
+            )
+            await response.aread()
         except httpx.HTTPError as e:
             return RetryLater(reason=f"{type(e).__name__}: {e}")
         return _fetch_outcome(response)

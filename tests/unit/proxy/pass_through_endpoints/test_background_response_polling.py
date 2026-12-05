@@ -657,6 +657,38 @@ async def test_an_interaction_read_whose_google_token_expired_reads_again_with_a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("location", "key_follows"),
+    [
+        ("https://redirect-target.test/interaction", False),
+        (f"{GEMINI_INTERACTIONS_URL}/{INTERACTION_ID}?alt=json", True),
+    ],
+)
+async def test_an_interaction_read_follows_a_redirect_sending_the_google_key_only_to_its_origin(
+    location: str, key_follows: bool
+) -> None:
+    provider: Final = _Provider(
+        (httpx.Response(302, headers={"location": location}), httpx.Response(200, json=COMPLETED_INTERACTION))
+    )
+    redirect_following_client: Final = httpx.AsyncClient(
+        transport=httpx.MockTransport(provider.handle), follow_redirects=True
+    )
+
+    outcome: Final = await HttpxBackgroundResponseFetch(
+        client=lambda: redirect_following_client, current_credential=_no_credential
+    )(
+        BackgroundResponsePollRequest(
+            url=httpx.URL(f"{GEMINI_INTERACTIONS_URL}/{INTERACTION_ID}"),
+            headers=(("x-goog-api-key", "gemini-test-key"),),
+        )
+    )
+
+    assert outcome == Fetched(body=COMPLETED_INTERACTION)
+    assert [str(read.url) for read in provider.requests] == [f"{GEMINI_INTERACTIONS_URL}/{INTERACTION_ID}", location]
+    assert provider.requests[1].headers.get("x-goog-api-key") == ("gemini-test-key" if key_follows else None)
+
+
+@pytest.mark.asyncio
 async def test_a_restart_resumes_interactions_with_their_own_credential_and_openai_rows_with_the_openai_one():
     provider: Final = _Provider((httpx.Response(200, json=COMPLETED),))
     settled: Final = _Settled()
