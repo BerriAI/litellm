@@ -1509,3 +1509,29 @@ langgraph、langflow、databricks_agent 与 agentcore 的线格式来自参考�
 | azure_ai/agents chat | Azure AI Foundry 项目端点、agent id（`asst_...`）、服务主体或 AD token | threads/messages/runs 轮询流程、`api-version=2025-05-01` 是否仍被接受、令牌 scope `https://ai.azure.com/.default`、`url_citation` 注解形状、按次计费 |
 | vertex_ai/agent_engine chat | GCP 服务账号、project、location、reasoning engine id | `:streamQuery` 换行分隔 JSON 事件形状、无 `session_id` 时引擎是否接受、`usage_metadata` 字段名与每轮求和 |
 | agentcore search | AgentCore Gateway MCP 地址（web-search 连接器目标）、AWS 凭证或网关 JWT | `tools/call` 体、`MCP-Protocol-Version: 2025-03-26` 是否被网关接受、文本块 JSON 与 `structuredContent` 的结果形状、搜索价目录条目 |
+
+## (number at merge) Live debts added 2026-12-05 (final audit, lane ops-evidence)
+
+The audit (`audit-final-2026-12-05.md`) found that `docs/parity/live_debts.toml` missed the P5, P7, P8 and P9 live debts, so the release live-debt stage did not see them. The written cases below are now debts there, each with owner and reason. Owner of every debt is the user (`aidenpan`, ruling 57). Groups G20 to G26 continue the numbering of section 1.
+
+| Group | Environment | Cases (`live_debts.toml` ids) |
+|---|---|---|
+| G20 P5 credential providers | SAP AI Core (`LITELLM_TEST_SAP_*`), GigaChat (`LITELLM_TEST_GIGACHAT_*`), Databricks M2M (`LITELLM_TEST_DATABRICKS_*`), IBM IAM (`LITELLM_TEST_IBM_IAM_API_KEY`), OCI (`LITELLM_TEST_OCI_*`) | `e2e::p5_token_live::sap`, `e2e::p5_token_live::gigachat`, `e2e::p5_token_live::databricks_m2m`, `e2e::p5_token_live::ibm_iam`, `e2e::p5_oci_live::chat_roundtrip` |
+| G21 Hugging Face tokenizer files | `LITELLM_TEST_HF_TOKENIZER_DIR` with the pinned `gpt2/tokenizer.json` | `infra_tokenizer::p5_hf::hf_count_matches_the_golden_file`, `infra_tokenizer::p5_hf::hf_counts_hold_byte_level_bpe_properties`, `infra_tokenizer::p5_hf::special_token_spelling_counts_as_ordinary_text` |
+| G7 Redis Cluster (P7) | `LITELLM_TEST_REDIS_CLUSTER_URLS` | `infra_redis::mcp::cluster_claim_publish_and_index_steps_do_not_crossslot`, `infra_redis::mcp::cluster_create_append_and_enforce_cap_run_on_three_slots`, `infra_mcp::sessions::s1_to_s8_on_redis_cluster`, `infra_mcp::fault_injection::adr008_s1_to_s8_on_redis_cluster` |
+| G22 public MCP server | `LITELLM_TEST_MCP_PUBLIC_URL` | `infra_mcp::upstream::live_public_server_roundtrip` |
+| G9 Keycloak (P7 IdP) | `LITELLM_TEST_KEYCLOAK_*` | `infra_mcp::oauth::keycloak_client_credentials_roundtrip`, `infra_mcp::oauth::keycloak_authorization_code_with_identity_binding` |
+| G23 IdP token exchange (P7 IdP) | `LITELLM_TEST_IDP_*` (Okta or Entra) | `infra_mcp::oauth::live_okta_or_entra_token_exchange` |
+| G24 PostgreSQL CREATEROLE | a test account with `CREATEROLE` | `infra_postgres::schema::sandbox_privileges_split_between_runner_and_gateway_roles` |
+| G25 Linux host (PDF sandbox) | a Linux run of the suite on a landlock kernel; the case is compiled only on Linux, so it is missing from a macOS test list and stays unpaid there | `infra_documents::pdf_worker::on_linux_the_sandboxed_worker_cannot_read_write_or_connect_and_refuses_without_landlock` |
+| G26 guardrail vendor accounts (P8) | DeepKeep, Reco, Wingback, Qostodian Nexus | `infra_guardrails::generic_api::live::deepkeep_roundtrip`, `infra_guardrails::generic_api::live::reco_roundtrip`, `infra_guardrails::generic_api::live::wingback_roundtrip`, `infra_guardrails::generic_api::live::qostodian_nexus_roundtrip` |
+| G2, G3, G4, G5 secret writers (P8 Task 71) | writable AWS Secrets Manager, GCP Secret Manager, Azure Key Vault, Vault | `infra_secrets::writers::live_aws_write`, `infra_secrets::writers::live_gcp_write`, `infra_secrets::writers::live_azure_write`, `infra_secrets::writers::live_vault_write` |
+
+Owed without a written test id, so not in `live_debts.toml` (a debt there needs an id that a run lists). Owner of each is the user; each enters `live_debts.toml` in the commit that writes its case.
+- P5: the 208 provider-ledger rows with `live = "exception: ..."` are replay cells (plan P5 Task 45, adr_010), gated by `xtask replay-gate`, not by live debts.
+- P7: the Docker and Kubernetes sandbox backends (G18, G19): container creation cases are not written (`tests/test_suite/suite/sandbox_runner/backends.rs` header). `sandbox_runner::resource_limits_are_enforced_on_linux` and `sandbox_runner::runner_db_role_cannot_read_gateway_business_tables` are plan names that do not exist.
+- P8: the vendor request shapes of sections 62 and 63 run only against local fakes; they have no live cases.
+- P9: the five bridged agent platforms (section 97), the harness sessions against a real harness install, and Microsoft Entra managed agent identity ("Managed agent identity (Entra)") have no live cases.
+- `e2e::p5_device_live::{chatgpt, github_copilot, xai_oauth}` are left out on purpose: ruling 47 removes the deployment-level device flow they belong to.
+
+Finding (not fixed here, outside the lane): several cases pass a skip key that differs from their test id (`"live::deepkeep::roundtrip"` for `infra_guardrails::generic_api::live::deepkeep_roundtrip`, the bare names of `infra_tokenizer::p5_hf`). In `local` mode such a skipped case is reported as ok with no matching `skipped.tsv` row, so only a `release` mode run, where a missing variable fails the case, pays these debts.

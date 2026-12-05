@@ -874,6 +874,10 @@ pub fn bench_verdicts_stage(ctx: &Context, head: &str) -> StageResult {
 pub struct LiveDebt {
     pub test: String,
     pub group: String,
+    /// Who provides the environment and runs the case (ruling 57: the user).
+    pub owner: String,
+    /// Why the case cannot run here: the missing environment or credential.
+    pub reason: String,
     #[serde(default)]
     pub waived_by: String,
 }
@@ -890,9 +894,12 @@ pub fn parse_live_debts(text: &str) -> Result<Vec<LiveDebt>, XtaskError> {
         .map_err(|err| XtaskError::Parity(format!("{LIVE_DEBTS_PATH}: {err}")))?;
     let mut seen = std::collections::BTreeSet::new();
     for debt in &raw.debt {
-        if debt.test.trim().is_empty() || debt.group.trim().is_empty() {
+        if [&debt.test, &debt.group, &debt.owner, &debt.reason]
+            .iter()
+            .any(|field| field.trim().is_empty())
+        {
             return Err(XtaskError::Parity(format!(
-                "{LIVE_DEBTS_PATH}: a debt has an empty test id or group"
+                "{LIVE_DEBTS_PATH}: a debt has an empty test id, group, owner or reason"
             )));
         }
         if !seen.insert(debt.test.as_str()) {
