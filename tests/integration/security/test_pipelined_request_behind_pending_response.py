@@ -83,12 +83,13 @@ def _read_response(conn: socket.socket, timeout: float) -> bytes:
     data: Final = bytearray()
 
     def receive_until(done: Callable[[], bool]) -> bool:
-        while not done():
-            chunk = conn.recv(65536)
-            if not chunk:
-                return False
+        if done():
+            return True
+        for chunk in iter(lambda: conn.recv(65536), b""):
             data.extend(chunk)
-        return True
+            if done():
+                return True
+        return False
 
     try:
         if not receive_until(lambda: b"\r\n\r\n" in data):
@@ -102,6 +103,22 @@ def _read_response(conn: socket.socket, timeout: float) -> bytes:
         return bytes(data[:end])
     except (ConnectionResetError, BrokenPipeError):
         return bytes(data)
+
+
+def _response_after_stacking(conn: socket.socket, release_pending: threading.Event) -> bytes:
+    try:
+        # A proxy that refuses the stacked request resets the connection right away.
+        return _read_response(conn, RESET_WINDOW_SECONDS)
+    except TimeoutError:
+        # Otherwise the stacked request is queued behind the pending one; let that finish and see what comes back.
+        release_pending.set()
+        return _read_response(conn, RESPONSE_SECONDS)
+
+
+def _answer(response: bytes) -> str:
+    if not response.startswith(b"HTTP/1.1 200"):
+        pytest.fail(f"sequential request failed: {response[:500]!r}")
+    return json.loads(response.partition(b"\r\n\r\n")[2])["choices"][0]["message"]["content"]
 
 
 def _owned_environment(root: Path) -> dict[str, str]:
@@ -147,13 +164,7 @@ def test_request_stacked_behind_a_pending_response_never_receives_that_response(
                     pytest.fail("caller A's request never reached the upstream")
                 # A load balancer has now given up on caller A and reuses the connection for caller B.
                 conn.sendall(_chat_request(owned.gateway.key, caller_b))
-                try:
-                    # A proxy that refuses the stacked request resets the connection right away.
-                    handed_to_b = _read_response(conn, RESET_WINDOW_SECONDS)
-                except TimeoutError:
-                    # Otherwise caller B is queued behind caller A; let A finish and see what B gets.
-                    release_a.set()
-                    handed_to_b = _read_response(conn, RESPONSE_SECONDS)
+                handed_to_b: Final = _response_after_stacking(conn, release_a)
         finally:
             release_a.set()
 
@@ -177,8 +188,4 @@ def test_sequential_requests_on_one_connection_get_their_own_answers(gateway: Ga
         with socket.create_connection((proxy.host, proxy.port), timeout=RESPONSE_SECONDS) as conn:
             for prompt in prompts:
                 conn.sendall(_chat_request(owned.gateway.key, prompt))
-                response = _read_response(conn, RESPONSE_SECONDS)
-                if not response.startswith(b"HTTP/1.1 200"):
-                    pytest.fail(f"sequential request failed: {response[:500]!r}")
-                body = json.loads(response.partition(b"\r\n\r\n")[2])
-                assert body["choices"][0]["message"]["content"] == f"answer to: {prompt}"
+                assert _answer(_read_response(conn, RESPONSE_SECONDS)) == f"answer to: {prompt}"
