@@ -6,7 +6,7 @@ import json
 import os
 import time
 import unittest
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 from collections.abc import AsyncIterator, Mapping
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,6 +21,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._internal_context import current_service_target
 from litellm.caching.caching import DualCache
+from litellm.caching.redis_cache import RedisCache
 from litellm.integrations.SlackAlerting.budget_alert_types import get_budget_alert_type
 from litellm.integrations.SlackAlerting.slack_alerting import DeploymentMetrics, SlackAlerting
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -36,6 +37,9 @@ from litellm.proxy._types import WebhookEvent
 from litellm.integrations.lens.proxy.model_gateway import key_request
 from litellm.types.integrations.slack_alerting import VirtualKeyEvent
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
+
+if TYPE_CHECKING:
+    from tests.unit.conftest import RouterRedis
 
 
 class _BudgetIO:
@@ -64,9 +68,10 @@ class _BudgetIO:
             await self.release.wait()
         return await self.recipients(event)
 
-    def alerts(self, transports: list[str]) -> SlackAlerting:
+    def alerts(self, transports: list[str], redis: RedisCache | None = None) -> SlackAlerting:
         alerts: Final = SlackAlerting(
             alerting=transports,
+            internal_usage_cache=DualCache(redis_cache=redis),
             async_http_handler=self.handler,
             budget_email_recipient_resolver=self.resolve,
             budget_recipient_cache_timer=time.time,
@@ -162,13 +167,8 @@ async def test_budget_delivery_preserves_endpoint_entity_and_event_identity(budg
         alerts.alert_to_webhook_url = {AlertType.budget_alerts: endpoints}
         await alerts.budget_alerts(policy, info.model_copy(update={"token": "another-caller"}))
     if digest:
-        assert len(alerts.digest_buckets) == 2 * len(events)
-        assert all(bucket["count"] == 1 for bucket in alerts.digest_buckets.values())
         assert all(post.url.path == "/webhook" for post in budget_io.requests)
-        await alerts._flush_digest_buckets()
-        assert len(alerts.log_queue) == 2 * len(events)
-        await alerts.async_send_batch()
-        assert not alerts.digest_buckets
+        await alerts._flush_budget_digests()
     webhooks: Final = tuple(
         WebhookEvent.model_validate_json(post.content) for post in budget_io.requests if post.url.path == "/webhook"
     )
@@ -192,57 +192,59 @@ async def test_budget_delivery_preserves_endpoint_entity_and_event_identity(budg
             assert sum(f"*{field}:* `{name}`" in text and message in text for text in texts) == 1
 
 
-@pytest.mark.parametrize("flush", ["accepted", "lost"])
-async def test_digest_alerts_are_receipted_only_when_slack_accepts_the_flush(budget_io: _BudgetIO, flush: str) -> None:
-    alerts: Final = budget_io.alerts(["slack"])
-    alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
-    for attempt in range(2):
-        await alerts.budget_alerts("team_budget", _TEAM)
-        await alerts.budget_alerts("team_budget", _TEAM.model_copy(update={"spend": 3}))
-        if flush == "lost" and attempt == 0:
-            alerts.digest_buckets.clear()
-        await alerts._flush_digest_buckets()
-        await alerts.async_send_batch()
+@pytest.mark.parametrize("shared", [False, True])
+async def test_a_queued_digest_is_posted_once_by_whichever_worker_flushes_it(
+    budget_io: _BudgetIO, router_redis: "RouterRedis", shared: bool
+) -> None:
+    queued: Final = budget_io.alerts(["slack"], router_redis[0] if shared else None)
+    flushing: Final = budget_io.alerts(["slack"], router_redis[0]) if shared else queued
+    for alerts in (queued, flushing):
+        alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
+    for _ in range(2):
+        await queued.budget_alerts("team_budget", _TEAM)
+        await queued.budget_alerts("team_budget", _TEAM.model_copy(update={"spend": 3}))
+        await flushing._flush_budget_digests()
+        await flushing._flush_budget_digests()
     assert [json.loads(post.content)["text"].count("Count: `1`") for post in budget_io.requests] == [1]
-    assert not alerts.digest_buckets
 
 
-@pytest.mark.parametrize("ending,retry,posts", [("recovers", 5, 7), ("expires", 4, 4), ("sent elsewhere", 4, 5)])
-async def test_a_failing_digest_webhook_gets_one_retry_per_backoff_until_the_reminder_window_ends(
-    budget_io: _BudgetIO, ending: str, retry: int, posts: int, time_machine: TimeMachineFixture, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("ending,posts", [("recovers", 15), ("expires", 12)])
+async def test_a_rejected_digest_is_retried_with_backoff_until_its_reminder_window_ends(
+    budget_io: _BudgetIO,
+    router_redis: "RouterRedis",
+    shared: bool,
+    ending: str,
+    posts: int,
+    time_machine: TimeMachineFixture,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     time_machine.move_to("2026-12-01T12:00:00Z", tick=False)
     budget_io.status = 500
-    alerts: Final = budget_io.alerts(["slack"])
+    alerts: Final = budget_io.alerts(["slack"], router_redis[0] if shared else None)
     alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
     for index in range(3):
         await alerts.budget_alerts("team_budget", _TEAM.model_copy(update={"team_id": f"team-{index}"}))
-    for wait, sent in ((5, 3), (0, 4), (10, 4), (0, retry), (0, posts)):
-        await alerts._flush_digest_buckets()
-        await alerts.async_send_batch()
-        assert len(budget_io.requests) == sent
-        time_machine.shift(wait)
-        if wait == 10:
-            budget_io.status = 200 if ending == "recovers" else 500
+    for wait, sent in ((0, 3), (0, 3), (5, 6), (5, 9), (5, 9), (5, 12), (20, posts), (0, posts)):
+        if wait == 20:
+            budget_io.status = 200
             time_machine.shift(alerts.alerting_args.budget_alert_ttl * (ending == "expires"))
-            delivered = next(iter(alerts.digest_buckets)) if ending == "sent elsewhere" else "none"
-            await alerts.internal_usage_cache.async_set_cache(key=delivered, value=time.time() + 60, ttl=60)
-    assert len(alerts.digest_buckets) == 2 * (ending == "sent elsewhere")
+        time_machine.shift(wait)
+        await alerts._flush_budget_digests()
+        assert len(budget_io.requests) == sent
     assert caplog.text.count("its webhook never accepted") == 3 * (ending == "expires")
 
 
-async def test_digest_alerts_beyond_the_delivery_bound_wait_for_the_next_flush(budget_io: _BudgetIO) -> None:
-    budget_io.blocked = "slack"
-    alerts: Final = budget_io.alerts(["slack"])
+@pytest.mark.parametrize("shared", [False, True])
+async def test_digests_beyond_the_delivery_bound_wait_for_the_next_flush(
+    budget_io: _BudgetIO, router_redis: "RouterRedis", shared: bool
+) -> None:
+    alerts: Final = budget_io.alerts(["slack"], router_redis[0] if shared else None)
     alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
     for index in range(130):
         await alerts.budget_alerts("team_budget", _TEAM.model_copy(update={"team_id": f"team-{index}"}))
-    for delivered in (128, 130):
-        await alerts._flush_digest_buckets()
-        sending = asyncio.create_task(alerts.async_send_batch())
-        await budget_io.slack_started.get()
-        budget_io.release.set()
-        await sending
+    for delivered in (128, 130, 130):
+        await alerts._flush_budget_digests()
         assert len(budget_io.requests) == delivered
 
 

@@ -256,7 +256,6 @@ class AlertQueueItem(TypedDict):
     payload: ReadOnly[AlertText]
     alert_type: ReadOnly[AlertType | str]
     format: NotRequired[ReadOnly[str]]
-    receipt: NotRequired[ReadOnly[str | None]]
 
 
 class HangingRequestData(LiteLLMBaseModel):
@@ -295,7 +294,6 @@ class DigestEntry(TypedDict):
     start_time: dt
     last_time: dt
     webhook_url: str | list[str]
-    receipt: NotRequired[ReadOnly[str | None]]
 
 
 class Litellm_EntityType(enum.Enum):

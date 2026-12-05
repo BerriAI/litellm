@@ -3,7 +3,8 @@
 import asyncio
 import hashlib
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Final, Literal, Protocol, TypeAlias
 from uuid import uuid4
@@ -21,6 +22,8 @@ RenewalOutcome: TypeAlias = Literal["renewed", "lost", "unavailable"]
 
 _MARKER: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
 _ACQUIRED: Final[TypeAdapter[Literal[0, 1]]] = TypeAdapter(Literal[0, 1])
+_DUE_DIGESTS: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
+_QUEUED_ALERTS: Final[TypeAdapter[tuple[str | None, ...]]] = TypeAdapter(tuple[str | None, ...])
 _LEASE_SECONDS: Final = 120
 _RENEW_SECONDS: Final = 30
 _MAX_PENDING: Final = 128
@@ -37,6 +40,94 @@ _RENEW: Final = """
 if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) end
 return 0
 """
+
+
+class _DigestCommands(Protocol):
+    def zadd(self, name: str, mapping: Mapping[str, float], nx: bool = False, xx: bool = False) -> Awaitable[int]: ...
+
+    def zrangebyscore(self, name: str, min: str, max: float, start: int, num: int) -> Awaitable[object]: ...
+
+    def zrem(self, name: str, *values: str) -> Awaitable[int]: ...
+
+    def hset(self, name: str, key: str, value: str) -> Awaitable[int]: ...
+
+    def hmget(self, name: str, keys: Sequence[str]) -> Awaitable[object]: ...
+
+    def hdel(self, name: str, *keys: str) -> Awaitable[int]: ...
+
+
+@contextmanager
+def _digest_queue_outage() -> Iterator[None]:
+    try:
+        with service_target(_TARGET):
+            yield
+    except Exception:  # noqa: BLE001  # a Redis outage delays the digest without logging credentials
+        verbose_proxy_logger.warning("Budget digest queue unavailable; the digest waits for the next attempt")
+
+
+@dataclass(frozen=True, slots=True)
+class RedisDigestQueue:
+    """Digest alerts waiting for Slack, in Redis so any worker can deliver one and a restart keeps them.
+
+    A sorted set orders receipts by when each is next due and a hash holds each alert's text.
+    """
+
+    redis: RedisCache
+
+    def _store(self) -> tuple[_DigestCommands, str, str]:
+        client: Final[_DigestCommands] = self.redis.init_async_client()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportAssignmentType]  # litellm redis wrapper is untyped
+        namespaced: Final = self.redis.check_and_fix_namespace
+        return client, namespaced(key="budget_alert_digests:due"), namespaced(key="budget_alert_digests:alerts")
+
+    async def put(self, receipt: str, due: float, alert: str) -> None:
+        with _digest_queue_outage():
+            client, due_key, alerts_key = self._store()
+            if await client.zadd(due_key, {receipt: due}, nx=True):
+                await client.hset(alerts_key, receipt, alert)
+
+    async def due(self, now: float) -> tuple[tuple[str, str], ...]:
+        with _digest_queue_outage():
+            client, due_key, alerts_key = self._store()
+            receipts: Final = _DUE_DIGESTS.validate_python(
+                await client.zrangebyscore(due_key, "-inf", now, 0, _MAX_PENDING)
+            )
+            alerts: Final = _QUEUED_ALERTS.validate_python(await client.hmget(alerts_key, receipts) if receipts else ())
+            return tuple((receipt, alert or "") for receipt, alert in zip(receipts, alerts, strict=True))
+        return ()
+
+    async def defer(self, receipt: str, due: float) -> None:
+        with _digest_queue_outage():
+            client, due_key, _ = self._store()
+            await client.zadd(due_key, {receipt: due}, xx=True)
+
+    async def remove(self, receipt: str) -> None:
+        with _digest_queue_outage():
+            client, due_key, alerts_key = self._store()
+            await client.hdel(alerts_key, receipt)
+            await client.zrem(due_key, receipt)
+
+
+class MemoryDigestQueue:
+    """The same queue for a proxy without Redis: it serves one process and does not survive a restart."""
+
+    def __init__(self) -> None:
+        self._alerts: Final[dict[str, tuple[float, str]]] = {}  # mutable-ok: pending digests, removed when delivered
+
+    async def put(self, receipt: str, due: float, alert: str) -> None:
+        self._alerts.setdefault(receipt, (due, alert))
+
+    async def due(self, now: float) -> tuple[tuple[str, str], ...]:
+        return tuple((receipt, alert) for receipt, (due, alert) in self._alerts.items() if due <= now)[:_MAX_PENDING]
+
+    async def defer(self, receipt: str, due: float) -> None:
+        if receipt in self._alerts:
+            self._alerts[receipt] = (due, self._alerts[receipt][1])
+
+    async def remove(self, receipt: str) -> None:
+        self._alerts.pop(receipt, None)
+
+
+DigestQueue: TypeAlias = RedisDigestQueue | MemoryDigestQueue
 
 
 class DeliveryLease(Protocol):
