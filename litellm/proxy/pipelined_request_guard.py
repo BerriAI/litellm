@@ -1,3 +1,4 @@
+import contextlib
 import socket
 import struct
 from collections.abc import Callable
@@ -14,11 +15,20 @@ else:
     from uvicorn.protocols.http.auto import AutoHTTPProtocol
 
 
-def _request_is_waiting_behind_response(protocol: AutoHTTPProtocol) -> bool:
+def _response_is_unfinished_for_a_fully_read_request(protocol: AutoHTTPProtocol) -> bool:
+    cycle: Final[object] = getattr(protocol, "cycle", None)
+    return (
+        cycle is not None
+        and getattr(cycle, "more_body", True) is False
+        and getattr(cycle, "response_complete", True) is False
+    )
+
+
+def _request_is_waiting_behind_response(protocol: AutoHTTPProtocol, *, received_behind_response: bool) -> bool:
     conn: Final[object] = getattr(protocol, "conn", None)
     if isinstance(conn, h11.Connection):
         return conn.their_state is h11.DONE and bool(conn.trailing_data[0])
-    return bool(getattr(protocol, "pipeline", None))
+    return received_behind_response or bool(getattr(protocol, "pipeline", None))
 
 
 def _reset(protocol: AutoHTTPProtocol) -> None:
@@ -27,14 +37,18 @@ def _reset(protocol: AutoHTTPProtocol) -> None:
         protocol.client,
     )
     set_socket_option: Final[object] = getattr(protocol.transport.get_extra_info("socket"), "setsockopt", None)
-    if callable(set_socket_option):
-        set_socket_option(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-    protocol.transport.abort()
+    try:
+        if callable(set_socket_option):
+            with contextlib.suppress(OSError):
+                set_socket_option(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    finally:
+        protocol.transport.abort()
 
 
 def _receive(protocol: AutoHTTPProtocol, data: bytes, feed: Callable[[bytes], None]) -> None:
+    received_behind_response: Final = bool(data) and _response_is_unfinished_for_a_fully_read_request(protocol)
     feed(data)
-    if _request_is_waiting_behind_response(protocol):
+    if _request_is_waiting_behind_response(protocol, received_behind_response=received_behind_response):
         _reset(protocol)
 
 

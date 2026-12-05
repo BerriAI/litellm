@@ -104,8 +104,13 @@ async def _answers_on_one_connection(
     (
         (_request("/first"), _request("/second")),
         (_request("/first") + _request("/second"),),
+        (_request("/first"), _request("/second")[:20]),
     ),
-    ids=("second request arrives later", "both requests arrive together"),
+    ids=(
+        "second request arrives later",
+        "both requests arrive together",
+        "only part of the second request's headers arrived",
+    ),
 )
 async def test_request_sent_before_previous_response_finished_gets_no_response(
     parser: str, recycle_workers: bool, sends: tuple[bytes, ...]
@@ -161,3 +166,25 @@ def test_warns_only_when_the_guard_is_on_with_a_server_that_cannot_apply_it(
         assert warned_server in warning
     else:
         assert warning is None
+
+
+def test_connection_is_still_aborted_when_the_socket_refuses_the_linger_option() -> None:
+    class Socket:
+        def setsockopt(self, *_: object) -> None:
+            raise OSError
+
+    class Transport:
+        aborted = False
+
+        def get_extra_info(self, _: str) -> Socket:
+            return Socket()
+
+        def abort(self) -> None:
+            self.aborted = True
+
+    class Protocol:
+        client = ("127.0.0.1", 1)
+        transport = Transport()
+
+    litellm.proxy.pipelined_request_guard._reset(Protocol())  # type: ignore[arg-type]
+    assert Protocol.transport.aborted
