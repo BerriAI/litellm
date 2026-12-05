@@ -1504,7 +1504,7 @@ def bedrock_route_for_request(
 
 
 def is_bedrock_mantle_route(model: str) -> bool:
-    return BedrockModelInfo.named_bedrock_route(model, None) == "mantle"
+    return "mantle/" in model and BedrockModelInfo.named_bedrock_route(model, None) == "mantle"
 
 
 def strip_bedrock_throughput_suffix(model: str) -> str:

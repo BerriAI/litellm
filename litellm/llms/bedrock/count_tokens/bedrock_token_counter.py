@@ -57,7 +57,6 @@ if TYPE_CHECKING:
 RUNTIME_TOKENIZER_TYPE: Final = "bedrock_api"
 MANTLE_TOKENIZER_TYPE: Final = "bedrock_mantle_api"
 _RUNTIME_FALLBACK_STATUSES: Final = frozenset({400, 404})
-_DEPLOYMENT_ENDPOINT_PARAMS: Final = frozenset({"api_base", "aws_bedrock_runtime_endpoint"})
 _MODEL_INFO: Final = TypeAdapter(dict[str, object])
 _NO_OPTIONS: Final[Mapping[str, JsonValue]] = MappingProxyType({})
 _COUNTED_MESSAGES: Final = TypeAdapter(list[dict[str, JsonValue]])
@@ -185,9 +184,8 @@ def _runtime_count_params(litellm_params: Mapping[str, object]) -> Mapping[str, 
     deployment_model: Final = litellm_params.get("model")
     if not (isinstance(deployment_model, str) and is_bedrock_mantle_route(deployment_model)):
         return litellm_params
-    return MappingProxyType(
-        {name: value for name, value in litellm_params.items() if name not in _DEPLOYMENT_ENDPOINT_PARAMS}
-    )
+    mantle_endpoint: Final = "api_base" if litellm_params.get("api_base") else "aws_bedrock_runtime_endpoint"
+    return MappingProxyType({name: value for name, value in litellm_params.items() if name != mantle_endpoint})
 
 
 def _invoke_model_message(message: Mapping[str, object]) -> Mapping[str, object]:

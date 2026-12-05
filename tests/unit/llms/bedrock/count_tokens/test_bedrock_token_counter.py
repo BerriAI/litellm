@@ -2014,6 +2014,30 @@ async def test_mantle_deployments_runtime_count_model_counts_on_bedrock_runtime_
 
 
 @pytest.mark.asyncio
+async def test_mantle_deployments_runtime_count_model_counts_on_the_runtime_endpoint_it_sets_beside_api_base() -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 193}), mantle=(200, {"input_tokens": 271}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use="bedrock/anthropic.claude-haiku-4-5-20251001-v1:0",
+        messages=MESSAGES,
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **DEPLOYMENT["litellm_params"],
+                "model": "bedrock/mantle/anthropic.claude-haiku-4-5",
+                "api_base": f"https://{PRIVATE_MANTLE_HOST}",
+                "aws_bedrock_runtime_endpoint": f"https://{PRIVATE_RUNTIME_HOST}",
+            }
+        },
+        request_model="served-model",
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 193, "bedrock_api")
+    assert bedrock.posted_hosts() == (PRIVATE_RUNTIME_HOST,)
+
+
+@pytest.mark.asyncio
 async def test_explicit_mantle_failure_does_not_probe_runtime() -> None:
     bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 193}), mantle=(404, UNSUPPORTED))
 
