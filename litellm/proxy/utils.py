@@ -409,6 +409,7 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
     from litellm.models.team import LiteLLM_TeamTableCachedObj
+    from litellm.models.verification_token import LiteLLM_VerificationToken
     from litellm.proxy.db.autorouter_session_rollup import AutoRouterTurnTransaction, UnwrittenTurns
     from litellm.proxy.db.baseline_accounting import BaselineAccountingRecord
     from litellm.proxy.db.model_usage_rollup import ModelUsageTransaction
@@ -447,6 +448,7 @@ _VIEW_SETUP_GATE_PROBE_ROWS: Final = TypeAdapter(tuple[Mapping[str, bool], ...])
 _DELEGATED_ATTRIBUTE: Final = TypeAdapter(object)
 _DECODED_JSON: Final = TypeAdapter(object)
 
+_KeyRow: TypeAlias = "LiteLLM_VerificationToken | prisma_models.LiteLLM_VerificationToken"
 _ViewSetupOutcome: TypeAlias = Literal["ready", "timed_out"]
 _ViewSetupAttempt: TypeAlias = Literal["ready", "table_missing"] | Exception
 
@@ -6970,6 +6972,98 @@ class PrismaClient:
 
             raise e
 
+    @overload
+    async def get_data(
+        self,
+        *,
+        user_id: str | None,
+        table_name: Literal["user"] | None = None,
+        query_type: Literal["find_unique"] = "find_unique",
+    ) -> "prisma_models.LiteLLM_UserTable | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        token: str,
+        table_name: Literal["key"],
+        query_type: Literal["find_unique"] = "find_unique",
+    ) -> _KeyRow: ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        table_name: Literal["key"],
+        query_type: Literal["find_all"],
+        token: str | list[str] | None = None,
+        user_id: str | None = None,
+        team_id: str | None = None,
+        expires: datetime | None = None,
+        reset_at: datetime | None = None,
+        limit: int | None = None,
+    ) -> "Sequence[_KeyRow] | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        key_val: Mapping[str, object],
+        table_name: Literal["user"],
+        query_type: Literal["find_all"],
+    ) -> "Sequence[prisma_models.LiteLLM_UserTable] | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        table_name: Literal["user"],
+        query_type: Literal["find_all"],
+        reset_at: datetime,
+        limit: int | None = None,
+    ) -> "Sequence[prisma_models.LiteLLM_UserTable] | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        table_name: Literal["user"],
+        query_type: Literal["find_all"],
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> Sequence[Mapping[str, object]] | None: ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        team_id: str | None,
+        table_name: Literal["team"],
+        query_type: Literal["find_unique"],
+    ) -> "prisma_models.LiteLLM_TeamTable | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        table_name: Literal["team"],
+        query_type: Literal["find_all"],
+        team_id_list: Sequence[str] | None = None,
+        user_id: str | None = None,
+        reset_at: datetime | None = None,
+        limit: int | None = None,
+    ) -> "Sequence[prisma_models.LiteLLM_TeamTable] | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        table_name: Literal["budget"],
+        query_type: Literal["find_all"],
+        reset_at: datetime,
+        limit: int | None = None,
+    ) -> "Sequence[prisma_models.LiteLLM_BudgetTable] | None": ...
+
     @backoff.on_exception(
         backoff.expo,
         Exception,  # base exception to catch for the backoff
@@ -6995,13 +7089,13 @@ class PrismaClient:
         limit: int | None = None,  # pagination, number of rows to getch when find_all==True
         parent_otel_span: Span | None = None,
         proxy_logging_obj: ProxyLogging | None = None,
-        budget_id_list: list[str] | None = None,
+        budget_id_list: Sequence[str] | None = None,
     ):
         args_passed_in: Final = locals()
         start_time: Final = time.time()
         hashed_token: str | None = None
         try:
-            response: Any = None
+            response: object = None
             if (token is not None and table_name is None) or (table_name is not None and table_name == "key"):
                 # check if plain text or hash
                 if token is not None:

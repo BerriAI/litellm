@@ -10,6 +10,7 @@ from itertools import chain
 from operator import attrgetter
 from types import MappingProxyType
 from typing import (
+    TYPE_CHECKING,
     Final,
     Generic,
     Literal,
@@ -112,7 +113,14 @@ from litellm.repositories.verification_token_repository import (
 )
 from litellm.types.services import ServiceTypes
 
+if TYPE_CHECKING:
+    from prisma import models as prisma_models
+
 CustomerSpendEntity: TypeAlias = Literal["member", "team", "org"]
+_KeyResetRow: TypeAlias = "LiteLLM_VerificationToken | prisma_models.LiteLLM_VerificationToken"
+_UserResetRow: TypeAlias = "LiteLLM_UserTable | prisma_models.LiteLLM_UserTable"
+_TeamResetRow: TypeAlias = "LiteLLM_TeamTable | prisma_models.LiteLLM_TeamTable"
+_ResetBudgetRow: TypeAlias = "LiteLLM_BudgetTableFull | prisma_models.LiteLLM_BudgetTable"
 
 
 class _CustomerOrgRow(Protocol):
@@ -559,7 +567,7 @@ class _BudgetWindowAdvance:
 class _BudgetCascade:
     """Everything one budget-tier reset touches, resolved before any write."""
 
-    budgets: tuple[LiteLLM_BudgetTableFull, ...] = ()
+    budgets: tuple[_ResetBudgetRow, ...] = ()
     budget_ids: tuple[str, ...] = ()
     budget_resets: tuple[_BudgetWindowAdvance, ...] = ()
     counter_resets: tuple[tuple[str, float], ...] = ()
@@ -1150,9 +1158,7 @@ class ResetBudgetJob:
             raise tiers
         return self._rows_on_expiring_tiers(rows, tiers)
 
-    async def _closing_windows(
-        self, budgets_to_reset: Sequence[LiteLLM_BudgetTableFull], now: datetime
-    ) -> Mapping[str, str]:
+    async def _closing_windows(self, budgets_to_reset: Sequence[_ResetBudgetRow], now: datetime) -> Mapping[str, str]:
         """The window each tier closes, which its end-user resets stamp. A failed
         window advance leaves the name as it was, so the retry skips the end
         users already reset, while the advance opens a new window, and an end
@@ -1181,7 +1187,7 @@ class ResetBudgetJob:
         )
 
     async def _collect_budget_cascade(
-        self, budgets_to_reset: Sequence[LiteLLM_BudgetTableFull], now: datetime
+        self, budgets_to_reset: Sequence[_ResetBudgetRow], now: datetime
     ) -> _BudgetCascade:
         """Resolve every row the tiers still due on the writer gate, before any write.
 
@@ -1518,7 +1524,7 @@ class ResetBudgetJob:
     async def _reset_expired_budget_cascade(self) -> _BudgetCascadeCommitted | _BudgetCascadeFailed:
         now: Final = datetime.now(timezone.utc)
         try:
-            budgets_to_reset: Final[Sequence[LiteLLM_BudgetTableFull] | None] = await self._with_db_retry(
+            budgets_to_reset: Final[Sequence[_ResetBudgetRow] | None] = await self._with_db_retry(
                 lambda: self.prisma_client.get_data(
                     table_name="budget",
                     query_type="find_all",
@@ -1607,7 +1613,7 @@ class ResetBudgetJob:
             case _:
                 assert_never(outcome)
 
-    async def _write_key_reset_updates(self, updated_keys: Sequence[_RowReset[LiteLLM_VerificationToken]]) -> None:
+    async def _write_key_reset_updates(self, updated_keys: Sequence[_RowReset[_KeyResetRow]]) -> None:
         """
         Write per-row {spend, budget_reset_at} updates for keys.
 
@@ -1623,7 +1629,7 @@ class ResetBudgetJob:
             reason="reset_budget_write_keys_failure",
         )
 
-    async def _write_key_reset_updates_once(self, updated_keys: Sequence[_RowReset[LiteLLM_VerificationToken]]) -> None:
+    async def _write_key_reset_updates_once(self, updated_keys: Sequence[_RowReset[_KeyResetRow]]) -> None:
         async with (
             db_span("reset_spend_rows", "LiteLLM_VerificationToken"),
             spend_reset_unit_of_work(self._new_batch) as uow,
@@ -1640,7 +1646,7 @@ class ResetBudgetJob:
                     **_selected_budget(k.row),
                 )
 
-    async def _write_user_reset_updates(self, updated_users: Sequence[_RowReset[LiteLLM_UserTable]]) -> None:
+    async def _write_user_reset_updates(self, updated_users: Sequence[_RowReset[_UserResetRow]]) -> None:
         """
         Write per-row {spend, budget_reset_at} updates for users.
 
@@ -1653,7 +1659,7 @@ class ResetBudgetJob:
             reason="reset_budget_write_users_failure",
         )
 
-    async def _write_user_reset_updates_once(self, updated_users: Sequence[_RowReset[LiteLLM_UserTable]]) -> None:
+    async def _write_user_reset_updates_once(self, updated_users: Sequence[_RowReset[_UserResetRow]]) -> None:
         async with (
             db_span("reset_spend_rows", "LiteLLM_UserTable"),
             spend_reset_unit_of_work(self._new_batch) as uow,
@@ -1679,7 +1685,7 @@ class ResetBudgetJob:
                     **_selected_budget(u.row),
                 )
 
-    async def _write_team_reset_updates(self, updated_teams: Sequence[_RowReset[LiteLLM_TeamTable]]) -> None:
+    async def _write_team_reset_updates(self, updated_teams: Sequence[_RowReset[_TeamResetRow]]) -> None:
         """
         Write per-row {spend, budget_reset_at} updates for teams.
 
@@ -1692,7 +1698,7 @@ class ResetBudgetJob:
             reason="reset_budget_write_teams_failure",
         )
 
-    async def _write_team_reset_updates_once(self, updated_teams: Sequence[_RowReset[LiteLLM_TeamTable]]) -> None:
+    async def _write_team_reset_updates_once(self, updated_teams: Sequence[_RowReset[_TeamResetRow]]) -> None:
         async with (
             db_span("reset_spend_rows", "LiteLLM_TeamTable"),
             spend_reset_unit_of_work(self._new_batch) as uow,
@@ -1743,7 +1749,7 @@ class ResetBudgetJob:
     async def _reset_budget_for_litellm_keys_chunk(self) -> _ChunkOutcome:
         now: Final = datetime.utcnow()
         start_time: Final = time.time()
-        keys_to_reset: list[LiteLLM_VerificationToken] | None = None
+        keys_to_reset: Sequence[_KeyResetRow] | None = None
         try:
             keys_to_reset = await self._with_db_retry(
                 lambda: self.prisma_client.get_data(
@@ -1756,7 +1762,7 @@ class ResetBudgetJob:
                 reason="reset_budget_read_keys_failure",
             )
             verbose_proxy_logger.debug("Keys to reset %s", _LazyJson(keys_to_reset))
-            updated_keys: Final[list[_RowReset[LiteLLM_VerificationToken]]] = []
+            updated_keys: Final[list[_RowReset[_KeyResetRow]]] = []
             failed_keys: Final[list[Mapping[str, object]]] = []
             if keys_to_reset is not None and len(keys_to_reset) > 0:
                 for key in keys_to_reset:
@@ -1856,7 +1862,7 @@ class ResetBudgetJob:
     async def _reset_budget_for_litellm_users_chunk(self) -> _ChunkOutcome:
         now: Final = datetime.utcnow()
         start_time: Final = time.time()
-        users_to_reset: list[LiteLLM_UserTable] | None = None
+        users_to_reset: Sequence[_UserResetRow] | None = None
         try:
             users_to_reset = await self._with_db_retry(
                 lambda: self.prisma_client.get_data(
@@ -1867,7 +1873,7 @@ class ResetBudgetJob:
                 ),
                 reason="reset_budget_read_users_failure",
             )
-            updated_users: Final[list[_RowReset[LiteLLM_UserTable]]] = []
+            updated_users: Final[list[_RowReset[_UserResetRow]]] = []
             failed_users: Final[list[Mapping[str, object]]] = []
             if users_to_reset is not None and len(users_to_reset) > 0:
                 for user in users_to_reset:
@@ -1985,7 +1991,7 @@ class ResetBudgetJob:
     async def _reset_budget_for_litellm_teams_chunk(self) -> _ChunkOutcome:
         now: Final = datetime.utcnow()
         start_time: Final = time.time()
-        teams_to_reset: list[LiteLLM_TeamTable] | None = None
+        teams_to_reset: Sequence[_TeamResetRow] | None = None
         try:
             teams_to_reset = await self._with_db_retry(
                 lambda: self.prisma_client.get_data(
@@ -1996,7 +2002,7 @@ class ResetBudgetJob:
                 ),
                 reason="reset_budget_read_teams_failure",
             )
-            updated_teams: Final[list[_RowReset[LiteLLM_TeamTable]]] = []
+            updated_teams: Final[list[_RowReset[_TeamResetRow]]] = []
             failed_teams: Final[list[Mapping[str, object]]] = []
             if teams_to_reset is not None and len(teams_to_reset) > 0:
                 for team in teams_to_reset:
@@ -2380,7 +2386,7 @@ class ResetBudgetJob:
 
     @staticmethod
     async def _reset_budget_common(
-        item: LiteLLM_TeamTable | LiteLLM_UserTable | LiteLLM_VerificationToken,
+        item: "_TeamResetRow | _UserResetRow | _KeyResetRow",
         current_time: datetime,
         item_type: Literal["key", "team", "user"],
         reset_settings: BudgetResetSettings,
@@ -2420,10 +2426,10 @@ class ResetBudgetJob:
 
     @staticmethod
     async def _reset_budget_for_team(
-        team: LiteLLM_TeamTable,
+        team: _TeamResetRow,
         current_time: datetime,
         reset_settings: BudgetResetSettings,
-    ) -> LiteLLM_TeamTable | None:
+    ) -> "_TeamResetRow | None":
         await ResetBudgetJob._reset_budget_common(
             item=team,
             current_time=current_time,
@@ -2434,10 +2440,10 @@ class ResetBudgetJob:
 
     @staticmethod
     async def _reset_budget_for_user(
-        user: LiteLLM_UserTable,
+        user: _UserResetRow,
         current_time: datetime,
         reset_settings: BudgetResetSettings,
-    ) -> LiteLLM_UserTable | None:
+    ) -> "_UserResetRow | None":
         await ResetBudgetJob._reset_budget_common(
             item=user,
             current_time=current_time,
@@ -2448,10 +2454,10 @@ class ResetBudgetJob:
 
     @staticmethod
     async def _reset_budget_for_key(
-        key: LiteLLM_VerificationToken,
+        key: _KeyResetRow,
         current_time: datetime,
         reset_settings: BudgetResetSettings,
-    ) -> LiteLLM_VerificationToken | None:
+    ) -> "_KeyResetRow | None":
         await ResetBudgetJob._reset_budget_common(
             item=key,
             current_time=current_time,
