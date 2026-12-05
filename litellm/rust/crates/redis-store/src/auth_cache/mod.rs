@@ -1,10 +1,15 @@
 mod keys;
 mod local;
+mod pending_bools;
 mod types;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
-use self::local::LocalValue;
+use self::{local::LocalValue, pending_bools::PendingBoolRead};
 use litellm_python_compat::{Value, json};
 use litellm_redis_client::{Declared, RedisBatch, commands};
 use parking_lot::Mutex;
@@ -27,6 +32,8 @@ use crate::{
     request::ready,
 };
 
+type BatchRead = Pending<Vec<Option<Value>>>;
+
 /// `RedisCache.async_increment_if_present`, byte for byte, sent as `EVAL` like it.
 const INCREMENT_IF_PRESENT: &str = "if redis.call('EXISTS', KEYS[1]) == 0 then return false end return redis.call('INCRBYFLOAT', KEYS[1], ARGV[1])";
 
@@ -42,16 +49,15 @@ const GENERATION_LABEL: &str = "auth_cache_generation";
 /// Longer than any load a lease covers. A generation that expired reads like one never written.
 const GENERATION_TTL: Duration = Duration::from_secs(600);
 
-/// The proxy's auth object cache with `enable_redis_auth_cache` on: `UserApiKeyCache`'s two
-/// `DualCache` partitions, so churn in management objects cannot evict user-key objects, in front of
-/// one Redis shared by every pod. Writes and reads name an [`AuthObject`], which picks the partition;
-/// an eviction carries a wire key and drops it from both. Values are what `json.loads` returns,
-/// written as `json.dumps`, like `RedisCache.async_set_cache`.
+/// API keys, management objects, and Lens privacy decisions each have a bounded memory partition.
+/// All three share one Redis connection and the existing wire format.
 pub struct AuthCache {
     key_objects: DualCache<LocalValue>,
     objects: DualCache<LocalValue>,
+    lens_privacy: DualCache<LocalValue>,
     redis: Arc<RemoteSlot>,
     settings: Mutex<Settings>,
+    pending_bools: Mutex<HashMap<uuid::Uuid, HashSet<String>>>,
 }
 
 impl AuthCache {
@@ -65,8 +71,10 @@ impl AuthCache {
         Self {
             key_objects: partition(),
             objects: partition(),
+            lens_privacy: partition(),
             redis,
             settings: Mutex::new(settings),
+            pending_bools: Mutex::default(),
         }
     }
 
@@ -83,12 +91,13 @@ impl AuthCache {
         *self.settings.lock()
     }
 
-    /// `UserApiKeyCache.update_cache_ttl` and `update_in_memory_max_size` on both partitions, which
+    /// `UserApiKeyCache.update_cache_ttl` and `update_in_memory_max_size` on the partitions, which
     /// keep what they hold.
     pub fn reconfigure(&self, settings: Settings) {
         *self.settings.lock() = settings;
         self.key_objects.reconfigure(settings.memory());
         self.objects.reconfigure(settings.memory());
+        self.lens_privacy.reconfigure(settings.memory());
     }
 
     pub fn get_local(&self, object: &AuthObject) -> Result<Option<Value>, Error> {
@@ -171,6 +180,13 @@ impl AuthCache {
     /// This pod's copy under a wire key, whichever partition holds it. For a caller that knows only
     /// the key, as a Python pre-call hook does.
     pub fn get_local_by_key(&self, key: &str) -> Result<Option<Value>, Error> {
+        if key.starts_with(keys::LENS_PRIVACY_PREFIX) {
+            return Ok(self
+                .lens_privacy
+                .memory()
+                .get(key)?
+                .map(IntoValue::into_value));
+        }
         match self.objects.memory().get(key)? {
             Some(value) => Ok(Some(value.into_value())),
             None => Ok(self
@@ -196,21 +212,39 @@ impl AuthCache {
         )?)
     }
 
-    /// Drops this pod's copy of a wire key from both partitions, as an eviction broadcast does.
+    /// Drops this worker's copies of a wire key on an eviction broadcast.
     pub fn delete_local(&self, key: &str) -> Result<(), Error> {
+        self.evict_local(key, |partition| Ok(partition.memory().delete(key)?))
+    }
+
+    fn evict_local<T>(
+        &self,
+        key: &str,
+        delete_object: impl FnOnce(&DualCache<LocalValue>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut pending = self.pending_bools.lock();
+        for keys in pending.values_mut() {
+            keys.remove(key);
+        }
+        if key.starts_with(keys::LENS_PRIVACY_PREFIX) {
+            return delete_object(&self.lens_privacy);
+        }
         self.key_objects.memory().delete(key)?;
-        Ok(self.objects.memory().delete(key)?)
+        delete_object(&self.objects)
     }
 
     pub fn flush_local(&self) -> Result<(), Error> {
+        let mut pending = self.pending_bools.lock();
+        pending.clear();
+        self.lens_privacy.memory().flush()?;
         self.key_objects.memory().flush()?;
         Ok(self.objects.memory().flush()?)
     }
 
-    /// Entries held by the management-object and the user-key partitions.
+    /// Non-key and user-key entry counts, including Lens decisions in the former.
     pub fn len_local(&self) -> Result<(usize, usize), Error> {
         Ok((
-            self.objects.memory().len()?,
+            self.objects.memory().len()? + self.lens_privacy.memory().len()?,
             self.key_objects.memory().len()?,
         ))
     }
@@ -279,8 +313,7 @@ impl AuthCache {
             .client()
             .and_then(|client| Some((client, client.sibling_key(key, GENERATION_LABEL)?)))
         else {
-            self.key_objects.memory().delete(key)?;
-            return self.objects.declare_delete(send, key);
+            return self.evict_local(key, |partition| partition.declare_delete(send, key));
         };
         self.delete_local(key)?;
         if let Some(misses) = send.misses(client) {
@@ -366,19 +399,21 @@ impl AuthCache {
         ttl: Option<Duration>,
     ) -> Result<(), Error> {
         self.forget_misses(request, entries.iter().map(|(object, _)| object));
-        let (key_objects, others): (Vec<_>, Vec<_>) = entries
-            .into_iter()
-            .partition(|(object, _)| object.is_key_object());
-        let keyed = |entries: Vec<(AuthObject, Value)>| -> Vec<(String, LocalValue)> {
-            entries
-                .into_iter()
-                .map(|(object, value)| (object.key(), value.into()))
-                .collect()
-        };
-        self.key_objects
-            .set_pipeline(keyed(key_objects), ttl)
-            .await?;
-        self.objects.set_pipeline(keyed(others), ttl).await
+        let (mut key_objects, mut management, mut privacy) = (Vec::new(), Vec::new(), Vec::new());
+        for (object, value) in entries {
+            let batch = match object {
+                AuthObject::Key(_) => &mut key_objects,
+                AuthObject::LensUserPrivacy(_) => &mut privacy,
+                _ => &mut management,
+            };
+            batch.push((object.key(), value.into()));
+        }
+        self.key_objects.set_pipeline(key_objects, ttl).await?;
+        self.objects.set_pipeline(management, ttl).await?;
+        if !privacy.is_empty() {
+            self.lens_privacy.set_pipeline(privacy, ttl).await?;
+        }
+        Ok(())
     }
 
     /// The auth prefetch write-back: memory first, an entry without a TTL taking
@@ -474,11 +509,7 @@ impl AuthCache {
     /// `RedisCache.async_batch_get_cache` for keys the caller found missing in memory, one `MGET` on
     /// the batch `send` picks, noting the keys Redis lacks as the request's misses. `None` without
     /// Redis. Any failed read or undecodable value fails the whole read, as a failed `MGET` does.
-    pub fn get_many(
-        &self,
-        send: Send<'_>,
-        objects: &[AuthObject],
-    ) -> Option<Pending<Vec<Option<Value>>>> {
+    pub fn get_many(&self, send: Send<'_>, objects: &[AuthObject]) -> Option<BatchRead> {
         let client = self.redis.client()?;
         let keys: Vec<String> = objects.iter().map(AuthObject::key).collect();
         let misses = send.misses(client);
@@ -497,6 +528,18 @@ impl AuthCache {
             }
             raw.into_iter().map(|raw| Ok(types::decode(raw)?)).collect()
         }))
+    }
+
+    /// Backfill only boolean decisions that have not been evicted since the MGET was declared.
+    pub fn get_many_cached_bools(
+        self: &Arc<Self>,
+        send: Send<'_>,
+        objects: &[AuthObject],
+        ttl: Duration,
+    ) -> Option<BatchRead> {
+        let batch = PendingBoolRead::new(self.clone(), objects);
+        let read = self.get_many(send, objects)?;
+        Some(Box::pin(async move { batch.resolve(read.await?, ttl) }))
     }
 
     /// `RedisCache.async_increment_if_present`: `INCRBYFLOAT` only an entry Redis still holds.
@@ -534,10 +577,10 @@ impl AuthCache {
     }
 
     fn partition(&self, object: &AuthObject) -> &DualCache<LocalValue> {
-        if object.is_key_object() {
-            &self.key_objects
-        } else {
-            &self.objects
+        match object {
+            AuthObject::Key(_) => &self.key_objects,
+            AuthObject::LensUserPrivacy(_) => &self.lens_privacy,
+            _ => &self.objects,
         }
     }
 }
