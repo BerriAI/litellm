@@ -402,7 +402,9 @@ from litellm.utils import (
     ModelResponse,
     ProviderConfigManager,
     Rules,
+    catalog_has_registration_row,
     cost_map_key_declared_prices,
+    declares_foreign_provider,
     function_setup,
     get_llm_provider,
     get_non_default_completion_params,
@@ -11334,6 +11336,12 @@ class Router:
         # name. Each deployment's full model_info is already stored under
         # its unique model_id above.
         shared_model_info: Final = shared_backend_model_info(model_info)
+        declared_provider: Final = shared_model_info.get("litellm_provider")
+        if declares_foreign_provider(shared_model_info, model, custom_llm_provider) and any(
+            catalog_has_registration_row(_key, declared_provider if isinstance(declared_provider, str) else None)
+            for _key in backend_keys
+        ):
+            return
         existing_shared_mode: Final = (cast(dict | None, litellm.model_cost.get(backend_key, {})) or {}).get("mode")
         deployment_mode: Final = shared_model_info.get("mode")
         # Keep the built-in bridge mode stable for shared backend keys.

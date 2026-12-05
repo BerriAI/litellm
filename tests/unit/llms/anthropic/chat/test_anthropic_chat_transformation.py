@@ -2681,6 +2681,65 @@ def test_default_max_tokens_reads_unversioned_and_provider_rows_on_every_route(
     assert result["max_tokens"] == expected_max_tokens
 
 
+def _default_max_tokens(config: AnthropicConfig, litellm_params: Mapping[str, object]) -> object:
+    request: Final = config.transform_request(
+        model="claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "hello"}],
+        optional_params={},
+        litellm_params=dict(litellm_params),
+        headers={},
+    )
+    return request["max_tokens"]
+
+
+def test_transform_request_defaults_max_tokens_to_the_declared_max_output_tokens_of_a_deployment_naming_another_provider() -> (
+    None
+):
+    config: Final = AnthropicConfig()
+    catalog_default: Final = _default_max_tokens(config, {})
+
+    assert catalog_default != 987
+    assert _default_max_tokens(
+        config, {"model_info": {"litellm_provider": "azure_ai", "max_output_tokens": 987}}
+    ) == 987
+    assert (
+        _default_max_tokens(config, {"model_info": {"litellm_provider": "anthropic", "max_output_tokens": 987}})
+        == catalog_default
+    )
+    assert _default_max_tokens(config, {"model_info": {"max_output_tokens": 987}}) == catalog_default
+    assert _default_max_tokens(config, {"model_info": "invalid"}) == catalog_default
+    assert (
+        config.transform_request(
+            model="claude-sonnet-4-6",
+            messages=[{"role": "user", "content": "hello"}],
+            optional_params={"max_tokens": 654},
+            litellm_params={"model_info": {"litellm_provider": "azure_ai", "max_output_tokens": 987}},
+            headers={},
+        )["max_tokens"]
+        == 654
+    )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param(AzureAnthropicConfig(), id="azure_ai"),
+        pytest.param(VertexAIAnthropicConfig(), id="vertex_ai"),
+        pytest.param(AmazonAnthropicClaudeConfig(), id="bedrock"),
+    ],
+)
+def test_transform_request_keeps_the_catalog_max_tokens_default_for_a_deployment_naming_another_provider_off_the_anthropic_route(
+    config: AnthropicConfig,
+) -> None:
+    catalog_default: Final = _default_max_tokens(config, {})
+
+    assert catalog_default != 987
+    assert (
+        _default_max_tokens(config, {"model_info": {"litellm_provider": "anthropic", "max_output_tokens": 987}})
+        == catalog_default
+    )
+
+
 def test_get_config_without_model_uses_fallback():
     """
     Test that get_config without model parameter uses 4096 fallback.
