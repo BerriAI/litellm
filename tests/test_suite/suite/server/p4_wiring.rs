@@ -833,6 +833,69 @@ async fn job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_a
     }
 }
 
+/// The `/{provider}/v1/batches` aliases over the real server (design §8.18.6.4, after the
+/// reference's managed batches): a batch the gateway manages is named by its input file or its
+/// id, so create, get and cancel answer exactly what the unprefixed route answers, and a list
+/// filtered by provider is refused with a 400.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_provider_prefixed_batch_list_is_refused_and_create_get_and_cancel_answer_as_unprefixed()
+{
+    let live = Live::open("server_batch_alias", Setup::default()).await;
+    let port = live.server.port();
+    let key = live.gateway.key().to_owned();
+
+    let anonymous = send(port, &call_request("GET", "/openai/v1/batches", None, "")).await;
+    assert_eq!(anonymous.status, 401, "the alias authenticates first");
+    let listed = send(
+        port,
+        &call_request("GET", "/openai/v1/batches", Some(&key), ""),
+    )
+    .await;
+    assert_eq!(listed.status, 400, "{}", listed.body);
+    assert!(listed.body.contains("provider"), "{}", listed.body);
+
+    let id = litellm_domain::managed::ManagedId::generate("batch", ulid::Ulid::new())
+        .unwrap()
+        .to_string();
+    for (method, tail, body) in [
+        ("POST", String::new(), "not json"),
+        (
+            "POST",
+            String::new(),
+            r#"{"input_file_id":"file-unknown","endpoint":"/v1/chat/completions","completion_window":"24h"}"#,
+        ),
+        ("GET", format!("/{id}"), ""),
+        ("POST", format!("/{id}/cancel"), ""),
+    ] {
+        let bare = send(
+            port,
+            &call_request(method, &format!("/v1/batches{tail}"), Some(&key), body),
+        )
+        .await;
+        let aliased = send(
+            port,
+            &call_request(
+                method,
+                &format!("/openai/v1/batches{tail}"),
+                Some(&key),
+                body,
+            ),
+        )
+        .await;
+        assert_eq!(
+            (aliased.status, aliased.body.clone()),
+            (bare.status, bare.body.clone()),
+            "{method} /openai/v1/batches{tail}"
+        );
+        assert!(
+            [400, 404].contains(&bare.status),
+            "{method} {tail}: {}",
+            bare.body
+        );
+    }
+}
+
 impl Drop for StallingUpstream {
     fn drop(&mut self) {
         self.task.abort();

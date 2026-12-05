@@ -1230,7 +1230,7 @@ impl AsyncJobService {
 
     /// The job `raw` names when the caller may see it, judged on its database row. Every refusal
     /// (not an id of ours, missing, another kind, another team or owner, deleted) is one `NotFound`.
-    pub(crate) async fn visible(
+    async fn visible(
         &self,
         raw: &str,
         kind: JobKind,

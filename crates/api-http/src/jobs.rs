@@ -214,6 +214,10 @@ async fn handle<A: ApiAuthentication + 'static>(
     .await
 }
 
+/// Runs `op`. Every batch is one the gateway manages, so a `/{provider}/v1/batches` alias creates,
+/// reads and cancels exactly what the unprefixed route does (the input file or the batch id names
+/// the deployment; the prefix never selects one), and its list is refused: a managed batch list
+/// cannot be filtered by provider.
 async fn run(
     op: Op,
     service: &BatchesService,
@@ -224,26 +228,20 @@ async fn run(
     query: Option<String>,
 ) -> Result<serde_json::Value, AppError> {
     let id = named.id.unwrap_or_default();
-    let provider = named.provider.as_deref();
     match op {
         Op::Create => {
             let request: batches::CreateRequest = decode_body(&body.unwrap_or_default())?;
-            json(
-                &service
-                    .create(principal, request_id, request, provider)
-                    .await?,
-            )
+            json(&service.create(principal, request_id, request).await?)
         }
+        Op::List if named.provider.is_some() => Err(AppError::InvalidRequest {
+            reason: "batches cannot be listed by provider; list them at /v1/batches".to_owned(),
+        }),
         Op::List => {
             let (after, limit) = list_query(query.as_deref())?;
-            json(
-                &service
-                    .list(principal, after.as_deref(), limit, provider)
-                    .await?,
-            )
+            json(&service.list(principal, after.as_deref(), limit).await?)
         }
-        Op::Get => json(&service.get(principal, &id, provider).await?),
-        Op::Cancel => json(&service.cancel(principal, &id, provider).await?),
+        Op::Get => json(&service.get(principal, &id).await?),
+        Op::Cancel => json(&service.cancel(principal, &id).await?),
     }
 }
 
