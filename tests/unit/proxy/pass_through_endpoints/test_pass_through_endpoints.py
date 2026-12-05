@@ -1924,6 +1924,14 @@ def test_resolve_llm_passthrough_timeout_rejects_a_non_numeric_winner():
         resolve_llm_passthrough_timeout(kwargs={"timeout": httpx.Timeout(30.0)})
 
 
+@pytest.mark.parametrize("blank", ("", "   ", "\t"))
+def test_resolve_llm_passthrough_timeout_treats_a_blank_string_as_unset(blank: str) -> None:
+    assert resolve_llm_passthrough_timeout(litellm_params={"timeout": blank}) == resolve_llm_passthrough_timeout()
+    assert resolve_llm_passthrough_timeout(
+        kwargs={"timeout": blank}, litellm_params={"timeout": 90}
+    ) == resolve_llm_passthrough_timeout(litellm_params={"timeout": 90})
+
+
 @pytest.mark.asyncio
 async def test_pass_through_request_uses_resolved_timeout():
     with patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging:
