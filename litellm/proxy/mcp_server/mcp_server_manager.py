@@ -464,6 +464,7 @@ class MCPServerConfig(TypedDict, total=False):
     delegate_auth_to_upstream: bool
     oauth_passthrough: bool
     forward_client_meta: ReadOnly[object]
+    discoverable: ReadOnly[bool]
     allow_sampling: bool
     allow_elicitation: bool
     aws_access_key_id: str
@@ -3084,6 +3085,7 @@ class MCPServerManager:
                 delegate_auth_to_upstream=bool(server_config.get("delegate_auth_to_upstream", False)),
                 oauth_passthrough=bool(server_config.get("oauth_passthrough", False)),
                 forward_client_meta=_config_forward_client_meta(server_config, server_name or server_id),
+                discoverable=server_config.get("discoverable") is True,
                 dcr_bridge=config_dcr_bridge,
                 per_server_oauth_discovery=config_per_server_oauth_discovery,
                 # AWS SigV4 fields
@@ -3601,6 +3603,7 @@ class MCPServerManager:
             else None
         )
         effective_issuer: Final = manual_issuer or discovered_issuer
+        created_by: Final[object] = getattr(mcp_server, "created_by", None)
 
         new_server: Final = MCPServer(
             server_id=mcp_server.server_id,
@@ -3659,6 +3662,8 @@ class MCPServerManager:
             dcr_bridge=getattr(mcp_server, "dcr_bridge", None),
             per_server_oauth_discovery=bool(getattr(mcp_server, "per_server_oauth_discovery", False)),
             forward_client_meta=bool(getattr(mcp_server, "forward_client_meta", False)),
+            discoverable=getattr(mcp_server, "discoverable", False) is True,
+            created_by=created_by if isinstance(created_by, str) else None,
             created_at=getattr(mcp_server, "created_at", None),
             updated_at=getattr(mcp_server, "updated_at", None),
             tool_name_to_display_name=_deserialize_json_dict(getattr(mcp_server, "tool_name_to_display_name", None)),
@@ -8163,6 +8168,8 @@ class MCPServerManager:
             dcr_bridge=server.dcr_bridge,
             per_server_oauth_discovery=server.per_server_oauth_discovery,
             forward_client_meta=server.forward_client_meta,
+            discoverable=server.discoverable,
+            created_by=server.created_by,
             token_exchange_endpoint=server.token_exchange_endpoint,
             audience=server.audience,
             subject_token_type=server.subject_token_type,
@@ -8290,6 +8297,8 @@ class MCPServerManager:
             dcr_bridge=server.dcr_bridge,
             per_server_oauth_discovery=server.per_server_oauth_discovery,
             forward_client_meta=server.forward_client_meta,
+            discoverable=server.discoverable,
+            created_by=server.created_by,
             is_byok=server.is_byok,
             byok_description=server.byok_description,
             byok_api_key_help_url=server.byok_api_key_help_url,

@@ -159,6 +159,9 @@ if TYPE_CHECKING:
         def litellm_invitationlink(self) -> TableActions[prisma_models.LiteLLM_InvitationLink]: ...
 
         @property
+        def litellm_mcpaccessrequest(self) -> TableActions[prisma_models.LiteLLM_MCPAccessRequest]: ...
+
+        @property
         def litellm_mcpservertable(self) -> TableActions[prisma_models.LiteLLM_MCPServerTable]: ...
 
         @property
