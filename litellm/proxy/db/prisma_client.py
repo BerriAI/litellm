@@ -1226,16 +1226,10 @@ class PrismaManager:
         return dname
 
     @staticmethod
-    def _apply_mcp_access_request_indexes() -> None:
-        from litellm_proxy_extras.prisma_toolchain import prisma_command_timeout, run_prisma
-
+    def _apply_mcp_access_request_indexes(execute_file: Callable[[str], object]) -> None:
         indexes: Final = importlib.resources.files("litellm.proxy.db") / "mcp_access_request_indexes.sql"
         with importlib.resources.as_file(indexes) as path:
-            run_prisma(
-                ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", str(path)],
-                timeout=prisma_command_timeout(),
-                env=os.environ.copy(),
-            )
+            execute_file(str(path))
 
     @staticmethod
     def _apply_replica_identity_full_if_requested() -> None:
@@ -1360,7 +1354,13 @@ class PrismaManager:
                         stderr=None,
                     )
                     PrismaManager._apply_environment_variables_revision_trigger()
-                    PrismaManager._apply_mcp_access_request_indexes()
+                    PrismaManager._apply_mcp_access_request_indexes(
+                        lambda path: run_prisma(
+                            ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", path],
+                            timeout=prisma_command_timeout(),
+                            env=os.environ.copy(),
+                        )
+                    )
                     PrismaManager._apply_replica_identity_full_if_requested()
                     return True
             except subprocess.TimeoutExpired as e:
