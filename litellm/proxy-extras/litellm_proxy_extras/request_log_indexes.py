@@ -62,6 +62,39 @@ class RequestLogIndex:
         return f"{kept}_{digest}"
 
 
+@dataclass(frozen=True, slots=True)
+class RedundantIndex:
+    table: str
+    name: str
+
+
+REDUNDANT_INDEXES: Final = (
+    RedundantIndex("LiteLLM_ManagedFileTable", "LiteLLM_ManagedFileTable_unified_file_id_idx"),
+    RedundantIndex("LiteLLM_ManagedObjectTable", "LiteLLM_ManagedObjectTable_unified_object_id_idx"),
+    RedundantIndex("LiteLLM_ManagedObjectTable", "LiteLLM_ManagedObjectTable_model_object_id_idx"),
+    RedundantIndex("LiteLLM_ManagedVectorStoreTable", "LiteLLM_ManagedVectorStoreTable_unified_resource_id_idx"),
+    RedundantIndex("LiteLLM_WorkflowRun", "LiteLLM_WorkflowRun_session_id_idx"),
+    RedundantIndex("LiteLLM_DailyUserSpend", "LiteLLM_DailyUserSpend_user_id_date_idx"),
+    RedundantIndex("LiteLLM_DailyUserSpend", "LiteLLM_DailyUserSpend_api_key_idx"),
+    RedundantIndex("LiteLLM_DailyTeamSpend", "LiteLLM_DailyTeamSpend_team_id_date_idx"),
+    RedundantIndex("LiteLLM_DailyOrganizationSpend", "LiteLLM_DailyOrganizationSpend_organization_id_date_idx"),
+    RedundantIndex("LiteLLM_DailyEndUserSpend", "LiteLLM_DailyEndUserSpend_end_user_id_date_idx"),
+    RedundantIndex("LiteLLM_DailyAgentSpend", "LiteLLM_DailyAgentSpend_agent_id_date_idx"),
+    RedundantIndex("LiteLLM_DailyTagSpend", "LiteLLM_DailyTagSpend_tag_date_idx"),
+    RedundantIndex("LiteLLM_DailyGlobalSpend", "LiteLLM_DailyGlobalSpend_date_idx"),
+    RedundantIndex("LiteLLM_DailyModelUsage", "LiteLLM_DailyModelUsage_date_idx"),
+    RedundantIndex("LiteLLM_DailyGatewayRequests", "LiteLLM_DailyGatewayRequests_date_idx"),
+    RedundantIndex("LiteLLM_DailyGatewayFailedRequests", "LiteLLM_DailyGatewayFailedRequests_date_idx"),
+    RedundantIndex("LiteLLM_DailyRequestErrors", "LiteLLM_DailyRequestErrors_date_idx"),
+    RedundantIndex("LiteLLM_DailyGuardrailMetrics", "LiteLLM_DailyGuardrailMetrics_guardrail_id_idx"),
+    RedundantIndex("LiteLLM_DailyPolicyMetrics", "LiteLLM_DailyPolicyMetrics_policy_id_idx"),
+    RedundantIndex("LiteLLM_MCPUserEnvVars", "LiteLLM_MCPUserEnvVars_user_id_idx"),
+    RedundantIndex("LiteLLM_PromptTable", "LiteLLM_PromptTable_prompt_id_idx"),
+    RedundantIndex("LiteLLM_WorkflowEvent", "LiteLLM_WorkflowEvent_run_id_idx"),
+    RedundantIndex("LiteLLM_WorkflowMessage", "LiteLLM_WorkflowMessage_run_id_idx"),
+)
+
+
 END_USER_RESTRICTED_PREDICATE: Final = (
     "(blocked OR (budget_id IS NOT NULL) OR (allowed_model_region IS NOT NULL) "
     "OR (default_model IS NOT NULL) OR (object_permission_id IS NOT NULL) OR (models <> '{}'::text[]))"
@@ -158,22 +191,78 @@ class _TableKind:
     partitioned: bool
 
 
-def filter_request_log_index_diff(diff_sql: str, indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES) -> str:
-    """Remove creates of builder-owned indexes and drops of partial indexes Prisma cannot declare."""
+_EXISTING_REDUNDANT_INDEXES_SQL: Final = """SELECT t.relname AS "table", i.relname AS name
+FROM pg_index x
+JOIN pg_class i ON i.oid = x.indexrelid
+JOIN pg_class t ON t.oid = x.indrelid
+JOIN pg_namespace n ON n.oid = i.relnamespace
+WHERE n.nspname = %s AND i.relname = ANY(%s)
+"""
+_REDUNDANT_INDEX_COVERAGE_SQL: Final = """SELECT t.relname AS "table",
+    i.relkind = 'i' AND am.amname = 'btree'
+    AND NOT old.indisunique AND NOT old.indisexclusion AND NOT old.indisreplident
+    AND old.indpred IS NULL AND old.indexprs IS NULL
+    AND old.indnatts = old.indnkeyatts
+    AND NOT EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = old.indexrelid)
+    AND EXISTS (
+        SELECT 1
+        FROM pg_index covering
+        JOIN pg_class ci ON ci.oid = covering.indexrelid
+        JOIN pg_am ca ON ca.oid = ci.relam
+        WHERE covering.indrelid = old.indrelid AND covering.indexrelid <> old.indexrelid
+            AND covering.indisvalid AND covering.indisready AND covering.indislive
+            AND covering.indpred IS NULL AND covering.indexprs IS NULL
+            AND ca.amname = 'btree' AND covering.indnkeyatts >= old.indnkeyatts
+            AND NOT EXISTS (
+                SELECT 1 FROM generate_series(0, old.indnkeyatts - 1) AS key(position)
+                WHERE covering.indkey[key.position] IS DISTINCT FROM old.indkey[key.position]
+                    OR covering.indclass[key.position] IS DISTINCT FROM old.indclass[key.position]
+                    OR covering.indcollation[key.position] IS DISTINCT FROM old.indcollation[key.position]
+                    OR covering.indoption[key.position] IS DISTINCT FROM old.indoption[key.position]
+            )
+    ) AS covered
+FROM pg_index old
+JOIN pg_class i ON i.oid = old.indexrelid
+JOIN pg_class t ON t.oid = old.indrelid
+JOIN pg_namespace n ON n.oid = i.relnamespace
+JOIN pg_am am ON am.oid = i.relam
+WHERE n.nspname = %s AND i.relname = %s
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class _RedundantIndexCoverage:
+    table: str
+    covered: bool
+
+
+def filter_request_log_index_diff(
+    diff_sql: str,
+    indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES,
+    redundant_indexes: tuple[RedundantIndex, ...] = REDUNDANT_INDEXES,
+) -> str:
+    """Leave builder-owned index creation and cleanup out of the Prisma drift script."""
     names: Final = frozenset(index.name for index in indexes)
     partial_names: Final = frozenset(index.name for index in indexes if index.predicate is not None)
+    redundant_names: Final = frozenset(index.name for index in redundant_indexes)
     statements: Final = diff_sql.split(";")
     kept: Final = tuple(
-        statement for statement in statements if not _changes_owned_index(statement, names, partial_names)
+        statement
+        for statement in statements
+        if not _changes_owned_index(statement, names, partial_names, redundant_names)
     )
     return ";".join(kept) if any(part.strip() for part in kept) else ""
 
 
-def _changes_owned_index(statement: str, names: frozenset[str], partial_names: frozenset[str]) -> bool:
+def _changes_owned_index(
+    statement: str, names: frozenset[str], partial_names: frozenset[str], redundant_names: frozenset[str]
+) -> bool:
     sql: Final = _without_comments(statement)
     create: Final = _CREATE_INDEX_STATEMENT.match(sql)
     drop: Final = _DROP_INDEX_STATEMENT.match(sql)
-    return (create is not None and create["index"] in names) or (drop is not None and drop["index"] in partial_names)
+    return (create is not None and create["index"] in names) or (
+        drop is not None and drop["index"] in partial_names | redundant_names
+    )
 
 
 def _without_comments(statement: str) -> str:
@@ -184,6 +273,77 @@ def _connect(database_url: str) -> "psycopg.Connection[tuple[object, ...]]":
     import psycopg
 
     return psycopg.connect(database_url, connect_timeout=10, autocommit=True, client_encoding="utf8")
+
+
+def drop_redundant_indexes(
+    database_url: str,
+    schema: str = "public",
+    indexes: tuple[RedundantIndex, ...] = REDUNDANT_INDEXES,
+    connect: "Callable[[str], psycopg.Connection[tuple[object, ...]]]" = _connect,
+) -> bool:
+    """Drop known redundant indexes concurrently only when a valid covering index remains. Never raises."""
+    try:
+        import psycopg
+        from psycopg.rows import class_row
+    except ImportError as exc:
+        logger.warning(
+            "psycopg could not be imported (%s), skipping redundant-index cleanup. %s",
+            exc,
+            PSYCOPG_UNAVAILABLE_HINT,
+        )
+        return True
+
+    try:
+        with connect(database_url) as connection:
+            with connection.cursor(row_factory=class_row(RedundantIndex)) as cursor:
+                existing: Final = frozenset(
+                    found.name
+                    for found in cursor.execute(
+                        _EXISTING_REDUNDANT_INDEXES_SQL, (schema, [index.name for index in indexes])
+                    ).fetchall()
+                )
+            if not existing:
+                return True
+            connection.execute("SET statement_timeout = 0")
+            results: Final = tuple(
+                _drop_redundant_index(connection, schema, index) for index in indexes if index.name in existing
+            )
+            return all(results)
+    except psycopg.Error as exc:
+        logger.warning("Could not clean up redundant indexes, leaving them for the next index build: %s", exc)
+        return False
+
+
+def _drop_redundant_index(
+    connection: "psycopg.Connection[tuple[object, ...]]", schema: str, index: RedundantIndex
+) -> bool:
+    import psycopg
+    from psycopg import sql
+    from psycopg.rows import class_row
+
+    try:
+        with held_migration_lock(connection) as held:
+            if not held:
+                logger.warning("Could not acquire the migration lock to clean up redundant index %s", index.name)
+                return False
+            with connection.cursor(row_factory=class_row(_RedundantIndexCoverage)) as cursor:
+                coverage: Final = cursor.execute(_REDUNDANT_INDEX_COVERAGE_SQL, (schema, index.name)).fetchone()
+            if coverage is None:
+                return True
+            if coverage.table != index.table or not coverage.covered:
+                logger.warning(
+                    "Preserving redundant index %s on %s because no safe valid covering index was found",
+                    index.name,
+                    index.table,
+                )
+                return False
+            connection.execute(
+                sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(sql.Identifier(schema, index.name))
+            )
+            return True
+    except psycopg.Error as exc:
+        logger.warning("Could not drop redundant index %s, leaving it for the next index build: %s", index.name, exc)
+        return False
 
 
 def ensure_request_log_indexes(
