@@ -130623,5 +130623,34 @@
             "/v1/images/generations"
         ],
         "supports_vision": true
+    },
+    "waveformer/waveformer/kimi-k3.1-pro": {
+        "max_tokens": 262144,
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 262144,
+        "input_cost_per_token": 0.000001,
+        "output_cost_per_token": 0.000005,
+        "cache_read_input_token_cost": 0.0000001,
+        "litellm_provider": "waveformer",
+        "mode": "chat",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true
+    },
+    "waveformer/waveformer/deepseek-v4.1-flash": {
+        "max_tokens": 131072,
+        "max_input_tokens": 524288,
+        "max_output_tokens": 131072,
+        "input_cost_per_token": 0.00000002,
+        "output_cost_per_token": 0.00000018,
+        "cache_read_input_token_cost": 0.000000005,
+        "litellm_provider": "waveformer",
+        "mode": "chat",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_response_schema": true,
+        "supports_reasoning": true
     }
 }
