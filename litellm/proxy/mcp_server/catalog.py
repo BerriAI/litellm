@@ -484,6 +484,7 @@ class CatalogSnapshots:
         try:
             await self.manager.maybe_register_openapi_tools(server, initialize_mapping=False)
         except Exception:  # noqa: BLE001  # a bad spec must not block other servers
+            verbose_logger.warning("Could not register OpenAPI tools for MCP server %s; will retry", server.server_id)
             self.manager.remove_server_tool_routing(server)
             self._pending_config_openapi |= {server.server_id}
         else:

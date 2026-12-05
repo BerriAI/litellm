@@ -1858,10 +1858,8 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     ## CHECK MASTER KEY IN ENVIRONMENT ##
     master_key = get_secret_str("LITELLM_MASTER_KEY")
     ### LOAD CONFIG ###
-    deferred_mcp_loads: Final[
-        list[Callable[[], Awaitable[None]]]
-    ] = []  # mutable-ok: defer configured MCP I/O until DB boot
-    defer_token: Final = _DEFER_CONFIG_MCP_LOAD.set(deferred_mcp_loads.append)
+    mcp_loaders: Final[list[Callable[[], Awaitable[None]]]] = []  # mutable-ok: queue MCP loads until DB boot
+    defer_token: Final = _DEFER_CONFIG_MCP_LOAD.set(mcp_loaders.append)
     try:
         worker_config: str | dict | None = get_secret("WORKER_CONFIG")
         env_config_yaml: Final[str | None] = get_secret_str("CONFIG_FILE_PATH")
@@ -1961,7 +1959,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         raise_unless_tolerated=PrismaDBExceptionHandler.handle_db_exception,
     )
 
-    for load_mcp in deferred_mcp_loads:
+    for load_mcp in mcp_loaders:
         await load_mcp()
 
     if prisma_client is not None:
@@ -7688,9 +7686,9 @@ class ProxyConfig:
                     else None
                 )
                 await global_mcp_server_manager.load_servers_from_config(
-                    cast(
+                    cast(  # cast-ok: the loader validates YAML servers
                         "dict[str, MCPServerConfig]", mcp_servers_config
-                    ),  # cast-ok: the loader validates YAML servers
+                    ),
                     cast("dict[str, str] | None", mcp_aliases),  # cast-ok: existing yaml alias-to-server map
                     disabled_overrides=disabled_overrides,
                 )
