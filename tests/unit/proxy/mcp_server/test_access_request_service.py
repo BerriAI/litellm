@@ -1,30 +1,38 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Final, NamedTuple, cast, override
 from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
-from mcp.types import ListToolsResult, Tool
 
-from litellm.mcp_client.client import MCPClient
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.proxy._types import LitellmUserRoles, SpecialMCPServerName, SpecialMCPServerNames, UserAPIKeyAuth
 from litellm.proxy.management_endpoints import team_endpoints
 from litellm.proxy.mcp_server import access_request_service
 from litellm.proxy.mcp_server.access_request_models import CreateMCPAccessRequestBody, ReviewMCPAccessRequestBody
 from litellm.proxy.mcp_server.access_request_service import MCPAccessRequestService
+from litellm.proxy.mcp_server.exceptions import MCPServerListError
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+from litellm.proxy.utils import PrismaClient
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.mcp_server.tool_registry import MCPTool
 
-STAMP = datetime(2026, 1, 1, tzinfo=UTC)
-MEMBER = UserAPIKeyAuth(user_id="member", team_id="team", user_email="member@example.test")
-TEAM_ADMIN = UserAPIKeyAuth(user_id="team-admin", team_id="team")
-OWNER = UserAPIKeyAuth(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER)
-ADMIN = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+if TYPE_CHECKING:
+    from prisma.models import LiteLLM_MCPAccessRequest, LiteLLM_UserTable
+
+STAMP: Final = datetime(2026, 1, 1, tzinfo=UTC)
+MEMBER: Final = UserAPIKeyAuth(user_id="member", team_id="team", user_email="member@example.test")
+TEAM_ADMIN: Final = UserAPIKeyAuth(user_id="team-admin", team_id="team")
+OWNER: Final = UserAPIKeyAuth(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER)
+ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
 
 
-def _row(**fields):
+def _row(**fields: object) -> LiteLLM_MCPAccessRequest:
     from prisma.models import LiteLLM_MCPAccessRequest
 
     return LiteLLM_MCPAccessRequest.model_validate(
@@ -43,14 +51,14 @@ def _row(**fields):
 
 
 class RequestTable:
-    def __init__(self):
-        self.rows = {}
+    def __init__(self) -> None:
+        self.rows: dict[str, LiteLLM_MCPAccessRequest] = {}
         self.enforce_pending_uniqueness = True
 
-    async def create(self, data):
+    async def create(self, data: Mapping[str, object]) -> LiteLLM_MCPAccessRequest:
         from prisma.errors import UniqueViolationError
 
-        row = _row(**data)
+        row: Final = _row(**data)
         if self.enforce_pending_uniqueness and any(
             item.status == "pending"
             and (item.target_type, item.target_user_id, item.team_id, item.server_id)
@@ -61,18 +69,20 @@ class RequestTable:
         self.rows[row.request_id] = row
         return row
 
-    async def find_unique(self, where):
+    async def find_unique(self, where: Mapping[str, str]) -> LiteLLM_MCPAccessRequest | None:
         return self.rows.get(where["request_id"])
 
-    async def find_first(self, where):
+    async def find_first(self, where: Mapping[str, object]) -> LiteLLM_MCPAccessRequest | None:
         return next(iter(await self.find_many(where)), None)
 
-    async def find_many(self, where, order=None):
-        def matches(row, query):
+    async def find_many(
+        self, where: Mapping[str, object], order: Mapping[str, str] | None = None
+    ) -> list[LiteLLM_MCPAccessRequest]:
+        def matches(row: LiteLLM_MCPAccessRequest, query: Mapping[str, object]) -> bool:
             return all(
-                any(matches(row, item) for item in expected)
+                any(matches(row, item) for item in cast(list[Mapping[str, object]], expected))
                 if field == "OR"
-                else all(matches(row, item) for item in expected)
+                else all(matches(row, item) for item in cast(list[Mapping[str, object]], expected))
                 if field == "AND"
                 else getattr(row, field) in expected["in"]
                 if isinstance(expected, dict)
@@ -82,8 +92,8 @@ class RequestTable:
 
         return [row for row in self.rows.values() if matches(row, where)]
 
-    async def update_many(self, where, data):
-        row = self.rows[where["request_id"]]
+    async def update_many(self, where: Mapping[str, str], data: Mapping[str, object]) -> int:
+        row: Final = self.rows[where["request_id"]]
         if row.status != where["status"]:
             return 0
         self.rows[row.request_id] = row.model_copy(update=data)
@@ -91,7 +101,7 @@ class RequestTable:
 
 
 class Database:
-    def __init__(self):
+    def __init__(self) -> None:
         self.litellm_mcpaccessrequest = RequestTable()
         self.litellm_teamtable = SimpleNamespace(
             find_unique=AsyncMock(side_effect=self.find_team),
@@ -104,16 +114,18 @@ class Database:
             update=AsyncMock(side_effect=self.link_user_permission),
         )
         self.query_raw = AsyncMock(return_value=[{}])
-        self.permission = None
-        self.user_permission_id = None
-        self.team_permission_id = None
+        self.permission: LiteLLM_ObjectPermissionTable | None = None
+        self.user_permission_id: str | None = None
+        self.team_permission_id: str | None = None
         self.committed = False
 
     @asynccontextmanager
-    async def tx(self):
+    async def tx(self) -> AsyncIterator[Database]:
         self.committed = False
-        rows, permission = self.litellm_mcpaccessrequest.rows.copy(), self.permission
-        user_permission_id, team_permission_id = self.user_permission_id, self.team_permission_id
+        rows: Final = self.litellm_mcpaccessrequest.rows.copy()
+        permission: Final = self.permission
+        user_permission_id: Final = self.user_permission_id
+        team_permission_id: Final = self.team_permission_id
         try:
             yield self
         except Exception:
@@ -123,10 +135,12 @@ class Database:
         else:
             self.committed = True
 
-    async def find_team(self, where, include):
+    async def find_team(self, where: Mapping[str, str], include: Mapping[str, bool]) -> SimpleNamespace | None:
         if where["team_id"] != "team":
             return None
-        permission = self.permission.model_dump() if self.team_permission_id else None
+        permission: Final = (
+            self.permission.model_dump() if self.team_permission_id and self.permission is not None else None
+        )
         return SimpleNamespace(
             team_id="team",
             object_permission_id=self.team_permission_id,
@@ -139,7 +153,9 @@ class Database:
             },
         )
 
-    async def find_user(self, where, include=None):
+    async def find_user(
+        self, where: Mapping[str, str], include: Mapping[str, bool] | None = None
+    ) -> LiteLLM_UserTable | None:
         from prisma.models import LiteLLM_UserTable
 
         if where["user_id"] != "member":
@@ -152,33 +168,58 @@ class Database:
             object_permission=self.permission if self.user_permission_id else None,
         )
 
-    async def link_permission(self, where, data, include):
+    async def link_permission(
+        self, where: Mapping[str, str], data: Mapping[str, str], include: Mapping[str, bool]
+    ) -> SimpleNamespace | None:
         self.team_permission_id = data["object_permission_id"]
         return await self.find_team(where, include)
 
-    async def link_user_permission(self, where, data):
+    async def link_user_permission(self, where: Mapping[str, str], data: Mapping[str, str]) -> LiteLLM_UserTable | None:
         self.user_permission_id = data["object_permission_id"]
         return await self.find_user(where)
 
-    async def create_permission(self, data):
-        self.permission = LiteLLM_ObjectPermissionTable(object_permission_id="permission", **data)
+    async def create_permission(self, data: Mapping[str, object]) -> LiteLLM_ObjectPermissionTable:
+        self.permission = LiteLLM_ObjectPermissionTable.model_validate({"object_permission_id": "permission", **data})
         return self.permission
 
-    async def execute_raw(self, statement, permission_id, server_id):
+    async def execute_raw(self, statement: str, permission_id: str, server_id: str) -> int:
+        assert self.permission is not None
         assert self.permission.object_permission_id == permission_id
-        current = self.permission.mcp_servers
-        if "array_remove" in statement:
-            current = [item for item in current if item != SpecialMCPServerNames.no_mcp_servers.value]
+        current: Final = [
+            item
+            for item in self.permission.mcp_servers or ()
+            if not ("array_remove" in statement and item == SpecialMCPServerNames.no_mcp_servers.value)
+        ]
         self.permission = self.permission.model_copy(update={"mcp_servers": list(dict.fromkeys([*current, server_id]))})
         return 1
 
 
+class CatalogManager(MCPServerManager):
+    tool_names: tuple[str, ...] | None = ()
+
+    @override
+    async def get_tools_from_server(self, server: MCPServer, *args: object, **kwargs: object) -> list[MCPTool]:
+        if self.tool_names is None:
+            raise MCPServerListError(ConnectionError("Upstream is unavailable"), server.name)
+        return [
+            MCPTool(name=name, description="", input_schema={}, handler=lambda: None, server_id=server.server_id)
+            for name in self.tool_names
+        ]
+
+
+class Workflow(NamedTuple):
+    service: MCPAccessRequestService
+    client: PrismaClient
+    db: Database
+    manager: CatalogManager
+
+
 @pytest.fixture
-def workflow(monkeypatch):
+def workflow(monkeypatch: pytest.MonkeyPatch) -> Workflow:
     from litellm.proxy import proxy_server
     from litellm.proxy.mcp_server import mcp_server_manager
 
-    manager = MCPServerManager()
+    manager: Final = CatalogManager()
     manager.registry = {
         "search": MCPServer(
             server_id="search",
@@ -202,8 +243,8 @@ def workflow(monkeypatch):
     }
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
-    db = Database()
-    return MCPAccessRequestService(manager), SimpleNamespace(db=db), db
+    db: Final = Database()
+    return Workflow(MCPAccessRequestService(manager), cast(PrismaClient, SimpleNamespace(db=db)), db, manager)
 
 
 @pytest.mark.asyncio
@@ -212,31 +253,27 @@ def workflow(monkeypatch):
     [(None, True, ("find", "lookup", "read")), ([], True, ("find", "lookup", "read")), (None, False, ())],
 )
 async def test_catalog_lists_tool_names_on_a_cold_worker(
-    workflow, monkeypatch, allowed_tools, upstream_available, expected_names
-):
-    service, client, _ = workflow
-    server = service.manager.registry["open"]
+    workflow: Workflow, allowed_tools: list[str] | None, upstream_available: bool, expected_names: tuple[str, ...]
+) -> None:
+    service: Final = workflow.service
+    client: Final = workflow.client
+    server: Final = service.manager.registry["open"]
     server.url = "https://upstream.example.test/mcp"
     server.allow_all_keys = False
     server.allowed_tools = allowed_tools
 
-    async def list_tools_result(self, raise_on_error=False):
-        if not upstream_available:
-            raise ConnectionError("Upstream is unavailable")
-        return ListToolsResult(
-            tools=[Tool(name=name, inputSchema={"type": "object"}) for name in ("read", "lookup", "find")]
-        )
-
-    monkeypatch.setattr(MCPClient, "list_tools_result", list_tools_result)
-    catalog = await service.list_catalog(MEMBER, client, search="Open")
+    workflow.manager.tool_names = ("read", "lookup", "find") if upstream_available else None
+    catalog: Final = await service.list_catalog(MEMBER, client, search="Open")
     assert [(item.access_status, item.tool_names) for item in catalog.servers] == [("not_granted", expected_names)]
 
 
 @pytest.mark.asyncio
-async def test_catalog_only_exposes_safe_opt_in_metadata_with_team_status(workflow):
-    service, client, db = workflow
+async def test_catalog_only_exposes_safe_opt_in_metadata_with_team_status(workflow: Workflow) -> None:
+    service: Final = workflow.service
+    client: Final = workflow.client
+    db: Final = workflow.db
     await db.litellm_mcpaccessrequest.create({})
-    result = await service.list_catalog(MEMBER, client, team_id="team")
+    result: Final = await service.list_catalog(MEMBER, client, team_id="team")
     assert result.team_id == "team"
     assert [entry.access_status for entry in result.servers] == ["granted", "pending"]
     assert result.servers[1].model_dump(mode="json") == {
@@ -250,51 +287,64 @@ async def test_catalog_only_exposes_safe_opt_in_metadata_with_team_status(workfl
         "auth_type": None,
         "access_status": "pending",
         "pending_request_id": "request",
+        "personal_request_pending": False,
+        "pending_request_team_ids": ["team"],
     }
-    filtered = await service.list_catalog(MEMBER, client, team_id="team", search="INDEXING", only_ungranted=True)
+    filtered: Final = await service.list_catalog(MEMBER, client, team_id="team", search="INDEXING", only_ungranted=True)
     assert filtered.servers == (result.servers[1],)
 
 
 @pytest.mark.asyncio
-async def test_default_catalog_includes_team_access_but_personal_requests_remain_independent(workflow):
-    service, client, db = workflow
+async def test_default_catalog_includes_team_access_but_personal_requests_remain_independent(
+    workflow: Workflow,
+) -> None:
+    service: Final = workflow.service
+    client: Final = workflow.client
+    db: Final = workflow.db
     db.team_permission_id = "permission"
     db.permission = LiteLLM_ObjectPermissionTable(object_permission_id="permission", mcp_servers=["search"])
-    personal_key = MEMBER.model_copy(update={"team_id": None})
-    catalog = await service.list_catalog(personal_key, client)
+    personal_key: Final = MEMBER.model_copy(update={"team_id": None})
+    catalog: Final = await service.list_catalog(personal_key, client)
     assert {item.server_id: item.access_status for item in catalog.servers} == {"open": "granted", "search": "granted"}
-    request = await service.create_request(personal_key, client, CreateMCPAccessRequestBody(server_id="search"))
+    request: Final = await service.create_request(personal_key, client, CreateMCPAccessRequestBody(server_id="search"))
     assert request.target_user_id == personal_key.user_id
 
 
 @pytest.mark.asyncio
-async def test_default_catalog_includes_pending_team_requests(workflow):
-    service, client, _ = workflow
-    request = await service.create_request(
+async def test_default_catalog_includes_pending_team_requests(workflow: Workflow) -> None:
+    service: Final = workflow.service
+    client: Final = workflow.client
+    request: Final = await service.create_request(
         TEAM_ADMIN, client, CreateMCPAccessRequestBody(server_id="search", team_id="team")
     )
-    catalog = await service.list_catalog(MEMBER, client, search="Search")
-    assert [(item.access_status, item.pending_request_id) for item in catalog.servers] == [
-        ("pending", request.request_id)
-    ]
+    catalog: Final = await service.list_catalog(MEMBER, client, search="Search")
+    assert [
+        (item.access_status, item.pending_request_id, item.personal_request_pending, item.pending_request_team_ids)
+        for item in catalog.servers
+    ] == [("pending", request.request_id, False, ("team",))]
 
 
 @pytest.mark.asyncio
-async def test_catalog_prioritizes_denied_tools_over_the_allowlist(workflow):
-    service, client, _ = workflow
-    server = service.manager.registry["search"]
+async def test_catalog_prioritizes_denied_tools_over_the_allowlist(workflow: Workflow) -> None:
+    service: Final = workflow.service
+    client: Final = workflow.client
+    server: Final = service.manager.registry["search"]
     server.allowed_tools = ["find", "lookup"]
     server.disallowed_tools = ["lookup"]
-    catalog = await service.list_catalog(MEMBER, client, search="Search")
+    catalog: Final = await service.list_catalog(MEMBER, client, search="Search")
     assert [item.tool_names for item in catalog.servers] == [("find",)]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("caller", "team_id"), [(MEMBER, None), (TEAM_ADMIN, "team")])
-async def test_toolset_access_counts_as_already_granted(workflow, monkeypatch, caller, team_id):
+async def test_toolset_access_counts_as_already_granted(
+    workflow: Workflow, monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, team_id: str | None
+) -> None:
     from litellm.proxy import proxy_server
 
-    service, client, db = workflow
+    service: Final = workflow.service
+    client: Final = workflow.client
+    db: Final = workflow.db
     db.permission = LiteLLM_ObjectPermissionTable(object_permission_id="permission", mcp_toolsets=["search-tools"])
     if team_id is None:
         db.user_permission_id = "permission"
@@ -305,7 +355,7 @@ async def test_toolset_access_counts_as_already_granted(workflow, monkeypatch, c
     monkeypatch.setattr(
         proxy_server, "mcp_state_cache", SimpleNamespace(async_get_cache=AsyncMock(return_value={"search": ["lookup"]}))
     )
-    body = CreateMCPAccessRequestBody(server_id="search", team_id=team_id)
+    body: Final = CreateMCPAccessRequestBody(server_id="search", team_id=team_id)
     with pytest.raises(HTTPException, match="already has access") as duplicate:
         await service.create_request(caller, client, body)
     assert duplicate.value.status_code == 409
@@ -313,11 +363,13 @@ async def test_toolset_access_counts_as_already_granted(workflow, monkeypatch, c
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("has_partial_index", [True, False])
-async def test_default_target_is_user_even_for_a_team_key(workflow, has_partial_index):
-    service, client, db = workflow
+async def test_default_target_is_user_even_for_a_team_key(workflow: Workflow, has_partial_index: bool) -> None:
+    service: Final = workflow.service
+    client: Final = workflow.client
+    db: Final = workflow.db
     db.litellm_mcpaccessrequest.enforce_pending_uniqueness = has_partial_index
-    body = CreateMCPAccessRequestBody(server_id="search", reason="Need lookup")
-    request = await service.create_request(MEMBER, client, body)
+    body: Final = CreateMCPAccessRequestBody(server_id="search", reason="Need lookup")
+    request: Final = await service.create_request(MEMBER, client, body)
     assert (request.target_type, request.target_user_id, request.team_id, request.requested_by_email) == (
         "user",
         "member",
@@ -328,18 +380,21 @@ async def test_default_target_is_user_even_for_a_team_key(workflow, has_partial_
     with pytest.raises(HTTPException, match="already pending") as duplicate:
         await service.create_request(MEMBER, client, body)
     assert duplicate.value.status_code == 409
-    personal = await service.list_catalog(MEMBER, client)
-    team = await service.list_catalog(MEMBER, client, team_id="team")
+    personal: Final = await service.list_catalog(MEMBER, client)
+    team: Final = await service.list_catalog(MEMBER, client, team_id="team")
     assert personal.servers[1].pending_request_id == request.request_id
+    assert personal.servers[1].personal_request_pending is True
+    assert personal.servers[1].pending_request_team_ids == ()
     assert team.servers[1].access_status == "not_granted"
 
 
 @pytest.mark.asyncio
-async def test_team_admin_can_submit_independently_of_a_personal_request(workflow):
-    service, client, _ = workflow
+async def test_team_admin_can_submit_independently_of_a_personal_request(workflow: Workflow) -> None:
+    service: Final = workflow.service
+    client: Final = workflow.client
     await service.create_request(MEMBER, client, CreateMCPAccessRequestBody(server_id="search"))
-    body = CreateMCPAccessRequestBody(server_id="search", team_id="team")
-    request = await service.create_request(TEAM_ADMIN, client, body)
+    body: Final = CreateMCPAccessRequestBody(server_id="search", team_id="team")
+    request: Final = await service.create_request(TEAM_ADMIN, client, body)
     assert (request.target_type, request.target_user_id, request.team_id, request.team_alias) == (
         "team",
         None,
@@ -349,6 +404,10 @@ async def test_team_admin_can_submit_independently_of_a_personal_request(workflo
     with pytest.raises(HTTPException, match="already pending") as duplicate:
         await service.create_request(TEAM_ADMIN, client, body)
     assert duplicate.value.status_code == 409
+    catalog: Final = await service.list_catalog(MEMBER, client, search="Search")
+    assert [(item.personal_request_pending, item.pending_request_team_ids) for item in catalog.servers] == [
+        (True, ("team",))
+    ]
 
 
 @pytest.mark.asyncio
@@ -365,8 +424,11 @@ async def test_team_admin_can_submit_independently_of_a_personal_request(workflo
         (MEMBER, None, "open", 409),
     ],
 )
-async def test_request_rejects_invalid_or_already_granted_targets(workflow, caller, team, server, code):
-    service, client, _ = workflow
+async def test_request_rejects_invalid_or_already_granted_targets(
+    workflow: Workflow, caller: UserAPIKeyAuth, team: str | None, server: str, code: int
+) -> None:
+    service: Final = workflow.service
+    client: Final = workflow.client
     with pytest.raises(HTTPException) as error:
         await service.create_request(caller, client, CreateMCPAccessRequestBody(server_id=server, team_id=team))
     assert error.value.status_code == code
@@ -382,15 +444,19 @@ async def test_request_rejects_invalid_or_already_granted_targets(workflow, call
         (UserAPIKeyAuth(user_id="stranger"), set(), set()),
     ],
 )
-async def test_list_only_exposes_own_team_or_reviewable_requests(workflow, caller, ids, reviewable):
-    service, client, db = workflow
+async def test_list_only_exposes_own_team_or_reviewable_requests(
+    workflow: Workflow, caller: UserAPIKeyAuth, ids: set[str], reviewable: set[str]
+) -> None:
+    service: Final = workflow.service
+    client: Final = workflow.client
+    db: Final = workflow.db
     db.litellm_mcpaccessrequest.rows = {
         "own": _row(request_id="own", team_id="prior", status="approved", created_at=STAMP + timedelta(days=1)),
         "team": _row(request_id="team", server_id="open", requested_by="teammate"),
         "owned": _row(request_id="owned", team_id="other", requested_by="teammate"),
         "unrelated": _row(request_id="unrelated", team_id="other", server_id="open", requested_by="teammate"),
     }
-    result = await service.list_requests(caller, client)
+    result: Final = await service.list_requests(caller, client)
     assert {record.request_id for record in result.requests} == ids
     assert {record.request_id for record in result.requests if record.can_review} == reviewable
     assert result.total == len(ids)
@@ -398,23 +464,29 @@ async def test_list_only_exposes_own_team_or_reviewable_requests(workflow, calle
 
 
 @pytest.mark.asyncio
-async def test_list_filters_and_orders_overlapping_review_and_requester_access(workflow):
-    service, client, db = workflow
+async def test_list_filters_and_orders_overlapping_review_and_requester_access(workflow: Workflow) -> None:
+    service: Final = workflow.service
+    client: Final = workflow.client
+    db: Final = workflow.db
     db.litellm_mcpaccessrequest.rows = {
         "older": _row(request_id="older", team_id="team", requested_by=OWNER.user_id),
         "newer": _row(request_id="newer", team_id="team", created_at=STAMP + timedelta(days=1)),
         "different-team": _row(request_id="different-team", team_id="other"),
         "different-server": _row(request_id="different-server", server_id="open", requested_by=OWNER.user_id),
     }
-    result = await service.list_requests(OWNER, client, team_id="team", server_id="search")
+    result: Final = await service.list_requests(OWNER, client, team_id="team", server_id="search")
     assert tuple(record.request_id for record in result.requests) == ("newer", "older")
     assert (result.total, result.pending_count) == (2, 2)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("existing", [True, False])
-async def test_owner_approval_only_adds_team_permission_then_refreshes_cache(workflow, monkeypatch, existing):
-    service, client, db = workflow
+async def test_owner_approval_only_adds_team_permission_then_refreshes_cache(
+    workflow: Workflow, monkeypatch: pytest.MonkeyPatch, existing: bool
+) -> None:
+    service: Final = workflow.service
+    client: Final = workflow.client
+    db: Final = workflow.db
     await db.litellm_mcpaccessrequest.create({})
     if existing:
         db.team_permission_id = "permission"
@@ -424,23 +496,24 @@ async def test_owner_approval_only_adds_team_permission_then_refreshes_cache(wor
             mcp_access_groups=["other-group"],
             vector_stores=["store"],
         )
-    initial = db.permission
-    observed = []
+    initial: Final = db.permission
+    observed: Final[list[tuple[str, object]]] = []
 
-    async def invalidate(ids, cache):
+    async def invalidate(ids: tuple[str | None, ...], cache: object) -> None:
         assert db.committed
         observed.append(("permission", ids))
 
-    async def refresh(team, cache, logging):
+    async def refresh(team: SimpleNamespace, cache: object, logging: object) -> None:
         assert db.committed
         observed.append(("team", team.team_id))
 
     monkeypatch.setattr(access_request_service, "invalidate_cached_object_permissions", invalidate)
     monkeypatch.setattr(team_endpoints, "refresh_cached_team", refresh)
-    body = ReviewMCPAccessRequestBody(review_notes="Approved for indexing")
-    result = await service.approve_request(OWNER, client, "request", body, object(), object())
+    body: Final = ReviewMCPAccessRequestBody(review_notes="Approved for indexing")
+    result: Final = await service.approve_request(OWNER, client, "request", body, object(), object())
     assert (result.status, result.reviewed_by, result.review_notes) == ("approved", "owner", body.review_notes)
-    assert db.permission.mcp_servers == ([*initial.mcp_servers, "search"] if initial else ["search"])
+    assert db.permission is not None
+    assert db.permission.mcp_servers == ([*(initial.mcp_servers or ()), "search"] if initial else ["search"])
     if initial:
         assert db.permission.model_dump(exclude={"mcp_servers"}) == initial.model_dump(exclude={"mcp_servers"})
     assert observed == [("permission", ("permission" if existing else None, "permission")), ("team", "team")]
@@ -452,9 +525,13 @@ async def test_owner_approval_only_adds_team_permission_then_refreshes_cache(wor
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("existing", [True, False])
-async def test_approval_grants_only_the_user_and_refreshes_their_entitlement_cache(workflow, monkeypatch, existing):
-    service, client, db = workflow
-    request = await service.create_request(MEMBER, client, CreateMCPAccessRequestBody(server_id="search"))
+async def test_approval_grants_only_the_user_and_refreshes_their_entitlement_cache(
+    workflow: Workflow, monkeypatch: pytest.MonkeyPatch, existing: bool
+) -> None:
+    service: Final = workflow.service
+    client: Final = workflow.client
+    db: Final = workflow.db
+    request: Final = await service.create_request(MEMBER, client, CreateMCPAccessRequestBody(server_id="search"))
     if existing:
         db.user_permission_id = "permission"
         db.permission = LiteLLM_ObjectPermissionTable(
@@ -462,22 +539,23 @@ async def test_approval_grants_only_the_user_and_refreshes_their_entitlement_cac
             mcp_servers=["previous", SpecialMCPServerNames.no_mcp_servers.value],
             agents=["agent"],
         )
-    observed = []
+    observed: Final[list[tuple[str | None, ...]]] = []
 
-    async def invalidate(ids, cache):
+    async def invalidate(ids: tuple[str | None, ...], cache: object) -> None:
         assert db.committed
         observed.append(ids)
 
-    async def evict(keys, cache):
+    async def evict(keys: tuple[str, ...], cache: object) -> None:
         assert db.committed
         observed.append(keys)
 
     monkeypatch.setattr(access_request_service, "invalidate_cached_object_permissions", invalidate)
     monkeypatch.setattr(access_request_service, "evict_and_broadcast", evict)
-    reviewed = await service.approve_request(
+    reviewed: Final = await service.approve_request(
         OWNER, client, request.request_id, ReviewMCPAccessRequestBody(), object(), object()
     )
     assert (reviewed.status, reviewed.target_user_id, db.team_permission_id) == ("approved", "member", None)
+    assert db.permission is not None
     assert db.permission.mcp_servers == (["previous", "search"] if existing else ["search"])
     assert db.permission.agents == (["agent"] if existing else [])
     assert db.user_permission_id == "permission"
@@ -499,11 +577,13 @@ async def test_approval_grants_only_the_user_and_refreshes_their_entitlement_cac
         LitellmUserRoles.ORG_ADMIN,
     ],
 )
-async def test_review_roles_without_server_ownership_cannot_decide(workflow, role):
-    service, client, db = workflow
+async def test_review_roles_without_server_ownership_cannot_decide(workflow: Workflow, role: LitellmUserRoles) -> None:
+    service: Final = workflow.service
+    client: Final = workflow.client
+    db: Final = workflow.db
     await db.litellm_mcpaccessrequest.create({})
-    caller = UserAPIKeyAuth(user_id="reader", user_role=role)
-    body = ReviewMCPAccessRequestBody()
+    caller: Final = UserAPIKeyAuth(user_id="reader", user_role=role)
+    body: Final = ReviewMCPAccessRequestBody()
     with pytest.raises(HTTPException) as denied:
         await service.deny_request(caller, client, "request", body)
     with pytest.raises(HTTPException) as approved:
@@ -513,11 +593,13 @@ async def test_review_roles_without_server_ownership_cannot_decide(workflow, rol
 
 
 @pytest.mark.asyncio
-async def test_proxy_admin_denial_records_notes_without_grant(workflow):
-    service, client, db = workflow
+async def test_proxy_admin_denial_records_notes_without_grant(workflow: Workflow) -> None:
+    service: Final = workflow.service
+    client: Final = workflow.client
+    db: Final = workflow.db
     await db.litellm_mcpaccessrequest.create({})
-    body = ReviewMCPAccessRequestBody(review_notes="Use approved source")
-    result = await service.deny_request(ADMIN, client, "request", body)
+    body: Final = ReviewMCPAccessRequestBody(review_notes="Use approved source")
+    result: Final = await service.deny_request(ADMIN, client, "request", body)
     assert (result.status, result.review_notes, result.reviewed_by) == ("denied", body.review_notes, "proxy_admin")
     assert db.permission is None
     with pytest.raises(HTTPException, match="already been decided") as repeated:

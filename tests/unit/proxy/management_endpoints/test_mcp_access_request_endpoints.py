@@ -1,5 +1,6 @@
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from types import SimpleNamespace
+from typing import Final, Literal, NamedTuple
 from unittest.mock import AsyncMock
 
 import pytest
@@ -17,13 +18,29 @@ from litellm.proxy.mcp_server.access_request_models import (
 )
 
 
+@dataclass(frozen=True)
+class Service:
+    list_catalog: AsyncMock
+    create_request: AsyncMock
+    list_requests: AsyncMock
+    approve_request: AsyncMock
+    deny_request: AsyncMock
+
+
+class API(NamedTuple):
+    client: TestClient
+    service: Service
+    caller: UserAPIKeyAuth
+    db: object
+
+
 @pytest.fixture
-def api():
-    app = FastAPI()
+def api() -> API:
+    app: Final = FastAPI()
     app.include_router(endpoints.router)
-    caller = UserAPIKeyAuth(user_id="member", team_id="team")
-    db = object()
-    service = SimpleNamespace(
+    caller: Final = UserAPIKeyAuth(user_id="member", team_id="team")
+    db: Final = object()
+    service: Final = Service(
         list_catalog=AsyncMock(return_value=MCPCatalogResponse(servers=(), team_id="team", total=0)),
         create_request=AsyncMock(),
         list_requests=AsyncMock(
@@ -43,27 +60,25 @@ def api():
         endpoints._get_service: lambda: service,
         endpoints._get_database: lambda: db,
     }
-    return TestClient(app), service, caller, db
+    return API(TestClient(app), service, caller, db)
 
 
-def test_catalog_query_parameters_and_response(api):
-    client, service, caller, db = api
-    response = client.get("/v1/mcp/catalog?team_id=team&search=lookup&only_ungranted=true")
+def test_catalog_query_parameters_and_response(api: API) -> None:
+    response: Final = api.client.get("/v1/mcp/catalog?team_id=team&search=lookup&only_ungranted=true")
     assert response.status_code == 200
     assert response.json() == {"servers": [], "team_id": "team", "total": 0}
-    service.list_catalog.assert_awaited_once_with(caller, db, "team", "lookup", True)
+    api.service.list_catalog.assert_awaited_once_with(api.caller, api.db, "team", "lookup", True)
 
 
-def test_list_query_parameters_and_response(api):
-    client, service, caller, db = api
-    response = client.get("/v1/mcp/access_requests?status=pending&team_id=team&server_id=search")
+def test_list_query_parameters_and_response(api: API) -> None:
+    response: Final = api.client.get("/v1/mcp/access_requests?status=pending&team_id=team&server_id=search")
     assert response.status_code == 200
     assert response.json() == {"requests": [], "total": 0, "pending_count": 0, "approved_count": 0, "denied_count": 0}
-    service.list_requests.assert_awaited_once_with(caller, db, "pending", "team", "search")
+    api.service.list_requests.assert_awaited_once_with(api.caller, api.db, "pending", "team", "search")
 
 
-def _request_record():
-    when = datetime(2026, 1, 1, tzinfo=UTC)
+def _request_record() -> MCPAccessRequestRecord:
+    when: Final = datetime(2026, 1, 1, tzinfo=UTC)
     return MCPAccessRequestRecord(
         request_id="request",
         server_id="search",
@@ -85,27 +100,29 @@ def _request_record():
     )
 
 
-def test_creation_accepts_omitted_team_and_returns_created_record(api):
-    client, service, caller, db = api
-    record = _request_record()
-    service.create_request.return_value = record
-    response = client.post("/v1/mcp/access_requests", json={"server_id": "search"})
+def test_creation_accepts_omitted_team_and_returns_created_record(api: API) -> None:
+    record: Final = _request_record()
+    api.service.create_request.return_value = record
+    response: Final = api.client.post("/v1/mcp/access_requests", json={"server_id": "search"})
     assert response.status_code == 201
     assert response.json() == record.model_dump(mode="json")
-    service.create_request.assert_awaited_once_with(caller, db, CreateMCPAccessRequestBody(server_id="search"))
+    api.service.create_request.assert_awaited_once_with(
+        api.caller, api.db, CreateMCPAccessRequestBody(server_id="search")
+    )
 
 
 @pytest.mark.parametrize("decision", ["approve", "deny"])
-def test_review_routes_forward_notes_and_propagate_conflicts(api, decision):
+def test_review_routes_forward_notes_and_propagate_conflicts(api: API, decision: Literal["approve", "deny"]) -> None:
     from litellm.proxy import proxy_server
 
-    client, service, caller, db = api
-    review = getattr(service, f"{decision}_request")
+    review: Final = api.service.approve_request if decision == "approve" else api.service.deny_request
     review.side_effect = HTTPException(status_code=409, detail="Already decided")
-    response = client.post(f"/v1/mcp/access_requests/request/{decision}", json={"review_notes": "Duplicate"})
+    response: Final = api.client.post(f"/v1/mcp/access_requests/request/{decision}", json={"review_notes": "Duplicate"})
     assert response.status_code == 409
     assert response.json() == {"detail": "Already decided"}
-    dependencies = (proxy_server.user_api_key_cache, proxy_server.proxy_logging_obj) if decision == "approve" else ()
+    dependencies: Final = (
+        (proxy_server.user_api_key_cache, proxy_server.proxy_logging_obj) if decision == "approve" else ()
+    )
     review.assert_awaited_once_with(
-        caller, db, "request", ReviewMCPAccessRequestBody(review_notes="Duplicate"), *dependencies
+        api.caller, api.db, "request", ReviewMCPAccessRequestBody(review_notes="Duplicate"), *dependencies
     )
