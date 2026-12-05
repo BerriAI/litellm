@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from mcp.types import CallToolResult, TextContent
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 
 import httpx
@@ -1653,6 +1653,104 @@ def _echo_tool_listed() -> AbstractContextManager[object]:
             )
         ),
     )
+
+
+_FAILED_ROUND_TWO_BODY: Final = MappingProxyType(
+    {
+        **_ROUND_TWO_BODY,
+        "status": "failed",
+        "output": (),
+        "error": MappingProxyType({"code": "server_error", "message": "The model stopped mid-answer"}),
+    }
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "round_two",
+    [
+        pytest.param(
+            lambda: httpx.Response(200, content=json.dumps(_FAILED_ROUND_TWO_BODY, default=dict)),
+            id="round two answers status failed",
+        ),
+        pytest.param(
+            lambda: httpx.Response(200, content=json.dumps({**_FAILED_ROUND_TWO_BODY, "usage": None}, default=dict)),
+            id="round two answers status failed without usage",
+        ),
+    ],
+)
+async def test_non_stream_auto_execute_whose_follow_up_answers_status_failed_is_not_retried(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    round_two: Callable[[], httpx.Response],
+):
+    def attempt() -> tuple[httpx.Response, httpx.Response]:
+        return httpx.Response(200, content=json.dumps(_ROUND_ONE_BODY, default=dict)), round_two()
+
+    provider: Final = _serve_responses(respx_mock, monkeypatch, (*attempt(), *attempt(), *attempt()))
+    call_tool: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.6",
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "sk-mcp-rounds",
+                    "api_base": "https://mcp-rounds.example.com/v1",
+                },
+            }
+        ],
+        num_retries=2,
+        retry_after=0,
+    )
+
+    with _echo_tool_listed(), pytest.raises(litellm.InternalServerError, match="The model stopped mid-answer"):
+        await router.aresponses(model="gpt-5.6", input="Call echo with PING", tools=[dict(_ECHO_MCP_TOOL)])
+
+    assert provider.call_count == 2
+    assert call_tool.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_non_stream_auto_execute_whose_follow_up_answers_http_500_is_retried(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    provider: Final = _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (
+            httpx.Response(200, content=json.dumps(_ROUND_ONE_BODY, default=dict)),
+            httpx.Response(500, json={"error": {"message": "upstream overloaded"}}),
+            httpx.Response(200, content=json.dumps(_ROUND_ONE_BODY, default=dict)),
+            httpx.Response(200, content=json.dumps(_ROUND_TWO_BODY, default=dict)),
+        ),
+    )
+    call_tool: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.6",
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "sk-mcp-rounds",
+                    "api_base": "https://mcp-rounds.example.com/v1",
+                },
+            }
+        ],
+        num_retries=2,
+        retry_after=0,
+    )
+
+    with _echo_tool_listed():
+        response: Final = await router.aresponses(
+            model="gpt-5.6", input="Call echo with PING", tools=[dict(_ECHO_MCP_TOOL)]
+        )
+
+    assert response.status == "completed"
+    assert provider.call_count == 4
+    assert call_tool.await_count == 2
 
 
 _ALLOWED_ONLY_ANOTHER_TOOL: Final = {

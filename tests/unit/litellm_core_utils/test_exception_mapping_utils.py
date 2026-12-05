@@ -1296,6 +1296,38 @@ def test_bedrock_mantle_openai_envelope_context_overflow_maps_to_context_window_
     assert "prompt is too long" in excinfo.value.message
 
 
+def test_bedrock_mantle_gpt_oss_chat_overflow_maps_to_context_window_exceeded():
+    from litellm.llms.base_llm.chat.transformation import BaseLLMException
+
+    provider_message = (
+        'ErrorEvent { error: APIError { type: "BadRequestError", code: Some(400), message: "Input length (165068) '
+        "exceeds model's maximum context length (131072).\", param: None } }"
+    )
+    original_exception = BaseLLMException(
+        status_code=400,
+        message=json.dumps(
+            {
+                "error": {
+                    "code": "validation_error",
+                    "message": provider_message,
+                    "param": None,
+                    "type": "invalid_request_error",
+                }
+            }
+        ),
+    )
+
+    with pytest.raises(litellm.ContextWindowExceededError) as excinfo:
+        exception_type(
+            model="openai.gpt-oss-20b",
+            original_exception=original_exception,
+            custom_llm_provider="bedrock_mantle",
+        )
+
+    assert excinfo.value.status_code == 400
+    assert "prompt is too long: 165068 tokens > 131072 maximum" in excinfo.value.message
+
+
 def test_bedrock_mantle_streamed_context_overflow_event_maps_to_context_window_exceeded():
     from litellm.responses.streaming_iterator import _map_stream_error_to_exception
 

@@ -83,6 +83,7 @@ from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.otel.routing import routing_decision_attributes
 from litellm.integrations.otel.runtime import phase_attributes, phase_event, phase_span
+from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import (
@@ -8702,7 +8703,11 @@ class Router:
             response = add_retry_headers_to_response(response=response, attempted_retries=0, max_retries=None)
             return response
         except Exception as e:
-            if is_guardrail_intervention(e) or isinstance(e, UnresolvablePreviousResponseError):
+            if (
+                is_guardrail_intervention(e)
+                or isinstance(e, UnresolvablePreviousResponseError)
+                or is_agentic_followup_failure(e)
+            ):
                 raise
             current_attempt = None
             original_exception = e
@@ -8806,7 +8811,7 @@ class Router:
                     return response
 
                 except Exception as e:
-                    if isinstance(e, UnresolvablePreviousResponseError):
+                    if isinstance(e, UnresolvablePreviousResponseError) or is_agentic_followup_failure(e):
                         raise
                     # Always track the latest error so we raise the most
                     # recent exception instead of the first one.

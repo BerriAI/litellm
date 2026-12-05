@@ -30,6 +30,7 @@ from litellm.constants import (
     STREAM_SSE_DONE_STRING,
 )
 from litellm.exceptions import MidStreamFallbackError, RateLimitError
+from litellm.litellm_core_utils.agentic_followup_failure import mark_agentic_followup_failure, mark_failed_response
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, process_response_headers
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
@@ -363,12 +364,16 @@ def failed_response_exception(
     if usage_and_cost is not None:
         logging_obj.record_partial_usage_for_failure(*usage_and_cost)
     error: Final = _event_field(response, "error")
-    return _map_stream_error_to_exception(
+    failure: Final = _map_stream_error_to_exception(
         error if error is not None else {"message": "The provider reported a failed response"},
         model,
         custom_llm_provider,
         headers=headers,
     )
+    mark_failed_response(failure)
+    if usage_and_cost is not None:
+        mark_agentic_followup_failure(failure)
+    return failure
 
 
 def checked_responses_api_response(

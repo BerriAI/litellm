@@ -984,6 +984,7 @@ def _map_openai_like_exception(
 _BEDROCK_MANTLE_CONTEXT_WINDOW_PATTERNS: Final = (
     re.compile(r"prompt tokens \((\d+)\) exceed model maximum \((\d+)\)"),
     re.compile(r"The engine prompt length (\d+) exceeds the max_model_len (\d+)"),
+    re.compile(r"Input length \((\d+)\) exceeds model's maximum context length \((\d+)\)"),
 )
 _BEDROCK_MANTLE_CONTEXT_LENGTH_EXCEEDED_CODE_PATTERN: Final = re.compile(
     r"""\\?["']code\\?["']\s*:\s*\\?["']context_length_exceeded\\?["']"""
