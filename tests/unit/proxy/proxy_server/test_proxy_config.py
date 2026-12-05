@@ -55,6 +55,8 @@ from litellm.proxy.proxy_server import (
     resolve_routing_plugins,
     validate_auto_router_capability_limits,
     validate_deployment_access_windows,
+    validate_deployment_model_info,
+    validate_deployment_wildcard_order,
     validate_deployment_complexity_router_placement,
     validate_deployment_max_agentic_loops,
 )
@@ -6736,6 +6738,40 @@ def test_validate_deployment_access_windows_rejects_unknown_timezone():
 
     with pytest.raises(ValueError, match="Mars/Olympus"):
         validate_deployment_access_windows(model)
+
+
+@pytest.mark.parametrize("order", ["1", 1.0, 1.5, True, [1], 2**63, -(2**63) - 1])
+def test_validate_deployment_wildcard_order_rejects_what_is_not_a_signed_64_bit_integer(order: object):
+    model: Final = {
+        "model_name": "or/*",
+        "litellm_params": {"model": "openai/*"},
+        "model_info": {"wildcard_order": order},
+    }
+
+    with pytest.raises(ValueError, match=r"'or/\*'.*wildcard_order"):
+        validate_deployment_wildcard_order(model)
+
+
+@pytest.mark.parametrize("model_info", [{"wildcard_order": 2**63 - 1}, {"wildcard_order": -(2**63)}, {"wildcard_order": None}, {}])
+def test_validate_deployment_wildcard_order_accepts_an_integer_or_none(model_info: dict[str, object]):
+    model: Final = {"model_name": "or/*", "litellm_params": {"model": "openai/*"}, "model_info": model_info}
+
+    assert validate_deployment_wildcard_order(model) is None
+    assert Deployment.model_validate(model).model_info.wildcard_order == model_info.get("wildcard_order")
+
+
+@pytest.mark.parametrize(
+    ("model_info", "named"),
+    [
+        ({"wildcard_order": "1"}, "wildcard_order"),
+        ({"access_windows": [{"start": "25:00", "end": "06:00", "team_ids": ["t"]}]}, "access_windows"),
+    ],
+)
+def test_a_config_deployment_with_a_malformed_model_info_field_is_refused(model_info: dict[str, object], named: str):
+    model: Final = {"model_name": "or/*", "litellm_params": {"model": "openai/*"}, "model_info": model_info}
+
+    with pytest.raises(ValueError, match=named):
+        validate_deployment_model_info(model)
 
 
 def test_validate_deployment_access_windows_accepts_valid_and_absent():

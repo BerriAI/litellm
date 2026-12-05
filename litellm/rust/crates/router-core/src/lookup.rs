@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use jiff::Timestamp;
 use litellm_python_compat::truthy::json_truthy as truthy;
 use serde_json::{Map, Value, json};
 
@@ -672,6 +673,7 @@ impl<'a> Lookup<'a> {
         team_id: Option<&str>,
         members: Option<&[String]>,
         requests: &[String],
+        now: Timestamp,
     ) -> Result<Vec<String>, Row> {
         if let Some(members) = members {
             let mut ids: Vec<String> = Vec::new();
@@ -692,7 +694,7 @@ impl<'a> Lookup<'a> {
                     return self.ids_of(&team_rows);
                 }
             }
-            let wildcard = self.wildcard_route(resolved, team_id, requests);
+            let wildcard = self.wildcard_route(resolved, team_id, requests, now);
             if !wildcard.is_empty() {
                 return self.ids_of(&wildcard);
             }
@@ -700,13 +702,14 @@ impl<'a> Lookup<'a> {
         self.ids_of(&self.all(resolved, team_id, None))
     }
 
-    /// `_core_wildcard_route_deployments`: the team router's routes for `model`, else the global
-    /// router's.
+    /// `_core_wildcard_route_deployments`: the team router's routes for `model` unless the global
+    /// router's hold a lower `wildcard_order`.
     pub fn wildcard_route(
         &self,
         model: &str,
         team_id: Option<&str>,
         requests: &[String],
+        now: Timestamp,
     ) -> Vec<Row> {
         let route = |router: &crate::host_index::PatternRouter| -> Vec<Value> {
             requests
@@ -722,10 +725,37 @@ impl<'a> Lookup<'a> {
             .and_then(|team| self.host.team_patterns.iter().find(|(t, _)| t == team))
             .map(|(_, router)| route(router))
             .unwrap_or_default();
-        let routed = if team_owned.is_empty() {
-            route(&self.host.patterns)
-        } else {
-            team_owned
+        let proxy_wide = route(&self.host.patterns);
+        let ordered = |entry: &Value| {
+            entry
+                .pointer("/model_info/wildcard_order")
+                .is_some_and(Value::is_i64)
+        };
+        let eligible = |route: &[Value]| {
+            let ids: std::collections::HashSet<String> = route
+                .iter()
+                .filter(|entry| {
+                    let owner = entry.pointer("/model_info/team_id");
+                    owner.is_none_or(|owner| owner.is_null() || owner.as_str() == team_id)
+                })
+                .filter_map(|entry| entry.pointer("/model_info/id").map(id_text))
+                .collect();
+            let usable = self.deployments.iter().filter(|d| ids.contains(&d.id));
+            crate::access::filter_reserved(usable.cloned().collect(), team_id, now).0
+        };
+        let overriding = (!team_owned.is_empty() && proxy_wide.iter().any(ordered))
+            .then(|| eligible(&proxy_wide))
+            .filter(|open| !crate::registry::team_wildcard_wins(&eligible(&team_owned), open));
+        let routed = match overriding {
+            Some(open) => proxy_wide
+                .into_iter()
+                .filter(|entry| {
+                    let id = entry.pointer("/model_info/id").map(id_text);
+                    open.iter().any(|d| Some(&d.id) == id.as_ref())
+                })
+                .collect(),
+            None if team_owned.is_empty() => proxy_wide,
+            None => team_owned,
         };
         routed
             .into_iter()
@@ -800,6 +830,202 @@ mod tests {
         assert_eq!(ids("tw-gpt-4o", "T1"), ["tw1"]);
         assert!(ids("gpt-4o", "T1").is_empty());
         assert!(ids("tw-gpt-4o", "T2").is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::narrower_proxy_wide_pattern_without_orders(
+        "or/*",
+        None,
+        "or/google/*",
+        None,
+        None,
+        Some("T"),
+        "team"
+    )]
+    #[case::proxy_wide_order_alone("or/*", None, "or/google/*", Some(1), None, Some("T"), "shared")]
+    #[case::team_order_alone("or/*", Some(1), "or/google/*", None, None, Some("T"), "team")]
+    #[case::lower_proxy_wide_order(
+        "or/*",
+        Some(2),
+        "or/google/*",
+        Some(1),
+        None,
+        Some("T"),
+        "shared"
+    )]
+    #[case::lower_team_order("or/*", Some(1), "or/google/*", Some(2), None, Some("T"), "team")]
+    #[case::equal_orders("or/*", Some(1), "or/google/*", Some(1), None, Some("T"), "team")]
+    #[case::large_proxy_wide_order(
+        "or/*",
+        None,
+        "or/google/*",
+        Some(i64::MAX),
+        None,
+        Some("T"),
+        "shared"
+    )]
+    #[case::narrower_team_pattern_with_proxy_wide_order(
+        "or/google/*",
+        None,
+        "or/*",
+        Some(1),
+        None,
+        Some("T"),
+        "shared"
+    )]
+    #[case::order_on_an_unrelated_pattern(
+        "or/*",
+        None,
+        "or/meta/*",
+        Some(1),
+        None,
+        Some("T"),
+        "team"
+    )]
+    #[case::order_of_another_team(
+        "or/*",
+        None,
+        "or/google/*",
+        Some(1),
+        Some("U"),
+        Some("T"),
+        "team"
+    )]
+    #[case::no_team("or/*", Some(1), "or/google/*", None, None, None, "shared")]
+    #[case::another_team("or/google/*", Some(1), "or/*", None, None, Some("U"), "shared")]
+    fn the_lower_wildcard_order_routes_a_team_and_its_own_wins_a_tie(
+        #[case] team_pattern: &str,
+        #[case] team_order: Option<i64>,
+        #[case] other_pattern: &str,
+        #[case] other_order: Option<i64>,
+        #[case] other_owner: Option<&str>,
+        #[case] team_id: Option<&str>,
+        #[case] served_by: &str,
+    ) {
+        let registry = registry(json!([
+            {"model_name": "model_name_T_1", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "team", "team_id": "T", "team_public_model_name": team_pattern,
+                            "wildcard_order": team_order}},
+            {"model_name": other_pattern, "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "shared", "team_id": other_owner, "wildcard_order": other_order}},
+        ]));
+        let model = "or/google/gemini";
+        let routed = Lookup::new(&registry).wildcard_route(
+            model,
+            team_id,
+            &[model.to_owned()],
+            Timestamp::now(),
+        );
+        let ids: Vec<Value> = routed
+            .iter()
+            .filter_map(|row| row.wire().pointer("/pattern/model_info/id").cloned())
+            .collect();
+        assert_eq!(ids, [json!(served_by)]);
+    }
+
+    #[rstest::rstest]
+    #[case::team_route_keeps_its_order(
+        json!([["or/*", "a", "T", null], ["or/*", "b", "T", 1], ["or/google/*", "c", null, 2]]),
+        &["a", "b"]
+    )]
+    #[case::proxy_wide_route_keeps_its_order(
+        json!([["or/*", "a", "T", 3], ["or/google/*", "b", null, 5], ["or/google/*", "c", null, 1]]),
+        &["b", "c"]
+    )]
+    #[case::broader_proxy_wide_pattern_is_not_consulted(
+        json!([["or/*", "a", "T", null], ["or/*", "b", null, 1], ["or/google/*", "c", null, null]]),
+        &["a"]
+    )]
+    #[case::member_of_another_team_is_not_consulted(
+        json!([["or/*", "a", "T", null], ["or/google/*", "b", "U", 1], ["or/google/*", "c", null, null]]),
+        &["a"]
+    )]
+    #[case::proxy_wide_route_serves_only_members_the_team_may_use(
+        json!([["or/*", "a", "T", 3], ["or/google/*", "b", "U", 1], ["or/google/*", "c", null, 2]]),
+        &["c"]
+    )]
+    fn the_winning_wildcard_route_lists_its_deployments_in_their_own_order(
+        #[case] routes: Value,
+        #[case] served_by: &[&str],
+    ) {
+        let entries: Vec<Value> = routes
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|route| {
+                let public = route[2].as_str().map(|_| route[0].clone());
+                let name = public.as_ref().map_or(route[0].clone(), |_| json!(format!("model_name_T_{}", route[1])));
+                json!({"model_name": name, "litellm_params": {"model": "openai/*"},
+                       "model_info": {"id": route[1], "team_id": route[2], "team_public_model_name": public,
+                                      "wildcard_order": route[3]}})
+            })
+            .collect();
+        let registry = registry(Value::Array(entries));
+        let model = "or/google/gemini";
+        let routed = Lookup::new(&registry).wildcard_route(
+            model,
+            Some("T"),
+            &[model.to_owned()],
+            Timestamp::now(),
+        );
+        let ids: Vec<Value> = routed
+            .iter()
+            .filter_map(|row| row.wire().pointer("/pattern/model_info/id").cloned())
+            .collect();
+        assert_eq!(ids, served_by);
+    }
+
+    #[rstest::rstest]
+    #[case::reserved_for_another_team("U", "team")]
+    #[case::reserved_for_the_team("T", "shared")]
+    fn a_proxy_wide_wildcard_order_routes_a_team_only_when_its_access_window_admits_the_team(
+        #[case] reserved_for: &str,
+        #[case] served_by: &str,
+    ) {
+        let registry = registry(json!([
+            {"model_name": "model_name_T_1", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "team", "team_id": "T", "team_public_model_name": "or/*"}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "shared", "wildcard_order": 1, "access_windows": [
+                {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": [reserved_for]},
+                {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": [reserved_for]},
+             ]}},
+        ]));
+        let model = "or/google/gemini";
+        let now = "2026-01-01T09:00:00Z".parse().unwrap();
+        let routed =
+            Lookup::new(&registry).wildcard_route(model, Some("T"), &[model.to_owned()], now);
+        let ids: Vec<Value> = routed
+            .iter()
+            .filter_map(|row| row.wire().pointer("/pattern/model_info/id").cloned())
+            .collect();
+        assert_eq!(ids, [json!(served_by)]);
+    }
+
+    #[rstest::rstest]
+    fn a_proxy_wide_wildcard_order_routes_a_team_only_the_deployments_it_may_call() {
+        let registry = registry(json!([
+            {"model_name": "model_name_T_1", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "team", "team_id": "T", "team_public_model_name": "or/*"}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "owned_by_u", "team_id": "U", "wildcard_order": 1}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "closed", "wildcard_order": 1, "access_windows": [
+                {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": ["U"]},
+                {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": ["U"]},
+             ]}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "open", "wildcard_order": 2}},
+        ]));
+        let model = "or/google/gemini";
+        let now = "2026-01-01T09:00:00Z".parse().unwrap();
+        let routed =
+            Lookup::new(&registry).wildcard_route(model, Some("T"), &[model.to_owned()], now);
+        let ids: Vec<Value> = routed
+            .iter()
+            .filter_map(|row| row.wire().pointer("/pattern/model_info/id").cloned())
+            .collect();
+        assert_eq!(ids, [json!("open")]);
     }
 
     fn entry(name: &str, id: &str, info: Value) -> Value {

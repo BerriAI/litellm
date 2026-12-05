@@ -56914,6 +56914,8 @@ export interface components {
             updated_at?: string | null;
             /** Updated By */
             updated_by?: string | null;
+            /** Wildcard Order */
+            wildcard_order?: number | null;
         } & {
             [key: string]: unknown;
         };

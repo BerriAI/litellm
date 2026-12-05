@@ -1,6 +1,7 @@
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
@@ -8,9 +9,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import litellm
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.access_windows import filter_reserved_deployments
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider, is_openai_compatible_endpoint
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
-from litellm.litellm_core_utils.routing_common_utils import provider_for_generic_call
+from litellm.litellm_core_utils.routing_common_utils import (
+    provider_for_generic_call,
+    team_may_use_deployment,
+    wildcard_rank,
+)
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.secret_managers.main import get_secret_str
@@ -199,9 +205,13 @@ def _routed_deployments(llm_router: "Router", model: str, team_id: str | None) -
     )
 
 
-def _is_team_deployment(deployment: Mapping[str, object]) -> bool:
+def _deployment_owner(deployment: Mapping[str, object]) -> object:
     model_info: Final = deployment.get("model_info")
-    return is_str_keyed_mapping(model_info) and model_info.get("team_id") is not None
+    return model_info.get("team_id") if is_str_keyed_mapping(model_info) else None
+
+
+def _is_team_deployment(deployment: Mapping[str, object]) -> bool:
+    return _deployment_owner(deployment) is not None
 
 
 def router_model_routes(llm_router: "Router | None", team_id: str | None) -> RouteOf:
@@ -243,23 +253,67 @@ def _patterns_tried_before(patterns: Sequence[str], regex: str) -> Sequence[str]
     return tuple(rival for rival in patterns if PatternUtils.calculate_pattern_specificity(rival) >= specificity)
 
 
-def _team_pattern_serves(llm_router: "Router", team_id: str, pattern: str, model: str) -> bool:
+@dataclass(frozen=True, slots=True)
+class TeamRouteWrite:
+    """What a team model write does to its route: the deployment it replaces or removes, and the ``model_info``
+    the written deployment is stored with, ``None`` when the write only removes one."""
+
+    replaced_id: str | None
+    model_info: Mapping[str, object] | None
+
+
+def _team_route_after(
+    llm_router: "Router", team_id: str, pattern: str, model: str, write: TeamRouteWrite
+) -> Sequence[Mapping[str, object]]:
+    written: Final = () if write.model_info is None else ({"model_info": write.model_info},)
+    kept: Final = tuple(
+        deployment
+        for deployment in llm_router.registry().deployments(pattern, source="all", team_id=team_id)
+        if _is_team_deployment(deployment) and _deployment_id(deployment) != write.replaced_id
+    )
+    team_router: Final = llm_router.registry().patterns(team=True).get(team_id)
+    if kept or written or team_router is None:
+        return (*kept, *written)
+    return tuple(deployment for deployment, _ in team_router.get_routed_deployments(model))
+
+
+def _proxy_wide_pattern_serves_instead(
+    llm_router: "Router", team_id: str, pattern: str, model: str, write: TeamRouteWrite
+) -> bool:
+    routes: Final = (
+        _team_route_after(llm_router, team_id, pattern, model, write),
+        tuple(
+            deployment
+            for deployment, _ in llm_router.registry().patterns().get_routed_deployments(model)
+            if team_may_use_deployment(_deployment_owner(deployment), team_id)
+        ),
+    )
+    now: Final = datetime.now(timezone.utc)
+    team, shared = (wildcard_rank(filter_reserved_deployments(route, team_id, now).deployments) for route in routes)
+    return shared < team
+
+
+def _team_pattern_serves(llm_router: "Router", team_id: str, pattern: str, model: str, write: TeamRouteWrite) -> bool:
     regex: Final = _ROUTER_PATTERNS.pattern_to_regex(pattern)
     if re.match(regex, model) is None or _named_deployments(llm_router, model, team_id):
+        return False
+    if _proxy_wide_pattern_serves_instead(llm_router, team_id, pattern, model, write):
         return False
     team_router: Final = llm_router.registry().patterns(team=True).get(team_id)
     patterns: Final = () if team_router is None else tuple(team_router.patterns)
     return not any(re.match(rival, model) is not None for rival in _patterns_tried_before(patterns, regex))
 
 
-def team_write_serves(llm_router: "Router | None", team_id: str, public_name: str, model: str) -> bool:
-    """Whether a request from the team for ``model`` reaches the team route named ``public_name``: the name
-    itself or an alias of it, or, for a `*` name, a model no named deployment shadows and no team pattern the
-    router tries first takes."""
+def team_write_serves(
+    llm_router: "Router | None", team_id: str, public_name: str, model: str, write: TeamRouteWrite
+) -> bool:
+    """Whether a request from the team for ``model`` reaches the team route named ``public_name`` once ``write``
+    applies: the name itself or an alias of it, or, for a `*` name, a model no named deployment shadows, no team
+    pattern the router tries first takes, and no proxy-wide pattern outranks by ``wildcard_order``."""
     target: Final = _routable_name(llm_router, model)
     if "*" not in public_name or llm_router is None:
         return target == public_name
-    return _team_pattern_serves(llm_router, team_id, public_name, target)
+    return _team_pattern_serves(llm_router, team_id, public_name, target, write)
 
 
 def _served_params(litellm_params: object, public_name: str, model: str) -> object:
