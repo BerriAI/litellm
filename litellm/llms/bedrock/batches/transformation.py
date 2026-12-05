@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Final, Literal, cast
 from httpx import Headers, Response
 from pydantic import BaseModel, ConfigDict, Field, Json, TypeAdapter, ValidationError
 
+import litellm
 from litellm.exceptions import ModelNotMappedError
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix, is_bedrock_arn
 from litellm.litellm_core_utils.cloud_storage_security import (
@@ -57,7 +58,10 @@ _S3_BATCH_FILE_UUID_SUFFIX_PATTERN: Final = re.compile(
     r"-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.jsonl$"
 )
 
+_MODEL_NAMING_ARN_RESOURCE_TYPES: Final = frozenset({"foundation-model", "inference-profile"})
+
 _BEDROCK_TAGS_ADAPTER: Final[TypeAdapter[list[BedrockTag]]] = TypeAdapter(list[BedrockTag])
+_ARN_FIELDS: Final = TypeAdapter(Mapping[str, str])
 
 
 class _SentS3OutputDataConfig(BaseModel):
@@ -151,6 +155,29 @@ def openai_endpoint_for_bedrock_job_model(
         model_info.get("mode") == "embedding" or model_info.get("output_vector_size") is not None
     )
     return "/v1/embeddings" if is_embedding_model else "/v1/chat/completions"
+
+
+def bedrock_batch_job_cost_model(batch_metadata: Mapping[str, object] | None) -> str | None:
+    from botocore.utils import ArnParser
+
+    if batch_metadata is None:
+        return None
+    job_model: Final = batch_metadata.get("model_arn") or batch_metadata.get("modelId")
+    if not isinstance(job_model, str) or not job_model:
+        return None
+    if not job_model.startswith("arn:"):
+        return f"bedrock/{job_model}"
+    if not ArnParser.is_arn(job_model):
+        return None
+    arn: Final = _ARN_FIELDS.validate_python(ArnParser().parse_arn(job_model))
+    resource_type, _, model_id = arn["resource"].partition("/")
+    if resource_type not in _MODEL_NAMING_ARN_RESOURCE_TYPES or not model_id:
+        return None
+    regional_model: Final = f"bedrock/{arn['region']}/{model_id}"
+    has_regional_row: Final = (
+        regional_model in litellm.model_cost  # pyright: ignore[reportUnknownMemberType]  # untyped cost map JSON
+    )
+    return regional_model if has_regional_row else f"bedrock/{model_id}"
 
 
 def titan_embedding_usage_from_batch_output(model_output: Mapping[str, object]) -> Usage | None:

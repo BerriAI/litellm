@@ -12,7 +12,10 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
 from litellm.litellm_core_utils.llm_cost_calc.utils import parse_prompt_tokens_details
 from litellm.llms.base_llm.ocr.transformation import OCRUsageInfo
-from litellm.llms.bedrock.batches.transformation import titan_embedding_usage_from_batch_output
+from litellm.llms.bedrock.batches.transformation import (
+    bedrock_batch_job_cost_model,
+    titan_embedding_usage_from_batch_output,
+)
 from litellm.llms.vertex_ai.batches.transformation import (
     is_native_vertex_batch_output_row,
     native_vertex_batch_row_stats,
@@ -122,7 +125,7 @@ def batch_cost_and_usage(
 
 async def handle_completed_batch(
     batch: Batch,
-    custom_llm_provider: Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic", "mistral"],
+    custom_llm_provider: Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic", "bedrock", "mistral"],
     model_name: str | None = None,
     litellm_params: dict[str, object] | None = None,
     model_info: ModelInfo | None = None,
@@ -166,6 +169,9 @@ async def handle_completed_batch(
     error_file_failed_requests: Final = await count_error_file_failed_requests(
         batch, custom_llm_provider=custom_llm_provider, litellm_params=litellm_params
     )
+    cost_model_name: Final = model_name or (
+        bedrock_batch_job_cost_model(batch.metadata) if custom_llm_provider == "bedrock" else None
+    )
 
     output_file_result: Final = (
         calculate_vertex_ai_batch_cost_and_usage(
@@ -180,7 +186,7 @@ async def handle_completed_batch(
         else _aggregate_batch_cost_usage_models(
             entries=_iter_batch_output_entries(file_content),
             custom_llm_provider=custom_llm_provider,
-            model_name=model_name,
+            model_name=cost_model_name,
             model_info=model_info,
             vertex_location=vertex_location,
         )
@@ -480,7 +486,9 @@ def _provider_output_file_id(output_file_id: str) -> str:
 
 async def fetch_batch_managed_file_content(
     file_id: str,
-    custom_llm_provider: Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic", "mistral"] = "openai",
+    custom_llm_provider: Literal[
+        "openai", "azure", "vertex_ai", "hosted_vllm", "anthropic", "bedrock", "mistral"
+    ] = "openai",
     litellm_params: Mapping[str, object] | None = None,
 ) -> bytes:
     """
@@ -514,7 +522,9 @@ _fetch_batch_managed_file_content: Final = fetch_batch_managed_file_content
 
 async def _fetch_batch_output_file_content(
     batch: Batch,
-    custom_llm_provider: Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic", "mistral"] = "openai",
+    custom_llm_provider: Literal[
+        "openai", "azure", "vertex_ai", "hosted_vllm", "anthropic", "bedrock", "mistral"
+    ] = "openai",
     litellm_params: Mapping[str, object] | None = None,
 ) -> bytes:
     """
@@ -536,7 +546,7 @@ async def _fetch_batch_output_file_content(
 
 async def count_error_file_failed_requests(
     batch: Batch,
-    custom_llm_provider: Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic", "mistral"],
+    custom_llm_provider: Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic", "bedrock", "mistral"],
     litellm_params: Mapping[str, object] | None,
 ) -> int:
     """Count failed requests reported only in the batch's separate error file.
