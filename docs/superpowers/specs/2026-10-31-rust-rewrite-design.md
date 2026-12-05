@@ -7227,7 +7227,7 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 |---|---|
 | `organizations`、`teams`、`users`、`memberships`、`api_keys`、`end_users`、`tags` | 租户与身份；`limit_policy` 列为 JSONB（由 domain 校验结构）；`logging_policy` JSONB（org/team/key，§8.19.8）；`guardrails` 数组（org/team/project/key/model_group 的实体挂载，§8.20.3）；teams/api_keys/users/projects 另有 `policies`、`allowed_prompts`、`allowed_plugins`、`allowed_search_tools`、`allowed_harnesses`、`priority_class`（§8.23）；`organizations` 增加 `allowed_cidrs`、`auth_policy`；`users` 增加 `home_org_id`、`password_hash`、`password_changed_at`、`session_epoch`、`status`（`active`/`disabled`/`scim_deactivated`）、`managed_by_provider_id`、`platform_role_granted_by_provider_id`（仅 IdP 角色同步授予的平台角色有值，且要求 `platform_role` 非空）、`display_name`（SSO webhook 返回的显示名，1 至 128 字符），**不再有 `users.idp_subject`**（身份链接统一在 `user_identities`，`(provider_id, subject)` 唯一）；`memberships` 增加 `granted_by_provider_id`；`teams` 增加 `managed_by_provider_id`、`scim_detached_at`（§8.21）；上述四个 provider 列的外键在 `identity_providers` 建表之后补加 |
 | `api_keys` 签发约束 | 已签发记录必须有 hash/prefix 与 `issued_at`，未签发的 pending_claim 及其 expired/revoked 记录均为空（CHECK 以 `issued_at IS NULL` 区分），含 predecessor_key_id、claim_expires_at、`block_reasons`，每个前任最多一条 pending_claim 记录；另有 `kind`（`standard`/`sandbox_session`（带 `sandbox_instance_id`）/`oauth_session`（带 `oauth_grant_id`））、`origin`（`manual`/`cli_login`/`jwt_mapping`）、`agent_id`、`allowed_cidrs`、`allowed_routes`（P6，D44，key 级 IP 白名单与路由 ACL，`NULL` 表示未配置该层）、`limit_policy_template_id`（§6.1） |
-| `model_groups`、`deployments`、`model_price_overrides` | 路由与定价；`owner_org` 可空，唯一约束 `(owner_org, name)`（用 `NULLS NOT DISTINCT`）；`model_groups` 增加 `kind`（exact/wildcard）、`allow`/`deny`、`unknown_model_policy`、`discover`（§8.4.2）、`router_profile_id`、`public`、`routing_preferences`（§8.23.17、§8.24）；`deployments` 增加 `endpoint`（带类型 JSONB：`Url`/`K8sService`，§8.14.1）、`protocol`/variant、`extra_endpoints`、`params_remove`、`forward_headers`、`clientside_credentials`、`client_api_versions`、`prompt_template`、`webrtc_allowed`、`subscription_account_id`、`lar1_type` |
+| `model_groups`、`deployments`、`model_price_overrides`（不单独建表，覆盖价存于 `price_override_versions`，见本节末尾 2026-12-05 回写） | 路由与定价；`owner_org` 可空，唯一约束 `(owner_org, name)`（用 `NULLS NOT DISTINCT`）；`model_groups` 增加 `kind`（exact/wildcard）、`allow`/`deny`、`unknown_model_policy`、`discover`（§8.4.2）、`router_profile_id`、`public`、`routing_preferences`（§8.23.17、§8.24）；`deployments` 增加 `endpoint`（带类型 JSONB：`Url`/`K8sService`，§8.14.1）、`protocol`/variant、`extra_endpoints`、`params_remove`、`forward_headers`、`clientside_credentials`、`client_api_versions`、`prompt_template`、`webrtc_allowed`、`subscription_account_id`、`lar1_type` |
 | `credentials` | 加密凭证及 owner_org、`owner_user_id`（用户自有凭证）、allowed_provider、allowed_origins、`credential_kind`（§8.13，P6 增加 `identity_secret` 与 `saml_sp_keypair`，D34），跨组织引用规则见 §6.3 |
 | `mcp_servers` | MCP 定义（全部列见 §8.10.4）；`owner_org` 可空，含 `approval_status`、`public_listing`、`config_version` |
 | `grants` | 全局资源 → org/team/project 的使用授权；每种可授予资源一个可空外键列（全部列见 §6.1）+ `CHECK (num_nonnulls(...) = 1)`，grantee 同理（`org_id`、`team_id`、`project_id`），由外键保证引用完整性 |
@@ -7348,13 +7348,13 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 | `sandbox_profiles`、`sandbox_tools`、`harness_sessions` | sandbox profile、code interpreter 工具配置、harness 会话（§8.23.6） |
 | `agents`、`agent_identities`、`retired_agent_identities`、`retired_agents`、`verified_subjects` | agent registry 与身份（§8.23.7），`agents.visibility`、`agents.public` |
 | `search_tools` | search tool（§8.23.9） |
-| `telemetry_reports` | 产品遥测报告（§8.23.12，是否实现见附录 A.4） |
+| `telemetry_reports` | 未建表：产品遥测不适用（§16.1 第 3 项） |
 | `workflow_runs`、`workflow_events`、`workflow_messages` | workflow run（§8.23.14） |
 | `claude_code_plugins` | Claude Code 插件市场条目（§8.23.16） |
 | `subscription_accounts` | 订阅制 provider 账户的固定费用（§8.23.20） |
 | `ui_plugins` | 嵌入控制台的外部应用（§8.23.21） |
 | `invitations` | 邀请（地址制，E-T27-2）：被邀请邮箱（规范化小写）、`token_sha256`、目标 org/team、角色、过期时间、`accepted_at`、`revoked_at`、创建者；没有 `user_id`，邀请不预建用户；`invitations_pending_email` 部分索引服务于 SSO 登录按邮箱查待领取邀请（§8.23.23） |
-| `connected_apps`、`connected_app_nonces` | 外部应用快速连接（§8.23.24，是否实现见附录 A.4） |
+| `connected_apps`、`connected_app_nonces` | 未建表：Moyai quick-connect 不适用（§16.1 第 4 项） |
 | `router_profiles`、`router_profile_embeddings` | 智能路由配置与路由表 embedding（§8.24.1、§8.24.2） |
 | `adaptive_router_cells`、`adaptive_router_sessions` | adaptive router 状态（§8.24.4） |
 | `smart_router_session_rollups`、`smart_router_daily_rollups`、`autorouter_baseline_comparisons`、`autorouter_baseline_observations` | 节省估算与基线（§8.24.7） |
@@ -7379,7 +7379,26 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 | `cost_adjustments` | 按 provider 或模型组的 margin 与 discount，带生效区间，写入时生成不可变版本行（§8.8） |
 | `user_provider_connections` | 用户个人的 provider 凭证或 OAuth 连接，team DEK 加密 |
 | `tools`、`tool_policies`、`tool_policy_overrides` | 工具注册表与策略（§8.11.5） |
-| `compliance_reports` | 合规检查结果（规则见 §8.23.22） |
+| `compliance_reports` | 未建表：合规检查按请求即时计算（规则见 §8.23.22，`app::platform::compliance`），不落库 |
+
+**实现期回写（2026-12-05，收尾核对 `scripts/schema.sql`）** **[设计方决定，以 `scripts/schema.sql` 为准]**：上面各表未列、但 `scripts/schema.sql` 已建的 15 张表如下；另外 `model_price_overrides` 不单独建表（覆盖价存于 `price_override_versions` 的不可变版本行内容），`telemetry_reports`、`connected_apps`、`connected_app_nonces` 随 §16.1 第 3、4 项不适用而未建，`compliance_reports` 未建（合规检查按请求即时计算，`app::platform::compliance`，不落库）。
+
+| 表 | 说明 |
+|---|---|
+| `alert_detector_settings` | 告警检测器阈值设置，`org_id` 为空是平台默认，组织只能设置自己的预算类阈值（§8.22.6） |
+| `batch_input_lines` | 上游内联 batch 请求（anthropic）时网关自存的输入行，团队 DEK 加密，文件进入 deleting 时删除（§8.18.6.4） |
+| `beta_header_schedule` | Anthropic beta header 目录的定时刷新，单行（`id = 1`），`interval_hours`、`last_run_at`、`last_error`（§8.23.19） |
+| `billing_import_records` | 账本导入的整条记录摘要（`operation_id` 主键、`record_sha256`），重复导入以摘要比对，内容不同为冲突、不覆盖 |
+| `deferred_effects` | 与级联删除同事务写入的延迟效果（当前只有 `dek_crypto_shred`），由 leader 任务在前置条件满足后执行（§6.1、§8.16） |
+| `event_dedup` | 事件日志持久去重：`dedup_key` 主键、`first_seq`、`expires_at`（唯一约束不能放在日分区的 `event_log` 上，§8.19.3） |
+| `export_requests` | 按集成一行的手动导出请求，由 FinOps 导出任务领取（§8.19） |
+| `guardrail_mounts` | guardrail 挂载点：`(scope_kind, scope_id, guardrail_id)`，scope 为 org、team、project、key、model_group、deployment（§8.20） |
+| `key_storage_targets`、`key_storage_orgs` | virtual key 明文写入外部 secret manager 的目标（vault、aws_sm、azure_kv、gcp_sm）与组织开启记录，一个组织至多一个目标（§16.1 第 7 项） |
+| `mcp_signing_keys` | jwt_signer 两阶段 kid 轮换的 next 与 retired key（current 是 `mcp_servers.credential_id`），retired 公钥发布到 `publish_until`（§8.10.9） |
+| `prompt_sync_runs` | 外部源 prompt 最近一次同步结果，一源一行、覆盖写，`error_summary` 只取固定词表（§8.23.1、§8.11.7） |
+| `provider_spec_attestations` | 运行时追加 spec 的 attested 证明，按 `(spec_id, spec_hash)` 一行，含 `breach_flagged_at`（§7.4.6） |
+| `request_log_erasures` | 请求日志擦除请求，持久化、分批执行、崩溃后可续做（§8.26） |
+| `smart_router_rollup_events` | 已折入智能路由 rollup 的 usage 事件，保证至少一次投递下每个事件只折入一次，按保留期清理（§8.24.7） |
 
 **实现期回写（P3，计划 Task 9 的 DDL、D26、D27、D28、D37、E-T9-1、E-T27-1；以 `scripts/schema.sql` 为准）** **[设计方决定]**：
 
