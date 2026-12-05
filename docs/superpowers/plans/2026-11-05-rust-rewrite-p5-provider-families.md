@@ -1353,6 +1353,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | §7.4.2 实现期回写：参数引擎 `requires_capability` 三态（用户裁定 2026-12-04 第 27 条）（收尾增补 2026-12-05） | supported 发送、unsupported 走 `unsupported_params`（默认 400）、unknown 发送 | 30（E-P5T30-8，sambanova 与 deepinfra 钩子）、28（E-P5T28-4） |
 | §7.4.2 实现期回写：agent 平台作为 chat provider（用户裁定 2026-12-04 第 28 条）（收尾增补 2026-12-05） | 10 个 agent provider，按 token 或目录单次价计费，否则拒绝 | 由 2026-12-04 设计缺口 lane 交付，不在原任务步骤内（agentcore 属云鉴权批 36、37 的 crate） |
 | §7.4.2 实现期回写 E-P5T34 与用户裁定 2026-12-04 第 29 条（scaledown 原生适配器）（收尾增补 2026-12-05） | 按模型名映射原生操作，输入 token 价，输出显式 0.0 | 34 |
+| §8.4.2.4 原生适配器的 `ModelListingProvider`（审计 2026-12-05 l.1907；anthropic、azure_ai、bedrock） | anthropic `GET /v1/models` 翻页、bedrock 控制面 profiles 与 foundation models、azure_ai Foundry v1 `GET /openai/v1/models`（用户裁定 60） | native-listing 线（2026-12-05） |
 
 ### 反向（任务 → 设计条目）
 
@@ -1387,6 +1388,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | 33a、33b、33c（收尾增补 2026-12-05） | §7.3.2 有差异家族 D 批，§7.3.5，§8.18.3 各表，用户裁定 2026-12-04 第 28、48 条 |
 | 44a（收尾增补 2026-12-05） | §7.4.2 出站发送统一（`Sender`） |
 | 25、28、29（收尾增补 2026-12-05，原为"24 至 29"范围行） | §7.3.2 纯配置家族 C2、C5、C6，A.1 对应行，用户裁定 2026-12-04 第 27 条（28 的 E-P5T28-4） |
+| native-listing 线（2026-12-05） | §8.4.2.4（原生 `ModelListingProvider`） |
 
 ### 核对范围与结论
 
