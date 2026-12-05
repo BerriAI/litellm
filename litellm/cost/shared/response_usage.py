@@ -1,8 +1,9 @@
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Final
 
 from pydantic import BaseModel
-from typing_extensions import TypedDict, assert_never
+from typing_extensions import ReadOnly, TypedDict, assert_never
 
 import litellm
 from litellm import verbose_logger
@@ -281,6 +282,67 @@ def with_known_usage_object(completion_response: object, usage_obj: BaseModel | 
     """Replace a usage model the cost code does not know with its `Usage` form, on the response itself."""
     if usage_obj is not None and not is_known_usage_objects(usage_obj=usage_obj):
         setattr(completion_response, "usage", usage_from_model(usage_obj))
+
+
+@dataclass(frozen=True, slots=True)
+class ResponseTokenCounts:
+    prompt_tokens: int
+    completion_tokens: int
+    cache_creation_input_tokens: int | None
+    cache_read_input_tokens: int | None
+
+
+class _ChatUsageFields(TypedDict, total=False):
+    prompt_tokens: ReadOnly[int]
+    completion_tokens: ReadOnly[int]
+    cache_creation_input_tokens: ReadOnly[int | None]
+    cache_read_input_tokens: ReadOnly[int | None]
+    prompt_tokens_details: ReadOnly[Mapping[str, int] | None]
+
+
+def _usage_fields(usage_obj: object) -> Mapping[str, object]:
+    if isinstance(usage_obj, (DecisionsUsage, OpenAIDecisionUsage)):
+        return decisions_usage(usage_obj).model_dump()
+    if isinstance(usage_obj, ExtractionUsage):
+        return extraction_usage(usage_obj).model_dump()
+    if usage_obj is None:
+        return {}
+    if isinstance(usage_obj, BaseModel):
+        return usage_obj.model_dump()
+    return usage_obj  # pyright: ignore[reportReturnType]  # a malformed usage must keep failing where it is read
+
+
+def _chat_usage_fields(usage: Mapping[str, object]) -> Mapping[str, object]:
+    if litellm.AnthropicConfig.is_anthropic_usage_object(usage):
+        return litellm.AnthropicConfig().calculate_usage(usage_object=usage, reasoning_content=None).model_dump()
+    if ResponseAPILoggingUtils.is_response_api_usage(usage):
+        return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage).model_dump()
+    if InteractionsUsageObjectTransformation.is_interactions_usage_object(usage):
+        return InteractionsUsageObjectTransformation.transform_interactions_usage_object(usage).model_dump()
+    return usage
+
+
+def response_token_counts(completion_response: object) -> ResponseTokenCounts:
+    usage_obj: Final[object] = (
+        completion_response.get("usage", {})
+        if isinstance(completion_response, dict)
+        else getattr(completion_response, "usage", {})
+    )
+    if isinstance(usage_obj, BaseModel):
+        with_known_usage_object(completion_response, usage_obj)
+    fields: Final = _chat_usage_fields(_usage_fields(usage_obj))
+    usage: Final[_ChatUsageFields] = fields  # pyright: ignore[reportAssignmentType]  # counts stay unvalidated
+    prompt_tokens_details: Final = usage.get("prompt_tokens_details")
+    return ResponseTokenCounts(
+        prompt_tokens=usage.get("prompt_tokens", 0),
+        completion_tokens=usage.get("completion_tokens", 0),
+        cache_creation_input_tokens=usage.get("cache_creation_input_tokens", 0),
+        cache_read_input_tokens=(
+            prompt_tokens_details.get("cached_tokens", 0)
+            if "prompt_tokens_details" in usage and prompt_tokens_details != {} and prompt_tokens_details
+            else usage.get("cache_read_input_tokens", 0)
+        ),
+    )
 
 
 def is_known_usage_objects(usage_obj: object) -> bool:
