@@ -96,7 +96,7 @@ GPT_5_6_SOL_TEST_CASE: Final = TranslationTestCase(
         "role": "assistant",
         "model": "openai/responses/gpt-5.6-sol",
         "stop_sequence": None,
-        "usage": {"input_tokens": 19, "output_tokens": 6},
+        "usage": {"input_tokens": 19, "output_tokens": 6, "output_tokens_details": {"thinking_tokens": 0}},
         "content": [{"type": "text", "text": "Hello!"}],
         "stop_reason": "end_turn",
         "stop_details": None,
