@@ -1140,6 +1140,7 @@ async def _arealtime(
             user_api_key_dict=kwargs.get("user_api_key_dict"),
             litellm_metadata=session_litellm_metadata,
             drop_params=drop_params,
+            extra_headers=headers,
         )
     elif _custom_llm_provider == "bedrock":
         # Extract AWS parameters from kwargs
@@ -1197,6 +1198,7 @@ async def _arealtime(
             query_params=query_params,
             user_api_key_dict=kwargs.get("user_api_key_dict"),
             litellm_metadata=session_litellm_metadata,
+            extra_headers=headers,
         )
     elif _custom_llm_provider == "vertex_ai":
         vertex_credentials: Final = _vertex_credentials_of(
@@ -1393,6 +1395,12 @@ async def realtime_health_check(
         api_key=health_check_api_key,
         model_params=resolved_params,
     )
+    configured_extra_headers: Final = as_str_mapping(resolved_params.get("extra_headers"))
+    merged_auth_headers: Final = (
+        auth_headers
+        if configured_extra_headers is None
+        else MappingProxyType({**configured_extra_headers, **auth_headers})
+    )
     if custom_llm_provider == "azure":
         resolved_protocol, azure_query_params = _azure_realtime_health_protocol(
             model=model,
@@ -1477,7 +1485,7 @@ async def realtime_health_check(
         raise ValueError(f"Unsupported model: {model}")
     async with websockets.connect(
         url,
-        additional_headers=auth_headers,
+        additional_headers=merged_auth_headers,
         max_size=REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES,
         ssl=realtime_ssl_for_url(url),
     ) as connection:
