@@ -1,7 +1,7 @@
 //! SMTP: the `EmailSender` every mail of the gateway goes through, and the channel that mails
-//! budget alerts to the recipients configured for the budget account and a new key's mail to its
-//! owner. A connection is always encrypted (implicit TLS on port 465, STARTTLS required otherwise),
-//! so credentials and bodies never cross the network in clear.
+//! budget alerts to the recipients configured for the budget account and the mails of a new or
+//! rotated key to its owner. A connection is always encrypted (implicit TLS on port 465, STARTTLS
+//! required otherwise), so credentials and bodies never cross the network in clear.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -14,6 +14,7 @@ use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 use litellm_domain::alerting::AlertType;
+use litellm_domain::ids::ApiKeyId;
 use litellm_domain::integrations::DeliveryError;
 use litellm_ports::alerting::{
     AlertChannel, AlertDelivery, AlertRepo, ChannelCx, ChannelKind, EmailError, EmailSender, Mail,
@@ -24,7 +25,10 @@ use litellm_util::secret::SecretValue;
 use serde::Deserialize;
 
 use crate::permanent;
-use crate::templates::{BUDGET_TEMPLATE, KEY_CREATED_TEMPLATE, alert_mail, key_created_mail};
+use crate::templates::{
+    BUDGET_TEMPLATE, KEY_CREATED_TEMPLATE, KEY_ROTATED_TEMPLATE, alert_mail, key_created_mail,
+    key_rotated_mail,
+};
 
 pub const IMPLICIT_TLS_PORT: u16 = 465;
 pub const DEFAULT_MAX_BUDGET_ALERT_EMAILS: usize = 10;
@@ -185,7 +189,7 @@ fn delivery_error(error: EmailError) -> DeliveryError {
 }
 
 /// Mails the event mails of SMTP: a budget alert to each address configured for its budget
-/// account, up to the cap, and a new key's mail to the key's owner. Every recipient gets a message
+/// account, up to the cap, and the mail of a new or rotated key to the key's owner. Every recipient gets a message
 /// of their own and a delivery row naming the address by hash and the template by name.
 pub struct SmtpChannel {
     recipients: Arc<dyn RecipientRepo>,
@@ -232,6 +236,24 @@ impl SmtpChannel {
         }
     }
 
+    /// A key mail: to the active owner of the key the alert names, with the key id only.
+    async fn owner_mail(
+        &self,
+        msg: &RenderedAlert,
+        template: &'static str,
+        text: fn(ApiKeyId) -> (String, String),
+    ) -> Result<Planned, DeliveryError> {
+        let key = msg.key.ok_or(permanent("no_recipients"))?;
+        let owner = self.recipients.key_owner(key).await.map_err(unreadable)?;
+        let (subject, body) = text(key);
+        Ok(Planned {
+            recipients: owner.into_iter().collect(),
+            template,
+            subject,
+            body,
+        })
+    }
+
     /// The mail an alert stands for; an alert of any other type is not an event mail.
     async fn plan(&self, msg: &RenderedAlert, cap: usize) -> Result<Planned, DeliveryError> {
         match msg.alert_type {
@@ -254,15 +276,12 @@ impl SmtpChannel {
                 })
             }
             AlertType::NewVirtualKeyCreated => {
-                let key = msg.key.ok_or(permanent("no_recipients"))?;
-                let owner = self.recipients.key_owner(key).await.map_err(unreadable)?;
-                let (subject, body) = key_created_mail(key);
-                Ok(Planned {
-                    recipients: owner.into_iter().collect(),
-                    template: KEY_CREATED_TEMPLATE,
-                    subject,
-                    body,
-                })
+                self.owner_mail(msg, KEY_CREATED_TEMPLATE, key_created_mail)
+                    .await
+            }
+            AlertType::KeyRotated => {
+                self.owner_mail(msg, KEY_ROTATED_TEMPLATE, key_rotated_mail)
+                    .await
             }
             _ => Err(permanent("smtp_event_not_mailed")),
         }

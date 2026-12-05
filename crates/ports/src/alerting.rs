@@ -134,6 +134,15 @@ pub trait RecipientRepo: Send + Sync {
     fn key_owner(&self, key: ApiKeyId) -> BoxFuture<'_, Result<Option<String>, RepoError>>;
 }
 
+/// The email setting of the key rotated mail. Unlike the other event mails it is off until an
+/// administrator switches it on (user ruling 61, 2026-12-05).
+pub const KEY_ROTATED_EVENT: &str = "key_rotated";
+
+/// Whether an event mail no row of `email_event_settings` names is sent.
+pub fn email_event_default(event: &str) -> bool {
+    event != KEY_ROTATED_EVENT
+}
+
 /// Whether an event mail is switched on (`email_event_settings`); `org` `None` asks for the
 /// platform default.
 pub trait EmailEventSettings: Send + Sync {

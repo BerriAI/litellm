@@ -1,4 +1,4 @@
-//! The 45 alert types of appendix A.3.8 against the design tables of §8.22.2 and the P8 write-back
+//! The 46 alert types of appendix A.3.8 against the design tables of §8.22.2 and the P8 write-back
 //! under it: category, default level, dedup window, who may route each type, and which event log
 //! row stands for each type (`alert_of`).
 
@@ -22,7 +22,7 @@ const MINUTE: DedupWindow = DedupWindow::Window(Duration::from_secs(60));
 
 /// type, category, default level, dedup window, whether an org admin may route it
 /// (§8.22.2 table, the P8 Task 7 table and the org-routable list under it).
-const DESIGN: [(AlertType, Category, Level, DedupWindow, bool); 45] = [
+const DESIGN: [(AlertType, Category, Level, DedupWindow, bool); 46] = [
     (T::LlmExceptions, X, H, MINUTE, true),
     (T::LlmTooSlow, D, L, MINUTE, true),
     (T::LlmRequestsHanging, D, M, PerOperation, true),
@@ -68,6 +68,7 @@ const DESIGN: [(AlertType, Category, Level, DedupWindow, bool); 45] = [
     (T::OpsAlertChannelDown, X, M, PerHour, false),
     (T::LicenseFeatureSkipped, X, M, PerHour, false),
     (T::LicenseUsageDrift, X, M, PerDay, false),
+    (T::KeyRotated, X, H, Once, true),
 ];
 
 fn org() -> OrgId {
@@ -109,10 +110,10 @@ fn type_of(kind: EventKind, metadata: Value) -> Option<AlertType> {
 }
 
 #[test]
-fn the_design_table_covers_each_of_the_45_types_once() {
+fn the_design_table_covers_each_of_the_46_types_once() {
     let listed: Vec<AlertType> = DESIGN.iter().map(|row| row.0).collect();
     let unique: std::collections::BTreeSet<_> = listed.iter().collect();
-    assert_eq!(unique.len(), 45);
+    assert_eq!(unique.len(), 46);
     for t in AlertType::ALL {
         assert!(
             listed.contains(&t),
@@ -151,7 +152,7 @@ fn eighteen_types_are_in_the_ops_group_and_failed_tracking_spend_is_not_one_of_t
 }
 
 #[test]
-fn an_org_admin_may_route_exactly_the_eighteen_org_owned_types_inside_their_own_org() {
+fn an_org_admin_may_route_exactly_the_nineteen_org_owned_types_inside_their_own_org() {
     let own = org();
     for (t, _, _, _, org_routable) in DESIGN {
         let verdict = may_route(
@@ -175,7 +176,7 @@ fn an_org_admin_may_route_exactly_the_eighteen_org_owned_types_inside_their_own_
             t.name()
         );
     }
-    assert_eq!(DESIGN.iter().filter(|row| row.4).count(), 18);
+    assert_eq!(DESIGN.iter().filter(|row| row.4).count(), 19);
 }
 
 #[test]
@@ -195,7 +196,7 @@ fn an_org_admin_route_for_an_org_owned_type_is_refused_globally_and_in_a_foreign
 }
 
 #[test]
-fn a_named_event_row_stands_for_each_of_the_45_types() {
+fn a_named_event_row_stands_for_each_of_the_46_types() {
     for t in AlertType::ALL {
         for kind in [
             EventKind::Alert,
@@ -220,10 +221,12 @@ fn a_named_event_row_stands_for_each_of_the_45_types() {
 }
 
 #[test]
-fn key_lifecycle_rows_stand_for_the_three_key_alerts() {
+fn key_lifecycle_rows_stand_for_the_four_key_alerts() {
     let of = |event: &str| type_of(EventKind::KeyLifecycle, json!({ "event": event }));
     assert_eq!(of("create"), Some(AlertType::NewVirtualKeyCreated));
     assert_eq!(of("revoke"), Some(AlertType::VirtualKeyDeleted));
+    assert_eq!(of("claim"), Some(AlertType::KeyRotated));
+    assert_eq!(of("rotation_pending"), Some(AlertType::VirtualKeyUpdated));
     for other in ["update", "rotate", "block", ""] {
         assert_eq!(of(other), Some(AlertType::VirtualKeyUpdated), "{other:?}");
     }

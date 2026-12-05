@@ -5198,6 +5198,7 @@ Redis 窗口计数键（新增，hash tag 按 deployment）：`al:{deployment}:e
 | license_feature_blocked | 事务型 | Medium | 日 |
 | license_feature_skipped | 事务型 | Medium | 小时 |
 | license_usage_drift | 事务型 | Medium | 日 |
+| key_rotated（用户裁定 2026-12-05，裁定 61） | 事务型 | High | 一次 |
 | scim_change_guard_tripped | 事务型 | High | 小时 |
 | request_log_write_failing | 旁路 | High | 小时 |
 | break_glass_used | 事务型 | High | 一次 |
@@ -5255,7 +5256,7 @@ Redis 窗口计数键（新增，hash tag 按 deployment）：`al:{deployment}:e
 
 **实现期回写（Task 63）**：SMTP 渠道只能是平台级（`owner_org` 非空的 smtp 渠道在打开时拒绝，避免组织借 SMTP 连内网），连接一律加密（465 隐式 TLS，其余 STARTTLS 且必须成功，无明文模式），渠道配置可带 `tls_ca_pem` 以信任私有中继；SMTP 渠道只投递带 `budget_scope` 的 `budget_alerts`，每个收件人单独一封并各写一行 `alert_deliveries`（只记地址 sha256 与模板名），`max_budget_alert_emails` 缺省 10；没有收件人、非预算类告警返回永久失败（`no_recipients`、`smtp_budget_alerts_only`），部分收件人失败返回 `partial_delivery` 且不重试，避免重复邮件。邀请邮件的 `user_invited` 开关读平台默认（`org = NULL`）。
 
-**[实现期回写，prompt-sources-and-callbacks 通道，2026-12-05，A.3.1 smtp_email]** SMTP 渠道除 `budget_alerts` 外还投递 key 创建邮件（参考源 `SMTPEmailLogger.send_key_created_email`）：`new_virtual_key_created` 告警（`key_lifecycle` 的 `create`）从事件的 `key_id` 取 key，收件人只有该 key 的 owner 用户（`api_keys.owner_user_id` 对应 `users.email`，用户须为 `active`）；服务账户的 key、无 owner、owner 停用或 key 不存在返回永久失败 `no_recipients`；预算收件人表 `alert_recipients` 不参与。模板名 `key_created`，主题 `LiteLLM: Virtual Key Created`，正文只写 key id；**偏差**：参考源默认把 key 明文写进邮件（`EMAIL_INCLUDE_API_KEY`），新系统事件里没有 key 材料，邮件永不含 key。其他告警类型的永久失败原因由 `smtp_budget_alerts_only` 改为 `smtp_event_not_mailed`。`email_event_settings` 的 `key_created` 开关照旧由渠道发送器判定。key 轮换邮件（参考源 `send_key_rotated_email`）**DESIGN-GAP**：新系统的轮换分 `rotation_pending` 与 `claim` 两步，都映射为 `virtual_key_updated`，没有区分"已轮换"的告警类型，也没有 `key_rotated` 事件开关，待设计方定义触发点后实现。
+**[实现期回写，prompt-sources-and-callbacks 通道，2026-12-05，A.3.1 smtp_email]** SMTP 渠道除 `budget_alerts` 外还投递 key 创建邮件（参考源 `SMTPEmailLogger.send_key_created_email`）：`new_virtual_key_created` 告警（`key_lifecycle` 的 `create`）从事件的 `key_id` 取 key，收件人只有该 key 的 owner 用户（`api_keys.owner_user_id` 对应 `users.email`，用户须为 `active`）；服务账户的 key、无 owner、owner 停用或 key 不存在返回永久失败 `no_recipients`；预算收件人表 `alert_recipients` 不参与。模板名 `key_created`，主题 `LiteLLM: Virtual Key Created`，正文只写 key id；**偏差**：参考源默认把 key 明文写进邮件（`EMAIL_INCLUDE_API_KEY`），新系统事件里没有 key 材料，邮件永不含 key。其他告警类型的永久失败原因由 `smtp_budget_alerts_only` 改为 `smtp_event_not_mailed`。`email_event_settings` 的 `key_created` 开关照旧由渠道发送器判定。**[用户裁定 2026-12-05：key 轮换邮件在 claim 完成时发送]**（裁定 61）新增告警类型 `key_rotated`（事务型、High、去重"一次"、组织可路由，不属 `ops_*` 组）与邮件开关 `key_rotated`。触发点：`key_lifecycle` 事件 `claim`（继任 key 被认领、新 key 生效的同一事务写入，一次认领一行）映射为 `key_rotated`，不再算作 `virtual_key_updated`；`rotation_pending` 仍映射为 `virtual_key_updated`，不发邮件。SMTP 渠道只发给该 key 的在职 owner（同 key_created 的收件人与投递行规则），模板名 `key_rotated`，主题 `LiteLLM: Virtual Key Rotated`，正文只写新 key 的 id，永不含 key 材料。`key_rotated` 开关缺省关闭（`email_event_settings` 无行时按关闭处理，`ports::alerting::email_event_default`），管理员显式打开后才发；其他事件邮件的缺省仍为开启。注：裁定原文称"缺省关闭，同 key_created"，但 `key_created` 的现行缺省是开启（与参考源一致，`PgAlerts::enabled` 无行即开启），本次未改 `key_created`，只把 `key_rotated` 设为缺省关闭，待用户确认是否把 `key_created` 也改为缺省关闭。
 
 
 **路由**（`alert_routes`）：`(alert_type 或通配, scope_type ∈ {global, org, team}, scope_id, min_level, channel_id, filters(CEL), enabled)`。
@@ -9527,7 +9528,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | s3_v2 | Literal | 已验收（用例 `infra_integrations::aws_sinks::s3_batch_ndjson_object_contains_every_event_once`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | sendgrid_email [ENT] | Literal | 已验收（用例 `infra_alerting::gated::sendgrid_and_resend_request_shapes`） |
 | signoz | Literal | 已验收（用例 `infra_integrations::otlp_presets::signoz_key_is_required_for_tenants_only`；驱动已在 `infra-integrations-core/manifest.toml`） |
-| smtp_email [ENT] | Literal | 已实现，待编译槽位验收（§8.22.3 SMTP 渠道：预算告警邮件、邀请邮件与 key 创建邮件；用例 `infra_alerting::basic::a_new_key_mail_goes_only_to_the_active_owner_and_names_the_key_by_id`、`infra_alerting::basic::budget_email_goes_only_to_configured_recipients_up_to_the_cap`、`app::alerting::invitation::link_goes_only_to_the_invited_address`；key 轮换邮件为 DESIGN-GAP，见 §8.22.3 回写） |
+| smtp_email [ENT] | Literal | 已实现，待编译槽位验收（§8.22.3 SMTP 渠道：预算告警邮件、邀请邮件与 key 创建邮件；用例 `infra_alerting::basic::a_new_key_mail_goes_only_to_the_active_owner_and_names_the_key_by_id`、`infra_alerting::basic::budget_email_goes_only_to_configured_recipients_up_to_the_cap`、`app::alerting::invitation::link_goes_only_to_the_invited_address`；key 轮换邮件见 §8.22.3 用户裁定 2026-12-05，用例 `app::alerting::key_mail::a_claim_sends_one_rotated_mail_to_the_active_owner_and_rotation_pending_sends_none`） |
 | ternary | Literal | 已验收（用例 `infra_integrations::finops_exports::ternary_two_step_upload`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | vantage | Literal | 已验收（用例 `infra_integrations::finops_exports::vantage_chunks_at_10k_rows_or_2mb`；驱动已在 `infra-integrations-core/manifest.toml`） |
 | vector_store_pre_call_hook | Literal | 未开始 |
@@ -9883,7 +9884,7 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 
 #### A.3.8 告警
 
-共 45 项（旧系统告警类型 27 个，新系统新增的运维告警 `ops_*` 组 18 个：§8.22.2 的 15 个，加 `ops_alert_channel_down`（§8.22.2 表与 §8.22.3，渠道熔断时产生）和 P6 授权类告警 `license_feature_skipped`、`license_usage_drift`，后两者由 P6 作为 outbox 事件产生，已并入 `AlertType`（类别与默认级别照最近的同族类型 `license_feature_blocked`：事务型、Medium，用户裁定 2026-12-01，已写入 §8.22.2 表））。
+共 46 项（旧系统告警类型 27 个，新系统新增的运维告警 `ops_*` 组 18 个，另有 key 告警 `key_rotated`（用户裁定 2026-12-05，裁定 61，claim 完成时产生，不属 `ops_*` 组）；`ops_*` 组为：§8.22.2 的 15 个，加 `ops_alert_channel_down`（§8.22.2 表与 §8.22.3，渠道熔断时产生）和 P6 授权类告警 `license_feature_skipped`、`license_usage_drift`，后两者由 P6 作为 outbox 事件产生，已并入 `AlertType`（类别与默认级别照最近的同族类型 `license_feature_blocked`：事务型、Medium，用户裁定 2026-12-01，已写入 §8.22.2 表））。
 
 | 类型 | 类别 | 状态 |
 |---|---|---|
@@ -9932,6 +9933,7 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | `ops_alert_channel_down` | 运维告警（`ops_*` 组） | 实现中（`domain::alerting::AlertType::OpsAlertChannelDown` 已定义并由 `app::alerting::channels` 产生） |
 | `license_feature_skipped` | 运维告警（`ops_*` 组） | 已验收（用例 `app::license::gate_write_and_runtime_semantics`；`AlertType::LicenseFeatureSkipped`，P6 作为 outbox 事件产生，类别与级别照 `license_feature_blocked`，见 §8.22.2 表） |
 | `license_usage_drift` | 运维告警（`ops_*` 组） | 已验收（用例 `app::license::usage_reconcile_alerts_on_drift`；`AlertType::LicenseUsageDrift`，P6 作为 outbox 事件产生，类别与级别照 `license_feature_blocked`，去重窗口日，见 §8.22.2 表） |
+| `key_rotated` | key 告警（用户裁定 2026-12-05，裁定 61） | 已实现，待编译槽位验收（`AlertType::KeyRotated`，`key_lifecycle` 的 `claim` 事件产生；用例 `app::alerting::key_mail::a_claim_sends_one_rotated_mail_to_the_active_owner_and_rotation_pending_sends_none`、`infra_alerting::gated::the_key_rotated_mail_is_off_until_switched_on_and_off_again_sends_none`） |
 
 **授权与 SCIM 告警类型的状态（实现期回写，P6 Task 12 至 15、26、30，D33、E-T12-1、E-T13-1）**：授权类告警在业务事务或选主任务事务内作为 `event_outbox` 事件产生（`kind = license`，`metadata.alert_type` 为下列名字，`dedup_key` 见 §8.17.10 与 §8.17.12），SCIM 熔断告警 `scim_change_guard_tripped` 的 `kind = identity`；路由、静默与投递在 P8。P6 实际产生的授权类型为 `license_expiring`、`license_grace`、`license_over_limit`、`license_lapsed`、`license_clock_rollback`、`license_feature_blocked`，以及两个设计原清单之外的类型：`license_feature_skipped`（`skip_with_alert` 特性在运行时被跳过，与 `license_feature_blocked` 同样按 `(feature, scope)` 与 UTC 小时去重）与 `license_usage_drift`（每日对账发现 `license_usage` 与实际计数不一致，`dedup_key = license_usage_drift:<counter>:<UTC 日期>`），二者在 P8 并入 `AlertType` 的 `ops_*` 组。
 

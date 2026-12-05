@@ -19,6 +19,7 @@ use litellm_ports::alerting::{
     ChannelRow, ConsumerLag, CoreChannelRepo, DetectorSetting, EmailEventRow, EmailEventSettings,
     EmailEventSettingsStore, FailedJob, FailedJobs, HangingOperation, HangingRepo, HistoryRow,
     ProblemCursor, ProblemCursors, ProblemState, RecipientRepo, StoredRoute, StoredSilence,
+    email_event_default,
 };
 use litellm_ports::integration::RepoError;
 use litellm_ports::tenancy::AuditEntry;
@@ -361,7 +362,7 @@ impl EmailEventSettings for PgAlerts {
             .fetch_optional(&self.pool)
             .await
             .map_err(repo_db)?;
-            Ok(row.unwrap_or(true))
+            Ok(row.unwrap_or_else(|| email_event_default(event)))
         })
     }
 }
