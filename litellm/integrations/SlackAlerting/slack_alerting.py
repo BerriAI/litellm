@@ -1806,9 +1806,10 @@ Model Info:
         )
         webhook: Final = receipt.rsplit(":", 1)[-1]
         retry_at, delay = self._digest_retry.get(webhook, (0.0, self.flush_interval / 2))
+        if outcome == "sent":
+            self._digest_retry.pop(webhook, None)
         if outcome == "sent" or await delivery.already_sent(receipt):
             self.digest_buckets.pop(receipt, None)
-            self._digest_retry.pop(webhook, None)
         elif outcome == "failed" and receipt in self.digest_buckets:
             self.digest_buckets[receipt] = self.digest_buckets.pop(receipt)
             if time.time() >= retry_at:

@@ -207,9 +207,9 @@ async def test_digest_alerts_are_receipted_only_when_slack_accepts_the_flush(bud
     assert not alerts.digest_buckets
 
 
-@pytest.mark.parametrize("ending,posts", [("recovers", 7), ("expires", 4)])
+@pytest.mark.parametrize("ending,retry,posts", [("recovers", 5, 7), ("expires", 4, 4), ("sent elsewhere", 4, 5)])
 async def test_a_failing_digest_webhook_gets_one_retry_per_backoff_until_the_reminder_window_ends(
-    budget_io: _BudgetIO, ending: str, posts: int, time_machine: TimeMachineFixture, caplog: pytest.LogCaptureFixture
+    budget_io: _BudgetIO, ending: str, retry: int, posts: int, time_machine: TimeMachineFixture, caplog: pytest.LogCaptureFixture
 ) -> None:
     time_machine.move_to("2026-12-01T12:00:00Z", tick=False)
     budget_io.status = 500
@@ -217,7 +217,7 @@ async def test_a_failing_digest_webhook_gets_one_retry_per_backoff_until_the_rem
     alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
     for index in range(3):
         await alerts.budget_alerts("team_budget", _TEAM.model_copy(update={"team_id": f"team-{index}"}))
-    for wait, sent in ((5, 3), (0, 4), (10, 4), (0, posts - 2 * (ending == "recovers")), (0, posts)):
+    for wait, sent in ((5, 3), (0, 4), (10, 4), (0, retry), (0, posts)):
         await alerts._flush_digest_buckets()
         await alerts.async_send_batch()
         assert len(budget_io.requests) == sent
@@ -225,7 +225,9 @@ async def test_a_failing_digest_webhook_gets_one_retry_per_backoff_until_the_rem
         if wait == 10:
             budget_io.status = 200 if ending == "recovers" else 500
             time_machine.shift(alerts.alerting_args.budget_alert_ttl * (ending == "expires"))
-    assert not alerts.digest_buckets
+            delivered = next(iter(alerts.digest_buckets)) if ending == "sent elsewhere" else "none"
+            await alerts.internal_usage_cache.async_set_cache(key=delivered, value=time.time() + 60, ttl=60)
+    assert len(alerts.digest_buckets) == 2 * (ending == "sent elsewhere")
     assert caplog.text.count("its webhook never accepted") == 3 * (ending == "expires")
 
 
