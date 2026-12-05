@@ -788,6 +788,27 @@ async def test_watsonx_route_ranks_scope_first_then_an_exact_model_over_a_wildca
         pytest.param({"input": "hi", "project_id": 7}, b"", "project_id must be a non-empty string", id="non-string-project"),
         pytest.param({"input": "hi", "space_id": " "}, b"", "space_id must be a non-empty string", id="blank-space"),
         pytest.param(
+            {"input": "hi", "base_model_id": ""}, b"", "base_model_id must be a non-empty string", id="blank-base-model"
+        ),
+        pytest.param(
+            {"parameters": {"base_model": {"model_id": 7}}},
+            b"",
+            "parameters.base_model.model_id must be a non-empty string",
+            id="non-string-tuning-base-model",
+        ),
+        pytest.param(
+            {"prompt_tuning": {"base_model": {"model_id": " "}}},
+            b"",
+            "prompt_tuning.base_model.model_id must be a non-empty string",
+            id="blank-prompt-tuning-base-model",
+        ),
+        pytest.param(
+            {"base_model_id": _GRANITE},
+            b"base_model_id=meta-llama%2Fllama-3-3-70b-instruct",
+            "the query string and body send different values for base_model_id",
+            id="query-and-body-base-model-disagree",
+        ),
+        pytest.param(
             {"input": "hi", "project_id": "project-a"},
             b"project_id=project-b",
             "the query string and body send different values for project_id",

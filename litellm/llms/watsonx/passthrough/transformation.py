@@ -79,7 +79,8 @@ _WILDCARDS: Final = PatternMatchRouter()
 _DEPLOYMENT_CALL: Final = re.compile(r"^ml/v\d+/deployments/([^/]+)(?:/|$)")
 _DOT_SEGMENTS: Final = frozenset({".", ".."})
 _MAX_PATH_DECODES: Final = 8
-_SELECTOR_FIELDS: Final = ("model_id", "model", "project_id", "space_id")
+_MODEL_FIELDS: Final = ("model_id", "model", "base_model_id")
+_SELECTOR_FIELDS: Final = (*_MODEL_FIELDS, "project_id", "space_id")
 _TUNING_BASE_MODEL_PATHS: Final = (
     ("parameters", "base_model", "model_id"),
     ("prompt_tuning", "base_model", "model_id"),
@@ -166,16 +167,26 @@ def _field(value: object, key: str) -> object:
 
 
 def _named_models(values: Mapping[str, object], keys: Iterable[str]) -> Iterator[str]:
-    return (value for key in keys if isinstance(value := values.get(key), str) and value.strip())
+    return (value for key in keys if isinstance(value := values.get(key), str))
 
 
 def _tuning_base_models(request_body: Mapping[str, object]) -> Iterator[str]:
     base_models: Final = (reduce(_field, path, request_body) for path in _TUNING_BASE_MODEL_PATHS)
-    return (model for model in base_models if isinstance(model, str) and model.strip())
+    return (model for model in base_models if isinstance(model, str))
 
 
 def _is_absent_or_named(value: object) -> bool:
     return value is None or (isinstance(value, str) and bool(value.strip()))
+
+
+def _malformed_fields(request_fields: Mapping[str, object], request_body: Mapping[str, object]) -> tuple[str, ...]:
+    top_level: Final = (field for field in _SELECTOR_FIELDS if not _is_absent_or_named(request_fields.get(field)))
+    tuning: Final = (
+        ".".join(path)
+        for path in _TUNING_BASE_MODEL_PATHS
+        if not _is_absent_or_named(reduce(_field, path, request_body))
+    )
+    return tuple(chain(top_level, tuning))
 
 
 def _selector(
@@ -191,14 +202,14 @@ def _selector(
             reason=f"the query string and body send different values for {', '.join(conflicting)}"
         )
     request_fields: Final = {**query_params, **request_body}
-    malformed: Final = tuple(field for field in _SELECTOR_FIELDS if not _is_absent_or_named(request_fields.get(field)))
+    malformed: Final = _malformed_fields(request_fields, request_body)
     if malformed:
         return MalformedWatsonxPassThroughRequest(reason=f"{', '.join(malformed)} must be a non-empty string")
     deployment_call: Final = _DEPLOYMENT_CALL.match(endpoint.lstrip("/"))
     models: Final = tuple(
         dict.fromkeys(
             chain(
-                _named_models(request_fields, ("model_id", "model", "base_model_id")),
+                _named_models(request_fields, _MODEL_FIELDS),
                 _tuning_base_models(request_body),
             )
         )
