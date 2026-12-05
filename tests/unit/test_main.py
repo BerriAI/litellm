@@ -10094,14 +10094,33 @@ def test_thinking_false_sends_no_thinking_to_a_claude_model_that_thinks_only_on_
     ) == _anthropic_messages_body_sent(respx_mock, thinking_rows[1])
 
 
-def test_thinking_false_sends_no_thinking_where_the_provider_does_not_read_it(
-    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+@pytest.mark.parametrize("route", ["openai", "openrouter/anthropic", "litellm_proxy"])
+def test_thinking_false_sends_no_thinking_where_the_route_does_not_build_anthropic_thinking(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, route: str
 ) -> None:
-    model: Final = f"openai/{thinking_rows[0]}"
+    model: Final = f"{route}/{thinking_rows[0]}"
 
     assert _openai_compatible_body_sent(respx_mock, model, thinking=False) == _openai_compatible_body_sent(
         respx_mock, model
     )
+
+
+def test_thinking_false_beside_a_reasoning_effort_level_keeps_the_level_on_a_model_that_thinks_by_default(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    assert _anthropic_messages_body_sent(
+        respx_mock, thinking_rows[0], thinking=False, reasoning_effort="high"
+    ) == _anthropic_messages_body_sent(respx_mock, thinking_rows[0], reasoning_effort="high")
+
+
+def test_thinking_false_turns_off_thinking_on_a_deployment_that_names_its_model_in_base_model(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    sent: Final = _anthropic_messages_body_sent(
+        respx_mock, "my-deployment", thinking=False, model_info={"base_model": thinking_rows[0]}
+    )
+
+    assert sent["thinking"] == {"type": "disabled"}
 
 
 def test_thinking_false_sends_no_thinking_to_a_model_that_always_thinks(

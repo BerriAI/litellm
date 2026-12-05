@@ -6023,7 +6023,12 @@ def completion(
             "messages": messages,
             "reasoning_effort": reasoning_effort,
             "verbosity": verbosity,
-            "thinking": thinking_with_false_as_disabled(thinking, model=model, custom_llm_provider=custom_llm_provider),
+            "thinking": thinking_with_false_as_disabled(
+                thinking,
+                reasoning_effort,
+                model=(base_model if isinstance(base_model, str) else None) or model,
+                custom_llm_provider=custom_llm_provider,
+            ),
             "web_search_options": web_search_options,
             "include_server_side_tool_invocations": (
                 include_server_side_tool_invocations

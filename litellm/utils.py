@@ -9077,17 +9077,26 @@ def validate_and_fix_thinking_param(
     return cast("AnthropicThinkingParam", normalized)
 
 
-def thinking_with_false_as_disabled(
-    thinking: AnthropicThinkingParam | Literal[False] | None, *, model: str, custom_llm_provider: str
-) -> AnthropicThinkingParam | None:
-    from litellm.litellm_core_utils.get_supported_openai_params import supports_openai_param
+_ROUTES_SENDING_ANTHROPIC_THINKING: Final = frozenset(
+    ("anthropic", "azure_ai", "bedrock", "bedrock_mantle", "databricks", "vertex_ai")
+)
 
+
+def thinking_with_false_as_disabled(
+    thinking: AnthropicThinkingParam | Literal[False] | None,
+    reasoning_effort: str | None,
+    *,
+    model: str,
+    custom_llm_provider: str,
+) -> AnthropicThinkingParam | None:
     if thinking is not False:
         return thinking
     disabled: Final[AnthropicThinkingParam] = {"type": "disabled"}
-    omitting_thinking_keeps_it_on: Final = litellm.AnthropicModelInfo.thinks_unless_disabled(
-        model, custom_llm_provider
-    ) and supports_openai_param("thinking", model=model, custom_llm_provider=custom_llm_provider)
+    omitting_thinking_keeps_it_on: Final = (
+        custom_llm_provider in _ROUTES_SENDING_ANTHROPIC_THINKING
+        and reasoning_effort in (None, "none")
+        and litellm.AnthropicModelInfo.thinks_unless_disabled(model, custom_llm_provider)
+    )
     return disabled if omitting_thinking_keeps_it_on else None
 
 
