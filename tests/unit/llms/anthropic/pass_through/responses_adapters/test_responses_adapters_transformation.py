@@ -708,7 +708,7 @@ class TestTranslateMessagesToResponsesInput:
     def test_user_tool_result_tool_references_reach_the_model_as_text(
         self, content: list[dict[str, str]], expected_output: str
     ):
-        messages = [
+        messages: Final = [
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_search", "content": content}]}
         ]
 

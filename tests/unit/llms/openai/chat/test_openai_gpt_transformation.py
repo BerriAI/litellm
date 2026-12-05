@@ -2068,7 +2068,7 @@ class TestToolReferenceAsText:
     def test_transform_request_names_the_loaded_tool_beside_a_hoisted_image(self):
         image_part: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
 
-        request = self.config.transform_request(
+        request: Final = self.config.transform_request(
             model="gpt-4.1",
             messages=self._messages_with_tool_reference(extra_parts=(image_part,)),
             optional_params={},

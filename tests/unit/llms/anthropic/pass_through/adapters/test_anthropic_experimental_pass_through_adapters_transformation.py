@@ -5298,8 +5298,8 @@ def test_tool_result_tool_reference_is_carried_through_untouched():
 
 
 def test_tool_reference_to_a_long_tool_name_matches_the_name_sent_in_tools():
-    long_name = "mcp__internal_docs_server__search_architecture_decision_records_by_topic"
-    adapter = LiteLLMAnthropicMessagesAdapter()
+    long_name: Final = "mcp__internal_docs_server__search_architecture_decision_records_by_topic"
+    adapter: Final = LiteLLMAnthropicMessagesAdapter()
     request, _ = adapter.translate_anthropic_to_openai(
         AnthropicMessagesRequest(
             model="gpt-4.1",
@@ -5312,8 +5312,8 @@ def test_tool_reference_to_a_long_tool_name_matches_the_name_sent_in_tools():
         )
     )
 
-    sent_tool_names = {tool["function"]["name"] for tool in request["tools"]}
-    referenced_name = request["messages"][1]["content"][0]["tool_name"]
+    sent_tool_names: Final = {tool["function"]["name"] for tool in request["tools"]}
+    referenced_name: Final = request["messages"][1]["content"][0]["tool_name"]
     assert len(long_name) > 64
     assert referenced_name in sent_tool_names
 

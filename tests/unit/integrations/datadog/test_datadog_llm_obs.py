@@ -191,7 +191,7 @@ def test_tool_result_with_a_tool_reference_logs_what_the_caller_sent(
     logger: DataDogLLMObsLogger, content: list[dict[str, Any]], logged_content: object
 ) -> None:
     """A provider reads a reference as a Loaded tool line, but the logged input keeps the caller's own content."""
-    payload = build(
+    payload: Final = build(
         logger,
         messages=[
             {"role": "assistant", "content": None, "tool_calls": [ASSISTANT_TOOL_CALL]},
