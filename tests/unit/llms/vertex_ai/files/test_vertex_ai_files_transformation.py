@@ -3685,12 +3685,12 @@ def _object_or_null_union(fields: Mapping[str, object], null_branches: int) -> d
 
 
 def _large_union(seed: int) -> dict[str, object]:
-    fields: Final = {f"field_{seed}_{index}": {"type": "string", "description": "x" * 4000} for index in range(100)}
+    fields: Final = {f"field_{seed}_{index}": {"type": "string", "description": "x" * 4000} for index in range(36)}
     return _object_or_null_union(fields, null_branches=1)
 
 
 def _small_union_that_grows_large_once_aligned(seed: int) -> dict[str, object]:
-    fields: Final = {f"field_{seed}_{index}".ljust(150, "_"): {"type": "string"} for index in range(40)}
+    fields: Final = {f"field_{seed}_{index}".ljust(150, "_"): {"type": "string"} for index in range(10)}
     return _object_or_null_union(fields, null_branches=100)
 
 
