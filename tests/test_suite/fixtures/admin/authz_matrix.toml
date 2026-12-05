@@ -358,3 +358,15 @@ rows = [
   ["org_admin", "other_org", "RouterProfiles", "test", "deny"],
   ["platform_admin", "other_org", "RouterProfiles", "test", "allow"],
 ]
+
+# Public data-plane routes: no principal, so no role/scope cell above applies (user ruling
+# 2026-12-05, 51; design §8.10.9 E-JWT-3). Columns: method, path (router form), principal,
+# rule. Any credential on the request is ignored and widens nothing. Checked by
+# api_http::openapi_doc::every_public_route_of_the_authz_matrix_needs_no_credential_in_the_document;
+# refusal tests http_mcp::oauth::every_refused_signer_jwks_request_gets_the_same_empty_404_and_a_malformed_id_asks_nobody.
+public_routes = [
+  # The upstream signing keys of one active jwt_signer server, platform or organization owned:
+  # current, next and retired-within-overlap public keys. Unknown id, malformed id, a server that
+  # is not jwt_signer and an inactive server all get the same empty 404.
+  ["GET", "/.well-known/mcp-servers/{server_id}/jwks.json", "none", "active_jwt_signer_else_uniform_404"],
+]

@@ -60,6 +60,9 @@ pub struct OAuthConfig {
     /// `/authorize/flow` may redirect to. Only a configured value ever is a target; nothing a
     /// request carries is.
     console_url: Option<Url>,
+    /// Whether the gateway serves its own console under `/ui` of `public_base` (`console.enabled`):
+    /// the page a draft's upstream authorization comes back to lives there.
+    console_served: bool,
 }
 
 impl OAuthConfig {
@@ -73,6 +76,7 @@ impl OAuthConfig {
             cimd_ttl: Duration::from_secs(24 * 3_600),
             device_interval: Duration::from_secs(5),
             console_url: None,
+            console_served: false,
         }
     }
 
@@ -88,6 +92,12 @@ impl OAuthConfig {
                 && url.query().is_none()
                 && url.fragment().is_none()
         });
+        self
+    }
+
+    /// Records whether the gateway serves its console under `/ui`; only configuration says so.
+    pub fn with_console_served(mut self, served: bool) -> OAuthConfig {
+        self.console_served = served;
         self
     }
 
@@ -114,6 +124,15 @@ impl OAuthConfig {
     /// The upstream redirect URI the gateway registers with upstream authorization servers.
     pub fn callback_url(&self) -> String {
         self.url("callback")
+    }
+
+    /// The console page an upstream sends a server draft's authorization back to (user ruling
+    /// 2026-12-05): `ui/mcp/oauth/callback` under the external base. It is built from configuration
+    /// only, never from a request's `Host` or forwarded headers; `None` when the gateway does not
+    /// serve its console, and the draft flow then does not start.
+    pub fn draft_callback_url(&self) -> Option<String> {
+        self.console_served
+            .then(|| self.url("ui/mcp/oauth/callback"))
     }
 }
 
@@ -435,6 +454,15 @@ pub trait OAuthFlows: Send + Sync + 'static {
     /// keys of the `jwt_signer` servers it signs upstream tokens with (design §8.10.9).
     fn jwks(&self) -> impl Future<Output = serde_json::Value> + Send;
 
+    /// The JWK Set of one MCP server's upstream signing keys, served at
+    /// `GET /.well-known/mcp-servers/{server_id}/jwks.json` (design §8.10.9 E-JWT-3, user ruling
+    /// 2026-12-05): its current, next and still published retired public keys. `None` unless
+    /// `server` is an active `jwt_signer` server, platform or organization owned.
+    fn server_jwks(
+        &self,
+        server: McpServerId,
+    ) -> impl Future<Output = Option<serde_json::Value>> + Send;
+
     /// Ends every grant of `user`: the user was disabled, deleted or logged out.
     fn revoke_user_grants(
         &self,
@@ -442,10 +470,16 @@ pub trait OAuthFlows: Send + Sync + 'static {
     ) -> impl Future<Output = Result<u64, OAuthError>> + Send;
 }
 
-/// The public JWKs of the keys the gateway signs upstream MCP tokens with (design §8.10.9),
-/// published in the same JWK Set as the keys of its own tokens.
+/// The public JWKs of the keys the gateway signs upstream MCP tokens with (design §8.10.9): the
+/// platform servers' keys in the same JWK Set as the keys of its own tokens, and every active
+/// signer's keys, an organization's included, in a JWK Set of its own.
 pub trait UpstreamSigningKeys: Send + Sync {
+    /// The keys of the platform's servers, for the shared JWK Set.
     fn keys(&self) -> BoxFuture<'_, Vec<serde_json::Value>>;
+
+    /// The keys of the one server `server`, for its own JWK Set; `None` unless it is an active
+    /// `jwt_signer` server. A server that is not one never reaches the key store.
+    fn server_keys(&self, server: McpServerId) -> BoxFuture<'_, Option<Vec<serde_json::Value>>>;
 }
 
 /// `base` (a JWK Set) followed by the `extra` keys. A key whose `kid` is already in the set, or is
@@ -804,6 +838,11 @@ where
             Some(source) => merge_jwks(&self.jwks, source.keys().await),
             None => self.jwks.clone(),
         }
+    }
+
+    async fn server_jwks(&self, server: McpServerId) -> Option<serde_json::Value> {
+        let keys = self.upstream_keys.as_ref()?.server_keys(server).await?;
+        Some(serde_json::json!({ "keys": keys }))
     }
 
     async fn draft_callback(

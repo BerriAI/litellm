@@ -817,6 +817,12 @@ impl From<DraftOAuthError> for AdminError {
             )
             .with_retry_after(1),
             DraftOAuthError::Unavailable => AdminError::unavailable(),
+            DraftOAuthError::NoConsoleCallback => AdminError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "console_callback_unavailable",
+                "the console is not served, so there is no page for the upstream to return the \
+                 authorization to",
+            ),
             DraftOAuthError::Upstream(fault) => upstream_error(fault),
         }
     }
