@@ -1,12 +1,13 @@
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # spread dict loses the role literal without a cast
 
 import httpx
 from pydantic import TypeAdapter
 
+from litellm._logging import verbose_logger
 from litellm.exceptions import AuthenticationError
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import handle_messages_with_text_only_content_lists_as_str
@@ -17,7 +18,7 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
 )
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.openai.common_utils import decoded_json_object
-from litellm.llms.openai.openai import OpenAIConfig
+from litellm.llms.openai.openai import OpenAIConfig, WarningLogger
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallChunk
 from litellm.types.utils import ModelResponse
 
@@ -190,29 +191,77 @@ class GithubCopilotConfig(OpenAIConfig):
 
         return validated_headers
 
+    @staticmethod
+    def _extra_reasoning_params(model: str, base_params: Sequence[str]) -> tuple[str, ...]:
+        """Return reasoning params Copilot adds beyond `OpenAIConfig` own params."""
+        from litellm.utils import supports_reasoning
+
+        model_lower: Final = model.lower()
+        is_claude: Final = "claude" in model_lower
+        model_supports_reasoning: Final = supports_reasoning(
+            model=model,
+            custom_llm_provider="github_copilot",
+        ) or (is_claude and supports_reasoning(model=model_lower))
+        if not model_supports_reasoning:
+            return ()
+
+        extras: Final[list[str]] = []
+        if is_claude and "thinking" not in base_params:
+            extras.append("thinking")
+        if "reasoning_effort" not in base_params:
+            extras.append("reasoning_effort")
+        return tuple(extras)
+
     def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Get supported OpenAI parameters for GitHub Copilot.
 
-        For Claude models that support extended thinking (Claude 4 family and Claude 3-7), includes thinking and reasoning_effort parameters.
-        For other models, returns standard OpenAI parameters (which may include reasoning_effort for o-series models).
+        Includes `reasoning_effort` for any Copilot model whose catalog entry
+        declares `supports_reasoning`, and `thinking` for reasoning-capable
+        Claude models.
         """
-        from litellm.utils import supports_reasoning
-
-        # Get base OpenAI parameters
         base_params: Final = super().get_supported_openai_params(model)
+        extras: Final = self._extra_reasoning_params(model, base_params)
+        if not extras:
+            return base_params
+        return [*base_params, *extras]
 
-        # Add Claude-specific parameters for models that support extended thinking
-        if "claude" in model.lower() and supports_reasoning(
-            model=model.lower(),
+    def map_openai_params(
+        self,
+        non_default_params: dict[str, object],  # mutable-ok: OpenAIConfig.map_openai_params signature
+        optional_params: dict[str, object],  # mutable-ok: OpenAIConfig.map_openai_params signature
+        model: str,
+        drop_params: bool,
+        *,
+        reasoning_drop_logger: WarningLogger = verbose_logger,
+        declared_reasoning_efforts: Collection[str] | None = None,
+        allowed_openai_params: Collection[str] = (),
+    ) -> dict[str, object]:  # mutable-ok: OpenAIConfig.map_openai_params signature
+        mapped_params: Final[dict[str, object]] = super().map_openai_params(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # OpenAIConfig.map_openai_params returns bare dict  # mutable-ok: mutates and returns optional_params
+            non_default_params=non_default_params,
+            optional_params=optional_params,
+            model=model,
+            drop_params=drop_params,
+            reasoning_drop_logger=reasoning_drop_logger,
+            declared_reasoning_efforts=declared_reasoning_efforts,
+            allowed_openai_params=allowed_openai_params,
+        )
+        # Fast path: skip catalog lookup when no extra Copilot reasoning param is pending.
+        if not any(
+            param in non_default_params and non_default_params[param] is not None and param not in mapped_params
+            for param in ("reasoning_effort", "thinking")
         ):
-            if "thinking" not in base_params:
-                base_params.append("thinking")
-            # reasoning_effort is not included by parent for Claude models, so add it
-            if "reasoning_effort" not in base_params:
-                base_params.append("reasoning_effort")
+            return mapped_params
 
-        return base_params
+        # Only forward params that OpenAIConfig itself does not handle (i.e. non-o-series /
+        # non-gpt-5 reasoning models). Params already in super().get_supported_openai_params
+        # are validated and potentially dropped by OpenAIConfig and must not be re-added.
+        base_params: Final = super().get_supported_openai_params(model)
+        for param in self._extra_reasoning_params(model, base_params):
+            value = non_default_params.get(param)
+            if value is not None and param not in mapped_params:
+                mapped_params[param] = value
+        return mapped_params
 
     def _determine_initiator(self, messages: list[AllMessageValues]) -> str:
         """

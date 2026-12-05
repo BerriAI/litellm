@@ -17,6 +17,7 @@ from litellm.llms.github_copilot.chat.transformation import GithubCopilotConfig
 from litellm.llms.github_copilot.common_utils import (
     GetAccessTokenError,
 )
+from litellm.types.llms.anthropic import AnthropicThinkingParam
 from litellm.types.llms.openai import AllMessageValues
 
 
@@ -1216,3 +1217,68 @@ def test_caller_integration_id_header_still_wins_for_a_custom_github_app(
     )
 
     assert headers["copilot-integration-id"] == "vscode-chat", headers
+
+
+@pytest.mark.parametrize(
+    ("model", "expect_thinking"),
+    [
+        ("gemini-4-neon", False),
+        ("grok-4.7", False),
+        ("claude-opus-4.6", True),
+    ],
+)
+def test_github_copilot_reasoning_models_support_and_map_reasoning_effort(model: str, expect_thinking: bool) -> None:
+    config: Final = GithubCopilotConfig()
+    supported: Final = config.get_supported_openai_params(model=model)
+    assert "reasoning_effort" in supported
+    assert ("thinking" in supported) is expect_thinking
+
+    optional_params: Final = litellm.get_optional_params(
+        model=model,
+        custom_llm_provider="github_copilot",
+        reasoning_effort="high",
+        drop_params=True,
+    )
+    assert optional_params["reasoning_effort"] == "high"
+
+    if expect_thinking:
+        thinking_param: Final[AnthropicThinkingParam] = {"type": "enabled", "budget_tokens": 1024}
+        thinking_optional_params: Final = litellm.get_optional_params(
+            model=model,
+            custom_llm_provider="github_copilot",
+            thinking=thinking_param,
+            drop_params=True,
+        )
+        assert thinking_optional_params["thinking"] == thinking_param
+
+
+def test_github_copilot_non_reasoning_model_does_not_support_reasoning_effort() -> None:
+    supported: Final = GithubCopilotConfig().get_supported_openai_params(model="gpt-4o")
+    assert "reasoning_effort" not in supported
+    assert "thinking" not in supported
+
+    dropped: Final = litellm.get_optional_params(
+        model="gpt-4o",
+        custom_llm_provider="github_copilot",
+        reasoning_effort="high",
+        drop_params=True,
+    )
+    assert "reasoning_effort" not in dropped
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.get_optional_params(
+            model="gpt-4o",
+            custom_llm_provider="github_copilot",
+            reasoning_effort="high",
+            drop_params=False,
+        )
+
+
+def test_github_copilot_does_not_readd_reasoning_effort_dropped_by_openai_config() -> None:
+    optional_params: Final = litellm.get_optional_params(
+        model="gpt-5.4",
+        custom_llm_provider="github_copilot",
+        reasoning_effort="minimal",
+        drop_params=True,
+    )
+    assert "reasoning_effort" not in optional_params
