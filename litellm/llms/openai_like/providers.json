@@ -416,5 +416,11 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "aerless": {
+    "base_url": "https://api.aerless.ai/v1",
+    "api_key_env": "AERLESS_API_KEY",
+    "api_base_env": "AERLESS_API_BASE",
+    "supported_endpoints": ["/v1/chat/completions"]
   }
 }
