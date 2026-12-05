@@ -64850,6 +64850,12 @@
         "mode": "realtime",
         "output_cost_per_audio_token": 1.2e-05,
         "output_cost_per_token": 4.5e-06,
+        "reasoning_effort_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+        ],
         "source": "https://ai.google.dev/gemini-api/docs/pricing",
         "supported_endpoints": [
             "/v1/realtime"
@@ -79541,6 +79547,11 @@
         "mode": "realtime",
         "output_cost_per_audio_token": 1.2e-05,
         "output_cost_per_token": 4.5e-06,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high"
+        ],
         "source": "https://ai.google.dev/gemini-api/docs/pricing",
         "supports_audio_input": true,
         "supports_audio_output": true,
@@ -130129,6 +130140,12 @@
         "mode": "realtime",
         "output_cost_per_audio_token": 1.2e-05,
         "output_cost_per_token": 4.5e-06,
+        "reasoning_effort_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+        ],
         "search_context_cost_per_query": {"search_context_size_low":0.014,"search_context_size_medium":0.014,"search_context_size_high":0.014},
         "source": "https://ai.google.dev/gemini-api/docs/pricing#gemini-4-live",
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
