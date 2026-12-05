@@ -331,6 +331,16 @@ async def update_budget(
     if budget_obj.budget_id is None:
         raise HTTPException(status_code=400, detail={"error": "budget_id is required"})
 
+    from litellm.proxy.management_endpoints.budget_scope_endpoints import evict_scope_teams, validate_scope_limit
+    from litellm.repositories.budget_scope_repository import BudgetScopeRepository
+
+    scopes: Final = await BudgetScopeRepository().for_budget(budget_obj.budget_id)
+    for scope in scopes:
+        validate_scope_limit(
+            budget_obj.max_budget if "max_budget" in budget_obj.model_fields_set else scope.max_budget,
+            budget_obj.budget_duration if "budget_duration" in budget_obj.model_fields_set else scope.budget_duration,
+        )
+
     # Validate budget values are not negative
     if budget_obj.max_budget is not None and (not math.isfinite(budget_obj.max_budget) or budget_obj.max_budget < 0):
         raise HTTPException(
@@ -371,6 +381,7 @@ async def update_budget(
         budget_obj_jsonified,
         budget_obj.budget_limits if isinstance(budget_obj, BudgetWriteRequest) else None,
     )
+    await evict_scope_teams(scope.match for scope in scopes)
     await evict_and_broadcast((AuthObject.customer_app_budget(budget_obj.budget_id).key,), user_api_key_cache)
     members: Final = await CustomerMemberRepository(prisma_client).table.find_many(
         where={
@@ -601,6 +612,11 @@ async def delete_budget(
             status_code=400,
             detail={"error": f"{CommonProxyErrors.not_allowed_access.value}, your role={user_api_key_dict.user_role}"},
         )
+
+    from litellm.repositories.budget_scope_repository import BudgetScopeRepository
+
+    if await BudgetScopeRepository().for_budget(data.id):
+        raise HTTPException(status_code=409, detail="Remove the budget scopes before deleting this budget.")
 
     config: Final = require_attributes(
         attribute_or_none(prisma_client.writer_db, "litellm_config"), TableActions[PrismaRecord], "find_unique"

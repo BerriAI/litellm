@@ -1,8 +1,10 @@
+import json
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final
 
+import httpx
 import pytest
 import time_machine
 from fastapi import FastAPI, Request
@@ -10,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 from litellm.integrations.lens.policy import LensLoggingPolicy, lens_export_allowed
-from litellm.integrations.lens.proxy import privacy_endpoints
+from litellm.integrations.lens.proxy import pages, privacy_endpoints
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_UserTable, hash_token
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -23,7 +25,8 @@ from tests.unit.proxy.rust_auth_stores import FakeKeyStore, RustAuthStores, inst
 
 
 class _ExclusionsDB:
-    def __init__(self) -> None:
+    def __init__(self, owner_id: str = "owner") -> None:
+        self.owner_id = owner_id
         self.opted_out = True
         self.excluded = False
         self.excluded_users = ("alder", "birch", "cedar")
@@ -39,14 +42,14 @@ class _ExclusionsDB:
                 return tuple(
                     {"user_id": user} for user in self.excluded_users if not isinstance(cursor, str) or user > cursor
                 )[:limit]
-            case ("owner", opted_out, excluded):
+            case (user_id, opted_out, excluded) if user_id == self.owner_id:
                 if isinstance(opted_out, bool):
                     self.opted_out = opted_out
                 if isinstance(excluded, bool):
                     self.excluded = excluded
-            case ('["owner"]',):
-                return ({"user_id": "owner"},) if self.excluded or self.opted_out else ()
-            case ("owner",):
+            case (owners,) if owners == json.dumps([self.owner_id]):
+                return ({"user_id": self.owner_id},) if self.excluded or self.opted_out else ()
+            case (user_id,) if user_id == self.owner_id:
                 pass
             case _:
                 return ()
@@ -91,6 +94,34 @@ def test_removing_exclusion_preserves_personal_preference(monkeypatch: pytest.Mo
         {"user_id": "owner", "excluded": False},
     )
     assert db.opted_out and not db.excluded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ("org/owner", "org%2Fowner"))
+async def test_admin_can_exclude_and_clear_a_user_whose_id_contains_a_slash(
+    suffix: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner_id: Final = "org/owner"
+    db: Final = _ExclusionsDB(owner_id)
+    db.opted_out = False
+    monkeypatch.delenv("LITELLM_LENS_URL", raising=False)
+    monkeypatch.setattr(proxy_server, "prisma_client", db)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    app: Final = FastAPI()
+    app.include_router(privacy_endpoints.router)
+    app.include_router(pages.router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    owner: Final = LensLoggingPolicy(enabled=True, owner_id=owner_id)
+    path: Final = f"/lens/admin/privacy/exclusions/{suffix}"
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        assert await lens_export_allowed(owner)
+        excluded: Final = await client.put(path)
+        assert (excluded.status_code, excluded.json()) == (200, {"user_id": owner_id, "excluded": True})
+        assert not await lens_export_allowed(owner)
+        cleared: Final = await client.delete(path)
+        assert (cleared.status_code, cleared.json()) == (200, {"user_id": owner_id, "excluded": False})
+        assert await lens_export_allowed(owner)
 
 
 def test_exclusion_cursor_does_not_skip_the_first_user_on_the_next_page(monkeypatch: pytest.MonkeyPatch) -> None:

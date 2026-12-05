@@ -18,15 +18,15 @@ mod models;
 mod sign_in;
 mod store;
 
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{collections::HashSet, convert::Infallible, sync::Arc, time::Duration};
 
 use litellm_auth_store::AliasMatch;
-use litellm_config::{Config, LitellmRole};
+use litellm_config::{AgentIdentityProvider, Config, LitellmRole};
 use litellm_env::Lookup;
 use litellm_gateway_auth::{Auth, BearerOrXApiKey, CoreAuthenticator, SystemClock};
 use litellm_gateway_auth_core::{
-    AffiliationRead, AgentIdentityFailure, AuthHost, Error, HostFacts, KeyHash, MasterKey,
-    OperatorHooks, Refreshed, RouteGroups, Rows, Settings, Token,
+    AffiliationRead, AgentIdentityFailure, AuthHost, Error, HostFacts, JsonFetch, KeyHash,
+    MasterKey, OperatorHooks, Refreshed, RouteGroups, Rows, Settings, Token,
     authn::{
         jwt::{KeyMappingRow, KeyMappingWrite, MappedClaim, MappedKey},
         key::Keyed,
@@ -101,6 +101,8 @@ pub struct RustAuthHost {
     /// `LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER`, which lets a sign-in's email find a user another
     /// sign-in is linked to.
     links_any_user: bool,
+    /// Issuer URLs whose first configured entry opts into Okta managed agents.
+    okta_agent_issuers: HashSet<String>,
 }
 
 impl RustAuthHost {
@@ -113,6 +115,7 @@ impl RustAuthHost {
             jwt_io: None,
             router: None,
             links_any_user: false,
+            okta_agent_issuers: HashSet::new(),
         }
     }
 
@@ -127,6 +130,30 @@ impl RustAuthHost {
             None => decline(step),
         }
     }
+}
+
+fn okta_agent_issuers(config: &Config) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    let mut opted_in = HashSet::new();
+    let Some(issuers) = config
+        .general_settings
+        .litellm_jwtauth
+        .as_ref()
+        .and_then(|jwt| jwt.issuers.as_deref())
+    else {
+        return opted_in;
+    };
+    for item in issuers {
+        if !seen.insert(item.issuer.as_str()) {
+            continue;
+        }
+        if item.agent_identity_provider == Some(AgentIdentityProvider::Okta)
+            && item.okta_org.as_deref().is_some_and(|org| !org.is_empty())
+        {
+            opted_in.insert(item.issuer.clone());
+        }
+    }
+    opted_in
 }
 
 fn is_entra_agent_candidate(claims: &Value) -> bool {
@@ -266,6 +293,7 @@ pub fn auth_over(
         jwt_io,
         router,
         links_any_user: links_any_user(environment),
+        okta_agent_issuers: okta_agent_issuers(config),
     };
     let keys = CoreAuthenticator::new(host, settings, Arc::new(SystemClock));
     Auth::new(Arc::new(keys)).with_extractor(Arc::new(BearerOrXApiKey))
@@ -367,7 +395,7 @@ impl AuthHost for RustAuthHost {
         Ok(())
     }
 
-    async fn fetch_json(&self, url: &str) -> Result<Option<Value>, Error> {
+    async fn fetch_json(&self, url: &str) -> Result<JsonFetch, Error> {
         self.jwt_io("fetch_json")?
             .fetch_json(url)
             .await
@@ -426,7 +454,11 @@ impl AuthHost for RustAuthHost {
         &self,
         claims: &Value,
     ) -> Result<Option<ManagedAgent<Infallible>>, Error> {
-        if !is_entra_agent_candidate(claims) {
+        let is_okta = claims
+            .get("iss")
+            .and_then(Value::as_str)
+            .is_some_and(|issuer| self.okta_agent_issuers.contains(issuer));
+        if !is_entra_agent_candidate(claims) && !is_okta {
             return Ok(None);
         }
         decline("managed_agent")
@@ -1979,6 +2011,26 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::server_error(StatusCode::INTERNAL_SERVER_ERROR, true)]
+    #[case::rate_limited(StatusCode::TOO_MANY_REQUESTS, true)]
+    #[case::not_found(StatusCode::NOT_FOUND, false)]
+    #[tokio::test]
+    async fn only_a_5xx_or_429_from_the_provider_verifies_with_the_stale_signing_keys(
+        #[case] status: StatusCode,
+        #[case] verified: bool,
+    ) {
+        let jwks = jwt::serve_jwks().await;
+        let gateway = verifying_with(&jwks.url, "    public_key_ttl: 0\n", None);
+        let token = jwt::issue(json!({"sub": "user-123"}).as_object().unwrap(), 3600);
+        let warmed = bearing(&gateway, &token).await.is_ok();
+        jwks.answer_with(status);
+
+        let stale = bearing(&gateway, &token).await.is_ok();
+
+        assert_eq!((warmed, stale, jwks.fetches()), (true, verified, 2));
+    }
+
     #[tokio::test]
     async fn the_signing_keys_are_fetched_once_for_every_jwt_they_verify() {
         let jwks = jwt::serve_jwks().await;
@@ -2010,6 +2062,60 @@ mod tests {
         #[case] candidate: bool,
     ) {
         assert_eq!(is_entra_agent_candidate(&claims), candidate);
+    }
+
+    #[rstest]
+    #[case::opted_in_okta_issuer_declines_to_python(
+        vec![("https://acme.okta.com/oauth2/aus1", Some(AgentIdentityProvider::Okta), Some("acme"))],
+        "https://acme.okta.com/oauth2/aus1",
+        Err(Error::NeedsPython)
+    )]
+    #[case::non_opted_in_issuer_stays_in_rust(
+        vec![("https://acme.okta.com/oauth2/aus1", None, None)],
+        "https://acme.okta.com/oauth2/aus1",
+        Ok(None)
+    )]
+    #[case::duplicate_issuer_follows_first_entry(
+        vec![
+            ("https://acme.okta.com/oauth2/aus1", None, None),
+            ("https://acme.okta.com/oauth2/aus1", Some(AgentIdentityProvider::Okta), Some("acme")),
+        ],
+        "https://acme.okta.com/oauth2/aus1",
+        Ok(None)
+    )]
+    #[tokio::test]
+    async fn opted_in_okta_issuer_declines_managed_agent_resolution_to_python(
+        #[case] configured: Vec<(&str, Option<AgentIdentityProvider>, Option<&str>)>,
+        #[case] token_issuer: &str,
+        #[case] expected: Result<Option<ManagedAgent<Infallible>>, Error>,
+    ) {
+        use litellm_config::{JwtAuthSettings, JwtIssuerConfig};
+
+        let mut config = Config::default();
+        config.general_settings.litellm_jwtauth = Some(JwtAuthSettings {
+            issuers: Some(
+                configured
+                    .into_iter()
+                    .map(|(issuer, provider, org)| JwtIssuerConfig {
+                        issuer: issuer.to_owned(),
+                        agent_identity_provider: provider,
+                        okta_org: org.map(str::to_owned),
+                        ..JwtIssuerConfig::default()
+                    })
+                    .collect(),
+            ),
+            ..JwtAuthSettings::default()
+        });
+        let host = RustAuthHost {
+            okta_agent_issuers: okta_agent_issuers(&config),
+            ..RustAuthHost::credential_store()
+        };
+
+        let resolved = host
+            .resolve_managed_agent(&json!({"iss": token_issuer, "cid": "0oa1", "sub": "0oa1"}))
+            .await;
+
+        assert_eq!(resolved, expected);
     }
 
     /// The claim the mapping tests map to [`VIRTUAL_KEY`], for every issuer.
@@ -2375,6 +2481,7 @@ router_settings:",
             jwt_io: None,
             router: None,
             links_any_user: false,
+            okta_agent_issuers: HashSet::new(),
         }
     }
 
@@ -2938,11 +3045,11 @@ router_settings:",
     }
 
     #[rstest]
-    #[case::a_team(Read::Team, team_object(), json!({"team_id": "team"}))]
+    #[case::a_team(Read::Team, team_object(), json!({"team_id": "team", "budget_scopes": []}))]
     #[case::a_team_by_alias(
         Read::TeamByAlias,
         alias_object(),
-        json!({"team_id": "team", "team_alias": "alpha"})
+        json!({"team_id": "team", "team_alias": "alpha", "budget_scopes": []})
     )]
     #[case::a_membership(
         Read::Membership,

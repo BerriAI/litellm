@@ -10,8 +10,8 @@ use strum::VariantArray;
 
 use super::{JwtSettings, operator::operator_accepts};
 use crate::{
-    AssertionRejection, AuthHost, Error, KeyError, KeyFailure, OtherJwtCryptoProvider, Searched,
-    Token, TokenError, VerifyDenial,
+    AssertionRejection, AuthHost, Error, JsonFetch, KeyError, KeyFailure, OtherJwtCryptoProvider,
+    Searched, Token, TokenError, VerifyDenial,
     identity::jwt::claims::{InternalClaim, nested_value},
     value,
 };
@@ -531,8 +531,18 @@ async fn refresh(host: &impl AuthHost, source: Source<'_>) -> Lookup<Value> {
     let url = match source {
         Source::Discovery(url) | Source::Jwks(url) => url,
     };
-    let Some(body) = host.fetch_json(url).await? else {
-        return Ok(Err(KeyFailure::unreachable(url)));
+    let body = match host.fetch_json(url).await? {
+        JsonFetch::Document(body) => body,
+        JsonFetch::TransportFailed => return Ok(Err(KeyFailure::unreachable(url))),
+        JsonFetch::Unavailable(status) => {
+            let endpoint = match source {
+                Source::Discovery(_) => "OIDC discovery endpoint",
+                Source::Jwks(_) => "JWKS endpoint",
+            };
+            return Ok(Err(KeyFailure::Unreachable {
+                error: format!("JWT Auth: {endpoint} {url} returned status {status}"),
+            }));
+        }
     };
     Ok(match source {
         Source::Discovery(url) => match body.get("jwks_uri") {
@@ -1687,6 +1697,90 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
                 format!("get litellm_stale_{keys_key}"),
                 format!("get litellm_stale_written_at_{keys_key}"),
             ]
+        );
+    }
+
+    fn unavailable(url: &str, status: u16) -> ScriptedHost {
+        ScriptedHost {
+            unavailable: HashMap::from([(url.to_owned(), status)]),
+            ..ScriptedHost::default()
+        }
+    }
+
+    #[rstest]
+    #[case::server_error(500)]
+    #[case::rate_limited(429)]
+    #[tokio::test]
+    async fn an_unavailable_endpoint_serves_a_stale_copy_inside_its_window(
+        settings: JwtSettings,
+        #[case] status: u16,
+    ) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let host = with_cache(
+            unavailable(JWKS, status),
+            &[
+                (
+                    format!("litellm_stale_{keys_key}"),
+                    json!([rsa_jwk("k", RSA_A_N)]),
+                ),
+                (
+                    format!("litellm_stale_written_at_{keys_key}"),
+                    json!(NOW - 4000.0),
+                ),
+            ],
+        );
+
+        let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
+
+        assert_eq!(verified.map(|_| ()), Ok(()));
+        assert_eq!(
+            host.calls()[1..4],
+            [
+                format!("get litellm_jwks_unreachable_{keys_key}"),
+                format!("fetch {JWKS}"),
+                format!("set litellm_jwks_unreachable_{keys_key} 30"),
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::jwks(JWKS, "JWKS endpoint")]
+    #[case::discovery(DISCOVERY, "OIDC discovery endpoint")]
+    #[tokio::test]
+    async fn an_unavailable_endpoint_with_nothing_cached_is_a_503_naming_its_status_for_the_backoff(
+        settings: JwtSettings,
+        #[case] url: &str,
+        #[case] endpoint: &str,
+    ) {
+        let settings = JwtSettings {
+            public_key_urls: vec![url.to_owned()],
+            ..settings
+        };
+        let host = unavailable(url, 503);
+        let token = rs256(Some("k"), json!({}));
+
+        let denials = (
+            verify(&host, &token, &settings, AT).await.unwrap_err(),
+            verify(&host, &token, &settings, AT).await.unwrap_err(),
+        );
+
+        let denied = PublicDenial::Proxy {
+            status: 503,
+            message: format!(
+                "Service Unavailable, the identity provider's JWKS endpoint is temporarily unreachable, so the \
+                 JWT signature could not be verified. Please retry shortly. Error: JWT Auth: {endpoint} {url} \
+                 returned status 503"
+            ),
+            error_type: ErrorType::AuthProviderUnavailable,
+            param: None,
+        };
+        assert_eq!(
+            (denials.0.public(), denials.1.public(), fetches(&host)),
+            (
+                Some(denied.clone()),
+                Some(denied),
+                vec![format!("fetch {url}")]
+            )
         );
     }
 
