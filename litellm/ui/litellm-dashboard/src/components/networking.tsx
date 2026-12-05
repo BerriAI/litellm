@@ -1135,6 +1135,7 @@ export const userListCall = async (
   sortOrder: "asc" | "desc" | null = null,
   organizationIds: string[] | null = null,
   search: string | null = null,
+  models: string[] | null = null,
 ): Promise<UserListResponse> => {
   const { data } = await fetchClient.GET("/user/list", {
     headers: { [globalLitellmHeaderName]: `Bearer ${accessToken}` },
@@ -1151,6 +1152,7 @@ export const userListCall = async (
         sort_order: sortOrder || undefined,
         organization_ids: organizationIds && organizationIds.length > 0 ? organizationIds.join(",") : undefined,
         search: search || undefined,
+        models: models && models.length > 0 ? models.join(",") : undefined,
       },
     },
   });
