@@ -5,12 +5,14 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { request, runtime } from '../api/request';
 import { ApiError } from '../api/errors';
+import { browser, rememberPending } from './kit/oauthPending';
 import { clearBrowserCookies } from '../test/gateway';
 import { FakeModel, wireModel } from '../test/fakeModel';
 import { renderApp, signIn, strictI18n } from '../test/harness';
 import { dataCalls, definePageCases, entryOf, openAs, say, sectionOf, settled, watchReplies, wire } from '../test/pages';
 
 let model: FakeModel;
+const leave = browser.go;
 
 beforeEach(async () => {
   await strictI18n();
@@ -23,6 +25,7 @@ beforeEach(async () => {
 afterEach(async () => {
   cleanup();
   clearBrowserCookies();
+  browser.go = leave;
   await model.stop();
 });
 
@@ -708,5 +711,196 @@ describe('top', () => {
     await request('POST', '/admin/v1/me/password', {
       body: { current_password: next, new_password: gateway.org_admin.password },
     });
+  });
+});
+
+/** Records where the page would send the browser instead of leaving the test document. */
+function recordLeaving(): string[] {
+  const went: string[] = [];
+  browser.go = (url) => went.push(url);
+  return went;
+}
+
+/** Every value this origin keeps in browser storage, to look for a code or a token in. */
+function storedValues(): string[] {
+  const values: string[] = [];
+  for (const store of [window.sessionStorage, window.localStorage]) {
+    for (let at = 0; at < store.length; at++) values.push(store.getItem(store.key(at) ?? '') ?? '');
+  }
+  return values;
+}
+
+const CALLBACK = entryOf('mcp').path;
+
+async function openCallback(query: string) {
+  const gateway = wire();
+  renderApp(`${CALLBACK}?${query}`);
+  await screen.findByRole('heading', { level: 1, name: say('nav.mcp') });
+  return gateway;
+}
+
+describe('mcp oauth callback', () => {
+  it('mcp::allowed', async () => {
+    await openCallback('');
+    for (const fn of entryOf('mcp').functions) await sectionOf('mcp', fn);
+    expect(screen.queryByText(say('shell.forbidden'))).toBeNull();
+  });
+
+  // The page opens without a session: a code must never ride a sign-in redirect. Without a started
+  // authorization it refuses and forwards nothing.
+  it('mcp::denied', async () => {
+    const went = recordLeaving();
+    await openCallback('code=code-anon&state=state-anon');
+    expect(screen.getByTestId('location')).not.toHaveTextContent(/^\/login/);
+    const relay = await sectionOf('mcp', 'state_checked_relay_to_gateway_callback');
+    await within(relay).findByText(say('pages.mcp.refused_no_pending'));
+    expect(went).toEqual([]);
+  });
+
+  it('mcp::no_license_controls', async () => {
+    wire();
+    const { container } = renderApp(CALLBACK);
+    await screen.findByRole('heading', { level: 1, name: say('nav.mcp') });
+    expect(container.querySelectorAll('[data-gated]')).toHaveLength(0);
+    expect(entryOf('mcp').gated).toEqual([]);
+  });
+
+  it('mcp::axe_has_no_serious_or_critical_violations', async () => {
+    rememberPending('state-axe', '/mcp-servers');
+    recordLeaving();
+    wire();
+    const { container } = renderApp(`${CALLBACK}?error=access_denied&state=state-axe`);
+    await screen.findByText(say('pages.mcp.provider_error'));
+    const result = await axe.run(container, { rules: { 'color-contrast': { enabled: false } } });
+    expect(result.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical').map((v) => v.id)).toEqual([]);
+  });
+
+  // Success: the state equals the stored one, the code goes to the gateway's callback and nowhere
+  // else, and neither the address, the page nor storage keeps it.
+  it('mcp::state_checked_relay_to_gateway_callback', async () => {
+    rememberPending('state-ok', '/mcp-servers');
+    const went = recordLeaving();
+    const gateway = await openCallback('code=code-secret-1&state=state-ok&iss=https%3A%2F%2Fidp.example');
+    const relay = await sectionOf('mcp', 'state_checked_relay_to_gateway_callback');
+    await within(relay).findByText(say('pages.mcp.forwarded'));
+    expect(went).toEqual([`${gateway.base_url}/callback?code=code-secret-1&state=state-ok&iss=https%3A%2F%2Fidp.example`]);
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(new RegExp(`^${CALLBACK}$`)));
+    expect(document.body.textContent).not.toContain('code-secret-1');
+    expect(storedValues().join('|')).not.toContain('code-secret-1');
+    expect(storedValues().join('|')).not.toContain('state-ok');
+  });
+
+  it('pages_top::mcp_callback_without_a_state_forwards_no_code', async () => {
+    rememberPending('state-ok', '/mcp-servers');
+    const went = recordLeaving();
+    await openCallback('code=code-secret-2');
+    const relay = await sectionOf('mcp', 'state_checked_relay_to_gateway_callback');
+    await within(relay).findByText(say('pages.mcp.refused_missing_state'));
+    expect(went).toEqual([]);
+    // The stored state is used up: it is gone whatever the outcome.
+    expect(storedValues()).toEqual([]);
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(new RegExp(`^${CALLBACK}$`)));
+  });
+
+  it('pages_top::mcp_callback_with_another_state_forwards_no_code', async () => {
+    rememberPending('state-ok', '/mcp-servers');
+    const went = recordLeaving();
+    await openCallback('code=code-secret-3&state=state-forged');
+    const relay = await sectionOf('mcp', 'state_checked_relay_to_gateway_callback');
+    await within(relay).findByText(say('pages.mcp.refused_state_mismatch'));
+    expect(went).toEqual([]);
+    expect(storedValues()).toEqual([]);
+    cleanup();
+    // The right state afterwards is refused as well: a stored state is checked once.
+    await openCallback('code=code-secret-3&state=state-ok');
+    await within(await sectionOf('mcp', 'state_checked_relay_to_gateway_callback')).findByText(
+      say('pages.mcp.refused_no_pending'),
+    );
+    expect(went).toEqual([]);
+  });
+
+  // The provider's own refusal is shown as text and nothing is forwarded.
+  it('mcp::provider_error_shown', async () => {
+    rememberPending('state-ok', '/mcp-servers');
+    const went = recordLeaving();
+    await openCallback('error=access_denied&error_description=%3Cb%3Eno%20consent%3C%2Fb%3E&state=state-ok');
+    const shown = await sectionOf('mcp', 'provider_error_shown');
+    const alert = await within(shown).findByRole('alert');
+    expect(alert).toHaveTextContent('access_denied');
+    expect(alert).toHaveTextContent('<b>no consent</b>');
+    expect(alert.querySelector('b')).toBeNull();
+    expect(within(await sectionOf('mcp', 'state_checked_relay_to_gateway_callback')).getByText(say('pages.mcp.nothing_forwarded'))).toBeInTheDocument();
+    expect(went).toEqual([]);
+    expect(storedValues()).toEqual([]);
+  });
+
+  // Neither a `return_to` in the redirect nor a stored one off this console is followed: the code
+  // goes only to the gateway's callback, and the way back is a path of this console.
+  it('mcp::same_origin_return_only', async () => {
+    for (const hostile of ['https://evil.example/x', '//evil.example/x', '/\\evil.example']) {
+      rememberPending('state-ok', hostile);
+      const went = recordLeaving();
+      const gateway = await openCallback('code=code-4&state=state-ok&return_to=https%3A%2F%2Fevil.example%2Fy');
+      await screen.findByText(say('pages.mcp.forwarded'));
+      expect(went).toEqual([`${gateway.base_url}/callback?code=code-4&state=state-ok`]);
+      const back = within(await sectionOf('mcp', 'same_origin_return_only')).getByRole('link', { name: say('pages.mcp.back') });
+      expect(back).toHaveAttribute('href', '/mcp-servers');
+      cleanup();
+    }
+    rememberPending('state-ok', '/teams?tab=members');
+    recordLeaving();
+    await openCallback('code=code-5&state=state-ok');
+    const back = within(await sectionOf('mcp', 'same_origin_return_only')).getByRole('link', { name: say('pages.mcp.back') });
+    expect(back).toHaveAttribute('href', '/teams?tab=members');
+  });
+
+  // The console starts a draft's authorization: it keeps the state of the URL the gateway issued,
+  // and the callback forwards the code that comes back with that state. A URL it will not follow
+  // (not https, or without a state) starts nothing.
+  it('pages_top::draft_authorization_keeps_the_gateway_state_that_the_callback_then_checks', async () => {
+    const replies = [
+      'http://idp.example/authorize?state=plain-http',
+      'https://idp.example/authorize?client_id=c',
+      'https://idp.example/authorize?client_id=c&state=state-from-gateway&redirect_uri=x',
+    ];
+    const asked: unknown[] = [];
+    await openAs('admin', 'mcp-servers');
+    cleanup();
+    const live = runtime.fetch;
+    runtime.fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/admin/v1/mcp-server-drafts/draft-1/oauth/authorize' && init?.method === 'POST') {
+        asked.push(JSON.parse(String(init.body)) as unknown);
+        return new Response(JSON.stringify({ authorization_url: replies[asked.length - 1] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return live(input, init);
+    };
+    const went = recordLeaving();
+    renderApp(entryOf('mcp-servers').path);
+    const group = await screen.findByRole('group', { name: say('widgets.mcp_draft_oauth') });
+    const user = userEvent.setup();
+    await user.type(within(group).getByLabelText(say('fields.draft_id')), 'draft-1');
+    await user.type(within(group).getByLabelText(say('fields.scopes')), 'read, write');
+    const authorize = within(group).getByRole('button', { name: say('actions.authorize') });
+    // Not https, then no state: refused, nothing kept, the browser stays.
+    for (let refusal = 1; refusal <= 2; refusal++) {
+      await user.click(authorize);
+      await waitFor(() => expect(asked).toHaveLength(refusal));
+      await within(group).findByText(say('widgets.mcp_draft_oauth_unusable_url'));
+      expect(storedValues()).toEqual([]);
+      expect(went).toEqual([]);
+    }
+    await user.click(authorize);
+    await waitFor(() => expect(went).toEqual([replies[2]]));
+    expect(asked[2]).toEqual({ return_to: '/mcp-servers', scopes: ['read', 'write'] });
+    cleanup();
+    // The provider comes back with the state the widget kept: the code is forwarded.
+    const gateway = await openCallback('code=code-6&state=state-from-gateway');
+    await screen.findByText(say('pages.mcp.forwarded'));
+    expect(went[1]).toBe(`${gateway.base_url}/callback?code=code-6&state=state-from-gateway`);
+    expect(storedValues()).toEqual([]);
   });
 });

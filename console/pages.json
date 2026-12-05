@@ -188,6 +188,24 @@
       ]
     },
     {
+      "id": "mcp",
+      "path": "/mcp/oauth/callback",
+      "group": "top",
+      "requires": [],
+      "gated": [],
+      "functions": [
+        "state_checked_relay_to_gateway_callback",
+        "provider_error_shown",
+        "same_origin_return_only"
+      ],
+      "api": [
+        "/callback"
+      ],
+      "depends": [
+        "P7"
+      ]
+    },
+    {
       "id": "model_hub",
       "path": "/model_hub",
       "group": "top",

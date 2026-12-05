@@ -3502,7 +3502,7 @@ rows = [
 tests = [
   "console::serving::spa_fallback_serves_index_for_deep_links_but_not_for_missing_assets",
   "console::serving::security_headers_are_present_on_every_console_response",
-  "console::supply_chain::pages_json_lists_the_13_top_and_39_dashboard_pages_exactly",
+  "console::supply_chain::pages_json_lists_the_14_top_and_39_dashboard_pages_exactly",
   "console::e2e::session_flow_with_real_cookies",
 ]
 kind = "local"
@@ -10059,6 +10059,18 @@ tests = [
 ]
 kind = "local"
 fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-25"
+rows = [
+  "A3.11:mcp/oauth/callback",
+]
+tests = [
+  "console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+note = "user ruling 59 (2026-12-05): the MCP OAuth callback page is built; the row stays 实现中 until the slot run and the backend redirect_uri change"
 
 [[evidence]]
 id = "a3-12-01"

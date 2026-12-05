@@ -157,7 +157,8 @@ export type WidgetName =
   | 'provider_connections'
   | 'client_config'
   | 'ui_plugins'
-  | 'evaluation_settings';
+  | 'evaluation_settings'
+  | 'mcp_draft_oauth';
 
 /** A control that is more than a request: one component of the console, named. */
 export interface WidgetPanel {
