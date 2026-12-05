@@ -8,7 +8,8 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import ConfigDict, JsonValue, TypeAdapter, with_config
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.constants import ANTHROPIC_TOKEN_COUNTING_BETA_VERSION
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
@@ -24,11 +25,22 @@ from litellm.llms.anthropic.common_utils import (
 )
 from litellm.llms.anthropic.wif import resolve_anthropic_base
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
-from litellm.types.llms.openai import ChatCompletionImageObject
+
+
+@with_config(ConfigDict(extra="ignore"))
+class _CountedImageUrl(TypedDict):
+    url: ReadOnly[str]
+    format: NotRequired[ReadOnly[str]]
+
+
+@with_config(ConfigDict(extra="ignore"))
+class _CountedImage(TypedDict):
+    image_url: ReadOnly[str | _CountedImageUrl]
+
 
 _COUNT_REQUEST: Final = TypeAdapter(dict[str, JsonValue])
 _SYSTEM_BLOCKS: Final = TypeAdapter(list[JsonValue])
-_IMAGE_BLOCK: Final = TypeAdapter(ChatCompletionImageObject)
+_IMAGE_BLOCK: Final = TypeAdapter(_CountedImage)
 COUNT_TOKEN_OPTION_NAMES: Final = ("thinking", "tool_choice", "output_config")
 
 

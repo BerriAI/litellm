@@ -57,6 +57,10 @@ FALLBACK_HISTORY = [
             {"url": "data:image/png;base64,aW1hZ2U=", "format": "image/jpeg", "detail": "high"},
             {"type": "base64", "media_type": "image/jpeg", "data": "aW1hZ2U="},
         ),
+        (
+            {"url": "data:image/png;base64,aW1hZ2U=", "audio_metadata": "bad", "video_metadata": 5},
+            {"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="},
+        ),
     ),
 )
 def test_count_translates_openai_images_without_mutating_input(
