@@ -21,11 +21,11 @@ from typing_extensions import TypedDict, Unpack
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.guardrail_cost import object_items, object_mapping
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_items, object_mapping
 from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
