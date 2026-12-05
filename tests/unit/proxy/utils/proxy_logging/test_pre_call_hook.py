@@ -1067,13 +1067,8 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
     assert logging_obj.model_call_details["messages"] == expected
 
 
-@pytest.mark.asyncio
-async def test_a_400_after_a_proxy_prompt_template_names_the_callers_message_index(
-    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from datetime import datetime
-
-    from litellm.litellm_core_utils.litellm_logging import Logging
+@pytest.fixture
+def one_word_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
     from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
 
@@ -1089,20 +1084,33 @@ async def test_a_400_after_a_proxy_prompt_template_names_the_callers_message_ind
             ),
         )
     )
-    client_messages: Final = [{"role": "user", "content": "Hi"}, {"role": ["user"], "content": "Go on"}]
-    data: Final = {"model": "anthropic/claude-sonnet-5-5", "api_key": "<API_KEY>", "messages": list(client_messages)}
-    logging_obj: Final = Logging(
+
+
+def _request_logging(messages: list[dict[str, object]]):
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    return Logging(
         model="anthropic/claude-sonnet-5-5",
-        messages=list(client_messages),
+        messages=list(messages),
         stream=False,
         call_type="acompletion",
         start_time=datetime(2026, 1, 1),
         litellm_call_id="call-id",
         function_id="function-id",
     )
+
+
+@pytest.mark.asyncio
+async def test_a_400_after_a_proxy_prompt_template_names_the_callers_message_index(
+    proxy_logging: ProxyLogging, one_word_prompt: None
+) -> None:
+    client_messages: Final = [{"role": "user", "content": "Hi"}, {"role": ["user"], "content": "Go on"}]
+    data: Final = {"model": "anthropic/claude-sonnet-5-5", "api_key": "<API_KEY>", "messages": list(client_messages)}
     await proxy_logging._process_prompt_template(
         data=data,
-        litellm_logging_obj=logging_obj,
+        litellm_logging_obj=_request_logging(client_messages),
         prompt_id="one-word",
         prompt_version=None,
         call_type="acompletion",
@@ -1111,4 +1119,41 @@ async def test_a_400_after_a_proxy_prompt_template_names_the_callers_message_ind
     with pytest.raises(litellm.BadRequestError) as raised:
         await litellm.acompletion(**data)
 
+    assert "Invalid type for 'messages[1].role': expected a string, got list" in str(raised.value)
+
+
+class _MaskingGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        return {**data, "messages": [{**message, "content": "[MASKED]"} for message in data["messages"]]}
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_that_masks_templated_messages_leaves_no_unmasked_text_for_later_hooks(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch, one_word_prompt: None
+) -> None:
+    monkeypatch.setattr(
+        litellm, "callbacks", [_MaskingGuardrail(guardrail_name="mask", event_hook="pre_call", default_on=True)]
+    )
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    client_messages: Final = [
+        {"role": "user", "content": "My codename is zebramarker"},
+        {"role": ["user"], "content": "Go on"},
+    ]
+    request_logging: Final = _request_logging(client_messages)
+
+    data: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data={
+            "model": "anthropic/claude-sonnet-5-5",
+            "api_key": "<API_KEY>",
+            "prompt_id": "one-word",
+            "messages": list(client_messages),
+            "litellm_logging_obj": request_logging,
+        },
+        call_type="acompletion",
+    )
+
+    assert "zebramarker" not in repr({key: value for key, value in data.items() if value is not request_logging})
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await litellm.acompletion(**data)
     assert "Invalid type for 'messages[1].role': expected a string, got list" in str(raised.value)

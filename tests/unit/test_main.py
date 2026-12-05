@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 import urllib.parse
@@ -8747,6 +8748,37 @@ _A_LIST_ROLE_AFTER_AN_ASSISTANT_TURN: Final = (
         ),
         pytest.param(
             {
+                "model": "openai/gpt-5.6",
+                "api_key": "<API_KEY>",
+                "litellm_system_prompt": "Be brief.",
+                "messages": list(_A_LIST_ROLE_AFTER_A_USER_TURN),
+            },
+            "messages[1].role",
+            id="openai-system-prompt-prepended",
+        ),
+        pytest.param(
+            {
+                "model": "openai/gpt-5.6",
+                "api_key": "<API_KEY>",
+                "prompt_id": "one-word",
+                "callbacks": [_PromptManager()],
+                "messages": list(_A_LIST_ROLE_AFTER_A_USER_TURN),
+            },
+            "messages[1].role",
+            id="openai-prompt-template-prepended",
+        ),
+        pytest.param(
+            {
+                "model": "gemini/gemini-3.8-flash",
+                "api_key": "<API_KEY>",
+                "litellm_system_prompt": "Be brief.",
+                "messages": list(_A_LIST_ROLE_AFTER_A_USER_TURN),
+            },
+            "messages[1].role",
+            id="gemini-system-prompt-prepended",
+        ),
+        pytest.param(
+            {
                 **_CLAUDE,
                 "ensure_alternating_roles": True,
                 "messages": [
@@ -8912,6 +8944,45 @@ async def test_a_400_for_a_malformed_message_after_a_prompt_template_names_the_c
         )
 
     assert expected in str(raised.value)
+
+
+_A_MISSING_ROLE_AFTER_A_USER_TURN: Final = ({"role": "user", "content": "Hi"}, {"content": "Go on"})
+
+
+@pytest.mark.asyncio
+async def test_a_400_after_a_prompt_template_names_the_callers_message_index_on_a_model_list(
+    local_model_cost_map: None, respx_mock: respx.MockRouter
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await litellm.acompletion(
+            **_CLAUDE,
+            model_list=[{"model_name": _CLAUDE["model"], "litellm_params": dict(_CLAUDE)}],
+            max_tokens=16,
+            prompt_id="one-word",
+            callbacks=[_PromptManager()],
+            messages=list(_A_MISSING_ROLE_AFTER_A_USER_TURN),
+        )
+
+    assert "Missing required parameter: 'messages[1].role'" in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_a_400_after_a_prompt_managed_models_template_names_the_callers_message_index_with_fallbacks(
+    local_model_cost_map: None, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _ = (tmp_path / "one-word.prompt").write_text("---\nmodel: anthropic/claude-sonnet-5-5\n---\nSystem: Answer in one word.\n")
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+
+    with pytest.raises(Exception, match=re.escape("Missing required parameter: 'messages[1].role'")):
+        await litellm.acompletion(
+            model="dotprompt/anthropic/claude-sonnet-5-5",
+            api_key="<API_KEY>",
+            fallbacks=[_CLAUDE["model"]],
+            max_tokens=16,
+            prompt_id="one-word",
+            messages=list(_A_MISSING_ROLE_AFTER_A_USER_TURN),
+        )
 
 
 @pytest.mark.asyncio

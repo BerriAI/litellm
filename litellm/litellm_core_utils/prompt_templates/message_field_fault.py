@@ -1,6 +1,6 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import reduce
+from functools import partial, reduce
 from typing import Final
 
 from typing_extensions import Self
@@ -20,8 +20,37 @@ class CallerMessages(tuple[object, ...]):
     __slots__ = ()
 
 
+@dataclass(frozen=True, slots=True)
+class CallerPositions:
+    positions: tuple[int, ...]
+    of: int
+
+
+def caller_positions(caller: Sequence[object], rewritten: Sequence[object]) -> CallerPositions | None:
+    none_found: Final[tuple[int, ...] | None] = ()
+    positions: Final = reduce(partial(_next_position, rewritten), caller, none_found)
+    return None if positions is None else CallerPositions(positions, len(rewritten))
+
+
+def _next_position(
+    rewritten: Sequence[object], found: tuple[int, ...] | None, message: object
+) -> tuple[int, ...] | None:
+    if found is None:
+        return None
+    start: Final = found[-1] + 1 if found else 0
+    position: Final = next((index for index in range(start, len(rewritten)) if rewritten[index] == message), None)
+    return None if position is None else (*found, position)
+
+
 def caller_messages_or(passed: object, messages: object) -> CallerMessages:
-    return passed if isinstance(passed, CallerMessages) else CallerMessages(parts_of(messages))
+    arrived: Final = parts_of(messages)
+    match passed:
+        case CallerMessages():
+            return passed
+        case CallerPositions(positions=positions, of=of) if of == len(arrived):
+            return CallerMessages(arrived[position] for position in positions)
+        case _:
+            return CallerMessages(arrived)
 
 
 def effective_role(message: object) -> object:

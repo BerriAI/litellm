@@ -10490,11 +10490,14 @@ def validate_chat_completion_user_messages(
 
     Raises:
         MissingMessageRoleError: If a message has no role
+        MalformedRequestFieldError: If a message's role is not a string
         MalformedRequestFieldError: If a user content part has an unknown type
     """
     for idx, m in enumerate(messages):
         if "role" not in m or not m["role"]:
             raise _missing_role_error(idx, m, caller_messages, model, request_kwargs)
+        if not isinstance(message_field(m, "role"), str):
+            raise _non_string_role_error(idx, m, caller_messages, model, request_kwargs)
         if m["role"] != "user":
             continue
         user_content = m.get("content")
@@ -10524,6 +10527,23 @@ def _missing_role_error(
         model=model,
         llm_provider=_deployment_provider({**(request_kwargs or {}), "model": model}),
         body={"type": "invalid_request_error", "param": path},
+    )
+
+
+def _non_string_role_error(
+    index: int,
+    message: object,
+    caller_messages: Sequence[object],
+    model: str,
+    request_kwargs: Mapping[str, object] | None,
+) -> MalformedRequestFieldError:
+    role: Final = message_field(message, "role")
+    fault: Final = MessageFieldFault(index, role, ("role",), role).located_in(caller_messages)
+    return MalformedRequestFieldError(
+        message=fault.message,
+        model=model,
+        llm_provider=_deployment_provider({**(request_kwargs or {}), "model": model}),
+        body={"type": "invalid_request_error", "param": fault.path},
     )
 
 

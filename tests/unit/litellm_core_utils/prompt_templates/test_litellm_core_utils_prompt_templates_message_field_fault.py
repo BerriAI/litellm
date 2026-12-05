@@ -1,6 +1,10 @@
 from typing import Final
 
-from litellm.litellm_core_utils.prompt_templates.message_field_fault import MessageFieldFault
+from litellm.litellm_core_utils.prompt_templates.message_field_fault import (
+    MessageFieldFault,
+    caller_messages_or,
+    caller_positions,
+)
 
 
 def test_a_fault_the_caller_never_sent_keeps_the_index_litellm_checked() -> None:
@@ -23,3 +27,20 @@ def test_a_caller_turn_with_fewer_content_parts_is_skipped_not_indexed_past_its_
     )
 
     assert located.path == "messages[2].content[1].type"
+
+
+
+def test_caller_positions_stop_applying_once_a_later_step_changes_the_message_count() -> None:
+    caller: Final = ({"role": ["user"], "content": "Go on"}, {"role": "user", "content": "Hi"})
+    templated: Final = ({"role": "system", "content": "Answer in one word."}, *caller)
+    positions: Final = caller_positions(caller, templated)
+
+    kept: Final = MessageFieldFault(index=1, role=["user"], field=("role",), value=["user"]).located_in(
+        caller_messages_or(positions, templated)
+    )
+    with_another_turn: Final = MessageFieldFault(index=2, role=["user"], field=("role",), value=["user"]).located_in(
+        caller_messages_or(positions, ({"role": "system", "content": "Stay on topic."}, *templated))
+    )
+
+    assert kept.path == "messages[0].role"
+    assert with_another_turn.path == "messages[2].role"

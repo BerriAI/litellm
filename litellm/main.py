@@ -1007,7 +1007,11 @@ async def acompletion(
         return await acompletion_from_deployments(
             deployments=deployments_for(model_list, model),
             request={**without(batch_request, "model_list", "acompletion"), **prompt_overrides},
-            nested_kwargs={**without(request_kwargs, *prompt_overrides, "acompletion"), **prompt_management_marker},
+            nested_kwargs={
+                **without(request_kwargs, *prompt_overrides, "acompletion"),
+                **prompt_management_marker,
+                CALLER_MESSAGES_KWARG: caller_messages,
+            },
         )
     if custom_llm_provider is None:
         _, custom_llm_provider, _, _ = get_llm_provider(
@@ -1024,7 +1028,8 @@ async def acompletion(
 
     if fallbacks is not None:
         response = await async_completion_with_fallbacks(
-            **completion_kwargs, kwargs={**caller_kwargs, "fallbacks": fallbacks}
+            **completion_kwargs,
+            kwargs={**caller_kwargs, "fallbacks": fallbacks, CALLER_MESSAGES_KWARG: caller_messages},
         )
         if response is None:
             raise Exception(
