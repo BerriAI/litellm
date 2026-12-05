@@ -206,6 +206,7 @@ from litellm.utils import (
     read_config_args,
     should_run_mock_completion,
     supports_httpx_timeout,
+    thinking_with_false_as_disabled,
     validate_and_fix_openai_messages,
     validate_and_fix_openai_tools,
     validate_and_fix_thinking_param,
@@ -530,7 +531,7 @@ async def acompletion(
     model_list: list | None = None,  # pass in a list of api_base,keys, etc.
     extra_headers: dict | None = None,
     # Optional liteLLM function params
-    thinking: AnthropicThinkingParam | None = None,
+    thinking: AnthropicThinkingParam | bool | None = None,
     web_search_options: OpenAIWebSearchOptions | None = None,
     include_server_side_tool_invocations: bool | None = None,
     # Session management
@@ -5529,7 +5530,7 @@ def completion(
     api_key: str | None = None,
     model_list: list | None = None,  # pass in a list of api_base,keys, etc.
     # Optional liteLLM function params
-    thinking: AnthropicThinkingParam | None = None,
+    thinking: AnthropicThinkingParam | bool | None = None,
     # Session management
     shared_session: Optional["ClientSession"] = None,
     # Per-request JSON schema validation (overrides litellm.enable_json_schema_validation)
@@ -6022,7 +6023,7 @@ def completion(
             "messages": messages,
             "reasoning_effort": reasoning_effort,
             "verbosity": verbosity,
-            "thinking": thinking,
+            "thinking": thinking_with_false_as_disabled(thinking, model=model, custom_llm_provider=custom_llm_provider),
             "web_search_options": web_search_options,
             "include_server_side_tool_invocations": (
                 include_server_side_tool_invocations
