@@ -3,6 +3,14 @@ from typing import Annotated, Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, StrictStr
 
 
+class BudgetRefusal(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    counter_key: str
+    observed_spend: float
+    estimate_only: bool
+
+
 class NativeReseed(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -98,6 +106,18 @@ class ProjectSoftCheck(_Check):
     soft_budget: PyNumber | None = None
 
 
+class TagSoftCheck(_Check):
+    check: Literal["tag_soft"]
+    spend: PyNumber | None = None
+    soft_budget: PyNumber | None = None
+
+
+class ModelAccessGroupSoftCheck(_Check):
+    check: Literal["model_access_group_soft"]
+    spend: PyNumber | None = None
+    soft_budget: PyNumber | None = None
+
+
 class OrganizationCheck(_Check):
     check: Literal["organization"]
     spend: PyNumber
@@ -165,6 +185,8 @@ BudgetCheck: TypeAlias = Annotated[
     | TeamSoftCheck
     | ProjectMaxCheck
     | ProjectSoftCheck
+    | TagSoftCheck
+    | ModelAccessGroupSoftCheck
     | OrganizationCheck
     | TagCheck
     | ModelAccessGroupCheck
@@ -183,6 +205,7 @@ __all__ = [
     "KeySoftCheck",
     "KeyWindowCheck",
     "ModelAccessGroupCheck",
+    "ModelAccessGroupSoftCheck",
     "NativePendingIncrement",
     "NativeReseed",
     "NativeSettlement",

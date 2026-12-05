@@ -1,5 +1,6 @@
 import json
 import re
+import sys
 from collections.abc import Collection, Mapping
 from types import MappingProxyType, UnionType
 from typing import Annotated, Any, Final, Literal, Protocol, TypeAlias, Union, get_args, get_origin
@@ -34,6 +35,8 @@ _FORM_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"application/x-www-form-
 # Binary bodies (e.g. OTLP trace exports on POST /v1/traces) are not JSON: arbitrary bytes used to
 # hit the JSON surrogate-repair path and fail auth with a 400. JSON under these types still parses.
 _BINARY_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"application/x-protobuf", "application/protobuf"})
+FORM_JSON_PART: Final = "request"
+_FORM_JSON_PART_ROUTES: Final[frozenset[str]] = frozenset({"/v1/systemone", "/systemone"})
 
 _ANNOTATION_QUALIFIERS: Final[frozenset[object]] = frozenset({Annotated, NotRequired, ReadOnly, Required})
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -109,7 +112,11 @@ def _normalize_media_type(content_type: str) -> str:
     return content_type.split(";", 1)[0].strip().lower()
 
 
-def _is_form_content_type(content_type: str) -> bool:
+def is_multipart_content_type(content_type: str) -> bool:
+    return _normalize_media_type(content_type) == "multipart/form-data"
+
+
+def is_form_content_type(content_type: str) -> bool:
     """
     True iff Starlette's ``request.form()`` will actually parse this body.
 
@@ -120,6 +127,14 @@ def _is_form_content_type(content_type: str) -> bool:
     return _normalize_media_type(content_type) in _FORM_CONTENT_TYPES
 
 
+def _request_content_type(request: Request) -> str:
+    match safe_get_request_headers(request=request).get("content-type"):
+        case str() as content_type:
+            return content_type
+        case _:
+            return ""
+
+
 RequestBodyKind: TypeAlias = Literal["binary", "form", "json"]
 
 
@@ -128,7 +143,7 @@ def request_body_kind(content_type: str) -> RequestBodyKind:
     ``request.form()``, and anything else, a missing type included, as JSON."""
     if _normalize_media_type(content_type) in _BINARY_CONTENT_TYPES:
         return "binary"
-    return "form" if _is_form_content_type(content_type) else "json"
+    return "form" if is_form_content_type(content_type) else "json"
 
 
 def is_json_content_type(content_type: str) -> bool:
@@ -288,6 +303,11 @@ async def _receive_body(request: Request) -> bytes:
     return body
 
 
+def route_takes_form_json_part(route: str) -> bool:
+    """True iff the route reads a multipart body's JSON from its ``FORM_JSON_PART`` part."""
+    return route in _FORM_JSON_PART_ROUTES
+
+
 def is_otlp_trace_request(request: HTTPConnection) -> bool:
     if request.scope.get("type") != "http":
         return False
@@ -316,9 +336,24 @@ def _reraise_request_size_error(error: Exception) -> None:
         raise error
 
 
-async def _read_form_data(request: Request) -> FormData:
+_FORM_PAYLOAD_FAILURE_SCOPE_KEY: Final = "litellm_form_payload_failure"
+
+
+def _invalid_form_payload(reason: str) -> ProxyException:
+    return ProxyException(
+        message=f"Invalid form payload: {reason}",
+        type="invalid_request_error",
+        param="request_body",
+        code=status.HTTP_400_BAD_REQUEST,
+    )
+
+
+async def _read_form_data(request: Request, uncapped_fields: bool) -> FormData:
+    earlier_failure: Final[object] = request.scope.get(_FORM_PAYLOAD_FAILURE_SCOPE_KEY)
+    if isinstance(earlier_failure, str):
+        raise _invalid_form_payload(earlier_failure)
     try:
-        form_data: Final = await request.form()
+        form_data: Final = await (request.form(max_part_size=sys.maxsize) if uncapped_fields else request.form())
         _record_body_sent(request, len(form_data) > 0)
         _mark_body_received(_declared_content_length(request.headers))
     except ClientDisconnect:
@@ -332,16 +367,12 @@ async def _read_form_data(request: Request) -> FormData:
         # banned-param checks must see the same body the handler
         # acts on.
         verbose_proxy_logger.error("Invalid form payload: %s", e)
-        raise ProxyException(
-            message=f"Invalid form payload: {e}",
-            type="invalid_request_error",
-            param="request_body",
-            code=status.HTTP_400_BAD_REQUEST,
-        )
+        request.scope[_FORM_PAYLOAD_FAILURE_SCOPE_KEY] = str(e)  # rebind-ok: per-request cache the second read needs
+        raise _invalid_form_payload(str(e))
     return form_data
 
 
-async def read_request_body(request: Request | None) -> dict:
+async def read_request_body(request: Request | None, *, uncapped_form_fields: bool = False) -> dict:
     """
     Safely read the request body and parse it as JSON.
 
@@ -362,15 +393,14 @@ async def read_request_body(request: Request | None) -> dict:
         if _cached_request_body is not None:
             return _cached_request_body
 
-        _request_headers: Final[Mapping[str, object]] = safe_get_request_headers(request=request)
-        content_type: Final = _request_headers.get("content-type", "")
+        content_type: Final = _request_content_type(request)
 
         kind: Final = request_body_kind(content_type)
         if kind == "binary":
             binary_body: Final = await _receive_body(request)
             parsed_body = _parse_binary_body(binary_body)
         elif kind == "form":
-            form_body: Final[dict[str, object]] = dict(await _read_form_data(request))
+            form_body: Final[dict[str, object]] = dict(await _read_form_data(request, uncapped_form_fields))
             raw_metadata: Final = form_body.get("metadata")
             parsed_body = (
                 {**form_body, "metadata": parse_form_metadata(raw_metadata)}
@@ -495,13 +525,30 @@ def is_opaque_pass_through_request(route: str, content_type: str) -> bool:
 async def read_raw_json_body(request: Request | None) -> bytes | None:
     if request is None or _safe_get_request_parsed_body(request=request) is None:
         return None
-    content_type: Final = safe_get_request_headers(request=request).get("content-type", "")
-    if _is_form_content_type(content_type):
+    if is_form_content_type(_request_content_type(request)):
         return None
     try:
         return await request.body()
     except RuntimeError:
         return None
+
+
+_FORM_SERVED_FROM_PARSED_BODY_SCOPE_KEY: Final = "litellm_form_served_from_parsed_body"
+
+
+def cache_form_as_served_body(request: Request, data: Mapping[str, object]) -> None:
+    safe_set_request_parsed_body(request=request, parsed_body=data)
+    request.scope[_FORM_SERVED_FROM_PARSED_BODY_SCOPE_KEY] = True  # rebind-ok: per-request flag auth's rewrites read
+
+
+def is_form_served_from_parsed_body(request: Request) -> bool:
+    return request.scope.get(_FORM_SERVED_FROM_PARSED_BODY_SCOPE_KEY) is True
+
+
+async def can_rewrite_request_model(request: Request | None) -> bool:
+    if request is not None and is_form_served_from_parsed_body(request):
+        return True
+    return await read_raw_json_body(request=request) is not None
 
 
 def _safe_get_request_parsed_body(request: Request | None) -> dict[str, object] | None:
@@ -757,7 +804,7 @@ async def get_request_body(request: Request) -> dict[str, object]:
         content_type: Final = request.headers.get("content-type", "")
         if is_json_content_type(content_type):
             return await read_request_body(request)
-        elif _is_form_content_type(content_type):
+        elif is_form_content_type(content_type):
             return await get_form_data(request)
         else:
             raise ValueError(f"Unsupported content type: {content_type}")

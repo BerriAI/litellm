@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, TypedDict, TypeVar, cast
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import Never, ReadOnly
 
 import litellm
@@ -47,9 +47,26 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_without,
     is_allowed_tools_tool_choice,
 )
-from litellm.litellm_core_utils.core_helpers import qualify_provider_stripped_model
+from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
+    drops_unsupported_params,
+    qualify_provider_stripped_model,
+)
+from litellm.litellm_core_utils.fallback_utils import uses_fallbacks
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    RequestedReasoningEffort,
+    model_group_from_metadata,
+    resolve_chat_reasoning,
+)
 from litellm.llms.anthropic.messages.convertible_blocks import non_string_user_text_error
 from litellm.llms.base_llm.search.transformation import SearchResponse
+from litellm.responses.bridge_check import (
+    bridge_reasoning_effort,
+    chat_completion_ends_in_responses_api,
+    str_keyed_mapping,
+)
 from litellm.types.integrations.custom_logger import (
     CHAT_COMPLETION_AGENTIC_SURFACE,
     RESPONSES_AGENTIC_SURFACE,
@@ -112,6 +129,7 @@ WEBSEARCH_NATIVE_BLOCKS_METADATA_KEY: Final = "websearch_native_blocks"
 _RESPONSE_CONTENT_FIELD: Final = "content"
 
 _OPTIONAL_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_PARAM_NAMES: Final = TypeAdapter(list[str])
 
 _CLAUDE_CODE_WEB_SEARCH_PROMPT_PREFIX: Final = "Perform a web search for the query:"
 
@@ -251,6 +269,21 @@ _PROVIDERS_VERIFIED_TO_ANSWER_WITHOUT_SEARCH: Final = frozenset(
     }
 )
 
+_PROVIDERS_VERIFIED_TO_ANSWER_CHAT_WITHOUT_SEARCH: Final = _PROVIDERS_VERIFIED_TO_ANSWER_WITHOUT_SEARCH | frozenset(
+    {LlmProviders.AZURE.value, LlmProviders.CHATGPT.value}
+)
+
+_PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS: Final = frozenset(
+    {LlmProviders.OPENAI.value, LlmProviders.AZURE.value, LlmProviders.CHATGPT.value}
+)
+
+
+def _providers_verified_to_answer_without_search(api_surface: str) -> frozenset[str]:
+    if api_surface == CHAT_COMPLETION_AGENTIC_SURFACE:
+        return _PROVIDERS_VERIFIED_TO_ANSWER_CHAT_WITHOUT_SEARCH
+    return _PROVIDERS_VERIFIED_TO_ANSWER_WITHOUT_SEARCH
+
+
 _SEARCH_LIMIT_REACHED: Final = SearchFailed(
     error_code="max_uses_exceeded",
     message=(
@@ -261,6 +294,7 @@ _SEARCH_LIMIT_REACHED: Final = SearchFailed(
 
 _TOOL_MAPPINGS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
+_THINKING: Final = TypeAdapter(AnthropicThinkingParam)
 
 
 def _agentic_loop_setting(kwargs: Mapping[str, object], key: str) -> object:
@@ -375,6 +409,102 @@ def _kept_on_the_responses_agentic_loop(
     return {key: value for key, value in kwargs.items() if key != "_agentic_loop_api_surface"}
 
 
+def _optional_str(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _web_search_options_pass_the_param_check(
+    kwargs: Mapping[str, object], model: str, custom_llm_provider: str, model_info: Mapping[str, object] | None
+) -> bool:
+    additional_drop_params: Final = kwargs.get("additional_drop_params")
+    if isinstance(additional_drop_params, (list, tuple)) and "web_search_options" in additional_drop_params:
+        return False
+    if "web_search_options" in allowed_openai_param_names(kwargs.get("allowed_openai_params")):
+        return True
+    resolved_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
+    deployment_base_model: Final = model_info.get("base_model") if model_info is not None else None
+    supported: Final = _PARAM_NAMES.validate_python(
+        litellm.get_supported_openai_params(
+            model=resolved_model.removeprefix("responses/"),
+            custom_llm_provider=provider,
+            base_model=_optional_str(kwargs.get("base_model")) or _optional_str(deployment_base_model),
+        )
+        or []
+    )
+    return "web_search_options" in supported
+
+
+def _hands_the_request_to_another_model(kwargs: Mapping[str, object]) -> bool:
+    context_window_fallbacks: Final = str_keyed_mapping(kwargs.get("context_window_fallback_dict")) or {}
+    return uses_fallbacks(kwargs) or kwargs.get("model") in context_window_fallbacks
+
+
+def _searches_through_web_search_options_on_the_responses_api(
+    kwargs: Mapping[str, object], tools: Sequence[Mapping[str, object]], custom_llm_provider: str
+) -> bool:
+    if _hands_the_request_to_another_model(kwargs):
+        return False
+    model: Final = _optional_str(kwargs.get("model"))
+    if (
+        kwargs.get("web_search_options") is None
+        or model is None
+        or custom_llm_provider not in _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS
+    ):
+        return False
+    model_info: Final = str_keyed_mapping(kwargs.get("model_info"))
+    api_base: Final = _optional_str(kwargs.get("api_base"))
+    return chat_completion_ends_in_responses_api(
+        model,
+        custom_llm_provider,
+        model_info,
+        tools=tools,
+        reasoning_effort=bridge_reasoning_effort(
+            _reasoning_effort_the_deployment_is_sent(kwargs, model, custom_llm_provider, model_info),
+            kwargs.get("extra_body"),
+            custom_llm_provider=custom_llm_provider,
+            api_base=api_base,
+        ),
+        reasoning_summary=peek_reasoning_summary_aliases(kwargs),
+        api_base=api_base,
+        base_model=_optional_str(kwargs.get("base_model")),
+    ) and _web_search_options_pass_the_param_check(kwargs, model, custom_llm_provider, model_info)
+
+
+def _requested_thinking(thinking: object) -> AnthropicThinkingParam | None:
+    if thinking is None:
+        return None
+    try:
+        return _THINKING.validate_python(thinking)
+    except ValidationError:
+        return None
+
+
+def _reasoning_effort_the_deployment_is_sent(
+    kwargs: Mapping[str, object], model: str, custom_llm_provider: str, model_info: Mapping[str, object] | None
+) -> RequestedReasoningEffort:
+    reasoning_effort: Final = kwargs.get("reasoning_effort")
+    return resolve_chat_reasoning(
+        _optional_str(reasoning_effort) or str_keyed_mapping(reasoning_effort),
+        _requested_thinking(kwargs.get("thinking")),
+        str_keyed_mapping(kwargs.get("output_config")),
+        model=model.removeprefix(f"{custom_llm_provider}/"),
+        custom_llm_provider=custom_llm_provider,
+        deployment_model_info=model_info,
+        model_group=model_group_from_metadata(kwargs.get("metadata"), kwargs.get("litellm_metadata")),
+        drop_params=drops_unsupported_params(kwargs.get("drop_params")),
+    ).effort.value
+
+
+def _with_web_search_options_as_a_web_search_tool(
+    kwargs: Mapping[str, object], tools: Sequence[Mapping[str, object]]
+) -> Mapping[str, object]:
+    already_searches: Final = any(is_chat_completion_request_web_search_tool(tool) for tool in tools)
+    return {
+        **{key: value for key, value in kwargs.items() if key != "web_search_options"},
+        "tools": [*tools] if already_searches else [*tools, {"type": "web_search"}],
+    }
+
+
 class WebSearchInterceptionLogger(CustomLogger):
     """
     CustomLogger that intercepts WebSearch tool calls for models that don't
@@ -442,14 +572,18 @@ class WebSearchInterceptionLogger(CustomLogger):
             ),
         )
 
-    def answers_tool_calls_at_agentic_loop_cap(self, custom_llm_provider: str) -> bool:
-        return custom_llm_provider in _PROVIDERS_VERIFIED_TO_ANSWER_WITHOUT_SEARCH
+    def answers_tool_calls_at_agentic_loop_cap(self, custom_llm_provider: str, api_surface: str) -> bool:
+        return custom_llm_provider in _providers_verified_to_answer_without_search(api_surface)
 
     def _is_capped_call(
-        self, custom_llm_provider: object, kwargs: Mapping[str, object], feature_max_loops: int | None
+        self,
+        custom_llm_provider: object,
+        kwargs: Mapping[str, object],
+        feature_max_loops: int | None,
+        api_surface: str,
     ) -> bool:
         if not isinstance(custom_llm_provider, str) or not self.answers_tool_calls_at_agentic_loop_cap(
-            custom_llm_provider
+            custom_llm_provider, api_surface
         ):
             return False
         return self._followup_loop_position(kwargs, feature_max_loops).is_past_cap
@@ -673,8 +807,15 @@ class WebSearchInterceptionLogger(CustomLogger):
         if not self._intercepts(custom_llm_provider):
             return None
 
-        # Check if request has tools with native web_search
         tools: Final[Sequence[dict[str, object]] | None] = kwargs.get("tools")
+        if call_type == CallTypes.acompletion and _searches_through_web_search_options_on_the_responses_api(
+            kwargs, tools or (), custom_llm_provider
+        ):
+            return await self.async_pre_call_deployment_hook(
+                dict(_with_web_search_options_as_a_web_search_tool(kwargs, tools or ())), call_type
+            )
+
+        # Check if request has tools with native web_search
         if not tools:
             return None
 
@@ -794,8 +935,8 @@ class WebSearchInterceptionLogger(CustomLogger):
     @staticmethod
     def _tool_name(tool: Mapping[str, object]) -> object:
         """Effective tool name, handling OpenAI ``function`` wrapper shape."""
-        fn: Final = tool.get("function")
-        if tool.get("type") == "function" and isinstance(fn, dict):
+        fn: Final = str_keyed_mapping(tool.get("function"))
+        if tool.get("type") == "function" and fn is not None:
             return fn.get("name")
         return tool.get("name")
 
@@ -955,7 +1096,9 @@ class WebSearchInterceptionLogger(CustomLogger):
 
         # Check if tools include any web search tool (LiteLLM standard or native)
         has_websearch_tool: Final = any(is_web_search_tool(t) for t in (tools or []))
-        if not has_websearch_tool and not self._is_capped_call(custom_llm_provider, kwargs, self.max_agentic_loops):
+        if not has_websearch_tool and not self._is_capped_call(
+            custom_llm_provider, kwargs, self.max_agentic_loops, CallTypes.anthropic_messages.value
+        ):
             verbose_logger.debug("WebSearchInterception: No web search tool in request")
             return False, {}
 
@@ -1051,7 +1194,9 @@ class WebSearchInterceptionLogger(CustomLogger):
 
         # Check if tools include any web search tool (strict check for chat completions)
         has_websearch_tool: Final = any(is_web_search_tool_chat_completion(t) for t in (tools or []))
-        if not has_websearch_tool and not self._is_capped_call(custom_llm_provider, kwargs, None):
+        if not has_websearch_tool and not self._is_capped_call(
+            custom_llm_provider, kwargs, None, CHAT_COMPLETION_AGENTIC_SURFACE
+        ):
             verbose_logger.debug("WebSearchInterception: No litellm_web_search tool in request")
             return False, {}
 
@@ -1103,7 +1248,9 @@ class WebSearchInterceptionLogger(CustomLogger):
             return False, {}
 
         has_websearch_tool: Final = any(is_web_search_tool_responses(t) for t in (tools or []))
-        if not has_websearch_tool and not self._is_capped_call(custom_llm_provider, kwargs, None):
+        if not has_websearch_tool and not self._is_capped_call(
+            custom_llm_provider, kwargs, None, RESPONSES_AGENTIC_SURFACE
+        ):
             verbose_logger.debug("WebSearchInterception: No litellm_web_search tool in responses request")
             return False, {}
 
@@ -1422,7 +1569,9 @@ class WebSearchInterceptionLogger(CustomLogger):
     ) -> AgenticLoopRequestPatch:
         """Execute litellm.asearch() and build a Responses API rerun patch."""
         call_kwargs: Final = _STR_KEYED_MAPPING.validate_python(kwargs)
-        capped: Final = self._is_capped_call(call_kwargs.get("custom_llm_provider"), call_kwargs, None)
+        capped: Final = self._is_capped_call(
+            call_kwargs.get("custom_llm_provider"), call_kwargs, None, RESPONSES_AGENTIC_SURFACE
+        )
         search_outcomes: Final = await self._search_outcomes(tool_calls, kwargs, capped)
         search_texts: Final = [WebSearchTransformation.search_outcome_text(outcome) for outcome in search_outcomes]
 
@@ -1627,7 +1776,10 @@ class WebSearchInterceptionLogger(CustomLogger):
         """
         call_kwargs: Final = _STR_KEYED_MAPPING.validate_python(kwargs)
         capped: Final = self._is_capped_call(
-            call_kwargs.get("custom_llm_provider"), call_kwargs, self.max_agentic_loops
+            call_kwargs.get("custom_llm_provider"),
+            call_kwargs,
+            self.max_agentic_loops,
+            CallTypes.anthropic_messages.value,
         )
         search_outcomes: Final = await self._search_outcomes(tool_calls, kwargs, capped)
         final_search_results: Final = tuple(
@@ -2083,7 +2235,9 @@ class WebSearchInterceptionLogger(CustomLogger):
         response_format: str = "openai",
     ) -> AgenticLoopRequestPatch:
         """Execute litellm.search() and build chat-completion rerun patch."""
-        capped: Final = self._is_capped_call(kwargs.get("custom_llm_provider"), kwargs, None)
+        capped: Final = self._is_capped_call(
+            kwargs.get("custom_llm_provider"), kwargs, None, CHAT_COMPLETION_AGENTIC_SURFACE
+        )
         search_outcomes: Final = await self._search_outcomes(tool_calls, kwargs, capped)
         final_search_results: Final = [
             WebSearchTransformation.search_outcome_text(outcome) for outcome in search_outcomes

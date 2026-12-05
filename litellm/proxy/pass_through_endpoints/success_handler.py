@@ -85,6 +85,13 @@ from .llm_provider_handlers.cursor_passthrough_logging_handler import (
 from .llm_provider_handlers.deepgram_listen_passthrough_logging_handler import (
     DeepgramListenPassthroughLoggingHandler,
 )
+from .llm_provider_handlers.fal_ai_job_settlement import (
+    fal_ai_job_poller,
+    fal_ai_job_result_read,
+    fal_ai_job_submitted,
+    fal_ai_settlement_headers,
+    is_fal_ai_job,
+)
 from .llm_provider_handlers.fal_ai_passthrough_logging_handler import (
     FalAIPassthroughLoggingHandler,
 )
@@ -300,6 +307,7 @@ class PassThroughEndpointLogging:
         background_response_settlement: BackgroundResponseSettlementStore | None = None,
         background_response_creators: BackgroundResponseCreatorStore | None = None,
         background_response_poller: BackgroundResponsePoller | None = None,
+        fal_ai_job_poller_: BackgroundResponsePoller | None = None,
         creator_logging_wiring: CreatorLoggingWiring = proxy_creator_logging_wiring,
     ):
         self.creator_logging_wiring: Final = creator_logging_wiring
@@ -323,6 +331,7 @@ class PassThroughEndpointLogging:
         self.background_response_poller: Final = (
             background_response_poller if background_response_poller is not None else BackgroundResponsePoller()
         )
+        self.fal_ai_job_poller: Final = fal_ai_job_poller_ if fal_ai_job_poller_ is not None else fal_ai_job_poller()
         self.TRACKED_VERTEX_METHOD_ROUTES = (
             "generateContent",
             "streamGenerateContent",
@@ -534,6 +543,75 @@ class PassThroughEndpointLogging:
             case ClaimUnrecorded():
                 return False
 
+    async def settle_polled_fal_ai_job(self, creator: BackgroundResponseCreator, polled: Mapping[str, object]) -> bool:
+        """Bills a finished fal job to the key that submitted it, once across workers."""
+        match await self.background_response_settlement.claim_outcome(creator.response_id, release_if_late=True):
+            case Claimed():
+                return await self._bill_creator_once(creator, polled)
+            case ClaimedBefore():
+                return True
+            case ClaimUnrecorded():
+                # Without a database the worker that took the submit is the only one that knows the job.
+                return not self.fal_ai_job_poller.database_recorded() and await self._bill_creator_once(creator, polled)
+
+    async def register_fal_ai_job(
+        self,
+        create_request: httpx.Request,
+        response_body: object,
+        logging_obj: LiteLLMLoggingObj,
+        start_time: datetime,
+        custom_llm_provider: str | None,
+    ) -> None:
+        if not FalAIPassthroughLoggingHandler.is_fal_ai_route(str(create_request.url), custom_llm_provider):
+            return
+        submitted: Final = fal_ai_job_submitted(
+            create_request, _RESPONSE_BODY.validate_python(response_body) if isinstance(response_body, dict) else None
+        )
+        if submitted is None:
+            return
+        model, request_id, requests_url = submitted
+        creator: Final = background_response_creator(
+            logging_obj=logging_obj,
+            response_id=request_id,
+            create_url=requests_url,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            start_time=start_time,
+        )
+        await self.background_response_creators.register(creator, self.fal_ai_job_poller.lease_until())
+        self.fal_ai_job_poller.start(
+            creator,
+            poll_request_for_create(httpx.Request("GET", requests_url, headers=create_request.headers), request_id),
+            self.settle_polled_fal_ai_job,
+            self.background_response_creators,
+        )
+
+    async def settle_read_fal_ai_job(self, httpx_response: httpx.Response, custom_llm_provider: str | None) -> None:
+        """Bills the submitting key when a client reads a finished job the polls have not settled, such as a late one."""
+        if not FalAIPassthroughLoggingHandler.is_fal_ai_route(str(httpx_response.request.url), custom_llm_provider):
+            return
+        read: Final = fal_ai_job_result_read(httpx_response)
+        if read is None:
+            return
+        request_id, polled = read
+        creator: Final = await self.background_response_creators.creator(request_id)
+        if not isinstance(creator, BackgroundResponseCreator) or not is_fal_ai_job(creator):
+            return
+        await self.settle_polled_fal_ai_job(creator, polled)
+
+    async def sweep_fal_ai_jobs_periodically(self, api_base: str, poll_headers: PollHeaders) -> None:
+        await sweep_periodically(
+            lambda: sweep_background_response_polls(
+                creators=self.background_response_creators,
+                poller=self.fal_ai_job_poller,
+                settle=self.settle_polled_fal_ai_job,
+                api_base=api_base,
+                poll_headers=poll_headers,
+                resumes_interactions=False,
+            ),
+            BACKGROUND_RESPONSE_SWEEP_INTERVAL_SECONDS,
+        )
+
     async def _bill_creator_once(self, creator: BackgroundResponseCreator, response_body: Mapping[str, object]) -> bool:
         if not await self.bill_background_response_creator(creator, response_body):
             await self.background_response_settlement.release(creator.response_id)
@@ -590,10 +668,15 @@ class PassThroughEndpointLogging:
         )
         logging_obj.model_call_details["passthrough_logging_payload"] = passthrough_logging_payload
         logging_obj.model_call_details[USAGE_ONLY_SETTLEMENT_KEY] = True
-        if settles_interaction:
+        if settles_interaction or is_fal_ai_job(creator):
             logging_obj.model_call_details[SETTLES_BACKGROUND_RESPONSE_KWARG] = BackgroundResponseSettlement.SETTLES
         return await self._log_llm_pass_through(
-            httpx_response=httpx.Response(200, json=response_body, request=httpx.Request("GET", url_route)),
+            httpx_response=httpx.Response(
+                200,
+                json=response_body,
+                headers=fal_ai_settlement_headers(creator, response_body),
+                request=httpx.Request("GET", url_route),
+            ),
             response_body=dict(response_body),
             request_body={"model": context.model},
             logging_obj=logging_obj,
@@ -952,6 +1035,8 @@ class PassThroughEndpointLogging:
                 logging_obj=logging_obj,
                 url_route=url_route,
                 kwargs=kwargs,
+                response_headers=httpx_response.headers,
+                settles_job=logging_obj.model_call_details.get(USAGE_ONLY_SETTLEMENT_KEY) is True,
             )
             standard_logging_response_object = fal_ai_handler_result["result"]  # rebind-ok: elif-chain
             kwargs = fal_ai_handler_result["kwargs"]  # rebind-ok: elif-chain contract
@@ -1104,6 +1189,14 @@ class PassThroughEndpointLogging:
                 start_time=start_time,
                 custom_llm_provider=custom_llm_provider,
             )
+            await self.register_fal_ai_job(
+                create_request=httpx_response.request,
+                response_body=response_body,
+                logging_obj=logging_obj,
+                start_time=start_time,
+                custom_llm_provider=custom_llm_provider,
+            )
+            await self.settle_read_fal_ai_job(httpx_response, custom_llm_provider)
 
     async def _log_llm_pass_through(
         self,

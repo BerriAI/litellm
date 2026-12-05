@@ -8,6 +8,7 @@ import httpx
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     iter_items,
@@ -19,6 +20,7 @@ from litellm.litellm_core_utils.core_helpers import (
     subscript,
     unpackable_mapping,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
@@ -156,6 +158,7 @@ class OpenAILikeChatConfig(OpenAIGPTConfig):
 
         if custom_llm_provider is not None:
             returned_response.model = custom_llm_provider + "/" + (returned_response.model or "")
+            set_hidden_param(returned_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, custom_llm_provider + "/")
 
         if base_model is not None:
             returned_response.hidden_params["model"] = base_model
