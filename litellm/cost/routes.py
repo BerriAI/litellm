@@ -11,6 +11,7 @@ from litellm.cost.shared.constants import (
     MCP_CALL_TYPE,
     RERANK_CALL_TYPES,
     SEARCH_CALL_TYPES,
+    SPEECH_CALL_TYPES,
     VIDEO_CALL_TYPES,
 )
 from litellm.types.utils import (
@@ -91,12 +92,17 @@ class RerankRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class SpeechRoute:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
 class TokenRoute:
     pass
 
 
 CostRoute: TypeAlias = (
-    A2ARoute | McpRoute | SearchRoute | ImageRoute | VideoRoute | RealtimeRoute | RerankRoute | TokenRoute
+    A2ARoute | McpRoute | SearchRoute | ImageRoute | VideoRoute | RealtimeRoute | RerankRoute | SpeechRoute | TokenRoute
 )
 
 _A2A_ROUTE: Final = A2ARoute()
@@ -104,6 +110,7 @@ _MCP_ROUTE: Final = McpRoute()
 _SEARCH_ROUTE: Final = SearchRoute()
 _VIDEO_ROUTE: Final = VideoRoute()
 _RERANK_ROUTE: Final = RerankRoute()
+_SPEECH_ROUTE: Final = SpeechRoute()
 _TOKEN_ROUTE: Final = TokenRoute()
 
 
@@ -126,4 +133,6 @@ def cost_route(request: CostRequest) -> CostRoute:
         return RealtimeRoute(request.completion_response)
     if request.call_type in RERANK_CALL_TYPES:
         return _RERANK_ROUTE
+    if request.call_type in SPEECH_CALL_TYPES:
+        return _SPEECH_ROUTE
     return _TOKEN_ROUTE
