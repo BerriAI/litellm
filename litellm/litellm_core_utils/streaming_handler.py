@@ -2288,6 +2288,8 @@ class CustomStreamWrapper:
                 plain_delta_created=plain_delta_created,
             )
             if result is not None:
+                if isinstance(chunk, ModelResponseStream) and chunk.choices and result.choices:
+                    result.choices[0].delta.reasoning_is_summary = chunk.choices[0].delta.reasoning_is_summary
                 self._release_attributes_before_first_choice(result)
             return _without_token_ids_under_post_call_rules(result)
 

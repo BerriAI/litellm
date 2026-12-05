@@ -16,11 +16,13 @@ from openai.types.responses.response_function_web_search import (
     ActionSearchSource,
     ResponseFunctionWebSearch,
 )
+from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, PREVIOUS_RESPONSE_IDS_METADATA_KEY
 from litellm.integrations.anthropic_cache_control_hook import MAX_CACHE_CONTROL_BLOCKS, AnthropicCacheControlHook
+from litellm.litellm_core_utils.core_helpers import attribute_items
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.litellm_core_utils.tool_fields import DeferredTopLevelTool, NamespaceMember, chat_member_name
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -371,9 +373,9 @@ class TestLiteLLMCompletionResponsesConfig:
             expected
         ]
 
-    def test_transform_chat_completion_response_with_reasoning_content(self):
-        """Test that reasoning content is preserved in the full transformation pipeline"""
-        # Setup
+    @pytest.mark.parametrize("is_summary", [None, False, True], ids=["unmarked", "raw", "summary"])
+    def test_transform_chat_completion_response_with_reasoning_content(self, is_summary: bool | None):
+        reasoning_text: Final = "Let me think about this step by step before answering."
         chat_completion_response = ModelResponse(
             id="test-response-id",
             created=1234567890,
@@ -386,13 +388,14 @@ class TestLiteLLMCompletionResponsesConfig:
                     message=Message(
                         content="The answer is 42.",
                         role="assistant",
-                        reasoning_content="Let me think about this step by step. The question asks for the meaning of life, and according to The Hitchhiker's Guide to the Galaxy, the answer is 42.",
+                        reasoning_content=reasoning_text,
+                        reasoning_is_summary=is_summary,
                     ),
                 )
             ],
         )
 
-        # Execute
+        assert "reasoning_is_summary" not in chat_completion_response.model_dump_json()
         responses_api_response = (
             LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
                 request_input="What is the meaning of life?",
@@ -401,11 +404,14 @@ class TestLiteLLMCompletionResponsesConfig:
             )
         )
 
-        # Assert
         assert hasattr(responses_api_response, "output")
         assert len(responses_api_response.output) >= 2
 
-        reasoning_items = [item for item in responses_api_response.output if item.type == "reasoning"]
+        reasoning_items = [
+            item
+            for item in attribute_items(responses_api_response, "output")
+            if isinstance(item, ResponseReasoningItem)
+        ]
         assert len(reasoning_items) == 1, "Should have exactly one reasoning item"
 
         reasoning_item = reasoning_items[0]
@@ -415,10 +421,12 @@ class TestLiteLLMCompletionResponsesConfig:
             assert reasoning_item.id.startswith("rs_"), f"Expected ID to start with 'rs_', got: {reasoning_item.id}"
         assert reasoning_item.status == "completed"
         assert reasoning_item.role == "assistant"
-        assert len(reasoning_item.content) == 1
-        assert reasoning_item.content[0].type == "output_text"
-        assert "step by step" in reasoning_item.content[0].text
-        assert "42" in reasoning_item.content[0].text
+        assert [(block.type, block.text) for block in reasoning_item.summary] == (
+            [("summary_text", reasoning_text)] if is_summary else []
+        )
+        assert [(block.type, block.text) for block in reasoning_item.content or ()] == (
+            [] if is_summary else [("reasoning_text", reasoning_text)]
+        )
 
         message_items = [item for item in responses_api_response.output if item.type == "message"]
         assert len(message_items) == 1, "Should have exactly one message item"
