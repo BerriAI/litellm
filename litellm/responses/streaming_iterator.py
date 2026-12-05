@@ -360,7 +360,7 @@ def failed_response_exception(
 ) -> Exception | None:
     if response.status != "failed":
         return None
-    usage_and_cost: Final = _failed_response_usage_and_cost(response, logging_obj)
+    usage_and_cost: Final = response_usage_and_cost(response, logging_obj)
     if usage_and_cost is not None:
         logging_obj.record_partial_usage_for_failure(*usage_and_cost)
     error: Final = _event_field(response, "error")
@@ -417,7 +417,7 @@ def _unparsed_failed_body_exception(
     )
 
 
-def _failed_response_usage_and_cost(
+def response_usage_and_cost(
     response: ResponsesAPIResponse, logging_obj: LiteLLMLoggingObj
 ) -> tuple[Usage, float] | None:
     usage_obj: Final[ResponseAPIUsage | None] = _usage_as_model(getattr(response, "usage", None))
@@ -785,7 +785,7 @@ class BaseResponsesAPIStreamingIterator:
     def _record_failed_response_usage(self, response_obj: ResponsesAPIResponse | None) -> None:
         if response_obj is None or self.logging_obj is None:
             return
-        usage_and_cost: Final = _failed_response_usage_and_cost(response_obj, self.logging_obj)
+        usage_and_cost: Final = response_usage_and_cost(response_obj, self.logging_obj)
         if usage_and_cost is None:
             return
         self.logging_obj.record_partial_usage_for_failure(*usage_and_cost)

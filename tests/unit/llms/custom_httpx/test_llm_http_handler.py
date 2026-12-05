@@ -6414,6 +6414,57 @@ async def test_a_response_the_provider_failed_under_retries_bills_every_attempt_
     assert recorder.success_rows.empty()
 
 
+class _ToolFollowUpLoop(CustomLogger):
+    async def async_should_run_agentic_loop(
+        self,
+        response: object,
+        model: str,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]] | None,
+        stream: bool,
+        custom_llm_provider: str,
+        kwargs: dict[str, object],
+    ) -> tuple[bool, dict[str, object]]:
+        return True, {"tool_calls": [{"id": "call_lookup", "name": "lookup"}]}
+
+    async def async_run_agentic_loop(
+        self,
+        tools: dict,
+        model: str,
+        messages: list[dict],
+        response: object,
+        anthropic_messages_provider_config: object,
+        anthropic_messages_optional_request_params: dict,
+        logging_obj: object,
+        stream: bool,
+        kwargs: dict,
+    ) -> object:
+        return await litellm.aresponses(input="lookup result", _agentic_loop_depth=1, **_HOSTED_VLLM_PARAMS)
+
+
+def _follow_up_failed(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content)["input"] == "hello":
+        return httpx.Response(200, json=dict(_ANSWER_WITH_TEXT))
+    return _failed_attempt(request)
+
+
+@pytest.mark.asyncio
+async def test_a_tool_follow_up_the_provider_failed_raises_once_and_bills_the_first_round(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ToolFollowUpLoop()])
+    logging_obj: Final = _request_logging_obj(_SuccessRowRecorder(), "failed-tool-follow-up")
+    vllm: Final = respx_mock.route(host="fake-vllm.test").mock(side_effect=_follow_up_failed)
+
+    with pytest.raises(litellm.InternalServerError, match="upstream crashed"):
+        await _sent_through_a_router_retrying_twice(logging_obj)
+
+    failure_row: Final = _failure_fields_to_lift(MappingProxyType({"litellm_logging_obj": logging_obj}))
+    assert vllm.call_count == 2
+    assert failure_row["response_cost"] == pytest.approx(_attempt_cost(_ANSWER_USAGE))
+
+
 @pytest.mark.asyncio
 async def test_the_fallback_that_answers_bills_a_failed_response_the_provider_charged_for(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch

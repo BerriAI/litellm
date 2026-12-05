@@ -42,6 +42,7 @@ from litellm.constants import MAX_FILE_LIST_LIMIT, REALTIME_WEBSOCKET_MAX_MESSAG
 from litellm.exceptions import with_provider_reply
 from litellm.files.types import FileContentStreamingResult
 from litellm.images.retries import async_retried, retried
+from litellm.litellm_core_utils.agentic_followup_failure import is_failed_response, mark_agentic_followup_failure
 from litellm.litellm_core_utils.agentic_followup_kwargs import build_agentic_followup_kwargs
 from litellm.litellm_core_utils.agentic_loop_settings import (
     DEFAULT_MAX_AGENTIC_LOOPS,
@@ -133,6 +134,7 @@ from litellm.responses.streaming_iterator import (
     ResponsesWsFrameCheck,
     SyncResponsesAPIStreamingIterator,
     checked_responses_api_response,
+    response_usage_and_cost,
 )
 from litellm.types.containers.main import (
     ContainerFileListResponse,
@@ -6020,6 +6022,18 @@ class BaseLLMHTTPHandler:
             return FakeAnthropicMessagesStreamIterator(response=cast(AnthropicMessagesResponse, response))
         return response
 
+    @staticmethod
+    def _raise_a_failed_followup(error: Exception, response: object, logging_obj: "LiteLLMLoggingObj") -> None:
+        if not is_failed_response(error):
+            return
+        first_round: Final = (
+            response_usage_and_cost(response, logging_obj) if isinstance(response, ResponsesAPIResponse) else None
+        )
+        if first_round is not None:
+            logging_obj.record_partial_usage_for_failure(*first_round)
+        mark_agentic_followup_failure(error)
+        raise error
+
     async def _call_agentic_completion_hooks(
         self,
         response: object,
@@ -6202,6 +6216,7 @@ class BaseLLMHTTPHandler:
                     api_surface,
                 )
             except Exception as e:
+                self._raise_a_failed_followup(e, response, logging_obj)
                 _call_id = getattr(logging_obj, "litellm_call_id", "unknown")
                 verbose_logger.exception(
                     "LiteLLM.AgenticHookError: Exception in agentic completion hooks [call_id=%s model=%s]: %s",
