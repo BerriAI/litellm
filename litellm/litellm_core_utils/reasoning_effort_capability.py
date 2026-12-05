@@ -193,7 +193,7 @@ def _thinking_with_false_as_disabled(
     if thinking is not False:
         return thinking
     disabled: Final = AnthropicThinkingParam(type="disabled")
-    omitting_thinking_keeps_it_on: Final = AnthropicModelInfo.thinks_by_default(
+    omitting_thinking_keeps_it_on: Final = AnthropicModelInfo.thinks_unless_disabled(
         model, custom_llm_provider
     ) and provider_reads_thinking(
         disabled, model=model, custom_llm_provider=custom_llm_provider, drop_params=drop_params

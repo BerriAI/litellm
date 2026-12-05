@@ -13253,7 +13253,7 @@ def _anthropic_chat_body_sent(
 
 
 @pytest.fixture
-def claude_thinking_rows(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
+def thinking_rows(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str, str]:
     from litellm.litellm_core_utils.get_model_cost_map import (
         GetModelCostMap,
         ModelCostMapReloaded,
@@ -13272,15 +13272,21 @@ def claude_thinking_rows(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
         **GetModelCostMap.load_local_model_cost_map(),
         "claude-thinks-by-default": {**row, "thinking_on_by_default": True},
         "claude-thinks-on-request": row,
+        "databricks/databricks-always-thinks": {
+            **row,
+            "litellm_provider": "databricks",
+            "thinking_always_on": True,
+            "thinking_on_by_default": True,
+        },
     }
     assert isinstance(install_model_cost_map(json.dumps(catalog).encode()), ModelCostMapReloaded)
-    return "claude-thinks-by-default", "claude-thinks-on-request"
+    return "claude-thinks-by-default", "claude-thinks-on-request", "databricks-always-thinks"
 
 
 def test_thinking_false_turns_off_the_thinking_a_claude_model_does_by_default(
-    claude_thinking_rows: tuple[str, str], respx_mock: respx.MockRouter
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
 ) -> None:
-    model: Final = f"anthropic/{claude_thinking_rows[0]}"
+    model: Final = f"anthropic/{thinking_rows[0]}"
 
     turned_off: Final = _anthropic_chat_body_sent(respx_mock, None, model, thinking=False)
 
@@ -13289,9 +13295,9 @@ def test_thinking_false_turns_off_the_thinking_a_claude_model_does_by_default(
 
 
 def test_thinking_false_sends_no_thinking_to_a_claude_model_that_thinks_only_on_request(
-    claude_thinking_rows: tuple[str, str], respx_mock: respx.MockRouter
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
 ) -> None:
-    model: Final = f"anthropic/{claude_thinking_rows[1]}"
+    model: Final = f"anthropic/{thinking_rows[1]}"
 
     assert _anthropic_chat_body_sent(respx_mock, None, model, thinking=False) == _anthropic_chat_body_sent(
         respx_mock, None, model
@@ -13299,9 +13305,19 @@ def test_thinking_false_sends_no_thinking_to_a_claude_model_that_thinks_only_on_
 
 
 def test_thinking_false_sends_no_thinking_where_the_provider_does_not_read_it(
-    claude_thinking_rows: tuple[str, str], respx_mock: respx.MockRouter
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
 ) -> None:
-    model: Final = f"openai/{claude_thinking_rows[0]}"
+    model: Final = f"openai/{thinking_rows[0]}"
+
+    assert _chat_body_sent(respx_mock, model, None, None, thinking=False) == _chat_body_sent(
+        respx_mock, model, None, None
+    )
+
+
+def test_thinking_false_sends_no_thinking_to_a_model_that_always_thinks(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"databricks/{thinking_rows[2]}"
 
     assert _chat_body_sent(respx_mock, model, None, None, thinking=False) == _chat_body_sent(
         respx_mock, model, None, None
