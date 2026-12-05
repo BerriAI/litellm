@@ -507,6 +507,28 @@ const FAMILIES: &[Family] = &[
         prefixes: &[""],
         operations: &[("POST", "/v1/traces"), ("POST", "/v1/logs")],
     },
+    // The cloud provider passthrough routes (UD-28, user ruling 45 of 2026-12-05): served by the
+    // provider route table behind the routers' fallback, so no `.route(...)` names them.
+    Family {
+        tag: "provider-passthrough",
+        prefixes: &[
+            "/azure",
+            "/azure_ai",
+            "/bedrock",
+            "/mistral",
+            "/nvidia_nim",
+            "/openrouter",
+            "/vllm",
+            "/watsonx",
+        ],
+        operations: &[
+            ("GET", "/{*path}"),
+            ("POST", "/{*path}"),
+            ("PUT", "/{*path}"),
+            ("PATCH", "/{*path}"),
+            ("DELETE", "/{*path}"),
+        ],
+    },
     Family {
         tag: "ui-plugins",
         prefixes: &["/plugin-proxy/{plugin}", "/plugin-proxy/{plugin}/{*path}"],
