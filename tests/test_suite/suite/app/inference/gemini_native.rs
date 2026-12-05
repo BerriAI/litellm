@@ -944,7 +944,7 @@ fn assert_settled_once(rig: &Rig, expected: &Usage) {
     assert_eq!(basis_of(&items[0]), SettlementBasis::Authoritative);
 }
 
-fn messages_answer(text: &str, usage: &Usage) -> Vec<Scripted> {
+pub(super) fn messages_answer(text: &str, usage: &Usage) -> Vec<Scripted> {
     vec![
         Scripted::Chunk(json!({
             "type": "message_start",
@@ -970,7 +970,7 @@ fn messages_answer(text: &str, usage: &Usage) -> Vec<Scripted> {
     ]
 }
 
-fn responses_answer(text: &str, usage: &Usage) -> Vec<Scripted> {
+pub(super) fn responses_answer(text: &str, usage: &Usage) -> Vec<Scripted> {
     let message = json!({
         "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
         "content": [{"type": "output_text", "text": text, "annotations": []}],

@@ -1078,6 +1078,9 @@ pub struct ReplyCx<'a> {
     /// Whether the client asked for the model's reasoning back. Only B8 reads it: generateContent
     /// carries `thought` parts only when `thinkingConfig.includeThoughts` was set.
     pub reasoning_requested: bool,
+    /// Whether the request direction carried a JSON-schema `response_format` on the forced tool.
+    /// Only B1 reads it: its response direction turns that tool call back into content.
+    pub json_answer: b1::JsonAnswer,
 }
 
 /// Why a streamed upstream cannot be continued. Every message is fixed text: the upstream error
