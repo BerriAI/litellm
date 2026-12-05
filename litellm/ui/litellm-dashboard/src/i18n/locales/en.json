@@ -2928,6 +2928,26 @@
       "loading": "Loading keys...",
       "empty": "No keys found",
       "searchPlaceholder": "Search by key alias or ID…",
+      "viewMode": {
+        "label": "Group virtual keys",
+        "byKey": "By key",
+        "byOwner": "By owner"
+      },
+      "ownerRollup": {
+        "searchPlaceholder": "Search by owner, key alias, or ID…",
+        "columns": {
+          "owner": "Owner",
+          "share": "Share of spend",
+          "spend": "Spend"
+        },
+        "keyCount_one": "{{count}} key",
+        "keyCount_other": "{{count}} keys",
+        "unassigned": "Unassigned",
+        "defaultProxyAdmin": "Default Proxy Admin",
+        "toggleOwner": "Toggle keys for {{owner}}",
+        "shareAriaLabel": "{{owner}} accounts for {{percent}}% of spend",
+        "truncatedNotice": "Showing the top {{loaded}} of {{total}} matching keys by spend. Narrow filters to include all keys."
+      },
       "bulkActions": {
         "select": "Select keys",
         "cancel": "Cancel selection",

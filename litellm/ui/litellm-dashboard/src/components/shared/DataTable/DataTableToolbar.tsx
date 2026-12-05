@@ -24,6 +24,7 @@ interface DataTableToolbarProps<TData> {
   filterLabels?: Record<string, string>;
   formatFilterValue?: (columnId: string, value: unknown) => string;
   showViewOptions?: boolean;
+  leadingActions?: React.ReactNode;
   children?: React.ReactNode;
   className?: string;
 }
@@ -46,6 +47,7 @@ export function DataTableToolbar<TData>({
   filterLabels,
   formatFilterValue,
   showViewOptions = true,
+  leadingActions,
   children,
   className,
 }: DataTableToolbarProps<TData>) {
@@ -72,6 +74,7 @@ export function DataTableToolbar<TData>({
             />
           </div>
         )}
+        {leadingActions}
         {filters.map((filter) => (
           <Badge key={filter.id} variant="outline" className="gap-1 py-1" data-testid={`filter-chip-${filter.id}`}>
             <span className="text-muted-foreground">{labelFor(filter.id)}:</span>
