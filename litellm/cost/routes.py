@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, TypeAlias
 
-from litellm.cost.shared.constants import A2A_CALL_TYPES, MCP_CALL_TYPE
+from litellm.cost.shared.constants import A2A_CALL_TYPES, MCP_CALL_TYPE, SEARCH_CALL_TYPES
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
@@ -13,6 +14,17 @@ if TYPE_CHECKING:
 class CostRequest:
     call_type: str
     litellm_logging_obj: LitellmLoggingObject | None
+    completion_response: object = None
+    model: str | None = None
+    custom_llm_provider: str | None = None
+    pricing_provider: str | None = None
+    region_name: str | None = None
+    optional_params: Mapping[str, object] | None = None
+    custom_pricing: bool | None = None
+    base_model: str | None = None
+    router_model_id: str | None = None
+    service_tier: str | None = None
+    data_residency: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,14 +38,20 @@ class McpRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class SearchRoute:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
 class UnroutedCall:
     """A call type that has no route of its own yet and is still priced by the shared body of `completion_cost`"""
 
 
-CostRoute: TypeAlias = A2ARoute | McpRoute | UnroutedCall
+CostRoute: TypeAlias = A2ARoute | McpRoute | SearchRoute | UnroutedCall
 
 _A2A_ROUTE: Final = A2ARoute()
 _MCP_ROUTE: Final = McpRoute()
+_SEARCH_ROUTE: Final = SearchRoute()
 _UNROUTED_CALL: Final = UnroutedCall()
 
 
@@ -42,4 +60,6 @@ def cost_route(request: CostRequest) -> CostRoute:
         return _A2A_ROUTE
     if request.call_type == MCP_CALL_TYPE:
         return _MCP_ROUTE
+    if request.call_type in SEARCH_CALL_TYPES:
+        return _SEARCH_ROUTE
     return _UNROUTED_CALL

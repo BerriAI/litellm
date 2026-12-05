@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
 )
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
+from litellm.llms.base_llm.search.transformation import SearchResponse, SearchResult
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.cost.chat.providers.fireworks_ai import get_base_model_for_pricing
 from litellm.cost.chat.providers.together_ai import get_model_params_and_category
@@ -15075,3 +15076,155 @@ def test_only_a2a_and_mcp_call_types_are_billed_from_the_logging_object(call_typ
     assert _token_response_cost_or_error("completion", a2a_and_mcp_prices) == pytest.approx(
         1000 * model_cost["gpt-4o"]["input_cost_per_token"] + 500 * model_cost["gpt-4o"]["output_cost_per_token"]
     )
+
+
+def _search_response(hidden_params: Mapping[str, object] | None = None) -> SearchResponse:
+    response: Final = SearchResponse(object="search", results=[SearchResult(title="t", url="u", snippet="s")])
+    if hidden_params is not None:
+        response._hidden_params = dict(hidden_params)
+    return response
+
+
+def _per_query_rate(model: str) -> float:
+    return litellm.model_cost[model]["input_cost_per_query"]
+
+
+@pytest.mark.parametrize("call_type", ["search", "asearch"])
+def test_search_bills_each_query_at_the_provider_the_response_reports_over_the_one_the_caller_passed(
+    _local_model_cost_map: None, call_type: Literal["search", "asearch"]
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=_search_response({"custom_llm_provider": "serper"}),
+        model="search",
+        custom_llm_provider="perplexity",
+        call_type=call_type,
+        optional_params={"query": ["a", "b", "c"]},
+    )
+
+    assert _per_query_rate("serper/search") != _per_query_rate("perplexity/search")
+    assert cost == pytest.approx(3 * _per_query_rate("serper/search"))
+
+
+def test_search_bills_a_deployment_alias_at_its_provider_search_rate(_local_model_cost_map: None) -> None:
+    cost: Final = completion_cost(
+        completion_response=_search_response(),
+        model="my-search-tool",
+        custom_llm_provider="serper",
+        call_type="asearch",
+        optional_params={"query": ["a", "b"]},
+    )
+
+    assert _per_query_rate("serper/search") > 0
+    assert cost == pytest.approx(2 * _per_query_rate("serper/search"))
+
+
+def test_search_bills_the_pricing_provider_over_the_one_the_response_reports(_local_model_cost_map: None) -> None:
+    cost: Final = completion_cost(
+        completion_response=_search_response({"custom_llm_provider": "perplexity"}),
+        model="search",
+        custom_llm_provider="perplexity",
+        pricing_provider="serper",
+        call_type="asearch",
+        optional_params={"query": "a"},
+    )
+
+    assert cost == pytest.approx(_per_query_rate("serper/search"))
+
+
+def test_search_applies_the_provider_discount_and_records_the_query_cost_as_input_cost(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cost_discount_config", {"serper": 0.2})
+    logging_obj: Final = _logging_obj_for_route("asearch", {})
+
+    cost: Final = completion_cost(
+        completion_response=_search_response(),
+        model="serper/search",
+        custom_llm_provider="serper",
+        call_type="asearch",
+        optional_params={"query": ["a", "b"]},
+        litellm_logging_obj=logging_obj,
+    )
+
+    list_price: Final = 2 * _per_query_rate("serper/search")
+    assert cost == pytest.approx(list_price * 0.8)
+    assert logging_obj.cost_breakdown is not None
+    assert (
+        logging_obj.cost_breakdown["input_cost"],
+        logging_obj.cost_breakdown["output_cost"],
+        logging_obj.cost_breakdown["original_cost"],
+        logging_obj.cost_breakdown["discount_percent"],
+        logging_obj.cost_breakdown["total_cost"],
+    ) == pytest.approx((list_price, 0.0, list_price, 0.2, list_price * 0.8))
+
+
+def test_search_bills_per_query_even_when_the_response_reports_its_own_usage_cost(_local_model_cost_map: None) -> None:
+    cost: Final = completion_cost(
+        completion_response={
+            "object": "search",
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2, "cost": 0.5},
+        },
+        model="serper/search",
+        custom_llm_provider="serper",
+        call_type="search",
+        optional_params={"query": "a"},
+    )
+
+    assert cost == pytest.approx(_per_query_rate("serper/search"))
+
+
+def test_search_ignores_a_configured_per_query_price_unless_the_call_is_custom_priced(
+    _local_model_cost_map: None,
+) -> None:
+    costs: Final = tuple(
+        completion_cost(
+            completion_response=_search_response(),
+            model="serper/search",
+            custom_llm_provider="serper",
+            call_type="asearch",
+            optional_params={"query": ["a", "b"]},
+            custom_pricing=custom_pricing,
+            litellm_logging_obj=SimpleNamespace(litellm_params={"input_cost_per_query": 0.05}),
+        )
+        for custom_pricing in (False, True)
+    )
+
+    assert costs == pytest.approx((2 * _per_query_rate("serper/search"), 2 * 0.05))
+
+
+def test_search_through_a_provider_with_no_search_price_costs_nothing_instead_of_billing_the_response_tokens() -> None:
+    cost: Final = completion_cost(
+        completion_response=ModelResponse(
+            model="gpt-4o", usage=Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+        ),
+        model="gpt-4o",
+        custom_llm_provider="openai",
+        call_type="asearch",
+        optional_params={"query": "a"},
+    )
+
+    assert cost == 0.0
+
+
+@pytest.mark.parametrize("call_type", ["search", "asearch"])
+def test_cache_hit_and_header_stated_cost_still_win_over_the_search_route(
+    _local_model_cost_map: None, call_type: Literal["search", "asearch"]
+) -> None:
+    header_cost, cache_hit_cost = (
+        completion_cost(
+            completion_response=_search_response(
+                {
+                    "custom_llm_provider": "serper",
+                    "additional_headers": {"llm_provider-x-litellm-response-cost": "0.75"},
+                }
+            ),
+            model="serper/search",
+            custom_llm_provider="serper",
+            call_type=call_type,
+            optional_params={"query": "a"},
+            cache_hit=cache_hit,
+        )
+        for cache_hit in (False, True)
+    )
+
+    assert (header_cost, cache_hit_cost) == (0.75, 0.0)

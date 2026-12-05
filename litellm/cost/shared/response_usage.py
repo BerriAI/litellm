@@ -98,6 +98,22 @@ def normalize_service_tier(service_tier: object) -> str | None:
     return service_tier
 
 
+def request_service_tier(
+    service_tier: object,
+    optional_params: Mapping[str, object] | None,
+    completion_response: object,
+    usage_object: Usage | None,
+) -> str | None:
+    """The tier a call is billed at: the caller's explicit tier, else the one resolved from the request and response"""
+    explicit_tier: Final = normalize_service_tier(service_tier)
+    if explicit_tier is not None:
+        return explicit_tier
+    return resolve_billable_service_tier(
+        requested=optional_params.get("service_tier") if optional_params is not None else None,
+        served=served_service_tier(completion_response, usage_object),
+    )
+
+
 def served_image_service_tier(completion_response: object, usage_object: Usage | None) -> str | None:
     """Image requests never send a tier upstream, so only the tier the provider reports can price them."""
     return resolve_billable_service_tier(
