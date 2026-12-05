@@ -10,7 +10,14 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from starlette.requests import Request
 
 from litellm.proxy import proxy_server
-from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth, ProxyException, ScopeMapping, UserAPIKeyAuth
+from litellm.proxy._types import (
+    JWTIssuerConfig,
+    LiteLLM_JWTAuth,
+    LiteLLM_ObjectPermissionTable,
+    ProxyException,
+    ScopeMapping,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_builder
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.types.agents import AgentResponse
@@ -43,14 +50,17 @@ def _token(claims: Mapping[str, object]) -> str:
     )
 
 
-def _request(route: str = "/v1/chat/completions") -> Request:
+def _request(
+    route: str = "/v1/chat/completions", method: str = "POST", headers: Mapping[str, str] | None = None
+) -> Request:
     body: Final = {"model": "gpt-test", "messages": []}
+    extra: Final = tuple((name.encode(), value.encode()) for name, value in (headers or {}).items())
     request: Final = Request(
         {
             "type": "http",
-            "method": "POST",
+            "method": method,
             "path": route,
-            "headers": [(b"content-type", b"application/json")],
+            "headers": [(b"content-type", b"application/json"), *extra],
             "query_string": b"",
             "path_params": {},
             "parsed_body": (tuple(body), body),
@@ -71,6 +81,7 @@ def _issuers(okta_org: str | None = ORG) -> tuple[JWTIssuerConfig, ...]:
 
 def okta_agent(
     *,
+    agent_id: str = "invoice-bot",
     mode: AgentExecutionMode = "autonomous",
     enabled: bool = True,
     active: bool = True,
@@ -78,7 +89,7 @@ def okta_agent(
     scopes: tuple[str, ...] = (),
 ) -> AgentResponse:
     binding: Final = AgentIdentityBinding(
-        agent_id="invoice-bot",
+        agent_id=agent_id,
         active=active,
         provider="okta",
         issuer=CUSTOM,
@@ -88,8 +99,8 @@ def okta_agent(
         revision="r1",
     )
     return AgentResponse(
-        agent_id="invoice-bot",
-        agent_name="invoice-bot",
+        agent_id=agent_id,
+        agent_name=agent_id,
         agent_card_params={},
         identity_managed=True,
         identity=binding,
@@ -101,6 +112,8 @@ def okta_agent(
 class Gateway:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, stores: RustAuthStores) -> None:
         self.monkeypatch: Final = monkeypatch
+        self.agents: Final[dict[str, AgentResponse]] = {}
+        self.identities: Final[dict[str, AgentIdentityBinding]] = {}
         self.client: Final = prisma_with_empty_config()
         self.stores: Final = stores
         self.client.writer_db.litellm_agentidentity.find_unique = AsyncMock(return_value=None)
@@ -123,14 +136,30 @@ class Gateway:
         monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth(issuers=list(_issuers())))
 
     def bind(self, agent: AgentResponse) -> None:
-        assert agent.identity is not None
-        self.client.writer_db.litellm_agentidentity.find_unique = AsyncMock(return_value=agent.identity)
-        self.client.writer_db.litellm_agentstable.find_unique = AsyncMock(return_value=agent)
-        self.stores.agent_identity.current.add((agent.agent_id, agent.identity.revision))
+        identity: Final = agent.identity
+        assert identity is not None
+        self.agents[agent.agent_id] = agent
+        self.identities[identity.client_id] = identity
 
-    async def send(self, claims: Mapping[str, object], route: str = "/v1/chat/completions") -> UserAPIKeyAuth:
+        async def find_identity(where: Mapping[str, Mapping[str, str]]) -> AgentIdentityBinding | None:
+            return self.identities.get(where["provider_tenant_id_client_id"]["client_id"])
+
+        async def find_agent(where: Mapping[str, str], include: object = None) -> AgentResponse | None:
+            return self.agents.get(where["agent_id"])
+
+        self.client.writer_db.litellm_agentidentity.find_unique = AsyncMock(side_effect=find_identity)
+        self.client.writer_db.litellm_agentstable.find_unique = AsyncMock(side_effect=find_agent)
+        self.stores.agent_identity.current.add((agent.agent_id, identity.revision))
+
+    async def send(
+        self,
+        claims: Mapping[str, object],
+        route: str = "/v1/chat/completions",
+        method: str = "POST",
+        headers: Mapping[str, str] | None = None,
+    ) -> UserAPIKeyAuth:
         return await user_api_key_auth_builder(
-            request=_request(route),
+            request=_request(route, method, headers),
             api_key=f"Bearer {_token(claims)}",
             azure_api_key_header="",
             anthropic_api_key_header=None,
@@ -144,9 +173,15 @@ class Gateway:
             await self.send(claims, route)
         return refused.value
 
-    async def outcome(self, claims: Mapping[str, object], route: str = "/v1/chat/completions") -> tuple[object, ...]:
+    async def outcome(
+        self,
+        claims: Mapping[str, object],
+        route: str = "/v1/chat/completions",
+        method: str = "POST",
+        headers: Mapping[str, str] | None = None,
+    ) -> tuple[object, ...]:
         try:
-            auth: Final = await self.send(claims, route)
+            auth: Final = await self.send(claims, route, method, headers)
         except ProxyException as refused:
             return ("refused", refused.code, refused.message)
         context: Final = auth.managed_agent_context
@@ -425,11 +460,517 @@ async def test_row_09_agent_deleted_while_its_binding_is_still_cached_on_this_po
     assert "Agent is disabled or no longer bound to an identity" in str(outcome[2])
 
 
+MARIA: Final = "maria@example.com"
+SIGN_IN: Final = {"sub": MARIA, "uid": "00u1maria", "cid": APP, "email": MARIA, "scp": ["invoices.read"]}
+
+
+def _person(gateway: Gateway, *, granted: bool = True, active: bool = True) -> None:
+    gateway.configure(user_email_jwt_field="email")
+    permission: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="maria-grants", agents=["invoice-bot"] if granted else []
+    )
+    gateway.stores.object_permission.seed("maria-grants", permission.model_dump())
+    gateway.stores.user.rows[MARIA] = {
+        "user_id": MARIA,
+        "user_email": MARIA,
+        "user_role": "internal_user",
+        "teams": [],
+        "metadata": {} if active else {"scim_active": False},
+        "object_permission_id": "maria-grants",
+        "object_permission": permission,
+    }
+
+
+@pytest.mark.asyncio
+async def test_row_20_person_signed_in_to_a_delegated_agents_app_runs_as_that_agent_for_that_person(
+    gateway: Gateway,
+) -> None:
+    gateway.bind(okta_agent(mode="delegated"))
+    _person(gateway)
+
+    assert await gateway.outcome(SIGN_IN) == ("admitted", "invoice-bot", "delegated", MARIA)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "setup",
+    [
+        pytest.param(lambda gateway: None, id="row_08_no_binding"),
+        pytest.param(_bind(mode="autonomous"), id="row_08_autonomous_only"),
+        pytest.param(_bind(mode="autonomous", enabled=False), id="row_08_autonomous_only_disabled"),
+        pytest.param(_retired, id="row_08_retired"),
+    ],
+)
+async def test_row_08_person_token_without_a_delegated_binding_keeps_todays_plain_path(
+    gateway: Gateway, setup: Callable[[Gateway], None]
+) -> None:
+    setup(gateway)
+    _person(gateway)
+    today: Final = await _plain_today(gateway, SIGN_IN)
+
+    assert await gateway.outcome(SIGN_IN) == today
+    assert today[0] == "admitted" and today[1] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["delegated", "both"])
+async def test_row_20_person_token_runs_as_the_agent_in_delegated_or_both_mode(
+    gateway: Gateway, mode: AgentExecutionMode
+) -> None:
+    gateway.bind(okta_agent(mode=mode))
+    _person(gateway)
+
+    assert await gateway.outcome(SIGN_IN) == ("admitted", "invoice-bot", "delegated", MARIA)
+
+
+def _delegated(
+    *, enabled: bool = True, active: bool = True, scopes: tuple[str, ...] = (), granted: bool = True
+) -> Callable[[Gateway], None]:
+    def setup(gateway: Gateway) -> None:
+        gateway.bind(okta_agent(mode="delegated", enabled=enabled, active=active, scopes=scopes))
+        _person(gateway, granted=granted)
+
+    return setup
+
+
+def _delegated_other_issuer(gateway: Gateway) -> None:
+    _bind_other_issuer(gateway)
+    agent: Final = okta_agent(mode="delegated")
+    assert agent.identity is not None
+    moved: Final = agent.model_copy(
+        update={"identity": agent.identity.model_copy(update={"issuer": "https://acme.okta.example/oauth2/other"})}
+    )
+    gateway.bind(moved)
+    _person(gateway)
+
+
+def _delegated_without_user(gateway: Gateway) -> None:
+    gateway.bind(okta_agent(mode="delegated"))
+    gateway.configure(user_email_jwt_field="email")
+
+
+def _delegated_without_user_fields(gateway: Gateway) -> None:
+    gateway.bind(okta_agent(mode="delegated"))
+    _person(gateway)
+    gateway.configure(user_email_jwt_field=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setup", "claims", "route", "code", "message"),
+    [
+        pytest.param(
+            _delegated(enabled=False),
+            SIGN_IN,
+            None,
+            "403",
+            "Agent is disabled or no longer bound to an identity",
+            id="row_09_person_disabled",
+        ),
+        pytest.param(
+            _delegated(active=False),
+            SIGN_IN,
+            None,
+            "403",
+            "Agent is disabled or no longer bound to an identity",
+            id="row_09_person_unbound",
+        ),
+        pytest.param(
+            _delegated_other_issuer,
+            SIGN_IN,
+            None,
+            "403",
+            "Token does not match the registered Okta application",
+            id="row_10_person",
+        ),
+        pytest.param(
+            _delegated(scopes=("invoices.write",)),
+            SIGN_IN,
+            None,
+            "403",
+            "Token lacks the required scopes",
+            id="row_15_person",
+        ),
+        pytest.param(
+            _delegated_without_user,
+            SIGN_IN,
+            None,
+            "403",
+            "The delegated person has no LiteLLM user",
+            id="row_16_no_user",
+        ),
+        pytest.param(
+            _delegated_without_user_fields,
+            SIGN_IN,
+            None,
+            "403",
+            "The delegated person has no LiteLLM user",
+            id="row_16_no_user_claim",
+        ),
+        pytest.param(
+            _delegated(granted=False),
+            SIGN_IN,
+            None,
+            "403",
+            "Select a team that grants access to this agent using x-litellm-team-id",
+            id="row_19",
+        ),
+        pytest.param(
+            _delegated(), {**SIGN_IN, "scp": "invoices.read"}, None, "403", "Invalid scope claim", id="row_22_person"
+        ),
+        pytest.param(
+            _delegated(),
+            SIGN_IN,
+            "/key/generate",
+            "403",
+            "Agent identities can only access inference and agent discovery routes",
+            id="row_23_person",
+        ),
+    ],
+)
+async def test_person_token_refusals(
+    gateway: Gateway,
+    setup: Callable[[Gateway], None],
+    claims: Mapping[str, object],
+    route: str | None,
+    code: str,
+    message: str,
+) -> None:
+    setup(gateway)
+
+    outcome: Final = await gateway.outcome(claims, route or "/v1/chat/completions")
+
+    assert outcome[:2] == ("refused", code)
+    assert message in str(outcome[2])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configure", "person", "expected_reason"),
+    [
+        pytest.param(
+            {"user_allowed_email_domain": "corp.example"},
+            {},
+            "email domain is not allowed",
+            id="row_17_email_domain",
+        ),
+        pytest.param({}, {"active": False}, "deactivated", id="row_24_deactivated"),
+    ],
+)
+async def test_person_refusals_fail_closed_even_with_admin_scope(
+    gateway: Gateway, configure: Mapping[str, object], person: Mapping[str, bool], expected_reason: str
+) -> None:
+    gateway.bind(okta_agent(mode="delegated"))
+    _person(gateway, active=person.get("active", True))
+    gateway.configure(admin_jwt_scope="litellm_proxy_admin", **configure)
+    token: Final = {**SIGN_IN, "scp": ["openid", "litellm_proxy_admin"]}
+
+    outcome: Final = await gateway.outcome(token)
+
+    assert outcome[:2] == ("refused", "403")
+    assert expected_reason in str(outcome[2])
+
+
+@pytest.mark.asyncio
+async def test_row_18_enforce_rbac_refuses_a_delegated_agent_as_it_does_for_entra(gateway: Gateway) -> None:
+    gateway.bind(okta_agent(mode="delegated"))
+    _person(gateway)
+    gateway.configure(enforce_rbac=True)
+
+    outcome: Final = await gateway.outcome(SIGN_IN)
+
+    assert outcome[:2] == ("refused", "403")
+    assert "Unmatched token passed in. enforce_rbac is set to True" in str(outcome[2])
+
+
+def _with_user_fields(gateway: Gateway, issuer_fields: Mapping[str, str], global_email: str | None, okta: bool) -> None:
+    gateway.configure(
+        user_email_jwt_field=global_email,
+        issuers=[
+            issuer.model_copy(
+                update={**issuer_fields, **({} if okta else {"agent_identity_provider": None, "okta_org": None})}
+            )
+            for issuer in _issuers()
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_delegated_user_uses_the_configured_object_id_for_an_internal_user(gateway: Gateway) -> None:
+    gateway.bind(okta_agent(mode="delegated"))
+    _person(gateway)
+    gateway.configure(object_id_jwt_field="local_id")
+    _with_user_fields(gateway, {"user_id_jwt_field": "uid"}, "email", okta=False)
+    claims: Final = {**SIGN_IN, "local_id": "local-maria"}
+    gateway.stores.user.rows["local-maria"] = {**gateway.stores.user.rows[MARIA], "user_id": "local-maria"}
+    assert await gateway.outcome(claims) == ("admitted", None, None, "local-maria")
+    _with_user_fields(gateway, {"user_id_jwt_field": "uid"}, "email", okta=True)
+
+    assert await gateway.outcome(claims) == ("admitted", "invoice-bot", "delegated", "local-maria")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("issuer_fields", "global_email", "user_id"),
+    [
+        pytest.param({"user_id_jwt_field": "uid"}, None, "00u1maria", id="issuer_user_id_field"),
+        pytest.param({}, "email", MARIA, id="global_email_fallback"),
+        pytest.param({"user_id_jwt_field": "uid"}, "email", "00u1maria", id="both"),
+        pytest.param({}, None, None, id="neither"),
+    ],
+)
+async def test_the_delegated_person_is_the_user_the_plain_path_names_for_the_same_claims(
+    gateway: Gateway, issuer_fields: Mapping[str, str], global_email: str | None, user_id: str | None
+) -> None:
+    gateway.bind(okta_agent(mode="delegated"))
+    _person(gateway)
+    if user_id is not None:
+        gateway.stores.user.rows[user_id] = {**gateway.stores.user.rows[MARIA], "user_id": user_id}
+    _with_user_fields(gateway, issuer_fields, global_email, okta=False)
+    plain: Final = await gateway.outcome(SIGN_IN)
+    _with_user_fields(gateway, issuer_fields, global_email, okta=True)
+
+    delegated: Final = await gateway.outcome(SIGN_IN)
+
+    assert plain == ("admitted", None, None, user_id)
+    if user_id is None:
+        assert delegated[0] == "refused"
+        assert "The delegated person has no LiteLLM user" in str(delegated[2])
+    else:
+        assert delegated == ("admitted", "invoice-bot", "delegated", user_id)
+
+
+@pytest.mark.asyncio
+async def test_row_29_scope_mappings_refuse_a_delegated_agent_with_mains_plain_path_refusal(gateway: Gateway) -> None:
+    gateway.bind(okta_agent(mode="delegated"))
+    _person(gateway)
+    gateway.configure(
+        enforce_scope_based_access=True,
+        scope_mappings=[ScopeMapping(scope="other.scope", models=["another-model"])],
+    )
+    plain: Final = await _plain_today(gateway, SIGN_IN)
+
+    outcome: Final = await gateway.outcome(SIGN_IN)
+
+    assert outcome[0] == "refused"
+    assert outcome == plain
+
+
+@pytest.mark.asyncio
+async def test_row_25_a_grant_from_a_team_the_token_did_not_name_is_refused_on_a_route_teams_cannot_call(
+    gateway: Gateway,
+) -> None:
+    gateway.bind(okta_agent(mode="delegated"))
+    _person(gateway, granted=False)
+    team_grant: Final = LiteLLM_ObjectPermissionTable(object_permission_id="finance-grants", agents=["invoice-bot"])
+    gateway.stores.object_permission.seed("finance-grants", team_grant.model_dump())
+    gateway.stores.user.rows[MARIA] = {**gateway.stores.user.rows[MARIA], "teams": ["finance"]}
+    gateway.stores.team.rows["finance"] = {
+        "team_id": "finance",
+        "members_with_roles": [{"user_id": MARIA, "role": "user"}],
+        "object_permission_id": "finance-grants",
+        "object_permission": team_grant,
+    }
+    gateway.stores.team_membership.rows[(MARIA, "finance")] = {"user_id": MARIA, "team_id": "finance"}
+
+    outcome: Final = await gateway.outcome(SIGN_IN, "/v1/agents", "GET")
+
+    assert outcome[:2] == ("refused", "403")
+    assert "The granting team is not allowed to access this route" in str(outcome[2])
+
+
+@pytest.mark.asyncio
+async def test_row_19_a_team_header_naming_a_team_that_does_not_grant_the_agent_is_refused(gateway: Gateway) -> None:
+    gateway.bind(okta_agent(mode="delegated"))
+    _person(gateway, granted=False)
+    team_grant: Final = LiteLLM_ObjectPermissionTable(object_permission_id="finance-grants", agents=["invoice-bot"])
+    gateway.stores.object_permission.seed("finance-grants", team_grant.model_dump())
+    gateway.stores.user.rows[MARIA] = {**gateway.stores.user.rows[MARIA], "teams": ["finance", "sales"]}
+    for team in ("finance", "sales"):
+        gateway.stores.team.rows[team] = {
+            "team_id": team,
+            "members_with_roles": [{"user_id": MARIA, "role": "user"}],
+            **(
+                {"object_permission_id": "finance-grants", "object_permission": team_grant} if team == "finance" else {}
+            ),
+        }
+        gateway.stores.team_membership.rows[(MARIA, team)] = {"user_id": MARIA, "team_id": team}
+
+    gateway.configure(team_ids_jwt_field="groups")
+
+    outcome: Final = await gateway.outcome(
+        {**SIGN_IN, "groups": ["finance", "sales"]}, headers={"x-litellm-team-id": "sales"}
+    )
+
+    assert outcome[:2] == ("refused", "403")
+    assert "Select a team that grants access to this agent using x-litellm-team-id" in str(outcome[2])
+
+
+@pytest.mark.asyncio
+async def test_delegated_person_db_outage_fails_closed_even_when_db_unavailable_is_allowed(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    gateway.bind(okta_agent(mode="delegated"))
+    _person(gateway)
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {**proxy_server.general_settings, "allow_requests_on_db_unavailable": True},
+    )
+    gateway.stores.user.error = RuntimeError("database unreachable")
+
+    outcome: Final = await gateway.outcome(SIGN_IN)
+
+    assert outcome[:2] == ("refused", "503")
+    assert "Agent authorization is temporarily unavailable" in str(outcome[2])
+
+
+def _act(*actors: str) -> dict[str, object]:
+    nested: Final[dict[str, object]] = {"sub": actors[-1], "sub_profile": "service"}
+    return (
+        nested if len(actors) == 1 else {"sub": actors[0], "sub_profile": "ai_agent web_app", "act": _act(*actors[1:])}
+    )
+
+
+@pytest.mark.asyncio
+async def test_row_21_actor_token_runs_as_the_agent_its_top_level_actor_names(gateway: Gateway) -> None:
+    gateway.bind(okta_agent(mode="delegated"))
+    _person(gateway)
+
+    auth: Final = await gateway.send({**SIGN_IN, "act": _act(APP, "0oa1service")})
+
+    assert (auth.agent_id, auth.user_id) == ("invoice-bot", MARIA)
+    assert auth.managed_agent_context is not None
+    assert auth.managed_agent_context.mode == "delegated"
+    assert auth.managed_agent_context.actor_chain == (APP, "0oa1service")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("act", "chain"),
+    [
+        pytest.param(_act(APP, "a2", "a3", "a4", "a5", "a6", "a7"), (APP, "a2", "a3", "a4", "a5"), id="capped_at_five"),
+        pytest.param({"sub": APP, "act": {"sub": 7}}, (APP,), id="stops_at_a_malformed_nested_actor"),
+    ],
+)
+async def test_the_actor_chain_never_refuses_a_request_however_deep_or_broken(
+    gateway: Gateway, act: Mapping[str, object], chain: tuple[str, ...]
+) -> None:
+    gateway.bind(okta_agent(mode="delegated"))
+    _person(gateway)
+
+    auth: Final = await gateway.send({**SIGN_IN, "act": act})
+
+    assert auth.managed_agent_context is not None
+    assert auth.managed_agent_context.actor_chain == chain
+
+
+def _actor_bound_elsewhere(gateway: Gateway) -> None:
+    _person(gateway)
+    gateway.bind(okta_agent(agent_id="research-bot", mode="delegated", client="wlp1other"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setup", "act", "message"),
+    [
+        pytest.param(_delegated(), {"sub_profile": "ai_agent"}, "Invalid actor claim", id="row_13_no_actor_sub"),
+        pytest.param(_delegated(), "not-an-object", "Invalid actor claim", id="row_13_not_an_object"),
+        pytest.param(
+            _actor_bound_elsewhere, {"sub": "wlp1other"}, "Token actor does not match its client", id="row_14"
+        ),
+        pytest.param(
+            _delegated(enabled=False),
+            {"sub": APP},
+            "Agent is disabled or no longer bound to an identity",
+            id="row_09_actor",
+        ),
+    ],
+)
+async def test_actor_token_refusals(
+    gateway: Gateway, setup: Callable[[Gateway], None], act: object, message: str
+) -> None:
+    setup(gateway)
+
+    outcome: Final = await gateway.outcome({**SIGN_IN, "act": act})
+
+    assert outcome[:2] == ("refused", "403")
+    assert message in str(outcome[2])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "act",
+    [
+        pytest.param({"sub": "wlp1unbound"}, id="actor_unbound"),
+        pytest.param({"sub": "wlp1unbound", "sub_profile": "ai_agent web_app"}, id="ai_agent_actor_unbound"),
+    ],
+)
+async def test_an_actor_with_no_delegated_binding_falls_back_to_the_person_rule_on_cid(
+    gateway: Gateway, act: Mapping[str, object]
+) -> None:
+    gateway.bind(okta_agent(mode="delegated"))
+    _person(gateway)
+
+    auth: Final = await gateway.send({**SIGN_IN, "act": act})
+
+    assert (auth.agent_id, auth.user_id) == ("invoice-bot", MARIA)
+    assert auth.managed_agent_context is not None
+    assert auth.managed_agent_context.actor_chain == ("wlp1unbound",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setup", "act"),
+    [
+        pytest.param(_bind(mode="autonomous"), {"sub": APP}, id="row_17_cid_autonomous_only"),
+        pytest.param(lambda gateway: None, {"sub": APP}, id="row_17_cid_unbound"),
+        pytest.param(_bind(mode="autonomous"), "not-an-object", id="row_13_malformed_cid_autonomous_only"),
+    ],
+)
+async def test_actor_token_without_a_delegated_binding_keeps_todays_plain_path(
+    gateway: Gateway, setup: Callable[[Gateway], None], act: object
+) -> None:
+    setup(gateway)
+    _person(gateway)
+    claims: Final = {**SIGN_IN, "act": act}
+    today: Final = await _plain_today(gateway, claims)
+
+    assert await gateway.outcome(claims) == today
+    assert today[:3] == ("admitted", None, None)
+
+
+@pytest.mark.asyncio
+async def test_row_03_actor_token_without_a_person_is_sorted_as_if_act_were_absent(gateway: Gateway) -> None:
+    gateway.bind(okta_agent())
+    machine: Final = {**CLIENT_CREDENTIALS, "act": {"sub": "wlp1agent", "sub_profile": "ai_agent"}}
+
+    assert await gateway.outcome(machine) == ("admitted", "invoice-bot", "autonomous", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "claims",
+    [pytest.param(SIGN_IN, id="row_05_person"), pytest.param({**SIGN_IN, "act": {"sub": APP}}, id="row_05_actor")],
+)
+async def test_row_05_a_failed_binding_read_refuses_person_and_actor_tokens(
+    gateway: Gateway, claims: Mapping[str, object]
+) -> None:
+    _identity_read_fails(gateway)
+
+    outcome: Final = await gateway.outcome(claims)
+
+    assert outcome[:2] == ("refused", "503")
+    assert "Agent identity could not be loaded" in str(outcome[2])
+
+
 @pytest.mark.asyncio
 async def test_client_credentials_rejects_empty_uid_claim(gateway: Gateway) -> None:
-    gateway.bind(okta_agent())
-
     from litellm.proxy.agent_endpoints.okta_identity import okta_token
+
+    gateway.bind(okta_agent())
 
     assert okta_token({**CLIENT_CREDENTIALS, "uid": ""}) is None
 
@@ -451,3 +992,38 @@ def test_okta_issuers_follows_first_entry_for_duplicate_issuer() -> None:
     )
 
     assert okta_issuers(auth) == {}
+
+
+@pytest.mark.asyncio
+async def test_actor_token_autonomous_only_actor_does_not_fall_through_to_cid(gateway: Gateway) -> None:
+    gateway.bind(okta_agent(agent_id="auto-actor", mode="autonomous", client="0oa_auto_actor"))
+    gateway.bind(okta_agent(agent_id="del-client", mode="delegated", client=APP))
+    claims_payload: Final = {"sub": "00u1maria", "uid": "00u1maria", "cid": APP, "act": {"sub": "0oa_auto_actor"}}
+
+    outcome: Final = await gateway.outcome(claims_payload)
+
+    assert outcome[:2] == ("refused", "403")
+    assert "not enabled for this execution mode" in str(outcome[2])
+
+
+@pytest.mark.asyncio
+async def test_actor_token_retired_actor_does_not_fall_through_to_cid(gateway: Gateway) -> None:
+    gateway.bind(okta_agent(agent_id="del-client", mode="delegated", client=APP))
+    gateway.client.writer_db.litellm_retiredagentidentity.find_unique = AsyncMock(return_value=MagicMock())
+    claims_payload: Final = {"sub": "00u1maria", "uid": "00u1maria", "cid": APP, "act": {"sub": "0oa_retired_actor"}}
+
+    outcome: Final = await gateway.outcome(claims_payload)
+
+    assert outcome[:2] == ("refused", "403")
+    assert "retired" in str(outcome[2])
+
+
+@pytest.mark.asyncio
+async def test_actor_token_rejects_whitespace_only_act_sub(gateway: Gateway) -> None:
+    gateway.bind(okta_agent(mode="delegated", client=APP))
+    claims_payload: Final = {"sub": "00u1maria", "uid": "00u1maria", "cid": APP, "act": {"sub": "   "}}
+
+    outcome: Final = await gateway.outcome(claims_payload)
+
+    assert outcome[:2] == ("refused", "403")
+    assert "Invalid actor claim" in str(outcome[2])

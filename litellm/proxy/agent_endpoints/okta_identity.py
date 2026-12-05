@@ -2,11 +2,12 @@ import re
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Final, Protocol, TypeAlias
 
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm.types.agents import AgentResponse
+from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.agent_identity import (
     OKTA_CUSTOM_ISSUER_PATTERN,
     AgentIdentityBinding,
@@ -38,6 +39,16 @@ def okta_issuers(litellm_jwtauth: "LiteLLM_JWTAuth") -> Mapping[str, OktaIssuer]
     )
 
 
+class PersonLookup(Protocol):
+    def __call__(self, claims: Mapping[str, object], /) -> Awaitable[str | AgentIdentityFailure | None]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class OktaAgents:
+    issuers: Mapping[str, OktaIssuer]
+    person: PersonLookup
+
+
 class BindingLookup(Protocol):
     def __call__(
         self, org: str, client_id: str, /, *, check_retired: bool
@@ -49,15 +60,62 @@ class ClientCredentials:
     client: str
 
 
-OktaToken: TypeAlias = ClientCredentials
+@dataclass(frozen=True, slots=True)
+class Person:
+    client: str
+    uid: str
+
+
+@dataclass(frozen=True, slots=True)
+class Actor:
+    client: str
+    uid: str
+    actor: str | None
+    chain: tuple[str, ...]
+
+
+OktaToken: TypeAlias = ClientCredentials | Person | Actor
+_MAX_ACTORS: Final = 5
 
 
 def _text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+class _ActClaim(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    sub: Annotated[str, Field(min_length=1, pattern=r"\S")]
+    act: object = None
+
+
+def _act_claim(value: object) -> _ActClaim | None:
+    try:
+        return _ActClaim.model_validate(value)
+    except ValidationError:
+        return None
+
+
+def _actor_chain(act: object) -> tuple[str, ...]:
+    actors: tuple[str, ...] = ()  # rebind-ok: accumulate bounded actor chain
+    node: object = act  # rebind-ok: advance through nested act claims
+    for _ in range(_MAX_ACTORS):
+        claim = _act_claim(node)
+        if claim is None:
+            break
+        actors = (*actors, claim.sub)
+        node = claim.act
+    return actors
+
+
 def okta_token(claims: Mapping[str, object]) -> OktaToken | None:
     client: Final = _text(claims.get("cid"))
+    uid: Final = _text(claims.get("uid"))
+    if client is not None and uid is not None and "act" in claims:
+        chain: Final = _actor_chain(claims.get("act"))
+        return Actor(client, uid, chain[0] if chain else None, chain)
+    if client is not None and uid is not None:
+        return Person(client, uid)
     if client is not None and "uid" not in claims and claims.get("sub") == client:
         return ClientCredentials(client)
     return None
@@ -78,14 +136,23 @@ def _bound_identity(agent: AgentResponse) -> AgentIdentityBinding | None:
     return binding if binding is not None and binding.active else None
 
 
-def _autonomous(
+def _active_binding(
     agent: AgentResponse, claims: Mapping[str, object], client: str
-) -> ManagedAgentContext | AgentIdentityFailure:
+) -> AgentIdentityBinding | AgentIdentityFailure:
     binding: Final = _bound_identity(agent)
     if binding is None:
         return _DISABLED
     if (claims.get("iss"), client) != (binding.issuer, binding.client_id):
         return AgentIdentityFailure(message="Token does not match the registered Okta application")
+    return binding
+
+
+def _autonomous(
+    agent: AgentResponse, claims: Mapping[str, object], client: str
+) -> ManagedAgentContext | AgentIdentityFailure:
+    binding: Final = _active_binding(agent, claims, client)
+    if isinstance(binding, AgentIdentityFailure):
+        return binding
     if agent.execution_mode == "delegated":
         return AgentIdentityFailure(message="Agent is not enabled for this execution mode")
     scope_failure: Final = _scope_failure(binding, claims)
@@ -96,16 +163,100 @@ def _autonomous(
     )
 
 
+async def _delegated(
+    agent: AgentResponse,
+    binding: AgentIdentityBinding,
+    claims: Mapping[str, object],
+    uid: str,
+    person: PersonLookup,
+    chain: tuple[str, ...] = (),
+) -> ManagedAgentContext | AgentIdentityFailure | None:
+    scope_failure: Final = _scope_failure(binding, claims)
+    if scope_failure is not None:
+        return scope_failure
+    user_id: Final = await person(claims)
+    if user_id is None or isinstance(user_id, AgentIdentityFailure):
+        return user_id
+    return ManagedAgentContext(
+        agent_id=agent.agent_id,
+        binding_revision=binding.revision,
+        mode="delegated",
+        user_id=user_id,
+        subject_oid=uid,
+        actor_chain=chain,
+    )
+
+
+async def _delegated_agent(
+    lookup: BindingLookup, org: str, client_id: str
+) -> AgentResponse | AgentIdentityFailure | None:
+    bound: Final = await lookup(org, client_id, check_retired=False)
+    if isinstance(bound, AgentIdentityFailure):
+        return bound
+    return None if bound is None or bound.execution_mode == "autonomous" else bound
+
+
+async def _person_token(
+    claims: Mapping[str, object],
+    issuer: OktaIssuer,
+    lookup: BindingLookup,
+    person: PersonLookup,
+    client: str,
+    uid: str,
+    chain: tuple[str, ...] = (),
+) -> ManagedAgentContext | AgentIdentityFailure | None:
+    agent: Final = await _delegated_agent(lookup, issuer.org, client)
+    if agent is None or isinstance(agent, AgentIdentityFailure):
+        return agent
+    binding: Final = _active_binding(agent, claims, client)
+    if isinstance(binding, AgentIdentityFailure):
+        return binding
+    return await _delegated(agent, binding, claims, uid, person, chain)
+
+
+async def _actor_token(
+    claims: Mapping[str, object], issuer: OktaIssuer, lookup: BindingLookup, person: PersonLookup, token: Actor
+) -> ManagedAgentContext | AgentIdentityFailure | None:
+    if token.actor is None:
+        bound: Final = await _delegated_agent(lookup, issuer.org, token.client)
+        if bound is None or isinstance(bound, AgentIdentityFailure):
+            return bound
+        client_binding: Final = _active_binding(bound, claims, token.client)
+        if isinstance(client_binding, AgentIdentityFailure):
+            return client_binding
+        return AgentIdentityFailure(message="Invalid actor claim")
+    agent: Final = await lookup(issuer.org, token.actor, check_retired=True)
+    if isinstance(agent, AgentIdentityFailure):
+        return agent
+    if agent is None:
+        return await _person_token(claims, issuer, lookup, person, token.client, token.uid, token.chain)
+    if agent.execution_mode == "autonomous":
+        if token.actor == token.client:
+            return None
+        return AgentIdentityFailure(message="Agent is not enabled for this execution mode")
+    actor_binding: Final = _active_binding(agent, claims, token.actor)
+    if isinstance(actor_binding, AgentIdentityFailure):
+        return actor_binding
+    if token.actor != token.client:
+        return AgentIdentityFailure(message="Token actor does not match its client")
+    return await _delegated(agent, actor_binding, claims, token.uid, person, token.chain)
+
+
 async def resolve_okta_claims(
-    claims: Mapping[str, object], issuer: OktaIssuer, lookup: BindingLookup
+    claims: Mapping[str, object], issuer: OktaIssuer, lookup: BindingLookup, person: PersonLookup
 ) -> ManagedAgentContext | AgentIdentityFailure | None:
     if not issuer.accepts_access_tokens:
         return None
-    match okta_token(claims):
+    token: Final = okta_token(claims)
+    match token:
         case ClientCredentials(client=client):
             agent: Final = await lookup(issuer.org, client, check_retired=True)
             if agent is None or isinstance(agent, AgentIdentityFailure):
                 return agent
             return _autonomous(agent, claims, client)
+        case Person(client=client, uid=uid):
+            return await _person_token(claims, issuer, lookup, person, client, uid)
+        case Actor():
+            return await _actor_token(claims, issuer, lookup, person, token)
         case None:
             return None
