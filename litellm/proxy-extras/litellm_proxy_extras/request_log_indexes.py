@@ -84,6 +84,11 @@ REQUEST_LOG_INDEXES: Final = (
         '("tool_name", "start_time")',
     ),
     RequestLogIndex("LiteLLM_SpendLogToolIndex", "LiteLLM_SpendLogToolIndex_start_time_idx", '("start_time")'),
+    RequestLogIndex(
+        "LiteLLM_SpendLogs",
+        "LiteLLM_SpendLogs_custom_llm_provider_startTime_idx",
+        '("custom_llm_provider", "startTime")',
+    ),
 )
 
 _IDENTIFIER_MAX_BYTES: Final = 63
