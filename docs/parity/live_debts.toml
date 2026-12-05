@@ -619,3 +619,20 @@ group = "G3"
 owner = "aidenpan"
 reason = "needs a writable GCP project and service-account JSON (LITELLM_TEST_GCP_PROJECT, _SA_JSON)"
 waived_by = ""
+
+# Added 2026-12-05 from register section 25 (P4 Task 28): the three SDK cases that need a real OpenAI
+# upstream. The gateway side of each flow is a written process case in `e2e::p4_exit`.
+[[debt]]
+test = "e2e::p4_sdk_live::files_batches_create_roundtrip"
+group = "G16"
+waived_by = ""
+
+[[debt]]
+test = "e2e::p4_sdk_live::realtime_session_turn"
+group = "G16"
+waived_by = ""
+
+[[debt]]
+test = "e2e::p4_sdk_live::responses_lifecycle"
+group = "G16"
+waived_by = ""
