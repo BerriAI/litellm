@@ -8842,6 +8842,32 @@ _A_LIST_ROLE_AFTER_AN_ASSISTANT_TURN: Final = (
         ),
         pytest.param(
             {
+                **_CLAUDE,
+                "litellm_system_prompt": "Be brief.",
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Hello", "thinking_blocks": 5},
+                    {"role": "user", "content": "Go on"},
+                ],
+            },
+            "messages[1].thinking_blocks",
+            id="thinking-blocks-not-a-list",
+        ),
+        pytest.param(
+            {
+                **_CLAUDE,
+                "litellm_system_prompt": "Be brief.",
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Hello", "thinking_blocks": ["x"]},
+                    {"role": "user", "content": "Go on"},
+                ],
+            },
+            "messages[1].thinking_blocks[0]",
+            id="thinking-block-not-an-object",
+        ),
+        pytest.param(
+            {
                 "model": "bedrock/invoke/us.anthropic.claude-opus-5-5",
                 **_STATIC_AWS_CREDENTIALS,
                 "ensure_alternating_roles": True,

@@ -29,7 +29,6 @@ def test_a_caller_turn_with_fewer_content_parts_is_skipped_not_indexed_past_its_
     assert located.path == "messages[2].content[1].type"
 
 
-
 def test_caller_positions_stop_applying_once_a_later_step_changes_the_message_count() -> None:
     caller: Final = ({"role": ["user"], "content": "Go on"}, {"role": "user", "content": "Hi"})
     templated: Final = ({"role": "system", "content": "Answer in one word."}, *caller)
@@ -44,3 +43,16 @@ def test_caller_positions_stop_applying_once_a_later_step_changes_the_message_co
 
     assert kept.path == "messages[0].role"
     assert with_another_turn.path == "messages[2].role"
+
+
+def test_caller_positions_are_dropped_when_a_step_rewrote_one_of_the_callers_messages() -> None:
+    caller: Final = ({"role": "system", "content": "Be brief."}, {"role": ["user"], "content": "Go on"})
+    merged: Final = ({"role": ["user"], "content": "Be brief.\nGo on"},)
+    positions: Final = caller_positions(caller, merged)
+
+    fault: Final = MessageFieldFault(index=0, role=["user"], field=("role",), value=["user"]).located_in(
+        caller_messages_or(positions, merged)
+    )
+
+    assert positions is None
+    assert fault.path == "messages[0].role"
