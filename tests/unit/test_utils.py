@@ -1167,6 +1167,7 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                 "token_count_tokenizer": {"type": "string", "enum": ["kimi_k3"]},
                 "supports_bedrock_runtime_chat_completions_tools_with_reasoning": {"type": "boolean"},
                 "supports_bedrock_converse_reasoning_effort_block": {"type": "boolean"},
+                "supports_bedrock_chat_completions_minimal_reasoning_effort": {"type": "boolean"},
                 "supports_bedrock_runtime_chat_completions_response_format": {"type": "boolean"},
                 "supports_bedrock_runtime_chat_completions_inline_reasoning": {"type": "boolean"},
                 "supports_bedrock_converse_tool_result_images": {"type": "boolean"},

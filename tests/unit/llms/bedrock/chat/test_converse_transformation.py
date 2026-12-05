@@ -1480,6 +1480,40 @@ def test_amazon_ergo_converse_refuses_or_drops_effort_levels_it_rejects(
     assert additional_request_params == {}
 
 
+def _build_converse_request(model: str, params: dict[str, object], drop_params: bool) -> None:
+    config: Final = AmazonConverseConfig()
+    optional_params: Final = config.map_openai_params(
+        non_default_params=params, optional_params={}, model=model, drop_params=drop_params
+    )
+    config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    ("reasoning", "effort"),
+    [
+        pytest.param({"reasoning_effort": "ultra"}, "ultra", id="reasoning_effort"),
+        pytest.param({"reasoning_effort": "HIGH"}, "HIGH", id="uppercase"),
+        pytest.param({"output_config": {"effort": "ultra"}}, "ultra", id="output_config"),
+    ],
+)
+def test_amazon_ergo_converse_refuses_an_effort_level_that_does_not_exist(
+    reasoning: dict[str, object], effort: str, drop_params: bool, local_model_cost_map: None
+) -> None:
+    """An unknown level would reach AWS as ``reasoning.effort`` and come back as a bare Bedrock 400, so litellm
+    refuses it before sending and lists the levels the row takes, with or without drop_params."""
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match=f"reasoning_effort={effort!r}") as refused:
+        _build_converse_request("us.amazon.ergo-1.0", {**reasoning, "max_tokens": 2048}, drop_params)
+    assert "high" in str(refused.value)
+    assert "minimal" not in str(refused.value)
+
+
 def test_amazon_ergo_converse_never_forwards_sampling_params_or_stop(local_model_cost_map: None) -> None:
     """Ergo answers ``temperature``, ``topP`` and ``stopSequences`` with ``This model doesn't support the ... field``
     (400), so its price-map row turns all three off while tools stay on."""
