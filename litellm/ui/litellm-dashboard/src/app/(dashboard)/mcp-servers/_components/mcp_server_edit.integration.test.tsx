@@ -282,6 +282,31 @@ const CASES: readonly Case[] = [
       credentials: { client_id: "cid", client_secret: "csec" },
       authorization_url: undefined,
       token_url: undefined,
+      forward_authorized_token: false,
+      accepted_audiences: [],
+      required_scopes: [],
+      scopes_jwt_field: "scp",
+    },
+  },
+  {
+    label: "oauth_delegate round-trips forward_authorized_token and JWT settings",
+    server: {
+      ...BASE,
+      auth_type: "oauth_delegate",
+      forward_authorized_token: true,
+      accepted_audiences: ["api://att-billing-mcp"],
+      required_scopes: ["Mcp.Invoke"],
+      scopes_jwt_field: "roles",
+    },
+    expected: {
+      ...EXPECTED_BASE,
+      auth_type: "oauth_delegate",
+      authorization_url: undefined,
+      token_url: undefined,
+      forward_authorized_token: true,
+      accepted_audiences: ["api://att-billing-mcp"],
+      required_scopes: ["Mcp.Invoke"],
+      scopes_jwt_field: "roles",
     },
   },
   {
@@ -362,7 +387,7 @@ describe("mcp_server_edit save payload contract", () => {
       submitted_at: "2024-01-01T00:00:00Z",
       reviewed_at: "2024-01-02T00:00:00Z",
       review_notes: "looks fine",
-    } as MCPServer);
+    } as unknown as MCPServer);
 
     for (const leaked of [
       "created_at",

@@ -38878,6 +38878,8 @@ export interface components {
          * @description Represents a LiteLLM_MCPServerTable record
          */
         LiteLLM_MCPServerTable: {
+            /** Accepted Audiences */
+            accepted_audiences?: string[];
             /** Alias */
             alias?: string | null;
             /**
@@ -38938,6 +38940,11 @@ export interface components {
             /** Extra Headers */
             extra_headers?: string[];
             /**
+             * Forward Authorized Token
+             * @default false
+             */
+            forward_authorized_token: boolean;
+            /**
              * Forward Client Meta
              * @default false
              */
@@ -38989,12 +38996,19 @@ export interface components {
             } | null;
             /** Registration Url */
             registration_url?: string | null;
+            /** Required Scopes */
+            required_scopes?: string[];
             /** Review Notes */
             review_notes?: string | null;
             /** Reviewed At */
             reviewed_at?: string | null;
             /** Rpm */
             rpm?: number | null;
+            /**
+             * Scopes Jwt Field
+             * @default scp
+             */
+            scopes_jwt_field: string;
             /** Server Id */
             server_id: string;
             /** Server Name */
@@ -43459,6 +43473,8 @@ export interface components {
         };
         /** NewMCPServerRequest */
         NewMCPServerRequest: {
+            /** Accepted Audiences */
+            accepted_audiences?: string[] | null;
             /** Alias */
             alias?: string | null;
             /**
@@ -43512,6 +43528,11 @@ export interface components {
             /** Extra Headers */
             extra_headers?: string[] | null;
             /**
+             * Forward Authorized Token
+             * @default false
+             */
+            forward_authorized_token: boolean;
+            /**
              * Forward Client Meta
              * @default false
              */
@@ -43547,8 +43568,15 @@ export interface components {
             per_server_oauth_discovery: boolean;
             /** Registration Url */
             registration_url?: string | null;
+            /** Required Scopes */
+            required_scopes?: string[] | null;
             /** Rpm */
             rpm?: number | null;
+            /**
+             * Scopes Jwt Field
+             * @default scp
+             */
+            scopes_jwt_field: string;
             /** Server Id */
             server_id?: string | null;
             /** Server Name */
@@ -54830,6 +54858,8 @@ export interface components {
         };
         /** UpdateMCPServerRequest */
         UpdateMCPServerRequest: {
+            /** Accepted Audiences */
+            accepted_audiences?: string[] | null;
             /** Alias */
             alias?: string | null;
             /**
@@ -54878,6 +54908,11 @@ export interface components {
             /** Extra Headers */
             extra_headers?: string[] | null;
             /**
+             * Forward Authorized Token
+             * @default false
+             */
+            forward_authorized_token: boolean;
+            /**
              * Forward Client Meta
              * @default false
              */
@@ -54919,8 +54954,15 @@ export interface components {
             preserve_explicit_oauth_settings: boolean;
             /** Registration Url */
             registration_url?: string | null;
+            /** Required Scopes */
+            required_scopes?: string[] | null;
             /** Rpm */
             rpm?: number | null;
+            /**
+             * Scopes Jwt Field
+             * @default scp
+             */
+            scopes_jwt_field: string;
             /** Server Id */
             server_id: string;
             /** Server Name */
