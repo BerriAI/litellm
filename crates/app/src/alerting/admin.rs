@@ -452,10 +452,11 @@ const TEST_BUCKET: TokenBucket = TokenBucket {
 const HISTORY_DEFAULT: u32 = 50;
 const HISTORY_MAX: u32 = 200;
 const TEMPLATE_MAX_CHARS: usize = 64;
-const EVENTS: [&str; 3] = [
+const EVENTS: [&str; 4] = [
     super::email_events::USER_INVITED,
     super::email_events::KEY_CREATED,
     super::email_events::BUDGET_ALERTS,
+    super::email_events::KEY_ROTATED,
 ];
 
 /// How a channel test ended; the code is all a caller learns.
@@ -648,6 +649,7 @@ impl AlertAdmin {
             count: 1,
             resolved: false,
             budget_scope: None,
+            key: None,
         };
         let result = match self.tester.send_test(&row, &msg).await {
             Ok(()) => TestResult::Delivered,

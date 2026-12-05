@@ -122,23 +122,25 @@ fn reject_all(_: &str, _: &Alert) -> bool {
 #[test]
 fn alert_type_names_match_appendix_a38() {
     let names: Vec<&str> = AlertType::ALL.iter().map(|a| a.name()).collect();
-    assert_eq!(names.len(), 45);
+    assert_eq!(names.len(), 46);
     assert_eq!(names[..27], A38_DESIGNED);
     assert_eq!(names[27..42], A38_OPS);
     assert_eq!(names[42], "ops_alert_channel_down");
     assert_eq!(
-        names[43..],
+        names[43..45],
         ["license_feature_skipped", "license_usage_drift"]
     );
+    assert_eq!(names[45], "key_rotated");
     let unique: std::collections::BTreeSet<_> = names.iter().collect();
-    assert_eq!(unique.len(), 45);
+    assert_eq!(unique.len(), 46);
     for a in AlertType::ALL {
         assert_eq!(AlertType::from_str(a.name()), Ok(a));
     }
     assert!(AlertType::from_str("slack").is_err());
     let ops: Vec<bool> = AlertType::ALL.iter().map(|a| a.is_ops()).collect();
     assert!(ops[..27].iter().all(|o| !o));
-    assert!(ops[27..].iter().all(|o| *o));
+    assert!(ops[27..45].iter().all(|o| *o));
+    assert!(!ops[45], "key_rotated is a key alert, not an ops alert");
 }
 
 #[test]

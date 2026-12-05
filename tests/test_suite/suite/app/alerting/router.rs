@@ -712,7 +712,7 @@ async fn an_ops_alert_that_says_it_resolved_is_delivered_as_resolved() {
 }
 
 #[tokio::test]
-async fn each_of_the_45_types_is_delivered_once_at_its_default_level_and_a_repeat_inside_the_window_is_not()
+async fn each_of_the_46_types_is_delivered_once_at_its_default_level_and_a_repeat_inside_the_window_is_not()
  {
     bounded(async {
         let w = World::open("alert_every_type").await;
@@ -735,7 +735,7 @@ async fn each_of_the_45_types_is_delivered_once_at_its_default_level_and_a_repea
         router.handle(&batch).await.unwrap();
         router.handle(&batch).await.unwrap();
         let sent = w.channel.to(channel);
-        assert_eq!(sent.len(), 45, "one delivery per type, none for the repeat");
+        assert_eq!(sent.len(), 46, "one delivery per type, none for the repeat");
         for t in AlertType::ALL {
             let mine: Vec<&RenderedAlert> = sent.iter().filter(|m| m.alert_type == t).collect();
             assert_eq!(mine.len(), 1, "{}", t.name());

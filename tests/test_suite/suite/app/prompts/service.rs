@@ -844,7 +844,7 @@ async fn a_sourced_prompt_that_could_reach_further_than_its_owner_may_is_refused
         );
 
         let mut kind = sourced(env.org_a(), "p4", json!({"name": "x"}));
-        kind.source_kind = SourceKind::Humanloop;
+        kind.source_kind = SourceKind::Dotprompt;
         assert_eq!(
             create(kind).await.unwrap_err(),
             PromptError::SourceKindNotSupported

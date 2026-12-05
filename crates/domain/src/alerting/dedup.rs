@@ -84,6 +84,7 @@ pub fn dedup_window(t: AlertType) -> DedupWindow {
         | AlertType::NewVirtualKeyCreated
         | AlertType::VirtualKeyUpdated
         | AlertType::VirtualKeyDeleted
+        | AlertType::KeyRotated
         | AlertType::NewTeamCreated
         | AlertType::TeamUpdated
         | AlertType::TeamDeleted
