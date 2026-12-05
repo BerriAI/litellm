@@ -1,7 +1,7 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any  # noqa: TID251  # metadata and models stay Any so existing callers keep type-checking
 
-from pydantic import ConfigDict, field_validator
+from pydantic import ConfigDict, Field, field_validator
 
 from litellm.models.budget import BudgetLimitList
 from litellm.types.utils import LiteLLMPydanticObjectBase
@@ -21,6 +21,12 @@ class LiteLLM_ObjectPermissionBase(LiteLLMPydanticObjectBase):
     mcp_tool_search_enabled: bool | None = None
     skills: list[str] | None = None
     apps: Sequence[str] | None = None
+    mcp_auth_profiles: Mapping[str, str] | None = Field(
+        default=None,
+        exclude=True,
+        description="MCP server id to auth profile id. Proxy admins only, on keys, teams and agents. Omit to keep "
+        "the stored grants, send {} to remove them.",
+    )
 
 
 class GenerateRequestBase(LiteLLMPydanticObjectBase):
