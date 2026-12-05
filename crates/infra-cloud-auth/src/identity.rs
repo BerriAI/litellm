@@ -21,12 +21,14 @@ use crate::gdch::GdchAuth;
 use crate::ibm_iam::IbmIamAuth;
 use crate::oci::OciAuth;
 use crate::token_http::TokenEgress;
+use crate::workload_identity::{FederationTarget, WorkloadIdentityAuth};
 
 const CAPACITY: u64 = 1024;
 const IDLE: Duration = Duration::from_secs(3600);
 const NO_OWN_AWS_IDENTITY: &str = "an organization's aws credential carries no keys of its own";
 
-/// The AWS, Azure, GCP, GDCH and Databricks identities of the stored credentials in use.
+/// The AWS, Azure, GCP, GDCH, Databricks and workload identity federation identities of the
+/// stored credentials in use.
 #[derive(Clone)]
 pub struct CloudIdentities {
     aws: Cache<[u8; 32], Arc<AwsAuth>>,
@@ -38,6 +40,7 @@ pub struct CloudIdentities {
     oci: Cache<[u8; 32], Arc<OciAuth>>,
     ibm_iam: Cache<[u8; 32], Arc<IbmIamAuth>>,
     gigachat: Cache<[u8; 32], Arc<GigaChatAuth>>,
+    workload_identity: Cache<[u8; 32], Arc<WorkloadIdentityAuth>>,
 }
 
 impl Default for CloudIdentities {
@@ -100,6 +103,7 @@ impl CloudIdentities {
             oci: cache(),
             ibm_iam: cache(),
             gigachat: cache(),
+            workload_identity: cache(),
         }
     }
 
@@ -268,6 +272,44 @@ impl CloudIdentities {
                     scope.map(str::to_owned),
                 )
                 .map(Arc::new)
+            })
+            .map_err(|error| (*error).clone())
+    }
+
+    /// The workload identity federation of `target` whose identity JWT is read from
+    /// `token_file`. The JWT is the gateway host's own identity: the caller serves it to
+    /// gateway-wide credentials only.
+    pub fn workload_identity(
+        &self,
+        egress: &TokenEgress,
+        target: FederationTarget,
+        token_file: &std::path::Path,
+    ) -> Result<Arc<WorkloadIdentityAuth>, CloudAuthError> {
+        let file = token_file.to_string_lossy();
+        let key = match &target {
+            FederationTarget::Anthropic {
+                federation_rule_id,
+                organization_id,
+                service_account_id,
+                workspace_id,
+            } => digest(&[
+                "anthropic",
+                &file,
+                federation_rule_id,
+                organization_id,
+                service_account_id,
+                workspace_id.as_deref().unwrap_or(""),
+                if workspace_id.is_some() { "ws" } else { "nows" },
+            ]),
+            FederationTarget::Openai {
+                identity_provider_id,
+                service_account_id,
+            } => digest(&["openai", &file, identity_provider_id, service_account_id]),
+        };
+        self.workload_identity
+            .try_get_with(key, || {
+                WorkloadIdentityAuth::new(egress.clone(), target, token_file.to_path_buf())
+                    .map(Arc::new)
             })
             .map_err(|error| (*error).clone())
     }
