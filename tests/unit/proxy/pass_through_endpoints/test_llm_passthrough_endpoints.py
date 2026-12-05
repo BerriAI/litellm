@@ -1617,6 +1617,33 @@ async def test_azure_model_group_batch_create_refuses_an_input_file_another_team
     assert proxy_server.llm_router.relayed == (), "the batch must not reach the provider"
 
 
+_SEGMENT_ENCODED_TOO_MANY_TIMES: Final = f"%{'25' * 9}41"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        f"azgroup/openai/{_SEGMENT_ENCODED_TOO_MANY_TIMES}/../batches",
+        f"openai/deployments/azgroup/{_SEGMENT_ENCODED_TOO_MANY_TIMES}/../batches",
+    ],
+)
+async def test_azure_model_group_batch_create_rejects_a_path_encoded_too_many_times(
+    endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+
+    with pytest.raises(HTTPException) as rejected:
+        await _create_batch_through_azure_model_group(
+            endpoint, UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"), monkeypatch
+        )
+
+    assert rejected.value.status_code == 400
+    assert proxy_server.llm_router.relayed == (), "the batch must not reach the provider"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("caller_fields", "input_file_id"),
