@@ -2024,6 +2024,51 @@ async def test_count_tokens_drops_every_thought_signature_completion_drops_for_a
     assert signed.total_tokens == unsigned.total_tokens
 
 
+def _function_call_parts(gemini_count_body: bytes) -> tuple[Mapping[str, object], ...]:
+    contents: Final = json.loads(gemini_count_body)["contents"]
+    parts: Final = itertools.chain.from_iterable(content["parts"] for content in contents)
+    return tuple(part for part in parts if "function_call" in part)
+
+
+@pytest.mark.asyncio
+async def test_token_counter_sends_gemini_the_thought_signature_of_a_signed_call_id(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=[_gemini_deployment("flash", {})]))
+    peer: Final = _GeminiCountTokensPeer()
+
+    with patch.object(
+        gemini_count_tokens_handler,
+        "get_async_httpx_client",
+        return_value=AsyncHTTPHandler(transport=httpx.MockTransport(peer)),
+    ):
+        result: Final = await count_request_tokens(
+            request=TokenCountRequest(
+                model="flash",
+                messages=[
+                    {"role": "user", "content": "Weather in Paris?"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": _SIGNED_WEATHER_CALL_ID,
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                            }
+                        ],
+                    },
+                ],
+            ),
+            call_endpoint=True,
+        )
+
+    assert (result.error, result.total_tokens) == (False, 41)
+    assert [part.get("thoughtSignature") for part in _function_call_parts(peer.request_bodies[0])] == [
+        _SIGNED_WEATHER_CALL_ID.split(THOUGHT_SIGNATURE_SEPARATOR)[1]
+    ]
+
+
 @pytest.mark.asyncio
 async def test_framed_deployment_whose_custom_tokenizer_cannot_load_answers_the_provider_error(
     monkeypatch: pytest.MonkeyPatch,
