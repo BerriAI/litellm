@@ -79,6 +79,87 @@ async fn messages_reaches_the_provider_and_preserves_json_or_sse(
     assert!(!requests[0].headers.contains_key("x-request-id"));
 }
 
+const CREDENTIAL_AND_CONTROL_HEADERS: [(&str, &str); 9] = [
+    ("x-litellm-api-key", "sk-litellm-key"),
+    ("authorization", "Bearer sk-litellm-key"),
+    ("x-api-key", "sk-caller-key"),
+    ("api-key", "caller-azure-key"),
+    ("x-goog-api-key", "AIza-caller"),
+    ("ocp-apim-subscription-key", "caller-apim-key"),
+    ("x-mcp-auth", "Bearer mcp-token"),
+    ("x-stainless-os", "Linux"),
+    ("litellm-disable-message-redaction", "true"),
+];
+const FORWARDED_HEADERS: [(&str, &str); 2] =
+    [("x-app", "cli"), ("x-claude-code-session-id", "abc")];
+
+#[rstest]
+#[case::anthropic("anthropic/claude-test-model", "/v1/messages")]
+#[case::azure_ai("azure_ai/claude-test-model", "/anthropic/v1/messages")]
+#[tokio::test]
+async fn forwarding_client_headers_sends_only_what_python_forwards_beside_the_deployments_key(
+    #[case] model: &str,
+    #[case] upstream_path: &str,
+    #[values(false, true)] forward: bool,
+    #[values(false, true)] streaming: bool,
+) {
+    let upstream = MockServer::start().await;
+    let template = if streaming {
+        ResponseTemplate::new(200).set_body_raw(MESSAGE_SSE, "text/event-stream")
+    } else {
+        message_response()
+    };
+    Mock::given(method("POST"))
+        .and(path(upstream_path))
+        .respond_with(template)
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let request = CREDENTIAL_AND_CONTROL_HEADERS
+        .iter()
+        .chain(&FORWARDED_HEADERS)
+        .fold(
+            Request::post("/v1/messages").header("content-type", "application/json"),
+            |request, (name, value)| request.header(*name, *value),
+        )
+        .body(Body::from(
+            messages_request(
+                "public/model",
+                json!({"stream": streaming, "max_tokens": 16}),
+            )
+            .to_string(),
+        ))
+        .unwrap();
+
+    let response = support::app_forwarding_client_headers(model, &upstream.uri(), forward)
+        .oneshot(request)
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), 200);
+    let sent = &upstream.received_requests().await.unwrap()[0];
+    let received = |name: &str| sent.headers.get(name).map(|value| value.to_str().unwrap());
+    assert_eq!(
+        (
+            received("x-api-key"),
+            CREDENTIAL_AND_CONTROL_HEADERS
+                .iter()
+                .filter(|(name, _)| *name != "x-api-key")
+                .filter_map(|(name, _)| received(name))
+                .collect::<Vec<_>>(),
+            FORWARDED_HEADERS
+                .iter()
+                .filter_map(|(name, _)| received(name))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            Some("test-key"),
+            vec![],
+            if forward { vec!["cli", "abc"] } else { vec![] }
+        )
+    );
+}
+
 #[rstest]
 #[case::the_defaults_fill_what_the_client_omits(
     json!({}),

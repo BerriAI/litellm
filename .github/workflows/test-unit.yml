@@ -164,6 +164,7 @@ jobs:
 
           - shard: core-utils-2
             test-path: |-
+              tests/unit/cost
               tests/unit/litellm_core_utils
               --ignore=tests/unit/litellm_core_utils/test_batch_utils.py
               --ignore=tests/unit/litellm_core_utils/test_exception_mapping_utils.py
@@ -433,6 +434,7 @@ jobs:
               tests/unit/llms/xinference
               tests/unit/llms/you_com
               tests/unit/llms/zai
+              tests/unit/llms/zoom_ai
             python-version: "3.12"
             workers: 4
             reruns: 0

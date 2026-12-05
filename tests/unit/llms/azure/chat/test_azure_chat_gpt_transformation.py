@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock
 
 from openai.types.chat import ChatCompletionMessage
 from openai.types.chat.chat_completion import ChatCompletion, Choice
+from requests_mock import Mocker
 from respx import MockRouter
 
 import litellm
@@ -715,6 +716,7 @@ def setup_and_teardown():
 
 @pytest.fixture
 def _pr4_azure_openai_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AZURE_AUTHORITY_HOST", raising=False)
     monkeypatch.setenv("AZURE_OPENAI_API_KEY", "pr4-test-azure-openai-key")
     monkeypatch.setenv("AZURE_AI_API_BASE", "https://azure-openai.example.invalid")
     monkeypatch.setenv("AZURE_TENANT_ID", "pr4-test-tenant-id")
@@ -729,7 +731,7 @@ def _pr4_azure_openai_env(monkeypatch: pytest.MonkeyPatch) -> None:
 )
 @pytest.mark.asyncio()
 @pytest.mark.respx()
-async def test_aaaaazure_tenant_id_auth(respx_mock: MockRouter):
+async def test_aaaaazure_tenant_id_auth(respx_mock: MockRouter, requests_mock: Mocker):
     """
 
     Tests when we set  tenant_id, client_id, client_secret they don't get sent with the request
@@ -781,10 +783,25 @@ async def test_aaaaazure_tenant_id_auth(respx_mock: MockRouter):
         return_value=httpx.Response(200, json=obj.model_dump(mode="json"))
     )
 
+    authority: Final = f"https://login.microsoftonline.com/{os.environ['AZURE_TENANT_ID']}"
+    token_url: Final = f"{authority}/oauth2/v2.0/token"
+    requests_mock.get(
+        f"{authority}/v2.0/.well-known/openid-configuration",
+        json={
+            "token_endpoint": token_url,
+            "authorization_endpoint": f"{authority}/oauth2/v2.0/authorize",
+            "issuer": f"{authority}/v2.0",
+        },
+    )
+    token_route: Final = requests_mock.post(
+        token_url, json={"access_token": "fixture-entra-token", "expires_in": 3600, "token_type": "Bearer"}
+    )
     await router.acompletion(model="gpt-3.5-turbo", messages=[{"role": "user", "content": "Hello world!"}])
 
     # Ensure all mocks were called
     respx_mock.assert_all_called()
+    assert mock_request.calls.last.request.headers["Authorization"] == "Bearer fixture-entra-token"
+    assert token_route.call_count == 1
 
     for call in mock_request.calls:
         print(call)

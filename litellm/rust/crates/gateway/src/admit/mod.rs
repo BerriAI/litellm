@@ -11,6 +11,7 @@
 mod body;
 mod checks;
 mod claude_code;
+mod python_enforced;
 
 use std::sync::Arc;
 
@@ -31,6 +32,9 @@ use crate::{
 };
 use checks::Fields;
 pub use checks::Reason;
+pub use python_enforced::{
+    Companion, Enforcement, PythonEnforced, Settings as PythonEnforcedSettings,
+};
 
 /// Why the gateway does not serve a request the way the Python proxy would.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, strum::IntoStaticStr)]
@@ -97,6 +101,8 @@ pub struct Admit {
     inference: Option<Arc<Gateway>>,
     /// Whether a stored MCP server forwards a caller's header upstream.
     mcp_servers: McpServers,
+    /// Whether the Python proxy runs beside the gateway, enforcing what only it enforces.
+    companion: Companion,
 }
 
 /// Where the end user a body names is read from.
@@ -142,9 +148,14 @@ fn model_from_body(fields: &Fields) -> Model<'_> {
 
 impl Admit {
     /// By the `config` the Rust app `state` is built from, with its environment under it as
-    /// `load_config` leaves it, and whether `config` holds the config the proxy stores in its
-    /// database.
-    pub fn new(config: &Config, state: &AppState, stored: StoredConfig) -> Self {
+    /// `load_config` leaves it, whether `config` holds the config the proxy stores in its
+    /// database, and whether the Python proxy runs beside the gateway.
+    pub fn new(
+        config: &Config,
+        state: &AppState,
+        stored: StoredConfig,
+        companion: Companion,
+    ) -> Self {
         let deployments = state
             .inference
             .router
@@ -181,8 +192,13 @@ impl Admit {
             host: state.inference.host().clone(),
             inference: Some(state.inference.clone()),
             mcp_servers: state.mcp_servers.clone(),
+            companion,
             ..Self::with_defaults(config, state.inference.router.clone(), deployed)
         }
+    }
+
+    pub const fn companion(&self) -> Companion {
+        self.companion
     }
 
     #[cfg(test)]
@@ -204,6 +220,7 @@ impl Admit {
             host: RustHost::default(),
             inference: None,
             mcp_servers: McpServers::default(),
+            companion: Companion::Alone,
         }
     }
 

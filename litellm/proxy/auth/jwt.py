@@ -51,6 +51,7 @@ class JwtIdentity:
     user_id: str | None
     user_object: LiteLLM_UserTable | None
     agent_id: str | None
+    is_proxy_admin: bool = False
 
 
 def is_jwt(token: str | None) -> bool:
@@ -210,7 +211,12 @@ async def resolve_identity(settings: RustAuthSettings, token: str) -> JwtIdentit
     identity: Final = outcome.claim_identity
     if identity is None:
         raise RuntimeError("rust auth resolved a JWT without an identity")
-    return JwtIdentity(user_id=identity.user_id, user_object=identity.user, agent_id=identity.agent_id)
+    return JwtIdentity(
+        user_id=identity.user_id,
+        user_object=identity.user,
+        agent_id=identity.agent_id,
+        is_proxy_admin=identity.is_proxy_admin,
+    )
 
 
 async def resolve_mapping(settings: RustAuthSettings, token: str) -> UserAPIKeyAuth | RustJwtMapping:

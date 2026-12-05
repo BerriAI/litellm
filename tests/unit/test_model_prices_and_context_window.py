@@ -12,7 +12,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 import litellm
-from litellm.cost_calculator import completion_cost
+from litellm.cost.entry import completion_cost
 from litellm.litellm_core_utils.fallback_generalizations import match_capability_generalizations
 from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
@@ -151,6 +151,7 @@ class _CopilotThinkingCapabilities(BaseModel):
     supports_adaptive_thinking: bool | None = None
     supports_legacy_thinking: bool | None = None
     thinking_always_on: bool | None = None
+    supports_between_tools_thinking: bool | None = None
 
 
 def _copilot_endpoint_rows(path: Path) -> Mapping[str, _CopilotEndpointRow]:
@@ -178,6 +179,7 @@ _THINKING_KEYS: Final[tuple[str, ...]] = (
     "supports_adaptive_thinking",
     "supports_legacy_thinking",
     "thinking_always_on",
+    "supports_between_tools_thinking",
 )
 
 
@@ -665,6 +667,19 @@ def test_azure_gpt_6_1_sol_data_zone_rows_price_requests_at_the_regional_premium
     assert total_cost(f"azure/{region}/gpt-6.1-sol") == pytest.approx(global_cost * premium)
 
 
+@pytest.mark.parametrize("region", ("us", "eu"))
+@pytest.mark.parametrize("model", ("grok-4-1-fast-reasoning", "grok-4-1-fast-non-reasoning"))
+def test_azure_grok_4_1_fast_data_zone_rows_bill_more_than_global(
+    region: str, model: str, local_model_cost_map: None
+) -> None:
+    tokens: Final = {"prompt_tokens": 1000, "completion_tokens": 1000}
+    global_input, global_output = litellm.cost_per_token(model=f"azure_ai/{model}", **tokens)
+    regional_input, regional_output = litellm.cost_per_token(model=f"azure_ai/{region}/{model}", **tokens)
+
+    assert 0 < global_input < regional_input
+    assert 0 < global_output < regional_output
+
+
 AZURE_GPT_6_1_SOL_ROWS: Final = (
     "azure/gpt-6.1-sol",
     "azure/gpt-6.1-sol-2026-09-29",
@@ -717,6 +732,7 @@ class _ShutdownRow(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     deprecation_date: str | None = None
+    successor_model: str | None = None
 
 
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
@@ -1365,28 +1381,44 @@ def test_model_prices_backup_is_synchronized(prices: dict):
         ("gpt-6.1-terra", "us/gpt-6.1-terra"),
         ("gpt-6.1-terra", "eu/gpt-6.1-terra"),
         ("gpt-6.1-terra", "apac/gpt-6.1-terra"),
+        ("whisper", "whisper-1"),
     ),
 )
 def test_azure_aliases_and_model_variants_retire_together(prices: CostMap, alias: str, snapshot: str) -> None:
     assert prices[f"azure/{alias}"]["deprecation_date"] == prices[f"azure/{snapshot}"]["deprecation_date"]
 
 
+# Aliases from https://api.mistral.ai/v1/models, read 2026-12-03
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
 @pytest.mark.parametrize(
     ("alias", "version"),
     (
         ("glm-5-2", "zai-glm-5-2"),
         ("mistral-medium-latest", "mistral-medium-3-5"),
+        ("mistral-medium", "mistral-medium-3-5"),
+        ("mistral-medium-3.5", "mistral-medium-3-5"),
+        ("mistral-medium-3", "mistral-medium-3-5"),
+        ("mistral-medium-2604", "mistral-medium-3-5"),
+        ("mistral-vibe-cli-latest", "mistral-medium-3-5"),
+        ("mistral-vibe-cli-with-tools", "mistral-medium-3-5"),
+        ("mistral-small-latest", "mistral-small-2603"),
+        ("mistral-vibe-cli-fast", "mistral-small-2603"),
+        ("codestral-latest", "codestral-2508"),
+        ("mistral-code-latest", "codestral-2508"),
+        ("mistral-code-fim-latest", "codestral-2508"),
         ("voxtral-mini-latest", "voxtral-mini-2602"),
         ("voxtral-mini-realtime-latest", "voxtral-mini-transcribe-realtime-2602"),
+        ("voxtral-mini-realtime-2602", "voxtral-mini-transcribe-realtime-2602"),
     ),
 )
-def test_mistral_aliases_retire_with_the_documented_versions(prices: CostMap, alias: str, version: str) -> None:
-    alias_row: Final = prices[f"mistral/{alias}"]
-    version_row: Final = prices[f"mistral/{version}"]
-    assert (alias_row["deprecation_date"], alias_row["successor_model"]) == (
-        version_row["deprecation_date"],
-        version_row["successor_model"],
-    )
+def test_mistral_aliases_retire_and_bill_like_the_versions_they_serve(path: Path, alias: str, version: str) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    alias_row: Final = TypeAdapter(dict[str, JsonValue]).validate_python(prices[f"mistral/{alias}"])
+    version_row: Final = TypeAdapter(dict[str, JsonValue]).validate_python(prices[f"mistral/{version}"])
+    assert _ShutdownRow.model_validate(alias_row) == _ShutdownRow.model_validate(version_row)
+    assert {key: value for key, value in alias_row.items() if "cost" in key} == {
+        key: value for key, value in version_row.items() if "cost" in key
+    }
 
 
 def test_gmi_gemini_hydrogen_bills_at_its_hosted_rates(prices: CostMap, local_model_cost_map: None) -> None:
@@ -1732,3 +1764,12 @@ def test_region_pinned_bedrock_converse_rows_carry_their_base_rows_capabilities(
     assert {base for _, base in rows} >= set(BEDROCK_CONVERSE_MISTRAL_TOOL_CHOICE_MODELS)
 
     assert list(chain.from_iterable(_capabilities_missing_from_one_side(prices, key, base) for key, base in rows)) == []
+
+
+def test_vertex_deepseek_maas_rows_leave_room_for_input_in_the_shared_context_window(prices: CostMap) -> None:
+    rows: Final = {
+        key: row for key, row in prices.items() if row.get("litellm_provider") == "vertex_ai-deepseek_models"
+    }
+    assert rows
+
+    assert [key for key, row in rows.items() if not row["max_output_tokens"] < row["max_input_tokens"]] == []

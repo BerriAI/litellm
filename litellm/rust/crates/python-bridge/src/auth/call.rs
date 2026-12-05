@@ -779,6 +779,7 @@ impl IdentityView {
     module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct ClaimIdentityView {
+    is_proxy_admin: bool,
     user_id: Option<String>,
     agent_id: Option<String>,
     user: Option<Py<PyAny>>,
@@ -968,6 +969,7 @@ impl AuthOutcome {
     fn claim_identity(&self, py: Python<'_>) -> Option<ClaimIdentityView> {
         match &self.0 {
             Ended::Resolved(Ok(identity)) => Some(ClaimIdentityView {
+                is_proxy_admin: identity.is_proxy_admin,
                 user_id: identity.user_id.clone(),
                 agent_id: identity.agent_id.clone(),
                 user: rows(py, identity.user.as_ref()),

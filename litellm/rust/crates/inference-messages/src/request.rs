@@ -78,12 +78,6 @@ pub(super) struct ProviderCall {
     pub(super) requested_pricing: RequestedPricing,
 }
 
-impl ProviderCall {
-    pub(super) fn cacheable(&self) -> bool {
-        self.signer.is_none()
-    }
-}
-
 /// What a provider call may authenticate with beyond its config: the shared token caches, a
 /// workload identity federation host and the Entra ID token sources of the caller and host.
 pub(super) struct CallerCredentials<'a> {

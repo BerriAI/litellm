@@ -67,6 +67,14 @@ pub enum Check {
         spend: Option<PyNumber>,
         soft_budget: Option<PyNumber>,
     },
+    TagSoft {
+        spend: Option<PyNumber>,
+        soft_budget: Option<PyNumber>,
+    },
+    ModelAccessGroupSoft {
+        spend: Option<PyNumber>,
+        soft_budget: Option<PyNumber>,
+    },
     Organization {
         spend: PyNumber,
         max_budget: PyNumber,
@@ -290,7 +298,10 @@ pub fn decide(check: &Check) -> Decision {
                 Some(user_id),
             )
         }
-        Check::TeamSoft { spend, soft_budget } | Check::ProjectSoft { spend, soft_budget } => {
+        Check::TeamSoft { spend, soft_budget }
+        | Check::ProjectSoft { spend, soft_budget }
+        | Check::TagSoft { spend, soft_budget }
+        | Check::ModelAccessGroupSoft { spend, soft_budget } => {
             decide_soft_budget(spend, soft_budget)
         }
         Check::ProjectMax {
