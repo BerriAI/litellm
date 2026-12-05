@@ -49,11 +49,38 @@ class SharedHealthCheckManager:
         redis_cache: RedisCache | None = None,
         health_check_ttl: int = DEFAULT_SHARED_HEALTH_CHECK_TTL,
         lock_ttl: int = DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL,
+        scope: str | None = None,
+        pod_id: str | None = None,
     ):
         self.redis_cache = redis_cache
         self.health_check_ttl = health_check_ttl
         self.lock_ttl = lock_ttl
-        self.pod_id = f"pod_{int(time.time() * 1000)}"
+        self.scope: Final = scope
+        self.pod_id = pod_id or f"pod_{int(time.time() * 1000)}"
+
+    def scoped(self, scope: str | None, max_result_age: int) -> "SharedHealthCheckManager":
+        """This pod's manager for one subset of deployments, whose shared result lives at most ``max_result_age``.
+
+        Pods probing a different subset must neither reuse each other's results nor wait on each
+        other's lock, so a scope gets its own keys. A None scope is this manager unchanged.
+        """
+        if scope is None:
+            return self
+        return SharedHealthCheckManager(
+            redis_cache=self.redis_cache,
+            health_check_ttl=min(self.health_check_ttl, max_result_age),
+            lock_ttl=self.lock_ttl,
+            scope=scope,
+            pod_id=self.pod_id,
+        )
+
+    def _lock_key(self) -> str:
+        base: Final = self.get_health_check_lock_key()
+        return base if self.scope is None else f"{base}:due:{self.scope}"
+
+    def _cache_key(self) -> str:
+        base: Final = self.get_health_check_cache_key()
+        return base if self.scope is None else f"{base}:due:{self.scope}"
 
     @staticmethod
     def get_health_check_lock_key() -> str:
@@ -88,7 +115,7 @@ class SharedHealthCheckManager:
             return False
 
         try:
-            lock_key: Final = self.get_health_check_lock_key()
+            lock_key: Final = self._lock_key()
             acquired: Final = await self.redis_cache.async_set_cache(
                 lock_key,
                 self.pod_id,
@@ -113,7 +140,7 @@ class SharedHealthCheckManager:
             return
 
         try:
-            lock_key: Final = self.get_health_check_lock_key()
+            lock_key: Final = self._lock_key()
             # Only release if we own the lock
             current_owner: Final = await self.redis_cache.async_get_cache(lock_key)
             if current_owner == self.pod_id:
@@ -134,7 +161,7 @@ class SharedHealthCheckManager:
             return None
 
         try:
-            cache_key: Final = self.get_health_check_cache_key()
+            cache_key: Final = self._cache_key()
             cached_data: Final = await self.redis_cache.async_get_cache(cache_key)
 
             if cached_data is None:
@@ -186,7 +213,7 @@ class SharedHealthCheckManager:
                 "checked_by": self.pod_id,
             }
 
-            cache_key: Final = self.get_health_check_cache_key()
+            cache_key: Final = self._cache_key()
             await self.redis_cache.async_set_cache(
                 cache_key,
                 safe_dumps(cache_data),
@@ -312,7 +339,7 @@ class SharedHealthCheckManager:
                 # Check if the lock is still held — if it was released without
                 # caching (e.g. the holder crashed), stop waiting early.
                 try:
-                    lock_key = self.get_health_check_lock_key()
+                    lock_key = self._lock_key()
                     current_owner = await self.redis_cache.async_get_cache(lock_key)
                     if current_owner is None:
                         verbose_proxy_logger.debug(

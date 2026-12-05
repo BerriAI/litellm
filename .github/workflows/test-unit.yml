@@ -644,6 +644,7 @@ jobs:
               tests/unit/proxy/agent_endpoints
               tests/unit/proxy/openai_files_endpoint
               tests/unit/proxy/health_endpoints
+              tests/unit/proxy/health_check_utils
               tests/unit/proxy/batches_endpoints
               --ignore=tests/unit/proxy/management_helpers/test_audit_logs_proxy.py
             python-version: "3.12"
