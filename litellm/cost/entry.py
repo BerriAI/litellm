@@ -25,7 +25,7 @@ from litellm.cost.realtime.calculator import (
 )
 from litellm.cost.routes import A2ARoute, CostRequest, McpRoute, SearchRoute, UnroutedCall, cost_route
 from litellm.cost.search.calculator import search_cost
-from litellm.cost.shared.candidates import model_name_candidates
+from litellm.cost.shared.candidates import model_name_candidates, resolved_candidate
 from litellm.cost.shared.constants import (
     AREALTIME_CALL_TYPE,
     ATTRIBUTE_VALUE,
@@ -595,16 +595,8 @@ def completion_cost(
 
                 if model is None:
                     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
-                if custom_llm_provider is None:
-                    try:
-                        model, custom_llm_provider, _, _ = litellm.get_llm_provider(
-                            model=model
-                        )  # strip the llm provider from the model name -> for image gen cost calculation
-                    except Exception as e:
-                        verbose_logger.debug(
-                            "litellm.cost.dispatch.py::completion_cost() - Error inferring custom_llm_provider - %s",
-                            e,
-                        )
+                resolved: Final = resolved_candidate(model, custom_llm_provider, None)
+                model, custom_llm_provider = resolved.model, resolved.custom_llm_provider
                 if CostCalculatorUtils.call_type_has_image_response(call_type) and isinstance(
                     completion_response, ImageResponse
                 ):

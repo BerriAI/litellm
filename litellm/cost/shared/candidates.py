@@ -116,7 +116,7 @@ def _response_carries_hidden_params(completion_response: object) -> bool:
     )
 
 
-def _resolved_candidate(model: str, custom_llm_provider: str | None, region_name: str | None) -> Candidate:
+def resolved_candidate(model: str, custom_llm_provider: str | None, region_name: str | None) -> Candidate:
     if custom_llm_provider is not None:
         return Candidate(model, custom_llm_provider, region_name)
     try:
@@ -140,7 +140,7 @@ def _price_from(
 ) -> float:
     name: Final = names[index]
     custom_llm_provider: Final = provider_for(carried_provider)
-    candidate: Final = None if name is None else _resolved_candidate(name, custom_llm_provider, region_name)
+    candidate: Final = None if name is None else resolved_candidate(name, custom_llm_provider, region_name)
     try:
         if candidate is None:
             raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
