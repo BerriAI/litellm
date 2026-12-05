@@ -376,6 +376,7 @@ impl<B: BillingRepo, C: Clock> SandboxBilling<B, C> {
             evidence,
             meta: EventMeta::default(),
             free_quota: None,
+            settle_at_reservation: None,
         })
     }
 

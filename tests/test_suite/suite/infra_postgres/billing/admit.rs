@@ -58,6 +58,7 @@ fn gpt4o_settlement(l: &Ledger, op: OperationId, event_at: Timestamp) -> SettleI
         evidence: None,
         meta: Default::default(),
         free_quota: None,
+        settle_at_reservation: None,
     }
 }
 

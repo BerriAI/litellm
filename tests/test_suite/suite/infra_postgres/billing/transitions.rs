@@ -27,7 +27,7 @@ use litellm_infra_postgres::billing::{LimitCopy, refresh_limit_copies};
 use litellm_infra_postgres::ids::{to_uuid, ts_from_micros};
 use litellm_ports::billing::{
     Accrual, AdmitError, AdmittedOp, BillingError, BillingRepo, BudgetScope, Lease, PeriodAnchor,
-    SettleItem, SettleOutcome, SettledItem, SettlementBatch,
+    ReservationReason, SettleItem, SettleOutcome, SettledItem, SettlementBatch,
 };
 use litellm_test_suite::billing::backdate_admitted_operation;
 use litellm_test_suite::spans::SpanCapture;
@@ -1588,6 +1588,91 @@ async fn settled_amount_with_an_unpriced_meter_never_exceeds_the_reservation() {
             .accounts(ScopeKind::Team, &l.scope(ScopeKind::Team).id)
             .await;
         assert_eq!(accounts[0].2, dec("0.40"));
+        l.close().await;
+    })
+    .await;
+}
+
+/// User ruling 2026-12-05 (one settlement at the reservation): a fully priced item that asks for
+/// the reservation, because its usage could not all be read, settles at the reservation through
+/// the same path as an unpriced meter, never at its priced cost, and the bill line says why.
+#[tokio::test]
+async fn an_item_with_unreadable_usage_settles_at_the_reservation_with_its_reason() {
+    bounded(async {
+        let l = Ledger::open("billing_unreadable_usage_reserved", 2).await;
+        let op = admit_one(&l, team_budget(&l, "1.00"), "0.40").await;
+        let lease = dispatch(&l, op.id).await;
+        let mut item = settlement(&l, op.id, money("0.15"), SettlementBasis::Authoritative);
+        item.settle_at_reservation = Some(ReservationReason::UnreadableUsage);
+        assert_eq!(
+            settle_one(&l, Some(lease), item).await,
+            SettleOutcome::Applied {
+                state: BillingOpState::Settled,
+                amount: money("0.40")
+            }
+        );
+        assert_eq!(
+            spend_event_of(&l, op.id).await,
+            (
+                dec("0.40"),
+                false,
+                Some("unreadable_usage_reserved".to_owned())
+            ),
+            "the bill line is the reservation and names unreadable usage"
+        );
+        let accounts = l
+            .accounts(ScopeKind::Team, &l.scope(ScopeKind::Team).id)
+            .await;
+        assert_eq!((accounts[0].1, accounts[0].2), (dec("0"), dec("0.40")));
+        l.close().await;
+    })
+    .await;
+}
+
+/// A priced cost above the reservation that asks for the reservation still settles at it.
+#[tokio::test]
+async fn an_item_with_unreadable_usage_never_settles_above_the_reservation() {
+    bounded(async {
+        let l = Ledger::open("billing_unreadable_usage_capped", 2).await;
+        let op = admit_one(&l, team_budget(&l, "1.00"), "0.40").await;
+        let lease = dispatch(&l, op.id).await;
+        let mut item = settlement(&l, op.id, money("0.90"), SettlementBasis::Authoritative);
+        item.settle_at_reservation = Some(ReservationReason::UnreadableUsage);
+        assert_eq!(
+            settle_one(&l, Some(lease), item).await,
+            SettleOutcome::Applied {
+                state: BillingOpState::Settled,
+                amount: money("0.40")
+            }
+        );
+        l.close().await;
+    })
+    .await;
+}
+
+/// A proven-zero settlement that asks for the reservation contradicts itself and is refused.
+#[tokio::test]
+async fn a_proven_zero_item_asking_for_the_reservation_is_refused() {
+    bounded(async {
+        let l = Ledger::open("billing_proven_zero_reserved", 2).await;
+        let op = admit_one(&l, team_budget(&l, "1.00"), "0.40").await;
+        let lease = dispatch(&l, op.id).await;
+        let mut item = settlement(&l, op.id, Money::ZERO, SettlementBasis::ProvenZero);
+        item.settle_at_reservation = Some(ReservationReason::UnreadableUsage);
+        let refused = l
+            .repo
+            .settle(SettlementBatch {
+                effects: Vec::new(),
+                release: Vec::new(),
+                lease: Some(lease),
+                items: vec![item],
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, BillingError::InvalidBatch(_)),
+            "{refused:?}"
+        );
         l.close().await;
     })
     .await;

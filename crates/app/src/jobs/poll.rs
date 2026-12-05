@@ -26,7 +26,7 @@ use litellm_ports::async_jobs::{
 };
 use litellm_ports::audit::{AuditEntry, AuditSink};
 use litellm_ports::billing::{
-    BillingError, SettleEffect, SettleOutcome, SettlementBatch, Suspension,
+    BillingError, ReservationReason, SettleEffect, SettleOutcome, SettlementBatch, Suspension,
 };
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider::{CancelAck, UpstreamError};
@@ -767,21 +767,23 @@ impl AsyncJobPoller {
             finalized.evidence.clone(),
             &owned.view(),
         )?;
-        let total = match finalized.charge {
-            Some(JobCharge::Amount(amount)) => amount,
-            // A priced usage with an unpriced meter keeps its `price_missing`: the ledger settles
-            // it at the reservation (`reserved_cost`, user ruling 2026-12-05) and records why.
-            Some(JobCharge::Reserved) if !item.cost.is_complete() => return Ok(item),
-            Some(JobCharge::Reserved) => claim.facts.reserved,
-            None => return Ok(item),
-        };
-        item.cost = CostBreakdown {
-            total,
-            lines: Vec::new(),
-            price_missing: BTreeSet::new(),
-            price_tier_fallback: BTreeSet::new(),
-            price_version: claim.facts.price_version,
-        };
+        match finalized.charge {
+            Some(JobCharge::Amount(total)) => {
+                item.cost = CostBreakdown {
+                    total,
+                    lines: Vec::new(),
+                    price_missing: BTreeSet::new(),
+                    price_tier_fallback: BTreeSet::new(),
+                    price_version: claim.facts.price_version,
+                };
+            }
+            // The ledger settles it at the reservation and records why (`reserved_cost`, user
+            // ruling 2026-12-05); the priced usage is kept as what was reported.
+            Some(JobCharge::Reserved) => {
+                item.settle_at_reservation = Some(ReservationReason::UnreadableUsage);
+            }
+            None => {}
+        }
         Ok(item)
     }
 

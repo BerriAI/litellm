@@ -455,6 +455,15 @@ pub struct EventMeta {
     pub agent: Option<litellm_domain::usage::event::AgentAttribution>,
 }
 
+/// Why a settlement settles at the operation's admitted reservation instead of its priced cost.
+/// A cost with an unpriced meter settles there too without one (user ruling 2026-12-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReservationReason {
+    /// The upstream answered usage that could not all be read (an answered batch row whose usage
+    /// is unreadable, ruling 25): the readable part alone would settle below the bound.
+    UnreadableUsage,
+}
+
 /// One operation's settlement event with the metered usage and its priced cost.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettleItem {
@@ -467,6 +476,9 @@ pub struct SettleItem {
     /// The free request quota this settlement takes units from; the ledger counts them and
     /// discounts `cost` in the settlement transaction.
     pub free_quota: Option<FreeQuotaClaim>,
+    /// Settle at the admitted reservation (`billing_operations.upper_bound`) whatever `cost` is;
+    /// the ledger records the reason (user ruling 2026-12-05).
+    pub settle_at_reservation: Option<ReservationReason>,
 }
 
 /// Operations settled in one transaction; `lease` is the dispatching worker's lease (`None`

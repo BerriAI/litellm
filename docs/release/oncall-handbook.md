@@ -54,7 +54,7 @@ Verify. `GET /health/ready` returns 200 on every instance, `litellm_billing_reco
 
 ### Missing prices
 
-Symptom. `litellm_price_missing_total` rises (operations settled for the first time with a meter that had no price; each settled at its reservation, WARN `settlement_price_missing_reserved`), or `litellm_zero_cost_requests_total` rises for a model that should cost money.
+Symptom. `litellm_price_missing_total` rises (operations settled for the first time with a meter that had no price; each settled at its reservation, WARN `settlement_at_reservation` with `settled_by = price_missing_reserved`), or `litellm_zero_cost_requests_total` rises for a model that should cost money.
 
 First action. Activate or fix the model price version with `POST /admin/v1/catalog-versions/{id}/activate`, or set an override under `/admin/v1/price-overrides`. Usage that settled without a price is repriced by the leader-elected job `price_backfill`, which runs every ten minutes.
 

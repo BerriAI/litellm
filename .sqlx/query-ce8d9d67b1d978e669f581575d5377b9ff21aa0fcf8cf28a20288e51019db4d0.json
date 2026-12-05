@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT price_missing, evidence ->> 'settled_by' AS settled_by,\n                      evidence -> 'reported' ->> 'source' AS source\n                 FROM spend_events WHERE operation_id = $1 AND kind = 'usage'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "price_missing",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 1,
+        "name": "settled_by",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "source",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "ce8d9d67b1d978e669f581575d5377b9ff21aa0fcf8cf28a20288e51019db4d0"
+}
