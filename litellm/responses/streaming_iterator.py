@@ -351,6 +351,9 @@ def _mid_stream_fallback_eligible(mapped_exception: Exception) -> bool:
     return not isinstance(status_code, int) or status_code >= 500 or status_code == 429
 
 
+_FAILED_RESPONSE_BILL_ATTRIBUTE: Final = "_litellm_failed_response_bill"
+
+
 def failed_response_exception(
     response: ResponsesAPIResponse,
     model: str,
@@ -371,7 +374,17 @@ def failed_response_exception(
         headers=headers,
     )
     mark_failed_response(failure)
+    if usage_and_cost is not None:
+        setattr(failure, _FAILED_RESPONSE_BILL_ATTRIBUTE, usage_and_cost)
     return failure
+
+
+def failed_response_bill(error: BaseException) -> tuple[Usage, float] | None:
+    match getattr(error, _FAILED_RESPONSE_BILL_ATTRIBUTE, None):
+        case (Usage() as usage, float() as cost):
+            return usage, cost
+        case _:
+            return None
 
 
 def checked_responses_api_response(

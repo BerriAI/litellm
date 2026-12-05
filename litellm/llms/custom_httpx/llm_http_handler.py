@@ -39,6 +39,7 @@ import litellm.types.utils
 from litellm._logging import redact_string, verbose_logger
 from litellm.anthropic_beta_headers_manager import aload_beta_headers_config, update_headers_with_filtered_beta
 from litellm.constants import MAX_FILE_LIST_LIMIT, REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES
+from litellm.cost_calculator import BaseTokenUsageProcessor
 from litellm.exceptions import with_provider_reply
 from litellm.files.types import FileContentStreamingResult
 from litellm.images.retries import async_retried, retried
@@ -138,6 +139,7 @@ from litellm.responses.streaming_iterator import (
     ResponsesWsFrameCheck,
     SyncResponsesAPIStreamingIterator,
     checked_responses_api_response,
+    failed_response_bill,
     response_usage_and_cost,
 )
 from litellm.types.containers.main import (
@@ -6033,8 +6035,12 @@ class BaseLLMHTTPHandler:
         first_round: Final = (
             response_usage_and_cost(response, logging_obj) if isinstance(response, ResponsesAPIResponse) else None
         )
-        if first_round is not None:
-            logging_obj.record_partial_usage_for_failure(*first_round)
+        billed_rounds: Final = tuple(bill for bill in (first_round, failed_response_bill(error)) if bill is not None)
+        if billed_rounds:
+            logging_obj.record_partial_usage_for_failure(
+                BaseTokenUsageProcessor.combine_usage_objects([usage for usage, _ in billed_rounds]),
+                sum(cost for _, cost in billed_rounds),
+            )
         mark_agentic_followup_failure(error)
         raise error
 

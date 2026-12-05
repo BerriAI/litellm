@@ -6440,7 +6440,7 @@ class _ToolFollowUpLoop(CustomLogger):
         kwargs: dict[str, object],
     ) -> object:
         return await litellm.aresponses(
-            input="lookup result", _agentic_loop_depth=1, num_retries=2, **_HOSTED_VLLM_PARAMS
+            input="lookup result", _agentic_loop_depth=1, num_retries=2, **_HOSTED_VLLM_PARAMS, **_ATTEMPT_PRICES
         )
 
 
@@ -6451,7 +6451,7 @@ def _follow_up_failed(request: httpx.Request) -> httpx.Response:
 
 
 @pytest.mark.asyncio
-async def test_a_tool_follow_up_the_provider_failed_raises_once_and_bills_the_first_round(
+async def test_a_tool_follow_up_the_provider_failed_raises_once_and_bills_both_rounds(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -6463,8 +6463,13 @@ async def test_a_tool_follow_up_the_provider_failed_raises_once_and_bills_the_fi
         await _sent_through_a_router_retrying_twice(logging_obj)
 
     failure_row: Final = _failure_fields_to_lift(MappingProxyType({"litellm_logging_obj": logging_obj}))
+    billed_usage: Final = failure_row["combined_usage_object"]
+    assert isinstance(billed_usage, litellm.Usage)
     assert vllm.call_count == 2
-    assert failure_row["response_cost"] == pytest.approx(_attempt_cost(_ANSWER_USAGE))
+    assert billed_usage.total_tokens == _ANSWER_USAGE["total_tokens"] + _FAILED_ATTEMPT_USAGE["total_tokens"]
+    assert failure_row["response_cost"] == pytest.approx(
+        _attempt_cost(_ANSWER_USAGE) + _attempt_cost(_FAILED_ATTEMPT_USAGE)
+    )
 
 
 @pytest.mark.asyncio
