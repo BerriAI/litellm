@@ -383,6 +383,21 @@ def test_init_async_client_returns_one_cluster_client_per_event_loop() -> None:
             loop_b.close()
 
 
+def test_a_cluster_client_built_outside_an_event_loop_is_reused_from_the_client_cache() -> None:
+    clients: Final = LLMClientCache()
+    with (
+        patch("litellm.in_memory_llm_clients_cache", clients),
+        patch("redis.RedisCluster", return_value=MagicMock()),
+        patch("redis.Redis", return_value=MagicMock()),
+    ):
+        cache: Final = RedisClusterCache(startup_nodes=[{"host": "127.0.0.1", "port": 7001}])
+
+        first: Final = cache.init_async_client()
+
+        assert isinstance(first, RedisCluster)
+        assert cache.init_async_client() is first
+
+
 @pytest.mark.parametrize("cache_churn", ["every-entry-expired", "provider-clients-fill-the-cache"])
 def test_cluster_client_outlives_the_llm_client_cache(cache_churn: str) -> None:
     clients: Final = LLMClientCache(evicted_client_closer=EvictedClientCloser(grace_seconds=0))
