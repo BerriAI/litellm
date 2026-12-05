@@ -53,9 +53,18 @@ def str_to_bool(value: str | None) -> bool:
     return value.lower() in ("true", "1", "t", "y", "yes")
 
 
+def _prisma_spelled_environment() -> dict[str, str]:
+    try:
+        from litellm.proxy.db.prisma_url import prisma_cli_environment
+    except ImportError:
+        # a litellm that predates prisma_url keeps os.environ in Prisma's spelling itself
+        return os.environ.copy()
+    return dict(prisma_cli_environment(os.environ))
+
+
 def _get_prisma_env() -> dict:
     """Get environment variables for Prisma, handling offline mode if configured."""
-    prisma_env = os.environ.copy()
+    prisma_env = _prisma_spelled_environment()
     if str_to_bool(os.getenv("PRISMA_OFFLINE_MODE")):
         # These env vars prevent Prisma from attempting downloads
         prisma_env["NPM_CONFIG_PREFER_OFFLINE"] = "true"
@@ -308,7 +317,7 @@ class ProxyExtrasDBManager:
                     "diff",
                     "--from-empty",
                     "--to-url",
-                    database_url,
+                    prisma_env["DATABASE_URL"],
                     "--script",
                 ],
                 stdout=open(migration_file, "w"),
@@ -513,7 +522,8 @@ class ProxyExtrasDBManager:
             return
         # Prefer DIRECT_URL for schema introspection — pooler URLs (e.g. neon -pooler)
         # do not support the extended query protocol required by prisma migrate diff.
-        diff_url = os.getenv("DIRECT_URL") or database_url
+        prisma_env: Final = _get_prisma_env()
+        diff_url = prisma_env.get("DIRECT_URL") or prisma_env["DATABASE_URL"]
 
         diff_dir = Path(tempfile.mkdtemp(prefix="litellm_migration_diff_"))
         diff_sql_path = diff_dir / "migration.sql"
@@ -535,7 +545,7 @@ class ProxyExtrasDBManager:
                     ],
                     timeout=prisma_command_timeout(),
                     stdout=f,
-                    env=_get_prisma_env(),
+                    env=prisma_env,
                 )
         except subprocess.CalledProcessError as e:
             logger.warning(f"Failed to generate migration diff: {e.stderr}")
@@ -792,11 +802,18 @@ class ProxyExtrasDBManager:
         else to strict. Without strict it checks nothing, so the CA is dropped and
         ``sslmode`` is kept as is: libpq only verifies when a root cert is present.
         A URL that also carries ``sslkey`` is libpq's own client-certificate form
-        and is kept."""
+        and is kept. A libpq-spelled ``sslrootcert`` under a ``sslmode`` that does
+        not verify becomes ``verify-full`` too, since ``translate_libpq_ssl_params``
+        makes Prisma check chain and hostname for it."""
         keys: Final = frozenset(k for k, _ in pairs)
-        if "sslcert" not in keys or "sslkey" in keys:
+        if "sslkey" in keys:
             return pairs
         sslmode: Final = next((v for k, v in pairs if k == "sslmode"), None)
+        if "sslcert" not in keys:
+            settled: Final = sslmode in ("verify-ca", "verify-full", "disable") or sslaccept == "accept_invalid_certs"
+            if "sslrootcert" not in keys or settled:
+                return pairs
+            return tuple((k, v) for k, v in pairs if k != "sslmode") + (("sslmode", "verify-full"),)
         rest: Final = tuple((k, v) for k, v in pairs if k not in ("sslcert", "sslmode"))
         if sslaccept in (None, "accept_invalid_certs") or sslmode == "disable":
             return rest if sslmode is None else rest + (("sslmode", sslmode),)

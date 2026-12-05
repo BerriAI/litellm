@@ -213,7 +213,9 @@ def plan_pgbouncer(
     unprivileged user PgBouncer drops to when the proxy runs as root, which
     PgBouncer itself refuses to do.
     """
-    parsed: Final = urllib.parse.urlsplit(upstream_url)
+    from litellm.proxy.db.db_url_settings import translate_libpq_ssl_params
+
+    parsed: Final = urllib.parse.urlsplit(translate_libpq_ssl_params(upstream_url))
     params: Final[Mapping[str, str]] = MappingProxyType(
         dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
     )

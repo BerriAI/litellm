@@ -23,6 +23,7 @@ from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_url_settings import add_missing_query_params, token_refresh_params_from_url
 from litellm.proxy.db.log_db_metrics import db_io_claimed, record_db_io
 from litellm.proxy.db.prisma_query_span import parse_prisma_query
+from litellm.proxy.db.prisma_url import prisma_cli_environment
 from litellm.proxy.db.token_auth import (
     DEFAULT_POSTGRES_PORT,
     DatabaseTokenAuth,
@@ -222,6 +223,12 @@ __all__ = (
 
 
 _ENGINE_ATTRIBUTE: Final = TypeAdapter(object)
+
+
+class _PrismaCliRunner(Protocol):
+    def __call__(
+        self, argv: "Sequence[str]", *, timeout: float, env: Mapping[str, str], stdout: None, stderr: None
+    ) -> object: ...
 
 
 class _PrismaProcess(Protocol):
@@ -1258,7 +1265,7 @@ class PrismaManager:
             run_prisma(
                 ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", str(migration)],
                 timeout=prisma_command_timeout(),
-                env=os.environ.copy(),
+                env=prisma_cli_environment(os.environ),
             )
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             verbose_proxy_logger.warning(
@@ -1282,6 +1289,16 @@ class PrismaManager:
             return
         if ProxyExtrasDBManager.spend_logs_is_partitioned():
             raise RuntimeError(PARTITIONED_SPEND_LOGS_PUSH_ERROR)
+
+    @staticmethod
+    def _push_schema(run_prisma: _PrismaCliRunner, timeout: float) -> None:
+        run_prisma(
+            ["prisma", "db", "push", "--accept-data-loss", "--skip-generate"],
+            timeout=timeout,
+            env=prisma_cli_environment(os.environ),
+            stdout=None,
+            stderr=None,
+        )
 
     @staticmethod
     def setup_database(use_migrate: bool = False, use_v2_resolver: bool = False) -> bool:
@@ -1331,19 +1348,7 @@ class PrismaManager:
                     ProxyExtrasDBManager.raise_if_lens_rename_pending()
                     ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()  # pyright: ignore[reportUnknownMemberType]  # litellm-proxy-extras is an optional install
                     PrismaManager._raise_if_partitioned_spend_logs()
-                    run_prisma(
-                        [
-                            "prisma",
-                            "db",
-                            "push",
-                            "--accept-data-loss",
-                            "--skip-generate",
-                        ],
-                        timeout=prisma_command_timeout(),
-                        env=os.environ.copy(),
-                        stdout=None,
-                        stderr=None,
-                    )
+                    PrismaManager._push_schema(run_prisma, prisma_command_timeout())  # pyright: ignore[reportUnknownArgumentType]  # litellm-proxy-extras is an optional install
                     PrismaManager._apply_environment_variables_revision_trigger()
                     PrismaManager._apply_replica_identity_full_if_requested()
                     return True
