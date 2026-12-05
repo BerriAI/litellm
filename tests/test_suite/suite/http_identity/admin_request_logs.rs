@@ -2635,3 +2635,268 @@ async fn another_organizations_end_user_never_appears_in_a_key_breakdown() {
     );
     assert_eq!(theirs_view["total"], 0);
 }
+
+/// Bills the imported `events` to `agent` as their target (§8.23.7): the ledger import writes no
+/// agent attribution, which the settlement of a call to a stored agent definition does.
+async fn attribute_to_agent(rig: &AdminRig, agent: Ulid, events: &[&ImportedOperation]) {
+    let ids: Vec<uuid::Uuid> = events
+        .iter()
+        .map(|record| to_uuid(record.event_id.ulid()))
+        .collect();
+    let updated = sqlx::query!(
+        "UPDATE spend_events SET agent_target_id = $2, agent_billing_id = $2
+          WHERE event_id = ANY($1)",
+        &ids,
+        to_uuid(agent)
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    assert_eq!(updated.rows_affected(), u64::try_from(ids.len()).unwrap());
+}
+
+#[tokio::test]
+async fn agent_key_breakdown_sums_to_the_unsplit_key_spend_of_the_same_window() {
+    let rig = AdminRig::new("rl_http_agent_keys").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let catalog = activate_embedded_catalog(&base._db).await;
+    let price = PriceVersion {
+        catalog: CatalogVersionId::new(from_uuid(catalog)),
+        overrides: OverridesRevision(0),
+    };
+    let ann = base.user_with_password("ann@example.test", PASSWORD).await;
+    let bob = base.user_with_password("bob@example.test", PASSWORD).await;
+    let alpha = key_row(&rig, base.org, base.team, ann, "alpha").await;
+    let beta = key_row(&rig, base.org, base.team, bob, "beta").await;
+    let (planner, scribe) = (Ulid::new(), Ulid::new());
+    let (g1, g2) = (
+        ModelGroupId::new(Ulid::new()),
+        ModelGroupId::new(Ulid::new()),
+    );
+    let at = jiff::Timestamp::now();
+    let day = at.to_zoned(jiff::tz::TimeZone::UTC).date();
+    let record = |key, owner, group, origin, charge, usage| {
+        ledger_record(
+            price,
+            at,
+            Use {
+                org: base.org,
+                team: base.team,
+                key,
+                owner,
+                end_user: None,
+                group,
+                origin,
+                charge,
+                usage,
+            },
+        )
+    };
+    let planned = record(alpha, ann, g1, "user", "billable", tokens(1000, 200, 100));
+    // Not user-originated: its money and tokens count, its request does not.
+    let judged = record(alpha, ann, g2, "judge", "billable", tokens(500, 0, 50));
+    let beta_planned = record(beta, bob, g1, "user", "billable", tokens(300, 0, 30));
+    // Metered only: its request and tokens count, its money is not spend.
+    let metered = record(beta, bob, g1, "user", "metered_only", tokens(50, 0, 5));
+    let scribed = record(beta, bob, g2, "user", "billable", tokens(400, 0, 40));
+    // Billed to no agent: part of the key's spend, of no agent's breakdown.
+    let plain = record(alpha, ann, g1, "user", "billable", tokens(700, 0, 70));
+    import_ledger(
+        &rig,
+        &[
+            planned.clone(),
+            judged.clone(),
+            beta_planned.clone(),
+            metered.clone(),
+            scribed.clone(),
+            plain.clone(),
+        ],
+    )
+    .await;
+    attribute_to_agent(&rig, planner, &[&planned, &judged, &beta_planned, &metered]).await;
+    attribute_to_agent(&rig, scribe, &[&scribed]).await;
+
+    let admin = rig.admin_browser().await;
+    let page = |owner: String| {
+        let admin = &admin;
+        let rig = &rig;
+        async move {
+            body_json(
+                admin
+                    .get(&format!(
+                        "/admin/v1/analytics/keys?from={day}&to={day}{owner}"
+                    ))
+                    .send(&rig.app)
+                    .await,
+            )
+            .await
+        }
+    };
+    let of_planner = page(format!("&agent_id={planner}")).await;
+    assert_eq!(
+        field_of(&of_planner, "key_id"),
+        vec![alpha.to_string(), beta.to_string()],
+        "the keys whose calls were billed to the agent, by that spend, highest first"
+    );
+    assert_eq!(of_planner["total"], 2);
+    let money = |records: &[&ImportedOperation]| {
+        records
+            .iter()
+            .map(|r| r.amount.amount())
+            .fold(Decimal::ZERO, |sum, amount| sum + amount)
+    };
+    assert_eq!(
+        breakdown_sums(&of_planner),
+        (
+            money(&[&planned, &judged, &beta_planned]),
+            3,
+            1000 + 500 + 300 + 50,
+            100 + 50 + 30 + 5,
+            200,
+            0
+        ),
+        "billable money only, user requests only, every attributed event's tokens"
+    );
+    assert_eq!(of_planner["items"][0]["requests"], 1, "a judge call is not a request");
+
+    let of_scribe = page(format!("&agent_id={scribe}")).await;
+    assert_eq!(field_of(&of_scribe, "key_id"), vec![beta.to_string()]);
+    let unsplit = page(String::new()).await;
+    let (p, s) = (breakdown_sums(&of_planner), breakdown_sums(&of_scribe));
+    assert_eq!(
+        breakdown_sums(&unsplit),
+        (
+            p.0 + s.0 + money(&[&plain]),
+            p.1 + s.1 + 1,
+            p.2 + s.2 + 700,
+            p.3 + s.3 + 70,
+            p.4 + s.4,
+            p.5 + s.5
+        ),
+        "the agents' breakdowns and the unattributed call add up to the unsplit key spend"
+    );
+
+    let on_g2 = page(format!("&agent_id={planner}&model_group_id={g2}")).await;
+    assert_eq!(field_of(&on_g2, "key_id"), vec![alpha.to_string()]);
+    assert_eq!(breakdown_sums(&on_g2).0, money(&[&judged]));
+    let searched = page(format!("&agent_id={planner}&search=BET")).await;
+    assert_eq!(field_of(&searched, "key_id"), vec![beta.to_string()]);
+    assert_eq!(
+        searched["items"][0], of_planner["items"][1],
+        "a search narrows the keys, not their sums"
+    );
+    assert_eq!(
+        admin
+            .get(&format!(
+                "/admin/v1/analytics/keys?from={day}&to={day}&agent_id={planner}&end_user_id={}",
+                Ulid::new()
+            ))
+            .send(&rig.app)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST,
+        "an agent is one owner among the others"
+    );
+}
+
+#[tokio::test]
+async fn another_organizations_agent_never_appears_in_a_key_breakdown() {
+    let rig = AdminRig::new("rl_http_agent_keys_scope").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let catalog = activate_embedded_catalog(&base._db).await;
+    let price = PriceVersion {
+        catalog: CatalogVersionId::new(from_uuid(catalog)),
+        overrides: OverridesRevision(0),
+    };
+    let (other, other_team) = other_tenant(&rig).await;
+    let ann = base.user_with_password("ann@example.test", PASSWORD).await;
+    let zed = base.user_with_password("zed@example.test", PASSWORD).await;
+    let mine = key_row(&rig, base.org, base.team, ann, "mine").await;
+    let theirs = key_row(&rig, other, other_team, zed, "theirs").await;
+    let (planner, foreign) = (Ulid::new(), Ulid::new());
+    let group = ModelGroupId::new(Ulid::new());
+    let at = jiff::Timestamp::now();
+    let day = at.to_zoned(jiff::tz::TimeZone::UTC).date();
+    let own_call = ledger_record(
+        price,
+        at,
+        Use {
+            org: base.org,
+            team: base.team,
+            key: mine,
+            owner: ann,
+            end_user: None,
+            group,
+            origin: "user",
+            charge: "billable",
+            usage: tokens(100, 0, 10),
+        },
+    );
+    let foreign_call = ledger_record(
+        price,
+        at,
+        Use {
+            org: other,
+            team: other_team,
+            key: theirs,
+            owner: zed,
+            end_user: None,
+            group,
+            origin: "user",
+            charge: "billable",
+            usage: tokens(900, 0, 90),
+        },
+    );
+    import_ledger(&rig, &[own_call.clone(), foreign_call.clone()]).await;
+    attribute_to_agent(&rig, planner, &[&own_call]).await;
+    attribute_to_agent(&rig, foreign, &[&foreign_call]).await;
+    let keys = |agent: Ulid, extra: &str| {
+        format!("/admin/v1/analytics/keys?from={day}&to={day}&agent_id={agent}{extra}")
+    };
+    let admin = rig.admin_browser().await;
+    let platform = body_json(admin.get(&keys(foreign, "")).send(&rig.app).await).await;
+    assert_eq!(
+        field_of(&platform, "key_id"),
+        vec![theirs.to_string()],
+        "the platform administrator sees every organization's agents"
+    );
+
+    let (_, org_admin) = member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
+    let (_, team_admin) = member_of(
+        &rig,
+        "ta@example.test",
+        Role::TeamAdmin,
+        base.org,
+        Some(base.team),
+    )
+    .await;
+    for (caller, who) in [(&org_admin, "org admin"), (&team_admin, "team admin")] {
+        let own = body_json(caller.get(&keys(planner, "")).send(&rig.app).await).await;
+        assert_eq!(
+            field_of(&own, "key_id"),
+            vec![mine.to_string()],
+            "a {who} sees the spend its own keys billed to an agent"
+        );
+        for extra in [
+            String::new(),
+            format!("&model_group_id={group}"),
+            "&search=theirs".to_owned(),
+        ] {
+            let seen = body_json(caller.get(&keys(foreign, &extra)).send(&rig.app).await).await;
+            assert!(
+                field_of(&seen, "key_id").is_empty(),
+                "another organization's agent never reaches a {who} ({extra})"
+            );
+            assert_eq!(seen["total"], 0, "not even as a count");
+        }
+    }
+    let (_, foreign_admin) = member_of(&rig, "fa@example.test", Role::OrgAdmin, other, None).await;
+    let theirs_view = body_json(foreign_admin.get(&keys(planner, "")).send(&rig.app).await).await;
+    assert!(
+        field_of(&theirs_view, "key_id").is_empty(),
+        "and the other organization never sees this one's agent spend"
+    );
+    assert_eq!(theirs_view["total"], 0);
+}
