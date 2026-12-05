@@ -1337,6 +1337,9 @@ def test_bills_a_finite_non_negative_upstream_cost_header(
 _PER_TOKEN_CALLER_PRICES: Final = MappingProxyType(
     {"custom_cost_per_token": CostPerToken(input_cost_per_token=0.003, output_cost_per_token=0.003)}
 )
+_MODEL_INFO_CALLER_PRICES: Final = MappingProxyType(
+    {"requested_model_info_override": ModelInfo(input_cost_per_token=0.003, output_cost_per_token=0.003)}
+)
 
 
 @pytest.mark.parametrize(
@@ -1345,6 +1348,8 @@ _PER_TOKEN_CALLER_PRICES: Final = MappingProxyType(
         ("completion_cost", _PER_TOKEN_CALLER_PRICES),
         ("response_cost_calculator", _PER_TOKEN_CALLER_PRICES),
         ("completion_cost", MappingProxyType({"custom_cost_per_second": 0.003, "total_time": 30.0})),
+        ("completion_cost", _MODEL_INFO_CALLER_PRICES),
+        ("response_cost_calculator", _MODEL_INFO_CALLER_PRICES),
     ),
 )
 def test_prices_the_caller_passes_win_over_the_upstream_cost_header(

@@ -318,7 +318,10 @@ def completion_cost(
         return 0.0
 
     caller_passed_prices: Final = (
-        bool(custom_pricing) or custom_cost_per_token is not None or custom_cost_per_second is not None
+        bool(custom_pricing)
+        or custom_cost_per_token is not None
+        or custom_cost_per_second is not None
+        or requested_model_info_override is not None
     )
     if not caller_passed_prices:
         stated_cost: Final = _header_stated_cost(
