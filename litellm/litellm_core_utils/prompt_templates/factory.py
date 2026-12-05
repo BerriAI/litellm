@@ -1859,6 +1859,7 @@ def _function_response_part(part: VertexPartType, *, include_file_inspection: bo
 def convert_to_gemini_tool_call_result(
     message: ChatCompletionToolMessage | ChatCompletionFunctionMessage,
     last_message_with_tool_calls: dict | None,
+    earlier_tool_calls: Sequence[Mapping[str, object]] | None = None,
     forward_function_call_id: bool = False,
     supports_multimodal_function_responses: bool = True,
     *,
@@ -1952,6 +1953,24 @@ def convert_to_gemini_tool_call_result(
                 gemini_call_id = stripped_id
 
     if not name:
+        earlier_tool_name: Final = (
+            _called_tool_name(msg_tool_call_id, earlier_tool_calls)
+            if earlier_tool_calls and isinstance(msg_tool_call_id, str) and msg_tool_call_id
+            else None
+        )
+        if earlier_tool_name is not None:
+            # Gemini rejects a functionResponse that does not answer the preceding
+            # functionCall turn, so a late output for an earlier call is delivered
+            # as plain user text naming the original call instead.
+            degraded_text: Final = (
+                f"[Output of earlier {earlier_tool_name} call {msg_tool_call_id}, "
+                "delivered after the steps above]\n"
+                f"{content_str}"
+            )
+            degraded_part: Final[VertexPartType] = {"text": degraded_text}
+            if media_parts:
+                return [degraded_part, *media_parts]
+            return degraded_part
         raise Exception(
             f"Missing corresponding tool call for tool response message. Received - message={message}, last_message_with_tool_calls={last_message_with_tool_calls}"
         )
