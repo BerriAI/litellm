@@ -1,4 +1,5 @@
 import hashlib
+import re
 from contextlib import ExitStack
 from typing import Final
 from uuid import uuid4
@@ -6,8 +7,8 @@ from uuid import uuid4
 from e2e_metadata import step
 from psycopg import sql
 
-from .containers import Containers, Replica, failed, until
-from .database import GATE_KEY, Database
+from .containers import Containers, Replica, assert_contending, failed, until, waiting
+from .database import GATE_KEY, PRISMA_LOCK, Database
 from .startup_models import Migration
 
 COMPLETE_SQL: Final = "CREATE TABLE migration_effect (id int PRIMARY KEY); INSERT INTO migration_effect VALUES (1);"
@@ -22,6 +23,9 @@ _GATED_SQL: Final = (
 )
 GATED: Final = Migration(COMPLETE.name, f"SET LOCAL lock_timeout = '10s';\n{_GATED_SQL}")
 GATED_WITH_SHORT_LOCK_TIMEOUT: Final = Migration(COMPLETE.name, f"SET LOCAL lock_timeout = '2s';\n{_GATED_SQL}")
+RETRY: Final = re.compile(
+    "timed out waiting for a table lock|was already rolled back or completed by a concurrent migrate deploy"
+)
 
 
 @step("Start {count} proxy containers on the test database")
@@ -29,6 +33,23 @@ def start_replicas(
     stack: ExitStack, containers: Containers, database: Database, migrations: tuple[Migration, ...] = (), count: int = 3
 ) -> tuple[Replica, ...]:
     return tuple(stack.enter_context(containers.start(database, migrations)) for _ in range(count))
+
+
+def relocked_after_two_retries(replica: Replica) -> bool:
+    logs: Final = replica.logs()
+    retries: Final = tuple(match.end() for match in RETRY.finditer(logs))
+    return len(retries) >= 2 and "Acquired the Prisma migration lock" in logs[retries[1] :]
+
+
+@step("Keep the migration blocked until a proxy container retries twice, then hold the Prisma lock for 20s")
+def blocked_through_two_retries(database: Database, replicas: tuple[Replica, ...]) -> None:
+    def relocked() -> bool:
+        assert_contending(replicas)
+        return any(relocked_after_two_retries(replica) for replica in replicas)
+
+    until("a replica taking the Prisma migration lock again after its second retry", relocked)
+    with database.lock(PRISMA_LOCK):
+        waiting(replicas, 20)
 
 
 @step("Check that the migration {migration.name} ran exactly once")

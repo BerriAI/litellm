@@ -10,9 +10,10 @@ from .checks import (
     GATED_WITH_SHORT_LOCK_TIMEOUT,
     assert_completed,
     assert_completed_after_lock_timeouts,
+    blocked_through_two_retries,
     start_replicas,
 )
-from .containers import Containers, failed, ready, until, waiting
+from .containers import Containers, failed, ready, until
 from .database import COORDINATOR_LOCK, PRISMA_LOCK, Database, Databases, restricted_user
 from .startup_models import Migration
 from e2e_metadata import Domain, Subject, meta
@@ -61,12 +62,33 @@ class TestMigrationStartup:
                         "every replica waiting for the Prisma migration lock",
                         lambda: all("Waiting for the Prisma migration lock" in replica.logs() for replica in replicas),
                     )
-                waiting(replicas, 20)
+                blocked_through_two_retries(database, replicas)
+            ready(replicas, database)
+            assert_completed_after_lock_timeouts(database, GATED)
+
+    @meta(
+        Subject(
+            domain=Domain.DB,
+        )
+    )
+    def test_replicas_joining_mid_migration_retry_lock_timeouts_until_contention_clears(
+        self, containers: Containers, database: Database
+    ) -> None:
+        with ExitStack() as stack:
+            with database.lock():
+                first: Final = start_replicas(stack, containers, database, (GATED,), count=1)
                 until(
-                    "more migration lock-timeout retries than replicas",
-                    lambda: sum(replica.logs().count("timed out waiting for a table lock") for replica in replicas)
-                    > len(replicas),
+                    "the first replica's migration lock timeout",
+                    lambda: "timed out waiting for a table lock" in first[0].logs(),
                 )
+                with database.lock(PRISMA_LOCK):
+                    joiners: Final = start_replicas(stack, containers, database, (GATED,), count=2)
+                    until(
+                        "both joining replicas waiting for the Prisma migration lock",
+                        lambda: all("Waiting for the Prisma migration lock" in replica.logs() for replica in joiners),
+                    )
+                replicas: Final = first + joiners
+                blocked_through_two_retries(database, replicas)
             ready(replicas, database)
             assert_completed_after_lock_timeouts(database, GATED)
 

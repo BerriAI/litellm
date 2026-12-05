@@ -133,13 +133,17 @@ def failed(replicas: tuple[Replica, ...], marker: str) -> None:
         assert marker in replica.logs(), f"Startup failed outside the expected migration: {marker}"
 
 
+def assert_contending(replicas: tuple[Replica, ...]) -> None:
+    assert all(item.exit_code is None and not item.ready for item in (replica.observe() for replica in replicas)), (
+        "Contending replica exited or served early"
+    )
+
+
 @step("Check that every proxy container keeps waiting without serving for {seconds}s")
 def waiting(replicas: tuple[Replica, ...], seconds: float) -> None:
     deadline: Final = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        assert all(item.exit_code is None and not item.ready for item in (replica.observe() for replica in replicas)), (
-            "Contending replica exited or served early"
-        )
+        assert_contending(replicas)
         time.sleep(0.25)
 
 
