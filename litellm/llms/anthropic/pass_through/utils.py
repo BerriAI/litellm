@@ -13,6 +13,7 @@ from typing_extensions import ReadOnly
 
 import litellm
 from litellm.constants import X_LITELLM_DISABLE_CALLBACKS
+from litellm.exceptions import MissingMessageRoleError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.internal_call_metadata import sanitize_user_api_key_auth
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -631,10 +632,14 @@ class _MalformedMessage:
     droppable: bool = False
 
 
+def _not_an_object(index: int) -> _MalformedMessage:
+    return _MalformedMessage(f"messages.{index}", f"messages.{index}: Input does not match the expected shape.")
+
+
 def _malformed_message(index: int, message: object) -> _MalformedMessage | None:
     match as_str_mapping(message):
         case None:
-            return _MalformedMessage(f"messages.{index}", f"messages.{index}: Input does not match the expected shape.")
+            return _not_an_object(index)
         case {"role": str() as role} if role in _MESSAGE_ROLES:
             return None
         case {"role": str() as role}:
@@ -655,6 +660,21 @@ def has_valid_role(message: object) -> bool:
     return _malformed_message(0, message) is None
 
 
+def _rejection(error: _MalformedMessage, model: str, custom_llm_provider: str | None) -> MissingMessageRoleError:
+    return MissingMessageRoleError(
+        message=error.message,
+        model=model,
+        llm_provider=custom_llm_provider,
+        body={"type": "invalid_request_error", "param": error.param},
+    )
+
+
+def reject_messages_that_are_not_objects(messages: Sequence[object], model: str) -> None:
+    index: Final = next((index for index, message in enumerate(messages) if as_str_mapping(message) is None), None)
+    if index is not None:
+        raise _rejection(_not_an_object(index), model, None)
+
+
 def messages_with_valid_roles(
     messages: Sequence[_Message], model: str, custom_llm_provider: str | None, drop_params: object
 ) -> Sequence[_Message]:
@@ -663,15 +683,13 @@ def messages_with_valid_roles(
     if first_malformed is None:
         return messages
     kept: Final = tuple(message for message, error in zip(messages, malformed, strict=True) if error is None)
-    all_droppable: Final = all(error.droppable for error in malformed if error is not None)
-    if kept and all_droppable and drops_unsupported_params(drop_params):
+    drops: Final = drops_unsupported_params(drop_params)
+    first_undroppable: Final = next(
+        (error for error in malformed if error is not None and not (drops and error.droppable)), None
+    )
+    if kept and first_undroppable is None:
         litellm.verbose_logger.warning(
             _DROP_MALFORMED_MESSAGES_WARNING, len(messages) - len(kept), model, first_malformed.param
         )
         return kept
-    raise litellm.MissingMessageRoleError(
-        message=first_malformed.message,
-        model=model,
-        llm_provider=custom_llm_provider,
-        body={"type": "invalid_request_error", "param": first_malformed.param},
-    )
+    raise _rejection(first_undroppable or first_malformed, model, custom_llm_provider)

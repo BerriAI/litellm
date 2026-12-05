@@ -42,7 +42,7 @@ from litellm.llms.anthropic.pass_through.stream_assembly import (
     build_complete_streaming_response,
     build_usage_only_response_from_chunks,
 )
-from litellm.llms.anthropic.pass_through.utils import has_valid_role
+from litellm.llms.anthropic.pass_through.utils import has_valid_role, reject_messages_that_are_not_objects
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
@@ -592,11 +592,16 @@ def _with_valid_roles_only(request: Mapping[str, object]) -> Mapping[str, object
     return {**request, "messages": kept}
 
 
+def _without_content(message: object) -> object:
+    mapping: Final = as_str_mapping(message)
+    return message if mapping is None else {**mapping, "content": ""}
+
+
 def _with_messages_without_valid_role_restored(rewritten: Sequence[object], original: object) -> Sequence[object]:
     if not isinstance(original, list):
         return rewritten
     without_valid_role: Final = tuple(
-        (index, message)
+        (index, _without_content(message))
         for index, message in enumerate(cast(Sequence[object], original))  # cast-ok: untrusted client payload
         if not has_valid_role(message)
     )
@@ -897,6 +902,9 @@ class AnthropicMessagesHandler(BaseTranslation):
         translation_source: Final = {key: value for key, value in data.items() if key != "system"}
         request_fields: Final = _as_str_mapping(data)
         request_model: Final = request_fields.get("model")
+        reject_messages_that_are_not_objects(
+            list_field(request_fields, "messages"), request_model if isinstance(request_model, str) else ""
+        )
         keep_cache_control: Final = self._serves_cache_control(
             request_model if isinstance(request_model, str) else "", get_request_team_id(request_fields)
         )
