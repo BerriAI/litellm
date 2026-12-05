@@ -14640,6 +14640,12 @@
       }
     },
     "serverView": {
+      "availability": {
+        "enabled": "Server enabled",
+        "disabled": "Disabled",
+        "description": "Disabling this server blocks MCP requests without changing its tool permissions or configuration.",
+        "error": "Could not change MCP server availability."
+      },
       "backToServers": "Back to All Servers",
       "unnamedServer": "Unnamed Server",
       "copyServerName": "Copy server name",

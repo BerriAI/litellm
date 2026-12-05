@@ -102,6 +102,7 @@ from litellm.proxy.mcp_server.utils import (
     LITELLM_MCP_SERVER_VERSION,
     asgi_scope_fields,
     merge_mcp_headers,
+    split_server_prefix_from_name,
     string_field,
 )
 from litellm.types.mcp import (
@@ -1949,6 +1950,8 @@ if MCP_AVAILABLE:
         """
         for server_name in mcp_servers or []:
             server = operations.global_mcp_server_manager.get_mcp_server_by_name(server_name, client_ip=client_ip)
+            if server is not None and server.disabled:
+                continue
             if server is not None and allowed_server_ids is not None and server.server_id not in allowed_server_ids:
                 # Caller's narrowed scope excludes this server — skip the
                 # preemptive challenge and let downstream authorization
@@ -2432,6 +2435,8 @@ if MCP_AVAILABLE:
         allowed_server_ids: Set[str] | None,
         raw_headers: Mapping[str, str] | None,
     ) -> None:
+        if scope.get("method") == "DELETE":
+            return
         if not defer_upstream_probes and not targets_disabled_capability:
             await _raise_preemptive_401_for_unauthenticated_servers(
                 scope=scope,
@@ -2522,6 +2527,53 @@ if MCP_AVAILABLE:
         )
         return mcp_servers[0] if reauthorizes else None
 
+    async def _named_mcp_target(
+        body: bytes,
+        user_api_key_auth: UserAPIKeyAuth | None,
+        mcp_servers: Sequence[str] | None,
+        client_ip: str | None,
+    ) -> MCPServer | None:
+        try:
+            request: Final = JSONRPCRequest.model_validate_json(body)
+        except ValidationError:
+            return None
+        if request.method == "resources/read" and string_field(request.params, "uri") is not None:
+            return await operations.resolve_single_mcp_resource_target(user_api_key_auth, mcp_servers, client_ip)
+        name: Final = string_field(request.params, "name")
+        if name is None:
+            return None
+        manager: Final = operations.global_mcp_server_manager
+        if request.method == "tools/call":
+            return await operations.resolve_aggregate_mcp_tool_target(name, user_api_key_auth, mcp_servers, client_ip)
+        if request.method == "prompts/get":
+            _, prefix = split_server_prefix_from_name(name)
+            return manager.get_mcp_server_by_name(prefix) if prefix else None
+        return None
+
+    @catalog_operation(lambda: operations.global_mcp_server_manager)
+    async def _reject_disabled_streamable_target(
+        scope: Scope,
+        user_api_key_auth: UserAPIKeyAuth | None,
+        mcp_servers: Sequence[str] | None,
+        client_ip: str | None,
+        body: bytes,
+        peek: _LazyPeekedBody | None,
+    ) -> None:
+        if scope.get("method") == "DELETE":
+            return
+        manager: Final = operations.global_mcp_server_manager
+        if not any(server.disabled for server in manager.get_registry().values()):
+            return
+        target_body: Final = (
+            await peek.full_body() if peek is not None and len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES else body
+        )
+        await operations.reject_disabled_mcp_target(
+            user_api_key_auth,
+            mcp_servers,
+            client_ip,
+            await _named_mcp_target(target_body, user_api_key_auth, mcp_servers, client_ip),
+        )
+
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
         try:
@@ -2603,6 +2655,8 @@ if MCP_AVAILABLE:
                     await apply_toolset_scope(user_api_key_auth, active_toolset_id)
                 )
                 toolset_allowed_server_ids = await _toolset_server_ids(active_toolset_id)
+
+            await _reject_disabled_streamable_target(scope, user_api_key_auth, mcp_servers, _client_ip, body, peek)
 
             # https://datatracker.ietf.org/doc/html/rfc9728#name-www-authenticate-response
             # Must run after toolset scoping so the challenge set is derived
@@ -2845,7 +2899,7 @@ if MCP_AVAILABLE:
 
                 async with (
                     contextlib.nullcontext()
-                    if defer_upstream_probes
+                    if defer_upstream_probes or request_method == "DELETE"
                     else _gateway_initialize_instructions_request_scope(
                         user_api_key_auth,
                         mcp_servers,
@@ -2982,6 +3036,8 @@ if MCP_AVAILABLE:
                     await apply_toolset_scope(user_api_key_auth, active_toolset_id)
                 )
                 toolset_allowed_server_ids = await _toolset_server_ids(active_toolset_id)
+
+            await operations.reject_disabled_mcp_target(user_api_key_auth, mcp_servers, _sse_client_ip)
 
             # https://datatracker.ietf.org/doc/html/rfc9728#name-www-authenticate-response
             # Must run after toolset scoping so the challenge set is derived

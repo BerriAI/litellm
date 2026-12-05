@@ -1565,6 +1565,7 @@ async def test_catalog_helpers_preserve_context_results_and_failure_policy(metho
         "user_api_key_auth": caller,
         "mcp_servers": ["catalog"],
         "client_ip": "192.0.2.41",
+        **({"include_disabled": True} if method == "resources/read" else {}),
     }
     if state in ("denied", "scope_failure"):
         upstream.assert_not_awaited()

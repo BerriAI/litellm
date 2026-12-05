@@ -13,6 +13,14 @@ TOKEN_EXCHANGE_SUBJECT_ERROR: Final = (
 )
 
 
+class MCPServerDisabledError(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(
+            status_code=400,
+            detail={"error": "mcp_server_disabled", "message": "This MCP server is disabled by a proxy admin."},
+        )
+
+
 class MCPServerURLCredentialsError(HTTPException):
     """A fixed, sanitized URL-credential migration error safe for operator previews."""
 
