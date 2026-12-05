@@ -1397,12 +1397,18 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 )
             )
         thinking_blocks: Final = combined_thinking_blocks(self.collected_chat_completion_chunks)
-        incomplete: Final = finish_reason in ("length", "content_filter", "refusal")
+        status: Final = (
+            None
+            if finish_reason is None
+            else "incomplete"
+            if finish_reason in ("length", "content_filter", "refusal")
+            else "completed"
+        )
         item: Final = reasoning_output_item(
             reasoning_item_id,
             text=reasoning_content,
             is_summary=self._reasoning_is_summary is True,
-            status="incomplete" if incomplete else "completed",
+            status=status,
             encrypted_content=encode_thinking_blocks(thinking_blocks or ()),
         )
         self._pending_response_events.append(

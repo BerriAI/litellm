@@ -24,7 +24,7 @@ def reasoning_output_item(
     *,
     text: str = "",
     is_summary: bool = False,
-    status: Literal["completed", "incomplete"] = "completed",
+    status: Literal["completed", "incomplete"] | None = "completed",
     encrypted_content: str | None = None,
 ) -> ResponseReasoningItem:
     item: Final = ResponseReasoningItem(

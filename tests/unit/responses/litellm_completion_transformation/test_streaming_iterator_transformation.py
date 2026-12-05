@@ -1914,6 +1914,25 @@ def _reasoning_item_ids(events: list[BaseLiteLLMOpenAIResponseObject]) -> set[st
 
 
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_reasoning_closed_before_a_truncated_answer_claims_no_status_the_final_response_contradicts(
+    sync_mode: bool,
+) -> None:
+    chunks: Final = (
+        _reasoning_chunk("thinking"),
+        _chunk("Answer cut"),
+        _chunk(" short", finish_reason="length"),
+    )
+    events: Final = await _collect_events(_build_iterator(chunks), sync_mode)
+    _, done_item = _wire_reasoning_event(tuple(map(_wire, events)), "response.output_item.done")
+    final_item: Final = _wire_reasoning_item(getattr(events[-1], "response"))
+
+    assert final_item["status"] == "incomplete"
+    assert done_item.get("status") in (None, final_item["status"])
+    assert {**done_item, "status": final_item["status"]} == final_item
+
+
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
 @pytest.mark.parametrize("is_summary", [True, False], ids=["summary", "raw"])
 @pytest.mark.asyncio
 async def test_reasoning_stream_keeps_one_consistent_representation(sync_mode: bool, is_summary: bool) -> None:

@@ -382,6 +382,17 @@ def with_caller_message_count(request_kwargs: Mapping[str, object], count: int |
 _PER_INPUT_EXTRA_BODY_PROVIDERS: Final = frozenset(("gemini", "vertex_ai", "vertex_ai_beta"))
 
 
+class _CachedChoiceFields(TypedDict, extra_items=object):
+    message: ReadOnly[Mapping[str, object]]
+
+
+class _CachedResponseFields(TypedDict, extra_items=object):
+    choices: ReadOnly[Sequence[_CachedChoiceFields]]
+
+
+_CACHED_RESPONSE_FIELDS: Final = TypeAdapter(_CachedResponseFields)
+
+
 @dataclass(frozen=True, slots=True)
 class SerializedResponse:
     response: str | Mapping[str, object]
@@ -390,7 +401,32 @@ class SerializedResponse:
 
 def serialized_response(result: BaseModel) -> SerializedResponse:
     return SerializedResponse(
-        response=result.model_dump_json(exclude_unset=True), model_prefix=recorded_model_prefix(result)
+        response=_with_reasoning_summary_flags(result, result.model_dump_json(exclude_unset=True)),
+        model_prefix=recorded_model_prefix(result),
+    )
+
+
+def _with_reasoning_summary_flags(result: BaseModel, dumped: str) -> str:
+    """Keep the serialization-excluded ``reasoning_is_summary`` flag in the cached copy."""
+    choices: Final = getattr(result, "choices", None)
+    summarized: Final = frozenset(
+        index
+        for index, choice in enumerate(choices if isinstance(choices, list) else ())
+        if getattr(getattr(choice, "message", None), "reasoning_is_summary", None) is True
+    )
+    if not summarized:
+        return dumped
+    fields: Final = _CACHED_RESPONSE_FIELDS.validate_json(dumped)
+    return json.dumps(
+        {
+            **fields,
+            "choices": [
+                {**choice, "message": {**choice["message"], "reasoning_is_summary": True}}
+                if index in summarized
+                else choice
+                for index, choice in enumerate(fields["choices"])
+            ],
+        }
     )
 
 
