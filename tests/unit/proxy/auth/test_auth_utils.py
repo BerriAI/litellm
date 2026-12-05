@@ -2134,6 +2134,222 @@ def test_get_model_from_request_nvidia_nim_relay_without_a_router_has_no_model()
     assert get_model_from_request(request_data=NIM_INFER_BODY, route="/nvidia_nim/nim-page-elements/v1/infer") is None
 
 
+def _watsonx_pass_through_router():
+    from litellm.router import Router
+
+    def flagged(
+        model_name: str,
+        api_base: str,
+        model: str = "watsonx/ibm/granite-4-h-small",
+        team_id: str | None = None,
+        **params: str,
+    ) -> dict[str, object]:
+        return {
+            "model_name": model_name,
+            "litellm_params": {
+                "model": model,
+                "api_key": "k",
+                "api_base": api_base,
+                "use_in_pass_through": True,
+                **params,
+            },
+            "model_info": {"team_id": team_id} if team_id is not None else {},
+        }
+
+    return Router(
+        model_list=[
+            flagged("wx-project-a", "https://eu-de.ml.cloud.ibm.com", project_id="project-a"),
+            flagged("wx-project-b", "https://us-south.ml.cloud.ibm.com", project_id="project-b"),
+            flagged("wx-team", "https://jp-tok.ml.cloud.ibm.com", project_id="project-t", team_id="team-t"),
+            flagged("wx-meta-any", "https://au-syd.ml.cloud.ibm.com", "watsonx/meta-llama/*", project_id="project-m"),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("request_data", "query", "team_id", "expected"),
+    [
+        pytest.param({"model_id": "ibm/granite-4-h-small", "project_id": "project-b"}, {}, None, "wx-project-b", id="b"),
+        pytest.param({"model_id": "ibm/granite-4-h-small", "project_id": "project-a"}, {}, None, "wx-project-a", id="a"),
+        pytest.param({"model_id": "ibm/other-model", "project_id": "project-b"}, {}, None, None, id="model-mismatch"),
+        pytest.param({"model": "gpt-4o", "project_id": "project-b"}, {}, None, None, id="unmatched-model-field"),
+        pytest.param({"project_id": "project-t"}, {}, "team-t", None, id="own-team"),
+        pytest.param({"project_id": "project-t"}, {}, "team-other", None, id="other-team"),
+        pytest.param({}, {"project_id": "project-b"}, None, "wx-project-b", id="query-project"),
+        pytest.param({"project_id": "project-a"}, {"project_id": "project-b"}, None, None, id="query-and-body-disagree"),
+        pytest.param({"project_id": "project-b"}, {"project_id": "project-b"}, None, "wx-project-b", id="query-and-body-agree"),
+        pytest.param(
+            {"project_id": "project-a", "parameters": {"base_model": {"model_id": "meta-llama/llama-3-3-70b-instruct"}}},
+            {},
+            None,
+            None,
+            id="nested-model-no-deployment-serves",
+        ),
+        pytest.param(
+            {"project_id": "project-m", "tuned": [{"base_model_id": "meta-llama/llama-3-3-70b-instruct"}]},
+            {},
+            None,
+            "wx-meta-any",
+            id="nested-model-in-a-list",
+        ),
+        pytest.param(
+            {"model_id": "meta-llama/llama-3-3-70b-instruct", "project_id": "project-m"},
+            {},
+            None,
+            "wx-meta-any",
+            id="wildcard",
+        ),
+        pytest.param({"project_id": 7}, {}, None, None, id="malformed-project"),
+        pytest.param({"project_id": None}, {}, None, "wx-project-a", id="null-project"),
+    ],
+)
+def test_get_model_from_request_watsonx_routes_resolve_the_deployment_the_handler_uses(
+    request_data, query, team_id, expected
+):
+    assert (
+        get_model_from_request(
+            request_data={"input": "hi", **request_data},
+            route="/watsonx/ml/v1/text/generation",
+            request_query_params=query,
+            llm_router=_watsonx_pass_through_router(),
+            team_id=team_id,
+        )
+        == expected
+    )
+
+
+def _flagged_watsonx(
+    model_name: str, model: str, model_info: dict[str, str] | None = None, **params: str
+) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": model, "api_key": "k", "use_in_pass_through": True, **params},
+        "model_info": model_info or {},
+    }
+
+
+@pytest.mark.parametrize(
+    ("model_list", "request_data", "team_id", "expected"),
+    [
+        pytest.param([], {"model_id": "ibm/granite-4-h-small"}, None, "watsonx/ibm/granite-4-h-small", id="no-flagged"),
+        pytest.param(
+            [_flagged_watsonx("wx-team", "watsonx/ibm/granite-4-h-small", {"team_id": "team-t"})],
+            {"model_id": "ibm/granite-4-h-small", "project_id": "project-a"},
+            "team-t",
+            "watsonx/ibm/granite-4-h-small",
+            id="only-the-callers-own-team-deployment",
+        ),
+        pytest.param([], {"project_id": "project-a"}, None, None, id="catalog-call-names-no-model"),
+        pytest.param(
+            [],
+            {"project_id": "project-a", "parameters": {"base_model": {"model_id": "meta-llama/llama-3-3-70b-instruct"}}},
+            None,
+            "watsonx/meta-llama/llama-3-3-70b-instruct",
+            id="nested-model",
+        ),
+        pytest.param([], {"model_id": "", "model": "ibm/granite-4-h-small"}, None, None, id="blank-model-id"),
+        pytest.param([], {"model_id": 7}, None, None, id="non-string-model-id"),
+    ],
+)
+def test_get_model_from_request_watsonx_env_fallback_names_the_requested_model(
+    model_list, request_data, team_id, expected
+):
+    from litellm.router import Router
+
+    assert (
+        get_model_from_request(
+            request_data=request_data,
+            route="/watsonx/ml/v1/text/generation",
+            llm_router=Router(model_list=model_list),
+            team_id=team_id,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("request_data", "route", "expected"),
+    [
+        pytest.param({"model": "whisper-large-v3-turbo"}, "/watsonx/ml/v1/audio/transcriptions", "wx-whisper", id="form"),
+        pytest.param({"input": "hi"}, "/watsonx/ml/v1/deployments/dep-b/text/generation", "wx-dep-b", id="path"),
+        pytest.param({"input": "hi"}, "/watsonx/ml/v4/deployments/dep-b/predictions", "wx-dep-b", id="v4-path"),
+        pytest.param({}, "/watsonx/ml/v4/deployments/dep-b", "wx-dep-b", id="bare-deployment-path"),
+        pytest.param({}, "/watsonx/ml/v1/deployments/dep%2Db/text/generation", "wx-dep-b", id="encoded-path"),
+        pytest.param(
+            {"model_id": "ibm/granite-4-h-small", "model": "whisper-large-v3-turbo"},
+            "/watsonx/ml/v1/text/generation",
+            None,
+            id="model-id-and-model-disagree",
+        ),
+        pytest.param(
+            {"model_id": "ibm/granite-4-h-small"},
+            "/watsonx/ml/v1/deployments/dep-b/text/generation",
+            "wx-dep-b",
+            id="path-over-model-id",
+        ),
+    ],
+)
+def test_get_model_from_request_watsonx_reads_the_model_field_and_the_deployment_path(request_data, route, expected):
+    from litellm.router import Router
+
+    llm_router = Router(
+        model_list=[
+            _flagged_watsonx("wx-granite", "watsonx/ibm/granite-4-h-small"),
+            _flagged_watsonx("wx-whisper", "watsonx/whisper-large-v3-turbo"),
+            _flagged_watsonx("wx-dep-b", "watsonx/deployment/dep-b"),
+        ]
+    )
+
+    assert get_model_from_request(request_data=request_data, route=route, llm_router=llm_router) == expected
+
+
+@pytest.mark.parametrize(
+    ("model_name", "model", "expected"),
+    [
+        pytest.param("watsonx/*", "watsonx/*", "watsonx/meta-llama/llama-3-3-70b-instruct", id="provider-wildcard"),
+        pytest.param("wx-meta/*", "watsonx/meta-llama/*", "wx-meta/llama-3-3-70b-instruct", id="aliased-wildcard"),
+        pytest.param("wx-meta-any", "watsonx/meta-llama/*", "wx-meta-any", id="fixed-name"),
+    ],
+)
+def test_get_model_from_request_watsonx_wildcard_pick_names_the_model_a_chat_call_would_use(model_name, model, expected):
+    from litellm.router import Router
+
+    assert (
+        get_model_from_request(
+            request_data={"model_id": "meta-llama/llama-3-3-70b-instruct", "messages": []},
+            route="/watsonx/ml/v1/text/chat",
+            llm_router=Router(model_list=[_flagged_watsonx(model_name, model)]),
+        )
+        == expected
+    )
+
+
+def test_get_model_from_request_watsonx_scopes_a_deployment_by_the_project_in_its_saved_credential(monkeypatch):
+    from litellm.router import Router
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="wx-b", credential_values={"project_id": "project-b"}, credential_info={})],
+    )
+    llm_router = Router(
+        model_list=[
+            _flagged_watsonx("wx-any-project", "watsonx/ibm/granite-4-h-small"),
+            _flagged_watsonx("wx-project-b", "watsonx/ibm/granite-4-h-small", litellm_credential_name="wx-b"),
+        ]
+    )
+
+    assert (
+        get_model_from_request(
+            request_data={"model_id": "ibm/granite-4-h-small", "project_id": "project-b"},
+            route="/watsonx/ml/v1/text/generation",
+            llm_router=llm_router,
+        )
+        == "wx-project-b"
+    )
+
+
 @pytest.mark.parametrize(
     ("route", "selector", "authorized_as"),
     [
