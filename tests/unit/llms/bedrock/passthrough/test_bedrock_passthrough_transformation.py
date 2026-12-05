@@ -2455,3 +2455,96 @@ async def test_bedrock_passthrough_with_an_unreadable_prompt_is_still_sent_and_l
 
     assert logged["status"] == "success"
     assert logged["model_parameters"] == {}
+
+
+CHAT_BODY_INVOKE_MODELS: Final = ("qwen.qwen3-32b-v1:0", "mistral.mistral-large-3-675b-instruct")
+CHAT_BODY_PROMPT_TOKENS: Final = 21
+CHAT_BODY_COMPLETION_TOKENS: Final = 9
+CHAT_BODY_USAGE: Final = MappingProxyType(
+    {
+        "prompt_tokens": CHAT_BODY_PROMPT_TOKENS,
+        "completion_tokens": CHAT_BODY_COMPLETION_TOKENS,
+        "total_tokens": CHAT_BODY_PROMPT_TOKENS + CHAT_BODY_COMPLETION_TOKENS,
+    }
+)
+
+
+def _chat_body_chunk(model: str, choices: list[dict[str, object]], usage: Mapping[str, int] | None = None) -> dict:
+    return {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": model,
+        "choices": choices,
+        **({"usage": dict(usage)} if usage else {}),
+    }
+
+
+def _chat_body_invoke_stream(model: str) -> bytes:
+    return b"".join(
+        _invoke_chunk(_chat_body_chunk(model, choices, usage))
+        for choices, usage in (
+            ([{"index": 0, "delta": {"role": "assistant", "content": "Sunny "}, "finish_reason": None}], None),
+            ([{"index": 0, "delta": {"content": "in Paris"}, "finish_reason": None}], None),
+            ([{"index": 0, "delta": {}, "finish_reason": "stop"}], None),
+            ([], CHAT_BODY_USAGE),
+        )
+    )
+
+
+def _assert_logged_as_bedrock_returned(model: str, logged: object) -> None:
+    assert isinstance(logged, ModelResponse)
+    assert logged.choices[0].message.content == "Sunny in Paris"
+    assert (logged.usage.prompt_tokens, logged.usage.completion_tokens) == (
+        CHAT_BODY_PROMPT_TOKENS,
+        CHAT_BODY_COMPLETION_TOKENS,
+    )
+    assert litellm.completion_cost(model=f"bedrock/{model}", completion_response=logged) == pytest.approx(
+        sum(
+            litellm.cost_per_token(
+                model=f"bedrock/{model}",
+                prompt_tokens=CHAT_BODY_PROMPT_TOKENS,
+                completion_tokens=CHAT_BODY_COMPLETION_TOKENS,
+            )
+        )
+    )
+
+
+@pytest.mark.parametrize("model", CHAT_BODY_INVOKE_MODELS)
+def test_invoke_chat_body_reply_is_logged_with_the_usage_and_content_bedrock_returned(model: str) -> None:
+    endpoint: Final = f"/model/{model}/invoke"
+    reply: Final = httpx.Response(
+        200,
+        json={
+            **_chat_body_chunk(model, [], CHAT_BODY_USAGE),
+            "object": "chat.completion",
+            "choices": [
+                {"index": 0, "message": {"role": "assistant", "content": "Sunny in Paris"}, "finish_reason": "stop"}
+            ],
+        },
+        request=httpx.Request("POST", f"https://bedrock-runtime.us-east-1.amazonaws.com{endpoint}"),
+    )
+
+    logged: Final = BedrockPassthroughConfig().logging_non_streaming_response(
+        model=model,
+        custom_llm_provider="bedrock",
+        httpx_response=reply,
+        request_data={"messages": [{"role": "user", "content": "weather in Paris"}]},
+        logging_obj=_stream_logging_obj(endpoint, model=model),
+        endpoint=endpoint,
+    )
+
+    _assert_logged_as_bedrock_returned(model, logged)
+
+
+@pytest.mark.parametrize("model", [*CHAT_BODY_INVOKE_MODELS, "moonshot.kimi-k2-thinking"])
+def test_invoke_chat_body_stream_is_logged_with_the_usage_and_content_bedrock_returned(model: str) -> None:
+    endpoint: Final = f"/model/{model}/invoke-with-response-stream"
+    collector: Final = BedrockPassthroughConfig().create_stream_collector(
+        model=model, custom_llm_provider="bedrock", endpoint=endpoint
+    )
+    _feed(collector, _chat_body_invoke_stream(model), chunk_size=7)
+
+    _assert_logged_as_bedrock_returned(
+        model, collector.build_logged_response(_stream_logging_obj(endpoint, model=model))
+    )

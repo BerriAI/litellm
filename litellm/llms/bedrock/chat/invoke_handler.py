@@ -72,6 +72,7 @@ from ..common_utils import (
     get_bedrock_response_stream_shape,
     get_bedrock_stream_event_statuses,
     get_bedrock_tool_name,
+    invoke_takes_openai_chat_body,
     parse_bedrock_event_stream,
     served_service_tier,
 )
@@ -82,6 +83,8 @@ from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConf
 if TYPE_CHECKING:
     from botocore.eventstream import EventStreamMessage
     from botocore.model import Shape
+
+    from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
 
 converse_config: Final = AmazonConverseConfig()
 NOVA_INVOKE_STREAM_EVENT_TYPES: Final = (
@@ -227,7 +230,25 @@ def _stream_decoder(
         return AmazonDeepSeekR1StreamDecoder(model=model, sync_stream=sync_stream)
     if bedrock_invoke_provider in ("moonshot", "openai"):
         return AmazonOpenAICompatibleStreamDecoder(model=model, sync_stream=sync_stream)
+    if bedrock_invoke_provider is not None and invoke_takes_openai_chat_body(model):
+        from litellm.llms.bedrock.chat.chat_completions.transformation import (
+            BedrockRuntimeChatCompletionsStreamingHandler,
+        )
+
+        return AmazonOpenAICompatibleStreamDecoder(
+            model=model,
+            sync_stream=sync_stream,
+            chunk_handler=BedrockRuntimeChatCompletionsStreamingHandler(
+                streaming_response=None, sync_stream=sync_stream
+            ),
+        )
     return AWSEventStreamDecoder(model=model, json_mode=json_mode)
+
+
+def get_bedrock_event_stream_decoder(
+    invoke_provider: litellm.BEDROCK_INVOKE_PROVIDERS_LITERAL | None, model: str, sync_stream: bool, json_mode: bool
+) -> "AWSEventStreamDecoder":
+    return _stream_decoder(invoke_provider, model=model, json_mode=json_mode, sync_stream=sync_stream)
 
 
 _StreamChunk = TypeVar("_StreamChunk")
@@ -1025,11 +1046,12 @@ class AmazonOpenAICompatibleStreamDecoder(AWSEventStreamDecoder):
         self,
         model: str,
         sync_stream: bool,
+        chunk_handler: "OpenAIChatCompletionStreamingHandler | None" = None,
     ) -> None:
         super().__init__(model=model)
         from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
 
-        self.openai_model_response_iterator = OpenAIChatCompletionStreamingHandler(
+        self.openai_model_response_iterator = chunk_handler or OpenAIChatCompletionStreamingHandler(
             streaming_response=None,
             sync_stream=sync_stream,
         )
