@@ -83,16 +83,25 @@ pub struct McpHttpConfig {
     pub sessions: Option<Arc<dyn litellm_app::mcp::features::SessionFlows>>,
 }
 
-fn service_config(config: &McpHttpConfig, legacy_session_mode: bool) -> StreamableHttpServerConfig {
+/// What every protocol service of the gateway shares: the message limit, the shutdown, and rmcp's
+/// own host and origin checks switched off (the routes check them once).
+pub(crate) fn base_service_config(
+    max_message_bytes: usize,
+    shutdown: &CancellationToken,
+) -> StreamableHttpServerConfig {
     StreamableHttpServerConfig::default()
+        .with_cancellation_token(shutdown.child_token())
+        .with_max_request_body_bytes(max_message_bytes)
+        .disable_allowed_hosts()
+        .disable_allowed_origins()
+}
+
+fn service_config(config: &McpHttpConfig, legacy_session_mode: bool) -> StreamableHttpServerConfig {
+    base_service_config(config.limits.max_message_bytes, &config.shutdown)
         .with_legacy_session_mode(legacy_session_mode)
         .with_json_response(!legacy_session_mode)
         .with_sse_keep_alive(config.sse_keep_alive)
         .with_sse_retry(config.sse_retry)
-        .with_cancellation_token(config.shutdown.child_token())
-        .with_max_request_body_bytes(config.limits.max_message_bytes)
-        .disable_allowed_hosts()
-        .disable_allowed_origins()
 }
 
 /// The MCP routes: `/mcp`, `/mcp/`, `/mcp/{server}`, `/mcp/{server}/mcp`, `/{server}/mcp`,

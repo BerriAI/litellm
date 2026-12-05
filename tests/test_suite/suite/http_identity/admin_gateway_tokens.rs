@@ -34,12 +34,12 @@ const READ: [OAuthScope; 1] = [OAuthScope::AdminRead];
 const WRITE: [OAuthScope; 1] = [OAuthScope::AdminWrite];
 const BOTH: [OAuthScope; 2] = [OAuthScope::AdminRead, OAuthScope::AdminWrite];
 
-struct Token {
-    secret: SecretValue,
+pub(super) struct Token {
+    pub(super) secret: SecretValue,
     grant: OAuthGrantId,
 }
 
-async fn member(rig: &AdminRig, email: &str, role: Role) -> UserId {
+pub(super) async fn member(rig: &AdminRig, email: &str, role: Role) -> UserId {
     let base = &rig.base;
     let user = base.user_with_password(email, PASSWORD).await;
     base.tenancy
@@ -92,7 +92,7 @@ async fn issue(
     }
 }
 
-async fn cli_token(rig: &AdminRig, user: UserId, scopes: &[OAuthScope]) -> Token {
+pub(super) async fn cli_token(rig: &AdminRig, user: UserId, scopes: &[OAuthScope]) -> Token {
     issue(rig, user, scopes, GrantKind::Cli, &RouteScope::Aggregate).await
 }
 
