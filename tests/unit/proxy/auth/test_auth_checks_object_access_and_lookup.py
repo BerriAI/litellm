@@ -11019,6 +11019,16 @@ def test_model_has_no_cost_mapping_resolves_model_group_alias():
     assert model_has_no_cost_mapping(model="unpriced-alias", llm_router=router) is True
 
 
+def test_model_has_no_cost_mapping_skips_a_wildcard_pattern_but_not_the_models_it_serves():
+    from litellm.proxy.auth.auth_checks import model_has_no_cost_mapping
+    from litellm.router import Router
+
+    router: Final = Router(model_list=[{"model_name": "watsonx/*", "litellm_params": {"model": "watsonx/*", "api_key": "k"}}])
+
+    assert model_has_no_cost_mapping(model="watsonx/*", llm_router=router) is False
+    assert model_has_no_cost_mapping(model="watsonx/not-a-model/for-pricing-tests", llm_router=router) is True
+
+
 def test_model_has_no_cost_mapping_no_model_or_router_is_false():
     from litellm.proxy.auth.auth_checks import model_has_no_cost_mapping
 

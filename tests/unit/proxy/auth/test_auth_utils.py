@@ -2137,8 +2137,13 @@ def test_get_model_from_request_nvidia_nim_relay_without_a_router_has_no_model()
 def _watsonx_pass_through_router():
     from litellm.router import Router
 
-    def flagged(model_name: str, api_base: str, model: str = "watsonx/ibm/granite-4-h-small", **params) -> dict:
-        model_info = {"team_id": params.pop("team_id")} if "team_id" in params else {}
+    def flagged(
+        model_name: str,
+        api_base: str,
+        model: str = "watsonx/ibm/granite-4-h-small",
+        team_id: str | None = None,
+        **params: str,
+    ) -> dict[str, object]:
         return {
             "model_name": model_name,
             "litellm_params": {
@@ -2148,7 +2153,7 @@ def _watsonx_pass_through_router():
                 "use_in_pass_through": True,
                 **params,
             },
-            "model_info": model_info,
+            "model_info": {"team_id": team_id} if team_id is not None else {},
         }
 
     return Router(
@@ -2171,7 +2176,22 @@ def _watsonx_pass_through_router():
         pytest.param({"project_id": "project-t"}, {}, "team-t", None, id="own-team"),
         pytest.param({"project_id": "project-t"}, {}, "team-other", None, id="other-team"),
         pytest.param({}, {"project_id": "project-b"}, None, "wx-project-b", id="query-project"),
-        pytest.param({"project_id": "project-a"}, {"project_id": "project-b"}, None, "wx-project-a", id="body-over-query"),
+        pytest.param({"project_id": "project-a"}, {"project_id": "project-b"}, None, None, id="query-and-body-disagree"),
+        pytest.param({"project_id": "project-b"}, {"project_id": "project-b"}, None, "wx-project-b", id="query-and-body-agree"),
+        pytest.param(
+            {"project_id": "project-a", "parameters": {"base_model": {"model_id": "meta-llama/llama-3-3-70b-instruct"}}},
+            {},
+            None,
+            None,
+            id="nested-model-no-deployment-serves",
+        ),
+        pytest.param(
+            {"project_id": "project-m", "tuned": [{"base_model_id": "meta-llama/llama-3-3-70b-instruct"}]},
+            {},
+            None,
+            "wx-meta-any",
+            id="nested-model-in-a-list",
+        ),
         pytest.param(
             {"model_id": "meta-llama/llama-3-3-70b-instruct", "project_id": "project-m"},
             {},
@@ -2198,7 +2218,9 @@ def test_get_model_from_request_watsonx_routes_resolve_the_deployment_the_handle
     )
 
 
-def _flagged_watsonx(model_name: str, model: str, model_info: dict | None = None, **params: str) -> dict:
+def _flagged_watsonx(
+    model_name: str, model: str, model_info: dict[str, str] | None = None, **params: str
+) -> dict[str, object]:
     return {
         "model_name": model_name,
         "litellm_params": {"model": model, "api_key": "k", "use_in_pass_through": True, **params},
@@ -2218,6 +2240,15 @@ def _flagged_watsonx(model_name: str, model: str, model_info: dict | None = None
             id="only-the-callers-own-team-deployment",
         ),
         pytest.param([], {"project_id": "project-a"}, None, None, id="catalog-call-names-no-model"),
+        pytest.param(
+            [],
+            {"project_id": "project-a", "parameters": {"base_model": {"model_id": "meta-llama/llama-3-3-70b-instruct"}}},
+            None,
+            "watsonx/meta-llama/llama-3-3-70b-instruct",
+            id="nested-model",
+        ),
+        pytest.param([], {"model_id": "", "model": "ibm/granite-4-h-small"}, None, None, id="blank-model-id"),
+        pytest.param([], {"model_id": 7}, None, None, id="non-string-model-id"),
     ],
 )
 def test_get_model_from_request_watsonx_env_fallback_names_the_requested_model(
@@ -2247,8 +2278,8 @@ def test_get_model_from_request_watsonx_env_fallback_names_the_requested_model(
         pytest.param(
             {"model_id": "ibm/granite-4-h-small", "model": "whisper-large-v3-turbo"},
             "/watsonx/ml/v1/text/generation",
-            "wx-granite",
-            id="model-id-first",
+            None,
+            id="model-id-and-model-disagree",
         ),
         pytest.param(
             {"model_id": "ibm/granite-4-h-small"},

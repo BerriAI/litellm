@@ -807,7 +807,7 @@ def _model_group_has_pricing(model: str, llm_router: "Router") -> bool:
 
 
 def model_has_no_cost_mapping(model: str | None, llm_router: Router | None) -> bool:
-    if not model or llm_router is None:
+    if not model or llm_router is None or "*" in model:
         return False
 
     if llm_router.registry().group(model) is None:

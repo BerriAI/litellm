@@ -112,6 +112,7 @@ from litellm.llms.vertex_ai.request_labels import (
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.llms.vllm.common_utils import endpoint_under_api_base
 from litellm.llms.watsonx.passthrough.transformation import (
+    MalformedWatsonxPassThroughRequest,
     MatchedWatsonxPassThroughDeployment,
     NoMatchingWatsonxPassThroughDeployment,
     NoWatsonxPassThroughDeployment,
@@ -5476,6 +5477,13 @@ async def _watsonx_pass_through_auth(
                 param=None,
                 code=status.HTTP_400_BAD_REQUEST,
             )
+        case MalformedWatsonxPassThroughRequest(reason=reason):
+            raise ProxyException(
+                message=f"Invalid watsonx pass-through request: {reason}",
+                type=ProxyErrorTypes.bad_request_error,
+                param=None,
+                code=status.HTTP_400_BAD_REQUEST,
+            )
         case NoMatchingWatsonxPassThroughDeployment(selector=selector):
             raise ProxyException(
                 message=(
@@ -5489,7 +5497,7 @@ async def _watsonx_pass_through_auth(
         case MatchedWatsonxPassThroughDeployment(deployment=selected):
             if not await caller_tags_allow_deployment(selected["model_name"], selected, caller):
                 raise ProxyException(
-                    message=f"This key's tags do not allow the watsonx deployment {selected['model_name']}",
+                    message=f"This key's or team's tags do not allow the watsonx deployment {selected['model_name']}",
                     type=ProxyErrorTypes.auth_error,
                     param=None,
                     code=status.HTTP_403_FORBIDDEN,

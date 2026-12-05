@@ -6,6 +6,7 @@ and version parameter injection.
 """
 
 import json
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -24,11 +25,11 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
 def _http_request(
     method: str, body: bytes = b"", content_type: str | None = None, query_string: bytes = b""
 ) -> Request:
-    async def receive() -> dict:
+    async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
 
-    headers = [(b"content-type", content_type.encode())] if content_type else []
-    scope = {
+    headers: Final = [(b"content-type", content_type.encode())] if content_type else []
+    scope: Final = {
         "type": "http",
         "method": method,
         "path": "/watsonx/ml/v1/text/generation",
@@ -38,12 +39,12 @@ def _http_request(
     return Request(scope, receive)
 
 
-def _json_request(body: dict) -> Request:
+def _json_request(body: dict[str, object]) -> Request:
     return _http_request("POST", json.dumps(body).encode(), "application/json")
 
 
 def _multipart_request(fields: dict[str, str]) -> Request:
-    encoded = httpx.Request("POST", "http://testserver", data=fields, files={"file": ("input.txt", b"test_file")})
+    encoded: Final = httpx.Request("POST", "http://testserver", data=fields, files={"file": ("input.txt", b"test_file")})
     return _http_request("POST", encoded.read(), encoded.headers["content-type"])
 
 
@@ -444,7 +445,7 @@ _WATSONX_ENV = (
 )
 
 
-def _watsonx_deployment(api_key: str, api_base: str, use_in_pass_through: bool) -> dict:
+def _watsonx_deployment(api_key: str, api_base: str, use_in_pass_through: bool) -> dict[str, object]:
     return {
         "model_name": "granite",
         "litellm_params": {
@@ -464,10 +465,10 @@ def _iam_response(token: str) -> MagicMock:
 
 
 async def _route_target_and_iam_apikey(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
     llm_router: litellm.Router,
     env: dict[str, str],
-    body: dict | None = None,
+    body: dict[str, object] | None = None,
     caller: UserAPIKeyAuth | None = None,
     request: Request | None = None,
     endpoint: str = "ml/v1/text/generation",
@@ -487,7 +488,7 @@ async def _route_target_and_iam_apikey(
         "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router",
         PassthroughEndpointRouter(llm_router_getter=lambda: llm_router),
     )
-    endpoint_func = AsyncMock(return_value={"results": []})
+    endpoint_func: Final = AsyncMock(return_value={"results": []})
     with (
         patch.object(litellm.module_level_client, "post", return_value=_iam_response("iam-token-1")) as iam_post,
         patch(
@@ -501,7 +502,7 @@ async def _route_target_and_iam_apikey(
             fastapi_response=MagicMock(spec=Response),
             user_api_key_dict=caller or UserAPIKeyAuth(),
         )
-    route_kwargs = create_route.call_args.kwargs
+    route_kwargs: Final = create_route.call_args.kwargs
     return (
         route_kwargs["target"],
         route_kwargs["custom_headers"]["Authorization"],
@@ -549,8 +550,9 @@ _US_SOUTH = "https://us-south.ml.cloud.ibm.com"
 _JP_TOK = "https://jp-tok.ml.cloud.ibm.com"
 
 
-def _flagged(model_name: str, api_base: str, api_key: str | None = None, **params) -> dict:
-    model_info = {"team_id": params.pop("team_id")} if "team_id" in params else {}
+def _flagged(
+    model_name: str, api_base: str, api_key: str | None = None, team_id: str | None = None, **params: str
+) -> dict[str, object]:
     return {
         "model_name": model_name,
         "litellm_params": {
@@ -560,11 +562,11 @@ def _flagged(model_name: str, api_base: str, api_key: str | None = None, **param
             **({"api_key": api_key} if api_key is not None else {}),
             **params,
         },
-        "model_info": model_info,
+        "model_info": {"team_id": team_id} if team_id is not None else {},
     }
 
 
-def _generation(**selector: str) -> dict:
+def _generation(**selector: str) -> dict[str, str]:
     return {"model_id": _GRANITE, "input": "hi", **selector}
 
 
@@ -769,15 +771,82 @@ async def test_watsonx_route_ranks_scope_first_then_an_exact_model_over_a_wildca
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("field", "label"), [("model_id", "model"), ("project_id", "project_id"), ("space_id", "space_id")])
-async def test_watsonx_route_refuses_a_selector_value_that_is_not_a_string(monkeypatch, field, label):
-    llm_router = litellm.Router(model_list=[_flagged("wx-any", _EU_DE, "key-any", model="watsonx/*")])
+@pytest.mark.parametrize(
+    ("model_list", "env"),
+    [
+        pytest.param([_flagged("wx-any", _EU_DE, "key-any", model="watsonx/*")], {}, id="flagged"),
+        pytest.param([], {"WATSONX_API_KEY": "env-key", "WATSONX_API_BASE": _US_SOUTH}, id="env"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("body", "query_string", "reason"),
+    [
+        pytest.param({"input": "hi", "model_id": 7}, b"", "model_id must be a non-empty string", id="non-string-model"),
+        pytest.param(
+            {"input": "hi", "model_id": "", "model": _GRANITE}, b"", "model_id must be a non-empty string", id="blank-model"
+        ),
+        pytest.param({"input": "hi", "project_id": 7}, b"", "project_id must be a non-empty string", id="non-string-project"),
+        pytest.param({"input": "hi", "space_id": " "}, b"", "space_id must be a non-empty string", id="blank-space"),
+        pytest.param(
+            {"input": "hi", "project_id": "project-a"},
+            b"project_id=project-b",
+            "the query string and body send different values for project_id",
+            id="query-and-body-disagree",
+        ),
+        pytest.param(
+            {"model_id": _GRANITE, "model": "meta-llama/llama-3-3-70b-instruct"},
+            b"",
+            f"the request names more than one model: {_GRANITE}, meta-llama/llama-3-3-70b-instruct",
+            id="model-id-and-model-disagree",
+        ),
+        pytest.param(
+            {"model_id": _GRANITE, "parameters": {"base_model": {"model_id": "meta-llama/llama-3-3-70b-instruct"}}},
+            b"",
+            "the request names more than one model",
+            id="nested-model-disagrees",
+        ),
+    ],
+)
+async def test_watsonx_route_refuses_a_malformed_selector_whether_or_not_a_deployment_is_flagged(
+    monkeypatch, model_list, env, body, query_string, reason
+):
+    request: Final = _http_request("POST", json.dumps(body).encode(), "application/json", query_string)
 
     with pytest.raises(ProxyException) as refused:
-        await _route_target_and_iam_apikey(monkeypatch, llm_router, env={}, body={"input": "hi", field: 7})
+        await _route_target_and_iam_apikey(
+            monkeypatch, litellm.Router(model_list=model_list), env=env, request=request
+        )
 
-    assert refused.value.code == "400"
-    assert f"{label}=7" in refused.value.message
+    assert (refused.value.code, refused.value.type) == ("400", "bad_request_error")
+    assert refused.value.message.startswith("Invalid watsonx pass-through request: ")
+    assert reason in refused.value.message
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_selects_by_a_model_id_nested_in_the_body(monkeypatch):
+    llm_router: Final = litellm.Router(
+        model_list=[
+            _flagged("wx-granite-a", _EU_DE, "key-granite", project_id="project-a"),
+            _flagged(
+                "wx-llama-a",
+                _US_SOUTH,
+                "key-llama",
+                model="watsonx/meta-llama/llama-3-3-70b-instruct",
+                project_id="project-a",
+            ),
+        ]
+    )
+    tuning_job: Final = {
+        "name": "tune",
+        "project_id": "project-a",
+        "parameters": {"base_model": {"model_id": "meta-llama/llama-3-3-70b-instruct"}},
+    }
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch, llm_router, env={}, body=tuning_job, endpoint="ml/v1/fine_tunings"
+    )
+
+    assert (target, iam_apikey) == (f"{_US_SOUTH}/ml/v1/fine_tunings", "key-llama")
 
 
 def _tag_filtering_key(tag: str) -> UserAPIKeyAuth:
@@ -813,7 +882,7 @@ async def test_watsonx_route_refuses_a_key_whose_tags_exclude_the_deployment(mon
         )
 
     assert refused.value.to_dict() == {
-        "message": "This key's tags do not allow the watsonx deployment wx-project-a",
+        "message": "This key's or team's tags do not allow the watsonx deployment wx-project-a",
         "type": "auth_error",
         "param": None,
         "code": "403",

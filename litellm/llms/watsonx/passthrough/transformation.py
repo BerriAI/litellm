@@ -1,13 +1,14 @@
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import reduce
+from itertools import accumulate, chain, repeat, takewhile
 from operator import itemgetter
 from typing import TYPE_CHECKING, Final, TypeAlias
 from urllib.parse import unquote
 
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConfig
@@ -24,9 +25,9 @@ EffectiveParams: TypeAlias = Callable[[Mapping[str, object]], Mapping[str, objec
 
 @dataclass(frozen=True, slots=True)
 class WatsonxSelector:
-    model_id: object
-    project_id: object
-    space_id: object
+    model_id: str | None
+    project_id: str | None
+    space_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +52,11 @@ class UnsafeWatsonxPassThroughPath:
 
 
 @dataclass(frozen=True, slots=True)
+class MalformedWatsonxPassThroughRequest:
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class WatsonxPassThroughAuth:
     api_key: str | None
     api_base: str | None
@@ -63,6 +69,7 @@ WatsonxPassThroughSelection: TypeAlias = (
     | NoMatchingWatsonxPassThroughDeployment
     | MatchedWatsonxPassThroughDeployment
     | UnsafeWatsonxPassThroughPath
+    | MalformedWatsonxPassThroughRequest
 )
 _EXACT_SCOPE: Final = 0
 _UNSCOPED: Final = 1
@@ -72,6 +79,8 @@ _WILDCARDS: Final = PatternMatchRouter()
 _DEPLOYMENT_CALL: Final = re.compile(r"^ml/v\d+/deployments/([^/]+)(?:/|$)")
 _DOT_SEGMENTS: Final = frozenset({".", ".."})
 _MAX_PATH_DECODES: Final = 8
+_SELECTOR_FIELDS: Final = ("model_id", "model", "project_id", "space_id")
+_NESTED_MODEL_KEYS: Final = ("model_id", "base_model_id")
 
 
 def _str_field(values: Mapping[str, object], key: str) -> str | None:
@@ -108,13 +117,11 @@ def _scope_rank(
     return _UNSCOPED if wanted == (None, None) else _EXACT_SCOPE
 
 
-def _model_match(model_name: str, upstream_model: str, model_id: object) -> tuple[int, str] | None:
+def _model_match(model_name: str, upstream_model: str, model_id: str | None) -> tuple[int, str] | None:
     if model_id is None or model_id == upstream_model:
         return _EXACT_MODEL, model_name
     wildcard: Final = (
-        re.fullmatch(_WILDCARDS.pattern_to_regex(upstream_model), model_id)
-        if "*" in upstream_model and isinstance(model_id, str)
-        else None
+        re.fullmatch(_WILDCARDS.pattern_to_regex(upstream_model), model_id) if "*" in upstream_model else None
     )
     if wildcard is None:
         return None
@@ -138,12 +145,6 @@ def _ranked_match(
     return (scope_rank, model_rank), MatchedWatsonxPassThroughDeployment(deployment=deployment, model_group=model_group)
 
 
-def _has_malformed_value(selector: WatsonxSelector) -> bool:
-    return any(
-        not isinstance(value, str | None) for value in (selector.model_id, selector.project_id, selector.space_id)
-    )
-
-
 def _decoded_path(endpoint: str) -> str:
     return reduce(lambda path, _: unquote(path), range(_MAX_PATH_DECODES), endpoint)
 
@@ -156,20 +157,68 @@ def _has_unsafe_segment(decoded_path: str) -> bool:
     )
 
 
-def _requested_model(request_fields: Mapping[str, object], endpoint: str) -> object:
-    deployment_call: Final = _DEPLOYMENT_CALL.match(endpoint.lstrip("/"))
-    if deployment_call is not None:
-        return f"deployment/{deployment_call.group(1)}"
-    model_id: Final = request_fields.get("model_id")
-    return request_fields.get("model") if model_id is None else model_id
+def _child_values(value: object) -> tuple[object, ...]:
+    mapping: Final = as_str_mapping(value)
+    if mapping is not None:
+        return tuple(mapping.values())
+    return tuple(as_object_list(value) or ())
 
 
-def _selector(request_body: Mapping[str, object], query_params: Mapping[str, object], endpoint: str) -> WatsonxSelector:
+def _nested_values(request_body: Mapping[str, object]) -> Iterator[object]:
+    levels: Final = accumulate(
+        repeat(None),
+        lambda level, _: tuple(chain.from_iterable(map(_child_values, level))),
+        initial=tuple(request_body.values()),
+    )
+    return chain.from_iterable(takewhile(bool, levels))
+
+
+def _named_models(values: Mapping[str, object], keys: Iterable[str]) -> Iterator[str]:
+    return (value for key in keys if isinstance(value := values.get(key), str) and value.strip())
+
+
+def _nested_models(request_body: Mapping[str, object]) -> Iterator[str]:
+    nested_mappings: Final = (
+        mapping for value in _nested_values(request_body) if (mapping := as_str_mapping(value)) is not None
+    )
+    return chain.from_iterable(_named_models(mapping, _NESTED_MODEL_KEYS) for mapping in nested_mappings)
+
+
+def _is_absent_or_named(value: object) -> bool:
+    return value is None or (isinstance(value, str) and bool(value.strip()))
+
+
+def _selector(
+    request_body: Mapping[str, object], query_params: Mapping[str, object], endpoint: str
+) -> WatsonxSelector | MalformedWatsonxPassThroughRequest:
+    conflicting: Final = tuple(
+        field
+        for field in _SELECTOR_FIELDS
+        if field in query_params and field in request_body and query_params[field] != request_body[field]
+    )
+    if conflicting:
+        return MalformedWatsonxPassThroughRequest(
+            reason=f"the query string and body send different values for {', '.join(conflicting)}"
+        )
     request_fields: Final = {**query_params, **request_body}
+    malformed: Final = tuple(field for field in _SELECTOR_FIELDS if not _is_absent_or_named(request_fields.get(field)))
+    if malformed:
+        return MalformedWatsonxPassThroughRequest(reason=f"{', '.join(malformed)} must be a non-empty string")
+    deployment_call: Final = _DEPLOYMENT_CALL.match(endpoint.lstrip("/"))
+    models: Final = tuple(
+        dict.fromkeys(
+            chain(
+                _named_models(request_fields, ("model_id", "model", "base_model_id")),
+                _nested_models(request_body),
+            )
+        )
+    )
+    if deployment_call is None and len(models) > 1:
+        return MalformedWatsonxPassThroughRequest(reason=f"the request names more than one model: {', '.join(models)}")
     return WatsonxSelector(
-        model_id=_requested_model(request_fields, endpoint),
-        project_id=request_fields.get("project_id"),
-        space_id=request_fields.get("space_id"),
+        model_id=f"deployment/{deployment_call.group(1)}" if deployment_call is not None else next(iter(models), None),
+        project_id=_str_field(request_fields, "project_id"),
+        space_id=_str_field(request_fields, "space_id"),
     )
 
 
@@ -184,6 +233,8 @@ def select_watsonx_pass_through_deployment(
     if _has_unsafe_segment(decoded_path):
         return UnsafeWatsonxPassThroughPath(endpoint=endpoint)
     selector: Final = _selector(request_body, query_params, decoded_path)
+    if isinstance(selector, MalformedWatsonxPassThroughRequest):
+        return selector
     usable: Final = tuple(
         (deployment, upstream_model)
         for deployment in deployments or ()
@@ -192,8 +243,6 @@ def select_watsonx_pass_through_deployment(
     )
     if not usable:
         return NoWatsonxPassThroughDeployment(selector=selector)
-    if _has_malformed_value(selector):
-        return NoMatchingWatsonxPassThroughDeployment(selector=selector)
     ranked: Final = tuple(
         match
         for deployment, upstream_model in usable
@@ -211,7 +260,10 @@ def watsonx_pass_through_model_group(selection: WatsonxPassThroughSelection) -> 
         case NoWatsonxPassThroughDeployment(selector=WatsonxSelector(model_id=str() as requested)) if requested:
             return f"{LlmProviders.WATSONX.value}/{requested}"
         case (
-            NoWatsonxPassThroughDeployment() | NoMatchingWatsonxPassThroughDeployment() | UnsafeWatsonxPassThroughPath()
+            NoWatsonxPassThroughDeployment()
+            | NoMatchingWatsonxPassThroughDeployment()
+            | UnsafeWatsonxPassThroughPath()
+            | MalformedWatsonxPassThroughRequest()
         ):
             return None
 
