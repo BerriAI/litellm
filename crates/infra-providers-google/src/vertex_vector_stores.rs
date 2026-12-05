@@ -12,10 +12,12 @@
 //!   deployment's own base URL for an endpoint the platform overrode; files are never attached.
 //! - any other model: the RAG Engine. A create is `POST .../ragCorpora` and the corpus id is the
 //!   provider reference; a search is `POST .../locations/{location}:retrieveContexts` on that
-//!   corpus; deleting a store deletes the corpus with its files (`force=true`). Files are never
-//!   attached: `ragFiles:import` makes Vertex AI embed the file at its own cost and the gateway has
-//!   no metered unit for that ingest, so an attach is refused before anything is sent rather than
-//!   left unbilled ([设计方决定 2026-12-05：裁定 44 跟进]).
+//!   corpus; deleting a store deletes the corpus with its files (`force=true`). A file is attached
+//!   with `ragFiles:import` from the Cloud Storage object the gateway keeps it in: the bucket is
+//!   the deployment's `gcs_bucket` and the object a gateway-generated `litellm/files/{id}`, so a
+//!   `gs://` address a client wrote never reaches the upstream. An attach is not billed to the
+//!   tenant (user ruling 68: as in the reference, the embedding cost Vertex AI charges is the
+//!   operator's, through the upstream bill).
 //!
 //! A view is the gateway's own; `filters`, `ranking_options`, `rewrite_query` and any further
 //! field are refused before anything is sent (the reference forwards an OpenAI filter object
@@ -39,10 +41,12 @@ use litellm_protocol::vector_stores::{
     CreateFileRequest, CreateRequest, SearchRequest, SearchResponse, SearchResult, UpdateRequest,
     VectorStore, VectorStoreFile,
 };
+use litellm_protocol::{Extra, Nullable};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
 
+use crate::gcs::{PARAM_BUCKET, bucket_of, uri};
 use crate::vertex::{VertexAdapter, is_google_endpoint, project_location};
 use crate::{Attempt, JSON, MAX_RESPONSE_BYTES, endpoint, malformed, misconfigured, refused};
 
@@ -57,7 +61,18 @@ const DISCOVERY_HOST: &str = "discoveryengine.googleapis.com";
 const CORPUS_NAME: &str = "litellm-vector-store";
 const CORPUS_DESCRIPTION: &str = "Vector store created via LiteLLM";
 const UNKNOWN_DOCUMENT: &str = "Unknown Document";
+/// The reference ingestion's chunking when the attach names none (`DEFAULT_CHUNK_SIZE`,
+/// `DEFAULT_CHUNK_OVERLAP`).
+pub const DEFAULT_CHUNK_SIZE: u64 = 1000;
+pub const DEFAULT_CHUNK_OVERLAP: u64 = 200;
+/// OpenAI's bounds of a static chunking strategy: 100 to 4096 tokens a chunk, an overlap of at
+/// most half of it.
+const MIN_CHUNK_TOKENS: u64 = 100;
+const MAX_CHUNK_TOKENS: u64 = 4096;
 const MAX_ID_BYTES: usize = 128;
+const RAG_FILES_PAGE: &str = "100";
+const MAX_RAG_FILE_PAGES: usize = 10;
+const MAX_TOKEN_BYTES: usize = 1024;
 
 fn bad_request() -> UpstreamError {
     refused(UpstreamErrorClass::BadRequest)
@@ -220,6 +235,13 @@ struct RagContext {
     page_span: Option<Value>,
 }
 
+/// The gateway file object `uri` names when it is an object of `bucket` the gateway keeps files
+/// in, so the gateway can answer with its own file id.
+fn gateway_object<'a>(uri: &'a str, bucket: &str) -> Option<&'a str> {
+    let object = uri.strip_prefix("gs://")?.strip_prefix(bucket)?.strip_prefix('/')?;
+    crate::files::object_of(object).ok()
+}
+
 fn non_empty(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -242,22 +264,30 @@ fn titled(title: &str) -> String {
     if title.is_empty() { UNKNOWN_DOCUMENT } else { title }.to_owned()
 }
 
-/// The results of a `:retrieveContexts` answer, at most `limit` of them. No file is ever attached
-/// through the gateway, so a hit has no file id and its source URI stays in the attributes.
-pub fn retrieved_results(bytes: &[u8], limit: u32) -> Result<Vec<SearchResult>, UpstreamError> {
+/// The results of a `:retrieveContexts` answer, at most `limit` of them. A source in the
+/// deployment's bucket that is a gateway file answers as that file; any other source has no
+/// file id and stays in the attributes.
+pub fn retrieved_results(
+    bytes: &[u8],
+    bucket: Option<&str>,
+    limit: u32,
+) -> Result<Vec<SearchResult>, UpstreamError> {
     let answer: Retrieved = serde_json::from_slice(bytes).map_err(|_| malformed())?;
     let mut results: Vec<SearchResult> = answer
         .contexts
         .contexts
         .into_iter()
         .map(|context| {
+            let file = bucket
+                .and_then(|bucket| gateway_object(&context.source_uri, bucket))
+                .map(str::to_owned);
             let attributes = attributes([
                 ("sourceUri", json!(context.source_uri)),
                 ("sourceDisplayName", json!(context.display_name)),
                 ("pageSpan", context.page_span.unwrap_or(Value::Null)),
             ]);
             hit(
-                None,
+                file,
                 Some(titled(&context.display_name)),
                 context.score,
                 [context.text],
@@ -445,6 +475,126 @@ pub fn search_api_results(bytes: &[u8], limit: u32) -> Result<Vec<SearchResult>,
         .collect())
 }
 
+fn token_count(value: &Value, field: &str) -> Option<u64> {
+    value.get(field)?.as_u64()
+}
+
+/// The chunk size and overlap of an attach: the reference's defaults for no strategy or
+/// `{"type": "auto"}`, the tokens of `{"type": "static", "static": {...}}` within OpenAI's
+/// bounds; anything else is refused.
+pub fn chunking(strategy: Option<&Value>) -> Result<(u64, u64), UpstreamError> {
+    let Some(strategy) = strategy else {
+        return Ok((DEFAULT_CHUNK_SIZE, DEFAULT_CHUNK_OVERLAP));
+    };
+    let fields = strategy.as_object().ok_or_else(bad_request)?;
+    match fields.get("type").and_then(Value::as_str) {
+        Some("auto") if fields.len() == 1 => Ok((DEFAULT_CHUNK_SIZE, DEFAULT_CHUNK_OVERLAP)),
+        Some("static") if fields.len() == 2 => {
+            let tokens = fields.get("static").ok_or_else(bad_request)?;
+            let size = token_count(tokens, "max_chunk_size_tokens").ok_or_else(bad_request)?;
+            let overlap = token_count(tokens, "chunk_overlap_tokens").ok_or_else(bad_request)?;
+            let named = tokens.as_object().is_some_and(|t| t.len() == 2);
+            if named && (MIN_CHUNK_TOKENS..=MAX_CHUNK_TOKENS).contains(&size) && overlap <= size / 2
+            {
+                Ok((size, overlap))
+            } else {
+                Err(bad_request())
+            }
+        }
+        _ => Err(bad_request()),
+    }
+}
+
+/// The `ragFiles:import` body of the object `gcs_uri` with fixed-length chunking.
+pub fn import_body(gcs_uri: &str, size: u64, overlap: u64) -> Value {
+    json!({
+        "import_rag_files_config": {
+            "gcs_source": {"uris": [gcs_uri]},
+            "rag_file_transformation_config": {
+                "rag_file_chunking_config": {
+                    "fixed_length_chunking": {"chunk_size": size, "chunk_overlap": overlap}
+                }
+            }
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct RagFiles {
+    #[serde(rename = "ragFiles", default)]
+    files: Vec<RagFile>,
+    #[serde(rename = "nextPageToken")]
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RagFile {
+    name: String,
+    #[serde(rename = "gcsSource")]
+    gcs_source: Option<GcsSource>,
+    #[serde(rename = "fileStatus")]
+    status: Option<FileStatus>,
+}
+
+#[derive(Deserialize)]
+struct GcsSource {
+    #[serde(default)]
+    uris: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct FileStatus {
+    state: Option<String>,
+    #[serde(rename = "errorStatus")]
+    error: Option<String>,
+}
+
+fn file_view(object: &str, status: &str, last_error: Nullable<Value>) -> VectorStoreFile {
+    VectorStoreFile {
+        id: object.to_owned(),
+        object: Some("vector_store.file".to_owned()),
+        vector_store_id: None,
+        status: Some(status.to_owned()),
+        usage_bytes: None,
+        last_error,
+        extra: Extra::new(),
+    }
+}
+
+/// The view of an imported file by its RAG file status: `ACTIVE` is completed, `ERROR` failed
+/// with its error status, any other state still in progress.
+fn rag_file_view(object: &str, file: &RagFile) -> VectorStoreFile {
+    let status = file.status.as_ref();
+    match status.and_then(|s| s.state.as_deref()) {
+        Some("ACTIVE") => file_view(object, "completed", Nullable::Absent),
+        Some("ERROR") => {
+            let message = status.and_then(|s| s.error.clone()).unwrap_or_default();
+            let error = json!({"code": "server_error", "message": message});
+            file_view(object, "failed", Nullable::Value(error))
+        }
+        _ => file_view(object, "in_progress", Nullable::Absent),
+    }
+}
+
+fn not_found() -> UpstreamError {
+    UpstreamError {
+        status: Some(404),
+        ..refused(UpstreamErrorClass::NotFound)
+    }
+}
+
+/// The id of a RAG file the upstream listed, which must be a file of `corpus`.
+fn rag_file_id<'a>(name: &'a str, corpus: &str) -> Result<&'a str, UpstreamError> {
+    match name.split('/').collect::<Vec<_>>().as_slice() {
+        ["projects", _, "locations", _, "ragCorpora", found, "ragFiles", id]
+            if *found == corpus && is_plain_id(id) =>
+        {
+            Ok(*id)
+        }
+        _ => Err(malformed()),
+    }
+}
+
 impl VertexAdapter {
     async fn corpus_create(
         &self,
@@ -484,10 +634,18 @@ impl VertexAdapter {
         let corpus = reference_id(store)?;
         let url = endpoint(d.base_url, &corpus_path(d, corpus)?, Some("force=true"));
         let attempt = Attempt::bare(d, credentials);
+        self.delete_at(&attempt, &url).await
+    }
+
+    async fn delete_at(
+        &self,
+        attempt: &Attempt<'_>,
+        url: &Url,
+    ) -> Result<DeleteOutcome, UpstreamError> {
         let out = self
             .sender
-            .request(&attempt, Method::DELETE, &url, Bytes::new(), None, JSON)?;
-        match self.sender.exchange(out, &attempt, MAX_RESPONSE_BYTES).await {
+            .request(attempt, Method::DELETE, url, Bytes::new(), None, JSON)?;
+        match self.sender.exchange(out, attempt, MAX_RESPONSE_BYTES).await {
             Ok(_) => Ok(DeleteOutcome::Deleted),
             Err(error) if error.status == Some(404) => Ok(DeleteOutcome::AlreadyGone),
             Err(error) => Err(error),
@@ -527,9 +685,134 @@ impl VertexAdapter {
         let results = if searches {
             search_api_results(&bytes, limit)?
         } else {
-            retrieved_results(&bytes, limit)?
+            let bucket = d.provider_params.get(PARAM_BUCKET).map(String::as_str);
+            retrieved_results(&bytes, bucket, limit)?
         };
         Ok((page(&query, results), search_usage()))
+    }
+
+    async fn file_import(
+        &self,
+        store: &ProviderResourceRef,
+        call: Call<'_, CreateFileRequest>,
+    ) -> Result<Created<VectorStoreFile>, UpstreamError> {
+        let d = call.deployment;
+        self.pinned(d.base_url)?;
+        let request = &call.request;
+        if request.attributes.is_some() || !request.extra.is_empty() {
+            return Err(bad_request());
+        }
+        let (size, overlap) = chunking(request.chunking_strategy.as_ref())?;
+        let object = crate::files::object_of(&request.file_id)?;
+        let corpus = reference_id(store)?;
+        let body = import_body(&uri(bucket_of(d)?, object), size, overlap);
+        let body = serde_json::to_vec(&body).map_err(|_| refused(UpstreamErrorClass::Server))?;
+        let url = endpoint(
+            d.base_url,
+            &format!("{}/ragFiles:import", corpus_path(d, corpus)?),
+            None,
+        );
+        let attempt = Attempt::of(&call);
+        let out = self.sender.post(&attempt, &url, Bytes::from(body), JSON)?;
+        let bytes = self
+            .sender
+            .exchange(out, &attempt, MAX_RESPONSE_BYTES)
+            .await?;
+        serde_json::from_slice::<Named>(&bytes).map_err(|_| malformed())?;
+        Ok(Created {
+            reference: ProviderResourceRef::new(object),
+            view: file_view(object, "in_progress", Nullable::Absent),
+        })
+    }
+
+    /// The RAG file of `corpus` imported from `gcs_uri`, looked up over at most
+    /// [`MAX_RAG_FILE_PAGES`] pages of the corpus's files.
+    async fn rag_file(
+        &self,
+        attempt: &Attempt<'_>,
+        d: &DeploymentView<'_>,
+        corpus: &str,
+        gcs_uri: &str,
+    ) -> Result<Option<RagFile>, UpstreamError> {
+        let base = endpoint(d.base_url, &format!("{}/ragFiles", corpus_path(d, corpus)?), None);
+        let mut token: Option<String> = None;
+        for _ in 0..MAX_RAG_FILE_PAGES {
+            let mut url = base.clone();
+            {
+                let mut query = url.query_pairs_mut();
+                query.append_pair("pageSize", RAG_FILES_PAGE);
+                if let Some(token) = token.as_deref() {
+                    query.append_pair("pageToken", token);
+                }
+            }
+            let out = self
+                .sender
+                .request(attempt, Method::GET, &url, Bytes::new(), None, JSON)?;
+            let bytes = self
+                .sender
+                .exchange(out, attempt, MAX_RESPONSE_BYTES)
+                .await?;
+            let listed: RagFiles = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
+            let found = listed.files.into_iter().find(|file| {
+                file.gcs_source
+                    .as_ref()
+                    .is_some_and(|source| source.uris.iter().any(|u| u == gcs_uri))
+            });
+            if found.is_some() {
+                return Ok(found);
+            }
+            match listed.next_page_token.filter(|t| !t.is_empty()) {
+                Some(next) if next.len() <= MAX_TOKEN_BYTES => token = Some(next),
+                Some(_) => return Err(malformed()),
+                None => return Ok(None),
+            }
+        }
+        tracing::warn!(corpus, "vertex_rag_file_listing_page_limit");
+        Ok(None)
+    }
+
+    async fn file_get(
+        &self,
+        d: &DeploymentView<'_>,
+        credentials: &ResolvedCredentials,
+        store: &ProviderResourceRef,
+        file: &ProviderResourceRef,
+    ) -> Result<VectorStoreFile, UpstreamError> {
+        self.pinned(d.base_url)?;
+        if search_deployment(d) {
+            return Err(bad_request());
+        }
+        let object = crate::files::object_of(file.expose())?;
+        let corpus = reference_id(store)?;
+        let gcs_uri = uri(bucket_of(d)?, object);
+        let attempt = Attempt::bare(d, credentials);
+        match self.rag_file(&attempt, d, corpus, &gcs_uri).await? {
+            Some(found) => Ok(rag_file_view(object, &found)),
+            None => Err(not_found()),
+        }
+    }
+
+    async fn file_delete(
+        &self,
+        d: &DeploymentView<'_>,
+        credentials: &ResolvedCredentials,
+        store: &ProviderResourceRef,
+        file: &ProviderResourceRef,
+    ) -> Result<DeleteOutcome, UpstreamError> {
+        self.pinned(d.base_url)?;
+        if search_deployment(d) {
+            return Err(bad_request());
+        }
+        let object = crate::files::object_of(file.expose())?;
+        let corpus = reference_id(store)?;
+        let gcs_uri = uri(bucket_of(d)?, object);
+        let attempt = Attempt::bare(d, credentials);
+        let Some(found) = self.rag_file(&attempt, d, corpus, &gcs_uri).await? else {
+            return Ok(DeleteOutcome::AlreadyGone);
+        };
+        let id = rag_file_id(&found.name, corpus)?;
+        let path = format!("{}/ragFiles/{id}", corpus_path(d, corpus)?);
+        self.delete_at(&attempt, &endpoint(d.base_url, &path, None)).await
     }
 }
 
@@ -571,30 +854,33 @@ impl VectorStoresProvider for VertexAdapter {
 
     fn create_file_on<'a>(
         &'a self,
-        _: &'a ProviderResourceRef,
-        _: Call<'a, CreateFileRequest>,
+        store: &'a ProviderResourceRef,
+        call: Call<'a, CreateFileRequest>,
     ) -> ProviderFuture<'a, Created<VectorStoreFile>> {
-        ingest_refused()
+        if search_deployment(call.deployment) {
+            return ingest_refused();
+        }
+        Box::pin(self.file_import(store, call))
     }
 
     fn get_file_on<'a>(
         &'a self,
-        _: &'a DeploymentView<'a>,
-        _: &'a ResolvedCredentials,
-        _: &'a ProviderResourceRef,
-        _: &'a ProviderResourceRef,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        store: &'a ProviderResourceRef,
+        file: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, VectorStoreFile> {
-        ingest_refused()
+        Box::pin(self.file_get(d, c, store, file))
     }
 
     fn delete_file_on<'a>(
         &'a self,
-        _: &'a DeploymentView<'a>,
-        _: &'a ResolvedCredentials,
-        _: &'a ProviderResourceRef,
-        _: &'a ProviderResourceRef,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        store: &'a ProviderResourceRef,
+        file: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, DeleteOutcome> {
-        ingest_refused()
+        Box::pin(self.file_delete(d, c, store, file))
     }
 
     fn search_on<'a>(
