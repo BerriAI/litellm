@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
 import anyio
 import anyio.lowlevel
-import httpx
 import tiktoken
 from pydantic import BaseModel, TypeAdapter
 from tiktoken.model import MODEL_TO_ENCODING
@@ -65,8 +64,8 @@ from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEnc
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding, HuggingFace
 from litellm.litellm_core_utils.deployment_pricing import deployment_pricing_models
-from litellm.litellm_core_utils.url_utils import safe_get
-from litellm.llms.custom_httpx.http_handler import get_httpx_client, header_value
+from litellm.litellm_core_utils.prompt_templates.image_handling import fetch_remote_image
+from litellm.llms.custom_httpx.http_handler import get_httpx_client
 from litellm.rust_bridge.tokenizer import get_encoding
 from litellm.types.llms.anthropic import (
     AnthropicContentParamSource,
@@ -272,27 +271,18 @@ def get_image_dimensions(
     Returns:
         Tuple[int, int]: The width and height of the image.
     """
-    img_data = None
     if data.startswith(("http://", "https://")):
-        try:
-            client: Final = get_httpx_client()
-            response: Final[httpx.Response] = safe_get(client, data)
-            max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
-            content_length: Final[str | None] = header_value(response.headers, "Content-Length")
-            if content_length is not None and int(content_length) > max_bytes:
-                pass  # skip download; img_data stays None
-            else:
-                body: Final = response.read()
-                if len(body) <= max_bytes:
-                    img_data = body
-        except Exception:
-            pass
-    if img_data is None:
-        # Not a URL or fetch failed — assume base64
-        _header, encoded = data.split(",", 1)
-        img_data = base64.b64decode(encoded)
+        return _image_dimensions_from_bytes(_remote_image_bytes(data))
+    _header, encoded = data.split(",", 1)
+    return _image_dimensions_from_bytes(base64.b64decode(encoded))
 
-    return _image_dimensions_from_bytes(img_data)
+
+def _remote_image_bytes(url: str) -> bytes:
+    try:
+        return fetch_remote_image(get_httpx_client().client, url).content
+    except Exception as e:
+        verbose_logger.debug("Counting %s at the default image size because its download failed: %s", url, e)
+        return b""
 
 
 def _image_dimensions_from_bytes(img_data: bytes) -> tuple[int, int]:
