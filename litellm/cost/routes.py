@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, TypeAlias
 
 from litellm.cost.image.dispatch import CostCalculatorUtils
-from litellm.cost.shared.constants import A2A_CALL_TYPES, MCP_CALL_TYPE, SEARCH_CALL_TYPES
+from litellm.cost.shared.constants import A2A_CALL_TYPES, MCP_CALL_TYPE, SEARCH_CALL_TYPES, VIDEO_CALL_TYPES
 from litellm.types.utils import ImageResponse
 
 if TYPE_CHECKING:
@@ -54,15 +54,21 @@ class ImageRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class VideoRoute:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
 class UnroutedCall:
     """A call type that has no route of its own yet and is still priced by the shared body of `completion_cost`"""
 
 
-CostRoute: TypeAlias = A2ARoute | McpRoute | SearchRoute | ImageRoute | UnroutedCall
+CostRoute: TypeAlias = A2ARoute | McpRoute | SearchRoute | ImageRoute | VideoRoute | UnroutedCall
 
 _A2A_ROUTE: Final = A2ARoute()
 _MCP_ROUTE: Final = McpRoute()
 _SEARCH_ROUTE: Final = SearchRoute()
+_VIDEO_ROUTE: Final = VideoRoute()
 _UNROUTED_CALL: Final = UnroutedCall()
 
 
@@ -77,4 +83,6 @@ def cost_route(request: CostRequest) -> CostRoute:
         request.completion_response, ImageResponse
     ):
         return ImageRoute(request.completion_response)
+    if request.call_type in VIDEO_CALL_TYPES:
+        return _VIDEO_ROUTE
     return _UNROUTED_CALL

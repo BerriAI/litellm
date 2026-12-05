@@ -1,14 +1,20 @@
+from __future__ import annotations
+
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.model_cost_table import published
 from litellm.types.utils import ModelInfo
+
+if TYPE_CHECKING:
+    from litellm.cost.routes import CostRequest
+    from litellm.cost.shared.candidates import Candidate
 
 _VIDEO_USAGE_NUMBER: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
 _VIDEO_COST_INFO: Final = TypeAdapter(Mapping[str, object])
@@ -154,3 +160,54 @@ def _video_cost_info(model: str, custom_llm_provider: str | None) -> Mapping[str
         (candidate for candidate in models_to_check if candidate is not None and candidate in cost_map), None
     )
     return _VIDEO_COST_INFO.validate_python(cost_map[matched_model]) if matched_model is not None else None
+
+
+_VIDEO_COST_CALCULATOR: Final[VideoGenerationCostCalculator] = ProviderVideoGenerationCostCalculator()
+
+
+def video_cost(request: CostRequest) -> float:
+    from litellm.cost.shared.candidates import model_name_candidates, price_first_candidate
+    from litellm.cost.shared.model_resolution import deployment_model_info
+    from litellm.cost.shared.response_usage import with_known_usage_object
+
+    response: Final = request.completion_response
+    custom_llm_provider: Final = (
+        request.pricing_provider if request.pricing_provider is not None else request.custom_llm_provider
+    )
+
+    def price(candidate: Candidate) -> float:
+        return _VIDEO_COST_CALCULATOR.calculate(
+            VideoGenerationCostRequest(
+                model=candidate.model,
+                custom_llm_provider=candidate.custom_llm_provider,
+                usage=attribute_or_none(response, "usage"),
+                model_info=deployment_model_info(
+                    request.litellm_logging_obj, request.custom_pricing, request.router_model_id
+                ),
+                requested_model=request.model,
+            )
+        )
+
+    candidates: Final = model_name_candidates(
+        model=request.model,
+        completion_response=response,
+        custom_llm_provider=custom_llm_provider,
+        custom_pricing=request.custom_pricing,
+        base_model=request.base_model,
+        router_model_id=request.router_model_id,
+        region_name=request.region_name,
+        optional_params=request.optional_params,
+        litellm_logging_obj=request.litellm_logging_obj,
+    )
+    usage: Final = attribute_or_none(response, "usage")
+    if isinstance(usage, BaseModel):
+        with_known_usage_object(response, usage)
+    return price_first_candidate(
+        candidates,
+        completion_response=response,
+        custom_llm_provider=custom_llm_provider,
+        pricing_provider=request.pricing_provider,
+        region_name=request.region_name,
+        litellm_logging_obj=request.litellm_logging_obj,
+        price=price,
+    )

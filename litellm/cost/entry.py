@@ -22,7 +22,16 @@ from litellm.cost.realtime.calculator import (
     handle_realtime_stream_cost_calculation,
     split_responses_ws_logging_object_by_service_tier,
 )
-from litellm.cost.routes import A2ARoute, CostRequest, ImageRoute, McpRoute, SearchRoute, UnroutedCall, cost_route
+from litellm.cost.routes import (
+    A2ARoute,
+    CostRequest,
+    ImageRoute,
+    McpRoute,
+    SearchRoute,
+    UnroutedCall,
+    VideoRoute,
+    cost_route,
+)
 from litellm.cost.search.calculator import search_cost
 from litellm.cost.shared.candidates import model_name_candidates, resolved_candidate
 from litellm.cost.shared.constants import (
@@ -33,7 +42,6 @@ from litellm.cost.shared.constants import (
     RERANK_CALL_TYPES,
     SPEECH_CALL_TYPES,
     TRANSCRIPTION_CALL_TYPES,
-    VIDEO_CALL_TYPES,
     SupportsGetWithDefault,
 )
 from litellm.cost.shared.model_resolution import (
@@ -49,7 +57,6 @@ from litellm.cost.shared.model_resolution import (
     select_model_name_for_cost_calc,
     serving_provider,
 )
-from litellm.cost.shared.model_resolution import deployment_model_info as _deployment_model_info
 from litellm.cost.shared.model_resolution import response_api_base as _response_api_base
 from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.cost.shared.provider_costs import get_additional_costs
@@ -75,12 +82,8 @@ from litellm.cost.shared.tool_call_cost_tracking import StandardBuiltInToolCostT
 from litellm.cost.shared.usage import InteractionsUsageObjectTransformation, TranscriptionUsageObjectTransformation
 from litellm.cost.speech.calculator import speech_billed_characters
 from litellm.cost.transcription.calculator import transcription_duration_for_cost
-from litellm.cost.video.calculator import (
-    ProviderVideoGenerationCostCalculator,
-    VideoGenerationCostCalculator,
-    VideoGenerationCostRequest,
-)
-from litellm.litellm_core_utils.core_helpers import attribute_or_none, billed_usage_cost, require_attributes
+from litellm.cost.video.calculator import video_cost
+from litellm.litellm_core_utils.core_helpers import billed_usage_cost, require_attributes
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.responses.utils import ResponseAPILoggingUtils
@@ -111,8 +114,6 @@ from litellm.utils import (
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
-
-_VIDEO_COST_CALCULATOR: Final[VideoGenerationCostCalculator] = ProviderVideoGenerationCostCalculator()
 
 
 def _cost_map_priced_input_output(
@@ -365,6 +366,8 @@ def completion_cost(
                 return search_cost(request)
             case ImageRoute(response=image_response):
                 return image_cost(request, image_response)
+            case VideoRoute():
+                return video_cost(request)
             case UnroutedCall():
                 pass
             case _ as unreachable:
@@ -596,17 +599,7 @@ def completion_cost(
                     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
                 resolved = resolved_candidate(model, custom_llm_provider, None)
                 model, custom_llm_provider = resolved.model, resolved.custom_llm_provider
-                if call_type in VIDEO_CALL_TYPES:
-                    return _VIDEO_COST_CALCULATOR.calculate(
-                        VideoGenerationCostRequest(
-                            model=model,
-                            custom_llm_provider=custom_llm_provider,
-                            usage=attribute_or_none(completion_response, "usage"),
-                            model_info=_deployment_model_info(litellm_logging_obj, custom_pricing, router_model_id),
-                            requested_model=requested_model,
-                        )
-                    )
-                elif call_type in SPEECH_CALL_TYPES:
+                if call_type in SPEECH_CALL_TYPES:
                     prompt_characters = speech_billed_characters(
                         completion_response if isinstance(completion_response, HttpxBinaryResponseContent) else None,
                         prompt,
