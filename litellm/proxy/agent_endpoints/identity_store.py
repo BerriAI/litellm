@@ -22,6 +22,8 @@ from litellm.types.proxy.agent_identity import (
 )
 
 _AGENT_IDENTITIES_TARGET: Final = "agent_identities"
+_UNBOUND_CLIENT: Final = "__litellm_unbound_agent_client__"
+_UNBOUND_CLIENT_TTL_SECONDS: Final = 30
 
 
 async def evict_cached_bindings(cache: UserApiKeyCache, keys: Iterable[tuple[str, str, str]]) -> None:
@@ -98,10 +100,15 @@ class AgentIdentityStore:
         return None
 
     @with_service_target(_AGENT_IDENTITIES_TARGET)
-    async def _bound_agent_id(self, provider: str, tenant_id: str, client_id: str) -> str | AgentIdentityFailure | None:
+    async def _bound_agent_id(
+        self, provider: str, tenant_id: str, client_id: str, *, check_retired: bool = True
+    ) -> str | AgentIdentityFailure | None:
         cache_key: Final = AuthObject.agent_identity(provider, tenant_id, client_id)
         cached: Final[object] = await self.cache.async_get_cache(key=cache_key) if self.cache is not None else None
-        if isinstance(cached, str):
+        if cached == _UNBOUND_CLIENT:
+            if not check_retired:
+                return None
+        elif isinstance(cached, str):
             return cached
         lease: Final = await self.cache.lease(cache_key) if self.cache is not None else None
         where: Final[LiteLLM_AgentIdentityWhereUniqueInput] = {
@@ -116,7 +123,11 @@ class AgentIdentityStore:
         except Exception:
             return AgentIdentityFailure(code="policy_unavailable", message="Agent identity could not be loaded")
         if row is None:
-            return await self.unbound_client(where)
+            if check_retired:
+                return await self.unbound_client(where)
+            if self.cache is not None and lease is not None:
+                _ = await self.cache.async_set_leased(lease, _UNBOUND_CLIENT, _UNBOUND_CLIENT_TTL_SECONDS)
+            return None
         if self.cache is not None and lease is not None:
             _ = await self.cache.async_set_leased(lease, row.agent_id, get_management_object_ttl(self.cache))
         return row.agent_id
