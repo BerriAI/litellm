@@ -6191,9 +6191,10 @@ def test_json_tool_is_forced_only_when_the_model_will_not_think(
     assert "outputConfig" not in request
     assert [tool["toolSpec"]["name"] for tool in request["toolConfig"]["tools"]] == ["json_tool_call"]
     assert (request["toolConfig"].get("toolChoice") == _JSON_TOOL_CHOICE) is forced
-    assert (
-        request["toolConfig"]["tools"][0]["toolSpec"]["description"]
-        == f"{RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION} The capital of a country"
+    assert request["toolConfig"]["tools"][0]["toolSpec"]["description"] == (
+        "The capital of a country"
+        if forced
+        else f"{RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION} The capital of a country"
     )
 
 
