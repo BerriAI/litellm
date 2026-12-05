@@ -20749,6 +20749,41 @@ async def test_disabling_config_openapi_server_preserves_tools_of_longer_alias(m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("local_delete", [True, False], ids=["deleting-worker", "peer-worker"])
+@pytest.mark.parametrize("disabled", [False, True], ids=["enabled-yaml", "disabled-yaml"])
+async def test_catalog_restores_yaml_openapi_after_db_removal(monkeypatch, tmp_path, local_delete, disabled):
+    from litellm.proxy.mcp_server import tool_registry
+
+    registry = tool_registry.MCPToolRegistry()
+    monkeypatch.setattr(tool_registry, "global_mcp_tool_registry", registry)
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({"openapi": "3.0.0", "paths": {"/list": {"get": {"operationId": "list"}}}}))
+    row = _catalog_row("database").model_copy(update={"spec_path": str(spec)})
+    read_rows = AsyncMock(return_value=[row])
+    revisions = AsyncMock(return_value=_revision_row(7))
+    _catalog_database(monkeypatch, read_rows, revisions)
+    manager = MCPServerManager()
+    await manager.load_servers_from_config(
+        {"configured": {"server_id": row.server_id, "url": "https://example.com", "spec_path": str(spec)}}
+    )
+    assert (await manager.catalog.list())[row.server_id].name == "database"
+    revisions.return_value = _revision_row(8, overrides={row.server_id: disabled})
+    assert not (await manager.catalog.list())[row.server_id].disabled
+    shadowed_tools = {tool.name for tool in registry.list_tools()}
+
+    read_rows.return_value = []
+    revisions.return_value = _revision_row(9, overrides={row.server_id: disabled})
+    if local_delete:
+        manager.remove_server(row)
+        await manager.reload_servers_from_database()
+
+    fallback = (await manager.catalog.list())[row.server_id]
+    assert (fallback.name, fallback.disabled) == ("configured", disabled)
+    assert {tool.name for tool in registry.list_tools()} == (set() if disabled else {"configured-list"})
+    assert shadowed_tools == {"database-list"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("initially_disabled", [True, False], ids=["reenable", "restart"])
 async def test_missing_config_openapi_spec_does_not_block_catalog_and_retries(
     monkeypatch, tmp_path, initially_disabled

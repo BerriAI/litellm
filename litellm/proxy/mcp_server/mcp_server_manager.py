@@ -3336,6 +3336,7 @@ class MCPServerManager:
         """
         self.invalidate_server_definition_caches(server.server_id)
         self.remove_server_tool_routing(server)
+        self.catalog.schedule_config_openapi_restore(server.server_id)
 
     def remove_server_tool_routing(self, server: MCPServer) -> None:
         from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry

@@ -362,9 +362,12 @@ class CatalogSnapshots:
         initial_tools: Final = MappingProxyType(dict(global_mcp_tool_registry.published_tools))
         try:
             with global_mcp_tool_registry.catalog_scope(initial_tools) as staged_tools:
-                registered_all: Final = await self._reload(reuse_unchanged=reuse_unchanged)
+                registered_all, unshadowed = await self._reload(reuse_unchanged=reuse_unchanged)
                 refreshed_config: Final = await self._publish_config_refresh(
-                    config_identities, staged_config, retry_openapi=not reuse_unchanged
+                    config_identities,
+                    staged_config,
+                    unshadowed=unshadowed,
+                    retry_openapi=not reuse_unchanged,
                 )
                 refreshed_openapi: Final = (
                     server
@@ -454,6 +457,7 @@ class CatalogSnapshots:
         identities: Mapping[str, str],
         staged_config: Mapping[str, MCPServer],
         *,
+        unshadowed: Container[str],
         retry_openapi: bool,
     ) -> tuple[MCPServer, ...]:
         next_config: Final = {
@@ -462,13 +466,19 @@ class CatalogSnapshots:
             else value
             for key, value in self.manager.config_mcp_servers.items()
         }
+        visible_config: Final = next_config.keys() - self.manager.registry.keys()
+        openapi_retries: Final = self._pending_config_openapi if retry_openapi else frozenset()
         refreshed: Final = tuple(
             server
             for key, server in next_config.items()
-            if server.disabled != self.manager.config_mcp_servers[key].disabled
-            or (retry_openapi and key in self._pending_config_openapi)
+            if key in visible_config
+            and (
+                server.disabled != self.manager.config_mcp_servers[key].disabled
+                or key in openapi_retries
+                or (key in unshadowed and server.spec_path)
+            )
         )
-        self._pending_config_openapi = self._pending_config_openapi.intersection(next_config)
+        self._pending_config_openapi = self._pending_config_openapi.intersection(visible_config)
         for server in refreshed:
             self.manager.remove_server_tool_routing(server)
             await self.register_config_openapi_tools(server)
@@ -479,6 +489,10 @@ class CatalogSnapshots:
         self.manager.reconcile_oauth_discovery_slots_for_servers(refreshed)
         self.manager.prime_oauth_metadata_discovery_for_servers(refreshed)
         return refreshed
+
+    def schedule_config_openapi_restore(self, server_id: str) -> None:
+        if (fallback := self.manager.config_mcp_servers.get(server_id)) is not None and fallback.spec_path:
+            self._pending_config_openapi |= {server_id}
 
     async def register_config_openapi_tools(self, server: MCPServer) -> None:
         try:
@@ -566,7 +580,7 @@ class CatalogSnapshots:
 
         return new_registry
 
-    async def _reload(self, *, reuse_unchanged: bool) -> bool:
+    async def _reload(self, *, reuse_unchanged: bool) -> tuple[bool, frozenset[str]]:
         from litellm.proxy.management_endpoints.mcp_management_endpoints import (
             get_prisma_client_or_throw,
         )
@@ -604,7 +618,9 @@ class CatalogSnapshots:
                 # so the tools are stored in the global registry under the same
                 # prefix that lookups will use.
                 if new_server is not previous_registry.get(server_id):
-                    if previous_server := previous_registry.get(server_id):
+                    if previous_server := previous_registry.get(server_id) or self.manager.config_mcp_servers.get(
+                        server_id
+                    ):
                         self.manager.remove_server_tool_routing(previous_server)
                     await self.manager.maybe_register_openapi_tools(new_server, initialize_mapping=False)
                 registered_registry[server_id] = new_server
@@ -669,7 +685,8 @@ class CatalogSnapshots:
                 ", ".join(sorted(capturing_config_server_ids)),
             )
         self._warned_capturing_config_server_ids = capturing_config_server_ids
-        return len(registered_registry) == len(raw_rows)
+        unshadowed: Final = frozenset((previous_registry.keys() | new_registry.keys()) - registered_registry.keys())
+        return len(registered_registry) == len(raw_rows), unshadowed
 
 
 def catalog_operation(
