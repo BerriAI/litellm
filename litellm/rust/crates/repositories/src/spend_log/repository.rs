@@ -35,6 +35,12 @@ const INSERT_SPEND_LOGS: Call = Call {
     operation: None,
 };
 
+const REPLICATION_CONFIGURED: Call = Call {
+    call_type: "query_raw",
+    table: Some("LiteLLM_SpendLogReplication"),
+    operation: None,
+};
+
 /// Whose spend a window sum adds up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpendLogOwner {
@@ -47,6 +53,7 @@ pub enum SpendLogOwner {
 /// Reads `LiteLLM_SpendLogs`.
 ///
 /// Also writes request logs and their ledger deliveries on the writer.
+#[derive(Clone)]
 pub struct SpendLogRepository {
     database: Database,
 }
@@ -54,6 +61,22 @@ pub struct SpendLogRepository {
 impl SpendLogRepository {
     pub fn new(database: Database) -> Self {
         Self { database }
+    }
+
+    pub async fn replication_configured(&self) -> Result<bool, Error> {
+        self.database
+            .run(REPLICATION_CONFIGURED, || async {
+                let mut session = self.database.open_session(Side::Writer).await?;
+                match queries::replication_configured(session.executor()).await {
+                    Err(Error::Query(sqlx::Error::Database(error)))
+                        if error.code().as_deref() == Some("42P01") =>
+                    {
+                        Ok(false)
+                    }
+                    result => result,
+                }
+            })
+            .await
     }
 
     /// The total spend `owner_id` logged at or after `since`, zero when it logged none.

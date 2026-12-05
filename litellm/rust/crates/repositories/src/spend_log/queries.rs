@@ -11,6 +11,14 @@ use litellm_db::Error;
 
 use super::SpendLogOwner;
 
+pub(super) async fn replication_configured(executor: impl PgExecutor<'_>) -> Result<bool, Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/replication_configured.sql")
+            .fetch_one(executor)
+            .await?,
+    )
+}
+
 macro_rules! window_spend_sql {
     ($column:literal) => {
         concat!(
