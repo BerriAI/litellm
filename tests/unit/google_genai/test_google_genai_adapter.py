@@ -1699,7 +1699,7 @@ def _tool_call_stream_chunk(
             )
         ],
         created=1234567890,
-        model="claude-sonnet-4-5",
+        model="claude-sonnet-5-5",
         object="chat.completion.chunk",
     )
 
@@ -2212,7 +2212,7 @@ def test_outbound_generate_content_preserves_and_roundtrips_tool_call_ids() -> N
             )
         ],
         created=1234567890,
-        model="claude-sonnet-4-5",
+        model="claude-sonnet-5-5",
         object="chat.completion",
         usage=Usage(prompt_tokens=10, completion_tokens=12, total_tokens=22),
     )
