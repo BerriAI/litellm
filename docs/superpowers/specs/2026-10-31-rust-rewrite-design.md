@@ -1501,7 +1501,7 @@ deployment 可以覆盖的只有：`base_url`（仅当 `base_url_override = depl
 | a2a | B10a | B10b | B10c | R2 | R2 | R2 | 原生 |
 
 共 18 个桥接器，全部位于 `app::bridge`，每个是一对纯函数（请求方向、响应与流方向）加有损字段表。provider 适配器不包含任何跨协议桥接代码，新增 provider 只需声明原生协议，桥接可达性由矩阵自动推导。
- **[实现期回写 2026-12-05，收尾核对，截至 main `87106d40e0`]**：18 个桥接器的纯函数都在 `app::bridge`，但"可达性由矩阵自动推导"尚未成立：端点只有 completions（B7a）、messages（B3）、responses（B5）与 generateContent（B8a–c）覆盖 `serves_bridge`，chat 端点仍为 false（`app/inference/mod.rs`），其余桥接器（B1、B2、B4、B6、B7b、B7c、B9、B10）没有端点接入，相应请求得到 `BridgeUnavailable`；接线归 bridges-wiring 线。
+ **[实现期回写 2026-12-05，收尾核对，截至 main `87106d40e0`]**：18 个桥接器的纯函数都在 `app::bridge`，但"可达性由矩阵自动推导"尚未成立：端点只有 completions（B7a）、messages（B3）、responses（B5）与 generateContent（B8a–c）覆盖 `serves_bridge`，chat 端点仍为 false（`app/inference/mod.rs`），其余桥接器（B1、B2、B4、B6、B7b、B7c、B9、B10）没有端点接入，相应请求得到 `BridgeUnavailable`；接线归 bridges-wiring 线。**[合并回写 2026-12-05]** 本条已由 bridges-wiring 的回写取代：B1、B2、B4、B6、B7b、B7c、B9 均已接线，B10 仍为 DESIGN-GAP（见 §7.5.3 管道接线条目）。
 旧系统对应实现（用于有损字段表的核对，不复用代码）：
 
 | 桥接 | 旧系统实现 |
