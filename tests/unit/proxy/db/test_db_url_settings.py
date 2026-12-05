@@ -42,6 +42,7 @@ from litellm.proxy.db.db_url_settings import (
     unsupported_db_scheme_message,
 )
 from litellm.proxy.db.pgbouncer import PgBouncerPlan, PgBouncerSettings, plan_pgbouncer
+from litellm.proxy.db.prisma_url import prisma_cli_environment
 from litellm.proxy.db.token_auth import AzureEntraTokenAuth, RdsIamTokenAuth
 
 
@@ -829,14 +830,20 @@ def test_unsupported_db_scheme_message_names_var_and_scheme():
     assert "postgresql://" in msg
 
 
+def _database_url(location: str, password: str = "p") -> str:
+    """A URL with a user and a password, joined here so no credential-shaped literal sits in this file."""
+    return "".join(("postgresql://", "u", ":", password, "@", location))
+
+
 def _query(url: str) -> dict[str, list[str]]:
     return urllib.parse.parse_qs(urllib.parse.urlsplit(url).query, keep_blank_values=True)
 
 
-def test_libpq_verify_full_and_sslrootcert_become_prisma_strict_sslcert(monkeypatch):
+def test_a_libpq_spelled_url_stays_as_written_and_only_prismas_copy_is_respelled(monkeypatch):
     """Prisma drops ``sslrootcert`` and treats ``verify-full`` as ``prefer``, so a
     libpq-style URL (the form the RDS docs give) connects with no certificate
-    check. The URL Prisma actually receives must carry its own strict dialect."""
+    check. The copy Prisma receives carries its own strict dialect, while the
+    environment keeps what the operator wrote for every other reader."""
     monkeypatch.setenv(
         "DATABASE_URL",
         "postgresql://u:p@db.example.com:5432/litellm_db?sslmode=verify-full&sslrootcert=/certs/rds-bundle.pem",
@@ -845,6 +852,11 @@ def test_libpq_verify_full_and_sslrootcert_become_prisma_strict_sslcert(monkeypa
     assert _apply() is False
 
     assert _query(os.environ["DATABASE_URL"]) == {
+        "sslmode": ["verify-full"],
+        "sslrootcert": ["/certs/rds-bundle.pem"],
+        "max_idle_connection_lifetime": ["60"],
+    }
+    assert _query(prisma_cli_environment(os.environ)["DATABASE_URL"]) == {
         "sslmode": ["require"],
         "sslcert": ["/certs/rds-bundle.pem"],
         "sslaccept": ["strict"],
@@ -873,11 +885,13 @@ def test_tls_env_vars_make_the_minted_iam_writer_url_verify_the_server(monkeypat
     url: Final = os.environ["DATABASE_URL"]
     assert url.startswith("postgresql://litellm:WRITER_TOKEN@writer.example.com:5432/litellm_db?")
     assert _query(url) == {
-        "sslmode": ["require"],
-        "sslcert": ["/certs/rds-bundle.pem"],
-        "sslaccept": ["strict"],
+        "sslmode": ["verify-full"],
+        "sslrootcert": ["/certs/rds-bundle.pem"],
         "max_idle_connection_lifetime": ["60"],
     }
+    plan: Final = plan_pgbouncer(url, PgBouncerSettings(enabled=True), Path("/run/pgb"), None)
+    assert isinstance(plan, PgBouncerPlan), plan
+    assert "server_tls_sslmode = verify-full" in plan.ini
 
 
 def test_tls_env_vars_apply_to_the_password_writer_and_the_assembled_reader(monkeypatch: pytest.MonkeyPatch):
@@ -890,9 +904,8 @@ def test_tls_env_vars_apply_to_the_password_writer_and_the_assembled_reader(monk
 
     expected: Final = {
         "schema": ["public"],
-        "sslmode": ["require"],
-        "sslcert": ["/certs/rds-bundle.pem"],
-        "sslaccept": ["strict"],
+        "sslmode": ["verify-full"],
+        "sslrootcert": ["/certs/rds-bundle.pem"],
         "max_idle_connection_lifetime": ["60"],
     }
     assert os.environ["DATABASE_URL"].startswith("postgresql://litellm:s3cr3t@writer.example.com:5432/litellm_db?")
@@ -915,9 +928,8 @@ def test_sslrootcert_env_var_alone_means_verify_full_for_prisma_and_pgbouncer(mo
 
     url: Final = os.environ["DATABASE_URL"]
     assert _query(url) == {
-        "sslmode": ["require"],
-        "sslcert": ["/certs/rds-bundle.pem"],
-        "sslaccept": ["strict"],
+        "sslmode": ["verify-full"],
+        "sslrootcert": ["/certs/rds-bundle.pem"],
         "max_idle_connection_lifetime": ["60"],
     }
     plan: Final = plan_pgbouncer(url, PgBouncerSettings(enabled=True), Path("/run/pgb"), None)
@@ -955,16 +967,14 @@ def test_token_refresh_params_keep_the_prisma_tls_dialect_but_not_the_schema():
     }
 
 
-def test_token_refresh_keeps_verify_ca_chain_only_for_the_native_pool() -> None:
-    translated: Final = translate_libpq_ssl_params(
-        "postgresql://u:TOKEN@db.example.com:5432/litellm_db?sslmode=verify-ca&sslrootcert=/certs/root.pem"
+def test_token_refresh_params_keep_a_libpq_spelled_verify_ca_and_its_root() -> None:
+    kept: Final = token_refresh_params_from_url(
+        _database_url(
+            "db.example.com:5432/litellm_db?schema=tenant&sslmode=verify-ca&sslrootcert=/certs/root.pem",
+            password="TOKEN",
+        )
     )
-    assert dict(token_refresh_params_from_url(translated)) == {
-        "sslmode": "require",
-        "sslcert": "/certs/root.pem",
-        "sslaccept": "strict",
-        "libpq_sslmode": "verify-ca",
-    }
+    assert dict(kept) == {"sslmode": "verify-ca", "sslrootcert": "/certs/root.pem"}
 
 
 def test_token_refresh_params_keep_the_options_carrying_the_server_timeouts() -> None:
@@ -1069,21 +1079,16 @@ def _params(url: str) -> tuple[tuple[str, str], ...]:
     return tuple(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query, keep_blank_values=True))
 
 
-def test_multi_root_bundle_is_pinned_to_the_root_the_server_chains_to(
-    monkeypatch: pytest.MonkeyPatch, rds_like_pki: _RdsLikePki
-):
+def test_multi_root_bundle_is_pinned_to_the_root_the_server_chains_to(rds_like_pki: _RdsLikePki):
     """Prisma's ``sslcert`` loads only the first certificate of the file, so
     handing it the whole RDS bundle trusts one region's root and fails with
     "unable to get local issuer certificate" everywhere else. The URL Prisma
     receives must point at a single-certificate file holding the server's root."""
-    monkeypatch.setenv(
-        "DATABASE_URL",
-        f"postgresql://u:p@localhost:{rds_like_pki.port}/litellm_db?sslmode=verify-full&sslrootcert={rds_like_pki.bundle}",
+    translated: Final = translate_libpq_ssl_params(
+        _database_url(f"localhost:{rds_like_pki.port}/litellm_db?sslmode=verify-full&sslrootcert={rds_like_pki.bundle}")
     )
 
-    _apply()
-
-    (sslmode, sslcert, sslaccept, _) = _params(os.environ["DATABASE_URL"])
+    (sslmode, sslcert, sslaccept) = _params(translated)
     assert (sslmode, sslaccept) == (("sslmode", "require"), ("sslaccept", "strict"))
     assert sslcert[0] == "sslcert" and sslcert[1] != str(rds_like_pki.bundle)
     assert Path(sslcert[1]).read_bytes() == rds_like_pki.root.read_bytes()
@@ -1102,33 +1107,25 @@ def test_pinned_root_replaces_a_planted_symlink_instead_of_writing_through_it(
     victim: Final = tmp_path / "victim.txt"
     victim.write_text("untouched")
     pinned.symlink_to(victim)
-    monkeypatch.setenv(
-        "DATABASE_URL",
-        f"postgresql://u:p@localhost:{rds_like_pki.port}/litellm_db?sslmode=verify-full&sslrootcert={rds_like_pki.bundle}",
+    translated: Final = translate_libpq_ssl_params(
+        _database_url(f"localhost:{rds_like_pki.port}/litellm_db?sslmode=verify-full&sslrootcert={rds_like_pki.bundle}")
     )
 
-    _apply()
-
-    assert ("sslcert", str(pinned)) in _params(os.environ["DATABASE_URL"])
+    assert ("sslcert", str(pinned)) in _params(translated)
     assert victim.read_text() == "untouched"
     assert not pinned.is_symlink() and pinned.read_bytes() == rds_like_pki.root.read_bytes()
 
 
-def test_bundle_without_the_servers_root_is_passed_through_unchanged(
-    monkeypatch: pytest.MonkeyPatch, rds_like_pki: _RdsLikePki
-):
+def test_bundle_without_the_servers_root_is_passed_through_unchanged(rds_like_pki: _RdsLikePki):
     """Nothing in the bundle verifies the server, so no root is pinned and
     Prisma keeps rejecting the connection instead of trusting a root the
     operator never shipped."""
-    monkeypatch.setenv(
-        "DATABASE_URL",
+    translated: Final = translate_libpq_ssl_params(
         f"postgresql://u:p@localhost:{rds_like_pki.port}/litellm_db"
-        f"?sslmode=verify-full&sslrootcert={rds_like_pki.wrong_bundle}",
+        f"?sslmode=verify-full&sslrootcert={rds_like_pki.wrong_bundle}"
     )
 
-    _apply()
-
-    assert ("sslcert", str(rds_like_pki.wrong_bundle)) in _params(os.environ["DATABASE_URL"])
+    assert ("sslcert", str(rds_like_pki.wrong_bundle)) in _params(translated)
 
 
 def test_root_cert_resolver_receives_the_urls_host_and_default_port():
@@ -1142,50 +1139,32 @@ def test_root_cert_resolver_receives_the_urls_host_and_default_port():
     assert ("sslcert", "/pinned/db.example.com/5432/certs/bundle.pem") in _params(url)
 
 
-def test_libpq_verify_ca_becomes_prisma_strict(monkeypatch):
-    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@db.example.com:5432/litellm_db?sslmode=verify-ca")
+def test_libpq_verify_ca_becomes_prisma_strict():
+    translated: Final = translate_libpq_ssl_params(_database_url("db.example.com:5432/litellm_db?sslmode=verify-ca"))
 
-    _apply()
-
-    assert _query(os.environ["DATABASE_URL"]) == {
-        "sslmode": ["require"],
-        "sslaccept": ["strict"],
-        "libpq_sslmode": ["verify-ca"],
-        "max_idle_connection_lifetime": ["60"],
-    }
+    assert _query(translated) == {"sslmode": ["require"], "sslaccept": ["strict"]}
 
 
-def test_sslrootcert_alone_turns_on_strict_verification(monkeypatch):
+def test_sslrootcert_alone_turns_on_strict_verification():
     """libpq verifies the chain whenever a root cert is supplied under
     ``sslmode=require``; Prisma needs ``sslaccept=strict`` to do the same."""
-    monkeypatch.setenv(
-        "DATABASE_URL", "postgresql://u:p@db.example.com:5432/litellm_db?sslmode=require&sslrootcert=/certs/ca.pem"
+    translated: Final = translate_libpq_ssl_params(
+        _database_url("db.example.com:5432/litellm_db?sslmode=require&sslrootcert=/certs/ca.pem")
     )
 
-    _apply()
-
-    assert _query(os.environ["DATABASE_URL"]) == {
-        "sslmode": ["require"],
-        "sslcert": ["/certs/ca.pem"],
-        "sslaccept": ["strict"],
-        "max_idle_connection_lifetime": ["60"],
-    }
+    assert _query(translated) == {"sslmode": ["require"], "sslcert": ["/certs/ca.pem"], "sslaccept": ["strict"]}
 
 
-def test_pinned_prisma_ssl_params_win_over_libpq_translation(monkeypatch):
-    monkeypatch.setenv(
-        "DATABASE_URL",
+def test_pinned_prisma_ssl_params_win_over_libpq_translation():
+    translated: Final = translate_libpq_ssl_params(
         "postgresql://u:p@db.example.com:5432/litellm_db"
-        "?sslmode=verify-full&sslrootcert=/ignored.pem&sslcert=/pinned.pem&sslaccept=accept_invalid_certs",
+        "?sslmode=verify-full&sslrootcert=/ignored.pem&sslcert=/pinned.pem&sslaccept=accept_invalid_certs"
     )
 
-    _apply()
-
-    assert _query(os.environ["DATABASE_URL"]) == {
+    assert _query(translated) == {
         "sslmode": ["require"],
         "sslcert": ["/pinned.pem"],
         "sslaccept": ["accept_invalid_certs"],
-        "max_idle_connection_lifetime": ["60"],
     }
 
 
@@ -1201,19 +1180,18 @@ def test_prisma_native_ssl_url_is_left_untouched(monkeypatch):
     assert os.environ["DATABASE_URL"] == url
 
 
-def test_libpq_ssl_translation_covers_direct_url_and_read_replica(monkeypatch):
-    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@writer.example.com:5432/db?sslmode=verify-full")
-    monkeypatch.setenv("DIRECT_URL", "postgresql://u:p@direct.example.com:5432/db?sslmode=verify-full")
-    monkeypatch.setenv("DATABASE_URL_READ_REPLICA", "postgresql://u:p@reader.example.com:5432/db?sslmode=verify-full")
+@pytest.mark.parametrize("env_var", ("DATABASE_URL", "DIRECT_URL", "DATABASE_URL_READ_REPLICA"))
+def test_every_database_url_keeps_the_tls_spelling_the_operator_wrote(monkeypatch: pytest.MonkeyPatch, env_var: str):
+    """The native pool reads these variables and can check a chain without the
+    hostname. Prisma's spelling cannot say that, so writing it back here would
+    make ``verify-ca`` reject a server libpq accepts."""
+    monkeypatch.setenv("DATABASE_URL", _database_url("writer.example.com:5432/db?sslmode=verify-ca"))
+    monkeypatch.setenv("DIRECT_URL", _database_url("direct.example.com:5432/db?sslmode=verify-ca"))
+    monkeypatch.setenv("DATABASE_URL_READ_REPLICA", _database_url("reader.example.com:5432/db?sslmode=verify-ca"))
 
     _apply()
 
-    for env_var in ("DATABASE_URL", "DIRECT_URL", "DATABASE_URL_READ_REPLICA"):
-        assert _query(os.environ[env_var]) == {
-            "sslmode": ["require"],
-            "sslaccept": ["strict"],
-            "max_idle_connection_lifetime": ["60"],
-        }, env_var
+    assert _query(os.environ[env_var]) == {"sslmode": ["verify-ca"], "max_idle_connection_lifetime": ["60"]}
 
 
 def test_default_idle_lifetime_applied_to_pinned_writer_and_direct_url(monkeypatch):

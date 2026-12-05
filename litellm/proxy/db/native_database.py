@@ -1,10 +1,10 @@
 """What the Python host adds to the native (SQLx) pool.
 
-The pool's endpoint is resolved in Rust, by ``DatabaseEndpoint.resolve``, from the same URL
-Prisma connects with. ``DATABASE_URL`` is final once ``db_url_settings`` and the CLI have
-assembled it: token minted, libpq TLS translated to Prisma's dialect, timeouts in ``options``,
-pool params added. The Rust gateway reads that URL with the same code, so no endpoint rule
-lives here. This module keeps what only this host does: the PKCS#12 client identity and the
+The pool's endpoint is resolved in Rust, by ``DatabaseEndpoint.resolve``, from ``DATABASE_URL``.
+It is final once ``db_url_settings`` and the CLI have assembled it: token minted, timeouts in
+``options``, pool params added, TLS params as the operator spelled them. Prisma gets its own
+respelled copy from ``prisma_url``. The Rust gateway reads the URL with the same code, so no
+endpoint rule lives here. This module keeps what only this host does: the PKCS#12 client identity and the
 token refresh loop.
 
 Credentials follow the host. Each process runs one token refresh loop, owned by whatever

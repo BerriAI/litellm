@@ -90,9 +90,7 @@ PGBOUNCER_TOKEN_RETRY_SECONDS: Final = 30.0
 PRISMA_TLS_PARAM_KEYS: Final[frozenset[str]] = frozenset(
     {"sslmode", "sslcert", "sslaccept", "sslidentity", "sslpassword", "channel_binding", "gssencmode"}
 )
-POOLED_URL_DROPPED_KEYS: Final[frozenset[str]] = PRISMA_TLS_PARAM_KEYS | frozenset(
-    ("libpq_sslmode", "options", "pgbouncer")
-)
+POOLED_URL_DROPPED_KEYS: Final[frozenset[str]] = PRISMA_TLS_PARAM_KEYS | frozenset(("options", "pgbouncer"))
 PGBOUNCER_SSLMODES: Final[frozenset[str]] = frozenset(
     {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
 )
