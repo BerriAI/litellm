@@ -15,6 +15,9 @@ use crate::{
     tls::{STRICT, Tls},
 };
 
+/// Prisma's url for migrations, which only Prisma reads.
+pub const DIRECT_URL: &str = "DIRECT_URL";
+
 /// The root certificate file Prisma is handed, with the server it has to verify. Prisma loads a single
 /// certificate from the file, so a host may give `PrismaUrl::render` one that holds only that server's root.
 #[derive(Clone, Debug, PartialEq, Eq)]

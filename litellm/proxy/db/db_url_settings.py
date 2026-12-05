@@ -47,7 +47,7 @@ from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Final, Protocol, TypeAlias, cast
+from typing import Annotated, Final, Literal, Protocol, TypeAlias, cast
 
 from pydantic import AliasChoices, BeforeValidator, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -63,6 +63,7 @@ from litellm.proxy.db.token_auth import (
     mint_database_token,
     token_auth_flag_enabled,
 )
+from litellm.rust_bridge import _rust
 
 IamTokenAuthFlag = Annotated[bool, BeforeValidator(partial(token_auth_flag_enabled, env_var=IAM_TOKEN_DB_AUTH_ENV_VAR))]
 AzureTokenAuthFlag = Annotated[
@@ -136,13 +137,13 @@ def add_missing_query_params(url: str, params: Mapping[str, str | int | float]) 
     return urllib.parse.urlunsplit(parsed._replace(query=query))
 
 
-LIBPQ_VERIFY_SSLMODES: Final[frozenset[str]] = frozenset({"verify-ca", "verify-full"})
 TLS_PARAM_KEYS: Final[frozenset[str]] = frozenset({"sslmode", "sslrootcert", "sslcert", "sslaccept"})
 PEM_CERT_HEADER: Final = b"-----BEGIN CERTIFICATE-----"
 PG_SSL_REQUEST: Final = struct.pack("!ii", 8, 80877103)
 TLS_PROBE_TIMEOUT_SECONDS: Final = 10.0
 
 RootCertResolver: TypeAlias = Callable[[str, str, int], str]
+DatabaseUrlSetting: TypeAlias = Literal["DATABASE_URL", "DIRECT_URL", "DATABASE_URL_READ_REPLICA"]
 
 
 class _VerifiedChainSource(Protocol):
@@ -218,40 +219,20 @@ def _replace_file(target: Path, content: str) -> bool:
     return True
 
 
-def translate_libpq_ssl_params(url: str, resolve_root_cert: RootCertResolver = pin_bundle_root) -> str:
-    """Rewrite libpq's certificate-verification params into Prisma's dialect.
+def translate_libpq_ssl_params(
+    url: str, resolve_root_cert: RootCertResolver = pin_bundle_root, setting: DatabaseUrlSetting = "DATABASE_URL"
+) -> str:
+    """``url`` as Prisma has to be handed it, in Prisma's TLS spelling instead of libpq's.
 
-    Prisma's engine only knows ``sslmode=disable|prefer|require``, ``sslcert``
-    (a single CA certificate) and ``sslaccept=strict``. It silently discards
-    ``sslrootcert`` and downgrades ``sslmode=verify-ca`` / ``verify-full`` to
-    ``prefer``, so a URL copied from libpq / RDS docs connects over TLS with no
-    certificate check at all. ``verify-ca`` and ``verify-full`` both become
-    ``require`` (Prisma has no CA-only mode), ``sslrootcert`` becomes
-    ``sslcert`` (run through ``resolve_root_cert``, which pins a multi-root
-    bundle down to the server's root), and either one turns on
-    ``sslaccept=strict`` (chain and hostname), matching libpq where a root
-    cert makes ``require`` verify. Prisma params the operator pinned
-    themselves win; anything else is left untouched.
+    Prisma silently discards ``sslrootcert`` and downgrades ``sslmode=verify-ca`` / ``verify-full`` to
+    ``prefer``, so a URL copied from libpq / RDS docs connects with no certificate check at all. The
+    mapping lives in Rust (``db-resolve``'s ``prisma`` module), next to the code that reads the same URL
+    for the native pool. Only pinning a multi-root file stays here, through ``resolve_root_cert``. A URL
+    Prisma already reads correctly comes back unchanged. One that asks for verification and cannot be
+    read raises ``ValueError`` naming ``setting``, never the URL.
     """
-    parsed: Final = urllib.parse.urlsplit(url)
-    pairs: Final = tuple(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
-    keys: Final = frozenset(key for key, _ in pairs)
-    wants_verify: Final = any(key == "sslmode" and value in LIBPQ_VERIFY_SSLMODES for key, value in pairs)
-    if not wants_verify and "sslrootcert" not in keys:
-        return url
-    translated: Final = tuple(
-        ("sslmode", "require") if key == "sslmode" and value in LIBPQ_VERIFY_SSLMODES else (key, value)
-        for key, value in pairs
-        if key != "sslrootcert"
-    )
-    root_cert: Final = tuple(
-        ("sslcert", resolve_root_cert(value, parsed.hostname or "", parsed.port or int(DEFAULT_POSTGRES_PORT)))
-        for key, value in pairs
-        if key == "sslrootcert" and "sslcert" not in keys
-    )
-    strict: Final = () if "sslaccept" in keys else (("sslaccept", "strict"),)
-    query: Final = urllib.parse.urlencode(translated + root_cert + strict)
-    return urllib.parse.urlunsplit(parsed._replace(query=query))
+    root_cert: Final = _rust.prisma_url_root_cert(setting, url)
+    return _rust.prisma_url(setting, url, None if root_cert is None else resolve_root_cert(*root_cert))
 
 
 PRISMA_APPLICATION_NAME: Final = "litellm-prisma"

@@ -1168,6 +1168,117 @@ def test_pinned_prisma_ssl_params_win_over_libpq_translation():
     }
 
 
+_SERVER: Final = _database_url("db.example.com/litellm_db")
+
+
+def _root_cert_as_named(cert_path: str, host: str, port: int) -> str:
+    return cert_path
+
+
+@pytest.mark.parametrize(
+    ("libpq", "prisma"),
+    [
+        pytest.param("sslmode=verify-full", "sslmode=require&sslaccept=strict", id="verify_full"),
+        pytest.param(
+            "sslmode=verify-full&sslrootcert=/ca.pem",
+            "sslmode=require&sslcert=%2Fca.pem&sslaccept=strict",
+            id="verify_full_with_a_root",
+        ),
+        pytest.param(
+            "sslmode=verify-ca",
+            "sslmode=require&sslaccept=strict",
+            id="verify_ca_is_also_checked_by_name_since_prisma_has_no_chain_only_mode",
+        ),
+        pytest.param(
+            "sslmode=verify-ca&sslrootcert=/ca.pem",
+            "sslmode=require&sslcert=%2Fca.pem&sslaccept=strict",
+            id="verify_ca_with_a_root",
+        ),
+        pytest.param(
+            "sslmode=require&sslrootcert=/ca.pem",
+            "sslmode=require&sslcert=%2Fca.pem&sslaccept=strict",
+            id="require_with_a_root_checks_chain_and_name_which_is_stricter_than_libpq",
+        ),
+        pytest.param("sslrootcert=/ca.pem", "sslcert=%2Fca.pem&sslaccept=strict", id="a_root_under_the_default_mode"),
+        pytest.param(
+            "sslmode=prefer&sslrootcert=/ca.pem",
+            "sslmode=prefer&sslcert=%2Fca.pem&sslaccept=strict",
+            id="a_root_under_prefer",
+        ),
+        pytest.param(
+            "sslmode=disable&sslrootcert=/ca.pem",
+            "sslmode=disable&sslcert=%2Fca.pem&sslaccept=strict",
+            id="a_root_under_disable",
+        ),
+        pytest.param(
+            "sslmode=verify-full&sslaccept=strict",
+            "sslmode=require&sslaccept=strict",
+            id="a_strict_the_operator_already_wrote_is_not_repeated",
+        ),
+        pytest.param(
+            "sslmode=verify-full&sslrootcert=/ca.pem&sslaccept=accept_invalid_certs",
+            "sslmode=require&sslaccept=accept_invalid_certs&sslcert=%2Fca.pem",
+            id="an_sslaccept_the_operator_pinned_wins",
+        ),
+        pytest.param(
+            "sslmode=verify-full&sslrootcert=/ignored.pem&sslcert=/pinned.pem",
+            "sslmode=require&sslcert=/pinned.pem&sslaccept=strict",
+            id="an_sslcert_the_operator_pinned_wins",
+        ),
+    ],
+)
+def test_prisma_spelling_matches_the_rust_contract(libpq: str, prisma: str) -> None:
+    """The cases of ``both_spellings_ask_the_same_of_the_server`` in ``db-resolve``'s ``tests/prisma.rs``,
+    which also states what each spelling asks of the server."""
+    assert translate_libpq_ssl_params(f"{_SERVER}?{libpq}", _root_cert_as_named) == f"{_SERVER}?{prisma}"
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        pytest.param("db.example.com/litellm_db", id="no_query"),
+        pytest.param("db.example.com/litellm_db?connection_limit=5&schema=tenant", id="pool_params"),
+        pytest.param("db.example.com/litellm_db?sslmode=require", id="require"),
+        pytest.param("db.example.com/litellm_db?sslmode=require&sslaccept=strict&sslcert=/ca.pem", id="prisma_strict"),
+        pytest.param("db.example.com:not-a-port/litellm_db?sslmode=require", id="unreadable_with_no_libpq_tls"),
+    ],
+)
+def test_a_url_prisma_reads_as_written_comes_back_byte_for_byte(location: str) -> None:
+    url: Final = _database_url(location)
+
+    assert translate_libpq_ssl_params(url, _root_cert_as_named) == url
+
+
+def test_everything_but_the_tls_params_survives_byte_for_byte() -> None:
+    translated: Final = translate_libpq_ssl_params(
+        _database_url(
+            "db.example.com:6432/litellm_db?connection_limit=5&sslmode=verify-full"
+            "&options=-c%20lock_timeout%3D5s&sslrootcert=/ca.pem&application_name=a~b#writer",
+            password="p%40ss",
+        ),
+        _root_cert_as_named,
+    )
+
+    assert translated == _database_url(
+        "db.example.com:6432/litellm_db?connection_limit=5&sslmode=require"
+        "&options=-c%20lock_timeout%3D5s&application_name=a~b&sslcert=%2Fca.pem&sslaccept=strict#writer",
+        password="p%40ss",
+    )
+
+
+@pytest.mark.parametrize("libpq_tls", ["sslmode=verify-full", "sslrootcert=/ca.pem"])
+def test_an_unreadable_url_that_asks_for_verification_is_refused_by_its_setting(libpq_tls: str) -> None:
+    """Handing it to Prisma as written would connect without checking the certificate."""
+    with pytest.raises(ValueError, match=r"^DIRECT_URL is not a URL") as refused:
+        translate_libpq_ssl_params(
+            _database_url(f"db.example.com:not-a-port/litellm_db?{libpq_tls}"),
+            _root_cert_as_named,
+            setting="DIRECT_URL",
+        )
+
+    assert "db.example.com" not in str(refused.value)
+
+
 def test_prisma_native_ssl_url_is_left_untouched(monkeypatch):
     url = (
         "postgresql://u:p@db.example.com:5432/litellm_db"

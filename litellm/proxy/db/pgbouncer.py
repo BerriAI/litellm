@@ -213,7 +213,11 @@ def plan_pgbouncer(
     """
     from litellm.proxy.db.db_url_settings import translate_libpq_ssl_params
 
-    parsed: Final = urllib.parse.urlsplit(translate_libpq_ssl_params(upstream_url))
+    try:
+        prisma_spelled: Final = translate_libpq_ssl_params(upstream_url)
+    except ValueError as error:
+        return PgBouncerError(str(error))
+    parsed: Final = urllib.parse.urlsplit(prisma_spelled)
     params: Final[Mapping[str, str]] = MappingProxyType(
         dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
     )

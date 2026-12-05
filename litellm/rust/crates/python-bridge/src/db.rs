@@ -1,7 +1,10 @@
 use std::{sync::Arc, time::UNIX_EPOCH};
 
 use litellm_db::{Call, ClientIdentity, Endpoint, Observer, Outcome, Pools, QueryEvent};
-use litellm_db_resolve::{Limits, Overlay, REPLICA_URL, Rule, WRITER_URL};
+use litellm_db_resolve::{
+    Limits, Overlay, REPLICA_URL, Rule, WRITER_URL,
+    prisma::{DIRECT_URL, PrismaUrl},
+};
 use litellm_host_python::PythonContext;
 use litellm_secret_value::SecretValue;
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -68,6 +71,43 @@ impl Observer for PythonEvents {
             }
         });
     }
+}
+
+fn prisma_url_for<'a>(setting: &str, url: &'a str) -> PyResult<Option<PrismaUrl<'a>>> {
+    let setting = [WRITER_URL, DIRECT_URL, REPLICA_URL]
+        .into_iter()
+        .find(|known| *known == setting)
+        .ok_or_else(|| PyValueError::new_err(format!("{setting} is not a database url setting")))?;
+    PrismaUrl::read(setting, url).map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+/// The root certificate file a libpq-spelled `url` names, with the host and port of the server it has to verify.
+/// Prisma loads one certificate from the file, so the Python host pins a file of several roots down to that
+/// server's and hands the result to `prisma_url`.
+#[pyfunction]
+pub(crate) fn prisma_url_root_cert(
+    setting: &str,
+    url: &str,
+) -> PyResult<Option<(String, String, u16)>> {
+    Ok(prisma_url_for(setting, url)?
+        .as_ref()
+        .and_then(PrismaUrl::root_cert)
+        .map(|root| (root.path.clone(), root.host.clone(), root.port)))
+}
+
+/// `url` as Prisma has to be handed it: its own TLS spelling in place of libpq's, and `url` itself when Prisma
+/// already reads it the way it was written.
+#[pyfunction]
+#[pyo3(signature = (setting, url, pinned_root_cert=None))]
+pub(crate) fn prisma_url(
+    setting: &str,
+    url: &str,
+    pinned_root_cert: Option<&str>,
+) -> PyResult<String> {
+    Ok(match prisma_url_for(setting, url)? {
+        Some(prisma) => prisma.render(pinned_root_cert),
+        None => url.to_owned(),
+    })
 }
 
 /// The Rust pool's endpoint for the database url the Python host assembled, in the operator's spelling.

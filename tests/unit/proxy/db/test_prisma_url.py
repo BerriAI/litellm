@@ -1,6 +1,7 @@
 from typing import Final
 from urllib.parse import parse_qsl, urlsplit
 
+import pytest
 from pydantic import TypeAdapter
 
 from litellm.proxy.db.prisma_url import prisma_cli_environment, prisma_engine_urls
@@ -29,6 +30,16 @@ def test_the_cli_reads_both_schema_urls_in_prisma_spelling_and_the_rest_of_the_e
     assert _query(environment["DIRECT_URL"]) == PRISMA_TLS
     assert environment["DATABASE_URL_READ_REPLICA"] == LIBPQ_URL
     assert environment["HOME"] == "/root"
+
+
+def test_an_unreadable_direct_url_that_asks_for_verification_is_refused_by_its_own_name() -> None:
+    with pytest.raises(ValueError, match=r"^DIRECT_URL is not a URL"):
+        prisma_cli_environment(
+            {
+                "DATABASE_URL": LIBPQ_URL,
+                "DIRECT_URL": _database_url("db.example.com:not-a-port/litellm?sslmode=verify-full"),
+            }
+        )
 
 
 def test_the_cli_environment_gains_no_url_the_caller_did_not_set() -> None:
