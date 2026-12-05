@@ -570,7 +570,7 @@ class TestBedrockMantleSamplingParams:
         ids=["listed-daybreak-row", "unlisted-daybreak-name"],
     )
     def test_daybreak_follows_the_gpt_5_sampling_rule(self, local_cost_map: None, model: str) -> None:
-        with pytest.raises(litellm.UnsupportedParamsError, match="doesn't support top_p"):
+        with pytest.raises(litellm.UnsupportedParamsError, match="top_p"):
             BedrockMantleResponsesAPIConfig().map_openai_params(
                 response_api_optional_params={"top_p": 1}, model=model, drop_params=False
             )

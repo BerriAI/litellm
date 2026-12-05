@@ -5592,6 +5592,36 @@ def test_a_row_without_sampling_support_keeps_temperature_1_and_refuses_top_p_1_
     assert mapped == {"temperature": 1, "stream": True}, mapped
 
 
+@pytest.mark.parametrize(
+    "request_params, refusal",
+    [
+        pytest.param(
+            {"temperature": 0.5, "reasoning": {"effort": "medium"}},
+            "gpt-5.6 doesn't support temperature=0.5 while reasoning is active. Only temperature=1 is supported "
+            "unless reasoning.effort resolves to 'none', either set explicitly on the request or declared as the "
+            "model's default_reasoning_effort. To drop unsupported params set `litellm.drop_params = True`",
+            id="temperature",
+        ),
+        pytest.param(
+            {"top_p": 0.5, "reasoning": {"effort": "medium"}},
+            "gpt-5.6 only supports top_p when reasoning.effort resolves to 'none', either set explicitly on the "
+            "request or declared as the model's default_reasoning_effort. "
+            "To drop unsupported params set `litellm.drop_params = True`",
+            id="top_p",
+        ),
+    ],
+)
+def test_a_gpt_5_model_keeps_its_sampling_refusal_text(
+    local_model_cost_map: None, request_params: ResponsesAPIOptionalRequestParams, refusal: str
+) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError) as refused:
+        OpenAIResponsesAPIConfig().map_openai_params(
+            response_api_optional_params=request_params, model="gpt-5.6", drop_params=False
+        )
+
+    assert refused.value.message == f"litellm.UnsupportedParamsError: {refusal}"
+
+
 def test_global_drop_params_drops_sampling_for_a_row_without_sampling_support(
     local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

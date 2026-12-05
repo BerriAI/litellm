@@ -903,7 +903,7 @@ def test_sampling_flagged_gpt_5_row_keeps_the_gpt_5_sampling_rule(monkeypatch: p
     monkeypatch.setitem(
         model_cost_table.published(), _GPT_5_NO_SAMPLING_MODEL, _converse_row({"supports_sampling_params": False})
     )
-    with pytest.raises(litellm.UnsupportedParamsError, match="doesn't support top_p"):
+    with pytest.raises(litellm.UnsupportedParamsError, match="top_p"):
         _cfg().map_openai_params(
             response_api_optional_params={"top_p": 1}, model=_GPT_5_NO_SAMPLING_MODEL, drop_params=False
         )
