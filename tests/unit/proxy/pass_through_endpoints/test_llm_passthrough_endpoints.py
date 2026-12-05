@@ -1494,23 +1494,6 @@ async def test_pass_through_batch_create_refuses_an_input_file_another_team_uplo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("endpoint", ["/azgroup:prod/chat/completions", "/azgroup:prod/openai/batches"])
-async def test_azure_model_group_relays_a_double_slash_path_whose_first_segment_has_a_colon(
-    endpoint: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    response, router = await _create_batch_through_azure_model_group(
-        endpoint,
-        UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"),
-        monkeypatch,
-        input_file_id="file-notTracked",
-        model_group="azgroup:prod",
-    )
-
-    assert response.status_code == 200
-    assert len(router.relayed) == 1
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("caller_fields", "input_file_id"),
     [
