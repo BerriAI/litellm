@@ -133,6 +133,11 @@ PATCH /team/{team_id}
 POST /team/model/add
 POST /team/model/delete
 
+# Guardrail change history and one-shot rollback; Terraform manages the current guardrail config
+GET /guardrails/{guardrail_id}/versions
+GET /guardrails/{guardrail_id}/versions/{version}
+POST /guardrails/{guardrail_id}/versions/{version}/rollback
+
 # Per-user OAuth connections managed by the calling user through the dashboard
 # device flow; caller-scoped tokens, not Terraform-managed state
 GET /credentials/user_connections

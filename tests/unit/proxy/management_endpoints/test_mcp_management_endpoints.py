@@ -8809,6 +8809,8 @@ async def test_config_server_edit_preserves_api_contract_without_creating_rows(r
     prisma = MagicMock()
     prisma.db.litellm_mcpservertable.find_unique = AsyncMock(return_value=None)
     prisma.db.litellm_mcpservertable.update = AsyncMock(return_value=None)
+    prisma.db.execute_raw = AsyncMock(return_value=0)
+    prisma.db.tx.return_value.__aenter__.return_value = prisma.db
     with (
         patch.object(mgmt_endpoints, "global_mcp_server_manager", manager),
         patch.object(mgmt_endpoints, "get_prisma_client_or_throw", return_value=prisma),
@@ -8822,12 +8824,12 @@ async def test_config_server_edit_preserves_api_contract_without_creating_rows(r
     assert exc.value.status_code == expected_status
     if role == LitellmUserRoles.PROXY_ADMIN:
         assert exc.value.detail == {"error": f"MCP Server not found, passed server_id={server.server_id}"}
-        prisma.db.litellm_mcpservertable.update.assert_awaited_once()
+        prisma.db.tx.assert_called_once()
     else:
-        prisma.db.litellm_mcpservertable.update.assert_not_awaited()
+        prisma.db.tx.assert_not_called()
+    prisma.db.litellm_mcpservertable.update.assert_not_awaited()
     prisma.db.litellm_mcpservertable.create.assert_not_called()
     prisma.db.litellm_mcpservertable.create_many.assert_not_called()
-    prisma.tx.assert_not_called()
     assert server.model_dump() == original
     assert manager.registry == {}
 

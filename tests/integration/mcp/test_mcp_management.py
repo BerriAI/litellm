@@ -7,7 +7,7 @@ from typing import Final
 import pytest
 import yaml
 from integration._support.client import JSON_OBJECT, Gateway, eventually
-from integration._support.database import read_rows
+from integration._support.database import read_rows, write_rows
 from integration._support.mcp import (
     McpCaller,
     McpPeer,
@@ -93,6 +93,128 @@ def test_secrets_never_appear_in_server_listing_or_detail(gateway: Gateway) -> N
         sent: Final = tool_calls(peer.drain())
         assert [call["headers"][b"authorization"] for call in sent] == [f"Bearer {secret}".encode()]
         assert [call["headers"][b"x-integration-secret"] for call in sent] == [header_secret.encode()]
+
+
+def test_server_rollback_restores_tools_and_writes_a_new_version(gateway: Gateway) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        alias: Final = "versions" + uuid.uuid4().hex[:8]
+        identity: Final = register_mcp(
+            scenario, peer, alias, allowed_tools=["add"], tool_name_to_display_name={"add": "Addition"}
+        )
+        path: Final = f"/v1/mcp/server/{identity}/versions"
+        pin_path: Final = f"/v1/mcp/server/{identity}/pin"
+        pinned: Final = gateway.request("POST", pin_path)
+        assert pinned.status_code == 200, pinned.text
+        pinned_catalog: Final = pinned.json()
+        assert pinned_catalog["add"]["input_schema"]["properties"].keys() == {"a", "b"}, pinned.text
+        unpinned: Final = gateway.request("DELETE", pin_path)
+        assert unpinned.status_code == 200, unpinned.text
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        updated: Final = gateway.request(
+            "PUT",
+            "/v1/mcp/server",
+            {"server_id": identity, "allowed_tools": ["multiply"], "tool_name_to_display_name": {}},
+        )
+        assert updated.status_code == 202, updated.text
+        history: Final = gateway.request("GET", path)
+        assert history.status_code == 200, history.text
+        assert [(entry["version"], entry["change_type"]) for entry in history.json()] == [
+            (4, "update"),
+            (3, "update"),
+            (2, "update"),
+            (1, "create"),
+        ]
+        snapshot: Final = gateway.request("GET", f"{path}/2")
+        assert snapshot.status_code == 200, snapshot.text
+        assert snapshot.json()["snapshot"]["allowed_tools"] == ["add"], snapshot.text
+        assert snapshot.json()["snapshot"]["pinned_tools"] == pinned_catalog, snapshot.text
+        assert "credentials" not in snapshot.json()["snapshot"], snapshot.text
+        forbidden: Final = gateway.request("POST", f"{path}/1/rollback", key=key)
+        assert forbidden.status_code == 403, forbidden.text
+        rollback: Final = gateway.request("POST", f"{path}/2/rollback")
+        assert rollback.status_code == 200, rollback.text
+        assert rollback.json()["restored_version"] == 2, rollback.text
+        live: Final = gateway.request("GET", f"/v1/mcp/server/{identity}")
+        assert live.status_code == 200, live.text
+        assert live.json()["allowed_tools"] == ["add"], live.text
+        assert live.json()["tool_name_to_display_name"] == {"add": "Addition"}, live.text
+        assert live.json()["url"] == peer.url, live.text
+        latest: Final = gateway.request("GET", f"{path}/5")
+        assert latest.status_code == 200, latest.text
+        assert latest.json()["change_type"] == "rollback", latest.text
+        assert latest.json()["snapshot"] == snapshot.json()["snapshot"], latest.text
+
+
+@pytest.mark.parametrize("approval_status", (None, "approved"))
+def test_legacy_server_edits_and_rollback_preserve_history(gateway: Gateway, approval_status: str | None) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        alias: Final = "legacy" + uuid.uuid4().hex[:8]
+        identity: Final = register_mcp(scenario, peer, alias, allowed_tools=["add"])
+        write_rows(
+            "UPDATE \"LiteLLM_MCPServerTable\" SET approval_status = NULLIF(%s, '') WHERE server_id = %s",
+            (approval_status or "", identity),
+        )
+        path: Final = f"/v1/mcp/server/{identity}/versions"
+        updated: Final = gateway.request(
+            "PUT", "/v1/mcp/server", {"server_id": identity, "allowed_tools": ["multiply"]}
+        )
+        assert updated.status_code == 202, updated.text
+        rollback: Final = gateway.request("POST", f"{path}/1/rollback")
+        assert rollback.status_code == 200, rollback.text
+        history: Final = gateway.request("GET", path)
+        assert history.status_code == 200, history.text
+        assert [(entry["version"], entry["change_type"]) for entry in history.json()] == [
+            (3, "rollback"),
+            (2, "update"),
+            (1, "create"),
+        ]
+        restored: Final = gateway.request("GET", f"/v1/mcp/server/{identity}")
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["allowed_tools"] == ["add"], restored.text
+
+
+def test_guardrail_rollback_restores_mcp_hook_settings_without_disclosing_code(gateway: Gateway) -> None:
+    original_code: Final = 'def apply_guardrail(inputs, request_data, input_type):\n    return block("Original rule")\n'
+    updated_code: Final = "def apply_guardrail(inputs, request_data, input_type):\n    return allow()\n"
+    name: Final = "versions-" + uuid.uuid4().hex
+    initial: Final = {
+        "guardrail_name": name,
+        "litellm_params": {
+            "guardrail": "custom_code",
+            "mode": "pre_mcp_call",
+            "custom_code": original_code,
+            "default_on": False,
+        },
+    }
+    with gateway.scenario() as scenario:
+        created: Final = gateway.request("POST", "/guardrails", {"guardrail": initial})
+        assert created.status_code == 200, created.text
+        path: Final = f"/guardrails/{created.json()['guardrail_id']}"
+        scenario.cleanups.callback(gateway.request, "DELETE", path)
+        edited: Final = gateway.request(
+            "PATCH", path, {"litellm_params": {"custom_code": updated_code, "default_on": True}}
+        )
+        assert edited.status_code == 200, edited.text
+        history: Final = gateway.request("GET", f"{path}/versions")
+        assert history.status_code == 200, history.text
+        assert [(entry["version"], entry["change_type"]) for entry in history.json()] == [(2, "update"), (1, "create")]
+        version: Final = gateway.request("GET", f"{path}/versions/1")
+        assert version.status_code == 200, version.text
+        assert version.json()["snapshot"] == {
+            "guardrail_name": name,
+            "litellm_params": {"guardrail": "custom_code", "mode": "pre_mcp_call", "default_on": False},
+        }, version.text
+        restored: Final = gateway.request("POST", f"{path}/versions/1/rollback")
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["restored_version"] == 1, restored.text
+        live: Final = gateway.request("GET", f"{path}/info")
+        assert live.status_code == 200, live.text
+        assert live.json()["litellm_params"]["default_on"] is False, live.text
+        assert live.json()["litellm_params"]["custom_code"] == original_code, live.text
+        latest: Final = gateway.request("GET", f"{path}/versions/3")
+        assert latest.status_code == 200, latest.text
+        assert latest.json()["change_type"] == "rollback", latest.text
+        assert latest.json()["snapshot"] == version.json()["snapshot"], latest.text
 
 
 def test_edit_url_moves_calls_to_the_new_peer_without_touching_grants(gateway: Gateway) -> None:

@@ -21,6 +21,7 @@ import { getMaskedAndFullUrl, getMCPNetworkAccess } from "./utils";
 import { copyToClipboard as utilCopyToClipboard } from "@/utils/dataUtils";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import { useMcpServerTab } from "./useMcpServersUrlState";
+import { MCPServerVersionHistory } from "./MCPServerVersionHistory";
 
 interface MCPServerViewProps {
   mcpServer: MCPServer;
@@ -72,7 +73,11 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
   const networkAccess = getMCPNetworkAccess(mcpServer, t);
   const [copiedStates, setCopiedStates] = useState<Record<string, boolean>>({});
   const canViewUserCredentials = userRole !== null && isProxyAdminTierRole(userRole);
-  const [serverTab, setServerTab] = useMcpServerTab({ isProxyAdmin, canViewUserCredentials });
+  const [serverTab, setServerTab] = useMcpServerTab({
+    isProxyAdmin,
+    canViewUserCredentials,
+    canManageVersions: canEdit,
+  });
   const editFormShowsStdioBanner = serverTab === "settings" && editing && canEdit;
   const showStdioBanner = mcpServer.transport === TRANSPORT.STDIO && !stdioEnabled && !editFormShowsStdioBanner;
   const canRevokeUserCredentials = userRole !== null && isProxyAdminRole(userRole) && !isViewOnly;
@@ -164,6 +169,11 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
           {canViewUserCredentials && (
             <TabsTrigger value="user-credentials" className="flex-none rounded-none px-4 py-2">
               {t("mcpServers.serverView.tabs.userCredentials")}
+            </TabsTrigger>
+          )}
+          {canEdit && (
+            <TabsTrigger value="versions" className="flex-none rounded-none px-4 py-2">
+              {t("mcpServers.serverView.versions.title")}
             </TabsTrigger>
           )}
         </TabsList>
@@ -462,6 +472,11 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
                 canRevoke={canRevokeUserCredentials}
               />
             </Card>
+          </TabsContent>
+        )}
+        {canEdit && (
+          <TabsContent value="versions">
+            <MCPServerVersionHistory serverId={mcpServer.server_id} />
           </TabsContent>
         )}
       </Tabs>
