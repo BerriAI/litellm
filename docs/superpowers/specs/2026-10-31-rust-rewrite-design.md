@@ -6026,7 +6026,7 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 **授权矩阵**（`authz_matrix.toml`）：team_admin `own_team` Agents 读写 allow、`other_team_same_org` deny；member `own_object` Agents 读写 allow、`other_object` deny；viewer、project_admin deny；原有 org_admin、platform_admin 行不变。拒绝测试见 `app::agents::service::definition_owner_scope_follows_the_authz_matrix_and_never_moves`。
 
 **呈现**
-- 管理面：沿用 `/admin/v1/agents` 的 CRUD（utoipa 已登记）：`POST`、`PUT` 的请求体增加 `definition` 对象（`model_group` 或 `model_group_id`、`system_prompt`、`mcp_tools`、`owner_team_id`、`owner_user_id`），`backend_kind` 为 `model_group`；读视图带回 `definition`（`model_group_id`，不回显组名）。列表对 team_admin 列其 team 的定义，对 member 列其本人的定义（经 team 级角色的 team 找到其组织，再按 `AgentSpec::target()` 逐条授权）。
+- 管理面：沿用 `/admin/v1/agents` 的 CRUD（utoipa 已登记）：`POST`、`PUT` 的请求体增加 `definition` 对象（`model_group` 或 `model_group_id`、`system_prompt`、`mcp_tools`、`owner_team_id`、`owner_user_id`），`backend_kind` 为 `model_group`；创建时省略 `owner_org_id` 而带 `owner_team_id` 的，组织取该 team 所在组织（快照判定，授权之前补齐，未知 team 照常 400）**[实现期回写 2026-12-05，控制台 member 只有 team 级授予]**；读视图带回 `definition`（`model_group_id`，不回显组名）。列表对 team_admin 列其 team 的定义，对 member 列其本人的定义（经 team 级角色的 team 找到其组织，再按 `AgentSpec::target()` 逐条授权）。
 - 数据面：入口一与入口二如上；`GET /v1/agents` 与语义搜索经 `list_visible` 后再以 `admits_caller` 收窄。
 - 控制台：playground 的 agent builder 用上述管理路由保存与读取（名称、模型组、system prompt、MCP server），用 `/admin/v1/me/mcp-servers` 选 server，用 playground key 以 `model = a2a/<名称>` 试聊。
 
