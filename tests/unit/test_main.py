@@ -4792,7 +4792,7 @@ def test_azure_ai_bridge_judges_reasoning_fields_by_the_request_api_base_under_d
     assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low", "context": "all_turns"}
 
 
-@pytest.mark.parametrize("model", ["azure/responses/custom-gpt-6x", "azure/responses/gpt-6-1-sol"])
+@pytest.mark.parametrize("model", ["azure/responses/custom-gpt-6x", "azure/responses/gpt-6-42-sol"])
 @pytest.mark.parametrize("summary", [{}, {"summary": "auto"}])
 def test_azure_bridge_sends_only_effort_and_summary_to_an_unknown_gpt_series_deployment_under_drop_params(
     model: str,
@@ -4810,6 +4810,32 @@ def test_azure_bridge_sends_only_effort_and_summary_to_an_unknown_gpt_series_dep
     )
 
     assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low", **summary}
+
+
+@pytest.mark.parametrize("endpoint", ["chat", "responses"])
+@pytest.mark.parametrize(
+    "model", ["azure/responses/gpt-6-1-standard-only", "azure/responses/eu-gpt-6-1-standard-only-prod"]
+)
+def test_azure_reads_a_deployment_name_that_spells_its_version_with_a_hyphen_as_that_model_under_drop_params(
+    endpoint: str,
+    model: str,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    _, kwargs, route = non_openai_responses_bridge("azure")
+    reasoning: Final = {"effort": "low", "mode": "pro", "context": "all_turns"}
+
+    if endpoint == "chat":
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hello"}],
+            reasoning_effort=reasoning,
+            drop_params=True,
+            **kwargs,
+        )
+    else:
+        litellm.responses(model=model, input="hello", reasoning=reasoning, drop_params=True, **kwargs)
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low", "context": "all_turns"}
 
 
 @pytest.mark.parametrize(

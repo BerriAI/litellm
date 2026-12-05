@@ -5,6 +5,7 @@ import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
+from itertools import chain
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -1698,8 +1699,12 @@ def _hyphen_runs_longest_first(name: str) -> Iterator[str]:
         )
 
 
+_HYPHEN_SPELLED_VERSION: Final = re.compile(r"(?<=[A-Za-z]-)(\d{1,2})-(\d{1,2})(?=-|$)")
+
+
 def _openai_catalog_family(name: str) -> str | None:
-    runs: Final = _hyphen_runs_longest_first(name)
+    spellings: Final = (name, _HYPHEN_SPELLED_VERSION.sub(r"\1.\2", name, count=1))
+    runs: Final = chain.from_iterable(map(_hyphen_runs_longest_first, spellings))
     return next((run for run in runs if OpenAIGPTConfig.is_openai_catalog_model(run)), None)
 
 
