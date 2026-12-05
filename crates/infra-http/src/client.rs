@@ -531,6 +531,12 @@ impl HttpClients {
             .map_err(|e| (*e).clone())
     }
 
+    /// Whether the gateway's egress has an outbound proxy (`HttpConfig.proxy`). A connector the
+    /// gateway does not build cannot go through it, so its caller refuses while one is set.
+    pub fn proxy_configured(&self) -> bool {
+        self.cfg.proxy.is_some()
+    }
+
     /// The egress of an organization deployment targeting `url`: `Direct`, unless a proxy is
     /// configured with `OrgHostnameTargets::Refuse` and `url` names a host (an IP literal still
     /// goes direct after the address check).

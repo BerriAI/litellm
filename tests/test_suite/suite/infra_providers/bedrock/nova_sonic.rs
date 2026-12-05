@@ -755,3 +755,78 @@ async fn sdk_stream_dials_only_addresses_the_url_policy_allows() {
         .unwrap()
         .expect("the allowed address was dialed");
 }
+
+/// The adapter with an outbound proxy configured for the gateway's egress.
+fn adapter_behind_proxy() -> BedrockAdapter {
+    let config = HttpConfig {
+        proxy: Some(Url::parse("http://127.0.0.1:3128").unwrap()),
+        ..HttpConfig::default()
+    };
+    BedrockAdapter::new(BedrockDeps {
+        http: HttpClients::new(config).unwrap(),
+        global_policy: loopback(),
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+        ids: Arc::new(Ulids),
+        estimate_margin_permille: 0,
+    })
+    .unwrap()
+}
+
+/// The SDK's client cannot go through the outbound proxy and must never dial AWS directly, so
+/// while a proxy is configured every session (gateway-wide or an organization's) is refused as a
+/// configuration error before anything is dialed (user ruling 2026-12-05).
+#[tokio::test]
+async fn nova_sonic_session_is_refused_before_dialing_when_an_outbound_proxy_is_configured() {
+    for org in [false, true] {
+        let (scripted, _release) = Scripted::new(Vec::new());
+        let mut target = Target::new(RUNTIME, SONIC, &[("region", "us-east-1")]);
+        if org {
+            organization(&mut target);
+        }
+        target.adapter = adapter_behind_proxy().with_bidi(scripted.clone());
+        let view = target.view();
+        let credentials = sigv4();
+        let Err(error) = target
+            .adapter
+            .connect(&view, &credentials, open(None))
+            .await
+        else {
+            panic!("refused behind a proxy (org {org})");
+        };
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, false),
+            "org {org}"
+        );
+        assert!(
+            scripted.opened.lock().unwrap().is_none(),
+            "zero connections (org {org})"
+        );
+    }
+}
+
+/// The control: the same sessions with no proxy configured still connect, directly.
+#[tokio::test]
+async fn nova_sonic_session_without_an_outbound_proxy_still_connects() {
+    for org in [false, true] {
+        let (scripted, release) = Scripted::new(Vec::new());
+        let mut target = Target::new(RUNTIME, SONIC, &[("region", "us-east-1")]);
+        if org {
+            organization(&mut target);
+        }
+        target.adapter = adapter().with_bidi(scripted.clone());
+        let view = target.view();
+        let credentials = sigv4();
+        let _session = target
+            .adapter
+            .connect(&view, &credentials, open(None))
+            .await
+            .unwrap();
+        assert!(
+            scripted.opened.lock().unwrap().is_some(),
+            "one connection (org {org})"
+        );
+        drop(release);
+    }
+}

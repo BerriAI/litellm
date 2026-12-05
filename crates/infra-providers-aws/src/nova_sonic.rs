@@ -926,20 +926,21 @@ fn client_sink(
 
 impl BedrockAdapter {
     /// The URL policy of the deployment's stream, as for its other egress: the gateway-wide
-    /// policy, or public addresses only for an organization's deployment, whose host-name target
-    /// is refused where the gateway's egress is the proxy only (`HttpClients::org_egress`).
-    fn bidi_policy(&self, d: &DeploymentView<'_>) -> Option<UrlPolicy> {
-        if d.row.owner_org.is_none() {
-            return Some(self.deps.global_policy.clone());
+    /// policy, or public addresses only for an organization's deployment.
+    fn bidi_policy(&self, d: &DeploymentView<'_>) -> UrlPolicy {
+        match d.row.owner_org {
+            None => self.deps.global_policy.clone(),
+            Some(_) => UrlPolicy::public_only(),
         }
-        self.deps.http.org_egress(d.base_url).ok()?;
-        Some(UrlPolicy::public_only())
     }
 
     /// The checked target of a session: a Nova Sonic model, an endpoint the deployment may reach
-    /// and the gateway's own SigV4 keys. Nothing else signs a bidirectional stream. The endpoint
-    /// passes the deployment's URL policy here (an IP literal is never resolved, so this is its
-    /// only check) and every address its name resolves to passes it again at connect.
+    /// and the gateway's own SigV4 keys. Nothing else signs a bidirectional stream. The SDK's
+    /// client cannot go through the gateway's outbound proxy, so while one is configured every
+    /// session is refused before dialing, never dialed directly ([用户裁定 2026-12-05：配置出站代理时
+    /// Nova Sonic 双向流拒绝]). The endpoint passes the deployment's URL policy here (an IP literal
+    /// is never resolved, so this is its only check) and every address its name resolves to
+    /// passes it again at connect.
     async fn bidi_target(
         &self,
         d: &DeploymentView<'_>,
@@ -949,13 +950,19 @@ impl BedrockAdapter {
         if !serves(model) {
             return Err(refused(UpstreamErrorClass::BadRequest));
         }
-        let policy = self.bidi_policy(d).filter(|policy| {
-            endpoint_allowed(d, Host::BedrockRuntime) && policy.check_url(d.base_url).is_ok()
-        });
-        let Some(policy) = policy else {
+        if self.deps.http.proxy_configured() {
+            tracing::error!(
+                deployment = %d.row.id,
+                "bedrock_realtime_refused_outbound_proxy_configured: the Nova Sonic stream \
+                 cannot go through the outbound proxy and is never dialed directly"
+            );
+            return Err(refused(UpstreamErrorClass::Server));
+        }
+        let policy = self.bidi_policy(d);
+        if !endpoint_allowed(d, Host::BedrockRuntime) || policy.check_url(d.base_url).is_err() {
             tracing::error!(deployment = %d.row.id, "bedrock_realtime_endpoint_refused");
             return Err(refused(UpstreamErrorClass::BadRequest));
-        };
+        }
         let ResolvedCredentials::AwsSigV4(signer) = c else {
             tracing::error!(deployment = %d.row.id, "bedrock_realtime_needs_sigv4_credentials");
             return Err(refused(UpstreamErrorClass::Auth));

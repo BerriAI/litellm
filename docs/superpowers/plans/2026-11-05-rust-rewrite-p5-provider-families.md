@@ -1306,7 +1306,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | §8.18.3 A 表 search 的 provider | `SearchProvider` | 17、19、32、40、41、42 |
 | §8.18.3 B 表 realtime 的 provider | 各族 provider 的会话适配器 | 19（xai）、21（bedrock）、33（meta）、39（soniox） |
 | §7.4.2 实现期回写 P5 Task 21a ⑤ bedrock rt：只承接 nova-2-sonic（用户裁定 2026-12-05 裁定 46） | `nova_sonic::MODEL_PREFIX` 只含 `amazon.nova-2-sonic-`，nova-sonic-v1 裸 id 与推理配置文件在拨号前拒绝 | 21（bedrock，realtime-aws-hardening） |
-| §7.4.2 实现期回写 P5 Task 21a ⑤ bedrock rt：SDK 双向流走网关 URL 策略（用户裁定 2026-12-05） | infra-http `PolicyLookup`（`HttpClients::policy_lookup`，与连接池共用 `checked_lookup`），`bidi::PolicyDns` 作为 SDK 客户端的 `ResolveDns`，`bidi_policy`（全局 `global_policy`，组织只许公网且过 `org_egress`），端点 URL 拨号前检查；配置代理时全局部署直连为 DESIGN-GAP | 21（bedrock，realtime-aws-hardening） |
+| §7.4.2 实现期回写 P5 Task 21a ⑤ bedrock rt：SDK 双向流走网关 URL 策略（用户裁定 2026-12-05） | infra-http `PolicyLookup`（`HttpClients::policy_lookup`，与连接池共用 `checked_lookup`），`bidi::PolicyDns` 作为 SDK 客户端的 `ResolveDns`，`bidi_policy`（全局 `global_policy`，组织只许公网），端点 URL 拨号前检查 | 21（bedrock，realtime-aws-hardening） |
+| §7.4.2 实现期回写 P5 Task 21a ⑤ bedrock rt：配置出站代理时 Nova Sonic 双向流拒绝（用户裁定 2026-12-05 裁定 62） | `HttpClients::proxy_configured`；`bidi_target` 在拨号前以 `Server`（未发送）拒绝，全局与组织部署都拒绝；无代理时照旧直连 | 21（bedrock，realtime-aws-hardening） |
 | §8.18.5.3 回合上界：provider 自行注入的输入音频（用户裁定 2026-12-05，按裁定 30 的 provider 声明会话形态） | `RealtimeProvider::injected_response_audio_seconds`（默认 0，Nova Sonic 4 秒），`TurnCtx.injected_audio_seconds` 加入窗口音频秒数（溢出 `bound_required`），客户端无音频时的 `response.create` 计入窗口估计结算 | 21（bedrock，realtime-aws-hardening） |
 | §8.18.3 C 表 files、vector stores 的 provider | Resource 形态 | 10、20 至 22、43 |
 | §8.18.3 D 表 batches、fine-tuning、video 的 provider | AsyncJob 形态 | 10、19 至 23、39、5 |
