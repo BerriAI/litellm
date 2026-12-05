@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import reduce
 from typing import Final
@@ -11,6 +11,9 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
 CALLER_MESSAGES_KWARG: Final = "_litellm_caller_messages"
 _ABSENT: Final = object()
+_ASSISTANT_ONLY_MESSAGE_KEYS: Final = frozenset(
+    {"tool_calls", "function_call", "reasoning_content", "reasoning_items", "thinking_blocks", "refusal", "audio"}
+)
 
 
 class CallerMessages(tuple[object, ...]):
@@ -19,6 +22,13 @@ class CallerMessages(tuple[object, ...]):
 
 def caller_messages_or(passed: object, messages: object) -> CallerMessages:
     return passed if isinstance(passed, CallerMessages) else CallerMessages(parts_of(messages))
+
+
+def effective_role(message: object) -> object:
+    role: Final = message_field(message, "role")
+    if role or not isinstance(message, Mapping):
+        return role
+    return "assistant" if any(key in message for key in _ASSISTANT_ONLY_MESSAGE_KEYS) else role
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,14 +55,14 @@ class MessageFieldFault:
         return replace(self, index=caller_index)
 
     def _is_held_by(self, message: object) -> bool:
-        return message_field(message, "role") == self.role and reduce(_step_into, self.field, message) == self.value
+        return effective_role(message) == self.role and reduce(_step_into, self.field, message) == self.value
 
 
 def _step_into(node: object, step: str | int) -> object:
     if node is _ABSENT:
         return _ABSENT
     if isinstance(step, str):
-        return message_field(node, step)
+        return message_field(node, step) if isinstance(node, Mapping) else getattr(node, step, _ABSENT)
     parts: Final = parts_of(node)
     return parts[step] if step < len(parts) else _ABSENT
 

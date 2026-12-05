@@ -144,7 +144,7 @@ from litellm.litellm_core_utils.on_end_byte_stream import (
     StreamEnd,
     StreamFailed,
 )
-from litellm.litellm_core_utils.prompt_templates.message_field_fault import MessageFieldFault
+from litellm.litellm_core_utils.prompt_templates.message_field_fault import MessageFieldFault, effective_role
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
@@ -10388,11 +10388,6 @@ def convert_list_message_to_dict(
     return [dict(cleanup_none_field_in_message(message=_as_message_value(message))) for message in messages]
 
 
-_ASSISTANT_ONLY_MESSAGE_KEYS: Final = frozenset(
-    {"tool_calls", "function_call", "reasoning_content", "reasoning_items", "thinking_blocks", "refusal", "audio"}
-)
-
-
 def validate_and_fix_openai_messages(
     messages: list,
     model: str = "",
@@ -10402,7 +10397,7 @@ def validate_and_fix_openai_messages(
     """
     Ensures all messages are valid OpenAI chat completion messages.
 
-    Only an assistant turn carries the keys in _ASSISTANT_ONLY_MESSAGE_KEYS, so one sent without a role but with
+    Only an assistant turn carries the keys effective_role checks, so one sent without a role but with
     any of them, even set to null, gets "assistant" (issue #8661).
     """
     new_messages: Final = []
@@ -10417,7 +10412,7 @@ def validate_and_fix_openai_messages(
             ),
         )
         cleaned_message = cleanup_none_field_in_message(message=convert_msg_to_dict)
-        if not cleaned_message.get("role") and not _ASSISTANT_ONLY_MESSAGE_KEYS.isdisjoint(convert_msg_to_dict):
+        if not cleaned_message.get("role") and effective_role(convert_msg_to_dict) == "assistant":
             cleaned_message["role"] = "assistant"
         new_messages.append(cleaned_message)
     return validate_chat_completion_user_messages(

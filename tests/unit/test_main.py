@@ -8797,6 +8797,19 @@ _A_LIST_ROLE_AFTER_AN_ASSISTANT_TURN: Final = (
         ),
         pytest.param(
             {
+                **_CLAUDE,
+                "litellm_system_prompt": "Be brief.",
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"content": "Hello", "thinking_blocks": [{"thinking": "x", "signature": "s"}]},
+                    {"role": "user", "content": "Go on"},
+                ],
+            },
+            "messages[1].thinking_blocks[0].type",
+            id="thinking-block-missing-its-type-on-a-role-less-assistant-turn",
+        ),
+        pytest.param(
+            {
                 "model": "bedrock/invoke/us.anthropic.claude-opus-5-5",
                 **_STATIC_AWS_CREDENTIALS,
                 "ensure_alternating_roles": True,
@@ -8874,6 +8887,15 @@ async def test_a_400_for_a_malformed_message_field_names_the_callers_message_ind
             [{"role": "user", "content": "Hi"}, {"role": "user", "content": [{"type": "txt", "text": "Go on"}]}],
             "Invalid value at 'messages[1].content[0].type'",
             id="unknown-content-part-type",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": ["plain string part"]},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": [{"text": "Go on"}]},
+            ],
+            "Invalid value at 'messages[2].content[0].type'",
+            id="content-part-without-a-type-after-a-plain-string-part",
         ),
     ],
 )
