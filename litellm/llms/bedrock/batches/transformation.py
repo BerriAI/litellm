@@ -39,7 +39,9 @@ from litellm.types.utils import LiteLLMBatch, LlmProviders, Usage
 from ..base_aws_llm import BaseAWSLLM
 from ..common_utils import (
     CommonBatchFilesUtils,
+    extract_model_name_from_bedrock_arn,
     get_cached_model_info,
+    is_bedrock_application_inference_profile_arn,
     merge_bedrock_aws_request_params,
     resolve_s3_bucket_owner,
     resolve_s3_encryption_key_id,
@@ -151,6 +153,15 @@ def openai_endpoint_for_bedrock_job_model(
         model_info.get("mode") == "embedding" or model_info.get("output_vector_size") is not None
     )
     return "/v1/embeddings" if is_embedding_model else "/v1/chat/completions"
+
+
+def bedrock_batch_job_cost_model(batch_metadata: Mapping[str, object] | None) -> str | None:
+    if batch_metadata is None:
+        return None
+    job_model: Final = batch_metadata.get("model_arn") or batch_metadata.get("modelId")
+    if not isinstance(job_model, str) or not job_model or is_bedrock_application_inference_profile_arn(job_model):
+        return None
+    return f"bedrock/{extract_model_name_from_bedrock_arn(job_model)}"
 
 
 def titan_embedding_usage_from_batch_output(model_output: Mapping[str, object]) -> Usage | None:
