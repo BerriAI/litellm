@@ -80,22 +80,25 @@ def lens_policy_for_call(kwargs: Mapping[str, object]) -> LensLoggingPolicy:
     return policy if isinstance(policy, LensLoggingPolicy) else LensLoggingPolicy(enabled=True)
 
 
-async def blocked_lens_owners(owners: frozenset[str]) -> frozenset[str]:
+async def blocked_lens_owners(owners: frozenset[str]) -> frozenset[str] | None:
     if not owners:
         return owners
     from litellm.proxy.proxy_server import database_url_configured, general_settings_view, prisma_client
     from litellm.repositories.user_repository import UserRepository
 
     if prisma_client is None:
-        return owners if database_url_configured or general_settings_view().get("database_url") else frozenset()
+        return None if database_url_configured or general_settings_view().get("database_url") else frozenset()
     try:
         return await asyncio.wait_for(
             UserRepository(prisma_client, use_writer=True).blocked_lens_owners(owners),
             timeout=PROXY_DB_LOOKUP_DEADLINE_SECONDS,
         )
     except Exception:  # noqa: BLE001  # Unreadable privacy state suppresses only the affected exports.
-        return owners
+        return None
 
 
 async def lens_export_allowed(policy: LensLoggingPolicy) -> bool:
-    return policy.enabled and (not policy.owner_id or not await blocked_lens_owners(frozenset((policy.owner_id,))))
+    if not policy.enabled or not policy.owner_id:
+        return policy.enabled
+    blocked: Final = await blocked_lens_owners(frozenset((policy.owner_id,)))
+    return blocked == frozenset()
