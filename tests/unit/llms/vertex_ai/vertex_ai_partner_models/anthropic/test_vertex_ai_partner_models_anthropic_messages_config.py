@@ -469,3 +469,23 @@ def test_beta_detection_preserves_unrecognized_thinking(thinking: object) -> Non
 
     assert params["thinking"] == thinking
     assert ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER not in headers.get("anthropic-beta", "").split(",")
+
+
+def test_vertex_messages_request_body_puts_system_and_tools_before_messages() -> None:
+    messages: Final = [{"role": "user", "content": "Hello"}]
+    request: Final = VertexAIPartnerModelsAnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="claude-sonnet-5-5",
+        messages=messages,
+        anthropic_messages_optional_request_params={
+            "max_tokens": 256,
+            "system": [{"type": "text", "text": "You are terse."}],
+            "tools": [{"name": "get_weather", "input_schema": {"type": "object", "properties": {}}}],
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    keys: Final = tuple(request)
+    assert keys.index("system") < keys.index("messages"), f"key order sent to Vertex: {keys}"
+    assert keys.index("tools") < keys.index("messages"), f"key order sent to Vertex: {keys}"
+    assert request["messages"] == messages

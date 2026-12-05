@@ -78,4 +78,8 @@ class VertexAIPartnerModelsAnthropicMessagesConfig(AnthropicMessagesConfig, Vert
 
         sanitize_vertex_anthropic_output_params(anthropic_messages_request, model)
 
-        return anthropic_messages_request
+        # Vertex misses its prompt cache when the changing `messages` precedes `system` and `tools` in the body
+        return {
+            **{name: value for name, value in anthropic_messages_request.items() if name != "messages"},
+            "messages": anthropic_messages_request["messages"],
+        }
