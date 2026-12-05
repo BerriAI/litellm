@@ -3,8 +3,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
-from io import BytesIO, StringIO
-from itertools import accumulate, chain, groupby
+from io import BytesIO
+from itertools import chain, groupby
 from types import MappingProxyType
 from typing import Final, Literal, NoReturn, Protocol, TypeVar
 
@@ -1327,21 +1327,17 @@ def _aggregated_metadata(
 class DailyActivityJSONResponse(Response):
     media_type = "application/json"
 
-    def __init__(self, body: bytes, day_sizes: tuple[int, ...], metadata: DailySpendMetadata) -> None:
-        self._metadata = metadata
-        self._day_sizes = day_sizes
+    def __init__(self, body: bytes, populated_days: int, metadata: DailySpendMetadata) -> None:
         super().__init__(body)
-
-    def legacy_trace_fields(self) -> Mapping[str, str]:
-        offsets: Final = accumulate((size + 1 for size in self._day_sizes), initial=len(b'{"results":['))
-        fields: Final = StringIO()
-        fields.write("[")
-        for offset, size in zip(offsets, self._day_sizes):
-            if fields.tell() > 1:
-                fields.write(", ")
-            fields.write(repr(DailySpendData.model_validate_json(bytes(self.body[offset : offset + size]))))
-        fields.write("]")
-        return {"metadata": str(self._metadata), "results": fields.getvalue()}
+        self.trace_summary: Final = MappingProxyType(
+            {
+                "populated_days": populated_days,
+                "response_bytes": len(body),
+                "total_spend": metadata.total_spend,
+                "total_api_requests": metadata.total_api_requests,
+                "total_tokens": metadata.total_tokens,
+            }
+        )
 
 
 def _write_report_day(
@@ -1351,7 +1347,7 @@ def _write_report_day(
     snapshot: DailyReportSnapshot,
     key_metadata: Mapping[str, KeyMetadataRow] | None,
     entity_metadata: Mapping[str, Mapping[str, object]],
-) -> tuple[int, int, tuple[tuple[str, int], ...]]:
+) -> tuple[int, tuple[tuple[str, int], ...]]:
     grouping: Final = snapshot.groups.rows(day)
     key_count: Final = next((r.distinct_api_keys for r in grouping if r.distinct_api_keys is not None), 0)
     base: Final = _aggregate_grouping_sets_records_sync(records=grouping, api_key_metadata=key_metadata)["results"]
@@ -1370,7 +1366,8 @@ def _write_report_day(
     )
     if index:
         body.write(b",")
-    return body.write(result.model_dump_json().encode()), key_count, counts
+    body.write(result.model_dump_json().encode())
+    return key_count, counts
 
 
 def _encode_daily_report(
@@ -1387,15 +1384,15 @@ def _encode_daily_report(
         _write_report_day(body, index, day, snapshot, key_metadata, entity_metadata) for index, day in enumerate(dates)
     )
     entity_counts: Final = (
-        dict(chain.from_iterable(counts for _, _, counts in summaries)) if snapshot.entities is not None else None
+        dict(chain.from_iterable(counts for _, counts in summaries)) if snapshot.entities is not None else None
     )
     metadata: Final = _aggregated_metadata(
-        totals, api_key_limit, max((key_count for _, key_count, _ in summaries), default=0), entity_counts
+        totals, api_key_limit, max((key_count for key_count, _ in summaries), default=0), entity_counts
     )
     body.write(b'],"metadata":')
     body.write(metadata.model_dump_json().encode())
     body.write(b"}")
-    return DailyActivityJSONResponse(body.getvalue(), tuple(size for size, _, _ in summaries), metadata)
+    return DailyActivityJSONResponse(body.getvalue(), len(dates), metadata)
 
 
 async def get_user_daily_report(

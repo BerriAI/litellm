@@ -4,9 +4,7 @@ import json
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
-from datetime import date
 from itertools import chain
-from threading import get_ident
 from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock
@@ -22,21 +20,15 @@ from litellm.llms.azure.ptu_capacity import AZURE_PTU_CAPACITY
 from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable, LitellmUserRoles, Member, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.csv_export import csv_cell
-from litellm.proxy.management_endpoints.common_daily_activity import DailyActivityJSONResponse
 from litellm.proxy.management_endpoints.daily_activity_routes import (
     get_daily_activity_llm_router,
     get_daily_activity_prisma_client,
     get_daily_activity_repository,
     router,
 )
-from litellm.proxy.management_helpers.utils import _response_fields
 from litellm.router import Router
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
-    BreakdownMetrics,
-    DailySpendData,
-    DailySpendMetadata,
     KeySpendMetrics,
-    MetricWithMetadata,
     SpendAnalyticsPaginatedResponse,
     SpendMetrics,
 )
@@ -1956,34 +1948,6 @@ def test_user_aggregate_rejects_non_canonical_dates(
     assert response.status_code == 400, response.text
     assert response.json()["detail"] == {"error": "start_date and end_date must be valid YYYY-MM-DD dates"}
     repository.aggregated.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_buffered_user_report_preserves_legacy_trace_values_without_blocking_the_loop() -> None:
-    days: Final = tuple(
-        DailySpendData(
-            date=date(2025, 1, d),
-            metrics=SpendMetrics(spend=d),
-            breakdown=BreakdownMetrics(
-                models={"modèle": MetricWithMetadata(metrics=SpendMetrics(spend=d), metadata={})}
-            ),
-        )
-        for d in (2, 1)
-    )
-    report: Final = SpendAnalyticsPaginatedResponse(results=list(days))
-    body: Final = report.model_dump_json().encode()
-    request_thread: Final = get_ident()
-
-    class TraceMetadata(DailySpendMetadata):
-        def __str__(self) -> str:
-            assert get_ident() != request_thread
-            return super().__str__()
-
-    response: Final = DailyActivityJSONResponse(
-        body, tuple(len(day.model_dump_json().encode()) for day in days), TraceMetadata()
-    )
-    trace: Final = await _response_fields(response)
-    assert trace == {key: str(value) for key, value in report}
 
 
 @pytest.mark.parametrize(("start_date", "end_date"), _NON_CANONICAL_DATE_RANGES)

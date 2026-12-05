@@ -4,6 +4,7 @@ import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from math import isclose
 from pathlib import Path
 from types import MappingProxyType
@@ -107,6 +108,7 @@ def _scoped_url(url: str, schema: str) -> str:
 async def _daily_activity_database(
     *,
     http: HttpConfig | None = None,
+    single_connection: bool = False,
     include_tag_activity: bool = False,
     include_tag_float_tie_activity: bool = False,
     include_team_unassigned_activity: bool = False,
@@ -136,7 +138,10 @@ async def _daily_activity_database(
                     seed_daily_team_exclusion_fixture(connection, schema=schema)
                 if include_user_page_activity:
                     seed_daily_user_page_fixture(connection, schema=schema)
-            database: Final = Prisma(datasource={"url": _scoped_url(url, schema)}, http=http)
+            scoped_url: Final = _scoped_url(url, schema)
+            database: Final = Prisma(
+                datasource={"url": scoped_url + ("&connection_limit=1" if single_connection else "")}, http=http
+            )
             await database.connect()
             try:
                 yield database
@@ -817,6 +822,88 @@ async def test_long_user_report_fits_bounded_database_responses() -> None:
         assert all(
             set(day.breakdown.api_keys) == {"key-1", *(f"key-{k}" for k in range(7, 21))} for day in report.results
         )
+
+
+@pytest.mark.asyncio
+async def test_buffered_report_waits_for_a_busy_read_connection() -> None:
+    async with _daily_activity_database(single_connection=True) as database:
+        scope: Final = _scope(DailyActivityTable.USER, "user_id", "user-1")
+        row: Final = await database.query_first(
+            'SELECT SUM(spend) AS spend FROM "LiteLLM_DailyUserSpend" WHERE user_id = $1 AND date = $2',
+            "user-1",
+            scope.start_date,
+        )
+        assert row is not None and row["spend"] > 0
+        async with database.tx(timeout=timedelta(seconds=30)):
+            pending: Final = asyncio.create_task(
+                get_user_daily_report(
+                    _repository(database),
+                    scope,
+                    api_key_limit=2,
+                    include_entity_breakdown=False,
+                    include_guardrail_breakdown=False,
+                    entity_metadata_field=None,
+                )
+            )
+            await asyncio.wait((pending,), timeout=3)
+        response: Final = await pending
+        assert (
+            SpendAnalyticsPaginatedResponse.model_validate_json(bytes(response.body)).metadata.total_spend
+            == row["spend"]
+        )
+
+
+@pytest.mark.asyncio
+async def test_buffered_user_report_exports_only_summary_attributes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    import litellm
+    from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_helpers import utils as management
+
+    marker: Final = "private-report-marker"
+    async with _daily_activity_database() as database:
+        response: Final = await get_user_daily_report(
+            _repository(database),
+            _scope(DailyActivityTable.USER, "user_id", "user-1"),
+            api_key_limit=2,
+            include_entity_breakdown=True,
+            include_guardrail_breakdown=False,
+            entity_metadata_field={"user-1": {"token": marker}},
+        )
+    body: Final = bytes(response.body)
+    report: Final = SpendAnalyticsPaginatedResponse.model_validate_json(body)
+    assert report.results[0].breakdown.entities["user-1"].metadata["token"] == marker
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", None)
+    monkeypatch.setattr(litellm, "service_callback", [])
+    monkeypatch.setattr(management, "is_otel_v2_enabled", lambda: False)
+    OpenTelemetry(config=OpenTelemetryConfig(exporter=exporter, skip_set_global=True), tracer_provider=provider)
+    moment: Final = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    try:
+        await management._emit_management_endpoint_otel_span(
+            func=test_buffered_user_report_exports_only_summary_attributes,
+            kwargs={},
+            parent_otel_span=provider.get_tracer(__name__).start_span("request"),
+            start_time=moment,
+            end_time=moment,
+            result=response,
+        )
+        (span,) = (item for item in exporter.get_finished_spans() if item.name != "request")
+        assert span.attributes == {
+            "response.populated_days": len(report.results),
+            "response.response_bytes": len(body),
+            "response.total_spend": report.metadata.total_spend,
+            "response.total_api_requests": report.metadata.total_api_requests,
+            "response.total_tokens": report.metadata.total_tokens,
+        }
+    finally:
+        provider.shutdown()
 
 
 @pytest.mark.asyncio

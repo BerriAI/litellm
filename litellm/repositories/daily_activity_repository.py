@@ -320,7 +320,7 @@ class _ReadTransaction(Protocol):
 
 
 class _ReadConnection(Protocol):
-    def tx(self, *, timeout: timedelta) -> AbstractAsyncContextManager[_ReadTransaction]: ...
+    def tx(self, *, max_wait: timedelta, timeout: timedelta) -> AbstractAsyncContextManager[_ReadTransaction]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,7 +414,10 @@ class DailyActivityRepository:
         from litellm.proxy.db.db_span import db_span
         from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
-        async with self._prisma_client.read_db.tx(timeout=timedelta(minutes=5)) as transaction:
+        async with self._prisma_client.read_db.tx(
+            max_wait=timedelta(seconds=constants.SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS),
+            timeout=timedelta(minutes=5),
+        ) as transaction:
             async with db_span("daily_activity_transaction", None):
                 await transaction.execute_raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             groups: Final = await _pack_rollups(

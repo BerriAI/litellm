@@ -1,6 +1,5 @@
 # What is this?
 ## Helper utils for the management endpoints (keys/users/teams)
-import asyncio
 import json
 from collections.abc import Awaitable, Callable, Iterator, Mapping, MutableMapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -889,12 +888,12 @@ class _KeyValuePairs(Protocol):
     def __iter__(self) -> Iterator[tuple[str, object]]: ...
 
 
-async def _response_fields(result: object) -> Mapping[str, object]:
+def _response_fields(result: object) -> Mapping[str, object]:
     if isinstance(result, Response):
         from litellm.proxy.management_endpoints.common_daily_activity import DailyActivityJSONResponse
 
         if isinstance(result, DailyActivityJSONResponse):
-            return await asyncio.to_thread(result.legacy_trace_fields)
+            return result.trace_summary
     if has_attributes(result, KeywordArguments, "keys"):
         return dict(result)
     if has_attributes(result, _KeyValuePairs, "__iter__") or has_attributes(result, _KeyValuePairs, "__getitem__"):
@@ -951,7 +950,7 @@ async def _emit_management_endpoint_otel_span(
     _response: dict[str, object] | None = None
     if log_payload and exception is None and result is not None:
         try:
-            raw: Final = await _response_fields(result)
+            raw: Final = _response_fields(result)
             top_level: Final = {k: v for k, v in raw.items() if k not in _CREDENTIAL_FIELDS}
             _redact_env_var_values(top_level)
             _response = {k: _without_credential_fields(v) for k, v in top_level.items()}
