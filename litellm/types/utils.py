@@ -4985,6 +4985,7 @@ class LlmProviders(str, Enum):
     STREAMLAKE = "streamlake"
     WALLY = "wally"
     HUAWEI_MAAS = "huawei_maas"
+    INFERENCE_NET = "inference_net"
     LYCEUM = "lyceum"
     SARVAM = "sarvam"
     LITELLM_AGENT = "litellm_agent"
