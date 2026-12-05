@@ -201,17 +201,21 @@ export function WrappedScopeSelector({
   onScopeChange: (scope: WrappedScope) => void;
 }) {
   const { t } = useTranslation();
+  const scopeButton =
+    "border-[#383838] bg-[#0b0b0b] text-[#c5c2b9] hover:bg-[#262626] hover:text-white aria-pressed:bg-[#f3f1ea] aria-pressed:text-[#0b0b0b] aria-pressed:hover:bg-white aria-pressed:hover:text-[#0b0b0b]";
   return (
     <div role="group" aria-label={t("usage.wrapped.scope.label")} className="flex w-full flex-wrap gap-2">
       <Button
-        variant={scope === "gateway" ? "secondary" : "outline"}
+        variant="ghost"
+        className={scopeButton}
         aria-pressed={scope === "gateway"}
         onClick={() => onScopeChange("gateway")}
       >
         {t("usage.wrapped.scope.gateway")}
       </Button>
       <Button
-        variant={scope === "personal" ? "secondary" : "outline"}
+        variant="ghost"
+        className={scopeButton}
         aria-pressed={scope === "personal"}
         onClick={() => onScopeChange("personal")}
       >
