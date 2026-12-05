@@ -5,6 +5,7 @@ from typing import Final, cast
 from fastapi import HTTPException, Request, status
 
 from litellm._logging import verbose_proxy_logger
+from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.proxy._types import (
     MODEL_LIST_ROUTES,
     PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES,
@@ -33,7 +34,9 @@ from .auth_checks_organization import (  # noqa: F401  # legacy module exports
     user_is_org_admin,
 )
 
-_KNOWN_PROVIDERS: Final = frozenset(provider.value for provider in LlmProviders)
+_KNOWN_PROVIDERS: Final = frozenset(
+    (*(provider.value for provider in LlmProviders), *JSONProviderRegistry.list_providers())
+)
 
 # Management write routes denied to PROXY_ADMIN_VIEW_ONLY. Adding a new write
 # endpoint to a management router REQUIRES adding it here too — the surrounding
@@ -208,10 +211,11 @@ class RouteChecks:
 
         ## check if 'allowed_route' is a field name in LiteLLMRoutes
         if any(allowed_route in LiteLLMRoutes._member_names_ for allowed_route in valid_token.allowed_routes):
+            route_in_groups: Final = RouteChecks._route_without_known_provider_prefix(route=route)
             for allowed_route in valid_token.allowed_routes:
                 if allowed_route in LiteLLMRoutes._member_names_:
                     if RouteChecks.check_route_access(
-                        route=route,
+                        route=route_in_groups,
                         allowed_routes=LiteLLMRoutes[allowed_route].value,
                     ):
                         if (
@@ -518,6 +522,17 @@ class RouteChecks:
             RouteChecks._route_matches_pattern(route=route, pattern=template)
             for template in PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES
         )
+
+    @staticmethod
+    def _route_without_known_provider_prefix(route: str) -> str:
+        if not RouteChecks._is_known_provider_batch_or_file_route(route=route):
+            return route
+        return "/" + route.removeprefix("/").partition("/")[2]
+
+    @staticmethod
+    def require_known_provider(provider: str) -> None:
+        if provider not in _KNOWN_PROVIDERS:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unknown provider: {provider}")
 
     @staticmethod
     def is_llm_api_route(route: str) -> bool:

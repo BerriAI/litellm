@@ -13,13 +13,16 @@ from typing import Final
 
 import pytest
 from fastapi import Request
+from fastapi.testclient import TestClient
 from starlette.datastructures import URL, Headers, QueryParams
 from starlette.routing import Match
 
 import litellm
-from litellm.proxy._types import PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES, LiteLLMRoutes
+from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+from litellm.proxy._types import PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES, LiteLLMRoutes, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.proxy_server import app
 from litellm.types.utils import LlmProviders
 
@@ -49,9 +52,10 @@ def _template_of_first_route_serving(method: str, path: str) -> str | None:
 
 
 def test_every_known_providers_batch_and_file_paths_are_llm_routes_served_by_batch_and_file_handlers():
+    providers: Final = (*(provider.value for provider in LlmProviders), *JSONProviderRegistry.list_providers())
     calls: Final = tuple(
-        (method, f"/{provider.value}{suffix}")
-        for provider, (method, suffix) in itertools.product(LlmProviders, _PROVIDER_BATCH_AND_FILE_CALL_SUFFIXES)
+        (method, f"/{provider}{suffix}")
+        for provider, (method, suffix) in itertools.product(providers, _PROVIDER_BATCH_AND_FILE_CALL_SUFFIXES)
     )
     served_elsewhere: Final = tuple(
         (method, path, template)
@@ -61,6 +65,18 @@ def test_every_known_providers_batch_and_file_paths_are_llm_routes_served_by_bat
 
     assert all(RouteChecks.is_llm_api_route(route=path) for _, path in calls)
     assert served_elsewhere == ()
+
+
+@pytest.mark.parametrize(("method", "suffix"), _PROVIDER_BATCH_AND_FILE_CALL_SUFFIXES)
+def test_batch_and_file_calls_under_a_name_that_is_no_provider_answer_400(method: str, suffix: str) -> None:
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    try:
+        response: Final = TestClient(app).request(method, f"/not_a_provider{suffix}")
+    finally:
+        app.dependency_overrides.pop(user_api_key_auth)
+
+    assert response.status_code == 400
+    assert "Unknown provider: not_a_provider" in response.text
 
 
 def test_routes_on_litellm_proxy():

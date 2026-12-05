@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidd
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_utils import enforce_team_s3_bucket_allowlist
+from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.batches_endpoints.common_utils import validate_batch_list_limit
 from litellm.proxy.batches_endpoints.litellm_executed_batches import (
@@ -253,7 +254,7 @@ async def _create_provider_batch_for_managed_file(
 
 @router.post(
     "/{provider}/v1/batches",
-    dependencies=[Depends(user_api_key_auth)],
+    dependencies=[Depends(user_api_key_auth), Depends(RouteChecks.require_known_provider)],
     tags=["batch"],
 )
 @router.post(
@@ -576,7 +577,7 @@ async def create_batch(
 
 @router.get(
     "/{provider}/v1/batches/{batch_id:path}",
-    dependencies=[Depends(user_api_key_auth)],
+    dependencies=[Depends(user_api_key_auth), Depends(RouteChecks.require_known_provider)],
     tags=["batch"],
 )
 @router.get(
@@ -879,7 +880,7 @@ async def retrieve_batch(
 
 @router.get(
     "/{provider}/v1/batches",
-    dependencies=[Depends(user_api_key_auth)],
+    dependencies=[Depends(user_api_key_auth), Depends(RouteChecks.require_known_provider)],
     tags=["batch"],
 )
 @router.get(
@@ -1064,7 +1065,7 @@ async def list_batches(
 
 @router.post(
     "/{provider}/v1/batches/{batch_id:path}/cancel",
-    dependencies=[Depends(user_api_key_auth)],
+    dependencies=[Depends(user_api_key_auth), Depends(RouteChecks.require_known_provider)],
     tags=["batch"],
 )
 @router.post(

@@ -5401,6 +5401,50 @@ def test_a_plain_virtual_key_can_call_provider_prefixed_batch_and_file_routes(me
     )
 
 
+@pytest.mark.parametrize("allowed_route", ["openai_routes", "llm_api_routes", "llm_api_routes_without_mcp"])
+@pytest.mark.parametrize(("method", "route"), _PROVIDER_PREFIXED_BATCH_AND_FILE_CALLS)
+def test_a_route_group_key_can_call_provider_prefixed_batch_and_file_routes(
+    method: str, route: str, allowed_route: str
+) -> None:
+    valid_token: Final = UserAPIKeyAuth(token="route-group-key", allowed_routes=[allowed_route])
+
+    assert RouteChecks.is_virtual_key_allowed_to_call_route(
+        route=route, valid_token=valid_token, request=_mock_request(method)
+    )
+
+
+def _role_route_answer(user_role: LitellmUserRoles, method: str, route: str) -> bool | int:
+    try:
+        return _is_api_route_allowed(
+            route=route,
+            request=Request({"type": "http", "method": method, "query_string": b""}),
+            request_data={},
+            valid_token=UserAPIKeyAuth(user_id="user", user_role=user_role),
+            user_obj=LiteLLM_UserTable(user_id="user", user_role=user_role.value),
+        )
+    except HTTPException as e:
+        return e.status_code
+
+
+@pytest.mark.parametrize(
+    "user_role",
+    [
+        LitellmUserRoles.INTERNAL_USER,
+        LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
+        LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
+    ],
+)
+@pytest.mark.parametrize(("method", "route"), _PROVIDER_PREFIXED_BATCH_AND_FILE_CALLS)
+def test_user_roles_get_the_same_answer_with_and_without_the_provider_prefix(
+    method: str, route: str, user_role: LitellmUserRoles
+) -> None:
+    unprefixed_route: Final = "/" + route.removeprefix("/").partition("/")[2]
+
+    assert _role_route_answer(user_role=user_role, method=method, route=route) == _role_route_answer(
+        user_role=user_role, method=method, route=unprefixed_route
+    )
+
+
 _ADMIN_CALLS_SHAPED_LIKE_PROVIDER_BATCH_AND_FILE_PATHS: Final = (
     ("DELETE", "/credentials/v1/batches"),
     ("PATCH", "/credentials/v1/files/shared-azure"),
