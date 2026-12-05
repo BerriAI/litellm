@@ -168,6 +168,10 @@ class SearchToolsRepository(PrismaTableRepository["prisma_models.LiteLLM_SearchT
     table_name = "litellm_searchtoolstable"
 
 
+class SandboxToolsRepository(PrismaTableRepository["prisma_models.LiteLLM_SandboxToolsTable"]):
+    table_name = "litellm_sandboxtoolstable"
+
+
 class ConfigOverridesRepository(PrismaTableRepository["prisma_models.LiteLLM_ConfigOverrides"]):
     table_name = "litellm_configoverrides"
 

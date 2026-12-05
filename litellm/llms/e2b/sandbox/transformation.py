@@ -8,6 +8,7 @@ Talks to e2b's REST API directly over httpx (no e2b SDK dependency):
 """
 
 import json
+import time
 from collections.abc import Mapping
 from typing import Final, cast
 
@@ -21,13 +22,12 @@ from litellm.llms.base_llm.sandbox.transformation import (
     BaseSandboxConfig,
     CodeExecutionResult,
     ContainerHandle,
+    shell_command,
 )
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
-    get_async_httpx_client,
 )
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.llms.custom_http import httpxSpecialProvider
 
 E2B_API_BASE: Final = "https://api.e2b.app"
 E2B_DEFAULT_TEMPLATE: Final = "code-interpreter-v1"
@@ -43,12 +43,23 @@ _MESSAGE: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(
 _TEXT: Final = TypeAdapter(str, config=ConfigDict(strict=True, hide_input_in_errors=True))
 
 
-class E2BSandboxConfig(BaseSandboxConfig):
-    def _http(self, client: AsyncHTTPHandler | None) -> AsyncHTTPHandler:
-        if client is not None:
-            return client
-        return get_async_httpx_client(llm_provider=httpxSpecialProvider.Sandbox)
+def _bash_cell(code: str) -> str:
+    """
+    The e2b kernel runs Python, so Bash goes through a subprocess that keeps stdout and
+    stderr apart and reports a non-zero exit as an `ExitCode` error like the other providers.
+    """
+    return (
+        "import subprocess as _lt_sp, sys as _lt_sys\n"
+        f"_lt_p = _lt_sp.run(['bash', '-c', {shell_command(code, 'bash')!r}], capture_output=True, text=True, "
+        "errors='replace')\n"
+        "_lt_sys.stdout.write(_lt_p.stdout)\n"
+        "_lt_sys.stderr.write(_lt_p.stderr)\n"
+        "if _lt_p.returncode:\n"
+        "    raise type('ExitCode', (Exception,), {})(str(_lt_p.returncode))\n"
+    )
 
+
+class E2BSandboxConfig(BaseSandboxConfig):
     def validate_environment(self, api_key: str | None = None, **kwargs: object) -> str:
         key: Final = api_key or get_secret_str("E2B_API_KEY")
         if not key:
@@ -69,9 +80,11 @@ class E2BSandboxConfig(BaseSandboxConfig):
     ) -> ContainerHandle:
         key: Final = self.validate_environment(api_key=api_key)
         base: Final = api_base or E2B_API_BASE
+        created_at: Final = time.time()
+        ttl: Final = timeout if timeout is not None else DEFAULT_SANDBOX_TIMEOUT
         body: Final = {
             "templateID": template or E2B_DEFAULT_TEMPLATE,
-            "timeout": timeout if timeout is not None else DEFAULT_SANDBOX_TIMEOUT,
+            "timeout": ttl,
             "secure": True,
             "allow_internet_access": (True if allow_internet_access is None else allow_internet_access),
         }
@@ -90,6 +103,10 @@ class E2BSandboxConfig(BaseSandboxConfig):
                 "id": data["sandboxID"],
                 "provider": "e2b",
                 "domain": data.get("domain") or E2B_DEFAULT_DOMAIN,
+                "created_at": created_at,
+                "expires_at": created_at + ttl,
+                "vcpus": data.get("cpuCount"),
+                "memory_gib": memory_mb / 1024 if isinstance(memory_mb := data.get("memoryMB"), int | float) else None,
             }
         )
         handle.hidden_params = {
@@ -107,9 +124,12 @@ class E2BSandboxConfig(BaseSandboxConfig):
         code: str,
         api_key: str | None = None,
         env_vars: Mapping[str, object] | None = None,
+        language: str = "python",
         client: AsyncHTTPHandler | None = None,
         **kwargs: object,
     ) -> CodeExecutionResult:
+        if language not in ("bash", "python"):
+            raise ValueError(f"Unsupported sandbox language: {language}. Use 'python' or 'bash'.")
         handle: Final = self._as_handle(container)
         hidden_params: Final = cast(  # cast-ok: preserve mapping operations on the validated handle
             dict[str, object], getattr(handle, HIDDEN_PARAMS_ATTR)
@@ -132,7 +152,7 @@ class E2BSandboxConfig(BaseSandboxConfig):
         response: Final = await self._http(client).post(
             url=url,
             headers=headers,
-            json={"code": code, "context_id": None, "env_vars": env_vars},
+            json={"code": _bash_cell(code) if language == "bash" else code, "context_id": None, "env_vars": env_vars},
             stream=True,
         )
         lines: Final = await self._read_capped_lines(response)
