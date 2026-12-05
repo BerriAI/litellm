@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT part_index, state, settlement_basis, upper_bound FROM billing_operations\n          WHERE key_id = $1 ORDER BY part_index",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "part_index",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "settlement_basis",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "upper_bound",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "e8a96e2339f68c2c8a5b8eac3417b4c9e2c68b598dea5b50fd7c4aa4b736c549"
+}

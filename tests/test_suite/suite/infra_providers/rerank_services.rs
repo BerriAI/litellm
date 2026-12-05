@@ -1,16 +1,20 @@
 //! DeepInfra and Hugging Face rerank (reference `litellm/llms/deepinfra/rerank` and
-//! `litellm/llms/huggingface/rerank`, read 2026-12-04). The vendor answers are shaped from the
+//! `litellm/llms/huggingface/rerank`, read 2026-12-04) and NVIDIA NIM rerank (reference
+//! `litellm/llms/nvidia_nim/rerank`, read 2026-12-05). The vendor answers are shaped from the
 //! reference's parsing code, not recorded.
 
+use litellm_domain::cost::bound::Unboundable;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::ServiceUnit;
-use litellm_ports::provider::RerankProvider;
+use litellm_ports::media::MediaBody;
+use litellm_ports::provider::{CostBoundProvider, FrozenBody, RerankProvider};
 use litellm_protocol::rerank;
 use litellm_test_suite::recording_server::Reply;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
-use super::wire::{SECRET, ServiceRig, call};
+use super::p5_services::frozen;
+use super::wire::{SECRET, ServiceRig, call, price};
 
 const DEEPINFRA_MODEL: &str = "Qwen/Qwen3-Reranker-4B";
 
@@ -196,4 +200,172 @@ async fn huggingface_rerank_refuses_what_its_wire_cannot_carry_before_sending() 
         );
     }
     assert!(rig.server.requests().is_empty());
+}
+
+/// The retrieval route names the model with `_` as the catalog keys it; the body reads it as `.`.
+const NIM_MODEL: &str = "nvidia/llama-3_2-nv-rerankqa-1b-v2";
+
+#[tokio::test]
+async fn nvidia_nim_rerank_posts_passages_at_the_retrieval_route_with_the_dotted_model_and_bills_one_query()
+ {
+    let rig = ServiceRig::new("nvidia_nim", "/v1", NIM_MODEL).await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"rankings": [{"index": 1, "logit": 4.5}, {"index": 0, "logit": -2.0}],
+            "usage": {"total_tokens": 9}}),
+    ));
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let (response, usage) = rig
+        .adapter
+        .rerank(call(
+            request(json!({"top_n": 2, "truncate": "END"})),
+            &view,
+            &rig.creds,
+            &span,
+        ))
+        .await
+        .unwrap();
+    let scores: Vec<(u32, f64)> = response
+        .results
+        .iter()
+        .map(|result| (result.index, result.relevance_score))
+        .collect();
+    assert_eq!(scores, vec![(1, 4.5), (0, -2.0)]);
+    assert!(
+        response
+            .results
+            .iter()
+            .all(|result| result.document.is_none())
+    );
+    assert_eq!(
+        usage
+            .service
+            .get(&ServiceUnit::RerankQueries)
+            .map(|q| q.value()),
+        Some(Decimal::from(1))
+    );
+    assert_eq!(usage.input_uncached, 0);
+    let sent = &rig.server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        (
+            "POST",
+            "/v1/retrieval/nvidia/llama-3_2-nv-rerankqa-1b-v2/reranking"
+        )
+    );
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model": "nvidia/llama-3.2-nv-rerankqa-1b-v2", "query": {"text": "q"},
+            "passages": [{"text": "a"}, {"text": "b"}], "top_k": 2, "truncate": "END"
+        })
+    );
+}
+
+#[tokio::test]
+async fn nvidia_nim_ranking_model_posts_at_the_ranking_route_and_refuses_top_n() {
+    let rig = ServiceRig::new(
+        "nvidia_nim",
+        "/v1",
+        "ranking/nvidia/llama-3.2-nv-rerankqa-1b-v2",
+    )
+    .await;
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let error = rig
+        .adapter
+        .rerank(call(request(json!({"top_n": 1})), &view, &rig.creds, &span))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::BadRequest, false)
+    );
+    assert!(rig.server.requests().is_empty());
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"rankings": [{"index": 0, "logit": 1.0}]}),
+    ));
+    rig.adapter
+        .rerank(call(request(json!({})), &view, &rig.creds, &span))
+        .await
+        .unwrap();
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.path, "/v1/ranking");
+    assert_eq!(sent.json()["model"], "nvidia/llama-3.2-nv-rerankqa-1b-v2");
+    assert!(sent.json().get("top_k").is_none());
+}
+
+#[tokio::test]
+async fn nvidia_nim_rerank_refuses_what_its_wire_cannot_carry_before_sending() {
+    let rig = ServiceRig::new("nvidia_nim", "/v1", NIM_MODEL).await;
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    for extra in [
+        json!({"return_documents": true}),
+        json!({"rank_fields": ["title"]}),
+        json!({"max_chunks_per_doc": 2}),
+        json!({"truncate": "START"}),
+        json!({"top_k": 3}),
+        json!({"documents": [{"image": "https://client.example/a.png"}]}),
+        json!({"documents": [7]}),
+    ] {
+        let error = rig
+            .adapter
+            .rerank(call(request(extra.clone()), &view, &rig.creds, &span))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{extra}"
+        );
+    }
+    assert!(rig.server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn nvidia_nim_rerank_refuses_a_model_that_would_change_the_path_before_sending() {
+    let span = tracing::Span::none();
+    for model in ["../v2/admin", "a//b", "ranking/../x", "a b"] {
+        let rig = ServiceRig::new("nvidia_nim", "/v1", model).await;
+        let view = rig.target.view();
+        let error = rig
+            .adapter
+            .rerank(call(request(json!({})), &view, &rig.creds, &span))
+            .await
+            .unwrap_err();
+        assert!(!error.sent, "{model}");
+        assert!(rig.server.requests().is_empty(), "{model}");
+    }
+}
+
+#[tokio::test]
+async fn nvidia_nim_rerank_is_bounded_at_the_stated_zero_query_price_and_an_unpriced_model_is_refused()
+ {
+    let bound_of = |rig: &ServiceRig| {
+        let request: rerank::Request =
+            serde_json::from_value(json!({"model": "g", "query": "q", "documents": ["a"]}))
+                .unwrap();
+        rig.adapter.bound(
+            &rig.target.view(),
+            &frozen(FrozenBody::Media(MediaBody::Rerank(request))),
+            &price(),
+        )
+    };
+    let priced = ServiceRig::new("nvidia_nim", "/v1", NIM_MODEL).await;
+    assert_eq!(bound_of(&priced).unwrap().amount.amount(), Decimal::ZERO);
+    let unpriced = ServiceRig::new("nvidia_nim", "/v1", "nvidia/unlisted-reranker").await;
+    assert_eq!(
+        bound_of(&unpriced).err(),
+        Some(Unboundable {
+            unit: "cost",
+            reason: "price_missing"
+        })
+    );
 }

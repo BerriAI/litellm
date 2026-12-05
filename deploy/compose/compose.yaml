@@ -1,6 +1,10 @@
 # Local trial stack. PostgreSQL runs as a single node with postgres.durability = "single_node_dev",
 # so it does not give the synchronous durability guarantee of the design (adr_013). Do not use it
 # for anything you cannot lose.
+#
+# Every image is named here with an exact tag; nothing is read from the environment. The gateway
+# image is litellm-server:0.1.0, the workspace version built from deploy/docker/Dockerfile. To run
+# another build, name it in an override file: docker compose -f compose.yaml -f override.yaml up.
 
 name: litellm
 
@@ -14,22 +18,22 @@ x-hardened: &hardened
   security_opt:
     - no-new-privileges:true
 
-x-gateway-env: &gateway-env
-  LITELLM_PG_URL: postgres://litellm:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/litellm
-  LITELLM_PG_LISTEN_URL: postgres://litellm:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/litellm
-  LITELLM_REDIS_URL: redis://redis:6379
-  LITELLM_KEK_K1: ${LITELLM_KEK_K1:?set LITELLM_KEK_K1 in .env}
-  LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
-  LITELLM_DRAIN_TOKEN: ${LITELLM_DRAIN_TOKEN:?set LITELLM_DRAIN_TOKEN in .env}
+x-gateway-secrets: &gateway-secrets
+  - litellm_pg_url
+  - litellm_kek_k1
+  - litellm_master_key
+  - litellm_drain_token
 
 services:
   postgres:
-    image: ${POSTGRES_IMAGE:-postgres:16}
+    image: postgres:16.6
     restart: unless-stopped
     environment:
       POSTGRES_USER: litellm
       POSTGRES_DB: litellm
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -39,7 +43,7 @@ services:
       retries: 10
 
   redis:
-    image: ${REDIS_IMAGE:-redis:7}
+    image: redis:7.4.1
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -49,10 +53,10 @@ services:
 
   db-init:
     <<: *hardened
-    image: ${LITELLM_IMAGE:?set LITELLM_IMAGE in .env to a digest-pinned litellm-server image}
+    image: litellm-server:0.1.0
     command: ["db", "init", "--config", "/etc/litellm/litellm.toml"]
     restart: "no"
-    environment: *gateway-env
+    secrets: *gateway-secrets
     configs:
       - source: litellm.toml
         target: /etc/litellm/litellm.toml
@@ -62,11 +66,11 @@ services:
 
   server:
     <<: *hardened
-    image: ${LITELLM_IMAGE:?set LITELLM_IMAGE in .env to a digest-pinned litellm-server image}
+    image: litellm-server:0.1.0
     command: ["--config", "/etc/litellm/litellm.toml"]
     restart: unless-stopped
     stop_grace_period: 150s
-    environment: *gateway-env
+    secrets: *gateway-secrets
     configs:
       - source: litellm.toml
         target: /etc/litellm/litellm.toml
@@ -87,7 +91,7 @@ services:
   otel-collector:
     profiles:
       - observability
-    image: ${OTEL_COLLECTOR_IMAGE:-otel/opentelemetry-collector:0.114.0}
+    image: otel/opentelemetry-collector:0.114.0
     restart: unless-stopped
     command: ["--config=/etc/otelcol/config.yaml"]
     configs:
@@ -100,29 +104,43 @@ configs:
       [server]
       listen = "0.0.0.0:4000"
       shutdown_grace = "30s"
-      drain_token = "secret://env/LITELLM_DRAIN_TOKEN"
+      drain_token = "secret://file/run/secrets/litellm_drain_token"
       drain_timeout = "30s"
 
       [postgres]
       durability = "single_node_dev"
-      url = "secret://env/LITELLM_PG_URL"
-      listen_url = "secret://env/LITELLM_PG_LISTEN_URL"
+      url = "secret://file/run/secrets/litellm_pg_url"
+      listen_url = "secret://file/run/secrets/litellm_pg_url"
 
       [postgres.pools]
       close_timeout = "30s"
 
       [redis]
       mode = "single"
-      url = "secret://env/LITELLM_REDIS_URL"
+      url = "redis://redis:6379"
 
       [[kek]]
       id = "k1"
-      source = "secret://env/LITELLM_KEK_K1"
+      source = "secret://file/run/secrets/litellm_kek_k1"
 
       [auth]
-      master_key = "secret://env/LITELLM_MASTER_KEY"
+      master_key = "secret://file/run/secrets/litellm_master_key"
   otel-collector.yaml:
     file: ./otel-collector.yaml
+
+# Every secret is a file the operator generates (see README.md); none is checked in. Docker mounts
+# each one read-only at /run/secrets/<name>, and the bootstrap reads it as secret://file/run/secrets/<name>.
+secrets:
+  litellm_pg_url:
+    file: ./secrets/litellm_pg_url
+  litellm_kek_k1:
+    file: ./secrets/litellm_kek_k1
+  litellm_master_key:
+    file: ./secrets/litellm_master_key
+  litellm_drain_token:
+    file: ./secrets/litellm_drain_token
+  postgres_password:
+    file: ./secrets/postgres_password
 
 volumes:
   pgdata:

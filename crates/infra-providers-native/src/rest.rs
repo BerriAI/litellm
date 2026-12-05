@@ -128,6 +128,28 @@ impl<'a> Attempt<'a> {
         }
     }
 
+    /// An attempt outside a call (reading or deleting a resource the gateway bound): the default
+    /// timeouts, a budget of one `total_non_stream` window and the first pod route.
+    pub(crate) fn bare(
+        deployment: &'a DeploymentView<'a>,
+        credentials: &'a ResolvedCredentials,
+    ) -> Attempt<'a> {
+        let timeouts = Timeouts::default();
+        Attempt {
+            deployment,
+            credentials,
+            timeouts,
+            request_budget: Instant::now()
+                .checked_add(timeouts.total_non_stream)
+                .unwrap_or_else(Instant::now),
+            trust_roots: None,
+            route: PodRoute {
+                session: None,
+                attempt_index: 0,
+            },
+        }
+    }
+
     /// The end of the attempt's `total_non_stream` window.
     pub fn deadline(&self) -> Instant {
         attempt_deadline(

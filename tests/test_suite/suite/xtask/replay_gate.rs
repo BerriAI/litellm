@@ -110,6 +110,7 @@ mod gate {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
+    use ::xtask::parity::ledger::Approvers;
     use ::xtask::parity::rows::{Row, RowId, RowStatus, extract_a1_a2};
     use ::xtask::replay_gate::manifest::{Manifest, WaiverRecord, load};
     use ::xtask::replay_gate::{
@@ -207,6 +208,7 @@ mod gate {
         tip: String,
         design: String,
         as_of: Timestamp,
+        approvers: Approvers,
     }
 
     impl Fixture {
@@ -223,6 +225,7 @@ mod gate {
                 tip: source_tip(&workspace_root()).unwrap(),
                 design: design(),
                 as_of: Timestamp::from_second(end + DAY).unwrap(),
+                approvers: Approvers(vec!["alice".to_owned(), "bob".to_owned()]),
             }
         }
 
@@ -236,6 +239,7 @@ mod gate {
                 n_min: &self.floor,
                 rehearsal_source_tip: &self.tip,
                 root: &workspace_root(),
+                approvers: &self.approvers,
             })
         }
     }
@@ -504,6 +508,24 @@ mod gate {
         assert_eq!(
             rules(&fixture.run()),
             [ReplayRule::WaiverApproverIsProposer]
+        );
+    }
+
+    #[test]
+    fn single_listed_approver_may_record_review_propose_and_approve_and_anyone_else_may_not() {
+        let mut fixture = Fixture::new("replay_gate_sole_approver");
+        let recorder = fixture.manifests[0].recorder.clone();
+        fixture.manifests[0].reviewer = recorder.clone();
+        fixture.manifests[0].waivers = vec![waiver("§7.5.3", &recorder, &recorder)];
+        fixture.approvers = Approvers(vec![recorder.clone()]);
+        assert!(fixture.run().is_empty());
+        fixture.approvers = Approvers(vec!["someone else".to_owned()]);
+        assert_eq!(
+            rules(&fixture.run()),
+            [
+                ReplayRule::RecorderIsReviewer,
+                ReplayRule::WaiverApproverIsProposer
+            ]
         );
     }
 

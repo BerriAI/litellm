@@ -105,6 +105,18 @@ pub(crate) fn parse_day(
         .map_err(|_| invalid(field, "must be a day as YYYY-MM-DD"))
 }
 
+/// The page size of a list: `DEFAULT_LIMIT` when none is given, a size outside 1 to `MAX_LIMIT`
+/// refused (never clamped).
+pub(crate) fn page_limit(limit: Option<usize>) -> Result<usize, AdminFailure> {
+    match limit {
+        None => Ok(DEFAULT_LIMIT),
+        Some(limit) if (1..=MAX_LIMIT).contains(&limit) => Ok(limit),
+        Some(_) => Err(AdminFailure::InvalidRequest {
+            reason: format!("`limit` must be a number from 1 to {MAX_LIMIT}"),
+        }),
+    }
+}
+
 /// A window `[from, to)` of whole UTC days no longer than `max_days`.
 pub(crate) fn window(
     from: Option<&str>,
@@ -314,7 +326,7 @@ impl<S: SpendReadRepo, R: TenancyRepo + Clone> SpendAdmin<S, R> {
             Some("month") => Granularity::Month,
             Some(_) => return Err(invalid("granularity", "is day or month")),
         };
-        let limit = req.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+        let limit = page_limit(req.limit)?;
         let after = req.cursor.as_deref().map(decode_cursor).transpose()?;
         if scope_type == "agent" {
             let window = AgentWindow {

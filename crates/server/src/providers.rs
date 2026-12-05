@@ -15,7 +15,10 @@ use litellm_app::inference::CredentialResolver;
 use litellm_app::providers::aliases::{AliasError, AliasTable, Declared, builtin_aliases};
 use litellm_app::providers::{CredentialStore, ProviderCredentials, TokenSources};
 use litellm_app::secrets::CredentialService;
-use litellm_domain::credential::{CredentialKind, CredentialPayload, DatabricksOauthPayload};
+use litellm_domain::credential::{
+    CredentialKind, CredentialPayload, DatabricksOauthPayload, WorkloadIdentityPayload,
+    WorkloadProvider,
+};
 use litellm_domain::ids::{CredentialId, OrgId, UserId};
 use litellm_domain::router::policy::Endpoint;
 use litellm_domain::secret_ref::SecretField;
@@ -23,12 +26,15 @@ use litellm_infra_cloud_auth::CloudIdentities;
 use litellm_infra_cloud_auth::aws::AwsAuthConfig;
 use litellm_infra_cloud_auth::ibm_iam::IBM_IAM_ENDPOINT;
 use litellm_infra_cloud_auth::token_http::TokenEgress;
+use litellm_infra_cloud_auth::workload_identity::FederationTarget;
 use litellm_infra_http::{Egress, TrustRoots};
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
 use litellm_infra_providers_agents::AgentDeps;
 use litellm_infra_providers_agents::platforms::DATABRICKS_AGENT_ID;
-use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
+use litellm_infra_providers_anthropic::{
+    AnthropicDeps, BetaPolicy, PROVIDER_ID as ANTHROPIC_ID, SkillsDeps,
+};
 use litellm_infra_providers_aws::{BedrockAdapter, BedrockDeps, SIGNED_PROVIDERS as AWS_SIGNED};
 use litellm_infra_providers_azure_ai::agents::PROVIDER_ID as AZURE_AI_AGENTS_ID;
 use litellm_infra_providers_azure_ai::{PROVIDER_ID as AZURE_AI_ID, ad_scope};
@@ -39,11 +45,12 @@ use litellm_infra_providers_google::agent_engine;
 use litellm_infra_providers_google::vertex::{self, VertexAdapter};
 use litellm_infra_providers_google::{GoogleDeps, GoogleNativeDeps};
 use litellm_infra_providers_media::riva::RivaDeps;
-use litellm_infra_providers_media::soniox_realtime;
+use litellm_infra_providers_media::{meta_realtime, soniox_realtime};
 use litellm_infra_providers_native::cohere::CohereDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
+use litellm_infra_providers_native::ragflow;
 use litellm_infra_providers_native::rest::RestDeps;
-use litellm_infra_providers_openai::{AZURE_ID, BuildError, OpenAiDeps, azure};
+use litellm_infra_providers_openai::{AZURE_ID, BuildError, OPENAI_ID, OpenAiDeps, azure};
 use litellm_infra_providers_vector::{OPENSEARCH_ID, VectorDeps};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
@@ -225,7 +232,7 @@ pub(crate) fn build(
     let google = google_deps(deps, &ollama);
     let bedrock = bedrock_deps(deps, &ollama);
     let ports = [
-        litellm_infra_providers_native::all(ollama, cohere_deps(deps), rest_deps),
+        litellm_infra_providers_native::all(ollama, cohere_deps(deps), rest_deps.clone()),
         litellm_infra_providers_media::all(media),
         litellm_infra_providers_agents::all(agents),
         litellm_infra_providers_vector::all(vector_deps(deps)),
@@ -238,7 +245,16 @@ pub(crate) fn build(
         ),
         litellm_infra_providers_aws::all(bedrock, Arc::clone(&hosted_betas))?,
         litellm_infra_providers_azure_ai::all(deps, hosted_betas)?,
-        soniox_realtime::joined(litellm_infra_providers_compat::all(deps, specs)?, &sockets),
+        ragflow::joined(
+            meta_realtime::joined(
+                soniox_realtime::joined(
+                    litellm_infra_providers_compat::all(deps, specs)?,
+                    &sockets,
+                ),
+                &sockets,
+            ),
+            &rest_deps,
+        ),
         litellm_infra_providers_compat::appended(deps, &appended.loaded())?,
     ]
     .concat();
@@ -314,6 +330,14 @@ impl Providers {
             (
                 CredentialKind::OauthClientCredentials,
                 Arc::new(ClientCredentialsSource {
+                    store: Arc::clone(&store),
+                    identities: identities.clone(),
+                    egress: self.token_egress.clone(),
+                }),
+            ),
+            (
+                CredentialKind::WorkloadIdentity,
+                Arc::new(WorkloadIdentitySource {
                     store: Arc::clone(&store),
                     identities: identities.clone(),
                     egress: self.token_egress.clone(),
@@ -737,6 +761,89 @@ impl TokenSource for IbmIamSource {
     }
 }
 
+/// Workload identity federation (design §7.3.5, E-P5T14-6): the gateway host's identity JWT,
+/// read from the credential's `token_file`, is exchanged at the provider's fixed endpoint for an
+/// access token sent as a bearer. Only the provider the credential federates with is served
+/// (Anthropic or OpenAI). The JWT is the host's identity, so only a gateway-wide credential of a
+/// gateway-wide deployment uses it: an organization never borrows it.
+struct WorkloadIdentitySource {
+    store: Arc<StoredCredentials>,
+    identities: CloudIdentities,
+    egress: TokenEgress,
+}
+
+/// The federation a workload identity credential names, for the provider it federates with.
+fn federation_target(
+    payload: WorkloadIdentityPayload,
+) -> Option<(&'static str, FederationTarget, std::path::PathBuf)> {
+    let token_file = std::path::PathBuf::from(payload.token_file);
+    let (provider, target) = match payload.provider {
+        WorkloadProvider::Anthropic => (
+            ANTHROPIC_ID,
+            FederationTarget::Anthropic {
+                federation_rule_id: payload.federation_rule_id?,
+                organization_id: payload.organization_id?,
+                service_account_id: payload.service_account_id?,
+                workspace_id: payload.workspace_id,
+            },
+        ),
+        WorkloadProvider::Openai => (
+            OPENAI_ID,
+            FederationTarget::Openai {
+                identity_provider_id: payload.identity_provider_id?,
+                service_account_id: payload.service_account_id?,
+            },
+        ),
+    };
+    Some((provider, target, token_file))
+}
+
+impl TokenSource for WorkloadIdentitySource {
+    fn resolve<'a>(
+        &'a self,
+        row: &'a CredentialRow,
+        d: &'a DeploymentRow,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
+        Box::pin(async move {
+            if row.owner_org.is_some() || d.owner_org.is_some() {
+                tracing::error!(credential = %row.id, "an organization's deployment cannot use the gateway host's workload identity");
+                return Err(TokenSourceError(
+                    "an organization's deployment cannot use the gateway host's workload identity",
+                ));
+            }
+            let CredentialPayload::WorkloadIdentity(payload) =
+                self.store.open(row).await.map_err(failed)?
+            else {
+                return Err(refused(row));
+            };
+            let Some((provider, target, token_file)) = federation_target(payload) else {
+                tracing::error!(credential = %row.id, "a workload identity credential names an incomplete federation");
+                return Err(TokenSourceError(
+                    "a workload identity credential names an incomplete federation",
+                ));
+            };
+            if d.provider != provider {
+                return Err(refused(row));
+            }
+            let token_failed = |error: litellm_infra_cloud_auth::CloudAuthError| {
+                tracing::error!(credential = %row.id, %error, "a workload identity access token cannot be obtained");
+                TokenSourceError("a workload identity access token cannot be obtained")
+            };
+            let token = self
+                .identities
+                .workload_identity(&self.egress, target, &token_file)
+                .map_err(token_failed)?
+                .token()
+                .await
+                .map_err(token_failed)?;
+            Ok(ResolvedCredentials::Header {
+                name: HeaderName::from_static("authorization"),
+                value: SecretValue::new(format!("Bearer {}", token.expose())),
+            })
+        })
+    }
+}
+
 /// Databricks and Databricks agents: the access token of the credential's service principal. The token is minted for the
 /// credential's workspace, so it is only sent to a deployment whose base URL is that workspace.
 struct DatabricksSource {
@@ -879,6 +986,37 @@ impl ProductionCredentials {
     pub(crate) fn provider_count(&self) -> usize {
         self.creds.provider_count()
     }
+
+    /// The credential `credential` among those of `owner` (the gateway-wide ones for `None`),
+    /// never another owner's or a user's own, when it may be sent to `origin`.
+    fn owned_row(
+        &self,
+        owner: Option<OrgId>,
+        credential: CredentialId,
+        origin: &str,
+    ) -> Result<CredentialRow, CredentialRefusal> {
+        let row = {
+            let snapshot = self.snapshot.load();
+            let rows = match owner {
+                None => &snapshot.global.credentials,
+                Some(org) => {
+                    &snapshot
+                        .orgs
+                        .get(&org)
+                        .ok_or(CredentialRefusal::NotOwned)?
+                        .credentials
+                }
+            };
+            rows.iter()
+                .find(|row| row.id == credential && row.owner_user_id.is_none())
+                .cloned()
+                .ok_or(CredentialRefusal::NotOwned)?
+        };
+        if !row.allowed_origins.is_empty() && !row.allowed_origins.iter().any(|o| o == origin) {
+            return Err(CredentialRefusal::OriginNotAllowed);
+        }
+        Ok(row)
+    }
 }
 
 impl CredentialResolver for ProductionCredentials {
@@ -911,26 +1049,7 @@ impl PassthroughCredentials for ProductionCredentials {
         origin: &'a str,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, CredentialRefusal>> {
         Box::pin(async move {
-            let row = {
-                let snapshot = self.snapshot.load();
-                let rows = match owner {
-                    None => &snapshot.global.credentials,
-                    Some(org) => {
-                        &snapshot
-                            .orgs
-                            .get(&org)
-                            .ok_or(CredentialRefusal::NotOwned)?
-                            .credentials
-                    }
-                };
-                rows.iter()
-                    .find(|row| row.id == credential && row.owner_user_id.is_none())
-                    .cloned()
-                    .ok_or(CredentialRefusal::NotOwned)?
-            };
-            if !row.allowed_origins.is_empty() && !row.allowed_origins.iter().any(|o| o == origin) {
-                return Err(CredentialRefusal::OriginNotAllowed);
-            }
+            let row = self.owned_row(owner, credential, origin)?;
             let payload = self
                 .creds
                 .open(&row)
@@ -963,6 +1082,36 @@ impl PassthroughCredentials for ProductionCredentials {
                     value: SecretValue::new(format!("Bearer {}", key.expose())),
                 }),
             }
+        })
+    }
+
+    /// The deployment's own credential through the same resolver the inference calls use (the
+    /// provider adapter's key format and the token sources of its credential kind). The credential
+    /// is first found among the deployment owner's own, its origins checked; an Azure AD token is
+    /// sent only to an Azure resource host.
+    fn resolve_deployment<'a>(
+        &'a self,
+        deployment: &'a DeploymentRow,
+        origin: &'a str,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, CredentialRefusal>> {
+        Box::pin(async move {
+            let credential = deployment
+                .credential_id
+                .ok_or(CredentialRefusal::NotOwned)?;
+            self.owned_row(deployment.owner_org, credential, origin)?;
+            let resolved = CredentialResolver::resolve(&self.creds, deployment, None)
+                .await
+                .map_err(|error| {
+                    tracing::error!(deployment = %deployment.id, %error, "passthrough_deployment_credential_unusable");
+                    CredentialRefusal::Unusable
+                })?;
+            if matches!(resolved, ResolvedCredentials::AzureAd(_)) {
+                let target = url::Url::parse(origin).map_err(|_| CredentialRefusal::Unusable)?;
+                if !azure::ad_host_allowed(&target) {
+                    return Err(CredentialRefusal::OriginNotAllowed);
+                }
+            }
+            Ok(resolved)
         })
     }
 }

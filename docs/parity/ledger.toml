@@ -3502,7 +3502,7 @@ rows = [
 tests = [
   "console::serving::spa_fallback_serves_index_for_deep_links_but_not_for_missing_assets",
   "console::serving::security_headers_are_present_on_every_console_response",
-  "console::supply_chain::pages_json_lists_the_13_top_and_39_dashboard_pages_exactly",
+  "console::supply_chain::pages_json_lists_the_14_top_and_39_dashboard_pages_exactly",
   "console::e2e::session_flow_with_real_cookies",
 ]
 kind = "local"
@@ -5077,6 +5077,25 @@ tests = [
 ]
 kind = "local"
 fresh = "hours72"
+
+[[evidence]]
+id = "g11-07"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /azure/{endpoint:path}",
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /azure_ai/{endpoint:path}",
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /bedrock/{endpoint:path}",
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /mistral/{endpoint:path}",
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /nvidia_nim/{endpoint:path}",
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /openrouter/{endpoint:path}",
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /vllm/{endpoint:path}",
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /watsonx/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+]
+kind = "local"
+fresh = "hours72"
+note = "user ruling 45 (2026-12-05); the real cloud upstreams (Azure AD, SigV4, IBM IAM) are E-LIVE-1 debt"
 
 [[evidence]]
 id = "g12-05"
@@ -9922,6 +9941,155 @@ tests = [
 ]
 kind = "local"
 fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-14"
+rows = [
+  "A3.11:dashboard",
+]
+tests = [
+  "console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway",
+  "console::pages_shell::shell_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-15"
+rows = [
+  "A3.11:错误分析与网关活动",
+  "A3.11:模型洞察",
+  "A3.11:user-agent DAU/WAU/MAU 与按用户分析",
+  "A3.11:prompt caching 分析、cache leakage key",
+  "A3.11:auto router 基准与影子评估",
+  "A3.11:工具注册表与工具策略",
+  "A3.11:guardrail 效果监控",
+]
+tests = [
+  "console::pages_usage::usage_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-16"
+rows = [
+  "A3.11:逐请求日志（含被拒绝的请求）、正文保留、会话视图",
+]
+tests = [
+  "console::pages_usage::usage_pages_vitest_suite_passes_against_a_real_gateway",
+  "console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-17"
+rows = [
+  "A3.11:margin、discount、无价格拒绝、成本估算",
+  "A3.11:请求转换预览",
+]
+tests = [
+  "console::pages_models::model_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-18"
+rows = [
+  "A3.11:限额模板（旧 budgets 页）",
+  "A3.11:访问组",
+]
+tests = [
+  "console::pages_tenancy::tenancy_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-19"
+rows = [
+  "A3.11:邀请与 onboarding",
+]
+tests = [
+  "console::pages_tenancy::tenancy_pages_vitest_suite_passes_against_a_real_gateway",
+  "console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-20"
+rows = [
+  "A3.11:SSO / SCIM / IP 白名单的运行时编辑",
+  "A3.11:UI 插件（iframe 嵌入加身份声明）",
+]
+tests = [
+  "console::pages_admin_panel::admin_panel_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-21"
+rows = [
+  "A3.11:公开 hub（模型、agent、MCP、skill）与可见性",
+]
+tests = [
+  "console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway",
+  "console::pages_platform::platform_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-22"
+rows = [
+  "A3.11:Claude Code 插件市场",
+  "A3.11:agent 身份提供方、agent spend",
+]
+tests = [
+  "console::pages_platform::platform_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-23"
+rows = [
+  "A3.11:guardrail 与 MCP server 的提交审批",
+  "A3.11:MCP toolset、会话终止、用户环境变量、出站 IP",
+  "A3.11:policy 模板的 enrich/suggest（调用 LLM）",
+]
+tests = [
+  "console::pages_integrations::integration_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-24"
+rows = [
+  "A3.11:个人 provider 连接",
+]
+tests = [
+  "console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-25"
+rows = [
+  "A3.11:mcp/oauth/callback",
+]
+tests = [
+  "console::pages_top::top_level_pages_vitest_suite_passes_against_a_real_gateway",
+]
+kind = "local"
+fresh = "hours72"
+note = "user ruling 59 (2026-12-05): the MCP OAuth callback page is built; the row stays 实现中 until the slot run and the backend redirect_uri change"
 
 [[evidence]]
 id = "a3-12-01"

@@ -112,6 +112,9 @@ struct Window {
     usage: Option<Usage>,
     transcription: Option<Usage>,
     audio_in_bytes: u64,
+    /// The seconds of audio the provider sent itself for a response the client started in this
+    /// window (`Live::injected_audio_seconds`, or zero).
+    injected_audio_seconds: u64,
     audio_out_bytes: u64,
     text_messages: u64,
 }
@@ -153,6 +156,11 @@ struct Live {
     settled_turns: u32,
     /// Committed inputs whose transcription has not been reported yet, for a check that inspects.
     held_responses: u32,
+    /// The audio the provider declares it sends itself for a `response.create` that comes before
+    /// any client audio (`RealtimeProvider::injected_response_audio_seconds`).
+    injected_audio_seconds: u64,
+    /// The client sent audio in this session: the provider sends no more audio of its own.
+    client_audio_seen: bool,
 }
 
 /// How a session is closed out.
@@ -239,6 +247,12 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
                     .to_owned(),
             });
         }
+        // A missing realtime port fails the connect; the bound is never used then.
+        let injected_audio_seconds = svc
+            .providers
+            .get(&ProviderId(deployment.provider.clone()))
+            .and_then(|ports| ports.families.realtime.as_ref())
+            .map_or(0, |provider| provider.injected_response_audio_seconds());
         let priced_at = self.svc.clock.now();
         let entry = snapshot.priced_entry(
             &deployment,
@@ -278,6 +292,8 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
             last_activity: Instant::now(),
             settled_turns: 0,
             held_responses: 0,
+            injected_audio_seconds,
+            client_audio_seen: false,
         };
         self.start(&mut live, inbound).await?;
         Ok(live)
@@ -451,6 +467,7 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
             audio_tokens_per_second: self.cfg.audio_tokens_per_second,
             max_output_tokens: live.overrides.max_response_output_tokens,
             transcription: live.overrides.transcription_only,
+            injected_audio_seconds: live.injected_audio_seconds,
         };
         match S::turn_bound(&ctx, &live.price) {
             Ok(bound) => {
@@ -672,10 +689,12 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
         }
     }
 
-    /// The input tokens of a window that was cut: the forwarded input audio at the audio rate.
+    /// The input tokens of a window that was cut: the forwarded input audio and the audio the
+    /// provider sent itself, at the audio rate.
     fn estimated_input(&self, live: &Live) -> u64 {
-        live.window.audio_in_bytes / self.cfg.audio_bytes_per_second.max(1)
-            * self.cfg.audio_tokens_per_second
+        (live.window.audio_in_bytes / self.cfg.audio_bytes_per_second.max(1))
+            .saturating_add(live.window.injected_audio_seconds)
+            .saturating_mul(self.cfg.audio_tokens_per_second)
     }
 
     fn observation(&self, live: &Live) -> TurnObservation {
@@ -687,7 +706,8 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
         };
         let audio_in_seconds = w
             .audio_in_bytes
-            .div_ceil(self.cfg.audio_bytes_per_second.max(1));
+            .div_ceil(self.cfg.audio_bytes_per_second.max(1))
+            .saturating_add(w.injected_audio_seconds);
         let metered = gateway_metered(&live.prices);
         TurnObservation {
             usage: w.usage.clone().or_else(|| w.observed.clone()),
@@ -835,9 +855,14 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> Driver<'_, S, A> {
             ClientFrameKind::AudioAppend { bytes } => {
                 self.live.window.audio_in_bytes =
                     self.live.window.audio_in_bytes.saturating_add(bytes);
+                self.live.client_audio_seen = true;
             }
             ClientFrameKind::UserTextMessage => {
                 self.live.window.text_messages = self.live.window.text_messages.saturating_add(1);
+            }
+            // The provider's own audio goes upstream once per response; the bound reserves one.
+            ClientFrameKind::ResponseCreate if !self.live.client_audio_seen => {
+                self.live.window.injected_audio_seconds = self.live.injected_audio_seconds;
             }
             ClientFrameKind::SessionUpdate
             | ClientFrameKind::AudioCommit

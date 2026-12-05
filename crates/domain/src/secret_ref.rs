@@ -46,6 +46,20 @@ pub enum SecretRef {
         kind: String,
         id: String,
     },
+    /// `secret://file/<path>`: a file on the gateway host. `path` is absolute (it starts with
+    /// `/`). Only the bootstrap view of the resolver reads it; every runtime resolution and every
+    /// credential write refuses it (design §8.13, ruling 54).
+    File {
+        path: String,
+    },
+}
+
+impl SecretRef {
+    /// Whether the reference reads the gateway host's own file system. Such a reference may only
+    /// come from the gateway's bootstrap configuration, never from an organization or the admin API.
+    pub fn is_host_file(&self) -> bool {
+        matches!(self, Self::File { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -87,6 +101,23 @@ fn non_empty_segments<'a>(
         return Err(shape(backend, "empty path segment"));
     }
     Ok(segments)
+}
+
+/// `<path>` is the absolute path without its leading `/`, so a relative path cannot be written.
+fn parse_file(rest: &str) -> Result<SecretRef, SecretRefError> {
+    if rest.contains(['\\', '\0']) {
+        return Err(shape("file", "path holds a backslash or NUL"));
+    }
+    let segments = non_empty_segments(rest, "file")?;
+    if segments
+        .iter()
+        .any(|segment| matches!(*segment, "." | ".."))
+    {
+        return Err(shape("file", "path holds a dot segment"));
+    }
+    Ok(SecretRef::File {
+        path: format!("/{rest}"),
+    })
 }
 
 fn parse_env(rest: &str) -> Result<SecretRef, SecretRefError> {
@@ -246,6 +277,7 @@ impl FromStr for SecretRef {
             "azure-kv" => parse_azure_kv(rest),
             "vault" => parse_vault(rest),
             "cyberark" => parse_cyberark(rest),
+            "file" => parse_file(rest),
             _ => Err(SecretRefError::UnknownBackend),
         }
     }
@@ -302,6 +334,7 @@ impl fmt::Display for SecretRef {
             Self::CyberArk { account, kind, id } => {
                 write!(f, "{SCHEME}cyberark/{account}/{kind}/{id}")
             }
+            Self::File { path } => write!(f, "{SCHEME}file{path}"),
         }
     }
 }

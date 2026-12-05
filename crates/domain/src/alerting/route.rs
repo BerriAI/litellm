@@ -119,6 +119,7 @@ fn org_configurable(t: AlertType) -> bool {
             | AlertType::NewVirtualKeyCreated
             | AlertType::VirtualKeyUpdated
             | AlertType::VirtualKeyDeleted
+            | AlertType::KeyRotated
             | AlertType::NewTeamCreated
             | AlertType::TeamUpdated
             | AlertType::TeamDeleted

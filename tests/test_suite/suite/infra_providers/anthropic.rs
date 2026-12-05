@@ -48,6 +48,8 @@ use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 use url::Url;
 
+mod listing;
+
 const MODEL: &str = "claude-sonnet-4-5";
 
 /// doc example, not recorded. Streaming docs, "Basic streaming request" response.
@@ -240,7 +242,9 @@ fn error_body(kind: &str, message: &str) -> String {
 
 #[derive(Debug, Clone)]
 struct Seen {
+    method: String,
     path: String,
+    query: Option<String>,
     headers: BTreeMap<String, String>,
     body: Value,
 }
@@ -264,7 +268,9 @@ impl Drop for Upstream {
 }
 
 async fn answer(State(shared): State<Arc<Shared>>, req: Request) -> Response {
+    let method = req.method().to_string();
     let path = req.uri().path().to_owned();
+    let query = req.uri().query().map(str::to_owned);
     let headers = req
         .headers()
         .iter()
@@ -283,7 +289,9 @@ async fn answer(State(shared): State<Arc<Shared>>, req: Request) -> Response {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(Seen {
+            method,
             path,
+            query,
             headers,
             body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         });

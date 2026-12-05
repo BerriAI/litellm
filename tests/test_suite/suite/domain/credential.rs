@@ -42,6 +42,7 @@ fn secret_ref_grammar_round_trips() {
         "secret://azure-kv/myvault/mysecret/abc123",
         "secret://vault/kv/team/openai#key",
         "secret://cyberark/acct/Database/prod/openai-key",
+        "secret://file/run/secrets/litellm_master_key",
     ];
     for text in valid {
         let parsed = SecretRef::from_str(text).unwrap_or_else(|e| panic!("{text}: {e}"));
@@ -267,7 +268,7 @@ const MINIMAL: [(CredentialKind, &str); 16] = [
     (CredentialKind::AzureApiKey, r#"{"api_key":"az-1"}"#),
     (
         CredentialKind::OauthDevice,
-        r#"{"client_id":"c","token_endpoint":"https://idp.example/token","refresh_token":"rt-1","scopes":["a","b"]}"#,
+        r#"{"client_id":"c","token_endpoint":"https://idp.example/token","scopes":["a","b"]}"#,
     ),
     (
         CredentialKind::OauthClientCredentials,
@@ -435,6 +436,19 @@ fn unknown_payload_field_is_rejected() {
     ));
 }
 
+/// [用户裁定 2026-12-05：ruling 47] the deployment-level device credential is removed: an
+/// `oauth_device` payload holds only a personal connection's settings, never a refresh token.
+#[test]
+fn an_oauth_device_payload_with_a_refresh_token_is_rejected() {
+    assert!(matches!(
+        parse(
+            CredentialKind::OauthDevice,
+            r#"{"client_id":"c","token_endpoint":"https://idp.example/token","refresh_token":"rt-1","scopes":[]}"#
+        ),
+        Err(CredentialError::Json(_))
+    ));
+}
+
 #[test]
 fn json_error_never_echoes_quoted_input() {
     for json in [
@@ -491,7 +505,7 @@ fn non_https_token_endpoint_is_rejected() {
     assert_eq!(
         parse(
             CredentialKind::OauthDevice,
-            r#"{"client_id":"c","token_endpoint":"http://idp.example/token","refresh_token":"r","scopes":[]}"#
+            r#"{"client_id":"c","token_endpoint":"http://idp.example/token","scopes":[]}"#
         ),
         Err(CredentialError::NonHttpsUrl {
             field: "token_endpoint"
@@ -650,7 +664,7 @@ const URL_CASES: [(CredentialKind, &str, &str); 4] = [
     (
         CredentialKind::OauthDevice,
         "token_endpoint",
-        r#"{"client_id":"c","token_endpoint":"URL","refresh_token":"r","scopes":[]}"#,
+        r#"{"client_id":"c","token_endpoint":"URL","scopes":[]}"#,
     ),
     (
         CredentialKind::OauthClientCredentials,
@@ -697,7 +711,6 @@ fn payload_debug_never_contains_planted_secrets() {
         "sk-inline-1",
         "sak-1",
         "cs-1",
-        "rt-1",
         "az-1",
         "ibm-1",
         "pem-1",
@@ -1095,4 +1108,89 @@ fn workload_identity_refuses_fields_of_the_other_provider() {
         r#""token_file":"/t","federation_rule_id":"f","organization_id":"o","service_account_id":"s","workspace_id":"w""#,
     );
     assert!(parse(CredentialKind::WorkloadIdentity, &anthropic_with_workspace).is_ok());
+}
+
+#[test]
+fn file_reference_holds_the_absolute_host_path() {
+    let parsed = SecretRef::from_str("secret://file/run/secrets/litellm_master_key").unwrap();
+    assert_eq!(
+        parsed,
+        SecretRef::File {
+            path: "/run/secrets/litellm_master_key".into()
+        }
+    );
+    assert!(parsed.is_host_file());
+    assert!(
+        !SecretRef::from_str("secret://env/K")
+            .unwrap()
+            .is_host_file()
+    );
+}
+
+#[test]
+fn file_reference_refuses_relative_dot_and_empty_paths() {
+    for text in [
+        "secret://file",
+        "secret://file/",
+        "secret://file//etc/passwd",
+        "secret://file/run//secrets",
+        "secret://file/run/secrets/",
+        "secret://file/run/../etc/passwd",
+        "secret://file/../etc/passwd",
+        "secret://file/run/secrets/..",
+        "secret://file/./run/secrets/key",
+        "secret://file/run/./key",
+        "secret://file/run\\secrets\\key",
+        "secret://file/run/secrets/key\0",
+    ] {
+        assert!(
+            matches!(
+                SecretRef::from_str(text),
+                Err(SecretRefError::Shape {
+                    backend: "file",
+                    ..
+                })
+            ),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn file_reference_errors_do_not_echo_the_path() {
+    let err = SecretRef::from_str("secret://file/run/../hunter2-path").unwrap_err();
+    assert!(!err.to_string().contains("hunter2-path"), "{err}");
+    assert!(!format!("{err:?}").contains("hunter2-path"), "{err:?}");
+}
+
+#[test]
+fn file_reference_in_a_credential_is_refused_in_every_scope() {
+    let cases = [
+        (
+            CredentialKind::ApiKey,
+            r#"{"api_key":"secret://file/run/secrets/openai"}"#,
+        ),
+        (
+            CredentialKind::Aws,
+            r#"{"access_key_id":"A","secret_access_key":"secret://file/run/secrets/aws"}"#,
+        ),
+        (
+            CredentialKind::IntegrationSecret,
+            r#"{"values":{"a":"inline","b":"secret://file/run/secrets/b"}}"#,
+        ),
+    ];
+    for (kind, json) in cases {
+        let p = parse(kind, json).unwrap();
+        for (scope, owner) in [
+            (org(), None),
+            (org(), Some(user())),
+            (ConfigScope::Global, None),
+        ] {
+            assert_eq!(
+                validate_scope(&p, &scope, owner),
+                Err(CredentialError::HostFileReferenceNotAllowed),
+                "{json} in {scope:?}"
+            );
+        }
+    }
 }

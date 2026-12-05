@@ -50,6 +50,8 @@ use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 use url::Url;
 
+mod listing;
+
 pub(super) const KEY: &str = "test-key";
 const CLAUDE: &str = "claude-sonnet-4-5";
 const GPT: &str = "gpt-4o";

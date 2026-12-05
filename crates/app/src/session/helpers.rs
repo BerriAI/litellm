@@ -349,6 +349,8 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
                 .max_response_output_tokens
                 .map(|cap| u64::from(cap.get())),
             transcription: false,
+            // A call carries only the caller's media: no provider here injects audio.
+            injected_audio_seconds: 0,
         };
         let (call_bound, unboundable) = match bound(&ctx, &price) {
             Ok(bound) => (bound, None),

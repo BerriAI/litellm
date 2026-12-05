@@ -7,7 +7,8 @@
 //! and which fields are read. The response fixtures below are "doc example from memory, not
 //! verified against source, not recorded": shapes written from the author's knowledge of the
 //! provider documentation page named at each fixture, which was not re-read on the writing date
-//! (2026-11-07). They are on the to-verify list of live register section 11. Recorded bytes
+//! (2026-11-07; the cloud provider fixtures of user ruling 45 on 2026-12-05). They are on the
+//! to-verify list of live register section 11. Recorded bytes
 //! replace or confirm them when credentials arrive.
 
 use litellm_domain::money::Quantity;
@@ -214,6 +215,94 @@ fn fixtures() -> Vec<Fixture> {
             request: r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
             response: r#"{"id":"chatcmpl-B9MHDbslfkBeAs8l4bebGdFOJ6PeG","object":"chat.completion","created":1741570283,"model":"gpt-4o-2024-08-06","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1117,"completion_tokens":46,"total_tokens":1163,"prompt_tokens_details":{"cached_tokens":100,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":6,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}}"#,
             source: "https://platform.openai.com/docs/api-reference/chat/object",
+            body_driven: true,
+        },
+        Fixture {
+            handler: Handler::Azure,
+            method: Post,
+            path: "/openai/deployments/gpt-4o/chat/completions",
+            query: Some("api-version=2024-10-21"),
+            headers: &[],
+            request: r#"{"messages":[{"role":"user","content":"hi"}]}"#,
+            response: r#"{"id":"chatcmpl-az1","object":"chat.completion","created":1741570283,"model":"gpt-4o-2024-08-06","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}"#,
+            source: "https://learn.microsoft.com/en-us/azure/ai-services/openai/reference",
+            body_driven: true,
+        },
+        Fixture {
+            handler: Handler::AzureAi,
+            method: Post,
+            path: "/models/chat/completions",
+            query: Some("api-version=2024-05-01-preview"),
+            headers: &[],
+            request: r#"{"model":"mistral-large","messages":[{"role":"user","content":"hi"}]}"#,
+            response: r#"{"id":"chatcmpl-ai1","object":"chat.completion","created":1741570283,"model":"mistral-large","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}"#,
+            source: "https://learn.microsoft.com/en-us/azure/ai-foundry/model-inference/reference/reference-model-inference-chat-completions",
+            body_driven: true,
+        },
+        Fixture {
+            handler: Handler::Bedrock,
+            method: Post,
+            path: "/model/anthropic.claude-3-5-sonnet-20240620-v1%3A0/converse",
+            query: None,
+            headers: &[],
+            request: r#"{"messages":[{"role":"user","content":[{"text":"hi"}]}],"inferenceConfig":{"maxTokens":64}}"#,
+            response: r#"{"output":{"message":{"role":"assistant","content":[{"text":"Hello"}]}},"stopReason":"end_turn","usage":{"inputTokens":30,"outputTokens":7,"totalTokens":37},"metrics":{"latencyMs":420}}"#,
+            source: "https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html",
+            body_driven: true,
+        },
+        Fixture {
+            handler: Handler::Mistral,
+            method: Post,
+            path: "/v1/chat/completions",
+            query: None,
+            headers: &[],
+            request: r#"{"model":"mistral-large-latest","messages":[{"role":"user","content":"hi"}]}"#,
+            response: r#"{"id":"cmpl-m1","object":"chat.completion","created":1741570283,"model":"mistral-large-latest","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}}"#,
+            source: "https://docs.mistral.ai/api/#tag/chat/operation/chat_completion_v1_chat_completions_post",
+            body_driven: true,
+        },
+        Fixture {
+            handler: Handler::NvidiaNim,
+            method: Post,
+            path: "/v1/chat/completions",
+            query: None,
+            headers: &[],
+            request: r#"{"model":"meta/llama-3.1-8b-instruct","messages":[{"role":"user","content":"hi"}]}"#,
+            response: r#"{"id":"chat-n1","object":"chat.completion","created":1741570283,"model":"meta/llama-3.1-8b-instruct","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14}}"#,
+            source: "https://docs.api.nvidia.com/nim/reference/meta-llama-3_1-8b-infer",
+            body_driven: true,
+        },
+        Fixture {
+            handler: Handler::Openrouter,
+            method: Post,
+            path: "/api/v1/chat/completions",
+            query: None,
+            headers: &[],
+            request: r#"{"model":"openai/gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+            response: r#"{"id":"gen-o1","object":"chat.completion","created":1741570283,"model":"openai/gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#,
+            source: "https://openrouter.ai/docs/api-reference/chat-completion",
+            body_driven: true,
+        },
+        Fixture {
+            handler: Handler::Vllm,
+            method: Post,
+            path: "/v1/chat/completions",
+            query: None,
+            headers: &[],
+            request: r#"{"model":"meta-llama/Llama-3.1-8B-Instruct","messages":[{"role":"user","content":"hi"}]}"#,
+            response: r#"{"id":"chatcmpl-v1","object":"chat.completion","created":1741570283,"model":"meta-llama/Llama-3.1-8B-Instruct","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11}}"#,
+            source: "https://docs.vllm.ai/en/latest/serving/openai_compatible_server.html",
+            body_driven: true,
+        },
+        Fixture {
+            handler: Handler::Watsonx,
+            method: Post,
+            path: "/ml/v1/text/generation",
+            query: Some("version=2024-03-13"),
+            headers: &[],
+            request: r#"{"model_id":"ibm/granite-3-8b-instruct","input":"hi","project_id":"p"}"#,
+            response: r#"{"model_id":"ibm/granite-3-8b-instruct","created_at":"2024-05-01T10:00:00.000Z","results":[{"generated_text":"Hello","generated_token_count":5,"input_token_count":2,"stop_reason":"eos_token"}]}"#,
+            source: "https://cloud.ibm.com/apidocs/watsonx-ai#text-generation",
             body_driven: true,
         },
         Fixture {
@@ -1578,4 +1667,184 @@ fn a_systemone_response_without_usable_usage_is_never_billed_at_zero() {
         ..ok
     };
     assert!(!parser.applies(&elsewhere));
+}
+
+#[test]
+fn usage_parser_openai_shaped_cloud_handlers_read_the_openai_usage_and_model() {
+    for (handler, model, tokens) in [
+        (Handler::Azure, "gpt-4o-2024-08-06", (20, 5)),
+        (Handler::AzureAi, "mistral-large", (20, 5)),
+        (Handler::Mistral, "mistral-large-latest", (12, 4)),
+        (Handler::NvidiaNim, "meta/llama-3.1-8b-instruct", (11, 3)),
+        (Handler::Openrouter, "openai/gpt-4o", (10, 2)),
+        (Handler::Vllm, "meta-llama/Llama-3.1-8B-Instruct", (9, 2)),
+    ] {
+        let parsed = facts(fixture(handler).parse());
+        assert_eq!(parsed.model.as_deref(), Some(model), "{}", handler.name());
+        assert_eq!(parsed.pricing, Pricing::Catalog, "{}", handler.name());
+        assert_eq!(
+            (parsed.usage.input_uncached, parsed.usage.output_text),
+            tokens,
+            "{}",
+            handler.name()
+        );
+    }
+    let sent = headers(&[]);
+    let models = Exchange {
+        method: Get,
+        ..post("/openai/deployments/gpt-4o/models", "", &sent)
+    };
+    assert!(!parser(Handler::Azure).applies(&models));
+}
+
+#[test]
+fn usage_parser_bedrock_extracts_tokens_or_units() {
+    let f = fixture(Handler::Bedrock);
+    let parsed = facts(f.parse());
+    assert_eq!(
+        parsed.model.as_deref(),
+        Some("anthropic.claude-3-5-sonnet-20240620-v1:0")
+    );
+    assert_eq!(
+        (parsed.usage.input_uncached, parsed.usage.output_text),
+        (30, 7)
+    );
+
+    let sent = headers(&[]);
+    let invoke = post(
+        "/model/anthropic.claude-3-haiku-20240307-v1:0/invoke",
+        r#"{"anthropic_version":"bedrock-2023-05-31","max_tokens":64,"messages":[]}"#,
+        &sent,
+    );
+    let body = br#"{"id":"msg_bdrk_1","type":"message","role":"assistant","content":[{"type":"text","text":"Hi"}],"model":"claude-3-haiku-20240307","stop_reason":"end_turn","usage":{"input_tokens":14,"output_tokens":6}}"#;
+    let invoked = facts(parser(Handler::Bedrock).parse(&invoke, body));
+    assert_eq!(
+        invoked.model.as_deref(),
+        Some("anthropic.claude-3-haiku-20240307-v1:0"),
+        "the model is the one the path names"
+    );
+    assert_eq!(
+        (invoked.usage.input_uncached, invoked.usage.output_text),
+        (14, 6)
+    );
+
+    let count = post("/model/m/count-tokens", "{}", &sent);
+    let counted = facts(parser(Handler::Bedrock).parse(&count, br#"{"inputTokens":12}"#));
+    assert_eq!(counted.pricing, Pricing::Free);
+
+    let streamed = post("/model/m/converse-stream", "{}", &sent);
+    assert!(parser(Handler::Bedrock).applies(&streamed));
+    assert_eq!(
+        unparsed(parser(Handler::Bedrock).parse(&streamed, b"\x00\x00binary")),
+        Unparsed::UnknownShape,
+        "an event stream settles at the declared bound"
+    );
+
+    for (path, method) in [
+        ("/model/m/converse", Get),
+        ("/agents/a/agentAliases/b/sessions/s/text", Post),
+        ("/model//converse", Post),
+        ("/model/%0A/converse", Post),
+    ] {
+        let ex = Exchange {
+            method,
+            ..post(path, "{}", &sent)
+        };
+        assert!(!parser(Handler::Bedrock).applies(&ex), "{path}");
+    }
+
+    let limits = parser(Handler::Bedrock)
+        .request_limits(&post(f.path, f.request, &sent))
+        .expect("a Converse request with maxTokens is bounded");
+    assert_eq!(
+        (limits.model.as_str(), limits.max_output_tokens),
+        ("anthropic.claude-3-5-sonnet-20240620-v1:0", 64)
+    );
+    for request in [
+        r#"{"messages":[],"inferenceConfig":{"maxTokens":64},"system":[{"cachePoint":{"type":"default"}}]}"#,
+        r#"{"messages":[],"inferenceConfig":{"maxTokens":64},"guardrailConfig":{}}"#,
+        r#"{"messages":[]}"#,
+    ] {
+        assert!(
+            parser(Handler::Bedrock)
+                .request_limits(&post(f.path, request, &sent))
+                .is_none(),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn usage_parser_watsonx_extracts_tokens_or_units() {
+    let parsed = facts(fixture(Handler::Watsonx).parse());
+    assert_eq!(parsed.model.as_deref(), Some("ibm/granite-3-8b-instruct"));
+    assert_eq!(
+        (parsed.usage.input_uncached, parsed.usage.output_text),
+        (2, 5)
+    );
+
+    let sent = headers(&[]);
+    let request = r#"{"model_id":"ibm/granite-3-8b-instruct"}"#;
+    let parse =
+        |path: &str, body: &[u8]| parser(Handler::Watsonx).parse(&post(path, request, &sent), body);
+    let chat = facts(parse(
+        "/ml/v1/text/chat",
+        br#"{"model_id":"ibm/granite-3-8b-instruct","choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}"#,
+    ));
+    assert_eq!((chat.usage.input_uncached, chat.usage.output_text), (7, 3));
+    let embedded = facts(parse(
+        "/ml/v1/text/embeddings",
+        br#"{"model_id":"ibm/slate-30m-english-rtrvr","results":[{"embedding":[0.1]}],"input_token_count":4}"#,
+    ));
+    assert_eq!(
+        (embedded.model.as_deref(), embedded.usage.input_uncached),
+        (Some("ibm/slate-30m-english-rtrvr"), 4)
+    );
+    let tokenized = facts(parse(
+        "/ml/v1/text/tokenization",
+        br#"{"model_id":"m","result":{"token_count":3}}"#,
+    ));
+    assert_eq!(tokenized.pricing, Pricing::Free);
+    assert_eq!(
+        unparsed(parse(
+            "/ml/v1/text/generation",
+            br#"{"errors":[{"code":"invalid_input"}],"trace":"t"}"#
+        )),
+        Unparsed::UpstreamFailed
+    );
+
+    let generation = post("/ml/v1/text/generation_stream", request, &sent);
+    let streamed = facts(stream(
+        Handler::Watsonx,
+        &generation,
+        &[
+            r#"{"model_id":"ibm/granite-3-8b-instruct","results":[{"generated_text":"He","generated_token_count":1,"input_token_count":2}]}"#,
+            r#"{"model_id":"ibm/granite-3-8b-instruct","results":[{"generated_text":"llo","generated_token_count":5,"input_token_count":2}]}"#,
+        ],
+    ));
+    assert_eq!(
+        (streamed.usage.input_uncached, streamed.usage.output_text),
+        (2, 5)
+    );
+    let chat_stream = post("/ml/v1/text/chat_stream", request, &sent);
+    let streamed = facts(stream(
+        Handler::Watsonx,
+        &chat_stream,
+        &[
+            r#"{"model_id":"m","choices":[{"delta":{"content":"Hi"}}]}"#,
+            r#"{"model_id":"m","choices":[],"usage":{"prompt_tokens":6,"completion_tokens":2,"total_tokens":8}}"#,
+        ],
+    ));
+    assert_eq!(
+        (streamed.usage.input_uncached, streamed.usage.output_text),
+        (6, 2)
+    );
+    assert_eq!(
+        unparsed(stream(
+            Handler::Watsonx,
+            &chat_stream,
+            &[r#"{"model_id":"m","choices":[{"delta":{"content":"Hi"}}]}"#]
+        )),
+        Unparsed::UsageAbsent
+    );
 }

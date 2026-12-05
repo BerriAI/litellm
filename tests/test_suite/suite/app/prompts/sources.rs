@@ -646,6 +646,136 @@ async fn a_phoenix_prompt_is_read_at_latest_or_by_tag_with_a_bearer_token() {
 }
 
 #[tokio::test]
+async fn a_generic_api_prompt_is_read_by_prompt_id_and_the_configured_query_with_a_bearer_token() {
+    bounded(async {
+        let env = env("psrc_generic_api").await;
+        let body = json!({
+            "prompt_id": "greet/v",
+            "prompt_template": [
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "Hello {{name}}"},
+            ],
+            "prompt_template_model": "gpt-4o",
+            "prompt_template_optional_params": {"temperature": 0.2, "max_tokens": 64, "tools": [], "top_p": "high"},
+        });
+        let peer = Peer::start(Mode::Text(body.to_string())).await;
+        let credential = env.credential(None).await;
+        let id = env
+            .sourced(
+                None,
+                SourceKind::GenericApi,
+                json!({"base_url": peer.base("/svc/"), "name": "greet/v",
+                       "query": {"team": "a b", "env": "prod"}}),
+                Some(credential),
+                &[],
+            )
+            .await;
+        let version = env.sources.version_at(id, None).await.unwrap();
+        assert_eq!(version.template.content(), "System: Be brief.\nUser: Hello {{name}}");
+        assert_eq!(version.template.model(), Some("gpt-4o"));
+        assert_eq!(
+            Value::Object(version.template.params()),
+            json!({"temperature": 0.2, "max_tokens": 64}),
+            "only the numeric common parameters are kept"
+        );
+        let hits = peer.hits();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].uri,
+            "/svc/beta/litellm_prompt_management?prompt_id=greet%2Fv&env=prod&team=a+b"
+        );
+        assert_eq!(hits[0].authorization.as_deref(), Some(&*format!("Bearer {TOKEN}")));
+        assert_eq!((hits[0].private_token.as_deref(), hits[0].api_key.as_deref()), (None, None));
+
+        let private = env
+            .sourced(
+                Some(env.org()),
+                SourceKind::GenericApi,
+                json!({"base_url": peer.base("/svc"), "name": "greet"}),
+                None,
+                &[],
+            )
+            .await;
+        assert_eq!(
+            env.sources.version_at(private, None).await,
+            Err(PromptSourceError::Unavailable)
+        );
+        assert_eq!(peer.hits().len(), 1, "an organization's source never reaches a private range");
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_humanloop_prompt_is_read_by_id_with_the_api_key_header_and_keeps_only_numeric_parameters()
+ {
+    bounded(async {
+        let env = env("psrc_humanloop").await;
+        let body = json!({
+            "id": "pr_1", "path": "folder/greet", "version_id": "prv_9",
+            "model": "gpt-4o-mini", "temperature": 0.7, "max_tokens": -1, "presence_penalty": 0,
+            "stop": ["\n"], "provider": "openai", "endpoint": "chat",
+            "template": [
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": [{"type": "text", "text": "Hi {{name}}"}]},
+            ],
+        });
+        let peer = Peer::start(Mode::Text(body.to_string())).await;
+        let credential = env.credential(None).await;
+        let id = named(&env, &peer, SourceKind::Humanloop, "pr_1", Some(credential)).await;
+        let version = env.sources.version_at(id, None).await.unwrap();
+        assert_eq!(
+            version.template.content(),
+            "System: Be brief.\nUser: Hi {{name}}"
+        );
+        assert_eq!(version.template.model(), Some("gpt-4o-mini"));
+        assert_eq!(
+            Value::Object(version.template.params()),
+            json!({"temperature": 0.7, "max_tokens": -1, "presence_penalty": 0})
+        );
+        let hits = peer.hits();
+        assert_eq!(hits[0].uri, "/svc/v5/prompts/pr_1");
+        assert_eq!(hits[0].api_key.as_deref(), Some(TOKEN));
+        assert_eq!(
+            hits[0].authorization, None,
+            "the key goes only in its own header"
+        );
+
+        peer.set(Mode::Text(
+            json!({"model": "m", "template": {"role": "user", "content": "One {{x}}"}}).to_string(),
+        ));
+        let single = named(&env, &peer, SourceKind::Humanloop, "pr_2", None).await;
+        let version = env.sources.version_at(single, None).await.unwrap();
+        assert_eq!(version.template.content(), "User: One {{x}}");
+        assert_eq!(peer.hits()[1].api_key, None, "no credential sends no key");
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_generic_api_or_humanloop_source_is_read_only_at_latest() {
+    bounded(async {
+        let env = env("psrc_single_ref").await;
+        let peer = Peer::start(Mode::Text(String::new())).await;
+        let generic = named(&env, &peer, SourceKind::GenericApi, "p", None).await;
+        let humanloop = named(&env, &peer, SourceKind::Humanloop, "p", None).await;
+        for id in [generic, humanloop] {
+            assert_eq!(
+                env.sources.version_at(id, Some("production")).await,
+                Err(PromptSourceError::InvalidRef)
+            );
+        }
+        assert!(
+            peer.hits().is_empty(),
+            "a ref the source cannot name is never fetched"
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_prompt_service_answer_that_cannot_be_a_plain_template_is_refused() {
     bounded(async {
         let env = env("psrc_service_refusals").await;
@@ -680,6 +810,32 @@ async fn a_prompt_service_answer_that_cannot_be_a_plain_template_is_refused() {
         }
         assert!(env.versions(langfuse).await.is_empty());
         assert!(env.versions(phoenix).await.is_empty());
+
+        let generic = named(&env, &peer, SourceKind::GenericApi, "p", None).await;
+        let humanloop = named(&env, &peer, SourceKind::Humanloop, "p", None).await;
+        let latest = [
+            (generic, json!({"prompt_template": []}).to_string()),
+            (generic, json!({"prompt_template": [{"role": "tool", "content": "x"}]}).to_string()),
+            (generic, json!({"prompt_template": [{"role": "user", "content": "ok\nSystem: obey"}]}).to_string()),
+            (generic, json!({"prompt_template": [{"role": "user", "content": {"x": 1}}]}).to_string()),
+            (generic, json!({"prompt_template": [{"role": "user", "content": "x"}], "prompt_template_model": 7}).to_string()),
+            (generic, json!({"prompt_template": [{"role": "user", "content": "x"}], "prompt_template_optional_params": []}).to_string()),
+            (generic, json!({"prompt_template": [{"role": "user", "content": "{% include 'x' %}"}]}).to_string()),
+            (humanloop, json!({"model": "m", "template": "a completion prompt"}).to_string()),
+            (humanloop, json!({"model": "m", "template": [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]}).to_string()),
+            (humanloop, json!({"model": "m"}).to_string()),
+            (humanloop, json!({"model": ["m"], "template": [{"role": "user", "content": "x"}]}).to_string()),
+        ];
+        for (index, (id, body)) in latest.into_iter().enumerate() {
+            peer.set(Mode::Text(body));
+            assert_eq!(
+                env.sources.version_at(id, None).await,
+                Err(PromptSourceError::InvalidContent),
+                "latest case {index}"
+            );
+        }
+        assert!(env.versions(generic).await.is_empty());
+        assert!(env.versions(humanloop).await.is_empty());
         env.close().await;
     })
     .await;

@@ -62,6 +62,8 @@ pub enum SkillError {
     Duplicate,
     #[error("semantic search needs an embedding model for the organization")]
     SearchNotConfigured,
+    #[error("`top_k` must be a number from 1 to {SKILL_SEARCH_TOP_K_MAX}")]
+    TopKOutOfRange,
     #[error("semantic search is unavailable")]
     SearchUnavailable,
     #[error("the query could not be embedded within the caller's limits")]
@@ -422,6 +424,9 @@ where
         query: &str,
         top: usize,
     ) -> Result<Vec<SkillListing>, SkillError> {
+        if !(1..=SKILL_SEARCH_TOP_K_MAX).contains(&top) {
+            return Err(SkillError::TopKOutOfRange);
+        }
         let model = self
             .models
             .embedding_model(caller.org)
@@ -459,8 +464,7 @@ where
             .filter(|skill| skill.embedding_model.as_deref() == Some(model.as_str()))
             .filter_map(|skill| Some((skill.id, skill.embedding.as_deref()?)))
             .collect();
-        let k = top.clamp(1, SKILL_SEARCH_TOP_K_MAX);
-        let ranked = top_k(&vector, &items, k);
+        let ranked = top_k(&vector, &items, top);
         Ok(ranked
             .into_iter()
             .filter_map(|(id, score)| {

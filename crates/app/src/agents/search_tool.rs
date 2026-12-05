@@ -12,7 +12,7 @@ use litellm_ports::platform::{AgentOutbound, AgentRepo, SearchModelSource};
 use serde_json::Value;
 
 use super::kill_switch::AgentCredentials;
-use super::service::{AgentError, AgentService, ListQuery, SEARCH_TOP_K_MAX, SearchQuery};
+use super::service::{AgentError, AgentService, ListQuery, SearchQuery};
 use crate::mcp::McpPrincipal;
 use crate::mcp::features::{RegistryHit, RegistrySearch, RegistrySearchError};
 use crate::router::smart::Embedder;
@@ -68,7 +68,7 @@ where
                         health_check: false,
                         search: Some(SearchQuery {
                             text: query.to_owned(),
-                            top_k: top_k.min(SEARCH_TOP_K_MAX),
+                            top_k,
                         }),
                     },
                 )

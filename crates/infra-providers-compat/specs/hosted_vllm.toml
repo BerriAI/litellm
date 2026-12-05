@@ -20,6 +20,8 @@ models = "/v1/models"
 audio_transcriptions = "/v1/audio/transcriptions"
 rerank = "/v1/rerank"
 decisions = "/v1/systemone"
+image_edits = "/v1/images/edits"
+videos = "/v1/videos"
 
 [auth]
 kind = "header"
@@ -83,6 +85,16 @@ units = "seconds"
 
 [services.rerank]
 units = "tokens"
+
+# Image edit and video (write-back 2026-12-05 from litellm/llms/hosted_vllm/{image_edit,videos}, the vLLM-Omni OpenAI-compatible routes). An edit is the OpenAI multipart form at /v1/images/edits with the image parts and only background, n, response_format, size and user: a mask part, quality and input_fidelity (vLLM-Omni does not take them) and any other field are refused before sending. A video is created with a multipart form of model, prompt, seconds and size only at /v1/videos, polled at /v1/videos/{id} and downloaded at /v1/videos/{id}/content; the vLLM-Omni fields that change the clip (num_frames, fps, width, height and the rest) and the media references (the server would fetch the client's address) are refused, as are an input reference, remix, edit and extension. The catalog has no hosted vLLM image or video price, so both are refused at admission unless the deployment's price override names one.
+[services.images_edit]
+units = "count"
+native = "hosted_vllm_image_edit"
+
+[services.video_create]
+units = "seconds"
+native = "hosted_vllm_video"
+status_map = { completed = "completed", failed = "failed" }
 
 [capabilities]
 tools = true

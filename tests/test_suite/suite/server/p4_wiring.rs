@@ -833,6 +833,69 @@ async fn job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_a
     }
 }
 
+/// The `/{provider}/v1/batches` aliases over the real server (design §8.18.6.4, after the
+/// reference's managed batches): a batch the gateway manages is named by its input file or its
+/// id, so create, get and cancel answer exactly what the unprefixed route answers, and a list
+/// filtered by provider is refused with a 400.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_provider_prefixed_batch_list_is_refused_and_create_get_and_cancel_answer_as_unprefixed()
+{
+    let live = Live::open("server_batch_alias", Setup::default()).await;
+    let port = live.server.port();
+    let key = live.gateway.key().to_owned();
+
+    let anonymous = send(port, &call_request("GET", "/openai/v1/batches", None, "")).await;
+    assert_eq!(anonymous.status, 401, "the alias authenticates first");
+    let listed = send(
+        port,
+        &call_request("GET", "/openai/v1/batches", Some(&key), ""),
+    )
+    .await;
+    assert_eq!(listed.status, 400, "{}", listed.body);
+    assert!(listed.body.contains("provider"), "{}", listed.body);
+
+    let id = litellm_domain::managed::ManagedId::generate("batch", ulid::Ulid::new())
+        .unwrap()
+        .to_string();
+    for (method, tail, body) in [
+        ("POST", String::new(), "not json"),
+        (
+            "POST",
+            String::new(),
+            r#"{"input_file_id":"file-unknown","endpoint":"/v1/chat/completions","completion_window":"24h"}"#,
+        ),
+        ("GET", format!("/{id}"), ""),
+        ("POST", format!("/{id}/cancel"), ""),
+    ] {
+        let bare = send(
+            port,
+            &call_request(method, &format!("/v1/batches{tail}"), Some(&key), body),
+        )
+        .await;
+        let aliased = send(
+            port,
+            &call_request(
+                method,
+                &format!("/openai/v1/batches{tail}"),
+                Some(&key),
+                body,
+            ),
+        )
+        .await;
+        assert_eq!(
+            (aliased.status, aliased.body.clone()),
+            (bare.status, bare.body.clone()),
+            "{method} /openai/v1/batches{tail}"
+        );
+        assert!(
+            [400, 404].contains(&bare.status),
+            "{method} {tail}: {}",
+            bare.body
+        );
+    }
+}
+
 impl Drop for StallingUpstream {
     fn drop(&mut self) {
         self.task.abort();
@@ -962,6 +1025,44 @@ async fn interaction_and_run_routes_authenticate_refuse_bad_bodies_and_hide_unkn
             let unknown = send(port, &call_request(method, &path, Some(&key), "")).await;
             assert_eq!(unknown.status, 404, "{method} {path}: {}", unknown.body);
         }
+    }
+}
+
+/// The Gemini managed-agent routes over the real server: they authenticate first, refuse a body
+/// that does not decode, list only the caller's agents and answer an id the caller does not own
+/// with a 404 in Google's error dialect.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn gemini_agent_routes_authenticate_refuse_bad_bodies_and_hide_unknown_ids() {
+    let live = Live::open("server_gemini_agent_routes", Setup::default()).await;
+    let port = live.server.port();
+    let key = live.gateway.key().to_owned();
+
+    let anonymous = send(port, &call_request("POST", "/v1beta/agents", None, "{}")).await;
+    assert_eq!(anonymous.status, 401);
+    let malformed = send(
+        port,
+        &call_request("POST", "/v1beta/agents", Some(&key), "not json"),
+    )
+    .await;
+    assert_eq!(malformed.status, 400, "{}", malformed.body);
+
+    let listed = send(port, &call_request("GET", "/v1beta/agents", Some(&key), "")).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    let listed: serde_json::Value = serde_json::from_str(&listed.body).unwrap();
+    assert_eq!(listed["agents"], serde_json::json!([]));
+
+    let agent = litellm_domain::managed::ManagedId::generate("agent", ulid::Ulid::new())
+        .unwrap()
+        .to_string();
+    for (method, tail) in [("GET", ""), ("DELETE", ""), ("GET", "/versions")] {
+        let path = format!("/v1beta/agents/{agent}{tail}");
+        let anonymous = send(port, &call_request(method, &path, None, "")).await;
+        assert_eq!(anonymous.status, 401, "{method} {path}");
+        let unknown = send(port, &call_request(method, &path, Some(&key), "")).await;
+        assert_eq!(unknown.status, 404, "{method} {path}: {}", unknown.body);
+        let body: serde_json::Value = serde_json::from_str(&unknown.body).unwrap();
+        assert_eq!(body["error"]["code"], 404, "{method} {path}: {body}");
     }
 }
 

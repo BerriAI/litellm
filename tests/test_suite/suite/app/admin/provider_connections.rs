@@ -42,6 +42,7 @@ use litellm_ports::provider_connections::{
     PersonalFlows, PersonalTokenCache, PersonalTokenExchange,
 };
 use litellm_ports::secrets::{Envelope, KekId, KekStore, TeamDekRepo};
+use litellm_test_suite::pg::sqlstate;
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -688,8 +689,8 @@ async fn only_credentials_marked_per_user_oauth_can_be_connected() {
     bounded(async {
         let rig = rig("pc_marked").await;
         let me = &rig.fx.member;
-        credential(&rig.fx, "plain-device", false, "oauth_device", "github_copilot").await;
-        for name in ["plain-device", "missing"] {
+        credential(&rig.fx, "plain-key", false, "api_key", "github_copilot").await;
+        for name in ["plain-key", "missing"] {
             assert_eq!(
                 rig.service.start(me, name).await.unwrap_err(),
                 AdminFailure::NotFound
@@ -811,16 +812,9 @@ async fn a_started_flow_writes_one_audit_row_and_a_refused_start_writes_none() {
     bounded(async {
         let rig = rig("pc_start_audit").await;
         let me = &rig.fx.member;
-        credential(
-            &rig.fx,
-            "plain-device",
-            false,
-            "oauth_device",
-            "github_copilot",
-        )
-        .await;
+        credential(&rig.fx, "plain-key", false, "api_key", "github_copilot").await;
         assert_eq!(
-            rig.service.start(me, "plain-device").await.unwrap_err(),
+            rig.service.start(me, "plain-key").await.unwrap_err(),
             AdminFailure::NotFound
         );
         assert!(start_audit_rows(&rig).await.is_empty());
@@ -927,22 +921,22 @@ async fn a_user_without_a_connection_is_refused_and_never_gets_another_users_tok
     .await;
 }
 
+/// [用户裁定 2026-12-05：ruling 47] an `oauth_device` credential is only a personal connection
+/// template: the schema refuses taking `per_user_oauth` off it, so a connected credential can never
+/// become a deployment-level one.
 #[tokio::test]
-async fn a_connection_to_a_credential_no_longer_marked_per_user_is_refused() {
+async fn a_connected_credential_cannot_be_unmarked_per_user() {
     bounded(async {
         let rig = rig("pc_call_unmarked").await;
         connect(&rig, &rig.fx.member).await;
-        sqlx::query!(
+        let err = sqlx::query!(
             "UPDATE credentials SET per_user_oauth = false WHERE id = $1",
             to_uuid(rig.credential.ulid())
         )
         .execute(&rig.fx.h.pool)
         .await
-        .unwrap();
-        assert_eq!(
-            rig.tokens.token(rig.fx.owner, rig.credential).await,
-            Err(PersonalTokenError::NotConnected)
-        );
+        .unwrap_err();
+        assert_eq!(sqlstate(err).as_deref(), Some("23514"));
     })
     .await;
 }

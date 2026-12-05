@@ -45,7 +45,7 @@ use super::vector_stores::{
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp};
 use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::{Pricing, settle_item_for_end};
-use crate::error::AppError;
+use crate::error::{AppError, bounded_count};
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::count_tokens::counted_in_rate;
 use crate::inference::{PipelineServices, price_version, settle_with_retries, zero_bound};
@@ -84,8 +84,8 @@ fn json<T: Serialize>(view: T) -> Result<Value, AppError> {
     serde_json::to_value(view).map_err(|_| AppError::Internal("response encoding"))
 }
 
-fn limit_of(query: &ListQuery) -> u32 {
-    query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
+fn limit_of(query: &ListQuery) -> Result<u32, AppError> {
+    bounded_count(query.limit, DEFAULT_LIMIT, MAX_LIMIT, "limit")
 }
 
 /// What a search is billed on: one query per query string, and the bytes of the query text as
@@ -284,7 +284,7 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
     pub async fn list(&self, p: &Principal, query: &ListQuery) -> Result<Read<Value>, AppError> {
         let page = self
             .stores
-            .list(p, query.after.as_deref(), limit_of(query))
+            .list(p, query.after.as_deref(), limit_of(query)?)
             .await?;
         Ok(Read {
             body: json(page)?,
@@ -649,7 +649,7 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
         self.on_store(p, id, async {
             json(
                 self.stores
-                    .list_files(p, id, query.after.as_deref(), limit_of(query))
+                    .list_files(p, id, query.after.as_deref(), limit_of(query)?)
                     .await?,
             )
         })

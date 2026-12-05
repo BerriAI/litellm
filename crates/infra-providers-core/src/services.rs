@@ -53,7 +53,7 @@ use crate::spec::{ServiceUnits, SpecService, model_of};
 use crate::stream::MAX_NDJSON_LINE_BYTES;
 use crate::transport::PodRoute;
 
-const IMAGE_FIELDS: [&str; 2] = ["image", "image[]"];
+pub(crate) const IMAGE_FIELDS: [&str; 2] = ["image", "image[]"];
 const IMAGE_EDIT_FIELDS: [&str; 3] = ["image", "image[]", MASK];
 const IMAGE_VARIATION_FIELDS: [&str; 1] = ["image"];
 const AUDIO_FIELDS: [&str; 1] = ["file"];
@@ -196,9 +196,22 @@ pub trait ServiceImpl: Send + Sync {
         false
     }
 
-    /// The text fields of a multipart transcription or variation, from the canonical fields.
+    /// The text fields of a multipart transcription, variation or streamed edit, from the
+    /// canonical fields.
     fn form_fields(&self, fields: Value) -> Result<Value, UpstreamError> {
         Ok(fields)
+    }
+
+    /// The file parts a streamed multipart edit may carry; any other part is refused before
+    /// anything is sent.
+    fn edit_parts(&self) -> &'static [&'static str] {
+        &IMAGE_EDIT_FIELDS
+    }
+
+    /// Whether the clip of a finished video job is read at the upstream's OpenAI content route
+    /// (`{videos}/{id}/content`) although the service is native.
+    fn serves_content(&self) -> bool {
+        false
     }
 
     /// Whether an edit's files are read whole, within `MAX_BUFFERED_EDIT_BYTES`, and written into
@@ -1648,7 +1661,15 @@ impl ImagesProvider for CompatAdapter {
                     let wire = native.edit_request(canonical, images)?;
                     json_body(&wire)?
                 }
-                None => self.upload(&env, &fields, files, &IMAGE_EDIT_FIELDS)?,
+                None => match self.native(SpecService::ImagesEdit)? {
+                    Some(native) => {
+                        let canonical = serde_json::to_value(&fields)
+                            .map_err(|_| refusal(UpstreamErrorClass::Server))?;
+                        let form = native.form_fields(canonical)?;
+                        self.upload(&env, &form, files, native.edit_parts())?
+                    }
+                    None => self.upload(&env, &fields, files, &IMAGE_EDIT_FIELDS)?,
+                },
             };
             self.image_call(
                 &env,
@@ -2379,7 +2400,10 @@ impl VideoProvider for CompatAdapter {
         job: &'a ProviderJobRef,
     ) -> ProviderFuture<'a, BoxStream<'static, Result<Bytes, UpstreamError>>> {
         Box::pin(async move {
-            if self.native(SpecService::VideoCreate)?.is_some() {
+            if self
+                .native(SpecService::VideoCreate)?
+                .is_some_and(|native| !native.serves_content())
+            {
                 return Err(refusal(UpstreamErrorClass::BadRequest));
             }
             self.resource_content(&Env::bare(d, c), SpecService::VideoCreate, job.expose())

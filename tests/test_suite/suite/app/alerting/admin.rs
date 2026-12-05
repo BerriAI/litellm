@@ -1064,3 +1064,24 @@ async fn secrets_never_appear_in_responses_or_audit_rows() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn alert_history_refuses_a_limit_of_zero_or_above_the_cap_rather_than_clamping() {
+    bounded(async {
+        let w = World::open("alert_admin_history_limit").await;
+        let admin = service(&w, RuntimeDecision::Allowed);
+        for limit in [0, 201, u32::MAX] {
+            assert_eq!(
+                admin.history(&platform(), Some(limit)).await.unwrap_err(),
+                AlertAdminError::Invalid {
+                    field: "limit",
+                    reason: AlertInvalidReason::Limit,
+                },
+                "limit {limit}"
+            );
+        }
+        assert!(admin.history(&platform(), Some(200)).await.is_ok());
+        w.close().await;
+    })
+    .await;
+}

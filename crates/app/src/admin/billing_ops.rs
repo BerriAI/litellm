@@ -27,13 +27,11 @@ pub use litellm_ports::billing_ops::{CaptureCheck, OperationView};
 use super::failure::{AdminFailure, FieldError};
 use super::idempotent::request_digest;
 use super::scope::failure;
-use super::spend::{MAX_SPAN_DAYS, window};
+use super::spend::{MAX_SPAN_DAYS, page_limit, window};
 use super::tenancy::audit_entry;
 
 /// The longest window of one list.
 pub const MAX_LIST_DAYS: i32 = 31;
-const DEFAULT_LIMIT: usize = 50;
-const MAX_LIMIT: usize = 200;
 /// The most serialized bytes of the evidence a resolution may carry.
 pub const EVIDENCE_MAX_BYTES: usize = 16 * 1024;
 const STATES: [&str; 6] = [
@@ -221,7 +219,7 @@ where
                 })
             })
             .transpose()?;
-        let limit = req.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+        let limit = page_limit(req.limit)?;
         let filter = OperationFilter {
             state: req.state,
             org,

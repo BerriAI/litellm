@@ -99,6 +99,7 @@ fn action_of(subject_or_action: &str, action: &str) -> Action {
         ("read_request_log_body", _) => Action::ReadRequestLogBody,
         ("adjust_budget", _) => Action::AdjustBudget,
         ("import_billing", _) => Action::ImportBilling,
+        ("ingest_external_logs", _) => Action::IngestExternalLogs,
         ("erase_request_logs", _) => Action::EraseRequestLogs,
         ("run_health_check", _) => Action::RunHealthCheck,
         ("update_org_profile", _) => Action::UpdateOrgProfile,
@@ -388,9 +389,13 @@ fn provider_connections_are_every_console_sessions_own_and_nobody_elses() {
             Decision::Deny(DenyReason::NotPermitted)
         );
         for role in [
+            Role::PlatformAdmin,
+            Role::PlatformViewer,
+            Role::BillingAdmin,
             Role::OrgAdmin,
             Role::TeamAdmin,
             Role::ProjectAdmin,
+            Role::Member,
             Role::Viewer,
         ] {
             assert_eq!(
@@ -418,4 +423,19 @@ fn provider_connections_are_every_console_sessions_own_and_nobody_elses() {
             Decision::Deny(DenyReason::NotPermitted)
         );
     }
+}
+
+/// Design §8.11 P10 write-back: personal provider connections are a self-service resource, never
+/// a platform role's permission, so the role summaries of the platform roles never list them.
+#[test]
+fn platform_roles_list_no_provider_connection_permission() {
+    use litellm_domain::permissions::role_permissions;
+    for role in [Role::PlatformAdmin, Role::PlatformViewer] {
+        let held = role_permissions(role);
+        assert!(!held.contains("provider_connections:read"), "{role:?}");
+        assert!(!held.contains("provider_connections:write"), "{role:?}");
+    }
+    // The exclusion is that resource only: a platform admin still writes the rest.
+    assert!(role_permissions(Role::PlatformAdmin).contains("settings:write"));
+    assert!(role_permissions(Role::PlatformViewer).contains("settings:read"));
 }

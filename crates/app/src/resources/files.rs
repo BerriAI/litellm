@@ -46,7 +46,7 @@ use super::{Activation, BindingTarget, CreateSpec, ManagedResourceService, Resou
 use crate::auth::{AuthError, Principal, resolve_requested_model};
 use crate::catalog::lookup;
 use crate::config::{Snapshot, SnapshotHandle};
-use crate::error::AppError;
+use crate::error::{AppError, bounded_count};
 use crate::inference::CredentialResolver;
 use crate::router::{deployment_row, group_deployments, group_row};
 use crate::uploads::{
@@ -874,26 +874,23 @@ impl FilesService {
         }
     }
 
-    /// The files the caller may see, from the cursor, at most `limit`.
+    /// The files the caller may see, from the cursor, at most `limit` (`MAX_LIST` when none is
+    /// asked for; a limit outside 1..=`MAX_LIST` is refused, never clamped).
     pub async fn list(
         &self,
         principal: &Principal,
         after: Option<&str>,
-        limit: u32,
+        limit: Option<u32>,
         purpose: Option<&str>,
     ) -> Result<files::FilePage, AppError> {
-        let wanted = usize::try_from(limit.clamp(1, MAX_LIST)).unwrap_or(usize::MAX);
+        let limit = bounded_count(limit, MAX_LIST, MAX_LIST, "limit")?;
+        let wanted = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut cursor = after.map(str::to_owned);
         let mut found: Vec<ResourceRow> = Vec::new();
         loop {
             let page = self
                 .resources
-                .list(
-                    principal,
-                    KIND,
-                    cursor.as_deref(),
-                    limit.clamp(1, MAX_LIST).saturating_add(1),
-                )
+                .list(principal, KIND, cursor.as_deref(), limit.saturating_add(1))
                 .await?;
             cursor = page.last().map(|row| row.id.to_string());
             let exhausted = page.len() <= wanted;

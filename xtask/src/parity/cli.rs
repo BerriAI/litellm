@@ -7,7 +7,7 @@ use crate::XtaskError;
 use crate::parity::gate::{
     Evaluation, ParityFinding, Profile, Report, RunArtifact, check_counts, evaluate,
 };
-use crate::parity::ledger::{Ledger, load_approvers, load_waivers, parse_waivers};
+use crate::parity::ledger::{Approvers, Ledger, load_approvers, load_waivers, parse_waivers};
 use crate::parity::ratchet::{
     compare, compare_waivers, is_ancestor, load_at, load_rc_report, waiver_findings,
 };
@@ -131,6 +131,7 @@ fn ratchet_findings(
     head: &str,
     ledger: &Ledger,
     waivers: &[crate::parity::ledger::Waiver],
+    approvers: &Approvers,
     head_rows: &[crate::parity::rows::Row],
 ) -> Result<Vec<ParityFinding>, XtaskError> {
     let base_rev = match (&args.rc_report, &args.against) {
@@ -152,7 +153,7 @@ fn ratchet_findings(
     let design_rel = rel(root, &args.design);
     let base_ledger = Ledger::parse(&load_at(root, &base_rev, &ledger_rel)?)?;
     let base_rows = extract_base_rows(&load_at(root, &base_rev, &design_rel)?)?;
-    let base_waivers = parse_waivers(&load_at(root, &base_rev, &waivers_rel)?)?;
+    let base_waivers = parse_waivers(&load_at(root, &base_rev, &waivers_rel)?, approvers)?;
     let mut findings = compare(&base_ledger, ledger, &base_rows, head_rows);
     findings.extend(compare_waivers(&base_waivers, waivers));
     Ok(findings)
@@ -172,9 +173,9 @@ pub fn run_with_current(
     let strict = args.profile == Profile::Cutover;
     let inventory = extract_all(&std::fs::read_to_string(&args.design)?)?;
     let ledger = Ledger::load(&args.ledger)?;
-    let waivers = load_waivers(&args.ledger.with_file_name("waivers.toml"))?;
     let approvers_path = args.ledger.with_file_name("approvers.toml");
     let approvers = load_approvers(&approvers_path, strict)?;
+    let waivers = load_waivers(&args.ledger.with_file_name("waivers.toml"), &approvers)?;
     let head = git_text(root, &["rev-parse", "HEAD"])?.trim().to_owned();
     let mut runs = args
         .runs
@@ -208,6 +209,7 @@ pub fn run_with_current(
         &head,
         &ledger,
         &waivers,
+        &approvers,
         &inventory.rows,
     )?);
     Ok(report)

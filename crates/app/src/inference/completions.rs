@@ -16,7 +16,7 @@ use std::ops::Range;
 
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
-use litellm_protocol::chat;
+use litellm_protocol::{chat, messages, responses};
 
 use super::{CallEndpoint, InferenceConfig, MOCK_TEXT, PartMerge, PartMergeFailed};
 use crate::bridge::b7::{self, ReplyCx, ResponseError, StreamFault, Streamed};
@@ -70,7 +70,7 @@ impl CallEndpoint for CompletionsEndpoint {
     }
 
     fn serves_bridge(bridge: Bridge) -> bool {
-        bridge == Bridge::B7a
+        matches!(bridge, Bridge::B7a | Bridge::B7b | Bridge::B7c)
     }
 
     fn to_chat(
@@ -92,6 +92,48 @@ impl CallEndpoint for CompletionsEndpoint {
         cx: &ReplyCx<'_>,
     ) -> Option<BoxStream<'static, Result<Streamed<completions::Chunk>, StreamFault>>> {
         Some(b7::stream_from_chat(stream, cx).boxed())
+    }
+
+    fn to_messages(
+        req: &completions::Request,
+        cx: &BridgeCx<'_>,
+    ) -> Option<Result<(messages::Request, LossyReport), BridgeError>> {
+        Some(b7::to_messages(req, cx))
+    }
+
+    fn from_messages_response(
+        resp: messages::Response,
+        cx: &ReplyCx<'_>,
+    ) -> Option<Result<(completions::Response, LossyReport), ResponseError>> {
+        Some(b7::from_messages(resp, cx))
+    }
+
+    fn from_messages_stream(
+        stream: BoxStream<'static, Result<messages::StreamEvent, StreamFault>>,
+        cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<completions::Chunk>, StreamFault>>> {
+        Some(b7::stream_from_messages(stream, cx).boxed())
+    }
+
+    fn to_responses(
+        req: &completions::Request,
+        cx: &BridgeCx<'_>,
+    ) -> Option<Result<(responses::Request, LossyReport), BridgeError>> {
+        Some(b7::to_responses(req, cx))
+    }
+
+    fn from_responses_response(
+        resp: responses::Response,
+        cx: &ReplyCx<'_>,
+    ) -> Option<Result<(completions::Response, LossyReport), ResponseError>> {
+        Some(b7::from_responses(resp, cx))
+    }
+
+    fn from_responses_stream(
+        stream: BoxStream<'static, Result<responses::StreamEvent, StreamFault>>,
+        cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<completions::Chunk>, StreamFault>>> {
+        Some(b7::stream_from_responses(stream, cx).boxed())
     }
 
     fn check(req: &completions::Request, cfg: &InferenceConfig) -> Result<(), String> {

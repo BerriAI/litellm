@@ -520,12 +520,12 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | `e2e::p4_sdk_live::responses_lifecycle` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_RESPONSES_MODEL` | 官方 SDK 的 Responses create、retrieve、continue、delete、流式与 background 轮询。本机无可用上游：仅有 chat 的上游没有 Responses 响应方向（`bridge_unavailable`），为它写 Responses 字节桩违反 D2 |
 | `e2e::p4_sdk_live::files_batches_create_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_BATCH_MODEL` | SDK 上传文件、创建并轮询 batch |
 | `e2e::p4_sdk_live::realtime_session_turn` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_REALTIME_MODEL` | SDK Realtime 会话回合。官方 SDK 的 WebSocket 把密钥放在子协议里，该缺口已按用户 2026-11-09 的裁定解决（所有 WebSocket 路由接受 `openai-insecure-api-key.<key>`，头部优先），本机用与官方 SDK 相同的子协议列表（SDK 类本身只接受 wss，网关测试夹具无 TLS）通过 Node 原生 WebSocket 对带 stub 上游的网关验证连接；此用例补 SDK 类（wss）与真实上游的回合 |
-| `e2e::p4_exit::realtime_turn_billing_matrix` | 同上 | 回合计费矩阵对真实字节 |
-| `e2e::p4_exit::async_jobs_create_poll_cancel_deadline_and_stale_poller` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_BATCH_MODEL` | 作业创建、轮询、取消、时限与陈旧轮询者 |
-| `e2e::p4_exit::managed_files_three_deployments_partial_failure_and_delete` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_FILES_DEPLOYMENTS` | 三个 deployment 上的托管文件部分失败与删除 |
+| `e2e::p4_exit::realtime_turn_billing_matrix` | 无（2026-12-05 起为进程级用例） | 已写成进程级用例：真实服务进程、PG、Redis，上游是本机 Realtime 协议端点（`WsUpstream`，doc example, not recorded）。真实字节的回合计费仍由 `e2e::p4_realtime_live::openai_turn_billing` 验收 |
+| `e2e::p4_exit::async_jobs_create_poll_cancel_deadline_and_stale_poller` | 无（2026-12-05 起为进程级用例） | 已写成进程级用例：两个服务进程，上游是本机 OpenAI files 与 batches 协议端点（doc example, not recorded）。真实字节由 `e2e::p4_batches_live::openai_roundtrip` 验收 |
+| `e2e::p4_exit::managed_files_three_deployments_partial_failure_and_delete` | 无（2026-12-05 起为进程级用例） | 已写成进程级用例：三个本机 OpenAI files 协议端点（doc example, not recorded）。真实字节由 `e2e::p4_openai_live::files_and_vector_store_roundtrip` 验收 |
 | G3 完整混合负载（`xtask/bench/g3_hot_account.js`） | 本机 `k6`，adr_007 第 2 节环境，`P4_MODEL`、`REALTIME_MODEL`、`WS_URL` | 脚本已声明四个 P4 场景（Background Responses、资源、AsyncJob、并行 realtime，占混合负载 16.5%，每分钟速率保证份额精确），`bench_g3::g3_mix_scenarios_are_declared` 只检查声明。本机无 k6 且用户未提供 G3 环境，未运行，不出结论。运行方式：`k6 run xtask/bench/g3_hot_account.js`，环境变量见脚本头部，本机结果恒为 `non_conforming`，正式运行由用户在 adr_007 第 2 节环境执行 |
 
-计划 `p4_exit.rs` 的另六个名字已写成进程级用例（真实服务进程、PG、Redis；上游是 `p3_wiring` 的本机 OpenAI 兼容端点，Responses 经 chat 桥 B5 到达，不需要 Responses 字节桩）：`responses_cache_returns_distinct_ids`、`responses_incomplete_is_stored_readable_and_not_continuable`（原名 `responses_incomplete_and_failed_are_stored_and_readable`，按设计 §8.15 与条件加结果命名）、`service_account_continues_after_rotation`、`non_creator_reads_same_team_response_404_team_admin_200`、`background_responses_poll_resume_cancel_and_kill_9`、`embeddings_2048_parts_use_two_plus_one_pg_transactions`。仍是验证欠账的只有 failed 终态的进程级读取：chat 上游经桥不产生 `status = failed` 的 Responses 答案，需要 OpenAI Responses 的真实字节（`e2e::p4_responses_live::create_continue_openai` 与 `background_openai` 的跑通），应用层 `app::responses::create::incomplete_and_failed_terminals_are_stored_and_readable` 已覆盖。
+计划 `p4_exit.rs` 的另六个名字已写成进程级用例（真实服务进程、PG、Redis；上游是 `p3_wiring` 的本机 OpenAI 兼容端点，Responses 经 chat 桥 B5 到达，不需要 Responses 字节桩）：`responses_cache_returns_distinct_ids`、`responses_incomplete_is_stored_readable_and_not_continuable`（原名 `responses_incomplete_and_failed_are_stored_and_readable`，按设计 §8.15 与条件加结果命名）、`service_account_continues_after_rotation`、`non_creator_reads_same_team_response_404_team_admin_200`、`background_responses_poll_resume_cancel_and_kill_9`、`embeddings_2048_parts_use_two_plus_one_pg_transactions`。仍是验证欠账的只有 failed 终态的进程级读取：chat 上游经桥不产生 `status = failed` 的 Responses 答案，需要 OpenAI Responses 的真实字节（`e2e::p4_responses_live::create_continue_openai` 与 `background_openai` 的跑通），应用层 `app::responses::create::incomplete_and_failed_terminals_are_stored_and_readable` 已覆盖。 [2026-12-05 补记] failed 终态的进程级读取已写成 `e2e::p4_exit::responses_failed_is_stored_readable_and_not_continuable`：deployment 的上游是本机原生 Responses 协议端点（`/v1/responses`，按 OpenAI 文档示例形状答 `status = failed`，doc example, not recorded），不是给仅有 chat 的上游写 Responses 字节桩。真实字节仍由上述两个 `p4_responses_live` 用例验收。`e2e::p4_sdk_live` 的三个用例保持 live 欠账，已列入 `docs/parity/live_debts.toml`（G16）。
 
 ## 26. P3 Task 41 至 43 登记（路由、流式、缓存、批次与 SDK 流式契约）
 
@@ -584,7 +584,7 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 |---|---|---|
 | `e2e::p5_device_live::chatgpt` | `LITELLM_TEST_CHATGPT_DEVICE_CLIENT_ID` | device authorization 与 refresh grant 的真实字节验收，需要人工在浏览器确认 user code。单元用例只验证本仓库构造的请求与对应答的解析 |
 | `e2e::p5_device_live::github_copilot` | `LITELLM_TEST_GITHUB_COPILOT_CLIENT_ID` | GitHub device flow 与 `copilot_internal/v2/token` 交换的真实字节验收，含 401、403、404 是否都表示 GitHub 令牌已失效 |
-| `e2e::p5_device_live::xai_oauth` | `LITELLM_TEST_XAI_DEVICE_CLIENT_ID` | xAI OAuth 模式的 device flow 与 refresh grant（含 provider 是否轮换 refresh token）的真实字节验收 |
+| `e2e::p5_device_live::xai_oauth` | `LITELLM_TEST_XAI_DEVICE_CLIENT_ID` | xAI OAuth 模式的 device flow 与 refresh grant（含 provider 是否轮换 refresh token）的真实字节验收 **[用户裁定 2026-12-05：ruling 47] 已移除**：部署级 `oauth_device` 路径删除，用例随之删除，此行不再是债务。 |
 
 ## 32. P5 Task 18 登记（S1 样板 spec 的服务余项）
 
@@ -657,7 +657,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | azure_ai rerank（Task 20b，已实现，路径待核对） | `LITELLM_TEST_AZURE_AI_ENDPOINT`、`LITELLM_TEST_AZURE_AI_API_KEY` | `cohere-rerank*` 部署发往 `{resource}/providers/cohere/v2/rerank`，微软官方页只写 Foundry 暴露 Cohere 的 `v2/rerank`，路径、是否需要 `api-version`、api-key 头与 `meta.billed_units.search_units` 只见于第三方文档，待 live 核对，读不到用量时按准入上界结算 |
 | azure_ai ocr（Task 20b，已实现，路径待核对） | 同上 | `mistral-document-ai*` 部署发往 `{resource}/providers/mistral/azure/ocr`，路径（第三方称）、请求体与 `usage_info.pages_processed` 官方页均未写，待 live 核对 |
 | azure_ai img、imgedit（Task 20b，仅 gpt-image 已实现） | 同上 | `gpt-image*` 走 `{resource}/openai/deployments/{model}/images/generations 或 edits?api-version=`（默认 `2025-04-01-preview`，微软页示例主机为 `.openai.azure.com`，Foundry 主机 `.services.ai.azure.com` 是否接受该路径待核对）。flux 与 MAI 的线格式未记录，现一律拒绝，variation 无依据，一律拒绝 |
-| azure_ai vs（Task 20b，未实现） | 同上 | 参考实现是 Azure AI Search 的线格式，官方文档未核对，且没有对应的 `SpecService`，不发明，保持未实现 |
+| azure_ai vs（Task 20b，2026-12-05 已按 Python 参考实现，见 §109） | 同上 | 参考实现是 Azure AI Search 的线格式，官方文档未核对，且没有对应的 `SpecService`，不发明，保持未实现 |
 | azure_ai resp（Task 20b，仅 Azure 销售的模型已实现） | 同上 | 路径 `{resource}/openai/v1/responses?api-version=preview`，微软页示例主机为 `.openai.azure.com`，`.services.ai.azure.com` 是否接受、是否需要 `api-version`、usage 字段名待核对。非 Azure 销售的模型（claude、deepseek、llama、gpt-oss 等）一律拒绝 |
 | azure_ai chat 的输出上限参数名（E-P5T20-7，UD-38） | `LITELLM_TEST_AZURE_AI_ENDPOINT`、`LITELLM_TEST_AZURE_AI_API_KEY` | `gpt-5*` 与 o 系列部署在 Foundry `/models/chat/completions` 上是否接受 `max_completion_tokens` 并拒绝 `max_tokens`，其余模型是否接受 `max_tokens` 而拒绝 `max_completion_tokens` |
 | azure_ai Cohere embed 批上限（E-P5T20-7，UD-40） | 同上 | `Cohere-embed-*` 在 Foundry `/models/embeddings` 上超过 96 条是否被拒，96 来自 Cohere 官方 Embed 参考页（2026-11-14），微软页未读到逐字句子 |
@@ -673,7 +673,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | bedrock imgedit | 同上 | 只实现 `INPAINTING`，遮罩由非标准字段 `mask_prompt`（`maskPrompt`）给出。OpenAI 的 alpha 遮罩与 Nova 的黑白遮罩不能不解码图片就互转，`mask` 文件一律拒绝。OUTPAINTING、BACKGROUND_REMOVAL、IMAGE_VARIATION、虚拟试穿未实现，variations 端点一律拒绝，待用户裁定遮罩语义 |
 | bedrock resp | 同上（Bedrock API key） | `POST {bedrock-runtime}/openai/v1/responses`，OpenAI 形，Bearer Bedrock API key。SigV4 在文档中支持 HTTP 请求，但共享引擎只承载头部凭证，SigV4 部署现被拒绝（Auth），待裁定是否另写原生 SigV4 路径。`max_output_tokens` 是否被强制执行页面未写，按未强制处理（硬预算下不可界定）。GPT OSS 在 runtime 端点不支持 Responses（页面明示），一律拒绝 |
 | bedrock stt（live 欠账） | 同上（SigV4） | [用户裁定 2026-12-04：按 Python 参考以 Converse 转写实现，按音频秒计费，无价拒绝]。线格式取自参考 `a713ed6bab:litellm-rust/crates/llms/src/bedrock/audio_transcription/mod.rs` 及其测试（`POST /model/{id}/converse`，audio 块加固定指令，回复只取 text 块），未用真实凭证录制；待核对：voxtral 是否接受 Converse audio 块与四种格式、单次音频大小上限（网关只设 25 MiB 读取上限）、`mistral.voxtral-*` 以外有无音频输入模型。计费欠账：目录的 voxtral 行只有 token 价（mode chat），没有 `input_cost_per_second`，准入按 `price_missing` 拒绝，上线前须补每秒价 |
-| bedrock rt（live 欠账） | 同上（SigV4，Nova Sonic 已开通的区域） | [用户裁定 2026-12-04：按 Python 参考实现 Nova Sonic，官方 SDK 双向流]。传输 `aws-sdk-bedrockruntime =1.153.0` 的 `invoke_model_with_bidirectional_stream`，事件形状取自参考 `litellm/llms/bedrock/realtime/transformation.py` 及其测试，测试用脚本化的事件流，未录制；待核对：`usageEvent` 字段（`totalInputTokens`、`details.total.{input,output}.{speechTokens,textTokens}`）为会话累计值、`additionalModelFields` 的 `generationStage`、`userSpeechStart/End` 事件是否存在、`amazon.nova-2-sonic-v1:0` 与 v1 是否同一事件协议、无客户端音频时 ready 触发音频是否仍需要。计费欠账：目录无 `amazon.nova-sonic-v1:0` 行（只有 `amazon.nova-2-sonic-v1:0`），v1 会话准入时无价拒绝 |
+| bedrock rt（live 欠账） | 同上（SigV4，Nova Sonic 已开通的区域） | [用户裁定 2026-12-04：按 Python 参考实现 Nova Sonic，官方 SDK 双向流]。传输 `aws-sdk-bedrockruntime =1.153.0` 的 `invoke_model_with_bidirectional_stream`，事件形状取自参考 `litellm/llms/bedrock/realtime/transformation.py` 及其测试，测试用脚本化的事件流，未录制；待核对：`usageEvent` 字段（`totalInputTokens`、`details.total.{input,output}.{speechTokens,textTokens}`）为会话累计值、`additionalModelFields` 的 `generationStage`、`userSpeechStart/End` 事件是否存在、无客户端音频时 ready 触发音频是否仍需要。[用户裁定 2026-12-05：去掉 `amazon.nova-sonic-v1:0`，只承接 `amazon.nova-2-sonic-v1:0`（目录有其价格行），原 v1 无价计费欠账随之关闭] |
 
 ## 40. P5 Task 21b 登记（bedrock 的 batch、files、vs，设计步骤已做，未实现，E-P5T21-5）
 
@@ -1059,8 +1059,8 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | volcengine chat | 火山方舟密钥 | `thinking.type` 的 auto 页面已读部分没有（参考实现允许），部分模型不支持 `stream_options.include_usage`，`max_tokens` 与 `max_completion_tokens` 不能同时设，输出上限是否强制（未核实） |
 | ovhcloud 转写 | OVHcloud 密钥 | 默认 `response_format` 是 `verbose_json`，用量以秒计，匿名可用但有限流（spec 的鉴权未设可选） |
 | hosted_vllm 转写与 rerank | 自建 vLLM 服务 | `/v1/audio/transcriptions` 只在 `diarized_json` 报用量，`/v1/rerank` 的 usage 结构未定义，二者按准入上界结算直到录制，非 vLLM 的服务可能两者都没有 |
-| manus（[用户裁定 2026-12-04：ruling 28] 已实现，live 待验收） | Manus 密钥 | `API_KEY` 头、`/v1/responses`、`task_mode`/`agent_profile`、`createdAt` 字段与任务状态取值（completed、failed 等）的真实字节；单元用例只验证本仓库构造的请求与假服务的应答。files 未做 |
-| 未实现：meta | Meta 密钥 | 参考实现的 `api.meta.ai` 与旧 Llama API 是两套接口，厂商页没读，待用户裁定 |
+| manus（[用户裁定 2026-12-04：ruling 28] 已实现，live 待验收） | Manus 密钥 | `API_KEY` 头、`/v1/responses`、`task_mode`/`agent_profile`、`createdAt` 字段与任务状态取值（completed、failed 等）的真实字节；单元用例只验证本仓库构造的请求与假服务的应答。files 已按 Python 参考实现，见 §109 |
+| 未实现：meta | Meta 密钥 | 参考实现的 `api.meta.ai` 与旧 Llama API 是两套接口，厂商页没读，待用户裁定；Muse Voice realtime 转写已按 Python 参考实现，见 §109 |
 | chatgpt、github_copilot（[用户裁定 2026-12-04：ruling 28] 已实现，live 待验收） | 订阅账号 | Codex 后端与 Copilot 后端无官方文档：流式事件、`ChatGPT-Account-Id` 头是否必需、Copilot 头与 usage 形态的真实字节；microsoft_365_copilot 需要有 Copilot 许可的租户与委托 token |
 | 未实现：databricks | Databricks 工作区 | 鉴权头页面没写，流式每块都带 usage，spec 没有凭据类型字段 |
 | 未实现：dashscope 系的 rerank、img、imgedit、tts、video，minimax 的 tts 与 video | 各自密钥 | 线格式不是 OpenAI 形，引擎的视频作业只支持"同一前缀下创建与按 id 轮询"，dashscope 的轮询在 `/api/v1/tasks/{id}`，minimax 用查询参数且业务错误在 200 里，`X-DashScope-Async` 头只能整份 spec 声明，扩引擎需单独裁定 |
@@ -1509,3 +1509,67 @@ langgraph、langflow、databricks_agent 与 agentcore 的线格式来自参考�
 | azure_ai/agents chat | Azure AI Foundry 项目端点、agent id（`asst_...`）、服务主体或 AD token | threads/messages/runs 轮询流程、`api-version=2025-05-01` 是否仍被接受、令牌 scope `https://ai.azure.com/.default`、`url_citation` 注解形状、按次计费 |
 | vertex_ai/agent_engine chat | GCP 服务账号、project、location、reasoning engine id | `:streamQuery` 换行分隔 JSON 事件形状、无 `session_id` 时引擎是否接受、`usage_metadata` 字段名与每轮求和 |
 | agentcore search | AgentCore Gateway MCP 地址（web-search 连接器目标）、AWS 凭证或网关 JWT | `tools/call` 体、`MCP-Protocol-Version: 2025-03-26` 是否被网关接受、文本块 JSON 与 `structuredContent` 的结果形状、搜索价目录条目 |
+
+## 109. 向量库、文件与实时余项（native-vector-leftovers，2026-12-05，Python 参考，未录制）
+
+依据 Python 参考 `a713ed6bab`（`git show a713ed6bab:litellm/llms/...`，2026-12-05 读取），只用假服务器与脚本化 socket 验证本仓库构造的请求与对应答的解读，没有对厂商录制。
+
+| 项 | 需要的环境 | 待核对 |
+|---|---|---|
+| azure_ai vs 检索（Task 20b） | Azure AI Search 服务、admin 或 query `api-key`、带向量字段的索引、部署的 `embedding_model` | `POST {base}/indexes/{index}/docs/search?api-version=2024-07-01` 的 `vectorQueries` 体与 `@search.score`、`select=id,content` 的真实字节；参考用 `azure_search_service_name` 拼主机，本实现只取部署基址；Azure AD 令牌未实现 |
+| ragflow vs 数据集管理（Task 43） | 自建 RAGFlow、API key | `POST/GET/DELETE /api/v1/datasets` 的 `code`/`data` 体、`create_time` 的毫秒单位、`chunk_method` 与 `pipeline_id` 互斥是否由服务端拒绝、删除不存在的数据集的状态码（本实现 404 视为已删除） |
+| manus files（Task 33c） | Manus 密钥 | `POST /v1/files {filename}` 的 `upload_url` 是否为预签名 URL、PUT 是否需要 Content-Type、`status`、`created_at` 字段名与时间格式、`DELETE` 的 `deleted` 字段 |
+| meta Muse Voice realtime（Task 33c） | Meta 密钥（Muse Voice 权限） | `wss://api.meta.ai/v1/asr/realtime` 的握手体（`authorization.accessToken` 是否要 `Bearer ` 前缀）、`sessionId` 应答、`speechStart`/`transcript`/`speechEnd`/`speechComplete`/`audioProgress` 帧与 `turnId` 类型、`endStream` 后的关闭方式、80 ms 包与实时节奏是否必需、`audioProcessedMs` 是否累计（本实现按累计取增量计费），以及目录 `meta/muse-voice-transcribe-1.0` 的每秒价 |
+
+## (number at merge) Google interactions、模型列表与媒体（2026-12-05，用户裁定 44，Python 参考，未录制）
+
+线格式来自参考基线 `a713ed6bab` 与 Google 文档示例，用例只用 `google` 测试模块的本地 `Upstream` 桩，没有实机核对。缺凭证时不跑实机，验收行保持"实现中"。未实测的线格式事实登记待验，读不到的用量按准入上界结算，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| gemini / vertex_ai int | Gemini API key；GCP 服务账号、project、location | `api-revision` 头的取值、流式事件序列与 `interaction.completed` 的 usage 字段名、Vertex 取消用 `{id}:cancel` 而 Gemini 用 `{id}/cancel`、后台 agent 运行的轮询与删除状态码 |
+| gemini model_info | Gemini API key | `models` 列表分页（`pageSize` 1000、`nextPageToken`）与名称前缀 `models/` |
+| gemini stt（Interactions） | Gemini API key、转写模型 | 应答是否总带 usage（缺失即失败关闭）、`transcription_config` 的 `language_codes` 与 `mode`、`word_info` 注解的偏移格式（`"0.1s"`）、`input_tokens_by_modality` 的音频 token 数 |
+| vertex_ai tts（Gemini TTS） | GCP 服务账号、Cloud TTS 已启用 | `text:synthesize` 的 `modelName`、`prompt` 字段，区域主机表（`us`、`eu`、`northamerica-northeast1`），音频 token = ceil(时长秒 × 25) 与实际账单是否一致，输入按 UTF-8 字节上界结算与实际输入 token 的差距，单次音频上限 655 秒与 4000 字节输入上限 |
+| vertex_ai imgedit（Imagen） | GCP 服务账号、`imagen-3.0-capability-001` | `EDIT_MODE_INPAINT_INSERTION` 的 RAW 加 MASK 参考图、`maskMode` 与 `dilation`、`baseSteps`；目录暂无 Vertex Imagen 价格，准入拒绝 |
+| gemini vs（File Search） | Gemini API key、File Search store | `fileSearchStores` 创建与删除状态码、`groundingMetadata` 的 `retrievedContext` 形状；Gemini 目录行无每次检索价，准入拒绝 |
+| vertex_ai vs（RAG Engine） | GCP 服务账号、project、location、`gcs_bucket`（RAG 服务代理可读） | `ragCorpora` 创建回答为长时操作时的名称、`:retrieveContexts` 的 `contexts.contexts` 形状、`ragFiles:import` 的 `rag_file_transformation_config.rag_file_chunking_config.fixed_length_chunking` 字段（参考注明 REST 导入未必公开，用 SDK）、`ragFiles` 列表的 `gcsSource.uris` 与 `fileStatus.state`、`force=true` 删除；附加文件不向租户计费（用户裁定 2026-12-05）；目录无 RAG Engine 检索价，准入拒绝 |
+| vertex_ai vs（Vertex AI Search） | GCP 服务账号、Discovery Engine 数据存储或 app | `discoveryengine.googleapis.com` 与 `us`/`eu` 多区域主机、`default_config` 与 `default_serving_config` 两种 serving config、文档与分块两种命中形状；按目录 `vertex_ai/search_api` 每次 0.0015 计价 |
+
+
+## (number at merge) Live debts added 2026-12-05 (final audit, lane ops-evidence)
+
+The audit (`audit-final-2026-12-05.md`) found that `docs/parity/live_debts.toml` missed the P5, P7, P8 and P9 live debts, so the release live-debt stage did not see them. The written cases below are now debts there, each with owner and reason. Owner of every debt is the user (`aidenpan`, ruling 57). Groups G20 to G26 continue the numbering of section 1.
+
+| Group | Environment | Cases (`live_debts.toml` ids) |
+|---|---|---|
+| G20 P5 credential providers | SAP AI Core (`LITELLM_TEST_SAP_*`), GigaChat (`LITELLM_TEST_GIGACHAT_*`), Databricks M2M (`LITELLM_TEST_DATABRICKS_*`), IBM IAM (`LITELLM_TEST_IBM_IAM_API_KEY`), OCI (`LITELLM_TEST_OCI_*`) | `e2e::p5_token_live::sap`, `e2e::p5_token_live::gigachat`, `e2e::p5_token_live::databricks_m2m`, `e2e::p5_token_live::ibm_iam`, `e2e::p5_oci_live::chat_roundtrip` |
+| G21 Hugging Face tokenizer files | `LITELLM_TEST_HF_TOKENIZER_DIR` with the pinned `gpt2/tokenizer.json` | `infra_tokenizer::p5_hf::hf_count_matches_the_golden_file`, `infra_tokenizer::p5_hf::hf_counts_hold_byte_level_bpe_properties`, `infra_tokenizer::p5_hf::special_token_spelling_counts_as_ordinary_text` |
+| G7 Redis Cluster (P7) | `LITELLM_TEST_REDIS_CLUSTER_URLS` | `infra_redis::mcp::cluster_claim_publish_and_index_steps_do_not_crossslot`, `infra_redis::mcp::cluster_create_append_and_enforce_cap_run_on_three_slots`, `infra_mcp::sessions::s1_to_s8_on_redis_cluster`, `infra_mcp::fault_injection::adr008_s1_to_s8_on_redis_cluster` |
+| G22 public MCP server | `LITELLM_TEST_MCP_PUBLIC_URL` | `infra_mcp::upstream::live_public_server_roundtrip` |
+| G9 Keycloak (P7 IdP) | `LITELLM_TEST_KEYCLOAK_*` | `infra_mcp::oauth::keycloak_client_credentials_roundtrip`, `infra_mcp::oauth::keycloak_authorization_code_with_identity_binding` |
+| G23 IdP token exchange (P7 IdP) | `LITELLM_TEST_IDP_*` (Okta or Entra) | `infra_mcp::oauth::live_okta_or_entra_token_exchange` |
+| G24 PostgreSQL CREATEROLE | a test account with `CREATEROLE` | `infra_postgres::schema::sandbox_privileges_split_between_runner_and_gateway_roles` |
+| G25 Linux host (PDF sandbox) | a Linux run of the suite on a landlock kernel; the case is compiled only on Linux, so it is missing from a macOS test list and stays unpaid there | `infra_documents::pdf_worker::on_linux_the_sandboxed_worker_cannot_read_write_or_connect_and_refuses_without_landlock` |
+| G26 guardrail vendor accounts (P8) | DeepKeep, Reco, Wingback, Qostodian Nexus | `infra_guardrails::generic_api::live::deepkeep_roundtrip`, `infra_guardrails::generic_api::live::reco_roundtrip`, `infra_guardrails::generic_api::live::wingback_roundtrip`, `infra_guardrails::generic_api::live::qostodian_nexus_roundtrip` |
+| G2, G3, G4, G5 secret writers (P8 Task 71) | writable AWS Secrets Manager, GCP Secret Manager, Azure Key Vault, Vault | `infra_secrets::writers::live_aws_write`, `infra_secrets::writers::live_gcp_write`, `infra_secrets::writers::live_azure_write`, `infra_secrets::writers::live_vault_write` |
+
+Owed without a written test id, so not in `live_debts.toml` (a debt there needs an id that a run lists). Owner of each is the user; each enters `live_debts.toml` in the commit that writes its case.
+- P5: the 208 provider-ledger rows with `live = "exception: ..."` are replay cells (plan P5 Task 45, adr_010), gated by `xtask replay-gate`, not by live debts.
+- P7: the Docker and Kubernetes sandbox backends (G18, G19): container creation cases are not written (`tests/test_suite/suite/sandbox_runner/backends.rs` header). `sandbox_runner::resource_limits_are_enforced_on_linux` and `sandbox_runner::runner_db_role_cannot_read_gateway_business_tables` are plan names that do not exist.
+- P8: the vendor request shapes of sections 62 and 63 run only against local fakes; they have no live cases.
+- P9: the five bridged agent platforms (section 97), the harness sessions against a real harness install, and Microsoft Entra managed agent identity ("Managed agent identity (Entra)") have no live cases.
+- `e2e::p5_device_live::{chatgpt, github_copilot, xai_oauth}` are left out on purpose: ruling 47 removes the deployment-level device flow they belong to.
+- Native model listing (ruling 60; lane `feature/native-listing`, Python reference `a713ed6bab:litellm/llms/{anthropic/common_utils.py,bedrock/model_listing.py,azure_ai/common_utils.py}`): anthropic `GET /v1/models` paging, bedrock control-plane inference profiles and on-demand foundation models (SigV4 and Bedrock API key), azure_ai listing. That lane tests against fakes only (`infra_providers::{anthropic,bedrock,azure_ai}::listing::*`) and wrote no live case. Owner: the user. Needs an Anthropic key (G16), an AWS account with Bedrock in one region (G2), an Azure AI Foundry resource (G16). Proposed ids for the lane to write, each entering `live_debts.toml` (group G16 or G2) in the commit that writes it: `infra_providers::anthropic::listing::live_lists_every_page_of_the_real_account`, `infra_providers::bedrock::listing::live_lists_active_profiles_and_on_demand_models_of_one_region`, `infra_providers::azure_ai::listing::live_lists_the_models_of_a_foundry_resource`. They are not in `live_debts.toml` yet because `xtask::release::committed_live_debts_are_transcribed_from_the_register` requires each id to name an existing test.
+
+Finding (not fixed here, outside the lane): several cases pass a skip key that differs from their test id (`"live::deepkeep::roundtrip"` for `infra_guardrails::generic_api::live::deepkeep_roundtrip`, the bare names of `infra_tokenizer::p5_hf`). In `local` mode such a skipped case is reported as ok with no matching `skipped.tsv` row, so only a `release` mode run, where a missing variable fails the case, pays these debts.
+
+
+## 110. Gemini 托管 agents（2026-12-05，Python 参考，未录制）
+
+`/v1beta/agents` 五条路由（设计 §8.18.3 C 表 Gemini 托管 agents 行）的线格式来自参考 `litellm/llms/gemini/agents/transformation.py` 与 `P/google_endpoints/agents_endpoints.py`，用例 `infra_providers::google::gemini_agents::*` 只用 google 本地上游 `Upstream`，没有厂商页或实机核对，不存在会 skip 的 live 用例，所以 `docs/parity/live_debts.toml` 没有对应条目（该文件只收会 skip 的用例 id）。补写 live 用例后再登记进该文件。需要实机核对的点：创建体带 `id` 时 Gemini 是否把它作为 agent id 并原样回在应答 `id` 中（现按应答 `id` 不等于生成的 id 即 malformed）；`litellm-<ulid 小写>` 是否满足 Gemini 的 id 规则；版本名是否恒为 `agents/{id}/versions/{v}`、`nextPageToken` 的字符集；删除不存在的 agent 是否回 404（现按 AlreadyGone）；`base_environment` 为字符串时的语义；body 中的 gs:// 源与工具 URL 被网关拒绝后，常见 agent 配置是否仍可用。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| gemini agents 创建、读取、删除 | Gemini API 密钥（G16） | 生成 id 的回显、应答字段、删除幂等 |
+| gemini agent versions | 同上，已有多个版本的 agent | 版本名形状、分页 token |

@@ -158,17 +158,30 @@ async fn spend_events_free_units_defaults_to_zero_and_rejects_negative() {
     assert_eq!(stored, vec![0, 3]);
 }
 
+/// [用户裁定 2026-12-05：ruling 47] the deployment-level `oauth_device` credential is removed: the
+/// kind is only a personal connection's settings, so a row not marked `per_user_oauth` is refused.
 #[tokio::test]
-async fn credentials_reauth_required_defaults_to_false() {
-    let db = TestDb::fresh("p5_schema_reauth").unwrap();
+async fn an_oauth_device_credential_not_marked_per_user_oauth_is_refused() {
+    let db = TestDb::fresh("p5_schema_oauth_device").unwrap();
     let pool = db.pool().await.unwrap();
-    let id = credential(&pool).await;
-    let flag = sqlx::query_scalar!(
-        r#"SELECT reauth_required AS "reauth_required!" FROM credentials WHERE id = $1"#,
-        id
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(!flag);
+    let insert = |per_user: bool| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query!(
+                "INSERT INTO credentials (id, name, credential_kind, allowed_provider, ciphertext,
+                                          wrapped_dek, kek_id, per_user_oauth)
+                 VALUES ($1, $2, 'oauth_device', 'github_copilot', '\\x00'::bytea, '\\x00'::bytea,
+                         'kek-test', $3)",
+                to_uuid(Ulid::new()),
+                format!("device-{per_user}"),
+                per_user
+            )
+            .execute(&pool)
+            .await
+            .map(|_| ())
+        }
+    };
+    let err = insert(false).await.unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(CHECK_VIOLATION));
+    insert(true).await.unwrap();
 }

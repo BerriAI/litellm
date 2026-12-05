@@ -61,8 +61,9 @@ async fn open(case: &str) -> World {
     World::open(case, Setup::default(), MODEL, Some(CAP)).await
 }
 
-/// The bound of one window of `MODEL` under `cfg`, from the real catalog row.
-fn window_bound(cfg: &SessionConfig, transcription: bool) -> Money {
+/// The bound of one window of `MODEL` under `cfg`, from the real catalog row, with
+/// `injected_audio_seconds` of audio the provider sends itself.
+fn window_bound(cfg: &SessionConfig, transcription: bool, injected_audio_seconds: u64) -> Money {
     let doc = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
     let entry = doc.entry(MODEL).unwrap();
     let price = PriceVersion {
@@ -79,6 +80,7 @@ fn window_bound(cfg: &SessionConfig, transcription: bool) -> Money {
             audio_tokens_per_second: cfg.audio_tokens_per_second,
             max_output_tokens: Some(u64::from(CAP)),
             transcription,
+            injected_audio_seconds,
         },
         &price,
     )
@@ -182,7 +184,7 @@ async fn server_vad_auto_reply_turn_already_has_committed_intent() {
 #[tokio::test]
 async fn budget_exhaustion_closes_upstream_before_client_error() {
     bounded(async {
-        let one_window = window_bound(&cfg(), false);
+        let one_window = window_bound(&cfg(), false, 0);
         let budget = one_window
             .checked_add(Money::new(one_window.amount() / Decimal::from(100)))
             .unwrap();
@@ -1136,6 +1138,21 @@ fn soniox_session_shape_is_transcription_only_whatever_the_query_says() {
     assert!(!GeminiLiveEndpoint::session_overrides(&openai, &[]).transcription_only);
 }
 
+#[test]
+fn meta_muse_session_shape_is_transcription_only_whatever_the_query_says() {
+    let meta = deployment_row("meta_llama");
+    for query in [
+        vec![],
+        vec![("intent".to_owned(), "conversation".to_owned())],
+        vec![("intent".to_owned(), "transcription".to_owned())],
+    ] {
+        assert!(
+            RealtimeEndpoint::session_overrides(&meta, &query).transcription_only,
+            "{query:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn unpriced_transcription_session_is_refused_without_a_hard_budget() {
     bounded(async {
@@ -1346,6 +1363,65 @@ async fn expired_conversation_window_without_usage_settles_priced_on_audio_token
         );
         assert!(expected.total > Money::ZERO);
         assert_eq!(rows[0].amount, Some(expected.total.amount()));
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+/// A provider that sends audio of its own before a text turn (Nova Sonic's trigger audio)
+/// declares it: every window's bound reserves it, and a window whose client started a response
+/// before sending any audio, and that expired without usage, settles it as input audio.
+#[tokio::test]
+async fn provider_injected_audio_is_reserved_and_settled_for_a_text_turn_without_usage() {
+    bounded(async {
+        const INJECTED: u64 = 4;
+        let w = open("rt_injected_audio").await;
+        w.stub()
+            .injected_audio_seconds
+            .store(INJECTED, Ordering::SeqCst);
+        let mut config = cfg();
+        config.limits.max_turn_window = Duration::from_secs(1);
+        let mut run = w.start::<RealtimeEndpoint>(config, &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        let reserved = upper_bound(&w, run.request, 0).await;
+        assert_eq!(reserved, window_bound(&config, false, INJECTED).amount());
+        assert!(reserved > window_bound(&config, false, 0).amount());
+        run.client.send(user_text("hi")).await;
+        run.client.send(json!({"type": "response.create"})).await;
+        let rows = w
+            .until(run.request, "window 0 expired and settled", |r| {
+                r.len() >= 2 && r[0].state == "settled"
+            })
+            .await;
+        assert!(rows[0].settled_as("contract_estimated"), "{rows:?}");
+        let mut estimated = Usage::estimated();
+        estimated.audio_in = INJECTED * config.audio_tokens_per_second;
+        let doc = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
+        let entry = doc.entry(MODEL).unwrap();
+        let expected = apply(
+            &entry.lowered.prices,
+            &entry.lowered.adjustments,
+            &estimated,
+            &PricingContext {
+                at: jiff::Timestamp::now(),
+                explicit_cache: false,
+                price_version: PriceVersion {
+                    catalog: CatalogVersionId::new(Ulid::new()),
+                    overrides: OverridesRevision(0),
+                },
+            },
+        )
+        .unwrap();
+        assert!(expected.total > Money::ZERO);
+        assert_eq!(rows[0].amount, Some(expected.total.amount()));
+        assert_eq!(
+            upper_bound(&w, run.request, 1).await,
+            reserved,
+            "the next window reserves the injected audio again"
+        );
         run.client.disconnect();
         run.finished().await.unwrap();
         w.close().await;

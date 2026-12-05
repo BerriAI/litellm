@@ -111,6 +111,15 @@ rows = [
   # own-object write; a call only ever uses the calling user's own connection (tests app::providers::p5_assembly)
   ["platform_viewer", "own_object", "ProviderConnections", "write", "allow"],
   ["platform_viewer", "other_object", "ProviderConnections", "write", "deny"],
+  # the platform roles are no exception (design 8.11 P10 write-back: a self-service resource, not a platform role's permission)
+  ["platform_admin", "own_object", "ProviderConnections", "read", "allow"],
+  ["platform_admin", "own_object", "ProviderConnections", "write", "allow"],
+  ["platform_admin", "other_object", "ProviderConnections", "read", "deny"],
+  ["platform_admin", "other_object", "ProviderConnections", "write", "deny"],
+  ["platform_viewer", "own_object", "ProviderConnections", "read", "allow"],
+  ["platform_viewer", "other_object", "ProviderConnections", "read", "deny"],
+  ["platform_admin", "platform", "ProviderConnections", "read", "deny"],
+  ["platform_viewer", "platform", "ProviderConnections", "read", "deny"],
   ["member", "own_team", "Projects", "read", "deny"],
   # viewer: read only
   ["viewer", "own_team", "Projects", "read", "allow"],
@@ -317,10 +326,32 @@ rows = [
   ["org_admin", "own_org", "Agents", "write", "allow"],
   ["org_admin", "other_org", "Agents", "write", "deny"],
   ["org_admin", "platform", "Agents", "write", "deny"],
-  ["team_admin", "own_team", "Agents", "write", "deny"],
+  # [用户裁定 2026-12-05：存储的 agent 定义，设计并实现] (design 8.23.7.1): a team administrator reaches the
+  # definitions of its own team (and of the users in it), a member its own; only a target with a team does
+  # that, so a registered agent (organization or global target) and an agent key stay with org_admin
+  ["team_admin", "own_team", "Agents", "write", "allow"],
+  ["team_admin", "own_team", "Agents", "read", "allow"],
+  ["team_admin", "own_object", "Agents", "write", "allow"],
+  ["team_admin", "other_team_same_org", "Agents", "write", "deny"],
+  ["team_admin", "other_team_same_org", "Agents", "read", "deny"],
+  ["team_admin", "own_org", "Agents", "write", "deny"],
+  ["team_admin", "own_org", "Agents", "read", "deny"],
+  ["team_admin", "other_org", "Agents", "write", "deny"],
+  ["team_admin", "platform", "Agents", "write", "deny"],
   ["project_admin", "own_project", "Agents", "write", "deny"],
-  ["member", "own_object", "Agents", "write", "deny"],
+  ["project_admin", "own_project", "Agents", "read", "deny"],
+  ["member", "own_object", "Agents", "write", "allow"],
+  ["member", "own_object", "Agents", "read", "allow"],
+  ["member", "other_object", "Agents", "write", "deny"],
+  ["member", "other_object", "Agents", "read", "deny"],
+  ["member", "own_team", "Agents", "write", "deny"],
+  ["member", "own_org", "Agents", "write", "deny"],
   ["viewer", "own_team", "Agents", "write", "deny"],
+  ["viewer", "own_team", "Agents", "read", "deny"],
+  ["billing_admin", "platform", "Agents", "write", "deny"],
+  ["org_admin", "own_team", "Agents", "write", "allow"],
+  ["org_admin", "own_object", "Agents", "write", "allow"],
+  ["org_admin", "other_object", "Agents", "write", "allow"],
 
   # provider budgets (design 8.11, 8.24.8: P for the platform scope, P and O for an organization's)
   ["platform_admin", "platform", "ProviderBudgets", "write", "allow"],
@@ -348,4 +379,24 @@ rows = [
   ["org_admin", "own_org", "RouterProfiles", "test", "allow"],
   ["org_admin", "other_org", "RouterProfiles", "test", "deny"],
   ["platform_admin", "other_org", "RouterProfiles", "test", "allow"],
+  # external log replay (design 8.19.5, ruling 53): the import_billing rule, platform_admin only
+  ["platform_admin", "platform", "ingest_external_logs", "-", "allow"],
+  ["platform_viewer", "platform", "ingest_external_logs", "-", "deny"],
+  ["billing_admin", "platform", "ingest_external_logs", "-", "deny"],
+  ["org_admin", "own_org", "ingest_external_logs", "-", "deny"],
+  ["team_admin", "own_team", "ingest_external_logs", "-", "deny"],
+  ["member", "own_object", "ingest_external_logs", "-", "deny"],
+  ["viewer", "own_team", "ingest_external_logs", "-", "deny"],
+]
+
+# Public data-plane routes: no principal, so no role/scope cell above applies (user ruling
+# 2026-12-05, 51; design §8.10.9 E-JWT-3). Columns: method, path (router form), principal,
+# rule. Any credential on the request is ignored and widens nothing. Checked by
+# api_http::openapi_doc::every_public_route_of_the_authz_matrix_needs_no_credential_in_the_document;
+# refusal tests http_mcp::oauth::every_refused_signer_jwks_request_gets_the_same_empty_404_and_a_malformed_id_asks_nobody.
+public_routes = [
+  # The upstream signing keys of one active jwt_signer server, platform or organization owned:
+  # current, next and retired-within-overlap public keys. Unknown id, malformed id, a server that
+  # is not jwt_signer and an inactive server all get the same empty 404.
+  ["GET", "/.well-known/mcp-servers/{server_id}/jwks.json", "none", "active_jwt_signer_else_uniform_404"],
 ]

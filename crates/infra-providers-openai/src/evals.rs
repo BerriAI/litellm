@@ -14,6 +14,7 @@ use crate::usage::eval_run;
 
 const EVALS: &str = "evals";
 const RUNS: &str = "runs";
+const CANCEL: &str = "cancel";
 
 fn phase(run: evals::EvalRun) -> JobPoll<evals::EvalRun> {
     match run.status.phase() {
@@ -60,6 +61,22 @@ impl EvalsProvider for OpenAiFamilies {
         Box::pin(async move {
             let spec = Spec::post(&[EVALS, eval.expose()]).json(request)?;
             self.json(&Ctx::bare(d, c), spec).await
+        })
+    }
+
+    /// Python `transform_cancel_eval_request`: an empty `POST {base}/v1/evals/{id}/cancel`.
+    fn cancel_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        eval: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, evals::Eval> {
+        Box::pin(async move {
+            self.json(
+                &Ctx::bare(d, c),
+                Spec::post(&[EVALS, eval.expose(), CANCEL]),
+            )
+            .await
         })
     }
 

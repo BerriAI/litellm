@@ -1,5 +1,7 @@
 | E-T1-6 | 两处核对结论（2026-12-02）。（a）**P7 与 P10 缺口（已由 E-T1-7 关闭）：管理 API 不接受网关 OAuth access token。**# P11 CLI、客户端与部署交付物 Implementation Plan
 
+> **收尾勾选（2026-12-05，docs-closeout）**：按审计 `audit-final-2026-12-05.md` §F 判为 DONE 的任务，其步骤复选框已全部勾选；PARTIAL、NOT DONE、WAIVED、BLOCKED 的任务保持未勾选。勾选只表示代码与本机用例已交付，live 验收欠账不由勾选表示，见 `docs/superpowers/live-acceptance-register.md`。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 交付设计 §8.27 的全部交付物与附录 A.4、A.4.1 的全部"未开始"行：类型化的 `litellm-client` crate、`litellm` CLI（含 `lite` 别名）、VS Code 扩展、Terraform provider、distroless 镜像、Helm chart、docker compose、部署用 Terraform 模块、Homebrew formula，以及支撑它们的构建、发布与供应链门禁，同时关闭路线图登记给 P11 的转来项（crypto provider 评估、workspace 级 Linux 原生构建、xmlsec1 交叉验证作业、`terminationGracePeriodSeconds`、依赖审计的 CVSS 4.0 问题、镜像零 Python 与 CVE 扫描）。
@@ -53,7 +55,7 @@
 | S9 | Helm 默认值的安全基线：`runAsNonRoot`、`readOnlyRootFilesystem`、`allowPrivilegeEscalation: false`、`capabilities.drop: [ALL]`、`seccompProfile: RuntimeDefault`、资源 requests 与 limits、`networkPolicy.enabled: true`、ServiceAccount 不挂载不需要的 token（`automountServiceAccountToken: false`，因 K8s endpoint 发现只用 DNS，不访问 K8s API，§8.14.1） | `deploy::helm::defaults_meet_the_security_baseline`（35、36，解析 `values.yaml`），`deploy::helm::rendered_pod_spec_meets_the_baseline`（37，helm 可用时） |
 | S10 | chart 不含明文 secret：DSN、KEK、master key、drain token、license 都经 `existingSecret` 的 `secretKeyRef`，ConfigMap 只含 `secret://env/<VAR>` 引用 | `deploy::helm::no_plaintext_secret_in_values_or_templates`（35） |
 | S11 | 供应链：工作流里没有管道执行远程脚本、所有下载有 SHA-256 校验、`uses:` 按 40 位 SHA 钉死、工具版本具体（不得出现 `latest`、`stable`）、`container:`、`image:` 与 `services:` 中的镜像按摘要钉死（Task 6 的 postgres 与 redis 服务容器也在内） | `deploy::ci::workflows_obey_supply_chain_rules`（6、7、33、42a，扫描 `.github/workflows/*.yml`，扫描器自身由 `deploy::ci::scanner_rejects_latest_stable_and_undigested_images` 用坏样例验证） |
-| S12 | compose 默认不暴露 PG 与 Redis 到宿主，`drain_token` 与 master key 来自 `.env` 而不是写在文件里，镜像非 root | `deploy::compose::defaults_expose_only_the_gateway_port`（38） |
+| S12 | compose 默认不暴露 PG 与 Redis 到宿主，`drain_token` 与 master key 来自运维方生成的 Docker secret 文件而不是写在 compose 或环境变量里（[用户裁定 2026-12-05：compose 用 secret://file/ 挂载密钥文件]，原为 `.env`，见 E-T38-2），镜像非 root | `deploy::compose::defaults_expose_only_the_gateway_port`、`deploy::compose::gateway_secrets_are_file_references_to_mounted_docker_secrets`、`deploy::compose::no_secret_reaches_a_container_through_the_environment`（38） |
 | S13 | Terraform provider 的 `litellm_key` 明文只在创建时写入 state 且标记 sensitive，之后不可读；provider 配置的 API key 为 sensitive 并支持环境变量 | Go 用例 `TestKeyResourceMarksPlaintextSensitiveAndNeverReadsItBack`（29） |
 | S14 | 发布产物有校验和与签名，Homebrew formula 的 SHA-256 与 Release 资产一致，不在安装时下载并执行任何脚本 | `deploy::homebrew::formula_sha256_matches_release_checksums_file`（41） |
 
@@ -89,7 +91,7 @@
 | OD-7 | Terraform provider 验收的网关来源 | testcontainers 中的网关（设计原文，需要 Docker）；`test_suite` 用 `ServerProcess` 拉起网关并把地址与 key 传给 `go test` | **默认 `ServerProcess`**，testcontainers 变体写成 live 用例（E-LIVE-1，skip）。本机有 PG 与 Redis 但没有 Docker，`ServerProcess` 路径可在本机跑（装有 Go 之后），与设计"`test_suite` 为唯一入口"一致。偏离设计字面，Task 31 写回 | 31 |
 | OD-8 | 镜像签名与 SBOM | cosign keyless（GitHub OIDC，无长期密钥）；cosign 自管密钥；不签名。SBOM 用 CycloneDX 或 SPDX | **cosign keyless 加 CycloneDX（`syft` 生成镜像 SBOM，`cargo-cyclonedx` 生成源码级 SBOM）**。无长期私钥可泄露，验证者用 `cosign verify` 对照工作流身份。**需用户确认**使用 GitHub 仓库的 OIDC 与 Rekor 公共日志，默认工作流写好但不触发发布 | 33、42 |
 | OD-9 | 对外发布目的地与账号 | crates.io、VS Code Marketplace 与 Open VSX、Terraform Registry（需要 GPG 签名密钥与注册）、Homebrew tap 仓库、OCI registry（镜像与 chart） | **默认只构建，不发布**。每个目的地都需要用户的账号、令牌或密钥，计划只交付"构建出可发布产物 + 发布工作流（`workflow_dispatch`，带 `publish: false` 默认值）+ 发布清单"，实际发布由用户确认后手动触发。`litellm-client` 的 crates.io 发布整体推迟（OD-16），本阶段不跑 `cargo publish`，也不跑其 dry-run | 12、27、30b、41、42a |
-| OD-10 | 变更日志工具（设计只说发布与版本，未指定） | `git-cliff`（按 conventional commits 生成）；自写 `xtask changelog`；手写 | **`git-cliff`**，钉版本并校验 SHA-256，只在 CI 的发布工作流里运行，`cliff.toml` 入库，`CHANGELOG.md` 由发布工作流生成并提交到 Release 说明，不手写。提交信息已是 conventional commits，不重复造工具。需用户确认引入该工具 | 42 |
+| OD-10 | 变更日志工具（设计只说发布与版本，未指定） | `git-cliff`（按 conventional commits 生成）；自写 `xtask changelog`；手写 | **`git-cliff`**，钉版本并校验 SHA-256，只在 CI 的发布工作流里运行，`cliff.toml` 入库，`CHANGELOG.md` 由发布工作流生成并提交到 Release 说明，不手写。提交信息已是 conventional commits，不重复造工具。需用户确认引入该工具（**[收尾核对 2026-12-05]** 已获批 2026-11-16，UD-55，见 `adr_044`；发布工作流尚未运行，Task 42b 未做） | 42 |
 | OD-11 | CLI 对非 TLS 的远端 base URL | 允许并警告；拒绝；拒绝但允许显式开关 | **拒绝**非回环主机的 `http://`（`ClientError::InsecureTransport`），回环地址放行以便本地 compose 与测试，判定只认字面 `127.0.0.0/8`、`::1` 与字面名 `localhost`，**不做任何 DNS 解析判定**（解析结果在连接时可变，存在 TOCTOU 与 DNS 重绑定，裁定 E-T8-1，2026-11-12，与 VS Code 扩展的 E-T26-2 一致），其余一律必须 `https://`，`localhost.evil.test` 这类名字被拒绝。显式开关等于"可被静默关闭 TLS"，违反安全要求 S4。需要明文内网网关的用户在前面放 TLS 终结 | 8、13 |
 | OD-12 | 版本号 | 一律 `0.1.0` 到 GA；client 与 API 主版本绑定后 `1.0.0` | **P12 门禁前全部 `0.y.z`**（workspace 当前 `0.1.0`，`publish = false`）。设计规定 client 主版本与 HTTP API 主版本绑定（`/admin/v1` 即主版本 1），因此 GA 发布时 `litellm-client` 为 `1.0.0`，CLI 与 server 同步到 `1.0.0`。`xtask release-check` 断言 client 主版本等于 OpenAPI 路径前缀的主版本 | 12、42 |
 | OD-13 | Windows 目标 | 编译并测试；只编译；不做 | **只编译**（`x86_64-pc-windows-msvc`，CLI 二进制随 Release 发布，设计 §8.27.4 列出），不做运行测试，因为没有 Windows 环境，登记欠账 P11-G8。keyring 用 `windows-native` | 42 |
@@ -166,16 +168,16 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - Consumes: P10 的退出报告与计划，P7 Task 25 至 28 的交付，C 轨合入状态。
 - Produces: 一张"入口核对记录"，列出下列每项的实际路径或名称，后续任务以它为准。
 
-- [ ] **Step 1: 核对 P10 交付并记录实际名称**：管理 API 根路径（`/admin/v1`）、OpenAPI 文档的导出方式与路径（HTTP 路由或 `litellm-server` 子命令）、错误信封类型名与字段（`AdminError`）、`If-Match` 与 `Idempotency-Key` 的头名、游标分页的参数与响应字段名、`keys`、`model-groups`、`deployments`、`teams`、`users`、`orgs`、`credentials`、`router-profiles`、`system/kek`、`sessions/{id}/request-logs`、`request-logs/{id}/body` 的路径与方法、`/admin/v1/me`。缺哪项就把依赖它的任务标"阻塞于 P10"，不降低标准。
-- [ ] **Step 2: 核对数据面**：`GET /v1/models` 的 `x_litellm`（P3 Task 25 已含）、`/v1/utils/{token_counter,tokenize,detokenize,cost,supported_params,transform_request}` 与 `POST /v1/messages/count_tokens`（P4）。`GET /v1/sessions/{session_id}/summary`（设计 §8.27.1 的 statusline 依赖）在 P3 至 P10 的计划里**没有归属**，控制方裁定归 P8（§8.26.3 的 Redis 会话摘要），P8 计划将新增一个任务提供它，编号待回填。该任务是 **P11 的入口阻塞项**：未交付时 Task 23 不开工，不得让其用例永久 skip。在回写表登记"依赖 P8 新增任务，待回填编号"。
-- [ ] **Step 3: 核对 P7 授权服务器与 cli_login key 的签发契约**：`GET /.well-known/litellm-cli-auth` 的字段（`contract_version`、`issuer`、各 endpoint、`code_challenge_methods_supported = ["S256"]`）、`POST /register`（CLI 客户端只允许 loopback redirect）、`/authorize`、`/token`（含 `device_code` 与 `refresh_token` grant）、`/revoke`、`POST /oauth/device_authorization`。再逐项核对 P10 计划：用 CLI 的 OAuth 令牌调用 `POST /admin/v1/keys` 时，如何落成 `api_keys.origin = cli_login`（由令牌的客户端类型推出，还是请求字段）、该 key 的 scope 如何受限（不得超过令牌 scope，不得含管理 scope）、key 的 owner 与 TTL、同一用户同一 `integration:<agent>:<host>` 名称的复用与去重规则。P10 计划目前只在 `CHECK` 里提到 `cli_login` 这个取值，**签发契约缺失则登记为 P10 缺口**，Task 19、20、22 标"阻塞于 P10 的 cli_login 签发契约"。
-- [ ] **Step 4: 核对合入状态**：C 轨是否已合入（`.github/workflows/saml-xmlsec1-crosscheck.yml`、`deny.toml`、`vendor/`、`docs/adrs/adr_034_*.md` 存在）。未合入时 Task 4、5、7 的输入缺失，标"阻塞于 C 轨合入"，由控制方先合并。
-- [ ] **Step 5: 确认 OD-1 至 OD-17 的当前状态**（用户是否推翻过推荐），把结果写入回写表。
-- [ ] **Step 6: 核对 `xtask` 的 OpenAPI 导出命令**：P10 若交付了导出命令（预期名 `xtask openapi`），Task 10 的快照由它产出并复制，不再另写第二个导出器，`xtask openapi-client` 只负责从快照生成 client。记录实际命令名与输出路径。
-- [ ] **Step 7: 固化"Terraform 资源与数据源清单"**：从 P10 的实际资源列出一张表（Terraform 名、OpenAPI 路径、归属族：租户族、模型族、凭证与访问族、工具与集成族、数据源），写入回写表，Task 29a、29b、30a、30b 只实现表中本族的行，旧 provider 的名称只作线索，P10 没有的资源不进表。
-- [ ] **Step 8: 向用户确认 CI 托管位置（OD-1）**：路线图对照表第 11 条要求先确认再落地，推荐 GitHub Actions。**在用户确认前，Task 4、6、7、33、42a 不开工**（它们都创建或修改 `.github/workflows/`）。
-- [ ] **Step 9: 记录欠账组号起点**：读取 `docs/superpowers/live-acceptance-register.md` 与 P7 至 P10 计划已占用的最大 G 号 N，Task 43 把 P11-G1 起顺排为 G(N+1) 起，不重叠。
-- [ ] **Step 10: Commit** `docs(p11): record entry gate findings in the p11 plan`（只改本计划文件）。
+- [x] **Step 1: 核对 P10 交付并记录实际名称**：管理 API 根路径（`/admin/v1`）、OpenAPI 文档的导出方式与路径（HTTP 路由或 `litellm-server` 子命令）、错误信封类型名与字段（`AdminError`）、`If-Match` 与 `Idempotency-Key` 的头名、游标分页的参数与响应字段名、`keys`、`model-groups`、`deployments`、`teams`、`users`、`orgs`、`credentials`、`router-profiles`、`system/kek`、`sessions/{id}/request-logs`、`request-logs/{id}/body` 的路径与方法、`/admin/v1/me`。缺哪项就把依赖它的任务标"阻塞于 P10"，不降低标准。
+- [x] **Step 2: 核对数据面**：`GET /v1/models` 的 `x_litellm`（P3 Task 25 已含）、`/v1/utils/{token_counter,tokenize,detokenize,cost,supported_params,transform_request}` 与 `POST /v1/messages/count_tokens`（P4）。`GET /v1/sessions/{session_id}/summary`（设计 §8.27.1 的 statusline 依赖）在 P3 至 P10 的计划里**没有归属**，控制方裁定归 P8（§8.26.3 的 Redis 会话摘要），P8 计划将新增一个任务提供它，编号待回填。该任务是 **P11 的入口阻塞项**：未交付时 Task 23 不开工，不得让其用例永久 skip。在回写表登记"依赖 P8 新增任务，待回填编号"。
+- [x] **Step 3: 核对 P7 授权服务器与 cli_login key 的签发契约**：`GET /.well-known/litellm-cli-auth` 的字段（`contract_version`、`issuer`、各 endpoint、`code_challenge_methods_supported = ["S256"]`）、`POST /register`（CLI 客户端只允许 loopback redirect）、`/authorize`、`/token`（含 `device_code` 与 `refresh_token` grant）、`/revoke`、`POST /oauth/device_authorization`。再逐项核对 P10 计划：用 CLI 的 OAuth 令牌调用 `POST /admin/v1/keys` 时，如何落成 `api_keys.origin = cli_login`（由令牌的客户端类型推出，还是请求字段）、该 key 的 scope 如何受限（不得超过令牌 scope，不得含管理 scope）、key 的 owner 与 TTL、同一用户同一 `integration:<agent>:<host>` 名称的复用与去重规则。P10 计划目前只在 `CHECK` 里提到 `cli_login` 这个取值，**签发契约缺失则登记为 P10 缺口**，Task 19、20、22 标"阻塞于 P10 的 cli_login 签发契约"。
+- [x] **Step 4: 核对合入状态**：C 轨是否已合入（`.github/workflows/saml-xmlsec1-crosscheck.yml`、`deny.toml`、`vendor/`、`docs/adrs/adr_034_*.md` 存在）。未合入时 Task 4、5、7 的输入缺失，标"阻塞于 C 轨合入"，由控制方先合并。
+- [x] **Step 5: 确认 OD-1 至 OD-17 的当前状态**（用户是否推翻过推荐），把结果写入回写表。
+- [x] **Step 6: 核对 `xtask` 的 OpenAPI 导出命令**：P10 若交付了导出命令（预期名 `xtask openapi`），Task 10 的快照由它产出并复制，不再另写第二个导出器，`xtask openapi-client` 只负责从快照生成 client。记录实际命令名与输出路径。
+- [x] **Step 7: 固化"Terraform 资源与数据源清单"**：从 P10 的实际资源列出一张表（Terraform 名、OpenAPI 路径、归属族：租户族、模型族、凭证与访问族、工具与集成族、数据源），写入回写表，Task 29a、29b、30a、30b 只实现表中本族的行，旧 provider 的名称只作线索，P10 没有的资源不进表。
+- [x] **Step 8: 向用户确认 CI 托管位置（OD-1）**：路线图对照表第 11 条要求先确认再落地，推荐 GitHub Actions。**在用户确认前，Task 4、6、7、33、42a 不开工**（它们都创建或修改 `.github/workflows/`）。
+- [x] **Step 9: 记录欠账组号起点**：读取 `docs/superpowers/live-acceptance-register.md` 与 P7 至 P10 计划已占用的最大 G 号 N，Task 43 把 P11-G1 起顺排为 G(N+1) 起，不重叠。
+- [x] **Step 10: Commit** `docs(p11): record entry gate findings in the p11 plan`（只改本计划文件）。
 
 ---
 
@@ -190,11 +192,11 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - Produces: `litellm_infra_postgres::schema::{SCHEMA_SQL: &str /* 编译期内嵌，不含末行的 psql 变量语句 */, init_empty(pool: &PgPool) -> Result<InitOutcome, InitError>, apply_schema(pool: &PgPool, body: &str, sha256: &str) -> Result<InitOutcome, InitError> /* init_empty 以常量调用它，测试可传入末句必然失败的正文 */}`；`InitOutcome::{Created, AlreadyInitialized}`；`InitError::{NotEmpty { tables: usize }, Db(sqlx::Error)}`；`litellm-server db init`（clap 子命令 `Command::Db { action: DbAction::Init }`），退出码沿用 `Exit`：`Created` 与 `AlreadyInitialized` 为 0，库非空且不属于本 schema 为 2（提示 §9 的重建流程），连接失败 4。
 - 规则（OD-15）：`public` 模式没有任何用户表时，在**一个事务**内执行内嵌正文并写 `schema_meta`（哈希来自 `SCHEMA_SHA256`），返回 `Created`；非空且 `schema_meta` 哈希等于本二进制时不执行任何语句，返回 `AlreadyInitialized`；其余非空库返回 `NotEmpty`。升级路径不存在。`schema.sql` 含 PL/pgSQL `$$` 函数体，不得按分号切分，必须用简单查询协议整体执行（`sqlx::raw_sql`），这是仓库 clippy 对动态 SQL 禁令的**唯一**例外，只能对编译期常量使用，`apply_schema` 上加带理由的 `#[allow(clippy::disallowed_methods)]`。
 
-- [ ] **Step 1: 写失败测试**：`infra_postgres::schema_init::init_on_empty_database_creates_schema_and_verify_passes`（空库 init 得 `Created`，`verify_schema` 为 `Ok`）、`infra_postgres::schema_init::second_init_is_a_noop_and_executes_no_statements`（再次 init 得 `AlreadyInitialized`，表集合与 `schema_meta` 行不变）、`infra_postgres::schema_init::init_refuses_foreign_non_empty_database_and_changes_nothing`（先建一张无关表，得 `NotEmpty`，库中表集合不变）、`infra_postgres::schema_init::init_is_atomic_on_failure`（对 `apply_schema` 传入末句必然失败的正文，之后库仍无任何表）、`infra_postgres::schema_init::init_result_equals_xtask_db_reset_template`（对同一份 `schema.sql`，`init_empty` 产生的 `information_schema.columns` 与 `xtask db-reset tpl` 的模板库逐列一致）、`infra_postgres::schema_init::two_concurrent_inits_create_once_and_both_succeed`（两个连接同时 `init_empty`，一个 `Created` 一个 `AlreadyInitialized`）、`server::db_init::config_flag_is_accepted_after_the_subcommand`（`db init --config <f>` 与 `--config <f> db init` 都被接受）、`server::db_init::needs_the_full_config_and_its_secret_env_vars`（缺 `secret://env/*` 变量时退出 2）、`server::db_init::cli_exits_0_on_empty_and_on_repeat_2_on_foreign_4_on_unreachable`（`ServerProcess` 子命令，参数 `db init`，以退出码断言）、`infra_postgres::schema_init::embedded_body_is_schema_sql_minus_its_trailing_psql_statement`（读 `scripts/schema.sql`，断言它以该 psql 语句结尾，且 `SCHEMA_SQL` 等于去掉该语句后的正文，改动 `schema.sql` 末尾使二者不再一致时失败）。
-- [ ] **Step 2: 红灯**：`cargo check --profile release-fast -p litellm-test-suite --tests`，期望编译失败（符号未定义）。
-- [ ] **Step 3: 实现** `build.rs` 在 `OUT_DIR/schema_body.sql` 写入去掉末行 psql 语句后的正文并保持 `LITELLM_SCHEMA_SHA256` 不变（哈希仍对**原始文件**计算，与 `xtask` 一致）；`schema.rs` 增 `SCHEMA_SQL = include_str!(concat!(env!("OUT_DIR"), "/schema_body.sql"))`、`apply_schema` 与 `init_empty`；`cli.rs` 加 `Db` 子命令，并把 `--config` 改为 `global = true`（现状 `crates/server/src/cli.rs` 的 `--config` 与 `--role` 只在顶层，`litellm-server db init --config <f>` 会被 clap 拒绝，而 distroless 镜像里没有默认的 `./litellm.toml`，所有 exec 形式都必须显式带路径）；`main.rs` 分派；`startup.rs` 增 `db_init(path: &Path) -> ExitCode`：先走 `config::load(path)` 的完整配置加载与 secret 解析（与 `check-config`、启动同一口径，配置错误退出 2，不另写一套只读 `postgres.url` 的解析），再只连接 PG 执行 `init_empty`，不启动其余步骤。`apply_schema` 在事务开头执行 `SELECT pg_advisory_xact_lock($1)`（`sqlx::query!`，键为 `schema.rs` 中的命名常量），使两个副本并发首装时串行化。`build.rs` 断言 `scripts/schema.sql` 的最后一条非空语句恰为 `INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');`，否则返回错误使编译失败（防止 `schema.sql` 末尾改动后静默内嵌错误正文）。
-- [ ] **Step 4: 构建与测试**：`cargo build --profile release-fast -p litellm-server`，再过滤测试 `infra_postgres::schema_init server::db_init`，期望 PASS。
-- [ ] **Step 5: Commit** `feat(server): add db init for empty databases` 正文说明升级不运行 DDL、OD-15 的幂等分支、`raw_sql` 例外的理由。
+- [x] **Step 1: 写失败测试**：`infra_postgres::schema_init::init_on_empty_database_creates_schema_and_verify_passes`（空库 init 得 `Created`，`verify_schema` 为 `Ok`）、`infra_postgres::schema_init::second_init_is_a_noop_and_executes_no_statements`（再次 init 得 `AlreadyInitialized`，表集合与 `schema_meta` 行不变）、`infra_postgres::schema_init::init_refuses_foreign_non_empty_database_and_changes_nothing`（先建一张无关表，得 `NotEmpty`，库中表集合不变）、`infra_postgres::schema_init::init_is_atomic_on_failure`（对 `apply_schema` 传入末句必然失败的正文，之后库仍无任何表）、`infra_postgres::schema_init::init_result_equals_xtask_db_reset_template`（对同一份 `schema.sql`，`init_empty` 产生的 `information_schema.columns` 与 `xtask db-reset tpl` 的模板库逐列一致）、`infra_postgres::schema_init::two_concurrent_inits_create_once_and_both_succeed`（两个连接同时 `init_empty`，一个 `Created` 一个 `AlreadyInitialized`）、`server::db_init::config_flag_is_accepted_after_the_subcommand`（`db init --config <f>` 与 `--config <f> db init` 都被接受）、`server::db_init::needs_the_full_config_and_its_secret_env_vars`（缺 `secret://env/*` 变量时退出 2）、`server::db_init::cli_exits_0_on_empty_and_on_repeat_2_on_foreign_4_on_unreachable`（`ServerProcess` 子命令，参数 `db init`，以退出码断言）、`infra_postgres::schema_init::embedded_body_is_schema_sql_minus_its_trailing_psql_statement`（读 `scripts/schema.sql`，断言它以该 psql 语句结尾，且 `SCHEMA_SQL` 等于去掉该语句后的正文，改动 `schema.sql` 末尾使二者不再一致时失败）。
+- [x] **Step 2: 红灯**：`cargo check --profile release-fast -p litellm-test-suite --tests`，期望编译失败（符号未定义）。
+- [x] **Step 3: 实现** `build.rs` 在 `OUT_DIR/schema_body.sql` 写入去掉末行 psql 语句后的正文并保持 `LITELLM_SCHEMA_SHA256` 不变（哈希仍对**原始文件**计算，与 `xtask` 一致）；`schema.rs` 增 `SCHEMA_SQL = include_str!(concat!(env!("OUT_DIR"), "/schema_body.sql"))`、`apply_schema` 与 `init_empty`；`cli.rs` 加 `Db` 子命令，并把 `--config` 改为 `global = true`（现状 `crates/server/src/cli.rs` 的 `--config` 与 `--role` 只在顶层，`litellm-server db init --config <f>` 会被 clap 拒绝，而 distroless 镜像里没有默认的 `./litellm.toml`，所有 exec 形式都必须显式带路径）；`main.rs` 分派；`startup.rs` 增 `db_init(path: &Path) -> ExitCode`：先走 `config::load(path)` 的完整配置加载与 secret 解析（与 `check-config`、启动同一口径，配置错误退出 2，不另写一套只读 `postgres.url` 的解析），再只连接 PG 执行 `init_empty`，不启动其余步骤。`apply_schema` 在事务开头执行 `SELECT pg_advisory_xact_lock($1)`（`sqlx::query!`，键为 `schema.rs` 中的命名常量），使两个副本并发首装时串行化。`build.rs` 断言 `scripts/schema.sql` 的最后一条非空语句恰为 `INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');`，否则返回错误使编译失败（防止 `schema.sql` 末尾改动后静默内嵌错误正文）。
+- [x] **Step 4: 构建与测试**：`cargo build --profile release-fast -p litellm-server`，再过滤测试 `infra_postgres::schema_init server::db_init`，期望 PASS。
+- [x] **Step 5: Commit** `feat(server): add db init for empty databases` 正文说明升级不运行 DDL、OD-15 的幂等分支、`raw_sql` 例外的理由。
 
 ---
 
@@ -210,11 +212,11 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - **调用形式与配置解析（评审修订）**：distroless 镜像没有默认配置路径，所有 exec 形式显式带路径：`["/litellm-server","--config","/etc/litellm/litellm.toml","healthcheck"]` 与 `["/litellm-server","--config","/etc/litellm/litellm.toml","drain"]`（`--config` 在 Task 2 已改为 `global`）。这两个子命令**只解析配置的 `[server]` 表**（`toml::Table` 取 `server.listen` 与 `server.drain_timeout`，后者用 `humantime`），不走完整配置加载，也不解析任何 `secret://` 引用，因此探针不依赖 PG、Redis、KEK 等环境变量，配置里其他表的错误不影响探针。
 - 若 OD-6 被否决：删除本任务，Task 32、35、38 按各自"若 OD-6 否决"分支处理。
 
-- [ ] **Step 1: 写失败测试**：`server::probe::healthcheck_is_0_when_live_and_1_when_port_closed`、`server::probe::healthcheck_ready_flag_is_1_while_not_ready_and_0_when_ready`（用 `ServerProcess` 的启动阶段与就绪后各测一次）、`server::probe::drain_without_env_token_exits_2`、`server::probe::drain_with_right_token_exits_0_and_wrong_token_exits_1`、`server::probe::drain_token_is_never_printed_to_stdout_or_stderr`（Review Focus 与 S3）、`server::probe::wildcard_listen_address_connects_to_loopback`、`server::probe::healthcheck_works_without_any_secret_env_vars_set`（配置里含 `secret://env/*` 引用而变量全部未设，仍返回 0）、`server::probe::config_flag_is_accepted_after_the_subcommand`、`server::probe::missing_server_table_exits_2_with_a_message_naming_the_key_path`。
-- [ ] **Step 2: 红灯**：`cargo check -p litellm-test-suite --tests` 失败。
-- [ ] **Step 3: 实现** `probe.rs`：`pub(crate) async fn healthcheck(config: &Path, ready: bool) -> ExitCode` 与 `pub(crate) async fn drain(config: &Path) -> ExitCode`，`cli.rs` 加 `Healthcheck { #[arg(long)] ready: bool }` 与 `Drain`。
-- [ ] **Step 4: 构建与测试**：`cargo build --profile release-fast -p litellm-server` 后过滤 `server::probe`，期望 PASS。
-- [ ] **Step 5: Commit** `feat(server): add healthcheck and drain subcommands for distroless images`。
+- [x] **Step 1: 写失败测试**：`server::probe::healthcheck_is_0_when_live_and_1_when_port_closed`、`server::probe::healthcheck_ready_flag_is_1_while_not_ready_and_0_when_ready`（用 `ServerProcess` 的启动阶段与就绪后各测一次）、`server::probe::drain_without_env_token_exits_2`、`server::probe::drain_with_right_token_exits_0_and_wrong_token_exits_1`、`server::probe::drain_token_is_never_printed_to_stdout_or_stderr`（Review Focus 与 S3）、`server::probe::wildcard_listen_address_connects_to_loopback`、`server::probe::healthcheck_works_without_any_secret_env_vars_set`（配置里含 `secret://env/*` 引用而变量全部未设，仍返回 0）、`server::probe::config_flag_is_accepted_after_the_subcommand`、`server::probe::missing_server_table_exits_2_with_a_message_naming_the_key_path`。
+- [x] **Step 2: 红灯**：`cargo check -p litellm-test-suite --tests` 失败。
+- [x] **Step 3: 实现** `probe.rs`：`pub(crate) async fn healthcheck(config: &Path, ready: bool) -> ExitCode` 与 `pub(crate) async fn drain(config: &Path) -> ExitCode`，`cli.rs` 加 `Healthcheck { #[arg(long)] ready: bool }` 与 `Drain`。
+- [x] **Step 4: 构建与测试**：`cargo build --profile release-fast -p litellm-server` 后过滤 `server::probe`，期望 PASS。
+- [x] **Step 5: Commit** `feat(server): add healthcheck and drain subcommands for distroless images`。
 
 ---
 
@@ -253,12 +255,12 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - Consumes: `cargo tree -i ring`、`cargo tree -i aws-lc-rs`、`cargo tree -i aws-lc-sys`（不编译）。
 - Produces: 一份 ADR，回答三个问题并给出决定。1：谁拉入 `aws-lc-sys`（本分支 `Cargo.lock` 中 `aws-lc-rs` 被 `rustls`、`quinn-proto` 等引用，以 `cargo tree` 实测为准）。2：能否通过特性选择让 `rustls` 只用 `ring`（`reqwest` 的 `rustls-tls-native-roots` 与 `sqlx` 的 `tls-rustls-ring-native-roots` 已是 ring，AWS SDK 栈的默认 TLS 后端是否可切换）。3：对 CLI 的约束，CLI 的依赖图必须不含 `aws-lc-sys`，这样 musl 静态与 Windows 目标不需要 cmake 与 C 编译器之外的工具链。**推荐**：CLI 强制只用 `ring`；server 若 AWS SDK 栈无法脱离 `aws-lc`，则保留两者并在 ADR 记录原因、构建需要标准 C 编译器与 cmake（不是系统库）、`cargo audit` 同时覆盖两者；若能收敛，则收敛并让 Task 6 的 Linux 构建验证它。
 
-- [ ] **Step 1: 写失败测试**：`deploy::crypto::adr_records_provider_decision_and_cli_graph_has_no_aws_lc`（读 ADR 存在并含"决定"小节；Task 13 之后 CLI 的断言由 `cli::surface::cli_dependency_graph_has_no_aws_lc` 承担，本任务只断言 ADR 文件存在并含三个问题的回答标题，避免循环依赖）。
-- [ ] **Step 2: 红灯**：ADR 未写，用例失败。
-- [ ] **Step 3: 取证据**：三条 `cargo tree -i` 的输出原文贴入 ADR 的"证据"节。
-- [ ] **Step 4: 写 ADR 并决定**；若收敛则修改特性，随后 `cargo check --profile release-fast --workspace` 一次，确认无编译错误与新告警。
-- [ ] **Step 5: 过滤测试** `deploy::crypto`，期望 PASS。
-- [ ] **Step 6: Commit** `docs(adr): decide the crypto provider set for the gateway and the cli`。
+- [x] **Step 1: 写失败测试**：`deploy::crypto::adr_records_provider_decision_and_cli_graph_has_no_aws_lc`（读 ADR 存在并含"决定"小节；Task 13 之后 CLI 的断言由 `cli::surface::cli_dependency_graph_has_no_aws_lc` 承担，本任务只断言 ADR 文件存在并含三个问题的回答标题，避免循环依赖）。
+- [x] **Step 2: 红灯**：ADR 未写，用例失败。
+- [x] **Step 3: 取证据**：三条 `cargo tree -i` 的输出原文贴入 ADR 的"证据"节。
+- [x] **Step 4: 写 ADR 并决定**；若收敛则修改特性，随后 `cargo check --profile release-fast --workspace` 一次，确认无编译错误与新告警。
+- [x] **Step 5: 过滤测试** `deploy::crypto`，期望 PASS。
+- [x] **Step 6: Commit** `docs(adr): decide the crypto provider set for the gateway and the cli`。
 
 ---
 
@@ -320,11 +322,11 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
   - `ApiError { status: u16, code: String, message: String, request_id: Option<String> }`，字段映射以 Task 1 记录的 P10 信封为准
 - 规则：`build()` 在 base URL 为 `http://` 且主机不是回环（`127.0.0.1`、`::1`、`localhost`）时返回 `InsecureTransport`（OD-11），主机判定只认字面量：`127.0.0.0/8`、`::1` 与字面名 `localhost`，不做 DNS 解析判定，所以没有 `HostResolver`（E-T8-1，2026-11-12，用户裁定适用于 client 与 CLI，CLI 的 base URL 校验复用 client 的同一判定函数）。crate 内**唯一**构建 `reqwest::Client` 的位置是 `builder.rs`。`crates/client/clippy.toml` 是 crate 级配置，**逐条复制**根 `clippy.toml` 中 TLS 相关的 `disallowed-methods`（`danger_accept_invalid_certs`、`tls_danger_accept_invalid_certs`、`tls_danger_accept_invalid_hostnames`、`use_preconfigured_tls`、`tls_backend_preconfigured`）并只去掉 `Client::new`、`Client::builder`、`Client`、`ClientBuilder` 的构建禁令（crate 级 clippy.toml 会完全替代根配置，所以必须复制）。
 
-- [ ] **Step 1: 写失败测试**：`client::tls::invalid_certificate_fails_regardless_of_env_and_options`（行为测试：对自签证书的本地 TLS 服务，在设置 `LITELLM_INSECURE=1`、`SSL_CERT_FILE` 指向无关文件等环境下 `build()` 后请求仍以 `Transport` 失败，不做源码关键字扫描，因为 `InsecureTransport` 这类命名会误伤）、`client::tls::ca_bundle_adds_trust_and_wrong_ca_still_fails`（`ServerProcess` 无 TLS，故改用测试内以 `rcgen` 一类 dev 依赖生成自签证书的本地 TLS 回显服务，一例信任其 CA 成功、一例不提供 CA 失败，另一例提供不相关 CA 仍失败；dev 依赖选型写入提交正文）、`client::transport::plain_http_to_non_loopback_is_refused`（`http://example.test` 返回 `InsecureTransport`，`http://127.0.0.1:1` 与 `http://[::1]:1` 通过构建，`http://localhost:1` 与 `http://127.0.0.2:1` 通过，`http://localhost.evil.test:1` 被拒绝，且用例断言构建过程不发起任何 DNS 解析）、`xtask::client_clippy::tls_bans_survive_the_crate_override`（解析根与 `crates/client/clippy.toml`，断言根配置中每个含 `TLS verification must stay on` 的条目在 crate 配置里仍存在）、`xtask::deps::client_depends_only_on_util_and_protocol`（对真实 `cargo metadata` 跑 `CrateGraph::from_metadata` 加 `check`，断言无违规）。
-- [ ] **Step 2: 红灯**：`cargo check -p litellm-test-suite --tests` 失败。
-- [ ] **Step 3: 实现** crate 骨架、`ClientBuilder::build`（reqwest 的 `rustls-tls-native-roots`，仅追加 `add_root_certificate`，禁用重定向到不同 origin 时携带 `Authorization`：自定义 redirect policy 对跨 origin 重定向直接停止）、`ClientError` 与状态码映射。
-- [ ] **Step 4: 过滤测试** `client:: xtask::client_clippy xtask::deps`，并跑 `cargo clippy --profile release-fast -p litellm-client -- -D warnings` 与 `xtask deps`，期望全部通过。
-- [ ] **Step 5: Commit** `feat(client): add the litellm-client crate skeleton with tls invariants`。
+- [x] **Step 1: 写失败测试**：`client::tls::invalid_certificate_fails_regardless_of_env_and_options`（行为测试：对自签证书的本地 TLS 服务，在设置 `LITELLM_INSECURE=1`、`SSL_CERT_FILE` 指向无关文件等环境下 `build()` 后请求仍以 `Transport` 失败，不做源码关键字扫描，因为 `InsecureTransport` 这类命名会误伤）、`client::tls::ca_bundle_adds_trust_and_wrong_ca_still_fails`（`ServerProcess` 无 TLS，故改用测试内以 `rcgen` 一类 dev 依赖生成自签证书的本地 TLS 回显服务，一例信任其 CA 成功、一例不提供 CA 失败，另一例提供不相关 CA 仍失败；dev 依赖选型写入提交正文）、`client::transport::plain_http_to_non_loopback_is_refused`（`http://example.test` 返回 `InsecureTransport`，`http://127.0.0.1:1` 与 `http://[::1]:1` 通过构建，`http://localhost:1` 与 `http://127.0.0.2:1` 通过，`http://localhost.evil.test:1` 被拒绝，且用例断言构建过程不发起任何 DNS 解析）、`xtask::client_clippy::tls_bans_survive_the_crate_override`（解析根与 `crates/client/clippy.toml`，断言根配置中每个含 `TLS verification must stay on` 的条目在 crate 配置里仍存在）、`xtask::deps::client_depends_only_on_util_and_protocol`（对真实 `cargo metadata` 跑 `CrateGraph::from_metadata` 加 `check`，断言无违规）。
+- [x] **Step 2: 红灯**：`cargo check -p litellm-test-suite --tests` 失败。
+- [x] **Step 3: 实现** crate 骨架、`ClientBuilder::build`（reqwest 的 `rustls-tls-native-roots`，仅追加 `add_root_certificate`，禁用重定向到不同 origin 时携带 `Authorization`：自定义 redirect policy 对跨 origin 重定向直接停止）、`ClientError` 与状态码映射。
+- [x] **Step 4: 过滤测试** `client:: xtask::client_clippy xtask::deps`，并跑 `cargo clippy --profile release-fast -p litellm-client -- -D warnings` 与 `xtask deps`，期望全部通过。
+- [x] **Step 5: Commit** `feat(client): add the litellm-client crate skeleton with tls invariants`。
 
 ---
 
@@ -343,9 +345,9 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
   - 重试规则：只对幂等方法（GET、HEAD、PUT、DELETE）与带 `Idempotency-Key` 的 POST 重试，最多 3 次，仅限连接错误、429（遵守 `Retry-After`）与 502、503、504，指数退避带抖动，其他不重试
   - 解码规则：响应里的未知字段忽略，必填字段缺失为 `Decode { path }`
 
-- [ ] **Step 1: 写失败测试**（对 `ServerProcess` 无法制造指定状态码，故用 `tests/test_suite/src/http_fixture.rs` 的本机 HTTP 夹具按 P10 契约返回**真实协议字节**，不冒充业务）：`client::pipeline::authorization_header_is_bearer_and_never_in_debug_output`、`client::pipeline::cross_origin_redirect_drops_credentials`、`client::pipeline::write_sends_if_match_and_idempotency_key_headers`、`client::pipeline::post_without_idempotency_key_is_never_retried_and_with_key_is`、`client::pipeline::retry_after_is_honored_for_429`、`client::pipeline::unknown_response_fields_are_ignored_and_missing_required_fields_fail_with_path`、`client::pipeline::status_codes_map_to_error_variants`（401、403、404、409、412、429、5xx 各一例）、`client::pipeline::error_text_never_contains_token_or_query_string`、`client::pipeline::paginate_follows_cursors_until_exhausted_and_stops_on_error`。
-- [ ] **Step 2: 红灯**；**Step 3: 实现**；**Step 4: 过滤测试** `client::pipeline` 期望 PASS。
-- [ ] **Step 5: Commit** `feat(client): add the request pipeline with if-match, idempotency and pagination`。
+- [x] **Step 1: 写失败测试**（对 `ServerProcess` 无法制造指定状态码，故用 `tests/test_suite/src/http_fixture.rs` 的本机 HTTP 夹具按 P10 契约返回**真实协议字节**，不冒充业务）：`client::pipeline::authorization_header_is_bearer_and_never_in_debug_output`、`client::pipeline::cross_origin_redirect_drops_credentials`、`client::pipeline::write_sends_if_match_and_idempotency_key_headers`、`client::pipeline::post_without_idempotency_key_is_never_retried_and_with_key_is`、`client::pipeline::retry_after_is_honored_for_429`、`client::pipeline::unknown_response_fields_are_ignored_and_missing_required_fields_fail_with_path`、`client::pipeline::status_codes_map_to_error_variants`（401、403、404、409、412、429、5xx 各一例）、`client::pipeline::error_text_never_contains_token_or_query_string`、`client::pipeline::paginate_follows_cursors_until_exhausted_and_stops_on_error`。
+- [x] **Step 2: 红灯**；**Step 3: 实现**；**Step 4: 过滤测试** `client::pipeline` 期望 PASS。
+- [x] **Step 5: Commit** `feat(client): add the request pipeline with if-match, idempotency and pagination`。
 
 ---
 
@@ -359,9 +361,9 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - Consumes: P10 导出的 OpenAPI 3.1 文档（Task 1 Step 6 记录的导出命令，预期为 P10 的 `xtask openapi`，快照由它产出并复制到 `crates/client/openapi/admin-v1.json`，本任务**不另写第二个导出器**），`typify`（选型写入提交正文，固定版本）。`xtask/src/main.rs`、`xtask/Cargo.toml` 与 `tests/test_suite/suite/xtask/mod.rs` 的改动是与 P10 共享的文件，一律加法。
 - Produces: `xtask openapi-client [--check] [--spec <path>]`：读取 `crates/client/openapi/admin-v1.json`（或 `--spec`），生成 `generated.rs`（schema 类型，字段保持 OpenAPI 的名称与可空性）与 `ops.rs`（操作表：`pub struct Op { pub id: &'static str, pub method: &'static str, pub path: &'static str }` 常量，每个 operationId 一个）；`--check` 重新生成并与工作区文件逐字节比较，不一致退出非零并列出差异的文件。`crate::admin::AdminClient<'a>`，由 `Client::admin()` 取得，方法按资源分组（`keys()`、`teams()`、`models()`、`credentials()` 等），每个方法对应一个 operationId，内部走 `request_json`。生成文件头写明"由 xtask 生成，不手改"，并纳入 `rustfmt`。
 
-- [ ] **Step 1: 写失败测试**：`xtask::openapi_client::check_fails_when_generated_files_differ_from_spec`（改动快照中一个字段后 `--check` 非零）、`xtask::openapi_client::generation_is_deterministic`（连续两次生成逐字节相同）、`client::admin_contract::snapshot_equals_the_served_openapi_document`（`ServerProcess` 取 P10 的 OpenAPI 文档，与 `admin-v1.json` 规范化 JSON 后相等，Review Focus 4）、`client::admin_contract::every_operation_id_has_a_client_method`（解析快照的 operationId 集合与 `ops.rs` 常量集合相等）、`client::admin_contract::admin_error_envelope_decodes_into_api_error`（对 `ServerProcess` 发一个必然 404 的资源请求，得到 `NotFound` 且 `Api` 的 `code` 非空）。
-- [ ] **Step 2: 红灯**；**Step 3: 实现**生成器与首次生成（把生成物提交）；**Step 4: 运行** `cargo run --profile release-fast -p xtask -- openapi-client --check` 退出 0，再过滤测试，期望 PASS。
-- [ ] **Step 5: Commit** `feat(client): generate admin api types and operations from the openapi snapshot` 与 `ci` 提交把 `--check` 加入 `ci-linux.yml`（第二个提交）。
+- [x] **Step 1: 写失败测试**：`xtask::openapi_client::check_fails_when_generated_files_differ_from_spec`（改动快照中一个字段后 `--check` 非零）、`xtask::openapi_client::generation_is_deterministic`（连续两次生成逐字节相同）、`client::admin_contract::snapshot_equals_the_served_openapi_document`（`ServerProcess` 取 P10 的 OpenAPI 文档，与 `admin-v1.json` 规范化 JSON 后相等，Review Focus 4）、`client::admin_contract::every_operation_id_has_a_client_method`（解析快照的 operationId 集合与 `ops.rs` 常量集合相等）、`client::admin_contract::admin_error_envelope_decodes_into_api_error`（对 `ServerProcess` 发一个必然 404 的资源请求，得到 `NotFound` 且 `Api` 的 `code` 非空）。
+- [x] **Step 2: 红灯**；**Step 3: 实现**生成器与首次生成（把生成物提交）；**Step 4: 运行** `cargo run --profile release-fast -p xtask -- openapi-client --check` 退出 0，再过滤测试，期望 PASS。
+- [x] **Step 5: Commit** `feat(client): generate admin api types and operations from the openapi snapshot` 与 `ci` 提交把 `--check` 加入 `ci-linux.yml`（第二个提交）。
 
 ---
 
@@ -381,10 +383,10 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - 另有 `DataClient::count_tokens(&self, req: &CountTokensRequest) -> Result<CountTokensResponse, ClientError>`（`POST /v1/messages/count_tokens`）与管理 API 的 `AdminClient::{price_overrides(), catalog_versions(), credentials().test(id), deployments().test(id), deployments().health_check(id)}`（由 Task 10 的生成层提供，本任务只验证其存在并可调用）。
 - A.4.1 核对表（测试支架而非生产代码里维护，`tests/test_suite/src/sdk_replacement.rs`）：`SDK_REPLACEMENTS: &[(&str /* 设计表中的 SDK 函数 */, &str /* 方法与路径 */)]`，行集必须覆盖设计 A.4.1 中所有有替代端点的行，包括：`count_tokens`、`token_counter`、`tokenize`、`detokenize`、`cost`、`get_model_info` 与全部 `supports_*`、`supported_params`、`transform_request`、`get_valid_models`、`register_model` 与 `model_cost`（`price-overrides`、`catalog-versions`）、`validate_environment` 与 `check_valid_key`（`credentials/{id}/test`、`deployments/{id}/test`）、`health_check`（`deployments/{id}/health-check`）。`SDK_NOT_APPLICABLE: &[(&str, &str /* 设计表中的理由原文 */)]` 收录设计标"不适用"的行：`create_pretrained_tokenizer`、`create_tokenizer`、`stream_chunk_builder`、`trim_messages`、`get_token_count`、内部工具函数等。
 
-- [ ] **Step 1: 写失败测试**：`client::data_plane::models_decode_x_litellm_extension_and_ignore_unknown_fields`、`client::data_plane::chat_stream_yields_chunks_then_ends_on_done`、`client::data_plane::dropping_the_stream_cancels_the_upstream_request`（`ServerProcess` 加 P3 的 `fake_ollama` 慢流，断言服务端观察到取消）、`client::data_plane::sse_event_over_limit_is_a_decode_error_not_an_allocation`、`client::sdk_replacement::every_a41_replacement_endpoint_is_reachable_through_the_client`（逐行执行设计 A.4.1 表中有对应端点的行：`token_counter`、`tokenize`、`detokenize`、`cost`、`get_model_info`（`/v1/models/{id}?expand=model_info`）、`supported_params`、`transform_request`、`/v1/models`，断言得到成功响应或明确的 403，端点缺失（P4 未交付）按"上游缺口"skip 并登记）。
-- [ ] **Step 1b: 追加测试**：`client::sdk_replacement::replacement_table_equals_the_design_table`（读设计文档 A.4.1 表，取第一列的全部 SDK 函数名，断言每个名字恰好出现在 `SDK_REPLACEMENTS` 或 `SDK_NOT_APPLICABLE` 其中之一，且两个常量里没有设计表之外的名字，设计表增删一行即失败）、`client::sdk_replacement::not_applicable_rows_carry_the_design_reason_text`、`client::sdk_replacement::count_tokens_price_overrides_catalog_versions_and_test_endpoints_are_reachable`（`POST /v1/messages/count_tokens`、`price-overrides`、`catalog-versions`、`credentials/{id}/test`、`deployments/{id}/test`、`deployments/{id}/health-check` 各一次，成功或明确的 403，端点缺失按上游缺口 skip 登记）。
-- [ ] **Step 2: 红灯**；**Step 3: 实现**；**Step 4: 构建 `litellm-server` 一次后过滤测试** `client::data_plane client::sdk_replacement`，期望 PASS 或带记录的 skip。
-- [ ] **Step 5: Commit** `feat(client): add typed data plane calls and the sdk replacement check`。
+- [x] **Step 1: 写失败测试**：`client::data_plane::models_decode_x_litellm_extension_and_ignore_unknown_fields`、`client::data_plane::chat_stream_yields_chunks_then_ends_on_done`、`client::data_plane::dropping_the_stream_cancels_the_upstream_request`（`ServerProcess` 加 P3 的 `fake_ollama` 慢流，断言服务端观察到取消）、`client::data_plane::sse_event_over_limit_is_a_decode_error_not_an_allocation`、`client::sdk_replacement::every_a41_replacement_endpoint_is_reachable_through_the_client`（逐行执行设计 A.4.1 表中有对应端点的行：`token_counter`、`tokenize`、`detokenize`、`cost`、`get_model_info`（`/v1/models/{id}?expand=model_info`）、`supported_params`、`transform_request`、`/v1/models`，断言得到成功响应或明确的 403，端点缺失（P4 未交付）按"上游缺口"skip 并登记）。
+- [x] **Step 1b: 追加测试**：`client::sdk_replacement::replacement_table_equals_the_design_table`（读设计文档 A.4.1 表，取第一列的全部 SDK 函数名，断言每个名字恰好出现在 `SDK_REPLACEMENTS` 或 `SDK_NOT_APPLICABLE` 其中之一，且两个常量里没有设计表之外的名字，设计表增删一行即失败）、`client::sdk_replacement::not_applicable_rows_carry_the_design_reason_text`、`client::sdk_replacement::count_tokens_price_overrides_catalog_versions_and_test_endpoints_are_reachable`（`POST /v1/messages/count_tokens`、`price-overrides`、`catalog-versions`、`credentials/{id}/test`、`deployments/{id}/test`、`deployments/{id}/health-check` 各一次，成功或明确的 403，端点缺失按上游缺口 skip 登记）。
+- [x] **Step 2: 红灯**；**Step 3: 实现**；**Step 4: 构建 `litellm-server` 一次后过滤测试** `client::data_plane client::sdk_replacement`，期望 PASS 或带记录的 skip。
+- [x] **Step 5: Commit** `feat(client): add typed data plane calls and the sdk replacement check`。
 
 ---
 
@@ -398,8 +400,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - Produces: `xtask release-check`：断言 `litellm-client` 的主版本等于 `crates/client/openapi/admin-v1.json` 中路径前缀 `/admin/v<N>` 的 `N`（`0.y.z` 预发布阶段视为通过并打印 OD-12 提示）；断言 `cargo metadata` 中 `litellm-client` 的依赖闭包内的 workspace crate **只有** `litellm-protocol` 与 `litellm-util`（设计 §8.27.1，与 `xtask deps` 的 `Client => Util | Protocol` 同一规则，这里作为发布闭包的断言再查一次）；`cargo package --list -p litellm-client` 成功且清单不含 `openapi/` 以外的仓库私有路径。
 - **发布整体推迟（控制方裁定）**：设计 §2.2 要求内部 crate 全部 `publish = false`，§8.27.1 又要求 client 只依赖 `litellm-protocol` 与 `litellm-util`，二者合起来使 `cargo publish -p litellm-client` 必然失败（依赖未发布）。本阶段**不发布** crates.io，也不跑 `cargo publish --dry-run`。发布方案写成需设计方裁定的开放决策 OD-16：方案 A 把 `litellm-protocol` 与 `litellm-util` 也设为可发布并承担其稳定性，方案 B 让 client 自带数据面类型而不依赖 `litellm-protocol`。裁定前 `litellm-client` 的 `publish` 保持 `false`，`release-check` 不要求它"唯一可发布"。
 
-- [ ] **Step 1: 写失败测试**：`xtask::release_check::client_major_follows_the_api_path_major`（用一份主版本 2 的路径前缀构造快照，断言版本 1.x 失败）、`xtask::release_check::client_dependency_closure_contains_only_protocol_and_util`（对真实 `cargo metadata` 断言，并构造一份多出 `litellm-domain` 的元数据断言失败）、`xtask::release_check::package_list_succeeds_for_the_client`（运行 `cargo package --list -p litellm-client`，不依赖网络）。
-- [ ] **Step 2 至 5**：标准步骤，过滤词 `xtask::release_check`，Commit `chore(client): bind the client major to the api and check its dependency closure`，提交正文写明发布推迟的原因与 OD-16。
+- [x] **Step 1: 写失败测试**：`xtask::release_check::client_major_follows_the_api_path_major`（用一份主版本 2 的路径前缀构造快照，断言版本 1.x 失败）、`xtask::release_check::client_dependency_closure_contains_only_protocol_and_util`（对真实 `cargo metadata` 断言，并构造一份多出 `litellm-domain` 的元数据断言失败）、`xtask::release_check::package_list_succeeds_for_the_client`（运行 `cargo package --list -p litellm-client`，不依赖网络）。
+- [x] **Step 2 至 5**：标准步骤，过滤词 `xtask::release_check`，Commit `chore(client): bind the client major to the api and check its dependency closure`，提交正文写明发布推迟的原因与 OD-16。
 
 ---
 
@@ -416,9 +418,9 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
   - `CliExit::{Ok = 0, Other = 1, Usage = 2, NotLoggedIn = 3, Forbidden = 4, NotFound = 5, Conflict = 6, Unavailable = 7}`，`fn exit_for(error: &ClientError) -> CliExit` 是**唯一**映射点
   - 全局选项**没有**任何接收 secret 的值（S2）、没有 `--insecure`
   - `lite` 别名：二进制名由 `argv[0]` 无关，别名由 Homebrew 符号链接提供（Task 41），CLI 内部以 `litellm` 为程序名，`argv[0]` 为 `lite` 时行为不变（测试断言）
-- [ ] **Step 1: 写失败测试**：`cli::surface::no_option_accepts_a_secret_value_on_the_command_line`（遍历 `Cli::command()` 的全部命令与参数，断言不存在 id 含 `token`、`password`、`api_key`、`secret` 且接收值的选项，`--api-key-stdin` 是布尔开关）、`cli::surface::no_insecure_option_exists`、`cli::surface::cli_dependency_graph_has_no_aws_lc`（`cargo tree -p litellm-cli -i aws-lc-sys` 返回"未匹配任何包"，Task 5 的承接）、`cli::exit_codes::each_client_error_maps_to_its_documented_exit_code`（逐变体断言，改坏映射必须失败）、`cli::output::json_when_not_a_tty_and_table_when_tty`、`cli::output::json_output_is_the_gateway_response_fields_unchanged`、`cli::surface::argv0_lite_behaves_like_litellm`、`cli::completion::scripts_are_generated_for_every_supported_shell_and_contain_registered_commands`、`xtask::deps::cli_depends_only_on_util_and_client`。
-- [ ] **Step 2: 红灯**；**Step 3: 实现**；**Step 4: 过滤测试** `cli::surface cli::exit_codes cli::output xtask::deps`，期望 PASS。
-- [ ] **Step 5: Commit** `feat(cli): add the litellm cli skeleton with exit codes and output formats`。
+- [x] **Step 1: 写失败测试**：`cli::surface::no_option_accepts_a_secret_value_on_the_command_line`（遍历 `Cli::command()` 的全部命令与参数，断言不存在 id 含 `token`、`password`、`api_key`、`secret` 且接收值的选项，`--api-key-stdin` 是布尔开关）、`cli::surface::no_insecure_option_exists`、`cli::surface::cli_dependency_graph_has_no_aws_lc`（`cargo tree -p litellm-cli -i aws-lc-sys` 返回"未匹配任何包"，Task 5 的承接）、`cli::exit_codes::each_client_error_maps_to_its_documented_exit_code`（逐变体断言，改坏映射必须失败）、`cli::output::json_when_not_a_tty_and_table_when_tty`、`cli::output::json_output_is_the_gateway_response_fields_unchanged`、`cli::surface::argv0_lite_behaves_like_litellm`、`cli::completion::scripts_are_generated_for_every_supported_shell_and_contain_registered_commands`、`xtask::deps::cli_depends_only_on_util_and_client`。
+- [x] **Step 2: 红灯**；**Step 3: 实现**；**Step 4: 过滤测试** `cli::surface cli::exit_codes cli::output xtask::deps`，期望 PASS。
+- [x] **Step 5: Commit** `feat(cli): add the litellm cli skeleton with exit codes and output formats`。
 
 ---
 
@@ -436,10 +438,10 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
   - `StoredCredentials { access_token: SecretValue, refresh_token: Option<SecretValue>, expires_at: Timestamp, subject: String }`，`Debug` 为 `[REDACTED]`
   - 选择顺序：`LITELLM_API_KEY` 环境变量或 `--api-key-stdin`（ServiceAccount key，不落盘）高于 keyring，keyring 不可用或 Linux 未启用 keyring 时使用 `FileStore` 并在 stderr 打印一次说明（不含路径以外的内容）；`HOME` 只读时返回 `StoreError::Unwritable` 并提示设置 `LITELLM_CONFIG_DIR`
   - `litellm config get <key>`、`set <key> <value>`、`unset <key>`，键为 `base_url`、`ca_bundle`、`default_model`，试图 set 任何 secret 类键被拒绝
-- [ ] **Step 0: 实证 keyring 在 musl 下的行为（OD-5）**：加入 `keyring` 依赖后，分别以 `async-secret-service`（`zbus`）与 `sync-secret-service` 特性运行 `cargo tree -p litellm-cli -e normal` 查是否出现 `libdbus-sys` 等系统库绑定，再 `cargo check --profile release-fast --target x86_64-unknown-linux-musl -p litellm-cli`，把两条命令的结果写进提交正文与 `adr_044` 的 OD-5 小节，据此决定 Linux 默认是 Secret Service 加文件回退，还是只用文件。未实证前不得在文档里写"冲突"或"不冲突"。
-- [ ] **Step 1: 写失败测试**：`cli::credentials::file_store_creates_0600_and_refuses_wider_mode`、`cli::credentials::directory_is_0700`、`cli::credentials::keyring_unavailable_falls_back_to_file_with_one_notice`（`KeyringStore` 注入一个返回 `NoStorageAccess` 的后端，经 `CredentialStore` trait 依赖注入，不用 monkeypatch）、`cli::credentials::read_only_home_reports_actionable_error_without_panic`、`cli::credentials::env_api_key_never_touches_disk`、`cli::config::set_rejects_secret_keys_and_get_never_prints_credentials`、`cli::redaction::secrets_never_reach_output_except_print_token`（S3，先覆盖本任务产生的输出，Task 15、23 追加）。
-- [ ] **Step 2: 红灯**；**Step 3: 实现**；**Step 4: 过滤测试** `cli::credentials cli::config cli::redaction`；
-- [ ] **Step 5: Commit** `feat(cli): store profiles and credentials with strict file permissions`，正文写明 OD-5 对设计 §8.27.1 的收窄，并在 Task 43 回写设计。
+- [x] **Step 0: 实证 keyring 在 musl 下的行为（OD-5）**：加入 `keyring` 依赖后，分别以 `async-secret-service`（`zbus`）与 `sync-secret-service` 特性运行 `cargo tree -p litellm-cli -e normal` 查是否出现 `libdbus-sys` 等系统库绑定，再 `cargo check --profile release-fast --target x86_64-unknown-linux-musl -p litellm-cli`，把两条命令的结果写进提交正文与 `adr_044` 的 OD-5 小节，据此决定 Linux 默认是 Secret Service 加文件回退，还是只用文件。未实证前不得在文档里写"冲突"或"不冲突"。
+- [x] **Step 1: 写失败测试**：`cli::credentials::file_store_creates_0600_and_refuses_wider_mode`、`cli::credentials::directory_is_0700`、`cli::credentials::keyring_unavailable_falls_back_to_file_with_one_notice`（`KeyringStore` 注入一个返回 `NoStorageAccess` 的后端，经 `CredentialStore` trait 依赖注入，不用 monkeypatch）、`cli::credentials::read_only_home_reports_actionable_error_without_panic`、`cli::credentials::env_api_key_never_touches_disk`、`cli::config::set_rejects_secret_keys_and_get_never_prints_credentials`、`cli::redaction::secrets_never_reach_output_except_print_token`（S3，先覆盖本任务产生的输出，Task 15、23 追加）。
+- [x] **Step 2: 红灯**；**Step 3: 实现**；**Step 4: 过滤测试** `cli::credentials cli::config cli::redaction`；
+- [x] **Step 5: Commit** `feat(cli): store profiles and credentials with strict file permissions`，正文写明 OD-5 对设计 §8.27.1 的收窄，并在 Task 43 回写设计。
 
 ---
 
@@ -458,9 +460,9 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
   - `oauth::login_device(...)`：RFC 8628，打印 `user_code` 与 `verification_uri`，按 `interval` 轮询，处理 `authorization_pending`、`slow_down`、`expired_token`、`access_denied`
   - `oauth::refresh(...)`：refresh token 每次轮换，**成功后先持久化新 token 再使用**；遇 `invalid_grant`（含复用检测使 family 被撤销）清除本地凭证并返回 `CliExit::NotLoggedIn`
   - `litellm login [--profile] [--device]`、`logout`（调用 `/revoke` 后删除本地凭证，吊销失败也删除本地并以 stderr 提示）、`whoami`（`GET /admin/v1/me`）、`auth print-token`（仅此命令把 access token 写 stdout）
-- [ ] **Step 1: 写失败测试**：`cli::login::pkce_challenge_matches_rfc7636_vector`（RFC 7636 附录 B 的向量，出处与日期写在用例旁）、`cli::login::loopback_callback_rejects_wrong_state_and_second_callback`、`cli::login::discovery_without_s256_is_refused`、`cli::login::device_flow_handles_pending_slow_down_expired_and_denied`（本机 HTTP 夹具按 RFC 8628 字节响应，仅覆盖客户端状态机）、`cli::login::refresh_persists_rotated_token_before_use`（持久化失败时不使用新 token）、`cli::login::refresh_reuse_error_clears_credentials_and_exits_3`、`cli::login_e2e::pkce_login_then_whoami_then_logout_against_real_gateway`（`ServerProcess` 加真实 PG、Redis，以 P6 的本地密码账户完成浏览器授权步骤：测试以 HTTP 客户端代替浏览器提交登录与同意，**不使用模拟 IdP**）、`cli::login_e2e::device_flow_against_real_gateway`、`cli::login_e2e::refresh_token_reuse_revokes_whole_family`、`cli::login_e2e::disabled_user_cannot_refresh_and_all_grants_fail`（与设计 §11 CLI 登录行一致）、`cli::login_e2e::cli_token_cannot_call_inference`（令牌调用 `/v1/chat/completions` 得 401 或 403）、`cli::redaction::secrets_never_reach_output_except_print_token`（追加：login 全流程的 stdout、stderr 不含令牌）。
-- [ ] **Step 2: 红灯**；**Step 3: 实现**；**Step 4: 构建 `litellm-server` 一次，过滤测试** `cli::login cli::login_e2e cli::redaction`，期望 PASS（e2e 依赖 P7 与 P10 就绪，缺失则标阻塞）。
-- [ ] **Step 5: Commit** `feat(cli): add pkce and device code login with rotating refresh tokens`。
+- [x] **Step 1: 写失败测试**：`cli::login::pkce_challenge_matches_rfc7636_vector`（RFC 7636 附录 B 的向量，出处与日期写在用例旁）、`cli::login::loopback_callback_rejects_wrong_state_and_second_callback`、`cli::login::discovery_without_s256_is_refused`、`cli::login::device_flow_handles_pending_slow_down_expired_and_denied`（本机 HTTP 夹具按 RFC 8628 字节响应，仅覆盖客户端状态机）、`cli::login::refresh_persists_rotated_token_before_use`（持久化失败时不使用新 token）、`cli::login::refresh_reuse_error_clears_credentials_and_exits_3`、`cli::login_e2e::pkce_login_then_whoami_then_logout_against_real_gateway`（`ServerProcess` 加真实 PG、Redis，以 P6 的本地密码账户完成浏览器授权步骤：测试以 HTTP 客户端代替浏览器提交登录与同意，**不使用模拟 IdP**）、`cli::login_e2e::device_flow_against_real_gateway`、`cli::login_e2e::refresh_token_reuse_revokes_whole_family`、`cli::login_e2e::disabled_user_cannot_refresh_and_all_grants_fail`（与设计 §11 CLI 登录行一致）、`cli::login_e2e::cli_token_cannot_call_inference`（令牌调用 `/v1/chat/completions` 得 401 或 403）、`cli::redaction::secrets_never_reach_output_except_print_token`（追加：login 全流程的 stdout、stderr 不含令牌）。
+- [x] **Step 2: 红灯**；**Step 3: 实现**；**Step 4: 构建 `litellm-server` 一次，过滤测试** `cli::login cli::login_e2e cli::redaction`，期望 PASS（e2e 依赖 P7 与 P10 就绪，缺失则标阻塞）。
+- [x] **Step 5: Commit** `feat(cli): add pkce and device code login with rotating refresh tokens`。
 
 ---
 
@@ -471,8 +473,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 **Interfaces:**
 - Consumes: `AdminClient::keys()`（Task 10 生成）、`WriteOptions`。
 - Produces: `litellm keys list|get|create|update|rotate|revoke|block|unblock|import`。`create` 与 `rotate` 的明文 key 只在响应中出现一次，只写 stdout（`--output json` 时在 `plaintext` 字段），不写日志与缓存；`update` 默认带 `If-Match` 为先 `get` 得到的 `version`；`import <file>` 读 CSV 或 JSON（按扩展名），**每行一个 `Idempotency-Key`**（`sha256(文件内容哈希 + 行号)` 的十六进制，使重跑同一文件幂等），逐行报告成功与失败并在存在失败时退出 `CliExit::Other`，不中途静默跳过，不回显 key 明文到进度输出。
-- [ ] **Step 1: 写失败测试**：`cli::keys::create_prints_plaintext_once_to_stdout_only`、`cli::keys::update_conflict_exits_6_and_does_not_retry`、`cli::keys::import_uses_a_stable_idempotency_key_per_row_and_rerun_creates_no_duplicates`（对 `ServerProcess` 导入两次，库中 key 数不变）、`cli::keys::import_reports_every_failed_row_and_exits_nonzero`、`cli::keys::import_progress_never_contains_key_plaintext`、`cli::keys::block_and_unblock_roundtrip`。
-- [ ] **Step 2 至 5**：红灯、实现、构建后过滤测试 `cli::keys`、Commit `feat(cli): add key management commands with idempotent import`。
+- [x] **Step 1: 写失败测试**：`cli::keys::create_prints_plaintext_once_to_stdout_only`、`cli::keys::update_conflict_exits_6_and_does_not_retry`、`cli::keys::import_uses_a_stable_idempotency_key_per_row_and_rerun_creates_no_duplicates`（对 `ServerProcess` 导入两次，库中 key 数不变）、`cli::keys::import_reports_every_failed_row_and_exits_nonzero`、`cli::keys::import_progress_never_contains_key_plaintext`、`cli::keys::block_and_unblock_roundtrip`。
+- [x] **Step 2 至 5**：红灯、实现、构建后过滤测试 `cli::keys`、Commit `feat(cli): add key management commands with idempotent import`。
 
 ---
 
@@ -482,8 +484,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 **Interfaces:**
 - Produces: `litellm models list|get|add|update|delete|import`、`litellm model-groups list`，调用 `model-groups` 与 `deployments`。`import <seed.toml>` 解析与 §8.12 seed **同格式**的 TOML：CLI 不能依赖 `litellm-app`，所以 seed 文档类型与解析函数（`SeedDocument<E>`、`parse_seed`，端点类型为泛型）放在 `crates/util/src/seed.rs`，服务端（`litellm_app::config::seed`，`E = Endpoint`）与 CLI（`E = toml::Value`）共用同一份，单一权威实现；一致性用例仍保留，钉住两侧对同一文件给出同样的结果与同样的错误文字（回写 2026-12-03）。
-- [ ] **Step 1: 写失败测试**：`cli::models::seed_parse_agrees_with_server_parse_seed_on_the_same_fixture`（同一个测试用 seed 文件，`litellm_app::config::seed::parse_seed` 与 CLI 解析得到相同的 group 与 deployment 数与名称集合，`test_suite` 可依赖 app）、`cli::models::import_unknown_keys_are_rejected_like_the_server`、`cli::models::add_then_list_then_delete_roundtrip`、`cli::models::deployment_credentials_are_references_not_plaintext_in_output`。
-- [ ] **Step 2 至 5**：红灯、实现、过滤测试 `cli::models`、Commit `feat(cli): add model and model group commands`。
+- [x] **Step 1: 写失败测试**：`cli::models::seed_parse_agrees_with_server_parse_seed_on_the_same_fixture`（同一个测试用 seed 文件，`litellm_app::config::seed::parse_seed` 与 CLI 解析得到相同的 group 与 deployment 数与名称集合，`test_suite` 可依赖 app）、`cli::models::import_unknown_keys_are_rejected_like_the_server`、`cli::models::add_then_list_then_delete_roundtrip`、`cli::models::deployment_credentials_are_references_not_plaintext_in_output`。
+- [x] **Step 2 至 5**：红灯、实现、过滤测试 `cli::models`、Commit `feat(cli): add model and model group commands`。
 
 ---
 
@@ -493,8 +495,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 **Interfaces:**
 - Produces: `litellm teams|users|orgs|credentials` 的 CRUD（对应 P10 资源，**`credentials` 的明文只能经 `--from-stdin` 或 `--from-file` 提供**，无命令行值选项，S2）；`litellm http <METHOD> <path> [--data <json>|@file|-]`：用当前登录态调用任意管理 API，**路径必须以 `/admin/v1/` 或 `/auth/v1/` 开头**，否则拒绝（防止把管理令牌发往数据面或被拼接到其他主机），不跟随跨 origin 重定向。
-- [ ] **Step 1: 写失败测试**：`cli::tenancy::org_team_user_crud_roundtrip`、`cli::tenancy::credential_plaintext_only_via_stdin_or_file`、`cli::http_cmd::rejects_paths_outside_admin_and_auth_prefixes`、`cli::http_cmd::data_from_stdin_and_file_are_sent_verbatim`、`cli::http_cmd::response_body_with_secret_fields_is_printed_as_returned_but_request_token_is_never_echoed`。
-- [ ] **Step 2 至 5**：红灯、实现、过滤测试 `cli::tenancy cli::http_cmd`、Commit `feat(cli): add tenancy, credential and raw http commands`。
+- [x] **Step 1: 写失败测试**：`cli::tenancy::org_team_user_crud_roundtrip`、`cli::tenancy::credential_plaintext_only_via_stdin_or_file`、`cli::http_cmd::rejects_paths_outside_admin_and_auth_prefixes`、`cli::http_cmd::data_from_stdin_and_file_are_sent_verbatim`、`cli::http_cmd::response_body_with_secret_fields_is_printed_as_returned_but_request_token_is_never_echoed`。
+- [x] **Step 2 至 5**：红灯、实现、过滤测试 `cli::tenancy cli::http_cmd`、Commit `feat(cli): add tenancy, credential and raw http commands`。
 
 ---
 
@@ -505,8 +507,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 **Interfaces:**
 - Consumes: `DataClient::{models, chat_stream}`；**数据面使用 virtual key，不是 CLI 的 OAuth 令牌**（令牌不能调用推理，§8.27.1），因此 `chat` 先经 `keys` 为当前用户取得或创建 `origin = cli_login` 的专用 key（**依赖 Task 1 Step 3 核对的 P10 签发契约：OAuth 令牌调用 `POST /admin/v1/keys` 如何落成 `cli_login`、scope 如何受限，契约缺失时本任务阻塞于 P10**）（若已存在同名且未过期的本地缓存引用则复用，key 明文只保存在凭证存储里）。
 - Produces: `litellm chat [--model]`，REPL 命令 `/model`、`/save <file>`、`/load <file>`、`/history`、`/clear`、`/exit`，流式输出，Ctrl-C 取消当前流但不退出，Ctrl-D 退出；会话文件只含消息，不含 key。
-- [ ] **Step 1: 写失败测试**：`cli::chat::streams_tokens_as_they_arrive`（对 `ServerProcess` 加 `fake_ollama` 慢流，首个 token 在流结束前输出）、`cli::chat::ctrl_c_cancels_stream_and_keeps_session`、`cli::chat::save_and_load_roundtrip_without_key_material`、`cli::chat::uses_a_cli_login_key_not_the_oauth_token`（服务端日志或请求日志中该请求的认证对象是 virtual key，`api_keys.origin = cli_login`）、`cli::chat::slash_commands_are_parsed_not_sent_as_messages`。
-- [ ] **Step 2 至 5**：红灯、实现、过滤测试 `cli::chat`、Commit `feat(cli): add the interactive chat repl`。
+- [x] **Step 1: 写失败测试**：`cli::chat::streams_tokens_as_they_arrive`（对 `ServerProcess` 加 `fake_ollama` 慢流，首个 token 在流结束前输出）、`cli::chat::ctrl_c_cancels_stream_and_keeps_session`、`cli::chat::save_and_load_roundtrip_without_key_material`、`cli::chat::uses_a_cli_login_key_not_the_oauth_token`（服务端日志或请求日志中该请求的认证对象是 virtual key，`api_keys.origin = cli_login`）、`cli::chat::slash_commands_are_parsed_not_sent_as_messages`。
+- [x] **Step 2 至 5**：红灯、实现、过滤测试 `cli::chat`、Commit `feat(cli): add the interactive chat repl`。
 
 ---
 
@@ -521,8 +523,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
   - `unconfigure` 按记录**只还原被触碰的键**：若该键当前值不等于配置时写入的值（用户之后手工改过），保留用户的值并提示，不覆盖
   - key 的写入：写入的是为当前用户创建的专用 virtual key（`api_keys.origin = cli_login`，OAuth 令牌不能调用推理，§8.27.1），Claude 写 `env.ANTHROPIC_AUTH_TOKEN`，Codex 的 provider 配置用 `env_key` 指向环境变量名，由用户的 shell 提供。写入后的 settings 文件保持原文件的权限位（原文件不存在时创建为 0600），`unconfigure` 不吊销该 key，只提示用户可用 `litellm keys revoke` 处理。pi 在 Task 22 处理
   - 可选 statusline 与 Codex Stop hook 的安装写入的是对 `litellm statusline` 的调用
-- [ ] **Step 1: 写失败测试**：`cli::configure::json_merge_touches_only_declared_keys_and_preserves_order`、`cli::configure::toml_edit_preserves_comments_and_unrelated_tables`、`cli::configure::backup_is_written_before_any_change_and_keeps_file_mode`、`cli::configure::backup_keeps_mode_and_undo_record_holds_no_secret`（S6）、`cli::configure::unconfigure_restores_touched_keys_and_keeps_user_edits_made_after`（Review Focus 3）、`cli::configure::reconfigure_is_idempotent_and_does_not_stack_backups_unboundedly`（最多保留最近 N=5 份，N 为常量并文档化）、`cli::configure::invalid_existing_json_aborts_without_writing`、`cli::configure::read_only_target_reports_error_and_changes_nothing`、`cli::configure::codex_stop_hook_is_installed_and_removed_by_unconfigure_while_user_hooks_stay`（可选的 Codex Stop hook 写入 `~/.codex/config.toml`，`unconfigure` 只移除自己写入的 hook 条目）、`cli::configure::statusline_setting_in_claude_settings_is_restored_to_the_previous_value`。
-- [ ] **Step 2 至 5**：红灯、实现、过滤测试 `cli::configure`、Commit `feat(cli): configure claude code and codex with reversible edits`。
+- [x] **Step 1: 写失败测试**：`cli::configure::json_merge_touches_only_declared_keys_and_preserves_order`、`cli::configure::toml_edit_preserves_comments_and_unrelated_tables`、`cli::configure::backup_is_written_before_any_change_and_keeps_file_mode`、`cli::configure::backup_keeps_mode_and_undo_record_holds_no_secret`（S6）、`cli::configure::unconfigure_restores_touched_keys_and_keeps_user_edits_made_after`（Review Focus 3）、`cli::configure::reconfigure_is_idempotent_and_does_not_stack_backups_unboundedly`（最多保留最近 N=5 份，N 为常量并文档化）、`cli::configure::invalid_existing_json_aborts_without_writing`、`cli::configure::read_only_target_reports_error_and_changes_nothing`、`cli::configure::codex_stop_hook_is_installed_and_removed_by_unconfigure_while_user_hooks_stay`（可选的 Codex Stop hook 写入 `~/.codex/config.toml`，`unconfigure` 只移除自己写入的 hook 条目）、`cli::configure::statusline_setting_in_claude_settings_is_restored_to_the_previous_value`。
+- [x] **Step 2 至 5**：红灯、实现、过滤测试 `cli::configure`、Commit `feat(cli): configure claude code and codex with reversible edits`。
 
 ---
 
@@ -533,8 +535,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 **Interfaces:**
 - Consumes: Task 20 的 `undo` 与 `settings::claude`。
 - Produces: `litellm up [--model <profile>]`：写 `<ConfigDir>/up.lock`（含 pid 与启动时间，0600）并以文件锁防止两个终端同时 `up`，备份并修改 Claude settings，收到 SIGINT、SIGTERM、SIGHUP 或正常退出时还原；`litellm down`：读取撤销记录，若 `up.lock` 的 pid 已不存在（崩溃残留）则还原并清理，若进程仍在则提示用户先结束它，不强杀。
-- [ ] **Step 1: 写失败测试**：`cli::updown::up_restores_settings_on_sigterm_and_sigint`（以子进程运行 `litellm up`，发信号后文件逐字节等于原文件）、`cli::updown::down_recovers_after_sigkill_leaves_residue`、`cli::updown::second_up_is_refused_while_first_is_alive`、`cli::updown::down_refuses_to_touch_files_of_a_live_up`、`cli::updown::up_does_not_overwrite_edits_the_user_made_while_running`。
-- [ ] **Step 2 至 5**：红灯、实现、过滤测试 `cli::updown`、Commit `feat(cli): add up and down with crash recovery`。
+- [x] **Step 1: 写失败测试**：`cli::updown::up_restores_settings_on_sigterm_and_sigint`（以子进程运行 `litellm up`，发信号后文件逐字节等于原文件）、`cli::updown::down_recovers_after_sigkill_leaves_residue`、`cli::updown::second_up_is_refused_while_first_is_alive`、`cli::updown::down_refuses_to_touch_files_of_a_live_up`、`cli::updown::up_does_not_overwrite_edits_the_user_made_while_running`。
+- [x] **Step 2 至 5**：红灯、实现、过滤测试 `cli::updown`、Commit `feat(cli): add up and down with crash recovery`。
 
 ---
 
@@ -544,8 +546,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 **Interfaces:**
 - Produces: `litellm claude|codex|opencode|pi [-- args]`：取得或创建名为 `integration:<agent>:<host>` 的 key（`<host>` 为本机主机名，先 `GET keys` 过滤复用，仅在没有可用 key 时 `POST keys`，带 `Idempotency-Key`），读取 `GET /v1/models` 的 `x_litellm`，注入环境变量后 `exec` 子进程（Claude Code 用 `ANTHROPIC_BASE_URL` 与 `ANTHROPIC_AUTH_TOKEN`，Codex 用 provider 配置，pi 写入 `models.json` 的 provider 项且 key 以 `$` 引用方式写入），子进程退出时清理临时项；key 经子进程环境传递，**不出现在命令行参数**。
-- [ ] **Step 1: 写失败测试**：`cli::agents::reuses_the_integration_key_instead_of_creating_a_new_one_each_run`、`cli::agents::injected_env_has_base_url_and_token_but_args_do_not`（用一个测试用 `env`-回显可执行文件作为被启动的"agent"，**可执行文件是测试构造的真实二进制，不是模拟网关**）、`cli::agents::pi_models_json_references_the_key_by_variable_not_value`、`cli::agents::temporary_entries_are_cleaned_on_child_exit_and_on_signal`、`cli::agents::exit_status_of_the_child_is_propagated`。
-- [ ] **Step 2 至 5**：红灯、实现、过滤测试 `cli::agents`、Commit `feat(cli): launch coding agents through the gateway`。
+- [x] **Step 1: 写失败测试**：`cli::agents::reuses_the_integration_key_instead_of_creating_a_new_one_each_run`、`cli::agents::injected_env_has_base_url_and_token_but_args_do_not`（用一个测试用 `env`-回显可执行文件作为被启动的"agent"，**可执行文件是测试构造的真实二进制，不是模拟网关**）、`cli::agents::pi_models_json_references_the_key_by_variable_not_value`、`cli::agents::temporary_entries_are_cleaned_on_child_exit_and_on_signal`、`cli::agents::exit_status_of_the_child_is_propagated`。
+- [x] **Step 2 至 5**：红灯、实现、过滤测试 `cli::agents`、Commit `feat(cli): launch coding agents through the gateway`。
 
 ---
 
@@ -556,8 +558,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 **Interfaces:**
 - Consumes: `DataClient::session_summary`，端点 `GET /v1/sessions/{session_id}/summary` 由 P8 新增任务提供（控制方裁定，编号待回填），是 **P11 入口阻塞项**：该端点未交付时本任务不开工，不用 skip 掩盖。
 - Produces: `litellm statusline [--claude|--codex-hook]`：stdin 读 JSON（Claude Code statusLine 或 Codex Stop hook 的输入），输出路由到的模型、本会话请求数与费用；缓存文件在 `<ConfigDir>/statusline/<session>.json`（0600），**只保存网关的回答**，每个会话每 TTL（常量，默认 5 秒，写入 `--help`）最多请求一次网关；失败时输出降级文本并以退出码 0 返回（状态栏不能因网关故障报错）；冷启动目标毫秒级，测试用上限 300 ms 的宽松断言以避免抖动。
-- [ ] **Step 1: 写失败测试**：`cli::statusline::cache_holds_only_the_gateway_answer_and_no_key`（S3）、`cli::statusline::at_most_one_gateway_request_per_session_per_ttl`（`ServerProcess` 请求计数）、`cli::statusline::gateway_down_prints_degraded_text_and_exits_0`、`cli::statusline::cold_start_prints_within_300ms_with_a_warm_cache`、`cli::statusline::malformed_stdin_does_not_panic`、`cli::statusline::codex_hook_mode_reads_the_stop_hook_json_and_prints_the_summary`（`--codex-hook`，输入取 Codex Stop hook 的 JSON 形状，出处与核对日期写在用例旁）、`cli::statusline::codex_hook_mode_never_fails_the_hook_when_the_gateway_is_down`、`cli::statusline::session_summary_is_limited_to_the_key_owner`（用另一个用户的 key 取同一 session 得 404 或 403）。
-- [ ] **Step 2 至 5**：红灯、实现、过滤测试 `cli::statusline`、Commit `feat(cli): add the statusline command`。
+- [x] **Step 1: 写失败测试**：`cli::statusline::cache_holds_only_the_gateway_answer_and_no_key`（S3）、`cli::statusline::at_most_one_gateway_request_per_session_per_ttl`（`ServerProcess` 请求计数）、`cli::statusline::gateway_down_prints_degraded_text_and_exits_0`、`cli::statusline::cold_start_prints_within_300ms_with_a_warm_cache`、`cli::statusline::malformed_stdin_does_not_panic`、`cli::statusline::codex_hook_mode_reads_the_stop_hook_json_and_prints_the_summary`（`--codex-hook`，输入取 Codex Stop hook 的 JSON 形状，出处与核对日期写在用例旁）、`cli::statusline::codex_hook_mode_never_fails_the_hook_when_the_gateway_is_down`、`cli::statusline::session_summary_is_limited_to_the_key_owner`（用另一个用户的 key 取同一 session 得 404 或 403）。
+- [x] **Step 2 至 5**：红灯、实现、过滤测试 `cli::statusline`、Commit `feat(cli): add the statusline command`。
 
 ---
 
@@ -567,8 +569,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 **Interfaces:**
 - Produces: `litellm debug claude <session_id> [--out <file>]`：拉取 `sessions/{id}/request-logs`，对失败轮次与最近几轮（常量 N=3）拉取 `request-logs/{id}/body`，生成 Markdown 报告；**没有 `request_logs:read_body` 权限（403）时只输出元数据**并在报告首行注明；`install-claude-command` 写入 Claude Code 的 slash command 文件（路径固定在 `~/.claude/commands/`，写前备份，沿用 Task 20 的 `undo`）。报告写文件时权限 0600（可能含对话正文）。
-- [ ] **Step 1: 写失败测试**：`cli::debug::report_includes_bodies_only_with_read_body_permission`、`cli::debug::forbidden_body_degrades_to_metadata_only_and_says_so`、`cli::debug::report_file_is_0600`、`cli::debug::unknown_session_exits_5`、`cli::debug::install_claude_command_is_idempotent_and_backed_up`。
-- [ ] **Step 2 至 5**：红灯、实现、过滤测试 `cli::debug`、Commit `feat(cli): add session debug reports`。
+- [x] **Step 1: 写失败测试**：`cli::debug::report_includes_bodies_only_with_read_body_permission`、`cli::debug::forbidden_body_degrades_to_metadata_only_and_says_so`、`cli::debug::report_file_is_0600`、`cli::debug::unknown_session_exits_5`、`cli::debug::install_claude_command_is_idempotent_and_backed_up`。
+- [x] **Step 2 至 5**：红灯、实现、过滤测试 `cli::debug`、Commit `feat(cli): add session debug reports`。
 
 ---
 
@@ -578,8 +580,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 **Interfaces:**
 - Produces: `litellm admin kek status|rotate`（调用 `system/instances` 与 `system/kek`：GET 状态、POST 启动 rewrap，路径与方法以 Task 1 记录的 P10 为准；`rotate` 需要 `--yes` 或交互确认，且在状态为 `waiting_for_instances` 时打印哪些实例未加载新 KEK）；`litellm autoroute configure`（创建或更新 `router-profiles`，之后用 `litellm up --model <profile>`，设计规定 `autoroute start/stop` **不对等**，不实现，`--help` 说明原因）；`completion` 已在 Task 13 交付。
-- [ ] **Step 1: 写失败测试**：`cli::admin::kek_status_prints_phase_and_instances_without_key_material`、`cli::admin::kek_rotate_requires_confirmation_and_surfaces_missing_instances`、`cli::autoroute::configure_creates_then_updates_the_same_profile_idempotently`、`cli::autoroute::start_and_stop_are_not_commands_and_help_explains_why`、`cli::surface::command_tree_matches_design_8_27_1`（遍历 `Cli::command()` 的一级与二级命令，与设计 §8.27.1 命令表的集合相等，改动任一命令名必须失败）。
-- [ ] **Step 2 至 5**：标准步骤，过滤词 `cli::admin cli::autoroute cli::surface`，Commit `feat(cli): add kek admin and autoroute configure`。
+- [x] **Step 1: 写失败测试**：`cli::admin::kek_status_prints_phase_and_instances_without_key_material`、`cli::admin::kek_rotate_requires_confirmation_and_surfaces_missing_instances`、`cli::autoroute::configure_creates_then_updates_the_same_profile_idempotently`、`cli::autoroute::start_and_stop_are_not_commands_and_help_explains_why`、`cli::surface::command_tree_matches_design_8_27_1`（遍历 `Cli::command()` 的一级与二级命令，与设计 §8.27.1 命令表的集合相等，改动任一命令名必须失败）。
+- [x] **Step 2 至 5**：标准步骤，过滤词 `cli::admin cli::autoroute cli::surface`，Commit `feat(cli): add kek admin and autoroute configure`。
 
 ---
 
@@ -593,9 +595,9 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - Consumes: 数据面 `GET /v1/models`（`x_litellm`：`mode`、`max_input_tokens`、`max_output_tokens`、`input_cost_per_mtok`、`output_cost_per_mtok`、`supported_reasoning_efforts`、`capabilities`）与流式 `POST /v1/chat/completions`。
 - Produces: 扩展把网关注册为 VS Code 的 language model provider；`models.ts` 的纯函数 `toModelInformation(m: GatewayModel): LanguageModelChatInformation`（显示价格、上下文上限、可选 reasoning effort）与 `parseModelList(body: unknown): GatewayModel[]`（未知字段忽略，缺 `id` 的条目丢弃并计数）；`chat.ts` 的流式 SSE 解码；`config.ts`：网关地址与 API key 配置，**API key 存 VS Code `SecretStorage`，不写 `settings.json`**，非回环主机拒绝 `http://`（与 OD-11 同口径）。
 - 测试策略：扩展逻辑写成不依赖 `vscode` 模块的纯 TS 并用 Node 内置 `node:test` 运行（不新增测试框架依赖）；与 VS Code 宿主相关的 `@vscode/test-electron` 用例需要下载 VS Code 并联网，写成 live 用例（需用户确认联网，登记欠账 P11-G6）。依赖钉死：`package.json` 精确版本，`package-lock.json` 入库，`npm ci --ignore-scripts`，只含 `typescript`、`@types/vscode`、`@types/node` 等必要开发依赖，锁文件每个包带 `integrity`（沿用 `tests/test_suite/sdk/` 的先例与校验方式）。
-- [ ] **Step 1: 写失败测试**：`client::vscode::node_unit_tests_pass`（`require_tools(["node","npm"])` 加 `live::require` 的 `LITELLM_TEST_NETWORK=1`：`npm ci` 与 `tsc` 需要联网，沿用 `tests/test_suite/src/sdk.rs` 的先例，把其 `npm_ci` 与 `install_is_current` 抽成共享的 `src/node_project.rs` 供两处使用，登记到 G1 开关组，P11-G12；子进程 `node --test` 于 `clients/vscode/test`）、Node 侧用例：`models.test.ts` 的 `parses_x_litellm_and_ignores_unknown_fields`、`drops_entries_without_id_and_counts_them`、`reasoning_efforts_are_exposed_only_when_supported`；`chat.test.ts` 的 `decodes_sse_deltas_and_stops_at_done`、`cancellation_aborts_the_request`；`config.test.ts` 的 `rejects_plain_http_to_non_loopback`、`api_key_is_read_from_secret_storage_not_settings`。`client::vscode::lockfile_has_integrity_for_every_package_and_exact_versions`（扫描 `package-lock.json` 与 `package.json`）。
-- [ ] **Step 2: 红灯**：`client::vscode::*` 因文件缺失失败；**Step 3: 实现**；**Step 4: 过滤测试** `client::vscode`，需要 `node`（`require_tools`），本机有，期望 PASS。
-- [ ] **Step 5: Commit** `feat(vscode): add the gateway language model provider extension`。
+- [x] **Step 1: 写失败测试**：`client::vscode::node_unit_tests_pass`（`require_tools(["node","npm"])` 加 `live::require` 的 `LITELLM_TEST_NETWORK=1`：`npm ci` 与 `tsc` 需要联网，沿用 `tests/test_suite/src/sdk.rs` 的先例，把其 `npm_ci` 与 `install_is_current` 抽成共享的 `src/node_project.rs` 供两处使用，登记到 G1 开关组，P11-G12；子进程 `node --test` 于 `clients/vscode/test`）、Node 侧用例：`models.test.ts` 的 `parses_x_litellm_and_ignores_unknown_fields`、`drops_entries_without_id_and_counts_them`、`reasoning_efforts_are_exposed_only_when_supported`；`chat.test.ts` 的 `decodes_sse_deltas_and_stops_at_done`、`cancellation_aborts_the_request`；`config.test.ts` 的 `rejects_plain_http_to_non_loopback`、`api_key_is_read_from_secret_storage_not_settings`。`client::vscode::lockfile_has_integrity_for_every_package_and_exact_versions`（扫描 `package-lock.json` 与 `package.json`）。
+- [x] **Step 2: 红灯**：`client::vscode::*` 因文件缺失失败；**Step 3: 实现**；**Step 4: 过滤测试** `client::vscode`，需要 `node`（`require_tools`），本机有，期望 PASS。
+- [x] **Step 5: Commit** `feat(vscode): add the gateway language model provider extension`。
 
 ---
 
@@ -605,8 +607,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 **Interfaces:**
 - Produces: 构建 `.vsix` 的脚本 `clients/vscode/scripts/package.sh`（`npm ci --ignore-scripts`、`tsc`、`vsce package`，`@vscode/vsce` 精确版本进锁文件，输出 `dist/litellm-vscode-<version>.vsix`）；清单字段 `publisher`、`engines.vscode`、`repository`、`license` 齐全。**不发布**（OD-9）：Marketplace 与 Open VSX 的发布步骤只存在于 Task 42 的 `release.yml` 中、默认 `publish: false`、需要用户提供令牌。
-- [ ] **Step 1: 写失败测试**：`client::vscode_package::package_script_builds_a_vsix_whose_manifest_matches_package_json`（`require_tools(["node","npm"])`，运行脚本，解压 `.vsix`（zip）读 `extension/package.json`）、`client::vscode_package::vsix_contains_no_source_maps_tests_or_node_modules_secrets`（只含声明文件列表内的内容）、`client::vscode_package::script_does_not_publish`（扫描脚本无 `vsce publish`、`ovsx publish`）。
-- [ ] **Step 2 至 4**：红灯、实现、过滤测试；**Step 5: Commit** `build(vscode): package the extension as a vsix without publishing`。
+- [x] **Step 1: 写失败测试**：`client::vscode_package::package_script_builds_a_vsix_whose_manifest_matches_package_json`（`require_tools(["node","npm"])`，运行脚本，解压 `.vsix`（zip）读 `extension/package.json`）、`client::vscode_package::vsix_contains_no_source_maps_tests_or_node_modules_secrets`（只含声明文件列表内的内容）、`client::vscode_package::script_does_not_publish`（扫描脚本无 `vsce publish`、`ovsx publish`）。
+- [x] **Step 2 至 4**：红灯、实现、过滤测试；**Step 5: Commit** `build(vscode): package the extension as a vsix without publishing`。
 
 ---
 
@@ -619,9 +621,9 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 **Interfaces:**
 - Consumes: `/admin/v1`（Task 1 记录的路径、`If-Match`、`Idempotency-Key`、错误信封），OpenAPI 快照 `crates/client/openapi/admin-v1.json`（作为字段对照的唯一来源）。
 - Produces: provider 配置块 `endpoint`（必填，`https://` 或回环 `http://`，其他拒绝）、`api_key`（`Sensitive`，环境变量 `LITELLM_API_KEY` 作回退，ServiceAccount key，带 `admin:write` scope，§6.1）、`ca_bundle_file`（只追加信任，无任何"跳过校验"属性，S4）；`litellm_key` 资源：属性对应 `keys` 资源字段，`version` 加 `If-Match` 做乐观并发，创建带 `Idempotency-Key`（由资源 ID 的确定性哈希生成，使重试不重复创建），明文 key `sensitive`、仅创建时写入 state、之后不读回（S13），"动作型资源"改为属性 `blocked = true`。使用 `terraform-plugin-framework`，Go 的小版本与依赖精确钉在 `go.mod` 与 `go.sum`。
-- [ ] **Step 1: 写失败测试（Go）**：`TestKeyResourceMarksPlaintextSensitiveAndNeverReadsItBack`、`TestKeyUpdateSendsIfMatchAndMapsConflictToDiagnostic`、`TestKeyCreateIsIdempotentAcrossRetries`、`TestProviderRejectsInsecureEndpointAndExposesNoInsecureAttribute`、`TestKeyBlockedAttributeReplacesBlockAction`；对照测试 `TestSchemaFieldsMatchOpenAPI`（读快照，断言资源 schema 的每个可写属性都在 OpenAPI 的 `keys` 请求体中，Review Focus 4）。`test_suite` 侧 `client::terraform::go_unit_tests_pass`：`require_tools(["go"])`，运行 `go test ./...`（单元，不依赖网关），本机无 Go 则 skip 并登记 P11-G5。
-- [ ] **Step 2: 红灯**（有 Go 时 `go vet` 失败）；**Step 3: 实现**；**Step 4: 有 Go 时过滤测试 `client::terraform` 期望 PASS，否则 skip 记录**；
-- [ ] **Step 5: Commit** `feat(terraform): add the provider skeleton and the key resource`。
+- [x] **Step 1: 写失败测试（Go）**：`TestKeyResourceMarksPlaintextSensitiveAndNeverReadsItBack`、`TestKeyUpdateSendsIfMatchAndMapsConflictToDiagnostic`、`TestKeyCreateIsIdempotentAcrossRetries`、`TestProviderRejectsInsecureEndpointAndExposesNoInsecureAttribute`、`TestKeyBlockedAttributeReplacesBlockAction`；对照测试 `TestSchemaFieldsMatchOpenAPI`（读快照，断言资源 schema 的每个可写属性都在 OpenAPI 的 `keys` 请求体中，Review Focus 4）。`test_suite` 侧 `client::terraform::go_unit_tests_pass`：`require_tools(["go"])`，运行 `go test ./...`（单元，不依赖网关），本机无 Go 则 skip 并登记 P11-G5。
+- [x] **Step 2: 红灯**（有 Go 时 `go vet` 失败）；**Step 3: 实现**；**Step 4: 有 Go 时过滤测试 `client::terraform` 期望 PASS，否则 skip 记录**；
+- [x] **Step 5: Commit** `feat(terraform): add the provider skeleton and the key resource`。
 
 ---
 
@@ -632,8 +634,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 **Interfaces:**
 - Consumes: Task 28 的 provider 与 `internal/client` 包；Task 1 Step 7 固化的"Terraform 资源与数据源清单"表（每行写明 Terraform 名、OpenAPI 路径、归属族，**只收 P10 实际存在的资源**，旧 provider 的 `resource_team` 等名称只作线索）。本任务只实现该表中"租户族"的行。
 - Produces: 每个资源一个 Go 文件，统一经 `internal/client` 的泛型 `Create/Read/Update/Delete`（`If-Match`、`Idempotency-Key`、Read 发现远端 404 即从 state 移除），`members` 块替代旧的 `*_member_add` 动作型资源，`blocked = true` 属性替代 `team_block`。
-- [ ] **Step 1: 写失败测试（Go）**：每个资源各一个 `Test<Resource>CreateReadUpdateDeleteRoundtrip`，通用的 `TestReadRemovesResourceFromStateWhenRemoteIs404`、`TestImportByIDSetsVersion`、`TestSchemaFieldsMatchOpenAPI`（Review Focus 4，覆盖本任务资源）、`TestMembersBlockReplacesMemberAddActions`。
-- [ ] **Step 2 至 5**：标准步骤（有 Go 时过滤词 `client::terraform`），Commit `feat(terraform): add tenancy resources`。
+- [x] **Step 1: 写失败测试（Go）**：每个资源各一个 `Test<Resource>CreateReadUpdateDeleteRoundtrip`，通用的 `TestReadRemovesResourceFromStateWhenRemoteIs404`、`TestImportByIDSetsVersion`、`TestSchemaFieldsMatchOpenAPI`（Review Focus 4，覆盖本任务资源）、`TestMembersBlockReplacesMemberAddActions`。
+- [x] **Step 2 至 5**：标准步骤（有 Go 时过滤词 `client::terraform`），Commit `feat(terraform): add tenancy resources`。
 
 ---
 
@@ -644,8 +646,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 **Interfaces:**
 - Consumes: Task 29a 的共用泛型与 Task 1 Step 7 的清单（"模型族"行）。
 - Produces: 对应 §8.11 的 `model-groups`、`deployments`、`router-profiles`、`price-overrides`；deployment 的凭证只以 `credential_id` 引用，不接受明文。
-- [ ] **Step 1: 写失败测试（Go）**：每个资源的 roundtrip，`TestDeploymentRejectsInlineCredentialPlaintext`、`TestSchemaFieldsMatchOpenAPI`（覆盖本任务资源）。
-- [ ] **Step 2 至 5**：标准步骤，Commit `feat(terraform): add model resources`。
+- [x] **Step 1: 写失败测试（Go）**：每个资源的 roundtrip，`TestDeploymentRejectsInlineCredentialPlaintext`、`TestSchemaFieldsMatchOpenAPI`（覆盖本任务资源）。
+- [x] **Step 2 至 5**：标准步骤，Commit `feat(terraform): add model resources`。
 
 ---
 
@@ -656,8 +658,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 **Interfaces:**
 - Consumes: Task 29a 的共用泛型与清单（"凭证与访问族"行）。
 - Produces: 对应资源；`credential` 的明文属性 `Sensitive`、仅创建与更新时写入 state、不读回，且不出现在 plan 输出。
-- [ ] **Step 1: 写失败测试（Go）**：每个资源的 roundtrip，`TestCredentialPlaintextNeverAppearsInStateAfterReadOrPlanOutput`、`TestSchemaFieldsMatchOpenAPI`。
-- [ ] **Step 2 至 5**：标准步骤，Commit `feat(terraform): add credential and access resources`。
+- [x] **Step 1: 写失败测试（Go）**：每个资源的 roundtrip，`TestCredentialPlaintextNeverAppearsInStateAfterReadOrPlanOutput`、`TestSchemaFieldsMatchOpenAPI`。
+- [x] **Step 2 至 5**：标准步骤，Commit `feat(terraform): add credential and access resources`。
 
 ---
 
@@ -667,8 +669,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 **Interfaces:**
 - Produces: 工具与集成族资源；data source 只读，按 id 或唯一名称查询；`TestEveryResourceAndDataSourceMapsToAnOpenAPIResource` 保证 provider 声明的名集合映射到 OpenAPI 路径集合，**不允许凭空资源**。发布产物的签名：Terraform Registry 要求 GPG 签名的校验和文件与 manifest，本任务只产出 `goreleaser` 配置草案与 manifest（工具钉版本、校验），实际签名与注册需要用户的 GPG 密钥与 Registry 账号（OD-9），默认不执行。
-- [ ] **Step 1: 写失败测试（Go）**：各资源 roundtrip、`TestEveryResourceAndDataSourceMapsToAnOpenAPIResource`、`TestDataSourceReadsByNameAndFailsClearlyWhenAmbiguous`、`TestManifestDeclaresProtocolVersion6`（协议版本常量写一处并引用核对日期）。
-- [ ] **Step 2 至 5**：标准步骤，Commit `feat(terraform): add tooling resources, data sources and the release manifest`。
+- [x] **Step 1: 写失败测试（Go）**：各资源 roundtrip、`TestEveryResourceAndDataSourceMapsToAnOpenAPIResource`、`TestDataSourceReadsByNameAndFailsClearlyWhenAmbiguous`、`TestManifestDeclaresProtocolVersion6`（协议版本常量写一处并引用核对日期）。
+- [x] **Step 2 至 5**：标准步骤，Commit `feat(terraform): add tooling resources, data sources and the release manifest`。
 
 ---
 
@@ -721,8 +723,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 **Interfaces:**
 - Consumes: 既有 `zero_python` 对仓库文件与 Dockerfile 指令的扫描。
 - Produces: `xtask zero-python --image <path-to-oci-or-docker-save-tar>`：读取 tar，逐层（gzip 或非压缩）枚举文件路径，命中以下任一即失败：`.py`、`.pyc`、`.pyi`、`.ipynb`、名为 `python`、`python2`、`python3`、`python3.*`、`pip`、`pip3` 的文件或符号链接、`site-packages` 或 `dist-packages` 路径、`pyproject.toml`、`requirements*.txt`、`Pipfile*`、`poetry.lock`、`.python-version`、`tox.ini`、首行 shebang 含 `python` 的可执行文件（只检查前 128 字节）。输出命中清单与所在层。`tar` 依赖仅加入 `xtask`。
-- [ ] **Step 1: 写失败测试**（测试按 OCI 规范用 `tar` 在测试内构造层，规范出处写在用例旁）：`xtask::zero_python::image_with_python_is_rejected`、`xtask::zero_python::image_with_python_shebang_script_is_rejected`、`xtask::zero_python::image_with_site_packages_dir_is_rejected`、`xtask::zero_python::clean_distroless_like_image_passes`、`xtask::zero_python::whiteout_files_remove_earlier_layer_hits`（后一层的 `.wh.` 删除标记使前一层的 python 文件不算存在，防误报）、`xtask::zero_python::malformed_tar_is_an_error_not_a_pass`。
-- [ ] **Step 2 至 5**：红灯、实现、过滤测试 `xtask::zero_python`、Commit `feat(xtask): scan container images for python files`。
+- [x] **Step 1: 写失败测试**（测试按 OCI 规范用 `tar` 在测试内构造层，规范出处写在用例旁）：`xtask::zero_python::image_with_python_is_rejected`、`xtask::zero_python::image_with_python_shebang_script_is_rejected`、`xtask::zero_python::image_with_site_packages_dir_is_rejected`、`xtask::zero_python::clean_distroless_like_image_passes`、`xtask::zero_python::whiteout_files_remove_earlier_layer_hits`（后一层的 `.wh.` 删除标记使前一层的 python 文件不算存在，防误报）、`xtask::zero_python::malformed_tar_is_an_error_not_a_pass`。
+- [x] **Step 2 至 5**：红灯、实现、过滤测试 `xtask::zero_python`、Commit `feat(xtask): scan container images for python files`。
 
 ---
 
@@ -822,8 +824,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 **Interfaces:**
 - Produces: formula 下载 GitHub Release 中预编译的 `litellm` CLI 二进制（macOS arm64 与 x86_64、Linux x86_64 与 aarch64），按 SHA-256 校验（`sha256` 字段与 Release 的 `litellm-<version>-checksums.txt` 一致），`bin.install "litellm"` 与 `bin.install_symlink "litellm" => "lite"`（§16.1 第 6 项），`test do` 块只运行 `litellm --version` 与 `litellm completion bash`，**不在安装时下载或执行任何其他脚本，不从 PyPI 解析依赖**。formula 的版本与 URL 由 Task 42 的发布工作流生成（`xtask` 或脚本填充模板），仓库内的 `litellm.rb` 是带占位 `sha256` 的模板，不能被误当成可安装的最终文件。tap 仓库的创建与推送需要用户（OD-9），默认不做。
-- [ ] **Step 1: 写失败测试**：`deploy::homebrew::formula_sha256_matches_release_checksums_file`（给定 `release.yml` 产生的 checksums 文件样例，由测试按 `sha256sum` 规范构造，断言模板填充器写入的每个平台 `sha256` 与之相等，S14）、`deploy::homebrew::formula_installs_litellm_and_lite_symlink_only`、`deploy::homebrew::formula_has_no_python_or_pypi_references`（零 Python）、`deploy::homebrew::template_placeholders_are_rejected_by_the_release_check`（占位 `sha256` 出现在发布产物中失败）。
-- [ ] **Step 2 至 5**：红灯、实现（含填充器，放 `xtask/src/release_check.rs` 的子命令 `release-check formula`）、过滤测试、Commit `feat(homebrew): add the formula template with the lite alias`。
+- [x] **Step 1: 写失败测试**：`deploy::homebrew::formula_sha256_matches_release_checksums_file`（给定 `release.yml` 产生的 checksums 文件样例，由测试按 `sha256sum` 规范构造，断言模板填充器写入的每个平台 `sha256` 与之相等，S14）、`deploy::homebrew::formula_installs_litellm_and_lite_symlink_only`、`deploy::homebrew::formula_has_no_python_or_pypi_references`（零 Python）、`deploy::homebrew::template_placeholders_are_rejected_by_the_release_check`（占位 `sha256` 出现在发布产物中失败）。
+- [x] **Step 2 至 5**：红灯、实现（含填充器，放 `xtask/src/release_check.rs` 的子命令 `release-check formula`）、过滤测试、Commit `feat(homebrew): add the formula template with the lite alias`。
 
 ---
 
@@ -931,7 +933,7 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 | §8.27.3 Terraform provider（资源映射、`If-Match`、`Idempotency-Key`、sensitive 明文、动作型资源改属性、ServiceAccount 认证、`test_suite` 验收） | `clients/terraform-provider-litellm/` | 28、29a、29b、30a、30b、31（OD-7） |
 | §8.27.3 部署用 Terraform 模块（aws、gcp，单镜像，role 可拆，托管 PG 与 Redis，db-init 取代迁移） | `deploy/terraform/` | 39、40 |
 | §8.27.4 镜像（distroless、非 root、只读、多架构、`xtask zero-python` 扫描） | 镜像与扫描 | 32、33、34 |
-| §8.27.4 Schema 初始化（`db init`、空库、非空拒绝、`db-init` Job 仅首装、升级不跑 DDL） | server 子命令与 chart | 2、36、38 |
+| §8.27.4 Schema 初始化（`db init`、空库、非空拒绝、`db-init` Job 仅首装、升级不跑 DDL）（**[收尾核对 2026-12-05]** 按 OD-15：已是本 schema 的非空库幂等成功，其他非空库拒绝，并持 `SCHEMA_INIT_LOCK_KEY` 咨询锁，`crates/infra-postgres/src/schema.rs` 的 `apply_schema`；设计 §8.27.4 已回写） | server 子命令与 chart | 2、36、38 |
 | §8.27.4 Helm chart（Deployment 可拆 role、Service、Ingress 或 Gateway API、HPA、KEDA、PDB、ServiceAccount、ConfigMap、Secret 引用、ServiceMonitor、PrometheusRule、NetworkPolicy、`terminationGracePeriodSeconds` 大于 `shutdown_grace`、删除 liteadmin 与 migrations-job、`helm template` 加 `kubeconform`） | `deploy/helm/litellm/` | 35、36、37 |
 | §8.27.4 Homebrew（预编译二进制、SHA-256、`lite` 别名） | formula | 41 |
 | §8.27.4 发布（CLI 静态二进制 Linux musl、macOS、Windows，镜像，chart OCI，`.vsix`，provider 签名，client 稳定性） | 发布工作流 | 42（OD-8、9、13） |
@@ -1014,7 +1016,7 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 ### 核对范围与结论
 
-核对范围：设计 §2.2（两条）、§2.4（镜像行）、§5.1 与 §5.2 中与 client、cli、`clients/`、`deploy/` 相关的行、§8.27.1（定位、依赖规则、存储、命令表 17 行、`autoroute` 不对等、CLI 授权服务器）、§8.27.2、§8.27.3（provider 与部署模块）、§8.27.4（镜像、Schema 初始化、Helm、Homebrew、发布）、§16.1 第 6 与第 8 项、附录 A.4 全部 25 行、A.4.1；路线图 P11 节及 P3、P6 计划登记给 P11 的转来项；`adr_013`、`adr_034`。
+核对范围：设计 §2.2（两条）、§2.4（镜像行）、§5.1 与 §5.2 中与 client、cli、`clients/`、`deploy/` 相关的行、§8.27.1（定位、依赖规则、存储、命令表 17 行、`autoroute` 不对等、CLI 授权服务器）、§8.27.2、§8.27.3（provider 与部署模块）、§8.27.4（镜像、Schema 初始化、Helm、Homebrew、发布）、§16.1 第 6 与第 8 项、附录 A.4 全部 25 行、A.4.1；路线图 P11 节及 P3、P6 计划登记给 P11 的转来项；`adr_013`、`adr_034`。 **[收尾核对 2026-12-05]** 第一处不匹配的描述以 OD-5 为准：任务 14 的 Linux 默认是 0600 文件存储，不用内核 keyutils（`linux-native`）也不用 Secret Service；设计 §8.27.1 存储行已回写（2026-12-05，`adr_044`）。
 
 结论：正向与反向各有一处需要说明，处理后无遗漏、无超范围。**[不匹配] 设计 §8.27.1 存储用 Secret Service ↔ 任务 14 只用 keyutils**：musl 静态发布与 D-Bus 冲突，按 OD-5 收窄，需写回设计，任务 43 承担。**[不匹配] 设计 §8.27.4 未列 `healthcheck` 与 `drain` 子命令 ↔ 任务 3**：distroless 无 shell 与 curl，compose 的 exec 健康检查与 preStop 带 secret 都做不到，按 OD-6 新增，被否决时任务 3 删除，任务 32、35、38 的相关项按各自分支处理。**[不匹配] 设计 §8.27.3 要求 testcontainers ↔ 任务 31 默认 `ServerProcess`**：按 OD-7 处理，testcontainers 变体保留为 live 用例。**[不匹配] 设计 §2.2 要求内部 crate 全部 `publish = false` ↔ 任务 12 的 client 依赖 `litellm-protocol` 与 `litellm-util`**：发布依赖链冲突，计划不自行裁定，默认只做 dry-run 并把冲突作为需用户确认项（OD-9 子项）。其余条目一一对应。A.4 中管理 UI（`console/`）与"版本更新检查、博客 feed"两行归 P10，不在本计划范围，已在表中注明。路线图对照表第 11 条（CI 托管位置）由 OD-1 处理。2026-11-12 用户裁定 CI 后做（E-OD1-1），对照表中归属 Task 4、6、7、33、42a 的行（S11、依赖审计、CI 主工作流、xmlsec1 作业、镜像流水线、发布工作流）在本阶段推迟，不算遗漏，也不算超范围。
 
@@ -1033,6 +1035,7 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 | E-T26-3 | `x_litellm.capabilities` 的键名已按代码核对：生产者 `crates/app/src/inference/models.rs` 的 `XLitellm.capabilities` 是 `Vec<String>`，值来自 `crates/domain/src/cost/catalog.rs` 的 `supports`（目录里为 `true` 的 `supports_*` 字段去掉前缀），所以线上形态是 `["vision","function_calling",...]`，不是 E-T26-1 假设的 `supports_vision` 键。`crates/protocol/src/models.rs` 的 `LitellmModelInfo.capabilities` 却声明为 `BTreeMap<String, bool>`，两者不一致（见 protocol 与 app 的待裁定项，不在本任务改）。扩展同时接受名称数组与布尔映射，去掉 `supports_` 前缀，取 `vision` 与 `function_calling`。`npm ci --ignore-scripts` 在 `clients/vscode` 成功（4 个包，lockfile 的 integrity 全部通过，无需改 lockfile），`tsc --noEmit` 首次失败：`verbatimModuleSyntax` 与 CommonJS 输出冲突，`findLast` 与 `Promise.withResolvers` 缺 `lib`。修正为去掉 `verbatimModuleSyntax`、`lib` 取 `ES2024`，`tsc --noEmit` 通过，`tsc --noEmit false` 产出 CommonJS，`node --test` 13 个通过 | `clients/vscode/`，上述 crates 只读核对，2026-11-12 | 26、27、43 |
 | E-T35-2 | Helm 默认值 `replicaCount: 2`、requests `500m` 与 `512Mi`、limits `2` 与 `1Gi`、secret 键名与 `LITELLM_LICENSE` 环境变量名暂定接受，待 P12 基准后复核，在此之前标记为 provisional | 用户裁定，2026-11-12 | 35、36 |
 | E-T38-1 | Task 38 的 compose。引导 TOML 以 compose `configs` 的 `content` 内联，不增文件（需要 Compose 2.23.1 或更新）。网关端口绑定 `127.0.0.1:4000`（比计划的"只发布 4000"更严）。`.env.example` 的值全部留空并写生成命令，compose 以 `${VAR:?}` 在空值时拒绝启动，比占位文本更强。新增 `stop_grace_period: 150s`（最坏关停 100 秒，开启 drain 为 130 秒，compose 默认 10 秒会在优雅停机中途 SIGKILL）。otel-collector 只带 OTLP 接收与 debug 导出，因 `config.rs` 尚无 `[telemetry.otlp]`，服务端暂不外送。postgres 与 redis 默认主版本标签，摘要钉死未做（离线无法解析）。栈的启动依赖 Task 2、3、32，目前均不存在 | `deploy/compose/` | 38、2、3、32 |
+| E-T38-2 | [用户裁定 2026-12-05：compose 用 secret://file/ 挂载密钥文件]（ruling 54）取代 E-T38-1 的 `.env` 做法：`.env.example` 已删除；网关的 `server.drain_token`、`postgres.url`/`listen_url`、`[[kek]]` 来源、`auth.master_key` 引用 `secret://file/run/secrets/<name>`，postgres 用 `POSTGRES_PASSWORD_FILE`，Redis URL 无口令改为内联；secret 文件固定放在 compose 文件旁的 `./secrets/`（git 忽略，不经环境变量插值），README 给生成命令。compose 不做任何 `${...}` 插值、不用 env 文件：镜像直接写死精确标签（网关 `litellm-server:0.1.0` 即工作区版本，`postgres:16.6`、`redis:7.4.1`、`otel/opentelemetry-collector:0.114.0`），换镜像用 override 文件（`docker compose -f compose.yaml -f override.yaml`）；`images_are_not_latest` 改为 `images_are_named_directly_and_pinned_to_exact_tags`，新增 `live_compose_command_reads_only_the_compose_and_override_files`。`deploy::compose::env_example_has_no_usable_default_secrets` 由 `gateway_secrets_are_file_references_to_mounted_docker_secrets`、`no_secret_reaches_a_container_through_the_environment`、`secret_files_are_generated_by_the_operator_and_never_checked_in` 取代，live 用例在 dist 目录复制整套 compose、写 secret 文件与指定本地镜像的 override 文件（不传 `--env-file`），并断言 `docker compose config` 不显示任何值。后端见设计 §8.13 | `deploy/compose/`，`tests/test_suite/suite/deploy/compose.rs` | 38 |
 | E-T39-1 | Task 39 的 AWS 模块。Fargate `stopTimeout` 取值 2 至 120 秒、默认 30、需 Linux 平台 1.3.0 以上（Amazon ECS API 参考 ContainerDefinition，2026-11-12 核对），默认最坏关停 100 秒可容纳，开启 drain 的默认值 130 秒超限，由变量校验拒绝，故 OD-14 保持 ECS Fargate，超过 120 秒的需求走 EKS 加 Helm。数据库用 RDS PostgreSQL Multi-AZ DB 集群（AWS 文档称半同步，至少一个 reader 确认）而不是设计原文的 Aurora，该集群能否通过网关的 `synchronous_standby_names` 与 `pg_stat_replication` 探针未实证，需 live 验证，不通过则 `sync_replication_unavailable` 且保持未就绪（fail closed）。`pg_monitor` 无法由 Terraform 授予，README 给出 SQL。Fargate 无配置文件机制且镜像无 shell，用摘要钉死的 config-writer 边车把引导 TOML 写入共享卷。Terraform 与 AWS provider 的 schema 未验证（无 terraform），Rust 静态用例与 `terraform_validate_passes` 待办（P11-G5） | `deploy/terraform/aws/`，AWS 文档 | 39、43 |
 | E-T40-1 | Task 40 的 Step 0 核对结论（2026-11-12）：Cloud Run 容器契约写明 SIGTERM 后有"10 second period"，未说明可配置，service YAML 参考无任何终止宽限字段，无法覆盖默认最坏关停 100 秒，故不写 Cloud Run 模块，OD-14 的 GCP 目标定为 GKE Autopilot，模块用 `helm_release` 调用 Helm chart，不写 K8s 清单。`termination_grace_period_seconds` 由变量校验对照最坏关停公式，GKE 自身的上限未核对。Cloud SQL HA 的文档称写入同步复制到两个可用区磁盘后才提交，备库是否出现在 `pg_stat_replication` 文档未说明，网关探针能否通过未实证（与 E-T39-1 同一风险，fail closed）。外部 HTTPS 负载均衡未做（chart 在 Task 36 前无 Ingress，裸 `LoadBalancer` 会明文暴露，`service_type` 只允许 `ClusterIP` 与 `NodePort`），db-init 一次性任务依赖 Task 36 的 chart Job，之前由操作者手动执行，网关数据库角色与 `pg_monitor` 授权需手动。Terraform 与 provider schema 未验证，Rust 用例与 live 验证待办（P11-G5） | `deploy/terraform/gcp/`，Google Cloud 文档 | 40、36、43 |
 | E-T1-1 | 入口核对 Step 1、6（P10 名称，2026-12-02，只读核对 `feature/server-cli` 基线 d2ebf72d87）。管理 API 根 `/admin/v1`。OpenAPI 导出已存在，不另写导出器：`litellm-server openapi [admin\|data-plane]` 打印文档，`xtask openapi [--check] [--server PATH]` 写 `console/openapi/admin.json` 与 `console/openapi/data_plane.json`，Task 10 的快照取自前者。错误信封 `{"error": {"code", "message", "details"}}`，Rust 类型 `AdminError`（`crates/api-http/src/admin/error.rs`，字段 `status`、`code`、`message`、`details`、`retry_after`），OpenAPI 名 `ErrorEnvelope`。头：`If-Match`（版本号加引号，弱校验与 `*` 拒绝，缺失时 `invalid_request`）、`Idempotency-Key`（1 至 255 个可见 ASCII，重复发送拒绝）、响应 `ETag`。分页：查询参数 `cursor`、`limit`（正整数，有上限），响应 `{"items": [...], "next_cursor": string\|null}`，游标不透明。已有路由：`keys`（list、read、create、patch、rotate、claim、revoke、block、unblock、bulk-update、logging-policy）、`budget-balances`、`budget-adjustments`、`model-groups`（含 aliases、fallbacks、routing-policy、cache-policy、visibility）、`deployments`、`credentials`（`credentials.rs`，含 `{id}/usage`）、`teams`、`users`、`organizations`、`projects`、`service-accounts`、`tags`、`grants`、`access-groups`、`system/kek`（GET 与 POST）、`request-logs`、`request-logs/{request_id}`、`request-logs/{request_id}/body`、`request-logs/erasure`、`sessions/{session_id}/request-logs`、`me`、`me/playground-keys`、`mcp-servers`、`search-tools`、`sandbox-*`、`integrations`、`guardrails`、`policies`、`prompts`、`agents`、`alert-*`。**缺失**：`router-profiles`（路由里没有该名称，现有的是 `model-groups/{id}/routing-policy` 与 `routing-defaults`，Task 17 与 Terraform 表以现有名称为准）。数据面：`POST /v1/messages/count_tokens` 与 `/utils/{model_info, supported_openai_params, token_counter, ...}` 在 `data_plane_openapi.rs` 登记，`GET /v1/models` 的 `x_litellm` 由 P3 提供。`/admin/v1/me` 存在 | 本分支只读核对 `crates/api-http/src/admin/`、`xtask/src/main.rs` | 8、9、10、11、16、17 |
@@ -1081,3 +1084,74 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 |---|---|---|---|
 | DESIGN-GAP P11-DG1 | `opencode` 与 `pi` 启动器：设计列出这两个一级命令（§8.27.1 命令树表与 Task 13 命令清单），但没有写它们的 provider 配置位置与形态（OpenCode 读什么、pi 的 `models.json` 在哪里、key 以什么方式引用），Task 22 只给了 pi 的"`$` 引用"一句。 | §8.27.1 命令树，Task 22 | Task 22 只交付 `claude` 与 `codex`。命令树对照测试 `cli::surface::command_tree_matches_design_8_27_1` 把这两项列为带原因的显式排除（`EXCLUDED_WITH_REASON`），设计补上契约后删除排除并实现 **[已解决 2026-12-04，按 Python 参考，用户裁定 2026-12-04：按实现接受；契约见设计 §8.27.1 的“opencode 与 pi 启动器的配置契约”；两项启动器已实现，排除表已删除]** |
 | DESIGN-GAP P11-DG2 | Codex Stop hook 的安装与移除：Task 20 要求"可选的 Codex Stop hook 写入 `~/.codex/config.toml`，`unconfigure` 只移除自己写入的条目"，但设计没有写 hook 在该文件中的键名与形态，也没有写 hook 输入 JSON 的形状（`statusline --codex-hook` 目前假设含 `session_id`，未核实）。 | §8.27.1 `configure` 行，Task 20、23 | `configure codex` 不安装 hook；Task 20 的 `codex_stop_hook_is_installed_and_removed_by_unconfigure_while_user_hooks_stay` 不写。hook 输入形状与真实核对记入 live 登记表 **[已解决 2026-12-04，按 Python 参考，用户接受 2026-12-04：契约见设计 §8.27.1 的“Codex Stop hook”；`litellm codex` 与 `configure codex --statusline` 安装，`unconfigure codex` 移除；hook 输入形状仍待真实 Codex 核对]** |
+
+## 设计 ↔ 计划对照表（逐节补行，2026-12-05）
+
+主表沿用上文，未改动。本表补齐 spec（`docs/superpowers/specs/2026-10-31-rust-rewrite-design.md`）每个 `##`/`###` 小节中主表没有以 `§<节号>` 列出的 51 节，每节一行。判定方法：在本计划正文（对照表以外）查找该节及其子节的 `§` 引用，按所在的任务标题归入"计划内"；没有引用的记"不在计划内"，并按路线图"设计 ↔ 计划对照表"的阶段列写明交付归属。"引用其他阶段已交付的内容"表示本计划在任务或说明中引用该节（接口、前置条件或约束），交付仍归路线图所列阶段。
+
+| 设计条目 | 本计划中的对应 | 归属与说明 |
+|---|---|---|
+| §1 意图与背景 | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §1 及其子节的引用） | 路线图 跨阶段→P12 |
+| §2.1 目标（V1 = 一刀切上线版本 = 全量能力对等） | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §2.1 及其子节的引用） | 路线图 跨阶段→P12 |
+| §2.3 反目标（技术上能跑但视为失败） | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §2.3 及其子节的引用） | 路线图 跨阶段 |
+| §3 约束 | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §3 及其子节的引用） | 路线图 P0（跨阶段约束） |
+| §4 总体架构 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §4 及其子节的引用） | 交付归属 P1 |
+| §4.1 部署形态 **[设计方决定]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §4.1 及其子节的引用） | 交付归属 P1（+P3） |
+| §4.2 一次推理请求的生命周期 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §4.2 及其子节的引用） | 交付归属 P3（+P4） |
+| §4.3 请求标识与响应头 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §4.3 及其子节的引用） | 交付归属 P0（+P3） |
+| §5.3 运行时并发模型 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §5.3 及其子节的引用） | 交付归属 P1（+P3） |
+| §6 领域模型（`litellm-domain`） | 计划内（引用其他阶段已交付的内容，不在本计划交付）：Task 28 | 交付归属 P0 |
+| §6.1 租户与身份 | 计划内（引用其他阶段已交付的内容，不在本计划交付）：Task 28 | 交付归属 P0（+P2） |
+| §6.2 RBAC | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §6.2 及其子节的引用） | 交付归属 P0（+P6、P7、P10） |
+| §6.3 模型与路由域 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §6.3 及其子节的引用） | 交付归属 P2（+P3） |
+| §6.4 用量与成本 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §6.4 及其子节的引用） | 交付归属 P0（+P2、P5、P8、P9） |
+| §6.5 领域错误 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §6.5 及其子节的引用） | 交付归属 P0（+P3） |
+| §6.6 状态机 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §6.6 及其子节的引用） | 交付归属 P0 |
+| §7 Provider 层 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7 及其子节的引用） | 交付归属 P3 |
+| §7.1 协议族 + 显式桥接 **[设计方决定]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.1 及其子节的引用） | 交付归属 P3 |
+| §7.2 Provider 端口（`litellm-ports::provider`） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.2 及其子节的引用） | 交付归属 P3 |
+| §7.3 Provider 覆盖策略 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.3 及其子节的引用） | 交付归属 P5（+P3） |
+| §7.4 声明式 provider spec | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.4 及其子节的引用） | 交付归属 P3 |
+| §7.5 网关级桥接矩阵 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §7.5 及其子节的引用） | 交付归属 P3 |
+| §8.1 认证（app::auth + infra） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.1 及其子节的引用） | 交付归属 P2（+P6） |
+| §8.2 准入控制（Admission） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.2 及其子节的引用） | 交付归属 P0（+P2） |
+| §8.3 Router（app::router） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.3 及其子节的引用） | 交付归属 P0（+P3） |
+| §8.4 推理管道（app::inference） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.4 及其子节的引用） | 交付归属 P3 |
+| §8.5 响应缓存（app::cache + infra） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.5 及其子节的引用） | 交付归属 P3（+P9） |
+| §8.6 插件扩展点（ports::plugin）**[设计方决定]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.6 及其子节的引用） | 交付归属 P3 |
+| §8.7 Spend 账本（可靠计费） | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.7 及其子节的引用） | 交付归属 P2 |
+| §8.8 成本与模型目录 | 计划内（引用其他阶段已交付的内容，不在本计划交付）：「执行期回写」一节 | 交付归属 P0（+P1） |
+| §8.9 可观测性 | 计划内（跨阶段约束，本计划遵守）：Task 36 | 路线图 跨阶段 |
+| §8.13 凭证与 Secret | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.13 及其子节的引用） | 交付归属 P1 |
+| §8.15 Responses 状态存储 **[决定，网关自存]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.15 及其子节的引用） | 交付归属 P4 |
+| §8.17 授权机制 **[决定：实现授权机制；细节为设计方决定]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.17 及其子节的引用） | 交付归属 P6 |
+| §8.18 端点族与管道形态 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.18 及其子节的引用） | 交付归属 P4 |
+| §8.19 callback 集成 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.19 及其子节的引用） | 交付归属 P8 |
+| §8.20 guardrail 框架 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.20 及其子节的引用） | 交付归属 P8 |
+| §8.21 身份与单点登录 **[设计方决定，除注明者外]** | 计划内（引用其他阶段已交付的内容，不在本计划交付）：「执行期回写」一节 | 交付归属 P6 |
+| §8.22 告警 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.22 及其子节的引用） | 交付归属 P8 |
+| §8.23 平台功能 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.23 及其子节的引用） | 交付归属 P9 |
+| §8.24 智能路由 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.24 及其子节的引用） | 交付归属 P9 |
+| §8.25 管理控制台 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §8.25 及其子节的引用） | 交付归属 P10 |
+| §8.26 请求与错误日志 | 计划内（引用其他阶段已交付的内容，不在本计划交付）：Task 1、「执行期回写」一节 | 交付归属 P10 |
+| §9 数据模型（`scripts/schema.sql` 概要） | 计划内（跨阶段约束，本计划遵守）：「Review Focus」一节、Task 2、Task 36、「执行期回写」一节 | 路线图 跨阶段（P1 起） |
+| §10 非功能需求 **[设计方决定，待基准验证]** | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §10 及其子节的引用） | 交付归属 P0-R（+P12） |
+| §12 移植矩阵（官方 crate → 新 crate） | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §12 及其子节的引用） | 路线图 跨阶段 |
+| §13 一刀切上线 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §13 及其子节的引用） | 交付归属 P12 |
+| §13.1 灾备 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §13.1 及其子节的引用） | 交付归属 P12（+P1） |
+| §14 ADR 清单（实现阶段写入 `docs/adrs/`） | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §14 及其子节的引用） | 路线图 跨阶段 |
+| §15 风险 | 不在计划内：跨阶段约束或总述，本计划不单独排任务（计划正文无 §15 及其子节的引用） | 路线图 跨阶段（P0-R） |
+| §17 留给实现者的事项 | 不在计划内：本计划没有任务以本节为交付来源（计划正文无 §17 及其子节的引用） | 交付归属 P0-R |
+
+### 双向审查结论
+
+**核对范围**（2026-12-05，docs-closeout lane）：spec 全部 `##`/`###` 小节；本计划全部 46 个任务标题；上文主表、反向表与本表；路线图对照表的阶段列。
+
+**正向（设计 → 计划）**：主表已覆盖的小节不变；本表补入 51 节，其中计划内 7 节（本阶段交付 0 节、跨阶段约束 2 节、引用其他阶段 5 节），不在计划内 44 节，每节写明原因与归属。计划内各行的归属由引用所在的任务标题或说明节得出，已逐行人工浏览确认引用指向该节；引用在任务以外的说明节（如 Global Constraints、裁定汇总）时记为该节。
+
+**反向（计划 → 设计）**：本计划每个任务标题的编号都出现在对照表的首列或末列（范围写法按"a 至 b"展开后核对），没有无法追溯到设计条目的任务，无超范围项。
+
+**不匹配清单与处理**：
+- 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
+
+结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。

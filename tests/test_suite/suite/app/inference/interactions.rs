@@ -181,7 +181,7 @@ async fn interactions_refuse_what_would_reach_the_upstream_with_the_gateways_acc
 }
 
 #[tokio::test]
-async fn interactions_on_a_deployment_without_the_family_need_a_bridge() {
+async fn interactions_on_a_deployment_without_the_family_go_through_the_chat_bridge() {
     bounded(async {
         let mut rig = Rig::open("int_bridge", Setup::default()).await;
         let group = rig
@@ -190,11 +190,9 @@ async fn interactions_on_a_deployment_without_the_family_need_a_bridge() {
         rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
             .await;
         rig.publish().await;
-        let error = run(&rig, interaction("chatonly", false)).await.unwrap_err();
-        assert!(
-            matches!(error, AppError::BridgeUnavailable { .. }),
-            "{error:?}"
-        );
+        let answered = complete(run(&rig, interaction("chatonly", false)).await.unwrap());
+        assert_eq!(answered.status, "completed");
+        assert_eq!(rig.stub.seen.lock().unwrap().len(), 1, "one chat call");
         assert!(locked(&rig.stub_runs.creates).is_empty());
         rig.close().await;
     })

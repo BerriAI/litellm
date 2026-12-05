@@ -132,9 +132,7 @@ pub fn validated(
         Namespace::Observability => {
             typed::<ObservabilitySettings>(value, ObservabilitySettings::validate)
         }
-        Namespace::ReleaseCheck => {
-            typed::<ReleaseCheckSettings>(value, ReleaseCheckSettings::validate)
-        }
+        Namespace::ReleaseCheck => typed::<ReleaseCheckSettings>(value, |_| Ok(())),
         Namespace::UiSettings => typed::<UiSettings>(value, UiSettings::validate),
         Namespace::Hub => typed::<HubSettings>(value, HubSettings::validate),
         Namespace::ClaudeCodeMarketplace => {

@@ -799,3 +799,37 @@ pub trait RequestEndWriter: Send + Sync {
         end: &'a litellm_domain::usage::event::RequestEnd,
     ) -> BoxFuture<'a, Result<(), RepoError>>;
 }
+
+/// One external log record that passed the request checks (design §8.19.5): its allowlisted
+/// event metadata and the scope it names, still to be checked against the live tenancy rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalLogRecord {
+    /// The record's position in the request.
+    pub index: usize,
+    pub org: OrgId,
+    pub team: Option<TeamId>,
+    pub metadata: serde_json::Value,
+}
+
+/// Why the scope of an external log record is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalScopeRefusal {
+    /// The organization does not exist or is deleted.
+    OrgUnknown,
+    /// The team is not a live team of the organization.
+    TeamUnknown,
+}
+
+/// Writes replayed external log records (`POST /v1/rust_control_plane/logs`).
+pub trait ExternalLogRepo: Send + Sync {
+    /// In one transaction: checks each record's scope, writes one `external_log` outbox row per
+    /// accepted record, and one audit row `external_logs.ingest` with
+    /// `{"processed", "failed"}`, where `failed` adds `refused_before` (the records the caller
+    /// already refused) to the scope refusals. Returns the refused records by index.
+    fn ingest(
+        &self,
+        audit: &AuditEntry,
+        records: &[ExternalLogRecord],
+        refused_before: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<(usize, ExternalScopeRefusal)>, RepoError>> + Send;
+}

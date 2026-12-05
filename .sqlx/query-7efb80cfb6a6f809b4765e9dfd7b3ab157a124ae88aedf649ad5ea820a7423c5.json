@@ -1,0 +1,80 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT day::text AS \"day!\", deployment_id, provider,\n                      sum(requests)::bigint AS \"requests!\", sum(errors)::bigint AS \"errors!\",\n                      sum(duration_ms_sum)::bigint AS \"duration!\", sum(ttft_ms_sum)::bigint AS \"ttft!\",\n                      sum(ttft_count)::bigint AS \"ttft_count!\", sum(output_tokens)::bigint AS \"output!\"\n                 FROM request_rollups\n                WHERE day >= $1::text::date AND day < $2::text::date\n                  AND served_group_id = $9 AND cache_hit IS NOT TRUE\n                  AND ($10::uuid IS NULL OR key_id = $10)\n                  AND ($11::uuid IS NULL OR end_user_id = $11)\n                  AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)\n                       OR (user_id = $7 AND team_id = ANY($8)))\n                GROUP BY 1, 2, 3 ORDER BY 1, 2, 3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "day!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "deployment_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "requests!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "errors!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "duration!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "ttft!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "ttft_count!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "output!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "UuidArray",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      true,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "7efb80cfb6a6f809b4765e9dfd7b3ab157a124ae88aedf649ad5ea820a7423c5"
+}

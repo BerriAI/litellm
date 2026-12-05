@@ -39,12 +39,13 @@ use crate::rest::{
 pub const PROVIDER_ID: &str = "watsonx";
 pub const TEXT_PROVIDER_ID: &str = "watsonx_text";
 /// Deployment parameter: the watsonx.ai project the call is made in.
-pub const PARAM_PROJECT_ID: &str = "project_id";
+pub const PARAM_PROJECT_ID: &str = litellm_domain::passthrough::provider::PARAM_PROJECT_ID;
 /// Deployment parameter: the deployment space the call is made in, used when no project is named.
-pub const PARAM_SPACE_ID: &str = "space_id";
+pub const PARAM_SPACE_ID: &str = litellm_domain::passthrough::provider::PARAM_SPACE_ID;
 /// Deployment parameter: the API `version` query value.
-pub const PARAM_API_VERSION: &str = "api_version";
-const DEFAULT_API_VERSION: &str = "2024-03-13";
+pub const PARAM_API_VERSION: &str = litellm_domain::passthrough::provider::PARAM_API_VERSION;
+const DEFAULT_API_VERSION: &str =
+    litellm_domain::passthrough::provider::WATSONX_DEFAULT_API_VERSION;
 const DEPLOYMENT_PREFIX: &str = "deployment/";
 const JSON: &str = "application/json";
 const ROLES: [&str; 3] = ["system", "user", "assistant"];
@@ -101,7 +102,10 @@ fn target(attempt: &Attempt<'_>, model: &str, operation: Operation) -> Result<Ur
         )?,
         None => model_url(attempt.deployment.base_url, &["ml", "v1", "text", leaf])?,
     };
-    url.query_pairs_mut().append_pair("version", version);
+    url.query_pairs_mut().append_pair(
+        litellm_domain::passthrough::provider::WATSONX_VERSION_QUERY,
+        version,
+    );
     Ok(url)
 }
 

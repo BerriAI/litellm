@@ -25,6 +25,7 @@ use litellm_infra_providers_core::exchange::{
 };
 use litellm_infra_providers_core::transport::{PodRoute, Transport};
 use litellm_ports::clock::Clock;
+use litellm_ports::media::MediaBody;
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, CostBoundProvider, DeploymentView, FamilyPorts, FrozenBody,
     FrozenRequest, GeminiGenerateProvider, Outcome, ParamMatrix, PriceLookup, Protocol,
@@ -257,15 +258,41 @@ impl CostBoundProvider for GoogleAdapter {
     /// Input: the counted tokens, else the catalog context window (always the window when the
     /// request carries media, which a count does not cover); output: the request's
     /// `maxOutputTokens` capped by the model's limit, for every candidate. A request with a
-    /// built-in tool (search, maps, code execution) bills calls the bound does not know.
+    /// built-in tool (search, maps, code execution) bills calls the bound does not know. The
+    /// joined gemini provider sends every family body here, so an interaction of the Gemini API
+    /// is bounded here too, by `interactions::bound`, and a transcription by
+    /// `gemini_transcription::bound`.
     fn bound(
         &self,
         d: &DeploymentView<'_>,
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
-        let FrozenBody::GenerateContent(invocation) = &req.body else {
-            return Err(fail("cost", "protocol_not_served"));
+        let invocation = match &req.body {
+            FrozenBody::GenerateContent(invocation) => invocation,
+            FrozenBody::Interactions(request) => {
+                return crate::interactions::bound(
+                    &*self.deps.prices,
+                    &*self.deps.clock,
+                    &self.id(),
+                    true,
+                    d,
+                    req,
+                    request,
+                    price,
+                );
+            }
+            FrozenBody::Media(MediaBody::Transcription(_)) => {
+                return crate::gemini_transcription::bound(
+                    &*self.deps.prices,
+                    &*self.deps.clock,
+                    &self.id(),
+                    d,
+                    req.priced_at,
+                    price,
+                );
+            }
+            _ => return Err(fail("cost", "protocol_not_served")),
         };
         let request = &invocation.request;
         if request

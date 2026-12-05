@@ -972,3 +972,24 @@ async fn a_margin_prices_a_batch_bound_and_a_batch_priced_before_it_settles_with
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_batch_list_limit_of_zero_or_above_one_hundred_is_a_bad_request_not_clamped() {
+    bounded(async {
+        let b = batches_world("batch_list_limit", hard("100"), None).await;
+        let owner = b.w.owner().await;
+        for limit in [0, 101] {
+            let refused = b.service.list(&owner, None, Some(limit)).await.unwrap_err();
+            assert!(
+                matches!(refused, AppError::InvalidRequest { .. }),
+                "limit {limit}: {refused:?}"
+            );
+        }
+        assert!(
+            b.service.list(&owner, None, Some(100)).await.is_ok(),
+            "the cap is served"
+        );
+        b.w.close().await;
+    })
+    .await;
+}

@@ -56,6 +56,7 @@ pub enum InvalidReason {
     DetectorSetting,
     EmailEvent,
     Template,
+    Limit,
 }
 
 impl InvalidReason {
@@ -73,6 +74,7 @@ impl InvalidReason {
             InvalidReason::DetectorSetting => "invalid_detector_setting",
             InvalidReason::EmailEvent => "unknown_email_event",
             InvalidReason::Template => "invalid_template",
+            InvalidReason::Limit => "invalid_limit",
         }
     }
 }
@@ -452,10 +454,11 @@ const TEST_BUCKET: TokenBucket = TokenBucket {
 const HISTORY_DEFAULT: u32 = 50;
 const HISTORY_MAX: u32 = 200;
 const TEMPLATE_MAX_CHARS: usize = 64;
-const EVENTS: [&str; 3] = [
+const EVENTS: [&str; 4] = [
     super::email_events::USER_INVITED,
     super::email_events::KEY_CREATED,
     super::email_events::BUDGET_ALERTS,
+    super::email_events::KEY_ROTATED,
 ];
 
 /// How a channel test ended; the code is all a caller learns.
@@ -648,6 +651,7 @@ impl AlertAdmin {
             count: 1,
             resolved: false,
             budget_scope: None,
+            key: None,
         };
         let result = match self.tester.send_test(&row, &msg).await {
             Ok(()) => TestResult::Delivered,
@@ -672,11 +676,13 @@ impl AlertAdmin {
             RouteActor::OrgAdmin(org) => Some(org),
         };
         readable(actor, owner)?;
+        let limit = match limit {
+            None => HISTORY_DEFAULT,
+            Some(limit) if (1..=HISTORY_MAX).contains(&limit) => limit,
+            Some(_) => return Err(invalid("limit", InvalidReason::Limit)),
+        };
         self.extra
-            .history(
-                owner,
-                limit.unwrap_or(HISTORY_DEFAULT).clamp(1, HISTORY_MAX),
-            )
+            .history(owner, limit)
             .await
             .map_err(store_failure)
     }

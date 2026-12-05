@@ -25,10 +25,10 @@ use litellm_infra_providers_core::betas::{self, PARAM_ANTHROPIC_BETA};
 use litellm_ports::provider::{
     AudioProvider, BatchesProvider, BetaPlacements, Call, CallResult, Capabilities, ChatProvider,
     CostBoundProvider, CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts,
-    FilesProvider, FineTuningProvider, FrozenBody, FrozenRequest, ImagesProvider, MessagesProvider,
-    NoBetaPlacements, Outcome, ParamMatrix, Protocol, ProtocolSet, Provider, ProviderId,
-    ProviderPorts, RerankProvider, ResolvedCredentials, UpstreamError, VideoProvider,
-    upstream_model_of,
+    FilesProvider, FineTuningProvider, FrozenBody, FrozenRequest, ImagesProvider,
+    InteractionsProvider, MessagesProvider, NoBetaPlacements, Outcome, ParamMatrix, Protocol,
+    ProtocolSet, Provider, ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials,
+    UpstreamError, VectorStoresProvider, VideoProvider, upstream_model_of,
 };
 use litellm_protocol::{chat, embeddings, messages};
 use litellm_util::framer::sse::SseEvent;
@@ -271,18 +271,25 @@ pub(crate) fn resource_url(
     Ok(endpoint(d.base_url, &path, None))
 }
 
-fn media_protocol(model: &str) -> Option<Protocol> {
-    if crate::rerank::serves(model) {
-        Some(Protocol::Rerank)
+/// The media protocols a Google model serves instead of chat: Imagen generates and edits; a
+/// Vertex AI Search deployment serves no model protocol.
+fn media_protocols(model: &str) -> Option<ProtocolSet> {
+    let protocols = if crate::rerank::serves(model) {
+        ProtocolSet::EMPTY.with(Protocol::Rerank)
     } else if crate::images::serves(model) {
-        Some(Protocol::ImageGeneration)
+        ProtocolSet::EMPTY
+            .with(Protocol::ImageGeneration)
+            .with(Protocol::ImageEdit)
     } else if crate::audio::serves_transcription(model) {
-        Some(Protocol::Transcription)
+        ProtocolSet::EMPTY.with(Protocol::Transcription)
     } else if crate::audio::serves_speech(model) {
-        Some(Protocol::Speech)
+        ProtocolSet::EMPTY.with(Protocol::Speech)
+    } else if crate::vertex_vector_stores::serves_search(model) {
+        ProtocolSet::EMPTY
     } else {
-        None
-    }
+        return None;
+    };
+    Some(protocols)
 }
 
 fn embedding_batch(model: &str) -> u32 {
@@ -526,7 +533,8 @@ impl VertexAdapter {
     }
 
     /// Chat (Gemini), Messages (Claude), embeddings, Claude's token count and the endpoint
-    /// families (images, audio, rerank, video, files, batches, fine-tuning).
+    /// families (images, audio, rerank, video, files, batches, fine-tuning, interactions, vector
+    /// stores).
     pub fn ports(self) -> ProviderPorts {
         let adapter = Arc::new(self);
         ProviderPorts {
@@ -545,6 +553,8 @@ impl VertexAdapter {
                 files: Some(Arc::clone(&adapter) as Arc<dyn FilesProvider>),
                 batches: Some(Arc::clone(&adapter) as Arc<dyn BatchesProvider>),
                 fine_tuning: Some(Arc::clone(&adapter) as Arc<dyn FineTuningProvider>),
+                interactions: Some(Arc::clone(&adapter) as Arc<dyn InteractionsProvider>),
+                vector_stores: Some(Arc::clone(&adapter) as Arc<dyn VectorStoresProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,
@@ -771,11 +781,14 @@ impl Provider for VertexAdapter {
         match publisher_of(d) {
             Publisher::Google => {
                 let model = upstream_model_of(d.row, d.captured_model);
-                if let Some(protocol) = media_protocol(&model) {
+                if let Some(protocols) = media_protocols(&model) {
                     return Capabilities {
-                        native: ProtocolSet::EMPTY.with(protocol),
+                        native: protocols,
                         params: ParamMatrix::default(),
-                        usage_source: BTreeMap::from([(protocol, UsageSource::Estimated)]),
+                        usage_source: protocols
+                            .iter()
+                            .map(|protocol| (protocol, UsageSource::Estimated))
+                            .collect(),
                         max_batch: None,
                         tokenizer: None,
                         count_tokens_native: false,
@@ -784,7 +797,8 @@ impl Provider for VertexAdapter {
                 }
                 let native = ProtocolSet::EMPTY
                     .with(Protocol::Chat)
-                    .with(Protocol::Embeddings);
+                    .with(Protocol::Embeddings)
+                    .with(Protocol::Interactions);
                 gemini::chat_capabilities(native, Some(embedding_batch(&model)))
             }
             Publisher::Anthropic => Capabilities {
@@ -858,6 +872,19 @@ impl CostBoundProvider for VertexAdapter {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
+        if let FrozenBody::Interactions(request) = &req.body {
+            let deps = &self.sender.deps;
+            return crate::interactions::bound(
+                &*deps.prices,
+                &*deps.clock,
+                &self.id(),
+                false,
+                d,
+                req,
+                request,
+                price,
+            );
+        }
         if let FrozenBody::Media(body) = &req.body {
             return crate::media_bound(
                 &self.sender.deps,

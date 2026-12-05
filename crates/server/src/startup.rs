@@ -52,10 +52,10 @@ use litellm_app::integrations::{
     ContentRecorder, PayloadStore, PolicyEventControls, SnapshotPolicies,
 };
 use litellm_app::jobs::{
-    ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, DynJob,
-    IdempotencyCleanup, JobScheduler, KeyLifecycle, MODEL_INFO_PERIOD, ModelDiscovery,
-    ModelInfoCache, ModelInfoRefresh, OauthRefreshJob, PartitionMaintenance, PlatformRetention,
-    PlatformRetentionDays, PriceBackfill, ProbeServices, PtuAccrual, partitions_ahead,
+    ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, IdempotencyCleanup,
+    JobScheduler, KeyLifecycle, MODEL_INFO_PERIOD, ModelDiscovery, ModelInfoCache,
+    ModelInfoRefresh, PartitionMaintenance, PlatformRetention, PlatformRetentionDays,
+    PriceBackfill, ProbeServices, PtuAccrual, partitions_ahead,
 };
 use litellm_app::license::{GateCounters, LicenseHandle, RuntimeGate};
 use litellm_app::mcp::semantic_filter::{
@@ -88,7 +88,7 @@ use litellm_app::router::smart::adaptive::{AdaptiveAccumulator, AdaptiveFlusher,
 use litellm_app::router::smart::embeddings_job::RouterEmbeddingsJob;
 use litellm_app::sandbox::HarnessReaper;
 use litellm_app::secrets::kek::KekRewrapJob;
-use litellm_app::secrets::{CredentialService, OauthTokenVault, PlaintextCache, TeamSealer};
+use litellm_app::secrets::{CredentialService, PlaintextCache, TeamSealer};
 use litellm_app::session_summary::SessionSummaries;
 use litellm_app::uploads::BodyLimits;
 use litellm_app::{OsRandom, SystemClock, UlidGen};
@@ -101,13 +101,9 @@ use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_cache_memory::MemoryCache;
 use litellm_infra_catalog::embedded::{self, EMBEDDED_BETA_HEADERS, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
-use litellm_infra_cloud_auth::device_flow::{
-    COPILOT_TOKEN_URL, CopilotTokenExchange, OauthTokenExchange,
-};
-use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::k8s::K8sObserver;
 use litellm_infra_http::ws::HttpSocketDialer;
-use litellm_infra_http::{Egress, HttpClients, SystemResolver};
+use litellm_infra_http::{HttpClients, SystemResolver};
 use litellm_infra_integrations_finops::spend_export::SpendExportEncoders;
 use litellm_infra_postgres::adaptive::PgAdaptiveStore;
 use litellm_infra_postgres::admin_models::PgModelAdminRepo;
@@ -118,7 +114,7 @@ use litellm_infra_postgres::autorouter_baseline::PgAutorouterBaselineStore;
 use litellm_infra_postgres::beta_headers::PgBetaHeaderRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
-use litellm_infra_postgres::credentials::{PgCredentialRepo, PgOauthCredentialRepo};
+use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::durability::{self, Durability, DurabilityStatus};
 use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::error::PoolError;
@@ -165,11 +161,11 @@ use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_openai::OpenAiDeps;
 use litellm_infra_redis::{
     KeySpace, RedisClient, RedisEmbeddingIndex, RedisEventWake, RedisHealthStore, RedisLimiter,
-    RedisMode, RedisOauthTokens, RedisSessionSummaries, RedisStatus,
+    RedisMode, RedisSessionSummaries, RedisStatus,
 };
 use litellm_infra_redis::{RedisBudgetWindow, RedisPersonalTokens, RedisPriorityQueue};
 use litellm_infra_secrets::provenance::KeyRingSealer;
-use litellm_infra_secrets::{KeyRing, Resolver};
+use litellm_infra_secrets::{BootstrapSecrets, KeyRing, Resolver};
 use litellm_infra_telemetry::budget_sources::{COUNTS_TTL, OrgBudgetSource, PlatformCountsSource};
 use litellm_infra_telemetry::export::{ExportSource, ExportStats};
 use litellm_infra_telemetry::ledger_sources::{LEDGER_TTL, LedgerSource};
@@ -221,7 +217,7 @@ use crate::config::{
 };
 use crate::console_assets;
 use crate::hot_reload::ConfigWatcher;
-use crate::identity_wiring::{self, Api, Identity, IdentityParts, PgGate};
+use crate::identity_wiring::{self, Api, Identity, IdentityParts, PgAdminAuth, PgGate};
 use crate::mcp_gateway;
 use crate::mcp_wiring;
 use crate::models_wiring;
@@ -778,6 +774,8 @@ async fn start(
         offline = cfg.public_catalog.offline,
         blog_posts_remote = !cfg.public_catalog.blog_posts_url.is_empty(),
         autorouter_presets_remote = !cfg.public_catalog.autorouter_presets_url.is_empty(),
+        release_check_remote = !cfg.public_catalog.release_feed_url.is_empty()
+            && !cfg.public_catalog.release_notes_url.is_empty(),
         "public_catalog_configured"
     );
     report_legacy_otel_variables();
@@ -963,8 +961,6 @@ async fn start(
             health: Arc::clone(&health_store) as Arc<dyn HealthStore>,
             instance,
             ops: p8_core.ops(),
-            redis: redis.clone(),
-            keys: keys.clone(),
         },
     )?;
     for job in identity.jobs(&pools)? {
@@ -1404,6 +1400,10 @@ async fn start(
     let supervised = spawn_tasks(&boot, &pools, jobs, loops, &readiness, life.tasks());
     life.task_names.extend(supervised);
     life.completed(SCHEDULER);
+    let admin_mcp = cfg.admin_mcp.enabled.then(|| AdminMcpMount {
+        auth: identity.admin_auth(),
+        gate: Arc::new(identity.gate.clone()),
+    });
     life.http = Some(
         http_listen(
             cfg,
@@ -1411,6 +1411,7 @@ async fn start(
             readiness.handle.clone(),
             serving,
             search_routes,
+            admin_mcp,
             identity
                 .surfaces()
                 .merge(p8.surfaces())
@@ -1802,8 +1803,6 @@ struct UpstreamJobs<'a> {
     health: Arc<dyn HealthStore>,
     instance: InstanceId,
     ops: Arc<dyn OpsAlertWriter>,
-    redis: RedisClient,
-    keys: KeySpace,
 }
 
 fn tokenizers(cfg: &BootstrapConfig) -> Result<Tokenizers, StartupError> {
@@ -2455,49 +2454,52 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
         Exit::Config,
         "secrets_config_invalid",
     ))?;
+    // The bootstrap and platform configuration may name `secret://file/` references; the
+    // runtime resolver kept in `Secrets` refuses them (design §8.13, ruling 54).
+    let bootstrap = resolver.bootstrap();
     let keyring = Arc::new(
-        KeyRing::load(cfg.kek.configs(), &resolver)
+        KeyRing::load(cfg.kek.configs(), &bootstrap)
             .await
             .map_err(fail(SECRETS_KEK, Exit::Dependency, "kek_load_failed"))?,
     );
     let postgres = &cfg.postgres;
     let pg = UrlKind::Postgres;
-    let pg_url = resolve_url(POSTGRES_URL, &postgres.url, pg, &resolver).await?;
-    let listen_url = resolve_url(POSTGRES_LISTEN_URL, &postgres.listen_url, pg, &resolver).await?;
+    let pg_url = resolve_url(POSTGRES_URL, &postgres.url, pg, &bootstrap).await?;
+    let listen_url = resolve_url(POSTGRES_LISTEN_URL, &postgres.listen_url, pg, &bootstrap).await?;
     let read_replica_url = match &postgres.read_replica_url {
-        Some(source) => Some(resolve_url(POSTGRES_READ_REPLICA_URL, source, pg, &resolver).await?),
+        Some(source) => Some(resolve_url(POSTGRES_READ_REPLICA_URL, source, pg, &bootstrap).await?),
         None => None,
     };
     let redis = match &cfg.redis.topology {
         RedisTopology::Single(source) => RedisMode::Single {
-            url: resolve_url(REDIS_URL, source, UrlKind::Redis, &resolver).await?,
+            url: resolve_url(REDIS_URL, source, UrlKind::Redis, &bootstrap).await?,
         },
         RedisTopology::Cluster(sources) => {
             let mut urls = Vec::with_capacity(sources.len());
             for (index, source) in sources.iter().enumerate() {
                 let key = redis_node_key(index);
-                urls.push(resolve_url(&key, source, UrlKind::Redis, &resolver).await?);
+                urls.push(resolve_url(&key, source, UrlKind::Redis, &bootstrap).await?);
             }
             RedisMode::Cluster { urls }
         }
     };
     let master_key = match &cfg.auth.master_key {
-        Some(source) => Some(resolve_master_key(source, &resolver).await?),
+        Some(source) => Some(resolve_master_key(source, &bootstrap).await?),
         None => None,
     };
     let drain_token = match &cfg.server.drain_token {
-        Some(source) => Some(resolve_drain_token(source, &resolver).await?),
+        Some(source) => Some(resolve_drain_token(source, &bootstrap).await?),
         None => None,
     };
     let metrics_bearer = match &cfg.telemetry.metrics.bearer_token_ref {
-        Some(reference) => Some(resolve_metrics_token(reference, &resolver).await?),
+        Some(reference) => Some(resolve_metrics_token(reference, &bootstrap).await?),
         None => None,
     };
-    let metrics_tls = resolve_metrics_tls(&cfg.telemetry.metrics, &resolver).await?;
-    let otlp = resolve_otlp(&cfg.telemetry.otlp, &resolver).await?;
-    let sentry = resolve_sentry(&cfg.telemetry.sentry, &resolver).await?;
+    let metrics_tls = resolve_metrics_tls(&cfg.telemetry.metrics, &bootstrap).await?;
+    let otlp = resolve_otlp(&cfg.telemetry.otlp, &bootstrap).await?;
+    let sentry = resolve_sentry(&cfg.telemetry.sentry, &bootstrap).await?;
     let openai_bill_key = match &cfg.alerting.spend_capture.openai {
-        Some(section) => Some(resolve_field(&section.admin_key, &resolver).await?),
+        Some(section) => Some(resolve_field(&section.admin_key, &bootstrap).await?),
         None => None,
     };
     Ok(Secrets {
@@ -2521,7 +2523,7 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
 /// (exit 2). Errors never carry the value.
 async fn resolve_metrics_token(
     reference: &SecretRef,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<SecretValue, StartupError> {
     let value = resolve_reference(reference, resolver).await?;
     check_metrics_token(&value).map_err(fail(
@@ -2534,7 +2536,7 @@ async fn resolve_metrics_token(
 
 async fn resolve_reference(
     reference: &SecretRef,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<SecretValue, StartupError> {
     resolver.resolve(reference).await.map_err(fail(
         SECRETS_KEK,
@@ -2547,7 +2549,7 @@ async fn resolve_reference(
 /// configured, and builds the TLS acceptor from them (exit 2 when they are unusable).
 async fn resolve_metrics_tls(
     metrics: &MetricsSection,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<Option<MetricsTls>, StartupError> {
     let (Some(cert), Some(key)) = (&metrics.tls_cert_ref, &metrics.tls_key_ref) else {
         return Ok(None);
@@ -2565,7 +2567,7 @@ async fn resolve_metrics_tls(
 /// inline value was checked when the file was loaded. Errors never carry the value.
 async fn resolve_drain_token(
     source: &SecretField,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<SecretValue, StartupError> {
     let reference = match source {
         SecretField::Inline(value) => return Ok(value.clone()),
@@ -2584,7 +2586,7 @@ async fn resolve_drain_token(
 /// value was checked when the file was loaded. Errors never carry the value.
 async fn resolve_master_key(
     source: &SecretField,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<SecretValue, StartupError> {
     let reference = match source {
         SecretField::Inline(value) => return Ok(value.clone()),
@@ -2606,7 +2608,7 @@ async fn resolve_url(
     key: &str,
     source: &SecretField,
     kind: UrlKind,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<SecretValue, StartupError> {
     let reference = match source {
         SecretField::Inline(value) => return Ok(value.clone()),
@@ -3022,12 +3024,7 @@ fn scheduler(
         health,
         instance,
         ops: _,
-        redis,
-        keys,
     } = upstream;
-    if cfg.oauth.refresh {
-        jobs.register(oauth_refresh_job(boot, pools, &redis, &keys, keyring)?);
-    }
     jobs.register(Box::new(ProviderSpecReview {
         attestations: PgSpecAttestationRepo::new(pools),
         billing: billing.clone(),
@@ -3086,47 +3083,6 @@ fn billing_loops(
         stop.clone(),
     ));
     Some(guard)
-}
-
-/// The provider OAuth token refresh: leader-elected, the only user of refresh tokens.
-fn oauth_refresh_job(
-    boot: &Bootstrap,
-    pools: &PgPools,
-    redis: &RedisClient,
-    keys: &KeySpace,
-    keyring: Arc<KeyRing>,
-) -> Result<Box<dyn DynJob>, StartupError> {
-    let cfg = &boot.loaded.config;
-    let egress = TokenEgress::new(
-        boot.http.clone(),
-        cfg.http.global_url_policy(),
-        Egress::Direct,
-    );
-    let copilot_url = match &cfg.oauth.copilot_token_url {
-        Some(url) => url.clone(),
-        None => {
-            COPILOT_TOKEN_URL
-                .parse()
-                .map_err(fail(SCHEDULER, Exit::Config, "config_invalid"))?
-        }
-    };
-    let copilot = CopilotTokenExchange::new(egress.clone(), copilot_url).map_err(fail(
-        SCHEDULER,
-        Exit::Config,
-        "config_invalid",
-    ))?;
-    let vault = OauthTokenVault::new(
-        RedisOauthTokens::new(redis.clone(), keys.clone()),
-        Arc::clone(&keyring),
-    );
-    Ok(Box::new(OauthRefreshJob::new(
-        PgOauthCredentialRepo::new(pools),
-        OauthTokenExchange::new(egress, copilot),
-        vault,
-        keyring,
-        PgKekStore::new(pools),
-        SystemClock,
-    )))
 }
 
 /// The re-read of `providers.spec_dirs` and the attestations (a local loop of every instance, so
@@ -3404,6 +3360,7 @@ async fn http_listen(
     readiness: ReadinessHandle,
     inference: Option<Inference>,
     search: Option<(Router, Arc<dyn SkillEdge>)>,
+    admin_mcp: Option<AdminMcpMount>,
     identity: Router,
 ) -> Result<(CancellationToken, JoinHandle<()>), StartupError> {
     let listener = TcpListener::bind(cfg.server.listen).await.map_err(fail(
@@ -3480,6 +3437,11 @@ async fn http_listen(
             .merge(routes),
         Role::DataPlane => routes,
     };
+    let stop = CancellationToken::new();
+    let routes = match (role, admin_mcp) {
+        (Role::All | Role::Admin, Some(mount)) => mount.attach(cfg, routes, &stop)?,
+        _ => routes,
+    };
     // The Claude Code gateway aliases hand their requests to this whole router, so the canonical
     // authentication, admission and billing run; only an instance that serves inference has them.
     let routes = if serves_inference {
@@ -3488,7 +3450,6 @@ async fn http_listen(
         routes
     };
     let router = inbound::apply(routes, ops::router(readiness), &inbound_config, plane);
-    let stop = CancellationToken::new();
     let task = tokio::spawn(serve(
         listener,
         router,
@@ -3498,6 +3459,51 @@ async fn http_listen(
         stop.clone(),
     ));
     Ok((stop, task))
+}
+
+/// What the hosted admin MCP takes from the identity side (design §8.17.4, ruling 53); present
+/// only when `[admin_mcp] enabled`.
+struct AdminMcpMount {
+    auth: PgAdminAuth,
+    gate: Arc<dyn RuntimeGate>,
+}
+
+impl AdminMcpMount {
+    /// Mounts `POST /admin/v1/mcp` over `routes`, the whole router of the instance: a tool call
+    /// reaches the same management route a direct request does. Host, origin, protocol and
+    /// message size follow `[mcp]`. An `allowed_tools` name the catalog lacks stops the start.
+    fn attach(
+        self,
+        cfg: &BootstrapConfig,
+        routes: Router,
+        stop: &CancellationToken,
+    ) -> Result<Router, StartupError> {
+        let section = &cfg.admin_mcp;
+        let mounted = litellm_api_http::admin_mcp::router(
+            self.auth,
+            self.gate,
+            routes.clone(),
+            litellm_api_http::admin_mcp::AdminMcpConfig {
+                read_only: section.read_only,
+                allowed_tools: section.allowed_tools.clone(),
+                max_result_bytes: section.max_result_bytes,
+                host_origin: litellm_api_http::mcp::HostOriginPolicy {
+                    allowed_hosts: cfg.mcp.allowed_hosts.clone(),
+                    allowed_origins: cfg.mcp.allowed_origins.clone(),
+                },
+                protocol: mcp_gateway::protocol_policy(cfg),
+                max_message_bytes: cfg.mcp.max_message_bytes,
+                shutdown: stop.clone(),
+            },
+        )
+        .map_err(fail(HTTP_LISTEN, Exit::Config, "admin_mcp_invalid"))?;
+        tracing::info!(
+            read_only = section.read_only,
+            allowed_tools = section.allowed_tools.len(),
+            "admin_mcp_mounted"
+        );
+        Ok(mounted.merge(routes))
+    }
 }
 
 /// Binds the dedicated metrics port and serves `/metrics`, `/health/live` and `/health/ready`
@@ -3787,7 +3793,7 @@ fn report_legacy_otel_variables() {
 /// Resolves one secret that is given inline or as a reference.
 async fn resolve_field(
     source: &SecretField,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<SecretValue, StartupError> {
     match source {
         SecretField::Inline(value) => Ok(value.clone()),
@@ -3799,7 +3805,7 @@ async fn resolve_field(
 /// carry a header value.
 async fn resolve_otlp(
     section: &OtlpSection,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<Option<OtlpConfig>, StartupError> {
     let mut pairs = Vec::with_capacity(section.headers().len());
     for (name, source) in section.headers() {
@@ -3816,7 +3822,7 @@ async fn resolve_otlp(
 /// the DSN.
 async fn resolve_sentry(
     section: &SentrySection,
-    resolver: &Resolver,
+    resolver: &BootstrapSecrets<'_>,
 ) -> Result<Option<SentryConfig>, StartupError> {
     let Some(source) = section.dsn() else {
         return Ok(None);

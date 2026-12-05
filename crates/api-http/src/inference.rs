@@ -25,7 +25,10 @@ use bytes::BytesMut;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
-use litellm_app::agents::{AGENT_MODEL_PREFIX, AgentCalls, AgentChatRequest, AgentChatResponse};
+use litellm_app::agents::{
+    AGENT_MODEL_PREFIX, AgentCalls, AgentChatRequest, AgentChatResponse, AgentModelCalls,
+    CallerCall,
+};
 use litellm_app::auth::{AuthError, Principal};
 use litellm_app::error::AppError;
 use litellm_app::guardrails::resolver::policy_header_values;
@@ -109,6 +112,58 @@ impl ToolLoopSlot {
 
     fn get(&self) -> Option<&Arc<dyn ToolLoopEntry>> {
         self.0.get()
+    }
+}
+
+/// The model calls of stored agent definitions (§8.23.7.1): the caller's own chat completion,
+/// through the tool loop when the definition offers MCP servers and through the pipeline
+/// otherwise, so the caller's key is authenticated, admitted, limited and billed for it like any
+/// chat call. A definition asks for no stream, and a streamed answer is refused, never relayed
+/// unsettled.
+pub struct PipelineAgentModels<A: ApiAuthentication> {
+    svc: Arc<PipelineServices<A>>,
+    tool_loop: ToolLoopSlot,
+}
+
+impl<A: ApiAuthentication> PipelineAgentModels<A> {
+    pub fn new(svc: Arc<PipelineServices<A>>, tool_loop: ToolLoopSlot) -> PipelineAgentModels<A> {
+        PipelineAgentModels { svc, tool_loop }
+    }
+}
+
+impl<A: ApiAuthentication + 'static> AgentModelCalls for PipelineAgentModels<A> {
+    fn complete(
+        &self,
+        principal: Arc<Principal>,
+        inbound: Inbound,
+    ) -> BoxFuture<'static, Result<Value, AppError>> {
+        let looped = self
+            .tool_loop
+            .get()
+            .filter(|tool_loop| tool_loop.wants(&inbound.body))
+            .cloned();
+        let svc = Arc::clone(&self.svc);
+        Box::pin(async move {
+            let streamed = || AppError::Internal("an agent definition's model call was streamed");
+            if let Some(tool_loop) = looped {
+                return match tool_loop.serve(ToolWire::Chat, principal, inbound).await? {
+                    ToolLoopReply::Complete(value) => Ok(value),
+                    ToolLoopReply::Stream(_) => Err(streamed()),
+                };
+            }
+            let pipeline = CallPipeline::<ChatEndpoint, A>::new(svc);
+            // The pipeline authenticates the caller again; the definition the call runs for goes
+            // with it, so its usage events name the definition as their agent target.
+            let response = match principal.agent_target {
+                Some(agent) => pipeline.run_for_agent(inbound, agent).await?,
+                None => pipeline.run(inbound).await?,
+            };
+            match response.body {
+                ResponseBody::Complete(answer) => serde_json::to_value(answer)
+                    .map_err(|_| AppError::Internal("response encoding")),
+                ResponseBody::Stream(_) => Err(streamed()),
+            }
+        })
     }
 }
 
@@ -977,6 +1032,11 @@ async fn chat_agent<A: ApiAuthentication + 'static>(
         headers: inbound.headers,
         request_id: inbound.request_id,
         cancel: inbound.cancel,
+        caller: Some(CallerCall {
+            creds: inbound.creds,
+            ctx: inbound.ctx,
+            trace: inbound.trace,
+        }),
     };
     let agents = Arc::clone(agents);
     let answered = detached(&http.svc.tasks, async move {

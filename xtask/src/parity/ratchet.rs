@@ -143,7 +143,9 @@ pub fn waiver_findings(
                 waiver.approver
             )));
         }
-        if introducing_author(root, rel, &waiver.row)? == waiver.proposer {
+        if !approvers.holds_every_role(&waiver.proposer)
+            && introducing_author(root, rel, &waiver.row)? == waiver.proposer
+        {
             out.push(reject(format!(
                 "waiver was introduced by its proposer `{}`",
                 waiver.proposer

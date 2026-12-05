@@ -54,12 +54,15 @@ fn every_path_form_of_a_family_maps_to_it_and_other_paths_to_none() {
         ("/.well-known/agent-skills/index.json", Some(Skills)),
         ("/v1beta/models/gemini:generateContent", Some(Gemini)),
         ("/v1beta/interactions/i_1", Some(Gemini)),
+        ("/v1beta/agents/agent_1/versions", Some(Gemini)),
         ("/a2a/agent_1/message/send", Some(A2a)),
         ("/v1/a2a/agent_1/message/send", Some(A2a)),
         ("/v1/agents", Some(A2a)),
         ("/v1/live/sessions", Some(Realtime)),
         ("/vertex_ai/live", Some(Realtime)),
         ("/anthropic/v1/files/file_1", Some(Files)),
+        ("/openai/v1/batches/batch_1/cancel", Some(Batches)),
+        ("/azure/v1/batches", Some(Batches)),
         ("/harness/v1/chat/completions", Some(Chat)),
         ("/harness/v1/models", None),
         (
@@ -215,6 +218,11 @@ const NOT_FAMILIES: &[(&str, &str)] = &[
         "no switch ruled (register open item)",
     ),
     ("compliance", "no switch ruled (register open item)"),
+    (
+        "provider-passthrough",
+        "the passthrough family, refused by `passthrough::intercept` through `is_off`: the \
+         provider prefix is not a family segment",
+    ),
     (
         "ui-plugins",
         "browser plugin surface of the console: no switch ruled (register open item)",

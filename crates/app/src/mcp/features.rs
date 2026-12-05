@@ -394,12 +394,17 @@ fn text_result(text: String, is_error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
 }
 
-fn limit_of(arguments: &Map<String, Value>) -> usize {
-    arguments
-        .get("limit")
-        .and_then(Value::as_u64)
+/// The `limit` argument of a search tool, `DEFAULT_LIMIT` when absent. Anything but an integer
+/// in 1..=`MAX_LIMIT` makes the call's arguments invalid (JSON-RPC `-32602`), never clamped.
+fn limit_of(arguments: &Map<String, Value>) -> Result<usize, ArgumentError> {
+    let Some(value) = arguments.get("limit") else {
+        return Ok(DEFAULT_LIMIT);
+    };
+    value
+        .as_u64()
         .and_then(|n| usize::try_from(n).ok())
-        .map_or(DEFAULT_LIMIT, |n| n.clamp(1, MAX_LIMIT))
+        .filter(|n| (1..=MAX_LIMIT).contains(n))
+        .ok_or(ArgumentError::SchemaMismatch)
 }
 
 fn query_of(arguments: &Map<String, Value>) -> Option<&str> {
@@ -524,7 +529,7 @@ impl<C: ToolCatalog, I: ToolInvoker> ToolSearch<C, I> {
             .get("top_k")
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
-            .map_or(DEFAULT_REGISTRY_TOP_K, |n| n.clamp(1, MAX_REGISTRY_TOP_K));
+            .unwrap_or(DEFAULT_REGISTRY_TOP_K);
         Some(match registry.search(principal, query, top_k).await {
             Ok(hits) => {
                 let found: Vec<Value> = hits
@@ -549,12 +554,16 @@ impl<C: ToolCatalog, I: ToolInvoker> ToolSearch<C, I> {
         principal: &McpPrincipal,
         scope: &RouteScope,
         arguments: &Map<String, Value>,
-    ) -> Result<Value, FeatureError> {
+    ) -> Result<Result<Value, ArgumentError>, FeatureError> {
         let Some(query) = query_of(arguments) else {
-            return Ok(text_result("query is required".to_owned(), true));
+            return Ok(Ok(text_result("query is required".to_owned(), true)));
+        };
+        let limit = match limit_of(arguments) {
+            Ok(limit) => limit,
+            Err(invalid) => return Ok(Err(invalid)),
         };
         let tools = self.catalog.all_tools(principal, scope).await?;
-        let found: Vec<Value> = keyword_rank(&tools, query, limit_of(arguments))
+        let found: Vec<Value> = keyword_rank(&tools, query, limit)
             .into_iter()
             .map(|tool| {
                 json!({
@@ -564,7 +573,7 @@ impl<C: ToolCatalog, I: ToolInvoker> ToolSearch<C, I> {
                 })
             })
             .collect();
-        Ok(text_result(Value::Array(found).to_string(), false))
+        Ok(Ok(text_result(Value::Array(found).to_string(), false)))
     }
 
     /// `mcp_tool_call`: the tool must be one the principal can see, its arguments must match its
@@ -634,12 +643,16 @@ impl<C: ToolCatalog, I: ToolInvoker> ToolSearch<C, I> {
         principal: &McpPrincipal,
         scope: &RouteScope,
         arguments: &Map<String, Value>,
-    ) -> Result<Value, FeatureError> {
+    ) -> Result<Result<Value, ArgumentError>, FeatureError> {
         let Some(query) = query_of(arguments) else {
-            return Ok(text_result("query is required".to_owned(), true));
+            return Ok(Ok(text_result("query is required".to_owned(), true)));
+        };
+        let limit = match limit_of(arguments) {
+            Ok(limit) => limit,
+            Err(invalid) => return Ok(Err(invalid)),
         };
         let tools = self.catalog.all_tools(principal, scope).await?;
-        let found: Vec<Value> = keyword_rank(&tools, query, limit_of(arguments))
+        let found: Vec<Value> = keyword_rank(&tools, query, limit)
             .into_iter()
             .map(|tool| {
                 json!({
@@ -648,7 +661,7 @@ impl<C: ToolCatalog, I: ToolInvoker> ToolSearch<C, I> {
                 })
             })
             .collect();
-        Ok(text_result(Value::Array(found).to_string(), false))
+        Ok(Ok(text_result(Value::Array(found).to_string(), false)))
     }
 
     pub async fn proxy_schema(

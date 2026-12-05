@@ -58,6 +58,13 @@ pub enum PlatformError {
     NoDeploymentsWithTagRouting,
     #[error("every deployment has used its provider budget")]
     NoDeploymentsWithProviderBudgetRouting { retry_after: Option<Duration> },
+    /// The model group or an MCP server a stored agent definition names is deleted or out of the
+    /// caller's reach (§8.23.7.1): the call fails closed instead of reaching another group.
+    #[error("the model group or an MCP server of this agent is not available to the caller")]
+    AgentBackendUnavailable,
+    /// This gateway serves no model call for a stored agent definition on this entry (§8.23.7.1).
+    #[error("this agent backend is not served by the gateway")]
+    AgentBackendNotServed,
 }
 
 impl PlatformError {
@@ -73,7 +80,10 @@ impl PlatformError {
             | PlatformError::HarnessInstallFailed
             | PlatformError::NoDeploymentsWithProviderBudgetRouting { .. } => 503,
             PlatformError::SmartRouteTargetForbidden => 403,
-            PlatformError::SessionStateLost | PlatformError::TurnInProgress => 409,
+            PlatformError::SessionStateLost
+            | PlatformError::TurnInProgress
+            | PlatformError::AgentBackendUnavailable => 409,
+            PlatformError::AgentBackendNotServed => 501,
             PlatformError::PdfTooLargeForInlineExtraction => 413,
             PlatformError::QueueFull { .. } => 429,
         }
@@ -97,6 +107,8 @@ impl PlatformError {
             PlatformError::NoDeploymentsWithProviderBudgetRouting { .. } => {
                 "no_deployments_with_provider_budget_routing"
             }
+            PlatformError::AgentBackendUnavailable => "agent_backend_unavailable",
+            PlatformError::AgentBackendNotServed => "agent_backend_not_served",
         }
     }
 
@@ -116,7 +128,9 @@ impl PlatformError {
             | PlatformError::SandboxBudgetExceeded
             | PlatformError::StreamingNotSupported
             | PlatformError::PdfTooLargeForInlineExtraction
-            | PlatformError::NoDeploymentsWithTagRouting => None,
+            | PlatformError::NoDeploymentsWithTagRouting
+            | PlatformError::AgentBackendUnavailable
+            | PlatformError::AgentBackendNotServed => None,
         }
     }
 }

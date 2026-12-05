@@ -699,6 +699,7 @@ impl World {
         Principal {
             key: None,
             agent: None,
+            agent_target: None,
             via: AuthMethod::VirtualKey,
             org: self.org,
             team: self.team,

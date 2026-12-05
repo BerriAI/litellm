@@ -7,10 +7,17 @@
 //!   (`speech.googleapis.com` for `global`), billed by the seconds Speech-to-Text reports as
 //!   billed.
 //!
+//! - Gemini TTS (a model naming both `gemini` and `tts`, the reference's `is_gemini_tts_model`)
+//!   through Cloud Text-to-Speech of the deployment's location (`texttospeech.googleapis.com` for
+//!   `global`, else `{us|eu|northamerica-northeast1}-texttospeech.googleapis.com`, the reference's
+//!   `_GEMINI_CLOUD_TTS_LOCATIONS`), with `voice.modelName`, a Gemini voice (`Kore` by default)
+//!   and the instructions as `input.prompt`, in mp3, opus, alaw or mulaw. It is billed by the
+//!   token: the input text and prompt at the gateway's estimate, and `ceil(seconds * 25)` audio
+//!   tokens of the audio returned (the reference's `transform_text_to_speech_response`).
+//!
 //! Both carry the deployment's Google access token (service account or host identity, scope
 //! cloud-platform) and its project as `x-goog-user-project`. A model without a catalog price for
-//! the unit is refused at admission (`price_missing`). Gemini TTS through Cloud Text-to-Speech
-//! (token priced) is not served: its models have no character price.
+//! the unit is refused at admission (`price_missing`).
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -82,9 +89,87 @@ const JSON_FORMAT: &str = "json";
 /// Speech-to-Text takes inline audio up to 10 MB in one recognize request (quotas page, checked
 /// 2026-12-04, doc, not recorded); a larger file is refused before anything is sent.
 const MAX_INLINE_AUDIO_BYTES: usize = 10 * 1024 * 1024;
+const TTS_REGIONAL_SUFFIX: &str = "-texttospeech.googleapis.com";
+/// The Cloud Text-to-Speech location serving Gemini TTS for each Vertex AI location (reference
+/// `_GEMINI_CLOUD_TTS_LOCATIONS`); `global` uses the global host.
+const GEMINI_TTS_LOCATIONS: [(&str, &str); 15] = [
+    ("us", "us"),
+    ("us-central1", "us"),
+    ("us-east1", "us"),
+    ("us-east4", "us"),
+    ("us-east5", "us"),
+    ("us-south1", "us"),
+    ("us-west1", "us"),
+    ("us-west4", "us"),
+    ("eu", "eu"),
+    ("europe-central2", "eu"),
+    ("europe-north1", "eu"),
+    ("europe-southwest1", "eu"),
+    ("europe-west1", "eu"),
+    ("europe-west4", "eu"),
+    ("northamerica-northeast1", "northamerica-northeast1"),
+];
+const GEMINI_TTS_HOST_LOCATIONS: [&str; 3] = ["us", "eu", "northamerica-northeast1"];
+const GEMINI_MARK: &str = "gemini";
+const TTS_MARK: &str = "tts";
+const DEFAULT_GEMINI_VOICE: &str = "Kore";
+/// The reference's `OPENAI_TO_GEMINI_TTS_VOICES`.
+const GEMINI_VOICES: [(&str, &str); 12] = [
+    ("alloy", "Kore"),
+    ("ash", "Iapetus"),
+    ("ballad", "Algieba"),
+    ("cedar", "Achird"),
+    ("coral", "Sulafat"),
+    ("echo", "Charon"),
+    ("fable", "Umbriel"),
+    ("marin", "Despina"),
+    ("onyx", "Orus"),
+    ("sage", "Vindemiatrix"),
+    ("shimmer", "Achernar"),
+    ("verse", "Puck"),
+];
+/// The reference's `GEMINI_FORMAT_MAPPINGS`: the encodings Cloud Text-to-Speech serves Gemini
+/// TTS in.
+const GEMINI_ENCODINGS: [(&str, &str); 4] = [
+    ("mp3", "MP3"),
+    ("opus", "OGG_OPUS"),
+    ("alaw", "ALAW"),
+    ("mulaw", "MULAW"),
+];
+const GEMINI_SPEECH_SUPPORTED: [&str; 6] = [
+    "model",
+    "input",
+    "voice",
+    "response_format",
+    "speed",
+    "instructions",
+];
+const GEMINI_VOICE_FIELDS: [&str; 3] = ["languageCode", "name", "voiceName"];
+/// Audio tokens per second of Gemini TTS audio (reference `math.ceil(duration * 25)`).
+const AUDIO_TOKENS_PER_SECOND: u64 = 25;
+/// Cloud Text-to-Speech takes at most 4,000 bytes of Gemini TTS text and as many of prompt (Gemini
+/// TTS page, doc, not recorded); more is refused before anything is sent.
+const MAX_GEMINI_TTS_FIELD_BYTES: usize = 4000;
+/// The longest audio Gemini TTS returns for one request (Gemini TTS page, about 655 seconds, doc,
+/// not recorded): the admission bound of its audio tokens.
+const MAX_GEMINI_TTS_AUDIO_SECONDS: u64 = 655;
+/// The audio tokens of the longest Gemini TTS audio.
+const MAX_GEMINI_TTS_AUDIO_TOKENS: u64 = MAX_GEMINI_TTS_AUDIO_SECONDS * AUDIO_TOKENS_PER_SECOND;
+/// The sample rate of headerless A-law and mu-law audio (reference default 24 kHz).
+const DEFAULT_SAMPLE_RATE: u64 = 24_000;
+/// MP3 bytes per second at Cloud Text-to-Speech's 32 kbps (reference `len(audio) / 4000`).
+const MP3_BYTES_PER_SECOND: u64 = 4000;
+/// The granule rate of an Ogg Opus stream.
+const OPUS_GRANULE_RATE: u64 = 48_000;
 
 pub(crate) fn serves_speech(model: &str) -> bool {
-    model == SPEECH_MODEL
+    model == SPEECH_MODEL || serves_gemini_speech(model)
+}
+
+/// A Gemini TTS model (reference `is_gemini_tts_model`).
+pub(crate) fn serves_gemini_speech(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model.contains(GEMINI_MARK) && model.contains(TTS_MARK)
 }
 
 pub(crate) fn serves_transcription(model: &str) -> bool {
@@ -92,8 +177,9 @@ pub(crate) fn serves_transcription(model: &str) -> bool {
 }
 
 /// Whether `base` is a Cloud Text-to-Speech or Speech-to-Text endpoint of Google: `https` on
-/// `texttospeech.googleapis.com`, `speech.googleapis.com` or a regional
-/// `{location}-speech.googleapis.com`. These hosts may receive the Vertex AI access token.
+/// `texttospeech.googleapis.com`, a Gemini TTS regional
+/// `{us|eu|northamerica-northeast1}-texttospeech.googleapis.com`, `speech.googleapis.com` or a
+/// regional `{location}-speech.googleapis.com`. These hosts may receive the Vertex AI access token.
 pub fn is_speech_endpoint(base: &Url) -> bool {
     if base.scheme() != "https" || base.port().is_some() || !base.username().is_empty() {
         return false;
@@ -102,6 +188,9 @@ pub fn is_speech_endpoint(base: &Url) -> bool {
         return false;
     };
     host == TTS_HOST
+        || host
+            .strip_suffix(TTS_REGIONAL_SUFFIX)
+            .is_some_and(|location| GEMINI_TTS_HOST_LOCATIONS.contains(&location))
         || host == SPEECH_GLOBAL_HOST
         || host
             .strip_suffix(SPEECH_REGIONAL_SUFFIX)
@@ -295,6 +384,236 @@ fn speech_usage(input: &str) -> Usage {
     usage
 }
 
+/// The synthesize endpoint of Gemini TTS: Cloud Text-to-Speech of the deployment's location for
+/// a Vertex AI endpoint (a location without a Gemini TTS host is a misconfigured deployment),
+/// else the deployment's base URL.
+pub fn gemini_synthesize_url(d: &DeploymentView<'_>) -> Result<Url, UpstreamError> {
+    let root = if is_google_endpoint(d.base_url) {
+        let (_, location) = project_location(d)?;
+        if location == GLOBAL {
+            google_base(TTS_HOST)?
+        } else {
+            let host = GEMINI_TTS_LOCATIONS
+                .iter()
+                .find(|(vertex, _)| *vertex == location)
+                .map(|(_, tts)| *tts)
+                .ok_or_else(|| crate::misconfigured("gemini_tts_location"))?;
+            google_base(&format!("{host}{TTS_REGIONAL_SUFFIX}"))?
+        }
+    } else {
+        d.base_url.clone()
+    };
+    Ok(endpoint(&root, SYNTHESIZE_PATH, None))
+}
+
+/// A Gemini voice: an OpenAI voice is mapped, any other token is a Gemini voice name. A Cloud
+/// Text-to-Speech voice (a name with `-`) is refused under `reject` and replaced by the default
+/// under `drop`, as the reference does.
+fn gemini_voice_name(name: &str, policy: UnsupportedPolicy) -> Result<String, UpstreamError> {
+    let lower = name.to_ascii_lowercase();
+    let mapped = GEMINI_VOICES
+        .iter()
+        .find(|(openai, _)| *openai == lower)
+        .map_or(name, |(_, gemini)| gemini);
+    if !voice_token(mapped) {
+        return Err(bad_request());
+    }
+    match (mapped.contains('-'), policy) {
+        (false, _) => Ok(mapped.to_owned()),
+        (true, UnsupportedPolicy::Drop) => Ok(DEFAULT_GEMINI_VOICE.to_owned()),
+        (true, UnsupportedPolicy::Reject) => Err(bad_request()),
+    }
+}
+
+/// The `voice` of a Gemini TTS synthesize request: always the deployment's model as `modelName`
+/// and one Gemini voice. An object names `languageCode` and `name` (or `voiceName`); another
+/// field (a multi-speaker config among them) is refused under `reject` and left out under `drop`.
+fn gemini_voice_of(
+    model: &str,
+    voice: &Value,
+    policy: UnsupportedPolicy,
+) -> Result<Value, UpstreamError> {
+    let (language, name) = match voice {
+        Value::Null => (DEFAULT_LANGUAGE.to_owned(), DEFAULT_GEMINI_VOICE.to_owned()),
+        Value::String(name) => (
+            DEFAULT_LANGUAGE.to_owned(),
+            gemini_voice_name(name, policy)?,
+        ),
+        Value::Object(fields) => {
+            let unknown = fields
+                .keys()
+                .any(|key| !GEMINI_VOICE_FIELDS.contains(&key.as_str()));
+            if unknown && policy == UnsupportedPolicy::Reject {
+                return Err(bad_request());
+            }
+            let text = |key: &str| match fields.get(key) {
+                None => Ok(None),
+                Some(Value::String(value)) if voice_token(value) => Ok(Some(value.as_str())),
+                Some(_) => Err(bad_request()),
+            };
+            let language = text("languageCode")?.unwrap_or(DEFAULT_LANGUAGE).to_owned();
+            let name = match text("name")?.or(text("voiceName")?) {
+                Some(name) => gemini_voice_name(name, policy)?,
+                None => DEFAULT_GEMINI_VOICE.to_owned(),
+            };
+            (language, name)
+        }
+        _ => return Err(bad_request()),
+    };
+    Ok(json!({"languageCode": language, "modelName": model, "name": name}))
+}
+
+/// The Cloud Text-to-Speech encoding of a Gemini TTS `response_format`; `LINEAR16` when none is
+/// named (the reference's default).
+pub fn gemini_encoding_of(format: Option<&str>) -> Result<&'static str, UpstreamError> {
+    match format {
+        None => Ok(DEFAULT_ENCODING),
+        Some(format) => GEMINI_ENCODINGS
+            .iter()
+            .find(|(openai, _)| *openai == format)
+            .map(|(_, google)| *google)
+            .ok_or_else(bad_request),
+    }
+}
+
+/// The Gemini TTS synthesize body: the input as text (never read as SSML), the instructions as
+/// `prompt`, the voice and the audio config.
+pub fn gemini_synthesize_body(
+    model: &str,
+    request: &audio::SpeechRequest,
+    policy: UnsupportedPolicy,
+) -> Result<Value, UpstreamError> {
+    if !matches!(request.stream_format.as_deref(), None | Some("audio")) {
+        return Err(bad_request());
+    }
+    let prompt = request.instructions.as_deref().unwrap_or_default();
+    if request.input.is_empty()
+        || request.input.len() > MAX_GEMINI_TTS_FIELD_BYTES
+        || prompt.len() > MAX_GEMINI_TTS_FIELD_BYTES
+    {
+        return Err(bad_request());
+    }
+    let mut input = Map::new();
+    input.insert("text".to_owned(), json!(request.input));
+    if !prompt.is_empty() {
+        input.insert("prompt".to_owned(), json!(prompt));
+    }
+    Ok(json!({
+        "input": input,
+        "voice": gemini_voice_of(model, &request.voice, policy)?,
+        "audioConfig": {
+            "audioEncoding": gemini_encoding_of(request.response_format.as_deref())?,
+            "speakingRate": speaking_rate(request.speed)?
+        }
+    }))
+}
+
+fn find(data: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    data.get(from..)?
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .and_then(|at| at.checked_add(from))
+}
+
+fn le_bytes<const N: usize>(data: &[u8], at: usize) -> Option<[u8; N]> {
+    data.get(at..at.checked_add(N)?)?.try_into().ok()
+}
+
+/// `(samples, rate)` of a WAVE file: the `data` chunk size and the `fmt ` byte rate.
+fn wave_length(audio: &[u8]) -> Option<(u64, u64)> {
+    let format = find(audio, b"fmt ", 12)?;
+    let data = find(audio, b"data", 12)?;
+    let rate = u64::from(u32::from_le_bytes(le_bytes(
+        audio,
+        format.checked_add(16)?,
+    )?));
+    let size = u64::from(u32::from_le_bytes(le_bytes(audio, data.checked_add(4)?)?));
+    let room = u64::try_from(audio.len().checked_sub(data.checked_add(8)?)?).ok()?;
+    (rate > 0 && size <= room).then_some((size, rate))
+}
+
+/// `(granules, rate)` of an Ogg Opus stream: the last page's granule position less the pre-skip.
+fn opus_length(audio: &[u8]) -> Option<(u64, u64)> {
+    let head = find(audio, b"OpusHead", 0)?;
+    let last = audio.windows(4).rposition(|window| window == b"OggS")?;
+    let pre_skip = u64::from(u16::from_le_bytes(le_bytes(audio, head.checked_add(10)?)?));
+    let granule = u64::from_le_bytes(le_bytes(audio, last.checked_add(6)?)?);
+    (granule != u64::MAX && pre_skip <= granule).then(|| (granule - pre_skip, OPUS_GRANULE_RATE))
+}
+
+fn is_mp3(audio: &[u8]) -> bool {
+    audio.starts_with(b"ID3")
+        || matches!(audio, [first, second, ..] if *first == 0xFF && second & 0xE0 == 0xE0)
+}
+
+/// The audio tokens of Gemini TTS audio in `encoding`, `ceil(seconds * 25)`, by the reference's
+/// measure (`_fallback_gemini_tts_audio_duration`): the WAVE header, headerless A-law and mu-law
+/// at 24 kHz, MP3 at 4,000 bytes a second, and the Ogg Opus granule position. `None` when the
+/// audio cannot be measured.
+pub fn gemini_audio_tokens(audio: &[u8], encoding: &str) -> Option<u64> {
+    let wave = audio.starts_with(b"RIFF") && audio.get(8..12) == Some(b"WAVE".as_slice());
+    let bytes = u64::try_from(audio.len()).ok()?;
+    let (amount, rate) = match encoding {
+        "LINEAR16" | "ALAW" | "MULAW" if wave => wave_length(audio)?,
+        "ALAW" | "MULAW" => (bytes, DEFAULT_SAMPLE_RATE),
+        "MP3" if is_mp3(audio) => (bytes, MP3_BYTES_PER_SECOND),
+        "OGG_OPUS" if audio.starts_with(b"OggS") => opus_length(audio)?,
+        _ => return None,
+    };
+    amount
+        .checked_mul(AUDIO_TOKENS_PER_SECOND)
+        .map(|scaled| scaled.div_ceil(rate))
+}
+
+/// The input tokens of a Gemini TTS request at their upper bound: the UTF-8 bytes of the text and
+/// of the prompt with the byte that joins them (no token is shorter than one byte). Cloud
+/// Text-to-Speech reports no token count, so this is both the admission bound and the input the
+/// call settles on.
+fn gemini_input_tokens(request: &audio::SpeechRequest) -> u64 {
+    let prompt = request.instructions.as_deref().unwrap_or_default();
+    let joined = if prompt.is_empty() {
+        0
+    } else {
+        prompt.len() + 1
+    };
+    u64::try_from(request.input.len().saturating_add(joined)).unwrap_or(u64::MAX)
+}
+
+/// The usage a Gemini TTS answer settles on. Cloud Text-to-Speech reports no usage: the input
+/// settles at its bound, the audio at the tokens measured from the audio returned, and audio that
+/// cannot be measured, or measures longer than the bound, at the bound. It never settles above
+/// the reservation and never at zero audio tokens.
+fn gemini_speech_usage(request: &audio::SpeechRequest, audio_tokens: Option<u64>) -> Usage {
+    let audio_out = match audio_tokens {
+        Some(measured) if measured <= MAX_GEMINI_TTS_AUDIO_TOKENS => measured,
+        Some(measured) => {
+            tracing::warn!(measured, "gemini_tts_audio_over_the_bound_settles_at_bound");
+            MAX_GEMINI_TTS_AUDIO_TOKENS
+        }
+        None => {
+            tracing::warn!("gemini_tts_audio_unmeasured_settles_at_bound");
+            MAX_GEMINI_TTS_AUDIO_TOKENS
+        }
+    };
+    Usage {
+        requests: 1,
+        input_uncached: gemini_input_tokens(request),
+        audio_out,
+        ..Usage::estimated()
+    }
+}
+
+/// The admission bound units of a Gemini TTS call: the input tokens at their byte bound and the
+/// audio tokens of the longest audio Gemini TTS returns.
+pub(crate) fn gemini_speech_bound(request: &audio::SpeechRequest) -> Usage {
+    Usage {
+        requests: 1,
+        input_uncached: gemini_input_tokens(request),
+        audio_out: MAX_GEMINI_TTS_AUDIO_TOKENS,
+        ..Usage::estimated()
+    }
+}
+
 fn transcription_params(fields: &audio::TranscriptionRequest) -> Vec<String> {
     set_names(
         &[
@@ -440,6 +759,10 @@ impl VertexAdapter {
     ) -> Result<(Bytes, Usage), UpstreamError> {
         let d = call.deployment;
         self.pinned(d.base_url)?;
+        let model = upstream_model_of(d.row, d.captured_model).into_owned();
+        if serves_gemini_speech(&model) {
+            return self.gemini_speech_call(call, &model).await;
+        }
         let attempt = Attempt::of(&call);
         let request = call.request;
         crate::check_params(&SPEECH_SUPPORTED, &speech_params(&request), d)?;
@@ -461,6 +784,48 @@ impl VertexAdapter {
             .exchange(out, &attempt, MAX_RESPONSE_BYTES)
             .await?;
         Ok((synthesized_audio(&bytes)?, speech_usage(&request.input)))
+    }
+
+    /// Gemini TTS through Cloud Text-to-Speech. A 404 there is the request's fault (an unknown
+    /// voice or model for the location), as the reference maps it to 400.
+    async fn gemini_speech_call(
+        &self,
+        call: Call<'_, audio::SpeechRequest>,
+        model: &str,
+    ) -> Result<(Bytes, Usage), UpstreamError> {
+        let d = call.deployment;
+        let attempt = Attempt::of(&call);
+        let request = call.request;
+        let policy = d.row.params.unsupported_params;
+        crate::check_params(&GEMINI_SPEECH_SUPPORTED, &speech_params(&request), d)?;
+        let project = project_of(d)?;
+        let encoding = gemini_encoding_of(request.response_format.as_deref())?;
+        let body = serde_json::to_vec(&gemini_synthesize_body(model, &request, policy)?)
+            .map_err(|_| refused(UpstreamErrorClass::Server))?;
+        let url = gemini_synthesize_url(d)?;
+        let out = self.sender.request_with(
+            &attempt,
+            Method::POST,
+            &url,
+            Bytes::from(body),
+            Some(JSON),
+            JSON,
+            &user_project(project)?,
+        )?;
+        let bytes = self
+            .sender
+            .exchange(out, &attempt, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|error| match error.status {
+                Some(404) => UpstreamError {
+                    class: UpstreamErrorClass::BadRequest,
+                    ..error
+                },
+                _ => error,
+            })?;
+        let audio = synthesized_audio(&bytes)?;
+        let usage = gemini_speech_usage(&request, gemini_audio_tokens(&audio, encoding));
+        Ok((audio, usage))
     }
 
     async fn transcription_call(

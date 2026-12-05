@@ -1,13 +1,30 @@
 //! The P4 SDK contracts that need a real provider (plan P4 Task 28, E-LIVE-1): file upload and
-//! batch creation through the official SDK, and a Realtime session with an upstream. Without the
-//! variables the cases are skipped and recorded in `skipped.tsv`; the acceptance rows stay
-//! "implementing" until they run.
+//! batch creation through the official SDK, a Realtime session through the SDK class (wss) with a
+//! real upstream, and the Responses lifecycle. The gateway side of each flow is a process case in
+//! `e2e::p4_exit` against local protocol peers; what only a real provider proves (its bytes, the
+//! SDK class over TLS) stays live debt in `docs/parity/live_debts.toml` (group G16). Without the
+//! variables the cases skip; with them the provider run is not written, so `local` records a skip
+//! and `release` and `record` fail: a skip is never counted as a pass.
 
 use litellm_test_suite::live;
 
 const FILES_BATCHES: &str = "e2e::p4_sdk_live::files_batches_create_roundtrip";
 const REALTIME: &str = "e2e::p4_sdk_live::realtime_session_turn";
 const RESPONSES: &str = "e2e::p4_sdk_live::responses_lifecycle";
+/// The `skipped.tsv` reason once the variables are present (live register section 25).
+const PROVIDER_RUN: &str = "the live provider run (live register section 25)";
+
+/// Records the unwritten provider run: a skip in `local`, an error in `release` and `record`.
+fn provider_run_pending(test: &str) {
+    let ran = live::evaluate(
+        live::mode().unwrap(),
+        test,
+        &[PROVIDER_RUN],
+        live::skip_log().unwrap(),
+    )
+    .unwrap();
+    assert!(!ran, "{test}: a missing dependency never evaluates as run");
+}
 
 #[tokio::test]
 async fn files_batches_create_roundtrip() {
@@ -22,9 +39,7 @@ async fn files_batches_create_roundtrip() {
         return;
     };
     assert!(env.contains_key("LITELLM_TEST_OPENAI_API_KEY"));
-    panic!(
-        "{FILES_BATCHES}: the SDK upload, batch create and poll against a provider is not written yet"
-    );
+    provider_run_pending(FILES_BATCHES);
 }
 
 #[tokio::test]
@@ -40,7 +55,7 @@ async fn realtime_session_turn() {
         return;
     };
     assert!(env.contains_key("LITELLM_TEST_OPENAI_API_KEY"));
-    panic!("{REALTIME}: the SDK Realtime turn against a provider is not written yet");
+    provider_run_pending(REALTIME);
 }
 
 #[tokio::test]
@@ -56,7 +71,5 @@ async fn responses_lifecycle() {
         return;
     };
     assert!(env.contains_key("LITELLM_TEST_OPENAI_API_KEY"));
-    panic!(
-        "{RESPONSES}: the SDK create, retrieve, continue and delete against a provider is not written yet"
-    );
+    provider_run_pending(RESPONSES);
 }

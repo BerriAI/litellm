@@ -4,6 +4,7 @@
 //! (registered in the live register, E-LIVE-1) while the sample is missing.
 
 use futures_util::{Stream, StreamExt, stream};
+use litellm_app::bridge::b1::JsonAnswer;
 use litellm_app::bridge::b7::{
     IdRestore, ReplyCx, ResponseError, StreamFault, Streamed, merge_fan_out,
 };
@@ -43,6 +44,7 @@ fn with_reasoning<T>(
         ids,
         created: CREATED,
         reasoning_requested,
+        json_answer: JsonAnswer::default(),
     })
 }
 

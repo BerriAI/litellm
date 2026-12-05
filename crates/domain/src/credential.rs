@@ -140,12 +140,15 @@ pub struct AzureClientSecretPayload {
     pub client_secret: SecretField,
 }
 
+/// The settings of a personal provider connection (`per_user_oauth`, [用户裁定 2026-12-04：ruling
+/// 28]): each user's own token is kept with the connection, never in the credential. The
+/// deployment-level device credential that held a platform refresh token is removed
+/// ([用户裁定 2026-12-05：ruling 47]).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OauthDevicePayload {
     pub client_id: String,
     pub token_endpoint: Url,
-    pub refresh_token: SecretField,
     pub scopes: Vec<String>,
 }
 
@@ -310,6 +313,8 @@ pub enum CredentialError {
     NonHttpsUrl { field: &'static str },
     #[error("external secret references are not allowed in an organization credential")]
     ExternalReferenceNotAllowed,
+    #[error("secret://file/ references are allowed only in the bootstrap configuration")]
+    HostFileReferenceNotAllowed,
     #[error("host identity credentials are not allowed in an organization credential")]
     HostIdentityNotAllowed,
     #[error("workload identity credentials are not allowed in an organization credential")]
@@ -484,12 +489,11 @@ impl CredentialPayload {
                 .collect(),
             Self::GcpServiceAccount(p) => p.service_account_json.iter().collect(),
             Self::AzureClientSecret(p) => vec![&p.client_secret],
-            Self::OauthDevice(p) => vec![&p.refresh_token],
+            Self::OauthDevice(_) | Self::WorkloadIdentity(_) => Vec::new(),
             Self::OauthClientCredentials(p) => vec![&p.client_secret],
             Self::IbmIam(p) => vec![&p.api_key],
             Self::OciApiKey(p) => vec![&p.private_key_pem],
             Self::GdchServiceAccount(p) => vec![&p.service_account_json],
-            Self::WorkloadIdentity(_) => Vec::new(),
             Self::IntegrationSecret(p) => p.values.values().collect(),
             Self::TlsClient(p) => vec![&p.private_key_pem],
             Self::DatabricksOauth(p) => vec![&p.client_secret],
@@ -522,11 +526,19 @@ impl CredentialPayload {
 
 /// Organization credentials must be self-contained: no external references, no host identity,
 /// no workload identity. `owner_user` only makes sense inside an organization.
+/// No credential of any scope may reference a file of the gateway host (`secret://file/`): a
+/// credential comes from the admin API or the seed import, never from the bootstrap configuration.
 pub fn validate_scope(
     p: &CredentialPayload,
     scope: &ConfigScope,
     owner_user: Option<UserId>,
 ) -> Result<(), CredentialError> {
+    if p.secret_fields()
+        .into_iter()
+        .any(|field| matches!(field, SecretField::Reference(reference) if reference.is_host_file()))
+    {
+        return Err(CredentialError::HostFileReferenceNotAllowed);
+    }
     match scope {
         ConfigScope::Global if owner_user.is_some() => Err(CredentialError::OwnerUserRequiresOrg),
         ConfigScope::Global => Ok(()),

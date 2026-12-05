@@ -22,6 +22,7 @@ use futures_util::stream::{self, StreamExt};
 use futures_util::{Sink, sink};
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::policy::UnsupportedPolicy;
+use litellm_infra_http::UrlPolicy;
 use litellm_ports::clock::IdGen;
 use litellm_ports::provider::{
     DeploymentView, ResolvedCredentials, UpstreamError, upstream_model_of,
@@ -38,8 +39,9 @@ use crate::bidi::BidiTarget;
 use crate::transport::{Host, endpoint_allowed, region_of};
 use crate::{BedrockAdapter, malformed, refused};
 
-/// The Nova Sonic models of the runtime endpoint, also behind an inference profile.
-const MODEL_PREFIXES: [&str; 2] = ["amazon.nova-sonic-", "amazon.nova-2-sonic-"];
+/// The Nova Sonic models of the runtime endpoint, also behind an inference profile: Nova 2 Sonic
+/// only ([用户裁定 2026-12-05：去掉 amazon.nova-sonic-v1:0，保留 nova-2-sonic]).
+const MODEL_PREFIX: &str = "amazon.nova-2-sonic-";
 const DEFAULT_MAX_TOKENS: u64 = 1024;
 const TOP_P: f64 = 0.9;
 const DEFAULT_TEMPERATURE: f64 = 0.7;
@@ -59,11 +61,18 @@ const TRIGGER_PCM: &[u8] = include_bytes!("nova_sonic_trigger.pcm");
 const TRIGGER_RATE: u64 = 16_000;
 const TRIGGER_CHUNK: usize = 1024;
 const TRIGGER_BYTES_PER_SECOND: usize = 32_000;
+/// The silence sent before (0.5 s) and after (3 s) the trigger utterance.
+const TRIGGER_LEAD_BYTES: usize = TRIGGER_BYTES_PER_SECOND / 2;
+const TRIGGER_TAIL_BYTES: usize = TRIGGER_BYTES_PER_SECOND * 3;
+/// The seconds of input audio one trigger sends, rounded up: the session engine bounds and
+/// settles every window with them (`RealtimeProvider::injected_response_audio_seconds`).
+const TRIGGER_SECONDS: u64 = (TRIGGER_LEAD_BYTES + TRIGGER_PCM.len() + TRIGGER_TAIL_BYTES)
+    .div_ceil(TRIGGER_BYTES_PER_SECOND) as u64;
 /// OpenAI's code for a `response.create` sent while a response is in progress.
 const ACTIVE_RESPONSE: &str = "conversation_already_has_active_response";
 
 pub(crate) fn serves(model: &str) -> bool {
-    let bare = |name: &str| MODEL_PREFIXES.iter().any(|prefix| name.starts_with(prefix));
+    let bare = |name: &str| name.starts_with(MODEL_PREFIX);
     bare(model) || model.split_once('.').is_some_and(|(_, rest)| bare(rest))
 }
 
@@ -460,9 +469,9 @@ impl NovaSession {
             Some((content, _)) => content.clone(),
             None => self.open_audio(TRIGGER_RATE, out),
         };
-        let mut pcm = vec![0_u8; TRIGGER_BYTES_PER_SECOND / 2];
+        let mut pcm = vec![0_u8; TRIGGER_LEAD_BYTES];
         pcm.extend_from_slice(TRIGGER_PCM);
-        pcm.extend(std::iter::repeat_n(0_u8, TRIGGER_BYTES_PER_SECOND * 3));
+        pcm.extend(std::iter::repeat_n(0_u8, TRIGGER_TAIL_BYTES));
         for chunk in pcm.chunks(TRIGGER_CHUNK) {
             out.push(nova("audioInput", json!({
                 "promptName": self.prompt, "contentName": content, "content": STANDARD.encode(chunk),
@@ -916,8 +925,22 @@ fn client_sink(
 }
 
 impl BedrockAdapter {
+    /// The URL policy of the deployment's stream, as for its other egress: the gateway-wide
+    /// policy, or public addresses only for an organization's deployment.
+    fn bidi_policy(&self, d: &DeploymentView<'_>) -> UrlPolicy {
+        match d.row.owner_org {
+            None => self.deps.global_policy.clone(),
+            Some(_) => UrlPolicy::public_only(),
+        }
+    }
+
     /// The checked target of a session: a Nova Sonic model, an endpoint the deployment may reach
-    /// and the gateway's own SigV4 keys. Nothing else signs a bidirectional stream.
+    /// and the gateway's own SigV4 keys. Nothing else signs a bidirectional stream. The SDK's
+    /// client cannot go through the gateway's outbound proxy, so while one is configured every
+    /// session is refused before dialing, never dialed directly ([用户裁定 2026-12-05：配置出站代理时
+    /// Nova Sonic 双向流拒绝]). The endpoint passes the deployment's URL policy here (an IP literal
+    /// is never resolved, so this is its only check) and every address its name resolves to
+    /// passes it again at connect.
     async fn bidi_target(
         &self,
         d: &DeploymentView<'_>,
@@ -927,9 +950,16 @@ impl BedrockAdapter {
         if !serves(model) {
             return Err(refused(UpstreamErrorClass::BadRequest));
         }
-        let global_ok =
-            d.row.owner_org.is_some() || self.deps.global_policy.check_url(d.base_url).is_ok();
-        if !endpoint_allowed(d, Host::BedrockRuntime) || !global_ok {
+        if self.deps.http.proxy_configured() {
+            tracing::error!(
+                deployment = %d.row.id,
+                "bedrock_realtime_refused_outbound_proxy_configured: the Nova Sonic stream \
+                 cannot go through the outbound proxy and is never dialed directly"
+            );
+            return Err(refused(UpstreamErrorClass::Server));
+        }
+        let policy = self.bidi_policy(d);
+        if !endpoint_allowed(d, Host::BedrockRuntime) || policy.check_url(d.base_url).is_err() {
             tracing::error!(deployment = %d.row.id, "bedrock_realtime_endpoint_refused");
             return Err(refused(UpstreamErrorClass::BadRequest));
         }
@@ -950,6 +980,7 @@ impl BedrockAdapter {
             region,
             model: model.to_owned(),
             keys,
+            lookup: self.deps.http.policy_lookup(policy),
         })
     }
 
@@ -1029,5 +1060,10 @@ impl RealtimeProvider for BedrockAdapter {
         open: SessionOpen,
     ) -> BoxFuture<'a, Result<UpstreamSession, UpstreamError>> {
         Box::pin(self.connect_session(d, c, open))
+    }
+
+    /// The trigger audio a `response.create` sends before any client audio (`NovaSession::client`).
+    fn injected_response_audio_seconds(&self) -> u64 {
+        TRIGGER_SECONDS
     }
 }

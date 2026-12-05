@@ -1,7 +1,7 @@
 //! SMTP: the `EmailSender` every mail of the gateway goes through, and the channel that mails
-//! budget alerts to the recipients configured for the budget account. A connection is always
-//! encrypted (implicit TLS on port 465, STARTTLS required otherwise), so credentials and bodies
-//! never cross the network in clear.
+//! budget alerts to the recipients configured for the budget account and the mails of a new or
+//! rotated key to its owner. A connection is always encrypted (implicit TLS on port 465, STARTTLS
+//! required otherwise), so credentials and bodies never cross the network in clear.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -14,16 +14,21 @@ use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 use litellm_domain::alerting::AlertType;
+use litellm_domain::ids::ApiKeyId;
 use litellm_domain::integrations::DeliveryError;
 use litellm_ports::alerting::{
     AlertChannel, AlertDelivery, AlertRepo, ChannelCx, ChannelKind, EmailError, EmailSender, Mail,
     RecipientRepo, RenderedAlert, address_sha256,
 };
+use litellm_ports::integration::RepoError;
 use litellm_util::secret::SecretValue;
 use serde::Deserialize;
 
 use crate::permanent;
-use crate::templates::{BUDGET_TEMPLATE, alert_mail};
+use crate::templates::{
+    BUDGET_TEMPLATE, KEY_CREATED_TEMPLATE, KEY_ROTATED_TEMPLATE, alert_mail, key_created_mail,
+    key_rotated_mail,
+};
 
 pub const IMPLICIT_TLS_PORT: u16 = 465;
 pub const DEFAULT_MAX_BUDGET_ALERT_EMAILS: usize = 10;
@@ -183,11 +188,25 @@ fn delivery_error(error: EmailError) -> DeliveryError {
     }
 }
 
-/// Mails one budget alert to each address configured for its budget account, up to the cap.
-/// Every recipient gets a message of their own and a delivery row naming the address by hash.
+/// Mails the event mails of SMTP: a budget alert to each address configured for its budget
+/// account, up to the cap, and the mail of a new or rotated key to the key's owner. Every recipient gets a message
+/// of their own and a delivery row naming the address by hash and the template by name.
 pub struct SmtpChannel {
     recipients: Arc<dyn RecipientRepo>,
     log: Arc<dyn AlertRepo>,
+}
+
+/// One event mail: who it goes to, the template name the delivery log keeps and the text.
+struct Planned {
+    recipients: Vec<String>,
+    template: &'static str,
+    subject: String,
+    body: String,
+}
+
+fn unreadable(error: RepoError) -> DeliveryError {
+    tracing::warn!(%error, "mail recipients could not be read");
+    DeliveryError::Retryable { retry_after: None }
 }
 
 impl SmtpChannel {
@@ -195,13 +214,20 @@ impl SmtpChannel {
         SmtpChannel { recipients, log }
     }
 
-    async fn record(&self, cx: &ChannelCx<'_>, msg: &RenderedAlert, to: &str, delivered: bool) {
+    async fn record(
+        &self,
+        cx: &ChannelCx<'_>,
+        msg: &RenderedAlert,
+        mail: (&str, &str),
+        delivered: bool,
+    ) {
+        let (template, to) = mail;
         let delivery = AlertDelivery {
             channel: cx.channel,
             alert_type: msg.alert_type,
             dedup_key: msg.dedup_key.clone(),
             result: if delivered { "delivered" } else { "failed" },
-            template: Some(BUDGET_TEMPLATE.to_owned()),
+            template: Some(template.to_owned()),
             recipient_sha256: Some(address_sha256(to)),
             at: cx.now,
         };
@@ -210,43 +236,80 @@ impl SmtpChannel {
         }
     }
 
-    async fn deliver(&self, cx: &ChannelCx<'_>, msg: &RenderedAlert) -> Result<(), DeliveryError> {
-        if msg.alert_type != AlertType::BudgetAlerts {
-            return Err(permanent("smtp_budget_alerts_only"));
+    /// A key mail: to the active owner of the key the alert names, with the key id only.
+    async fn owner_mail(
+        &self,
+        msg: &RenderedAlert,
+        template: &'static str,
+        text: fn(ApiKeyId) -> (String, String),
+    ) -> Result<Planned, DeliveryError> {
+        let key = msg.key.ok_or(permanent("no_recipients"))?;
+        let owner = self.recipients.key_owner(key).await.map_err(unreadable)?;
+        let (subject, body) = text(key);
+        Ok(Planned {
+            recipients: owner.into_iter().collect(),
+            template,
+            subject,
+            body,
+        })
+    }
+
+    /// The mail an alert stands for; an alert of any other type is not an event mail.
+    async fn plan(&self, msg: &RenderedAlert, cap: usize) -> Result<Planned, DeliveryError> {
+        match msg.alert_type {
+            AlertType::BudgetAlerts => {
+                let scope = msg
+                    .budget_scope
+                    .as_ref()
+                    .ok_or(permanent("no_recipients"))?;
+                let recipients = self
+                    .recipients
+                    .recipients(scope, cap)
+                    .await
+                    .map_err(unreadable)?;
+                let (subject, body) = alert_mail(msg);
+                Ok(Planned {
+                    recipients,
+                    template: BUDGET_TEMPLATE,
+                    subject,
+                    body,
+                })
+            }
+            AlertType::NewVirtualKeyCreated => {
+                self.owner_mail(msg, KEY_CREATED_TEMPLATE, key_created_mail)
+                    .await
+            }
+            AlertType::KeyRotated => {
+                self.owner_mail(msg, KEY_ROTATED_TEMPLATE, key_rotated_mail)
+                    .await
+            }
+            _ => Err(permanent("smtp_event_not_mailed")),
         }
-        let scope = msg
-            .budget_scope
-            .as_ref()
-            .ok_or(permanent("no_recipients"))?;
+    }
+
+    async fn deliver(&self, cx: &ChannelCx<'_>, msg: &RenderedAlert) -> Result<(), DeliveryError> {
         let config = SmtpConfig::deserialize(cx.config).map_err(|_| permanent("config_invalid"))?;
         let cap = config
             .max_budget_alert_emails
             .unwrap_or(DEFAULT_MAX_BUDGET_ALERT_EMAILS);
+        let planned = self.plan(msg, cap).await?;
+        if planned.recipients.is_empty() {
+            return Err(permanent("no_recipients"));
+        }
         let sender = SmtpSettings::from_config(&config, cx.secrets)
             .and_then(|settings| SmtpSender::new(&settings))
             .map_err(delivery_error)?;
-        let recipients = self
-            .recipients
-            .recipients(scope, cap)
-            .await
-            .map_err(|error| {
-                tracing::warn!(%error, "alert recipients could not be read");
-                DeliveryError::Retryable { retry_after: None }
-            })?;
-        if recipients.is_empty() {
-            return Err(permanent("no_recipients"));
-        }
-        let (subject, body) = alert_mail(msg);
         let mut delivered = 0usize;
         let mut first_error = None;
-        for to in &recipients {
+        for to in &planned.recipients {
             let mail = Mail {
                 to: vec![to.clone()],
-                subject: subject.clone(),
-                body: body.clone(),
+                subject: planned.subject.clone(),
+                body: planned.body.clone(),
             };
             let outcome = sender.send(mail).await;
-            self.record(cx, msg, to, outcome.is_ok()).await;
+            self.record(cx, msg, (planned.template, to.as_str()), outcome.is_ok())
+                .await;
             match outcome {
                 Ok(()) => delivered += 1,
                 Err(error) => {

@@ -8,6 +8,7 @@ mod p5_oci;
 mod p5_token_providers;
 mod personal_origins;
 mod rds;
+mod workload_identity;
 
 use std::time::SystemTime;
 

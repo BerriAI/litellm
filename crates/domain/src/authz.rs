@@ -263,6 +263,9 @@ pub enum Action {
     MakePublic(AdminResource),
     /// Imports billing records (`billing:import`): platform_admin only (design §8.11.8).
     ImportBilling,
+    /// Replays outside log records into the integration events (`POST /v1/rust_control_plane/logs`,
+    /// design §8.19.5): platform_admin only, the same rule as [`Action::ImportBilling`].
+    IngestExternalLogs,
     /// Credits a budget account (`billing:adjust`).
     AdjustBudget,
     /// Erases request logs (`request_logs:erase`): P and O, design §8.11.8.
@@ -511,6 +514,7 @@ fn self_service_allows(
         | Action::McpTerminateSession
         | Action::McpRevokeUserCredential
         | Action::ImportBilling
+        | Action::IngestExternalLogs
         | Action::AdjustBudget
         | Action::EraseRequestLogs
         | Action::RunHealthCheck
@@ -544,6 +548,7 @@ fn required_scope(action: &Action) -> KeyScope {
         | Action::McpTerminateSession
         | Action::McpRevokeUserCredential
         | Action::ImportBilling
+        | Action::IngestExternalLogs
         | Action::AdjustBudget
         | Action::EraseRequestLogs
         | Action::RunHealthCheck
@@ -617,10 +622,17 @@ fn grant_reaches(grant: &RoleGrant, target: &Target) -> bool {
 
 fn role_allows(role: Role, me: Option<UserId>, action: &Action, target: &Target) -> bool {
     match role {
+        // Personal provider connections are self-service only (design §8.11 P10 write-back, "不是
+        // `member` 角色或平台角色的权限"): no platform role reaches another user's connections;
+        // the owner is allowed through `self_service_allows`.
         Role::PlatformAdmin => {
             !matches!(
                 action,
-                Action::Inference | Action::Mcp | Action::Write(AdminResource::GatedConfigs)
+                Action::Inference
+                    | Action::Mcp
+                    | Action::Write(AdminResource::GatedConfigs)
+                    | Action::Read(AdminResource::ProviderConnections)
+                    | Action::Write(AdminResource::ProviderConnections)
             ) && !(matches!(action, Action::McpMakePublic | Action::MakePublic(_))
                 && target.org.is_some())
         }
@@ -632,6 +644,7 @@ fn role_allows(role: Role, me: Option<UserId>, action: &Action, target: &Target)
                     | AdminResource::DeploymentIdentity
                     | AdminResource::McpUserCredentials
                     | AdminResource::OauthClients
+                    | AdminResource::ProviderConnections
             )
         ),
         Role::BillingAdmin => matches!(
@@ -798,6 +811,7 @@ fn within_owner_ceiling(action: &Action, target: &Target) -> bool {
         | Action::McpSubmit
         | Action::McpReviewSubmission
         | Action::ImportBilling
+        | Action::IngestExternalLogs
         | Action::AdjustBudget
         | Action::EraseRequestLogs
         | Action::RunHealthCheck
@@ -846,6 +860,7 @@ fn org_admin_provider_allows(action: &Action, target: &Target) -> bool {
             | Action::McpTerminateSession
             | Action::McpRevokeUserCredential
             | Action::ImportBilling
+            | Action::IngestExternalLogs
             | Action::AdjustBudget
             | Action::EraseRequestLogs
             | Action::RunHealthCheck
@@ -899,6 +914,7 @@ fn org_admin_allows(action: &Action) -> bool {
         | Action::MakePublic(_)
         | Action::McpSubmit
         | Action::ImportBilling
+        | Action::IngestExternalLogs
         | Action::ManageOwnMcpCredential => false,
     }
 }
@@ -924,6 +940,9 @@ fn team_admin_allows(action: &Action) -> bool {
                 | AdminResource::VectorStores
 
                 | AdminResource::Workflows
+                // Its own team's stored agent definitions and those of its users (§8.23.7.1): only
+                // a target with a team reaches it, so registered agents stay with the organization.
+                | AdminResource::Agents
         ),
         Action::Write(r) => matches!(
             r,
@@ -933,6 +952,7 @@ fn team_admin_allows(action: &Action) -> bool {
                 | AdminResource::Invitations
                 | AdminResource::Integrations
                 | AdminResource::VectorStores
+                | AdminResource::Agents
         ),
         Action::RotateKey | Action::ClaimKey | Action::McpSubmit => true,
         // Its own team's routing test: a dry run billed to the team (user ruling 2026-12-03).
@@ -956,6 +976,7 @@ fn team_admin_allows(action: &Action) -> bool {
         | Action::McpTerminateSession
         | Action::McpRevokeUserCredential
         | Action::ImportBilling
+        | Action::IngestExternalLogs
         | Action::AdjustBudget
         | Action::EraseRequestLogs
         | Action::RunHealthCheck
@@ -996,6 +1017,7 @@ fn project_admin_allows(action: &Action) -> bool {
         | Action::McpTerminateSession
         | Action::McpRevokeUserCredential
         | Action::ImportBilling
+        | Action::IngestExternalLogs
         | Action::AdjustBudget
         | Action::EraseRequestLogs
         | Action::RunHealthCheck
@@ -1014,8 +1036,13 @@ fn member_allows(action: &Action) -> bool {
                 | AdminResource::ProviderConnections
                 | AdminResource::Prompts
                 | AdminResource::Workflows
+                // The member's own stored agent definitions (§8.23.7.1).
+                | AdminResource::Agents
         ),
-        Action::Write(r) => matches!(r, AdminResource::Keys | AdminResource::ProviderConnections),
+        Action::Write(r) => matches!(
+            r,
+            AdminResource::Keys | AdminResource::ProviderConnections | AdminResource::Agents
+        ),
         // Only on the member's own keys (`role_allows` checks the owner): the owner claims (D27-a).
         Action::RotateKey | Action::ClaimKey | Action::McpSubmit => true,
         Action::Inference
@@ -1037,6 +1064,7 @@ fn member_allows(action: &Action) -> bool {
         | Action::McpTerminateSession
         | Action::McpRevokeUserCredential
         | Action::ImportBilling
+        | Action::IngestExternalLogs
         | Action::AdjustBudget
         | Action::EraseRequestLogs
         | Action::RunHealthCheck
@@ -1081,6 +1109,7 @@ fn viewer_allows(action: &Action) -> bool {
         | Action::McpTerminateSession
         | Action::McpRevokeUserCredential
         | Action::ImportBilling
+        | Action::IngestExternalLogs
         | Action::AdjustBudget
         | Action::EraseRequestLogs
         | Action::RunHealthCheck

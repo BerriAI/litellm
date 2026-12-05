@@ -350,6 +350,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) public_catalog: PublicCatalogSection,
     #[serde(default)]
+    pub(crate) admin_mcp: AdminMcpSection,
+    #[serde(default)]
     pub(crate) tokenizers: TokenizersSection,
     #[serde(default)]
     pub(crate) console: ConsoleSection,
@@ -514,6 +516,7 @@ impl BootstrapConfig {
         self.sandbox_client.check()?;
         self.mcp.check()?;
         self.public_catalog.check()?;
+        self.admin_mcp.check()?;
         self.oauth.check()?;
         self.router.check()?;
         self.http.check_record()?;
@@ -2319,6 +2322,12 @@ pub(crate) struct PublicCatalogSection {
     pub(crate) blog_posts_url: String,
     /// The auto-router preset catalog, fetched once per process; empty serves the bundled one.
     pub(crate) autorouter_presets_url: String,
+    /// The release-notes RSS feed the latest-release check reads the newest version from; empty
+    /// turns the check off.
+    pub(crate) release_feed_url: String,
+    /// The release list (GitHub releases JSON) the latest-release check counts the minor line
+    /// from; empty turns the check off.
+    pub(crate) release_notes_url: String,
     /// The longest one remote document fetch may take.
     #[serde(deserialize_with = "de_duration")]
     pub(crate) remote_timeout: Duration,
@@ -2337,6 +2346,9 @@ impl Default for PublicCatalogSection {
             offline: false,
             blog_posts_url: "https://docs.litellm.ai/blog/rss.xml".to_owned(),
             autorouter_presets_url: "https://raw.githubusercontent.com/BerriAI/litellm/main/litellm/proxy/public_endpoints/autorouter_presets.json".to_owned(),
+            release_feed_url: "https://docs.litellm.ai/release_notes/rss.xml".to_owned(),
+            release_notes_url: "https://api.github.com/repos/BerriAI/litellm/releases?per_page=100"
+                .to_owned(),
             remote_timeout: Duration::from_secs(5),
             remote_max_bytes: 4 << 20,
             cost_map_max_bytes: 16 << 20,
@@ -2388,6 +2400,8 @@ impl PublicCatalogSection {
                 "public_catalog.autorouter_presets_url",
                 &self.autorouter_presets_url,
             ),
+            ("public_catalog.release_feed_url", &self.release_feed_url),
+            ("public_catalog.release_notes_url", &self.release_notes_url),
         ] {
             Self::checked_url(key, url)?;
         }
@@ -2407,6 +2421,29 @@ impl PublicCatalogSection {
         Ok(Some(url))
     }
 
+    /// The remote document at `raw`; `None` when offline or when the URL is empty.
+    fn document(
+        &self,
+        http: &litellm_infra_http::HttpClients,
+        key: &str,
+        raw: &str,
+    ) -> Result<Option<litellm_infra_catalog::public_documents::HttpDocument>, ConfigError> {
+        if self.offline {
+            return Ok(None);
+        }
+        match Self::checked_url(key, raw)? {
+            None => Ok(None),
+            Some(url) => litellm_infra_catalog::public_documents::HttpDocument::new(
+                http,
+                url,
+                self.remote_timeout,
+                self.remote_max_bytes,
+            )
+            .map(Some)
+            .map_err(|error| invalid(key, error)),
+        }
+    }
+
     /// The remote documents the catalog may fetch: the blog feed and the preset catalog, none when
     /// offline or when the URL is empty.
     pub(crate) fn remote_documents(
@@ -2419,33 +2456,49 @@ impl PublicCatalogSection {
         ),
         ConfigError,
     > {
-        let source = |key: &str,
-                      raw: &str|
-         -> Result<
-            Option<litellm_infra_catalog::public_documents::HttpDocument>,
-            ConfigError,
-        > {
-            if self.offline {
-                return Ok(None);
-            }
-            match Self::checked_url(key, raw)? {
-                None => Ok(None),
-                Some(url) => litellm_infra_catalog::public_documents::HttpDocument::new(
-                    http,
-                    url,
-                    self.remote_timeout,
-                    self.remote_max_bytes,
-                )
-                .map(Some)
-                .map_err(|error| invalid(key, error)),
-            }
-        };
         Ok((
-            source("public_catalog.blog_posts_url", &self.blog_posts_url)?,
-            source(
+            self.document(http, "public_catalog.blog_posts_url", &self.blog_posts_url)?,
+            self.document(
+                http,
                 "public_catalog.autorouter_presets_url",
                 &self.autorouter_presets_url,
             )?,
+        ))
+    }
+
+    /// The two documents of the latest-release check (design §8.23.17), the release feed and the
+    /// release list; `None` when offline or when either URL is empty, which turns the check off.
+    pub(crate) fn release_documents(
+        &self,
+        http: &litellm_infra_http::HttpClients,
+    ) -> Result<
+        Option<
+            litellm_app::admin::release_check::ReleaseSources<
+                litellm_infra_catalog::public_documents::HttpDocument,
+            >,
+        >,
+        ConfigError,
+    > {
+        let feed = self.document(
+            http,
+            "public_catalog.release_feed_url",
+            &self.release_feed_url,
+        )?;
+        let notes = self.document(
+            http,
+            "public_catalog.release_notes_url",
+            &self.release_notes_url,
+        )?;
+        Ok(feed.zip(notes).map(
+            |(feed, notes)| litellm_app::admin::release_check::ReleaseSources {
+                feed_base: self
+                    .release_feed_url
+                    .strip_suffix("rss.xml")
+                    .unwrap_or(&self.release_feed_url)
+                    .to_owned(),
+                feed,
+                notes,
+            },
         ))
     }
 
@@ -2458,6 +2511,44 @@ impl PublicCatalogSection {
             },
             self.tracked_addresses,
         )
+    }
+}
+
+/// `[admin_mcp]` (design §8.17.4, ruling 53): the hosted MCP server at `/admin/v1/mcp` that exposes
+/// the management API as tools. Off by default; host, origin, protocol and message size follow
+/// `[mcp]`. A tool name in `allowed_tools` that the catalog lacks is refused at startup.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AdminMcpSection {
+    pub(crate) enabled: bool,
+    /// `true` exposes the read (GET) operations only.
+    pub(crate) read_only: bool,
+    /// The tools exposed; empty exposes the whole catalog.
+    pub(crate) allowed_tools: Vec<String>,
+    /// The largest management reply one tool call reads, in bytes.
+    pub(crate) max_result_bytes: usize,
+}
+
+impl Default for AdminMcpSection {
+    fn default() -> Self {
+        AdminMcpSection {
+            enabled: false,
+            read_only: false,
+            allowed_tools: Vec::new(),
+            max_result_bytes: 1 << 20,
+        }
+    }
+}
+
+impl AdminMcpSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within(
+            "admin_mcp.max_result_bytes",
+            self.max_result_bytes,
+            1024,
+            16 << 20,
+        )?;
+        Ok(())
     }
 }
 
@@ -2809,15 +2900,13 @@ impl Default for RoutingSection {
     }
 }
 
-/// `[oauth]`: the leader-elected refresh of provider OAuth access tokens (plan P5 Task 16) and the
-/// gateway as OAuth authorization server (design §8.10.12, plan P7 Tasks 25 to 28b). The
+/// `[oauth]`: the endpoints of personal provider connections ([用户裁定 2026-12-04：ruling 28]) and
+/// the gateway as OAuth authorization server (design §8.10.12, plan P7 Tasks 25 to 28b). The
 /// authorization server is served when `server.public_base_url` is set and `signing_keys` is not
 /// empty; without either its routes answer 503.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct OauthSection {
-    /// Run the refresh job on this instance (it still runs only where it is elected).
-    pub(crate) refresh: bool,
     /// Where a GitHub token is exchanged for a Copilot token; GitHub.com when unset.
     pub(crate) copilot_token_url: Option<Url>,
     /// GHE.com hosts (`<name>.ghe.com`) a GitHub Copilot personal connection may be made on besides
@@ -2850,20 +2939,6 @@ pub(crate) struct OauthIdJagApp {
     pub(crate) client_id: String,
     #[serde(default, deserialize_with = "de_opt_secret_ref")]
     pub(crate) secret_ref: Option<SecretRef>,
-}
-
-impl Default for OauthSection {
-    fn default() -> Self {
-        OauthSection {
-            refresh: true,
-            copilot_token_url: None,
-            github_enterprise_hosts: Vec::new(),
-            signing_keys: Vec::new(),
-            trusted_redirect_origins: Vec::new(),
-            native_callbacks: Vec::new(),
-            idjag_apps: Vec::new(),
-        }
-    }
 }
 
 impl OauthSection {

@@ -5,16 +5,21 @@ use litellm_domain::cache::{BreakpointDialect, CachePolicy, Marking, tool_marks}
 use litellm_domain::controls::MockControls;
 use litellm_domain::router::continuation::{DeltaFacts, LastTurn, PrefillPlan, prefill_plan};
 use litellm_ports::provider::{Call, CallResult, FrozenBody, Protocol, ProviderPorts};
-use litellm_protocol::{Nullable, chat, sse};
+use litellm_protocol::{Nullable, chat, messages, responses, sse};
 use serde_json::json;
 use serde_json::value::RawValue;
 
+use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use litellm_domain::router::commit::EventKind;
 use litellm_domain::usage::Usage;
 
 use super::mock_stream::pieces;
 use super::stream::{inject_include_usage, strip_usage_chunk};
 use super::{CallEndpoint, Identity, Join, MOCK_TEXT, SeamOutput, decode_values, encode_values};
+use crate::bridge::b1::JsonAnswer;
+use crate::bridge::b7::{ReplyCx, ResponseError, StreamFault, Streamed};
+use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport, b1, b2};
 use crate::error::AppError;
 
 pub struct ChatEndpoint;
@@ -28,6 +33,56 @@ impl CallEndpoint for ChatEndpoint {
 
     fn model(req: &chat::Request) -> &str {
         &req.model
+    }
+
+    fn serves_bridge(bridge: Bridge) -> bool {
+        matches!(bridge, Bridge::B1 | Bridge::B2)
+    }
+
+    fn to_messages(
+        req: &chat::Request,
+        cx: &BridgeCx<'_>,
+    ) -> Option<Result<(messages::Request, LossyReport), BridgeError>> {
+        Some(b1::request(req, cx))
+    }
+
+    fn json_answer(req: &chat::Request, sent: &messages::Request) -> JsonAnswer {
+        JsonAnswer::of(req, sent)
+    }
+
+    fn from_messages_response(
+        resp: messages::Response,
+        cx: &ReplyCx<'_>,
+    ) -> Option<Result<(chat::Response, LossyReport), ResponseError>> {
+        Some(b1::response(resp, cx, cx.json_answer))
+    }
+
+    fn from_messages_stream(
+        stream: BoxStream<'static, Result<messages::StreamEvent, StreamFault>>,
+        cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<chat::Chunk>, StreamFault>>> {
+        Some(b1::stream(stream, cx, cx.json_answer).boxed())
+    }
+
+    fn to_responses(
+        req: &chat::Request,
+        cx: &BridgeCx<'_>,
+    ) -> Option<Result<(responses::Request, LossyReport), BridgeError>> {
+        Some(b2::request(req, cx))
+    }
+
+    fn from_responses_response(
+        resp: responses::Response,
+        cx: &ReplyCx<'_>,
+    ) -> Option<Result<(chat::Response, LossyReport), ResponseError>> {
+        Some(b2::response(resp, cx))
+    }
+
+    fn from_responses_stream(
+        stream: BoxStream<'static, Result<responses::StreamEvent, StreamFault>>,
+        cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<chat::Chunk>, StreamFault>>> {
+        Some(b2::stream(stream, cx).boxed())
     }
 
     fn max_tokens(req: &chat::Request) -> Option<u64> {

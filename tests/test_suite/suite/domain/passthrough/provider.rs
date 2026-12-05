@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 
 use litellm_domain::passthrough::headers::request_headers;
 use litellm_domain::passthrough::provider::{
-    handler_of_prefix, headers, methods, prefixes, route_of, routes,
+    azure_deployment, azure_path_with, bedrock_host_region, bedrock_model, bedrock_path_with,
+    chosen_api_version, handler_of_prefix, headers, methods, nvidia_nim_group, prefixes, route_of,
+    routes, takes_deployment_credential, valid_azure_deployment, valid_region,
 };
 use litellm_domain::passthrough::route::{HttpMethod, PassthroughRoute, builtin_winner};
 use litellm_domain::passthrough::usage::{Exchange, Handler, parser};
@@ -64,6 +66,17 @@ fn prefixes_map_to_exactly_one_handler_and_cover_the_legacy_routes() {
         ("/transcribe/StartTranscriptionJob", Handler::Transcribe),
         ("/vertex_ai/v1/projects/p", Handler::Vertex),
         ("/vertex-ai/v1/projects/p", Handler::Vertex),
+        (
+            "/azure/openai/deployments/d/chat/completions",
+            Handler::Azure,
+        ),
+        ("/azure_ai/models/chat/completions", Handler::AzureAi),
+        ("/bedrock/model/m/converse", Handler::Bedrock),
+        ("/mistral/v1/chat/completions", Handler::Mistral),
+        ("/nvidia_nim/group/v1/infer", Handler::NvidiaNim),
+        ("/openrouter/v1/chat/completions", Handler::Openrouter),
+        ("/vllm/v1/chat/completions", Handler::Vllm),
+        ("/watsonx/ml/v1/text/chat", Handler::Watsonx),
     ];
     for (path, handler) in table {
         assert_eq!(route_of(path).map(|(h, _)| h), Some(handler), "{path}");
@@ -370,6 +383,231 @@ fn three_systemone_passthrough_routes_are_registered_and_use_the_passthrough_hea
             forwarded(handler, &sent),
             Vec::<String>::new(),
             "{path}: only the headers the provider's own protocol declares cross, and these declare none"
+        );
+    }
+}
+
+#[test]
+fn cloud_routes_read_the_model_where_their_provider_names_it() {
+    let none = inbound(&[]);
+    let cases = [
+        (
+            "/azure/openai/deployments/my-group/chat/completions",
+            r#"{"model":"ignored"}"#,
+            Handler::Azure,
+            Some("my-group"),
+        ),
+        (
+            "/azure/openai/responses",
+            r#"{"model":"az-group"}"#,
+            Handler::Azure,
+            Some("az-group"),
+        ),
+        (
+            "/azure_ai/models/chat/completions",
+            r#"{"model":"ai-group"}"#,
+            Handler::AzureAi,
+            Some("ai-group"),
+        ),
+        (
+            "/bedrock/model/claude%2Dgroup/converse",
+            "{}",
+            Handler::Bedrock,
+            Some("claude-group"),
+        ),
+        (
+            "/bedrock/model/arn:aws:bedrock:us-east-1:1:inference-profile/x/converse",
+            "{}",
+            Handler::Bedrock,
+            Some("arn:aws:bedrock:us-east-1:1:inference-profile/x"),
+        ),
+        (
+            "/bedrock/model/m/unknown-action",
+            "{}",
+            Handler::Bedrock,
+            None,
+        ),
+        (
+            "/mistral/v1/chat/completions",
+            r#"{"model":"mi-group"}"#,
+            Handler::Mistral,
+            Some("mi-group"),
+        ),
+        (
+            "/nvidia_nim/nim-group/v1/infer",
+            r#"{"model":"not-this"}"#,
+            Handler::NvidiaNim,
+            Some("nim-group"),
+        ),
+        ("/nvidia_nim/nim-group", "{}", Handler::NvidiaNim, None),
+        (
+            "/openrouter/v1/chat/completions",
+            r#"{"model":"or-group"}"#,
+            Handler::Openrouter,
+            Some("or-group"),
+        ),
+        (
+            "/vllm/v1/chat/completions",
+            r#"{"model":"vl-group"}"#,
+            Handler::Vllm,
+            Some("vl-group"),
+        ),
+        (
+            "/watsonx/ml/v1/text/chat",
+            r#"{"model_id":"wx-group","model":"not-this"}"#,
+            Handler::Watsonx,
+            Some("wx-group"),
+        ),
+    ];
+    for (path, body, handler, model) in cases {
+        assert_eq!(
+            named(HttpMethod::Post, path, body, &none),
+            Some((handler, model.map(str::to_owned))),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn azure_deployment_segment_is_read_and_replaced_only_after_openai_deployments() {
+    let path = "/azure/openai/deployments/group/chat/completions";
+    assert_eq!(azure_deployment(path).as_deref(), Some("group"));
+    assert_eq!(
+        azure_path_with(path, "gpt-4o").as_deref(),
+        Some("/azure/openai/deployments/gpt-4o/chat/completions")
+    );
+    for path in [
+        "/azure/openai/deployments//chat",
+        "/azure/openai/deployments",
+        "/azure/deployments/group/chat",
+    ] {
+        assert_eq!(azure_deployment(path), None, "{path}");
+        assert_eq!(azure_path_with(path, "x"), None, "{path}");
+    }
+    assert!(valid_azure_deployment("gpt-4o_mini.2024"));
+    for name in ["", "a/b", "a b", "a?b", "a%2Fb", "../x"] {
+        assert!(!valid_azure_deployment(name), "{name}");
+    }
+}
+
+#[test]
+fn bedrock_model_path_round_trips_as_one_encoded_segment() {
+    let path = "/bedrock/model/group/converse";
+    let model = "arn:aws:bedrock:us-east-1:123:inference-profile/us.anthropic.claude";
+    let rewritten = bedrock_path_with(path, model).unwrap();
+    assert_eq!(
+        rewritten,
+        "/bedrock/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123%3Ainference-profile%2Fus.anthropic.claude/converse"
+    );
+    assert_eq!(
+        bedrock_model(&rewritten).as_deref(),
+        Some(model),
+        "the upstream path reads back as the deployment's model"
+    );
+    assert_eq!(
+        bedrock_path_with("/bedrock/model/a/b/invoke", "m").as_deref(),
+        Some("/bedrock/model/m/invoke"),
+        "the whole model span is replaced"
+    );
+    assert_eq!(bedrock_path_with("/bedrock/agents/x/invoke", "m"), None);
+    for bad in ["/bedrock/model/%0a/converse", "/bedrock/model/%zz/converse"] {
+        assert_eq!(bedrock_model(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn only_an_official_bedrock_runtime_host_has_a_region() {
+    for (host, region) in [
+        ("bedrock-runtime.us-east-1.amazonaws.com", Some("us-east-1")),
+        (
+            "bedrock-runtime-fips.us-gov-west-1.amazonaws.com",
+            Some("us-gov-west-1"),
+        ),
+        (
+            "bedrock-runtime.cn-north-1.amazonaws.com.cn",
+            Some("cn-north-1"),
+        ),
+        ("bedrock-runtime.us-east-1.amazonaws.com.evil.example", None),
+        ("bedrock-agent-runtime.us-east-1.amazonaws.com", None),
+        ("bedrock-runtime.US-EAST-1.amazonaws.com", None),
+        ("evil.example", None),
+    ] {
+        assert_eq!(bedrock_host_region(host), region, "{host}");
+    }
+    assert!(valid_region("eu-central-1"));
+    for region in ["", "US-EAST-1", "us_east_1", &"a".repeat(33)] {
+        assert!(!valid_region(region), "{region}");
+    }
+}
+
+#[test]
+fn nvidia_nim_group_is_one_segment_followed_by_a_path() {
+    assert_eq!(
+        nvidia_nim_group("/nvidia_nim/g/v1/infer").as_deref(),
+        Some("g")
+    );
+    for path in ["/nvidia_nim/g", "/nvidia_nim/", "/nvidia_nim//v1/infer"] {
+        assert_eq!(nvidia_nim_group(path), None, "{path}");
+    }
+}
+
+#[test]
+fn a_client_api_version_is_used_only_when_the_deployment_lists_it() {
+    let allowed: BTreeSet<String> = ["2024-06-01".to_owned()].into();
+    assert_eq!(
+        chosen_api_version("2024-10-21", None, &allowed),
+        Some("2024-10-21")
+    );
+    assert_eq!(
+        chosen_api_version("2024-10-21", Some("2024-06-01"), &allowed),
+        Some("2024-06-01")
+    );
+    assert_eq!(
+        chosen_api_version("2024-10-21", Some("2099-01-01"), &allowed),
+        None
+    );
+    assert_eq!(
+        chosen_api_version("2024-10-21", Some("2024-10-21"), &BTreeSet::new()),
+        None,
+        "even the deployment's own version is refused when the client may choose none"
+    );
+}
+
+#[test]
+fn exactly_the_cloud_routes_take_the_deployment_credential_and_declare_no_header() {
+    let cloud = [
+        Handler::Azure,
+        Handler::AzureAi,
+        Handler::Bedrock,
+        Handler::Mistral,
+        Handler::NvidiaNim,
+        Handler::Openrouter,
+        Handler::Vllm,
+        Handler::Watsonx,
+    ];
+    for handler in Handler::ALL {
+        assert_eq!(
+            takes_deployment_credential(handler),
+            cloud.contains(&handler),
+            "{}",
+            handler.name()
+        );
+    }
+    let sent = [
+        ("authorization", "Bearer client"),
+        ("api-key", "client"),
+        ("x-amz-security-token", "client"),
+        ("x-amz-date", "20200101T000000Z"),
+        ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+        ("x-goog-user-project", "p"),
+        ("content-type", "application/json"),
+    ];
+    for handler in cloud {
+        let crossed = forwarded(handler, &sent);
+        assert!(
+            crossed.iter().all(|name| name == "content-type"),
+            "{}: {crossed:?}",
+            handler.name()
         );
     }
 }

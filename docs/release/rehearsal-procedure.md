@@ -12,7 +12,7 @@ For every pair of a stateful family and a provider that declares that family nat
 
 ## Preconditions
 
-The staging environment runs the release candidate commit, the one named as the source tip in the record. Real provider credentials are in place for every provider in the rehearsed pairs. The run uses `LITELLM_TEST_MODE=record`, so every exchange is kept. The recorder and the reviewer are two different people, and the approver of any waiver is a third person from `docs/parity/approvers.toml`.
+The staging environment runs the release candidate commit, the one named as the source tip in the record. Real provider credentials are in place for every provider in the rehearsed pairs. The run uses `LITELLM_TEST_MODE=record`, so every exchange is kept. The recorder, the reviewer and the approver of any waiver come from `docs/parity/approvers.toml`. While that file names one person (ruling 57, the user is the sole approver for every role), that person holds all three roles. With two or more names they are three different people (adr_050 decision 7).
 
 Test spend goes through the gateway's own billing and budgets, with a budget set for the rehearsal organization.
 

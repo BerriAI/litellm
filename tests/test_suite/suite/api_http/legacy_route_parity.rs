@@ -181,7 +181,7 @@ fn legacy_agent_identity_route_parity() {
 
 #[test]
 fn legacy_callback_route_parity() {
-    assert_parity("g39-callbacks.toml", 10);
+    assert_parity("g39-callbacks.toml", 11);
 }
 
 #[test]

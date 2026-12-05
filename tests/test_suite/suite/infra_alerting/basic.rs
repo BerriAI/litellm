@@ -18,7 +18,7 @@ use litellm_app::alerting::{
 use litellm_app::integrations::{IntegrationSecrets, SecretOpenError};
 use litellm_domain::alerting::{AlertType, BudgetScope, Level};
 use litellm_domain::identity::webhook::verify_signature;
-use litellm_domain::ids::{ChannelId, CredentialId, OrgId};
+use litellm_domain::ids::{ApiKeyId, ChannelId, CredentialId, OrgId};
 use litellm_domain::integrations::{DeliveryError, IntegrationScope};
 use litellm_infra_alerting::smtp::{SmtpConfig, SmtpSettings};
 use litellm_infra_alerting::{
@@ -40,6 +40,7 @@ use litellm_ports::integration::IntegrationRecord;
 use litellm_test_suite::fake_smtp::{FakeSmtp, Fault, Stage, TlsKind};
 use litellm_test_suite::http_fixture::StaticResolver;
 use litellm_test_suite::pg::TestDb;
+use litellm_test_suite::tenant::TenantFixture;
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -106,6 +107,7 @@ pub(super) fn message(alert_type: AlertType) -> RenderedAlert {
         count: 1,
         resolved: false,
         budget_scope: None,
+        key: None,
     }
 }
 
@@ -692,7 +694,7 @@ async fn smtp_channel_sends_nothing_without_recipients_or_for_other_alert_types(
         assert_eq!(
             channel.send(&call, &other).await,
             Err(DeliveryError::PermanentBatch {
-                reason: "smtp_budget_alerts_only"
+                reason: "smtp_event_not_mailed"
             })
         );
         let mut unscoped = budget("t1");
@@ -704,6 +706,76 @@ async fn smtp_channel_sends_nothing_without_recipients_or_for_other_alert_types(
             })
         );
         assert!(smtp.messages().is_empty());
+        db.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_new_key_mail_goes_only_to_the_active_owner_and_names_the_key_by_id() {
+    bounded(async {
+        let db = Db::open("alert_key_created_mail").await;
+        let ids = TenantFixture::insert_org_team_key(&db.pool).await.unwrap();
+        sqlx::query!(
+            "UPDATE users SET email = 'owner@example.com' WHERE id = $1",
+            to_uuid(ids.user)
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        db.recipient("key", &ids.key.to_string(), "budget-reader@example.com")
+            .await;
+        let smtp = FakeSmtp::start(TlsKind::Starttls).await.unwrap();
+        let channel = SmtpChannel::new(db.repo.clone(), db.repo.clone());
+        let config = smtp_config(&smtp, None);
+        let secrets = BTreeMap::new();
+        let egress = Capture::answering(200);
+        let call = cx(&config, &secrets, egress.as_ref());
+        let key = ApiKeyId::new(ids.key);
+        let mut created = message(AlertType::NewVirtualKeyCreated);
+        created.key = Some(key);
+        channel.send(&call, &created).await.unwrap();
+        let sent = smtp.messages();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to, ["owner@example.com"]);
+        assert!(sent[0].data.contains(&key.to_string()));
+        assert!(egress.requests().is_empty());
+        let row = sqlx::query!(
+            "SELECT recipient_sha256, template, result FROM alert_deliveries WHERE channel_id = $1",
+            to_uuid(call.channel.ulid())
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row.recipient_sha256,
+            Some(address_sha256("owner@example.com"))
+        );
+        assert_eq!(row.template.as_deref(), Some("key_created"));
+        assert_eq!(row.result, "delivered");
+
+        let no_recipients = Err(DeliveryError::PermanentBatch {
+            reason: "no_recipients",
+        });
+        let mut unknown = created.clone();
+        unknown.key = Some(ApiKeyId::new(Ulid::new()));
+        assert_eq!(channel.send(&call, &unknown).await, no_recipients);
+        let mut unnamed = created.clone();
+        unnamed.key = None;
+        assert_eq!(channel.send(&call, &unnamed).await, no_recipients);
+        sqlx::query!(
+            "UPDATE users SET status = 'disabled' WHERE id = $1",
+            to_uuid(ids.user)
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            channel.send(&call, &created).await,
+            no_recipients,
+            "a disabled owner gets no mail"
+        );
+        assert_eq!(smtp.messages().len(), 1);
         db.close().await;
     })
     .await;
@@ -776,7 +848,8 @@ impl Clock for Now {
     }
 }
 
-/// Each of the 27 designed alert types reaches a webhook channel of a database without a license.
+/// Each designed alert type that is not an `ops_*` one reaches a webhook channel of a database
+/// without a license: the 27 legacy types and `key_rotated` ([用户裁定 2026-12-05：ruling 61]).
 pub(crate) async fn every_designed_alert_type_reaches_a_webhook_without_a_license() {
     let db = Db::open("alert_no_license").await;
     let channel = ChannelId::new(Ulid::new());
@@ -802,7 +875,8 @@ pub(crate) async fn every_designed_alert_type_reaches_a_webhook_without_a_licens
         .into_iter()
         .filter(|alert_type| !alert_type.is_ops())
         .collect();
-    assert_eq!(designed.len(), 27);
+    assert_eq!(designed.len(), 28);
+    assert!(designed.contains(&AlertType::KeyRotated));
     for alert_type in &designed {
         let outcome = sender.send(channel, &message(*alert_type)).await.unwrap();
         assert_eq!(outcome, DELIVERED, "{alert_type:?}");

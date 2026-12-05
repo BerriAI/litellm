@@ -406,7 +406,7 @@ fn authz_config(cfg: &BootstrapConfig) -> McpAuthzConfig {
     }
 }
 
-fn protocol_policy(cfg: &BootstrapConfig) -> ProtocolPolicy {
+pub(crate) fn protocol_policy(cfg: &BootstrapConfig) -> ProtocolPolicy {
     let versions: BTreeSet<String> = if cfg.mcp.protocol_versions.is_empty() {
         KNOWN_VERSIONS.iter().map(|v| (*v).to_owned()).collect()
     } else {
@@ -1569,7 +1569,7 @@ async fn signing_keys(
         .iter()
         .map(|key| (key.kid.clone(), key.secret_ref.clone()))
         .collect();
-    litellm_infra_identity::GatewayKeys::resolve(resolver.as_ref(), &entries)
+    litellm_infra_identity::GatewayKeys::resolve(&resolver.bootstrap(), &entries)
         .await
         .map(Arc::new)
         .map_err(|error| startup_failure("oauth_signing_keys_unavailable")(error.to_string()))
@@ -1596,7 +1596,10 @@ fn oauth_config(cfg: &BootstrapConfig, public: url::Url) -> Arc<litellm_app::oau
                 native_callbacks: cfg.oauth.native_callbacks.clone(),
             },
         )
-        .with_console(console),
+        .with_console(console)
+        // The console is served under `/ui` of the external base when it is on
+        // (`console_assets::routes`); the draft OAuth flow's callback page lives there.
+        .with_console_served(cfg.console.enabled),
     )
 }
 
