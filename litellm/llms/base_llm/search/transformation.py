@@ -116,6 +116,12 @@ class BaseSearchConfig:
         """
         return False
 
+    def forwarded_litellm_params(self) -> frozenset[str]:
+        return frozenset()
+
+    def dashboard_configurable(self) -> bool:
+        return True
+
     def get_http_method(self) -> Literal["GET", "POST"]:
         """
         Get HTTP method for search requests.
@@ -157,7 +163,7 @@ class BaseSearchConfig:
         if _is_trusted_search_api_base(caller_api_base, default_api_base, base_env_var):
             return
         raise ValueError(
-            f"Refusing to send the server-configured {credential_name} to the "
+            f"Refusing to send {credential_name} from the environment to the "
             f"caller-supplied api_base '{caller_api_base}'. Pass an explicit api_key "
             f"when overriding api_base for this search provider."
         )
@@ -193,11 +199,11 @@ class BaseSearchConfig:
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
         **kwargs: object,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Validate environment and return headers.
         Override in provider-specific implementations.
@@ -230,8 +236,8 @@ class BaseSearchConfig:
     def get_complete_url(
         self,
         api_base: str | None,
-        optional_params: dict,
-        data: dict | list[dict] | None = None,
+        optional_params: dict[str, object],
+        data: dict[str, object] | list[dict] | None = None,
         **kwargs: object,
     ) -> str:
         """
@@ -257,7 +263,7 @@ class BaseSearchConfig:
     def transform_search_request(
         self,
         query: str | list[str],
-        optional_params: dict,
+        optional_params: dict[str, object],
         **kwargs: object,
     ) -> dict | list[dict]:
         """

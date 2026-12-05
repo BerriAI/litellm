@@ -5,7 +5,7 @@ import json
 import logging
 import math
 import re
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from types import MappingProxyType
@@ -23,11 +23,11 @@ from typing import (
 
 import httpx
 from pydantic import BaseModel, TypeAdapter, ValidationError
-from typing_extensions import TypeIs  # noqa: TID251  # narrows a duck-typed value to the Protocol its caller reads
 
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import KUBERNETES_POD_ROUTING_KEY
+from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_attributes
 from litellm.litellm_core_utils.hidden_params import set_extra_attribute
 from litellm.litellm_core_utils.llm_response_utils.get_headers import get_provider_request_id
 from litellm.types.litellm_params import MCP_HANDLER_KWARG_NAMES
@@ -45,6 +45,10 @@ else:
 
 
 _CODEX_CLIENT_PREFIX_RE: Final = re.compile(r"^codex[-_ /]", re.IGNORECASE)
+
+
+def prompt_management_callback_names(callbacks: Iterable[str]) -> Iterator[str]:
+    return (callback for callback in callbacks if callback != "lens")
 
 
 def _camel_case(key: str) -> str:
@@ -65,6 +69,11 @@ def is_codex_user_agent(user_agent: str) -> bool:
 
 def is_github_copilot_chat_user_agent(user_agent: str) -> bool:
     return user_agent.startswith("GitHubCopilotChat/")
+
+
+def is_opencode_user_agent(user_agent: str) -> bool:
+    """The opencode 1.x user agent is `opencode/<version> ai-sdk/...` and 2.x is `opencode/<channel>/<version>/<client>`"""
+    return user_agent.startswith("opencode/")
 
 
 def qualify_provider_stripped_model(model: str, custom_llm_provider: str) -> str:
@@ -277,7 +286,7 @@ def http_error_status(value: object) -> int | None:
             return None
 
 
-_Shape = TypeVar("_Shape")
+_MetadataBucket = TypeVar("_MetadataBucket", bound=MutableMapping[str, object])
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,22 +304,6 @@ NO_FINISH_EVIDENCE: Final = FinishEvidence(by_choice=MappingProxyType({}), unind
 def finish_evidence_of(stream: object) -> FinishEvidence:
     evidence: Final[object] = getattr(stream, "finish_evidence", None)
     return evidence if isinstance(evidence, FinishEvidence) else NO_FINISH_EVIDENCE
-
-
-def has_attributes(
-    value: object,
-    shape: type[_Shape],
-    *names: str,
-) -> TypeIs[_Shape]:  # guard-ok: hasattr sees what __getattr__ serves, which Protocol isinstance skips on 3.12+
-    return all(hasattr(value, name) for name in names)
-
-
-def require_attributes(value: object, shape: type[_Shape], *names: str) -> _Shape:
-    if has_attributes(value, shape, *names):
-        return value
-    for name in names:
-        getattr(value, name)
-    raise AttributeError(f"{type(value).__name__!r} object lacks {names!r}")
 
 
 def int_of(value: object) -> int:
@@ -387,6 +380,11 @@ def require_get(value: object) -> SupportsGet:
     return require_attributes(value, SupportsGet, "get")
 
 
+def str_param(params: SupportsGet, key: str) -> str | None:
+    value: Final = params.get(key)
+    return value if isinstance(value, str) else None
+
+
 def iter_items(value: object) -> Iterable[object]:
     listed: Final = as_object_list(value)
     if listed is not None:
@@ -428,13 +426,6 @@ def normalize_drop_params(value: object) -> bool | None:
 
 def drops_unsupported_params(drop_params: object) -> bool:
     return litellm.drop_params is True or normalize_drop_params(drop_params) is True
-
-
-def drop_params_flag(value: object, source: str, logger: logging.Logger) -> bool:
-    normalized: Final = normalize_drop_params(value)
-    if normalized is None and value is not None:
-        logger.warning("%s=%r is not a flag value, treating it as off", source, value)
-    return bool(normalized)
 
 
 DROP_PARAMS_ENV_VAR: Final = "LITELLM_DROP_PARAMS"
@@ -608,6 +599,8 @@ _FINISH_REASON_MAP: Final[Mapping[str, OpenAIChatCompletionFinishReason]] = {
     "ESCALATION": "content_filter",
     "UNEXPECTED_TOOL_CALL": "stop",
     "MISSING_THOUGHT_SIGNATURE": "stop",
+    # Mistral
+    "model_length": "length",
     # Zhipu GLM
     "network_error": "stop",
     "sensitive": "content_filter",
@@ -662,7 +655,9 @@ def remove_items_at_indices(items: _PoppableByIndex | None, indices: Iterable[in
             items.pop(index)
 
 
-def add_missing_spend_metadata_to_litellm_metadata(litellm_metadata: dict, metadata: Mapping[str, object]) -> dict:
+def add_missing_spend_metadata_to_litellm_metadata(
+    litellm_metadata: _MetadataBucket, metadata: Mapping[str, object]
+) -> _MetadataBucket:
     """
     Helper to get litellm metadata for spend tracking
 
@@ -707,7 +702,7 @@ def max_retries_per_request_hit(kwargs: Mapping[str, object], num_retries_per_re
 
 
 def get_or_create_metadata_bucket(
-    request_data: dict,
+    request_data: MutableMapping[str, object],
 ) -> tuple[Literal["metadata", "litellm_metadata"], dict]:
     """
     Return the proxy-internal metadata bucket for this request, creating it if absent.
@@ -723,6 +718,10 @@ def get_or_create_metadata_bucket(
         metadata_bucket = {}
         request_data[metadata_key] = metadata_bucket
     return metadata_key, metadata_bucket
+
+
+def claude_subscription_covers_cost(usage: "ClaudeSubscriptionUsage | None") -> bool:
+    return usage is not None and not usage["is_overage"] and not litellm.price_subscriptions_at_api_rates
 
 
 def proxy_stamped_used_client_oauth_token(metadata: object, litellm_params: Mapping[str, object] | None) -> object:
@@ -935,9 +934,9 @@ _get_parent_otel_span_from_kwargs = get_parent_otel_span_from_kwargs
 
 
 def process_response_headers(
-    response_headers: httpx.Headers | dict,
+    response_headers: httpx.Headers | Mapping[str, _Value],
     preserve_litellm_internal_headers: bool = False,
-) -> dict:
+) -> dict[str, _Value | str]:
     """
     `preserve_litellm_internal_headers` must only be True when the input is a
     LiteLLM-owned dict (e.g. `_hidden_params["additional_headers"]` that has
@@ -956,9 +955,9 @@ def process_response_headers(
     # must never be treated as LiteLLM-owned, regardless of caller intent.
     _preserve: Final = preserve_litellm_internal_headers and isinstance(response_headers, dict)
 
-    openai_headers: Final = {}
-    processed_headers: Final = {}
-    additional_headers = {}
+    openai_headers: Final[dict[str, _Value | str]] = {}
+    processed_headers: Final[dict[str, _Value | str]] = {}
+    additional_headers: dict[str, _Value | str] = {}
 
     for k, v in response_headers.items():
         if k in OPENAI_RESPONSE_HEADERS:  # return openai-compatible headers
@@ -987,8 +986,6 @@ def preserve_upstream_non_openai_attributes(model_response: "ModelResponseStream
     """
     Preserve non-OpenAI attributes from the original chunk.
     """
-    # Access model_fields on the class, not the instance, to avoid Pydantic 2.11+ deprecation warnings
-    expected_keys: Final = frozenset(type(model_response).model_fields) | frozenset({"usage"})
     chunk_model: Final = original_chunk if isinstance(original_chunk, BaseModel) else None
     if chunk_model is None:
         raise AttributeError(
@@ -996,27 +993,33 @@ def preserve_upstream_non_openai_attributes(model_response: "ModelResponseStream
             name="model_fields",
             obj=type(original_chunk),
         )
+    _assign_attributes(model_response, upstream_non_openai_attributes(type(model_response), chunk_model))
+
+
+def upstream_non_openai_attributes(
+    model_response_type: type[BaseModel], original_chunk: BaseModel
+) -> tuple[tuple[str, object], ...]:
+    expected_keys: Final = frozenset(model_response_type.model_fields) | frozenset({"usage"})
     candidate_keys: Final = tuple(
         key
-        for key in (*type(chunk_model).model_fields, *(chunk_model.__pydantic_extra__ or {}))
+        for key in (*type(original_chunk).model_fields, *(original_chunk.__pydantic_extra__ or {}))
         if key not in expected_keys
     )
     if not candidate_keys:
-        return
+        return ()
     candidate_values: Final[tuple[tuple[str, object], ...]] = tuple(
         (
             key,
             cast(  # cast-ok: Pydantic extras are scalar-checked before assignment
                 object,
-                getattr(chunk_model, key),
+                getattr(original_chunk, key),
             ),
         )
         for key in candidate_keys
     )
     if all(value is None or isinstance(value, (str, int, float, bool)) for _, value in candidate_values):
-        _assign_attributes(model_response, candidate_values)
-        return
-    _assign_attributes(model_response, chunk_model.model_dump(include=set(candidate_keys)).items())
+        return candidate_values
+    return tuple(original_chunk.model_dump(include=set(candidate_keys)).items())
 
 
 def _assign_attributes(target: BaseModel, values: Iterable[tuple[str, object]]) -> None:
@@ -1077,7 +1080,7 @@ def safe_deep_copy(data):
 
 
 def independent_snapshot(
-    data: dict,  # mutable-ok: caller-defined request-payload shape
+    data: dict[str, _Value],  # mutable-ok: caller-defined request-payload shape
 ) -> dict:  # mutable-ok: caller-defined request-payload shape
     """
     A copy of ``data`` whose top-level keys are deep-copied independently
@@ -1130,7 +1133,7 @@ def independent_snapshot(
     return {key: _copied_value(key, value) for key, value in sanitized.items()}
 
 
-def filter_exceptions_from_params(data: object, max_depth: int = 20) -> object:
+def filter_exceptions_from_params(data: object, max_depth: int = 20, keep_none: bool = False) -> object:
     """
     Recursively filter out Exception objects and callable objects from dicts/lists.
 
@@ -1142,27 +1145,27 @@ def filter_exceptions_from_params(data: object, max_depth: int = 20) -> object:
     Args:
         data: The data structure to filter (dict, list, or any other type)
         max_depth: Maximum recursion depth to prevent infinite loops
+        keep_none: Keep None values and None list entries instead of dropping them
 
     Returns:
         Filtered data structure with Exception and callable objects removed, or None if the
         entire input was an Exception or callable
     """
-    return _filter_exceptions_from_params(data, max_depth)
+    return _filter_exceptions_from_params(data, max_depth, keep_none)
 
 
-def _filter_exceptions_from_params(data: object, max_depth: int) -> object:
+def _is_unserializable(value: object) -> bool:
+    return (
+        isinstance(value, Exception)
+        or (callable(value) and not isinstance(value, type))
+        or type(value).__name__ in ("Logging", "LiteLLMLoggingObj", "Router")
+    )
+
+
+def _filter_exceptions_from_params(data: object, max_depth: int, keep_none: bool) -> object:
     if max_depth <= 0:
         return data
-
-    # Skip exception objects
-    if isinstance(data, Exception):
-        return None
-    # Skip callable objects (functions, methods, lambdas) but not classes (type objects)
-    if callable(data) and not isinstance(data, type):
-        return None
-    # Skip known non-serializable object types (Logging, Router, etc.)
-    obj_type_name: Final = type(data).__name__
-    if obj_type_name in ["Logging", "LiteLLMLoggingObj", "Router"]:
+    if _is_unserializable(data):
         return None
 
     if isinstance(data, dict):
@@ -1172,8 +1175,8 @@ def _filter_exceptions_from_params(data: object, max_depth: int) -> object:
             if isinstance(v, Exception) or (callable(v) and not isinstance(v, type)):
                 continue
             try:
-                filtered = _filter_exceptions_from_params(v, max_depth - 1)
-                if filtered is not None:
+                filtered = _filter_exceptions_from_params(v, max_depth - 1, keep_none)
+                if filtered is not None or (keep_none and v is None):
                     result[k] = filtered
             except Exception:
                 # Skip values that cause errors during filtering
@@ -1186,8 +1189,8 @@ def _filter_exceptions_from_params(data: object, max_depth: int) -> object:
             if isinstance(item, Exception) or (callable(item) and not isinstance(item, type)):
                 continue
             try:
-                filtered = _filter_exceptions_from_params(item, max_depth - 1)
-                if filtered is not None:
+                filtered = _filter_exceptions_from_params(item, max_depth - 1, keep_none)
+                if filtered is not None or (keep_none and item is None):
                     result_list.append(filtered)
             except Exception:
                 # Skip items that cause errors during filtering
@@ -1252,6 +1255,9 @@ RESPONSE_COST_HEADER: Final = "llm_provider-x-litellm-response-cost"
 _NO_HEADERS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
+UPSTREAM_BILLS_REFUSALS_HIDDEN_PARAM: Final = "upstream_bills_refusals"
+
+
 class _CarriesHiddenParams(Protocol):
     _hidden_params: dict[str, object]  # mutable-ok: the responses billed here keep hidden params in a plain dict
 
@@ -1308,6 +1314,11 @@ def override_stamped_response_cost(response: _CarriesHiddenParams, cost: float) 
     set_response_cost_in_hidden_params(response, cost)
     hidden_params: Final = response.hidden_params
     hidden_params["response_cost"] = cost
+
+
+def mark_upstream_bills_refusals(response: _CarriesHiddenParams) -> None:
+    hidden_params: Final = response.hidden_params
+    hidden_params[UPSTREAM_BILLS_REFUSALS_HIDDEN_PARAM] = True
 
 
 def chunk_usage(chunk: object) -> object:
@@ -1406,13 +1417,15 @@ _PROVIDER_HEADERS_ADAPTER: Final = TypeAdapter(Mapping[str, str])
 
 
 def set_provider_response_headers_in_hidden_params(
-    response: _CarriesHiddenParams, headers: httpx.Headers | Mapping[str, str]
+    response: _CarriesHiddenParams,
+    headers: httpx.Headers | Mapping[str, str],
+    process_headers: Callable[[Mapping[str, str]], Mapping[str, object]] = process_response_headers,
 ) -> None:
     hidden_params: Final = response.hidden_params
     existing_additional_headers: Final[object] = hidden_params.get("additional_headers")
     raw_headers: Final[dict[str, str]] = dict(headers)  # mutable-ok: stored as the plain-dict hidden param
     additional_headers: Final[dict[str, object]] = {  # mutable-ok: assigned into the plain-dict hidden params
-        **process_response_headers(raw_headers),
+        **process_headers(raw_headers),
         **(existing_additional_headers if isinstance(existing_additional_headers, Mapping) else _NO_HEADERS),
     }
     hidden_params["headers"] = raw_headers

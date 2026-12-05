@@ -1,15 +1,17 @@
-import asyncio, importlib, re
 import ast
+import asyncio
 import base64
-import copy
 import contextlib
 import contextvars
+import copy
+import importlib
 import io
 import itertools
 import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 import uuid
@@ -29,7 +31,6 @@ import respx
 from jsonschema import Draft7Validator, validate
 
 import litellm
-from litellm.exceptions import MidStreamFallbackError
 from litellm._internal_context import is_internal_call
 from litellm._logging import (
     CorrelationContextFilter,
@@ -42,12 +43,12 @@ from litellm.caching.caching import Cache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MOCK_RESPONSE_COMPLETION_TOKEN_COUNT
+from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import Abort, CallContext, CustomLoggerV2, Field, Hook, Patch, on
 from litellm.integrations.custom_logger_v2.host import V2Outcome
 from litellm.integrations.humanloop import HumanloopLogger
-from litellm.llms.base_llm.audio_transcription.transformation import BaseAudioTranscriptionConfig
 from litellm.integrations.langfuse.langfuse_prompt_management import LangfusePromptManagement
 from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.duration_parser import (
@@ -55,25 +56,30 @@ from litellm.litellm_core_utils.duration_parser import (
     duration_in_seconds,
 )
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.model_cost_table import publish
+from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
 from litellm.litellm_core_utils.thread_pool_executor import executor as logging_executor
+from litellm.llms.base_llm.audio_transcription.transformation import BaseAudioTranscriptionConfig
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, headers
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
-from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.proxy._types import SpendLogsPayload
 from litellm.proxy.db.request_error_tracking import status_code_from_metadata
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy.utils import is_valid_api_key
 from litellm.responses.main import aresponses, responses
+from litellm.secret_managers.main import oidc_cache
 from litellm.types.caching import CachingSupportedCallTypes
 from litellm.types.integrations.custom_logger import HEADROOM_CONVERTED_STREAM_KEY, STREAM_OPTIONS_STASH_KEYS
+from litellm.types.integrations.slack_alerting import CallInfo, Litellm_EntityType
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.router import CredentialLiteLLMParams, GenericLiteLLMParams, LiteLLM_Params
 from litellm.types.utils import (
-    CredentialItem,
     ADDRESSED_RESPONSE_ID_FIELD,
     CallTypes,
     Choices,
+    CredentialItem,
     Delta,
     EmbeddingResponse,
     ImageResponse,
@@ -90,32 +96,31 @@ from litellm.types.utils import (
     all_litellm_params,
     bedrock_batch_litellm_params,
 )
-from litellm.secret_managers.main import oidc_cache
 from litellm.types.videos.main import VideoObject
 from litellm.utils import (
-    acredential_updates,
-    add_custom_logger_callback_to_specific_event,
-    check_valid_key,
     CustomStreamWrapper,
-    filter_out_litellm_params,
-    get_applied_guardrails,
-    get_llm_provider,
-    get_optional_params_embeddings,
     ProviderConfigManager,
     _check_provider_match,
-    get_potential_model_names,
     _is_litellm_router_call,
     _is_streaming_request,
     _run_success_deployment_hook_on_converted_chat_stream,
     _snapshot_exception_for_hook,
+    acredential_updates,
+    add_custom_logger_callback_to_specific_event,
     async_post_call_failure_deployment_hook,
     async_post_call_success_deployment_hook,
     async_pre_call_deployment_hook,
     calculate_max_parallel_requests,
+    check_valid_key,
     client,
+    filter_out_litellm_params,
+    get_applied_guardrails,
+    get_llm_provider,
     get_non_default_completion_params,
+    get_optional_params_embeddings,
     get_optional_params_image_gen,
     get_optional_params_transcription,
+    get_potential_model_names,
     get_prompt_cache_min_tokens,
     get_supported_openai_params,
     get_token_count,
@@ -123,12 +128,10 @@ from litellm.utils import (
     is_cached_message,
     is_prompt_caching_valid_prompt,
     trim_messages,
-    validate_environment,
-    validate_chat_completion_tool_choice,
     validate_and_fix_openai_messages,
+    validate_chat_completion_tool_choice,
+    validate_environment,
 )
-from litellm.litellm_core_utils.model_cost_table import publish
-from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
 
 
 @pytest.mark.parametrize("root_base_model", [42, ["gemini-3.5-flash"], {"model": "gemini-3.5-flash"}])
@@ -1061,6 +1064,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "cache_read_input_audio_token_cost": {"type": "number"},
             "cache_read_input_audio_token_cost_batches": {"type": "number"},
             "cache_read_input_image_token_cost_batches": {"type": "number"},
+            "cache_read_input_image_token_cost_priority": {"type": "number"},
             "cache_read_input_audio_token_cost_flex": {"type": "number"},
             "cache_read_input_audio_token_cost_priority": {"type": "number"},
             "cache_read_input_image_token_cost": {"type": "number"},
@@ -1133,6 +1137,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "input_cost_per_token_above_128k_tokens": {"type": "number"},
             "input_cost_per_audio_token_batches": {"type": "number"},
             "input_cost_per_image_token_batches": {"type": "number"},
+            "input_cost_per_image_token_priority": {"type": "number"},
             "input_cost_per_token_batches": {"type": "number"},
             "input_cost_per_video_token_batches": {"type": "number"},
             "input_cost_per_token_cache_hit": {"type": "number"},
@@ -1170,6 +1175,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                     "guardrail",
                     "image_generation",
                     "video_generation",
+                    "3d_generation",
                     "moderation",
                     "rerank",
                     "realtime",
@@ -1193,6 +1199,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "output_cost_per_billable_unit": {"type": "number"},
             "output_cost_per_image_token": {"type": "number"},
             "output_cost_per_image_token_batches": {"type": "number"},
+            "output_cost_per_image_token_flex": {"type": "number"},
             "output_cost_per_image_token_priority": {"type": "number"},
             "output_cost_per_video_token": {"type": "number"},
             "output_cost_per_pixel": {"type": "number"},
@@ -1235,6 +1242,15 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "rpm": {"type": "number"},
             "source": {"type": "string"},
             "comment": {"type": "string"},
+            "scheduled_pricing": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"effective_at": {"type": "string"}, "source": {"type": "string"}},
+                    "required": ["effective_at"],
+                    "additionalProperties": {"type": ["number", "null"], "minimum": 0},
+                },
+            },
             "supports_assistant_prefill": {"type": "boolean"},
             "supports_anthropic_compaction": {"type": "boolean"},
             "supports_audio_input": {"type": "boolean"},
@@ -1248,12 +1264,14 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_nova_canvas_image_edit": {"type": "boolean"},
             "supports_parallel_function_calling": {"type": "boolean"},
             "supports_parallel_tool_use_config": {"type": "boolean"},
+            "supports_tool_schema_defs": {"type": "boolean"},
             "supports_pdf_input": {"type": "boolean"},
             "supports_part_media_resolution": {"type": "boolean"},
             "supports_media_in_tool_response": {"type": "boolean"},
             "prompt_cache_min_tokens": {"type": "number"},
             "supports_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_bedrock_converse_cache_point": {"type": "boolean"},
+            "supports_bedrock_tool_cache_point": {"type": "boolean"},
             "supports_openai_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_thinking_cache_preservation": {"type": "boolean"},
             "supports_configuration_update_input_item": {"type": "boolean"},
@@ -1264,6 +1282,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_tool_search": {"type": "boolean"},
             "supports_video_input": {"type": "boolean"},
             "supports_box_questions": {"type": "boolean"},
+            "supports_continuous_language_detection": {"type": "boolean"},
             "supports_vision": {"type": "boolean"},
             "supports_web_search": {"type": "boolean"},
             "token_count_framing": {"type": "integer"},
@@ -1302,11 +1321,13 @@ _COST_MAP_ROW_SCHEMA: Final = {
                 "enum": ["none", "minimal", "low", "medium", "high", "xhigh"],
             },
             "supports_adaptive_thinking": {"type": "boolean"},
+            "supports_between_tools_thinking": {"type": "boolean"},
             "supports_anthropic_thinking_payload": {"type": "boolean"},
             "supports_legacy_thinking": {"type": "boolean"},
             "thinking_always_on": {"type": "boolean"},
             "thinking_on_by_default": {"type": "boolean"},
             "supports_mid_conversation_system": {"type": "boolean"},
+            "supports_per_turn_effort": {"type": "boolean"},
             "supports_sampling_params": {"type": "boolean"},
             "supports_search_tools_with_functions": {"type": "boolean"},
             "supports_output_config": {"type": "boolean"},
@@ -1329,6 +1350,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             },
             "bedrock_converse_supports_strict_tools": {"type": "boolean"},
             "supports_regex_lookaround": {"type": "boolean"},
+            "supports_all_json_schema_keywords": {"type": "boolean"},
             "tpm": {"type": "number"},
             "supported_endpoints": {
                 "type": "array",
@@ -1511,6 +1533,12 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
         raise AssertionError(error_message)
 
 
+@pytest.mark.parametrize("value, valid", [(True, True), (False, True), ("true", False), (None, False)])
+def test_cost_map_schema_requires_boolean_between_tools_capability(value: object, valid: bool) -> None:
+    row: Final = {"supports_between_tools_thinking": value}
+    assert Draft7Validator(_COST_MAP_ROW_SCHEMA).is_valid({"synthetic-thinking-model": row}) is valid
+
+
 def test_cost_map_schema_accepts_vertex_modality_and_context_tiers() -> None:
     row: Final = {
         "litellm_provider": "vertex_ai",
@@ -1527,6 +1555,7 @@ def test_cost_map_schema_accepts_vertex_modality_and_context_tiers() -> None:
         "input_cost_per_audio_token_above_200k_tokens_batches": 8e-6,
         "output_cost_per_image_token_priority": 9e-6,
         "output_cost_per_image_token_batches": 10e-6,
+        "output_cost_per_image_token_flex": 11e-6,
     }
 
     assert Draft7Validator(_COST_MAP_ROW_SCHEMA).is_valid({"synthetic-vertex-tier-model": row})
@@ -1941,10 +1970,10 @@ def test_vertex_params_not_stripped_for_vertex_family(model, custom_llm_provider
         assert optional_params["vertex_location"] == "us-central1"
 
 
-from litellm.utils import supports_function_calling
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from litellm import acompletion, completion
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.utils import supports_function_calling
+from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
 class TestProxyFunctionCalling:
@@ -3277,7 +3306,7 @@ class TestProxyLoggingBudgetAlerts:
         await proxy_logging.budget_alerts(type="token_budget", user_info=user_info)
 
         proxy_logging.slack_alerting_instance.budget_alerts.assert_called_once_with(
-            type="token_budget", user_info=user_info
+            type="token_budget", user_info=user_info, owner_email_is_dedicated=False
         )
 
     async def test_budget_alerts_with_email_only(self):
@@ -3289,7 +3318,7 @@ class TestProxyLoggingBudgetAlerts:
         proxy_logging.alerting = ["email"]
         proxy_logging.email_logging_instance = AsyncMock()
 
-        user_info = MagicMock()
+        user_info: Final = CallInfo(spend=0.0, event_group=Litellm_EntityType.TEAM)
 
         await proxy_logging.budget_alerts(type="team_budget", user_info=user_info)
 
@@ -3321,12 +3350,12 @@ class TestProxyLoggingBudgetAlerts:
         proxy_logging.slack_alerting_instance = AsyncMock()
         proxy_logging.email_logging_instance = AsyncMock()
 
-        user_info = MagicMock()
+        user_info: Final = CallInfo(spend=0.0, event_group=Litellm_EntityType.PROXY)
 
         await proxy_logging.budget_alerts(type="proxy_budget", user_info=user_info)
 
         proxy_logging.slack_alerting_instance.budget_alerts.assert_called_once_with(
-            type="proxy_budget", user_info=user_info
+            type="proxy_budget", user_info=user_info, owner_email_is_dedicated=False
         )
         proxy_logging.email_logging_instance.budget_alerts.assert_called_once_with(
             type="proxy_budget", user_info=user_info
@@ -3354,12 +3383,12 @@ class TestProxyLoggingBudgetAlerts:
         proxy_logging.slack_alerting_instance = AsyncMock()
         proxy_logging.email_logging_instance = AsyncMock()
 
-        user_info = MagicMock()
+        user_info: Final = CallInfo(spend=0.0, event_group=Litellm_EntityType.USER)
 
         await proxy_logging.budget_alerts(type=alert_type, user_info=user_info)
 
         proxy_logging.slack_alerting_instance.budget_alerts.assert_called_once_with(
-            type=alert_type, user_info=user_info
+            type=alert_type, user_info=user_info, owner_email_is_dedicated=False
         )
         proxy_logging.email_logging_instance.budget_alerts.assert_called_once_with(type=alert_type, user_info=user_info)
 
@@ -5745,10 +5774,10 @@ def test_reapply_runtime_registrations_replays_register_model_overrides(
     the model reverts to upstream pricing.
     """
     from litellm import utils as litellm_utils
+    from litellm.litellm_core_utils.model_cost_table import publish
     from litellm.utils import (
         reapply_runtime_model_cost_registrations,
     )
-    from litellm.litellm_core_utils.model_cost_table import publish
 
     # Only the recorded half is under test here; the live-router rebuild is covered
     # in test_router_model_cost_isolation.py. Routers built by earlier tests in this
@@ -5802,10 +5831,10 @@ def test_reapply_runtime_registrations_drops_request_scoped_registrations(monkey
     the catalog generation it was applied to and silently beat fresh upstream
     pricing forever, while a durable override registered alongside it survives.
     """
+    from litellm.litellm_core_utils.model_cost_table import publish
     from litellm.utils import (
         reapply_runtime_model_cost_registrations,
     )
-    from litellm.litellm_core_utils.model_cost_table import publish
 
     saved_model_cost = litellm.model_cost
     try:
@@ -5877,11 +5906,11 @@ class _EntryReadDuringARegistration(dict[str, object]):
 def test_request_path_cost_map_walks_survive_a_registration_mid_walk(
     monkeypatch: pytest.MonkeyPatch, walk: str
 ) -> None:
-    from litellm.llms.fal_ai.cost_calculator import _keyed_rows
+    from litellm.cost.image.providers.fal_ai import _keyed_rows
+    from litellm.litellm_core_utils.model_cost_table import publish
     from litellm.llms.fireworks_ai.chat.transformation import FireworksAIConfig
     from litellm.llms.ollama.common_utils import OllamaModelInfo
     from litellm.llms.openai.chat.gpt_reasoning_transformation import _catalogue_declares_default_effort
-    from litellm.litellm_core_utils.model_cost_table import publish
 
     walks: Final[Mapping[str, Callable[[], object]]] = {
         "fal_ai": lambda: _keyed_rows("lit-5853-model", "standard"),
@@ -6182,6 +6211,258 @@ async def test_success_deployment_hook_raising_keeps_earlier_hook_rewrite(monkey
     assert result is not original
     assert result.choices[0].message.content == "rewritten by deployment hook"
     assert trailing_hook.seen_responses == (result,)
+
+
+_VLLM_PARIS_TOKEN_IDS: Final = [785, 6722, 315, 9625, 374, 12095, 13]
+
+
+def _mock_vllm_chat_answer(monkeypatch: pytest.MonkeyPatch, answer: str) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx.post("http://vllm.invalid/v1/chat/completions").respond(
+        json={
+            "id": "chatcmpl-vllm",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "Qwen/Qwen3-0.6B",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "token_ids": _VLLM_PARIS_TOKEN_IDS,
+                    "message": {"role": "assistant", "content": answer},
+                    "logprobs": {"content": [{"token": answer, "logprob": -0.1, "bytes": None, "top_logprobs": []}]},
+                }
+            ],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12},
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "served_answer", "served_token_ids"),
+    [
+        ("The capital of France is Paris.", "The capital of France is [KEYWORD_REDACTED].", None),
+        ("The capital of France is Lyon.", "The capital of France is Lyon.", _VLLM_PARIS_TOKEN_IDS),
+    ],
+    ids=["masked", "untouched"],
+)
+@respx.mock
+async def test_model_level_masking_guardrail_drops_vllm_token_data_of_the_answer_it_rewrote(
+    monkeypatch: pytest.MonkeyPatch, answer: str, served_answer: str, served_token_ids: object
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
+        ContentFilterGuardrail,
+    )
+    from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
+
+    mask_paris: Final = ContentFilterGuardrail(
+        guardrail_name="mask-paris",
+        blocked_words=[BlockedWord(keyword="Paris", action=ContentFilterAction.MASK)],
+        event_hook=GuardrailEventHooks.post_call,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [mask_paris])
+    _mock_vllm_chat_answer(monkeypatch, answer)
+
+    response: Final = await litellm.acompletion(
+        model="hosted_vllm/Qwen/Qwen3-0.6B",
+        api_base="http://vllm.invalid/v1",
+        messages=[{"role": "user", "content": "What is the capital of France?"}],
+        return_token_ids=True,
+        guardrails=["mask-paris"],
+        num_retries=0,
+    )
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == served_answer
+    assert response.choices[0].provider_specific_fields["token_ids"] == served_token_ids
+    assert (getattr(response.choices[0], "logprobs", None) is None) is (served_token_ids is None)
+    assert mask_paris.post_call_already_checked({}, response) is True
+
+
+class _SearchResultsDeploymentHook(CustomLogger):
+    async def async_post_call_success_deployment_hook(
+        self, request_data: dict[str, object], response: object, call_type: CallTypes | None
+    ) -> ModelResponse | None:
+        if not isinstance(response, ModelResponse):
+            return None
+        choice: Final = response.choices[0]
+        if not isinstance(choice, Choices):
+            return None
+        cited_message: Final = choice.message.model_copy(
+            update={
+                "provider_specific_fields": {
+                    **(choice.message.provider_specific_fields or {}),
+                    "search_results": [{"object": "vector_store.search_results.page", "data": []}],
+                }
+            }
+        )
+        return response.model_copy(update={"choices": [choice.model_copy(update={"message": cited_message})]})
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_deployment_hook_that_only_attaches_search_results_keeps_vllm_token_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_SearchResultsDeploymentHook()])
+    _mock_vllm_chat_answer(monkeypatch, "The capital of France is Paris.")
+
+    response: Final = await litellm.acompletion(
+        model="hosted_vllm/Qwen/Qwen3-0.6B",
+        api_base="http://vllm.invalid/v1",
+        messages=[{"role": "user", "content": "What is the capital of France?"}],
+        return_token_ids=True,
+        num_retries=0,
+    )
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.provider_specific_fields["search_results"][0]["data"] == []
+    assert response.choices[0].provider_specific_fields["token_ids"] == _VLLM_PARIS_TOKEN_IDS
+    assert getattr(response.choices[0], "logprobs", None) is not None
+
+
+_VLLM_ROME_TOKEN_IDS: Final = [785, 6722, 315, 15344, 374, 21718, 13]
+
+
+class _ReaskingDeploymentHook(CustomLogger):
+    async def async_post_call_success_deployment_hook(
+        self, request_data: dict[str, object], response: object, call_type: CallTypes | None
+    ) -> ModelResponse | None:
+        if not isinstance(response, ModelResponse):
+            return None
+        choice: Final = response.choices[0]
+        if not isinstance(choice, Choices):
+            return None
+        rome: Final = choice.model_copy(
+            update={
+                "message": choice.message.model_copy(update={"content": "The capital of Italy is Rome."}),
+                "token_ids": _VLLM_ROME_TOKEN_IDS,
+                "provider_specific_fields": {"token_ids": _VLLM_ROME_TOKEN_IDS},
+                "logprobs": None,
+            }
+        )
+        return response.model_copy(update={"choices": [rome]})
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_model_level_masking_guardrail_drops_token_data_of_a_new_answer_an_earlier_hook_returned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
+        ContentFilterGuardrail,
+    )
+    from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
+
+    mask_rome: Final = ContentFilterGuardrail(
+        guardrail_name="mask-rome",
+        blocked_words=[BlockedWord(keyword="Rome", action=ContentFilterAction.MASK)],
+        event_hook=GuardrailEventHooks.post_call,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_ReaskingDeploymentHook(), mask_rome])
+    _mock_vllm_chat_answer(monkeypatch, "The capital of France is Paris.")
+
+    response: Final = await litellm.acompletion(
+        model="hosted_vllm/Qwen/Qwen3-0.6B",
+        api_base="http://vllm.invalid/v1",
+        messages=[{"role": "user", "content": "What is the capital of France?"}],
+        return_token_ids=True,
+        guardrails=["mask-rome"],
+        num_retries=0,
+    )
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "The capital of Italy is [KEYWORD_REDACTED]."
+    assert response.choices[0].provider_specific_fields["token_ids"] is None
+
+
+def _masking_patch(view: object, word: str) -> Patch | None:
+    response: Final = getattr(view, "response")  # noqa: B009  # the view's declared field
+    if not isinstance(response, ModelResponse):
+        return None
+    masked: Final = response.model_copy(deep=True)
+    choice: Final = masked.choices[0]
+    if not isinstance(choice, Choices) or choice.message.content is None:
+        return None
+    choice.message.content = choice.message.content.replace(word, "[MASKED]")
+    return Patch().set(Field.response, masked)
+
+
+class _ParisMaskingDeploymentV2(CustomLoggerV2):
+    @on(Hook.post_deployment_success, reads={Field.response}, writes={Field.response})
+    async def post_success(self, view: object, ctx: CallContext[object]) -> Patch | None:
+        return _masking_patch(view, "Paris")
+
+
+class _RomeMaskingDeploymentV2(CustomLoggerV2):
+    @on(Hook.post_deployment_success, reads={Field.response}, writes={Field.response})
+    async def post_success(self, view: object, ctx: CallContext[object]) -> Patch | None:
+        return _masking_patch(view, "Rome")
+
+
+class _RomeReaskingDeploymentV2(CustomLoggerV2):
+    @on(Hook.post_deployment_success, reads={Field.response}, writes={Field.response})
+    async def post_success(self, view: object, ctx: CallContext[object]) -> Patch | None:
+        rome: Final = await _ReaskingDeploymentHook().async_post_call_success_deployment_hook(
+            {}, getattr(view, "response"), None  # noqa: B009  # the view's declared field
+        )
+        return None if rome is None else Patch().set(Field.response, rome)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_v2_deployment_callback_that_masks_the_answer_drops_vllm_token_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ParisMaskingDeploymentV2()])
+    _mock_vllm_chat_answer(monkeypatch, "The capital of France is Paris.")
+
+    response: Final = await litellm.acompletion(
+        model="hosted_vllm/Qwen/Qwen3-0.6B",
+        api_base="http://vllm.invalid/v1",
+        messages=[{"role": "user", "content": "What is the capital of France?"}],
+        return_token_ids=True,
+        num_retries=0,
+    )
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "The capital of France is [MASKED]."
+    assert response.choices[0].provider_specific_fields["token_ids"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("callbacks", "served_answer", "served_token_ids"),
+    [
+        (
+            [_RomeReaskingDeploymentV2(), _RomeMaskingDeploymentV2()],
+            "The capital of Italy is [MASKED].",
+            None,
+        ),
+        ([_RomeReaskingDeploymentV2()], "The capital of Italy is Rome.", _VLLM_ROME_TOKEN_IDS),
+    ],
+    ids=["masked-by-a-later-v2-callback", "left-alone"],
+)
+@respx.mock
+async def test_v2_deployment_callbacks_check_token_data_of_a_new_answer_after_each_callback(
+    monkeypatch: pytest.MonkeyPatch, callbacks: list[CustomLoggerV2], served_answer: str, served_token_ids: object
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", callbacks)
+    _mock_vllm_chat_answer(monkeypatch, "The capital of France is Paris.")
+
+    response: Final = await litellm.acompletion(
+        model="hosted_vllm/Qwen/Qwen3-0.6B",
+        api_base="http://vllm.invalid/v1",
+        messages=[{"role": "user", "content": "What is the capital of France?"}],
+        return_token_ids=True,
+        num_retries=0,
+    )
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == served_answer
+    assert response.choices[0].provider_specific_fields["token_ids"] == served_token_ids
 
 
 class _GuardrailBlocked(Exception):
@@ -9087,6 +9368,8 @@ def test_completion_finishes_response_metadata_before_handing_the_response_to_th
 def test_get_model_info_gemini(monkeypatch):
     """
     Check rate-limit metadata for supported non-video Gemini model families.
+    Gemini 4 Live and Live Translate list RPM as "Not set" in every tier:
+    https://ai.google.dev/gemini-api/docs/rate-limits#gemini-4-live
     """
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     litellm.model_cost = litellm.get_model_cost_map(url="")
@@ -9108,7 +9391,8 @@ def test_get_model_info_gemini(monkeypatch):
             and "genie" not in model
         ):
             assert info.get("tpm") is not None, f"{model} does not have tpm"
-            assert info.get("rpm") is not None, f"{model} does not have rpm"
+            if model not in ("gemini/gemini-4-live", "gemini/gemini-4-live-translate"):
+                assert info.get("rpm") is not None, f"{model} does not have rpm"
 
 
 def test_register_model_without_a_provider_never_inherits_another_providers_entry(
@@ -9173,6 +9457,103 @@ def test_register_model_over_a_builtin_row_bills_explicit_cache_hits(
         assert litellm.completion_cost(completion_response=explicit_hit, model=key) == pytest.approx(
             1000 * billed_cache_read_rate
         )
+    finally:
+        publish(litellm.model_cost)
+
+
+@pytest.mark.parametrize(
+    "registered_prices, named_prices",
+    [
+        pytest.param(
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06},
+            "cache_read_input_token_cost and cache_creation_input_token_cost",
+            id="input-priced",
+        ),
+        pytest.param(
+            {"output_cost_per_token": 5e-06},
+            "cache_read_input_token_cost and cache_creation_input_token_cost",
+            id="output-only",
+        ),
+        pytest.param({"max_tokens": 4096}, None, id="unpriced"),
+        pytest.param(
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06, "cache_creation_input_token_cost": 1.25e-06},
+            "cache_read_input_token_cost",
+            id="cache-write-priced",
+        ),
+        pytest.param(
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06, "cache_read_input_token_cost": 1e-07},
+            None,
+            id="cache-read-priced",
+        ),
+        pytest.param(
+            {
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 5e-06,
+                "cache_read_input_token_cost": 1e-07,
+                "cache_creation_input_token_cost": 1.25e-06,
+            },
+            None,
+            id="cache-priced",
+        ),
+    ],
+)
+def test_register_model_warns_when_priced_tokens_leave_the_cache_read_price_unset(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    registered_prices: dict[str, float],
+    named_prices: str | None,
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import publish
+
+    key: Final = "unpriced-cache-warning-test-model"
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            litellm.register_model({key: registered_prices}, persist_across_reloads=False)
+        warnings: Final = [
+            record.getMessage() for record in caplog.records if f"register_model: model={key} " in record.getMessage()
+        ]
+        expected: Final = (
+            []
+            if named_prices is None
+            else [
+                f"register_model: model={key} has custom pricing but not in built-in cost map and no prefix/region "
+                "variant matched; cache tokens without a price of their own fall back to LiteLLM's default rate, "
+                f"usually this model's input price (0 when it has none). To price them separately, add {named_prices} "
+                "to model_info"
+            ]
+        )
+        assert warnings == expected
+    finally:
+        publish(litellm.model_cost)
+
+
+def test_router_deployment_with_custom_token_prices_on_a_builtin_model_with_a_cache_read_price_does_not_warn(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import publish
+
+    builtin_model: Final = next(
+        key
+        for key, row in litellm.model_cost.items()
+        if row.get("litellm_provider") == "openai"
+        and row.get("mode") == "chat"
+        and row.get("cache_read_input_token_cost") is not None
+        and row.get("cache_creation_input_token_cost") is None
+    )
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            litellm.Router(
+                model_list=[
+                    {
+                        "model_name": "builtin-with-custom-token-prices",
+                        "litellm_params": {"model": f"openai/{builtin_model}", "api_key": "sk-test"},
+                        "model_info": {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06},
+                    }
+                ]
+            )
+        assert [record.getMessage() for record in caplog.records if "register_model: model=" in record.getMessage()] == []
     finally:
         publish(litellm.model_cost)
 
@@ -9535,6 +9916,36 @@ def test_completion_message_without_role_is_a_400(messages: list[dict[str, str |
     assert exc_info.value.model == MODEL
     assert exc_info.value.llm_provider == "anthropic"
     assert exc_info.value.param == f"messages[{index}].role"
+    error_information: Final = StandardLoggingPayloadSetup.get_error_information(exc_info.value)
+    assert status_code_from_metadata({"error_information": error_information}) == 400
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
+@pytest.mark.parametrize(
+    ("messages", "param", "sent_type"),
+    [
+        (
+            [{"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "future_block", "value": "x"}]}],
+            "messages[0].content[1].type",
+            "'future_block'",
+        ),
+        (
+            [{"role": "system", "content": "Be brief."}, {"role": "user", "content": [{"text": "hi"}]}],
+            "messages[1].content[0].type",
+            "None",
+        ),
+    ],
+)
+def test_completion_user_content_part_of_unknown_type_is_a_400(
+    messages: list[dict[str, object]], param: str, sent_type: str
+):
+    """An unknown user content part type is the caller's mistake, rejected with the field named, never a 500."""
+    with pytest.raises(litellm.MalformedRequestFieldError, match=re.escape(f"'{param}': {sent_type}")) as exc_info:
+        litellm.completion(model=MODEL, messages=messages, mock_response="Hello there!")
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.model == MODEL
+    assert exc_info.value.llm_provider == "anthropic"
+    assert exc_info.value.param == param
     error_information: Final = StandardLoggingPayloadSetup.get_error_information(exc_info.value)
     assert status_code_from_metadata({"error_information": error_information}) == 400
 
@@ -10844,8 +11255,10 @@ def test_async_http_handler_force_ipv4(mock_async_client):
 
     This is prod test - we need to ensure that httpx always uses ipv4 when litellm.force_ipv4 is True
     """
-    import httpx
     import ssl
+
+    import httpx
+
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
     # Set force_ipv4 to True
@@ -11137,9 +11550,10 @@ def test_token_counter_with_image_url_with_detail_high():
 
     PROD TEST this is importat - Can impact latency very badly
     """
-    from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
-    from litellm._logging import verbose_logger
     import logging
+
+    from litellm._logging import verbose_logger
+    from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
 
     verbose_logger.setLevel(logging.DEBUG)
 
@@ -11357,10 +11771,10 @@ def test_add_custom_logger_callback_to_specific_event_e2e_failure(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_wrapper_kwargs_passthrough():
-    from litellm.utils import client
     from litellm.litellm_core_utils.litellm_logging import (
         Logging as LiteLLMLoggingObject,
     )
+    from litellm.utils import client
 
     mock_original = AsyncMock()
 
@@ -11549,6 +11963,19 @@ def test_add_openai_metadata():
     assert result == {
         "user_api_key_end_user_id": "123",
     }
+
+
+@pytest.mark.parametrize("customer_count", [0, 1, 16, 17])
+def test_affinity_bookkeeping_does_not_replace_provider_metadata(customer_count: int) -> None:
+    from litellm.constants import SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY
+    from litellm.utils import add_openai_metadata
+
+    customer_metadata: Final = {f"_customer_{index}": str(index) for index in range(customer_count)}
+    metadata: Final = {SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY: "deployment-A", **customer_metadata}
+    original: Final = dict(metadata)
+
+    assert add_openai_metadata(metadata) == add_openai_metadata(customer_metadata)
+    assert metadata == original
 
 
 def test_message_object():
@@ -12166,6 +12593,7 @@ def test_delta_tool_calls_sequential_indices():
     defaulting all tool calls to index=0.
     """
     import json
+
     from litellm.types.utils import Delta
 
     tool_calls_without_indices = [
@@ -13010,3 +13438,18 @@ async def test_post_deployment_failure_reaches_the_legacy_hook_and_keeps_the_rea
     assert type(recorder.failures[0]) is type(raised.value)
     assert recorder.failures[0] is not raised.value
     assert seen == (["v2", "legacy"] if with_v2 else ["legacy"])
+
+
+def test_changing_a_keyed_get_model_info_result_leaves_later_lookups_alone() -> None:
+    litellm.get_model_info.cache_clear()
+    try:
+        shared_before: Final = litellm.get_model_info("gpt-4o", custom_llm_provider="openai")["max_input_tokens"]
+        keyed: Final = cast(
+            dict[str, object], litellm.get_model_info("gpt-4o", custom_llm_provider="openai", api_key="caller-key")
+        )
+        keyed["max_input_tokens"] = -1
+        shared_after: Final = litellm.get_model_info("gpt-4o", custom_llm_provider="openai")["max_input_tokens"]
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert shared_after == shared_before

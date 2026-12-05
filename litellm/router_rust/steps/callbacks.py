@@ -17,7 +17,9 @@ which outcome callbacks the Python router would still have running for a request
 router core.
 """
 
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Final
@@ -26,7 +28,7 @@ from weakref import WeakSet
 from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.constants import PROMPT_CACHE_PIN_CACHE_MAX_SIZE
+from litellm.constants import PROMPT_CACHE_PIN_CACHE_MAX_SIZE, SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2.enums import Hook
 from litellm.integrations.custom_logger_v2.hook_point_fields import CandidateFields
@@ -39,11 +41,13 @@ from litellm.integrations.custom_logger_v2.legacy import (
 )
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.outcomes import Patch
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs, set_item
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
+from litellm.router_rust.steps.selection import pick_async, picked_id
 from litellm.router_strategy.base_routing_strategy import BaseRoutingStrategy
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
 from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
+from litellm.router_strategy.lowest_latency import LowestLatencyLoggingHandler
 from litellm.router_utils.global_callback_holders import (
     live_check_owners,
     routers_holding_global_callbacks,
@@ -70,7 +74,17 @@ if TYPE_CHECKING:
     from litellm.router_rust.surface.registry import HostRegistry
     from litellm.router_utils.cooldown_cache import CooldownCache
     from litellm.router_utils.global_callback_holders import GlobalCallbackHolder
+    from litellm.types.llms.openai import AllMessageValues
     from litellm.types.router import Deployment
+
+
+@dataclass(frozen=True, slots=True)
+class _PickScope:
+    name: str
+    input: object
+
+
+_PICK_SCOPE: Final[ContextVar[_PickScope | None]] = ContextVar("callback_filter_pick_scope", default=None)
 
 _AFFINITY_CHECKS: Final = (
     "deployment_affinity",
@@ -128,8 +142,10 @@ class OptionalChecks:
         hosted: "HostRegistry",
         ctx: object,
         arguments: Mapping[str, object],
+        strategy_of: Callable[[str, Mapping[str, object]], tuple[str | None, object]],
     ) -> None:
         self._owner: Final = owner
+        self._strategy_of: Final = strategy_of
         self._host: Final = host
         self._cache: Final = cache
         self._usage: Final = usage
@@ -221,7 +237,9 @@ class OptionalChecks:
                     model_ids=list(registered_ids), parent_otel_span=None
                 )
             )
-            await callback.async_repin_session_after_success(litellm_params, model_group, registered_ids - cooldown_ids)
+            await callback.async_repin_session_after_success(
+                litellm_params, model_group, registered_ids - cooldown_ids - _declined_session_pin(litellm_params)
+            )
         except Exception as error:  # noqa: BLE001  # optional pin updates must not interrupt success accounting
             verbose_router_logger.debug("Session re-pinning failed: %s", error)
 
@@ -235,7 +253,30 @@ class OptionalChecks:
             model_group_affinity_config=self.model_group_affinity_config,
             is_priority_group=self._is_priority_group,
             session_affinity_repin_on_failover=self.session_affinity_repin_on_failover,  # pyright: ignore[reportArgumentType]  # same
+            session_pin_admits=self._session_pin_admits,
         )
+
+    async def _session_pin_admits(
+        self,
+        model_group: str,
+        deployment: Mapping[str, object],
+        messages: "Sequence[AllMessageValues] | None",
+        request_kwargs: Mapping[str, object],
+    ) -> bool:
+        """A session pin holds unless latency-based routing, the request's effective strategy, would
+        skip the pinned deployment for its tpm/rpm limits."""
+        scope: Final = _PICK_SCOPE.get()
+        name: Final = model_group if scope is None else scope.name
+        pick_input: Final = request_kwargs.get("input") if scope is None else scope.input
+        strategy, selector = self._strategy_of(name, request_kwargs)
+        admits: Final = (
+            strategy != "latency-based-routing"
+            or not isinstance(selector, LowestLatencyLoggingHandler)
+            or await pick_async(strategy, selector, name, [dict(deployment)], messages, pick_input, None) is not None
+        )
+        if self.session_affinity_repin_on_failover:
+            _note_declined_session_pin(request_kwargs, None if admits else picked_id(deployment))
+        return admits
 
     def _own(self, callback: CustomLogger) -> None:
         if self.optional_callbacks is None:
@@ -470,10 +511,11 @@ class OptionalChecks:
             *self._policies_not_set_globally(),
         )
 
-    def has_filters(self) -> bool:
-        """Whether ``filter_deployments`` would run any callback: without one it keeps every deployment."""
+    def has_filters(self, request: Mapping[str, object]) -> bool:
+        """Whether ``filter_deployments`` would run a callback for ``request``: without one it keeps
+        every deployment."""
         callbacks: Final = tuple(self.routing_callbacks())
-        return any(filters_deployments(callback) for callback in callbacks) or (
+        return any(_filters_request(callback, request) for callback in callbacks) or (
             Hook.filter_deployments in CustomLoggerV2.declared_hooks
             and hook_subscribers(Hook.filter_deployments, callbacks, admit=Admit.every_logger).has_v2
         )
@@ -574,6 +616,29 @@ class OptionalChecks:
 _ENCRYPTED_PIN: Final = "_encrypted_content_affinity_pinned"
 
 
+def _note_declined_session_pin(request_kwargs: Mapping[str, object], declined_id: str | None) -> None:
+    """Record, in the request's own metadata, the session pin this pick declined, for the repin after its
+    success; a pick that keeps the pin clears an earlier attempt's record."""
+    bucket: Final = as_str_mapping(request_kwargs.get(get_metadata_variable_name_from_kwargs(request_kwargs)))
+    if bucket is not None and (
+        declined_id is not None or bucket.get(SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY) is not None
+    ):
+        set_item(bucket, SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY, declined_id)
+
+
+def _declined_session_pin(litellm_params: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(
+        declined
+        for field in ("metadata", "litellm_metadata")
+        if isinstance(
+            declined := (as_str_mapping(litellm_params.get(field)) or {}).get(
+                SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY
+            ),
+            str,
+        )
+    )
+
+
 def _request_with_failed_ids(request: Mapping[str, object], step: Mapping[str, object]) -> Mapping[str, object]:
     """The request as the filters read it in the Python router: the Rust walk holds what the Python
     one keeps in the attempt's kwargs, ``_excluded_deployment_ids`` from a weighted failover hop,
@@ -636,6 +701,14 @@ def filters_deployments(callback: object) -> bool:
     input unchanged, so only overriding filters are run."""
     base: Final[object] = CustomLogger.async_filter_deployments  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # untyped deployment dicts
     return isinstance(callback, CustomLogger) and type(callback).async_filter_deployments is not base  # pyright: ignore[reportUnknownMemberType]  # see above
+
+
+def _filters_request(callback: object, request: Mapping[str, object]) -> bool:
+    return (
+        isinstance(callback, CustomLogger)
+        and filters_deployments(callback)
+        and callback.filters_deployments_for(request)
+    )
 
 
 def filtered_ids(remaining: Iterable[object], candidates: Sequence[str]) -> list[str]:  # mutable-ok: a JSON list
@@ -758,17 +831,18 @@ class RustOptionalChecks:
         self._opt.release(selectors)
 
     async def _answer_callback_filters(
-        self, step: Mapping[str, object], request: Mapping[str, object], messages: object
+        self, step: Mapping[str, object], request: Mapping[str, object], messages: object, input: object
     ) -> tuple[object, BaseException | None]:
         """A ``callback_filters`` step: the remaining ids and the one a filter prefers, or a
         filter's error as an attempt failure with the error itself, which the caller keeps to raise."""
         from litellm.router_rust.core import attempt_failure
 
         candidates: Final = [str(id) for id in step.get("candidates") or ()]  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType, reportUnknownArgumentType]  # the step's id list
-        if not self._opt.has_filters():
+        if not self._opt.has_filters(request):
             return (list(dict.fromkeys(candidates)), None), None
         records: Final = self._records_of(candidates)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # RustCore's deployment dicts
         narrowed: Final = _request_with_failed_ids(request, step)
+        pick_scope: Final = _PICK_SCOPE.set(_PickScope(name=str(step.get("model")), input=input))
         try:
             remaining, preferred_id = await self._opt.filter_deployments(
                 str(step.get("model_group")),
@@ -778,6 +852,8 @@ class RustOptionalChecks:
             )
         except Exception as error:  # noqa: BLE001  # handed to the Rust core as the try's failure
             return attempt_failure(error), error
+        finally:
+            _PICK_SCOPE.reset(pick_scope)
         # A filter's pin lands on the request kwargs the pick goes on to read.
         if narrowed is not request and narrowed.get(_ENCRYPTED_PIN) and isinstance(request, dict):
             request[_ENCRYPTED_PIN] = True  # rebind-ok: the request dict the pick goes on to read
