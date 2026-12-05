@@ -88,6 +88,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
+    attribute_or_none,
     bind_budget_reservation_to_callbacks,
     normalize_drop_params,
     unbind_budget_reservation_from_callbacks,
@@ -898,6 +899,68 @@ def _remove_thought_signatures_from_messages(messages: list, thought_signature_s
         processed_messages.append(msg_dict)
 
     return processed_messages
+
+
+_THOUGHT_SIGNED_RESPONSES_ITEM_KEYS: Final = frozenset({"id", "call_id"})
+_RESPONSES_ITEM_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_ResponsesInputT: Final = TypeVar("_ResponsesInputT")
+
+
+def _responses_item_fields(item: object) -> Mapping[str, object] | None:
+    try:
+        return _RESPONSES_ITEM_FIELDS.validate_python(
+            item.model_dump(exclude_none=True) if isinstance(item, BaseModel) else item
+        )
+    except ValidationError:
+        return None
+
+
+def _is_thought_signed(fields: Mapping[str, object], provider_fields: Mapping[str, object], separator: str) -> bool:
+    return "thought_signature" in provider_fields or any(
+        isinstance(value, str) and separator in value
+        for key, value in fields.items()
+        if key in _THOUGHT_SIGNED_RESPONSES_ITEM_KEYS
+    )
+
+
+def _unsigned_responses_item_field(key: str, value: object, separator: str) -> object:
+    if key in _THOUGHT_SIGNED_RESPONSES_ITEM_KEYS and isinstance(value, str):
+        return value.split(separator, 1)[0]
+    return value
+
+
+def _unsigned_responses_item(item: object, separator: str) -> object:
+    fields: Final = _responses_item_fields(item)
+    if fields is None:
+        return item
+    provider_fields: Final = _responses_item_fields(fields.get("provider_specific_fields")) or {}
+    if not _is_thought_signed(fields, provider_fields, separator):
+        return item
+    return {
+        key: _unsigned_responses_item_field(key, value, separator)
+        for key, value in fields.items()
+        if key != "provider_specific_fields"
+    }
+
+
+def responses_input_without_foreign_thought_signatures(
+    request_input: _ResponsesInputT, model: str, custom_llm_provider: str | None
+) -> _ResponsesInputT:
+    """Builds new items, so a fallback to a Gemini deployment still replays the caller's signed ids.
+
+    A litellm_proxy target keeps them, since the LiteLLM behind it strips them for the deployment it routes to."""
+    from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
+
+    if custom_llm_provider == "litellm_proxy" or _is_gemini_model(model, custom_llm_provider):
+        return request_input
+    try:
+        items: Final = _TOOL_LIST.validate_python(request_input, strict=True)
+    except ValidationError:
+        return request_input
+    unsigned_items: Final = [_unsigned_responses_item(item, THOUGHT_SIGNATURE_SEPARATOR) for item in items]
+    return cast(  # cast-ok: each item keeps its shape, minus its Gemini thought signature
+        _ResponsesInputT, unsigned_items
+    )
 
 
 def _restore_correlation_context_if_supported(logging_obj: object) -> None:
@@ -6542,6 +6605,8 @@ def cached_get_model_info_helper(
     model: str,
     custom_llm_provider: str | None,
     api_base: str | None = None,
+    *,
+    preserve_unset_costs: bool = False,
 ) -> ModelInfoBase:
     """
     _get_model_info_helper wrapped with lru_cache
@@ -6552,6 +6617,7 @@ def cached_get_model_info_helper(
         model=model,
         custom_llm_provider=custom_llm_provider,
         api_base=api_base,
+        preserve_unset_costs=preserve_unset_costs,
     )
 
 
@@ -6607,6 +6673,7 @@ def get_model_info_helper(
     api_key: str | None = None,
     *,
     catalog_only: bool = False,
+    preserve_unset_costs: bool = False,
 ) -> ModelInfoBase:
     """
     Helper for 'get_model_info'. Separated out to avoid infinite loop caused by returning 'supported_openai_param's
@@ -6737,7 +6804,7 @@ def get_model_info_helper(
             if _model_info is None or key is None:
                 raise ModelNotMappedError(_model_not_mapped_message(model, custom_llm_provider))
             _input_cost_per_token: float | None = _model_info.get("input_cost_per_token")
-            if _input_cost_per_token is None:
+            if _input_cost_per_token is None and not preserve_unset_costs:
                 # default value to 0, be noisy about this
                 verbose_logger.debug(
                     "model=%s, custom_llm_provider=%s has no input_cost_per_token in model_cost_map. Defaulting to 0.",
@@ -6747,7 +6814,7 @@ def get_model_info_helper(
                 _input_cost_per_token = 0
 
             _output_cost_per_token: float | None = _model_info.get("output_cost_per_token")
-            if _output_cost_per_token is None:
+            if _output_cost_per_token is None and not preserve_unset_costs:
                 # default value to 0, be noisy about this
                 verbose_logger.debug(
                     "model=%s, custom_llm_provider=%s has no output_cost_per_token in model_cost_map. Defaulting to 0.",
@@ -6961,6 +7028,8 @@ def get_model_info_helper(
                 output_cost_per_second_4k=_model_info.get("output_cost_per_second_4k", None),
                 output_cost_per_video_per_second=_model_info.get("output_cost_per_video_per_second", None),
                 output_cost_per_image=_model_info.get("output_cost_per_image", None),
+                output_cost_per_image_1K=_model_info.get("output_cost_per_image_1K", None),
+                output_cost_per_image_2K=_model_info.get("output_cost_per_image_2K", None),
                 output_cost_per_pixel=_model_info.get("output_cost_per_pixel", None),
                 output_cost_per_image_token=_model_info.get("output_cost_per_image_token", None),
                 output_cost_per_image_token_batches=_model_info.get("output_cost_per_image_token_batches", None),
@@ -6999,6 +7068,8 @@ def get_model_info_helper(
                 supports_adaptive_thinking=_model_info.get("supports_adaptive_thinking", None),
                 supports_legacy_thinking=_model_info.get("supports_legacy_thinking", None),
                 thinking_always_on=_model_info.get("thinking_always_on", None),
+                thinking_on_by_default=_model_info.get("thinking_on_by_default", None),
+                supports_between_tools_thinking=_model_info.get("supports_between_tools_thinking", None),
                 supports_tool_search=_model_info.get("supports_tool_search", None),
                 supports_per_turn_control=_model_info.get("supports_per_turn_control", None),
                 supports_server_side_fallback=_model_info.get("supports_server_side_fallback", None),
@@ -8006,8 +8077,9 @@ def register_prompt_template(
 
 
 def _text_choice(chat_choice: StreamingChoices) -> TextChoices:
-    text_choices: Final = TextChoices()
     delta: Final = chat_choice["delta"]
+    reasoning_details: Final = attribute_or_none(attribute_or_none(chat_choice, "delta"), "reasoning_details")
+    text_choices: Final = TextChoices(reasoning_details=reasoning_details) if reasoning_details else TextChoices()
     text_choices["text"] = delta["content"]
     text_choices["reasoning_content"] = delta.get("reasoning_content")
     text_choices["index"] = chat_choice["index"]
@@ -9847,6 +9919,12 @@ class ProviderConfigManager:
             )
 
             return SonioxAudioTranscriptionConfig()
+        elif litellm.LlmProviders.ZOOM_AI == provider:
+            from litellm.llms.zoom_ai.audio_transcription.transformation import (
+                ZoomAIAudioTranscriptionConfig,
+            )
+
+            return ZoomAIAudioTranscriptionConfig()
         elif litellm.LlmProviders.VERTEX_AI == provider:
             bare_vertex_model: Final = model.removeprefix("vertex_ai/")
             if bare_vertex_model.startswith("gemini") and "transcribe" in bare_vertex_model:
@@ -10461,6 +10539,12 @@ class ProviderConfigManager:
             from litellm.llms.minimax.image_generation import MinimaxImageGenerationConfig
 
             return MinimaxImageGenerationConfig()
+        elif LlmProviders.VOLCENGINE == provider:
+            from litellm.llms.volcengine.image_generation import (
+                VolcEngineImageGenerationConfig,
+            )
+
+            return VolcEngineImageGenerationConfig()
         return None
 
     @staticmethod
@@ -10611,19 +10695,8 @@ class ProviderConfigManager:
         return None
 
     @staticmethod
-    def get_provider_image_edit_config(
-        model: str,
-        provider: LlmProviders,
-    ) -> BaseImageEditConfig | None:
-        if LlmProviders.OPENAI == provider:
-            from litellm.llms.openai.image_edit import get_openai_image_edit_config
-
-            return get_openai_image_edit_config(model=model)
-        elif LlmProviders.HOSTED_VLLM == provider:
-            from litellm.llms.hosted_vllm.image_edit import get_hosted_vllm_image_edit_config
-
-            return get_hosted_vllm_image_edit_config(model=model)
-        elif LlmProviders.AZURE == provider:
+    def _get_model_independent_image_edit_config(provider: LlmProviders) -> BaseImageEditConfig | None:
+        if LlmProviders.AZURE == provider:
             from litellm.llms.azure.image_edit.transformation import (
                 AzureImageEditConfig,
             )
@@ -10641,10 +10714,40 @@ class ProviderConfigManager:
             )
 
             return BlackForestLabsImageEditConfig()
+        elif LlmProviders.LITELLM_PROXY == provider:
+            from litellm.llms.litellm_proxy.image_edit.transformation import (
+                LiteLLMProxyImageEditConfig,
+            )
+
+            return LiteLLMProxyImageEditConfig()
         elif LlmProviders.MINIMAX == provider:
             from litellm.llms.minimax.image_edit import MinimaxImageEditConfig
 
             return MinimaxImageEditConfig()
+        elif LlmProviders.VOLCENGINE == provider:
+            from litellm.llms.volcengine.image_edit.transformation import (
+                VolcEngineImageEditConfig,
+            )
+
+            return VolcEngineImageEditConfig()
+        return None
+
+    @staticmethod
+    def get_provider_image_edit_config(
+        model: str,
+        provider: LlmProviders,
+    ) -> BaseImageEditConfig | None:
+        model_independent_config: Final = ProviderConfigManager._get_model_independent_image_edit_config(provider)
+        if model_independent_config is not None:
+            return model_independent_config
+        if LlmProviders.OPENAI == provider:
+            from litellm.llms.openai.image_edit import get_openai_image_edit_config
+
+            return get_openai_image_edit_config(model=model)
+        elif LlmProviders.HOSTED_VLLM == provider:
+            from litellm.llms.hosted_vllm.image_edit import get_hosted_vllm_image_edit_config
+
+            return get_hosted_vllm_image_edit_config(model=model)
         elif LlmProviders.FAL_AI == provider:
             from litellm.llms.fal_ai.image_edit import get_fal_ai_image_edit_config
 
@@ -10657,12 +10760,6 @@ class ProviderConfigManager:
             from litellm.llms.gemini.image_edit import get_gemini_image_edit_config
 
             return get_gemini_image_edit_config(model)
-        elif LlmProviders.LITELLM_PROXY == provider:
-            from litellm.llms.litellm_proxy.image_edit.transformation import (
-                LiteLLMProxyImageEditConfig,
-            )
-
-            return LiteLLMProxyImageEditConfig()
         elif LlmProviders.VERTEX_AI == provider:
             from litellm.llms.vertex_ai.image_edit import (
                 get_vertex_ai_image_edit_config,
@@ -10802,6 +10899,21 @@ class ProviderConfigManager:
         return None
 
     @staticmethod
+    def _get_vertex_ai_text_to_speech_config(model: str) -> BaseTextToSpeechConfig | None:
+        if "gemini" in model:
+            # Gemini TTS uses the speech_to_completion bridge, and Google Cloud TTS param
+            # mapping would drop response_format before the bridge sees it (LIT-6501)
+            return None
+        from litellm.llms.vertex_ai.text_to_speech.transformation import (
+            VertexAILyriaTextToSpeechConfig,
+            VertexAITextToSpeechConfig,
+        )
+
+        if VertexAILyriaTextToSpeechConfig.is_lyria_model(model):
+            return VertexAILyriaTextToSpeechConfig()
+        return VertexAITextToSpeechConfig()
+
+    @staticmethod
     def get_provider_text_to_speech_config(
         model: str,
         provider: LlmProviders,
@@ -10828,6 +10940,10 @@ class ProviderConfigManager:
             )
 
             return ElevenLabsTextToSpeechConfig()
+        elif litellm.LlmProviders.GNANI == provider:
+            from litellm.llms.gnani.text_to_speech.transformation import GnaniTextToSpeechConfig
+
+            return GnaniTextToSpeechConfig()
         elif litellm.LlmProviders.GRADIUM == provider:
             from litellm.llms.gradium.text_to_speech.transformation import (
                 GradiumTextToSpeechConfig,
@@ -10841,18 +10957,7 @@ class ProviderConfigManager:
 
             return RunwayMLTextToSpeechConfig()
         elif litellm.LlmProviders.VERTEX_AI == provider:
-            if "gemini" in model:
-                # Gemini TTS uses the speech_to_completion bridge, and Google Cloud TTS param
-                # mapping would drop response_format before the bridge sees it (LIT-6501)
-                return None
-            from litellm.llms.vertex_ai.text_to_speech.transformation import (
-                VertexAILyriaTextToSpeechConfig,
-                VertexAITextToSpeechConfig,
-            )
-
-            if VertexAILyriaTextToSpeechConfig.is_lyria_model(model):
-                return VertexAILyriaTextToSpeechConfig()
-            return VertexAITextToSpeechConfig()
+            return ProviderConfigManager._get_vertex_ai_text_to_speech_config(model)
         elif litellm.LlmProviders.MINIMAX == provider:
             from litellm.llms.minimax.text_to_speech.transformation import (
                 MinimaxTextToSpeechConfig,

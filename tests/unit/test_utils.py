@@ -1154,6 +1154,7 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                 "supports_tool_search": {"type": "boolean"},
                 "supports_video_input": {"type": "boolean"},
                 "supports_box_questions": {"type": "boolean"},
+                "supports_continuous_language_detection": {"type": "boolean"},
                 "supports_vision": {"type": "boolean"},
                 "supports_web_search": {"type": "boolean"},
                 "supports_bedrock_native_structured_output": {"type": "boolean"},
@@ -1187,9 +1188,11 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                     "enum": ["none", "minimal", "low", "medium", "high", "xhigh"],
                 },
                 "supports_adaptive_thinking": {"type": "boolean"},
+                "supports_between_tools_thinking": {"type": "boolean"},
                 "supports_anthropic_thinking_payload": {"type": "boolean"},
                 "supports_legacy_thinking": {"type": "boolean"},
                 "thinking_always_on": {"type": "boolean"},
+                "thinking_on_by_default": {"type": "boolean"},
                 "supports_mid_conversation_system": {"type": "boolean"},
                 "supports_sampling_params": {"type": "boolean"},
                 "supports_search_tools_with_functions": {"type": "boolean"},
@@ -2518,6 +2521,29 @@ def test_reasoning_content_preserved_in_text_completion_wrapper():
     choice = transformed["choices"][0]
     assert choice["text"] == "Some answer text"
     assert choice["reasoning_content"] == "Here's my chain of thought..."
+
+
+def test_text_completion_stream_carries_a_reasoning_details_piece_on_its_frame() -> None:
+    signature_piece: Final = {"type": "reasoning.text", "signature": "sig", "index": 0}
+    chunks: Final = tuple(
+        ModelResponseStream(
+            id="chatcmpl-1",
+            model="test-model",
+            object="chat.completion.chunk",
+            choices=[StreamingChoices(finish_reason=None, index=0, delta=delta)],
+        )
+        for delta in (Delta(content="391"), Delta(reasoning_details=[signature_piece]))
+    )
+
+    frames: Final = tuple(
+        TextCompletionStreamWrapper(completion_stream=iter(chunks), model="test-model", stream_options=None)
+    )
+
+    assert [(frame.choices[0].text, "reasoning_details" in frame.choices[0]) for frame in frames] == [
+        ("391", False),
+        (None, True),
+    ]
+    assert frames[1].choices[0]["reasoning_details"] == [signature_piece]
 
 
 def test_anthropic_claude_4_invoke_chat_provider_config():

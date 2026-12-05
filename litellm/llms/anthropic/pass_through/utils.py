@@ -521,14 +521,57 @@ def is_unconfirmed_none(
     ) is None and _reasons_without_confirming_none(model_info)
 
 
-def maps_bare_output_effort(model: str, custom_llm_provider: str | None, *, deployment_model_info: object) -> bool:
-    from litellm.router_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
+def model_excludes_effort(
+    effort: str, *, model: str, custom_llm_provider: str | None, deployment_model_info: object
+) -> bool:
+    row_model: Final = _cost_map_model(model, deployment_model_info)
+    levels: Final = deployment_reasoning_efforts(row_model, custom_llm_provider, deployment_model_info) or ()
+    return (bool(levels) and effort not in levels) or is_unconfirmed_none(
+        effort, row_model, custom_llm_provider, deployment_model_info=deployment_model_info
+    )
 
-    model_info: Final = _deployment_model_info(model, custom_llm_provider, deployment_model_info)
+
+def deployment_base_model(deployment_model_info: object) -> str | None:
+    own_info: Final = as_str_mapping(deployment_model_info)
+    base_model: Final = own_info.get("base_model") if own_info is not None else None
+    return base_model if isinstance(base_model, str) and base_model else None
+
+
+def _cost_map_model(model: str, deployment_model_info: object) -> str:
+    return deployment_base_model(deployment_model_info) or model
+
+
+def maps_bare_output_effort(model: str, custom_llm_provider: str | None, *, deployment_model_info: object) -> bool:
+    from litellm.router_utils.reasoning_effort_capability import (
+        deployment_rounds_reasoning_effort,
+        resolve_supported_reasoning_efforts,
+    )
+
+    model_info: Final = _deployment_model_info(
+        _cost_map_model(model, deployment_model_info), custom_llm_provider, deployment_model_info
+    )
     return (
         model_info is not None
         and model_info.get("default_reasoning_effort") != REASONING_EFFORT_OFF
-        and resolve_supported_reasoning_efforts(model_info, deployment_is_mapped=True) != ()
+        and model_info.get("supports_reasoning") is not False
+        and (
+            deployment_rounds_reasoning_effort(deployment_model_info)
+            or resolve_supported_reasoning_efforts(model_info, deployment_is_mapped=True) != ()
+        )
+    )
+
+
+def unset_reasoning_effort(model: str, custom_llm_provider: str | None, *, deployment_model_info: object) -> str:
+    from litellm.litellm_core_utils.reasoning_effort_utils import ANTHROPIC_DEFAULT_EFFORT
+
+    model_info: Final = _deployment_model_info(
+        _cost_map_model(model, deployment_model_info), custom_llm_provider, deployment_model_info
+    )
+    declared: Final = model_info.get("default_reasoning_effort") if model_info is not None else None
+    return (
+        declared
+        if isinstance(declared, str) and declared in KNOWN_REASONING_EFFORTS and declared != REASONING_EFFORT_OFF
+        else ANTHROPIC_DEFAULT_EFFORT
     )
 
 
@@ -544,6 +587,7 @@ def normalize_reasoning_effort_value(
     effort: str,
     model: str,
     custom_llm_provider: str | None = None,
+    deployment_model_info: object = None,
 ) -> str:
     """Lower a tier the deployment does not accept to the nearest one it does, leaving others alone.
 
@@ -563,7 +607,7 @@ def normalize_reasoning_effort_value(
     if chain is None or _provider_rounds_reasoning_effort(model, custom_llm_provider):
         return effort
 
-    supported: Final = model_reasoning_efforts(model, custom_llm_provider)
+    supported: Final = model_reasoning_efforts(_cost_map_model(model, deployment_model_info), custom_llm_provider)
     if not supported:
         return chain[-1]
 
