@@ -13224,6 +13224,33 @@ def test_model_alias_map_resolves_the_outbound_model(
     assert json.loads(route.calls[0].request.content)["model"] == "resolved-model"
 
 
+def test_model_alias_map_leaves_the_model_the_responses_bridge_resolved(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_alias_map", {"claude-opus-5-5": "claude-opus-5.5"})
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_alias",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-5",
+                "content": [{"type": "text", "text": "resolved"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+    )
+
+    response: Final = litellm.responses(model="anthropic/claude-opus-5-5", input="hello", api_key="test-key")
+
+    assert response.output_text == "resolved"
+    assert json.loads(route.calls[0].request.content)["model"] == "claude-opus-5-5"
+
+
 _KIMI_DEPLOYMENT: Final = {"id": "kimi-vllm-1", "reasoning_effort_levels": ["low", "high", "max", "none"]}
 _VLLM_API_BASE: Final = "https://vllm.example.test/v1"
 _HELLO: Final = [{"role": "user", "content": "hello"}]
