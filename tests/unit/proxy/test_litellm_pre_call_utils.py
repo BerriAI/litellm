@@ -7873,6 +7873,49 @@ async def test_overwrite_user_with_key_hash_on_messages(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", ("chat", "responses"))
+@pytest.mark.parametrize("explicit_cache_key", (None, "explicit-cache"))
+async def test_messages_key_hash_preserves_bridge_cache_hint(
+    monkeypatch: pytest.MonkeyPatch, bridge: str, explicit_cache_key: str | None
+) -> None:
+    from litellm.llms.anthropic.messages.adapters.handler import LiteLLMMessagesToCompletionTransformationHandler
+    from litellm.llms.anthropic.messages.responses_adapters.handler import _build_responses_kwargs
+    from litellm.proxy._types import hash_token
+
+    monkeypatch.setattr(litellm, "overwrite_user_with_key_hash", True)
+    key_hash: Final = hash_token("proxy-key")
+    auth: Final = UserAPIKeyAuth(api_key=key_hash).model_copy(update={"via_virtual_key": True})
+    model: Final = "openai/gpt-5.5"
+    messages: Final = [{"role": "user", "content": "Hello"}]
+    data: Final = {
+        "model": model,
+        "metadata": {"user_id": json.dumps({"user_id": "caller", "session_id": "caller-session"})},
+        **({"prompt_cache_key": explicit_cache_key} if explicit_cache_key is not None else {}),
+    }
+    updated: Final = await add_litellm_data_to_request(
+        data=data,
+        request=_make_request_mock("/v1/messages", {"Content-Type": "application/json"}),
+        user_api_key_dict=auth,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    kwargs: Final = {
+        **{key: value for key, value in updated.items() if key not in {"model", "metadata"}},
+        "custom_llm_provider": "openai",
+    }
+    if bridge == "chat":
+        outbound, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+            model=model, messages=messages, max_tokens=128, metadata=updated["metadata"], extra_kwargs=kwargs
+        )
+    else:
+        outbound = _build_responses_kwargs(
+            model=model, messages=messages, max_tokens=128, metadata=updated["metadata"], extra_kwargs=kwargs
+        )
+    assert (outbound["user"], outbound.get("prompt_cache_key")) == (key_hash, explicit_cache_key or "caller-session")
+
+
+@pytest.mark.asyncio
 async def test_overwrite_user_with_key_hash_disabled_preserves_caller_user():
     assert litellm.overwrite_user_with_key_hash is False
 

@@ -91,7 +91,7 @@ from ..safeguards import (
     proxy_serves_safeguards,
     with_safeguard_results,
 )
-from ..utils import RESPONSES_API_PROVIDERS
+from ..utils import MESSAGES_PROMPT_CACHE_KEY_HINT, RESPONSES_API_PROVIDERS
 from .interceptors import get_messages_interceptors
 from .utils import (
     AnthropicMessagesRequestUtils,
@@ -1037,6 +1037,7 @@ def anthropic_messages_handler(
         native_messages_deferred_tools_refusal(deployment_model_info, custom_llm_provider), drops_deferred_tools_setting
     )
     request_kwargs: Final = cast(dict[str, object], kwargs)  # cast-ok: **kwargs of the handler is untyped
+    request_kwargs.pop(MESSAGES_PROMPT_CACHE_KEY_HINT, None)
     marked_tools: Final = tools_marked_for_cache_points(local_vars.get("tools"), request_kwargs)
     local_vars.update({**request_kwargs, **({"tools": marked_tools} if marked_tools is not None else {})})
     anthropic_messages_optional_request_params: Final = (

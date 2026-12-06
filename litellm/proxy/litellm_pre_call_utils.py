@@ -86,6 +86,7 @@ from litellm.litellm_core_utils.url_utils import (
     provider_url_destination_candidates,
 )
 from litellm.llms.anthropic.common_utils import ANTHROPIC_OAUTH_FORWARD_PROVIDERS
+from litellm.llms.anthropic.messages.utils import MESSAGES_PROMPT_CACHE_KEY_HINT, prompt_cache_key_from_user_id
 from litellm.proxy._types import (
     AddTeamCallback,
     CommonProxyErrors,
@@ -3714,6 +3715,11 @@ async def add_litellm_data_to_request(
     ):
         request_fields: Final = cast("Mapping[str, object]", data)  # cast-ok: normalized request has string keys
         provider_metadata: Final = as_str_mapping(request_fields.get("metadata"))
+        cache_key_hint: Final = (
+            prompt_cache_key_from_user_id(provider_metadata.get("user_id")) if provider_metadata is not None else None
+        )
+        if cache_key_hint is not None:
+            data[MESSAGES_PROMPT_CACHE_KEY_HINT] = cache_key_hint  # rebind-ok: data is an out-param
         data["metadata"] = {**(provider_metadata or {}), "user_id": stampable_hash}  # rebind-ok: data is an out-param
 
     end_time: Final = time.time()
