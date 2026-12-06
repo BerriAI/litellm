@@ -40,7 +40,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or
 from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY
 from litellm.litellm_core_utils.socket_logging import (
     claim_turn_reservation,
-    forget_turn_give_back,
+    forget_turn_give_backs,
     register_turn_give_back,
     wait_for_earlier_socket_turns_settled,
 )
@@ -914,7 +914,7 @@ class NativeDynamicRateLimiter(RustLogger):
             return None
 
         async def refund() -> None:
-            forget_turn_give_back(reservation_id)
+            forget_turn_give_backs((reservation_id,))
             _ = _native_answer(await self.capacity.refund_turn(state, reservation_id), LiveRequest())
 
         register_turn_give_back(reservation_id, refund)

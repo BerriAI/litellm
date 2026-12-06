@@ -71,7 +71,7 @@ from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.litellm_core_utils.socket_logging import (
     claim_turn_reservation,
-    forget_turn_give_back,
+    forget_turn_give_backs,
     register_turn_give_back,
     wait_for_earlier_socket_turns_settled,
 )
@@ -1411,7 +1411,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         )
 
         async def refund() -> None:
-            forget_turn_give_back(reservation_id)
+            forget_turn_give_backs((reservation_id,))
             await increment_reservation_aware_tokens(
                 self,
                 connection_stash.claim_socket_turn_reservation(reservation_id),

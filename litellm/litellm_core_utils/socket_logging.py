@@ -156,10 +156,10 @@ def register_turn_give_back(reservation_id: str, give_back: GiveBack) -> None:
         socket_logging.hold(reservation_id, give_back)
 
 
-def forget_turn_give_back(reservation_id: str) -> None:
+def forget_turn_give_backs(reservation_ids: Iterable[object]) -> None:
     socket_logging: Final = _socket_logging.get()
     if socket_logging is not None:
-        _ = socket_logging.forget((reservation_id,))
+        _ = socket_logging.forget(reservation_ids)
 
 
 def claim_turn_reservation(reservation_id: str) -> bool:

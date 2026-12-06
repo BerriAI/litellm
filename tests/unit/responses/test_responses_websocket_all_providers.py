@@ -2287,6 +2287,15 @@ class _ClientLeavingOnTheFirstEvent(_ClientSocket):
         raise RuntimeError("WebSocket is not connected")
 
 
+class _ClientLeavingAtTheDoneEvents(_ClientLeavingOnTheFirstEvent):
+    """A client socket that reads the turn's deltas and goes away as its closing done events reach it."""
+
+    async def send_text(self, data: str) -> None:
+        if str(json.loads(data)["type"]).endswith(".done"):
+            await super().send_text(data)
+        self.sent.append(json.loads(data))
+
+
 class _StalledClientSocket(_ClientSocket):
     """A client socket whose sends never finish, like a client that stopped reading."""
 
@@ -2697,12 +2706,53 @@ async def _relay_natively(
     return len(provider.sent)
 
 
+async def _the_served_turn(_call: Mapping[str, object], served_turn: Callable[[], str]) -> AsyncIterator[object]:
+    yield json.loads(served_turn())
+
+
+async def _usage_logged_before_the_done_events(
+    call: Mapping[str, object], served_turn: Callable[[], str]
+) -> AsyncIterator[object]:
+    import litellm
+    from litellm.responses.streaming_iterator import spawn_logging_task
+    from litellm.types.utils import ModelResponse, Usage
+
+    completed: Final = json.loads(served_turn())
+    usage: Final = completed["response"]["usage"]
+    limiter: Final = litellm.callbacks[0]
+    assert isinstance(limiter, CustomLogger)
+    yield {"type": "response.output_text.delta", "delta": "ok"}
+    _ = spawn_logging_task(
+        asyncio.get_running_loop(),
+        limiter.async_log_success_event(
+            {
+                "litellm_call_id": "managed-turn",
+                "litellm_params": {"litellm_metadata": call["litellm_metadata"]},
+                "standard_logging_object": {"metadata": {"user_api_key_hash": _TPM_KEY}, "hidden_params": {}},
+            },
+            ModelResponse(
+                usage=Usage(
+                    prompt_tokens=usage["input_tokens"],
+                    completion_tokens=usage["output_tokens"],
+                    total_tokens=usage["total_tokens"],
+                )
+            ),
+            None,
+            None,
+        ),
+        task_name="Chat completions stream success log",
+    )
+    yield {"type": "response.output_text.done", "text": "ok"}
+    yield completed
+
+
 async def _relay_managed(
     websocket: _ClientSocket,
     first_message: str,
     user_api_key_dict: "UserAPIKeyAuth",
     served_turn: Callable[[], str],
     deployment_params: Mapping[str, object] = MappingProxyType({}),
+    answer: Callable[[Mapping[str, object], Callable[[], str]], AsyncIterator[object]] = _the_served_turn,
 ) -> int:
     from unittest.mock import patch
 
@@ -2713,11 +2763,7 @@ async def _relay_managed(
 
     async def provider_answering(*args: object, **kwargs: object) -> AsyncIterator[object]:
         provider_calls.append(kwargs.get("input"))
-
-        async def stream() -> AsyncIterator[object]:
-            yield json.loads(served_turn())
-
-        return stream()
+        return answer(kwargs, served_turn)
 
     with patch("litellm.aresponses", provider_answering):
         await BaseLLMHTTPHandler().async_responses_websocket(
@@ -4097,6 +4143,22 @@ class TestWebSocketTurnAdmission:
         )
 
         assert outcome == (1, 500)
+
+    @pytest.mark.asyncio
+    async def test_a_managed_turn_whose_client_leaves_after_its_usage_log_was_queued_holds_only_its_usage(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        outcome: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            partial(_relay_managed, answer=_usage_logged_before_the_done_events),
+            _ClientLeavingAtTheDoneEvents(),
+            json.dumps(_FIVE_HUNDRED_TOKEN_FRAME),
+            tpm_limit=1000,
+            served_turn=partial(_turn_completed, 150, 50),
+            closed=True,
+        )
+
+        assert outcome == (1, 200)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

@@ -71,6 +71,7 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import instruction_text
 from litellm.litellm_core_utils.socket_logging import (
+    forget_turn_give_backs,
     give_back_turn_reservations,
     keep_turn_reservations,
     track_socket_logging,
@@ -4059,7 +4060,7 @@ class ManagedResponsesWebSocketHandler:
     def _report_unfinished_turn(self, terminal_event: object, reservation: Mapping[str, object]) -> None:
         if terminal_event is not None:
             return
-        keep_turn_reservations(reservation.values())
+        forget_turn_give_backs(reservation.values())
         if self.on_unfinished_turn is not None:
             self.on_unfinished_turn()
 
