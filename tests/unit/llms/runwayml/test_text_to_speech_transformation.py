@@ -13,6 +13,7 @@ import litellm
 from litellm.llms.runwayml.text_to_speech.transformation import (
     RunwayMLTextToSpeechConfig,
 )
+from litellm.types.llms.openai import HttpxBinaryResponseContent
 
 
 @pytest.fixture
@@ -45,6 +46,40 @@ async def test_async_speech_polls_the_runwayml_task_with_the_caller_key_and_retu
 
     assert speech.content == b"ID3runway-audio"
     assert poll.calls.last.request.headers["authorization"] == "Bearer rw-key"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.asyncio
+async def test_speech_polls_the_task_on_the_configured_api_base(
+    respx_mock: respx.MockRouter, httpx_transport: None, use_async: bool
+) -> None:
+    _ = respx_mock.post("https://runway-gateway.example/runway/v1/text_to_speech").mock(
+        return_value=httpx.Response(200, json={"id": "task_1", "status": "PENDING"})
+    )
+    poll: Final = respx_mock.get("https://runway-gateway.example/runway/v1/tasks/task_1").mock(
+        return_value=httpx.Response(
+            200, json={"id": "task_1", "status": "SUCCEEDED", "output": ["https://storage.example.com/a1.mp3"]}
+        )
+    )
+    _ = respx_mock.get("https://storage.example.com/a1.mp3").mock(
+        return_value=httpx.Response(200, content=b"ID3runway-audio")
+    )
+    model: Final = "runwayml/eleven_multilingual_v2"
+    api_base: Final = "https://runway-gateway.example/runway/"
+
+    speech: Final = (
+        await litellm.aspeech(  # pyright: ignore[reportUnknownMemberType]  # aspeech() takes untyped **kwargs
+            model=model, input="Hello.", voice="alloy", api_key="rw-key", api_base=api_base
+        )
+        if use_async
+        else litellm.speech(  # pyright: ignore[reportUnknownMemberType]  # speech() takes untyped **kwargs
+            model=model, input="Hello.", voice="alloy", api_key="rw-key", api_base=api_base
+        )
+    )
+
+    assert isinstance(speech, HttpxBinaryResponseContent)
+    assert poll.called
+    assert speech.content == b"ID3runway-audio"
 
 
 def test_openai_voice_mapping_to_runwayml():
