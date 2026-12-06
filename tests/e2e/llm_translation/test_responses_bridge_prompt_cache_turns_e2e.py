@@ -12,7 +12,7 @@ from anthropic.types import Message, MessageParam, ToolParam
 from e2e_config import PROMPT_CACHE_OPENAI_MODEL, unique_marker
 from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
 from lifecycle import ResourceManager
-from models import LiteLLMParamsBody
+from models import LiteLLMParamsBody, ModelMode
 from openai import OpenAI, omit
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 from openai.types.completion_usage import CompletionUsage
@@ -59,6 +59,7 @@ class Backend:
     litellm_params: LiteLLMParamsBody
     passthrough_model: str | None = None
     skip_reason: str | None = None
+    mode: ModelMode | None = None
 
 
 BACKENDS: Final = (
@@ -68,6 +69,13 @@ BACKENDS: Final = (
         Provider.OPENAI,
         LiteLLMParamsBody(model=f"openai/{PROMPT_CACHE_OPENAI_MODEL}", api_key="os.environ/OPENAI_API_KEY"),
         passthrough_model=PROMPT_CACHE_OPENAI_MODEL,
+    ),
+    Backend(
+        "bedrock_runtime",
+        "bedrock_runtime",
+        Provider.BEDROCK,
+        LiteLLMParamsBody(model="bedrock/global.openai.gpt-6.2-sol", aws_region_name="us-east-1"),
+        mode="responses",
     ),
     Backend(
         "bedrock_mantle",
@@ -357,7 +365,7 @@ def _caches_the_system_prompt_on_every_continued_turn(other_tokens: int) -> Call
 
 def _register(proxy: ProxyClient, resources: ResourceManager, backend: Backend) -> str:
     model: Final = f"e2e-prompt-cache-turns-{backend.id}-{unique_marker()}"
-    model_id: Final = proxy.create_model(model, backend.litellm_params)
+    model_id: Final = proxy.create_model(model, backend.litellm_params, mode=backend.mode)
     resources.defer(lambda: proxy.delete_model(model_id))
     return model
 

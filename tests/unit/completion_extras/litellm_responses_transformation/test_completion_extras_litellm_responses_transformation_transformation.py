@@ -7606,6 +7606,28 @@ def test_system_input_is_limited_to_openai_family_bridges(provider: str | None, 
     ]
 
 
+@pytest.mark.parametrize(
+    ("model", "base_model", "native"),
+    [
+        ("qa-native", None, True),
+        ("deployment-alias", "qa-native", True),
+        ("qa-chat-only", None, False),
+    ],
+)
+def test_bedrock_system_prompt_follows_native_responses_capability(
+    model: str, base_model: str | None, native: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
+    monkeypatch.setitem(litellm.model_cost, "bedrock/qa-chat-only", {"supported_endpoints": ["/v1/chat/completions"]})
+    request: Final = _bridged_transform_request(
+        model,
+        [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}],
+        {"custom_llm_provider": "bedrock", "base_model": base_model},
+    )
+    assert request.get("instructions") == (None if native else "Be brief.")
+    assert request["input"] == [*([_system_input_item("Be brief.")] if native else []), _USER_HI]
+
+
 def test_mid_conversation_system_reminder_as_string_and_as_text_block_produce_identical_input_items():
     handler: Final = LiteLLMResponsesTransformationHandler()
     reminder: Final = "<total_tokens>14982391 tokens left</total_tokens>"

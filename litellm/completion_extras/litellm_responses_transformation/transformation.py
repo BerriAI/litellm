@@ -69,6 +69,7 @@ from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.bridges.completion_transformation import (
     CompletionTransformationBridge,
 )
+from litellm.llms.bedrock.common_utils import BEDROCK_CHAT_COMPLETIONS_ROUTE_PREFIX, bedrock_supports_openai_responses
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.responses.additional_tools import additional_tools_in_input
@@ -1561,6 +1562,15 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         base_model: Final = litellm_params.get("base_model")
         model_info: Final = routed_model_info(litellm_params.get("model_info"))
         named_models: Final = (model, base_model) if isinstance(base_model, str) and base_model else (model,)
+        supports_system_input: Final = provider in _SYSTEM_INPUT_PROVIDERS or (
+            provider == LlmProviders.BEDROCK.value
+            and any(
+                bedrock_supports_openai_responses(
+                    name.removeprefix(BEDROCK_CHAT_COMPLETIONS_ROUTE_PREFIX), litellm.model_cost
+                )
+                for name in named_models
+            )
+        )
         supports_prompt_cache_breakpoint: Final = any(
             supports_openai_prompt_cache_breakpoint(name, provider, model_info) for name in named_models
         )
@@ -1586,7 +1596,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             target_trims_breakpoints=drops_unsupported_params(litellm_params.get("drop_params")),
             keep_prompt_cache_breakpoints=supports_prompt_cache_breakpoint,
             keep_system_order=marked_a_system_string,
-            preserve_system_instructions=preserve_system_instructions or provider not in _SYSTEM_INPUT_PROVIDERS,
+            preserve_system_instructions=preserve_system_instructions or not supports_system_input,
             replay_tool_search=_requests_tool_search(cast(object, optional_params)),  # cast-ok: upcast
             include_namespace=True,
             replay_openai_history=replays_responses_history(provider),
