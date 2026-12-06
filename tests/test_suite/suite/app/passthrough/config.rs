@@ -338,3 +338,54 @@ async fn every_registry_entry_is_scoped_to_its_owner() {
     })
     .await;
 }
+
+/// Ruling 106: an endpoint with any usage parser, token-count or cost, states a positive
+/// `max_cost_per_request`. Without one the write is refused, and a row stored before the rule is
+/// left out of the route table at reload instead of being served at 0.
+#[tokio::test]
+async fn usage_parser_without_positive_max_cost_is_refused_at_write_and_dropped_at_reload() {
+    bounded(async {
+        let w = world("pt_cfg_uncapped").await;
+        let zero = rust_decimal::Decimal::ZERO;
+        for (parser, max) in [
+            (serde_json::json!({"input_tokens": "$.in"}), None),
+            (
+                serde_json::json!({"input_tokens": "$.in", "model": "$.model"}),
+                Some(zero),
+            ),
+            (serde_json::json!({"cost": "$.cost"}), None),
+        ] {
+            let mut d = draft("/pt/uncapped", &w.capture.url());
+            d.usage_parser = Some(parser.clone());
+            d.max_cost_per_request = max;
+            assert_eq!(
+                w.config.upsert(true, None, d).await.unwrap_err(),
+                ConfigError::UsageParserUncapped,
+                "{parser} {max:?}"
+            );
+        }
+        assert!(w.config.list(true, None).await.unwrap().is_empty());
+
+        let mut stored = draft("/pt/stored", &w.capture.url());
+        stored.usage_parser = Some(serde_json::json!({"input_tokens": "$.in"}));
+        w.register(&stored).await;
+        assert!(
+            matches!(
+                w.table.lookup(Get, "/pt/stored/x", Audience::Global),
+                Hit::Pass
+            ),
+            "an uncapped stored parser is not served"
+        );
+
+        let mut capped = draft("/pt/capped", &w.capture.url());
+        capped.usage_parser = Some(serde_json::json!({"input_tokens": "$.in"}));
+        capped.max_cost_per_request = Some(rust_decimal::Decimal::ONE);
+        w.config.upsert(true, None, capped).await.unwrap();
+        assert!(matches!(
+            w.table.lookup(Get, "/pt/capped/x", Audience::Global),
+            Hit::Endpoint(_)
+        ));
+        w.close().await;
+    })
+    .await;
+}

@@ -13,7 +13,7 @@ use http::HeaderValue;
 use http::header::ETAG;
 use litellm_app::admin::passthrough::{
     Created, EndpointAuth, EndpointDraft, EndpointPatch, EndpointRow, HttpMethod, PassthroughFlows,
-    endpoint_json,
+    cost_unstated, endpoint_json,
 };
 use litellm_domain::ids::{CredentialId, OrgId, PassthroughEndpointId};
 use rust_decimal::Decimal;
@@ -112,7 +112,8 @@ struct PassthroughCreateBody {
     credential_id: Option<String>,
     /// `required` (default) or `none`.
     auth: Option<String>,
-    /// A decimal string; default `0`.
+    /// A decimal string, required; `0` for a free endpoint (ruling 107).
+    #[schema(value_type = String, required = true)]
     cost_per_request: Option<String>,
     max_cost_per_request: Option<String>,
     #[schema(value_type = Option<Object>)]
@@ -145,12 +146,10 @@ impl PassthroughCreateBody {
                 .map(auth_of)
                 .transpose()?
                 .unwrap_or(EndpointAuth::Required),
-            cost_per_request: self
-                .cost_per_request
-                .as_deref()
-                .map(|raw| decimal(raw, "cost_per_request"))
-                .transpose()?
-                .unwrap_or(Decimal::ZERO),
+            cost_per_request: match self.cost_per_request.as_deref() {
+                Some(raw) => decimal(raw, "cost_per_request")?,
+                None => return Err(cost_unstated().into()),
+            },
             max_cost_per_request: self
                 .max_cost_per_request
                 .as_deref()

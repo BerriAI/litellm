@@ -133,12 +133,6 @@ impl JsonUsageSpec {
         Ok(spec)
     }
 
-    /// Whether the parser settles on a cost the upstream reports: the exception to ruling 23 that
-    /// only a capped endpoint may take (user ruling 78).
-    pub fn reads_cost(&self) -> bool {
-        self.cost.is_some()
-    }
-
     pub fn parse(&self, body: &[u8]) -> ParseResult {
         let doc = match parse_json(body) {
             Ok(doc) => doc,

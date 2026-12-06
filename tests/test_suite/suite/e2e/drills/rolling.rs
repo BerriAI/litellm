@@ -258,8 +258,8 @@ async fn rolling_restart_ends_a_websocket_session_and_leaves_no_open_operation()
             .await
             .unwrap();
     sqlx::query!(
-        "INSERT INTO passthrough_endpoints (id, org_id, path, target, inject_credential_id, allow_streaming)
-         VALUES ($1, NULL, '/pt/ws', $2, $3, true)",
+        "INSERT INTO passthrough_endpoints (id, org_id, path, target, inject_credential_id, allow_streaming, cost_per_request)
+         VALUES ($1, NULL, '/pt/ws', $2, $3, true, 0)",
         litellm_infra_postgres::ids::to_uuid(ulid::Ulid::new()),
         ws.http_url(),
         credential

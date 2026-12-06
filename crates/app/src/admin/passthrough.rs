@@ -132,6 +132,15 @@ fn field(path: &str, reason: &str) -> AdminFailure {
     }
 }
 
+/// The refusal of a create that does not state `cost_per_request` (rulings 107, 113): a free
+/// endpoint states 0.
+pub fn cost_unstated() -> AdminFailure {
+    field(
+        "cost_per_request",
+        "`cost_per_request` is required; state 0 for a free endpoint",
+    )
+}
+
 fn route_failure(error: RouteError) -> AdminFailure {
     let path = match error {
         RouteError::NoMethod => "methods",
@@ -149,7 +158,7 @@ fn config_failure(error: ConfigError) -> AdminFailure {
         }
         ConfigError::CredentialNotOwned => field("credential_id", &error.to_string()),
         ConfigError::Cost(_) => field("cost_per_request", &error.to_string()),
-        ConfigError::ReportedCostUncapped => field("max_cost_per_request", &error.to_string()),
+        ConfigError::UsageParserUncapped => field("max_cost_per_request", &error.to_string()),
         ConfigError::HeaderName => field("allowed_headers", &error.to_string()),
         ConfigError::UsageParser(_) => field("usage_parser", &error.to_string()),
         ConfigError::PathTaken => field("path", &error.to_string()),

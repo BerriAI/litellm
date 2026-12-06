@@ -161,8 +161,10 @@ fn field_path(body: &Value) -> &str {
         .unwrap_or("")
 }
 
+/// A create body stating the price every endpoint must state (ruling 107): free unless a test sets
+/// another.
 fn endpoint(org: Option<OrgId>, path: &str, target: &str) -> Value {
-    let mut body = json!({"path": path, "target": target});
+    let mut body = json!({"path": path, "target": target, "cost_per_request": "0"});
     if let Some(org) = org {
         body["org_id"] = json!(org.to_string());
     }
@@ -1126,11 +1128,11 @@ fn cloud_provider_passthrough_rows_are_served_or_waived_with_a_reason() {
     super::admin_parity::check(&["g11-provider-passthrough"]);
 }
 
-/// A usage parser that settles on the upstream's reported cost is the administrator's exception to
-/// ruling 23 and is always capped (user ruling 78): without `max_cost_per_request` it is refused on
-/// create and on patch, with one it is accepted, and a parser that reads only tokens needs none.
+/// Every usage parser is capped at a positive `max_cost_per_request`: one that reads the reported
+/// cost (user ruling 78) and one that reads only tokens (ruling 106). Without a cap, or with a cap
+/// of 0, it is refused on create and on patch; with one it is accepted.
 #[tokio::test]
-async fn cost_usage_parser_without_max_cost_is_refused() {
+async fn usage_parser_without_positive_max_cost_is_refused_on_create_and_patch() {
     let rig = AdminRig::new("pt_cost_uncapped").await;
     let admin = platform(&rig).await;
     let uri = "/admin/v1/passthrough-endpoints";
@@ -1158,6 +1160,70 @@ async fn cost_usage_parser_without_max_cost_is_refused() {
 
     let mut tokens = endpoint(None, "/vendor/tokens", UPSTREAM);
     tokens["usage_parser"] = json!({"input_tokens": "$.usage.in"});
-    let (status, _) = post(&rig, &admin, uri, "c3", &tokens).await;
+    let (status, refused) = post(&rig, &admin, uri, "c3", &tokens).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_path(&refused), "max_cost_per_request");
+    let mut zero_cap = tokens.clone();
+    zero_cap["max_cost_per_request"] = json!("0");
+    let (status, refused) = post(&rig, &admin, uri, "c4", &zero_cap).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_path(&refused), "max_cost_per_request");
+    let mut capped_tokens = tokens.clone();
+    capped_tokens["max_cost_per_request"] = json!("0.5");
+    let (status, made) = post(&rig, &admin, uri, "c5", &capped_tokens).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let tokens_uri = format!("{uri}/{}", made["id"].as_str().unwrap());
+    let (status, body) = patch(
+        &rig,
+        &admin,
+        &tokens_uri,
+        Some("\"1\""),
+        &json!({"max_cost_per_request": "0"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_path(&body), "max_cost_per_request");
+}
+
+/// Ruling 107: `cost_per_request` is stated on create. Without it the create is refused on that
+/// field and nothing is written; an explicit 0 is a free endpoint, also for `auth = none`, and is
+/// stored as 0.
+#[tokio::test]
+async fn endpoint_without_cost_per_request_is_refused_and_an_explicit_zero_is_free() {
+    let rig = AdminRig::new("pt_price_required").await;
+    let admin = platform(&rig).await;
+    let uri = "/admin/v1/passthrough-endpoints";
+    let mut unstated = endpoint(None, "/vendor/unpriced", UPSTREAM);
+    unstated.as_object_mut().unwrap().remove("cost_per_request");
+    let (status, refused) = post(&rig, &admin, uri, "p1", &unstated).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_path(&refused), "cost_per_request");
+    let mut null_price = unstated.clone();
+    null_price["cost_per_request"] = Value::Null;
+    let (status, refused) = post(&rig, &admin, uri, "p2", &null_price).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_path(&refused), "cost_per_request");
+    let written = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM passthrough_endpoints WHERE path = '/vendor/unpriced'"#
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap();
+    assert_eq!(written, 0, "a refused create writes nothing");
+
+    let free_body = endpoint(None, "/vendor/free", UPSTREAM);
+    let (status, free) = post(&rig, &admin, uri, "p3", &free_body).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(free["cost_per_request"], "0");
+
+    let mut open = endpoint(None, "/public/free", UPSTREAM);
+    open["auth"] = json!("none");
+    open.as_object_mut().unwrap().remove("cost_per_request");
+    let (status, refused) = post(&rig, &admin, uri, "p4", &open).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_path(&refused), "cost_per_request");
+    open["cost_per_request"] = json!("0");
+    let (status, _) = post(&rig, &admin, uri, "p5", &open).await;
     assert_eq!(status, StatusCode::CREATED);
 }
+

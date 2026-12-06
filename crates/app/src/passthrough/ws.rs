@@ -946,7 +946,7 @@ impl Driver {
             &target.usage,
             target.cost.bound(),
             target.cost.max_per_request,
-            target.cloud.as_deref().map(|cloud| cloud.model.as_str()),
+            target.priced_model.as_deref(),
         )
     }
 
