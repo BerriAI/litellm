@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from functools import partial
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Generic, Literal, Optional, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Final, Generic, Literal, Optional, Protocol, TypeAlias
 
 from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -523,7 +523,7 @@ def _get_router_zero_cost_cache(llm_router: Router) -> dict[str, bool] | None:
     if not isinstance(cache, dict):
         return None
     llm_router.refresh_scheduled_price_caches()
-    return cast(dict[str, bool], cache)
+    return llm_router._zero_cost_cache
 
 
 def is_model_cost_zero(model: str | list[str] | None, llm_router: Router | None) -> bool:

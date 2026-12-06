@@ -6638,7 +6638,7 @@ def _get_max_position_embeddings(model_name: str) -> int | None:
 
 
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
-def _cached_get_model_info_helper(
+def _get_model_info_helper_at_schedule_version(
     schedule_version: int,
     model: str,
     custom_llm_provider: str | None,
@@ -6660,11 +6660,12 @@ def _cached_get_model_info_helper(
 
 
 cached_get_model_info_helper: Final = ScheduleCheckedCache(
-    _cached_get_model_info_helper,
-    _cached_get_model_info_helper.cache_clear,
-    _cached_get_model_info_helper.cache_info,
+    _get_model_info_helper_at_schedule_version,
+    _get_model_info_helper_at_schedule_version.cache_clear,
+    _get_model_info_helper_at_schedule_version.cache_info,
     refresh_scheduled_pricing,
 )
+_cached_get_model_info_helper: Final = cached_get_model_info_helper
 
 
 def get_provider_info(model: str, custom_llm_provider: str | None) -> ProviderSpecificModelInfo | None:

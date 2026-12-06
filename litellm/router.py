@@ -13526,6 +13526,8 @@ class Router:
     def refresh_scheduled_price_caches(self) -> int:
         version: Final = refresh_scheduled_pricing()
         if version != self._scheduled_pricing_version:
+            # Requests already checking an older price must write to the old cache.
+            self._zero_cost_cache = {}
             self._invalidate_model_group_info_cache()
             self._scheduled_pricing_version = version
         return version

@@ -35,6 +35,7 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY
 from litellm.litellm_core_utils.scheduled_pricing import ScheduledPrices
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
+from litellm.proxy.auth.auth_checks import is_model_cost_zero
 from litellm.types.router import (
     Deployment,
     DeploymentTypedDict,
@@ -139,6 +140,38 @@ def test_media_calculators_read_due_prices_without_first_pricing_chat(
     assert calculate(model) == 1.0
     schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
     assert calculate(model) == 4.0
+
+
+def test_paid_schedule_invalidates_router_zero_cost_decision(
+    monkeypatch: pytest.MonkeyPatch, schedule_epoch: Mock
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {})
+    model: Final = "scheduled-free-model"
+    deployment_id: Final = "schedule-free-deployment"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": model,
+                "litellm_params": {"model": f"openai/{model}"},
+                "model_info": {"id": deployment_id},
+            },
+        ],
+    )
+    litellm.register_model(
+        {
+            deployment_id: {
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+                "scheduled_pricing": [
+                    {"effective_at": "2028-01-01T01:00:00Z", "input_cost_per_token": 1.0},
+                ],
+            },
+        }
+    )
+
+    assert is_model_cost_zero(model, router) is True
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+    assert is_model_cost_zero(model, router) is False
 
 
 @pytest.mark.parametrize("read_group_first", [False, True])

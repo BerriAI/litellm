@@ -2,16 +2,23 @@ import threading
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, timezone
 from itertools import chain
-from typing import Concatenate, Final, Generic, ParamSpec, TypeVar, cast
+from typing import (
+    Concatenate,
+    Final,
+    Generic,
+    ParamSpec,
+    TypeVar,
+    cast,  # noqa: TID251  # Show container types after runtime checks without assuming item types.
+)
 
 from litellm.litellm_core_utils.get_model_cost_map import AliasedCostEntry
 
 _SCHEDULED_PRICING: Final = "scheduled_pricing"
 _METADATA: Final = frozenset({"effective_at", "source", _SCHEDULED_PRICING})
 
-P = ParamSpec("P")
-R = TypeVar("R")
-CacheInfo = TypeVar("CacheInfo")
+P: Final = ParamSpec("P")
+R: Final = TypeVar("R")
+CacheInfo: Final = TypeVar("CacheInfo")
 
 
 def _is_bare_date(value: str) -> bool:
@@ -36,10 +43,14 @@ def _due_price_changes(row: Mapping[str, object], now: datetime) -> Mapping[str,
     raw_schedule: Final = row.get(_SCHEDULED_PRICING)
     if not isinstance(raw_schedule, list):
         return {}
-    schedule: Final = cast(list[object], raw_schedule)
+    schedule: Final = cast(list[object], raw_schedule)  # cast-ok: list checked above, items are inspected below
     registered: Final = row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset[str]()
     protected: Final = _METADATA if _SCHEDULED_PRICING in registered else _METADATA | registered
-    entries: Final = (cast(Mapping[object, object], entry) for entry in schedule if isinstance(entry, Mapping))
+    entries: Final = (
+        cast(Mapping[object, object], entry)  # cast-ok: isinstance checks the mapping and keys and values stay objects
+        for entry in schedule
+        if isinstance(entry, Mapping)
+    )
     dated: Final = tuple((_effective_at(entry.get("effective_at")), entry) for entry in entries)
     due: Final = sorted(
         ((moment, entry) for moment, entry in dated if moment is not None and moment <= now),
