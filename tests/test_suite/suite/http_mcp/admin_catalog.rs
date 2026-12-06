@@ -1260,6 +1260,26 @@ async fn mcp_tools_listing_shows_only_principal_visible_tools() {
         .call("GET", "/admin/v1/tools", &w.org_admin(w.org_b), None)
         .await;
     assert_eq!(names(&registry), ["b_tool"]);
+    // Another organization's tool is absent from the list (filtered in the query) and 404 on get.
+    let (_, every) = w.call("GET", "/admin/v1/tools", "platform", None).await;
+    let a_tool = every["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "a_tool")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/tools/{a_tool}"),
+            &w.org_admin(w.org_b),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     w.close().await;
 }
 
