@@ -15,6 +15,7 @@ import os
 import re
 import time
 from collections.abc import (
+    AsyncGenerator,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -131,6 +132,7 @@ from litellm.proxy.mcp_server.legacy_callbacks import (
     has_active_mcp_request_context,
 )
 from litellm.proxy.mcp_server.lens import BuiltinLensServer, configured_lens_server
+from litellm.proxy.mcp_server.load_balancer import MCPLoadBalancer, MCPLoadBalancingConfig, ReplicaAttempt
 from litellm.proxy.mcp_server.mcp_debug import describe_upstream_http_failure, record_auth_resolution
 from litellm.proxy.mcp_server.oauth2_token_cache import (
     MCPPerUserTokenCache,
@@ -430,6 +432,7 @@ class MCPServerConfig(TypedDict, total=False):
     description: str
     mcp_info: MCPInfo
     url: str
+    load_balancing: ReadOnly[Mapping[str, object]]
     spec_path: str
     transport: MCPTransportType
     auth_type: MCPAuthType
@@ -625,6 +628,31 @@ def _config_tool_display_names(server_name: str, value: object) -> _StringMap | 
             TOOL_DISPLAY_NAME_PATTERN.pattern,
         )
     return accepted
+
+
+def _config_load_balancing(server_name: str, config: MCPServerConfig) -> MCPLoadBalancingConfig | None:
+    raw: Final = config.get("load_balancing")
+    if raw is None:
+        return None
+    if (
+        config.get("transport", MCPTransport.http) != MCPTransport.http
+        or config.get("auth_type") not in (None, MCPAuth.none, MCPAuth.api_key, MCPAuth.bearer_token, MCPAuth.basic)
+        or any(
+            (
+                config.get("spec_path"),
+                config.get("delegate_auth_to_upstream"),
+                config.get("oauth_passthrough"),
+                config.get("allow_elicitation"),
+                config.get("allow_sampling"),
+            )
+        )
+    ):
+        raise ValueError(f"MCP server {server_name}: load balancing requires Streamable HTTP and no or static auth")
+    pool: Final = MCPLoadBalancingConfig.model_validate(raw)
+    url: Final = config.get("url")
+    if url and httpx.URL(url) != httpx.URL(pool.upstreams[0].url):
+        raise ValueError(f"MCP server {server_name}: url must match the first load_balancing upstream")
+    return pool
 
 
 def _validate_config_server_names(mcp_servers_config: Mapping[str, MCPServerConfig]) -> None:
@@ -2270,6 +2298,7 @@ class MCPServerManager:
         self._live_gateway_sessions: frozenset[str] = frozenset()
         self._openapi_health_probes: Callable[[str], _OpenAPIHealthProbe] = lru_cache(maxsize=128)(_OpenAPIHealthProbe)
         self.config_mcp_servers: dict[str, MCPServer] = {}
+        self._replica_pools: Mapping[str, MCPLoadBalancer] = MappingProxyType({})
         self._lens_fallback: BuiltinLensServer | None = None
         """
         eg.
@@ -2834,8 +2863,10 @@ class MCPServerManager:
         _validate_config_server_names(mcp_servers_config)
         identifier_owners: Final = _config_identifier_owners(mcp_servers_config, mcp_aliases)
 
-        for server_name, raw_server_config in mcp_servers_config.items():
-            server_config: MCPServerConfig = raw_server_config
+        server_configs: Final = (
+            (name, config, _config_load_balancing(name, config)) for name, config in mcp_servers_config.items()
+        )
+        for server_name, server_config, load_balancing in server_configs:
             _mcp_info: MCPInfo = server_config.get("mcp_info", None) or {}
             # Preserve all custom fields from config while setting defaults for core fields
             mcp_info: MCPInfo = _mcp_info.copy()
@@ -3030,7 +3061,7 @@ class MCPServerManager:
                 alias=alias,
                 server_name=server_name,
                 spec_path=server_config.get("spec_path", None),
-                url=server_url,
+                url=server_url or (load_balancing.upstreams[0].url if load_balancing is not None else ""),
                 command=server_config.get("command", None) or "",
                 args=server_config.get("args", None) or [],
                 env=server_config.get("env", None) or {},
@@ -3128,6 +3159,7 @@ class MCPServerManager:
             _warn_legacy_delegate_auth_if_applicable(new_server, source="config")
             _warn_config_id_jag_server_outruns_sso(new_server)
             self.invalidate_server_definition_caches(server_id)
+            self._set_replica_pool(new_server, load_balancing)
             self.config_mcp_servers[server_id] = new_server
             self._set_oauth_discovery_deferred(
                 server_id,
@@ -3153,6 +3185,42 @@ class MCPServerManager:
         self.prime_oauth_metadata_discovery_for_servers(tuple(self.config_mcp_servers.values()))
 
         self.initialize_tool_name_to_mcp_server_name_mapping()
+
+    def _set_replica_pool(self, server: MCPServer, config: MCPLoadBalancingConfig | None) -> None:
+        if config is None and server.server_id in self._replica_pools:
+            self._replica_pools = MappingProxyType(
+                {server_id: pool for server_id, pool in self._replica_pools.items() if server_id != server.server_id}
+            )
+        if config is None:
+            return
+        if self._references_per_user_env_var(server):
+            raise ValueError(f"MCP server {server.name}: replica health probes cannot use per-user credentials")
+        self._replica_pools = MappingProxyType(
+            {**self._replica_pools, server.server_id: MCPLoadBalancer(server.name, config)}
+        )
+
+    def _replica_pool(self, server: MCPServer) -> MCPLoadBalancer | None:
+        if server.server_id in self.registry or server.auth_profile_id is not None:
+            return None
+        return self._replica_pools.get(server.server_id)
+
+    async def _ping_replica(self, server: MCPServer, url: str) -> None:
+        headers: Final = await self._resolve_static_headers_with_env_vars(server, None)
+        client: Final = await self.create_mcp_client(server, extra_headers=headers, upstream_url=url)
+        await client.run_with_session(lambda session: session.send_ping(), quiet_on_error=True)
+
+    @asynccontextmanager
+    async def monitor_replica_health(self) -> AsyncGenerator[None]:
+        async with asyncio.TaskGroup() as group:
+            tasks: Final = tuple(
+                group.create_task(pool.monitor(partial(self._ping_replica, self.config_mcp_servers[server_id])))
+                for server_id, pool in self._replica_pools.items()
+            )
+            try:
+                yield
+            finally:
+                for task in tasks:
+                    task.cancel()
 
     async def hydrate_config_servers_dcr_clients(self, servers: Sequence[MCPServer] | None = None) -> bool:
         """Overlay each config-declared server's persisted DCR client (from the server-scoped
@@ -4650,12 +4718,14 @@ class MCPServerManager:
         client_ip: str | None = None,
         protocol_version_override: MCPUpstreamProtocol | None = None,
         for_tool_listing: bool = False,
+        *,
+        upstream_url: str | None = None,
     ) -> MCPClient:
         self.catalog.assert_current(server)
         record_auth_resolution(server.server_id, AuthResolution.unresolved)
         resolved_server: Final = await self.ensure_oauth_metadata_discovered(server)
         return await prepare_upstream_client(
-            resolved_server,
+            resolved_server if upstream_url is None else resolved_server.model_copy(update={"url": upstream_url}),
             provider=cred_provider or self._cred_provider,
             root_path=get_request_root_path(),
             mcp_auth_header=mcp_auth_header,
@@ -4752,7 +4822,6 @@ class MCPServerManager:
         verbose_logger.debug("Connecting to url: %s", server.url)
         verbose_logger.info("_get_tools_from_server for %s...", server.name)
 
-        client = None
         listed_caller: Final = ListedToolsCaller(
             user_api_key_auth=user_api_key_auth,
             mcp_auth_header=_catalog_auth_header(mcp_auth_header, catalog_auth_header),
@@ -4819,7 +4888,8 @@ class MCPServerManager:
 
             subject_token: Final = self._tool_subject_token(server, oauth2_headers, raw_headers, user_api_key_auth)
 
-            client = await self.create_mcp_client(  # rebind-ok: pre-existing rebinding on a rename-only line
+            create_client: Final = partial(
+                self.create_mcp_client,
                 server=server,
                 mcp_auth_header=mcp_auth_header,
                 extra_headers=extra_headers,
@@ -4830,6 +4900,7 @@ class MCPServerManager:
                 client_ip=client_ip,
                 for_tool_listing=True,
             )
+            client: Final = await create_client()
 
             ## HANDLE OPENAPI TOOLS
             if server.spec_path:
@@ -4878,6 +4949,7 @@ class MCPServerManager:
                         page_cursor=_tool_page_cursor(params),
                     ),
                     use_cache=use_tool_list_cache and extra_headers is headers_before_signing,
+                    replica_client=create_client,
                 )
                 tools = page.tools
                 self._remember_upstream_initialize_instructions(server, client)
@@ -4966,10 +5038,19 @@ class MCPServerManager:
         key_for_credential: Callable[[str], _DiscoveryKey],
         *,
         use_cache: bool,
+        replica_client: Callable[..., Awaitable[MCPClient]],
     ) -> ListToolsResult:
         fetch_page: Final = self._tools_fetch(client, server, params)
+        pool: Final = self._replica_pool(server)
+
+        async def fetch_replica(attempt: ReplicaAttempt) -> _UpstreamToolListing:
+            upstream: Final = await replica_client(upstream_url=attempt.url)
+            page: Final = await self._tools_fetch(upstream, server, params)()
+            return _UpstreamToolListing.fetched_by(upstream, page)
 
         async def fetch() -> _UpstreamToolListing:
+            if pool is not None:
+                return await pool.run(fetch_replica)
             return _UpstreamToolListing.fetched_by(client, await fetch_page())
 
         listing: Final = await self._cached_or_upstream_tools(
@@ -6877,7 +6958,7 @@ class MCPServerManager:
             ),
             None,
         )
-        if isinstance(mcp_server, BuiltinLensServer):
+        if isinstance(mcp_server, BuiltinLensServer) or self._replica_pool(mcp_server) is not None:
             return None
         if (
             not has_active_mcp_request_context()
@@ -7160,7 +7241,8 @@ class MCPServerManager:
 
         stdio_env: Final = self.build_stdio_env(mcp_server, raw_headers)
 
-        client: Final = await self.create_mcp_client(
+        create_client: Final = partial(
+            self.create_mcp_client,
             server=mcp_server,
             mcp_auth_header=server_auth_header,
             extra_headers=extra_headers,
@@ -7170,6 +7252,7 @@ class MCPServerManager:
             raw_headers=raw_headers,
             client_ip=client_ip,
         )
+        client: Final = await create_client()
         persistent_session: Final = await self._upstream_session_for(client, mcp_server, raw_headers)
 
         forwarded_meta: Final = get_client_meta_for_upstream(mcp_server)
@@ -7181,7 +7264,12 @@ class MCPServerManager:
             _meta=forwarded_meta,
         )
 
-        if _obo_retry_applies(mcp_server, subject_token):
+        pool: Final = self._replica_pool(mcp_server)
+        if pool is not None:
+            tool_call_coro = self._call_replica_tool(
+                pool, mcp_server, create_client, call_tool_params, host_progress_callback, allow_input_required
+            )
+        elif _obo_retry_applies(mcp_server, subject_token):
             # OBO / ID-JAG: the exchanged token may have been revoked/rotated upstream since it was
             # cached, so an upstream 401 gets one invalidate + re-mint + retry. Gated to these modes;
             # all others keep the plain single call below.
@@ -7318,6 +7406,35 @@ class MCPServerManager:
             if isinstance(result, InputRequiredResult)
             else cast("CallToolResult", result)
         )
+
+    async def _call_replica_tool(
+        self,
+        pool: MCPLoadBalancer,
+        server: MCPServer,
+        create_client: Callable[..., Awaitable[MCPClient]],
+        params: MCPCallToolRequestParams,
+        host_progress_callback: Callable[..., Awaitable[None]] | None,
+        allow_input_required: bool,
+    ) -> CallToolResult | InputRequiredResult:
+        async def call(attempt: ReplicaAttempt) -> CallToolResult | InputRequiredResult:
+            client: Final = await create_client(upstream_url=attempt.url)
+            result: Final = await client.call_tool(
+                params,
+                host_progress_callback=host_progress_callback,
+                raise_on_error=True,
+                allow_input_required=allow_input_required,
+                on_tool_dispatch=attempt.mark_tool_dispatched,
+            )
+            self._remember_upstream_initialize_instructions(server, client)
+            return result
+
+        try:
+            async with self._outbound_limit(server, None):
+                return await pool.run(call)
+        except Exception as error:
+            if is_url_elicitation_required(error):
+                raise
+            return MCPClient.error_tool_result(error)
 
     def _resolve_mcp_server_for_tool_call(
         self,
