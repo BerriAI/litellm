@@ -1216,7 +1216,7 @@ fn price_matching_takes_the_exact_tool_then_the_server_default_and_refuses_a_too
     assert_eq!(price_for(&prices, server(1), "free"), Ok(Money::ZERO));
     assert_eq!(price_for(&prices, server(2), "only"), Ok(money("0.20")));
     // A tool its server prices with no row and no `*` default is refused, never billed at an
-    // implicit 0 (user ruling 2026-12-06, ruling 108).
+    // implicit 0 (coordinator ruling 108).
     assert_eq!(
         price_for(&prices, server(2), "other"),
         Err(TOOL_PRICE_MISSING)

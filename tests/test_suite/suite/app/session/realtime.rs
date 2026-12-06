@@ -529,7 +529,7 @@ async fn part_index_is_monotonic_per_session() {
 /// Every entry point that reaches the session engine arms window 0 before it connects the
 /// upstream, and the gateway's cap on output stands whatever the client's `session.update` says:
 /// a cap within it goes as asked, a missing one is the cap, and one above it (or not a number of
-/// tokens) is refused with an error event and never forwarded (user ruling 2026-12-06, ruling 100),
+/// tokens) is refused with an error event and never forwarded (coordinator ruling 100),
 /// so the session keeps the cap its opening frame set.
 #[tokio::test]
 async fn every_entry_point_arms_before_connect_and_keeps_the_cap() {
@@ -619,7 +619,7 @@ async fn invalid_client_frames_are_not_forwarded() {
     .await;
 }
 
-/// User ruling 2026-12-06 (ruling 100): a `session.update` asking for more output tokens than the
+/// Coordinator ruling 100 of 2026-12-06: a `session.update` asking for more output tokens than the
 /// deployment allows (or a value that is not a token count) is refused with an
 /// `invalid_request_error` event naming the limit; it never reaches the upstream, the session stays
 /// open, and a later update within the limit goes as asked.

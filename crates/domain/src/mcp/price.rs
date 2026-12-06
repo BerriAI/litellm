@@ -1,6 +1,6 @@
 //! MCP tool prices (design §8.10.16): exact tool, then the server's `*` row. A tool call that
-//! matches neither has no price and is refused at admission (user ruling 2026-12-06, rulings 71
-//! and 108).
+//! matches neither has no price and is refused at admission (user ruling 71, coordinator
+//! ruling 108).
 
 use crate::cost::bound::{PRICE_MISSING, Unboundable};
 use crate::ids::McpServerId;
@@ -29,8 +29,8 @@ pub struct ToolPrice {
 }
 
 /// The per-call price: the exact tool's row, else the server's `*` row. A server states its
-/// default price when it is registered (an explicit 0.0 for a free server, user ruling 2026-12-06,
-/// ruling 108); a call that matches no row is never billed at an implicit 0.0 but refused with
+/// default price when it is registered (an explicit 0.0 for a free server, coordinator ruling
+/// 108 of 2026-12-06); a call that matches no row is never billed at an implicit 0.0 but refused with
 /// [`TOOL_PRICE_MISSING`] (ruling 71). A zero price creates no billing operation unless a hard
 /// budget applies.
 pub fn price_for(

@@ -1019,7 +1019,7 @@ async fn only_the_platform_can_create_a_stdio_server_and_only_as_a_global_one() 
     w.close().await;
 }
 
-/// User ruling 2026-12-06, ruling 108: a create or a submission states the server's default
+/// Coordinator ruling 108 of 2026-12-06: a create or a submission states the server's default
 /// per-call price (its `*` price row); one without it, or with a negative or non-decimal one, is
 /// refused naming the field and stores nothing, and an explicit `"0"` is a free server. A server
 /// stored without one reads as `price_unstated` until an update states a price.

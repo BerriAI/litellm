@@ -224,8 +224,8 @@ impl SessionEndpoint for RealtimeEndpoint {
             return frame;
         };
         if let Some(session) = value.get_mut("session").and_then(Value::as_object_mut) {
-            // A cap above the deployment's never gets here (`refuse_client`, user ruling
-            // 2026-12-06, ruling 100): one the client asked for goes as asked, a missing or null one
+            // A cap above the deployment's never gets here (`refuse_client`, coordinator
+            // ruling 100 of 2026-12-06): one the client asked for goes as asked, a missing or null one
             // is the cap.
             if let Some(cap) = o.max_response_output_tokens
                 && session
@@ -303,7 +303,7 @@ impl SessionEndpoint for RealtimeEndpoint {
 const OUTPUT_CAP_FIELDS: [&str; 2] = ["max_response_output_tokens", "max_output_tokens"];
 
 /// The code of the error event that refuses a `session.update` asking for more output tokens than
-/// the deployment allows (user ruling 2026-12-06, ruling 100).
+/// the deployment allows (coordinator ruling 100).
 const OUTPUT_CAP_REFUSED: &str = "max_output_tokens_above_limit";
 
 fn is_user_text(value: &Value) -> bool {

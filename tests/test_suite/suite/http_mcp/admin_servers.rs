@@ -1034,7 +1034,7 @@ async fn import_is_one_transaction_with_per_item_results_and_rolls_back_on_failu
     w.close().await;
 }
 
-/// User ruling 2026-12-06, ruling 108: every imported server and every saved draft states its
+/// Coordinator ruling 108 of 2026-12-06: every imported server and every saved draft states its
 /// default per-call price; an item without one refuses the whole request naming the field and
 /// writes nothing, and a stated price becomes the server's `*` price row.
 #[tokio::test(flavor = "multi_thread")]

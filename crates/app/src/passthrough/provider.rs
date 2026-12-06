@@ -105,8 +105,8 @@ fn price_required() -> AppError {
 }
 
 /// The upstream model of `deployment` that a built-in provider route is priced under, once the
-/// request is known to be billable (user ruling 45 of 2026-12-05 for the cloud routes, ruling 114
-/// for every built-in route): a non-GET request the handler's parser does not meter, and a
+/// request is known to be billable (user ruling 45 of 2026-12-05 for the cloud routes,
+/// coordinator ruling 114 for every built-in route): a non-GET request the handler's parser does not meter, and a
 /// deployment whose upstream model the catalog does not price, are refused before anything is
 /// sent, so neither is ever settled at 0.
 fn priced_model(

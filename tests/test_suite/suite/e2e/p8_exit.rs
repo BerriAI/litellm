@@ -816,7 +816,7 @@ async fn mcp_guardrail_modes_through_the_tool_call_pipeline() {
     .execute(gateway.pool())
     .await
     .unwrap();
-    // The server states its default per-call price, free (user ruling 2026-12-06, ruling 108).
+    // The server states its default per-call price, free (coordinator ruling 108).
     sqlx::query!(
         "INSERT INTO mcp_tool_prices (server_id, tool_name, unit_price) VALUES ($1, '*', 0)",
         to_uuid(server)

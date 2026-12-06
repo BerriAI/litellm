@@ -926,7 +926,7 @@ async fn tool_price_write_bumps_the_scope_revision_and_reaches_the_snapshot() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, _) = w.call("DELETE", &delete, &w.org_admin(w.org_a), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    // A server's default price is replaced, never removed (user ruling 2026-12-06, ruling 108).
+    // A server's default price is replaced, never removed (coordinator ruling 108).
     let default = format!("/admin/v1/mcp-tool-prices?server_id={private}&tool=*");
     let (status, refused) = w
         .call("DELETE", &default, &w.org_admin(w.org_a), None)

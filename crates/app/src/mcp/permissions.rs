@@ -296,7 +296,7 @@ impl<R: ToolPriceRepo + 'static, G: IdGen + 'static> ToolPriceFlows for ToolPric
     ) -> Result<(), CatalogAdminError> {
         let owner = self.writable_owner(actor, server).await?;
         check_tool(&tool)?;
-        // Every server states a default price (user ruling 2026-12-06, ruling 108): its `*` row is
+        // Every server states a default price (coordinator ruling 108): its `*` row is
         // replaced with a PUT, never removed.
         if tool == DEFAULT_PRICE_TOOL {
             return Err(CatalogAdminError::InUse);

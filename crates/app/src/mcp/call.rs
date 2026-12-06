@@ -862,7 +862,7 @@ where
         }
         .unwrap_or_default();
         // A tool its server prices with no row, not even the server's `*` default, is refused
-        // before anything is admitted or sent (user ruling 2026-12-06, rulings 71 and 108).
+        // before anything is admitted or sent (user ruling 71, coordinator ruling 108).
         let price = price_for(prices, resolved.server, original).map_err(|reason| {
             tracing::warn!(server = %resolved.server, tool = %tool_id, "mcp_tool_price_missing");
             crate::request_log::RequestLogContext::with_current(|log| {

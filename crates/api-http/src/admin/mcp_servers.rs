@@ -241,7 +241,7 @@ pub(super) struct ServerBody {
     /// The server's default per-call price as a decimal string, so no precision is lost (Python
     /// `mcp_server_cost_info.default_cost_per_query`): its `*` price row, the price of every tool
     /// without its own row. A create, submission, import or draft save must state it (`"0"` for a
-    /// free server, user ruling 2026-12-06, ruling 108); an update that leaves it out keeps the
+    /// free server, coordinator ruling 108); an update that leaves it out keeps the
     /// price there is.
     #[serde(default)]
     default_cost_per_query: Option<String>,
@@ -521,8 +521,8 @@ pub struct McpServerView {
     /// The server's default per-call price as a decimal string (its `*` price row); `null` when
     /// the server states none.
     pub default_cost_per_query: Option<String>,
-    /// True for a server stored before every server had to state a default price (user ruling
-    /// 2026-12-06, ruling 108): a call of a tool without its own price row is refused with
+    /// True for a server stored before every server had to state a default price (coordinator
+    /// ruling 108): a call of a tool without its own price row is refused with
     /// `price_missing` until an update or a `*` tool price states one.
     pub price_unstated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

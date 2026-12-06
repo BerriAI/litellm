@@ -865,7 +865,7 @@ async fn free_tool_creates_no_operation_but_emits_zero_usage() {
     .await;
 }
 
-/// User ruling 2026-12-06, ruling 108: a tool whose server states no default price (`*` row) and
+/// Coordinator ruling 108 of 2026-12-06: a tool whose server states no default price (`*` row) and
 /// no price of its own is refused at admission with `price_missing` (ruling 71), never billed at an
 /// implicit 0; a tool with its own row on the same server is still served.
 #[tokio::test]

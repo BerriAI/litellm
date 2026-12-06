@@ -1244,7 +1244,8 @@ pub(super) fn context_capacity(
 
 /// The largest output the models of `group` can produce for `principal` (its deployments the
 /// caller may be routed to), when the catalog knows all of them: the one capacity a client's
-/// output cap is held to on fallbacks and smart-router tiers (user rulings 2026-12-06, 97 and 100).
+/// output cap is held to on fallbacks and smart-router tiers (user ruling 97, coordinator
+/// ruling 100).
 pub(crate) fn group_output_capacity(
     snapshot: &Snapshot,
     principal: &Principal,
@@ -1603,8 +1604,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .smart
             .candidates(snapshot, principal, row)
             .map_err(|failure| smart_refusal(failure, row.id))?;
-        // User rulings 2026-12-06 (97, 100): with a client output cap, only the candidates whose
-        // models can produce it are eligible (the strategy itself picks among them through
+        // User ruling 97, coordinator ruling 100: with a client output cap, only the candidates
+        // whose models can produce it are eligible (the strategy itself picks among them through
         // `SmartCtx::resolve`); none eligible is a 400 naming the largest limit.
         if let Some(asked) = max_tokens {
             let capacity_of =
@@ -1855,7 +1856,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &f.controls,
             outcome.target.clone(),
         )?;
-        // An invariant (user rulings 2026-12-06, 97 and 100): the strategy and the router's
+        // An invariant (user ruling 97, coordinator ruling 100): the strategy and the router's
         // fallback only pick tiers that can produce the client's output cap, so this never refuses;
         // if it did, the call is refused with 400 naming the limit rather than served lower.
         if !covers_requested_output(&f, &requested) {

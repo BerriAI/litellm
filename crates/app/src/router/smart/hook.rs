@@ -269,7 +269,7 @@ impl SmartCtx<'_> {
     /// The group `name` resolves to for the caller, when the caller may use it, it is not a router
     /// group itself, and its models can produce the output cap the caller asked for: a tier that
     /// cannot is not eligible, so every strategy chooses among the eligible tiers only and the
-    /// caller's cap is never lowered (user rulings 2026-12-06, 97 and 100).
+    /// caller's cap is never lowered (user ruling 97, coordinator ruling 100).
     pub fn resolve(&self, name: &str) -> Option<ResolvedModel> {
         resolve_target(self.snapshot, self.principal, name).filter(|resolved| {
             self.caller_max_tokens.is_none_or(|asked| {

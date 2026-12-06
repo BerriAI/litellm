@@ -119,7 +119,7 @@ impl From<ServerRepoError> for ServerAdminError {
 }
 
 /// The body field a server write states its default per-call price in, by its Python name
-/// (`mcp_server_cost_info.default_cost_per_query`, user ruling 2026-12-06, ruling 108).
+/// (`mcp_server_cost_info.default_cost_per_query`, coordinator ruling 108).
 pub const DEFAULT_PRICE_FIELD: &str = "default_cost_per_query";
 
 /// A default per-call price as stated: never negative; an explicit 0.0 is a free server.

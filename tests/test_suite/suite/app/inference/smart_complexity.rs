@@ -452,7 +452,7 @@ async fn without_tier_caps_the_reservation_stays_at_the_callers_cap() {
     .await;
 }
 
-/// User rulings 2026-12-06 (97, 100): the strategy chooses among the tiers whose models can
+/// User ruling 97, coordinator ruling 100: the strategy chooses among the tiers whose models can
 /// produce the caller's output cap. A SIMPLE pool of a small model (gpt-3.5-turbo, 4096 output
 /// tokens) and a big one (gpt-4.1, 32768) serves a caller asking 8000 from the big one with the cap
 /// unchanged; without a cap the small one, first in the pool, serves.
