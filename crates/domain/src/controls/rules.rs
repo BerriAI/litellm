@@ -120,6 +120,7 @@ pub enum ControlField {
     LoggingRedactOptOut,
     SearchTool,
     DisableIntegrations,
+    IncludeGuardrailResponse,
     MinQualityTier,
     AdaptiveRouterModel,
     AgentId,
@@ -136,7 +137,7 @@ struct Row(
 );
 
 impl ControlField {
-    pub const ALL: [ControlField; 48] = [
+    pub const ALL: [ControlField; 49] = [
         ControlField::Fallbacks,
         ControlField::ContextWindowFallbacks,
         ControlField::ContentPolicyFallbacks,
@@ -179,6 +180,7 @@ impl ControlField {
         ControlField::LoggingRedactOptOut,
         ControlField::SearchTool,
         ControlField::DisableIntegrations,
+        ControlField::IncludeGuardrailResponse,
         ControlField::MinQualityTier,
         ControlField::AdaptiveRouterModel,
         ControlField::AgentId,
@@ -281,6 +283,7 @@ impl ControlField {
                 Open,
                 Some(("disable-integrations", List)),
             ),
+            ControlField::IncludeGuardrailResponse => Row("include_guardrail_response", Open, None),
             ControlField::MinQualityTier => Row(
                 "x-litellm-min-quality-tier",
                 GroupOpt(G::SmartRoutingHints),

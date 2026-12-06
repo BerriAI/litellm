@@ -632,3 +632,80 @@ impl Plugin for GuardrailPlugin {
         })
     }
 }
+
+/// The response field `litellm.include_guardrail_response` adds (A.3.13.5, the Python field name).
+pub const REPORT_FIELD: &str = "guardrail_information";
+const REPORT_PLUGIN_ID: &str = "guardrail_report";
+
+/// `litellm.include_guardrail_response` (A.3.13.5): the last `post_call` plugin of a request that
+/// asked for it adds to the complete response the name of every guardrail that ran on the request
+/// and its verdict, the most severe of its checks (`pass`, `rewrite`, `block`). It carries nothing
+/// a check found: no detected content, spans, entities, scores or vendor answer.
+pub struct GuardrailReport {
+    plugins: Vec<Arc<GuardrailPlugin>>,
+}
+
+impl GuardrailReport {
+    pub fn new(plugins: Vec<Arc<GuardrailPlugin>>) -> GuardrailReport {
+        GuardrailReport { plugins }
+    }
+
+    /// One entry per guardrail in set order; a guardrail none of whose checks ran is left out.
+    pub fn entries(&self) -> Vec<serde_json::Value> {
+        self.plugins
+            .iter()
+            .filter_map(|plugin| {
+                let verdict = plugin
+                    .recorded()
+                    .into_iter()
+                    .filter_map(|(_, result)| result.verdict)
+                    .max()?;
+                Some(serde_json::json!({
+                    "guardrail": plugin.name(),
+                    "verdict": verdict.as_str(),
+                }))
+            })
+            .collect()
+    }
+
+    /// The binding that runs the report after every guardrail and pipeline of the request.
+    pub fn binding(self) -> PluginBinding {
+        PluginBinding {
+            plugin: Arc::new(self) as Arc<dyn Plugin>,
+            failure_mode: FailureMode::FailClosed,
+            timeout: BACKSTOP,
+            mode: PluginMode::Monitoring,
+            requires_full_response: false,
+            full_buffer_limit: None,
+            during: DuringScope::PerRequest,
+        }
+    }
+}
+
+impl Plugin for GuardrailReport {
+    fn id(&self) -> &str {
+        REPORT_PLUGIN_ID
+    }
+
+    fn hooks(&self) -> HookSet {
+        HookSet {
+            post_call: true,
+            ..HookSet::default()
+        }
+    }
+
+    fn post_call<'a>(
+        &'a self,
+        _ctx: &'a CallContextView,
+        out: &'a mut ResponseView,
+    ) -> BoxFuture<'a, PluginResult> {
+        Box::pin(async move {
+            let entries = self.entries();
+            let Some(body) = out.body.as_object_mut() else {
+                return Ok(PluginOutcome::CONTINUE);
+            };
+            body.insert(REPORT_FIELD.to_owned(), serde_json::Value::Array(entries));
+            Ok(PluginOutcome::MODIFY)
+        })
+    }
+}

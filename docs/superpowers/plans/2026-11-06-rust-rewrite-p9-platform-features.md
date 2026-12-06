@@ -1590,3 +1590,18 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 **核对范围**：设计附录 A.3.4 两行与 ruling 70 段、§8.5 的 ruling 70 条目；本节 Task 57。
 
 **正向**：ruling 70 的每条要求（三种写出触发、配置与校验、读正确性、清空与删除丢弃缓冲且失效语义不减弱、缓冲非计费状态、真实 Redis 用例、拆行）在 Task 57 都有实现与用例。**反向**：Task 57 的每个改动文件都追溯到上表各行，无超范围项。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（2026-12-06，lane billing-controls）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。本表登记 [用户裁定 2026-12-06：ruling 94]（来源审计 P1-2 / D6）。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §8.23.6 profile 价格必填 | `POST`（登记与派生）与 `PUT /admin/v1/sandbox-profiles` 的 `price_per_second`、`price_per_session` 必填，缺失或 null 时 400 指名字段；显式 0 允许 | Task 20 补丁：`crates/api-http/src/admin/sandbox.rs`（`price_of`、请求体 schema `required`） |
+| §8.23.6 领域模型 | `SandboxPrice` 两字段改为必有 `Decimal`，删除 `per_*_or_zero`；`DeriveRequest.price` 必填；`from_override_entry` 缺字段返回 `None` | Task 20 补丁：`crates/domain/src/sandbox/profile.rs` |
+| §8.23.6 存量隐式 0 | 列为 NULL 的存量行读作 0 并标 `price_unstated`（WARN 日志 `sandbox_profile_price_unstated`、管理视图 `price_unstated`），带价格的 PUT 清除 | Task 20 补丁：`crates/infra-postgres/src/sandbox_profiles.rs`、`crates/ports/src/platform.rs`（`StoredSandboxProfile.price_unstated`）、`SandboxProfileView` |
+| §8.23.6 验收 | 缺价拒绝、显式 0 可见地以 0 计费、有价 profile 正常计费、存量标记与清除 | `http_identity::admin_sandbox::a_profile_without_a_price_is_refused_naming_the_field_and_an_explicit_zero_is_free`、`app::sandbox::profiles::{an_explicit_zero_price_is_published_at_zero_so_usage_is_metered, a_profile_stored_without_a_price_reads_as_unstated_at_zero_until_it_is_repriced}`、`app::sandbox::billing::{an_explicit_zero_price_settles_zero_cost_but_records_the_metered_units, each_turn_settles_actual_seconds_with_an_incrementing_part_index}`、`domain::sandbox_profile::{an_explicit_zero_price_prices_to_zero_and_is_metered, a_price_survives_its_override_entry}` |
+
+**双向审查结论**：正向，ruling 94 的每一项（必填、0 允许、存量区分与标记、测试）都有改动或用例；反向，提交 `fix(sandbox): a profile's price is required ...` 的每处改动都追溯到上表；terraform `sandbox_profile` 两个价格属性改为 required 是同一裁定在客户端的对应，属范围内。不匹配项：无。派生必须写明价格（不再继承父价）是对"创建时必填"的字面执行，已回写设计 §8.23.6。

@@ -232,6 +232,7 @@ async fn register_profile(gateway: &Gateway) -> String {
             "max_turn_seconds": 600,
             "allowed_harnesses": ["claude_code"],
             "price_per_second": "0.001",
+            "price_per_session": "0",
             "owner_org_id": gateway.ids().org.to_string(),
         }),
     )

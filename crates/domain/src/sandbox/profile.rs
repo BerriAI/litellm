@@ -145,25 +145,17 @@ impl ImageDigest {
     }
 }
 
-/// What a session costs. A missing price is a price of zero: usage is metered either way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// What a session costs. Both prices are stated (ruling 94): an explicit 0 is a free profile, and
+/// a missing price is refused where a profile is written, never read as 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SandboxPrice {
-    pub per_second: Option<Decimal>,
-    pub per_session: Option<Decimal>,
+    pub per_second: Decimal,
+    pub per_session: Decimal,
 }
 
 impl SandboxPrice {
-    pub fn per_second_or_zero(&self) -> Decimal {
-        self.per_second.unwrap_or(Decimal::ZERO)
-    }
-
-    pub fn per_session_or_zero(&self) -> Decimal {
-        self.per_session.unwrap_or(Decimal::ZERO)
-    }
-
     fn validate(&self) -> Result<(), ProfileInvalid> {
-        let negative = self.per_second_or_zero().is_sign_negative()
-            || self.per_session_or_zero().is_sign_negative();
+        let negative = self.per_second.is_sign_negative() || self.per_session.is_sign_negative();
         if negative {
             Err(ProfileInvalid::NegativePrice)
         } else {
@@ -176,29 +168,24 @@ impl SandboxPrice {
     pub fn override_entry(&self) -> Result<Map<String, Value>, serde_json::Error> {
         let number = |value: Decimal| serde_json::from_str::<Value>(&value.normalize().to_string());
         let mut entry = Map::new();
-        entry.insert(
-            SANDBOX_SECOND_KEY.to_owned(),
-            number(self.per_second_or_zero())?,
-        );
-        entry.insert(
-            SANDBOX_SESSION_KEY.to_owned(),
-            number(self.per_session_or_zero())?,
-        );
+        entry.insert(SANDBOX_SECOND_KEY.to_owned(), number(self.per_second)?);
+        entry.insert(SANDBOX_SESSION_KEY.to_owned(), number(self.per_session)?);
         Ok(entry)
     }
 
-    /// The price an override entry carries; a missing field is zero.
-    pub fn from_override_entry(entry: &Map<String, Value>) -> SandboxPrice {
+    /// The price an override entry carries; `None` when either field is missing or is not a
+    /// number, so an entry that does not state both prices prices nothing.
+    pub fn from_override_entry(entry: &Map<String, Value>) -> Option<SandboxPrice> {
         let read = |key: &str| {
             entry
                 .get(key)
                 .and_then(Value::as_number)
                 .and_then(|number| Decimal::from_str_exact(&number.to_string()).ok())
         };
-        SandboxPrice {
-            per_second: read(SANDBOX_SECOND_KEY),
-            per_session: read(SANDBOX_SESSION_KEY),
-        }
+        Some(SandboxPrice {
+            per_second: read(SANDBOX_SECOND_KEY)?,
+            per_session: read(SANDBOX_SESSION_KEY)?,
+        })
     }
 }
 
@@ -444,16 +431,17 @@ pub fn check_derived(parent: &SandboxProfile, child: &SandboxProfile) -> Result<
     if !child.egress.within(&parent.egress) {
         return Err(DeriveError::EgressNotSubset);
     }
-    let cheaper = child.price.per_second_or_zero() < parent.price.per_second_or_zero()
-        || child.price.per_session_or_zero() < parent.price.per_session_or_zero();
+    let cheaper = child.price.per_second < parent.price.per_second
+        || child.price.per_session < parent.price.per_session;
     if cheaper {
         return Err(DeriveError::PriceLowered);
     }
     Ok(())
 }
 
-/// What an organization asks for when it derives a profile; `None` keeps the parent's value.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// What an organization asks for when it derives a profile; `None` keeps the parent's value. The
+/// price is always stated (ruling 94), and it cannot be below the parent's.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeriveRequest {
     pub image: Option<ImageDigest>,
     pub cpu: Option<Decimal>,
@@ -464,7 +452,7 @@ pub struct DeriveRequest {
     pub max_turn_seconds: Option<u32>,
     pub egress: Option<EgressPolicy>,
     pub allowed_harnesses: Option<BTreeSet<Harness>>,
-    pub price: Option<SandboxPrice>,
+    pub price: SandboxPrice,
 }
 
 pub fn derive(
@@ -497,7 +485,7 @@ pub fn derive(
             .allowed_harnesses
             .clone()
             .unwrap_or_else(|| parent.allowed_harnesses.clone()),
-        price: request.price.unwrap_or(parent.price),
+        price: request.price,
     };
     check_derived(parent, &child)?;
     Ok(child)

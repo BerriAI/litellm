@@ -2343,3 +2343,49 @@ async fn a_refusal_for_a_principal_without_guardrails_keeps_its_body() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_request_asking_for_the_guardrail_response_gets_names_and_verdicts_only() {
+    bounded(async {
+        let mut rig = Rig::open("binder_guardrail_report", Setup::default()).await;
+        let group = rig
+            .group("report", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
+            .await;
+        install(
+            &mut rig,
+            &[Probe {
+                on: group,
+                name: "report_probe",
+                target: group,
+                marker: Some("never-sent"),
+                priority: 0,
+            }],
+        )
+        .await;
+        let report = |body: &ResponseBody<litellm_app::inference::ChatEndpoint>| {
+            let ResponseBody::Complete(response) = body else {
+                panic!("a complete response was expected");
+            };
+            serde_json::to_value(response).unwrap()["guardrail_information"].clone()
+        };
+
+        let mut asked = body("report", "hi", None);
+        asked["litellm"]["include_guardrail_response"] = json!(true);
+        let served = rig.call(asked, &[]).await.unwrap();
+        assert_eq!(
+            report(&served.body),
+            json!([{ "guardrail": "report_probe", "verdict": "pass" }])
+        );
+
+        let plain = rig.call(body("report", "hi", None), &[]).await.unwrap();
+        assert_eq!(
+            report(&plain.body),
+            Value::Null,
+            "a request that does not ask gets no report"
+        );
+        rig.close().await;
+    })
+    .await;
+}

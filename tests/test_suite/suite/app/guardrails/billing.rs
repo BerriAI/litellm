@@ -25,7 +25,7 @@ use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus, Blocked, Verdict};
 use litellm_domain::ids::{GuardrailId, ModelGroupId, RequestId};
-use litellm_domain::money::{Money, Quantity};
+use litellm_domain::money::{Money, Quantity, UnitPrice};
 use litellm_domain::router::policy::RoutingPolicy;
 use litellm_domain::usage::{GuardrailUnitName, ServiceUnit, Usage};
 use litellm_infra_guardrails_core::StaticGuardrailRegistry;
@@ -80,6 +80,8 @@ struct Case {
     stream_policy: Option<&'static str>,
     params: Option<&'static str>,
     output_chars_per_token: u64,
+    /// The driver states 0.0 for its unit itself, as a free tier does.
+    stated_free: bool,
 }
 
 impl Case {
@@ -96,6 +98,7 @@ impl Case {
             stream_policy: None,
             params: None,
             output_chars_per_token: OUTPUT_CHARS_PER_TOKEN,
+            stated_free: false,
         }
     }
 }
@@ -145,7 +148,11 @@ impl GuardrailDriver for PaidDriver {
             }],
             in_spend: self.case.in_spend,
             free_on_failure: self.case.free_on_failure,
-            unit_prices: Default::default(),
+            unit_prices: if self.case.stated_free {
+                BTreeMap::from([(GuardrailUnitName::new(UNIT), UnitPrice::ZERO)])
+            } else {
+                BTreeMap::new()
+            },
         })
     }
 
@@ -531,6 +538,57 @@ async fn a_paid_prompt_shield_without_a_catalog_price_refuses_the_request() {
             ran.outcome.as_ref().err()
         );
         assert_eq!(ran.calls.load(Ordering::SeqCst), 0);
+        ran.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_free_check_stating_zero_without_a_catalog_price_is_admitted_and_settles_zero() {
+    bounded(async {
+        let ran = run(
+            "gr_bill_stated_free",
+            Case {
+                provider: "azure",
+                row: "prompt_shield",
+                in_spend: true,
+                stated_free: true,
+                ..Case::new(Answer::Units(2))
+            },
+        )
+        .await;
+        ran.outcome.as_ref().unwrap();
+        assert_eq!(ran.calls.load(Ordering::SeqCst), 1);
+        let rows = ops(&ran.rig, ran.request).await;
+        assert_eq!(rows.len(), 2, "the free check is an operation of its own");
+        let check = &rows[1];
+        assert_eq!(check.4, "settled");
+        assert_eq!(check.5.as_deref(), Some("authoritative"));
+        assert_eq!(check.11, Decimal::ZERO, "reserved at the stated 0.0");
+        assert_eq!(amount(check.10), Decimal::ZERO, "billed at the stated 0.0");
+        ran.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_instance_price_override_replaces_the_price_a_driver_states() {
+    bounded(async {
+        let mut case = Case {
+            provider: "azure",
+            row: "prompt_shield",
+            stated_free: true,
+            ..Case::new(Answer::Units(2))
+        };
+        case.params = Some(r#"{"price_override": {"contentPolicyUnits": 0.5}}"#);
+        let ran = run("gr_bill_stated_override", case).await;
+        ran.outcome.as_ref().unwrap();
+        let rows = ops(&ran.rig, ran.request).await;
+        assert_eq!(
+            amount(rows[1].10),
+            Decimal::ONE,
+            "two units at the instance's 0.5, not the driver's 0.0"
+        );
         ran.rig.close().await;
     })
     .await;

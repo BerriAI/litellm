@@ -6,7 +6,7 @@
 method = "POST"
 path = "/admin/v1/sandbox-profiles"
 caller = "platform"
-body = { name = "sbx-profile", backend = "kubernetes", image = "sha256:abababababababababababababababababababababababababababababababab", cpu = 1, memory_mib = 1024, max_session_seconds = 600, max_turn_seconds = 60, allowed_harnesses = ["claude_code"] }
+body = { name = "sbx-profile", backend = "kubernetes", image = "sha256:abababababababababababababababababababababababababababababababab", cpu = 1, memory_mib = 1024, max_session_seconds = 600, max_turn_seconds = 60, allowed_harnesses = ["claude_code"], price_per_second = "0.001", price_per_session = "0" }
 status = 201
 audit_rows = 1
 capture = { sbx_profile = "id", sbx_profile_version = "version" }
@@ -25,7 +25,7 @@ method = "PUT"
 path = "/admin/v1/sandbox-profiles/${sbx_profile}"
 caller = "platform"
 headers = { if-match = "${sbx_profile_version}" }
-body = { backend = "kubernetes", image = "sha256:abababababababababababababababababababababababababababababababab", cpu = 2, memory_mib = 1024, max_session_seconds = 900, max_turn_seconds = 60, allowed_harnesses = ["claude_code"] }
+body = { backend = "kubernetes", image = "sha256:abababababababababababababababababababababababababababababababab", cpu = 2, memory_mib = 1024, max_session_seconds = 900, max_turn_seconds = 60, allowed_harnesses = ["claude_code"], price_per_second = "0.001", price_per_session = "0" }
 status = 200
 audit_rows = 1
 

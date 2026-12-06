@@ -19,7 +19,7 @@ var sandboxProfileSpec = &Spec{
 		number("max_turn_seconds", mutable),
 		number("memory_mib", mutable),
 		number("pids", mutable),
-		text("price_per_second", mutable),
-		text("price_per_session", mutable),
+		text("price_per_second", required, mutable),
+		text("price_per_session", required, mutable),
 	},
 }

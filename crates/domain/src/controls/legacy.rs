@@ -124,6 +124,11 @@ pub const FIELDS: &[(&str, &str)] = &[
     ("user_continue_message", R),
     ("assistant_continue_message", R),
     ("disable_add_transform_inline_image_block", R),
+    // A.3.13.5
+    (
+        "include_guardrail_response",
+        "litellm.include_guardrail_response",
+    ),
     // A.3.13.6
     ("mock_response", MOCK),
     ("mock_tool_calls", MOCK),
@@ -347,11 +352,17 @@ pub fn is_reserved_metadata_key(key: &str) -> bool {
     key.starts_with("user_api_key_") || RESERVED_METADATA_KEYS.contains(&key)
 }
 
-/// Legacy `x-litellm-*` request headers (A.3.13.3, A.3.13.8) and their successors.
+/// Legacy `x-litellm-*` request headers (A.3.13.3, A.3.13.8) and their successors. A legacy
+/// header is refused naming its successor, never dropped: a caller must not believe a dropped
+/// `x-litellm-disable-callbacks` switched its integrations off.
 pub const HEADERS: &[(&str, &str)] = &[
     ("x-litellm-customer-id", "x-litellm-end-user-id"),
     ("x-litellm-spend-logs-metadata", "litellm.spend_metadata"),
     ("x-litellm-enable-message-redaction", REDACT),
+    (
+        "x-litellm-disable-callbacks",
+        "x-litellm-disable-integrations",
+    ),
 ];
 
 /// `header` is lowercase.

@@ -38,7 +38,7 @@ use litellm_ports::provider::Protocol;
 use serde_json::{Map, Value};
 use url::Url;
 
-use super::plugin::{GuardrailPlugin, GuardrailPluginSpec};
+use super::plugin::{GuardrailPlugin, GuardrailPluginSpec, GuardrailReport};
 use super::resolver::{
     AppliedPolicy, Disclosure, GuardrailBindError, GuardrailResolver, ResolveRequest, ResolveStage,
     ResolvedGuardrails,
@@ -699,10 +699,10 @@ impl SnapshotGuardrailBinder {
             .transpose()?;
         let unit_prices = price_override(&row.params)
             .map_err(|_| GuardrailBindError::InvalidInstance { guardrail: id })?;
-        let metering = self.runner.metering(&instance).map(|metering| Metering {
-            in_spend: effective_in_spend(row, &params, metering.in_spend),
-            unit_prices,
-            ..metering
+        let metering = self.runner.metering(&instance).map(|mut metering| {
+            metering.in_spend = effective_in_spend(row, &params, metering.in_spend);
+            metering.unit_prices.extend(unit_prices);
+            metering
         });
         let pre_attached = metering.is_some() && modes.contains(&Mode::PreCall);
         let retrieve = self.runner.retrieve_tool(&instance);
@@ -909,6 +909,17 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
                 .filter(|plugin| ctx.stream && plugin.checks_response())
                 .map(|plugin| plugin.id().to_owned())
                 .collect();
+            // A stream has no complete response to carry the report (as in the reference).
+            let report = (ctx.controls.include_guardrail_response == Some(true) && !ctx.stream)
+                .then(|| {
+                    GuardrailReport::new(
+                        plugins
+                            .iter()
+                            .map(|bound| Arc::clone(&bound.plugin))
+                            .collect(),
+                    )
+                    .binding()
+                });
             Ok(BoundGuardrails {
                 stream,
                 buffered,
@@ -918,6 +929,7 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
                     .filter(|bound| !resolved.managed.contains(&bound.plugin.guardrail()))
                     .map(|bound| bound.plugin.binding(PluginMode::Blocking))
                     .chain(pipelines.iter().map(PipelinePlugin::binding))
+                    .chain(report)
                     .collect(),
                 set: resolved.set,
                 policies: resolved.policies,

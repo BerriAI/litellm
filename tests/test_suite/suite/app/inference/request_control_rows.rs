@@ -357,6 +357,34 @@ async fn legacy_name_with_a_successor_is_refused_naming_it_before_any_upstream_c
 }
 
 #[tokio::test]
+async fn a_disable_callbacks_header_is_refused_naming_its_successor_before_any_upstream_call() {
+    bounded(async {
+        let (rig, _) = world("rows_disable_callbacks").await;
+        let row = "A.3.13.8 x-litellm-disable-callbacks";
+        let error = refusal(
+            rig.call(chat(MODEL), &[("x-litellm-disable-callbacks", "langfuse")])
+                .await,
+            row,
+        );
+        assert_eq!(
+            error,
+            ControlError::Unknown {
+                name: "x-litellm-disable-callbacks".to_owned(),
+                replacement: Some("x-litellm-disable-integrations"),
+            },
+            "{row}: the caller is told its callbacks were not switched off"
+        );
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            0,
+            "nothing reached the provider"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn legacy_name_without_a_successor_is_refused_as_rejected_before_any_upstream_call() {
     bounded(async {
         let (rig, _) = world("rows_rejected").await;

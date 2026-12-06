@@ -46,15 +46,31 @@ fn parent() -> SandboxProfile {
         ])),
         allowed_harnesses: BTreeSet::from([Harness::ClaudeCode, Harness::Codex, Harness::Pi]),
         price: SandboxPrice {
-            per_second: Some(dec("0.001")),
-            per_session: Some(dec("0.5")),
+            per_second: dec("0.001"),
+            per_session: dec("0.5"),
         },
+    }
+}
+
+/// A derive request that keeps every setting of `parent()` and restates its price.
+fn keep() -> DeriveRequest {
+    DeriveRequest {
+        image: None,
+        cpu: None,
+        memory_mib: None,
+        disk_mib: None,
+        pids: None,
+        max_session_seconds: None,
+        max_turn_seconds: None,
+        egress: None,
+        allowed_harnesses: None,
+        price: parent().price,
     }
 }
 
 #[test]
 fn derive_keeps_everything_when_nothing_is_asked() {
-    let child = derive(&parent(), &DeriveRequest::default()).unwrap();
+    let child = derive(&parent(), &keep()).unwrap();
     assert_eq!(child, parent());
 }
 
@@ -73,7 +89,7 @@ fn derive_can_only_tighten_every_resource_and_the_egress_set() {
             {"host": "8.8.4.4", "port": 53},
         ]))),
         allowed_harnesses: Some(BTreeSet::from([Harness::Pi])),
-        ..DeriveRequest::default()
+        ..keep()
     };
     let child = derive(&parent(), &tighter).unwrap();
     assert_eq!(child.cpu, Some(dec("2")));
@@ -83,49 +99,49 @@ fn derive_can_only_tighten_every_resource_and_the_egress_set() {
         (
             DeriveRequest {
                 cpu: Some(dec("4.5")),
-                ..DeriveRequest::default()
+                ..keep()
             },
             DeriveError::Exceeds("cpu"),
         ),
         (
             DeriveRequest {
                 memory_mib: Some(8193),
-                ..DeriveRequest::default()
+                ..keep()
             },
             DeriveError::Exceeds("memory_mib"),
         ),
         (
             DeriveRequest {
                 disk_mib: Some(20_481),
-                ..DeriveRequest::default()
+                ..keep()
             },
             DeriveError::Exceeds("disk_mib"),
         ),
         (
             DeriveRequest {
                 pids: Some(513),
-                ..DeriveRequest::default()
+                ..keep()
             },
             DeriveError::Exceeds("pids"),
         ),
         (
             DeriveRequest {
                 max_session_seconds: Some(7201),
-                ..DeriveRequest::default()
+                ..keep()
             },
             DeriveError::Exceeds("max_session_seconds"),
         ),
         (
             DeriveRequest {
                 max_turn_seconds: Some(601),
-                ..DeriveRequest::default()
+                ..keep()
             },
             DeriveError::Exceeds("max_turn_seconds"),
         ),
         (
             DeriveRequest {
                 allowed_harnesses: Some(BTreeSet::from([Harness::Pi, Harness::Opencode])),
-                ..DeriveRequest::default()
+                ..keep()
             },
             DeriveError::HarnessNotSubset,
         ),
@@ -134,7 +150,7 @@ fn derive_can_only_tighten_every_resource_and_the_egress_set() {
                 egress: Some(allowlist(
                     json!([{"host": "other.example.com", "port": 443}]),
                 )),
-                ..DeriveRequest::default()
+                ..keep()
             },
             DeriveError::EgressNotSubset,
         ),
@@ -143,7 +159,7 @@ fn derive_can_only_tighten_every_resource_and_the_egress_set() {
                 egress: Some(allowlist(
                     json!([{"host": "api.example.com", "port": 8443}]),
                 )),
-                ..DeriveRequest::default()
+                ..keep()
             },
             DeriveError::EgressNotSubset,
         ),
@@ -159,7 +175,7 @@ fn derive_cannot_loosen_by_dropping_a_limit_or_widening_the_network() {
     unbounded_parent.egress = EgressPolicy::DenyAllExceptGateway;
     let widened = DeriveRequest {
         egress: Some(allowlist(json!([{"host": "api.example.com", "port": 443}]))),
-        ..DeriveRequest::default()
+        ..keep()
     };
     assert_eq!(
         derive(&unbounded_parent, &widened),
@@ -179,7 +195,7 @@ fn derive_cannot_loosen_by_dropping_a_limit_or_widening_the_network() {
     };
     let capped = DeriveRequest {
         cpu: Some(dec("1")),
-        ..DeriveRequest::default()
+        ..keep()
     };
     assert!(derive(&open_parent, &capped).is_ok());
 }
@@ -190,7 +206,7 @@ fn a_host_only_parent_cannot_be_narrowed_to_a_cidr() {
     host_only.egress = allowlist(json!([{"host": "8.8.8.8", "port": 53}]));
     let request = DeriveRequest {
         egress: Some(allowlist(json!([{"cidr": "8.8.8.0/24"}]))),
-        ..DeriveRequest::default()
+        ..keep()
     };
     assert_eq!(
         derive(&host_only, &request),
@@ -203,37 +219,34 @@ fn derive_cannot_change_image_or_lower_price() {
     let other = ImageDigest::parse(&format!("sha256:{}", "cd".repeat(32))).unwrap();
     let swapped = DeriveRequest {
         image: Some(other),
-        ..DeriveRequest::default()
+        ..keep()
     };
     assert_eq!(derive(&parent(), &swapped), Err(DeriveError::ImageChanged));
     let same = DeriveRequest {
         image: Some(digest()),
-        ..DeriveRequest::default()
+        ..keep()
     };
     assert!(derive(&parent(), &same).is_ok());
 
     for price in [
         SandboxPrice {
-            per_second: Some(dec("0.0009")),
-            per_session: Some(dec("0.5")),
+            per_second: dec("0.0009"),
+            per_session: dec("0.5"),
         },
         SandboxPrice {
-            per_second: Some(dec("0.001")),
-            per_session: None,
+            per_second: dec("0.001"),
+            per_session: Decimal::ZERO,
         },
     ] {
-        let cheaper = DeriveRequest {
-            price: Some(price),
-            ..DeriveRequest::default()
-        };
+        let cheaper = DeriveRequest { price, ..keep() };
         assert_eq!(derive(&parent(), &cheaper), Err(DeriveError::PriceLowered));
     }
     let dearer = DeriveRequest {
-        price: Some(SandboxPrice {
-            per_second: Some(dec("0.002")),
-            per_session: Some(dec("0.5")),
-        }),
-        ..DeriveRequest::default()
+        price: SandboxPrice {
+            per_second: dec("0.002"),
+            per_session: dec("0.5"),
+        },
+        ..keep()
     };
     assert!(derive(&parent(), &dearer).is_ok());
 
@@ -346,7 +359,7 @@ fn profile_limits_and_prices_are_validated() {
     profile.pids = Some(0);
     assert_eq!(profile.validate(), Err(ProfileInvalid::ZeroLimit("pids")));
     profile = parent();
-    profile.price.per_session = Some(dec("-1"));
+    profile.price.per_session = dec("-1");
     assert_eq!(profile.validate(), Err(ProfileInvalid::NegativePrice));
     assert!(parent().permits_harness(Harness::Codex));
     assert!(!parent().permits_harness(Harness::Deepagents));
@@ -526,8 +539,8 @@ fn override_content(profile: SandboxProfileId, price: &SandboxPrice) -> serde_js
 fn an_override_prices_sandbox_seconds_and_sessions() {
     let id = SandboxProfileId::new(Ulid::new());
     let price = SandboxPrice {
-        per_second: Some(dec("0.002")),
-        per_session: Some(dec("0.25")),
+        per_second: dec("0.002"),
+        per_session: dec("0.25"),
     };
     let parsed = parse_model_prices(&override_content(id, &price)).unwrap();
     assert!(parsed.rejected.is_empty(), "{:?}", parsed.rejected);
@@ -547,9 +560,13 @@ fn an_override_prices_sandbox_seconds_and_sessions() {
 }
 
 #[test]
-fn unpriced_profile_prices_to_zero_and_is_metered() {
+fn an_explicit_zero_price_prices_to_zero_and_is_metered() {
     let id = SandboxProfileId::new(Ulid::new());
-    let parsed = parse_model_prices(&override_content(id, &SandboxPrice::default())).unwrap();
+    let free = SandboxPrice {
+        per_second: Decimal::ZERO,
+        per_session: Decimal::ZERO,
+    };
+    let parsed = parse_model_prices(&override_content(id, &free)).unwrap();
     let lowered = parsed
         .prices
         .lookup("sandbox_profile", &id.to_string())
@@ -612,13 +629,17 @@ fn only_an_override_can_name_a_sandbox_price() {
 #[test]
 fn a_price_survives_its_override_entry() {
     let price = SandboxPrice {
-        per_second: Some(dec("0.0000125")),
-        per_session: None,
+        per_second: dec("0.0000125"),
+        per_session: Decimal::ZERO,
     };
-    let entry = price.override_entry().unwrap();
-    let read = SandboxPrice::from_override_entry(&entry);
-    assert_eq!(read.per_second, Some(dec("0.0000125")));
-    assert_eq!(read.per_session, Some(Decimal::ZERO));
+    let mut entry = price.override_entry().unwrap();
+    assert_eq!(SandboxPrice::from_override_entry(&entry), Some(price));
+    entry.remove(SESSION_FIELD);
+    assert_eq!(
+        SandboxPrice::from_override_entry(&entry),
+        None,
+        "an entry that does not state both prices prices nothing"
+    );
 }
 
 #[test]

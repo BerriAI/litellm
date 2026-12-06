@@ -85,8 +85,8 @@ struct Fixture {
 
 fn priced(per_second: &str, per_session: &str) -> SandboxPrice {
     SandboxPrice {
-        per_second: Some(dec(per_second)),
-        per_session: Some(dec(per_session)),
+        per_second: dec(per_second),
+        per_session: dec(per_session),
     }
 }
 
@@ -401,14 +401,9 @@ async fn lost_runner_settles_partial_evidence_up_to_the_last_heartbeat() {
 }
 
 #[tokio::test]
-async fn unpriced_profile_settles_zero_cost_but_records_the_metered_units() {
+async fn an_explicit_zero_price_settles_zero_cost_but_records_the_metered_units() {
     bounded(async {
-        let f = fixture(
-            "sandbox_billing_free",
-            Some(SandboxPrice::default()),
-            "10.00",
-        )
-        .await;
+        let f = fixture("sandbox_billing_free", Some(priced("0", "0")), "10.00").await;
         let id = HarnessSessionId::new(Ulid::new());
         let state = f.reserve(id).await;
         f.turn(&stored(id, 0, 0, Some(state)), 0, 30).await;
