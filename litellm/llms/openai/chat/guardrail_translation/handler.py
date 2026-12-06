@@ -823,6 +823,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         stitched_choices: Final = [
             rebuilt.choices[0].model_copy(update=MappingProxyType({"index": index}))
             for index, rebuilt in rebuilt_by_index
+            if rebuilt.choices
         ]
         return base_response.model_copy(update=MappingProxyType({"choices": stitched_choices}))
 
