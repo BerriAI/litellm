@@ -135,6 +135,14 @@ def test_azure_audio_snapshot_capabilities_match_declared_modalities(model: str,
     assert (litellm.supports_audio_input(model), litellm.supports_audio_output(model)) == expected
 
 
+@pytest.mark.parametrize("model", ("gpt-realtime-2.1", "gpt-realtime-2.1-mini"))
+def test_openai_realtime_vision_matches_declared_input_modalities(model: str, prices: CostMap) -> None:
+    entry: Final = prices[model]
+    input_modalities: Final = entry["supported_modalities"]
+    assert isinstance(input_modalities, list)
+    assert entry.get("supports_vision", False) == ("image" in input_modalities)
+
+
 class _CopilotEndpointRow(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
@@ -268,9 +276,7 @@ def test_regional_catalog_rows_price_the_requested_service_tier(
         service_tier=service_tier,
         prompt_tokens=1,
         completion_tokens=1,
-    ) == pytest.approx(
-        (row[f"input_cost_per_token_{service_tier}"], row[f"output_cost_per_token_{service_tier}"])
-    )
+    ) == pytest.approx((row[f"input_cost_per_token_{service_tier}"], row[f"output_cost_per_token_{service_tier}"]))
 
 
 @pytest.mark.parametrize("tokens", (0, 1))
@@ -1300,6 +1306,8 @@ def test_model_prices_backup_is_synchronized(prices: dict):
         ("gpt-6.1-terra", "eu/gpt-6.1-terra"),
         ("gpt-6.1-terra", "apac/gpt-6.1-terra"),
         ("whisper", "whisper-1"),
+        ("us-gov/gpt-4o", "us-gov/gpt-4o-2024-11-20"),
+        ("us-gov/o3-mini", "us-gov/o3-mini-2025-01-31"),
     ),
 )
 def test_azure_aliases_and_model_variants_retire_together(prices: CostMap, alias: str, snapshot: str) -> None:
