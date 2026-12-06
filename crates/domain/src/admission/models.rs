@@ -25,14 +25,6 @@ pub struct ModelCandidate {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum UnknownModelPolicy {
-    #[default]
-    CatalogOnly,
-    AllowUnpriced,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum Discover {
     #[default]
     Catalog,
@@ -41,14 +33,56 @@ pub enum Discover {
 }
 
 /// `allow`/`deny` match the captured model: a trailing `*` matches by prefix, an entry without
-/// one names a single model. An empty `allow` admits every model.
+/// one names a single model. An empty `allow` admits every model. A wildcard group serves a model
+/// only when the catalog, or a deployment's own price, prices it (§8.4.2.2): an unpriced model is
+/// never served (user ruling 2026-12-06, which removed `unknown_model_policy: allow_unpriced`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(try_from = "WildcardPolicyDocument")]
 pub struct WildcardPolicy {
     pub allow: Vec<String>,
     pub deny: Vec<String>,
-    pub unknown_model_policy: UnknownModelPolicy,
     pub discover: Discover,
+}
+
+/// A wildcard policy as it is written. `unknown_model_policy` is accepted only as `catalog_only`,
+/// the one behaviour there is, so a stored or configured document that names it still loads.
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct WildcardPolicyDocument {
+    allow: Vec<String>,
+    deny: Vec<String>,
+    unknown_model_policy: Option<String>,
+    discover: Discover,
+}
+
+const CATALOG_ONLY: &str = "catalog_only";
+const ALLOW_UNPRICED: &str = "allow_unpriced";
+
+/// A wildcard policy document that cannot be loaded.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WildcardPolicyError {
+    #[error(
+        "`unknown_model_policy: allow_unpriced` was removed: an unpriced model is refused at admission under every scope; give the deployment a custom price, or price a free model at an explicit 0.0"
+    )]
+    AllowUnpricedRemoved,
+    #[error("unknown `unknown_model_policy` value `{0}`: the only value is `catalog_only`")]
+    UnknownModelPolicy(String),
+}
+
+impl TryFrom<WildcardPolicyDocument> for WildcardPolicy {
+    type Error = WildcardPolicyError;
+
+    fn try_from(document: WildcardPolicyDocument) -> Result<WildcardPolicy, WildcardPolicyError> {
+        match document.unknown_model_policy.as_deref() {
+            None | Some(CATALOG_ONLY) => Ok(WildcardPolicy {
+                allow: document.allow,
+                deny: document.deny,
+                discover: document.discover,
+            }),
+            Some(ALLOW_UNPRICED) => Err(WildcardPolicyError::AllowUnpricedRemoved),
+            Some(other) => Err(WildcardPolicyError::UnknownModelPolicy(other.to_owned())),
+        }
+    }
 }
 
 /// A wildcard model group visible to name resolution; `pattern` is its name.

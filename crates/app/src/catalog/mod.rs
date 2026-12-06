@@ -130,9 +130,9 @@ impl BetaPlacements for SnapshotBetaPlacements {
     }
 }
 
-/// Whether the catalog prices `captured` as served by `deployment`, the one test behind
-/// `catalog_only` (§8.4.2.2): the request path refuses a model it fails and `/v1/models` lists
-/// only models it holds.
+/// Whether the catalog prices `captured` as served by `deployment`, the one test a wildcard group
+/// serves a model by (§8.4.2.2, user ruling 2026-12-06): the request path refuses a model it fails
+/// and `/v1/models` lists only models it holds.
 pub fn prices_capture(
     catalog: Option<&CatalogDocument>,
     deployment: &DeploymentRow,

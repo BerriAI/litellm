@@ -210,8 +210,8 @@ impl AdmissionShape {
         billable: true,
         checks_model_access: false,
     };
-    /// A tool call that has no price (§8.10.8 step 4): the principal's and the server's rpm and
-    /// concurrency, no tokens and no operation unless a hard budget applies.
+    /// A free tool call (its price an explicit 0.0, §8.10.8 step 4): the principal's and the
+    /// server's rpm and concurrency, no tokens and no operation unless a hard budget applies.
     pub const TOOL_CALL: AdmissionShape = AdmissionShape {
         name: ShapeLabel::ToolCall,
         counts_rpm: true,
@@ -221,7 +221,7 @@ impl AdmissionShape {
         checks_model_access: false,
     };
     /// A tool call that may reserve (§8.10.8 step 5): [`TOOL_CALL`](Self::TOOL_CALL) with its
-    /// operation admitted when the call is priced or a hard budget applies.
+    /// operation admitted when the call has a non-zero price or a hard budget applies.
     pub const TOOL_CALL_BILLED: AdmissionShape = AdmissionShape {
         name: ShapeLabel::ToolCallBilled,
         billable: true,
@@ -336,15 +336,16 @@ pub struct CallPlan {
 }
 
 /// What step 2 froze for one tool call (§8.10.8): the server and tool, the request's tags and
-/// end-user candidates, the price of the call (`None` for an unpriced tool) and the operations to
-/// admit, each a price contract on the tool.
+/// end-user candidates, the price of the call (an explicit 0.0 for a free tool, §8.10.16: a tool
+/// call is never unpriced, user ruling 2026-12-06) and the operations to admit, each a price
+/// contract on the tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallPlan {
     pub server: McpServerId,
     pub tool: McpToolId,
     pub tags: Vec<String>,
     pub end_user: RequestIdentities,
-    pub price: Option<Money>,
+    pub price: Money,
     pub ops: Vec<PlannedOp>,
 }
 
@@ -1276,9 +1277,9 @@ where
     }
 
     /// Steps 4 and 5 of a tool call (§8.10.8): the principal's rpm and concurrency and the
-    /// server's own `rpm` and `max_concurrent_requests` on the limiter, then, when the call is
-    /// priced or a hard budget applies, its operations in one ledger transaction across the
-    /// principal's budgets. A call with neither skips
+    /// server's own `rpm` and `max_concurrent_requests` on the limiter, then, when the call has a
+    /// non-zero price or a hard budget applies, its operations in one ledger transaction across the
+    /// principal's budgets. A free call (its price an explicit 0.0) with no hard budget skips
     /// PostgreSQL and the ticket has no operations. No token is counted and no model group or
     /// PTU share applies.
     pub async fn admit_tool(
@@ -1310,7 +1311,7 @@ where
                 anthropic_user_id: None,
                 safety_identifier: None,
             },
-            price: None,
+            price: Money::ZERO,
             ops: Vec::new(),
         };
         self.admit_tool(p, AdmissionShape::SESSION, plan).await
@@ -1343,7 +1344,8 @@ where
         let hard_budget = scopes
             .iter()
             .any(|s| s.budget.is_some_and(|b| b.hard_limit.is_some()));
-        let ops: Vec<OperationSpec> = if shape.billable && (plan.price.is_some() || hard_budget) {
+        let charged = !plan.price.amount().is_zero() || hard_budget;
+        let ops: Vec<OperationSpec> = if shape.billable && charged {
             plan.ops
                 .iter()
                 .map(|op| spec_for_tool(op, plan.server))
@@ -2333,10 +2335,10 @@ fn server_limits(server: &McpServerRow) -> Option<EffectiveScope> {
     })
 }
 
-/// A priced tool call is admitted on a billable shape with its operation, and every operation of
-/// a tool call is a price contract on the tool itself.
+/// A tool call with a non-zero price is admitted on a billable shape with its operation, and every
+/// operation of a tool call is a price contract on the tool itself.
 fn check_tool_plan(shape: AdmissionShape, plan: &ToolCallPlan) -> Result<(), AdmissionFailure> {
-    if plan.price.is_some() && !(shape.billable && !plan.ops.is_empty()) {
+    if !plan.price.amount().is_zero() && !(shape.billable && !plan.ops.is_empty()) {
         return Err(AdmissionFailure::InvalidPlan(
             "a priced tool call is admitted on a billable shape with its operation".to_owned(),
         ));

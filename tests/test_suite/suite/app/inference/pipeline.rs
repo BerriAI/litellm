@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use litellm_app::admission::AdmissionFailure;
 use litellm_app::error::AppError;
-use litellm_domain::admission::models::{ModelGroupKind, UnknownModelPolicy, WildcardPolicy};
+use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::controls::ControlError;
+use litellm_domain::cost::bound::PRICE_MISSING;
 use litellm_domain::ids::RequestId;
+use litellm_domain::limits::{Budget, BudgetPeriod};
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::affinity::AffinityMode;
 use litellm_domain::router::policy::{AffinityPolicy, RoutingPolicy};
@@ -21,7 +23,7 @@ use serde_json::{Value, json};
 
 use super::rig::{Rig, base_of, chat, closed_base, closed_port};
 use crate::app::admission::e2e::{Setup, policy, rates};
-use crate::infra_postgres::billing::monthly;
+use crate::infra_postgres::billing::{money, monthly};
 use crate::support::bounded;
 
 /// A group policy whose retries wait 1 ms.
@@ -110,15 +112,7 @@ async fn affinity_read_concurrent_with_admission() {
 async fn wildcard_group_resolves_through_auth() {
     bounded(async {
         let mut rig = Rig::open("inf_wildcard", Setup::default()).await;
-        let group = rig
-            .wildcard(
-                "mistral/*",
-                WildcardPolicy {
-                    unknown_model_policy: UnknownModelPolicy::AllowUnpriced,
-                    ..WildcardPolicy::default()
-                },
-            )
-            .await;
+        let group = rig.wildcard("mistral/*", WildcardPolicy::default()).await;
         let proxy = recorder().await;
         rig.deployment(group, "mistral", base_of(proxy.addr()), "{capture}")
             .await;
@@ -350,47 +344,63 @@ async fn model_not_found_404() {
     .await;
 }
 
+/// User ruling 2026-12-06: a model no catalog prices is refused at admission under every scope (no
+/// budget, a soft budget only, a hard budget), never sent upstream on a zero reservation, and a
+/// wildcard group does not serve it at all.
 #[tokio::test]
-async fn wildcard_unpriced_hard_budget_rejected() {
-    bounded(async {
-        let mut rig = Rig::open(
-            "inf_unpriced",
-            Setup {
-                team_policy: Some(policy(Some(monthly("10.00")), None)),
-                ..Setup::default()
-            },
-        )
-        .await;
-        let open = rig
-            .wildcard(
-                "any/*",
-                WildcardPolicy {
-                    unknown_model_policy: UnknownModelPolicy::AllowUnpriced,
-                    ..WildcardPolicy::default()
+async fn an_unpriced_model_is_refused_under_no_soft_or_hard_budget() {
+    let soft = Budget {
+        hard_limit: None,
+        soft_limit: Some(money("10.00")),
+        period: BudgetPeriod::Month,
+    };
+    for (name, team_policy) in [
+        ("inf_unpriced_none", None),
+        ("inf_unpriced_soft", Some(policy(Some(soft), None))),
+        (
+            "inf_unpriced_hard",
+            Some(policy(Some(monthly("10.00")), None)),
+        ),
+    ] {
+        bounded(async move {
+            let mut rig = Rig::open(
+                name,
+                Setup {
+                    team_policy,
+                    ..Setup::default()
                 },
             )
             .await;
-        let strict = rig.wildcard("catalog/*", WildcardPolicy::default()).await;
-        let proxy = recorder().await;
-        for group in [open, strict] {
-            rig.deployment(group, "mistral", base_of(proxy.addr()), "{capture}")
+            let exact = rig
+                .group("exact-unpriced", ModelGroupKind::Exact, quick(|_| {}))
                 .await;
-        }
-        rig.publish().await;
-        let unpriced = rig.call(chat("any/model-nobody-prices"), &[]).await;
-        assert!(
-            matches!(
-                unpriced,
-                Err(AppError::Admission(AdmissionFailure::Unboundable(_)))
-            ),
-            "{unpriced:?}"
-        );
-        let hidden = rig.call(chat("catalog/model-nobody-prices"), &[]).await;
-        assert!(matches!(hidden, Err(AppError::ModelNotFound)), "{hidden:?}");
-        assert!(proxy.captured_requests().is_empty());
-        rig.close().await;
-    })
-    .await;
+            let strict = rig.wildcard("catalog/*", WildcardPolicy::default()).await;
+            let proxy = recorder().await;
+            rig.deployment(exact, "mistral", base_of(proxy.addr()), "model-nobody-prices")
+                .await;
+            rig.deployment(strict, "mistral", base_of(proxy.addr()), "{capture}")
+                .await;
+            rig.publish().await;
+            let unpriced = rig.call(chat("exact-unpriced"), &[]).await;
+            assert!(
+                matches!(
+                    &unpriced,
+                    Err(AppError::Admission(AdmissionFailure::Unboundable(refusal)))
+                        if refusal.reason == PRICE_MISSING
+                ),
+                "{name}: {unpriced:?}"
+            );
+            let hidden = rig.call(chat("catalog/model-nobody-prices"), &[]).await;
+            assert!(
+                matches!(hidden, Err(AppError::ModelNotFound)),
+                "{name}: {hidden:?}"
+            );
+            assert!(proxy.captured_requests().is_empty(), "{name}");
+            assert_eq!(rig.stack.operations().await, 0, "{name}");
+            rig.close().await;
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -628,7 +638,7 @@ async fn messages_and_completions_endpoints_reach_their_ports() {
             legacy,
             "fireworks_ai",
             base_of(text_proxy.addr()),
-            "any-model",
+            "accounts/fireworks/models/llama-v3p1-8b-instruct",
         )
         .await;
         let chat_only = rig
@@ -705,7 +715,7 @@ async fn wrapped_signature_is_unwrapped_and_pins_the_family() {
             .await;
         let other = rig.group("other", ModelGroupKind::Exact, quick(|_| {})).await;
         let other_proxy = recorder().await;
-        rig.deployment(other, "groq", base_of(other_proxy.addr()), "llama")
+        rig.deployment(other, "groq", base_of(other_proxy.addr()), "openai/gpt-oss-20b")
             .await;
         rig.publish().await;
         let wrapped = wrap(
@@ -862,8 +872,11 @@ async fn unknown_control_names_fold_into_one_metric_label() {
     .await;
 }
 
+/// User ruling 2026-12-06: an unpriced model is refused whether or not a tag's hard budget applies;
+/// the untagged call, which has no hard budget at all, is refused too and never reaches upstream
+/// (it used to be admitted on a zero reservation and settled at 0).
 #[tokio::test]
-async fn unboundable_calls_are_refused_by_a_tag_hard_budget() {
+async fn unpriced_calls_are_refused_with_or_without_a_tag_hard_budget() {
     bounded(async {
         let mut rig = Rig::open(
             "inf_tag_budget",
@@ -878,42 +891,31 @@ async fn unboundable_calls_are_refused_by_a_tag_hard_budget() {
         )
         .await;
         let open = rig
-            .wildcard(
-                "any/*",
-                WildcardPolicy {
-                    unknown_model_policy: UnknownModelPolicy::AllowUnpriced,
-                    ..WildcardPolicy::default()
-                },
-            )
+            .group("unpriced-model", ModelGroupKind::Exact, quick(|_| {}))
             .await;
         let proxy = recorder().await;
-        rig.deployment(open, "mistral", base_of(proxy.addr()), "{capture}")
+        rig.deployment(open, "mistral", base_of(proxy.addr()), "unpriced-model")
             .await;
         rig.publish().await;
-        let tagged = json!({"model": "any/unpriced-model", "max_tokens": 5,
+        let tagged = json!({"model": "unpriced-model", "max_tokens": 5,
             "messages": [{"role": "user", "content": "hi"}],
             "litellm": {"tags": ["capped"], "num_retries": 0}});
-        let refused = rig.call(tagged, &[]).await;
-        assert!(
-            matches!(
-                refused,
-                Err(AppError::Admission(AdmissionFailure::Unboundable(_)))
-            ),
-            "{refused:?}"
-        );
+        let untagged = json!({"model": "unpriced-model", "max_tokens": 5,
+            "messages": [{"role": "user", "content": "hi"}],
+            "litellm": {"num_retries": 0}});
+        for request in [tagged, untagged] {
+            let refused = rig.call(request, &[]).await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(AppError::Admission(AdmissionFailure::Unboundable(refusal)))
+                        if refusal.reason == PRICE_MISSING
+                ),
+                "an unpriced model is never called, with or without a hard budget: {refused:?}"
+            );
+        }
         assert!(proxy.captured_requests().is_empty());
-        let untagged = rig
-            .call(
-                json!({"model": "any/unpriced-model", "max_tokens": 5,
-                       "messages": [{"role": "user", "content": "hi"}],
-                       "litellm": {"num_retries": 0}}),
-                &[],
-            )
-            .await;
-        assert!(
-            matches!(untagged, Err(AppError::Upstream(_))),
-            "without a hard budget an unpriced model may be called: {untagged:?}"
-        );
+        assert_eq!(rig.stack.operations().await, 0);
         rig.close().await;
     })
     .await;

@@ -397,11 +397,10 @@ impl PassthroughService {
             Resolution::NotFound => return Err(AppError::ModelNotFound),
         };
         let row = group_row(&snapshot, principal, resolved.group).ok_or(AppError::ModelNotFound)?;
-        let settings = row
-            .settings
-            .as_ref()
-            .ok_or(AppError::ModelUnavailable { group: row.id })?;
-        check_wildcard(&snapshot, principal, row, settings, &resolved)?;
+        if row.settings.is_none() {
+            return Err(AppError::ModelUnavailable { group: row.id });
+        }
+        check_wildcard(&snapshot, principal, row, &resolved)?;
         let deployments = group_deployments(&snapshot, principal, row.id);
         let (deployment, base) =
             deployment_of(&deployments, principal.org, handler).ok_or(AppError::ModelNotFound)?;

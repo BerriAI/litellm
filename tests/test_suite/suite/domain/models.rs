@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use litellm_domain::admission::models::{
     Discover, ModelCandidate, ModelGroupKind, PatternError, Resolution, ResolvedModel,
-    UnknownModelPolicy, WildcardCandidate, WildcardPolicy, conflicting_patterns,
+    WildcardCandidate, WildcardPolicy, WildcardPolicyError, conflicting_patterns,
     names_wildcard_group, resolve_model_group, validate_group_name, validate_pattern,
 };
 use litellm_domain::ids::{ModelGroupId, OrgId};
@@ -238,14 +238,14 @@ fn alias_to_deleted_group_does_not_fall_through() {
 fn wildcard_policy_json_defaults_and_names() {
     let d: WildcardPolicy = serde_json::from_str("{}").unwrap();
     assert_eq!(d, WildcardPolicy::default());
-    assert_eq!(d.unknown_model_policy, UnknownModelPolicy::CatalogOnly);
     assert_eq!(d.discover, Discover::Catalog);
     assert!(d.allow.is_empty() && d.deny.is_empty());
     let p: WildcardPolicy = serde_json::from_str(
-        r#"{"allow":["gpt-*"],"deny":["gpt-3*"],"unknown_model_policy":"allow_unpriced","discover":"provider_api"}"#,
+        r#"{"allow":["gpt-*"],"deny":["gpt-3*"],"unknown_model_policy":"catalog_only","discover":"provider_api"}"#,
     )
     .unwrap();
-    assert_eq!(p.unknown_model_policy, UnknownModelPolicy::AllowUnpriced);
+    assert_eq!(p.allow, vec!["gpt-*".to_owned()]);
+    assert_eq!(p.deny, vec!["gpt-3*".to_owned()]);
     assert_eq!(p.discover, Discover::ProviderApi);
     assert_eq!(
         serde_json::from_str::<Discover>(r#""both""#).unwrap(),
@@ -256,6 +256,30 @@ fn wildcard_policy_json_defaults_and_names() {
         p
     );
     assert!(serde_json::from_str::<WildcardPolicy>(r#"{"allowed":[]}"#).is_err());
+}
+
+/// User ruling 2026-12-06 removed `allow_unpriced`: a stored or configured policy that still names
+/// it is refused with an error that names the replacement, and the written form of a policy never
+/// carries the key.
+#[test]
+fn a_wildcard_policy_naming_allow_unpriced_is_refused_with_the_replacement_named() {
+    let refused = serde_json::from_str::<WildcardPolicy>(
+        r#"{"allow":["gpt-*"],"unknown_model_policy":"allow_unpriced"}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refused.contains(&WildcardPolicyError::AllowUnpricedRemoved.to_string()),
+        "{refused}"
+    );
+    assert!(refused.contains("custom price"), "{refused}");
+    assert!(refused.contains("explicit 0.0"), "{refused}");
+    let unknown = serde_json::from_str::<WildcardPolicy>(r#"{"unknown_model_policy":"anything"}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(unknown.contains("catalog_only"), "{unknown}");
+    let written = serde_json::to_value(WildcardPolicy::default()).unwrap();
+    assert!(written.get("unknown_model_policy").is_none(), "{written}");
 }
 
 #[test]

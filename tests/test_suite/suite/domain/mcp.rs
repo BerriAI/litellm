@@ -1198,7 +1198,7 @@ fn outcome_serialization_has_no_url_or_body() {
 }
 
 #[test]
-fn price_matching_exact_then_star_then_none() {
+fn price_matching_exact_then_star_then_an_explicit_zero() {
     let money = |s: &str| Money::new(s.parse().unwrap());
     let price = |s: u64, tool: PriceKey, unit: &str| ToolPrice {
         server: server(s),
@@ -1211,13 +1211,13 @@ fn price_matching_exact_then_star_then_none() {
         price(1, PriceKey::Exact("free".into()), "0"),
         price(2, PriceKey::Exact("only".into()), "0.20"),
     ];
-    assert_eq!(price_for(&prices, server(1), "pricey"), Some(money("0.50")));
-    assert_eq!(price_for(&prices, server(1), "other"), Some(money("0.01")));
-    assert_eq!(price_for(&prices, server(1), "free"), None);
-    assert_eq!(price_for(&prices, server(2), "only"), Some(money("0.20")));
-    assert_eq!(price_for(&prices, server(2), "other"), None);
-    assert_eq!(price_for(&prices, server(3), "pricey"), None);
-    assert_eq!(price_for(&[], server(1), "x"), None);
+    assert_eq!(price_for(&prices, server(1), "pricey"), money("0.50"));
+    assert_eq!(price_for(&prices, server(1), "other"), money("0.01"));
+    assert_eq!(price_for(&prices, server(1), "free"), Money::ZERO);
+    assert_eq!(price_for(&prices, server(2), "only"), money("0.20"));
+    assert_eq!(price_for(&prices, server(2), "other"), Money::ZERO);
+    assert_eq!(price_for(&prices, server(3), "pricey"), Money::ZERO);
+    assert_eq!(price_for(&[], server(1), "x"), Money::ZERO);
 }
 
 #[test]

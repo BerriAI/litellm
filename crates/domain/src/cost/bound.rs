@@ -14,7 +14,9 @@ use crate::money::{Money, MoneyError, Quantity};
 use crate::usage::normalize::UsageError;
 use crate::usage::{ImageQuality, ImageSize, ServiceUnit, Usage};
 
-/// Why a cost cannot be bounded; a hard-budget scope rejects the call at admission.
+/// Why a cost cannot be bounded: admission refuses the call under every scope when
+/// [`Unboundable::refused_under_every_scope`] holds, and otherwise under any hard budget of its
+/// scopes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("cannot bound {unit}: {reason}")]
 pub struct Unboundable {
@@ -32,10 +34,21 @@ pub const PRICE_REQUIRED: &str = "price_required";
 /// admission under every scope, as [`PRICE_REQUIRED`] is.
 pub const BOUND_REQUIRED: &str = "bound_required";
 
+/// The reason of a unit the call is billed by that has no price (a non-zero meter `apply` lists in
+/// `price_missing`). Refused at admission under every scope, with or without a hard budget, so a
+/// call is never admitted on a zero reservation and settled at 0 (user ruling 2026-12-06, ruling
+/// 71). A free service states its unit price as an explicit 0.0, which prices the unit.
+pub const PRICE_MISSING: &str = "price_missing";
+
 impl Unboundable {
-    /// Whether admission refuses the call whatever the budgets of its scopes are.
+    /// Whether admission refuses the call whatever the budgets of its scopes are: a missing price
+    /// ([`PRICE_MISSING`], [`PRICE_REQUIRED`]) or a bound the gateway cannot compute although every
+    /// meter it bills is priced ([`BOUND_REQUIRED`]). Any other reason is refused under a hard
+    /// budget only.
     pub fn refused_under_every_scope(&self) -> bool {
-        self.reason == PRICE_REQUIRED || self.reason == BOUND_REQUIRED
+        self.reason == PRICE_MISSING
+            || self.reason == PRICE_REQUIRED
+            || self.reason == BOUND_REQUIRED
     }
 }
 
@@ -549,7 +562,7 @@ fn assign_group(
             dearest = Some((bound.amount, *set));
         }
     }
-    let (_, set) = dearest.ok_or_else(|| group.fail("price_missing"))?;
+    let (_, set) = dearest.ok_or_else(|| group.fail(PRICE_MISSING))?;
     set(usage, quantity);
     Ok(())
 }
@@ -663,7 +676,7 @@ pub fn priced_upper_bound(
     if let Some(meter) = breakdown.price_missing.iter().next() {
         return Err(Unboundable {
             unit: meter_label(meter),
-            reason: "price_missing",
+            reason: PRICE_MISSING,
         });
     }
     let bound = UpperBound {

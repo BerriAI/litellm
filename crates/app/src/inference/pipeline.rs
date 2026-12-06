@@ -9,9 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use litellm_domain::admission::end_user::{DEFAULT_SOURCES, RequestIdentities, pick_end_user};
-use litellm_domain::admission::models::{
-    ModelGroupKind, Resolution, ResolvedModel, UnknownModelPolicy,
-};
+use litellm_domain::admission::models::{ModelGroupKind, Resolution, ResolvedModel};
 use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin};
 use litellm_domain::controls::rules::{ControlField, ControlRule};
 use litellm_domain::controls::{
@@ -699,7 +697,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         if row.kind == ModelGroupKind::SmartRouter && !serves(E::PROTOCOL) {
             return Err(AppError::ModelUnavailable { group: row.id });
         }
-        check_wildcard(&snapshot, &principal, &row, &settings, &requested)?;
+        check_wildcard(&snapshot, &principal, &row, &requested)?;
         let (fallbacks, controls_used) =
             self.judge_controls(&snapshot, &principal, &row, &controls)?;
         let controls = with_agentic_cli_default(controls, &settings, origin.5);
@@ -1038,8 +1036,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     }
 
     /// The largest bound over the group's deployments (the router picks one later). A
-    /// deployment that cannot be bounded makes the group unboundable: a hard-budget scope refuses
-    /// the call, any other proceeds with a zero bound (§8.4.2.3).
+    /// deployment that cannot be bounded makes the group unboundable (§8.4.2.3): a deployment
+    /// without a price refuses the call under every scope, so the router can never pick it on a
+    /// zero reservation (user ruling 2026-12-06), and any other refusal is refused by a hard-budget
+    /// scope while the call proceeds on a zero bound under the others. The refusal that holds under
+    /// every scope wins over one that does not, whatever the order of the deployments.
     pub(super) fn bound_over(
         &self,
         snapshot: &Snapshot,
@@ -1048,26 +1049,36 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         rows: &[DeploymentRow],
         captured: Option<&str>,
     ) -> Bound {
-        let bounds: Result<Vec<UpperBound>, Unboundable> = rows
-            .iter()
-            .map(|row| self.bound_of(snapshot, frozen, price, row, captured))
-            .collect();
+        let mut bounds = Vec::with_capacity(rows.len());
+        let mut refusal: Option<Unboundable> = None;
+        for row in rows {
+            match self.bound_of(snapshot, frozen, price, row, captured) {
+                Ok(bound) => bounds.push(bound),
+                Err(reason) => {
+                    if refusal.is_none_or(|held| {
+                        !held.refused_under_every_scope() && reason.refused_under_every_scope()
+                    }) {
+                        refusal = Some(reason);
+                    }
+                }
+            }
+        }
         let unbounded = |reason: Unboundable| Bound {
             bound: zero_bound(price),
             unboundable: Some(reason),
         };
-        match bounds {
-            Err(reason) => unbounded(reason),
-            Ok(bounds) => match bounds.into_iter().max_by(|a, b| a.amount.cmp(&b.amount)) {
-                Some(bound) => Bound {
-                    bound,
-                    unboundable: None,
-                },
-                None => unbounded(Unboundable {
-                    unit: "requests",
-                    reason: "no_deployment",
-                }),
+        if let Some(reason) = refusal {
+            return unbounded(reason);
+        }
+        match bounds.into_iter().max_by(|a, b| a.amount.cmp(&b.amount)) {
+            Some(bound) => Bound {
+                bound,
+                unboundable: None,
             },
+            None => unbounded(Unboundable {
+                unit: "requests",
+                reason: "no_deployment",
+            }),
         }
     }
 
@@ -1172,25 +1183,18 @@ pub(crate) fn price_version(snapshot: &Snapshot) -> Result<PriceVersion, AppErro
     })
 }
 
-/// A wildcard group with `catalog_only` serves a model only when the catalog prices it (§8.4.2.2).
+/// A wildcard group serves a model only when the catalog prices it on one of the group's
+/// deployments (§8.4.2.2); an unpriced model is not found (user ruling 2026-12-06 removed
+/// `allow_unpriced`).
 pub(crate) fn check_wildcard(
     snapshot: &Snapshot,
     p: &Principal,
     row: &ModelGroupRow,
-    settings: &GroupSettings,
     resolved: &ResolvedModel,
 ) -> Result<(), AppError> {
     let Some(captured) = resolved.captured.as_deref() else {
         return Ok(());
     };
-    let policy = settings
-        .wildcard
-        .as_ref()
-        .map(|w| w.unknown_model_policy)
-        .unwrap_or_default();
-    if policy == UnknownModelPolicy::AllowUnpriced {
-        return Ok(());
-    }
     let priced = group_deployments(snapshot, p, row.id)
         .iter()
         .any(|deployment| {
@@ -1894,7 +1898,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .cloned()
             .ok_or_else(refused)?;
         let settings = row.settings.clone().ok_or_else(refused)?;
-        check_wildcard(snapshot, principal, &row, &settings, &target).map_err(|_| refused())?;
+        check_wildcard(snapshot, principal, &row, &target).map_err(|_| refused())?;
         // The routing hints were judged against the router group that reads them (step 0); the
         // target group never opted in to them and does not read them.
         let mut judged = controls.clone();

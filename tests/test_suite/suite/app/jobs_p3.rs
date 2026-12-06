@@ -20,9 +20,7 @@ use litellm_app::jobs::{
     ModelDiscovery, PROBE_TICK, ProbeServices, Schedule, sanitize_listed,
 };
 use litellm_app::{SystemClock, UlidGen};
-use litellm_domain::admission::models::{
-    Discover, ModelGroupKind, UnknownModelPolicy, WildcardPolicy,
-};
+use litellm_domain::admission::models::{Discover, ModelGroupKind, WildcardPolicy};
 use litellm_domain::billing::SettlementBasis;
 use litellm_domain::cost::apply::CostBreakdown;
 use litellm_domain::cost::bound::UpperBound;
@@ -136,7 +134,6 @@ fn provider_api(allow: &[&str], deny: &[&str]) -> WildcardPolicy {
     WildcardPolicy {
         allow: allow.iter().map(|entry| (*entry).to_owned()).collect(),
         deny: deny.iter().map(|entry| (*entry).to_owned()).collect(),
-        unknown_model_policy: UnknownModelPolicy::AllowUnpriced,
         discover: Discover::ProviderApi,
     }
 }
@@ -243,12 +240,12 @@ async fn discovery_writes_discovered_models() {
             ["hf.co/org/m:Q4", "llama3", "mistral:7b"]
         );
         let ids = listed(&rig).await;
-        for expected in [
-            "ollama/llama3",
-            "ollama/mistral:7b",
-            "ollama/hf.co/org/m:Q4",
-        ] {
-            assert!(ids.contains(expected), "{expected} in {ids:?}");
+        assert!(ids.contains("ollama/llama3"), "{ids:?}");
+        for unpriced in ["ollama/mistral:7b", "ollama/hf.co/org/m:Q4"] {
+            assert!(
+                !ids.contains(unpriced),
+                "a discovered model the catalog does not price is never listed (user ruling 2026-12-06): {unpriced} in {ids:?}"
+            );
         }
         assert!(!ids.contains("ollama/*"), "the pattern is not a model");
 
