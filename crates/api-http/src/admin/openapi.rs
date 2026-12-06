@@ -180,6 +180,10 @@ pub struct JoinReply {
 pub struct UiConfigReply {
     #[schema(value_type = Object)]
     pub brand: serde_json::Value,
+    /// `nav_visibility` and `page_access`: the pages the console lists and opens for a caller
+    /// without `ui_settings:write`; an empty list sets no limit.
+    #[schema(value_type = Object)]
+    pub navigation: serde_json::Value,
     pub default_language: String,
     #[schema(value_type = Object)]
     pub login: serde_json::Value,

@@ -5,6 +5,8 @@
   "shell.loading": "Loading",
   "shell.failed": "The console could not reach the gateway.",
   "shell.forbidden": "You do not have permission to see this page.",
+  "shell.pageClosed": "An administrator has closed this page of the console to you.",
+  "shell.logo": "Logo",
   "shell.notFound": "This page does not exist.",
   "shell.crashed": "Something went wrong while showing this page.",
   "shell.reload": "Reload",

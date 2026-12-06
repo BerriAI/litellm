@@ -96,7 +96,8 @@ function wire(licensed: boolean): void {
     const url = String(input);
     const path = url.replace(gateway.base_url, '');
     if (path === '/ui/v1/config') {
-      return new Response(JSON.stringify({ data_plane_base_url: model.url }), {
+      const config = (await (await live(input, init)).json()) as object;
+      return new Response(JSON.stringify({ ...config, data_plane_base_url: model.url }), {
         headers: { 'content-type': 'application/json' },
       });
     }

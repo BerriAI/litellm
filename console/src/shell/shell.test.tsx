@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import axe from 'axe-core';
 import { useState } from 'react';
@@ -13,6 +13,8 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { DataTable } from '../components/DataTable';
 import { Text } from '../components/Text';
 import { initI18n } from '../i18n';
+import { applyBrand } from '../pages/custom/uiConfig';
+import type { FullUiConfig } from '../pages/custom/uiConfig';
 import { legacyPageRedirect } from '../routes/legacy';
 import { clearBrowserCookies, connectGateway } from '../test/gateway';
 import { renderApp, signIn, strictI18n } from '../test/harness';
@@ -41,6 +43,23 @@ function spyOnFetch() {
   return calls;
 }
 
+/** Makes `GET /ui/v1/config` answer what the live gateway answers with `patch` laid over it: the
+ * gateway under test stores no branding (its license lacks `ui_customization`). */
+function withUiConfig(patch: Partial<Pick<FullUiConfig, 'brand' | 'navigation'>>) {
+  const live = runtime.fetch;
+  runtime.fetch = async (input, init) => {
+    const resp = await live(input, init);
+    if (String(input).endsWith('/ui/v1/config') && resp.ok) {
+      const config = (await resp.json()) as FullUiConfig;
+      return new Response(JSON.stringify({ ...config, ...patch }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return resp;
+  };
+}
+
 describe('shell', () => {
   it('nav_hides_items_without_permission_but_the_server_still_returns_403', async () => {
     const gateway = connectGateway();
@@ -50,6 +69,73 @@ describe('shell', () => {
     expect(screen.queryByRole('link', { name: 'Home' })).toBeNull();
     const refused = await request('GET', '/admin/v1/license').catch((error: unknown) => error);
     expect(refused).toBeInstanceOf(ApiError);
+    expect((refused as ApiError).status).toBe(403);
+  });
+
+  it('brand_logo_and_banner_from_the_ui_config_render_as_an_image_url_and_as_text', async () => {
+    const gateway = connectGateway();
+    const hostile = '<img src=x onerror=alert(1)>';
+    withUiConfig({ brand: { theme: 'dark', banner: hostile, logo_url: '/ui/v1/logo', favicon_url: null } });
+    await signIn(gateway.member);
+    renderApp('/change-password');
+    const logo = await screen.findByRole('img', { name: 'Logo' });
+    expect(logo).toHaveAttribute('src', '/ui/v1/logo');
+    const banner = await screen.findByRole('note');
+    expect(banner).toHaveTextContent(hostile);
+    expect(banner.querySelector('img')).toBeNull();
+  });
+
+  it('brand_theme_and_favicon_apply_to_the_document_and_clear_when_unset', () => {
+    const root = document.documentElement;
+    const icon = () => document.head.querySelector('link[rel="icon"]');
+    applyBrand({ theme: 'dark', banner: null, logo_url: null, favicon_url: '/ui/v1/favicon' });
+    expect(root.dataset['theme']).toBe('dark');
+    expect(root.style.colorScheme).toBe('dark');
+    expect(icon()).toHaveAttribute('href', '/ui/v1/favicon');
+    applyBrand({ theme: 'ocean', banner: null, logo_url: null, favicon_url: null });
+    expect(root.dataset['theme']).toBe('ocean');
+    expect(root.style.colorScheme).toBe('');
+    expect(icon()).toBeNull();
+    applyBrand({ theme: null, banner: null, logo_url: null, favicon_url: null });
+    expect(root.dataset['theme']).toBeUndefined();
+  });
+
+  it('nav_visibility_lists_only_the_named_pages_to_a_caller_without_ui_settings_write', async () => {
+    const navigation = { nav_visibility: ['change-password'], page_access: [] };
+    let gateway = connectGateway();
+    withUiConfig({ navigation });
+    await signIn(gateway.member);
+    renderApp('/change-password');
+    let nav = await screen.findByRole('navigation');
+    await waitFor(() => expect(within(nav).queryAllByRole('link').length).toBeGreaterThan(0));
+    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['Change password']);
+    cleanup();
+    // The holder of `ui_settings:write` is never bound: it must reach the page that changes them.
+    gateway = connectGateway();
+    withUiConfig({ navigation });
+    await signIn(gateway.admin);
+    renderApp('/change-password');
+    nav = await screen.findByRole('navigation');
+    await within(nav).findByRole('link', { name: 'Home' });
+  });
+
+  it('page_access_closes_unlisted_pages_in_the_console_but_the_server_still_decides_each_call', async () => {
+    const gateway = connectGateway();
+    withUiConfig({ navigation: { nav_visibility: [], page_access: ['change-password'] } });
+    await signIn(gateway.member);
+    renderApp('/playground');
+    expect(await screen.findByText('An administrator has closed this page of the console to you.')).toHaveAttribute(
+      'role',
+      'alert',
+    );
+    cleanup();
+    renderApp('/change-password');
+    await screen.findByRole('heading', { level: 1, name: 'Change password' });
+    expect(screen.queryByText('An administrator has closed this page of the console to you.')).toBeNull();
+    // Closing a page is display only: the server authorizes each call on the caller's permission.
+    const { data: minted } = await issuePlaygroundKey(gateway.member.team_id);
+    expect(minted.secret).toMatch(/\S+/);
+    const refused = await request('GET', '/admin/v1/license').catch((error: unknown) => error);
     expect((refused as ApiError).status).toBe(403);
   });
 

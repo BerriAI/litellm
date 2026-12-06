@@ -355,10 +355,16 @@ async fn ui_config_is_public_minimal_no_cache_and_has_a_fixed_key_set() {
             "default_language",
             "features",
             "login",
+            "navigation",
             "public_catalog"
         ])
     );
     assert_eq!(body["bootstrap"]["initialized"], false);
+    assert_eq!(
+        body["navigation"],
+        json!({"nav_visibility": [], "page_access": []}),
+        "nothing stored: no page is hidden or closed"
+    );
     assert_eq!(body["brand"]["logo_url"], serde_json::Value::Null);
     assert_eq!(
         body["features"],
@@ -374,9 +380,22 @@ async fn ui_config_is_public_minimal_no_cache_and_has_a_fixed_key_set() {
         .raw("image/png", PNG.to_vec())
         .send(&rig.app)
         .await;
+    let stored = admin
+        .write(Method::PUT, "/admin/v1/ui-settings")
+        .json(&json!({"theme": "dark", "nav_visibility": ["api-keys", "usage"], "page_access": ["usage"], "banner": "maintenance tonight", "default_language": "en"}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(stored.status(), StatusCode::OK);
     let after = body_json(Req::get("/ui/v1/config").send(&rig.app).await).await;
     assert_eq!(after["bootstrap"]["initialized"], true);
     assert_eq!(after["brand"]["logo_url"], "/ui/v1/logo");
+    assert_eq!(after["brand"]["theme"], "dark");
+    assert_eq!(after["brand"]["banner"], "maintenance tonight");
+    assert_eq!(
+        after["navigation"],
+        json!({"nav_visibility": ["api-keys", "usage"], "page_access": ["usage"]}),
+        "the stored navigation settings reach the console"
+    );
     let text = after.to_string();
     for forbidden in ["secret", "password", "client_secret", "master", "token"] {
         assert!(

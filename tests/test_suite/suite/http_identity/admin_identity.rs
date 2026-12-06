@@ -526,6 +526,14 @@ impl AdminRig {
                                 .map_err(|_| ())?
                                 .is_some(),
                             has_favicon: false,
+                            nav_visibility: ui
+                                .as_ref()
+                                .map(|u| u.nav_visibility.clone())
+                                .unwrap_or_default(),
+                            page_access: ui
+                                .as_ref()
+                                .map(|u| u.page_access.clone())
+                                .unwrap_or_default(),
                             default_language: "en".to_owned(),
                             providers: sso
                                 .login_providers()
