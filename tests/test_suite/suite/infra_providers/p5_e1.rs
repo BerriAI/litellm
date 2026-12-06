@@ -976,7 +976,7 @@ async fn triton_reads_an_error_in_a_200_body_and_an_http_error_as_failures() {
 }
 
 #[test]
-fn triton_serves_text_completion_only_and_cannot_be_bounded() {
+fn triton_serves_text_completion_only_and_an_unpriced_model_is_refused_for_its_price() {
     let adapter = triton::adapter(deps());
     let row = deployment_row("triton", "http://127.0.0.1:1", "m", params(None, &[]));
     let base = base_of(&row);
@@ -987,9 +987,15 @@ fn triton_serves_text_completion_only_and_cannot_be_bounded() {
         [litellm_ports::provider::Protocol::TextCompletion]
     );
     assert!(triton::adapter(deps()).ports().chat.is_none());
+    // Ruling 118: the catalog has no triton row, so the price is refused before the cap triton
+    // does not enforce (a priced model with an unenforced cap is the replicate case above).
     let request = frozen(FrozenBody::Chat(chat_request(json!({"max_tokens": 5}))));
     let error = adapter.bound(&view, &request, &price()).unwrap_err();
-    assert_eq!(error.reason, "output_cap_not_enforced");
+    assert_eq!(error.reason, "price_missing");
+    assert!(
+        error.refused_under_every_scope(),
+        "refused with or without a hard budget"
+    );
 }
 
 fn nlp_reply(text: &str, input: u64, output: u64) -> Reply {

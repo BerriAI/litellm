@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use litellm_domain::cost::bound::Unboundable;
+use litellm_domain::cost::catalog::{CatalogDocument, CatalogEntry, parse_document};
+use litellm_domain::cost::version::PriceVersion;
 use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps};
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::services::{ServiceImpl, ServiceRegistry};
@@ -14,8 +16,8 @@ use litellm_infra_providers_compat::spec::{
 use litellm_infra_providers_compat::validate::{validate, validate_services};
 use litellm_ports::media::MediaBody;
 use litellm_ports::provider::{
-    CostBoundProvider, FrozenBody, FrozenRequest, PriceLookup, Protocol, Provider, ProviderPorts,
-    UpstreamError,
+    CostBoundProvider, FrozenBody, FrozenRequest, PriceLookup, Protocol, Provider, ProviderId,
+    ProviderPorts, UpstreamError,
 };
 use litellm_protocol::rerank;
 use serde_json::json;
@@ -294,18 +296,25 @@ pub(crate) fn frozen(body: FrozenBody) -> FrozenRequest {
 fn service_without_evidence_is_unboundable_under_hard_budget() {
     let native = with("\n[services.rerank]\nunits = \"search_units\"\nnative = \"acme_rerank\"\n")
         .replace("trust = \"unverified\"", "trust = \"builtin\"");
-    let adapter = adapter(&native);
     let target = Target::new("mistral", "https://api.acme.test/v1", "codestral-latest");
     let view = target.view();
     let rerank: rerank::Request = serde_json::from_value(
         json!({"model": "codestral-latest", "query": "q", "documents": ["a", "b"]}),
     )
     .unwrap();
-    let service = adapter.bound(
-        &view,
-        &frozen(FrozenBody::Media(MediaBody::Rerank(rerank))),
-        &price(),
+    let request = frozen(FrozenBody::Media(MediaBody::Rerank(rerank)));
+    // Ruling 118: the catalog row prices codestral's tokens only, so the search units the
+    // service bills are refused for their price before the missing evidence is.
+    let unpriced = adapter(&native).bound(&view, &request, &price());
+    assert_eq!(
+        unpriced.err(),
+        Some(Unboundable {
+            unit: "input_queries",
+            reason: "price_missing"
+        })
     );
+    let adapter = adapter_priced(&native, Arc::new(CodestralWithQueries::new()));
+    let service = adapter.bound(&view, &request, &price());
     assert_eq!(
         service.err(),
         Some(Unboundable {
@@ -321,6 +330,40 @@ fn service_without_evidence_is_unboundable_under_hard_budget() {
     .unwrap();
     let bounded = adapter.bound(&view, &frozen(FrozenBody::Chat(chat)), &price());
     assert!(bounded.is_ok(), "{bounded:?}");
+}
+
+/// The catalog's codestral row with a per-query rate, so a rerank service's search units are
+/// priced and the bound reaches the checks behind the price.
+struct CodestralWithQueries(CatalogDocument);
+
+impl CodestralWithQueries {
+    fn new() -> CodestralWithQueries {
+        let doc = json!({
+            "mistral/codestral-latest": {
+                "litellm_provider": "mistral",
+                "mode": "chat",
+                "input_cost_per_token": 3e-07,
+                "output_cost_per_token": 9e-07,
+                "input_cost_per_query": 0.002,
+                "max_input_tokens": 128000,
+                "max_output_tokens": 128000
+            }
+        });
+        CodestralWithQueries(parse_document(doc.to_string().as_bytes()).unwrap())
+    }
+}
+
+impl PriceLookup for CodestralWithQueries {
+    fn model(
+        &self,
+        _: &PriceVersion,
+        provider: &ProviderId,
+        model: &str,
+    ) -> Option<Arc<CatalogEntry>> {
+        litellm_app::catalog::lookup(&self.0, &provider.0, model)
+            .cloned()
+            .map(Arc::new)
+    }
 }
 
 #[test]

@@ -12,7 +12,8 @@ use bytes::Bytes;
 use http::Method;
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundUnit, PRICE_MISSING, Unboundable, UpperBound, price_upper_bound, unit_upper_bound,
+    BilledUnits, BoundUnit, PRICE_MISSING, Unboundable, UpperBound, price_upper_bound,
+    require_prices, unit_upper_bound,
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::money::Quantity;
@@ -351,9 +352,6 @@ impl CostBoundProvider for PollyAdapter {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
-        let FrozenBody::Media(body @ MediaBody::Speech(_)) = &req.body else {
-            return Err(fail("speech", "protocol_not_served"));
-        };
         let model = upstream_model_of(d.row, d.captured_model);
         let entry = self
             .aws
@@ -361,6 +359,21 @@ impl CostBoundProvider for PollyAdapter {
             .prices
             .model_for(price, d.row, &self.id(), &model, req.priced_at)
             .ok_or(fail("cost", PRICE_MISSING))?;
+        let FrozenBody::Media(body @ MediaBody::Speech(_)) = &req.body else {
+            return Err(fail("speech", "protocol_not_served"));
+        };
+        let ctx = PricingContext {
+            at: self.aws.deps.clock.now(),
+            explicit_cache: false,
+            price_version: *price,
+        };
+        // Ruling 118: the character price before the request's characters are read.
+        require_prices(
+            &entry.lowered.prices,
+            &entry.lowered.adjustments,
+            &BilledUnits::of(&Usage::estimated()).service(ServiceUnit::TtsCharacters),
+            &ctx,
+        )?;
         let inputs = bound_inputs(body);
         let mut usage = Usage {
             requests: 1,
@@ -370,11 +383,6 @@ impl CostBoundProvider for PollyAdapter {
             ServiceUnit::TtsCharacters,
             unit_upper_bound(BoundUnit::TtsCharacters, &inputs)?,
         );
-        let ctx = PricingContext {
-            at: self.aws.deps.clock.now(),
-            explicit_cache: false,
-            price_version: *price,
-        };
         price_upper_bound(
             &entry.lowered.prices,
             &entry.lowered.adjustments,

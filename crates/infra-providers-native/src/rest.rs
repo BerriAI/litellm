@@ -13,8 +13,8 @@ use http::header::{ACCEPT, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, PRICE_MISSING, Unboundable, UpperBound, output_cap, price_upper_bound,
-    token_bound_usage,
+    BilledUnits, BoundInputs, PRICE_MISSING, Unboundable, UpperBound, output_cap,
+    price_upper_bound, require_prices, token_bound_usage,
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
@@ -1013,9 +1013,6 @@ impl CostBoundProvider for PromptAdapter {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
-        if !self.backend.enforces_cap() {
-            return Err(fail("output_text", "output_cap_not_enforced"));
-        }
         let model = upstream_model_of(d.row, d.captured_model);
         let entry = self
             .rest
@@ -1023,6 +1020,21 @@ impl CostBoundProvider for PromptAdapter {
             .prices
             .model_for(price, d.row, &self.id(), &model, req.priced_at)
             .ok_or(fail("cost", PRICE_MISSING))?;
+        let ctx = PricingContext {
+            at: self.rest.deps().clock.now(),
+            explicit_cache: false,
+            price_version: *price,
+        };
+        let prices = &entry.lowered.prices;
+        let adjustments = &entry.lowered.adjustments;
+        // Ruling 118: the token prices before any cap, input or protocol check.
+        let billed = BilledUnits::of(&Usage::estimated())
+            .input_tokens()
+            .output_tokens();
+        require_prices(prices, adjustments, &billed, &ctx)?;
+        if !self.backend.enforces_cap() {
+            return Err(fail("output_text", "output_cap_not_enforced"));
+        }
         let caps = &entry.capabilities;
         if req.has_images {
             return Err(fail("image_in", "unbounded"));
@@ -1041,13 +1053,6 @@ impl CostBoundProvider for PromptAdapter {
             streaming: req.streaming,
             ..BoundInputs::default()
         };
-        let ctx = PricingContext {
-            at: self.rest.deps().clock.now(),
-            explicit_cache: false,
-            price_version: *price,
-        };
-        let prices = &entry.lowered.prices;
-        let adjustments = &entry.lowered.adjustments;
         let usage = token_bound_usage(prices, adjustments, &inputs, &Usage::estimated(), &ctx)?;
         price_upper_bound(prices, adjustments, &usage, &ctx)
     }

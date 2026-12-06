@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 
 use litellm_domain::cost::apply::{CostError, apply};
 use litellm_domain::cost::bound::{
-    BOUND_REQUIRED, BoundInputs, BoundUnit, ImageTierBound, PRICE_MISSING, PRICE_REQUIRED,
-    Unboundable, UpperBound, apply_estimate_margin, exceeds, image_service_unit, meter_label,
-    output_cap, price_upper_bound, server_tool_calls_bound, token_bound_usage, unit_upper_bound,
+    BOUND_REQUIRED, BilledUnits, BoundInputs, BoundUnit, ImageTierBound, PRICE_MISSING,
+    PRICE_REQUIRED, Unboundable, UpperBound, apply_estimate_margin, exceeds, image_service_unit,
+    meter_label, output_cap, price_upper_bound, require_prices, server_tool_calls_bound,
+    token_bound_usage, unit_upper_bound,
 };
-use litellm_domain::cost::lower::LoweredEntry;
+use litellm_domain::cost::lower::{LoweredEntry, lower_entry};
 use litellm_domain::cost::meter::{
     CacheReadMode, CacheTtl, Feature, InputUnit, Meter, OutputUnit, TokenKind,
 };
@@ -141,14 +142,17 @@ fn image_tier_exact_and_undeclared() {
         image_tier: Some(ImageTierBound::Auto),
         ..BoundInputs::default()
     };
+    // Ruling 118: an entry with no image rate leaves the unit unpriced, refused under every scope.
     let flat = entry("gpt-4o");
+    let unpriced = image_service_unit(&flat.prices, &auto).unwrap_err();
     assert_eq!(
-        image_service_unit(&flat.prices, &auto),
-        Err(Unboundable {
+        unpriced,
+        Unboundable {
             unit: "image_count",
-            reason: "no_image_tier"
-        })
+            reason: PRICE_MISSING
+        }
     );
+    assert!(unpriced.refused_under_every_scope());
 }
 
 #[test]
@@ -1198,4 +1202,112 @@ fn bounds_priced_under_different_versions_do_not_add() {
             reason: "price_version_mismatch"
         })
     );
+}
+
+// ---- Price presence before any quantity ([协调方按推荐裁定 2026-12-06：ruling 118]) ----
+
+fn billed() -> BilledUnits {
+    BilledUnits::of(&Usage::estimated())
+}
+
+fn require(entry: &LoweredEntry, units: &BilledUnits) -> Result<(), Unboundable> {
+    require_prices(&entry.prices, &entry.adjustments, units, &ctx(AT_PEAK))
+}
+
+#[test]
+fn require_prices_passes_the_token_units_a_text_priced_entry_prices_through_its_fallbacks() {
+    let priced = entry("gpt-4o");
+    assert_eq!(
+        require(&priced, &billed().input_tokens().output_tokens()),
+        Ok(())
+    );
+    assert_eq!(require(&priced, &billed()), Ok(()), "nothing billed");
+}
+
+#[test]
+fn require_prices_refuses_a_unit_the_entry_does_not_price_as_price_missing() {
+    let refused = require(
+        &entry("gpt-4o"),
+        &billed().service(ServiceUnit::TtsCharacters),
+    )
+    .unwrap_err();
+    assert_eq!(
+        refused,
+        Unboundable {
+            unit: "input_characters",
+            reason: PRICE_MISSING
+        }
+    );
+    assert!(refused.refused_under_every_scope());
+}
+
+#[test]
+fn an_entry_without_an_output_rate_is_refused_for_its_price_where_the_quantity_is_unknown() {
+    let input_only = lower_entry(
+        serde_json::json!({
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 0.000001
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    // Without an output cap the quantity check alone answers a reason a soft budget admits.
+    assert_eq!(
+        bound(BoundUnit::OutputText, &BoundInputs::default()),
+        unbound("output_text", "missing_input")
+    );
+    let refused = require(&input_only, &billed().input_tokens().output_tokens()).unwrap_err();
+    assert_eq!(refused.reason, PRICE_MISSING);
+    assert!(
+        matches!(
+            refused.unit,
+            "output_text_tokens" | "output_reasoning_tokens"
+        ),
+        "{refused:?}"
+    );
+    assert!(refused.refused_under_every_scope());
+    assert_eq!(require(&input_only, &billed().input_tokens()), Ok(()));
+}
+
+#[test]
+fn every_billed_unit_is_refused_as_price_missing_against_an_entry_with_no_price() {
+    let none = LoweredEntry {
+        prices: Prices::default(),
+        ..entry("gpt-4o")
+    };
+    let units = [
+        ServiceUnit::ImageCount {
+            size: ImageSize::new("1024x1024"),
+            quality: ImageQuality::new("standard"),
+        },
+        ServiceUnit::ImagePixels,
+        ServiceUnit::ImageInCount,
+        ServiceUnit::ImageOutPixels,
+        ServiceUnit::AudioInSeconds,
+        ServiceUnit::AudioOutSeconds,
+        ServiceUnit::TtsCharacters,
+        ServiceUnit::OcrPages,
+        ServiceUnit::OcrAnnotationPages,
+        ServiceUnit::OcrCredits,
+        ServiceUnit::RerankQueries,
+        ServiceUnit::RerankSearchUnits,
+        ServiceUnit::TrainingTokens,
+        ServiceUnit::Tasks,
+    ];
+    for unit in units {
+        let refused = require(&none, &billed().service(unit.clone())).unwrap_err();
+        assert_eq!(refused.reason, PRICE_MISSING, "{unit:?}");
+    }
+    for (name, tokens) in [
+        ("input", billed().input_tokens()),
+        ("output", billed().output_tokens()),
+        ("image_in", billed().image_in_tokens()),
+        ("audio_in", billed().audio_in_tokens()),
+    ] {
+        let refused = require(&none, &tokens).unwrap_err();
+        assert_eq!(refused.reason, PRICE_MISSING, "{name}");
+    }
+    assert_eq!(require(&none, &billed()), Ok(()), "nothing billed");
 }

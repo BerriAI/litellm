@@ -438,11 +438,12 @@ fn the_decisions_call_is_bounded_by_its_counted_input_and_its_questions() {
         )),
         ..frozen(Some(10))
     };
+    // Ruling 118: an unpriced model is refused for its price before its protocol is read.
     assert_eq!(
         adapter
             .bound(&target.view(), &speech, &price())
             .unwrap_err()
             .reason,
-        "protocol_not_served"
+        "price_missing"
     );
 }

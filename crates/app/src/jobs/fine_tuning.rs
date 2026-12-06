@@ -457,20 +457,20 @@ impl FineTuningService {
             .and_then(|file| file.bytes)
             .and_then(|bytes| training_tokens_bound(bytes, self.cfg.min_bytes_per_token, epochs));
         let priced_at = self.clock.now();
-        let bound = match tokens {
-            Some(tokens) => service_bound(
-                &snapshot,
-                &deployment,
-                &model,
-                BTreeMap::from([(ServiceUnit::TrainingTokens, Quantity::from_u64(tokens))]),
-                version,
-                priced_at,
-            ),
-            None => Err(litellm_domain::cost::bound::Unboundable {
-                unit: "training_tokens",
-                reason: "missing_input",
-            }),
-        };
+        let bound = service_bound(
+            &snapshot,
+            &deployment,
+            &model,
+            ServiceUnit::TrainingTokens,
+            tokens
+                .map(Quantity::from_u64)
+                .ok_or(litellm_domain::cost::bound::Unboundable {
+                    unit: "training_tokens",
+                    reason: "missing_input",
+                }),
+            version,
+            priced_at,
+        );
         let metadata = json!({
             "model": req.model,
             "training_file": req.training_file,

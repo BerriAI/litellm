@@ -504,6 +504,30 @@ fn the_interactions_bound_is_the_window_in_and_the_cap_out_and_built_in_tools_ar
     );
 }
 
+/// Ruling 118: an unpriced model is refused for its price under every scope before an agent or a
+/// built-in tool makes the interaction unboundable (a reason a soft budget would admit).
+#[test]
+fn an_interaction_on_an_unpriced_model_is_refused_for_its_price_before_an_agent_or_a_tool() {
+    let gemini = joined_gemini();
+    let unpriced = Target::of(row(
+        "gemini",
+        "http://127.0.0.1:1",
+        "no-such-model-anywhere",
+        &[],
+    ));
+    for body in [
+        json!({"agent": "deep-research", "model": null}),
+        json!({"tools": [{"type": "google_search"}]}),
+    ] {
+        let refused = gemini
+            .bound
+            .bound(&unpriced.view(), &frozen_interaction(body), &price())
+            .unwrap_err();
+        assert_eq!((refused.unit, refused.reason), ("cost", "price_missing"));
+        assert!(refused.refused_under_every_scope());
+    }
+}
+
 #[test]
 fn both_adapters_declare_interactions_for_a_gemini_model_only() {
     let gemini = Target::gemini("http://127.0.0.1:1");
