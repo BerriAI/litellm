@@ -628,6 +628,60 @@ async def test_ocr_health_check_sends_the_document_kind_the_provider_config_acce
     assert document[expected_document_type].startswith(expected_uri_prefix)
 
 
+@pytest.mark.asyncio
+async def test_realtime_health_check_sends_configured_extra_headers():
+    from litellm.realtime_api.main import realtime_health_check
+
+    connect_calls = []
+    with patch(
+        "websockets.connect",
+        lambda url, **kwargs: _FakeWebsocketConnect(connect_calls, url, **kwargs),
+    ):
+        result = await realtime_health_check(
+            model="nova2.5sonic",
+            custom_llm_provider="openai",
+            api_key="test-key",
+            api_base="https://api.nova.amazon.com/v1",
+            model_params={"extra_headers": {"Origin": "https://api.nova.amazon.com"}},
+        )
+
+    assert result is True
+    headers = connect_calls[0]["additional_headers"]
+    assert headers["Origin"] == "https://api.nova.amazon.com"
+    assert headers["Authorization"] == "Bearer " + "test-key"
+
+
+@pytest.mark.asyncio
+async def test_openai_realtime_handler_sends_extra_headers_upstream():
+    from litellm.llms.openai.realtime.handler import OpenAIRealtime
+
+    connect_calls = []
+
+    def fake_connect(url, **kwargs):
+        connect_calls.append({"url": url, **kwargs})
+        raise RuntimeError("headers captured")
+
+    websocket = MagicMock()
+    websocket.close = AsyncMock()
+    with patch("websockets.connect", fake_connect):
+        await OpenAIRealtime().async_realtime(
+            model="nova2.5sonic",
+            websocket=websocket,
+            logging_obj=MagicMock(),
+            api_base="https://api.nova.amazon.com/v1",
+            api_key="test-key",
+            extra_headers={
+                "Origin": "https://api.nova.amazon.com",
+                "Authorization": "Bearer " + "caller-value",
+            },
+        )
+
+    headers = connect_calls[0]["additional_headers"]
+    assert headers["Origin"] == "https://api.nova.amazon.com"
+    assert headers["Authorization"] == "Bearer " + "test-key"
+
+
+@pytest.mark.asyncio
 async def test_realtime_health_check_azure_ad_params_drop_reserved_keys():
     from litellm.realtime_api import main as realtime_main
 

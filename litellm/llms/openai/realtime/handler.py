@@ -200,6 +200,7 @@ class OpenAIRealtime(OpenAIChatCompletion):
         litellm_metadata: Mapping[str, object] | None = None,
         realtime_mode: str = "realtime",
         drop_params: bool = False,
+        extra_headers: Mapping[str, str] | None = None,
         **kwargs: object,
     ):
         import websockets
@@ -228,7 +229,10 @@ class OpenAIRealtime(OpenAIChatCompletion):
                     "If your client expects beta event names, add 'OpenAI-Beta: realtime=v1' "
                     "to the WebSocket headers sent to the LiteLLM proxy."
                 )
-            headers: Final = self._get_additional_headers(api_key, openai_beta_realtime=openai_beta_realtime)
+            headers: Final = {
+                **(extra_headers or {}),
+                **self._get_additional_headers(api_key, openai_beta_realtime=openai_beta_realtime),
+            }
 
             # Log a masked request preview consistent with other endpoints.
             logging_obj.pre_call(
