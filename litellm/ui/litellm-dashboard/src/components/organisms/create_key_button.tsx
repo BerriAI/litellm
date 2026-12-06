@@ -107,6 +107,7 @@ import {
   effectiveKeyOwner,
   isTeamMemberOwner,
   keyOwnerOption,
+  requiresTeamForKeyModels,
   teamMemberOwnerOptions,
   teamMemberOwnerPlaceholder,
 } from "./createKeyOwnerAccess";
@@ -532,8 +533,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
     }
   }, [autoOpenCreate, prefillData, teams, hasPrefilled, form, userRole, filterTeam]);
 
-  // Check if team selection is required
-  const isTeamSelectionRequired = modelsToPick.includes("no-default-models");
+  const isTeamSelectionRequired = requiresTeamForKeyModels(userRole, modelsToPick);
   const isFormDisabled = isTeamSelectionRequired && !selectedCreateKeyTeam;
 
   const handleCreate = async (formValues: MountedFormValues) => {
