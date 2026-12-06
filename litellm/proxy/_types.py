@@ -236,7 +236,6 @@ from litellm.types.proxy.auth.user_roles import (  # noqa: E402  # re-export aft
 
 CLAUDE_CODE_GATEWAY_PREFIX: Final = "/claude_code_gateway"
 MODEL_LIST_ROUTES: Final = ("/models", "/v1/models", "/claude_code_gateway/v1/models")
-# Not part of any route group. RouteChecks.is_llm_api_route accepts these only for known provider names.
 PROVIDER_PREFIXED_BATCH_AND_FILE_METHODS: Final = MappingProxyType(
     {
         "/{provider}/v1/batches": frozenset(("GET", "POST")),
