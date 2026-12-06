@@ -1245,6 +1245,35 @@ pub(super) fn context_capacity(
         .filter(|max| *max > 0)
 }
 
+/// The largest output the models of `group` can produce for `principal` (its deployments the
+/// caller may be routed to), when the catalog knows all of them: the one capacity a client's
+/// output cap is held to on fallbacks and smart-router tiers (user rulings 2026-12-06, 97 and 100).
+pub(crate) fn group_output_capacity(
+    snapshot: &Snapshot,
+    principal: &Principal,
+    group: ModelGroupId,
+    captured: Option<&str>,
+) -> Option<u64> {
+    context_capacity(snapshot, &group_deployments(snapshot, principal, group), captured)
+}
+
+/// Whether `target`'s models can produce the output cap the client asked for; a call without one,
+/// or a group whose capacity is unknown, is covered.
+pub(super) fn covers_requested_output<E: CallEndpoint>(
+    f: &Frozen<E>,
+    target: &ResolvedModel,
+) -> bool {
+    f.requested_output.is_none_or(|asked| {
+        group_output_capacity(
+            &f.snapshot,
+            &f.principal,
+            target.group,
+            target.captured.as_deref(),
+        )
+        .is_none_or(|capacity| capacity >= asked)
+    })
+}
+
 /// Removes the parameters the client asked to drop (`litellm.drop`, a `GroupOpt` control) from
 /// the request; the names that were present are reported in `x-litellm-dropped-params`.
 fn drop_params<R: serde::Serialize + serde::de::DeserializeOwned>(
@@ -1573,12 +1602,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .smart
             .candidates(snapshot, principal, row)
             .map_err(|failure| smart_refusal(failure, row.id))?;
-        // User ruling 2026-12-06 (ruling 97): with a client output cap, only the candidates whose
-        // models can produce it are eligible; none eligible is a 400 naming the largest limit.
+        // User rulings 2026-12-06 (97, 100): with a client output cap, only the candidates whose
+        // models can produce it are eligible (the strategy itself picks among them through
+        // `SmartCtx::resolve`); none eligible is a 400 naming the largest limit.
         if let Some(asked) = max_tokens {
-            let capacity_of = |group: ModelGroupId| {
-                context_capacity(snapshot, &group_deployments(snapshot, principal, group), None)
-            };
+            let capacity_of =
+                |group: ModelGroupId| group_output_capacity(snapshot, principal, group, None);
             let largest = candidates.iter().filter_map(|c| capacity_of(*c)).max();
             candidates.retain(|candidate| capacity_of(*candidate).is_none_or(|cap| cap >= asked));
             if candidates.is_empty() {
@@ -1825,12 +1854,23 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &f.controls,
             outcome.target.clone(),
         )?;
-        // User ruling 2026-12-06 (ruling 97): a tier whose models cannot produce the client's
-        // output cap is not eligible: refused with 400 naming the limit, never served lower.
-        if let Some(asked) = state.max_tokens {
-            let rows = group_deployments(&f.snapshot, &f.principal, requested.group);
-            let capacity = context_capacity(&f.snapshot, &rows, requested.captured.as_deref());
-            check_requested_output(Some(asked), capacity)?;
+        // An invariant (user rulings 2026-12-06, 97 and 100): the strategy and the router's
+        // fallback only pick tiers that can produce the client's output cap, so this never refuses;
+        // if it did, the call is refused with 400 naming the limit rather than served lower.
+        if !covers_requested_output(&f, &requested) {
+            tracing::error!(
+                event = "smart_tier_below_client_output_cap",
+                group = %requested.group
+            );
+            check_requested_output(
+                f.requested_output,
+                group_output_capacity(
+                    &f.snapshot,
+                    &f.principal,
+                    requested.group,
+                    requested.captured.as_deref(),
+                ),
+            )?;
         }
         if E::PROTOCOL == Protocol::Messages && svc.smart.learns(outcome.decision.router_type) {
             state.caller_parameters = f.body.as_object().and_then(|body| {
@@ -1964,6 +2004,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .find(|target| {
                 group_row(&f.snapshot, &f.principal, target.group)
                     .is_some_and(|row| row.kind != ModelGroupKind::SmartRouter)
+                    && covers_requested_output(f, target)
             })?;
         Some(crate::router::smart::hook::SmartOutcome {
             target,

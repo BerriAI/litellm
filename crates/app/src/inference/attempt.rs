@@ -40,7 +40,8 @@ use super::controls::{byok, injected_fault, unsupported_policy};
 use super::fanout::Routed;
 use super::hedge::Launch;
 use super::pipeline::{
-    CallPipeline, Frozen, Observed, charge_of, context_capacity, deployment_url, plugin_error,
+    CallPipeline, Frozen, Observed, charge_of, context_capacity, covers_requested_output,
+    deployment_url, plugin_error,
 };
 use super::settle::{
     Admitted, OwnedPricing, attach_content, completed, extra_tokens, failed_item, llm_detail,
@@ -326,7 +327,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     ) -> Option<ResolvedModel> {
         self.untried_fallbacks(f, path, class)
             .into_iter()
-            .find(|target| self.fits_requested_output(f, target))
+            .find(|target| covers_requested_output(f, target))
     }
 
     /// How many untried fallback groups for `class` were skipped because their models cannot
@@ -340,20 +341,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let skipped = self
             .untried_fallbacks(f, path, class)
             .iter()
-            .filter(|target| !self.fits_requested_output(f, target))
+            .filter(|target| !covers_requested_output(f, target))
             .count();
         u32::try_from(skipped).unwrap_or(u32::MAX)
-    }
-
-    /// Whether `target`'s models can produce the output cap the client asked for; a call without
-    /// one, or a group whose capacity is unknown, fits.
-    fn fits_requested_output(&self, f: &Frozen<E>, target: &ResolvedModel) -> bool {
-        let Some(asked) = f.requested_output else {
-            return true;
-        };
-        let rows = group_deployments(&f.snapshot, &f.principal, target.group);
-        context_capacity(&f.snapshot, &rows, target.captured.as_deref())
-            .is_none_or(|capacity| capacity >= asked)
     }
 
     /// The groups of the fallback chain for `class` not tried yet, in chain order.
