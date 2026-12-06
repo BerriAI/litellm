@@ -17,6 +17,7 @@ _PROVIDER_INFO_ADAPTER: Final = TypeAdapter(ProviderSpecificModelInfo)
 _SPECIAL_HANDLING_ADAPTER: Final = TypeAdapter(Mapping[str, bool])
 _STR_TUPLE_ADAPTER: Final = TypeAdapter(tuple[str, ...])
 _MODEL_SPECIAL_HANDLING_ADAPTER: Final = TypeAdapter(Mapping[str, Mapping[str, bool]])
+_MODEL_API_PATHS_ADAPTER: Final = TypeAdapter(Mapping[str, str])
 AcceptedValue: TypeAlias = bool | int | float | str
 _ACCEPTED_VALUES_ADAPTER: Final = TypeAdapter(Mapping[str, tuple[AcceptedValue, ...]])
 _MODEL_UNRESTRICTED_PARAMS_ADAPTER: Final = TypeAdapter(Mapping[str, frozenset[str]])
@@ -70,6 +71,11 @@ class SimpleProviderConfig:
             if "model_unrestricted_params" in data
             else MappingProxyType({})
         )
+        self.model_api_paths: Final[Mapping[str, str]] = (
+            _MODEL_API_PATHS_ADAPTER.validate_python(data["model_api_paths"])
+            if "model_api_paths" in data
+            else MappingProxyType({})
+        )
         self.model_special_handling: Final[Mapping[str, Mapping[str, bool]]] = (
             _MODEL_SPECIAL_HANDLING_ADAPTER.validate_python(data["model_special_handling"])
             if "model_special_handling" in data
@@ -82,6 +88,11 @@ class SimpleProviderConfig:
 
     def api_key_from(self, lookup: Callable[[str], str | None]) -> str | None:
         return next(filter(None, map(lookup, self.api_key_envs)), None)
+
+    def api_path_for(self, model: str | None) -> str | None:
+        if model is None:
+            return None
+        return self.model_api_paths.get(model.removeprefix(f"{self.slug}/"))
 
     def special_handling_for(self, model: str) -> Mapping[str, bool]:
         key: Final = _matching_model_key(self.model_special_handling, model.removeprefix(f"{self.slug}/"))
