@@ -2707,6 +2707,8 @@ def _close_dangling_otel_server_span(request: Request, status_code: int, exc: Ex
     try:
         from opentelemetry.trace import Status, StatusCode
 
+        if not parent_otel_span.is_recording():
+            return
         if v2_enabled:
             if status_code >= 400:
                 open_telemetry_logger.record_error_attributes_on_span(parent_otel_span, exc, status_code)
