@@ -657,6 +657,7 @@ class ResponsesSessionHandler:
         keep_tool_references: bool = False,
         replays_runs_in_order: bool = False,
         keeps_assistant_block_order: bool = False,
+        replays_claude_code_runs: bool = False,
     ) -> ChatCompletionSession:
         """
         Return the chat completion message history for a previous response id
@@ -707,6 +708,7 @@ class ResponsesSessionHandler:
             keep_tool_references,
             replays_runs_in_order,
             keeps_assistant_block_order,
+            replays_claude_code_runs,
         )
         history_before_replay: Final = ResponsesSessionHandler._history_of_turns(
             all_spend_logs[: start.index],
@@ -718,6 +720,7 @@ class ResponsesSessionHandler:
             keep_tool_references,
             replays_runs_in_order,
             keeps_assistant_block_order,
+            replays_claude_code_runs,
         )
         chat_completion_message_history: Final = (
             list(with_stored_calls_the_input_answers(replayed_history, history_before_replay))
@@ -790,6 +793,7 @@ class ResponsesSessionHandler:
         keep_tool_references: bool = False,
         replays_runs_in_order: bool = False,
         keeps_assistant_block_order: bool = False,
+        replays_claude_code_runs: bool = False,
     ) -> list["SessionMessage"]:
         return reduce(
             lambda history, turn: ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
@@ -803,6 +807,7 @@ class ResponsesSessionHandler:
                 keep_tool_references=keep_tool_references,
                 replays_runs_in_order=replays_runs_in_order,
                 keeps_assistant_block_order=keeps_assistant_block_order,
+                replays_claude_code_runs=replays_claude_code_runs,
             ),
             zip(spend_logs, proxy_server_requests, sent_tool_names, strict=True),
             [],
@@ -827,6 +832,7 @@ class ResponsesSessionHandler:
         tool_names: SentToolNames = _NO_TOOL_NAMES,
         replays_runs_in_order: bool = False,
         keeps_assistant_block_order: bool = False,
+        replays_claude_code_runs: bool = False,
     ):
         """
         Extend the chat completion message history with the spend log payload
@@ -863,6 +869,7 @@ class ResponsesSessionHandler:
             tool_call_provider_fields,
             replays_runs_in_order,
             keeps_assistant_block_order,
+            replays_claude_code_runs,
         )
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
@@ -873,7 +880,7 @@ class ResponsesSessionHandler:
                 tool_call_provider_fields=tool_call_provider_fields,
                 only_since_compaction=True,
                 replay_tool_search=True,
-                replay_claude_code_runs=keeps_assistant_block_order,
+                replay_claude_code_runs=replays_claude_code_runs,
                 tool_names=tool_names,
                 keep_tool_references=keep_tool_references,
                 keeps_assistant_block_order=keeps_assistant_block_order,
@@ -908,6 +915,7 @@ class ResponsesSessionHandler:
         tool_call_provider_fields: bool,
         replays_runs_in_order: bool,
         keeps_assistant_block_order: bool,
+        replays_claude_code_runs: bool,
     ) -> Sequence[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -928,7 +936,7 @@ class ResponsesSessionHandler:
                 tool_call_provider_fields=tool_call_provider_fields,
                 only_since_compaction=True,
                 replay_tool_search=True,
-                replay_claude_code_runs=keeps_assistant_block_order,
+                replay_claude_code_runs=replays_claude_code_runs,
                 tool_names=tool_names,
                 keeps_assistant_block_order=keeps_assistant_block_order,
             )

@@ -28,6 +28,7 @@ __all__ = [
     "anthropic_tool_search_chat_tool",
     "build_tool_search_call",
     "chat_config_builds_anthropic_request",
+    "chat_config_takes_claude_code_runs",
     "chat_messages_without_tool_search_calls",
     "chat_route_rejects_unanswered_tool_calls",
     "has_client_tool_search",
@@ -246,6 +247,13 @@ def chat_config_builds_anthropic_request(chat_config: object) -> bool:
     from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 
     return isinstance(chat_config, AnthropicConfig) and not isinstance(chat_config, OpenAIGPTConfig)
+
+
+def chat_config_takes_claude_code_runs(chat_config: object) -> bool:
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+    from litellm.llms.azure_ai.anthropic.transformation import AzureAnthropicConfig
+
+    return type(chat_config) in (AnthropicConfig, AzureAnthropicConfig)
 
 
 _PROVIDERS_REJECTING_UNANSWERED_TOOL_CALLS: Final = frozenset({LlmProviders.OPENAI.value, LlmProviders.AZURE.value})

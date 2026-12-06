@@ -228,6 +228,7 @@ from .tool_search import (
     anthropic_tool_search_chat_tool,
     build_tool_search_call,
     chat_config_builds_anthropic_request,
+    chat_config_takes_claude_code_runs,
     has_client_tool_search,
     has_server_tool_search,
     holds_tool_search_use,
@@ -1779,9 +1780,8 @@ class LiteLLMCompletionResponsesConfig:
             request_input, context_management
         ) and provider_takes_compaction_blocks(model, custom_llm_provider)
         numbered_input: Final = request_input if caller_input is None else caller_input
-        builds_anthropic_request: Final = chat_config_builds_anthropic_request(
-            _resolved_chat_config(model, custom_llm_provider)
-        )
+        resolved_chat_config: Final = _resolved_chat_config(model, custom_llm_provider)
+        builds_anthropic_request: Final = chat_config_builds_anthropic_request(resolved_chat_config)
         input_messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=request_input,
             responses_api_request=responses_api_request,
@@ -1792,7 +1792,7 @@ class LiteLLMCompletionResponsesConfig:
             only_since_compaction=not native_compaction,
             replay_tool_search=holds_tool_search_items(request_input)
             and request_runs_tool_search(request_tools or (), model, custom_llm_provider),
-            replay_claude_code_runs=builds_anthropic_request,
+            replay_claude_code_runs=chat_config_takes_claude_code_runs(resolved_chat_config),
             caller_input=numbered_input,
             route_fills_empty_user_turns=partial(
                 target_fills_empty_user_turns, model, custom_llm_provider, _routed_base_model(request_kwargs)
@@ -2087,6 +2087,7 @@ class LiteLLMCompletionResponsesConfig:
             keep_tool_references=chat_config_builds_anthropic_request(chat_config),
             replays_runs_in_order=_builds_claude_content_blocks(chat_config),
             keeps_assistant_block_order=chat_config_builds_anthropic_request(chat_config),
+            replays_claude_code_runs=chat_config_takes_claude_code_runs(chat_config),
         )
         chat_completion_session: Final = (
             await lookup(previous_response_id)
