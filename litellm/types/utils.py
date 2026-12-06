@@ -3130,6 +3130,9 @@ class TranscriptionResponse(OpenAIObject):
     def set_audio_transcription_duration(self, duration: float) -> None:
         self._hidden_params["audio_transcription_duration"] = duration
 
+    def set_audio_transcription_billed_seconds(self, seconds: float) -> None:
+        self._hidden_params["audio_transcription_billed_seconds"] = seconds
+
     def report_duration_usage_when_provider_sent_none(self, duration: object) -> None:
         if self.usage is None and isinstance(duration, (int, float)) and duration > 0:
             self.usage = TranscriptionUsageDurationObject(type="duration", seconds=duration)
