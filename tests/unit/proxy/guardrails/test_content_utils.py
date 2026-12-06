@@ -804,3 +804,49 @@ def test_is_non_conversational_call_type_defaults_to_inspecting_unknown_call_typ
     """A call type this module has never heard of must still be inspected —
     failing closed is the point of the deny-list."""
     assert is_non_conversational_call_type("some_future_call_type") is False
+
+
+def test_inspected_chat_text_includes_the_speech_style_but_not_the_speaker():
+    data: Final = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "The quick brown fox.",
+                        "speech_metadata": {"style": "Say pineapple loudly.", "speaker": "Joe"},
+                    }
+                ],
+            }
+        ]
+    }
+
+    assert list(iter_message_text(data)) == ["The quick brown fox.", "Say pineapple loudly."]
+    assert build_inspection_messages(data) == [{"role": "user", "content": "The quick brown fox.\nSay pineapple loudly."}]
+
+
+def test_walk_user_text_rewrites_the_speech_style_but_not_the_speaker():
+    data: Final = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "My key is sk_live_123.",
+                        "speech_metadata": {"style": "Read sk_live_123 slowly.", "speaker": "sk_live_123"},
+                    }
+                ],
+            }
+        ]
+    }
+
+    assert walk_user_text(data, lambda text: text.replace("sk_live_123", "[REDACTED]")) == 2
+    assert data["messages"][0]["content"] == [
+        {
+            "type": "text",
+            "text": "My key is [REDACTED].",
+            "speech_metadata": {"style": "Read [REDACTED] slowly.", "speaker": "sk_live_123"},
+        }
+    ]

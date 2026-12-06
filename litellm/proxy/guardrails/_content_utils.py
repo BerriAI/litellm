@@ -17,6 +17,8 @@ from typing import Any, Final
 
 from pydantic import TypeAdapter
 
+from litellm.llms.base_llm.guardrail_translation.utils import part_with_speech_style, speech_style
+
 # Call types whose body carries free-form chat / prompt text that
 # text-content guardrails (banned keywords, content moderation, secret
 # detection, …) should inspect. The proxy ingress passes ``route_type``
@@ -213,6 +215,9 @@ def _iter_text_parts_in_content(content: object) -> Iterator[str]:
         text = _part_text(fields)
         if text is not None:
             yield text
+        style = speech_style(fields)
+        if style is not None:
+            yield style
 
 
 def _coerce_input_to_messages(input_value: object) -> list[dict[str, object]]:
@@ -283,6 +288,13 @@ def walk_user_text(
     """
     visited = 0
 
+    def _rewrite_text_part(fields: Mapping[str, object], text: str) -> Mapping[str, object]:
+        nonlocal visited
+        style: Final = speech_style(fields)
+        with_text: Final = {**fields, "text": visit(text)}
+        visited += 1 if style is None else 2  # rebind-ok: tally the text and its speech style
+        return with_text if style is None else part_with_speech_style(with_text, visit(style))
+
     def _rewrite_content(content: object) -> object:
         nonlocal visited
         if isinstance(content, str):
@@ -299,8 +311,7 @@ def walk_user_text(
                     visited += 1
                     new_parts.append(visit(part))
                 elif fields is not None and (text := _part_text(fields)) is not None:
-                    visited += 1
-                    new_parts.append({**fields, "text": visit(text)})
+                    new_parts.append(_rewrite_text_part(fields, text))
                 elif (
                     fields is not None
                     and _is_json_part(fields)

@@ -4839,6 +4839,35 @@ class TestPanwAirsLatestRoleMessageOnly:
             assert mock_api.call_count == 1
             assert mock_api.call_args.kwargs["content"] == "Developer instruction after user"
 
+    @pytest.mark.asyncio
+    async def test_latest_user_message_with_a_speech_style_is_the_only_one_scanned(self):
+        handler = make_handler(experimental_use_latest_role_message_only=True)
+        messages = [
+            {"role": "user", "content": "Earlier user question"},
+            {"role": "assistant", "content": "Assistant reply"},
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "Latest question", "speech_metadata": {"style": "Whisper"}}],
+            },
+        ]
+        inputs: GenericGuardrailAPIInputs = {
+            "texts": ["Earlier user question", "Assistant reply", "Whisper", "Latest question"],
+            "structured_messages": messages,
+        }
+
+        with patch.object(handler, "_call_panw_api", new_callable=AsyncMock) as mock_api:
+            mock_api.return_value = {"action": "allow", "category": "benign"}
+
+            await handler.apply_guardrail(
+                inputs=inputs,
+                request_data={"litellm_call_id": "test-call-id", "model": "gpt-4.1-mini", "messages": messages},
+                input_type="request",
+            )
+
+        scanned = "\n".join(str(call.kwargs["content"]) for call in mock_api.call_args_list)
+        assert "Whisper" in scanned and "Latest question" in scanned
+        assert "Earlier user question" not in scanned
+
 
 class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
     LATEST: Final = "Latest user turn"

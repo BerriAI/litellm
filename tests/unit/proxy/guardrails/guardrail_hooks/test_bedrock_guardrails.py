@@ -25,6 +25,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.exceptions import ModifyResponseException
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.constants import BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS
 from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
@@ -8068,6 +8069,61 @@ async def test_during_call_masking_rewrites_only_pii_block_in_content_list(
     ]
     assert messages[1]["content"] == "Hello, how can I help you today?"
     assert messages[2]["content"] == "who is the president of the united states?"
+
+
+@pytest.mark.asyncio
+async def test_latest_message_only_masks_a_chat_message_that_carries_a_speech_style() -> None:
+    def bedrock(request: httpx.Request) -> httpx.Response:
+        content: Final = json.loads(request.content)["content"]
+        return httpx.Response(
+            200,
+            json={
+                "action": "GUARDRAIL_INTERVENED",
+                "outputs": [{"text": item["text"]["text"].replace("jane@example.com", "{EMAIL}")} for item in content],
+                "assessments": [
+                    {
+                        "sensitiveInformationPolicy": {
+                            "piiEntities": [{"type": "EMAIL", "match": "jane@example.com", "action": "ANONYMIZED"}]
+                        }
+                    }
+                ],
+            },
+        )
+
+    guardrail: Final = BedrockGuardrail(
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        experimental_use_latest_role_message_only=True,
+        aws_region_name="us-east-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock)),
+    )
+    first_turn: Final = {"type": "text", "text": "Say hello", "speech_metadata": {"style": "cheerful"}}
+    data: Final = {
+        "model": "gemini-tts",
+        "messages": [
+            {"role": "user", "content": [dict(first_turn)]},
+            {"role": "assistant", "content": "Hello"},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Read out jane@example.com",
+                        "speech_metadata": {"style": "Whisper to jane@example.com"},
+                    }
+                ],
+            },
+        ],
+    }
+
+    result: Final = await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail_to_apply=guardrail)
+
+    assert result["messages"][2]["content"] == [
+        {"type": "text", "text": "Read out {EMAIL}", "speech_metadata": {"style": "Whisper to {EMAIL}"}}
+    ]
+    assert result["messages"][0]["content"] == [first_turn]
 _SCAN_SYSTEM: Final = "You are a coding agent. Answer from the files you read."
 _SCAN_ASK: Final = "Summarise the build notes."
 _SCAN_RESULTS: Final = ("notes-0: the build runs lint.", "notes-1: then unit tests.", "notes-2: then a release.")

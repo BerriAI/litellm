@@ -8,7 +8,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from itertools import chain
-from typing import Final, cast
+from typing import Final, Literal, cast
 from unittest.mock import Mock
 
 import httpx
@@ -1306,6 +1306,142 @@ def test_reminders_between_parallel_tool_results_go_after_the_last_function_resp
         {"text": "reminder 2"},
         {"text": "thanks"},
     ]
+
+
+SPEECH_TTS_MODEL: Final = "gemini-speech-style-tts"
+SPEECH_TEXT_MODEL: Final = "gemini-speech-style-text"
+TTS_TEXT: Final = "Hello from LiteLLM"
+
+
+def _convert_speech_text(
+    speech_metadata: object,
+    model: str = SPEECH_TTS_MODEL,
+    custom_llm_provider: Literal["vertex_ai", "gemini"] = "vertex_ai",
+    drop_params: bool = False,
+) -> list[ContentType]:
+    return transformation.gemini_convert_messages_with_history(
+        messages=[
+            {"role": "user", "content": [{"type": "text", "text": TTS_TEXT, "speech_metadata": speech_metadata}]}
+        ],
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        litellm_params={"drop_params": True} if drop_params else {},
+    )
+
+
+def _text_part(**speech_metadata: str) -> list[ContentType]:
+    part: Final = {"text": TTS_TEXT, "speechMetadata": speech_metadata} if speech_metadata else {"text": TTS_TEXT}
+    return [{"role": "user", "parts": [part]}]
+
+
+@pytest.mark.parametrize(
+    ("speech_metadata", "expected"),
+    [
+        pytest.param({"style": "Whisper"}, _text_part(style="Whisper"), id="style"),
+        pytest.param({"speaker": "Joe"}, _text_part(speaker="Joe"), id="speaker"),
+        pytest.param({"style": "Whisper", "speaker": "Joe"}, _text_part(style="Whisper", speaker="Joe"), id="both"),
+        pytest.param({}, _text_part(), id="empty"),
+        pytest.param({"style": ""}, _text_part(), id="empty-style"),
+    ],
+)
+@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "gemini"])
+def test_gemini_conversion_sends_speech_metadata_to_a_model_that_takes_it(
+    monkeypatch: pytest.MonkeyPatch,
+    custom_llm_provider: Literal["vertex_ai", "gemini"],
+    speech_metadata: Mapping[str, object],
+    expected: list[ContentType],
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost, f"{custom_llm_provider}/{SPEECH_TTS_MODEL}", {"supports_speech_metadata": True}
+    )
+
+    assert _convert_speech_text(speech_metadata, custom_llm_provider=custom_llm_provider) == expected
+
+
+def test_gemini_conversion_sends_speech_metadata_to_a_tts_model_missing_from_the_cost_map() -> None:
+    assert _convert_speech_text({"style": "Whisper"}, model="gemini-speech-style-unlisted-tts") == _text_part(
+        style="Whisper"
+    )
+
+
+def test_gemini_conversion_drops_speech_metadata_for_a_tts_model_missing_from_the_cost_map_with_drop_params() -> None:
+    assert _convert_speech_text(
+        {"style": "Whisper"}, model="gemini-speech-style-unlisted-tts", drop_params=True
+    ) == _text_part()
+
+
+def test_gemini_conversion_reads_the_speech_metadata_flag_of_the_calling_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{SPEECH_TTS_MODEL}", {"supports_speech_metadata": True})
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{SPEECH_TTS_MODEL}", {"supports_speech_metadata": False})
+
+    assert _convert_speech_text({"style": "Whisper"}, custom_llm_provider="vertex_ai") == _text_part(style="Whisper")
+    with pytest.raises(litellm.UnsupportedParamsError, match="does not support speech_metadata"):
+        _convert_speech_text({"style": "Whisper"}, custom_llm_provider="gemini")
+
+
+@pytest.mark.parametrize(
+    ("speech_metadata", "model", "cost_map_row", "message"),
+    [
+        pytest.param(
+            {"style": "Whisper"},
+            SPEECH_TTS_MODEL,
+            {"supports_speech_metadata": False},
+            "does not support",
+            id="flag-false",
+        ),
+        pytest.param(
+            {"speaker": "Joe"},
+            SPEECH_TTS_MODEL,
+            {"supports_speech_metadata": False},
+            "does not support",
+            id="speaker-flag-false",
+        ),
+        pytest.param({"style": "Whisper"}, SPEECH_TEXT_MODEL, {"mode": "chat"}, "does not support", id="text-model"),
+        pytest.param({"style": 3}, SPEECH_TTS_MODEL, {"supports_speech_metadata": True}, "only string", id="not-str"),
+        pytest.param(
+            {"tone": "calm"}, SPEECH_TTS_MODEL, {"supports_speech_metadata": True}, "only string", id="unknown-key"
+        ),
+        pytest.param("Whisper", SPEECH_TTS_MODEL, {"supports_speech_metadata": True}, "only string", id="not-a-dict"),
+    ],
+)
+def test_gemini_conversion_rejects_speech_metadata_it_cannot_send_unless_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+    speech_metadata: object,
+    model: str,
+    cost_map_row: dict[str, object],
+    message: str,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model}", cost_map_row)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=message) as error:
+        _convert_speech_text(speech_metadata, model=model)
+    assert error.value.status_code == 400
+
+    assert _convert_speech_text(speech_metadata, model=model, drop_params=True) == _text_part()
+
+
+def test_gemini_conversion_rejects_speech_metadata_on_an_assistant_message_unless_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{SPEECH_TTS_MODEL}", {"supports_speech_metadata": True})
+    messages: Final = [
+        {"role": "user", "content": "Say it"},
+        {"role": "assistant", "content": [{"type": "text", "text": TTS_TEXT, "speech_metadata": {"style": "Whisper"}}]},
+        {"role": "user", "content": "Again"},
+    ]
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="only on user messages") as error:
+        transformation.gemini_convert_messages_with_history(
+            messages=messages, model=SPEECH_TTS_MODEL, custom_llm_provider="vertex_ai"
+        )
+    assert error.value.status_code == 400
+
+    dropped: Final = transformation.gemini_convert_messages_with_history(
+        messages=messages, model=SPEECH_TTS_MODEL, custom_llm_provider="vertex_ai", litellm_params={"drop_params": True}
+    )
+    assert dropped[1] == {"role": "model", "parts": [{"text": TTS_TEXT}]}
 
 
 _STREAMED_ARGS_LOOKUP_TOOL: Final = {
