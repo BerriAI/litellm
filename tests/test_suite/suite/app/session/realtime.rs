@@ -527,7 +527,10 @@ async fn part_index_is_monotonic_per_session() {
 }
 
 /// Every entry point that reaches the session engine arms window 0 before it connects the
-/// upstream, and the gateway's cap on output stands whatever the client's `session.update` says.
+/// upstream, and the gateway's cap on output stands whatever the client's `session.update` says:
+/// a cap within it goes as asked, a missing one is the cap, and one above it (or not a number of
+/// tokens) is refused with an error event and never forwarded (user ruling 2026-12-06, ruling 100),
+/// so the session keeps the cap its opening frame set.
 #[tokio::test]
 async fn every_entry_point_arms_before_connect_and_keeps_the_cap() {
     bounded(async {
@@ -561,6 +564,11 @@ async fn every_entry_point_arms_before_connect_and_keeps_the_cap() {
             run.client
                 .send(json!({"type": "session.update", "session": {"max_response_output_tokens": ask}}))
                 .await;
+            let refused = ask.is_string() || ask.as_u64().is_some_and(|a| a > u64::from(CAP));
+            if refused {
+                let error = run.client.next().await;
+                assert_eq!(error["error"]["code"], "max_output_tokens_above_limit", "{ask}");
+            }
             run.client.send(user_text("x")).await;
             tokio::time::timeout(Duration::from_secs(10), async {
                 while w.stub().frames().iter().all(|f| f["type"] != "conversation.item.create") {
@@ -576,7 +584,7 @@ async fn every_entry_point_arms_before_connect_and_keeps_the_cap() {
                 .rfind(|f| f["type"] == "session.update")
                 .unwrap();
             let sent = update["session"]["max_response_output_tokens"].as_u64().unwrap();
-            let wanted = ask.as_u64().map_or(u64::from(CAP), |a| a.min(u64::from(CAP)));
+            let wanted = ask.as_u64().filter(|_| !refused).unwrap_or(u64::from(CAP));
             assert_eq!(sent, wanted, "the client asked for {ask}");
             run.client.disconnect();
             run.finished().await.unwrap();
@@ -604,6 +612,64 @@ async fn invalid_client_frames_are_not_forwarded() {
             before,
             "nothing reached the upstream"
         );
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+/// User ruling 2026-12-06 (ruling 100): a `session.update` asking for more output tokens than the
+/// deployment allows (or a value that is not a token count) is refused with an
+/// `invalid_request_error` event naming the limit; it never reaches the upstream, the session stays
+/// open, and a later update within the limit goes as asked.
+#[tokio::test]
+async fn a_session_update_above_the_output_cap_is_refused_and_the_session_stays_open() {
+    bounded(async {
+        let w = open("rt_update_cap").await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "armed", |r| r.len() == 1).await;
+        let before = w.stub().frames().len();
+        for asked in [json!(CAP + 1), json!("inf")] {
+            run.client
+                .send(json!({"type": "session.update",
+                             "session": {"max_response_output_tokens": asked}}))
+                .await;
+            let error = run.client.next().await;
+            assert_eq!(error["type"], "error", "{asked}");
+            assert_eq!(error["error"]["type"], "invalid_request_error", "{asked}");
+            assert_eq!(
+                error["error"]["code"], "max_output_tokens_above_limit",
+                "{asked}"
+            );
+            let message = error["error"]["message"].as_str().unwrap();
+            assert!(message.contains(&CAP.to_string()), "{message}");
+        }
+        assert_eq!(
+            w.stub().frames().len(),
+            before,
+            "nothing reached the upstream"
+        );
+        run.client
+            .send(json!({"type": "session.update",
+                         "session": {"max_response_output_tokens": CAP - 12}}))
+            .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let forwarded = loop {
+            let frames = w.stub().frames();
+            if frames.len() > before {
+                break frames[before].clone();
+            }
+            assert!(tokio::time::Instant::now() < deadline, "the update was not forwarded");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(
+            forwarded["session"]["max_response_output_tokens"],
+            CAP - 12,
+            "a cap within the limit goes as asked"
+        );
+        let rows = w.ops(run.request).await;
+        assert_eq!(rows.len(), 1, "a refused frame opens no window and bills nothing");
         run.client.disconnect();
         run.finished().await.unwrap();
         w.close().await;

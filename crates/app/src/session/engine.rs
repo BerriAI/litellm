@@ -874,6 +874,13 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> Driver<'_, S, A> {
             | ClientFrameKind::ResponseCreate
             | ClientFrameKind::Other => {}
         }
+        if let Some(error) = S::refuse_client(&frame, kind, &self.live.overrides) {
+            tracing::warn!(event = "session_client_frame_refused");
+            if !self.send_client(error).await {
+                return Some(self.finish(Close::ClientGone).await);
+            }
+            return None;
+        }
         let forwarded = S::rewrite_client(frame, kind, &self.live.overrides);
         if self.send_upstream(forwarded).await {
             None
