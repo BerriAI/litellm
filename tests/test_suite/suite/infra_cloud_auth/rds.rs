@@ -1,5 +1,8 @@
 use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig};
-use litellm_infra_cloud_auth::rds::generate_auth_token;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use litellm_infra_cloud_auth::rds::{RdsTokenIssuer, generate_auth_token};
 use litellm_test_suite::live;
 use sqlx::Connection;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
@@ -100,4 +103,32 @@ async fn rds_iam_token_authenticates() {
         .ssl_mode(PgSslMode::Require);
     let mut conn = PgConnection::connect_with(&options).await.unwrap();
     conn.ping().await.unwrap();
+}
+
+/// [用户裁定 2026-12-06：ruling 92] The issuer the pools take their tokens from signs at the
+/// present instant and reports the end of the 900 second validity; a bad region or host is
+/// refused before anything is signed.
+#[tokio::test]
+async fn rds_token_issuer_signs_now_and_reports_the_fifteen_minute_expiry() {
+    let auth = Arc::new(suite_auth("us-east-1", None));
+    let issuer = RdsTokenIssuer::new(Arc::clone(&auth), "us-east-1").unwrap();
+    let before = SystemTime::now();
+    let (token, expires_at) = issuer
+        .issue("db.example.rds.amazonaws.com", 5432, "user")
+        .await
+        .unwrap();
+    let after = SystemTime::now();
+    assert!(
+        token
+            .expose()
+            .starts_with("db.example.rds.amazonaws.com:5432/?Action=connect&DBUser=user&"),
+        "{}",
+        token.expose()
+    );
+    assert!(token.expose().contains("X-Amz-Expires=900"));
+    let validity = Duration::from_secs(900);
+    assert!(expires_at >= before + validity && expires_at <= after + validity);
+    assert!(RdsTokenIssuer::new(Arc::clone(&auth), "US_EAST_1").is_err());
+    assert!(issuer.issue("", 5432, "user").await.is_err());
+    assert!(issuer.issue("db.example", 5432, "").await.is_err());
 }

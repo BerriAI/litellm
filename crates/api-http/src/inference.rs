@@ -352,7 +352,11 @@ pub fn router<A: ApiAuthentication + 'static>(
                 "/engines/{model}/embeddings",
             ),
         )
-        .route(GEMINI_PATH, post(gemini::<A>))
+        .route(GEMINI_PATH, gemini_route::<A>(GEMINI_PATH))
+        .route(
+            GEMINI_UNPREFIXED_PATH,
+            gemini_route::<A>(GEMINI_UNPREFIXED_PATH),
+        )
         .route("/utils/model_info", get(utils_model_info::<A>))
         .route(
             "/utils/supported_openai_params",
@@ -1321,12 +1325,27 @@ fn json_array(
 }
 
 const GEMINI_PATH: &str = "/v1beta/models/{*spec}";
+/// The same methods without the version prefix, as the reference also mounts them
+/// (`/models/{model_name:path}:{method}`, [用户裁定 2026-12-06：ruling 91]).
+const GEMINI_UNPREFIXED_PATH: &str = "/models/{*spec}";
 
-/// `POST /v1beta/models/{model}:{generateContent | streamGenerateContent | countTokens}`.
+/// The Gemini native methods under `pattern`: one handler and one policy for every prefix.
+fn gemini_route<A: ApiAuthentication + 'static>(
+    pattern: &'static str,
+) -> MethodRouter<Arc<Http<A>>> {
+    post(
+        move |State(http): State<Arc<Http<A>>>, Path(spec): Path<String>, req: Request| {
+            gemini::<A>(http, spec, req, pattern)
+        },
+    )
+}
+
+/// `POST {/v1beta}/models/{model}:{generateContent | streamGenerateContent | countTokens}`.
 async fn gemini<A: ApiAuthentication + 'static>(
-    State(http): State<Arc<Http<A>>>,
-    Path(spec): Path<String>,
+    http: Arc<Http<A>>,
+    spec: String,
     req: Request,
+    pattern: &'static str,
 ) -> Response {
     let sse = req.uri().query().is_some_and(|query| {
         query
@@ -1335,7 +1354,7 @@ async fn gemini<A: ApiAuthentication + 'static>(
             .any(|(name, value)| name == "alt" && value == "sse")
     });
     let route = |form| Route {
-        pattern: GEMINI_PATH,
+        pattern,
         protocol: ErrorProtocol::Google,
         form,
     };

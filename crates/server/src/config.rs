@@ -58,12 +58,14 @@ use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_domain::session::limits::SessionLimits;
 use litellm_infra_a2a::A2aLimits;
 use litellm_infra_catalog::remote::{RefreshSourceConfig, RemoteCatalogSource, RetryPolicy};
+use litellm_infra_cloud_auth::aws::is_valid_region;
 use litellm_infra_guardrails_local::cel::PolicyCelConfig;
 use litellm_infra_http::record::{ExchangeRecorder, RecordConfig};
 use litellm_infra_http::{HttpClients, HttpConfig, OrgHostnameTargets, UrlPolicy};
 use litellm_infra_postgres::billing::BillingConfig;
 use litellm_infra_postgres::durability::Durability;
 use litellm_infra_postgres::partitions::DEFAULT_LOCK_TIMEOUT;
+use litellm_infra_postgres::pool_watchdog::WatchdogConfig;
 use litellm_infra_postgres::pools::{self, PoolSizes, PoolsConfig};
 use litellm_infra_prompt_sources::EngineLimits;
 use litellm_infra_redis::{RedisConfig, RedisMode, check_url as check_redis_url};
@@ -501,6 +503,7 @@ impl BootstrapConfig {
                 "must not be shorter than integrations.event_log_retention",
             ));
         }
+        self.postgres.check()?;
         self.cache.check()?;
         self.request_log.check()?;
         self.license.check()?;
@@ -970,6 +973,83 @@ pub(crate) struct PostgresSection {
     pub(crate) admission_statement_timeout: Duration,
     #[serde(default)]
     pools: PoolsSection,
+    /// RDS IAM token authentication of every PostgreSQL connection; unset, the URLs carry the
+    /// credential ([用户裁定 2026-12-06：ruling 92]).
+    #[serde(default)]
+    pub(crate) rds_iam: Option<RdsIamSection>,
+    #[serde(default)]
+    pub(crate) watchdog: WatchdogSection,
+}
+
+/// The token lifetime RDS grants; `refresh_before` must leave a token some of it.
+const RDS_TOKEN_VALIDITY: Duration = Duration::from_secs(900);
+
+/// `[postgres.rds_iam]`: the AWS identity whose RDS IAM tokens authenticate the connections. The
+/// identity is the host's (default chain), optionally with a role assumed on top, as the AWS
+/// secret backend takes it; it never comes from environment configuration of this program.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RdsIamSection {
+    pub(crate) region: String,
+    #[serde(default)]
+    pub(crate) role_arn: Option<String>,
+    #[serde(default)]
+    pub(crate) external_id: Option<String>,
+    /// How long before a token expires it is replaced (the reference refreshes 180 s early).
+    #[serde(
+        default = "default_rds_iam_refresh_before",
+        deserialize_with = "de_duration"
+    )]
+    pub(crate) refresh_before: Duration,
+    /// How long a failed refresh waits before it tries again.
+    #[serde(
+        default = "default_rds_iam_retry_interval",
+        deserialize_with = "de_duration"
+    )]
+    pub(crate) retry_interval: Duration,
+}
+
+fn default_rds_iam_refresh_before() -> Duration {
+    Duration::from_secs(180)
+}
+
+fn default_rds_iam_retry_interval() -> Duration {
+    Duration::from_secs(30)
+}
+
+/// `[postgres.watchdog]`: the DB health watchdog (the reference's `PRISMA_HEALTH_WATCHDOG_*`
+/// defaults: on, every 30 s, 5 s probe timeout, 15 s between rebuilds).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct WatchdogSection {
+    pub(crate) enabled: bool,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) interval: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) probe_timeout: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) cooldown: Duration,
+}
+
+impl Default for WatchdogSection {
+    fn default() -> Self {
+        WatchdogSection {
+            enabled: true,
+            interval: Duration::from_secs(30),
+            probe_timeout: Duration::from_secs(5),
+            cooldown: Duration::from_secs(15),
+        }
+    }
+}
+
+impl WatchdogSection {
+    pub(crate) fn watchdog_config(&self) -> WatchdogConfig {
+        WatchdogConfig {
+            interval: self.interval,
+            probe_timeout: self.probe_timeout,
+            cooldown: self.cooldown,
+        }
+    }
 }
 
 fn default_durability() -> Durability {
@@ -1005,6 +1085,41 @@ impl PostgresSection {
             application_name,
             close_timeout: pools.close_timeout,
         }
+    }
+
+    /// The rules of `[postgres.rds_iam]` and `[postgres.watchdog]` that need no secret; the URLs
+    /// are checked against RDS IAM authentication once resolved (`pools::check_iam_url`).
+    fn check(&self) -> Result<(), ConfigError> {
+        if let Some(iam) = &self.rds_iam {
+            if !is_valid_region(&iam.region) {
+                return Err(invalid(
+                    "postgres.rds_iam.region",
+                    "must match ^[a-z0-9-]{1,32}$",
+                ));
+            }
+            if iam.role_arn.as_deref().is_some_and(str::is_empty) {
+                return Err(invalid("postgres.rds_iam.role_arn", "must not be empty"));
+            }
+            if iam.external_id.is_some() && iam.role_arn.is_none() {
+                return Err(invalid(
+                    "postgres.rds_iam.external_id",
+                    "needs postgres.rds_iam.role_arn",
+                ));
+            }
+            if iam.refresh_before >= RDS_TOKEN_VALIDITY {
+                return Err(invalid(
+                    "postgres.rds_iam.refresh_before",
+                    "must be shorter than the 15 minute token lifetime",
+                ));
+            }
+        }
+        if self.watchdog.probe_timeout >= self.watchdog.interval {
+            return Err(invalid(
+                "postgres.watchdog.probe_timeout",
+                "must be shorter than postgres.watchdog.interval",
+            ));
+        }
+        Ok(())
     }
 }
 

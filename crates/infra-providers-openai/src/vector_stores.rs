@@ -11,6 +11,21 @@ use crate::usage::requested;
 
 const STORES: &str = "vector_stores";
 const FILES: &str = "files";
+const CONTENT: &str = "content";
+/// The attribute the reference keeps to itself (`_visible_attributes`).
+const HIDDEN_ATTRIBUTE: &str = "hidden_params";
+
+/// The attributes an update sends, as the reference's `_visible_attributes`: every string
+/// attribute but `hidden_params`, all of them, so that the provider enforces its own key limit.
+fn visible_attributes(
+    attributes: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    attributes
+        .iter()
+        .filter(|(name, value)| name.as_str() != HIDDEN_ATTRIBUTE && value.is_string())
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
 
 impl VectorStoresProvider for OpenAiFamilies {
     fn create_on<'a>(
@@ -102,6 +117,36 @@ impl VectorStoresProvider for OpenAiFamilies {
                 &[STORES, store.expose(), FILES, file.expose()],
             )
             .await
+        })
+    }
+
+    fn update_file_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        store: &'a ProviderResourceRef,
+        file: &'a ProviderResourceRef,
+        request: &'a vector_stores::UpdateFileRequest,
+    ) -> ProviderFuture<'a, vector_stores::VectorStoreFile> {
+        Box::pin(async move {
+            let body = vector_stores::UpdateFileRequest {
+                attributes: visible_attributes(&request.attributes),
+            };
+            let spec = Spec::post(&[STORES, store.expose(), FILES, file.expose()]).json(&body)?;
+            self.json(&Ctx::bare(d, c), spec).await
+        })
+    }
+
+    fn file_content_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        store: &'a ProviderResourceRef,
+        file: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, vector_stores::VectorStoreFileContent> {
+        Box::pin(async move {
+            let spec = Spec::get(&[STORES, store.expose(), FILES, file.expose(), CONTENT]);
+            self.json(&Ctx::bare(d, c), spec).await
         })
     }
 

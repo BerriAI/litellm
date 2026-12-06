@@ -29,8 +29,9 @@ use litellm_ports::provider::{
 };
 use litellm_ports::resources::{MetadataPatch, ResourceRow};
 use litellm_protocol::vector_stores::{
-    CreateFileRequest, CreateRequest, SearchRequest, SearchResponse, UpdateRequest, VectorStore,
-    VectorStoreFile, VectorStoreFilePage, VectorStorePage,
+    CreateFileRequest, CreateRequest, SearchRequest, SearchResponse, UpdateFileRequest,
+    UpdateRequest, VectorStore, VectorStoreFile, VectorStoreFileContent, VectorStoreFilePage,
+    VectorStorePage,
 };
 use litellm_protocol::{Extra, Nullable, Page, files};
 use serde::{Deserialize, Serialize};
@@ -256,6 +257,35 @@ impl VectorStoreUpstream {
             .await
     }
 
+    async fn update_file(
+        &self,
+        target: &BindingTarget<'_>,
+        store: &ProviderResourceRef,
+        file: &ProviderResourceRef,
+        request: &UpdateFileRequest,
+    ) -> Result<VectorStoreFile, UpstreamError> {
+        let session = self.session(target).await?;
+        let view = session.view();
+        session
+            .port
+            .update_file_on(&view, &session.credentials, store, file, request)
+            .await
+    }
+
+    async fn file_content(
+        &self,
+        target: &BindingTarget<'_>,
+        store: &ProviderResourceRef,
+        file: &ProviderResourceRef,
+    ) -> Result<VectorStoreFileContent, UpstreamError> {
+        let session = self.session(target).await?;
+        let view = session.view();
+        session
+            .port
+            .file_content_on(&view, &session.credentials, store, file)
+            .await
+    }
+
     async fn search(
         &self,
         target: &BindingTarget<'_>,
@@ -413,7 +443,7 @@ impl VectorStoreFilesEndpoint {
 
 impl ResourceEndpoint for VectorStoreFilesEndpoint {
     type Create = Attach;
-    type Update = ();
+    type Update = UpdateFileRequest;
     type View = VectorStoreFile;
     const KIND: &'static str = "vector_store_file";
     const PREFIX: &'static str = "vsf";
@@ -466,13 +496,18 @@ impl ResourceEndpoint for VectorStoreFilesEndpoint {
         })
     }
 
+    /// The attributes of the attachment, replaced on the provider with both provider ids of the
+    /// binding.
     fn update_on<'a>(
         &'a self,
-        _: &'a BindingTarget<'a>,
-        _: &'a ProviderResourceRef,
-        _: &'a (),
+        target: &'a BindingTarget<'a>,
+        provider: &'a ProviderResourceRef,
+        req: &'a UpdateFileRequest,
     ) -> BoxFuture<'a, Result<VectorStoreFile, UpstreamError>> {
-        Box::pin(std::future::ready(Err(refused())))
+        Box::pin(async move {
+            let (store, file) = decode_binding(provider)?;
+            self.upstream.update_file(target, &store, &file, req).await
+        })
     }
 
     fn delete_on<'a>(
@@ -890,6 +925,63 @@ impl VectorStores {
         let file = ManagedId::parse(raw_file).map_err(|_| AppError::NotFound)?;
         let rewriter = IdRewriter::new([(store.id.clone(), store_ref), (file.clone(), file_ref)]);
         render_file(view, &store.id, &file, &rewriter)
+    }
+
+    /// Replaces the attributes of the attachment `raw_file` of the store on the provider
+    /// ([用户裁定 2026-12-06：ruling 91]); the answer is the attachment as `get_file` reads it.
+    pub async fn update_file(
+        &self,
+        principal: &Principal,
+        raw_store: &str,
+        raw_file: &str,
+        request: UpdateFileRequest,
+    ) -> Result<VectorStoreFile, AppError> {
+        let store = self.store_row(principal, raw_store).await?;
+        let child = self.child(principal, &store, raw_file).await?;
+        // An attachment still being created has no binding the attributes could be written to.
+        if child.state == ResourceState::Creating {
+            return Err(AppError::ResourceNotReady);
+        }
+        let unchanged = MetadataPatch {
+            metadata: None,
+            expires_at: None,
+        };
+        self.resources
+            .update(
+                &*self.files,
+                child.id.as_str(),
+                principal,
+                unchanged,
+                Some(&request),
+            )
+            .await?;
+        self.get_file(principal, raw_store, raw_file).await
+    }
+
+    /// The parsed text of the attachment `raw_file` as the provider pages it, with the provider's
+    /// ids turned into the gateway's ([用户裁定 2026-12-06：ruling 91]).
+    pub async fn file_content(
+        &self,
+        principal: &Principal,
+        raw_store: &str,
+        raw_file: &str,
+    ) -> Result<VectorStoreFileContent, AppError> {
+        let store = self.store_row(principal, raw_store).await?;
+        let child = self.child(principal, &store, raw_file).await?;
+        let (deployment, composite) = self.child_binding(&child).await?;
+        let (store_ref, file_ref) = decode_binding(&composite)?;
+        let content = {
+            let snapshot = self.resources.snapshot.load();
+            let target = target_of(&snapshot, child.owner.org, deployment)?;
+            self.upstream
+                .file_content(&target, &store_ref, &file_ref)
+                .await?
+        };
+        let file = ManagedId::parse(raw_file).map_err(|_| AppError::NotFound)?;
+        let rewriter = IdRewriter::new([(store.id.clone(), store_ref), (file.clone(), file_ref)]);
+        let mut value = serde_json::to_value(content).map_err(internal)?;
+        rewriter.rewrite_response(&mut value, &STORE_ID_FIELDS);
+        serde_json::from_value(value).map_err(internal)
     }
 
     pub async fn delete_file(

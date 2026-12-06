@@ -268,3 +268,123 @@ async fn count_tokens_and_utils_routes_need_a_key_and_answer_in_their_shapes() {
     })
     .await;
 }
+
+/// The reference also mounts the three methods without `/v1beta` ([用户裁定 2026-12-06：ruling 91]):
+/// the same handler, key rules, streaming forms and refusals answer there.
+#[tokio::test]
+async fn unprefixed_model_routes_serve_the_three_methods_under_the_same_rules() {
+    bounded(async {
+        let site = gemini_site("gc_http_unprefixed").await;
+        let key = site.key().to_owned();
+        let body = json!({ "contents": contents() });
+
+        let (status, _, bytes) = send(
+            &site.app,
+            post("/models/gem:generateContent", Some(&key), &body),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(json_of(&bytes)["candidates"][0]["content"]["parts"].is_array());
+        let sent = site.rig.stub_gemini.last_request();
+        assert!(!sent.stream, "the path method says not to stream");
+        assert_eq!(sent.model, "gem");
+
+        site.rig.stub_gemini.script(frames_script());
+        let (status, headers, bytes) = send(
+            &site.app,
+            post(
+                "/models/gem:streamGenerateContent?alt=sse",
+                Some(&key),
+                &body,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/event-stream");
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let frames = text
+            .split("\n\n")
+            .filter(|frame| frame.starts_with("data: "))
+            .count();
+        assert_eq!(frames, 2, "{text}");
+        site.rig.stub_gemini.script(frames_script());
+        let (status, headers, bytes) = send(
+            &site.app,
+            post("/models/gem:streamGenerateContent", Some(&key), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        let array: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(array.as_array().map(Vec::len), Some(2));
+        assert!(site.rig.stub_gemini.last_request().stream);
+        let calls = site.rig.stub_gemini.calls();
+
+        let (status, headers, bytes) = send(
+            &site.app,
+            post("/models/gem:countTokens", Some(&key), &body),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(json_of(&bytes)["totalTokens"].as_u64().unwrap() > 0);
+        assert_eq!(headers["x-litellm-token-count"], "estimated");
+        assert_eq!(
+            site.rig.stub_gemini.calls(),
+            calls,
+            "a count never reaches the upstream"
+        );
+
+        for method in ["generateContent", "streamGenerateContent", "countTokens"] {
+            let path = format!("/models/gem:{method}");
+            let (status, _, bytes) = send(&site.app, post(&path, None, &body)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(
+                json_of(&bytes)["error"]["status"],
+                "UNAUTHENTICATED",
+                "{path}"
+            );
+        }
+        let streaming = json!({ "stream": true, "contents": contents() });
+        let (status, _, bytes) = send(
+            &site.app,
+            post("/models/gem:generateContent", Some(&key), &streaming),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "the body cannot flip the path's choice"
+        );
+        assert_eq!(json_of(&bytes)["error"]["status"], "INVALID_ARGUMENT");
+        let (status, _, bytes) = send(
+            &site.app,
+            post("/models/gem:embedContent", Some(&key), &json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json_of(&bytes)["error"]["status"], "NOT_FOUND");
+        let (status, _, _) = send(
+            &site.app,
+            post("/models/missing:generateContent", Some(&key), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            site.rig.stub_gemini.calls(),
+            calls,
+            "no refused request reached the upstream"
+        );
+        site.close().await;
+    })
+    .await;
+}

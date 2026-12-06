@@ -664,6 +664,62 @@ async fn vector_store_files_are_addressed_below_their_store() {
     assert_eq!(requests[1].method, "DELETE");
 }
 
+/// [用户裁定 2026-12-06：ruling 91] The reference's OpenAI vector store files config: an update
+/// posts only the string attributes but `hidden_params` below the file, and the content is read
+/// from `.../content` and passed back as the provider paged it.
+#[tokio::test]
+async fn vector_store_file_update_sends_only_visible_string_attributes_and_content_is_read_below_the_file()
+ {
+    let rig = Rig::new().await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"id": "file-1", "object": "vector_store.file", "vector_store_id": "vs_1",
+                "status": "completed", "attributes": {"team": "red"}}),
+    ));
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"object": "vector_store.file_content.page",
+                "data": [{"type": "text", "text": "chunk one"}],
+                "has_more": false, "next_page": null}),
+    ));
+    let view = rig.target.view();
+    let store = ProviderResourceRef::new("vs_1");
+    let file = ProviderResourceRef::new("file-1");
+    let update: vector_stores::UpdateFileRequest = serde_json::from_value(json!({
+        "attributes": {"team": "red", "year": 2026, "draft": true, "hidden_params": "x"}
+    }))
+    .unwrap();
+    let updated = rig
+        .adapter
+        .update_file_on(&view, &rig.creds, &store, &file, &update)
+        .await
+        .unwrap();
+    assert_eq!(updated.status.as_deref(), Some("completed"));
+    let content = rig
+        .adapter
+        .file_content_on(&view, &rig.creds, &store, &file)
+        .await
+        .unwrap();
+    assert_eq!(
+        content.data,
+        Some(json!([{"type": "text", "text": "chunk one"}]))
+    );
+    assert_eq!(content.has_more, Some(false));
+    let requests = rig.server.requests();
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/v1/vector_stores/vs_1/files/file-1");
+    assert_eq!(requests[0].json(), json!({"attributes": {"team": "red"}}));
+    assert_eq!(requests[1].method, "GET");
+    assert_eq!(
+        requests[1].path,
+        "/v1/vector_stores/vs_1/files/file-1/content"
+    );
+    let unknown = serde_json::from_value::<vector_stores::UpdateFileRequest>(
+        json!({"attributes": {}, "file_id": "file-2"}),
+    );
+    assert!(unknown.is_err(), "a field beside attributes is refused");
+}
+
 #[tokio::test]
 async fn proven_zero_statuses_declared_per_family() {
     for (flavor, provider, prefix) in [

@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::jobs::fence;
+use crate::pool_auth::PgCredential;
 use crate::pools::PgPools;
 
 const STORED_STATES: [ResponseState; 6] = [
@@ -812,11 +813,14 @@ impl PgCancelSubscription {
     /// returning, so every cancel requested afterwards is delivered.
     pub async fn connect(
         url: &SecretValue,
+        credential: &PgCredential,
         application_name: &str,
     ) -> Result<PgCancelSubscription, ResponseStoreError> {
         let options = PgConnectOptions::from_str(url.expose())
             .map_err(|_| db("the listen url is not a valid connection url"))?
             .application_name(application_name);
+        // A token is issued per subscription: a lost one is replaced by a new `connect`.
+        let options = credential.options(options).await.map_err(db)?;
         let pool = PgPoolOptions::new()
             .max_connections(1)
             .min_connections(0)

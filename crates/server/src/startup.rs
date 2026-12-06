@@ -101,6 +101,8 @@ use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_cache_memory::MemoryCache;
 use litellm_infra_catalog::embedded::{self, EMBEDDED_BETA_HEADERS, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
+use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig};
+use litellm_infra_cloud_auth::rds::RdsTokenIssuer;
 use litellm_infra_http::k8s::K8sObserver;
 use litellm_infra_http::ws::HttpSocketDialer;
 use litellm_infra_http::{HttpClients, SystemResolver};
@@ -131,7 +133,11 @@ use litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_postgres::partitions::{PartitionedTable, PgPartitionMaintenance};
 use litellm_infra_postgres::platform_stats::PgPlatformStats;
-use litellm_infra_postgres::pools::{PgPools, failure_class};
+use litellm_infra_postgres::pool_auth::{
+    DbEndpoint, DbToken, DbTokenSource, PgCredential, RdsIamConfig,
+};
+use litellm_infra_postgres::pool_watchdog::{PoolWatchdog, RebuildReason, WatchdogConfig};
+use litellm_infra_postgres::pools::{self, PgPools, failure_class};
 use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_infra_postgres::prompts::PgPromptRepo;
 use litellm_infra_postgres::provider_budgets::PgProviderBudgetRepo;
@@ -210,10 +216,10 @@ use tower::ServiceExt;
 
 use crate::config::{
     self, BootstrapConfig, LoadedConfig, MetricsSection, OtlpSection, POSTGRES_LISTEN_URL,
-    POSTGRES_READ_REPLICA_URL, POSTGRES_URL, REDIS_URL, RedisTopology, SentrySection,
-    ServerSection, TASK_CONFIG_RELOADER, TASK_CONFIG_WATCHER, TASK_HEARTBEAT, TASK_READINESS_PROBE,
-    TASK_READINESS_PUBLISHER, TASK_SCHEDULER, UrlKind, check_drain_token, check_master_key,
-    check_metrics_token, redis_node_key,
+    POSTGRES_READ_REPLICA_URL, POSTGRES_URL, REDIS_URL, RdsIamSection, RedisTopology,
+    SentrySection, ServerSection, TASK_CONFIG_RELOADER, TASK_CONFIG_WATCHER, TASK_HEARTBEAT,
+    TASK_READINESS_PROBE, TASK_READINESS_PUBLISHER, TASK_SCHEDULER, UrlKind, check_drain_token,
+    check_master_key, check_metrics_token, redis_node_key,
 };
 use crate::console_assets;
 use crate::hot_reload::ConfigWatcher;
@@ -361,11 +367,14 @@ async fn run_db_init(path: &Path, log: &LogHandle) -> Result<ExitCode, StartupEr
     let boot = bootstrap(path, log)?;
     let cfg = &boot.loaded.config;
     let secrets = secrets_kek(cfg, &boot.http).await?;
-    let pools = PgPools::connect(&cfg.postgres.pools_config(
-        secrets.pg_url.clone(),
-        secrets.read_replica_url.clone(),
-        "litellm_db_init".to_owned(),
-    ))
+    let pools = PgPools::connect_with(
+        &cfg.postgres.pools_config(
+            secrets.pg_url.clone(),
+            secrets.read_replica_url.clone(),
+            "litellm_db_init".to_owned(),
+        ),
+        secrets.pg_credential.clone(),
+    )
     .await
     .map_err(fail(POSTGRES, Exit::Dependency, "postgres_unreachable"))?;
     let initialized = init_empty(pools.admin()).await;
@@ -678,6 +687,9 @@ struct Secrets {
     pg_url: SecretValue,
     listen_url: SecretValue,
     read_replica_url: Option<SecretValue>,
+    /// How every PostgreSQL connection authenticates: the URLs' own credential, or RDS IAM tokens
+    /// (`[postgres.rds_iam]`).
+    pg_credential: PgCredential,
     redis: RedisMode,
     /// `auth.master_key`, length-checked.
     master_key: Option<SecretValue>,
@@ -2477,6 +2489,14 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
         Some(source) => Some(resolve_url(POSTGRES_READ_REPLICA_URL, source, pg, &bootstrap).await?),
         None => None,
     };
+    let pg_credential = pg_credential(
+        postgres.rds_iam.as_ref(),
+        [
+            (POSTGRES_URL, Some(&pg_url)),
+            (POSTGRES_LISTEN_URL, Some(&listen_url)),
+            (POSTGRES_READ_REPLICA_URL, read_replica_url.as_ref()),
+        ],
+    )?;
     let redis = match &cfg.redis.topology {
         RedisTopology::Single(source) => RedisMode::Single {
             url: resolve_url(REDIS_URL, source, UrlKind::Redis, &bootstrap).await?,
@@ -2515,6 +2535,7 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
         pg_url,
         listen_url,
         read_replica_url,
+        pg_credential,
         redis,
         master_key,
         drain_token,
@@ -2611,6 +2632,66 @@ async fn resolve_master_key(
 /// Resolves the connection URL at `key`. A resolved reference must have the URL syntax of its
 /// client (exit 2); an inline value was checked when the file was loaded. Errors never carry
 /// the value.
+/// How the PostgreSQL connections authenticate ([用户裁定 2026-12-06：ruling 92]): with RDS IAM
+/// tokens when `[postgres.rds_iam]` is set, after every resolved URL passed
+/// `pools::check_iam_url` (no password, TLS required); otherwise with what the URLs carry.
+fn pg_credential(
+    iam: Option<&RdsIamSection>,
+    urls: [(&str, Option<&SecretValue>); 3],
+) -> Result<PgCredential, StartupError> {
+    let Some(iam) = iam else {
+        return Ok(PgCredential::Url);
+    };
+    for (key, url) in urls {
+        if let Some(url) = url {
+            pools::check_iam_url(url).map_err(|reason| {
+                fail(SECRETS_KEK, Exit::Config, "postgres_rds_iam_invalid")(format!(
+                    "`{key}`: {reason}"
+                ))
+            })?;
+        }
+    }
+    let auth = AwsAuth::new(AwsAuthConfig {
+        region: iam.region.clone(),
+        static_keys: None,
+        role_arn: iam.role_arn.clone(),
+        external_id: iam.external_id.clone(),
+    })
+    .map_err(fail(SECRETS_KEK, Exit::Config, "postgres_rds_iam_invalid"))?;
+    let issuer = RdsTokenIssuer::new(Arc::new(auth), &iam.region).map_err(fail(
+        SECRETS_KEK,
+        Exit::Config,
+        "postgres_rds_iam_invalid",
+    ))?;
+    PgCredential::rds_iam(
+        Arc::new(RdsTokens(issuer)),
+        RdsIamConfig {
+            refresh_before: iam.refresh_before,
+            retry_interval: iam.retry_interval,
+        },
+    )
+    .map_err(fail(SECRETS_KEK, Exit::Config, "postgres_rds_iam_invalid"))
+}
+
+/// The RDS signer of `infra-cloud-auth` as the token source of the pools.
+struct RdsTokens(RdsTokenIssuer);
+
+impl DbTokenSource for RdsTokens {
+    fn issue<'a>(&'a self, endpoint: &'a DbEndpoint) -> BoxFuture<'a, Result<DbToken, String>> {
+        Box::pin(async move {
+            let (password, expires_at) = self
+                .0
+                .issue(&endpoint.host, endpoint.port, &endpoint.user)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(DbToken {
+                password,
+                expires_at,
+            })
+        })
+    }
+}
+
 async fn resolve_url(
     key: &str,
     source: &SecretField,
@@ -2642,11 +2723,14 @@ async fn postgres(
     seed: Option<&str>,
     specs: &[StoredSpec],
 ) -> Result<(PgPools, KekId), StartupError> {
-    let pools = PgPools::connect(&cfg.postgres.pools_config(
-        secrets.pg_url.clone(),
-        secrets.read_replica_url.clone(),
-        format!("litellm_{}", instance_suffix(heartbeat.instance)),
-    ))
+    let pools = PgPools::connect_with(
+        &cfg.postgres.pools_config(
+            secrets.pg_url.clone(),
+            secrets.read_replica_url.clone(),
+            format!("litellm_{}", instance_suffix(heartbeat.instance)),
+        ),
+        secrets.pg_credential.clone(),
+    )
     .await
     .map_err(fail(POSTGRES, Exit::Dependency, "postgres_unreachable"))?;
     verify_schema(pools.admin()).await.map_err(|error| {
@@ -3196,7 +3280,22 @@ fn spawn_tasks(
     let fault = cfg.server.fault_end_task.as_deref();
     let Tasks { stop, set } = tasks;
     let watcher = ConfigWatcher::new(loops.path.to_owned(), &boot.loaded, loops.log);
-    vec![
+    let watchdog = if cfg.postgres.watchdog.enabled {
+        Some(spawn_supervised(
+            set,
+            TASK_DB_WATCHDOG,
+            fault,
+            db_watchdog_loop(
+                pools.clone(),
+                cfg.postgres.watchdog.watchdog_config(),
+                Arc::clone(&loops.sidecar),
+                stop.clone(),
+            ),
+        ))
+    } else {
+        None
+    };
+    let mut supervised = vec![
         spawn_supervised(set, TASK_SCHEDULER, fault, jobs.run(stop.clone())),
         spawn_supervised(
             set,
@@ -3238,7 +3337,57 @@ fn spawn_tasks(
             run_publisher(readiness.handle.clone(), PUBLISH_INTERVAL, stop.clone()),
         ),
         spawn_supervised(set, TASK_CONFIG_WATCHER, fault, watcher.run(stop.clone())),
-    ]
+    ];
+    supervised.extend(watchdog);
+    supervised
+}
+
+/// The DB health watchdog's supervised loop.
+const TASK_DB_WATCHDOG: &str = "db_watchdog";
+
+/// The DB health watchdog (A.3.10, [用户裁定 2026-12-06：ruling 92]): one round per interval, the
+/// first after one interval as in the reference; every pool it rebuilds is an ERROR line and an
+/// ops alert through the DB failure sidecar.
+async fn db_watchdog_loop(
+    pools: PgPools,
+    cfg: WatchdogConfig,
+    sidecar: Arc<AlertSidecar>,
+    stop: CancellationToken,
+) {
+    let mut watchdog = match PoolWatchdog::new(pools, cfg) {
+        Ok(watchdog) => watchdog,
+        Err(error) => {
+            tracing::error!(event = "db_watchdog_not_started", %error);
+            return;
+        }
+    };
+    let mut ticker = tokio::time::interval(watchdog.interval());
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            _ = ticker.tick() => {}
+        }
+        for rebuilt in watchdog.check().await {
+            let class = match rebuilt.reason {
+                RebuildReason::Unreachable(class) => class,
+                RebuildReason::ReadOnly => DbFailureClass::Connection,
+            };
+            tracing::error!(
+                event = "db_watchdog_pool_rebuilt",
+                pool = rebuilt.pool.as_str(),
+                reason = ?rebuilt.reason,
+                detail = %rebuilt.detail,
+            );
+            sidecar.observe(DbFailure {
+                operation: "db_watchdog",
+                class,
+                message: format!("pool {} rebuilt: {}", rebuilt.pool.as_str(), rebuilt.detail),
+                at: SystemClock.now(),
+            });
+        }
+    }
 }
 
 /// Spawns one supervised loop and returns its id with its name. The `server.fault_end_task`
@@ -3330,7 +3479,10 @@ fn pool_failure_class(error: &PoolError) -> Option<DbFailureClass> {
         PoolError::Connect(error) | PoolError::Acquire(error) | PoolError::Db(error) => {
             failure_class(error)
         }
-        PoolError::InvalidUrl | PoolError::Config(_) | PoolError::CloseTimeout { .. } => None,
+        PoolError::InvalidUrl
+        | PoolError::Config(_)
+        | PoolError::CloseTimeout { .. }
+        | PoolError::IamToken(_) => None,
     }
 }
 
@@ -4085,11 +4237,14 @@ async fn maintenance_pools(
     application: &str,
 ) -> Result<PgPools, StartupError> {
     let secrets = secrets_kek(cfg, &boot.http).await?;
-    let pools = PgPools::connect(&cfg.postgres.pools_config(
-        secrets.pg_url.clone(),
-        secrets.read_replica_url.clone(),
-        application.to_owned(),
-    ))
+    let pools = PgPools::connect_with(
+        &cfg.postgres.pools_config(
+            secrets.pg_url.clone(),
+            secrets.read_replica_url.clone(),
+            application.to_owned(),
+        ),
+        secrets.pg_credential.clone(),
+    )
     .await
     .map_err(fail(POSTGRES, Exit::Dependency, "postgres_unreachable"))?;
     verify_schema(pools.admin()).await.map_err(|error| {

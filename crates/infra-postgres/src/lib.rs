@@ -73,6 +73,8 @@ pub mod partitions;
 pub mod passthrough;
 pub mod platform_stats;
 pub mod policies;
+pub mod pool_auth;
+pub mod pool_watchdog;
 pub mod pools;
 pub mod pricing;
 pub mod prompts;

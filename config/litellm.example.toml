@@ -117,6 +117,30 @@ analytics_statement_timeout = "30s"
 # On shutdown, longest wait per pool for checked-out connections to come back.
 close_timeout = "30s"
 
+[postgres.watchdog]
+# DB health watchdog: every `interval` each pool is probed under `probe_timeout`. A probe that
+# times out or fails with a connection error rebuilds that pool (at most once per `cooldown`);
+# a primary pool whose sessions are read only (failover) is rebuilt with a doubling backoff
+# capped at 10 minutes. Every rebuild is an ERROR line and an ops alert. Connections in use are
+# never dropped: each is replaced when it is next acquired.
+enabled = true
+interval = "30s"
+probe_timeout = "5s"
+cooldown = "15s"
+
+# RDS IAM token authentication of every PostgreSQL connection (pools, LISTEN and job lock
+# sessions). Optional. When set, no connection URL may carry a password and each must ask for TLS
+# (sslmode=require, verify-ca or verify-full). The identity is the host's AWS identity (default
+# chain), optionally with `role_arn` assumed on top. Tokens are replaced `refresh_before` their
+# 15 minute expiry; new connections use the current token and open ones are kept. A token that
+# cannot be issued refuses the connection; nothing falls back to a password.
+# [postgres.rds_iam]
+# region = "us-east-1"
+# role_arn = "arn:aws:iam::123456789012:role/litellm-db"
+# external_id = "..."
+# refresh_before = "3m"
+# retry_interval = "30s"
+
 [redis]
 # "single" (one `url`) or "cluster" (seed node `urls`). URLs may carry a password: use a
 # secret reference for them. Redis being unreachable does not block startup or readiness, but

@@ -30,7 +30,8 @@ use litellm_ports::billing::OperationKey;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{PARAM_EMBEDDING_MODEL, VectorQuery, upstream_model_of};
 use litellm_protocol::vector_stores::{
-    CreateFileRequest, CreateRequest, SearchRequest, SearchResponse, UpdateRequest,
+    CreateFileRequest, CreateRequest, SearchRequest, SearchResponse, UpdateFileRequest,
+    UpdateRequest,
 };
 use litellm_protocol::{Extra, embeddings};
 use serde::Serialize;
@@ -680,6 +681,33 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
     ) -> Result<Read<Value>, AppError> {
         self.on_store(p, id, async {
             json(self.stores.get_file(p, id, file).await?)
+        })
+        .await
+    }
+
+    /// Not billed: an attribute update meters no unit (ruling 68 bills neither attach nor ingest).
+    pub async fn update_file(
+        &self,
+        p: &Principal,
+        id: &str,
+        file: &str,
+        body: UpdateFileRequest,
+    ) -> Result<Read<Value>, AppError> {
+        self.on_store(p, id, async {
+            json(self.stores.update_file(p, id, file, body).await?)
+        })
+        .await
+    }
+
+    /// Not billed: reading the parsed text of an attached file meters no unit.
+    pub async fn file_content(
+        &self,
+        p: &Principal,
+        id: &str,
+        file: &str,
+    ) -> Result<Read<Value>, AppError> {
+        self.on_store(p, id, async {
+            json(self.stores.file_content(p, id, file).await?)
         })
         .await
     }
