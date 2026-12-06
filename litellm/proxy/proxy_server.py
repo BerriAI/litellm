@@ -14199,7 +14199,7 @@ async def _key_model_listing(
         healthy_only=healthy_only,
         served_model=partial(dispatch, aliases=caller_aliases),
     )
-    names: Final = (*available.names, *(name for name in offered_model_names if name not in available.names))
+    names: Final = tuple(dict.fromkeys((*available.names, *offered_model_names)))
     excluded: Final = hidden_names | undiscoverable_model_names(
         names, llm_router, user_api_key_dict, team_id or user_api_key_dict.team_id
     )
