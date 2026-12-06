@@ -172,8 +172,10 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
   const usageView = allowedViews.includes(selectedUsageView) ? selectedUsageView : DEFAULT_USAGE_VIEW;
 
   const selectedClient = CLIENT_USAGE_VIEWS.includes(usageView) ? urlParams.client : null;
+  const budgetTool = usageView === "team" && urlParams.client_team ? urlParams.budget_tool : null;
+  const activeClient = budgetTool ?? selectedClient;
 
-  const { pageRef, remember: rememberUsageContext } = useUsagePanelContext(selectedClient !== null);
+  const { pageRef, remember: rememberUsageContext } = useUsagePanelContext(activeClient !== null);
 
   const [showCredentialBanner, setShowCredentialBanner] = useState(true);
   const [topKeysLimit, setTopKeysLimit] = useState<number>(5);
@@ -780,6 +782,12 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       loading={loading}
                       thresholdPct={cacheAlertThreshold}
                       onThresholdChange={setCacheAlertThreshold}
+                      dimension={modelViewType === "groups" ? "model_groups" : "models"}
+                      claudeSettingsAccessToken={
+                        isProxyAdminRole(userRole || "") && hasCapability(userRole, "viewProxyWideCostData")
+                          ? accessToken
+                          : null
+                      }
                     />
                   </TabsContent>
                   <TabsContent value="keys" keepMounted>
@@ -952,9 +960,9 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
           </div>
         </div>
 
-        {selectedClient && accessSettled && (
+        {activeClient && accessSettled && (
           <ClientUsagePanel
-            client={selectedClient}
+            client={activeClient}
             userId={clientUserId}
             canChooseUser={clientScope.canChooseGlobalUser && clientTeamId === null}
             teamId={clientTeamId}
@@ -964,9 +972,17 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
             defaultScopeLabel={
               isAdmin ? t("usage.pageView.clientScope.allUsers") : t("usage.pageView.clientScope.myUsage")
             }
-            onTeamChange={(teamId) => void setUrlParams({ client_team: teamId, client_user: "" }, { scroll: false })}
+            onTeamChange={(teamId) =>
+              void setUrlParams(
+                { client_team: teamId, client_user: "", ...(budgetTool && teamId ? { team: [teamId] } : {}) },
+                { scroll: false },
+              )
+            }
             onUserChange={(userId) => void setUrlParams({ client_user: userId ?? "" }, { scroll: false })}
             onClose={() => void setUrlParams(clientPanelPatch(null), { scroll: false })}
+            onClearFilters={
+              budgetTool ? () => void setUrlParams(usageViewPatch(DEFAULT_USAGE_VIEW), { scroll: false }) : undefined
+            }
             accessToken={accessToken}
             startTime={clientStartTime}
             endTime={clientEndTime}

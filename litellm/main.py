@@ -122,7 +122,7 @@ from litellm.litellm_core_utils.health_check_utils import (
     _filter_model_params,
     create_health_check_response,
 )
-from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params
+from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, recorded_model_prefix
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.mock_functions import (
     mock_embedding,
@@ -133,6 +133,8 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response as get_content_from_model_response,  # noqa: PLC0414  # public re-export
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    message_has_gemini_slices,
+    message_without_gemini_slices,
     messages_have_pdf_file_part,
     messages_without_pdf_file_parts,
 )
@@ -610,6 +612,22 @@ def _messages_without_empty_last_user_turns(
     return kept_messages
 
 
+def _messages_without_gemini_slices(
+    messages: Sequence[AllMessageValues],
+    model: str,
+    custom_llm_provider: str,
+    route_params: Mapping[str, object],
+    drop_params: bool,
+) -> tuple[AllMessageValues, ...] | None:
+    if not drop_params or not any(map(message_has_gemini_slices, messages)):
+        return None
+    from litellm.responses.bridge_check import target_reads_gemini_slices
+
+    if target_reads_gemini_slices(model, custom_llm_provider, route_params):
+        return None
+    return tuple(map(message_without_gemini_slices, messages))
+
+
 def _messages_readable_by_model(
     messages: Sequence[AllMessageValues],
     model: str,
@@ -631,21 +649,21 @@ def _messages_readable_by_model(
         drop_params=drop_params,
     )
     sent_messages: Final = messages if pdf_free_messages is None else pdf_free_messages
+    route_params: Final = MappingProxyType({"model_info": model_info, "base_model": base_model, "api_base": api_base})
+    slice_free_messages: Final = _messages_without_gemini_slices(
+        sent_messages, model, custom_llm_provider, route_params, drop_params
+    )
+    kept_messages: Final = sent_messages if slice_free_messages is None else slice_free_messages
     alternating_messages: Final = (
-        _messages_without_empty_last_user_turns(
-            sent_messages,
-            model,
-            custom_llm_provider,
-            {"model_info": model_info, "base_model": base_model, "api_base": api_base},
-        )
+        _messages_without_empty_last_user_turns(kept_messages, model, custom_llm_provider, route_params)
         if ensure_alternating_roles
         else None
     )
-    if pdf_free_messages is None and alternating_messages is None:
+    if pdf_free_messages is None and slice_free_messages is None and alternating_messages is None:
         return None
     return tuple(
         get_completion_messages(
-            messages=list(sent_messages if alternating_messages is None else alternating_messages),
+            messages=list(kept_messages if alternating_messages is None else alternating_messages),
             ensure_alternating_roles=ensure_alternating_roles or False,
             user_continue_message=user_continue_message,
             assistant_continue_message=assistant_continue_message,
@@ -1561,6 +1579,7 @@ def _replayed_stream(
         model=response.model,
         logging_obj=logging_obj,
         stream_options=stream_options,
+        recorded_model_prefix=recorded_model_prefix(response) or "",
         _response_headers=(
             _RESPONSE_HEADERS_ADAPTER.validate_python(provider_headers)
             if isinstance(provider_headers, Mapping)
