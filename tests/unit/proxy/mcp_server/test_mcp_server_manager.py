@@ -16438,6 +16438,7 @@ async def test_virtual_mcp_calls_use_attributed_auth_for_logging_and_hooks(monke
     from litellm.proxy.auth import auth_checks
     from litellm.proxy.mcp_server import operations, tool_search
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy.mcp_server.rpm_admission import McpRpmAdmission
     from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
     from litellm.types.mcp_server.tool_registry import MCPTool
 
@@ -16488,6 +16489,7 @@ async def test_virtual_mcp_calls_use_attributed_auth_for_logging_and_hooks(monke
         logging_auth: UserAPIKeyAuth | None = None,
         raw_headers: dict[str, str] | None = None,
         client_ip: str | None = None,
+        mcp_rpm_admission: McpRpmAdmission | None = None,
     ) -> MagicMock:
         logger_auth: Final = logging_auth or user_api_key_auth
         return MagicMock(model_call_details={"metadata": {"user_api_key_team_id": logger_auth.team_id}})

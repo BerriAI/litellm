@@ -104,6 +104,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_shaped_proxy_exception,
     with_litellm_call_id,
 )
+from litellm.proxy.mcp_server.rpm_admission import McpRpmStep, current_mcp_rpm_step, mcp_rpm_step
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
 from litellm.responses.mcp.parked_stream_dispatch import held_round_spend
@@ -2443,6 +2444,7 @@ class _PreCallRun:
     guardrails_only: bool
     skip_guardrails: bool
     endpoint_type: EndpointType
+    mcp_rpm: McpRpmStep
     raw_request_snapshot: dict[str, object] | None  # mutable-ok: same request-payload shape as latest
     latest: dict[str, object] | None  # mutable-ok: the request as the callbacks have left it so far
     pipeline_managed: frozenset[str] = frozenset()
@@ -3956,11 +3958,11 @@ class ProxyLogging:
         )
         from litellm.proxy.proxy_server import current_general_settings
 
+        incoming_data: Final = cast("Mapping[str, object]", data)  # cast-ok: request body has string keys
         if not skip_guardrails and reject_unregistered_guardrails_enabled(current_general_settings()):
-            guardrail_data: Final = cast("Mapping[str, object]", data)  # cast-ok: untyped request body, read with .get
             reject_unregistered_request_guardrails(
-                guardrail_data,
-                pipeline_names=_pipeline_step_guardrail_names(_policy_pipelines(guardrail_data)),
+                incoming_data,
+                pipeline_names=_pipeline_step_guardrail_names(_policy_pipelines(incoming_data)),
             )
 
         if not guardrails_only:
@@ -4015,6 +4017,7 @@ class ProxyLogging:
                 guardrails_only=guardrails_only,
                 skip_guardrails=skip_guardrails,
                 endpoint_type=endpoint_type,
+                mcp_rpm=current_mcp_rpm_step(incoming_data),
                 raw_request_snapshot=raw_request_snapshot,
                 latest=data,
             )
@@ -4049,7 +4052,7 @@ class ProxyLogging:
             )
             request_fields: Final = KwargsFields(run.latest, PROXY_REQUEST_KEYS)
             try:
-                with PreCallAuthScope(run.user_api_key_dict):
+                with PreCallAuthScope(run.user_api_key_dict), mcp_rpm_step(run.mcp_rpm):
                     result: Final = await run_subscribers(
                         subscribers,
                         with_sources(

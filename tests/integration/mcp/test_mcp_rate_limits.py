@@ -15,7 +15,7 @@ from integration._support.process import owned_proxy
 from integration._support.redis_process import OwnedRedis, owned_redis
 from mcp import ClientSession, MCPError
 from mcp.client.streamable_http import streamable_http_client
-from mcp.types import ListToolsResult, PaginatedRequestParams
+from mcp.types import CallToolResult, ListToolsResult, PaginatedRequestParams
 
 REMOVE_DATABASE: Final = ("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH")
 
@@ -221,9 +221,10 @@ def test_mcp_key_team_and_server_rpm_limits_share_redis(tmp_path: Path, monkeypa
                 mcp_rpm_limit={"rpm": 1},
                 object_permission=permission,
             )
-            key_two: Final = scenario.key(team_id=team_id, object_permission=permission)
+            key_two: Final = scenario.key(team_id=team_id, rpm_limit=3, object_permission=permission)
             key_three: Final = scenario.key(object_permission=permission)
             key_four: Final = scenario.key(rpm_limit=1, object_permission=permission)
+            rest_key: Final = scenario.key(rpm_limit=1, object_permission=permission)
 
             with owned_proxy(
                 seed, tmp_path / "second", second_environment, database_setup=(), **options
@@ -262,10 +263,17 @@ def test_mcp_key_team_and_server_rpm_limits_share_redis(tmp_path: Path, monkeypa
                 assert forbidden.status_code == 403, forbidden.text
                 assert tool_calls(peer.drain()) == ()
 
-                key_three_first_call: Final = _call_tool(first_replica, key_three, server_id, "rpm-add")
-                assert key_three_first_call.status_code == 200, key_three_first_call.text
+                rest_key_first_call: Final = _call_tool(first_replica, rest_key, server_id, "rpm-add")
+                assert rest_key_first_call.status_code == 200, rest_key_first_call.text
 
-                peer.drain()
+                result: Final = CallToolResult.model_validate(rest_key_first_call.json())
+                assert not result.is_error and result.structured_content == {"result": 3}, result
+                dispatched: Final = tool_calls(peer.drain())
+                assert len(dispatched) == 1, dispatched
+                rest_key_rejected: Final = _call_tool(second_replica, rest_key, server_id, "rpm-add")
+                _assert_rate_limit(rest_key_rejected, "api_key")
+                assert tool_calls(peer.drain()) == ()
+
                 server_rejected: Final = _call_tool(second_replica, key_three, server_id, "rpm-add")
                 _assert_rate_limit(server_rejected, "mcp_server")
                 assert tool_calls(peer.drain()) == ()

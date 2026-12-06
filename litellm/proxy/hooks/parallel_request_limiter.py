@@ -32,6 +32,7 @@ from litellm.proxy.auth.budget_throttle import throttled_limit
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.hooks.rate_limiter_utils import resolve_llm_provider_for_rate_limit, socket_session_usage
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.proxy.mcp_server.rpm_admission import McpRpmAdmission, RpmCharge, current_mcp_rpm_step
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -129,6 +130,10 @@ class _RateLimitScope:
     tpm_limit: int
     rpm_limit: int
 
+    @property
+    def owner(self) -> str:
+        return self.counter_key.rsplit("::", 2)[0]
+
 
 @dataclass(frozen=True, slots=True)
 class _KeyModelLimits:
@@ -144,16 +149,19 @@ def _limit_reached(current: Mapping[str, int] | None, counter: _Counter, limit: 
     return limit == 0 if current is None else int(current[counter]) >= limit
 
 
-def _reached_limit(scope: _RateLimitScope) -> RateLimitType | None:
+def _reached_limit(scope: _RateLimitScope, admitted_rpm: int | None) -> RateLimitType | None:
     dimensions: Final[tuple[tuple[RateLimitType, _Counter, int], ...]] = (
         (RateLimitType.CONCURRENT_REQUESTS, "current_requests", scope.max_parallel_requests),
         (RateLimitType.TOKENS, "current_tpm", scope.tpm_limit),
         (RateLimitType.REQUESTS, "current_rpm", scope.rpm_limit),
     )
-    return next(
-        (limit_type for limit_type, counter, limit in dimensions if _limit_reached(scope.current, counter, limit)),
-        None,
-    )
+    for limit_type, counter, limit in dimensions:
+        if counter == "current_rpm" and admitted_rpm is not None:
+            if admitted_rpm > limit:
+                return limit_type
+        elif _limit_reached(scope.current, counter, limit):
+            return limit_type
+    return None
 
 
 def _token_limit_reached(scope: _RateLimitScope) -> bool:
@@ -229,7 +237,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         request_count_api_key: str,
         rate_limit_type: _RateLimitScopeType,
         values_to_update_in_cache: list[tuple[str, object]],
-    ) -> dict:
+        admitted_rpm: int | None = None,
+    ) -> dict[str, int]:
         verbose_proxy_logger.info("Current Usage of %s in this minute: %s", rate_limit_type, current)
         scope: Final = _RateLimitScope(
             rate_limit_type=rate_limit_type,
@@ -239,16 +248,17 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             tpm_limit=tpm_limit,
             rpm_limit=rpm_limit,
         )
-        reached: Final = _reached_limit(scope)
+        reached: Final = _reached_limit(scope, admitted_rpm)
         if reached is not None:
             self._raise_limit_reached(scope, reached, data.get("model") if data else None)
+        rpm_increment: Final = int(admitted_rpm is None)
         new_val: Final = (
-            {"current_requests": 1, "current_tpm": 0, "current_rpm": 1}
+            {"current_requests": 1, "current_tpm": 0, "current_rpm": rpm_increment}
             if current is None
             else {
                 "current_requests": current["current_requests"] + 1,
                 "current_tpm": current["current_tpm"],
-                "current_rpm": current["current_rpm"] + 1,
+                "current_rpm": current["current_rpm"] + rpm_increment,
             }
         )
         values_to_update_in_cache.append((request_count_api_key, new_val))
@@ -515,9 +525,28 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         _model: Final = data.get("model", None)
         model_limits: Final = _key_model_limits(user_api_key_dict, _model)
 
-        for scope in await self._rate_limit_scopes(user_api_key_dict, _model, model_limits):
+        step: Final = current_mcp_rpm_step() if call_type == CallTypes.call_mcp_tool.value else None
+        admitted: Final = (
+            {(charge["key"], charge["value"]): charge["used"] for charge in step} if isinstance(step, tuple) else {}
+        )
+        scopes: Final = await self._rate_limit_scopes(user_api_key_dict, _model, model_limits)
+        positions: Final = [
             await self._admit_scope(
-                user_api_key_dict, cache, data, call_type, scope, model_limits, values_to_update_in_cache
+                user_api_key_dict,
+                cache,
+                data,
+                call_type,
+                scope,
+                model_limits,
+                values_to_update_in_cache,
+                admitted.get((scope.rate_limit_type, scope.owner)) if admitted else None,
+            )
+            for scope in scopes
+        ]
+        if isinstance(step, McpRpmAdmission):
+            step.charges = tuple(
+                RpmCharge(key=scope.rate_limit_type, value=scope.owner, used=used)
+                for scope, used in zip(scopes, positions, strict=True)
             )
 
         _admission_write.set(
@@ -539,7 +568,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         scope: _RateLimitScope,
         model_limits: _KeyModelLimits | None,
         values_to_update_in_cache: list[tuple[str, object]],
-    ) -> None:
+        admitted_rpm: int | None,
+    ) -> int:
         counted: Final = await self.check_key_in_limits(
             user_api_key_dict=user_api_key_dict,
             cache=cache,
@@ -552,12 +582,13 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             rpm_limit=scope.rpm_limit,
             rate_limit_type=scope.rate_limit_type,
             values_to_update_in_cache=values_to_update_in_cache,
+            admitted_rpm=admitted_rpm,
         )
-        if scope.rate_limit_type != "model_per_key" or model_limits is None:
-            return
-        if "metadata" not in data:
-            data["metadata"] = {}
-        data["metadata"].update(_remaining_model_limits(data.get("model"), model_limits, counted))
+        if scope.rate_limit_type == "model_per_key" and model_limits is not None:
+            if "metadata" not in data:
+                data["metadata"] = {}
+            data["metadata"].update(_remaining_model_limits(data.get("model"), model_limits, counted))
+        return counted["current_rpm"]
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def enforce_token_limits_for_frame(

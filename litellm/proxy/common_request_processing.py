@@ -217,6 +217,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     get_or_create_request_stash,
 )
 from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
+from litellm.proxy.mcp_server.rpm_admission import McpRpmAdmission, mcp_rpm_step
 from litellm.proxy.native_compaction import with_proxy_compaction_executor
 from litellm.proxy.openai_files_endpoints.common_utils import (
     ManagedResourceAccessChecker,
@@ -3601,6 +3602,7 @@ class ProxyBaseLLMRequestProcessing:
         rate_limited_model: str | None = None,
         skip_guardrails: bool = False,
         logging_auth: UserAPIKeyAuth | None = None,
+        mcp_rpm_admission: McpRpmAdmission | None = None,
     ) -> tuple[dict, LiteLLMLoggingObj]:
         start_time: Final = datetime.now()  # start before calling guardrail hooks
 
@@ -3785,16 +3787,15 @@ class ProxyBaseLLMRequestProcessing:
         prefetch_model = self.data.get("model")
         if llm_router is not None and isinstance(prefetch_model, str):
             RoutingContext(llm_router).arm_read_prefetch(prefetch_model, self.data)
-        messages_before_hooks: Final = _messages_beside_responses_input(
-            cast("Mapping[str, object]", self.data),  # cast-ok: the request body is an untyped JSON dict
-            route_type,
-        )
-        self.data = await proxy_logging_obj.pre_call_hook(
-            user_api_key_dict=user_api_key_dict,
-            data=self.data,
-            call_type=route_type,
-            skip_guardrails=skip_guardrails,
-        )
+        incoming_data: Final = cast("Mapping[str, object]", self.data)  # cast-ok: string-keyed request body
+        messages_before_hooks: Final = _messages_beside_responses_input(incoming_data, route_type)
+        with mcp_rpm_step(mcp_rpm_admission, incoming_data):
+            self.data = await proxy_logging_obj.pre_call_hook(
+                user_api_key_dict=user_api_key_dict,
+                data=self.data,
+                call_type=route_type,
+                skip_guardrails=skip_guardrails,
+            )
         await _enforce_guardrail_added_tag_budgets(
             data=self.data,
             tags_before_guardrails=self._tags_before_guardrails,
