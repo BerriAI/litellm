@@ -1708,6 +1708,7 @@ async fn a_client_credential_is_refused_when_the_key_that_sealed_it_is_no_longer
         },
         server_id,
         &parse_def(&body),
+        litellm_domain::money::Money::ZERO,
         &litellm_ports::mcp::ServerCredentialRefs::default(),
         w.admin,
         Some(&litellm_ports::mcp_server_ops::PromotedOAuthClient {
@@ -3525,6 +3526,7 @@ impl World {
             &suite_audit(),
             id,
             &def,
+            litellm_domain::money::Money::ZERO,
             &litellm_ports::mcp::ServerCredentialRefs {
                 credential: current,
                 ..Default::default()
