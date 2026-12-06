@@ -234,6 +234,7 @@ impl GuardrailWorld {
             policies,
             drivers,
             draw,
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(&self.pools)),
         )
     }
 

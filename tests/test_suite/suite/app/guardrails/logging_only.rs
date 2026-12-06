@@ -815,6 +815,7 @@ async fn billed_with(
             Arc::new(NoPolicySource),
             Arc::new(Facts),
             Arc::new(OsRandom),
+            Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(rig.pools())),
         )),
         runner,
         drivers: Arc::new(Facts),

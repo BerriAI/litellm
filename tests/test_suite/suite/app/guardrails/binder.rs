@@ -291,6 +291,7 @@ fn wire_policies(
         policies,
         Arc::new(AnyDriver),
         Arc::new(OsRandom),
+        Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(rig.pools())),
     );
     let pins = Arc::new(RedisRoutePins::new(
         rig.stack.client.clone(),

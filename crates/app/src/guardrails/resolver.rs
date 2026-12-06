@@ -14,14 +14,16 @@ use litellm_domain::guardrails::mounts::{
     MountSource, RequestGuardrailFields, RequestedGuardrail, ResolveOptions, TeamGuardrailFlags,
     may_modify, resolve,
 };
-use litellm_domain::ids::{DeploymentId, GuardrailId, OrgId, TeamId};
+use litellm_domain::ids::{DeploymentId, EventId, GuardrailId, OrgId, TeamId};
 use litellm_domain::integrations::consent::{DataCategory, declared_categories};
 use litellm_domain::license::feature::FeatureId;
+use litellm_ports::audit::{AuditEntry, AuditSink};
 use litellm_ports::clock::RandomDraw;
 use litellm_ports::config::{GuardrailConfigRow, GuardrailConfigs, MountScope};
 use litellm_ports::guardrail::{
     PipelinePlan, PolicyAttachment, PolicyFailure, PolicySource, ResolveCtx,
 };
+use litellm_ports::tenancy::AuditActorKind;
 use serde_json::{Map, Value};
 
 use crate::config::{Snapshot, SnapshotHandle};
@@ -208,6 +210,8 @@ pub struct GuardrailResolver {
     policies: Arc<dyn PolicySource>,
     drivers: Arc<dyn DriverFacts>,
     draw: Arc<dyn RandomDraw>,
+    /// Where each use of a licensed opt-out is recorded (ruling 138).
+    audit: Arc<dyn AuditSink>,
 }
 
 /// What the resolver needs to know about a registered driver.
@@ -472,6 +476,7 @@ impl GuardrailResolver {
         policies: Arc<dyn PolicySource>,
         drivers: Arc<dyn DriverFacts>,
         draw: Arc<dyn RandomDraw>,
+        audit: Arc<dyn AuditSink>,
     ) -> GuardrailResolver {
         GuardrailResolver {
             snapshot,
@@ -479,6 +484,7 @@ impl GuardrailResolver {
             policies,
             drivers,
             draw,
+            audit,
         }
     }
 
@@ -580,6 +586,7 @@ impl GuardrailResolver {
             })
             .collect();
         let opts = self.effective_opts(&req.opts, org)?;
+        let opts = self.audited_opt_out(&candidates, opts, req.ctx, org).await;
         let (candidates, instances) = self.gate_members(&library, candidates, &opts)?;
         let mut overrides = self.overrides(&library, &picks, &replaced, org)?;
         overrides.retain(|id, _| instances.contains_key(id));
@@ -670,6 +677,62 @@ impl GuardrailResolver {
         } else {
             Ok(ResolveOptions::default())
         }
+    }
+
+    /// Ruling 138: every use of a licensed opt-out writes one `audit_log` row per guardrail it
+    /// removes (`guardrail.opt_out`, target the guardrail). Enforced and policy mounts are never
+    /// removable (`MountSource::removable_by_opt_out`), so they are never named. An opt-out that
+    /// cannot be audited is not honored: the guardrails run, and the failure is logged.
+    async fn audited_opt_out(
+        &self,
+        candidates: &[MountCandidate],
+        opts: ResolveOptions,
+        ctx: &ResolveCtx,
+        org: OrgId,
+    ) -> ResolveOptions {
+        if opts == ResolveOptions::default() {
+            return opts;
+        }
+        let all = MountCandidates {
+            items: candidates.to_vec(),
+        };
+        let kept: BTreeSet<GuardrailId> = resolve(&all, &opts)
+            .members()
+            .iter()
+            .map(|member| member.guardrail)
+            .collect();
+        let removed: BTreeSet<GuardrailId> = resolve(&all, &ResolveOptions::default())
+            .members()
+            .iter()
+            .map(|member| member.guardrail)
+            .filter(|id| !kept.contains(id))
+            .collect();
+        let (actor_kind, actor_id) = match (ctx.key, ctx.team) {
+            (Some(key), _) => (AuditActorKind::Key, key.to_string()),
+            (None, Some(team)) => (AuditActorKind::System, format!("team:{team}")),
+            (None, None) => (AuditActorKind::System, format!("org:{org}")),
+        };
+        for guardrail in removed {
+            let entry = AuditEntry {
+                id: EventId::new(ulid::Ulid::new()),
+                actor_kind,
+                actor_id: actor_id.clone(),
+                action: "guardrail.opt_out",
+                target_kind: "guardrail",
+                target_id: guardrail.to_string(),
+                org: Some(org),
+                details: serde_json::json!({
+                    "disable_global": opts.disable_global,
+                    "team_id": ctx.team.map(|team| team.to_string()),
+                }),
+            };
+            if let Err(error) = self.audit.record(entry).await {
+                tracing::error!(event = "guardrail_opt_out_unaudited", %guardrail, %error,
+                    "an opt-out that cannot be audited is not honored");
+                return ResolveOptions::default();
+            }
+        }
+        opts
     }
 
     /// Instances of one group are replicas of the same guardrail: one is drawn by weight and
