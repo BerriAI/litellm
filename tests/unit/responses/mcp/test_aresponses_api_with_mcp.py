@@ -4,7 +4,7 @@ import json
 import logging
 import sys
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
@@ -26,7 +26,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.xai.common_utils import xai_reported_cost_in_usd
 from litellm.proxy.mcp_server import mcp_server_manager
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing, ServerListOk
-from litellm.proxy.utils import _estimate_dispatched_failure_usage, _failure_fields_to_lift
+from litellm.proxy.utils import _failure_fields_to_lift
 from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
 from litellm.responses.mcp.mcp_streaming_iterator import MCPEnhancedStreamingIterator
 from litellm.types.llms.openai import (
@@ -1668,10 +1668,13 @@ def _serve_rounds(
 
 
 @contextmanager
-def _echo_tool_served(tool_result: str) -> Iterator[None]:
+def _echo_tool_served(tool_result: str) -> Iterator[AsyncMock]:
     echo_tool: Final = MCPTool.model_validate(
         {"name": "echo", "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}}}},
         by_name=False,
+    )
+    tool_executions: Final = AsyncMock(
+        return_value=[{"tool_call_id": "call_echo", "result": tool_result, "name": "echo"}]
     )
     with (
         patch.object(
@@ -1679,21 +1682,17 @@ def _echo_tool_served(tool_result: str) -> Iterator[None]:
             "process_mcp_tools_without_openai_transform",
             AsyncMock(return_value=([echo_tool], {"echo": "demo"})),
         ),
-        patch.object(
-            LiteLLM_Proxy_MCP_Handler,
-            "execute_tool_calls",
-            AsyncMock(return_value=[{"tool_call_id": "call_echo", "result": tool_result, "name": "echo"}]),
-        ),
+        patch.object(LiteLLM_Proxy_MCP_Handler, "execute_tool_calls", tool_executions),
     ):
-        yield
+        yield tool_executions
 
 
 async def _auto_execute(
-    logging_obj: Logging, mcp_tool: Mapping[str, object], tool_result: str
+    logging_obj: Logging, mcp_tool: Mapping[str, object], tool_result: str, model: str = "openai/gpt-5.6"
 ) -> ResponsesAPIResponse:
     with _echo_tool_served(tool_result):
         response: Final = await litellm.aresponses(
-            model="openai/gpt-5.6",
+            model=model,
             input="Call echo with PING",
             tools=[dict(mcp_tool)],
             api_key="sk-mcp-rounds",
@@ -2213,6 +2212,90 @@ async def test_non_stream_auto_execute_bills_the_paid_first_round_when_the_follo
     assert tool_logging_obj.litellm_trace_id == recorder.failed[0]["trace_id"]
 
 
+_FAILED_ROUND_TWO_BODY: Final = MappingProxyType(
+    {
+        **_ROUND_TWO_BODY,
+        "status": "failed",
+        "output": (),
+        "error": MappingProxyType({"code": "server_error", "message": "The model stopped mid-answer"}),
+    }
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fixed_margin", [pytest.param(0.0, id="without a fixed margin"), pytest.param(0.001, id="with a fixed margin")]
+)
+async def test_non_stream_auto_execute_bills_both_rounds_when_the_follow_up_answers_status_failed(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, fixed_margin: float
+):
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": fixed_margin}})
+    _serve_rounds(respx_mock, monkeypatch, (_ROUND_ONE_BODY, _FAILED_ROUND_TWO_BODY))
+    recorder: Final = _RoundRecorder()
+
+    with pytest.raises(litellm.InternalServerError, match="The model stopped mid-answer"):
+        await _auto_execute(_rounds_logging_obj(recorder, "mcp-rounds-follow-up-status-failed"), _ECHO_MCP_TOOL, "PING")
+    await _settle(lambda: len(recorder.failed) > 0)
+
+    assert recorder.logged == ()
+    assert len(recorder.failed) == 1
+    both_rounds: Final = _round_cost(_ROUND_ONE_BODY) + _round_cost(_FAILED_ROUND_TWO_BODY) - fixed_margin
+    assert _round_cost(_FAILED_ROUND_TWO_BODY) > fixed_margin
+    assert (recorder.failed[0]["prompt_tokens"], recorder.failed[0]["completion_tokens"]) == (71 + 149, 19 + 5)
+    assert recorder.failed[0]["metadata"]["usage_object"]["prompt_tokens_details"]["cached_tokens"] == 32 + 64
+    assert recorder.failed[0]["response_cost"] == pytest.approx(both_rounds)
+    assert recorder.failed[0]["cost_breakdown"]["total_cost"] == pytest.approx(both_rounds)
+
+
+@pytest.mark.asyncio
+async def test_non_stream_auto_execute_bills_only_the_paid_round_when_a_cached_first_round_is_followed_by_status_failed(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    _serve_rounds(respx_mock, monkeypatch, (_ROUND_ONE_BODY, _ROUND_TWO_BODY, _FAILED_ROUND_TWO_BODY))
+    warm: Final = _RoundRecorder()
+    await _auto_execute(_rounds_logging_obj(warm, "mcp-cache-warm-before-a-failure"), _ECHO_MCP_TOOL, "PING")
+    await _settle(lambda: len(warm.logged) > 0)
+    recorder: Final = _RoundRecorder()
+
+    with pytest.raises(litellm.InternalServerError, match="The model stopped mid-answer"):
+        await _auto_execute(
+            _rounds_logging_obj(recorder, "mcp-cached-first-round-then-failed"),
+            {**_ECHO_MCP_TOOL, "server_description": "echo server"},
+            "PONG",
+        )
+    await _settle(lambda: len(recorder.failed) > 0)
+
+    assert len(recorder.failed) == 1
+    assert (recorder.failed[0]["prompt_tokens"], recorder.failed[0]["completion_tokens"]) == (149, 5)
+    assert recorder.failed[0]["response_cost"] == pytest.approx(_round_cost(_FAILED_ROUND_TWO_BODY))
+
+
+@pytest.mark.asyncio
+async def test_non_stream_auto_execute_counts_every_rounds_tokens_when_an_unpriced_model_answers_status_failed(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    unpriced_model: Final = "mcp-rounds-unpriced-model"
+    _serve_rounds(
+        respx_mock,
+        monkeypatch,
+        ({**_ROUND_ONE_BODY, "model": unpriced_model}, {**_FAILED_ROUND_TWO_BODY, "model": unpriced_model}),
+    )
+    recorder: Final = _RoundRecorder()
+
+    with pytest.raises(litellm.InternalServerError, match="The model stopped mid-answer"):
+        await _auto_execute(
+            _rounds_logging_obj(recorder, "mcp-unpriced-follow-up-status-failed"),
+            _ECHO_MCP_TOOL,
+            "PING",
+            model=f"openai/{unpriced_model}",
+        )
+    await _settle(lambda: len(recorder.failed) > 0)
+
+    assert len(recorder.failed) == 1
+    assert (recorder.failed[0]["prompt_tokens"], recorder.failed[0]["completion_tokens"]) == (71 + 149, 19 + 5)
+
+
 _RETRIED_ROUND_ONE: Final = MappingProxyType(
     {
         **_ROUND_ONE_BODY,
@@ -2239,7 +2322,7 @@ def _server_error() -> httpx.Response:
     return httpx.Response(500, content=json.dumps(_SERVER_ERROR, default=dict))
 
 
-def _router_retrying_once() -> litellm.Router:
+def _router_retrying_twice() -> litellm.Router:
     return litellm.Router(
         model_list=[
             {
@@ -2251,94 +2334,185 @@ def _router_retrying_once() -> litellm.Router:
                 },
             }
         ],
-        num_retries=1,
+        num_retries=2,
         retry_after=0,
     )
 
 
+async def _sent_through_a_router_retrying_twice(**request: object) -> object:
+    return await _router_retrying_twice().aresponses(model="gpt-5.6", **request)
+
+
+async def _sent_through_the_sdk_retrying_twice(**request: object) -> object:
+    return await litellm.aresponses(
+        model="openai/gpt-5.6",
+        api_key="<API_KEY>",
+        api_base="https://mcp-rounds.example.com/v1",
+        num_retries=2,
+        **request,
+    )
+
+
+def _router_falling_back_once() -> litellm.Router:
+    deployment: Final = {
+        "model": "openai/gpt-5.6",
+        "api_key": "<API_KEY>",
+        "api_base": "https://mcp-rounds.example.com/v1",
+    }
+    return litellm.Router(
+        model_list=[
+            {"model_name": "gpt-5.6", "litellm_params": dict(deployment)},
+            {"model_name": "gpt-5.6-fallback", "litellm_params": dict(deployment)},
+        ],
+        fallbacks=[{"gpt-5.6": ["gpt-5.6-fallback"]}],
+        num_retries=0,
+    )
+
+
 @pytest.mark.asyncio
-async def test_non_stream_auto_execute_retried_after_a_failed_follow_up_bills_each_attempt_its_own_rounds(
+@pytest.mark.parametrize(
+    ("round_two", "rounds_billed", "billed_tokens"),
+    [
+        pytest.param(
+            lambda: _ok(_FAILED_ROUND_TWO_BODY),
+            (_ROUND_ONE_BODY, _FAILED_ROUND_TWO_BODY),
+            (71 + 149, 19 + 5),
+            id="round two answers status failed",
+        ),
+        pytest.param(
+            lambda: _ok({**_FAILED_ROUND_TWO_BODY, "usage": None}),
+            (_ROUND_ONE_BODY,),
+            (71, 19),
+            id="round two answers status failed without usage",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "send", [_sent_through_a_router_retrying_twice, _sent_through_the_sdk_retrying_twice], ids=["router", "sdk"]
+)
+async def test_non_stream_auto_execute_whose_follow_up_answers_status_failed_is_not_retried_and_bills_its_rounds(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    round_two: Callable[[], httpx.Response],
+    rounds_billed: tuple[Mapping[str, object], ...],
+    billed_tokens: tuple[int, int],
+    send: Callable[..., Awaitable[object]],
+):
+    provider: Final = _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (_ok(_ROUND_ONE_BODY), round_two(), _ok(_RETRIED_ROUND_ONE), _ok(_ROUND_TWO_BODY)),
+    )
+    recorder: Final = _RoundRecorder()
+
+    with _echo_tool_served("PING") as tool_executions, pytest.raises(litellm.InternalServerError):
+        await send(
+            input="Call echo with PING",
+            tools=[dict(_ECHO_MCP_TOOL)],
+            litellm_logging_obj=_rounds_logging_obj(recorder, "mcp-rounds-follow-up-failed-under-retries"),
+        )
+    await _settle(lambda: len(recorder.failed) > 0)
+
+    assert provider.call_count == 2
+    assert tool_executions.await_count == 1
+    assert recorder.logged == ()
+    assert len(recorder.failed) == 1
+    assert (recorder.failed[0]["prompt_tokens"], recorder.failed[0]["completion_tokens"]) == billed_tokens
+    assert recorder.failed[0]["response_cost"] == pytest.approx(sum(_round_cost(body) for body in rounds_billed))
+
+
+@pytest.mark.asyncio
+async def test_non_stream_auto_execute_whose_follow_up_answers_http_500_is_retried_and_bills_every_round_served(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
-    _serve_responses(
+    provider: Final = _serve_responses(
         respx_mock,
         monkeypatch,
         (_ok(_ROUND_ONE_BODY), _server_error(), _ok(_RETRIED_ROUND_ONE), _ok(_ROUND_TWO_BODY)),
     )
     recorder: Final = _RoundRecorder()
 
-    with _echo_tool_served("PING"):
-        response: Final = await _router_retrying_once().aresponses(
+    with _echo_tool_served("PING") as tool_executions:
+        response: Final = await _router_retrying_twice().aresponses(
             model="gpt-5.6",
             input="Call echo with PING",
             tools=[dict(_ECHO_MCP_TOOL)],
-            litellm_logging_obj=_rounds_logging_obj(recorder, "mcp-rounds-retried"),
+            litellm_logging_obj=_rounds_logging_obj(recorder, "mcp-rounds-follow-up-http-500-under-retries"),
         )
     await _settle(lambda: len(recorder.logged) > 0)
 
     assert isinstance(response, ResponsesAPIResponse)
-    assert response.usage is not None
-    assert len(recorder.failed) == 1
-    assert (recorder.failed[0]["prompt_tokens"], recorder.failed[0]["completion_tokens"]) == (71, 19)
-    assert recorder.failed[0]["response_cost"] == pytest.approx(_round_cost(_ROUND_ONE_BODY))
+    assert provider.call_count == 4
+    assert tool_executions.await_count == 2
     assert len(recorder.logged) == 1
     row: Final = recorder.logged[0]
-    assert row["id"] == response.id
-    assert (row["prompt_tokens"], row["completion_tokens"]) == (500 + 149, 40 + 5)
-    assert (row["prompt_tokens"], row["completion_tokens"]) == (response.usage.input_tokens, response.usage.output_tokens)
-    assert row["response_cost"] == pytest.approx(_round_cost(_RETRIED_ROUND_ONE) + _round_cost(_ROUND_TWO_BODY))
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (71 + 500 + 149, 19 + 40 + 5)
+    assert row["response_cost"] == pytest.approx(
+        _round_cost(_ROUND_ONE_BODY) + _round_cost(_RETRIED_ROUND_ONE) + _round_cost(_ROUND_TWO_BODY)
+    )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("retried_first_rounds", "billed_tokens"),
-    [
-        pytest.param((), (71, 19), id="the retry fails its first call"),
-        pytest.param((_RETRIED_ROUND_ONE,), (71 + 500, 19 + 40), id="the retry fails its follow-up"),
-    ],
-)
-async def test_non_stream_auto_execute_failing_every_retry_bills_each_paid_first_round_once_on_the_request_failure(
-    respx_mock: respx.MockRouter,
-    monkeypatch: pytest.MonkeyPatch,
-    retried_first_rounds: tuple[Mapping[str, object], ...],
-    billed_tokens: tuple[int, int],
+async def test_non_stream_auto_execute_whose_every_follow_up_answers_http_500_bills_each_served_round_once(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
-    _serve_responses(
+    provider: Final = _serve_responses(
         respx_mock,
         monkeypatch,
-        (_ok(_ROUND_ONE_BODY), _server_error(), *(_ok(body) for body in retried_first_rounds), _server_error()),
+        (
+            _ok(_ROUND_ONE_BODY),
+            _server_error(),
+            _ok(_RETRIED_ROUND_ONE),
+            _server_error(),
+            _ok(_RETRIED_ROUND_ONE),
+            _server_error(),
+        ),
     )
-    logging_obj: Final = _rounds_logging_obj(_RoundRecorder(), "mcp-rounds-every-retry-fails")
+    logging_obj: Final = _rounds_logging_obj(_RoundRecorder(), "mcp-rounds-every-follow-up-http-500")
 
-    with _echo_tool_served("PING"), pytest.raises(litellm.InternalServerError):
-        await _router_retrying_once().aresponses(
+    with _echo_tool_served("PING") as tool_executions, pytest.raises(litellm.InternalServerError):
+        await _router_retrying_twice().aresponses(
+            model="gpt-5.6", input="Call echo with PING", tools=[dict(_ECHO_MCP_TOOL)], litellm_logging_obj=logging_obj
+        )
+
+    failure_row: Final = _failure_fields_to_lift(MappingProxyType({"litellm_logging_obj": logging_obj}))
+    billed_usage: Final = failure_row["combined_usage_object"]
+    assert isinstance(billed_usage, Usage)
+    assert provider.call_count == 6
+    assert tool_executions.await_count == 3
+    assert (billed_usage.prompt_tokens, billed_usage.completion_tokens) == (71 + 500 + 500, 19 + 40 + 40)
+    assert failure_row["response_cost"] == pytest.approx(
+        _round_cost(_ROUND_ONE_BODY) + 2 * _round_cost(_RETRIED_ROUND_ONE)
+    )
+
+
+@pytest.mark.asyncio
+async def test_non_stream_auto_execute_falling_back_after_a_status_failed_follow_up_bills_its_rounds_on_the_success_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _serve_rounds(
+        respx_mock, monkeypatch, (_ROUND_ONE_BODY, _FAILED_ROUND_TWO_BODY, _RETRIED_ROUND_ONE, _ROUND_TWO_BODY)
+    )
+    recorder: Final = _RoundRecorder()
+
+    with _echo_tool_served("PING"):
+        response: Final = await _router_falling_back_once().aresponses(
             model="gpt-5.6",
             input="Call echo with PING",
             tools=[dict(_ECHO_MCP_TOOL)],
-            litellm_logging_obj=logging_obj,
+            litellm_logging_obj=_rounds_logging_obj(recorder, "mcp-rounds-recovered-after-status-failed"),
         )
+    await _settle(lambda: len(recorder.logged) > 0)
 
-    failure_row_fields: Final = _failure_fields_to_lift(MappingProxyType({"litellm_logging_obj": logging_obj}))
-    billed_usage: Final = failure_row_fields["combined_usage_object"]
-    assert isinstance(billed_usage, Usage)
-    estimated_failure_usage: Final = (
-        _estimate_dispatched_failure_usage(
-            model="gpt-5.6",
-            request_input=logging_obj.model_call_details.get("messages"),
-            system_input=None,
-        )
-        if not retried_first_rounds
-        else None
-    )
-    expected_prompt_tokens: Final = billed_tokens[0] + (
-        estimated_failure_usage.prompt_tokens if estimated_failure_usage is not None else 0
-    )
-    assert (billed_usage.prompt_tokens, billed_usage.completion_tokens) == (
-        expected_prompt_tokens,
-        billed_tokens[1],
-    )
-    assert failure_row_fields["response_cost"] == pytest.approx(
-        _round_cost(_ROUND_ONE_BODY) + sum(_round_cost(body) for body in retried_first_rounds)
+    assert isinstance(response, ResponsesAPIResponse)
+    assert len(recorder.logged) == 1
+    row: Final = recorder.logged[0]
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (71 + 149 + 500 + 149, 19 + 5 + 40 + 5)
+    assert row["response_cost"] == pytest.approx(
+        _round_cost(_ROUND_ONE_BODY)
+        + _round_cost(_FAILED_ROUND_TWO_BODY)
+        + _round_cost(_RETRIED_ROUND_ONE)
+        + _round_cost(_ROUND_TWO_BODY)
     )
 
 

@@ -89,7 +89,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     HiddenParamsAsyncIteratorWrapper,
     get_hidden_params_dict,
 )
-from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
+from litellm.litellm_core_utils.agentic_followup_failure import bills_served_rounds
 from litellm.litellm_core_utils.bug_report import (
     allowlisted,
     bug_report_notice,
@@ -2738,9 +2738,9 @@ def stream_response_cost_header_value(
 def _failed_request_response_cost(
     request_data: Mapping[str, object],
     logging_obj: LiteLLMLoggingObj | None,
-    failed_in_agentic_follow_up: bool,
+    served_rounds_billed: bool,
 ) -> float:
-    if failed_in_agentic_follow_up:
+    if served_rounds_billed:
         return failure_row_response_cost(request_data)
     if logging_obj is not None and logging_obj.finalized_cost is not None:
         return logging_obj.finalized_cost.amount
@@ -5791,7 +5791,7 @@ class ProxyBaseLLMRequestProcessing:
         answered: Final = with_openai_overload_status(e) if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES else e
         log_llm_api_exception(answered, self.litellm_call_id)
         billing_logging_obj: Final = _REQUEST_FIELDS.validate_python(self.data).get("litellm_logging_obj")
-        failed_in_agentic_follow_up: Final = is_agentic_followup_failure(e)
+        served_rounds_billed: Final = bills_served_rounds(e)
         # Allow callbacks to transform the error response
         transformed_exception: Final = await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
@@ -5827,7 +5827,7 @@ class ProxyBaseLLMRequestProcessing:
             model_id=model_id,
             version=version,
             response_cost=_failed_request_response_cost(
-                _REQUEST_FIELDS.validate_python(self.data), _litellm_logging_obj, failed_in_agentic_follow_up
+                _REQUEST_FIELDS.validate_python(self.data), _litellm_logging_obj, served_rounds_billed
             ),
             model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
             request_data=self.data,

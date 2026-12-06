@@ -2200,6 +2200,38 @@ def test_bedrock_mantle_openai_envelope_context_overflow_maps_to_context_window_
     assert "prompt is too long" in excinfo.value.message
 
 
+def test_bedrock_mantle_gpt_oss_chat_overflow_maps_to_context_window_exceeded():
+    from litellm.llms.base_llm.chat.transformation import BaseLLMException
+
+    provider_message = (
+        'ErrorEvent { error: APIError { type: "BadRequestError", code: Some(400), message: "Input length (165068) '
+        "exceeds model's maximum context length (131072).\", param: None } }"
+    )
+    original_exception = BaseLLMException(
+        status_code=400,
+        message=json.dumps(
+            {
+                "error": {
+                    "code": "validation_error",
+                    "message": provider_message,
+                    "param": None,
+                    "type": "invalid_request_error",
+                }
+            }
+        ),
+    )
+
+    with pytest.raises(litellm.ContextWindowExceededError) as excinfo:
+        exception_type(
+            model="openai.gpt-oss-20b",
+            original_exception=original_exception,
+            custom_llm_provider="bedrock_mantle",
+        )
+
+    assert excinfo.value.status_code == 400
+    assert "prompt is too long: 165068 tokens > 131072 maximum" in excinfo.value.message
+
+
 def test_bedrock_mantle_streamed_context_overflow_event_maps_to_context_window_exceeded():
     from litellm.responses.streaming_iterator import map_stream_error_to_exception
 
@@ -2215,6 +2247,44 @@ def test_bedrock_mantle_streamed_context_overflow_event_maps_to_context_window_e
     assert isinstance(mapped_exception, litellm.ContextWindowExceededError)
     assert mapped_exception.status_code == 400
     assert "prompt is too long" in mapped_exception.message
+
+
+def test_bedrock_mantle_gpt_oss_responses_overflow_event_maps_to_context_window_exceeded():
+    from litellm.responses.streaming_iterator import map_stream_error_to_exception
+
+    mapped_exception = map_stream_error_to_exception(
+        {
+            "code": "invalid_prompt",
+            "message": (
+                'ErrorEvent { error: APIError { type: "invalid_request_error", code: Some(400), message: '
+                '"The engine prompt length 165068 exceeds the max_model_len 131072. Please reduce prompt.", '
+                'param: Some("input") } }'
+            ),
+        },
+        model="openai.gpt-oss-20b",
+        custom_llm_provider="bedrock_mantle",
+    )
+
+    assert isinstance(mapped_exception, litellm.ContextWindowExceededError)
+    assert mapped_exception.status_code == 400
+    assert "prompt is too long: 165068 tokens > 131072 maximum" in mapped_exception.message
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["hosted_vllm", "openai", "azure"])
+def test_vllm_gpt_oss_responses_overflow_maps_to_context_window_exceeded_on_any_provider(custom_llm_provider):
+    from litellm.responses.streaming_iterator import map_stream_error_to_exception
+
+    mapped_exception = map_stream_error_to_exception(
+        {
+            "type": "invalid_request_error",
+            "message": "The engine prompt length 165068 exceeds the max_model_len 131072. Please reduce prompt.",
+        },
+        model="openai/gpt-oss-20b",
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    assert isinstance(mapped_exception, litellm.ContextWindowExceededError)
+    assert "165068" in mapped_exception.message
 
 
 @pytest.mark.parametrize("original_status_code", [500, 503])

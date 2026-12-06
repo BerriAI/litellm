@@ -1,13 +1,23 @@
 from asyncio import CancelledError
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, TypeVar
 
 from pydantic import BaseModel, TypeAdapter
 from pydantic_core import to_jsonable_python
 
+from litellm.litellm_core_utils.agentic_followup_failure import (
+    ServedRound,
+    is_agentic_followup_failure,
+    is_failed_response,
+    later_round_failures_marked,
+    mark_agentic_followup_failure,
+    rounds_served_before,
+)
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
@@ -121,6 +131,14 @@ def _less_repeated_fixed_margin(summed: Mapping[str, object], repeated: float) -
     return MappingProxyType({**summed, **charged_once})
 
 
+def _breakdowns_summed(
+    first_breakdown: CostBreakdown, final_breakdown: CostBreakdown, repeated_fixed_margin: float
+) -> CostBreakdown:
+    return _COST_BREAKDOWN.validate_python(
+        _less_repeated_fixed_margin(_summed_mapping(first_breakdown, final_breakdown), repeated_fixed_margin)
+    )
+
+
 def breakdown_less_repeated_fixed_margin(
     breakdown: CostBreakdown | None, repeated_fixed_margin: float
 ) -> CostBreakdown | None:
@@ -145,11 +163,8 @@ def summed_cost_breakdown(
         return final_breakdown
     if first_breakdown is None or final_breakdown is None:
         return None
-    return _COST_BREAKDOWN.validate_python(
-        _less_repeated_fixed_margin(
-            _summed_mapping(first_breakdown, final_breakdown),
-            _first_round_fixed_margin(first, first_breakdown, final, final_breakdown),
-        )
+    return _breakdowns_summed(
+        first_breakdown, final_breakdown, _first_round_fixed_margin(first, first_breakdown, final, final_breakdown)
     )
 
 
@@ -178,15 +193,77 @@ def billed_for_every_round(
     return billed
 
 
+@dataclass(frozen=True, slots=True)
+class _FailureSpend:
+    usage: Usage | None
+    cost: float
+    cost_breakdown: CostBreakdown | None
+
+
+def _failure_spend(logging_obj: LiteLLMLoggingObj) -> _FailureSpend:
+    usage: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
+    cost: Final[object] = logging_obj.model_call_details.get("response_cost")
+    return _FailureSpend(
+        usage if isinstance(usage, Usage) else None,
+        float(cost) if isinstance(cost, (int, float)) else 0.0,
+        logging_obj.cost_breakdown,
+    )
+
+
+def _spend_the_failed_round_recorded(recorded: _FailureSpend, before: _FailureSpend) -> BilledRoundsSpend | None:
+    if recorded.usage is None or recorded.usage is before.usage:
+        return None
+    return BilledRoundsSpend(
+        recorded.usage,
+        recorded.cost,
+        None if recorded.cost_breakdown is before.cost_breakdown else recorded.cost_breakdown,
+    )
+
+
+def _spend_of_both_rounds(first: BilledRoundsSpend, failed: BilledRoundsSpend) -> BilledRoundsSpend:
+    usage: Final = merged_chat_usage(first.usage, failed.usage)
+    if first.cost_breakdown is None or failed.cost_breakdown is None:
+        return BilledRoundsSpend(usage, first.cost + failed.cost, None)
+    repeated_fixed_margin: Final = first.cost_breakdown.get("margin_fixed_amount", 0.0)
+    return BilledRoundsSpend(
+        usage,
+        first.cost + failed.cost - repeated_fixed_margin,
+        _breakdowns_summed(first.cost_breakdown, failed.cost_breakdown, repeated_fixed_margin),
+    )
+
+
+def _served_first_round(first: ResponsesAPIResponse | ModelResponse) -> ServedRound | None:
+    first_usage: Final = _chat_usage(first)
+    if first_usage is None or served_from_cache(first):
+        return None
+    first_cost: Final = _response_cost(first)
+    return first_usage, float(first_cost) if isinstance(first_cost, (int, float)) else 0.0
+
+
+def _bill_every_round_on_failure(
+    logging_obj: LiteLLMLoggingObj, first_round: ServedRound, before: _FailureSpend
+) -> None:
+    first_usage, first_cost = first_round
+    failed: Final = _spend_the_failed_round_recorded(_failure_spend(logging_obj), before)
+    if failed is None:
+        logging_obj.record_served_rounds_for_failure((first_round,))
+        return
+    logging_obj.record_billed_rounds_for_failure(
+        _spend_of_both_rounds(BilledRoundsSpend(first_usage, first_cost, before.cost_breakdown), failed)
+    )
+
+
 @contextmanager
-def first_round_billed_on_failure(logging_obj: object, first: ResponsesAPIResponse | ModelResponse) -> Generator[None]:
+def every_round_billed_on_failure(logging_obj: object, first: ResponsesAPIResponse | ModelResponse) -> Generator[None]:
+    before: Final = _failure_spend(logging_obj) if isinstance(logging_obj, LiteLLMLoggingObj) else None
     try:
-        yield
-    except (Exception, CancelledError):
-        first_cost: Final = _response_cost(first)
-        first_usage: Final = _chat_usage(first)
-        if isinstance(logging_obj, LiteLLMLoggingObj) and first_usage is not None and not served_from_cache(first):
-            logging_obj.record_partial_usage_for_failure(
-                first_usage, float(first_cost) if isinstance(first_cost, (int, float)) else 0.0
-            )
+        with later_round_failures_marked():
+            yield
+    except (Exception, CancelledError) as error:
+        first_round: Final = _served_first_round(first)
+        served_first: Final = () if first_round is None else (first_round,)
+        if is_failed_response(error) or is_agentic_followup_failure(error):
+            mark_agentic_followup_failure(error, (*served_first, *rounds_served_before(error)))
+        if first_round is not None and isinstance(logging_obj, LiteLLMLoggingObj) and before is not None:
+            _bill_every_round_on_failure(logging_obj, first_round, before)
         raise

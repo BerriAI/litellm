@@ -41,6 +41,7 @@ from litellm.constants import (
     STREAM_SSE_DONE_STRING,
 )
 from litellm.exceptions import MidStreamFallbackError, RateLimitError, ServiceUnavailableError
+from litellm.litellm_core_utils.agentic_followup_failure import mark_failed_response
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
@@ -88,7 +89,7 @@ from litellm.types.llms.openai import (
     replayable_responses_input,
 )
 from litellm.types.responses.main import GenericResponseOutputItem, OutputText
-from litellm.types.utils import CallTypes, ModelResponse
+from litellm.types.utils import CallTypes, ModelResponse, Usage
 from litellm.utils import async_post_call_success_deployment_hook, responses_input_without_foreign_thought_signatures
 
 if TYPE_CHECKING:
@@ -318,6 +319,8 @@ _ERROR_CODE_HTTP_STATUS: Final[Mapping[str, int]] = MappingProxyType(
 
 
 def _error_event_fields(error_obj: object) -> tuple[str, str | None, str | None]:
+    if isinstance(error_obj, str):
+        return error_obj, None, None
     if _is_json_object(error_obj):
         raw_message = error_obj.get("message")
         raw_type = error_obj.get("type")
@@ -387,6 +390,87 @@ def _logged_litellm_params(logging_obj: LiteLLMLoggingObj | None) -> object:
         if logging_obj is None
         else _typed_gets_litellm_params(logging_obj.model_call_details.get)("litellm_params", {})
     )
+
+
+def failed_response_exception(
+    response: ResponsesAPIResponse,
+    model: str,
+    custom_llm_provider: str,
+    headers: httpx.Headers | None,
+    logging_obj: LiteLLMLoggingObj,
+) -> Exception | None:
+    if response.status != "failed":
+        return None
+    usage_and_cost: Final = _failed_response_usage_and_cost(response, logging_obj)
+    served_rounds: Final = () if usage_and_cost is None else (usage_and_cost,)
+    logging_obj.record_served_rounds_for_failure(served_rounds)
+    error: Final = _event_field(response, "error")
+    failure: Final = map_stream_error_to_exception(
+        error if error is not None else {"message": "The provider reported a failed response"},
+        model,
+        custom_llm_provider,
+        headers=headers,
+        logging_obj=logging_obj,
+    )
+    mark_failed_response(failure, served_rounds)
+    return failure
+
+
+def checked_responses_api_response(
+    responses_api_provider_config: BaseResponsesAPIConfig,
+    model: str,
+    raw_response: httpx.Response,
+    custom_llm_provider: str,
+    logging_obj: LiteLLMLoggingObj,
+) -> ResponsesAPIResponse:
+    headers: Final = raw_response.headers
+    try:
+        transformed: Final = responses_api_provider_config.transform_response_api_response(
+            model=model, raw_response=raw_response, logging_obj=logging_obj
+        )
+    except Exception as parse_error:
+        unparsed_failure: Final = _unparsed_failed_body_exception(
+            raw_response, model, custom_llm_provider, headers, logging_obj
+        )
+        if unparsed_failure is None:
+            raise
+        raise unparsed_failure from parse_error
+    failure: Final = failed_response_exception(transformed, model, custom_llm_provider, headers, logging_obj)
+    if failure is not None:
+        raise failure
+    return transformed
+
+
+def _unparsed_failed_body_exception(
+    raw_response: httpx.Response,
+    model: str,
+    custom_llm_provider: str,
+    headers: httpx.Headers | None,
+    logging_obj: LiteLLMLoggingObj,
+) -> Exception | None:
+    try:
+        body: Final = _DECODED_JSON.validate_python(raw_response.json())
+    except ValueError:
+        return None
+    if not _is_json_object(body) or body.get("status") != "failed":
+        return None
+    return failed_response_exception(
+        ResponsesAPIResponse.model_construct(None, **body), model, custom_llm_provider, headers, logging_obj
+    )
+
+
+def _failed_response_usage_and_cost(
+    response: ResponsesAPIResponse, logging_obj: LiteLLMLoggingObj
+) -> tuple[Usage, float] | None:
+    usage_obj: Final[ResponseAPIUsage | None] = _usage_as_model(getattr(response, "usage", None))
+    if usage_obj is None:
+        return None
+    try:
+        failed_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)
+    except (TypeError, ValueError) as usage_error:
+        verbose_logger.debug("could not record usage for a failed response: %s", usage_error)
+        return None
+    return failed_usage, logging_obj.response_cost_calculator(result=response) or 0.0
 
 
 def _mapped_exception(
@@ -807,18 +891,10 @@ class BaseResponsesAPIStreamingIterator:
     def _record_failed_response_usage(self, response_obj: ResponsesAPIResponse | None) -> None:
         if response_obj is None or self.logging_obj is None:
             return
-        usage_obj: Final[ResponseAPIUsage | None] = _usage_as_model(getattr(response_obj, "usage", None))
-        if usage_obj is None:
+        usage_and_cost: Final = _failed_response_usage_and_cost(response_obj, self.logging_obj)
+        if usage_and_cost is None:
             return
-        try:
-            failed_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)
-        except (TypeError, ValueError) as usage_error:
-            verbose_logger.debug(
-                "could not record usage for failed responses stream: %s",
-                usage_error,
-            )
-            return
-        failed_cost: Final = self.logging_obj.response_cost_calculator(result=response_obj) or 0.0
+        failed_usage, failed_cost = usage_and_cost
         if self._earlier_rounds_spend is None:
             self.logging_obj.model_call_details["combined_usage_object"] = failed_usage
             self.logging_obj.model_call_details["response_cost"] = failed_cost
@@ -1591,20 +1667,14 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
 
     def __init__(
         self,
-        response: httpx.Response,
+        transformed: ResponsesAPIResponse,
         model: str,
-        responses_api_provider_config: BaseResponsesAPIConfig,
         logging_obj: LiteLLMLoggingObj,
         litellm_metadata: dict[str, object] | None = None,
         custom_llm_provider: str | None = None,
         request_data: dict[str, object] | None = None,
         call_type: str | None = None,
     ):
-        transformed: Final = responses_api_provider_config.transform_response_api_response(
-            model=model,
-            raw_response=response,
-            logging_obj=logging_obj,
-        )
         super().__init__(
             response=httpx.Response(200),
             model=model,

@@ -11,7 +11,7 @@ import math
 import time
 from datetime import datetime, timezone
 from collections.abc import Callable, Mapping, Sequence
-from typing import Final
+from typing import Final, cast
 
 import httpx
 import pytest
@@ -1836,13 +1836,23 @@ def _output_item_type(item: object) -> object:
     return item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
 
 
-class _SuccessLogRecorder(CustomLogger):
+class _LogRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.logged: tuple[tuple[object, StandardLoggingPayload], ...] = ()
+        self.failed: tuple[tuple[object, StandardLoggingPayload], ...] = ()
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        self.logged = (*self.logged, (kwargs.get("litellm_call_id"), kwargs["standard_logging_object"]))
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        payload: Final = cast(StandardLoggingPayload, kwargs["standard_logging_object"])
+        self.logged = (*self.logged, (kwargs.get("litellm_call_id"), payload))
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        payload: Final = cast(StandardLoggingPayload, kwargs["standard_logging_object"])
+        self.failed = (*self.failed, (kwargs.get("litellm_call_id"), payload))
 
     async def success_logs_of(self, litellm_call_id: str) -> tuple[StandardLoggingPayload, ...]:
         await drain_logging_tasks(timeout=math.inf)
@@ -1850,9 +1860,9 @@ class _SuccessLogRecorder(CustomLogger):
         return tuple(payload for logged_call_id, payload in self.logged if logged_call_id == litellm_call_id)
 
 
-def _intercepting_with_recorder(monkeypatch: pytest.MonkeyPatch) -> _SuccessLogRecorder:
+def _intercepting_with_recorder(monkeypatch: pytest.MonkeyPatch) -> _LogRecorder:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    recorder: Final = _SuccessLogRecorder()
+    recorder: Final = _LogRecorder()
     monkeypatch.setattr(
         litellm, "callbacks", [CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox()), recorder]
     )
@@ -2011,6 +2021,111 @@ async def test_a_streamed_native_responses_request_prices_each_model_call_of_the
     assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))
 
 
+def _failed_responses_round(round_number: int, usage: tuple[int, int]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            **_responses_round(round_number, True, usage).json(),
+            "status": "failed",
+            "output": [],
+            "error": {"code": "server_error", "message": "The model stopped mid-answer"},
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_native_responses_request_whose_code_interpreter_follow_up_answers_status_failed_bills_both_model_calls(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    recorder: Final = _intercepting_with_recorder(monkeypatch)
+    rounds: Final = _ROUND_USAGES[:2]
+    provider: Final = respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(
+        side_effect=[_responses_round(0, False, rounds[0]), _failed_responses_round(1, rounds[1])]
+    )
+
+    with pytest.raises(litellm.InternalServerError, match="The model stopped mid-answer"):
+        await litellm.aresponses(
+            model="hosted_vllm/served-model",
+            api_base=_VLLM_API_BASE,
+            api_key="transport-only",
+            input="compute",
+            tools=list(_CODE_INTERPRETER_TOOLS),
+            litellm_call_id="ci-responses-follow-up-failed",
+            input_cost_per_token=_INPUT_COST_PER_TOKEN,
+            output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
+        )
+
+    assert provider.call_count == len(rounds)
+    assert await recorder.success_logs_of("ci-responses-follow-up-failed") == ()
+    ((failed_call_id, failed),) = recorder.failed
+    assert failed_call_id == "ci-responses-follow-up-failed"
+    assert (failed["prompt_tokens"], failed["completion_tokens"]) == _usage_of_every_round(rounds)
+    assert failed["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_answering_after_a_code_interpreter_follow_up_answered_status_failed_bills_every_model_call_once(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    recorder: Final = _intercepting_with_recorder(monkeypatch)
+    failed_rounds: Final = _ROUND_USAGES[:2]
+    fallback_round: Final = _ROUND_USAGES[2]
+    primary: Final = respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(
+        side_effect=[_responses_round(0, False, failed_rounds[0]), _failed_responses_round(1, failed_rounds[1])]
+    )
+    fallback: Final = respx_mock.post("https://fake-vllm-fallback.test/v1/responses").mock(
+        side_effect=[_responses_round(2, True, fallback_round)]
+    )
+    prices: Final = {"input_cost_per_token": _INPUT_COST_PER_TOKEN, "output_cost_per_token": _OUTPUT_COST_PER_TOKEN}
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "served-model",
+                "litellm_params": {
+                    "model": "hosted_vllm/served-model",
+                    "api_base": _VLLM_API_BASE,
+                    "api_key": "transport-only",
+                    **prices,
+                },
+            },
+            {
+                "model_name": "fallback-model",
+                "litellm_params": {
+                    "model": "hosted_vllm/served-model",
+                    "api_base": "https://fake-vllm-fallback.test/v1",
+                    "api_key": "transport-only",
+                    **prices,
+                },
+            },
+        ],
+        fallbacks=[{"served-model": ["fallback-model"]}],
+        num_retries=2,
+        retry_after=0,
+    )
+
+    response: Final = await router.aresponses(
+        model="served-model",
+        input="compute",
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        litellm_logging_obj=Logging(
+            model="hosted_vllm/served-model",
+            messages=[{"role": "user", "content": "compute"}],
+            stream=False,
+            call_type="aresponses",
+            start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            litellm_call_id="ci-responses-fallback-after-failed-follow-up",
+            function_id="ci-responses-fallback-after-failed-follow-up",
+        ),
+    )
+
+    assert isinstance(response, ResponsesAPIResponse)
+    assert (primary.call_count, fallback.call_count) == (2, 1)
+    every_round: Final = (*failed_rounds, fallback_round)
+    (logged,) = await recorder.success_logs_of("ci-responses-fallback-after-failed-follow-up")
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == _usage_of_every_round(every_round)
+    assert logged["response_cost"] == pytest.approx(_price_of_every_round(every_round))
+
+
 @pytest.mark.asyncio
 async def test_a_replay_of_every_round_whose_terminal_response_has_no_usage_is_handed_back_unbilled(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
@@ -2040,9 +2155,10 @@ async def test_a_replay_of_every_round_whose_terminal_response_has_no_usage_is_h
     reply: Final = _responses_round(1, True, (0, 0)).json()
     reply_without_usage: Final = {key: value for key, value in reply.items() if key != "usage"}
     replay: Final = MockResponsesAPIStreamingIterator(
-        response=httpx.Response(200, json=reply_without_usage),
+        transformed=litellm.HostedVLLMResponsesAPIConfig().transform_response_api_response(
+            model="served-model", raw_response=httpx.Response(200, json=reply_without_usage), logging_obj=logging_obj
+        ),
         model="served-model",
-        responses_api_provider_config=litellm.HostedVLLMResponsesAPIConfig(),
         logging_obj=logging_obj,
         custom_llm_provider="hosted_vllm",
     )

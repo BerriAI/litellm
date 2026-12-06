@@ -5289,6 +5289,59 @@ class TestHandleLLMApiExceptionReportsWhatAFailedAgenticFollowUpBills:
         assert await self._error_response_cost(serve_the_first_call=False) == 0
 
 
+class TestHandleLLMApiExceptionReportsWhatAFailedResponseBills:
+    async def _error_response_cost(self, usage: Mapping[str, int] | None) -> float:
+        from litellm.responses.streaming_iterator import failed_response_exception
+        from litellm.types.llms.openai import ResponsesAPIResponse
+
+        processing_obj: Final = ProxyBaseLLMRequestProcessing(data={"model": "gpt-4o", "input": "what is 6*7?"})
+        caller: Final = ProxyUserAPIKeyAuth(request_route="/v1/responses")
+        mock_request: Final = MagicMock(spec=Request)
+        mock_request.headers = {}
+        proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+        proxy_logging.alert_types = []
+        _, logging_obj = await processing_obj.common_processing_pre_call_logic(
+            request=mock_request,
+            general_settings={},
+            user_api_key_dict=caller,
+            proxy_logging_obj=proxy_logging,
+            proxy_config=MagicMock(spec=ProxyConfig),
+            route_type="aresponses",
+        )
+        logging_obj.model_call_details.update(first_api_call_start_time=datetime.datetime.now())
+        failed_body: Final = ResponsesAPIResponse.model_validate(
+            {
+                "id": "resp_failed",
+                "object": "response",
+                "created_at": 0,
+                "status": "failed",
+                "model": "gpt-4o",
+                "output": [],
+                "error": {"code": "server_error", "message": "upstream crashed"},
+                "usage": None if usage is None else dict(usage),
+            }
+        )
+        failure: Final = failed_response_exception(failed_body, "gpt-4o", "openai", None, logging_obj)
+        assert failure is not None
+
+        with pytest.raises(ProxyException) as raised:
+            await processing_obj.handle_llm_api_exception(
+                e=failure,
+                user_api_key_dict=caller,
+                proxy_logging_obj=proxy_logging,
+            )
+        return float(raised.value.headers["x-litellm-response-cost"])
+
+    @pytest.mark.asyncio
+    async def test_the_error_response_reports_the_usage_a_failed_response_was_billed_for(self) -> None:
+        price: Final = litellm.model_cost["gpt-4o"]
+
+        assert await self._error_response_cost(
+            {"input_tokens": 559, "output_tokens": 113, "total_tokens": 672}
+        ) == pytest.approx(559 * price["input_cost_per_token"] + 113 * price["output_cost_per_token"])
+        assert await self._error_response_cost(None) == 0
+
+
 @pytest.mark.asyncio
 class TestHandleLLMApiExceptionDictDetail:
     """
