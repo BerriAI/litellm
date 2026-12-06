@@ -26,7 +26,12 @@ from litellm.constants import (
     RESPONSE_FORMAT_TOOL_NAME,
 )
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, map_finish_reason
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    coerce_token_limit,
+    drops_unsupported_params,
+    map_finish_reason,
+)
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     defs_unpacked,
@@ -57,7 +62,8 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.base_llm.base_utils import (
     ResponseFormatSchema,
-    as_json_object,
+    answer_json_text,
+    decoded_answer_object,
     response_format_schema,
     split_response_format_answer,
     type_to_response_format_param,
@@ -117,6 +123,7 @@ from litellm.utils import (
     Usage,
     add_dummy_tool,
     any_assistant_message_has_thinking_blocks,
+    declares_foreign_provider,
     get_max_tokens,
     has_tool_call_blocks,
     last_assistant_with_tool_calls_has_no_thinking_blocks,
@@ -734,12 +741,22 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         )
 
     @classmethod
-    def get_config(cls, *, model: str | None = None, custom_llm_provider: str | None = None):
+    def get_config(
+        cls,
+        *,
+        model: str | None = None,
+        configured_max_output_tokens: int | None = None,
+        custom_llm_provider: str | None = None,
+    ):
         config: Final = super().get_config()
 
         # anthropic requires a default value for max_tokens
         if config.get("max_tokens") is None:
-            config["max_tokens"] = cls.get_max_tokens_for_model(model, custom_llm_provider)
+            config["max_tokens"] = (
+                configured_max_output_tokens
+                if configured_max_output_tokens is not None
+                else cls.get_max_tokens_for_model(model, custom_llm_provider)
+            )
 
         return config
 
@@ -2681,7 +2698,25 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             optional_params["tools"] = tools
 
         ## Load Config
-        config: Final = litellm.AnthropicConfig.get_config(model=model, custom_llm_provider=self._resolved_provider)
+        model_info: Final[object] = cast(  # cast-ok: request parameters are a Mapping
+            Mapping[str, object], litellm_params
+        ).get("model_info")
+        deployment_info: Final[Mapping[str, object]] = (
+            cast(Mapping[str, object], model_info)  # cast-ok: runtime Mapping check
+            if isinstance(model_info, Mapping)
+            else MappingProxyType({})
+        )
+        configured_max_output_tokens: Final = (
+            coerce_token_limit(deployment_info.get("max_output_tokens"))
+            if self._resolved_provider == "anthropic"
+            and declares_foreign_provider(deployment_info, model, self._resolved_provider)
+            else None
+        )
+        config: Final = litellm.AnthropicConfig.get_config(
+            model=model,
+            configured_max_output_tokens=configured_max_output_tokens,
+            custom_llm_provider=self._resolved_provider,
+        )
         for k, v in config.items():
             if (
                 k not in optional_params
@@ -3486,23 +3521,23 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             )
         )
         if split_answer is not None:
-            return litellm.Message(content=json.dumps(split_answer))
-        try:
-            payload: Final = _DECODED_JSON.validate_python(json.loads(json_mode_content_str))
-        except (json.JSONDecodeError, RecursionError):
-            # json decode error does occur, return the original tool response str
+            return litellm.Message(content=answer_json_text(split_answer, ensure_ascii=True))
+        payload_object: Final = decoded_answer_object(json_mode_content_str)
+        if payload_object is None:
             return litellm.Message(content=json_mode_content_str)
         if response_format_schema is not None:
             return litellm.Message(
-                content=json.dumps(
-                    unwrap_response_format_envelope(payload, response_format_schema, RESPONSE_FORMAT_TOOL_NAME)
+                content=answer_json_text(
+                    unwrap_response_format_envelope(payload_object, response_format_schema, RESPONSE_FORMAT_TOOL_NAME),
+                    ensure_ascii=True,
                 )
             )
         # a lot of the times the `values` key is not present in the tool response
         # relevant issue: https://github.com/BerriAI/litellm/issues/6741
-        payload_object: Final = as_json_object(payload)
-        values: Final = None if payload_object is None else payload_object.get("values")
-        return litellm.Message(content=json.dumps(payload if values is None else values))
+        values: Final = payload_object.get("values")
+        return litellm.Message(
+            content=answer_json_text(payload_object if values is None else values, ensure_ascii=True)
+        )
 
     @classmethod
     def convert_tool_response_to_message(
