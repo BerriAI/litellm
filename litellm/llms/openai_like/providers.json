@@ -122,6 +122,11 @@
     "api_key_env": "AIHUBMIX_API_KEY",
     "api_base_env": "AIHUBMIX_API_BASE"
   },
+  "lingshu": {
+    "base_url": "https://ai.lingapp.io/v1",
+    "api_key_env": "LINGSHU_API_KEY",
+    "api_base_env": "LINGSHU_API_BASE"
+  },
   "aiand": {
     "base_url": "https://api.aiand.com/v1",
     "api_key_env": "AIAND_API_KEY",

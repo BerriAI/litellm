@@ -4964,6 +4964,7 @@ class LlmProviders(str, Enum):
     CHUTES = "chutes"
     NEOSANTARA = "neosantara"
     AIAND = "aiand"
+    LINGSHU = "lingshu"
     PARASAIL = "parasail"
     XIAOMI_MIMO = "xiaomi_mimo"
     TENSORMESH = "tensormesh"
