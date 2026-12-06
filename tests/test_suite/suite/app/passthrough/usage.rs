@@ -123,6 +123,8 @@ async fn unparseable_response_falls_back_to_cost_per_request_estimated() {
         let mut flat = draft("/pt/flat", &w.capture.url());
         flat.usage_parser = Some(json!({"cost": "$.cost"}));
         flat.cost_per_request = dec("0.5");
+        // A cost parser is always capped (user ruling 78); at the flat cost the bound stays 0.5.
+        flat.max_cost_per_request = Some(dec("0.5"));
         w.register(&flat).await;
         let mut bounded_d = draft("/pt/bounded", &w.capture.url());
         bounded_d.usage_parser = Some(json!({"cost": "$.cost"}));

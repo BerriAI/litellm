@@ -531,7 +531,7 @@ Key 带 `scopes`：`inference`、`mcp`、`admin:read`、`admin:write`、`guardra
 
 - `Price`：从目录解析（§8.8），支持阈值分层（`_above_Nk_tokens`）、cache 读写价格（含 1h 写入）、reasoning 价格、service tier（flex/priority）价格、server tool 按次价格（如 `search_context_cost_per_query`）。目录缺少某计量字段的价格而该字段非零时，结算标记 `price_missing` 并告警，不按 0 计费静默通过；硬预算作用域下该组合在准入时即拒绝。
 - `Cost = price.apply(usage)`，用 `rust_decimal::Decimal`（禁止 f64 记账）。
-- **[用户裁定 2026-12-04：OD-15 上游自报费用从不参与结算]**：edenai（`x-edenai-cost` 头）、openrouter（`usage.cost`、`cost_details`）、xai（`cost_in_usd_ticks`）、opencode_go（上游报价）与 litellm_proxy（成本头）等上游自报的费用一律不用于结算，结算金额总是目录价格乘归一化 usage（`Cost = price.apply(usage)`）；上游自报值最多作为 evidence 记录供事后核对，不改变账本金额。（原 P5 计划 OD-15 待设计方决定，现按推荐方案裁定。）
+- **[用户裁定 2026-12-04：OD-15 上游自报费用从不参与结算]**：edenai（`x-edenai-cost` 头）、openrouter（`usage.cost`、`cost_details`）、xai（`cost_in_usd_ticks`）、opencode_go（上游报价）与 litellm_proxy（成本头）等上游自报的费用一律不用于结算，结算金额总是目录价格乘归一化 usage（`Cost = price.apply(usage)`）；上游自报值最多作为 evidence 记录供事后核对，不改变账本金额。（原 P5 计划 OD-15 待设计方决定，现按推荐方案裁定。）**[用户裁定 2026-12-06：ruling 78] 唯一例外**：管理员经管理 API 配置的 passthrough 端点（§8.18.9 配置定义的 passthrough）可在 JSONPath 用量解析器里写 `cost` 字段，按上游响应里该字段的金额结算（`app/passthrough/usage.rs` 的 `reported_cost`），但必须同时声明 `max_cost_per_request`：结算金额总是不高于该上限（超出按上限结算并在 evidence 记 `capped_from`），没有上限的 `cost` 解析器在写入校验处拒绝（422，字段 `max_cost_per_request`；已存表的旧行在路由表重载时被丢弃不服务，fail closed）。只读 token 计数的解析器不受此限（仍由目录定价，未设上限时在硬预算下按 Unboundable 拒绝）。内置 provider 的自报费用仍不参与结算。
 - `UsageEvent` 与服务计量见下文。每次可能计费的 attempt 独立结算，以 operation_id 幂等，request_id 用于聚合整次请求，不能丢弃失败尝试产生的费用
 - provider 专有用量随 Usage 保留，经桥接与流聚合传到成本计算，不用隐藏字段旁路传递。遵循既有 [usage ADR](../../adrs/adr_001_provider_usage_fields_ride_as_usage_extras.md) 的信息保留原则，计价前由对应适配器验证扩展字段
 
@@ -4240,7 +4240,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
        - **未覆盖与债务**：真实云端验收（Azure AD、SigV4、IBM IAM、各厂商路径）未录制，归 E-LIVE-1；bedrock 的推理配置 ARN 等不在目录中的上游模型按上条拒绝；nvidia_nim 的多段组名不可寻址。
 - **用量解析**：每个 provider 的 passthrough 适配器声明可解析的路径与解析器，对等旧系统 `llm_provider_handlers/` 中的 anthropic、assembly、azure_speech、cohere、comprehend_medical、cursor、deepgram_listen、fal_ai、gemini、openai、tinyfish、transcribe、vertex_ai_live、vertex（逐个读码核实后实现）。可解析 → A（流式按协议聚合，中断 P）；不可解析 → 按端点配置的 `cost_per_request` E。上游在错误响应中报告的费用同样采用（对等 `pass_through_endpoints.py:932-957`）。provider passthrough 中的 batch 创建（旧 anthropic/vertex 处理器写入 batch 轮询表）登记为 AsyncJob。
 - **费用上界**：解析器能从请求体得到模型与输出上限（如 Anthropic messages 的 `max_tokens`）时按对应族的上界规则；否则 Unboundable，硬预算作用域拒绝。
-- **配置定义的 passthrough**（`passthrough_endpoints` 表，管理 API 维护）：字段 `path`、`target`（URL，经 `UrlPolicy`）、注入头（引用 credential）、`auth`、`cost_per_request`、`max_cost_per_request`、可选用量解析器（JSONPath，对等旧 `jsonpath_extractor.py`）、body 上限、是否允许流式。
+- **配置定义的 passthrough**（`passthrough_endpoints` 表，管理 API 维护）：字段 `path`、`target`（URL，经 `UrlPolicy`）、注入头（引用 credential）、`auth`、`cost_per_request`、`max_cost_per_request`、可选用量解析器（JSONPath，对等旧 `jsonpath_extractor.py`）、body 上限、是否允许流式。解析器读 `cost` 字段时必须声明 `max_cost_per_request`，否则写入被拒（**[用户裁定 2026-12-06：ruling 78]**，ruling 23 / OD-15 的唯一例外，见 §6.4 OD-15 条）。
   - `cost_per_request` 默认 0（对等旧默认值），上游自报用量优先。
   - 硬预算作用域下要求费用可界定：有 `cost_per_request` 且无解析器时上界即该值；有解析器时必须配置 `max_cost_per_request`。
   - **`auth` [设计方决定]**：旧系统默认 `auth=false`（8.18.0）。新系统默认要求认证；`auth=none` 只允许 platform_admin 创建的全局端点，且不得注入凭证，其请求计入 `platform-system` team、只计 rpm（按来源 IP 限流）。组织级端点必须认证。
