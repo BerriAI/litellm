@@ -95,6 +95,7 @@ from litellm.router_utils.router_callbacks.track_deployment_metrics import get_d
 from litellm.scheduler import FlowItem
 from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionRequest
+from litellm.router_api import ChangeSet
 from litellm.router_api import RoutingContext as RouterContext
 from litellm.types.router import (
     CustomRoutingStrategyBase,
@@ -6064,6 +6065,185 @@ def test_a_proxy_wide_wildcard_order_counts_only_on_a_deployment_that_admits_the
         frozenset(model.partition("-")[0] for model in router.wildcard_routed_models(requested, "team-a")),
         credential.model_info.id,
     ) == ((expected_id,), frozenset({f"openai/{expected_id}"}), expected_id)
+
+
+_WildcardRow: TypeAlias = tuple[str, str, str | None, int | None, bool]
+
+
+def _wildcard_model_list(rows: Iterable[_WildcardRow]) -> list[dict[str, object]]:
+    return [
+        {
+            "model_name": pattern if owner is None else f"model_name_{owner}_{deployment_id}",
+            "litellm_params": {"model": f"openai/{deployment_id}-*"},
+            "model_info": {
+                "id": deployment_id,
+                "team_id": owner,
+                "team_public_model_name": None if owner is None else pattern,
+                "wildcard_order": order,
+                "blocked": paused,
+            },
+        }
+        for pattern, deployment_id, owner, order, paused in rows
+    ]
+
+
+def _wildcard_router(rows: Iterable[_WildcardRow]) -> Router:
+    return litellm.Router(model_list=_wildcard_model_list(rows))
+
+
+def _wildcard_route_seen(router: Router, requested: str, team_id: str | None) -> tuple[object, ...]:
+    registry: Final = router.registry()
+    request: Final = {"metadata": {"user_api_key_team_id": team_id}}
+    served: Final = registry.deployments(requested, source="wildcard", team_id=team_id)
+    routable: Final = registry.deployments(requested, source="routable", request=request)
+    credential: Final = router.get_credential_deployment(model_id=requested, team_id=team_id)
+    return (
+        tuple(Deployment.model_validate(d).model_info.id for d in served),
+        tuple(Deployment.model_validate(d).model_info.id for d in routable),
+        registry.names(requested, kind="route_candidates", team_id=team_id),
+        frozenset(model.partition("-")[0] for model in registry.names(requested, kind="wildcard", team_id=team_id)),
+        None if credential is None else credential.model_info.id,
+    )
+
+
+def _wildcard_route_of(expected_ids: tuple[str, ...]) -> tuple[object, ...]:
+    return (
+        expected_ids,
+        expected_ids,
+        frozenset(expected_ids),
+        frozenset(f"openai/{expected_id}" for expected_id in expected_ids),
+        expected_ids[0] if expected_ids else None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected_ids"),
+    [
+        pytest.param(
+            (
+                ("or/*", "a", "team-a", 3, False),
+                ("or/google/*", "b", None, 1, True),
+                ("or/google/*", "c", None, 5, False),
+            ),
+            ("a",),
+            id="paused-best-rank-of-a-mixed-proxy-wide-route",
+        ),
+        pytest.param(
+            (
+                ("or/*", "a", "team-a", 3, False),
+                ("or/google/*", "b", None, 1, False),
+                ("or/google/*", "c", None, 0, True),
+            ),
+            ("b",),
+            id="paused-member-beside-the-proxy-wide-best-rank",
+        ),
+        pytest.param(
+            (
+                ("or/*", "a", "team-a", 1, True),
+                ("or/*", "b", "team-a", None, False),
+                ("or/google/*", "c", None, 2, False),
+            ),
+            ("c",),
+            id="paused-best-rank-of-a-mixed-team-route",
+        ),
+        pytest.param(
+            (("or/*", "a", "team-a", None, False), ("or/google/*", "b", None, 1, True)),
+            ("a",),
+            id="proxy-wide-route-wholly-paused",
+        ),
+        pytest.param(
+            (("or/*", "a", "team-a", 1, True), ("or/google/*", "b", None, None, False)),
+            ("b",),
+            id="team-route-wholly-paused",
+        ),
+        pytest.param(
+            (("or/*", "a", "team-a", 1, True), ("or/google/*", "b", None, 1, True)),
+            (),
+            id="both-routes-wholly-paused",
+        ),
+        pytest.param(
+            (("or/*", "a", "team-a", None, False), ("or/google/*", "b", None, 1, True), ("or/*", "c", None, 1, False)),
+            ("c",),
+            id="paused-narrower-proxy-wide-pattern-over-a-broader-one",
+        ),
+        pytest.param(
+            (("or/google/*", "a", "team-a", None, True), ("or/*", "b", "team-a", None, False)),
+            ("b",),
+            id="paused-narrower-team-pattern-over-a-broader-one",
+        ),
+        pytest.param(
+            (("or/*", "a", "team-a", 1, False), ("or/google/*", "b", None, 1, False)),
+            ("a",),
+            id="nothing-paused-tie-stays-with-the-team",
+        ),
+        pytest.param(
+            (("or/*", "a", "team-a", 2, False), ("or/google/*", "b", None, 1, False)),
+            ("b",),
+            id="nothing-paused-lower-proxy-wide-order-serves",
+        ),
+    ],
+)
+def test_a_paused_wildcard_deployment_routes_like_a_model_list_without_it(
+    rows: tuple[_WildcardRow, ...], expected_ids: tuple[str, ...]
+):
+    requested: Final = "or/google/gemini"
+
+    with_paused: Final = _wildcard_route_seen(_wildcard_router(rows), requested, "team-a")
+    without_paused: Final = _wildcard_route_seen(
+        _wildcard_router(row for row in rows if not row[4]), requested, "team-a"
+    )
+
+    assert (with_paused, without_paused) == (_wildcard_route_of(expected_ids), _wildcard_route_of(expected_ids))
+
+
+def test_resuming_a_paused_wildcard_deployment_restores_its_wildcard_order():
+    requested: Final = "or/google/gemini"
+    shared_row: Final = ("or/google/*", "shared", None, 1, False)
+    router: Final = _wildcard_router((("or/*", "team", "team-a", None, False), shared_row))
+    request: Final = {"metadata": {"user_api_key_team_id": "team-a"}}
+
+    def now_serving() -> tuple[object, ...]:
+        picked: Final = router.get_available_deployment(model=requested, request_kwargs=request)
+        return (picked["model_info"]["id"], *_wildcard_route_seen(router, requested, "team-a"))
+
+    before: Final = now_serving()
+    router.apply(ChangeSet(upsert=[Deployment(**row) for row in _wildcard_model_list([(*shared_row[:4], True)])]))
+    paused: Final = now_serving()
+    router.apply(ChangeSet(upsert=[Deployment(**row) for row in _wildcard_model_list([shared_row])]))
+    resumed: Final = now_serving()
+
+    assert (before, paused, resumed) == (
+        ("shared", *_wildcard_route_of(("shared",))),
+        ("team", *_wildcard_route_of(("team",))),
+        ("shared", *_wildcard_route_of(("shared",))),
+    )
+
+
+@pytest.mark.parametrize(
+    ("requested", "team_id", "expected_id"),
+    [
+        pytest.param("gpt-4o-mini", "team-a", "team", id="bare-name-the-teams-pattern-matches-as-spelled"),
+        pytest.param("openai/gpt-4o-mini", "team-a", "shared", id="name-spelled-under-its-provider"),
+        pytest.param("gpt-4o-mini", None, "shared", id="bare-name-without-a-team"),
+    ],
+)
+def test_a_wildcard_lookup_tries_the_provider_spelling_only_where_a_pick_does(
+    requested: str, team_id: str | None, expected_id: str
+):
+    router: Final = _wildcard_router(
+        (("gpt-*", "team", "team-a", None, False), ("openai/gpt-*", "shared", None, 1, False))
+    )
+    registry: Final = router.registry()
+    request: Final = {"metadata": {"user_api_key_team_id": team_id}}
+
+    picked: Final = router.get_available_deployment(model=requested, request_kwargs=request)
+
+    assert (
+        picked["model_info"]["id"],
+        tuple(d["model_info"]["id"] for d in registry.deployments(requested, source="wildcard", team_id=team_id)),
+        tuple(d["model_info"]["id"] for d in registry.deployments(requested, source="routable", request=request)),
+        registry.names(requested, kind="route_candidates", team_id=team_id),
+    ) == (expected_id, (expected_id,), (expected_id,), frozenset({expected_id}))
 
 
 def test_get_deployment_credentials_with_provider_aws_bedrock_runtime_endpoint():

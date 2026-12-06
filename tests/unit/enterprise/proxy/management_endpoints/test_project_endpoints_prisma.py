@@ -1,8 +1,9 @@
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+import contextlib
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Final
+from typing import Final, TypeAlias
 from litellm._uuid import uuid
 from unittest import mock
 
@@ -1860,6 +1861,274 @@ def test_team_write_serves_by_the_wildcard_order_the_route_has_once_the_write_ap
                 for model_id, order in team_orders.items()
             ),
         ]
+    )
+    write: Final = TeamRouteWrite(replaced_id=replaced_id, model_info=written_model_info)
+
+    assert team_write_serves(router, "media-team", "audio-*", "audio-hd-1", write) is served
+
+
+def _bare_and_prefixed_router(team_id: str) -> "litellm.Router":
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": f"model_name_{team_id}_t1",
+                "litellm_params": {"model": "runwayml/*"},
+                "model_info": {"id": "t1", "team_id": team_id, "team_public_model_name": "gpt-*"},
+            },
+            {
+                "model_name": "openai/gpt-*",
+                "litellm_params": {"model": "openai/gpt-*"},
+                "model_info": {"id": "shared", "wildcard_order": 1},
+            },
+        ]
+    )
+
+
+@pytest.mark.parametrize("operation", ["create", "update"])
+@pytest.mark.parametrize(
+    ("model", "served_by", "limited_provider", "expectation"),
+    [
+        pytest.param(
+            "gpt-4o-mini",
+            "t1",
+            "runwayml",
+            pytest.raises(HTTPException, match="gpt-4o-mini"),
+            id="bare-name-needs-the-team-routes-limits",
+        ),
+        pytest.param(
+            "gpt-4o-mini", "t1", "openai", contextlib.nullcontext(), id="bare-name-skips-the-shared-routes-limits"
+        ),
+        pytest.param(
+            "openai/gpt-4o-mini",
+            "shared",
+            "openai",
+            pytest.raises(HTTPException, match="openai/gpt-4o-mini"),
+            id="prefixed-name-needs-the-shared-routes-limits",
+        ),
+        pytest.param(
+            "openai/gpt-4o-mini",
+            "shared",
+            "runwayml",
+            contextlib.nullcontext(),
+            id="prefixed-name-skips-the-team-routes-limits",
+        ),
+    ],
+)
+def test_project_quota_reads_a_wildcard_model_from_the_route_that_serves_the_team(
+    operation: str,
+    model: str,
+    served_by: str,
+    limited_provider: str,
+    expectation: contextlib.AbstractContextManager[object],
+):
+    import types
+
+    from litellm.proxy.management_helpers.model_quota_policy import (
+        TeamRouteWrite,
+        parse_model_quota_setting,
+        team_write_serves,
+    )
+    from litellm_enterprise.proxy.management_endpoints.project_endpoints import (
+        _raise_on_missing_project_model_quota,
+        _raise_on_missing_project_model_quota_on_update,
+    )
+
+    router: Final = _bare_and_prefixed_router("media-team")
+    policy: Final = parse_model_quota_setting({"default": [], "providers": {limited_provider: ["rpm", "tpm"]}})
+    assert policy is not None
+    route_of: Final = router_model_routes(router, "media-team")
+    picked: Final = router.get_available_deployment(
+        model=model, request_kwargs={"metadata": {"user_api_key_team_id": "media-team"}}
+    )
+    unchanged: Final = TeamRouteWrite(replaced_id="t1", model_info={"id": "t1", "team_id": "media-team"})
+
+    assert (picked["model_info"]["id"], team_write_serves(router, "media-team", "gpt-*", model, unchanged)) == (
+        served_by,
+        served_by == "t1",
+    )
+    with expectation:
+        if operation == "create":
+            _raise_on_missing_project_model_quota(
+                NewProjectRequest(team_id="media-team", models=[model]), frozenset(), policy, route_of
+            )
+        else:
+            _raise_on_missing_project_model_quota_on_update(
+                UpdateProjectRequest(project_id="p", models=[model]),
+                types.SimpleNamespace(models=[], metadata={}),
+                frozenset(),
+                policy,
+                route_of,
+            )
+
+
+@pytest.mark.asyncio
+async def test_new_project_requires_the_limits_of_the_team_wildcard_serving_a_bare_model_name(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _enforced_new_project_mocks(
+        monkeypatch,
+        team_models=["gpt-4o-mini"],
+        llm_router=_bare_and_prefixed_router("test-team"),
+        quota_setting={"default": [], "providers": {"runwayml": ["rpm", "tpm"]}},
+    )
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _run_new_project(NewProjectRequest(team_id="test-team", models=["gpt-4o-mini"]))
+
+    assert exc_info.value.code == "400"
+    assert "gpt-4o-mini (model_rpm_limit and model_tpm_limit)" in str(exc_info.value.message)
+
+
+_PausableRow: TypeAlias = tuple[str, str, str | None, str, int | None, bool]
+_TEAM_RUNWAY_ROUTE: Final = ModelRoute(
+    team_deployments=frozenset({TeamDeployment(provider="runwayml", called_model="google/gemini")})
+)
+
+
+def _pausable_router(rows: Iterable[_PausableRow]) -> "litellm.Router":
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": pattern if owner is None else f"model_name_{owner}_{model_id}",
+                "litellm_params": {"model": f"{provider}/*"},
+                "model_info": {
+                    "id": model_id,
+                    "team_id": owner,
+                    "team_public_model_name": None if owner is None else pattern,
+                    "wildcard_order": order,
+                    "blocked": paused,
+                },
+            }
+            for pattern, model_id, owner, provider, order, paused in rows
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "route"),
+    [
+        pytest.param(
+            (("or/*", "a", "media-team", "runwayml", None, False), ("or/google/*", "b", None, "openai", 1, False)),
+            ModelRoute(providers=frozenset({"openai"})),
+            id="nothing-paused-lower-proxy-wide-order-is-the-route",
+        ),
+        pytest.param(
+            (("or/*", "a", "media-team", "runwayml", None, False), ("or/google/*", "b", None, "openai", 1, True)),
+            _TEAM_RUNWAY_ROUTE,
+            id="proxy-wide-route-wholly-paused",
+        ),
+        pytest.param(
+            (
+                ("or/*", "a", "media-team", "runwayml", 3, False),
+                ("or/google/*", "b", None, "openai", 1, True),
+                ("or/google/*", "c", None, "cohere", 5, False),
+            ),
+            _TEAM_RUNWAY_ROUTE,
+            id="paused-best-rank-of-a-mixed-proxy-wide-route",
+        ),
+        pytest.param(
+            (("or/*", "a", "media-team", "runwayml", 1, True), ("or/google/*", "b", None, "openai", None, False)),
+            ModelRoute(providers=frozenset({"openai"})),
+            id="team-route-wholly-paused",
+        ),
+        pytest.param(
+            (
+                ("or/*", "a", "media-team", "runwayml", None, False),
+                ("or/google/*", "b", None, "openai", 1, True),
+                ("or/*", "c", None, "cohere", 1, False),
+            ),
+            ModelRoute(providers=frozenset({"cohere"})),
+            id="paused-narrower-proxy-wide-pattern-over-a-broader-one",
+        ),
+        pytest.param(
+            (("or/*", "a", "media-team", "runwayml", 1, True), ("or/google/*", "b", None, "openai", 1, True)),
+            ModelRoute(),
+            id="both-routes-wholly-paused",
+        ),
+    ],
+)
+def test_quota_route_leaves_paused_wildcard_deployments_out_like_a_model_list_without_them(
+    rows: tuple[_PausableRow, ...], route: ModelRoute
+):
+    model: Final = "or/google/gemini"
+
+    with_paused: Final = router_model_routes(_pausable_router(rows), "media-team")(model)
+    unpaused_rows: Final = tuple(row for row in rows if not row[5])
+    without_paused: Final = router_model_routes(_pausable_router(unpaused_rows), "media-team")(model)
+
+    assert (with_paused, without_paused) == (route, route)
+
+
+@pytest.mark.parametrize(
+    ("shared_paused", "team_rows", "replaced_id", "written_model_info", "served"),
+    [
+        pytest.param(
+            True,
+            (("audio-*", "t5", 5, False),),
+            "t5",
+            {"wildcard_order": 5},
+            True,
+            id="a-paused-proxy-wide-route-does-not-outrank",
+        ),
+        pytest.param(
+            False,
+            (("audio-*", "t5", 0, True), ("audio-*", "t6", None, False)),
+            "t6",
+            {},
+            False,
+            id="a-paused-team-member-lends-no-order",
+        ),
+        pytest.param(
+            False,
+            (("audio-*", "t5", 0, False),),
+            "t5",
+            {"wildcard_order": 0, "blocked": True},
+            False,
+            id="a-write-pausing-the-only-member",
+        ),
+        pytest.param(
+            False,
+            (("audio-*", "t5", 0, True),),
+            "t5",
+            {"wildcard_order": 0, "blocked": False},
+            True,
+            id="a-write-resuming-the-only-member",
+        ),
+        pytest.param(
+            True,
+            (("audio-hd-*", "t9", None, True), ("audio-*", "t5", None, False)),
+            "t5",
+            {},
+            True,
+            id="a-paused-narrower-team-pattern-does-not-take-the-model",
+        ),
+        pytest.param(
+            True,
+            (("audio-hd-*", "t9", None, False), ("audio-*", "t5", None, False)),
+            "t5",
+            {},
+            False,
+            id="an-active-narrower-team-pattern-takes-the-model",
+        ),
+    ],
+)
+def test_team_write_serves_counts_only_unpaused_deployments_on_either_route(
+    shared_paused: bool,
+    team_rows: tuple[tuple[str, str, int | None, bool], ...],
+    replaced_id: str,
+    written_model_info: Mapping[str, object],
+    served: bool,
+):
+    from litellm.proxy.management_helpers.model_quota_policy import TeamRouteWrite, team_write_serves
+
+    router: Final = _pausable_router(
+        (
+            ("audio-hd-*", "shared", None, "runwayml", 1, shared_paused),
+            *(
+                (pattern, model_id, "media-team", "runwayml", order, paused)
+                for pattern, model_id, order, paused in team_rows
+            ),
+        )
     )
     write: Final = TeamRouteWrite(replaced_id=replaced_id, model_info=written_model_info)
 

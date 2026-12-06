@@ -1104,12 +1104,18 @@ impl Registry {
         !self.wildcards.is_empty()
     }
 
-    /// The most specific wildcard pattern matching `name`, with its deployments.
+    /// The most specific wildcard pattern matching `name` that has an unpaused deployment, with
+    /// those deployments: a paused one is left out as if the list did not hold it.
     pub(crate) fn wildcard_for(&self, name: &str) -> Option<(String, Vec<Arc<Deployment>>)> {
         self.wildcards
             .iter()
-            .find(|(pattern, _)| wildcard_matches(pattern, name))
-            .map(|(pattern, indices)| (pattern.clone(), self.at(indices)))
+            .filter(|(pattern, _)| wildcard_matches(pattern, name))
+            .map(|(pattern, indices)| {
+                let mut active = self.at(indices);
+                active.retain(|deployment| !deployment.model_info.blocked);
+                (pattern.clone(), active)
+            })
+            .find(|(_, active)| !active.is_empty())
     }
 
     /// Resolve a requested name, in the order of `_common_checks_available_deployment`:

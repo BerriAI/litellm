@@ -8666,6 +8666,56 @@ async def test_team_model_patch_rechecks_projects_listing_any_name_it_serves(
     prisma.db.litellm_proxymodeltable.update.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("project_model", "refused"),
+    [
+        pytest.param("gpt-4o-mini", True, id="bare-name-the-team-wildcard-serves"),
+        pytest.param("openai/gpt-4o-mini", False, id="prefixed-name-the-shared-wildcard-serves"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_team_wildcard_patch_rechecks_only_projects_listing_a_model_the_team_route_serves(
+    monkeypatch: pytest.MonkeyPatch, project_model: str, refused: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    team_params: Final = {"model": "runwayml/*"}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model_name_media-team_team-row",
+                "litellm_params": dict(team_params),
+                "model_info": {"id": "team-row", "team_id": "media-team", "team_public_model_name": "gpt-*"},
+            },
+            {
+                "model_name": "openai/gpt-*",
+                "litellm_params": {"model": "openai/gpt-*"},
+                "model_info": {"id": "shared", "wildcard_order": 1},
+            },
+        ]
+    )
+    prisma: Final = _media_team_db(project_model, {})
+    prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=_team_model_row("gpt-*", team_params))
+    _use_quota_proxy(monkeypatch, prisma, router)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    moved_to: Final = updateLiteLLMParams(model="vertex_ai/*", vertex_project="qa-project")
+    picked: Final = router.get_available_deployment(
+        model=project_model, request_kwargs={"metadata": {"user_api_key_team_id": "media-team"}}
+    )
+
+    outcome: Final = await asyncio.gather(
+        patch_model(
+            model_id="team-row", patch_data=updateDeployment(litellm_params=moved_to), user_api_key_dict=_ADMIN
+        ),
+        return_exceptions=True,
+    )
+
+    quota_refusal: Final = isinstance(outcome[0], ProxyException) and outcome[0].message.startswith(
+        f"projects video-gen list '{project_model}' without a positive rpm and tpm quota"
+    )
+    assert (picked["model_info"]["id"] == "team-row", quota_refusal) == (refused, refused), outcome[0]
+
+
 @pytest.mark.asyncio
 async def test_model_update_checks_the_limits_of_the_name_it_renames_to(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy import proxy_server

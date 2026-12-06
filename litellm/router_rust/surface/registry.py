@@ -2261,17 +2261,11 @@ class HostRegistry(HostModelInfo):
         return filter_reserved_deployments(usable, team_id, datetime.now(timezone.utc)).deployments
 
     def _core_wildcard_routed_models(self, model: str, team_id: str | None) -> frozenset[str]:
-        team_router: Final = self._core_team_pattern_routers.get(team_id) if team_id is not None else None
-        team_owned: Final = team_router.get_routed_deployments(model) if team_router is not None else ()
-        proxy_wide: Final = self._core_pattern_router.get_routed_deployments(model)
-        shared: Final = self._proxy_wide_serving_instead(
-            tuple(deployment for deployment, _ in team_owned),
-            tuple(deployment for deployment, _ in proxy_wide),
-            team_id,
+        return frozenset(
+            routed_model
+            for deployment in self._core_wildcard_route_deployments(model, team_id)
+            if isinstance(routed_model := _params_of(deployment).get("model"), str)
         )
-        if shared is None:
-            return frozenset(routed_model for _, routed_model in team_owned or proxy_wide)
-        return frozenset(routed_model for deployment, routed_model in proxy_wide if id(deployment) in shared)
 
     def _core_config_deployments(self) -> Iterator[Mapping[str, object]]:
         """A generator, as the Python core's: the rows are read when iteration starts."""

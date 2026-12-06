@@ -1271,6 +1271,7 @@ async def _raise_if_team_update_leaves_projects_short(
     remaining_params: GenericLiteLLMParams,
     incoming_model_info: ModelInfo | None,
     clears_wildcard_order: bool,
+    incoming_blocked: bool | None,
 ) -> None:
     if written_team_id is None and existing.model_info.team_id is None:
         return
@@ -1283,8 +1284,13 @@ async def _raise_if_team_update_leaves_projects_short(
         public_name=written_name,
         replaced_id=existing.model_info.id,
         written_params=_written_routing_params(incoming_params, remaining_params),
-        written_model_info=model_info_after_update(
-            existing.model_info, incoming_model_info, clears_wildcard_order=clears_wildcard_order
+        written_model_info=MappingProxyType(
+            {
+                **model_info_after_update(
+                    existing.model_info, incoming_model_info, clears_wildcard_order=clears_wildcard_order
+                ),
+                "blocked": existing.blocked is True if incoming_blocked is None else incoming_blocked,
+            }
         ),
     )
     if (written_team_id, written_name) == (existing.model_info.team_id, stored_name):
@@ -2132,6 +2138,7 @@ async def patch_model(
             remaining_params=remaining_params,
             incoming_model_info=effective_patch.model_info,
             clears_wildcard_order=_patch_clears_wildcard_order(effective_patch.model_info),
+            incoming_blocked=effective_patch.blocked,
         )
 
         effective_params: Final = _effective_complexity_router_params(incoming_params, remaining_params)
@@ -3548,7 +3555,9 @@ async def add_new_model(
             public_name=model_params.model_name,
             replaced_id=None,
             written_params=_written_routing_params(model_params.litellm_params, None),
-            written_model_info=_dump_without_none(model_params.model_info),
+            written_model_info=MappingProxyType(
+                {**_dump_without_none(model_params.model_info), "blocked": model_params.blocked is True}
+            ),
         )
 
         clean_model_info: Final = ModelInfo.model_validate(
@@ -3771,6 +3780,7 @@ async def update_model(
             remaining_params=deployment.litellm_params,
             incoming_model_info=model_params.model_info,
             clears_wildcard_order=False,
+            incoming_blocked=None,
         )
         effective_params: Final = _effective_complexity_router_params(
             model_params.litellm_params, deployment.litellm_params
