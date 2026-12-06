@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Literal, Protocol
@@ -157,6 +158,79 @@ def _header_value(headers: Mapping[str, str], key: str, default: str) -> str:
     return headers.get(key, default)
 
 
+def _v1_block_exception(result: _HiddenlayerResponse) -> HTTPException:
+    return HTTPException(
+        status_code=400,
+        detail={
+            "error": "Violated guardrail policy",
+            "hiddenlayer_guardrail_response": HiddenlayerMessages.BLOCK_MESSAGE.value,
+            "block_reasons": [
+                entry.get("name", "unknown") for entry in result.get("analysis", []) if entry.get("detected")
+            ],
+            "threat_level": result.get("evaluation", {}).get("threat_level"),
+        },
+    )
+
+
+def _redacted_output(result: _HiddenlayerResponse, original: str) -> str:
+    if result.get("evaluation", {}).get("action") != HiddenlayerAction.REDACT:
+        return original
+    output: Final = result.get("modified_data", {}).get("output")
+    if not output:
+        return original
+    content: Final = output["messages"][-1]["content"]
+    if isinstance(content, str):
+        return content
+    return " ".join(part.get("text", "") for part in content if part.get("type") == "text")
+
+
+def _v2_block_exception() -> HTTPException:
+    return HTTPException(
+        status_code=400,
+        detail={
+            "error": "Violated guardrail policy",
+            "hiddenlayer_guardrail_response": HiddenlayerMessages.BLOCK_MESSAGE.value,
+        },
+    )
+
+
+def _is_blocked(response: httpx.Response) -> bool:
+    return _header_value(response.headers, "hl-runtime-action", "").lower() == "block"
+
+
+def _masked_pieces(masked_reply: str, texts: Sequence[str]) -> tuple[str, ...] | None:
+    if len(texts) == 1:
+        return (masked_reply,)
+    lines: Final = masked_reply.split("\n")
+    line_counts: Final = tuple(text.count("\n") + 1 for text in texts)
+    if len(lines) != sum(line_counts):
+        return None
+    bounds: Final = tuple(itertools.accumulate(line_counts, initial=0))
+    return tuple("\n".join(lines[start:end]) for start, end in itertools.pairwise(bounds))
+
+
+def _unmaskable_reply(block: HTTPException) -> HTTPException:
+    verbose_proxy_logger.warning(
+        "HiddenLayer changed the reply's line count while masking it, so the masked text cannot be split back "
+        "onto the reply's parts and the reply is blocked"
+    )
+    return block
+
+
+class _V2EvaluationSource(Protocol):
+    """Response view that decodes the HiddenLayer v2 evaluation body with the shape this guardrail reads."""
+
+    def json(self) -> _HiddenlayerV2Output: ...
+
+
+def _last_choice_content(response: _V2EvaluationSource) -> str:
+    return response.json().get("choices", [{}])[-1].get("message", {}).get("content", "")
+
+
+def _assistant_reply(text: str) -> _HiddenlayerV2Payload:
+    return {"choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
+
+
 def _is_image_part(item: object) -> bool:
     """Whether a structured-message content part carries an image rather than text."""
 
@@ -265,9 +339,6 @@ class HiddenlayerGuardrail(CustomGuardrail):
     def supports_structured_messages(self) -> bool:
         return False
 
-    def scans_each_text_separately(self) -> bool:
-        return False
-
     @log_guardrail_information
     async def apply_guardrail(
         self,
@@ -312,6 +383,8 @@ class HiddenlayerGuardrail(CustomGuardrail):
                 },
                 input_type,
             )
+        elif (response_texts := inputs.get("texts")) and input_type == "response":
+            return await self._scan_response_texts(project_id, hl_request_metadata, inputs, response_texts)
         elif text := inputs.get("texts"):
             result = await self._call_hiddenlayer(
                 project_id,
@@ -323,19 +396,7 @@ class HiddenlayerGuardrail(CustomGuardrail):
             result = {}
 
         if result.get("evaluation", {}).get("action") == HiddenlayerAction.BLOCK:
-            detected_reasons: Final = [
-                entry.get("name", "unknown") for entry in result.get("analysis", []) if entry.get("detected")
-            ]
-            threat_level: Final = result.get("evaluation", {}).get("threat_level")
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": "Violated guardrail policy",
-                    "hiddenlayer_guardrail_response": HiddenlayerMessages.BLOCK_MESSAGE.value,
-                    "block_reasons": detected_reasons,
-                    "threat_level": threat_level,
-                },
-            )
+            raise _v1_block_exception(result)
 
         if result.get("evaluation", {}).get("action") == HiddenlayerAction.REDACT:
             modified_data: Final = result.get("modified_data", {})
@@ -361,6 +422,27 @@ class HiddenlayerGuardrail(CustomGuardrail):
                     inputs["texts"] = [last_content]
 
         return inputs
+
+    async def _scan_response_texts(
+        self,
+        project_id: str | None,
+        metadata: Mapping[str, str],
+        inputs: GenericGuardrailAPIInputs,
+        texts: Sequence[str],
+    ) -> GenericGuardrailAPIInputs:
+        whole_text: Final = "\n".join(texts)
+        whole: Final = await self._call_hiddenlayer(
+            project_id, metadata, {"messages": [{"role": "user", "content": whole_text}]}, "response"
+        )
+        action: Final = whole.get("evaluation", {}).get("action")
+        if action == HiddenlayerAction.BLOCK:
+            raise _v1_block_exception(whole)
+        if action != HiddenlayerAction.REDACT:
+            return inputs
+        masked_texts: Final = _masked_pieces(_redacted_output(whole, whole_text), texts)
+        if masked_texts is None:
+            raise _unmaskable_reply(_v1_block_exception(whole))
+        return {**inputs, "texts": list(masked_texts)}
 
     async def _call_hiddenlayer(
         self,
@@ -481,9 +563,6 @@ class HiddenlayerGuardrailV2(CustomGuardrail):
     def supports_structured_messages(self) -> bool:
         return False
 
-    def scans_each_text_separately(self) -> bool:
-        return False
-
     @log_guardrail_information
     async def apply_guardrail(
         self,
@@ -522,38 +601,20 @@ class HiddenlayerGuardrailV2(CustomGuardrail):
                 "model": inputs.get("model"),
                 "tools": inputs.get("tools"),
             }
+        elif response_texts := inputs.get("texts"):
+            return await self._evaluate_response_texts(inputs, response_texts, hl_headers)
+        elif tool_calls := inputs.get("tool_calls"):
+            payload = tool_calls
         else:
-            if inputs.get("texts"):
-                payload = {
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "content": (inputs["texts"][0] if inputs.get("texts") else ""),
-                            },
-                            "finish_reason": "stop",
-                        }
-                    ]
-                }
-            elif tool_calls := inputs.get("tool_calls"):
-                payload = tool_calls
-            else:
-                payload = {}
+            payload = {}
 
         response: Final = await self._call_hiddenlayer(payload, input_type, hl_headers)
         output: Final = response.json()
         output_view: Final[_HiddenlayerV2OutputView] = {"evaluation": output}
         evaluated_output: Final = output_view["evaluation"]
 
-        if _header_value(response.headers, "hl-runtime-action", "").lower() == "block":
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": "Violated guardrail policy",
-                    "hiddenlayer_guardrail_response": HiddenlayerMessages.BLOCK_MESSAGE.value,
-                },
-            )
+        if _is_blocked(response):
+            raise _v2_block_exception()
 
         new_texts: Final[list[str]] = []
         if input_type == "request":
@@ -573,13 +634,25 @@ class HiddenlayerGuardrailV2(CustomGuardrail):
 
             inputs["texts"] = new_texts
 
-        elif input_type == "response" and inputs.get("texts"):
-            redacted_choices: Final[Sequence[_HiddenlayerChoice]] = evaluated_output.get("choices", [{}])
-            inputs["texts"] = [redacted_choices[-1].get("message", {}).get("content", "")]
         elif input_type == "response" and inputs.get("tool_calls"):
             inputs["tool_calls"] = output
 
         return inputs
+
+    async def _evaluate_response_texts(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        texts: Sequence[str],
+        hl_headers: Mapping[str, str],
+    ) -> GenericGuardrailAPIInputs:
+        whole_text: Final = "\n".join(texts)
+        whole: Final = await self._call_hiddenlayer(_assistant_reply(whole_text), "response", hl_headers)
+        if _is_blocked(whole):
+            raise _v2_block_exception()
+        masked_texts: Final = _masked_pieces(_last_choice_content(whole), texts)
+        if masked_texts is None:
+            raise _unmaskable_reply(_v2_block_exception())
+        return {**inputs, "texts": list(masked_texts)}
 
     async def _call_hiddenlayer(
         self,
