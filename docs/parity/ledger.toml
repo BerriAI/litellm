@@ -11478,3 +11478,74 @@ tests = [
 ]
 kind = "local"
 fresh = "hours72"
+
+[[evidence]]
+id = "g21-policy-delete-all-versions"
+rows = [
+  "A2-g21:DELETE /policies/name/{policy_name}/all-versions",
+]
+tests = [
+  "http_identity::admin_policies::deleting_all_versions_removes_every_version_of_the_name_with_one_audit_row",
+  "http_identity::admin_policies::deleting_all_versions_is_refused_whole_while_one_is_in_production_or_seed_managed",
+  "http_identity::admin_policies::deleting_all_versions_is_not_found_to_another_org_and_forbidden_to_a_platform_viewer",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g21-policy-validate"
+rows = [
+  "A2-g21:POST /policy/validate",
+]
+tests = [
+  "http_identity::admin_policies::validate_collects_every_finding_of_every_policy_and_stores_nothing",
+  "http_identity::admin_policies::validate_reports_a_chain_of_one_hundred_parents_as_too_deep_and_ninety_nine_as_valid",
+  "http_identity::admin_policies::validate_refuses_an_empty_oversized_or_repeated_set_and_unknown_fields",
+  "http_identity::admin_policies::validate_is_forbidden_to_a_caller_that_may_not_write_the_policy",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g39-external-logs-replay"
+rows = [
+  "A2-g39:POST /v1/rust_control_plane/logs",
+]
+tests = [
+  "http_identity::admin_external_logs::accepted_records_become_allowlisted_events_and_each_refused_record_is_named",
+  "http_identity::admin_external_logs::only_a_platform_admin_may_replay_external_logs",
+  "http_identity::admin_external_logs::a_malformed_or_oversized_batch_is_refused_whole_and_writes_nothing",
+  "http_identity::admin_external_logs::a_record_past_the_size_limit_is_refused_alone",
+  "http_identity::admin_external_logs::a_platform_admin_token_with_admin_read_only_is_refused_and_writes_nothing",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g04-interactions-create"
+rows = [
+  "A2-g04:POST /interactions",
+]
+tests = [
+  "server::p4_wiring::interaction_and_run_routes_authenticate_refuse_bad_bodies_and_hide_unknown_ids",
+  "app::inference::interactions::interactions_sync_stream_bills_like_chat",
+  "app::inference::interactions::interactions_call_stores_nothing_upstream_and_always_sends_an_output_cap",
+  "app::inference::interactions::interactions_refuse_what_would_reach_the_upstream_with_the_gateways_account",
+  "app::inference::interactions::interactions_on_a_deployment_without_the_family_go_through_the_chat_bridge",
+  "infra_providers::google::interactions::gemini_create_sends_the_deployment_model_with_the_api_key_and_the_revision_header",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g46-plugin-proxy"
+rows = [
+  "A2-g46:GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD /plugin-proxy/{plugin_name}/{path:path}",
+]
+tests = [
+  "http_identity::admin_ui_plugins::the_proxy_carries_a_logged_in_administrators_request_and_nobody_elses",
+  "http_identity::admin_ui_plugins::a_write_through_the_cookie_needs_the_csrf_header_or_a_claim_for_that_plugin",
+  "http_identity::admin_ui_plugins::a_write_authorized_by_a_claim_keeps_its_method_and_counts_in_the_write_class",
+]
+kind = "local"
+fresh = "hours72"
