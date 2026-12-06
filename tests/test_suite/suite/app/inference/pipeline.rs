@@ -886,6 +886,77 @@ async fn unknown_control_names_fold_into_one_metric_label() {
     .await;
 }
 
+/// User ruling 2026-12-06 (ruling 97): a client output cap is never lowered on a fallback. In a
+/// chain of a small group (mistral-tiny, 8191 output tokens) and a big one (codestral, 128000),
+/// the small group is skipped and the big one receives the cap as asked; a chain of small groups
+/// only answers the original upstream error and says how many were skipped.
+#[tokio::test]
+async fn a_fallback_too_small_for_the_client_cap_is_skipped_and_the_cap_is_never_lowered() {
+    bounded(async {
+        let mut rig = Rig::open("inf_fallback_capacity", Setup::default()).await;
+        let small_proxy = recorder().await;
+        let big_proxy = recorder().await;
+        let small = rig
+            .group("small", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        rig.deployment(small, "mistral", base_of(small_proxy.addr()), "mistral-tiny")
+            .await;
+        let big = rig.group("big", ModelGroupKind::Exact, quick(|_| {})).await;
+        rig.deployment(big, "mistral", base_of(big_proxy.addr()), "codestral-latest")
+            .await;
+        let mixed = rig
+            .group(
+                "mixed",
+                ModelGroupKind::Exact,
+                quick(|routing| routing.fallbacks.generic = vec![small, big]),
+            )
+            .await;
+        rig.deployment(mixed, "mistral", closed_base(), "mistral-large-latest")
+            .await;
+        let small_only = rig
+            .group(
+                "small-only",
+                ModelGroupKind::Exact,
+                quick(|routing| routing.fallbacks.generic = vec![small]),
+            )
+            .await;
+        rig.deployment(small_only, "mistral", closed_base(), "mistral-large-latest")
+            .await;
+        rig.publish().await;
+        let asked = |model: &str| {
+            json!({"model": model, "max_tokens": 100_000,
+                   "messages": [{"role": "user", "content": "hi"}],
+                   "litellm": {"num_retries": 0}})
+        };
+        let served = rig.call(asked("mixed"), &[]).await;
+        assert!(
+            matches!(served, Err(AppError::UpstreamFallbacksSkipped { skipped: 1, .. })),
+            "the big fallback failed too and the small one left was skipped: {served:?}"
+        );
+        assert!(
+            small_proxy.captured_requests().is_empty(),
+            "the small fallback is skipped"
+        );
+        let sent = body_of(&big_proxy.captured_requests()[0])["max_tokens"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(sent, 100_000, "the big fallback receives the cap as asked");
+
+        let skipped = rig.call(asked("small-only"), &[]).await;
+        assert!(
+            matches!(
+                &skipped,
+                Err(AppError::UpstreamFallbacksSkipped { error, skipped: 1 })
+                    if error.class == UpstreamErrorClass::Connection
+            ),
+            "{skipped:?}"
+        );
+        assert!(small_proxy.captured_requests().is_empty());
+        rig.close().await;
+    })
+    .await;
+}
+
 /// User ruling 2026-12-06: a group whose deployments refuse the bound for a reason other than a
 /// price (refused under a hard budget only) and for a missing price is refused under every scope,
 /// whichever deployment comes first, so the router never picks the unpriced one on a zero bound.

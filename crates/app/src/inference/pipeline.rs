@@ -106,6 +106,10 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) body: Value,
     pub(super) frozen: FrozenRequest,
     pub(super) max_output: u64,
+    /// The output cap the client asked for (`max_tokens` or its protocol's equivalent); `None` when
+    /// the gateway chose `max_output` itself. A client cap is never lowered: a fallback group
+    /// whose capacity is below it is skipped (user ruling 2026-12-06, ruling 97).
+    pub(super) requested_output: Option<u64>,
     pub(super) input: InputTokens,
     pub(super) price: PriceVersion,
     /// The snapshot the price version and the catalog rows of this call come from.
@@ -792,6 +796,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         // the candidate groups the caller may use, never over an empty set (§8.24.1).
         let smart = self.smart_state(&snapshot, &principal, &row, E::max_tokens(&req))?;
         let rows = bound_rows(&snapshot, &principal, row.id, smart.as_ref());
+        let requested_output = E::GENERATES.then(|| E::max_tokens(&req)).flatten();
         let max_output = if E::GENERATES {
             let cap = self.output_cap_over(
                 &snapshot,
@@ -877,6 +882,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             body: value,
             frozen,
             max_output,
+            requested_output,
             price,
             snapshot: Arc::clone(&snapshot),
             fallbacks,

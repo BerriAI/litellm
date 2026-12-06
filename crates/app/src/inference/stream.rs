@@ -331,10 +331,12 @@ impl ErrorFields {
 
     fn of(e: &AppError) -> ErrorFields {
         match e {
-            AppError::Upstream(error) => ErrorFields {
-                message: e.client_message(),
-                ..ErrorFields::upstream(error)
-            },
+            AppError::Upstream(error) | AppError::UpstreamFallbacksSkipped { error, .. } => {
+                ErrorFields {
+                    message: e.client_message(),
+                    ..ErrorFields::upstream(error)
+                }
+            }
             AppError::Plugin(rejection) => ErrorFields {
                 kind: "invalid_request_error",
                 messages_kind: "invalid_request_error",

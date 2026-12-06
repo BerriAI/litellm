@@ -228,10 +228,24 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 if st.path.len() > 1 {
                     self.svc.service_metrics.fallback_outcome(false);
                 }
+                let skipped =
+                    class.map_or(0, |class| self.skipped_for_capacity(f, &st.path, class));
                 return Err(match (st.last.take(), st.last_route.take()) {
                     (Some(upstream), ..) => {
                         self.record_request_end(f, &upstream).await;
-                        AppError::Upstream(upstream)
+                        if skipped > 0 {
+                            tracing::info!(
+                                event = "fallbacks_skipped_for_capacity",
+                                skipped,
+                                requested_output = ?f.requested_output,
+                            );
+                            AppError::UpstreamFallbacksSkipped {
+                                error: upstream,
+                                skipped,
+                            }
+                        } else {
+                            AppError::Upstream(upstream)
+                        }
                     }
                     (None, ..) if st.bridged.is_some() => AppError::BridgeUnavailable {
                         from: E::PROTOCOL,
@@ -301,15 +315,56 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         }
     }
 
-    /// The first group of the fallback chain for `class` that was not tried yet (§6.3).
+    /// The first group of the fallback chain for `class` that was not tried yet (§6.3) and whose
+    /// models can produce the client's output cap: a group below it is skipped, never served at a
+    /// lower cap (user ruling 2026-12-06, ruling 97).
     pub(super) fn next_target(
         &self,
         f: &Frozen<E>,
         path: &[ModelGroupId],
         class: UpstreamErrorClass,
     ) -> Option<ResolvedModel> {
+        self.untried_fallbacks(f, path, class)
+            .into_iter()
+            .find(|target| self.fits_requested_output(f, target))
+    }
+
+    /// How many untried fallback groups for `class` were skipped because their models cannot
+    /// produce the client's output cap (ruling 97).
+    fn skipped_for_capacity(
+        &self,
+        f: &Frozen<E>,
+        path: &[ModelGroupId],
+        class: UpstreamErrorClass,
+    ) -> u32 {
+        let skipped = self
+            .untried_fallbacks(f, path, class)
+            .iter()
+            .filter(|target| !self.fits_requested_output(f, target))
+            .count();
+        u32::try_from(skipped).unwrap_or(u32::MAX)
+    }
+
+    /// Whether `target`'s models can produce the output cap the client asked for; a call without
+    /// one, or a group whose capacity is unknown, fits.
+    fn fits_requested_output(&self, f: &Frozen<E>, target: &ResolvedModel) -> bool {
+        let Some(asked) = f.requested_output else {
+            return true;
+        };
+        let rows = group_deployments(&f.snapshot, &f.principal, target.group);
+        context_capacity(&f.snapshot, &rows, target.captured.as_deref())
+            .is_none_or(|capacity| capacity >= asked)
+    }
+
+    /// The groups of the fallback chain for `class` not tried yet, in chain order.
+    fn untried_fallbacks(
+        &self,
+        f: &Frozen<E>,
+        path: &[ModelGroupId],
+        class: UpstreamErrorClass,
+    ) -> Vec<ResolvedModel> {
         if f.controls.disable_fallbacks == Some(true) || f.single_attempt() {
-            return None;
+            return Vec::new();
         }
         let request_list = match class {
             UpstreamErrorClass::ContextWindow if !f.fallbacks.context_window.is_empty() => {
@@ -330,7 +385,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 request_list,
             )
             .into_iter()
-            .find(|target| !path.contains(&target.group))
+            .filter(|target| !path.contains(&target.group))
+            .collect()
     }
 
     async fn drive_target(
@@ -1809,7 +1865,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             Some(f.max_output),
             capacity,
         )?;
-        Ok(own.min(f.max_output))
+        // Only what the gateway chose itself above the client's cap (a group default, a tier's
+        // raise) is fitted to the fallback group; the client's cap is never lowered, since a group
+        // that cannot produce it was skipped (`next_target`, user ruling 2026-12-06, ruling 97).
+        Ok(own.min(f.max_output).max(f.requested_output.unwrap_or(0)))
     }
 }
 
