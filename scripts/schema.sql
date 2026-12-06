@@ -325,7 +325,7 @@ CREATE TABLE sandbox_profiles (
   disk_mib bigint CHECK (disk_mib > 0), pids integer CHECK (pids > 0),
   max_session_seconds integer NOT NULL CHECK (max_session_seconds > 0), max_turn_seconds integer NOT NULL CHECK (max_turn_seconds > 0),
   egress_policy jsonb NOT NULL DEFAULT '{"mode":"deny_all_except_gateway"}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
-  price_per_second numeric CHECK (price_per_second >= 0), price_per_session numeric CHECK (price_per_session >= 0),
+  price_per_second numeric NOT NULL CHECK (price_per_second >= 0), price_per_session numeric NOT NULL CHECK (price_per_session >= 0),
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
