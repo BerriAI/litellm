@@ -545,7 +545,7 @@ class TokenRates:
         return self.output_rate if self.reasoning_rate is None else self.reasoning_rate
 
 
-def _parse_off_peak_rate(value: object) -> float | None:
+def parse_off_peak_rate(value: object) -> float | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
@@ -559,7 +559,7 @@ def _parse_off_peak_rate(value: object) -> float | None:
 
 
 def _off_peak_rate(off_peak: Mapping[str, object], key: str, standard_rate: float) -> float:
-    parsed: Final = _parse_off_peak_rate(off_peak.get(key))
+    parsed: Final = parse_off_peak_rate(off_peak.get(key))
     return standard_rate if parsed is None else parsed
 
 
@@ -583,7 +583,7 @@ def apply_off_peak_pricing(model_info: ModelInfo, current_time: datetime | None,
     off_peak: Final = _open_off_peak_block(model_info, current_time)
     if off_peak is None:
         return rates
-    off_peak_reasoning_rate: Final = _parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
+    off_peak_reasoning_rate: Final = parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
     return TokenRates(
         input_rate=_off_peak_rate(off_peak, "input_cost_per_token", rates.input_rate),
         output_rate=_off_peak_rate(off_peak, "output_cost_per_token", rates.output_rate),
@@ -1375,7 +1375,7 @@ def _resolve_billed_reasoning_rate(
 ) -> float:
     off_peak: Final = _open_off_peak_block(model_info, current_time)
     off_peak_reasoning_rate: Final = (
-        None if off_peak is None else _parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
+        None if off_peak is None else parse_off_peak_rate(off_peak.get("output_cost_per_reasoning_token"))
     )
     if off_peak_reasoning_rate is not None:
         return off_peak_reasoning_rate

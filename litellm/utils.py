@@ -3471,14 +3471,19 @@ def _rate_table_with_flat_prices(
             kept: Final = _without_overridden_rates(rates, overridden_fields)
             if not preserve_off_peak_precedence:
                 return dict(kept)
-            # Dropping a set off-peak rate can resurrect an older priority or threshold rate.
+
+            from litellm.litellm_core_utils.llm_cost_calc.utils import parse_off_peak_rate
+
+            overrides: Final = itertools.chain.from_iterable(
+                zip(_DIRECTION_RATE_FIELDS[direction], itertools.repeat(flat_price))
+                for direction, flat_price in flat_prices.items()
+            )
             return {
                 **kept,
                 **{
-                    rate: flat_price
-                    for direction, flat_price in flat_prices.items()
-                    for rate in _DIRECTION_RATE_FIELDS[direction]
-                    if rates.get(rate) is not None
+                    rate: price if parse_off_peak_rate(rates[rate]) is not None else rates[rate]
+                    for rate, price in overrides
+                    if rate in rates
                 },
             }
     except ValidationError:
@@ -3495,8 +3500,8 @@ def without_overridden_price_variants(
     """A caller's flat ``input_cost_per_token`` / ``output_cost_per_token`` is that direction's price above every
     token threshold, for every service tier and batch, in every ``tiered_pricing`` tier and off-peak window, so each
     inherited rate that would stand in for it there, the reasoning-token rate included for output, is dropped, and
-    each tier carries the flat price instead. Scheduled windows can also carry the flat price in place of any rate
-    they set, so they still take precedence over the regular rate for that field while the window is open."""
+    each tier carries the flat price instead. Scheduled windows can carry the flat price in place of a rate
+    that billing would apply, so they still take precedence while the window is open."""
     flat_prices: Final = MappingProxyType(
         {cost_field: value[cost_field] for cost_field in _TOKEN_COST_FIELDS if value.get(cost_field) is not None}
     )
