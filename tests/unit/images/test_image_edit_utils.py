@@ -630,7 +630,7 @@ def test_recraft_image_edit_config():
     config = RecraftImageEditConfig()
 
     supported_params = config.get_supported_openai_params("recraftv3")
-    expected_params = ["n", "response_format", "style"]
+    expected_params = ["n", "response_format", "style", "strength", "negative_prompt", "style_id"]
     assert supported_params == expected_params
 
     image_edit_params = ImageEditOptionalRequestParams(

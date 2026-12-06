@@ -1,12 +1,15 @@
 import json
+import re
 from io import BufferedReader, BytesIO
-from typing import Dict, List
+from typing import Dict, Final, List
 from unittest.mock import MagicMock, mock_open, patch
 
 import httpx
 import pytest
+import respx
+from pydantic import TypeAdapter
 
-
+import litellm
 from litellm.llms.recraft.image_edit.transformation import RecraftImageEditConfig
 from litellm.types.images.main import ImageEditOptionalRequestParams
 from litellm.types.router import GenericLiteLLMParams
@@ -67,9 +70,7 @@ class TestRecraftImageEditTransformation:
         # Check that files contains the image
         assert len(files) == 1
         assert files[0][0] == "image"  # field name
-        assert (
-            files[0][1][0] == "image.png"
-        )  # filename (default for non-BufferedReader)
+        assert files[0][1][0] == "image.png"  # filename (default for non-BufferedReader)
         assert files[0][1][1] == image  # file object
 
     def test_get_image_files_for_request_single_image(self):
@@ -162,7 +163,7 @@ class TestRecraftImageEditTransformation:
         mock_response.status_code = 500
         mock_response.headers = {}
 
-        with pytest.raises(Exception, match='Error transforming image edit response: Invalid JSON: line') as exc_info:
+        with pytest.raises(Exception, match="Error transforming image edit response: Invalid JSON: line") as exc_info:
             self.config.transform_image_edit_response(
                 model=self.model,
                 raw_response=mock_response,
@@ -178,3 +179,31 @@ class TestRecraftImageEditTransformation:
                 raw_response=httpx.Response(200, json=5),
                 logging_obj=self.logging_obj,
             )
+
+
+@pytest.mark.respx()
+def test_image_edit_sends_the_strength_and_v3_fields_the_caller_set(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://external.api.recraft.ai/v1/images/imageToImage").mock(
+        return_value=httpx.Response(200, json={"created": 1, "data": [{"url": "https://img.example/out.webp"}]})
+    )
+
+    _ = litellm.image_edit(
+        model="recraft/recraftv3",
+        image=BytesIO(b"fake-png"),
+        prompt="make it winter",
+        api_key="test-key",
+        strength=0.5,
+        negative_prompt="people",
+        style_id="229b2a75-05e4-4580-85f9-b47ee521a00d",
+    )
+
+    sent: Final = dict(
+        (name.decode(), value.decode())
+        for name, value in TypeAdapter(list[tuple[bytes, bytes]]).validate_python(
+            re.findall(rb'name="([^"]+)"\r\n(?:[^\r\n]+\r\n)*\r\n(.*?)\r\n--', route.calls.last.request.content, re.S)
+        )
+    )
+    # Request fields from https://www.recraft.ai/docs/api-reference/tools/image-to-image.md (checked 2026-12-06).
+    assert sent["strength"] == "0.5"
+    assert sent["negative_prompt"] == "people"
+    assert sent["style_id"] == "229b2a75-05e4-4580-85f9-b47ee521a00d"
