@@ -20,6 +20,11 @@ class PanwPrismaAirsGuardrailConfigModel(GuardrailConfigModel):
         description="PANW Prisma AIRS security profile name configured in Strata Cloud Manager. Optional if API key has a linked profile.",
     )
 
+    allow_request_profile_override: bool = Field(
+        default=False,
+        description="Let a request pick the AIRS profile through its metadata (`profile_name` or `profile_id`, also under `requester_metadata`). When False, every scan uses the configured `profile_name`, or the profile linked to the API key.",
+    )
+
     app_name: str | None = Field(
         default=None,
         description="Application name for tracking this LiteLLM instance in Prisma AIRS analytics and dashboards. Defaults to 'LiteLLM' if not specified.",
