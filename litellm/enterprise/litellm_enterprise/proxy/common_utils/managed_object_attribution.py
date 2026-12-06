@@ -7,11 +7,11 @@ key, team, organization, user, end user, and tags carry the spend.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain
-from typing import TYPE_CHECKING, Final, Protocol, TypeGuard, cast
+from typing import TYPE_CHECKING, Final, Protocol, TypeGuard, TypeVar, cast
 
 from pydantic import TypeAdapter
 
@@ -19,6 +19,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import CLI_SESSION_KEY_PREFIX
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
 from litellm.repositories.organization_repository import OrganizationRepository
+from litellm.repositories.project_repository import ProjectRepository
 from litellm.repositories.table_repositories import (
     DeletedVerificationTokenRepository,
     DeprecatedVerificationTokenRepository,
@@ -34,6 +35,9 @@ if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.utils import PrismaClient
     from litellm.repositories.prisma_protocols import TableActions
+
+
+_Row = TypeVar("_Row")
 
 
 class ManagedObjectRow(Protocol):
@@ -72,6 +76,9 @@ class ManagedObjectRow(Protocol):
 
     @property
     def team_id(self) -> str | None: ...
+
+    @property
+    def project_id(self) -> str | None: ...
 
     @property
     def request_tags(self) -> object: ...
@@ -126,11 +133,17 @@ def _deleted_team_table(prisma_client: PrismaClient) -> TableActions[prisma_mode
     return TeamRepository(prisma_client).deleted_table
 
 
+def _project_table(prisma_client: PrismaClient) -> TableActions[prisma_models.LiteLLM_ProjectTable]:
+    return ProjectRepository(prisma_client).table
+
+
 @dataclass(frozen=True, slots=True)
 class _CreatorRows:
     key: prisma_models.LiteLLM_VerificationToken | None
     team: prisma_models.LiteLLM_TeamTable | None
     user: prisma_models.LiteLLM_UserTable | None
+    project_id: str | None
+    project: prisma_models.LiteLLM_ProjectTable | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,7 +194,7 @@ def _customer_metadata(job: ManagedObjectRow) -> Mapping[str, object]:
 class ManagedObjectCreatorAttribution:
     """Rebuilds the spend-tracking metadata of whoever created a managed object, so the poll
     job's spend row is attributed like the creating request: key hash, team, organization,
-    user, aliases, tags, and the creating key's project and its alias.
+    user, aliases, tags, and the creator's project and its alias.
 
     Rows created before api_key and request_tags were persisted carry only created_by and
     team_id, and fall back to those. A named creating key owns user_api_key_alias; when it
@@ -189,6 +202,9 @@ class ManagedObjectCreatorAttribution:
     user's alias, because a resolvable name is more useful on the spend row than a null.
     user_api_key_org_id is resolved too: the spend update writer reads it off this metadata
     to increment organization spend, so leaving it out drops the cost from org accounting.
+    The project is the one the creator had at create, stored on the row because a JWT or
+    custom auth creator has no key row to read it from; rows from before that column fall
+    back to the creating key's current project.
     A background response also carries its end user,
     and the key, team, and user budgets and per-model budgets, the way the read that billed it
     before did, and never names a key-scoped creator as its user. A key that sets no budget of
@@ -227,10 +243,14 @@ class ManagedObjectCreatorAttribution:
     async def _read_response_creator(self, job: ManagedObjectRow, object_id: str) -> ResponseCreator:
         api_key: Final = getattr(job, "api_key", None)
         team_id: Final = getattr(job, "team_id", None)
+        key: Final = await self._live_key_row(api_key, job.created_by)
+        project_id: Final = _creator_project_id(job, key)
         rows: Final = _CreatorRows(
-            key=await self._live_key_row(api_key, job.created_by),
+            key=key,
             team=await self._live_team_row(team_id, job.created_at),
             user=await self._user_row(object_id, _creator_user_id(job.created_by)),
+            project_id=project_id,
+            project=await self._project_row(object_id, project_id, key),
         )
         return ResponseCreator(
             metadata=await self._response_creator_metadata(job, object_id, rows),
@@ -246,7 +266,7 @@ class ManagedObjectCreatorAttribution:
     ) -> Mapping[str, object]:
         return {
             **_response_creator_metadata(job, rows),
-            **_project_model_budget_metadata(rows.key),
+            **_project_model_budget_metadata(rows),
             **await self._organization_and_tag_model_budget_metadata(job, object_id, rows),
         }
 
@@ -320,10 +340,29 @@ class ManagedObjectCreatorAttribution:
         )
 
     async def _rows(self, job: ManagedObjectRow, object_id: str) -> _CreatorRows:
+        key: Final = await self._key_row(object_id, getattr(job, "api_key", None), job.created_by)
+        project_id: Final = _creator_project_id(job, key)
         return _CreatorRows(
-            key=await self._key_row(object_id, getattr(job, "api_key", None), job.created_by),
+            key=key,
             team=await self._team_row(object_id, getattr(job, "team_id", None)),
             user=await self._user_row(object_id, _creator_user_id(job.created_by)),
+            project_id=project_id,
+            project=await self._project_row(object_id, project_id, key),
+        )
+
+    async def _project_row(
+        self, object_id: str, project_id: str | None, key: prisma_models.LiteLLM_VerificationToken | None
+    ) -> prisma_models.LiteLLM_ProjectTable | None:
+        if not project_id:
+            return None
+        if key is not None and key.project_id == project_id and key.litellm_project_table is not None:
+            return key.litellm_project_table
+        return await self._logged_lookup(
+            f"project {project_id}",
+            object_id,
+            lambda: _project_table(self._prisma_client).find_unique(
+                where={"project_id": project_id}, include={"litellm_budget_table": True}
+            ),
         )
 
     async def _user_row(self, object_id: str, user_id: str | None) -> prisma_models.LiteLLM_UserTable | None:
@@ -331,20 +370,16 @@ class ManagedObjectCreatorAttribution:
         find_unique(where={"user_id": None}) raises, so those resolve no row."""
         if not user_id:
             return None
-        try:
-            return await _user_table(self._prisma_client).find_unique(where={"user_id": user_id})
-        except Exception as e:
-            verbose_proxy_logger.error(f"{self._poller_name}: could not look up user {user_id} for {object_id}: {e}")
-            return None
+        return await self._logged_lookup(
+            f"user {user_id}",
+            object_id,
+            lambda: _user_table(self._prisma_client).find_unique(where={"user_id": user_id}),
+        )
 
     async def _key_row(
         self, object_id: str, api_key: str | None, created_by: str | None
     ) -> prisma_models.LiteLLM_VerificationToken | None:
-        try:
-            return await self._live_key_row(api_key, created_by)
-        except Exception as e:
-            verbose_proxy_logger.error(f"{self._poller_name}: could not look up the creating key for {object_id}: {e}")
-            return None
+        return await self._logged_lookup("the creating key", object_id, lambda: self._live_key_row(api_key, created_by))
 
     async def _live_key_row(
         self, api_key: str | None, created_by: str | None
@@ -360,10 +395,15 @@ class ManagedObjectCreatorAttribution:
         )
 
     async def _team_row(self, object_id: str, team_id: str | None) -> prisma_models.LiteLLM_TeamTable | None:
+        return await self._logged_lookup(f"team {team_id}", object_id, lambda: self._live_team_row(team_id))
+
+    async def _logged_lookup(
+        self, what: str, object_id: str, lookup: Callable[[], Awaitable[_Row | None]]
+    ) -> _Row | None:
         try:
-            return await self._live_team_row(team_id)
+            return await lookup()
         except Exception as e:
-            verbose_proxy_logger.error(f"{self._poller_name}: could not look up team {team_id} for {object_id}: {e}")
+            verbose_proxy_logger.error(f"{self._poller_name}: could not look up {what} for {object_id}: {e}")
             return None
 
     async def _live_team_row(
@@ -414,12 +454,12 @@ def _model_budgets_by_id(rows_by_id: Iterable[tuple[object, object]]) -> Mapping
     }
 
 
-def _project_model_budget_metadata(key: object) -> Mapping[str, object]:
-    return {
-        "user_api_key_project_model_max_budgets": _model_budgets_by_id(
-            ((getattr(key, "project_id", None), getattr(key, "litellm_project_table", None)),)
-        )
-    }
+def _creator_project_id(job: ManagedObjectRow, key: object) -> str | None:
+    return getattr(job, "project_id", None) or getattr(key, "project_id", None)
+
+
+def _project_model_budget_metadata(rows: _CreatorRows) -> Mapping[str, object]:
+    return {"user_api_key_project_model_max_budgets": _model_budgets_by_id(((rows.project_id, rows.project),))}
 
 
 def _shared_metadata(job: ManagedObjectRow, rows: _CreatorRows) -> Mapping[str, object]:
@@ -433,8 +473,8 @@ def _shared_metadata(job: ManagedObjectRow, rows: _CreatorRows) -> Mapping[str, 
         "user_api_key": api_key,
         "user_api_key_hash": api_key,
         "user_api_key_team_id": team_id,
-        "user_api_key_project_id": getattr(rows.key, "project_id", None),
-        "user_api_key_project_alias": getattr(getattr(rows.key, "litellm_project_table", None), "project_alias", None),
+        "user_api_key_project_id": rows.project_id,
+        "user_api_key_project_alias": getattr(rows.project, "project_alias", None),
         **(
             {
                 "user_api_key_user_email": getattr(rows.user, "user_email", None),
