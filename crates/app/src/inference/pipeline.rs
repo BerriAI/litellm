@@ -1054,13 +1054,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         for row in rows {
             match self.bound_of(snapshot, frozen, price, row, captured) {
                 Ok(bound) => bounds.push(bound),
-                Err(reason) => {
-                    if refusal.is_none_or(|held| {
-                        !held.refused_under_every_scope() && reason.refused_under_every_scope()
-                    }) {
-                        refusal = Some(reason);
-                    }
-                }
+                Err(reason) => refusal = Some(Unboundable::stricter(refusal, reason)),
             }
         }
         let unbounded = |reason: Unboundable| Bound {

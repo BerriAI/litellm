@@ -387,7 +387,7 @@ async fn fine_tune_bound_is_tokens_times_epochs_and_auto_uses_the_configured_max
 }
 
 #[tokio::test]
-async fn fine_tune_without_a_training_price_is_unboundable_and_refused_under_a_hard_budget() {
+async fn fine_tune_without_a_training_price_is_refused_at_admission() {
     bounded(async {
         let t = tune_world("ft_unpriced", false).await;
         let owner = t.w.owner().await;

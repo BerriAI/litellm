@@ -15,7 +15,7 @@ use litellm_domain::admission::scopes::enqueued_quotas;
 use litellm_domain::billing::SettlementBasis;
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, Unboundable, UpperBound, priced_upper_bound, token_bound_usage,
+    BoundInputs, PRICE_MISSING, Unboundable, UpperBound, priced_upper_bound, token_bound_usage,
 };
 use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
@@ -556,10 +556,15 @@ impl BatchesService {
             input = input.saturating_add(row.input_tokens);
             output = output.saturating_add(row.output_tokens);
             if row.image_units > 0 {
-                unboundable = unboundable.or(Some(Unboundable {
-                    unit: "image_units",
-                    reason: "unpriced",
-                }));
+                // The batch channel prices no image unit: a missing price, refused under every
+                // scope (user ruling 2026-12-06).
+                unboundable = Some(Unboundable::stricter(
+                    unboundable,
+                    Unboundable {
+                        unit: "image_units",
+                        reason: PRICE_MISSING,
+                    },
+                ));
             }
             let priced =
                 self.price_group(snapshot, principal, deployment, row, (version, priced_at));
@@ -580,7 +585,7 @@ impl BatchesService {
                     }
                     fallback.extend(tiers);
                 }
-                Err(reason) => unboundable = unboundable.or(Some(reason)),
+                Err(reason) => unboundable = Some(Unboundable::stricter(unboundable, reason)),
             }
         }
         Ok(Plan {

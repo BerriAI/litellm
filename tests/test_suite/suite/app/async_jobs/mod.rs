@@ -265,10 +265,18 @@ pub(super) async fn world_limited(
     budget: Budget,
     rate: Option<litellm_domain::limits::RateLimits>,
 ) -> World {
+    world_with_policy(case, Some(policy(Some(budget), rate))).await
+}
+
+/// [`world_limited`] for a key whose limit policy is `key_policy` (`None`: no budget at all).
+pub(super) async fn world_with_policy(
+    case: &str,
+    key_policy: Option<litellm_domain::limits::LimitPolicy>,
+) -> World {
     let mut rig = Rig::open_full(
         case,
         Setup {
-            key_policy: Some(policy(Some(budget), rate)),
+            key_policy,
             ..Setup::default()
         },
         false,

@@ -546,6 +546,33 @@ fn a_missing_price_is_refused_under_every_scope_and_other_reasons_only_under_a_h
     }
 }
 
+/// Of several refusals of one call, the one refused under every scope decides, whatever the order;
+/// between two of the same kind the first stands.
+#[test]
+fn the_stricter_refusal_is_the_one_refused_under_every_scope_in_any_order() {
+    let missing = Unboundable {
+        unit: "image_units",
+        reason: PRICE_MISSING,
+    };
+    let uncapped = Unboundable {
+        unit: "output_text",
+        reason: "output_cap_not_enforced",
+    };
+    let other = Unboundable {
+        unit: "batch_input_bounds",
+        reason: "missing",
+    };
+    assert_eq!(Unboundable::stricter(None, uncapped), uncapped);
+    assert_eq!(Unboundable::stricter(Some(uncapped), missing), missing);
+    assert_eq!(Unboundable::stricter(Some(missing), uncapped), missing);
+    assert_eq!(Unboundable::stricter(Some(uncapped), other), uncapped);
+    let required = Unboundable {
+        unit: "cost",
+        reason: PRICE_REQUIRED,
+    };
+    assert_eq!(Unboundable::stricter(Some(missing), required), missing);
+}
+
 #[test]
 fn price_bound_overflow_is_unboundable() {
     let lowered = entry("gpt-4o");

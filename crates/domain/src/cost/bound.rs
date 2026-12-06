@@ -50,6 +50,18 @@ impl Unboundable {
             || self.reason == PRICE_REQUIRED
             || self.reason == BOUND_REQUIRED
     }
+
+    /// The refusal that decides a call with several: one refused under every scope wins over one
+    /// refused under a hard budget only, else the first stands. A call that combines a missing
+    /// price with any other refusal is therefore never admitted on a zero bound.
+    pub fn stricter(held: Option<Unboundable>, next: Unboundable) -> Unboundable {
+        match held {
+            Some(held) if held.refused_under_every_scope() || !next.refused_under_every_scope() => {
+                held
+            }
+            _ => next,
+        }
+    }
 }
 
 const MISSING_INPUT: &str = "missing_input";

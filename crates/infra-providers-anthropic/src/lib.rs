@@ -28,8 +28,8 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use litellm_domain::catalog::beta_headers::Placement;
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, Unboundable, UpperBound, apply_estimate_margin, output_cap, price_upper_bound,
-    token_bound_usage,
+    BoundInputs, PRICE_MISSING, Unboundable, UpperBound, apply_estimate_margin, output_cap,
+    price_upper_bound, token_bound_usage,
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
@@ -539,22 +539,28 @@ fn has_remote_content(body: &FrozenBody) -> bool {
 }
 
 /// A billed feature the bound cannot price: server tools, MCP connectors, containers and
-/// non-standard speed (§7.3.8 matrix, [A5][A6]).
+/// non-standard speed (§7.3.8 matrix, [A5][A6]). The speed tier has no price in the catalog, a
+/// missing price refused under every scope (user ruling 2026-12-06); the tool features are
+/// unbounded counts, refused under a hard budget only.
 fn unpriced_feature(request: &messages_wire::Request) -> Option<Unboundable> {
+    // The missing price is checked first, so it decides a request that also has a tool feature.
+    if request
+        .speed
+        .as_deref()
+        .is_some_and(|speed| speed != "standard")
+    {
+        return Some(fail("speed", PRICE_MISSING));
+    }
     if request.tools.iter().flatten().any(|tool| !tool.is_custom()) {
         return Some(fail("server_tool_calls", "unbounded"));
     }
     if request.mcp_servers.is_some() {
         return Some(fail("server_tool_calls", "mcp_unbounded"));
     }
-    if request.container.is_some() {
-        return Some(fail("server_tool_calls", "container_unbounded"));
-    }
     request
-        .speed
-        .as_deref()
-        .filter(|speed| *speed != "standard")
-        .map(|_| fail("speed", "unpriced"))
+        .container
+        .is_some()
+        .then_some(fail("server_tool_calls", "container_unbounded"))
 }
 
 fn chat_has_server_tools(request: &chat_wire::Request) -> bool {
