@@ -4,7 +4,7 @@ import json
 import logging
 from collections.abc import Callable, Iterator, Mapping
 from typing import Final
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -23,7 +23,6 @@ from litellm.constants import (
 )
 from litellm.llms.cohere.chat.transformation import CohereChatConfig
 from litellm.llms.cohere.chat.v2_transformation import CohereV2ChatConfig
-from unittest.mock import AsyncMock, patch
 
 COHERE_V1_CHAT_URL: Final = "https://api.cohere.ai/v1/chat"
 COHERE_V2_CHAT_URL: Final = "https://api.cohere.com/v2/chat"
@@ -453,9 +452,9 @@ async def test_cohere_v2_chat_completion(respx_mock: respx.MockRouter, sync_mode
     }
     assert response.choices[0].message.content == "3+3 equals 6."
     assert response.choices[0].finish_reason == "stop"
-    assert response.usage.prompt_tokens == 211
+    assert response.usage.prompt_tokens == 17
     assert response.usage.completion_tokens == 9
-    assert response.usage.total_tokens == 220
+    assert response.usage.total_tokens == 26
 
 
 @pytest.mark.usefixtures("_cohere_httpx_transport")
@@ -472,6 +471,7 @@ async def test_cohere_v2_streaming(respx_mock: respx.MockRouter, stream: bool) -
         {"type": "content-delta", "index": 0, "delta": {"message": {"content": {"text": "Once upon"}}}},
         {"type": "content-delta", "index": 0, "delta": {"message": {"content": {"text": " a time"}}}},
         {"type": "content-end", "index": 0},
+        {"type": "message-end", "delta": {"finish_reason": "COMPLETE"}},
     )
     respx_mock.post(COHERE_V2_CHAT_URL).mock(
         return_value=(
@@ -1463,3 +1463,532 @@ def test_cohere_v2_pre_call_checks_skip_a_deployment_without_json_mode() -> None
     )
 
     assert picked["litellm_params"]["model"] == f"cohere_chat/{JSON_SCHEMA_MODEL}"
+
+
+ARITHMETIC_QUESTION: Final = {"role": "user", "content": "What is 17 * 23?"}
+COHERE_THINKING_USAGE: Final = {
+    "billed_units": {"input_tokens": 12, "output_tokens": 30},
+    "tokens": {"input_tokens": 66, "output_tokens": 38, "reasoning_tokens": 35},
+}
+
+
+def _cohere_v2_ndjson(events: tuple[dict[str, object], ...]) -> httpx.Response:
+    return httpx.Response(200, content="".join(json.dumps(event) + "\n" for event in events).encode())
+
+
+def _cohere_v2_content_events(index: int, part_type: str, pieces: tuple[str, ...]) -> tuple[dict[str, object], ...]:
+    return (
+        {"type": "content-start", "index": index, "delta": {"message": {"content": {"type": part_type, part_type: ""}}}},
+        *(
+            {"type": "content-delta", "index": index, "delta": {"message": {"content": {part_type: piece}}}}
+            for piece in pieces
+        ),
+        {"type": "content-end", "index": index},
+    )
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_cohere_v2_response_returns_thinking_and_reasoning_tokens(
+    respx_mock: respx.MockRouter, sync_mode: bool
+) -> None:
+    respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                **_cohere_v2_response(
+                    {
+                        "content": [
+                            {"type": "thinking", "thinking": "17 * 20 is 340, "},
+                            {"type": "thinking", "thinking": "plus 17 * 3 is 391."},
+                            {"type": "text", "text": "391"},
+                        ]
+                    }
+                ),
+                "usage": COHERE_THINKING_USAGE,
+            },
+        )
+    )
+    kwargs: Final = {
+        "model": f"cohere_chat/v2/{REASONING_MODEL}",
+        "messages": [ARITHMETIC_QUESTION],
+        "api_key": "cohere-test-key",
+    }
+
+    response: Final = litellm.completion(**kwargs) if sync_mode else await litellm.acompletion(**kwargs)
+
+    assert response.choices[0].message.content == "391"
+    assert response.choices[0].message.reasoning_content == "17 * 20 is 340, plus 17 * 3 is 391."
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (12, 30)
+    assert response.usage.completion_tokens_details.reasoning_tokens == 35
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+def test_cohere_v2_tool_call_response_keeps_its_thinking(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=_cohere_v2_response(
+                {
+                    "content": [{"type": "thinking", "thinking": "I need the weather for Paris."}],
+                    "tool_calls": [
+                        {
+                            "id": "get_weather_0",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                        }
+                    ],
+                },
+                finish_reason="TOOL_CALL",
+            ),
+        )
+    )
+
+    response: Final = litellm.completion(
+        model=f"cohere_chat/v2/{REASONING_MODEL}",
+        messages=[WEATHER_QUESTION],
+        tools=[WEATHER_TOOL],
+        api_key="cohere-test-key",
+    )
+
+    message: Final = response.choices[0].message
+    assert message.reasoning_content == "I need the weather for Paris."
+    assert [(call.id, json.loads(call.function.arguments)) for call in message.tool_calls] == [
+        ("get_weather_0", {"city": "Paris"})
+    ]
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_cohere_v2_stream_returns_thinking_and_cohere_usage(respx_mock: respx.MockRouter, sync_mode: bool) -> None:
+    respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        return_value=_cohere_v2_ndjson(
+            (
+                {"type": "message-start", "id": "7f3e", "delta": {"message": {"role": "assistant"}}},
+                *_cohere_v2_content_events(0, "thinking", ("17 * 20 is 340, ", "plus 17 * 3 is 391.")),
+                *_cohere_v2_content_events(1, "text", ("39", "1")),
+                {"type": "message-end", "delta": {"finish_reason": "COMPLETE", "usage": COHERE_THINKING_USAGE}},
+            )
+        )
+    )
+    kwargs: Final = {
+        "model": f"cohere_chat/v2/{REASONING_MODEL}",
+        "messages": [ARITHMETIC_QUESTION],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "api_key": "cohere-test-key",
+    }
+
+    chunks: Final = (
+        list(litellm.completion(**kwargs))
+        if sync_mode
+        else [chunk async for chunk in await litellm.acompletion(**kwargs)]
+    )
+    rebuilt: Final = litellm.stream_chunk_builder(chunks)
+
+    assert rebuilt is not None
+    assert rebuilt.choices[0].message.content == "391"
+    assert rebuilt.choices[0].message.reasoning_content == "17 * 20 is 340, plus 17 * 3 is 391."
+    assert rebuilt.choices[0].finish_reason == "stop"
+    assert (rebuilt.usage.prompt_tokens, rebuilt.usage.completion_tokens) == (12, 30)
+    assert rebuilt.usage.completion_tokens_details.reasoning_tokens == 35
+    assert len({chunk.id for chunk in chunks}) == 1
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+async def test_cohere_v2_stream_returns_thinking_before_tool_calls(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        return_value=_cohere_v2_ndjson(
+            (
+                {"type": "message-start", "id": "9a1c", "delta": {"message": {"role": "assistant"}}},
+                *_cohere_v2_content_events(0, "thinking", ("Two cities, ", "two calls.")),
+                *_cohere_v2_tool_call_events(0, "get_weather_paris", "Paris"),
+                *_cohere_v2_tool_call_events(1, "get_weather_tokyo", "Tokyo"),
+                {"type": "message-end", "delta": {"finish_reason": "TOOL_CALL", "usage": COHERE_THINKING_USAGE}},
+            )
+        )
+    )
+
+    response: Final = await litellm.acompletion(
+        model=f"cohere_chat/v2/{REASONING_MODEL}",
+        messages=[{"role": "user", "content": "What is the weather in Paris and in Tokyo?"}],
+        tools=[WEATHER_TOOL],
+        stream=True,
+        stream_options={"include_usage": True},
+        api_key="cohere-test-key",
+    )
+    rebuilt: Final = litellm.stream_chunk_builder([chunk async for chunk in response])
+
+    assert rebuilt is not None
+    assert rebuilt.choices[0].message.reasoning_content == "Two cities, two calls."
+    assert [call.id for call in rebuilt.choices[0].message.tool_calls] == ["get_weather_paris", "get_weather_tokyo"]
+    assert rebuilt.choices[0].finish_reason == "tool_calls"
+    assert rebuilt.usage.completion_tokens_details.reasoning_tokens == 35
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+def test_cohere_v2_stream_cut_off_at_max_tokens_finishes_with_length(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        return_value=_cohere_v2_ndjson(
+            (
+                {"type": "message-start", "id": "3c8e", "delta": {"message": {"role": "assistant"}}},
+                *_cohere_v2_content_events(0, "thinking", ("17 * 20 is",)),
+                {"type": "message-end", "delta": {"finish_reason": "MAX_TOKENS", "usage": COHERE_THINKING_USAGE}},
+            )
+        )
+    )
+
+    response: Final = litellm.completion(
+        model=f"cohere_chat/v2/{REASONING_MODEL}",
+        messages=[ARITHMETIC_QUESTION],
+        stream=True,
+        max_tokens=40,
+        api_key="cohere-test-key",
+    )
+    rebuilt: Final = litellm.stream_chunk_builder(list(response))
+
+    assert rebuilt is not None
+    assert rebuilt.choices[0].finish_reason == "length"
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("stream", [True, False])
+def test_cohere_v2_usage_without_billed_units_counts_cohere_tokens(respx_mock: respx.MockRouter, stream: bool) -> None:
+    usage: Final = {"tokens": COHERE_THINKING_USAGE["tokens"]}
+    respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        return_value=_cohere_v2_ndjson(
+            (
+                {"type": "message-start", "id": "5b2d", "delta": {"message": {"role": "assistant"}}},
+                *_cohere_v2_content_events(0, "text", ("391",)),
+                {"type": "message-end", "delta": {"finish_reason": "COMPLETE", "usage": usage}},
+            )
+        )
+        if stream
+        else httpx.Response(
+            200, json={**_cohere_v2_response({"content": [{"type": "text", "text": "391"}]}), "usage": usage}
+        )
+    )
+
+    response: Final = litellm.completion(
+        model=f"cohere_chat/v2/{REASONING_MODEL}",
+        messages=[ARITHMETIC_QUESTION],
+        stream=stream,
+        **({"stream_options": {"include_usage": True}} if stream else {}),
+        api_key="cohere-test-key",
+    )
+    final: Final = litellm.stream_chunk_builder(list(response)) if stream else response
+
+    assert final is not None
+    assert (final.usage.prompt_tokens, final.usage.completion_tokens, final.usage.total_tokens) == (66, 38, 104)
+    assert final.usage.completion_tokens_details.reasoning_tokens == 35
+
+
+PARIS_TOOL_CALL: Final = {
+    "id": "get_weather_0",
+    "type": "function",
+    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+}
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("assistant_turn", "cohere_turn"),
+    [
+        (
+            {"role": "assistant", "content": "391", "reasoning_content": "17 * 23 is 391."},
+            {
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "17 * 23 is 391."}, {"type": "text", "text": "391"}],
+            },
+        ),
+        (
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "391"}],
+                "thinking_blocks": [
+                    {"type": "thinking", "thinking": "17 * 20 is 340.", "signature": ""},
+                    {"type": "redacted_thinking", "data": "opaque"},
+                    {"type": "thinking", "thinking": "Plus 51 is 391.", "signature": ""},
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "17 * 20 is 340.\nPlus 51 is 391."},
+                    {"type": "text", "text": "391"},
+                ],
+            },
+        ),
+        (
+            {
+                "role": "assistant",
+                "content": "391",
+                "reasoning_content": "17 * 23 is 391.",
+                "thinking_blocks": [{"type": "thinking", "thinking": "23 * 17 is 391.", "signature": ""}],
+            },
+            {
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "17 * 23 is 391."}, {"type": "text", "text": "391"}],
+            },
+        ),
+        (
+            {
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "17 * 23 is 391."}, {"type": "text", "text": "391"}],
+                "reasoning_content": "17 * 23 is 391.",
+            },
+            {
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "17 * 23 is 391."}, {"type": "text", "text": "391"}],
+            },
+        ),
+        (
+            {"role": "assistant", "content": None, "tool_calls": [PARIS_TOOL_CALL], "reasoning_content": "Check Paris."},
+            {
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "Check Paris."}],
+                "tool_calls": [PARIS_TOOL_CALL],
+            },
+        ),
+        (
+            {"role": "assistant", "content": "", "reasoning_content": "Nothing to say."},
+            {"role": "assistant", "content": ""},
+        ),
+        (
+            {"role": "assistant", "content": "391", "thinking_blocks": [{"type": "redacted_thinking", "data": "x"}]},
+            {"role": "assistant", "content": "391"},
+        ),
+    ],
+)
+def test_cohere_v2_resent_assistant_thinking_becomes_cohere_thinking_content(
+    respx_mock: respx.MockRouter, assistant_turn: Mapping[str, object], cohere_turn: Mapping[str, object]
+) -> None:
+    follow_up: Final = {"role": "user", "content": "Now divide that by 17."}
+    route: Final = respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_response({"content": [{"type": "text", "text": "23"}]}))
+    )
+
+    litellm.completion(
+        model=f"cohere_chat/v2/{REASONING_MODEL}",
+        messages=[ARITHMETIC_QUESTION, assistant_turn, follow_up],
+        api_key="cohere-test-key",
+    )
+
+    assert _sent_body(route)["messages"] == [ARITHMETIC_QUESTION, cohere_turn, follow_up]
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("deployment", "resends_thinking"),
+    [
+        pytest.param({"litellm_params": {"model": f"cohere_chat/v2/{NON_REASONING_MODEL}"}}, False, id="listed"),
+        pytest.param({"litellm_params": {"model": "cohere_chat/v2/command-z-reasoning-unlisted"}}, True, id="unlisted"),
+        pytest.param(
+            {
+                "litellm_params": {"model": "cohere_chat/cohere-fine-tune-on-command-a"},
+                "model_info": {"base_model": f"cohere_chat/{NON_REASONING_MODEL}"},
+            },
+            False,
+            id="prefixed-base-model",
+        ),
+        pytest.param(
+            {
+                "litellm_params": {"model": "cohere_chat/cohere-fine-tune-without-reasoning"},
+                "model_info": {"supports_reasoning": False},
+            },
+            False,
+            id="deployment-declares-no-reasoning",
+        ),
+        pytest.param(
+            {
+                "litellm_params": {"model": "cohere_chat/cohere-fine-tune-priced-as-reasoning"},
+                "model_info": {"base_model": f"cohere_chat/{REASONING_MODEL}", "supports_reasoning": False},
+            },
+            False,
+            id="deployment-declares-no-reasoning-over-reasoning-base-model",
+        ),
+    ],
+)
+def test_cohere_v2_resent_thinking_goes_only_to_models_that_reason(
+    respx_mock: respx.MockRouter, deployment: Mapping[str, Mapping[str, object]], resends_thinking: bool
+) -> None:
+    follow_up: Final = {"role": "user", "content": "Now divide that by 17."}
+    route: Final = respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_response({"content": [{"type": "text", "text": "23"}]}))
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "cohere-deployment",
+                "litellm_params": {**deployment["litellm_params"], "api_key": "cohere-test-key"},
+                "model_info": deployment.get("model_info", {}),
+            }
+        ]
+    )
+    assistant_turn: Final = {"role": "assistant", "content": "391", "reasoning_content": "17 * 23 is 391."}
+    thinking_turn: Final = {
+        "role": "assistant",
+        "content": [{"type": "thinking", "thinking": "17 * 23 is 391."}, {"type": "text", "text": "391"}],
+    }
+
+    router.completion(model="cohere-deployment", messages=[ARITHMETIC_QUESTION, assistant_turn, follow_up])
+
+    sent_turn: Final = thinking_turn if resends_thinking else {"role": "assistant", "content": "391"}
+    assert _sent_body(route)["messages"] == [ARITHMETIC_QUESTION, sent_turn, follow_up]
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("alias", "resends_thinking"), [("command-z", False), ("command-z-reasoning", True), ("command-y", False)]
+)
+def test_cohere_v2_alias_resends_thinking_only_when_its_versioned_name_reasons(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, alias: str, resends_thinking: bool
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    litellm.register_model(
+        {
+            "command-z-05-2026": {"litellm_provider": "cohere_chat", "mode": "chat", "supports_reasoning": False},
+            "command-z-reasoning-05-2026": {
+                "litellm_provider": "cohere_chat",
+                "mode": "chat",
+                "supports_reasoning": True,
+            },
+            "command-y-1.0": {"litellm_provider": "cohere_chat", "mode": "chat", "supports_reasoning": False},
+        }
+    )
+    route: Final = respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_response({"content": [{"type": "text", "text": "23"}]}))
+    )
+    follow_up: Final = {"role": "user", "content": "Now divide that by 17."}
+    assistant_turn: Final = {"role": "assistant", "content": "391", "reasoning_content": "17 * 23 is 391."}
+    thinking_turn: Final = {
+        "role": "assistant",
+        "content": [{"type": "thinking", "thinking": "17 * 23 is 391."}, {"type": "text", "text": "391"}],
+    }
+
+    litellm.completion(
+        model=f"cohere_chat/v2/{alias}",
+        messages=[ARITHMETIC_QUESTION, assistant_turn, follow_up],
+        api_key="cohere-test-key",
+    )
+
+    sent_turn: Final = thinking_turn if resends_thinking else {"role": "assistant", "content": "391"}
+    assert _sent_body(route)["messages"] == [ARITHMETIC_QUESTION, sent_turn, follow_up]
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+def test_cohere_v2_conversation_resending_the_returned_message_keeps_its_thinking(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json=_cohere_v2_response(
+                    {"content": [{"type": "thinking", "thinking": "17 * 23 is 391."}, {"type": "text", "text": "391"}]}
+                ),
+            ),
+            httpx.Response(200, json=_cohere_v2_response({"content": [{"type": "text", "text": "23"}]})),
+        ]
+    )
+    follow_up: Final = {"role": "user", "content": "Now divide that by 17."}
+    first: Final = litellm.completion(
+        model=f"cohere_chat/v2/{REASONING_MODEL}", messages=[ARITHMETIC_QUESTION], api_key="cohere-test-key"
+    )
+
+    litellm.completion(
+        model=f"cohere_chat/v2/{REASONING_MODEL}",
+        messages=[ARITHMETIC_QUESTION, first.choices[0].message, follow_up],
+        api_key="cohere-test-key",
+    )
+
+    assert _sent_body(route)["messages"][1] == {
+        "role": "assistant",
+        "content": [{"type": "thinking", "thinking": "17 * 23 is 391."}, {"type": "text", "text": "391"}],
+    }
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+def test_cohere_v2_conversation_resending_a_cited_answer_sends_cohere_only_its_text(
+    respx_mock: respx.MockRouter,
+) -> None:
+    citation: Final = {
+        "start": 0,
+        "end": 3,
+        "text": "391",
+        "type": "TEXT_CONTENT",
+        "sources": [{"type": "document", "id": "doc:0", "document": {"id": "doc:0", "title": "Times table"}}],
+    }
+    route: Final = respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        side_effect=[
+            httpx.Response(
+                200, json=_cohere_v2_response({"content": [{"type": "text", "text": "391"}], "citations": [citation]})
+            ),
+            httpx.Response(200, json=_cohere_v2_response({"content": [{"type": "text", "text": "23"}]})),
+        ]
+    )
+    follow_up: Final = {"role": "user", "content": "Now divide that by 17."}
+    documents: Final = [{"data": {"title": "Times table", "snippet": "17 * 23 = 391"}}]
+    first: Final = litellm.completion(
+        model=f"cohere_chat/v2/{NON_REASONING_MODEL}",
+        messages=[ARITHMETIC_QUESTION],
+        documents=documents,
+        api_key="cohere-test-key",
+    )
+
+    litellm.completion(
+        model=f"cohere_chat/v2/{NON_REASONING_MODEL}",
+        messages=[ARITHMETIC_QUESTION, first.choices[0].message, follow_up],
+        documents=documents,
+        api_key="cohere-test-key",
+    )
+
+    assert first.choices[0].message.annotations
+    assert _sent_body(route)["messages"][1] == {"role": "assistant", "content": "391"}
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+def test_cohere_v2_tool_conversation_resending_the_returned_message_keeps_its_thinking(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json=_cohere_v2_response(
+                    {"content": [{"type": "thinking", "thinking": "Check Paris."}], "tool_calls": [PARIS_TOOL_CALL]},
+                    finish_reason="TOOL_CALL",
+                ),
+            ),
+            httpx.Response(200, json=_cohere_v2_response({"content": [{"type": "text", "text": "Sunny, 18 C."}]})),
+        ]
+    )
+    first: Final = litellm.completion(
+        model=f"cohere_chat/v2/{REASONING_MODEL}", messages=[WEATHER_QUESTION], tools=[WEATHER_TOOL], api_key="cohere-test-key"
+    )
+    tool_result: Final = {"role": "tool", "tool_call_id": "get_weather_0", "content": "18 C and sunny"}
+
+    litellm.completion(
+        model=f"cohere_chat/v2/{REASONING_MODEL}",
+        messages=[WEATHER_QUESTION, first.choices[0].message, tool_result],
+        tools=[WEATHER_TOOL],
+        api_key="cohere-test-key",
+    )
+
+    assert _sent_body(route)["messages"][1] == {
+        "role": "assistant",
+        "content": [{"type": "thinking", "thinking": "Check Paris."}],
+        "tool_calls": [PARIS_TOOL_CALL],
+    }
