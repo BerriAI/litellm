@@ -65,6 +65,7 @@ class BlobType(TypedDict, total=False):
 class GeminiFileInspectionMetadata(TypedDict, total=False):
     document_metadata: ReadOnly[Mapping[str, object]]
     spreadsheet_metadata: ReadOnly[Mapping[str, object]]
+    audio_metadata: ReadOnly[Mapping[str, object]]
     media_resolution: ReadOnly[Mapping[str, str]]
 
 
@@ -72,6 +73,7 @@ class VideoMetadataType(TypedDict, total=False):
     fps: ReadOnly[float]
     startOffset: ReadOnly[str]
     endOffset: ReadOnly[str]
+    contentLayers: ReadOnly[Sequence[str]]
 
 
 class FunctionResponsePartType(GeminiFileInspectionMetadata, total=False):
@@ -765,6 +767,11 @@ class VertexAIBatchPredictionJob(TypedDict):
     labels: NotRequired[ReadOnly[Mapping[str, str]]]
 
 
+class VertexRpcStatus(TypedDict, total=False):
+    code: ReadOnly[int]
+    message: ReadOnly[str]
+
+
 class VertexBatchPredictionResponse(TypedDict, total=False):
     name: str
     displayName: str
@@ -776,6 +783,7 @@ class VertexBatchPredictionResponse(TypedDict, total=False):
     createTime: str
     updateTime: str
     modelVersionId: str
+    error: ReadOnly[VertexRpcStatus]
 
 
 class VertexVideoImage(TypedDict, total=False):
