@@ -7,7 +7,9 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_domain::cost::version::PriceVersion;
-use litellm_domain::ids::{ApiKeyId, DeploymentId, InstanceId, ModelGroupId, OperationId};
+use litellm_domain::ids::{
+    ApiKeyId, DeploymentId, InstanceId, ModelGroupId, OperationId, RequestId,
+};
 use litellm_domain::jobs::JobKind;
 use litellm_domain::managed::ManagedId;
 use litellm_domain::money::Money;
@@ -124,6 +126,9 @@ pub struct AsyncJobRow {
 pub struct ClaimedJob {
     pub row: AsyncJobRow,
     pub facts: OperationFacts,
+    /// The gateway request that submitted the job (its operation's `request_id`): every provider
+    /// call of a poll runs within it, so the polls of a job are recorded with its submit.
+    pub request: RequestId,
 }
 
 /// What a client's cancel found.

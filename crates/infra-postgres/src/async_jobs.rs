@@ -8,8 +8,8 @@ use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{
-    ApiKeyId, CatalogVersionId, DeploymentId, InstanceId, OperationId, OrgId, ServiceAccountId,
-    TeamId, UserId,
+    ApiKeyId, CatalogVersionId, DeploymentId, InstanceId, OperationId, OrgId, RequestId,
+    ServiceAccountId, TeamId, UserId,
 };
 use litellm_domain::jobs::JobKind;
 use litellm_domain::managed::ManagedId;
@@ -178,6 +178,7 @@ struct RawClaim {
     overrides_revision: i64,
     provider: Option<String>,
     reserved: Decimal,
+    request_id: Uuid,
 }
 
 impl RawClaim {
@@ -198,6 +199,7 @@ impl RawClaim {
                 reserved: Money::new(self.reserved),
             },
             row,
+            request: RequestId::from_ulid(from_uuid(self.request_id)),
         })
     }
 }
@@ -515,7 +517,7 @@ impl AsyncJobRepo for PgAsyncJobRepo {
                           (extract(epoch from o.priced_at) * 1000000)::bigint AS "priced_us",
                           o.catalog_version_id AS "catalog_version_id!",
                           o.overrides_revision AS "overrides_revision!", o.provider,
-                          o.upper_bound AS "reserved!"
+                          o.upper_bound AS "reserved!", o.request_id AS "request_id!"
                      FROM up
                      JOIN teams t ON t.id = up.team_id
                      JOIN managed_resources r ON r.id = up.job_id
@@ -563,6 +565,7 @@ impl AsyncJobRepo for PgAsyncJobRepo {
                         overrides_revision: r.overrides_revision,
                         provider: r.provider,
                         reserved: r.reserved,
+                        request_id: r.request_id,
                     }
                     .into_claim()
                 })

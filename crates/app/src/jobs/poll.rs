@@ -29,7 +29,7 @@ use litellm_ports::billing::{
     BillingError, ReservationReason, SettleEffect, SettleOutcome, SettlementBatch, Suspension,
 };
 use litellm_ports::clock::{Clock, IdGen};
-use litellm_ports::provider::{CancelAck, UpstreamError};
+use litellm_ports::provider::{CancelAck, UpstreamError, within_request};
 use litellm_ports::resources::NewResource;
 use litellm_ports::tenancy::AuditActorKind;
 use rust_decimal::Decimal;
@@ -155,8 +155,10 @@ impl AsyncJobPoller {
         PassReport { claimed }
     }
 
+    /// Every provider call of the poll (poll, cancel, finalize) runs within the request that
+    /// submitted the job, so a recording names the polls after their submit.
     async fn poll_one(&self, claim: ClaimedJob) {
-        if let Err(error) = self.drive(&claim).await {
+        if let Err(error) = within_request(claim.request, self.drive(&claim)).await {
             tracing::error!(event = "job_poll_failed", job = %claim.row.job,
                 kind = claim.row.kind.name(), %error);
         }
