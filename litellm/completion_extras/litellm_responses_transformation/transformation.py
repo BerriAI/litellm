@@ -69,7 +69,6 @@ from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.bridges.completion_transformation import (
     CompletionTransformationBridge,
 )
-from litellm.llms.bedrock.common_utils import BEDROCK_CHAT_COMPLETIONS_ROUTE_PREFIX, bedrock_supports_openai_responses
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.responses.additional_tools import additional_tools_in_input
@@ -1563,10 +1562,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         model_info: Final = routed_model_info(litellm_params.get("model_info"))
         named_models: Final = (model, base_model) if isinstance(base_model, str) and base_model else (model,)
         supports_system_input: Final = provider in _SYSTEM_INPUT_PROVIDERS or (
-            provider == LlmProviders.BEDROCK.value
-            and bedrock_supports_openai_responses(
-                model.removeprefix(BEDROCK_CHAT_COMPLETIONS_ROUTE_PREFIX), litellm.model_cost
-            )
+            provider == LlmProviders.BEDROCK.value and litellm.BedrockOpenAIResponsesConfig.supports_model(model)
         )
         supports_prompt_cache_breakpoint: Final = any(
             supports_openai_prompt_cache_breakpoint(name, provider, model_info) for name in named_models
