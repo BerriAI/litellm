@@ -4490,6 +4490,7 @@ class LlmProviders(str, Enum):
     CURSOR = "cursor"
     BEDROCK_MANTLE = "bedrock_mantle"
     GDC = "gdc"
+    THEGRID = "thegrid"
 
 
 # Create a set of all provider values for quick lookup

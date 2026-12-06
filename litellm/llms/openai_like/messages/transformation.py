@@ -137,7 +137,7 @@ class JSONProviderAnthropicMessagesConfig(OpenAILikeAnthropicMessagesConfig):
 
     def _resolve_api_base(self, api_base: str | None) -> str:
         env_api_base: Final = get_secret_str(self._provider.api_base_env) if self._provider.api_base_env else None
-        return api_base or env_api_base or self._provider.base_url
+        return api_base or env_api_base or self._provider.default_messages_base_url()
 
     def validate_anthropic_messages_environment(
         self,
