@@ -1265,6 +1265,7 @@ def gemini_convert_messages_with_history(
     contents: Final[list[ContentType]] = []
 
     last_message_with_tool_calls = None
+    all_tool_calls: tuple[ChatCompletionAssistantToolCall, ...] = ()
 
     msg_i = 0
     tool_call_responses: list[PartType] = []
@@ -1421,6 +1422,7 @@ def gemini_convert_messages_with_history(
                     # results that follow can answer a call from any of them, not only the last.
                     if assistant_msg.get("tool_calls") or assistant_msg.get("function_call") is not None:
                         turn_tool_calls = (*turn_tool_calls, *(assistant_msg.get("tool_calls") or ()))
+                        all_tool_calls = (*all_tool_calls, *(assistant_msg.get("tool_calls") or ()))
                         last_message_with_tool_calls = {**assistant_msg, "tool_calls": list(turn_tool_calls)}
 
                 ## HANDLE SERVER-SIDE TOOL INVOCATIONS (context circulation)
@@ -1465,6 +1467,7 @@ def gemini_convert_messages_with_history(
                 _part = convert_to_gemini_tool_call_result(
                     messages[msg_i],
                     last_message_with_tool_calls,
+                    earlier_tool_calls=all_tool_calls,
                     forward_function_call_id=forward_function_call_id,
                     supports_multimodal_function_responses=supports_multimodal_function_responses,
                     custom_llm_provider=custom_llm_provider,

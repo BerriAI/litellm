@@ -7472,6 +7472,148 @@ def test_convert_gemini_tool_call_result_answers_tool_reference_only_result():
     assert result == {"function_response": {"name": "ToolSearch", "response": {"content": ""}}}
 
 
+def _messages_with_late_tool_output():
+    """Issue #55685: the exec result arrives after the model already made a sleep call."""
+    return [
+        {"role": "user", "content": "run the report"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call_exec",
+                    "type": "function",
+                    "function": {"name": "exec", "arguments": '{"cmd": "report"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_exec", "content": "started in background"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call_sleep",
+                    "type": "function",
+                    "function": {"name": "sleep", "arguments": '{"ms": 60000}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_sleep", "content": "interrupted by new output"},
+        {"role": "tool", "tool_call_id": "call_exec", "content": "exit=0, all done"},
+    ]
+
+
+def test_gemini_late_tool_output_degraded_to_user_text():
+    """A tool output for an earlier turn must become user text naming the original
+    call instead of raising "Missing corresponding tool call".
+    Fixes: https://github.com/BerriAI/litellm/issues/55685
+    """
+    contents = gemini_convert_messages_with_history(
+        messages=_messages_with_late_tool_output(), model="gemini-2.5-flash"
+    )
+
+    assert contents == [
+        {"role": "user", "parts": [{"text": "run the report"}]},
+        {"role": "model", "parts": [{"function_call": {"name": "exec", "args": {"cmd": "report"}}}]},
+        {
+            "role": "user",
+            "parts": [{"function_response": {"name": "exec", "response": {"content": "started in background"}}}],
+        },
+        {"role": "model", "parts": [{"function_call": {"name": "sleep", "args": {"ms": 60000}}}]},
+        {
+            "role": "user",
+            "parts": [
+                {"function_response": {"name": "sleep", "response": {"content": "interrupted by new output"}}},
+                {"text": "[Output of earlier exec call call_exec, delivered after the steps above]\nexit=0, all done"},
+            ],
+        },
+    ]
+
+
+def test_gemini_tool_output_matching_latest_turn_still_function_response():
+    """A tool output for the latest turn still becomes a functionResponse."""
+    messages = [
+        {"role": "user", "content": "run the report"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call_exec",
+                    "type": "function",
+                    "function": {"name": "exec", "arguments": '{"cmd": "report"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_exec", "content": "exit=0, all done"},
+    ]
+
+    contents = gemini_convert_messages_with_history(messages=messages, model="gemini-2.5-flash")
+
+    assert contents == [
+        {"role": "user", "parts": [{"text": "run the report"}]},
+        {"role": "model", "parts": [{"function_call": {"name": "exec", "args": {"cmd": "report"}}}]},
+        {
+            "role": "user",
+            "parts": [{"function_response": {"name": "exec", "response": {"content": "exit=0, all done"}}}],
+        },
+    ]
+
+
+def test_gemini_orphaned_tool_output_still_raises():
+    """A tool output whose call id is in no turn still raises; only calls found in
+    an earlier turn are degraded. Related: https://github.com/BerriAI/litellm/issues/46467
+    """
+    messages = [
+        {"role": "user", "content": "run the report"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call_exec",
+                    "type": "function",
+                    "function": {"name": "exec", "arguments": '{"cmd": "report"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_exec", "content": "started in background"},
+        {"role": "tool", "tool_call_id": "call_unknown", "content": "orphan output"},
+    ]
+
+    with pytest.raises(Exception, match="Missing corresponding tool call"):
+        gemini_convert_messages_with_history(messages=messages, model="gemini-2.5-flash")
+
+
+def test_convert_gemini_tool_call_result_degrades_earlier_turn_output():
+    """When the call id is only in the history-wide table, the converter returns a
+    plain user text part naming the original call. Custom tool outputs reach this
+    same converter, so they degrade the same way."""
+    from litellm.types.llms.openai import ChatCompletionToolMessage
+
+    result = convert_to_gemini_tool_call_result(
+        message=ChatCompletionToolMessage(role="tool", tool_call_id="call_exec", content="exit=0, all done"),
+        last_message_with_tool_calls={
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call_sleep",
+                    "type": "function",
+                    "function": {"name": "sleep", "arguments": '{"ms": 60000}'},
+                }
+            ],
+        },
+        earlier_tool_calls=[
+            {
+                "id": "call_exec",
+                "type": "function",
+                "function": {"name": "exec", "arguments": '{"cmd": "report"}'},
+            }
+        ],
+    )
+
+    assert result == {
+        "text": "[Output of earlier exec call call_exec, delivered after the steps above]\nexit=0, all done"
+    }
+
+
 def test_convert_to_anthropic_tool_invoke_degrades_unpaired_server_tool_use():
     """A replayed srvtoolu_ call whose server tool result is not available
     (e.g. the Responses bridge replays items without provider_specific_fields)
