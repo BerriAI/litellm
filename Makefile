@@ -158,12 +158,13 @@ lint-install:
 # the same set CI's ':(glob)litellm/**/*.py' selects.
 lint-format-check-changed: $(LINT_DEP_INSTALL) $(LINT_DEP_BASE)
 	@base_ref=$$($(RESOLVE_BASE)) && \
-	changed=$$(git diff --name-only --diff-filter=ACMR --merge-base "$$base_ref" -- 'litellm/*.py') && \
-	files=$$(printf '%s\n' "$$changed" | grep -v '^litellm/enterprise/' || true) || exit $$?; \
-	if [ -z "$$files" ]; then \
+	files=$$(mktemp) || exit $$?; \
+	trap 'rm -f "$$files"' EXIT; \
+	git diff --name-only -z --diff-filter=ACMR --merge-base "$$base_ref" -- 'litellm/*.py' ':(exclude)litellm/enterprise/' > "$$files" || exit $$?; \
+	if [ ! -s "$$files" ]; then \
 		echo "No changed litellm Python files to format-check."; \
 	else \
-		echo "$$files" | xargs $(UV_RUN) ruff format --check --exclude '/enterprise/'; \
+		xargs -0 $(UV_RUN) ruff format --check --exclude '/enterprise/' < "$$files"; \
 	fi
 
 # Linting targets
