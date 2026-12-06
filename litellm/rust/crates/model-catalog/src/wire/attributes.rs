@@ -123,6 +123,8 @@ attributes! {
     token_count_model: TokenCountModel,
     token_count_non_thinking_framing: u64 as NumericCount,
     token_count_responses_framing: u64 as NumericCount,
+    /// The request fields this host reads on a native /v1/responses request, only reasoning.effort when absent.
+    token_count_responses_thinking_switches: Vec<TokenCountThinkingSwitch>,
     token_count_responses_tool_framing: u64 as NumericCount,
     token_count_thinking_framing: u64 as NumericCount,
     token_count_thinking_on_by_default: bool,
@@ -398,6 +400,12 @@ mod tests {
     #[case::no_thinking_switches("token_count_thinking_switches", json!([]), true)]
     #[case::unknown_thinking_switch("token_count_thinking_switches", json!(["reasoning"]), false)]
     #[case::thinking_switches_not_a_list("token_count_thinking_switches", json!("reasoning_effort"), false)]
+    #[case::responses_thinking_switches(
+        "token_count_responses_thinking_switches",
+        json!(["reasoning.effort", "reasoning.enabled"]),
+        true
+    )]
+    #[case::unknown_responses_thinking_switch("token_count_responses_thinking_switches", json!(["enabled"]), false)]
     #[case::tool_template("token_count_tool_template", json!("grok-4.3"), true)]
     #[case::unknown_tool_template("token_count_tool_template", json!("grok-9"), false)]
     fn each_attribute_reads_its_own_type(
