@@ -2028,6 +2028,13 @@ def input_audio_rate_delta(durations: Sequence[float], models: Sequence[str]) ->
     )
 
 
+_MEDIA_BLOCK_TYPES: Final = frozenset({"image_url", "image", "input_audio", "file", "document"})
+
+
+def message_has_media(message: object) -> bool:
+    return any(block.get("type") in _MEDIA_BLOCK_TYPES for block in _counted_blocks((message,)))
+
+
 def _input_audio_blocks(messages: object) -> Iterator[Mapping[str, object]]:
     return (block for block in _counted_blocks(messages) if block.get("type") == "input_audio")
 

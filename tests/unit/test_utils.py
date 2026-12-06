@@ -10631,14 +10631,27 @@ def test_trimming_shortens_an_older_turn_with_text_and_an_image_instead_of_dropp
     assert litellm.token_counter(model="gpt-4o", messages=trimmed) <= 400
 
 
+@pytest.mark.parametrize(
+    ("wrap", "unwrap"),
+    [
+        (lambda parts: parts, lambda content: content),
+        (
+            lambda parts: [{"type": "tool_result", "tool_use_id": "toolu_01", "content": parts}],
+            lambda content: content[0]["content"],
+        ),
+    ],
+    ids=["top_level", "in_tool_result"],
+)
 def test_trimming_keeps_the_newest_audio_turn_when_it_alone_is_over_the_limit(
     caplog: pytest.LogCaptureFixture,
+    wrap: Callable[[list[object]], list[object]],
+    unwrap: Callable[[list[object]], list[object]],
 ) -> None:
     clip: Final = _wav_clip(60)
     history: Final = [
         {"role": "user", "content": "Here is some background on the account."},
         {"role": "assistant", "content": "Thanks, noted."},
-        {"role": "user", "content": [{"type": "text", "text": "What does the caller want?"}, clip]},
+        {"role": "user", "content": wrap([{"type": "text", "text": "What does the caller want?"}, clip])},
     ]
 
     with caplog.at_level(logging.ERROR, logger="LiteLLM"):
@@ -10646,7 +10659,7 @@ def test_trimming_keeps_the_newest_audio_turn_when_it_alone_is_over_the_limit(
 
     assert len(trimmed) == 1
     assert trimmed[0]["role"] == "user"
-    assert trimmed[0]["content"][1] == clip
+    assert unwrap(trimmed[0]["content"])[1] == clip
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 

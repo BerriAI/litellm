@@ -58,6 +58,7 @@ from litellm._internal_context import is_internal_call, is_resent_failure
 from litellm._lazy_imports import (
     _get_modified_max_tokens,
     get_default_encoding,
+    get_message_has_media,
     get_messages_reach_token_count,
     get_token_counter_new,
 )
@@ -9581,7 +9582,7 @@ def attempt_message_addition(
         verbose_logger.debug("attempting to shorten message to fit limit")
         # fit updated_message to be within temp_message_tokens - max_tokens (aka the amount temp_message_tokens is greate than max_tokens)
         updated_message: Final = shorten_message_to_fit_limit(message, available_tokens, model)
-        if (not final_messages and _has_media_part(message)) or can_add_message(
+        if (not final_messages and get_message_has_media()(message)) or can_add_message(
             updated_message, final_messages, max_tokens, model
         ):
             verbose_logger.debug("can add message, returning [updated_message] + final_messages")
@@ -9589,14 +9590,6 @@ def attempt_message_addition(
         else:
             verbose_logger.debug("cannot add message, returning final_messages")
     return final_messages
-
-
-_MEDIA_PART_TYPES: Final = frozenset({"image_url", "image", "input_audio", "file", "document"})
-
-
-def _has_media_part(message: Mapping[str, object]) -> bool:
-    parts: Final = map(as_str_mapping, as_object_list(message.get("content")) or ())
-    return any(part is not None and part.get("type") in _MEDIA_PART_TYPES for part in parts)
 
 
 def can_add_message(message, messages, max_tokens: float, model: str | None):
