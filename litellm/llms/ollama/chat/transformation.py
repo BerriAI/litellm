@@ -10,6 +10,7 @@ from typing_extensions import TypedDict
 
 import litellm
 from litellm._uuid import uuid
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import (
     decoded_json_object,
@@ -22,6 +23,7 @@ from litellm.litellm_core_utils.core_helpers import (
     subscript,
     sum_of,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     extract_images_from_message,
@@ -512,6 +514,7 @@ class OllamaChatConfig(BaseConfig):
                 model_response.choices[0].finish_reason = "tool_calls"
         model_response.created = int(time.time())
         model_response.model = "ollama_chat/" + model
+        set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "ollama_chat/")
         prompt_tokens: Final = response_fields.get("prompt_eval_count", litellm.token_counter(messages=messages))
         completion_tokens: Final = response_fields.get(
             "eval_count",
