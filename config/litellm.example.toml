@@ -256,7 +256,8 @@ break_glass = false
 
 [billing]
 # Lease of a dispatched billing operation; renewed every lease_ttl / 5 by its gateway. It must
-# exceed pg_failover_rto (else check-config and startup exit 2, `lease_ttl_not_above_rto`) and
+# exceed pg_failover_rto (else check-config and startup exit 2, `lease_ttl_not_above_rto`), must
+# not exceed retention.reconciliation_sla (`lease_ttl_above_reconciliation_sla`) and
 # should far exceed the time from admission to dispatch: until dispatch nothing renews it, and an
 # expired reservation is cancelled by recovery (the request then fails closed).
 lease_ttl = "600s"

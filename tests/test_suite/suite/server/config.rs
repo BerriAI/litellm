@@ -1185,3 +1185,38 @@ async fn check_config_accepts_only_supervised_task_names_for_the_fault_hook() {
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains("server.fault_end_task"), "{stderr}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn lease_ttl_above_the_reconciliation_sla_is_refused_and_equal_to_it_is_accepted() {
+    let fx = Fixture::new("server_config_lease_ttl_cap");
+    let case = |name: &str, lease_ttl: &str, sla: &str| {
+        let mut config = fx.config();
+        set(
+            &mut config,
+            "billing.lease_ttl",
+            toml::Value::String(lease_ttl.to_owned()),
+        );
+        set(
+            &mut config,
+            "billing.retention.reconciliation_sla",
+            toml::Value::String(sla.to_owned()),
+        );
+        check_config(
+            &format!("server_config_lease_ttl_cap_{name}"),
+            &toml::to_string(&config).unwrap(),
+        )
+    };
+    let (code, stderr) = case("equal", "3d", "3d");
+    assert_eq!(code, Some(0), "{stderr}");
+    for (name, lease_ttl, sla) in [("above", "4d", "3d"), ("huge", "1000000years", "30d")] {
+        let (code, stderr) = case(name, lease_ttl, sla);
+        assert_eq!(code, Some(2), "{name}: {stderr}");
+        assert!(stderr.contains("billing.lease_ttl"), "{name}: {stderr}");
+        assert!(
+            stderr.contains("lease_ttl_above_reconciliation_sla"),
+            "{name}: {stderr}"
+        );
+        assert!(!stderr.contains(lease_ttl), "{name}: {stderr}");
+    }
+}

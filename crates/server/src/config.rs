@@ -1509,10 +1509,13 @@ impl Default for BillingSection {
 }
 
 impl BillingSection {
-    /// The cross-key rules: `lease_ttl > pg_failover_rto` (D7), an accrual lookback that stays
-    /// younger than the archive fence age (E-T12-1) and a partition `lock_timeout` PostgreSQL
-    /// takes as given (whole milliseconds, 1 ms to `INT_MAX` ms). Errors name the key, never a
-    /// value.
+    /// The cross-key rules: `lease_ttl > pg_failover_rto` (D7), `lease_ttl` at most
+    /// `retention.reconciliation_sla` (§8.7: the operations of a crashed holder reach `uncertain`
+    /// only when its lease expires, and §8.7.1 sizes the fence on the reconciliation SLA, so a
+    /// lease past the SLA would hide them from reconciliation longer than the SLA itself), an
+    /// accrual lookback that stays younger than the archive fence age (E-T12-1) and a partition
+    /// `lock_timeout` PostgreSQL takes as given (whole milliseconds, 1 ms to `INT_MAX` ms).
+    /// Errors name the key, never a value.
     fn check(&self) -> Result<(), ConfigError> {
         let lock_timeout = self.partition_lock_timeout;
         if !lock_timeout.subsec_nanos().is_multiple_of(1_000_000)
@@ -1529,6 +1532,13 @@ impl BillingSection {
                 "lease_ttl_not_above_rto: must exceed billing.pg_failover_rto",
             ),
         })?;
+        if self.lease_ttl > self.retention.reconciliation_sla {
+            return Err(invalid(
+                BILLING_LEASE_TTL,
+                "lease_ttl_above_reconciliation_sla: must not exceed \
+                 billing.retention.reconciliation_sla",
+            ));
+        }
         check_lookback(self.accrual_lookback_days, self.archive_age()?).map_err(|error| {
             let reason = match error {
                 PtuConfigError::NoDays => "must be at least 1",
