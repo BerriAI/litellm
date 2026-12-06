@@ -41,6 +41,7 @@ from litellm.llms.bedrock.common_utils import (
     BEDROCK_RUNTIME_OPENAI_RESPONSES_ROUTE_SUFFIXES,
     BedrockError,
     bedrock_model_is_openai_gpt,
+    bedrock_refuses_logit_bias,
     bedrock_rejects_stop_sequences,
     bedrock_runtime_chat_completions_serves_reasoning_inline,
     resolve_bedrock_service_tier,
@@ -67,10 +68,6 @@ _PARAMS_LIST_ADAPTER: Final = TypeAdapter(list[str])
 CHAT_COMPLETIONS_REFUSED_PARAMS_BY_FAMILY: Final = MappingProxyType(
     {
         "openai.gpt-oss": frozenset(("logit_bias",)),
-        "qwen.qwen3-32b": frozenset(("logit_bias",)),
-        "qwen.qwen3-coder-30b": frozenset(("logit_bias",)),
-        "qwen.qwen3-coder-480b": frozenset(("logit_bias",)),
-        "mistral.mistral-large-3": frozenset(("logit_bias",)),
         "xai.": frozenset(("frequency_penalty", "presence_penalty")),
     }
 )
@@ -82,14 +79,16 @@ GPT_CHAT_COMPLETIONS_PARAMS_REFUSED_WHILE_REASONING: Final = frozenset(
 def chat_completions_params_refused_for(model: str) -> frozenset[str]:
     """The OpenAI params AWS's Chat Completions endpoint rejects for this model whatever else the request says.
 
-    GPT-OSS and the Qwen3 and Mistral models AWS serves with speculative decoding answer ``logit_bias`` with a 400,
-    and Grok answers the penalties with a 503, so the native config leaves
-    them out of its supported params and litellm refuses them, or drops them under ``drop_params``, before sending.
+    GPT-OSS and the models whose cost-map row sets ``supports_logit_bias: false`` (the Qwen3 and Mistral models AWS
+    serves with speculative decoding) answer ``logit_bias`` with a 400, and Grok answers the penalties with a 503, so
+    the native config leaves them out of its supported params and litellm refuses them, or drops them under
+    ``drop_params``, before sending.
     """
     model_id: Final = split_bedrock_region_path(model)[1]
-    return frozenset[str]().union(
+    by_family: Final = frozenset[str]().union(
         *(refused for family, refused in CHAT_COMPLETIONS_REFUSED_PARAMS_BY_FAMILY.items() if family in model_id)
     )
+    return by_family | {"logit_bias"} if bedrock_refuses_logit_bias(model) else by_family
 
 
 def chat_completions_params_refused_while_reasoning(model: str, params: Mapping[str, object]) -> frozenset[str]:
@@ -167,7 +166,7 @@ def _held_close_tag_prefix(text: str) -> int:
 class ReasoningTagSplitter:
     """
     The same split for a stream of content deltas, where a tag can arrive across chunks and
-    Qwen3 wraps each reasoning delta in its own tag pair.
+    Bedrock can wrap each reasoning delta in its own tag pair.
 
     ``feed`` returns the next state plus the reasoning and content text the delta contributes;
     ``flush`` releases what the stream ended on before a tag resolved.
