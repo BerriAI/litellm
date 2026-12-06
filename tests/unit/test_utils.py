@@ -3450,6 +3450,72 @@ class TestAdditionalDropParamsForNonOpenAIProviders:
     params like prompt_cache_key to be passed to Bedrock, resulting in errors.
     """
 
+    @pytest.mark.usefixtures("local_model_cost_map")
+    @pytest.mark.parametrize(
+        ("model", "thinking", "kept_thinking_edit"),
+        [
+            pytest.param(
+                "claude-sonnet-4-5",
+                {"type": "enabled", "budget_tokens": 1024},
+                False,
+                id="dropped-thinking-takes-the-edit",
+            ),
+            pytest.param("claude-sonnet-5-5", {"type": "adaptive"}, True, id="model-thinking-anyway-keeps-the-edit"),
+            pytest.param("claude-sonnet-4-5", None, True, id="no-thinking-sent-keeps-the-edit"),
+        ],
+    )
+    def test_deployment_dropped_thinking_drops_the_clear_thinking_edit(
+        self, model: str, thinking: dict[str, object] | None, kept_thinking_edit: bool
+    ):
+        from litellm.utils import get_optional_params
+
+        clear_thinking: Final = {"type": "clear_thinking_20251015"}
+        clear_tool_uses: Final = {"type": "clear_tool_uses_20250919"}
+        result: Final = get_optional_params(
+            model=model,
+            custom_llm_provider="anthropic",
+            thinking=thinking,
+            context_management={"edits": [clear_thinking, clear_tool_uses]},
+            max_tokens=2048,
+            additional_drop_params=["thinking"],
+        )
+
+        assert "thinking" not in result
+        assert result["context_management"] == {
+            "edits": [clear_thinking, clear_tool_uses] if kept_thinking_edit else [clear_tool_uses]
+        }
+
+    @pytest.mark.usefixtures("local_model_cost_map")
+    @pytest.mark.parametrize(
+        ("effort", "sent_thinking_type", "kept_thinking_edit"),
+        [
+            pytest.param({"reasoning_effort": "high"}, "enabled", True, id="reasoning-effort-turns-thinking-on"),
+            pytest.param({"reasoning_effort": "none"}, None, False, id="reasoning-effort-none-leaves-thinking-off"),
+            pytest.param({"output_config": {"effort": "high"}}, None, False, id="output-config-effort-adds-no-thinking"),
+        ],
+    )
+    def test_deployment_dropped_thinking_keeps_the_edit_only_when_reasoning_effort_turns_thinking_on(
+        self, effort: dict[str, object], sent_thinking_type: str | None, kept_thinking_edit: bool
+    ):
+        from litellm.utils import get_optional_params
+
+        clear_thinking: Final = {"type": "clear_thinking_20251015"}
+        clear_tool_uses: Final = {"type": "clear_tool_uses_20250919"}
+        result: Final = get_optional_params(
+            model="claude-sonnet-4-5",
+            custom_llm_provider="anthropic",
+            thinking={"type": "enabled", "budget_tokens": 1024},
+            context_management={"edits": [clear_thinking, clear_tool_uses]},
+            max_tokens=8192,
+            additional_drop_params=["thinking"],
+            **effort,
+        )
+
+        assert ((result.get("thinking") or {}).get("type"), result["context_management"]) == (
+            sent_thinking_type,
+            {"edits": [clear_thinking, clear_tool_uses] if kept_thinking_edit else [clear_tool_uses]},
+        )
+
     def test_additional_drop_params_filters_for_bedrock(self):
         """
         Test that additional_drop_params correctly filters params for Bedrock provider.
@@ -7342,7 +7408,9 @@ def test_completion_finishes_response_metadata_before_handing_the_response_to_th
 
 def test_get_model_info_gemini(monkeypatch):
     """
-    Tests if ALL gemini models have 'tpm' and 'rpm' in the model info
+    Tests if ALL gemini models have 'tpm' and 'rpm' in the model info.
+    Gemini 4 Live and Live Translate list RPM as "Not set" in every tier:
+    https://ai.google.dev/gemini-api/docs/rate-limits#gemini-4-live
     """
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     litellm.model_cost = litellm.get_model_cost_map(url="")
@@ -7361,7 +7429,8 @@ def test_get_model_info_gemini(monkeypatch):
             and "3.8-flash-lite-tts" not in model
         ):
             assert info.get("tpm") is not None, f"{model} does not have tpm"
-            assert info.get("rpm") is not None, f"{model} does not have rpm"
+            if model not in ("gemini/gemini-4-live", "gemini/gemini-4-live-translate"):
+                assert info.get("rpm") is not None, f"{model} does not have rpm"
 
 
 def test_register_model_without_a_provider_never_inherits_another_providers_entry(monkeypatch: pytest.MonkeyPatch) -> None:

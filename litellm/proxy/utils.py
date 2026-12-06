@@ -141,6 +141,7 @@ from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.exceptions import (
     BlockedPiiEntityError,
     GuardrailRaisedException,
+    MissingMessageRoleError,
     RejectedRequestError,
     SensitiveDataRouteException,
     UnresolvablePreviousResponseError,
@@ -166,7 +167,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     inferred_provider,
     resolve_model_and_provider_for_metadata,
 )
-from litellm.litellm_core_utils.litellm_logging import Logging, deployment_pricing_model_info
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, Logging, deployment_pricing_model_info
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_items
 from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -586,7 +587,7 @@ class _StreamIteratorHook(Protocol[_T]):
 
 
 def _is_client_error_exception(exc: Exception) -> bool:
-    if isinstance(exc, (*IMAGE_ANSWER_ERRORS, UnresolvablePreviousResponseError)):
+    if isinstance(exc, (*IMAGE_ANSWER_ERRORS, MissingMessageRoleError, UnresolvablePreviousResponseError)):
         return True
     if isinstance(exc, HTTPException):
         return exc.status_code < 500
@@ -5220,6 +5221,9 @@ class ProxyLogging:
         match _args:
             case (ModelResponse() as assembled, *_):
                 logging_obj.record_assembled_response_for_failure(assembled)
+            case (BilledRoundsDispatch() as billed,):
+                billed.dispatch.close()
+                logging_obj.record_billed_rounds_for_failure(billed.spend)
             case _:
                 return False
         logging_obj._on_deferred_stream_complete = None
