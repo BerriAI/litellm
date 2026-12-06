@@ -8552,7 +8552,9 @@ async def test_resolve_active_litellm_key_rejects_blocked_key(proxy_globals, rus
 
 
 @pytest.mark.asyncio
-async def test_resolve_active_litellm_key_fails_closed_on_malformed_expiry(proxy_globals, rust_auth_stores: RustAuthStores):
+async def test_resolve_active_litellm_key_fails_closed_on_malformed_expiry(
+    proxy_globals, rust_auth_stores: RustAuthStores
+):
     """A key whose stored expires string does not parse must fail closed to no-hash (the mint then
     returns invalid_request), not surface an unhandled 500. The active-state check runs outside the
     resolver's try, so it must be total over a bad expires rather than letting datetime.fromisoformat
@@ -8614,7 +8616,9 @@ async def test_resolve_active_litellm_key_db_outage_is_unavailable(proxy_globals
 
 
 @pytest.mark.asyncio
-async def test_resolve_active_litellm_key_permanent_engine_fault_is_faulted(proxy_globals, rust_auth_stores: RustAuthStores):
+async def test_resolve_active_litellm_key_permanent_engine_fault_is_faulted(
+    proxy_globals, rust_auth_stores: RustAuthStores
+):
     """A query engine that is missing or version-skewed cannot resolve any key until the deployment is
     repaired, so the resolver reports "faulted" (still statused 503 by the mint) rather than "unavailable",
     whose wording promises the outage is transient and asks the client to retry."""
@@ -8626,7 +8630,9 @@ async def test_resolve_active_litellm_key_permanent_engine_fault_is_faulted(prox
         _resolve_active_litellm_key,
     )
 
-    rust_auth_stores.key.rows[hash_token("sk-during-engine-fault")] = BinaryNotFoundError("query engine binary not found")
+    rust_auth_stores.key.rows[hash_token("sk-during-engine-fault")] = BinaryNotFoundError(
+        "query engine binary not found"
+    )
 
     proxy_globals.user_api_key_cache = UserApiKeyCache()
     proxy_globals.prisma_client = object()
@@ -16045,3 +16051,144 @@ def test_root_metadata_owned_by_a_resolved_oauth2_server_never_lists_the_gateway
     assert JWT_BEARER_GRANT_TYPE not in document["grant_types_supported"]
     assert document["grant_types_supported"] == ["authorization_code", "refresh_token"]
     assert document["token_endpoint_auth_methods_supported"] == ["client_secret_post"]
+
+
+class _InMemoryAsyncRedis:
+    def __init__(self, *, fail_set: bool = False, return_none: bool = False) -> None:
+        self.store: dict[str, tuple[object, int | None]] = {}
+        self.fail_set = fail_set
+        self.return_none = return_none
+
+    async def async_set_cache(self, key: str, value: object, ttl: int | None = None) -> bool | None:
+        if self.fail_set:
+            raise RuntimeError("redis unavailable")
+        if self.return_none:
+            return None
+        self.store[key] = (value, ttl)
+        return True
+
+    async def async_get_cache(self, key: str) -> object | None:
+        entry = self.store.get(key)
+        return entry[0] if entry is not None else None
+
+    async def async_delete_cache(self, key: str) -> int:
+        return 1 if self.store.pop(key, None) is not None else 0
+
+
+@pytest.mark.asyncio
+async def test_oauth_state_uses_redis_for_large_blobs_and_consumes_single_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from http.cookies import SimpleCookie
+
+    from starlette.responses import Response as StarletteResponse
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    fake_redis = _InMemoryAsyncRedis()
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", fake_redis)
+    relay_state = "relay-handle-123"
+    large_encoded_state = "x" * 5200
+    auth_request = _token_request({})
+    response = StarletteResponse()
+
+    await endpoints._store_oauth_state(response, auth_request, relay_state, large_encoded_state)
+
+    set_cookie = response.headers["set-cookie"]
+    assert len(set_cookie) < 256
+    parsed_cookie = SimpleCookie()
+    parsed_cookie.load(set_cookie)
+    cookie_val = parsed_cookie[f"mcp_oauth_state_{relay_state}"].value
+    assert cookie_val.startswith("redis:")
+    nonce = cookie_val.removeprefix("redis:")
+    assert len(nonce) >= 32
+    assert fake_redis.store[f"mcp_oauth_state:{relay_state}:{nonce}"] == (large_encoded_state, 600)
+
+    callback_request = _token_request({"Cookie": f"mcp_oauth_state_{relay_state}={cookie_val}"})
+    assert await endpoints._load_encoded_oauth_state(callback_request, relay_state) == large_encoded_state
+    assert f"mcp_oauth_state:{relay_state}:{nonce}" not in fake_redis.store
+    assert await endpoints._load_encoded_oauth_state(callback_request, relay_state) == relay_state
+
+
+@pytest.mark.asyncio
+async def test_oauth_state_redis_requires_matching_browser_nonce_without_consuming_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    fake_redis = _InMemoryAsyncRedis()
+    fake_redis.store["mcp_oauth_state:handle-1:real-nonce"] = ("stored-blob", 600)
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", fake_redis)
+
+    assert await endpoints._load_encoded_oauth_state(_token_request({}), "handle-1") == "handle-1"
+    forged = _token_request({"Cookie": "mcp_oauth_state_handle-1=redis:wrong-nonce"})
+    assert await endpoints._load_encoded_oauth_state(forged, "handle-1") == "handle-1"
+    assert "mcp_oauth_state:handle-1:real-nonce" in fake_redis.store
+
+    legitimate = _token_request({"Cookie": "mcp_oauth_state_handle-1=redis:real-nonce"})
+    assert await endpoints._load_encoded_oauth_state(legitimate, "handle-1") == "stored-blob"
+    assert "mcp_oauth_state:handle-1:real-nonce" not in fake_redis.store
+
+
+@pytest.mark.asyncio
+async def test_oauth_state_redis_allows_only_one_winner_on_concurrent_callbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    class _BarrierRedis(_InMemoryAsyncRedis):
+        def __init__(self) -> None:
+            super().__init__()
+            self.reads = 0
+            self.both_read = asyncio.Event()
+
+        async def async_get_cache(self, key: str) -> object | None:
+            val = await super().async_get_cache(key)
+            self.reads += 1
+            if self.reads == 2:
+                self.both_read.set()
+            await self.both_read.wait()
+            return val
+
+    fake_redis = _BarrierRedis()
+    fake_redis.store["mcp_oauth_state:race-handle:nonce-1"] = ("secret-state", 600)
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", fake_redis)
+    req = _token_request({"Cookie": "mcp_oauth_state_race-handle=redis:nonce-1"})
+
+    first, second = await asyncio.gather(
+        endpoints._load_encoded_oauth_state(req, "race-handle"),
+        endpoints._load_encoded_oauth_state(req, "race-handle"),
+    )
+    assert sorted([first, second]) == ["race-handle", "secret-state"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "redis_backend",
+    [None, _InMemoryAsyncRedis(fail_set=True), _InMemoryAsyncRedis(return_none=True)],
+)
+async def test_oauth_state_falls_back_to_inline_cookie_when_redis_absent_or_failing(
+    monkeypatch: pytest.MonkeyPatch,
+    redis_backend: object | None,
+) -> None:
+    from starlette.responses import Response as StarletteResponse
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis_backend)
+    monkeypatch.setattr(proxy_server, "mcp_state_cache", None)
+    relay_state = "relay-fallback-456"
+    encoded_state = "inline-encrypted-state"
+    response = StarletteResponse()
+
+    await endpoints._store_oauth_state(response, _token_request({}), relay_state, encoded_state)
+
+    assert f"mcp_oauth_state_{relay_state}={encoded_state}" in response.headers["set-cookie"]
+    callback_request = _token_request({"Cookie": f"mcp_oauth_state_{relay_state}={encoded_state}"})
+    assert await endpoints._load_encoded_oauth_state(callback_request, relay_state) == encoded_state
