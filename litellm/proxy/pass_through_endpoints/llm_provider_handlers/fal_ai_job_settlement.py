@@ -193,7 +193,7 @@ class FalAIJobSettlement:
                 elif isinstance(await self._creators.renew_lease(creator.response_id, lease), CreatorGone):
                     return
                 try:
-                    status_response: Final = await client.get(
+                    status_response = await client.get(
                         _append_path(url, "status"), headers=headers, timeout=10, follow_redirects=False
                     )
                     if status_response.is_success:
