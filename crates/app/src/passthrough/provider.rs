@@ -104,19 +104,10 @@ fn price_required() -> AppError {
     }))
 }
 
-/// The upstream model of `deployment` that a built-in provider route is priced under, once the
-/// request is known to be billable (user ruling 45 of 2026-12-05 for the cloud routes, ruling 114
-/// for every built-in route): a non-GET request the handler's parser does not meter, and a
-/// deployment whose upstream model the catalog does not price, are refused before anything is
-/// sent, so neither is ever settled at 0.
-fn priced_model(
-    snapshot: &Snapshot,
-    handler: Handler,
-    captured: Option<&str>,
-    deployment: &DeploymentRow,
-    req: &PassthroughRequest,
-) -> Result<String, AppError> {
-    let model = upstream_model_of(deployment, captured).into_owned();
+/// A non-GET request the handler's parser does not meter is refused before its model is read or
+/// anything is sent (ruling 114; ruling 118 price presence first): it could only be settled at 0.
+/// A Cursor write is one (ruling 119).
+fn metered_or_refused(handler: Handler, req: &PassthroughRequest) -> Result<(), AppError> {
     let metered = parser(handler).applies(&Exchange {
         method: req.method,
         path: &req.path,
@@ -133,6 +124,20 @@ fn priced_model(
         );
         return Err(price_required());
     }
+    Ok(())
+}
+
+/// The upstream model of `deployment` that a built-in provider route is priced under (user ruling
+/// 45 of 2026-12-05 for the cloud routes, ruling 114 for every built-in route): a deployment whose
+/// upstream model the catalog does not price is refused before anything is sent, so it is never
+/// settled at 0.
+fn priced_model(
+    snapshot: &Snapshot,
+    handler: Handler,
+    captured: Option<&str>,
+    deployment: &DeploymentRow,
+) -> Result<String, AppError> {
+    let model = upstream_model_of(deployment, captured).into_owned();
     if snapshot
         .entry_for(None, handler.catalog_provider(), &model, None)
         .is_none()
@@ -401,6 +406,7 @@ impl PassthroughService {
         }
         .map_err(|_| AppError::Internal("the provider route is not valid"))?;
         suffix_of(&route, &req.path).map_err(|_| AppError::NotFound)?;
+        metered_or_refused(handler, req)?;
         let snapshot = self.p.snapshot.load();
         let model = parser(handler)
             .request_model(&Exchange {
@@ -433,13 +439,7 @@ impl PassthroughService {
             );
             return Err(AppError::ModelUnavailable { group: row.id });
         };
-        let model = priced_model(
-            &snapshot,
-            handler,
-            resolved.captured.as_deref(),
-            deployment,
-            req,
-        )?;
+        let model = priced_model(&snapshot, handler, resolved.captured.as_deref(), deployment)?;
         let cloud = takes_deployment_credential(handler)
             .then(|| cloud_route(handler, prefix, &model, deployment, base, req))
             .transpose()?

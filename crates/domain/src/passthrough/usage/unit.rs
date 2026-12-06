@@ -182,45 +182,34 @@ impl UsageParser for ComprehendMedical {
 
 pub(super) struct Cursor;
 
-const CURSOR_OPERATIONS: [(&str, &str, &str); 10] = [
-    ("POST", "/v0/agents", "cursor:agent:create"),
-    ("GET", "/v0/agents", "cursor:agent:list"),
-    ("POST", "/v0/agents/{id}/followup", "cursor:agent:followup"),
-    ("POST", "/v0/agents/{id}/stop", "cursor:agent:stop"),
-    ("DELETE", "/v0/agents/{id}", "cursor:agent:delete"),
-    (
-        "GET",
-        "/v0/agents/{id}/conversation",
-        "cursor:agent:conversation",
-    ),
-    ("GET", "/v0/agents/{id}", "cursor:agent:status"),
-    ("GET", "/v0/me", "cursor:account:info"),
-    ("GET", "/v0/models", "cursor:models:list"),
-    ("GET", "/v0/repositories", "cursor:repositories:list"),
+/// The Cursor reads the gateway names. Only reads are free: a write (launching a cloud agent, a
+/// follow-up, stop, delete) is billed by Cursor per agent run and has no catalog price, so the
+/// parser does not claim it and the provider route refuses it with `price_required` (ruling 119,
+/// ruling 114).
+const CURSOR_READS: [(&str, &str); 6] = [
+    ("/v0/agents", "cursor:agent:list"),
+    ("/v0/agents/{id}/conversation", "cursor:agent:conversation"),
+    ("/v0/agents/{id}", "cursor:agent:status"),
+    ("/v0/me", "cursor:account:info"),
+    ("/v0/models", "cursor:models:list"),
+    ("/v0/repositories", "cursor:repositories:list"),
 ];
 
-fn cursor_operation(method: HttpMethod, path: &str) -> String {
+fn cursor_operation(path: &str) -> String {
     let wanted: Vec<&str> = path.trim_matches('/').split('/').collect();
-    CURSOR_OPERATIONS
+    CURSOR_READS
         .iter()
-        .find(|(verb, pattern, _)| {
+        .find(|(pattern, _)| {
             let parts: Vec<&str> = pattern.trim_matches('/').split('/').collect();
-            *verb == method.name()
-                && parts.len() == wanted.len()
+            parts.len() == wanted.len()
                 && parts
                     .iter()
                     .zip(&wanted)
                     .all(|(p, w)| (p.starts_with('{') && p.ends_with('}')) || p == w)
         })
         .map_or_else(
-            || {
-                format!(
-                    "cursor:{}:{}",
-                    method.name().to_ascii_lowercase(),
-                    path.trim_end_matches('/')
-                )
-            },
-            |(_, _, operation)| (*operation).to_owned(),
+            || format!("cursor:get:{}", path.trim_end_matches('/')),
+            |(_, operation)| (*operation).to_owned(),
         )
 }
 
@@ -229,12 +218,13 @@ impl UsageParser for Cursor {
         Handler::Cursor
     }
 
+    /// A `/v0/` read only; a write is not metered here (ruling 119).
     fn applies(&self, ex: &Exchange<'_>) -> bool {
-        ex.path.contains("/v0/")
+        ex.method == HttpMethod::Get && ex.path.contains("/v0/")
     }
 
     fn parse(&self, ex: &Exchange<'_>, _body: &[u8]) -> ParseResult {
-        ParseResult::Authoritative(Facts::free(Some(cursor_operation(ex.method, ex.path))))
+        ParseResult::Authoritative(Facts::free(Some(cursor_operation(ex.path))))
     }
 
     fn stream(&self, _ex: &Exchange<'_>) -> Box<dyn StreamUsage> {

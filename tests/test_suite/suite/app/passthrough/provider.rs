@@ -1239,6 +1239,38 @@ async fn a_builtin_route_with_an_unpriced_deployment_or_an_unmetered_path_is_ref
     .await;
 }
 
+/// Ruling 119: a Cursor write (launching a cloud agent, a follow-up, stop, delete) is billed by
+/// Cursor per run and has no catalog price, so it is refused with `price_required` before its model
+/// is read, a credential is asked for or anything is sent.
+#[tokio::test]
+async fn a_cursor_write_is_refused_price_required_and_nothing_is_sent() {
+    bounded(async {
+        let w = world("ptp_cursor_write").await;
+        for (method, path, body) in [
+            (Post, "/cursor/v0/agents", body_of("ptp-cursor")),
+            (
+                Post,
+                "/cursor/v0/agents/bc_1/followup",
+                body_of("ptp-cursor"),
+            ),
+            (Post, "/cursor/v0/agents/bc_1/stop", Vec::new()),
+            (Delete, "/cursor/v0/agents/bc_1", Vec::new()),
+        ] {
+            let error = w
+                .service
+                .call_provider(&w.principal, Handler::Cursor, request(method, path, &body))
+                .await
+                .unwrap_err();
+            assert!(price_refused(&error), "{path}: {error:?}");
+        }
+        assert!(w.capture.seen().is_empty(), "nothing reached Cursor");
+        assert!(owners(&w).is_empty(), "no credential was asked for");
+        assert!(super::usage::settled(&w).is_empty(), "nothing was admitted");
+        w.close().await;
+    })
+    .await;
+}
+
 /// Ruling 114: a response of a built-in provider route that names a model the catalog does not
 /// price is priced under the deployment's upstream model, never settled at 0.
 #[tokio::test]
