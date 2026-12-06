@@ -27,6 +27,7 @@ pub struct TierRow {
     pub range: Option<[u64; 2]>,
     pub max_results_range: Option<[u64; 2]>,
     pub prices: Vec<FlatPrice>,
+    pub(crate) use_registered_text_output: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -152,6 +153,12 @@ impl Reader<'_> {
         let fields = self.object(&path, value)?;
         let mut row = TierRow {
             path: path.clone(),
+            use_registered_text_output: fields
+                .get("_use_registered_text_output")
+                .filter(|value| !value.is_null())
+                .and_then(|value| {
+                    self.value(pointer_child(&path, "_use_registered_text_output"), value)
+                }),
             ..TierRow::default()
         };
         for (name, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
@@ -160,6 +167,7 @@ impl Reader<'_> {
             match name.as_str() {
                 "range" => row.range = self.bounds(child_path, value),
                 "max_results_range" => row.max_results_range = self.bounds(child_path, value),
+                "_use_registered_text_output" => (),
                 _ => row
                     .prices
                     .extend(self.block_price(name, key, child_path, value)),

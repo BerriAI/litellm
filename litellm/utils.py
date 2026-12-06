@@ -4483,9 +4483,11 @@ def _rate_table_with_flat_prices(
 ) -> object:
     try:
         if name == "tiered_pricing":
-            # Scheduled token tiers can inherit row-level output and reasoning, including Priority reasoning.
+            # Scheduled token tiers inherit registered output and separate reasoning from the row.
+            # Billing must honor an inherited zero text rate even when the row also prices images.
             token_tier_rates: Final = {
-                field: price for field, price in flat_prices.items() if field != "output_cost_per_token"
+                **{field: price for field, price in flat_prices.items() if field != "output_cost_per_token"},
+                **({"_use_registered_text_output": True} if "output_cost_per_token" in flat_prices else {}),
             }
             return [
                 {
@@ -4549,7 +4551,12 @@ def without_overridden_price_variants(
     each tier carries the flat price instead. Scheduled token tiers inherit output prices from the registered row.
     Scheduled windows carry these registered prices only in place of billable rates the window already sets."""
     flat_prices: Final = MappingProxyType(
-        {cost_field: value[cost_field] for cost_field in _TOKEN_COST_FIELDS if value.get(cost_field) is not None}
+        {
+            cost_field: price
+            for cost_field in _TOKEN_COST_FIELDS
+            if (price := value.get(cost_field)) is not None
+            and (not preserve_scheduled_precedence or RustPrices.is_unit_price(price))
+        }
     )
     overridden_fields: Final = tuple(
         itertools.chain.from_iterable(_DIRECTION_RATE_FIELDS[cost_field] for cost_field in flat_prices)

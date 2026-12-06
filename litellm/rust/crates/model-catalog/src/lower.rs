@@ -154,7 +154,21 @@ enum Tiers {
 fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, Vec<Error>) {
     let mut problems = Vec::new();
     let tiered = match tiers {
-        Tiers::Priced => tier_prices(wire, &mut problems),
+        Tiers::Priced => {
+            problems.extend(
+                wire.tier_rows
+                    .iter()
+                    .flatten()
+                    .filter(|row| row.use_registered_text_output.is_some())
+                    .map(|row| {
+                        Error::new(
+                            pointer_child(&row.path, "_use_registered_text_output"),
+                            Repr::UnknownBlockKey,
+                        )
+                    }),
+            );
+            tier_prices(wire, &mut problems)
+        }
         Tiers::WholeCall => with_tier_fallbacks(tier_prices(wire, &mut problems)),
         Tiers::Unread => Vec::new(),
     };
@@ -167,7 +181,15 @@ fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, 
         .off_peak
         .as_ref()
         .and_then(|block| off_peak(block, tiers != Tiers::Priced, &mut problems));
-    let billing = billing(wire, &rates);
+    let billing = Billing {
+        use_registered_text_output: tiers == Tiers::WholeCall
+            && wire
+                .tier_rows
+                .iter()
+                .flatten()
+                .any(|row| row.range.is_some() && row.use_registered_text_output == Some(true)),
+        ..billing(wire, &rates)
+    };
     (Prices::new(rates, off_peak, billing), problems)
 }
 
@@ -237,6 +259,7 @@ fn billing(wire: &EntryWire, rates: &BTreeMap<Price, UnitPrice>) -> Billing {
         When::default(),
     ));
     Billing {
+        use_registered_text_output: false,
         text_unit: if prices_characters && !prices_tokens {
             TextUnit::Character
         } else {

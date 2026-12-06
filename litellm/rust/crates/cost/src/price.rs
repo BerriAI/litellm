@@ -82,6 +82,8 @@ pub struct Billing {
     /// Whether `tiered_pricing` bills each meter in its own tier or the whole call at the tier the input picks.
     /// Dashscope rows bill the whole call (inferred, 10 checks no other row has that shape)
     pub tier_scope: TierScope,
+    /// Scheduled token tiers retain a registered text output rate, including zero.
+    pub use_registered_text_output: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

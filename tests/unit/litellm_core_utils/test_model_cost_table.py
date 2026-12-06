@@ -351,6 +351,13 @@ def test_late_flat_registration_replaces_an_active_scheduled_variant(service_tie
             (9.0, 4.0),
             id="window-input-negative",
         ),
+        pytest.param(
+            {"input_cost_per_token": 4.0, "output_cost_per_token": 4.0},
+            {"input_cost_per_token": -1.0},
+            (9.0, 10.0),
+            (4.0, 4.0),
+            id="registered-input-negative",
+        ),
     ],
 )
 def test_scheduled_off_peak_rates_keep_registered_flat_prices(
@@ -383,6 +390,71 @@ def test_scheduled_off_peak_rates_keep_registered_flat_prices(
         after_window: Final = cost_per_token(_MODEL, 1, 1, custom_llm_provider="openai", service_tier="priority")
 
     assert (before_schedule, during_window, after_window) == (before, inside, before)
+
+
+@pytest.mark.parametrize("registered_input", [-1.0, False, "unknown"])
+def test_invalid_registered_input_does_not_mask_a_scheduled_token_tier(registered_input: object) -> None:
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: _scheduled_row(
+                {
+                    "effective_at": _SWITCH.isoformat(),
+                    "tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 4.0, "output_cost_per_token": 6.0}],
+                }
+            ),
+        }
+    )
+    with time_machine.travel(_SWITCH - timedelta(hours=1), tick=False):
+        litellm.register_model({_MODEL: {"input_cost_per_token": registered_input}})
+    with time_machine.travel(_SWITCH, tick=False):
+        billed: Final = generic_cost_per_token(
+            _MODEL, Usage(prompt_tokens=1, completion_tokens=1), "openai", current_time=_SWITCH
+        )
+
+    assert billed == (4.0, 6.0)
+
+
+@pytest.mark.parametrize(("service_tier", "expected_reasoning"), [(None, 4.0), ("priority", 5.0)])
+def test_scheduled_token_tier_keeps_registered_zero_text_output_with_image_pricing(
+    service_tier: str | None, expected_reasoning: float
+) -> None:
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: {
+                **_scheduled_row(
+                    {
+                        "effective_at": _SWITCH.isoformat(),
+                        "tiered_pricing": [
+                            {"range": [0, 2], "input_cost_per_token": 1.0, "output_cost_per_token": 2.0},
+                            {"range": [2, 100], "input_cost_per_token": 4.0, "output_cost_per_token": 0.0},
+                        ],
+                    }
+                ),
+                "output_cost_per_image_token": 9.0,
+            },
+        }
+    )
+    with time_machine.travel(_SWITCH - timedelta(hours=1), tick=False):
+        litellm.register_model(
+            {
+                _MODEL: {
+                    "output_cost_per_token": 0.0,
+                    "output_cost_per_reasoning_token": 4.0,
+                    "output_cost_per_reasoning_token_priority": 5.0,
+                }
+            }
+        )
+    usage: Final = Usage(
+        prompt_tokens=3,
+        completion_tokens=2,
+        completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=1),
+    )
+    with time_machine.travel(_SWITCH, tick=False):
+        billed: Final = generic_cost_per_token(_MODEL, usage, "openai", service_tier=service_tier, current_time=_SWITCH)
+
+    assert billed == (12.0, expected_reasoning)
 
 
 @pytest.mark.parametrize(("window_reasoning_rate", "expected"), [(3.0, 8.0), ("unknown", 9.0)])

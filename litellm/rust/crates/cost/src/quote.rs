@@ -96,15 +96,19 @@ impl Quote<'_> {
         }
     }
 
-    /// An output price that is missing or 0.0 at the base band borrows the image token price,
-    /// since an image generation row prices every output token as an image token
+    /// A missing text price or a catalog zero at the base band borrows the image token price.
+    /// A registered zero inherited by a scheduled token tier is an explicit text price.
     fn text_output(&self) -> Option<Rate> {
         const IMAGE: Meter = Meter::Output(OutputUnit::Token(TokenKind::Image));
         if let Some(rate) = self.off_peak(|rates| rates.output) {
             return Some(Rate::own(rate));
         }
         match self.highest(&Meter::TEXT_OUTPUT, |_| true) {
-            Some((when, rate)) if when.band != Band::Base || rate.get() != 0.0 => {
+            Some((when, rate))
+                if self.prices.billing().use_registered_text_output
+                    || when.band != Band::Base
+                    || rate.get() != 0.0 =>
+            {
                 Some(Rate::own(rate))
             }
             base => self
