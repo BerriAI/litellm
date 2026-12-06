@@ -1211,7 +1211,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 | §8.13 宿主身份规则、附录 A.3.5 Azure AD 行（N19） | `infra-cloud-auth/src/azure.rs` 的 `default_chain` 读环境服务主体与 workload identity 文件，只服务平台全局凭证；登记（1 行） | 7 |
 | §8.14 与云 SDK 的边界：GCP ADC 只取环境变量指向的文件与元数据服务器（N19） | `infra-cloud-auth/src/gcp.rs` 的 `application_default_provider`；登记（1 行） | 7 |
 | §8.27.1 CLI 存储、P11 计划 S2 与 Task 14（N19） | `cli/src/store/mod.rs` 的 `ProcessEnv` 是 CLI 唯一的 `EnvSource`；登记（1 行） | 7 |
-| §8.19.7 旧 `OTEL_*` 变量（N19，实现期回写） | `server/src/startup.rs` 的 `report_legacy_otel_variables` 只读变量名、不读值；设计补记；登记（1 行） | 7 |
+| §8.19.7 旧 `OTEL_*` 变量（N19，实现期回写；[协调方按推荐裁定 2026-12-06：ruling 115]） | `server/src/startup.rs` 的 `report_legacy_otel_variables` 只读变量名、不读值；设计补记；登记（1 行）；用例 `infra_telemetry::platform_otel::legacy_otel_variables_are_reported_by_name_and_never_by_value`、`xtask::strict_scan::crates_are_scanned_only_for_star_projections_env_reads_and_refusal_reasons` | 7 |
 | §11 测试策略的 strict scan 的 DirectEnvRead 规则扩到 `crates/`（N19） | needle 加 `env::vars(`、`env::vars_os(`；`crates/` 按 `CRATE_ENV_READS`（路径、行数、理由）放行，同一文件多出一行即全部报出；`infra-postgres/build.rs` 的 cargo 变量（2 行）；`tests/test_suite/bin/stdio_mcp_fixture.rs` 加入 `ENV_ALLOWLIST` | 7 |
 
 ## 设计 ↔ 计划对照表（parity-ledger lane 增补，2026-12-06）
