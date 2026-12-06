@@ -47,6 +47,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_row_rejects_sampling_params,
     bedrock_row_rejects_stop_sequences,
     bedrock_runtime_chat_completions_serves_reasoning_inline,
+    bedrock_unknown_reasoning_effort_message,
     resolve_bedrock_service_tier,
     split_bedrock_region_path,
     strip_bedrock_routing_prefix,
@@ -119,6 +120,13 @@ def chat_completions_disabled_reasoning_effort(model: str, params: Mapping[str, 
     if bedrock_chat_completions_takes_reasoning_effort(model_id, effort):
         return frozenset()
     return frozenset(("reasoning_effort",)) if bedrock_reasoning_effort_disabled(model_id, effort) else frozenset()
+
+
+def chat_completions_unknown_reasoning_effort(model: str, params: Mapping[str, object]) -> str | None:
+    effort: Final = params.get("reasoning_effort")
+    if not isinstance(effort, str):
+        return None
+    return bedrock_unknown_reasoning_effort_message(split_bedrock_region_path(model)[1], effort)
 
 
 def chat_completions_params_refused_while_reasoning(model: str, params: Mapping[str, object]) -> frozenset[str]:
@@ -485,6 +493,9 @@ class AmazonBedrockRuntimeChatCompletionsConfig(OpenAILikeChatConfig):
             )
         )
         raw_params: Final = _PARAMS_DICT_ADAPTER.validate_python(non_default_params)
+        unknown_effort: Final = chat_completions_unknown_reasoning_effort(model, raw_params)
+        if unknown_effort:
+            raise litellm.utils.UnsupportedParamsError(message=unknown_effort, status_code=400)
         malformed_effort: Final = non_string_reasoning_effort(raw_params)
         disabled_effort: Final = chat_completions_disabled_reasoning_effort(model, raw_params)
         refused_while_reasoning: Final = chat_completions_params_refused_while_reasoning(

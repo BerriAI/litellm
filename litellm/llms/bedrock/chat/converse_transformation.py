@@ -66,7 +66,6 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     native_redacted_thinking_data,
     parse_content_for_reasoning,
 )
-from litellm.litellm_core_utils.reasoning_effort_strength import REASONING_EFFORT_STRENGTH_ORDER
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     OPAQUE_VALUE,
     reasoning_effort_from_thinking_silently,
@@ -167,6 +166,7 @@ from ..common_utils import (
     bedrock_reasoning_effort_disabled,
     bedrock_rejects_stop_sequences,
     bedrock_row_rejects_stop_sequences,
+    bedrock_unknown_reasoning_effort_message,
     get_anthropic_beta_from_headers,
     get_bedrock_tool_name,
     is_bedrock_application_inference_profile_arn,
@@ -200,7 +200,6 @@ UNSUPPORTED_BEDROCK_CONVERSE_BETA_PATTERNS: Final = [
 ]
 
 
-_REASONING_EFFORT_LEVELS: Final = ("none", *REASONING_EFFORT_STRENGTH_ORDER)
 _TOOLS_AS_SENT: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _JSON_VALUE: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
@@ -1744,14 +1743,9 @@ class AmazonConverseConfig(BaseConfig):
         optional_params: dict[str, object],  # mutable-ok: out-param like _handle_reasoning_effort_parameter
         drop_params: bool,
     ) -> None:
-        if bedrock_converse_takes_reasoning_effort_block(model) and effort not in _REASONING_EFFORT_LEVELS:
-            levels_taken: Final = (
-                level for level in _REASONING_EFFORT_LEVELS if not bedrock_reasoning_effort_disabled(model, level)
-            )
-            raise litellm.utils.UnsupportedParamsError(
-                message=f"{model} does not take reasoning_effort={effort!r}. Send one of {', '.join(levels_taken)}.",
-                status_code=400,
-            )
+        unknown_effort: Final = bedrock_unknown_reasoning_effort_message(model, effort)
+        if unknown_effort:
+            raise litellm.utils.UnsupportedParamsError(message=unknown_effort, status_code=400)
         if not bedrock_reasoning_effort_disabled(model=model, effort=effort):
             self._handle_reasoning_effort_parameter(
                 model=model, reasoning_effort=effort, optional_params=optional_params, drop_params=drop_params

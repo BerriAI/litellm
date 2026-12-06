@@ -51,6 +51,7 @@ from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_property_count,
 )
+from litellm.litellm_core_utils.reasoning_effort_strength import REASONING_EFFORT_STRENGTH_ORDER
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.llms.base_llm.anthropic_messages.transformation import (
@@ -1639,6 +1640,18 @@ def bedrock_reasoning_effort_disabled(model: str, effort: str) -> bool:
     return is_explicitly_disabled_factory(
         model=model, custom_llm_provider="bedrock_converse", key=f"supports_{effort}_reasoning_effort"
     )
+
+
+BEDROCK_REASONING_EFFORT_LEVELS: Final = ("none", *REASONING_EFFORT_STRENGTH_ORDER)
+
+
+def bedrock_unknown_reasoning_effort_message(model: str, effort: str) -> str | None:
+    if not bedrock_converse_takes_reasoning_effort_block(model) or effort in BEDROCK_REASONING_EFFORT_LEVELS:
+        return None
+    levels_taken: Final = (
+        level for level in BEDROCK_REASONING_EFFORT_LEVELS if not bedrock_reasoning_effort_disabled(model, level)
+    )
+    return f"{model} does not take reasoning_effort={effort!r}. Send one of {', '.join(levels_taken)}."
 
 
 def bedrock_supports_openai_responses(model: str | None, model_cost: Mapping[str, object]) -> bool:

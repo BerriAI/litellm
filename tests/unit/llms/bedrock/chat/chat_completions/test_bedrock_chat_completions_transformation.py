@@ -1296,6 +1296,28 @@ def test_amazon_ergo_sends_its_fixed_sampling_values_on_chat_completions(
     assert (sent["temperature"], sent["top_p"]) == (1, 0.99)
 
 
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize("reasoning_effort", ["ultra", "HIGH"])
+def test_amazon_ergo_refuses_an_effort_level_that_does_not_exist_on_chat_completions(
+    local_cost_map: None, fake_aws_env: None, reasoning_effort: str, drop_params: bool
+) -> None:
+    """The native route refuses an unknown level the way Converse does, listing the levels the row takes, with or
+    without drop_params, so the typo never reaches AWS."""
+    requests, client = _recording_client(json=_chat_completion_json("ok", "us.amazon.ergo-1.0"))
+    with pytest.raises(litellm.UnsupportedParamsError, match=f"reasoning_effort={reasoning_effort!r}") as refused:
+        litellm.completion(
+            model="bedrock/chat_completions/us.amazon.ergo-1.0",
+            messages=[{"role": "user", "content": "hello"}],
+            reasoning_effort=reasoning_effort,
+            drop_params=drop_params,
+            client=client,
+        )
+    assert refused.value.status_code == 400
+    assert "high" in str(refused.value)
+    assert "minimal" not in str(refused.value)
+    assert requests == []
+
+
 @pytest.mark.parametrize("reasoning_effort", [3, ["high"]], ids=["int", "list"])
 def test_non_string_reasoning_effort_is_refused_or_dropped_before_reaching_aws(
     local_cost_map, fake_aws_env, reasoning_effort
