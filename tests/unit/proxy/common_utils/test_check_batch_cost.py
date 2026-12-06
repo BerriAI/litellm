@@ -201,7 +201,7 @@ class TestCheckBatchCost:
 
     @pytest.mark.asyncio
     async def test_a_pending_migration_on_another_column_keeps_the_batch_processed_claim(
-        self, check_batch_cost_instance, mock_prisma_client
+        self, check_batch_cost_instance: CheckBatchCost, mock_prisma_client: MagicMock
     ):
         pending_migration: Final = Exception(
             "The column `LiteLLM_ManagedObjectTable.project_id` does not exist in the current database."
