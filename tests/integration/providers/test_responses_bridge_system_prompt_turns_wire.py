@@ -75,6 +75,10 @@ _DEPLOYMENTS: Final = (
         id="bedrock_mantle",
     ),
 )
+_RUNTIME_DEPLOYMENT: Final = _Deployment(
+    "bedrock/global.openai.gpt-6.2-sol", "synthetic-runtime-key", aws_region_name="us-east-1", mode="responses"
+)
+_ALL_DEPLOYMENTS: Final = (*_DEPLOYMENTS, pytest.param(_RUNTIME_DEPLOYMENT, id="bedrock_runtime"))
 _ENDPOINTS: Final = (pytest.param("chat", id="chat"), pytest.param("messages", id="messages"))
 _STORES: Final = (
     pytest.param(None, id="store_unset"),
@@ -233,11 +237,8 @@ def test_system_prompt_leads_the_input_on_every_turn_of_a_bridged_conversation(
 @pytest.mark.parametrize("stream", _STREAMS)
 @pytest.mark.parametrize("endpoint", _ENDPOINTS)
 def test_bedrock_runtime_system_prompt_leads_each_turn(gateway: Gateway, endpoint: Endpoint, stream: bool) -> None:
-    deployment: Final = _Deployment(
-        "bedrock/global.openai.gpt-6.2-sol", "synthetic-runtime-key", aws_region_name="us-east-1", mode="responses"
-    )
     conversation: Final = _Conversation(endpoint=endpoint, marker=uuid.uuid4().hex, stream=stream)
-    upstream: Final = _converse(gateway, deployment, conversation)
+    upstream: Final = _converse(gateway, _RUNTIME_DEPLOYMENT, conversation)
 
     for sent in upstream:
         _assert_system_prompt_leads_the_input(sent, conversation.system_prompt)
@@ -245,7 +246,7 @@ def test_bedrock_runtime_system_prompt_leads_each_turn(gateway: Gateway, endpoin
 
 
 @pytest.mark.parametrize("stream", _STREAMS)
-@pytest.mark.parametrize("deployment", _DEPLOYMENTS)
+@pytest.mark.parametrize("deployment", _ALL_DEPLOYMENTS)
 def test_system_prompt_sent_as_cached_blocks_leads_the_input_on_every_turn_of_a_bridged_messages_conversation(
     gateway: Gateway, deployment: _Deployment, stream: bool
 ) -> None:
@@ -262,7 +263,7 @@ def test_system_prompt_sent_as_cached_blocks_leads_the_input_on_every_turn_of_a_
 
 
 @pytest.mark.parametrize("endpoint", _ENDPOINTS)
-@pytest.mark.parametrize("deployment", _DEPLOYMENTS)
+@pytest.mark.parametrize("deployment", _ALL_DEPLOYMENTS)
 def test_truncation_auto_keeps_the_system_prompt_in_instructions_on_every_turn(
     gateway: Gateway, deployment: _Deployment, endpoint: Endpoint
 ) -> None:
@@ -279,7 +280,7 @@ def test_truncation_auto_keeps_the_system_prompt_in_instructions_on_every_turn(
 
 
 @pytest.mark.parametrize("endpoint", _ENDPOINTS)
-@pytest.mark.parametrize("deployment", _DEPLOYMENTS)
+@pytest.mark.parametrize("deployment", _ALL_DEPLOYMENTS)
 def test_previous_response_id_on_a_bridged_turn_is_rejected_before_the_provider(
     gateway: Gateway, deployment: _Deployment, endpoint: Endpoint
 ) -> None:
