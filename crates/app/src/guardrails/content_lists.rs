@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use litellm_domain::authz::RoleScope;
 use litellm_domain::ids::{ContentFilterListId, EventId, OrgId};
 use litellm_ports::clock::IdGen;
 use litellm_ports::guardrail::ContentFilterCatalog;
@@ -153,13 +154,15 @@ impl<S: ContentFilterListRepo> ContentFilterLists<S> {
         }
     }
 
+    /// Whether the caller writes the files of the gateway or of one of its organizations. A write
+    /// is decided grant by grant, not from the read scope: a platform viewer who is also an
+    /// organization administrator writes that organization's files.
     fn can_write_any(&self, actor: &Actor) -> Result<(), GuardrailAdminError> {
-        let visible = visibility(actor);
-        let platform = visible.platform && writable(actor, &target_of(None)).is_ok();
-        let org = visible
-            .orgs
-            .iter()
-            .any(|org| writable(actor, &target_of(Some(*org))).is_ok());
+        let platform = writable(actor, &target_of(None)).is_ok();
+        let org = actor.subject.grants.iter().any(|grant| match grant.scope {
+            RoleScope::Org(org) => writable(actor, &target_of(Some(org))).is_ok(),
+            RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => false,
+        });
         (platform || org)
             .then_some(())
             .ok_or(GuardrailAdminError::Forbidden)

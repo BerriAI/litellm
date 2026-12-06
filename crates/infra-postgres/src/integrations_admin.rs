@@ -10,10 +10,10 @@
 use std::str::FromStr;
 
 use litellm_domain::ids::{IntegrationId, OrgId, TeamId};
-use litellm_domain::integrations::IntegrationScope;
 use litellm_domain::integrations::binding::scope_owner;
 use litellm_domain::integrations::consent::{ConsentTarget, DataCategory};
 use litellm_domain::integrations::policy::LoggingPolicy;
+use litellm_domain::integrations::{IntegrationKind, IntegrationScope};
 use litellm_ports::config::ConfigScope;
 use litellm_ports::idempotency::{IdempotencyKey, RETENTION};
 use litellm_ports::integration::{
@@ -242,12 +242,14 @@ impl PgIntegrations {
                FROM integrations
               WHERE ($1::uuid IS NULL OR id > $1)
                 AND ($2::boolean OR org_id = ANY($3) OR team_id = ANY($4))
+                AND kind <> $6
               ORDER BY id LIMIT $5",
             after.map(|id| to_uuid(id.ulid())),
             visible.platform,
             &orgs,
             &teams,
-            i64::from(limit)
+            i64::from(limit),
+            IntegrationKind::Internal.id()
         )
         .fetch_all(&self.admin)
         .await
