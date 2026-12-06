@@ -130688,5 +130688,145 @@
         "mode": "image_generation",
         "output_cost_per_billable_unit": 0.0003,
         "source": "https://fal.ai/models/kandinsky/video-sr/v2"
+    },
+    "aerless/deepseek-v4.1-flash-abliterated": {
+        "cache_read_input_token_cost": 3.8e-08,
+        "input_cost_per_token": 2.4e-07,
+        "litellm_provider": "aerless",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 9e-07,
+        "source": "https://aerless.ai/models/deepseek-v4.1-flash-abliterated/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "aerless/deepseek-v4.1-flash-abliterated-fast": {
+        "cache_read_input_token_cost": 5e-08,
+        "input_cost_per_token": 2.4e-07,
+        "litellm_provider": "aerless",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 9e-07,
+        "source": "https://aerless.ai/models/deepseek-v4.1-flash-abliterated-fast/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "aerless/deepseek-v4.1-flash-fast": {
+        "cache_read_input_token_cost": 4e-09,
+        "input_cost_per_token": 2e-08,
+        "litellm_provider": "aerless",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 1.6e-07,
+        "source": "https://aerless.ai/models/deepseek-v4.1-flash-fast/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "aerless/glm-5.3-abliterated": {
+        "cache_read_input_token_cost": 3e-07,
+        "input_cost_per_token": 2e-06,
+        "litellm_provider": "aerless",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 4e-06,
+        "source": "https://aerless.ai/models/glm-5.3-abliterated/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "aerless/glm-5.3-flash-abliterated": {
+        "cache_read_input_token_cost": 5e-08,
+        "input_cost_per_token": 2.4e-07,
+        "litellm_provider": "aerless",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 1e-06,
+        "source": "https://aerless.ai/models/glm-5.3-flash-abliterated/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "aerless/kimi-k3.1-pro-abliterated": {
+        "cache_read_input_token_cost": 3e-07,
+        "input_cost_per_token": 3e-06,
+        "litellm_provider": "aerless",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 6e-06,
+        "source": "https://aerless.ai/models/kimi-k3.1-pro-abliterated/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "aerless/kimi-k3.1-pro": {
+        "cache_read_input_token_cost": 3e-07,
+        "input_cost_per_token": 5e-07,
+        "litellm_provider": "aerless",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 5e-06,
+        "source": "https://aerless.ai/models/kimi-k3.1-pro/",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ]
     }
 }
