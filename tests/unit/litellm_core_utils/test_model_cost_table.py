@@ -7,8 +7,10 @@ import time_machine
 
 import litellm
 from litellm.cost.dispatch import cost_per_token
+from litellm.cost.shared.utils import generic_cost_per_token
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish, write
+from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
 
@@ -281,6 +283,106 @@ def test_late_flat_registration_replaces_an_active_scheduled_variant(service_tie
         after: Final = cost_per_token(_MODEL, 1, 1, custom_llm_provider="openai", service_tier=service_tier)
 
     assert (before, after) == ((4.0, 6.0), (7.0, 6.0))
+
+
+@pytest.mark.parametrize(
+    ("window_rates", "registration", "before", "inside"),
+    [
+        pytest.param(
+            {"input_cost_per_token": 7.0, "output_cost_per_token": 4.0},
+            {"input_cost_per_token": 7.0},
+            (9.0, 10.0),
+            (7.0, 4.0),
+            id="input",
+        ),
+        pytest.param(
+            {"input_cost_per_token": 3.0, "output_cost_per_token": 4.0},
+            {"output_cost_per_token": 0.0},
+            (9.0, 10.0),
+            (3.0, 0.0),
+            id="zero-output",
+        ),
+        pytest.param(
+            {"input_cost_per_token": 3.0, "output_cost_per_token": 4.0},
+            {"input_cost_per_token": 7.0, "input_cost_per_token_priority": 11.0},
+            (11.0, 10.0),
+            (7.0, 4.0),
+            id="registered-priority",
+        ),
+        pytest.param(
+            {"output_cost_per_token": 4.0},
+            {"input_cost_per_token": 7.0, "input_cost_per_token_priority": 11.0},
+            (11.0, 10.0),
+            (11.0, 4.0),
+            id="window-omits-input",
+        ),
+        pytest.param(
+            {"input_cost_per_token": None, "output_cost_per_token": 4.0},
+            {"input_cost_per_token": 7.0, "input_cost_per_token_priority": 11.0},
+            (11.0, 10.0),
+            (11.0, 4.0),
+            id="window-input-unset",
+        ),
+    ],
+)
+def test_scheduled_off_peak_rates_keep_registered_flat_prices(
+    window_rates: Mapping[str, float | None],
+    registration: Mapping[str, float],
+    before: tuple[float, float],
+    inside: tuple[float, float],
+) -> None:
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: {
+                **_scheduled_row(
+                    {
+                        "effective_at": "2026-12-01T00:00:00Z",
+                        "off_peak_pricing": {"hours_utc": "00:00-01:00", **window_rates},
+                    }
+                ),
+                "input_cost_per_token_priority": 9.0,
+                "output_cost_per_token_priority": 10.0,
+            },
+        }
+    )
+    with time_machine.travel(_SWITCH - timedelta(hours=1), tick=False):
+        litellm.register_model({_MODEL: dict(registration)})
+        before_schedule: Final = cost_per_token(_MODEL, 1, 1, custom_llm_provider="openai", service_tier="priority")
+    with time_machine.travel(_SWITCH, tick=False):
+        during_window: Final = cost_per_token(_MODEL, 1, 1, custom_llm_provider="openai", service_tier="priority")
+    with time_machine.travel(_SWITCH + timedelta(hours=1), tick=False):
+        after_window: Final = cost_per_token(_MODEL, 1, 1, custom_llm_provider="openai", service_tier="priority")
+
+    assert (before_schedule, during_window, after_window) == (before, inside, before)
+
+
+def test_scheduled_off_peak_reasoning_uses_the_registered_flat_output_price() -> None:
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: {
+                **_scheduled_row(
+                    {
+                        "effective_at": "2026-12-01T00:00:00Z",
+                        "off_peak_pricing": {"hours_utc": "00:00-01:00", "output_cost_per_reasoning_token": 3.0},
+                    }
+                ),
+                "output_cost_per_reasoning_token_priority": 9.0,
+            },
+        }
+    )
+    litellm.register_model({_MODEL: {"output_cost_per_token": 8.0}})
+    usage: Final = Usage(
+        prompt_tokens=1,
+        completion_tokens=1,
+        completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=1),
+    )
+
+    with time_machine.travel(_SWITCH, tick=False):
+        billed: Final = generic_cost_per_token(_MODEL, usage, "openai", service_tier="priority", current_time=_SWITCH)
+
+    assert billed == (1.0, 8.0)
 
 
 def test_a_price_the_customer_registered_wins_over_the_schedule_of_the_cost_map() -> None:

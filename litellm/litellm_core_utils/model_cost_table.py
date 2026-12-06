@@ -133,7 +133,7 @@ def _due_prices(row: Mapping[str, object], now: datetime) -> Mapping[str, object
     from litellm.utils import without_overridden_price_variants
 
     overrides: Final = {name: row.get(name) for name in protected}
-    updates: Final = without_overridden_price_variants(scheduled_prices, overrides)
+    updates: Final = without_overridden_price_variants(scheduled_prices, overrides, preserve_off_peak_precedence=True)
     # A masked variant may already be live if the flat rate was registered after the switch.
     return {name: value for name in scheduled_prices if _differs(row, name, value := updates.get(name))}
 
