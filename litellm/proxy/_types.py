@@ -4051,6 +4051,15 @@ class AllCallbacks(LiteLLMPydanticObjectBase):
         ],
     )
 
+    corveil: CallbackOnUI = CallbackOnUI(
+        litellm_callback_name="corveil",
+        ui_callback_name="Corveil",
+        litellm_callback_params=[
+            "CORVEIL_API_KEY",
+            "CORVEIL_URL",
+        ],
+    )
+
     mixpanel: CallbackOnUI = CallbackOnUI(
         litellm_callback_name="mixpanel",
         ui_callback_name="Mixpanel",

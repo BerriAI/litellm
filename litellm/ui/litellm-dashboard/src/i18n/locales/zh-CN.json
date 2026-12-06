@@ -3647,6 +3647,7 @@
       "openmeter": "OpenMeter 日志集成",
       "otel": "OpenTelemetry 日志集成",
       "pointfive": "PointFive 日志集成",
+      "corveil": "Corveil 日志集成",
       "zerobus": "Databricks Zerobus Ingest 日志集成",
       "s3": "S3 存储桶（AWS）日志集成",
       "signoz": "SigNoz 日志集成。设置说明：https://signoz.io/docs/litellm-observability/",

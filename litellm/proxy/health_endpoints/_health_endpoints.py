@@ -326,6 +326,7 @@ services = (
         "galileo",
         "newrelic",
         "pointfive",
+        "corveil",
         "signoz",
         "sqs",
     ]
@@ -347,6 +348,7 @@ _SERVICES_WITH_DEDICATED_CHECK: Final = frozenset(
         "galileo",
         "newrelic",
         "pointfive",
+        "corveil",
         "sqs",
         "aws_sqs",
     )
@@ -467,7 +469,7 @@ async def health_services_endpoint(
             service == "openmeter"
             or service == "braintrust"
             or service == "generic_api"
-            or (service_in_success_callbacks and service not in ("langfuse", "pointfive", "sqs", "aws_sqs"))
+            or (service_in_success_callbacks and service not in ("langfuse", "pointfive", "corveil", "sqs", "aws_sqs"))
             or logger_without_dedicated_check_configured
         ):
             _ = await litellm.acompletion(
@@ -583,6 +585,20 @@ async def health_services_endpoint(
                 or "PointFive is healthy",
             }
             return pointfive_health
+        elif service == "corveil":
+            if not _is_proxy_admin(user_api_key_dict):
+                corveil_non_admin_detail: Final[_ServiceTestErrorDetail] = {
+                    "error": "Only proxy admins can check the Corveil API key."
+                }
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=corveil_non_admin_detail)
+            from litellm.integrations.corveil import CorveilLogger
+
+            corveil_response: Final = await CorveilLogger().async_health_check()
+            corveil_health: Final[_ServiceTestSuccessResponse] = {
+                "status": corveil_response["status"],
+                "message": corveil_response["error_message"] or "Corveil is healthy",
+            }
+            return corveil_health
         if service == "webhook":
             if not _is_proxy_admin(user_api_key_dict):
                 webhook_non_admin_detail: Final[_ServiceTestErrorDetail] = {

@@ -3680,6 +3680,7 @@
       "openmeter": "OpenMeter Logging Integration",
       "otel": "OpenTelemetry Logging Integration",
       "pointfive": "PointFive Logging Integration",
+      "corveil": "Corveil Logging Integration",
       "zerobus": "Databricks Zerobus Ingest Logging Integration",
       "s3": "S3 Bucket (AWS) Logging Integration",
       "signoz": "SigNoz Logging Integration. Setup: https://signoz.io/docs/litellm-observability/",

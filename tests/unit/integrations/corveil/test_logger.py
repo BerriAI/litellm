@@ -1,0 +1,527 @@
+import asyncio
+import gzip
+import json
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
+from types import MappingProxyType
+from typing import Final
+
+import httpx
+import pytest
+
+import litellm
+from litellm._logging import verbose_logger
+from litellm.integrations.corveil import CorveilLogger
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.types.integrations.corveil import CorveilSettings
+
+FAKE_KEY: Final = "sk-citadel-TESTTESTTEST"
+
+FIRST_ASKED: Final = 1_760_000_000.0
+FIRST_ANSWERED: Final = FIRST_ASKED + 4
+SECOND_ASKED: Final = FIRST_ASKED + 30
+SECOND_ANSWERED: Final = FIRST_ASKED + 33
+QUESTIONS: Final = (
+    "Draft a two-sentence status update on the rollout for the platform team.",
+    "Now shorten that update to one sentence and mention Friday's check.",
+)
+METADATA: Final = MappingProxyType(
+    {
+        "user_api_key_user_email": "Dana@Example.com",
+        "user_api_key_team_alias": "platform",
+        "user_api_key_team_id": "team-1",
+        "user_api_key_alias": "dana-laptop",
+    }
+)
+
+
+def _settings(**overrides: object) -> CorveilSettings:
+    defaults: Final = CorveilSettings(
+        api_key=FAKE_KEY,
+        keys_by_email=MappingProxyType({}),
+        url="https://corveil.test",
+        idle_seconds=60,
+    )
+    return replace(defaults, **overrides)
+
+
+class Clock:
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class Corveil:
+    """A stand-in for Corveil that answers every upload, or every whoami, with one status. Nothing leaves the test."""
+
+    def __init__(self, status: int = 201, whoami_status: int = 200) -> None:
+        self.status = status
+        self.whoami_status = whoami_status
+        self.requests: list[httpx.Request] = []
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if request.url.path == "/api/auth/whoami":
+            return httpx.Response(self.whoami_status, json={"org_name": "Example"})
+        return httpx.Response(self.status, json={"id": "artifact"})
+
+    def async_client(self) -> AsyncHTTPHandler:
+        return AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(self.handle)))
+
+    def sync_client(self) -> httpx.Client:
+        return httpx.Client(transport=httpx.MockTransport(self.handle))
+
+    def lines(self, index: int = 0) -> list[dict[str, object]]:
+        return [json.loads(line) for line in gzip.decompress(self.requests[index].content).decode().splitlines()]
+
+
+def _unreachable(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("connection refused", request=request)
+
+
+class Unreachable:
+    """A Corveil that cannot be reached, for both the async uploads and the sync flush at exit."""
+
+    @staticmethod
+    def async_client() -> AsyncHTTPHandler:
+        return AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(_unreachable)))
+
+    @staticmethod
+    def sync_client() -> httpx.Client:
+        return httpx.Client(transport=httpx.MockTransport(_unreachable))
+
+
+def _logger(corveil: Corveil, clock: Clock, settings: CorveilSettings | None = None) -> CorveilLogger:
+    return CorveilLogger(
+        settings=settings or _settings(),
+        http_client=corveil.async_client(),
+        shutdown_client=corveil.sync_client,
+        clock=clock,
+    )
+
+
+def _payload(
+    conversation_id: str,
+    messages: Sequence[Mapping[str, object]],
+    answer: str,
+    started: float,
+    ended: float,
+    **fields: object,
+) -> dict[str, object]:
+    return {
+        "trace_id": conversation_id,
+        "messages": list(messages),
+        "response": {"choices": [{"message": {"role": "assistant", "content": answer}}]},
+        "startTime": started,
+        "endTime": ended,
+        "metadata": dict(METADATA),
+        "model": "gpt-5",
+        "custom_llm_provider": "openai",
+        "call_type": "acompletion",
+        "prompt_tokens": 20,
+        "completion_tokens": 8,
+        "total_tokens": 28,
+        "response_cost": 0.0012,
+        **fields,
+    }
+
+
+def _two_turns(logger: CorveilLogger, conversation_id: str, **fields: object) -> None:
+    first: Final = {"role": "user", "content": QUESTIONS[0]}
+    second: Final = {"role": "user", "content": QUESTIONS[1]}
+    logger.record(_payload(conversation_id, [first], "answer 1", FIRST_ASKED, FIRST_ANSWERED, **fields))
+    replayed: Final = [first, {"role": "assistant", "content": "answer 1"}, second]
+    logger.record(_payload(conversation_id, replayed, "answer 2", SECOND_ASKED, SECOND_ANSWERED, **fields))
+
+
+def _in_event_loop(test: Callable[[], None]) -> None:
+    async def run() -> None:
+        test()
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+async def _recorded_then_flushed(logger: CorveilLogger, clock: Clock, conversation_id: str, **fields: object) -> None:
+    clock.now = SECOND_ANSWERED
+    _two_turns(logger, conversation_id, **fields)
+    clock.now = SECOND_ANSWERED + 61
+    await logger.flush_idle()
+
+
+def test_a_quiet_conversation_is_uploaded_once_in_the_transcript_shape_corveil_reads() -> None:
+    corveil: Final = Corveil()
+    clock: Final = Clock(SECOND_ANSWERED)
+    logger: Final = _logger(corveil, clock)
+
+    asyncio.run(_recorded_then_flushed(logger, clock, "conv-1"))
+
+    assert len(corveil.requests) == 1
+    request: Final = corveil.requests[0]
+    assert request.url.host == "corveil.test"
+    assert request.url.path == "/api/crow-sessions/litellm-conv-1/artifacts"
+    assert request.headers["Authorization"] == f"Bearer {FAKE_KEY}"
+    assert request.headers["Content-Type"] == "application/x-ndjson"
+    assert dict(request.url.params) == {
+        "harness": "unknown",
+        "format": "ndjson",
+        "event_count": "5",
+        "agent_kind": "litellm",
+        "name": "LiteLLM · dana@example.com · platform",
+    }
+    usage, *turns = corveil.lines()
+    assert usage == {
+        "type": "litellm_usage",
+        "prompt_tokens": 40,
+        "completion_tokens": 16,
+        "total_tokens": 56,
+        "models": ["gpt-5"],
+        "requests": 2,
+        "cost": 0.0024,
+    }
+    assert [(turn["type"], turn["timestamp"]) for turn in turns] == [
+        ("user", "2025-10-09T08:53:20Z"),
+        ("assistant", "2025-10-09T08:53:24Z"),
+        ("user", "2025-10-09T08:53:50Z"),
+        ("assistant", "2025-10-09T08:53:53Z"),
+    ]
+    assert [turn["message"]["content"] for turn in turns] == [
+        QUESTIONS[0],
+        "answer 1",
+        QUESTIONS[1],
+        [{"type": "text", "text": "answer 2"}],
+    ]
+    assert logger.conversations == {}
+
+
+def test_a_conversation_that_is_still_active_is_not_uploaded() -> None:
+    corveil: Final = Corveil()
+    clock: Final = Clock(SECOND_ANSWERED)
+    logger: Final = _logger(corveil, clock)
+
+    async def run() -> None:
+        _two_turns(logger, "conv-active")
+        clock.now = SECOND_ANSWERED + 59
+        await logger.flush_idle()
+
+    asyncio.run(run())
+
+    assert corveil.requests == []
+    assert tuple(logger.conversations) == ("conv-active",)
+
+
+def test_a_claude_code_conversation_is_marked_as_claude() -> None:
+    corveil: Final = Corveil()
+    clock: Final = Clock(SECOND_ANSWERED)
+    logger: Final = _logger(corveil, clock)
+
+    asyncio.run(
+        _recorded_then_flushed(
+            logger, clock, "conv-claude", call_type="anthropic_messages", custom_llm_provider="anthropic"
+        )
+    )
+
+    assert dict(corveil.requests[0].url.params)["harness"] == "claude"
+
+
+def test_requests_are_grouped_by_session_id_when_each_has_its_own_trace_id() -> None:
+    corveil: Final = Corveil()
+    logger: Final = _logger(corveil, Clock(SECOND_ANSWERED))
+    first: Final = {"role": "user", "content": QUESTIONS[0]}
+
+    def record() -> None:
+        logger.record(_payload("request-1", [first], "answer 1", FIRST_ASKED, FIRST_ANSWERED, session_id="conv-s"))
+        replayed: Final = [first, {"role": "assistant", "content": "answer 1"}, {"role": "user", "content": "more"}]
+        logger.record(_payload("request-2", replayed, "answer 2", SECOND_ASKED, SECOND_ANSWERED, session_id="conv-s"))
+
+    _in_event_loop(record)
+
+    assert tuple(logger.conversations) == ("conv-s",)
+    assert logger.conversations["conv-s"].calls == 2
+
+
+def test_a_client_that_resends_only_the_new_question_still_builds_the_whole_conversation() -> None:
+    corveil: Final = Corveil()
+    clock: Final = Clock(SECOND_ANSWERED)
+    logger: Final = _logger(corveil, clock)
+
+    async def run() -> None:
+        logger.record(
+            _payload("conv-n", [{"role": "user", "content": QUESTIONS[0]}], "a1", FIRST_ASKED, FIRST_ANSWERED)
+        )
+        logger.record(
+            _payload("conv-n", [{"role": "user", "content": QUESTIONS[1]}], "a2", SECOND_ASKED, SECOND_ANSWERED)
+        )
+        clock.now = SECOND_ANSWERED + 61
+        await logger.flush_idle()
+
+    asyncio.run(run())
+
+    _, *turns = corveil.lines()
+    assert [(turn["type"], turn["timestamp"]) for turn in turns] == [
+        ("user", "2025-10-09T08:53:20Z"),
+        ("assistant", "2025-10-09T08:53:24Z"),
+        ("user", "2025-10-09T08:53:50Z"),
+        ("assistant", "2025-10-09T08:53:53Z"),
+    ]
+
+
+def test_traffic_with_message_logging_off_is_not_kept() -> None:
+    logger: Final = _logger(Corveil(), Clock(SECOND_ANSWERED))
+    redacted: Final = [{"role": "user", "content": "redacted-by-litellm"}]
+
+    _in_event_loop(lambda: logger.record(_payload("conv-r", redacted, "", FIRST_ASKED, FIRST_ANSWERED)))
+
+    assert logger.conversations == {}
+
+
+@pytest.mark.parametrize(
+    ("teams", "kept"),
+    [
+        (frozenset(), True),
+        (frozenset({"team-1"}), True),
+        (frozenset({"platform"}), True),
+        (frozenset({"other-team"}), False),
+    ],
+)
+def test_only_the_configured_teams_are_kept(teams: frozenset[str], kept: bool) -> None:
+    logger: Final = _logger(Corveil(), Clock(SECOND_ANSWERED), _settings(teams=teams))
+
+    _in_event_loop(lambda: _two_turns(logger, "conv-t"))
+
+    assert ("conv-t" in logger.conversations) is kept
+
+
+def test_a_conversation_shorter_than_the_minimum_is_dropped_without_an_upload() -> None:
+    corveil: Final = Corveil()
+    clock: Final = Clock(FIRST_ANSWERED)
+    logger: Final = _logger(corveil, clock)
+
+    async def run() -> None:
+        logger.record(_payload("conv-1t", [{"role": "user", "content": "hi"}], "hello", FIRST_ASKED, FIRST_ANSWERED))
+        clock.now = FIRST_ANSWERED + 61
+        await logger.flush_idle()
+
+    asyncio.run(run())
+
+    assert corveil.requests == []
+    assert logger.conversations == {}
+
+
+@pytest.mark.parametrize(("status", "retried"), [(201, False), (409, False), (401, False), (503, True)])
+def test_only_an_answer_that_could_change_is_retried(status: int, retried: bool) -> None:
+    corveil: Final = Corveil(status)
+    clock: Final = Clock(SECOND_ANSWERED)
+    logger: Final = _logger(corveil, clock)
+
+    asyncio.run(_recorded_then_flushed(logger, clock, "conv-retry"))
+
+    assert len(corveil.requests) == 1
+    assert ("conv-retry" in logger.conversations) is retried
+    if retried:
+        kept: Final = logger.conversations["conv-retry"]
+        assert kept.attempts == 1
+        assert kept.retry_at > clock.now
+
+
+def test_a_failing_conversation_is_given_up_after_five_attempts() -> None:
+    corveil: Final = Corveil(503)
+    clock: Final = Clock(SECOND_ANSWERED)
+    logger: Final = _logger(corveil, clock)
+
+    async def run() -> None:
+        await _recorded_then_flushed(logger, clock, "conv-down")
+        for _ in range(10):
+            clock.now += 3600
+            await logger.flush_idle()
+
+    asyncio.run(run())
+
+    assert len(corveil.requests) == 5
+    assert logger.conversations == {}
+
+
+def test_shutdown_sends_what_is_still_buffered() -> None:
+    corveil: Final = Corveil()
+    logger: Final = _logger(corveil, Clock(SECOND_ANSWERED))
+
+    _in_event_loop(lambda: _two_turns(logger, "conv-shutdown"))
+    logger.flush_all_sync()
+
+    assert [request.url.path for request in corveil.requests] == ["/api/crow-sessions/litellm-conv-shutdown/artifacts"]
+
+
+def test_a_dry_run_logs_the_conversation_and_sends_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    corveil: Final = Corveil()
+    clock: Final = Clock(SECOND_ANSWERED)
+    logger: Final = _logger(corveil, clock, _settings(api_key="", dry_run=True))
+
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level("INFO", logger=verbose_logger.name):
+            asyncio.run(_recorded_then_flushed(logger, clock, "conv-dry"))
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+
+    assert corveil.requests == []
+    assert (
+        "dry run, would send conversation conv-dry (LiteLLM user dana@example.com): 4 turns, 56 tokens" in caplog.text
+    )
+    assert "cost $0.0024 as LiteLLM reports it" in caplog.text
+
+
+def test_without_a_key_nothing_is_sent() -> None:
+    corveil: Final = Corveil()
+    clock: Final = Clock(SECOND_ANSWERED)
+    logger: Final = _logger(corveil, clock, _settings(api_key=""))
+
+    asyncio.run(_recorded_then_flushed(logger, clock, "conv-nokey"))
+    logger.flush_all_sync()
+
+    assert corveil.requests == []
+
+
+def test_a_person_with_their_own_key_is_sent_with_it() -> None:
+    """Without a shared key only the per-person key can carry the upload, so it reaching Corveil proves it was used."""
+    corveil: Final = Corveil()
+    clock: Final = Clock(SECOND_ANSWERED)
+    settings: Final = _settings(api_key="", keys_by_email=MappingProxyType({"dana@example.com": FAKE_KEY}))
+    logger: Final = _logger(corveil, clock, settings)
+
+    asyncio.run(_recorded_then_flushed(logger, clock, "conv-own-key"))
+
+    assert corveil.requests[0].headers["Authorization"] == f"Bearer {FAKE_KEY}"
+
+
+def test_a_transport_failure_is_retried_later() -> None:
+    clock: Final = Clock(SECOND_ANSWERED)
+
+    logger: Final = CorveilLogger(
+        settings=_settings(),
+        http_client=Unreachable.async_client(),
+        shutdown_client=Unreachable.sync_client,
+        clock=clock,
+    )
+
+    asyncio.run(_recorded_then_flushed(logger, clock, "conv-offline"))
+
+    kept: Final = logger.conversations["conv-offline"]
+    assert kept.attempts == 1
+    assert kept.retry_at > clock.now
+
+
+def test_a_key_saved_after_the_logger_started_is_used_without_a_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The admin ui writes CORVEIL_API_KEY into the proxy's environment, possibly after the logger was built."""
+    monkeypatch.delenv("CORVEIL_API_KEY", raising=False)
+    monkeypatch.setenv("CORVEIL_URL", "https://corveil.test/")
+    monkeypatch.setenv("CORVEIL_SESSION_IDLE_SECONDS", "60")
+    corveil: Final = Corveil()
+    clock: Final = Clock(SECOND_ANSWERED)
+    logger: Final = CorveilLogger(http_client=corveil.async_client(), shutdown_client=corveil.sync_client, clock=clock)
+
+    async def run() -> None:
+        _two_turns(logger, "conv-late-key")
+        monkeypatch.setenv("CORVEIL_API_KEY", FAKE_KEY)
+        clock.now = SECOND_ANSWERED + 61
+        await logger.flush_idle()
+
+    asyncio.run(run())
+
+    assert [str(request.url.copy_with(query=None)) for request in corveil.requests] == [
+        "https://corveil.test/api/crow-sessions/litellm-conv-late-key/artifacts"
+    ]
+    assert corveil.requests[0].headers["Authorization"] == f"Bearer {FAKE_KEY}"
+
+
+@pytest.mark.parametrize(
+    ("whoami_status", "status", "message"),
+    [
+        (200, "healthy", None),
+        (401, "unhealthy", "Corveil at https://corveil.test rejected CORVEIL_API_KEY (401)"),
+        (503, "unhealthy", "Corveil at https://corveil.test answered 503"),
+    ],
+)
+def test_the_health_check_asks_corveil_whether_it_accepts_the_key(
+    whoami_status: int, status: str, message: str | None
+) -> None:
+    corveil: Final = Corveil(whoami_status=whoami_status)
+    logger: Final = _logger(corveil, Clock(SECOND_ANSWERED))
+
+    result: Final = asyncio.run(logger.async_health_check())
+
+    assert result == {"status": status, "error_message": message}
+    request: Final = corveil.requests[0]
+    assert (request.method, str(request.url)) == ("GET", "https://corveil.test/api/auth/whoami")
+    assert request.headers["Authorization"] == f"Bearer {FAKE_KEY}"
+
+
+def test_the_health_check_without_a_key_does_not_call_corveil() -> None:
+    corveil: Final = Corveil()
+    logger: Final = _logger(corveil, Clock(SECOND_ANSWERED), _settings(api_key=""))
+
+    result: Final = asyncio.run(logger.async_health_check())
+
+    assert result == {"status": "unhealthy", "error_message": "CORVEIL_API_KEY is not set"}
+    assert corveil.requests == []
+
+
+def test_the_health_check_reports_an_unreachable_corveil() -> None:
+    logger: Final = CorveilLogger(
+        settings=_settings(),
+        http_client=Unreachable.async_client(),
+        shutdown_client=Unreachable.sync_client,
+    )
+
+    result: Final = asyncio.run(logger.async_health_check())
+
+    assert result == {
+        "status": "unhealthy",
+        "error_message": "could not reach Corveil at https://corveil.test, ConnectError",
+    }
+
+
+def test_the_callback_name_loads_this_logger() -> None:
+    from litellm.litellm_core_utils.litellm_logging import _init_custom_logger_compatible_class
+
+    logger: Final = _init_custom_logger_compatible_class("corveil", internal_usage_cache=None, llm_router=None)
+
+    assert isinstance(logger, CorveilLogger)
+
+
+def test_litellm_requests_reach_the_conversation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drives real litellm calls, so the payload fields the logger reads are the ones litellm sends."""
+    corveil: Final = Corveil()
+    logger: Final = _logger(corveil, Clock(SECOND_ANSWERED))
+
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+
+    async def run() -> int:
+        history: list[dict[str, object]] = []
+        for index, question in enumerate(QUESTIONS):
+            history.append({"role": "user", "content": question})
+            response = await litellm.acompletion(
+                model="openai/gpt-4o-mini",
+                messages=list(history),
+                mock_response=f"answer {index + 1}",
+                litellm_session_id="conv-live",
+                metadata=dict(METADATA),
+                api_key="sk-unused",
+            )
+            history.append({"role": "assistant", "content": response.choices[0].message.content})
+        deadline: Final = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            conversation = logger.conversations.get("conv-live")
+            if conversation is not None and conversation.calls == 2:
+                return conversation.calls
+            await asyncio.sleep(0.05)
+        return 0
+
+    assert asyncio.run(run()) == 2
+    conversation: Final = logger.conversations["conv-live"]
+    assert conversation.email == "dana@example.com"
+    assert conversation.total_tokens > 0
+    assert [message["role"] for message in conversation.messages] == ["user", "assistant", "user"]
+    assert conversation.final == "answer 2"
