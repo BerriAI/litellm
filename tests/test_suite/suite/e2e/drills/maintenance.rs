@@ -191,7 +191,7 @@ async fn restore_gate_requires_maintenance_mode_and_a_platform_admin() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn restore_never_resurrects_revoked_keys_or_deleted_resources() {
-    let test = "e2e::drills::restore_never_resurrects_revoked_keys_or_deleted_resources";
+    let test = &litellm_test_suite::test_id!();
     if !require_binary(test, &pg_tool("pg_dump"), "--version")
         || !require_binary(test, &pg_tool("pg_restore"), "--version")
     {
