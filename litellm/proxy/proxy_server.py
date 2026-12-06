@@ -148,6 +148,9 @@ from litellm.proxy._types import (
     TransformRequestBody,
     UserAPIKeyAuth,
 )
+from litellm.proxy._types import (
+    StreamingCallbackError as StreamingCallbackError,  # noqa: PLC0414  # public re-export
+)
 from litellm.proxy.common_utils.callback_utils import (
     is_sensitive_callback_key,
     normalize_callback_names,
@@ -4831,10 +4834,6 @@ async def _run_background_health_check():
         _write_health_state_to_router_cache(healthy_endpoints, unhealthy_endpoints, _exceptions_by_model_id)
 
         await asyncio.sleep(health_check_interval)
-
-
-class StreamingCallbackError(Exception):
-    pass
 
 
 # Fields in ``litellm_settings`` / ``general_settings`` whose values flow
@@ -9861,13 +9860,20 @@ async def _apply_streaming_chunk_hooks(
     user_api_key_dict: UserAPIKeyAuth,
     request_data: dict,
     str_so_far: str,
+    stream: object,
 ) -> tuple[object, str]:
-    chunk = await proxy_logging_obj.async_post_call_streaming_hook(
-        user_api_key_dict=user_api_key_dict,
-        response=chunk,
-        data=request_data,
-        str_so_far=str_so_far if str_so_far else None,
-    )
+    try:
+        chunk = await proxy_logging_obj.async_post_call_streaming_hook(
+            user_api_key_dict=user_api_key_dict,
+            response=chunk,
+            data=request_data,
+            str_so_far=str_so_far if str_so_far else None,
+        )
+    except Exception:
+        request_view: Final = cast(Mapping[str, object], request_data)  # cast-ok: request_data is an untyped dict
+        if not await ProxyLogging.bill_stream_ended_by_chunk_hook_error(request_view, stream):
+            ProxyLogging.fire_deferred_stream_logging(request_data)
+        raise
 
     if isinstance(chunk, (ModelResponse, ModelResponseStream)):
         response_str: Final = litellm.get_response_string(response_obj=chunk)
@@ -10167,6 +10173,7 @@ async def async_data_generator(
         # happens to start with it off.
         resolve_keepalive_seconds: Final = _make_keepalive_resolver(request_data)
         initial_keepalive_seconds: Final = resolve_keepalive_seconds(response)
+        provider_stream: Final = _UNTYPED_VALUE.validate_python(response)
         stream_source = (
             _iter_with_keepalive(
                 stream_iterator.__aiter__(),
@@ -10189,6 +10196,7 @@ async def async_data_generator(
                     user_api_key_dict=user_api_key_dict,
                     request_data=request_data,
                     str_so_far=_str_so_far,
+                    stream=provider_stream,
                 )
 
             # Mid-stream fallbacks surface metadata on individual chunks rather than

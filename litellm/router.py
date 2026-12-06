@@ -70,6 +70,7 @@ from litellm.constants import (
     DEFAULT_HEALTH_CHECK_STALENESS_MULTIPLIER,
     DEFAULT_MAX_LRU_CACHE_SIZE,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    LITELLM_LOGGING_PROXY_REFUSED_STREAM,
     OUTPUT_TOKEN_CEILING_PARAMS,
     PROMPT_CACHE_PIN_CACHE_MAX_SIZE,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
@@ -414,9 +415,11 @@ from litellm.utils import (
     is_generalized_model_info,
     is_region_allowed,
     lookup_model_info_for_registration,
+    partial_usage_recorder,
     pricing_with_overrides,
     provider_rejectable_params,
     set_live_deployment_replay,
+    stream_served_from_cache,
 )
 from litellm.vector_stores.search_query import store_search_params
 
@@ -1198,6 +1201,18 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
     attempt the Router picked first and have to repoint themselves when a fallback takes over."""
 
     fallback_headers_adopted: bool = False
+    _source_stream: CustomStreamWrapper
+    _serving_stream: object = None
+
+    def record_streamed_usage_for_failure(self) -> bool:
+        recorder: Final = partial_usage_recorder(
+            self._source_stream if self._serving_stream is None else self._serving_stream
+        )
+        return recorder is not None and recorder.record_streamed_usage_for_failure()
+
+    @property
+    def streamed_from_cache(self) -> bool:
+        return stream_served_from_cache(self._source_stream if self._serving_stream is None else self._serving_stream)
 
     def adopt_fallback_response_headers(
         self,
@@ -1223,6 +1238,7 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
                 "response_cost": None,
             }
         self.fallback_headers_adopted = True
+        self._serving_stream = fallback_response
 
     def adopt_final_response_cost(self, served_stream: object) -> None:
         served_hidden_params: Final = get_hidden_params(served_stream) or {}
@@ -3461,7 +3477,7 @@ class Router:
             fallback_item,
             {
                 **item_hidden_params,
-                **fallback_hidden_params,
+                **{key: value for key, value in fallback_hidden_params.items() if key != "response_cost"},
                 "additional_headers": {**item_headers, **fallback_headers},
             },
         )
@@ -3499,6 +3515,7 @@ class Router:
                     _response_headers=getattr(model_response, "_response_headers", None),
                 )
                 self._async_generator = async_generator
+                self._source_stream = model_response
                 inner_chunks: Final[object] = getattr(model_response, "chunks", None)
                 if isinstance(inner_chunks, list):
                     self.chunks = inner_chunks
@@ -4183,6 +4200,7 @@ class Router:
                     _response_headers=getattr(model_response, "_response_headers", None),
                 )
                 self._sync_generator = sync_generator
+                self._source_stream = model_response
                 model_response_hidden_params: Final = get_hidden_params(model_response)
                 if model_response_hidden_params is not None:
                     self._hidden_params = dict(model_response_hidden_params)
@@ -9330,9 +9348,13 @@ class Router:
         """
         verbose_router_logger.debug("Router: Entering 'deployment_callback_on_failure'")
         try:
+            failure_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: untyped kwargs dict
             exception: Final = kwargs.get("exception", None)
 
-            if is_failure_outside_selected_deployment(exception):
+            if (
+                is_failure_outside_selected_deployment(exception)
+                or failure_kwargs.get(LITELLM_LOGGING_PROXY_REFUSED_STREAM) is True
+            ):
                 verbose_router_logger.debug(
                     "Router: Exiting 'deployment_callback_on_failure' without cooldown. "
                     "Failure did not come from the selected deployment."
@@ -9340,9 +9362,7 @@ class Router:
                 return False
 
             if isinstance(exception, IMAGE_ANSWER_ERRORS):
-                self._count_sync_image_answer_usage(
-                    cast("Mapping[str, object]", kwargs)  # cast-ok: untyped kwargs dict
-                )
+                self._count_sync_image_answer_usage(failure_kwargs)
                 verbose_router_logger.debug(
                     "Router: Exiting 'deployment_callback_on_failure' without cooldown. "
                     "The deployment answered without an image, which is not a deployment failure."

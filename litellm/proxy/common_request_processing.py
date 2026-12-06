@@ -104,8 +104,11 @@ from litellm.litellm_core_utils.served_output_texts import (
 )
 from litellm.litellm_core_utils.streaming_handler import (
     backfill_missing_cache_usage_fields,
+    request_tools_for_prompt_count,
 )
+from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
+from litellm.llms.openai.completion.handler import OpenAITextCompletionStream
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import (
     can_key_call_resolved_model,
@@ -300,6 +303,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     StandardLoggingPayloadErrorInformation,
+    TextCompletionResponse,
     Usage,
 )
 
@@ -521,12 +525,17 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: dict, respons
         request_data.get("litellm_call_id"),
     )
     messages: Final[object] = getattr(response, "messages", None)
-    try:
-        partial_response: Final = litellm.stream_chunk_builder(
+
+    def assemble_partial_response() -> ModelResponse | TextCompletionResponse | None:
+        return litellm.stream_chunk_builder(
             chunks=chunks,
             messages=messages if isinstance(messages, list) else None,
             logging_obj=logging_obj,
+            tools=request_tools_for_prompt_count(logging_obj),
         )
+
+    try:
+        partial_response: Final = await offload_token_count(assemble_partial_response)()
     except Exception as e:  # noqa: BLE001  # partial billing is best-effort; never break stream teardown
         verbose_proxy_logger.debug("Failed to assemble partial streamed response for disconnect billing: %s", e)
         return False
@@ -4057,17 +4066,17 @@ class ProxyBaseLLMRequestProcessing:
         guardrail_information.
 
         Two closure shapes, matching who owns logging for the stream:
-        - CustomStreamWrapper (chat completions) stores
-          (assembled_response, cache_hit); the closure also runs
+        - CustomStreamWrapper (chat completions), or the text-completion relay
+          serving one, stores (assembled_response, cache_hit); the closure also runs
           non-apply_guardrail post-call hooks via
           _run_deferred_stream_guardrails.
-        - Every other anthropic_messages/aresponses stream gets a closure
-          that dispatches on the stored args shape, because the arming site
-          cannot tell the producers apart: native iterators store a single
-          ready-made logging coroutine to enqueue, while bridged streams
-          (LiteLLMCompletionStreamingIterator, and the plain SSE generator
-          AnthropicStreamWrapper returns for bridged /v1/messages) share
-          their inner CustomStreamWrapper's logging_obj and so store
+        - Every other anthropic_messages/aresponses/atext_completion stream
+          gets a closure that dispatches on the stored args shape, because the
+          arming site cannot tell the producers apart: native iterators store
+          a single ready-made logging coroutine to enqueue, while bridged
+          streams (LiteLLMCompletionStreamingIterator, TextCompletionStreamWrapper,
+          and the plain SSE generator AnthropicStreamWrapper returns for bridged
+          /v1/messages) share their inner CustomStreamWrapper's logging_obj and so store
           (assembled_response, cache_hit); for those the closure only
           dispatches success logging, matching the route's pre-existing
           hook surface.
@@ -4084,7 +4093,7 @@ class ProxyBaseLLMRequestProcessing:
 
         unwrapped: Final = response.inner if isinstance(response, HiddenParamsAsyncIteratorWrapper) else response
 
-        if isinstance(unwrapped, CustomStreamWrapper):
+        if isinstance(unwrapped, (CustomStreamWrapper, OpenAITextCompletionStream)):
             # Intentionally a live reference (not a copy) — mirrors
             # ProxyLogging.post_call_success_hook which also mutates
             # data["guardrail_to_apply"] during iteration.
@@ -4104,7 +4113,11 @@ class ProxyBaseLLMRequestProcessing:
             logging_obj._on_deferred_stream_complete = _on_deferred_stream_complete
             return
 
-        if route_type not in ("anthropic_messages", "aresponses") or not self._is_streaming_response(response):
+        if route_type not in (
+            "anthropic_messages",
+            "aresponses",
+            "atext_completion",
+        ) or not self._is_streaming_response(response):
             return
 
         from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER

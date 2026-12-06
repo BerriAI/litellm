@@ -45,6 +45,7 @@ from litellm.constants import (
     EMPTY_MAPPING,
     INTERNAL_CALLBACK_NAMES,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
+    LITELLM_LOGGING_PROXY_REFUSED_STREAM,
     PROVIDER_REQUEST_ID_HEADERS,
     REDACTED_BY_LITELLM,
 )
@@ -616,6 +617,7 @@ class BilledRoundsSpend:
     usage: Usage
     cost: float
     cost_breakdown: CostBreakdown | None
+    cache_hit: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -842,6 +844,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.billed_token_rates: BilledTokenRates | None = None
         self._provider_reported_cost: float | None = None
         self._failed_attempts_owed_on_success: tuple[tuple[Usage, float], ...] = ()
+        self._stream_success_refused: bool = False
         self._image_answers_billed_on_failure: float = 0.0
         self._image_answer_tokens_counted_on_failure: int = 0
         self._last_failure_counted_for_image_answers: object = None
@@ -2539,8 +2542,14 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["response_cost"] = response_cost
 
     def record_billed_rounds_for_failure(self, spend: BilledRoundsSpend) -> None:
+        if spend.cache_hit:
+            self._label_failure_a_cache_hit_unless_a_provider_was_called()
         self.record_partial_usage_for_failure(spend.usage, spend.cost)
         self.cost_breakdown = spend.cost_breakdown
+
+    def _label_failure_a_cache_hit_unless_a_provider_was_called(self) -> None:
+        if "api_call_start_time" not in self.model_call_details:
+            self.model_call_details["cache_hit"] = True
 
     def owe_failed_attempt_on_success(self, usage: Usage, response_cost: float) -> None:
         """A failed attempt the router falls back from stays owed by the attempt that serves the request."""
@@ -2611,11 +2620,23 @@ class Logging(LiteLLMLoggingBaseClass):
         attempt.model_call_details = dict(self.model_call_details)
         return attempt
 
-    def record_assembled_response_for_failure(self, assembled: ModelResponse) -> None:
+    def record_assembled_response_for_failure(self, assembled: ModelResponse, cache_hit: bool | None = None) -> None:
         """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
         usage: Final = getattr(assembled, "usage", None)
+        if cache_hit is True:
+            self._label_failure_a_cache_hit_unless_a_provider_was_called()
         if isinstance(usage, Usage):
-            self.record_partial_usage_for_failure(usage, self.response_cost_calculator(result=assembled) or 0.0)
+            self.record_partial_usage_for_failure(
+                usage, self.response_cost_calculator(result=assembled, cache_hit=cache_hit) or 0.0
+            )
+
+    def refuse_stream_success(self) -> None:
+        self._stream_success_refused = True
+        self.model_call_details[LITELLM_LOGGING_PROXY_REFUSED_STREAM] = True
+
+    @property
+    def stream_success_refused(self) -> bool:
+        return self._stream_success_refused
 
     async def dispatch_failure_handlers(
         self,

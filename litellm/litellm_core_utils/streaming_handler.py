@@ -9,6 +9,7 @@ import time
 import traceback
 from collections.abc import AsyncIterator, Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
 from typing import Any, Final, NoReturn, Protocol, TypeVar, cast, runtime_checkable
 
@@ -16,7 +17,7 @@ import anyio
 import httpx
 from openai.types.chat import ChatCompletionChunk
 from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, TypedDict
 
 import litellm
@@ -24,15 +25,22 @@ from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_param
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_items, object_mapping
 from litellm.litellm_core_utils.model_response_utils import (
     is_model_response_stream_empty,
 )
+from litellm.litellm_core_utils.prompt_templates.factory import chat_completion_tools_for, is_flat_responses_tool
 from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject
 from litellm.litellm_core_utils.thread_pool_executor import executor
-from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
+from litellm.llms.base_llm.base_model_iterator import (
+    BaseModelResponseIterator,
+    ReportsStreamCacheHit,
+    UpstreamAbortError,
+    upstream_abort_error,
+)
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.llms.openai import OpenAIChatCompletionChunk
+from litellm.types.llms.openai import ChatCompletionToolParam, OpenAIChatCompletionChunk
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     CacheCreationTokenDetails,
@@ -266,6 +274,26 @@ def _parsed_provider_hidden_params(hidden: object) -> _ParsedChunkHiddenParams |
         return None
 
 
+_REQUEST_TOOL: Final = TypeAdapter(ChatCompletionToolParam)
+
+
+def _chat_tool(tool: Mapping[str, object]) -> ChatCompletionToolParam | None:
+    try:
+        return _REQUEST_TOOL.validate_python(tool)
+    except ValidationError:
+        return None
+
+
+def request_tools_for_prompt_count(logging_obj: object) -> tuple[ChatCompletionToolParam, ...]:
+    optional_params: Final = object_mapping(getattr(logging_obj, "optional_params", None))
+    request_tools: Final = None if optional_params is None else optional_params.get("tools")
+    tools: Final = filter(None, map(object_mapping, object_items(request_tools)))
+    chat_tools: Final = chain.from_iterable(
+        chat_completion_tools_for(tool) if is_flat_responses_tool(tool) else (tool,) for tool in tools
+    )
+    return tuple(chat_tool for chat_tool in map(_chat_tool, chat_tools) if chat_tool is not None)
+
+
 def _provider_hidden_params(
     chunk: object,
     provider_response_model: str | None,
@@ -289,7 +317,18 @@ def _provider_hidden_params(
     return params or None
 
 
+def _iterates_a_cached_stream(completion_stream: object) -> bool:
+    inner: Final[object] = (
+        getattr(completion_stream, "streaming_response", None)
+        if isinstance(completion_stream, BaseModelResponseIterator)
+        else None
+    )
+    return isinstance(inner, ReportsStreamCacheHit) and inner.streamed_from_cache
+
+
 class CustomStreamWrapper:
+    _source_streamed_from_cache: bool = False
+
     @property
     def hidden_params(self) -> dict[str, object]:  # mutable-ok: API requires mutation
         return self._hidden_params
@@ -318,6 +357,7 @@ class CustomStreamWrapper:
         self.custom_llm_provider = custom_llm_provider
         self.logging_obj: LiteLLMLoggingObject = logging_obj
         self.completion_stream = completion_stream
+        self._source_streamed_from_cache = _iterates_a_cached_stream(completion_stream)
         self.sent_first_chunk = False
         self._choice_indexes_given_role: frozenset[int] = frozenset()
         self.sent_last_chunk = False
@@ -382,6 +422,7 @@ class CustomStreamWrapper:
         ).get("include_usage") is True and getattr(logging_obj, "stream_usage_stripped", False) is not True
         self.tool_call = False
         self.chunks: list = []  # keep track of the returned chunks - used for calculating the input/output tokens for stream options
+        self._failure_logging: asyncio.Task[None] | None = None
         self._repeated_messages_count = 1
         self.is_function_call = self.check_is_function_call(logging_obj=logging_obj)
         self.created: int | None = None
@@ -2260,7 +2301,7 @@ class CustomStreamWrapper:
         except Exception as e:
             surfaced_error: Final = self._surfaced_error(e)
             traceback_exception: Final = traceback.format_exc()
-            self._record_partial_usage_for_failure()
+            _ = self._record_partial_usage_for_failure()
             # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated
             threading.Thread(
                 target=self.logging_obj.failure_handler, args=(surfaced_error, traceback_exception)
@@ -2396,9 +2437,9 @@ class CustomStreamWrapper:
             ## ADD DEBUG INFORMATION - E.G. LITELLM REQUEST TIMEOUT
             traceback_exception += f"\nLiteLLM Default Request Timeout - {litellm.request_timeout}"
             if self.logging_obj is not None:
-                self._record_partial_usage_for_failure()
+                _ = self._record_partial_usage_for_failure()
                 ## LOGGING
-                asyncio.create_task(
+                self._failure_logging = asyncio.create_task(
                     self.logging_obj.dispatch_failure_handlers(e, traceback_exception, prefer_async_handlers=True)
                 )
             await self.aclose()
@@ -2527,16 +2568,33 @@ class CustomStreamWrapper:
         surfaced_error: Final = self._surfaced_error(e)
         traceback_exception: Final = traceback.format_exc()
         if self.logging_obj is not None:
-            self._record_partial_usage_for_failure()
+            _ = self._record_partial_usage_for_failure()
             ## LOGGING
-            asyncio.create_task(
+            self._failure_logging = asyncio.create_task(
                 self.logging_obj.dispatch_failure_handlers(
                     surfaced_error, traceback_exception, prefer_async_handlers=True
                 )
             )
         self._handle_stream_fallback_error(surfaced_error)
 
-    def _record_partial_usage_for_failure(self) -> None:
+    @property
+    def has_dispatched_failure_logging(self) -> bool:
+        return self._failure_logging is not None
+
+    def record_streamed_usage_for_failure(self) -> bool:
+        if self.has_dispatched_failure_logging or not self.chunks:
+            return False
+        return self._record_partial_usage_for_failure()
+
+    @property
+    def streamed_from_cache(self) -> bool:
+        return self._source_streamed_from_cache
+
+    @property
+    def _replays_a_cached_reply(self) -> bool:
+        return self.custom_llm_provider == "cached_response" or self._source_streamed_from_cache
+
+    def _record_partial_usage_for_failure(self) -> bool:
         """
         A stream that breaks mid-flight still billed the provider for the chunks
         already delivered. Recover that partial usage from the chunks seen so
@@ -2545,23 +2603,33 @@ class CustomStreamWrapper:
         later recovers via a router fallback overwrites this with the combined
         success log on the same request id, so this never double counts.
         """
-        if self.logging_obj is None or not self.chunks:
-            return
+        streamed: Final = cast(  # cast-ok: chunks is a bare list that only ever collects ModelResponseStream frames
+            list[ModelResponseStream], self.chunks
+        )
+        if self.logging_obj is None or not streamed:
+            return False
         try:
             partial_response: Final = litellm.stream_chunk_builder(
-                chunks=self.chunks,
+                chunks=(
+                    [chunk.model_copy(update={"usage": None}) for chunk in streamed]
+                    if self._replays_a_cached_reply
+                    else streamed
+                ),
                 messages=self.messages if isinstance(self.messages, list) else None,
                 logging_obj=self.logging_obj,
                 count_prompt_tokens=self.count_prompt_tokens,
+                tools=request_tools_for_prompt_count(self.logging_obj),
             )
             if partial_response is None:
-                return
+                return False
             usage: Final = cast(Usage | None, getattr(partial_response, "usage", None))
             if usage is None:
-                return
+                return False
             if self.model:
                 partial_response.model = self.model
             backfill_missing_cache_usage_fields(usage)
+            if self._replays_a_cached_reply:
+                self.logging_obj.model_call_details["cache_hit"] = True
             self.logging_obj.model_call_details["combined_usage_object"] = usage
             self.logging_obj.model_call_details["response_cost"] = (
                 self.logging_obj.response_cost_calculator(result=partial_response) or 0.0
@@ -2571,6 +2639,8 @@ class CustomStreamWrapper:
                 "could not recover partial usage for interrupted stream: %s",
                 recover_error,
             )
+            return False
+        return True
 
     def _handle_stream_fallback_error(self, e: Exception) -> "NoReturn":
         """

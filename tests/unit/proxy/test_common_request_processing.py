@@ -9245,9 +9245,11 @@ class _RecordingSuccessLogger(CustomLogger):
     def __init__(self):
         super().__init__()
         self.success_events = []
+        self.logged = asyncio.Event()
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         self.success_events.append({"kwargs": kwargs, "response_obj": response_obj})
+        self.logged.set()
 
 
 class TestStreamingClientDisconnectBilling:
@@ -9302,6 +9304,46 @@ class TestStreamingClientDisconnectBilling:
         standard_logging_object = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert standard_logging_object["total_tokens"] > 0
         assert standard_logging_object["response_cost"] >= 0.002
+
+    @pytest.mark.asyncio
+    async def test_disconnect_counts_the_request_tools_in_the_billed_prompt(self, monkeypatch):
+        messages: Final = [{"role": "user", "content": "tell me a story"}]
+        tools: Final = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "orchard_fact",
+                    "description": "Return one fact about where a fruit tree grows in the orchard.",
+                    "parameters": {"type": "object", "properties": {"fruit": {"type": "string"}}, "required": ["fruit"]},
+                },
+            }
+        ]
+        recorder: Final = _RecordingSuccessLogger()
+        monkeypatch.setattr(litellm, "callbacks", [recorder])
+        response: Final = await litellm.acompletion(
+            model="gpt-4o-mini",
+            messages=messages,
+            tools=tools,
+            mock_response="The codename is AZURE-FALCON-42 and the story is long.",
+            stream=True,
+            api_key="test-key",
+        )
+        stream_iter: Final = response.__aiter__()
+        await stream_iter.__anext__()
+        await stream_iter.__anext__()
+
+        await ProxyBaseLLMRequestProcessing._finalize_streaming_generator_cleanup(
+            request=None,
+            request_data={"litellm_logging_obj": response.logging_obj},
+            response=response,
+            stream_completed=False,
+            client_disconnected=True,
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+        billed_prompt: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]["prompt_tokens"]
+        assert billed_prompt == litellm.token_counter(model="gpt-4o-mini", messages=messages, tools=tools)
+        assert billed_prompt > litellm.token_counter(model="gpt-4o-mini", messages=messages)
 
     @pytest.mark.asyncio
     async def test_disconnect_bills_partial_spend_for_anthropic_adapter_stream(self):
@@ -13545,3 +13587,76 @@ async def test_proxy_forwards_the_same_headers_and_retry_after_when_the_error_ex
     }
     assert _get_response_headers(mapped)["retry-after"] == "7"
     assert mapped.response.content == _UPSTREAM_REJECTION_BODY
+
+
+class _BlocksTheSecondChunk(CustomLogger):
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: ProxyUserAPIKeyAuth, response: AsyncIterable[object], request_data: dict[str, object]
+    ) -> AsyncGenerator[object, None]:
+        chunks: Final = aiter(response)
+        yield await anext(chunks)
+        await anext(chunks)
+        raise HTTPException(status_code=400, detail="blocked")
+
+
+def _text_completion_events(*texts: str) -> str:
+    events: Final = tuple(
+        json.dumps(
+            {
+                "id": "cmpl-chat-to-text",
+                "object": "text_completion",
+                "created": 1677652288,
+                "model": "gpt-3.5-turbo-instruct",
+                "choices": [{"text": text, "index": 0, "logprobs": None, "finish_reason": None}],
+            }
+        )
+        for text in texts
+    )
+    return "".join(f"data: {event}\n\n" for event in events) + "data: [DONE]\n\n"
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_chat_stream_to_a_text_completion_model_blocked_mid_stream_bills_what_streamed(monkeypatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_BlocksTheSecondChunk()])
+    respx.post("https://api.openai.com/v1/completions").mock(
+        return_value=httpx.Response(
+            200,
+            text=_text_completion_events("The lighthouse keeper", " lights the lamp", " at dusk."),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+    messages: Final = [{"role": "user", "content": "Tell me about the lighthouse keeper"}]
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-3.5-turbo-instruct",
+        messages=messages,
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="chat-to-text-block",
+        function_id="chat-to-text-block",
+    )
+    stream: Final = await litellm.acompletion(
+        model="text-completion-openai/gpt-3.5-turbo-instruct",
+        messages=messages,
+        stream=True,
+        api_key="<API_KEY>",
+        litellm_logging_obj=logging_obj,
+    )
+    user_api_key_dict: Final = ProxyUserAPIKeyAuth(api_key="-".join(("sk", "test")))
+    ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
+        stream, "acompletion", user_api_key_dict, logging_obj
+    )
+
+    with pytest.raises(HTTPException):
+        async for _ in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            response=stream,
+            user_api_key_dict=user_api_key_dict,
+            request_data={"metadata": {}, "litellm_logging_obj": logging_obj},
+        ):
+            pass
+
+    usage: Final = logging_obj.model_call_details["combined_usage_object"]
+    assert (usage.prompt_tokens > 0, usage.completion_tokens > 0) == (True, True)
+    assert logging_obj.model_call_details["response_cost"] > 0
