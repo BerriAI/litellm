@@ -153,7 +153,7 @@ enum Tiers {
 
 fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, Vec<Error>) {
     let mut problems = Vec::new();
-    let tiered = match tiers {
+    let (tiered, tier_text_output) = match tiers {
         Tiers::Priced => {
             problems.extend(
                 wire.tier_rows
@@ -169,8 +169,11 @@ fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, 
             );
             tier_prices(wire, &mut problems)
         }
-        Tiers::WholeCall => with_tier_fallbacks(tier_prices(wire, &mut problems)),
-        Tiers::Unread => Vec::new(),
+        Tiers::WholeCall => {
+            let (rates, tier_text_output) = tier_prices(wire, &mut problems);
+            (with_tier_fallbacks(rates), tier_text_output)
+        }
+        Tiers::Unread => (Vec::new(), BTreeMap::new()),
     };
     let sourced = flat_prices(flat)
         .chain(tiered)
@@ -181,16 +184,11 @@ fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, 
         .off_peak
         .as_ref()
         .and_then(|block| off_peak(block, tiers != Tiers::Priced, &mut problems));
-    let billing = Billing {
-        use_registered_text_output: tiers == Tiers::WholeCall
-            && wire
-                .tier_rows
-                .iter()
-                .flatten()
-                .any(|row| row.range.is_some() && row.use_registered_text_output == Some(true)),
-        ..billing(wire, &rates)
-    };
-    (Prices::new(rates, off_peak, billing), problems)
+    let billing = billing(wire, &rates);
+    (
+        Prices::new(rates, off_peak, billing).with_tier_text_output(tier_text_output),
+        problems,
+    )
 }
 
 /// Python fills a tier's missing cache-read and cache-write rates with that tier's input rate and its
@@ -259,7 +257,6 @@ fn billing(wire: &EntryWire, rates: &BTreeMap<Price, UnitPrice>) -> Billing {
         When::default(),
     ));
     Billing {
-        use_registered_text_output: false,
         text_unit: if prices_characters && !prices_tokens {
             TextUnit::Character
         } else {
@@ -429,9 +426,12 @@ fn tier_basis(row: &TierRow) -> Result<(TierBasis, [u64; 2]), Error> {
     }
 }
 
-fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> Vec<Sourced> {
+fn tier_prices(
+    wire: &EntryWire,
+    problems: &mut Vec<Error>,
+) -> (Vec<Sourced>, BTreeMap<Band, bool>) {
     let Some(rows) = wire.tier_rows.as_deref().filter(|rows| !rows.is_empty()) else {
-        return Vec::new();
+        return (Vec::new(), BTreeMap::new());
     };
     let based: Vec<_> = rows
         .iter()
@@ -444,11 +444,11 @@ fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> Vec<Sourced> {
         })
         .collect();
     let Some(&(basis, ..)) = based.first() else {
-        return Vec::new();
+        return (Vec::new(), BTreeMap::new());
     };
     if based.iter().any(|(other, ..)| *other != basis) {
         problems.push(Error::from_key("tiered_pricing", Repr::MixedTierBasis));
-        return Vec::new();
+        return (Vec::new(), BTreeMap::new());
     }
     if basis == TierBasis::PromptTokens {
         problems.extend(
@@ -461,10 +461,28 @@ fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> Vec<Sourced> {
     let mut ordered = based;
     ordered.sort_by_key(|(_, [start, _], _)| *start);
     problems.extend(ladder_problems(basis, &ordered));
-    let floors = std::iter::once(0).chain(ordered.iter().map(|(_, [_, end], _)| *end));
-    ordered
+    let floors = || std::iter::once(0).chain(ordered.iter().map(|(_, [_, end], _)| *end));
+    let tier_text_output = if basis == TierBasis::PromptTokens
+        && ordered
+            .iter()
+            .any(|(.., row)| row.use_registered_text_output == Some(true))
+    {
+        ordered
+            .iter()
+            .zip(floors())
+            .map(|((.., row), floor)| {
+                (
+                    Band::over_prompt_tokens(floor),
+                    row.use_registered_text_output == Some(true),
+                )
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let rates = ordered
         .iter()
-        .zip(floors)
+        .zip(floors())
         .flat_map(|((basis, [start, _], row), floor)| {
             let over = match basis {
                 TierBasis::PromptTokens => floor,
@@ -479,7 +497,8 @@ fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> Vec<Sourced> {
                 None
             }
         })
-        .collect()
+        .collect();
+    (rates, tier_text_output)
 }
 
 fn ladder_problems(basis: TierBasis, ordered: &[(TierBasis, [u64; 2], &TierRow)]) -> Vec<Error> {

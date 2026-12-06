@@ -453,16 +453,24 @@ def test_registered_flat_input_does_not_activate_an_output_only_tier(
 
 @pytest.mark.parametrize(("service_tier", "expected_reasoning"), [(None, 4.0), ("priority", 5.0)])
 @pytest.mark.parametrize(
-    ("tier_output", "expected_text"),
+    ("lower_output", "upper_output", "prompt_tokens", "expected_input", "expected_text"),
     [
-        pytest.param({"output_cost_per_token": 2.0}, 0.0, id="tier-prices-output"),
-        pytest.param({"output_cost_per_token": "0"}, 0.0, id="tier-prices-output-at-zero"),
-        pytest.param({}, 9.0, id="input-only-tier"),
-        pytest.param({"output_cost_per_token": False}, 9.0, id="invalid-tier-output"),
+        pytest.param({}, {"output_cost_per_token": 2.0}, 2, 2.0, 9.0, id="output-only-in-upper-tier-at-boundary"),
+        pytest.param({}, {"output_cost_per_token": 2.0}, 3, 12.0, 0.0, id="upper-tier-prices-output"),
+        pytest.param({"output_cost_per_token": "0"}, {}, 2, 2.0, 0.0, id="lower-tier-prices-output-at-zero"),
+        pytest.param({"output_cost_per_token": "0"}, {}, 3, 12.0, 9.0, id="output-only-in-lower-tier"),
+        pytest.param({}, {}, 3, 12.0, 9.0, id="input-only-tiers"),
+        pytest.param({}, {"output_cost_per_token": False}, 3, 12.0, 9.0, id="invalid-tier-output"),
     ],
 )
 def test_scheduled_token_tier_keeps_zero_text_only_when_replacing_billable_output(
-    service_tier: str | None, expected_reasoning: float, tier_output: Mapping[str, object], expected_text: float
+    service_tier: str | None,
+    expected_reasoning: float,
+    lower_output: Mapping[str, object],
+    upper_output: Mapping[str, object],
+    prompt_tokens: int,
+    expected_input: float,
+    expected_text: float,
 ) -> None:
     publish(
         {
@@ -472,8 +480,8 @@ def test_scheduled_token_tier_keeps_zero_text_only_when_replacing_billable_outpu
                     {
                         "effective_at": _SWITCH.isoformat(),
                         "tiered_pricing": [
-                            {"range": [0, 2], "input_cost_per_token": 1.0, **tier_output},
-                            {"range": [2, 100], "input_cost_per_token": 4.0, **tier_output},
+                            {"range": [0, 2], "input_cost_per_token": 1.0, **lower_output},
+                            {"range": [2, 100], "input_cost_per_token": 4.0, **upper_output},
                         ],
                     }
                 ),
@@ -492,14 +500,14 @@ def test_scheduled_token_tier_keeps_zero_text_only_when_replacing_billable_outpu
             }
         )
     usage: Final = Usage(
-        prompt_tokens=3,
+        prompt_tokens=prompt_tokens,
         completion_tokens=2,
         completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=1),
     )
     with time_machine.travel(_SWITCH, tick=False):
         billed: Final = generic_cost_per_token(_MODEL, usage, "openai", service_tier=service_tier, current_time=_SWITCH)
 
-    assert billed == (12.0, expected_text + expected_reasoning)
+    assert billed == (expected_input, expected_text + expected_reasoning)
 
 
 @pytest.mark.parametrize(("window_reasoning_rate", "expected"), [(3.0, 8.0), ("unknown", 9.0)])

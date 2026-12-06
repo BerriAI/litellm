@@ -63,6 +63,7 @@ pub struct Prices {
     rates: BTreeMap<Price, UnitPrice>,
     off_peak: Option<OffPeak>,
     billing: Billing,
+    tier_text_output: BTreeMap<Band, bool>,
 }
 
 /// Row attributes pricing reads, lowered by model-catalog from the row and its provider
@@ -82,8 +83,6 @@ pub struct Billing {
     /// Whether `tiered_pricing` bills each meter in its own tier or the whole call at the tier the input picks.
     /// Dashscope rows bill the whole call (inferred, 10 checks no other row has that shape)
     pub tier_scope: TierScope,
-    /// Scheduled token tiers retain a registered text output rate, including zero.
-    pub use_registered_text_output: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -200,7 +199,20 @@ impl Prices {
             rates,
             off_peak,
             billing,
+            tier_text_output: BTreeMap::new(),
         }
+    }
+
+    /// For a scheduled token ladder, whether each tier inherits explicit registered text output.
+    pub fn with_tier_text_output(self, tier_text_output: BTreeMap<Band, bool>) -> Self {
+        Self {
+            tier_text_output,
+            ..self
+        }
+    }
+
+    pub(crate) fn tier_text_output(&self) -> &BTreeMap<Band, bool> {
+        &self.tier_text_output
     }
 
     pub fn get(&self, price: &Price) -> Option<UnitPrice> {

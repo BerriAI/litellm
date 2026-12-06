@@ -105,9 +105,14 @@ impl Quote<'_> {
         }
         match self.highest(&Meter::TEXT_OUTPUT, |_| true) {
             Some((when, rate))
-                if self.prices.billing().use_registered_text_output
-                    || when.band != Band::Base
-                    || rate.get() != 0.0 =>
+                if when.band != Band::Base
+                    || rate.get() != 0.0
+                    || self
+                        .prices
+                        .tier_text_output()
+                        .iter()
+                        .rfind(|(band, _)| self.reaches(**band))
+                        .is_some_and(|(_, inherits)| *inherits) =>
             {
                 Some(Rate::own(rate))
             }
