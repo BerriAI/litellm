@@ -1636,3 +1636,18 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | §8.23.6 验收 | 缺价拒绝、显式 0 可见地以 0 计费、有价 profile 正常计费、存量标记与清除 | `http_identity::admin_sandbox::a_profile_without_a_price_is_refused_naming_the_field_and_an_explicit_zero_is_free`、`app::sandbox::profiles::{an_explicit_zero_price_is_published_at_zero_so_usage_is_metered, a_profile_stored_without_a_price_reads_as_unstated_at_zero_until_it_is_repriced}`、`app::sandbox::billing::{an_explicit_zero_price_settles_zero_cost_but_records_the_metered_units, each_turn_settles_actual_seconds_with_an_incrementing_part_index}`、`domain::sandbox_profile::{an_explicit_zero_price_prices_to_zero_and_is_metered, a_price_survives_its_override_entry}` |
 
 **双向审查结论**：正向，ruling 94 的每一项（必填、0 允许、存量区分与标记、测试）都有改动或用例；反向，提交 `fix(sandbox): a profile's price is required ...` 的每处改动都追溯到上表；terraform `sandbox_profile` 两个价格属性改为 required 是同一裁定在客户端的对应，属范围内。不匹配项：无。派生必须写明价格（不再继承父价）是对"创建时必填"的字面执行，已回写设计 §8.23.6。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 86，docs-writeback lane）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。本表登记 [用户裁定 2026-12-06：ruling 86]（来源审计 D-b，re-audit 2026-12-06b N16），实现提交 29eb3fe3445（lane authz-security-cleanups）。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §8.23.26 `search-tools` 行：成员列表路由 | 成员与 team_admin 经 `GET /admin/v1/search-tools/callable` 列出本团队可见的工具（本组织自有、授予本组织或本团队的全局工具），范围取 `visible_scope`，与 `authorize` 同一规则 | Task 32 补丁：`crates/api-http/src/admin/search_tools.rs`、`crates/app/src/inference/search/`；utoipa `TABLE_ROUTES`（`crates/api-http/src/admin/openapi.rs`） |
+| §8.23.26 `search-tools` 行：字段收窄 | 每项只含 `id`、`owner_org_id`、`name`、`provider`、`info`，不含 credential id、params、fallbacks 与版本 | Task 32 补丁；用例 `app::inference::search::a_member_lists_only_its_teams_tools_with_callable_fields_and_writes_nothing` |
+| §8.23.26 `search-tools` 行：授权与拒绝 | 其他团队或组织的工具不出现；viewer 与 project_admin 403；创建、修改、删除与授予仍只属 platform_admin / org_admin | Task 32 补丁：`authz_matrix.toml` 矩阵行；拒绝用例 `http_identity::admin_search_tools::a_member_lists_callable_tools_without_credential_or_settings_and_cannot_write` |
+| §8.23.26 生成产物 | `console/openapi/admin.json` 与客户端 ops 由生成命令重建，不手改 | Task 32 补丁（已在合并中重新生成） |
+
+**双向审查结论**：核对范围为设计 §8.23.26 `search-tools` 行的 ruling 86 段与提交 29eb3fe3445。正向，ruling 86 的路由、可见范围、字段收窄、拒绝角色与写操作归属各有一行；反向，该提交的每处改动都追溯到上表，无超范围项。不匹配项：无。
