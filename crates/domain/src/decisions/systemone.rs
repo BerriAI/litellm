@@ -112,8 +112,9 @@ fn parse_score_criteria(map: &Map<String, Value>, path: &str) -> Result<Vec<Json
 fn parse_question(value: &Value, path: &str) -> Result<SystemOneQuestion, DecisionsError> {
     let map = as_object(value, path)?;
     let kind = as_str(required(map, "type", path)?, &join(path, "type"))?;
-    let known = ["type", "instructions", "criteria"];
-    let extra = extras(map, &known);
+    // A key the format does not define is refused, never sent on (user ruling 122).
+    forbid_unknown(map, &["type", "instructions", "criteria"], path)?;
+    let extra = Map::new();
     match kind {
         "noul" => {
             let instructions = opt_text_json(map, "instructions", path)?;

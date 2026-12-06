@@ -443,12 +443,15 @@ fn extraction_fields_are_typed_and_named() {
     let too_long = "a".repeat(65);
     assert!(parse_extraction(&json!({"fields": {long_name: {"type": "text"}}})).is_ok());
     assert!(parse_extraction(&json!({"fields": {too_long: {"type": "text"}}})).is_err());
-    let extra =
-        parse_extraction(&json!({"fields": {"f": {"type": "text", "vendor_hint": 3}}})).unwrap();
-    assert_eq!(
-        extra.request.fields.first().unwrap().1.extra["vendor_hint"],
-        3
-    );
+    // User ruling 122: a nested key the format does not define is refused, never sent on.
+    for bad in [
+        json!({"fields": {"f": {"type": "text", "vendor_hint": 3}}}),
+        json!({"fields": {"f": {"type": "text"}}, "options": {"vendor_hint": 3}}),
+        json!({"fields": {"f": {"type": "text"}},
+            "images": [{"content_type": "image/png", "base64": "AA", "vendor_hint": 3}]}),
+    ] {
+        assert!(parse_extraction(&bad).is_err(), "{bad}");
+    }
 }
 
 fn systemone_caller(questions: Value) -> systemone::SystemOneRequest {

@@ -732,10 +732,8 @@ async fn fields_that_name_a_resource_do_not_go_upstream() {
         for question in extras {
             let body = with(systemone(), json!({ "questions": { "q": question } }));
             let reason = refusal(run::<SystemOneEndpoint>(&rig, body).await);
-            assert!(
-                reason.contains("not accepted") || reason.contains("reference"),
-                "{reason}"
-            );
+            // User ruling 122: a question key the format does not define is refused by name.
+            assert!(reason.contains("is not a known field"), "{reason}");
         }
         let prose = with(
             systemone(),

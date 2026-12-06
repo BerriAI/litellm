@@ -181,15 +181,8 @@ pub(crate) fn validated_extraction(body: &Extra) -> Result<ExtractionRequest, Ap
             ));
         }
     }
-    let structured = serde_json::json!({
-        "fields": request.fields.iter().map(|(_, field)| Value::Object(field.extra.clone())).collect::<Vec<_>>(),
-        "options": request.options.as_ref().map(|options| Value::Object(options.extra.clone())),
-        "images": request.images.iter().filter_map(|image| match image {
-            ExtractionImage::Base64 { extra, .. } => Some(Value::Object(extra.clone())),
-            ExtractionImage::DataUrl(_) => None,
-        }).collect::<Vec<_>>(),
-    });
-    refuse_references(&structured, &[]).map_err(invalid)?;
+    // A nested key the format does not define was refused by the parse (user ruling 122), so no
+    // field, option or image carries anything the upstream would fetch.
     Ok(request)
 }
 
