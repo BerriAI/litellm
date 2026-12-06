@@ -5908,6 +5908,7 @@ def _responses_bridge_optional_params(
     summary_alias: object,
     requested: RequestedReasoningEffort,
     *,
+    tool_choice: str | Mapping[str, object] | None,
     streams_upstream: bool | None,
     routing_kwargs: Mapping[str, object],
     custom_llm_provider: str,
@@ -5918,8 +5919,16 @@ def _responses_bridge_optional_params(
     deployment_model_info: Mapping[str, object] | None,
     drop_params: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    mapped_choice: Final = as_str_mapping(mapped_params.get("tool_choice")) or {}
+    mapped_tool: Final = as_str_mapping(mapped_choice.get("tool")) or {}
+    keeps_named_bedrock_choice: Final = (
+        custom_llm_provider == "bedrock"
+        and isinstance(mapped_tool.get("name"), str)
+        and isinstance(tool_choice, Mapping)
+        and tool_choice.get("type") == "function"
+    )
     optional_params: Final = _bridge_params_without_unretrievable_background_run(
-        mapped_params,
+        {**mapped_params, "tool_choice": tool_choice} if keeps_named_bedrock_choice else mapped_params,
         streams_upstream=streams_upstream,
         routing_kwargs=routing_kwargs,
         model=model,
@@ -6885,18 +6894,11 @@ def completion(
             from litellm.completion_extras import responses_api_bridge
 
             optional_params, rs_val = strip_reasoning_summary_aliases_from_optional_params(optional_params)
-            mapped_choice: Final = as_str_mapping(optional_params.get("tool_choice"))
-            keeps_named_bedrock_choice: Final = (
-                custom_llm_provider == "bedrock"
-                and mapped_choice is not None
-                and "tool" in mapped_choice
-                and isinstance(tool_choice, Mapping)
-                and tool_choice.get("type") == "function"
-            )
             bridge_optional_params: Final = _responses_bridge_optional_params(
-                {**optional_params, "tool_choice": tool_choice} if keeps_named_bedrock_choice else optional_params,
+                optional_params,
                 rs_val,
                 resolved_reasoning_effort,
+                tool_choice=tool_choice,
                 streams_upstream=dispatch_stream,
                 routing_kwargs=routing_kwargs,
                 custom_llm_provider=custom_llm_provider,

@@ -747,7 +747,10 @@ class TestStoredResponseLifecycle:
         assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")
 
 
-def test_chat_named_tool_choice_selects_a_declared_responses_function(respx_mock: respx.MockRouter) -> None:
+@pytest.mark.parametrize("drop", [None, "tool_choice", "tool_choice.tool.name"])
+def test_chat_named_tool_choice_selects_a_declared_responses_function(
+    respx_mock: respx.MockRouter, drop: str | None
+) -> None:
     route: Final = respx_mock.post("https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses").respond(
         json={
             "id": "resp_test",
@@ -766,7 +769,11 @@ def test_chat_named_tool_choice_selects_a_declared_responses_function(respx_mock
         messages=[{"role": "user", "content": "Look up blue."}],
         tools=[{"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}}}],
         tool_choice={"type": "function", "function": {"name": name}},
+        additional_drop_params=[drop] if drop else [],
     )
     request: Final = json.loads(route.calls.last.request.content)
-    assert request["tool_choice"] == {"type": "function", "name": name}
     assert name in [tool["name"] for tool in request["tools"]]
+    if drop is None:
+        assert request["tool_choice"] == {"type": "function", "name": name}
+    else:
+        assert name not in json.dumps(request.get("tool_choice"))
