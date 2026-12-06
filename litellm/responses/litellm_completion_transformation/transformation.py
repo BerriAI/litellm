@@ -679,12 +679,18 @@ def _carries_non_string_field(message: object) -> bool:
 
 
 def _non_string_item_fields(
-    item: Mapping[str, object], convert_item: Callable[[Mapping[str, object]], Sequence[object]]
+    item: Mapping[str, object],
+    convert_item: Callable[[Mapping[str, object]], Sequence[object]],
+    checks_tool_call_ids: bool,
 ) -> Iterator[tuple[str, object]]:
     messages: Final = convert_item(item)
     tool_call_id_field: Final = "call_id" if item.get("call_id") else "id"
     roles: Final = (("role", message_field(message, "role")) for message in messages)
-    tool_calls: Final = chain.from_iterable(parts_of(message_field(message, "tool_calls")) for message in messages)
+    tool_calls: Final = (
+        chain.from_iterable(parts_of(message_field(message, "tool_calls")) for message in messages)
+        if checks_tool_call_ids
+        else ()
+    )
     tool_call_ids: Final = ((tool_call_id_field, message_field(tool_call, "id")) for tool_call in tool_calls)
     return ((field, value) for field, value in chain(roles, tool_call_ids) if is_present_non_string(value))
 
@@ -693,9 +699,10 @@ def _indexed_non_string_item_fields(
     input: ResponseInputParam,
     read_input: str | ResponseInputParam,
     convert_item: Callable[[Mapping[str, object]], Sequence[object]],
+    checks_tool_call_ids: bool,
 ) -> Iterator[tuple[str, object]]:
     for index, item in _read_positions(input, read_input):
-        for field, value in _non_string_item_fields(item, convert_item):
+        for field, value in _non_string_item_fields(item, convert_item, checks_tool_call_ids):
             yield f"input[{index}].{field}", value
 
 
@@ -1749,12 +1756,12 @@ class LiteLLMCompletionResponsesConfig:
                         replay_reasoning=True,
                         native_compaction=native_compaction,
                     ),
+                    provider_builds_anthropic_request(model, custom_llm_provider),
                 )
             )
             if names_non_string_fields
             and isinstance(numbered_input, list)
             and any(map(_carries_non_string_field, converted_messages))
-            and provider_builds_anthropic_request(model, custom_llm_provider)
             else None
         )
         if malformed_field_error is not None:

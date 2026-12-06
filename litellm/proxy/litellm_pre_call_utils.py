@@ -80,6 +80,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     iter_client_callback_metadata_dicts,
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.prompt_templates.message_field_fault import CALLER_MESSAGES_KWARG
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.url_utils import (
     is_url_destination_allowed_by_host,
@@ -3059,6 +3060,7 @@ def refresh_proxy_server_request_body_snapshot(
                 "proxy_server_request",
                 "litellm_logging_obj",
                 VECTOR_STORE_CALLER_METADATA_KWARG,
+                CALLER_MESSAGES_KWARG,
                 STREAM_USAGE_INJECTED_FIELD,
                 "_litellm_strip_stream_usage",
                 "_headroom_request_context",

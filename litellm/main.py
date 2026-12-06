@@ -139,6 +139,11 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     messages_have_pdf_file_part,
     messages_without_pdf_file_parts,
 )
+from litellm.litellm_core_utils.prompt_templates.message_field_fault import (
+    CALLER_MESSAGES_KWARG,
+    caller_messages_or,
+    named_for_caller,
+)
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
@@ -852,6 +857,10 @@ async def acompletion(
     custom_llm_provider = kwargs.get("custom_llm_provider", None)
     _ = _resolve_control_options(kwargs, model)
     caller_kwargs: Final = cast("Mapping[str, object]", {**kwargs})  # cast-ok: acompletion takes untyped kwargs
+    caller_messages: Final = caller_messages_or(
+        caller_kwargs.get(CALLER_MESSAGES_KWARG),
+        cast("list[object]", messages),  # cast-ok: acompletion takes an untyped messages list
+    )
     fallbacks: Final = resolve_fallbacks(caller_kwargs)
 
     ## PROMPT MANAGEMENT HOOKS ##
@@ -931,7 +940,9 @@ async def acompletion(
     )
     request_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: untyped request kwargs
     prompt_params: Final[Mapping[str, object]] = prompt_hook_result[2] if prompt_hook_result is not None else {}
-    prompt_overrides: Final = params_the_prompt_hook_changed(request_kwargs, prompt_params)
+    prompt_overrides: Final = without(
+        params_the_prompt_hook_changed(request_kwargs, prompt_params), CALLER_MESSAGES_KWARG
+    )
     prompt_management_marker: Final[Mapping[str, object]] = (
         PROMPT_MANAGEMENT_APPLIED
         if prompt_hook_result is not None
@@ -1018,7 +1029,11 @@ async def acompletion(
         return await acompletion_from_deployments(
             deployments=deployments_for(model_list, model),
             request={**without(batch_request, "model_list", "acompletion"), **prompt_overrides},
-            nested_kwargs={**without(request_kwargs, *prompt_overrides, "acompletion"), **prompt_management_marker},
+            nested_kwargs={
+                **without(request_kwargs, *prompt_overrides, "acompletion"),
+                **prompt_management_marker,
+                CALLER_MESSAGES_KWARG: caller_messages,
+            },
         )
     if custom_llm_provider is None:
         _, custom_llm_provider, _, _ = get_llm_provider(
@@ -1035,7 +1050,8 @@ async def acompletion(
 
     if fallbacks is not None:
         response = await async_completion_with_fallbacks(
-            **completion_kwargs, kwargs={**caller_kwargs, "fallbacks": fallbacks}
+            **completion_kwargs,
+            kwargs={**caller_kwargs, "fallbacks": fallbacks, CALLER_MESSAGES_KWARG: caller_messages},
         )
         if response is None:
             raise Exception(
@@ -1062,7 +1078,11 @@ async def acompletion(
         func: Final = partial(
             completion,
             **{**completion_kwargs, **prompt_overrides},
-            **{**without(request_kwargs, *prompt_overrides), **prompt_management_marker},
+            **{
+                **without(request_kwargs, *prompt_overrides),
+                **prompt_management_marker,
+                CALLER_MESSAGES_KWARG: caller_messages,
+            },
         )
 
         # Add the context to the function
@@ -1136,7 +1156,7 @@ async def acompletion(
         raise exception_type(
             model=model,
             custom_llm_provider=custom_llm_provider,
-            original_exception=e,
+            original_exception=named_for_caller(e, caller_messages),
             completion_kwargs={**completion_kwargs, **prompt_overrides},
             extra_kwargs=kwargs,
         )
@@ -6087,9 +6107,13 @@ def completion(
     ### VALIDATE Request ###
     if model is None:
         raise ValueError("model param not passed in.")
+    caller_messages: Final = caller_messages_or(kwargs.pop(CALLER_MESSAGES_KWARG, None), messages)
     # validate messages
     messages = validate_and_fix_openai_messages(
-        messages=messages, model=model, request_kwargs=_REQUEST_KWARGS_ADAPTER.validate_python(kwargs)
+        messages=messages,
+        model=model,
+        request_kwargs=_REQUEST_KWARGS_ADAPTER.validate_python(kwargs),
+        caller_messages=caller_messages,
     )
     tools = validate_and_fix_openai_tools(tools=tools)
     # validate tool_choice
@@ -7205,7 +7229,7 @@ def completion(
         raise exception_type(
             model=model,
             custom_llm_provider=custom_llm_provider,
-            original_exception=e,
+            original_exception=named_for_caller(e, caller_messages),
             completion_kwargs=args,
             extra_kwargs=kwargs,
         )

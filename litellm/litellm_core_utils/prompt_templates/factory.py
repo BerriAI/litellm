@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import partial
 from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import Annotated, Final, NamedTuple, Protocol, TypeAlias, TypedDict, TypeVar, cast, overload
@@ -30,6 +31,10 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
     require_attributes,
+)
+from litellm.litellm_core_utils.prompt_templates.message_field_fault import (
+    DescribedMessageError,
+    MessageFieldFault,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     anthropic_system_messages,
@@ -244,55 +249,43 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _TOOL_SCHEMA: Final = TypeAdapter(dict[str, object])
 
 
-def _ollama_bad_message(model: str, message: AllMessageValues, msg_i: int, detail: str) -> "litellm.BadRequestError":
-    return litellm.BadRequestError(
-        message=BAD_MESSAGE_ERROR_STR + f"the {message['role']} message at index {msg_i} {detail}",
-        model=model,
-        llm_provider="ollama",
+def _ollama_bad_message(model: str, fault: MessageFieldFault, detail: str) -> DescribedMessageError:
+    return DescribedMessageError(fault, detail, model=model, llm_provider="ollama")
+
+
+def _ollama_content_part(
+    model: str, message: AllMessageValues, part: object, msg_i: int, part_i: int
+) -> tuple[str, str]:
+    rejection: Final = partial(
+        _ollama_bad_message, model, MessageFieldFault(msg_i, message["role"], ("content", part_i), part)
     )
-
-
-def _ollama_content_part(model: str, message: AllMessageValues, part: object, msg_i: int) -> tuple[str, str]:
     match part:
         case {"type": "text", "text": str() as text}:
             return text, ""
         case {"type": "text", "text": bad_text}:
-            raise _ollama_bad_message(
-                model, message, msg_i, f"has a {type(bad_text).__name__} text part; text must be a string"
-            )
+            raise rejection(f"has a {type(bad_text).__name__} text part; text must be a string")
         case {"type": "text"}:
-            raise _ollama_bad_message(model, message, msg_i, "has a text part with no text; text must be a string")
+            raise rejection("has a text part with no text; text must be a string")
         case {"type": "image_url", "image_url": str() as image_url}:
             return "", image_url
         case {"type": "image_url", "image_url": {"url": str() as image_url}}:
             return "", image_url
         case {"type": "image_url", "image_url": dict()}:
-            raise _ollama_bad_message(
-                model,
-                message,
-                msg_i,
-                "has an image_url object without a url string; image_url must be a URL string or an object with a url",
+            raise rejection(
+                "has an image_url object without a url string; image_url must be a URL string or an object with a url"
             )
         case {"type": "image_url", "image_url": bad_image_url}:
-            raise _ollama_bad_message(
-                model,
-                message,
-                msg_i,
-                f"has a {type(bad_image_url).__name__} image_url; image_url must be a URL string or an object with a url",
+            raise rejection(
+                f"has a {type(bad_image_url).__name__} image_url; image_url must be a URL string or an object with a url"
             )
         case {"type": "image_url"}:
-            raise _ollama_bad_message(
-                model,
-                message,
-                msg_i,
-                "has an image_url part with no image_url; image_url must be a URL string or an object with a url",
+            raise rejection(
+                "has an image_url part with no image_url; image_url must be a URL string or an object with a url"
             )
         case Mapping():
             return "", ""
         case _:
-            raise _ollama_bad_message(
-                model, message, msg_i, f"has a {type(part).__name__} content part; content parts must be objects"
-            )
+            raise rejection(f"has a {type(part).__name__} content part; content parts must be objects")
 
 
 def _ollama_user_message_parts(
@@ -306,11 +299,12 @@ def _ollama_user_message_parts(
     if not isinstance(msg_content, list):
         raise _ollama_bad_message(
             model,
-            message,
-            msg_i,
+            MessageFieldFault(msg_i, message["role"], ("content",), msg_content),
             f"has {type(msg_content).__name__} content; content must be a string or a list of content parts",
         )
-    parts: Final = tuple(_ollama_content_part(model, message, part, msg_i) for part in msg_content)
+    parts: Final = tuple(
+        _ollama_content_part(model, message, part, msg_i, part_i) for part_i, part in enumerate(msg_content)
+    )
     texts: Final = tuple(text for text, _ in parts if text)
     image_urls: Final = tuple(image_url for _, image_url in parts if image_url)
     return texts, image_urls

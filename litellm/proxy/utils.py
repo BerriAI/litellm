@@ -3605,6 +3605,10 @@ class ProxyLogging:
     ) -> None:
         """Process prompt template if applicable."""
 
+        from litellm.litellm_core_utils.prompt_templates.message_field_fault import (
+            CALLER_MESSAGES_KWARG,
+            caller_positions,
+        )
         from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
         from litellm.responses.utils import ResponsesAPIRequestUtils
         from litellm.utils import get_non_default_completion_params
@@ -3664,6 +3668,10 @@ class ProxyLogging:
                 litellm_logging_obj.update_messages(data["input"])
             else:
                 data["messages"] = messages
+                caller: Final = cast("list[object]", client_messages)  # cast-ok: data is an untyped request dict
+                positions: Final = caller_positions(caller, messages)
+                if positions is not None:
+                    data[CALLER_MESSAGES_KWARG] = positions  # rebind-ok: the step rewrites the request in place
             # prevent re-processing the prompt template
             data.pop("prompt_id", None)
             data.pop("prompt_variables", None)

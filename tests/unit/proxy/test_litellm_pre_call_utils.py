@@ -12844,3 +12844,23 @@ def test_caller_metadata_strips_forged_agent_actor_chain() -> None:
         {"agent_actor_chain": "forged-actor", "caller_key": "kept"}
     )
     assert cleaned == {"caller_key": "kept"}
+
+
+def test_body_snapshot_keeps_the_callers_pre_template_messages_out_of_the_stored_request() -> None:
+    from litellm.litellm_core_utils.prompt_templates.message_field_fault import CALLER_MESSAGES_KWARG, CallerMessages
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    caller_secret: Final = "caller-only-" + os.urandom(8).hex()
+    templated: Final = [{"role": "system", "content": "Answer in one word."}, {"role": "user", "content": "[redacted]"}]
+    proxy_request: Final = {"body": {}}
+    data: Final = {
+        "model": "claude-opus-5-5",
+        "messages": templated,
+        CALLER_MESSAGES_KWARG: CallerMessages([{"role": "user", "content": caller_secret}]),
+        "proxy_server_request": proxy_request,
+    }
+
+    refresh_proxy_server_request_body_snapshot(data)
+
+    assert proxy_request["body"]["messages"] == templated
+    assert caller_secret not in json.dumps(proxy_request["body"], default=str)

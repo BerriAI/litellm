@@ -41,6 +41,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATUR
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     get_file_ids_from_messages,
 )
+from litellm.litellm_core_utils.prompt_templates.message_field_fault import MessageFieldError
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     anthropic_tool_search_result,
     find_anthropic_server_tool_result,
@@ -782,6 +783,10 @@ class AnthropicError(BaseLLMException):
         headers: httpx.Headers | None = None,
     ):
         super().__init__(status_code=status_code, message=message, headers=headers)
+
+
+class AnthropicMessageFieldError(MessageFieldError, AnthropicError):
+    pass
 
 
 _MODEL_LIST_PAGE_CAP: Final = 20

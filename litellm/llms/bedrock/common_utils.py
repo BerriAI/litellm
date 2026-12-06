@@ -51,6 +51,7 @@ from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_property_count,
 )
+from litellm.litellm_core_utils.prompt_templates.message_field_fault import MessageFieldError
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.llms.base_llm.anthropic_messages.transformation import (
@@ -160,6 +161,10 @@ class BedrockError(BaseLLMException):
             body=body,
             status_code_is_synthesized=status_code_is_synthesized,
         )
+
+
+class BedrockMessageFieldError(MessageFieldError, BedrockError):
+    pass
 
 
 _BEDROCK_AWS_AUTH_PARAMETER_KEYS: Final[tuple[str, ...]] = (*AWS_AUTH_PARAM_KEYS, "aws_region_name")
@@ -2948,39 +2953,6 @@ class CommonBatchFilesUtils:
             raise ValueError(f"Invalid S3 URI format: {s3_uri}")
 
         return s3_parts[0], s3_parts[1]  # bucket, key
-
-    def extract_model_from_s3_file_path(self, s3_uri: str, optional_params: dict) -> str:
-        """
-        Extract model ID from S3 file path.
-
-        The Bedrock file transformation creates S3 objects with the model name embedded:
-        Format: s3://bucket/litellm-bedrock-files-{model}-{uuid}.jsonl
-        """
-        # Check if model is provided in optional_params first
-        if "model" in optional_params and optional_params["model"]:
-            return self.get_bedrock_model_id_from_litellm_model(optional_params["model"])
-
-        # Extract model from S3 URI path
-        # Expected format: s3://bucket/litellm-bedrock-files-{model}-{uuid}.jsonl
-        try:
-            bucket, object_key = self.parse_s3_uri(s3_uri)
-
-            # Extract model from object key if it follows our naming pattern
-            if object_key.startswith("litellm-bedrock-files-"):
-                # Remove prefix and suffix to get model part
-                model_part: Final = object_key[22:]  # Remove "litellm-bedrock-files-"
-                # Find the last dash before the UUID
-                parts: Final = model_part.split("-")
-                if len(parts) > 1:
-                    # Reconstruct model name (everything except the last UUID part and .jsonl)
-                    model_name = "-".join(parts[:-1])
-                    model_name = model_name.removesuffix(".jsonl")  # Remove .jsonl
-                    return model_name
-        except Exception:
-            pass
-
-        # Fallback to default model
-        return "anthropic.claude-3-5-sonnet-20240620-v1:0"
 
     def sign_aws_request(
         self,

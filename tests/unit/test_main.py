@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 import urllib.parse
@@ -51,6 +52,7 @@ from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kw
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
+from litellm.litellm_core_utils.prompt_templates.message_field_fault import CALLER_MESSAGES_KWARG
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_llm import CustomLLM
@@ -8813,6 +8815,413 @@ class _PromptManagerWithAPassThroughAsyncHook(_SyncOnlyPromptManager):
         )
 
 
+_CLAUDE: Final[Mapping[str, object]] = MappingProxyType(
+    {"model": "anthropic/claude-sonnet-5-5", "api_key": "<API_KEY>"}
+)
+_STATIC_AWS_CREDENTIALS: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-east-1",
+    }
+)
+_A_LIST_ROLE_AFTER_A_USER_TURN: Final = (
+    {"role": "user", "content": "Hi"},
+    {"role": ["user"], "content": "Go on"},
+)
+_A_LIST_ROLE_AFTER_AN_ASSISTANT_TURN: Final = (
+    {"role": "assistant", "content": "Hello"},
+    {"role": ["user"], "content": "Go on"},
+)
+_LOOKUP_TOOL_CALL: Final = {
+    "role": "assistant",
+    "content": None,
+    "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+}
+_A_LIST_TOOL_CALL_ID_AFTER_A_TOOL_CALL: Final = (
+    {"role": "user", "content": "Find it"},
+    _LOOKUP_TOOL_CALL,
+    {"role": "tool", "tool_call_id": ["call_1"], "content": "found"},
+    {"role": "user", "content": "Thanks"},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+@pytest.mark.parametrize(
+    ("request_fields", "named_field"),
+    [
+        pytest.param(
+            {**_CLAUDE, "ensure_alternating_roles": True, "messages": list(_A_LIST_ROLE_AFTER_AN_ASSISTANT_TURN)},
+            "messages[1].role",
+            id="continue-turn-inserted",
+        ),
+        pytest.param(
+            {**_CLAUDE, "litellm_system_prompt": "Be brief.", "messages": list(_A_LIST_ROLE_AFTER_A_USER_TURN)},
+            "messages[1].role",
+            id="system-prompt-prepended",
+        ),
+        pytest.param(
+            {
+                **_CLAUDE,
+                "supports_system_message": False,
+                "messages": [
+                    {"role": "system", "content": "Be brief."},
+                    {"role": "user", "content": "Hi"},
+                    *_A_LIST_ROLE_AFTER_AN_ASSISTANT_TURN,
+                ],
+            },
+            "messages[3].role",
+            id="system-message-merged-into-the-next-turn",
+        ),
+        pytest.param(
+            {
+                **_CLAUDE,
+                "prompt_id": "one-word",
+                "callbacks": [_PromptManager()],
+                "messages": list(_A_LIST_ROLE_AFTER_A_USER_TURN),
+            },
+            "messages[1].role",
+            id="prompt-template-prepended",
+        ),
+        pytest.param(
+            {
+                "model": "azure_ai/claude-sonnet-5-5",
+                "api_base": "https://example.services.ai.azure.com/anthropic",
+                "api_key": "<API_KEY>",
+                "prompt_id": "one-word",
+                "callbacks": [_PromptManager()],
+                "messages": list(_A_LIST_ROLE_AFTER_A_USER_TURN),
+            },
+            "messages[1].role",
+            id="prompt-template-prepended-on-azure-ai",
+        ),
+        pytest.param(
+            {
+                "model": "openai/gpt-5.6",
+                "api_key": "<API_KEY>",
+                "litellm_system_prompt": "Be brief.",
+                "messages": list(_A_LIST_ROLE_AFTER_A_USER_TURN),
+            },
+            "messages[1].role",
+            id="openai-system-prompt-prepended",
+        ),
+        pytest.param(
+            {
+                "model": "openai/gpt-5.6",
+                "api_key": "<API_KEY>",
+                "prompt_id": "one-word",
+                "callbacks": [_PromptManager()],
+                "messages": list(_A_LIST_ROLE_AFTER_A_USER_TURN),
+            },
+            "messages[1].role",
+            id="openai-prompt-template-prepended",
+        ),
+        pytest.param(
+            {
+                "model": "gemini/gemini-3.8-flash",
+                "api_key": "<API_KEY>",
+                "litellm_system_prompt": "Be brief.",
+                "messages": list(_A_LIST_ROLE_AFTER_A_USER_TURN),
+            },
+            "messages[1].role",
+            id="gemini-system-prompt-prepended",
+        ),
+        pytest.param(
+            {
+                "model": "gemini/gemini-3.8-flash",
+                "api_key": "<API_KEY>",
+                "litellm_system_prompt": "Be brief.",
+                "messages": list(_A_LIST_TOOL_CALL_ID_AFTER_A_TOOL_CALL),
+            },
+            "messages[2].tool_call_id",
+            id="gemini-unnamed-tool-result-with-a-list-id",
+        ),
+        pytest.param(
+            {
+                "model": "gemini/gemini-3.8-flash",
+                "api_key": "<API_KEY>",
+                "litellm_system_prompt": "Be brief.",
+                "messages": [
+                    {"role": "user", "content": "Find it"},
+                    _LOOKUP_TOOL_CALL,
+                    {"role": "tool", "name": "lookup", "tool_call_id": ["call_1"], "content": "found"},
+                    _LOOKUP_TOOL_CALL,
+                    {"role": "tool", "tool_call_id": ["call_1"], "content": "found again"},
+                ],
+            },
+            "messages[4].tool_call_id",
+            id="gemini-unnamed-tool-result-after-a-named-one-with-the-same-list-id",
+        ),
+        pytest.param(
+            {
+                **_CLAUDE,
+                "ensure_alternating_roles": True,
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": ["call_1"], "content": "found"},
+                    {"role": "user", "content": "Go on"},
+                ],
+            },
+            "messages[1].tool_call_id",
+            id="tool-call-id",
+        ),
+        pytest.param(
+            {
+                **_CLAUDE,
+                "messages": [
+                    {"role": "user", "content": "Hi", "tool_call_id": ["call_1"]},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": ["call_1"], "content": "found"},
+                ],
+            },
+            "messages[2].tool_call_id",
+            id="tool-call-id-also-on-a-user-turn",
+        ),
+        pytest.param(
+            {
+                **_CLAUDE,
+                "litellm_system_prompt": "Be brief.",
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Hello", "thinking_blocks": [{"thinking": "x", "signature": "s"}]},
+                    {"role": "user", "content": "Go on"},
+                ],
+            },
+            "messages[1].thinking_blocks[0].type",
+            id="thinking-block-missing-its-type",
+        ),
+        pytest.param(
+            {
+                **_CLAUDE,
+                "litellm_system_prompt": "Be brief.",
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"content": "Hello", "thinking_blocks": [{"thinking": "x", "signature": "s"}]},
+                    {"role": "user", "content": "Go on"},
+                ],
+            },
+            "messages[1].thinking_blocks[0].type",
+            id="thinking-block-missing-its-type-on-a-role-less-assistant-turn",
+        ),
+        pytest.param(
+            {
+                **_CLAUDE,
+                "litellm_system_prompt": "Be brief.",
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Hello", "thinking_blocks": 5},
+                    {"role": "user", "content": "Go on"},
+                ],
+            },
+            "messages[1].thinking_blocks",
+            id="thinking-blocks-not-a-list",
+        ),
+        pytest.param(
+            {
+                **_CLAUDE,
+                "litellm_system_prompt": "Be brief.",
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Hello", "thinking_blocks": ["x"]},
+                    {"role": "user", "content": "Go on"},
+                ],
+            },
+            "messages[1].thinking_blocks[0]",
+            id="thinking-block-not-an-object",
+        ),
+        pytest.param(
+            {
+                "model": "bedrock/invoke/us.anthropic.claude-opus-5-5",
+                **_STATIC_AWS_CREDENTIALS,
+                "ensure_alternating_roles": True,
+                "messages": list(_A_LIST_ROLE_AFTER_AN_ASSISTANT_TURN),
+            },
+            "messages[1].role",
+            id="bedrock-invoke",
+        ),
+        pytest.param(
+            {
+                "model": "bedrock/converse/us.anthropic.claude-opus-5-5",
+                **_STATIC_AWS_CREDENTIALS,
+                "ensure_alternating_roles": True,
+                "messages": [
+                    {"role": "assistant", "content": "Hello", "thinking_blocks": 5},
+                    {"role": "user", "content": "Go on"},
+                ],
+            },
+            "messages[0].thinking_blocks",
+            id="bedrock-converse",
+        ),
+        pytest.param(
+            {
+                "model": "bedrock/converse/us.anthropic.claude-opus-5-5",
+                **_STATIC_AWS_CREDENTIALS,
+                "messages": [
+                    {"role": "user", "content": "Hi", "thinking_blocks": 5},
+                    {"role": "assistant", "content": "Hello", "thinking_blocks": 5},
+                    {"role": "user", "content": "Go on"},
+                ],
+            },
+            "messages[1].thinking_blocks",
+            id="bedrock-converse-thinking-blocks-also-on-a-user-turn",
+        ),
+        pytest.param(
+            {**_CLAUDE, CALLER_MESSAGES_KWARG: 5, "messages": list(_A_LIST_ROLE_AFTER_A_USER_TURN)},
+            "messages[1].role",
+            id="client-sends-the-internal-key-as-a-number",
+        ),
+        pytest.param(
+            {
+                **_CLAUDE,
+                CALLER_MESSAGES_KWARG: [{"role": ["user"], "content": "Go on"}],
+                "messages": list(_A_LIST_ROLE_AFTER_A_USER_TURN),
+            },
+            "messages[1].role",
+            id="client-sends-the-internal-key-as-a-list",
+        ),
+    ],
+)
+async def test_a_400_for_a_malformed_message_field_names_the_callers_message_index(
+    local_model_cost_map: None,
+    respx_mock: respx.MockRouter,
+    is_async: bool,
+    request_fields: Mapping[str, object],
+    named_field: str,
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await _call_completion(is_async, max_tokens=16, **request_fields)
+
+    assert f"Invalid type for '{named_field}'" in str(raised.value)
+
+
+def test_a_gemini_tool_result_that_carries_its_name_is_sent_whatever_its_tool_call_id(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(
+        url__regex=r"https://generativelanguage\.googleapis\.com/[^/]+/models/gemini-3\.8-flash:generateContent.*"
+    ).mock(return_value=httpx.Response(status_code=200, json=_GEMINI_REPLY))
+
+    litellm.completion(
+        model="gemini/gemini-3.8-flash",
+        api_key="<API_KEY>",
+        messages=[
+            {"role": "user", "content": "Find it"},
+            _LOOKUP_TOOL_CALL,
+            {"role": "tool", "tool_call_id": 7, "name": "lookup", "content": "found"},
+        ],
+    )
+
+    assert json.loads(route.calls.last.request.read())["contents"][2]["parts"][0]["function_response"]["name"] == "lookup"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+async def test_an_ollama_bad_message_error_names_the_callers_message_index(is_async: bool) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await _call_completion(
+            is_async,
+            model="ollama/llama3.1",
+            api_base="http://127.0.0.1:9",
+            litellm_system_prompt="Be brief.",
+            messages=[{"role": "assistant", "content": "Hello"}, {"role": "user", "content": [{"type": "text", "text": 5}]}],
+        )
+
+    assert "the user message at index 1 has a int text part" in str(raised.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+@pytest.mark.parametrize(
+    ("messages", "expected"),
+    [
+        pytest.param(
+            [{"role": "user", "content": "Hi"}, {"content": "Go on"}],
+            "Missing required parameter: 'messages[1].role'",
+            id="missing-role",
+        ),
+        pytest.param(
+            [{"role": "user", "content": "Hi"}, {"role": "user", "content": [{"type": "txt", "text": "Go on"}]}],
+            "Invalid value at 'messages[1].content[0].type'",
+            id="unknown-content-part-type",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": ["plain string part"]},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": [{"text": "Go on"}]},
+            ],
+            "Invalid value at 'messages[2].content[0].type'",
+            id="content-part-without-a-type-after-a-plain-string-part",
+        ),
+    ],
+)
+async def test_a_400_for_a_malformed_message_after_a_prompt_template_names_the_callers_message_index(
+    local_model_cost_map: None,
+    respx_mock: respx.MockRouter,
+    is_async: bool,
+    messages: list[Mapping[str, object]],
+    expected: str,
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await _call_completion(
+            is_async, **_CLAUDE, max_tokens=16, prompt_id="one-word", callbacks=[_PromptManager()], messages=messages
+        )
+
+    assert expected in str(raised.value)
+
+
+_A_MISSING_ROLE_AFTER_A_USER_TURN: Final = ({"role": "user", "content": "Hi"}, {"content": "Go on"})
+
+
+@pytest.mark.asyncio
+async def test_a_400_after_a_prompt_template_names_the_callers_message_index_on_a_model_list(
+    local_model_cost_map: None, respx_mock: respx.MockRouter
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await litellm.acompletion(
+            **_CLAUDE,
+            model_list=[{"model_name": _CLAUDE["model"], "litellm_params": dict(_CLAUDE)}],
+            max_tokens=16,
+            prompt_id="one-word",
+            callbacks=[_PromptManager()],
+            messages=list(_A_MISSING_ROLE_AFTER_A_USER_TURN),
+        )
+
+    assert "Missing required parameter: 'messages[1].role'" in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_a_400_after_a_prompt_managed_models_template_names_the_callers_message_index_with_fallbacks(
+    local_model_cost_map: None, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _ = (tmp_path / "one-word.prompt").write_text("---\nmodel: anthropic/claude-sonnet-5-5\n---\nSystem: Answer in one word.\n")
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+
+    with pytest.raises(Exception, match=re.escape("Missing required parameter: 'messages[1].role'")):
+        await litellm.acompletion(
+            model="dotprompt/anthropic/claude-sonnet-5-5",
+            api_key="<API_KEY>",
+            fallbacks=[_CLAUDE["model"]],
+            max_tokens=16,
+            prompt_id="one-word",
+            messages=list(_A_MISSING_ROLE_AFTER_A_USER_TURN),
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("prompt_manager", "prompt_id"),
@@ -8892,6 +9301,47 @@ async def test_a_fallback_with_its_own_prompt_settings_sends_the_template_they_r
     assert _sent_bodies(requests) == (
         {"model": "primary", "messages": [ONE_WORD_INSTRUCTION, SKY_QUESTION]},
         {"model": "backup", "messages": [ONE_SENTENCE_INSTRUCTION, SKY_QUESTION], "temperature": 0.25},
+    )
+
+
+class _PromptManagerReturningCopiedParams(_PromptManager):
+    async def async_get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: Mapping[str, object],
+        prompt_id: str | None,
+        prompt_variables: Mapping[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        litellm_logging_obj: LiteLLMLogging,
+        prompt_spec: PromptSpec | None = None,
+        tools: Sequence[Mapping[str, object]] | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        rendered_model, rendered_messages, params = _render_prompt(prompt_id, model, messages, non_default_params)
+        return rendered_model, rendered_messages, {key: copy.copy(value) for key, value in params.items()}
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_hook_that_returns_copied_params_still_falls_back() -> None:
+    requests: Final[asyncio.Queue[httpx.Request]] = asyncio.Queue()
+    async with _openai_rejecting_the_primary_model(requests) as client:
+        response: Final = await litellm.acompletion(
+            model="openai/primary",
+            messages=[SKY_QUESTION],
+            prompt_id="one-word",
+            callbacks=[_PromptManagerReturningCopiedParams()],
+            fallbacks=["openai/backup"],
+            client=client,
+        )
+
+    assert response.choices[0].message.content == "Blue"
+    assert _sent_bodies(requests) == (
+        {"model": "primary", "messages": [ONE_WORD_INSTRUCTION, SKY_QUESTION]},
+        {"model": "backup", "messages": [ONE_WORD_INSTRUCTION, SKY_QUESTION]},
     )
 
 
