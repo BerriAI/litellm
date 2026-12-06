@@ -21599,7 +21599,12 @@
         "rolePlaceholder": "Select a role…",
         "roleEmpty": "No roles found",
         "teamPlaceholder": "Select a team…",
-        "teamEmpty": "No teams found"
+        "teamEmpty": "No teams found",
+        "personalModels": "Personal Models",
+        "personalModelsHint": "Filters on models granted directly to the user. It does not include access through teams, organizations, object permissions, or All Proxy Models.",
+        "personalModelsAbout": "About Personal Models",
+        "personalModelsPlaceholder": "Select personal models…",
+        "personalModelsEmpty": "No models found"
       },
       "columns": {
         "userId": "User ID",

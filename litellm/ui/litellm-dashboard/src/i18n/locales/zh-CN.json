@@ -21453,7 +21453,12 @@
         "rolePlaceholder": "选择角色…",
         "roleEmpty": "未找到角色",
         "teamPlaceholder": "选择团队…",
-        "teamEmpty": "未找到团队"
+        "teamEmpty": "未找到团队",
+        "personalModels": "个人模型",
+        "personalModelsHint": "按直接授予用户的模型筛选，不包括通过团队、组织、对象权限或“所有代理模型”获得的访问权限。",
+        "personalModelsAbout": "关于个人模型",
+        "personalModelsPlaceholder": "选择个人模型…",
+        "personalModelsEmpty": "未找到模型"
       },
       "columns": {
         "userId": "用户 ID",
