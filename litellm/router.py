@@ -102,6 +102,7 @@ from litellm.litellm_core_utils.get_litellm_params import parse_control_options
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
     is_registered_custom_provider,
+    resolve_model_and_provider_for_metadata,
 )
 from litellm.litellm_core_utils.hidden_params import (
     HIDDEN_PARAMS_ATTR as _HIDDEN_PARAMS_ATTR,
@@ -402,7 +403,9 @@ from litellm.utils import (
     ModelResponse,
     ProviderConfigManager,
     Rules,
+    catalog_has_registration_row,
     cost_map_key_declared_prices,
+    declares_foreign_provider,
     function_setup,
     get_llm_provider,
     get_non_default_completion_params,
@@ -530,6 +533,7 @@ _DeploymentT = TypeVar("_DeploymentT", bound=Mapping[str, object])
 
 _ALIAS_PARAMS_NEVER_FORWARDED: Final = frozenset({"model", "api_base", "api_key", "api_version"})
 _ALIAS_MARKER_FORWARDED_PARAMS_KWARG: Final = "_alias_marker_forwarded_params"
+_EFFORT_NONE_TIER_PIN_KWARG: Final = "_effort_none_tier_pin"
 _CLAUDE_CODE_SESSION_ID_RE: Final = re.compile(r"^[a-zA-Z0-9_\-]{8,}$")
 _CLAUDE_CODE_SESSION_ROUTER_TTL_SECONDS: Final = 3600
 CLAUDE_CODE_SESSION_ROUTER_BINDING_TARGET: Final = "claude_code_session_router_binding"
@@ -640,6 +644,29 @@ def _configured_model_info(deployment: Mapping[str, object]) -> Mapping[str, obj
 
 def _as_retry_skipped_deployment_ids(value: object) -> tuple[str, ...]:
     return tuple(item for item in value if isinstance(item, str)) if isinstance(value, tuple) else ()
+
+
+def _search_tool_support(deployment: DeploymentTypedDict) -> bool | None:
+    from litellm.responses.litellm_completion_transformation.tool_search import chat_config_builds_anthropic_request
+
+    configured: Final = _configured_model_info(deployment).get("supports_search_tool")
+    if isinstance(configured, bool):
+        return configured
+    params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment["litellm_params"])
+    model: Final = params.get("model")
+    provider: Final = params.get("custom_llm_provider")
+    if not isinstance(model, str):
+        return None
+    try:
+        resolved_model, resolved_provider = resolve_model_and_provider_for_metadata(
+            model=model, custom_llm_provider=provider if isinstance(provider, str) else None
+        )
+        chat_config: Final = ProviderConfigManager.get_provider_chat_config(
+            model=resolved_model, provider=LlmProviders(resolved_provider)
+        )
+    except (litellm.BadRequestError, ValueError):
+        return None
+    return True if chat_config_builds_anthropic_request(chat_config) else None
 
 
 def _silent_experiment_targets(silent_model: object) -> tuple[str, ...]:
@@ -1196,6 +1223,11 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
                 "response_cost": None,
             }
         self.fallback_headers_adopted = True
+
+    def adopt_final_response_cost(self, served_stream: object) -> None:
+        served_hidden_params: Final = get_hidden_params(served_stream) or {}
+        if "response_cost" in served_hidden_params:
+            self._hidden_params["response_cost"] = served_hidden_params["response_cost"]
 
 
 def as_output_cap(value: object) -> int | None:
@@ -3403,6 +3435,15 @@ class Router:
         return prepared
 
     @staticmethod
+    def _adopt_final_response_cost(
+        wrapper_ref: "weakref.ref[FallbackAwareStreamWrapper]",
+        served_stream: object,
+    ) -> None:
+        adopting_wrapper: Final = wrapper_ref()
+        if adopting_wrapper is not None:
+            adopting_wrapper.adopt_final_response_cost(served_stream)
+
+    @staticmethod
     def _apply_fallback_hidden_params_to_item(
         fallback_item: object,
         prepared_fallback_hidden_params: tuple[dict[str, object], dict[str, object]],
@@ -3488,6 +3529,7 @@ class Router:
             try:
                 async for item in _achunks_with_first(model_response, first_chunk):
                     yield item
+                Router._adopt_final_response_cost(wrapper_ref, model_response)
             except MidStreamFallbackError as e:
                 with anyio.CancelScope(shield=True):
                     await close_model_response()
@@ -3552,6 +3594,7 @@ class Router:
                             ):
                                 self._combine_fallback_usage(fallback_item, complete_response_object_usage)
                             yield fallback_item
+                        Router._adopt_final_response_cost(wrapper_ref, fallback_response)
                     else:
                         # If fallback returns a non-streaming response, yield None
                         yield None
@@ -4157,6 +4200,7 @@ class Router:
             try:
                 for item in _chunks_with_first(model_response, first_chunk):
                     yield item
+                Router._adopt_final_response_cost(wrapper_ref, model_response)
             except MidStreamFallbackError as e:
                 if fallbacks_disabled_for_request(initial_kwargs) or (
                     not e.is_pre_first_chunk
@@ -4220,6 +4264,10 @@ class Router:
                             ):
                                 router_self._combine_fallback_usage(fallback_item, complete_response_object_usage)
                             yield fallback_item
+                        Router._adopt_final_response_cost(
+                            wrapper_ref,
+                            cast(object, fallback_response),  # cast-ok: run_async_function is untyped
+                        )
                     else:
                         yield None
 
@@ -4622,6 +4670,11 @@ class Router:
             deployment=deployment, forwarded_keys=kwargs.pop(_ALIAS_MARKER_FORWARDED_PARAMS_KWARG, ())
         ):
             kwargs.pop(key, None)
+        if kwargs.pop(_EFFORT_NONE_TIER_PIN_KWARG, False):
+            Router._drop_clear_thinking_edits_the_deployment_cannot_keep(
+                cast(DeploymentTypedDict, deployment),  # cast-ok: selection returns a router deployment
+                cast(MutableMapping[str, object], kwargs),  # cast-ok: kwargs keys are param names
+            )
         self._merge_tools_from_deployment(deployment=deployment, kwargs=kwargs, defaults=self.default_litellm_params)
 
         model_info = deployment.get("model_info", {}).copy()
@@ -11313,6 +11366,12 @@ class Router:
         # name. Each deployment's full model_info is already stored under
         # its unique model_id above.
         shared_model_info: Final = shared_backend_model_info(model_info)
+        declared_provider: Final = shared_model_info.get("litellm_provider")
+        if declares_foreign_provider(shared_model_info, model, custom_llm_provider) and any(
+            catalog_has_registration_row(_key, declared_provider if isinstance(declared_provider, str) else None)
+            for _key in backend_keys
+        ):
+            return
         existing_shared_mode: Final = (cast(dict | None, litellm.model_cost.get(backend_key, {})) or {}).get("mode")
         deployment_mode: Final = shared_model_info.get("mode")
         # Keep the built-in bridge mode stable for shared backend keys.
@@ -11776,6 +11835,15 @@ class Router:
             _configured_model_info(deployment).get("service_tiers")
             for deployment in self._routable_deployments(model_name, team_id)
         )
+
+    def get_search_tool_support(self, model_name: str, team_id: str | None = None) -> tuple[bool | None, ...]:
+        """
+        Whether each deployment a request from team_id to model_name can route
+        to (see _routable_deployments) answers Codex's client `tool_search`:
+        its model_info.supports_search_tool when that is a bool, else True when
+        its route builds an Anthropic Messages request, else None (unknown).
+        """
+        return tuple(_search_tool_support(deployment) for deployment in self._routable_deployments(model_name, team_id))
 
     def get_routable_upstream_model(self, model_name: str, team_id: str | None = None) -> str | None:
         """
@@ -14740,7 +14808,7 @@ class Router:
         self,
         model: str,
         tier_litellm_params: Mapping[str, object] | None,
-        request_kwargs: dict,
+        request_kwargs: dict[str, object],
         responses_call: bool,
     ) -> bool:
         """Apply a routing strategy's per-tier litellm_params on top of the request and report
@@ -14754,6 +14822,8 @@ class Router:
         )
         self._drop_client_carriers_a_tier_pin_supersedes(request_kwargs, surface_tier_params)
         request_kwargs.update(surface_tier_params)
+        if surface_tier_params.get("reasoning_effort") == "none":
+            request_kwargs.update(((_EFFORT_NONE_TIER_PIN_KWARG, True),))
         return not OUTPUT_TOKEN_CEILING_PARAMS.isdisjoint(surface_tier_params)
 
     @staticmethod
@@ -14784,6 +14854,31 @@ class Router:
         for carrier in OUTPUT_TOKEN_CEILING_PARAMS:
             request_kwargs.pop(carrier, None)
         request_kwargs.update(callers_ceiling)
+
+    @staticmethod
+    def _drop_clear_thinking_edits_the_deployment_cannot_keep(
+        deployment: DeploymentTypedDict,
+        kwargs: MutableMapping[str, object],  # mutable-ok: removes the edit from the attempt's request in place
+    ) -> None:
+        from litellm.llms.anthropic.common_utils import (
+            drop_clear_thinking_edits,
+            effort_none_pin_drops_clear_thinking_edits,
+        )
+
+        try:
+            model, custom_llm_provider = Router._capability_model_and_provider(
+                deployment["litellm_params"], deployment["model_name"]
+            )
+        except Exception:  # noqa: BLE001  # best-effort lookup: an unresolvable provider has no edit rules to apply
+            return
+        if effort_none_pin_drops_clear_thinking_edits(
+            model, custom_llm_provider, kwargs, kwargs.get("max_tokens")
+        ) and drop_clear_thinking_edits(kwargs):
+            verbose_router_logger.warning(
+                "litellm.router.py: removed the clear_thinking context-management edit for model=%s because its "
+                "tier pins reasoning_effort=none and this deployment does not think under that pin",
+                model,
+            )
 
     @staticmethod
     def _drop_client_carriers_a_tier_pin_supersedes(

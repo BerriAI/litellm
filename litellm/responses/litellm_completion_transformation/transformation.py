@@ -87,6 +87,7 @@ from litellm.responses.bridge_check import (
 )
 from litellm.responses.litellm_completion_transformation.session_handler import (
     ResponsesSessionHandler,
+    StoredTurns,
 )
 from litellm.responses.utils import held_by_a_provider
 from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX, AnthropicToolSearchToolRegex
@@ -147,6 +148,7 @@ from litellm.types.utils import (
     Usage,
 )
 
+from .client_tool_search import client_tool_search_chat_tool
 from .code_execution_results import (
     converted_with_code_runs_replayed,
     holds_claude_code_runs,
@@ -168,19 +170,20 @@ from .custom_tools import (
 from .reasoning_items import decode_thinking_blocks, encode_thinking_blocks, mint_reasoning_item_id
 from .tool_search import (
     CompletionRoute,
+    ToolSearchRouting,
     answers_tool_search,
     anthropic_tool_search_chat_tool,
     build_tool_search_call,
     has_server_tool_search,
     holds_tool_search_use,
     is_anthropic_tool_search_chat_tool,
-    is_anthropic_tool_search_use,
     is_server_tool_search_tool,
     provider_builds_anthropic_request,
     provider_replays_thinking_in_order,
     request_runs_tool_search,
     route_runs_tool_search,
     tool_search_call_ids,
+    tool_search_routing,
     without_tool_search_calls,
     without_tool_search_uses,
 )
@@ -1313,6 +1316,7 @@ class LiteLLMCompletionResponsesConfig:
         request_kwargs: Mapping[str, object] = MappingProxyType({}),
         previous_response_client_ids: tuple[str, ...] = (),
         request_input: str | ResponseInputParam | None = None,
+        stored_turns: StoredTurns | None = None,
     ) -> dict:
         """
         Async hook to get the chain of previous input and output pairs and return a list of Chat Completion messages
@@ -1328,6 +1332,7 @@ class LiteLLMCompletionResponsesConfig:
             ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id,
             item_cache_control=keeps_item_marks,
             client_response_ids=previous_response_client_ids,
+            stored_turns=stored_turns,
             replays_runs_in_order=_replays_runs_in_order(model, provider),
             keeps_assistant_block_order=_builds_anthropic_request(model, provider),
         )
@@ -1600,9 +1605,15 @@ class LiteLLMCompletionResponsesConfig:
         immediately following assistant message.
 
         Signed ``thinking_blocks`` decoded from ``encrypted_content`` travel the
-        same way and are placed ahead of any thinking blocks the target message
-        already carries, because Anthropic and Bedrock verify signatures against
-        the original block order.
+        same way, but each assistant message keeps only the newest one, including
+        a reasoning message that hosted search text was merged onto. A reasoning item does not
+        record where each block sat between the turn's server tool steps and
+        text, and Claude rejects a latest assistant message whose thinking
+        blocks sit side by side when it wrote them apart. A message carrying
+        Claude's own server tool calls (a tool search) keeps every block when it
+        has at most one more block than tool steps, since the Anthropic prompt
+        factory puts each one back ahead of its tool step and any extra ones
+        side by side before the text.
 
         If the reasoning item is not followed by an assistant message (e.g. a
         stateless chain replays ``reasoning`` + ``user``), the standalone
@@ -1640,6 +1651,14 @@ class LiteLLMCompletionResponsesConfig:
                 return msg.get("tool_calls")
             return getattr(msg, "tool_calls", None)
 
+        def _server_tool_steps(msg: object) -> int:
+            if not isinstance(_content(msg), (str, type(None))):
+                return 0
+            return sum(
+                str(message_field(tool_call, "id") or "").startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX)
+                for tool_call in parts_of(_tool_calls(msg))
+            )
+
         def _apply_pending(
             msg: object,
             pending_items: Sequence[
@@ -1650,7 +1669,10 @@ class LiteLLMCompletionResponsesConfig:
             ],
         ) -> None:
             pending_texts: Final = tuple(text for text, _ in pending_items if text)
-            pending_blocks: Final = tuple(block for _, blocks in pending_items for block in blocks or ())
+            pending_blocks: Final = tuple(chain.from_iterable(blocks or () for _, blocks in pending_items))
+            own_blocks: Final = _thinking_blocks(msg) or ()
+            blocks: Final = pending_blocks + own_blocks
+            keeps_every_block: Final = len(blocks) <= _server_tool_steps(msg) + 1
             if pending_texts:
                 existing_text: Final = _reasoning_text(msg)
                 combined: Final = "\n".join(pending_texts + ((existing_text,) if existing_text else ()))
@@ -1658,14 +1680,26 @@ class LiteLLMCompletionResponsesConfig:
                     cast(dict[str, object], msg)["reasoning_content"] = combined  # cast-ok: mutable reasoning carrier
                 else:
                     setattr(msg, "reasoning_content", combined)  # noqa: B010  # attribute name is fixed, not dynamic
-            if pending_blocks:
-                replayed: Final = list(pending_blocks + (_thinking_blocks(msg) or ()))
+            if pending_blocks or (len(own_blocks) > 1 and not keeps_every_block):
+                replayed: Final = list(blocks if keeps_every_block else blocks[-1:])
                 if isinstance(msg, dict):
                     cast(dict[str, object], msg)["thinking_blocks"] = replayed  # cast-ok: mutable reasoning carrier
                 else:
                     setattr(msg, "thinking_blocks", replayed)  # noqa: B010  # attribute name is fixed, not dynamic
 
-        _standalone: Final = LiteLLMCompletionResponsesConfig._reasoning_only_assistant_message
+        def _standalone(
+            pending_items: Sequence[
+                tuple[
+                    str | None,
+                    tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...] | None,
+                ]
+            ],
+        ) -> ChatCompletionResponseMessage:
+            pending_texts: Final = tuple(text for text, _ in pending_items if text)
+            pending_blocks: Final = tuple(chain.from_iterable(blocks or () for _, blocks in pending_items))
+            return LiteLLMCompletionResponsesConfig._reasoning_only_assistant_message(
+                "\n".join(pending_texts) or None, pending_blocks[-1:]
+            )
 
         merged: list[  # mutable-ok: accumulator  # rebind-ok: accumulator
             AllMessageValues
@@ -1690,18 +1724,19 @@ class LiteLLMCompletionResponsesConfig:
                 pending.append((_reasoning_text(msg), _thinking_blocks(msg)))
                 continue
 
-            if pending and _role(msg) == "assistant":
+            if _role(msg) == "assistant":
                 _apply_pending(msg, pending)
                 pending = []
             elif pending:
                 # Not followed by an assistant message — keep the reasoning
                 # standalone instead of dropping it.
-                merged.extend([_standalone(text, blocks) for text, blocks in pending])
+                merged.append(_standalone(pending))
                 pending = []
 
             merged.append(msg)
 
-        merged.extend([_standalone(text, blocks) for text, blocks in pending])
+        if pending:
+            merged.append(_standalone(pending))
 
         return merged
 
@@ -2848,9 +2883,11 @@ class LiteLLMCompletionResponsesConfig:
         if tool_type == "custom":
             converted: Final = convert_custom_tool_to_function_tool(tool)
             return ResponsesToolChatForm(chat_tools=() if converted is None else (converted,), web_search_options=None)
-        if tool_type == "tool_search" and validated_tool_search_execution(tool.get("execution")) != "client":
+        if tool_type == "tool_search" and validated_tool_search_execution(tool.get("execution")) == "client":
+            return ResponsesToolChatForm(chat_tools=(client_tool_search_chat_tool(tool),), web_search_options=None)
+        if tool_type == "tool_search":
             return ResponsesToolChatForm(chat_tools=(anthropic_tool_search_chat_tool(),), web_search_options=None)
-        if tool_type in ("computer_use", "image_generation", "local_shell", "shell", "tool_search"):
+        if tool_type in ("computer_use", "image_generation", "local_shell", "shell"):
             verbose_logger.warning(
                 "Dropping Responses API tool of type '%s': it has no Chat Completions "
                 "equivalent and the target provider would reject the request.",
@@ -3033,7 +3070,7 @@ class LiteLLMCompletionResponsesConfig:
         request_tools: Final = responses_api_request.get("tools") if responses_api_request is not None else None
         custom_tool_names: Final = extract_custom_tool_names(request_tools)
         namespace_tool_names: Final = LiteLLMCompletionResponsesConfig.namespace_tool_name_map(request_tools)
-        tool_search_requested: Final = has_server_tool_search(request_tools)
+        tool_search: Final = tool_search_routing(request_tools)
 
         web_search_calls: Final = LiteLLMCompletionResponsesConfig._web_search_calls_by_call_id(
             chat_completion_response
@@ -3050,7 +3087,7 @@ class LiteLLMCompletionResponsesConfig:
 
                 if (
                     server_tool_call := LiteLLMCompletionResponsesConfig._server_tool_call_item(
-                        tool_id, tool_name, tool_arguments, web_search_calls, tool_search_requested
+                        tool_id, tool_name, tool_arguments, web_search_calls, tool_search
                     )
                 ) is not None:
                     responses_tools.append(server_tool_call)
@@ -3123,14 +3160,15 @@ class LiteLLMCompletionResponsesConfig:
         tool_name: str,
         tool_arguments: str,
         web_search_calls: Mapping[str, ResponseFunctionWebSearch],
-        tool_search_requested: bool,
+        tool_search: ToolSearchRouting,
     ) -> ResponseFunctionWebSearch | OutputToolSearchCall | None:
         web_search_call: Final = web_search_calls.get(tool_id)
         if web_search_call is not None:
             return web_search_call
-        if tool_search_requested and is_anthropic_tool_search_use(tool_id, tool_name):
-            return build_tool_search_call(tool_id, tool_arguments, "completed")
-        return None
+        execution: Final = tool_search.execution_of(tool_id, tool_name)
+        if execution is None:
+            return None
+        return build_tool_search_call(tool_id, tool_arguments, "completed", execution)
 
     @staticmethod
     def _web_search_calls_by_call_id(
