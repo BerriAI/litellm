@@ -2389,10 +2389,8 @@ async def test_add_litellm_data_to_request_applies_header_tag_policy_when_body_h
     request_mock.client.host = "127.0.0.1"
     policy_registry: Final = get_policy_registry()
     attachment_registry: Final = get_attachment_registry()
-    policy_registry._policies = {"usecase": Policy(guardrails=PolicyGuardrails(add=["usecase_guard"]))}
-    policy_registry._initialized = True
-    attachment_registry._attachments = [PolicyAttachment(policy="usecase", tags=["usecase:a"])]
-    attachment_registry._initialized = True
+    policy_registry.add_policy("usecase", Policy(guardrails=PolicyGuardrails(add=["usecase_guard"])))
+    attachment_registry.add_attachment(PolicyAttachment(policy="usecase", tags=["usecase:a"]))
     try:
         updated: Final = await add_litellm_data_to_request(
             data={"model": "gpt-3.5-turbo", "tags": ["other"]},
@@ -2403,10 +2401,8 @@ async def test_add_litellm_data_to_request_applies_header_tag_policy_when_body_h
             version="test-version",
         )
     finally:
-        policy_registry._policies = {}
-        policy_registry._initialized = False
-        attachment_registry._attachments = []
-        attachment_registry._initialized = False
+        policy_registry.clear()
+        attachment_registry.clear()
 
     assert updated["metadata"]["guardrails"] == ["usecase_guard"]
 
