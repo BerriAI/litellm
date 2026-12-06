@@ -9,7 +9,7 @@ function serveDashboard(
   list: (url: URL) => Promise<Response> | Response,
   individual = true,
   role = "proxy_admin",
-  grants = ["claude-personal"],
+  grants = ["personal-assistant"],
 ) {
   const claims = {
     key: "ui-session-secret",
@@ -115,7 +115,7 @@ it("copies the chosen Claude Code model and a discoverable Claude Desktop gatewa
 
 it("exports only verified personal assignments across all four clients", async () => {
   const user = userEvent.setup();
-  const personal = { slug: "claude-personal", base_instructions: "Retain original instructions" };
+  const personal = { slug: "personal-assistant", base_instructions: "Retain original instructions" };
   const extra = { slug: "claude-team-only" };
   serveDashboard(
     (url) => {
