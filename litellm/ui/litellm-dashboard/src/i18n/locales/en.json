@@ -334,6 +334,14 @@
       },
       "loading": "Loading",
       "regionLabel": "Agent Identity",
+      "okta": {
+        "title": "Agent Identity: Okta",
+        "issuer": "Authorization server:",
+        "clientId": "Client ID:",
+        "requiredScopes": "Required scopes:",
+        "anyScope": "Any scope",
+        "evidenceNote": "Recent evidence comes from a validated Okta token matching this binding. It is persisted across restarts and cleared when the binding changes. Tool and model permissions are checked separately."
+      },
       "title": "Agent Identity: Microsoft Entra ID",
       "tenant": "Tenant:",
       "clientId": "Application (Client) ID:",
@@ -358,6 +366,7 @@
         "disabled": "Disabled"
       },
       "errors": {
+        "invalidOktaBinding": "Select a trusted Okta issuer and enter the application client ID",
         "providersLoadFailed": "Could not load the gateway's trusted identity providers"
       },
       "regionLabel": "Agent Identity",
@@ -22314,6 +22323,9 @@
     "loadMore": "Load more"
   },
   "lensWorkspace": {
+    "reconnecting": "The gateway couldn’t reach Lens. It will check again automatically.",
+    "stalled": "Lens hasn’t finished opening. Reload it to try again.",
+    "reload": "Reload Lens",
     "opening": "Opening Lens…",
     "frameTitle": "Lens",
     "unsupported": {
@@ -22324,7 +22336,15 @@
     },
     "unavailable": {
       "title": "Could not connect to Lens",
-      "body": "We could not verify the Lens connection. If Lens is already configured, check that the service is running and that the gateway has its connection credentials, then try again."
+      "body": "The gateway couldn’t reach Lens. Check the connection again or reopen this page."
+    },
+    "signedOut": {
+      "title": "Your session has expired",
+      "body": "Sign in to the gateway again, then reopen Lens."
+    },
+    "forbidden": {
+      "title": "Lens access is restricted",
+      "body": "Your account cannot open Lens on this gateway. Ask your proxy administrator for access."
     },
     "retry": "Check connection",
     "docs": "Lens documentation",

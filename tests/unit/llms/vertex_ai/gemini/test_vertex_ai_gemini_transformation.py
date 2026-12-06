@@ -1,4 +1,5 @@
 import base64
+import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from itertools import chain
@@ -13,6 +14,7 @@ import litellm
 from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_gemini_tool_call_result,
 )
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import update_messages_with_model_file_ids
 from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
 from litellm.llms.vertex_ai.gemini.transformation import (
     _extract_max_media_resolution_from_messages,
@@ -27,16 +29,18 @@ from litellm.types.llms.vertex_ai import BlobType, ContentType, PartType
 from litellm.types.utils import Message
 
 
-@pytest.mark.parametrize("version", ["v1", "v1beta"])
+@pytest.mark.parametrize("source", ["inline", "v1", "v1beta"])
 @pytest.mark.parametrize(
-    "metadata, expected",
+    "mime_type, metadata, expected",
     [
-        ({}, {}),
+        ("application/pdf", {}, {}),
         (
+            "application/pdf",
             {"document_metadata": {"start_page": 2, "end_page": 4, "content_layers": ["PAGE_TEXT"]}},
             {"document_metadata": {"startPage": 2, "endPage": 4, "contentLayers": ["PAGE_TEXT"]}},
         ),
         (
+            "application/pdf",
             {
                 "spreadsheet_metadata": {
                     "sheet_index": 2,
@@ -54,26 +58,39 @@ from litellm.types.utils import Message
                 "media_resolution": {"level": "MEDIA_RESOLUTION_HIGH"},
             },
         ),
+        (
+            "audio/mpeg",
+            {"audio_metadata": {"start_offset": "60s", "end_offset": "90s"}},
+            {"audio_metadata": {"startOffset": "60s", "endOffset": "90s"}},
+        ),
+        (
+            "video/mp4",
+            {"video_metadata": {"fps": 1, "start_offset": "5s", "end_offset": "30s", "content_layers": ["FRAMES"]}},
+            {"video_metadata": {"fps": 1, "startOffset": "5s", "endOffset": "30s", "contentLayers": ["FRAMES"]}},
+        ),
+        (
+            "video/mp4",
+            {"video_metadata": {"content_layers": ["AUDIO", "TRANSCRIPT"]}},
+            {"video_metadata": {"contentLayers": ["AUDIO", "TRANSCRIPT"]}},
+        ),
     ],
 )
-def test_file_inspection_preserves_slice_and_uri(
-    version: str, metadata: dict[str, object], expected: dict[str, object]
+def test_file_inspection_preserves_slice_and_source(
+    source: str, mime_type: str, metadata: dict[str, object], expected: dict[str, object]
 ) -> None:
-    uri = f"https://generativelanguage.googleapis.com/{version}/files/report"
-    messages = [
-        {
-            "role": "user",
-            "content": [{"type": "file", "file": {"file_id": uri, "format": "application/pdf", **metadata}}],
-        }
+    uri: Final = f"https://generativelanguage.googleapis.com/{source}/files/report"
+    file: Final = {"file_data": f"data:{mime_type};base64,cGRm"} if source == "inline" else {"file_id": uri}
+    media: Final = (
+        {"inline_data": {"data": "cGRm", "mime_type": mime_type}}
+        if source == "inline"
+        else {"file_data": {"file_uri": uri, "mime_type": mime_type}}
+    )
+    messages: Final = [
+        {"role": "user", "content": [{"type": "file", "file": {**file, "format": mime_type, **metadata}}]}
     ]
-    original = deepcopy(messages)
-    result = GoogleAIStudioGeminiConfig()._transform_messages(messages, model="gemini-3.8-flash")
-    assert result == [
-        {
-            "role": "user",
-            "parts": [{"file_data": {"file_uri": uri, "mime_type": "application/pdf"}, **expected}, {"text": " "}],
-        }
-    ]
+    original: Final = deepcopy(messages)
+    result: Final = GoogleAIStudioGeminiConfig()._transform_messages(messages, model="gemini-3.8-flash")
+    assert result == [{"role": "user", "parts": [{**media, **expected}, {"text": " "}]}]
     assert messages == original
 
 
@@ -203,6 +220,16 @@ def test_vertex_media_uses_its_own_cost_map_flags(monkeypatch: pytest.MonkeyPatc
             {"spreadsheet_metadata": {"sheet_index": 2}},
             {"spreadsheet_metadata": {"sheetIndex": 2}},
         ),
+        (
+            "audio/mpeg",
+            {"audio_metadata": {"start_offset": "60s", "end_offset": "90s"}},
+            {"audio_metadata": {"startOffset": "60s", "endOffset": "90s"}},
+        ),
+        (
+            "video/mp4",
+            {"video_metadata": {"content_layers": ["FRAMES"]}},
+            {"video_metadata": {"contentLayers": ["FRAMES"]}},
+        ),
     ],
 )
 def test_chat_tool_file_inspection_preserves_nested_selection(
@@ -312,6 +339,525 @@ def test_responses_media_reaches_each_gemini_role(role: str) -> None:
     )
 
 
+_AUDIO_SLICE: Final = {"start_offset": "60s", "end_offset": "90s"}
+_GEMINI_AUDIO_SLICE: Final = {"startOffset": "60s", "endOffset": "90s"}
+_MEDIA_TOOL_CALL: Final = {
+    "role": "assistant",
+    "tool_calls": [{"id": "call_media", "type": "function", "function": {"name": "get_media", "arguments": "{}"}}],
+}
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+@pytest.mark.parametrize(
+    "audio_part",
+    [
+        pytest.param(
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "c291bmQ=", "format": "wav", "audio_metadata": _AUDIO_SLICE},
+            },
+            id="inside-input_audio",
+        ),
+        pytest.param(
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "c291bmQ=", "format": "wav"},
+                "audio_metadata": _AUDIO_SLICE,
+            },
+            id="beside-input_audio",
+        ),
+        pytest.param(
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "c291bmQ=", "format": "wav", "audio_metadata": _AUDIO_SLICE},
+                "audio_metadata": {"start_offset": "0s", "end_offset": "5s"},
+            },
+            id="inside-wins-over-beside",
+        ),
+    ],
+)
+def test_input_audio_slice_reaches_gemini(role: str, audio_part: dict[str, object]) -> None:
+    messages: Final = cast(
+        list[AllMessageValues],
+        [{"role": "user", "content": [audio_part]}]
+        if role == "user"
+        else [_MEDIA_TOOL_CALL, {"role": "tool", "tool_call_id": "call_media", "content": [audio_part]}],
+    )
+    result: Final = GoogleAIStudioGeminiConfig()._transform_messages(messages, model="gemini-4-argon")
+    audio: Final = {
+        "inline_data": {"data": "c291bmQ=", "mime_type": "audio/wav"},
+        "audio_metadata": _GEMINI_AUDIO_SLICE,
+    }
+    assert result[-1]["parts"] == (
+        [audio, {"text": " "}]
+        if role == "user"
+        else [
+            {
+                "function_response": {
+                    "id": "call_media",
+                    "name": "get_media",
+                    "response": {"content": ""},
+                    "parts": [audio],
+                }
+            }
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("url", "media"),
+    [
+        (
+            "https://generativelanguage.googleapis.com/v1beta/files/clip",
+            {"file_uri": "https://generativelanguage.googleapis.com/v1beta/files/clip"},
+        ),
+        (
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            {"file_uri": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mime_type": "video/mp4"},
+        ),
+    ],
+)
+def test_video_url_content_layers_reach_gemini(url: str, media: dict[str, str]) -> None:
+    messages: Final = cast(
+        list[AllMessageValues],
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "video_url", "video_url": {"url": url, "video_metadata": {"content_layers": ["AUDIO"]}}}
+                ],
+            }
+        ],
+    )
+    result: Final = GoogleAIStudioGeminiConfig()._transform_messages(messages, model="gemini-4-argon")
+    assert result == [
+        {
+            "role": "user",
+            "parts": [{"file_data": media, "video_metadata": {"contentLayers": ["AUDIO"]}}, {"text": " "}],
+        }
+    ]
+
+
+_SOUND_DATA_URL: Final = "data:audio/mpeg;base64,c291bmQ="
+_CLIP_DATA_URL: Final = "data:video/mp4;base64,AAAAGGZ0eXA="
+_SHEET_MIME_TYPE: Final = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+_CLIP_SLICE: Final = {"fps": 2, "startOffset": "5s", "endOffset": "30s"}
+_HIGH_RESOLUTION: Final = {"level": "MEDIA_RESOLUTION_HIGH"}
+_TOP_LEVEL_SLICES: Final = pytest.mark.parametrize(
+    ("media", "field", "forwarded", "dropped"),
+    [
+        pytest.param(
+            {"type": "file", "file": {"file_data": _SOUND_DATA_URL, "audio_metadata": _AUDIO_SLICE}},
+            "audio_metadata",
+            {"inline_data": {"data": "c291bmQ=", "mime_type": "audio/mpeg"}, "audio_metadata": _GEMINI_AUDIO_SLICE},
+            {"inline_data": {"data": "c291bmQ=", "mime_type": "audio/mpeg"}},
+            id="audio",
+        ),
+        pytest.param(
+            {
+                "type": "file",
+                "file": {
+                    "file_data": "data:application/pdf;base64,JVBERg==",
+                    "document_metadata": {"start_page": 2, "end_page": 3},
+                },
+            },
+            "document_metadata",
+            {
+                "inline_data": {"data": "JVBERg==", "mime_type": "application/pdf"},
+                "document_metadata": {"startPage": 2, "endPage": 3},
+            },
+            {"inline_data": {"data": "JVBERg==", "mime_type": "application/pdf"}},
+            id="document",
+        ),
+        pytest.param(
+            {
+                "type": "file",
+                "file": {
+                    "file_data": f"data:{_SHEET_MIME_TYPE};base64,UEsDBA==",
+                    "spreadsheet_metadata": {"sheet_index": 2},
+                },
+            },
+            "spreadsheet_metadata",
+            {
+                "inline_data": {"data": "UEsDBA==", "mime_type": _SHEET_MIME_TYPE},
+                "spreadsheet_metadata": {"sheetIndex": 2},
+            },
+            {"inline_data": {"data": "UEsDBA==", "mime_type": _SHEET_MIME_TYPE}},
+            id="spreadsheet",
+        ),
+        pytest.param(
+            {
+                "type": "video_url",
+                "video_url": {
+                    "url": _CLIP_DATA_URL,
+                    "detail": "high",
+                    "video_metadata": {"fps": 2, "start_offset": "5s", "end_offset": "30s", "content_layers": ["AUDIO"]},
+                },
+            },
+            "video_metadata.content_layers",
+            {
+                "inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"},
+                "media_resolution": _HIGH_RESOLUTION,
+                "video_metadata": {**_CLIP_SLICE, "contentLayers": ["AUDIO"]},
+            },
+            {
+                "inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"},
+                "media_resolution": _HIGH_RESOLUTION,
+                "video_metadata": _CLIP_SLICE,
+            },
+            id="video-content-layers",
+        ),
+    ],
+)
+
+
+def _top_level_parts(media: Mapping[str, object], provider: str, *, drop_params: bool) -> list[PartType]:
+    return gemini_convert_messages_with_history(
+        cast(list[AllMessageValues], [{"role": "user", "content": [media]}]),
+        model="gemini-4-argon",
+        litellm_params={"drop_params": drop_params},
+        custom_llm_provider=provider,
+    )[-1]["parts"]
+
+
+@pytest.mark.parametrize("provider", ["vertex_ai", "vertex_ai_beta"])
+@_TOP_LEVEL_SLICES
+def test_vertex_top_level_slice_fields_are_a_bad_request_since_vertex_ignores_them(
+    provider: str, media: dict[str, object], field: str, forwarded: PartType, dropped: PartType
+) -> None:
+    message: Final = f"Vertex ignores {field} on media. Use a gemini/ model, remove them, or set drop_params=True."
+    with pytest.raises(litellm.BadRequestError, match=re.escape(message)) as excinfo:
+        _top_level_parts(media, provider, drop_params=False)
+
+    assert (excinfo.value.llm_provider, excinfo.value.model) == (provider, "gemini-4-argon")
+
+
+@pytest.mark.parametrize("provider", ["vertex_ai", "vertex_ai_beta"])
+@_TOP_LEVEL_SLICES
+def test_drop_params_sends_vertex_top_level_media_without_only_the_slice_fields_vertex_ignores(
+    provider: str, media: dict[str, object], field: str, forwarded: PartType, dropped: PartType
+) -> None:
+    assert _top_level_parts(media, provider, drop_params=True) == [dropped, {"text": " "}]
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@_TOP_LEVEL_SLICES
+def test_gemini_top_level_slice_fields_reach_gemini_unchanged(
+    drop_params: bool, media: dict[str, object], field: str, forwarded: PartType, dropped: PartType
+) -> None:
+    assert _top_level_parts(media, "gemini", drop_params=drop_params) == [forwarded, {"text": " "}]
+
+
+@pytest.mark.parametrize(
+    "input_items",
+    [
+        pytest.param(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:audio/mpeg;base64,c291bmQ=", "audio_metadata": _AUDIO_SLICE},
+                        }
+                    ],
+                }
+            ],
+            id="chat-image_url",
+        ),
+        pytest.param(
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_image",
+                                "image_url": "data:audio/mpeg;base64,c291bmQ=",
+                                "audio_metadata": _AUDIO_SLICE,
+                            }
+                        ],
+                    }
+                ],
+                {},
+            ),
+            id="responses-input_image",
+        ),
+    ],
+)
+def test_audio_slice_on_an_image_part_reaches_gemini(input_items: list[AllMessageValues]) -> None:
+    result: Final = GoogleAIStudioGeminiConfig()._transform_messages(input_items, model="gemini-4-argon")
+    assert result[-1]["parts"] == [
+        {"inline_data": {"data": "c291bmQ=", "mime_type": "audio/mpeg"}, "audio_metadata": _GEMINI_AUDIO_SLICE},
+        {"text": " "},
+    ]
+
+
+@pytest.mark.parametrize(
+    "file",
+    [
+        pytest.param({"file_data": "data:audio/mpeg;base64,c291bmQ="}, id="file"),
+        pytest.param(None, id="input_file"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("provider", "drop_params", "forwarded"), [("gemini", False, True), ("vertex_ai", True, False)]
+)
+def test_tool_result_audio_slice_reaches_gemini_and_is_dropped_on_vertex_under_drop_params(
+    file: dict[str, str] | None, provider: str, drop_params: bool, forwarded: bool
+) -> None:
+    media: Final = (
+        {"type": "file", "file": {**file, "format": "audio/mpeg", "audio_metadata": _AUDIO_SLICE}}
+        if file is not None
+        else {
+            "type": "input_file",
+            "file_data": "data:audio/mpeg;base64,c291bmQ=",
+            "format": "audio/mpeg",
+            "audio_metadata": _AUDIO_SLICE,
+        }
+    )
+    messages: Final = cast(
+        list[AllMessageValues],
+        [_MEDIA_TOOL_CALL, {"role": "tool", "tool_call_id": "call_media", "content": [media]}],
+    )
+    result: Final = gemini_convert_messages_with_history(
+        messages, model="gemini-3.8-flash", litellm_params={"drop_params": drop_params}, custom_llm_provider=provider
+    )
+    audio: Final = {"inline_data": {"data": "c291bmQ=", "mime_type": "audio/mpeg"}}
+    assert result[-1]["parts"] == [
+        {
+            "function_response": {
+                "id": "call_media",
+                "name": "get_media",
+                "response": {"content": ""},
+                "parts": [{**audio, "audio_metadata": _GEMINI_AUDIO_SLICE} if forwarded else audio],
+            }
+        }
+    ]
+
+
+def _media_message_history(role: str, media: Mapping[str, object]) -> list[AllMessageValues]:
+    return cast(
+        list[AllMessageValues],
+        [{"role": "user", "content": [media]}]
+        if role == "user"
+        else [_MEDIA_TOOL_CALL, {"role": "tool", "tool_call_id": "call_media", "content": [media]}],
+    )
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+@pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize(
+    ("media", "field", "malformed"),
+    [
+        pytest.param({"type": "file", "file": {"file_data": _SOUND_DATA_URL}}, "audio_metadata", "60s", id="file-audio"),
+        pytest.param(
+            {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERg=="}},
+            "document_metadata",
+            "2-3",
+            id="file-document",
+        ),
+        pytest.param({"type": "file", "file": {"file_data": _CLIP_DATA_URL}}, "video_metadata", "5s", id="file-video"),
+        pytest.param(
+            {"type": "image_url", "image_url": {"url": _SOUND_DATA_URL}}, "audio_metadata", ["60s"], id="image_url"
+        ),
+        pytest.param(
+            {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav"}},
+            "audio_metadata",
+            "60s",
+            id="input_audio",
+        ),
+    ],
+)
+def test_a_slice_that_is_not_an_object_answers_400_unless_drop_params_drops_it(
+    role: str, provider: str, media: dict[str, Mapping[str, object]], field: str, malformed: object
+) -> None:
+    media_key: Final = str(media["type"])
+    sliced_media: Final = {**media, media_key: {**media[media_key], field: malformed}}
+
+    def convert(part: Mapping[str, object], drop_params: bool) -> list[ContentType]:
+        return gemini_convert_messages_with_history(
+            _media_message_history(role, part),
+            model="gemini-4-argon",
+            litellm_params={"drop_params": drop_params},
+            custom_llm_provider=provider,
+        )
+
+    with pytest.raises(litellm.BadRequestError, match=f"{field} on media must be an object"):
+        convert(sliced_media, drop_params=False)
+    assert convert(sliced_media, drop_params=True) == convert(media, drop_params=True)
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+def test_responses_video_content_layers_reach_gemini(role: str) -> None:
+    uri: Final = "https://generativelanguage.googleapis.com/v1beta/files/clip"
+    parts: Final = [
+        {"type": "input_text", "text": '{"ok":true}'},
+        {
+            "type": "input_file",
+            "file_id": uri,
+            "format": "video/mp4",
+            "video_metadata": {"content_layers": ["TRANSCRIPT"]},
+        },
+    ]
+    input_items: Final = (
+        [
+            {"type": "function_call", "call_id": "call_media", "name": "get_media", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_media", "output": parts},
+        ]
+        if role == "tool"
+        else [{"role": "user", "content": parts}]
+    )
+    messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(input_items, {})
+    result: Final = gemini_convert_messages_with_history(
+        messages, model="gemini-3.8-flash", custom_llm_provider="gemini"
+    )
+    clip: Final = {
+        "file_data": {"file_uri": uri, "mime_type": "video/mp4"},
+        "video_metadata": {"contentLayers": ["TRANSCRIPT"]},
+    }
+    assert result[-1] == (
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "function_response": {
+                        "id": "call_media",
+                        "name": "get_media",
+                        "response": {"ok": True},
+                        "parts": [clip],
+                    }
+                }
+            ],
+        }
+        if role == "tool"
+        else {"role": "user", "parts": [{"text": '{"ok":true}'}, clip]}
+    )
+
+
+_PDF_PART: Final = {"inline_data": {"data": "JVBERg==", "mime_type": "application/pdf"}}
+_SOUND_PART: Final = {"inline_data": {"data": "c291bmQ=", "mime_type": "audio/wav"}}
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+@pytest.mark.parametrize(
+    ("media", "expected"),
+    [
+        pytest.param(
+            {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,JVBERg==",
+                "document_metadata": {"start_page": 2, "end_page": 4},
+            },
+            {**_PDF_PART, "document_metadata": {"startPage": 2, "endPage": 4}},
+            id="input_file-document-beside",
+        ),
+        pytest.param(
+            {
+                "type": "input_file",
+                "file": {
+                    "file_data": "data:application/pdf;base64,JVBERg==",
+                    "spreadsheet_metadata": {"sheet_index": 2},
+                },
+            },
+            {**_PDF_PART, "spreadsheet_metadata": {"sheetIndex": 2}},
+            id="input_file-spreadsheet-nested",
+        ),
+        pytest.param(
+            {"type": "input_file", "file_data": "data:audio/wav;base64,c291bmQ=", "audio_metadata": _AUDIO_SLICE},
+            {**_SOUND_PART, "audio_metadata": _GEMINI_AUDIO_SLICE},
+            id="input_file-audio-beside",
+        ),
+        pytest.param(
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "c291bmQ=", "format": "wav", "audio_metadata": _AUDIO_SLICE},
+            },
+            {**_SOUND_PART, "audio_metadata": _GEMINI_AUDIO_SLICE},
+            id="input_audio-inside",
+        ),
+        pytest.param(
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "c291bmQ=", "format": "wav"},
+                "audio_metadata": _AUDIO_SLICE,
+            },
+            {**_SOUND_PART, "audio_metadata": _GEMINI_AUDIO_SLICE},
+            id="input_audio-beside",
+        ),
+        pytest.param(
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "c291bmQ=", "format": "wav", "audio_metadata": _AUDIO_SLICE},
+                "audio_metadata": {"start_offset": "0s", "end_offset": "5s"},
+            },
+            {**_SOUND_PART, "audio_metadata": _GEMINI_AUDIO_SLICE},
+            id="input_audio-inside-wins",
+        ),
+    ],
+)
+def test_responses_slice_fields_reach_gemini(role: str, media: dict[str, object], expected: dict[str, object]) -> None:
+    parts: Final = [{"type": "input_text", "text": '{"ok":true}'}, media]
+    input_items: Final = (
+        [
+            {"type": "function_call", "call_id": "call_media", "name": "get_media", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_media", "output": parts},
+        ]
+        if role == "tool"
+        else [{"role": "user", "content": parts}]
+    )
+    messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(input_items, {})
+    result: Final = gemini_convert_messages_with_history(
+        messages, model="gemini-3.8-flash", custom_llm_provider="gemini"
+    )
+    assert result[-1] == (
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "function_response": {
+                        "id": "call_media",
+                        "name": "get_media",
+                        "response": {"ok": True},
+                        "parts": [expected],
+                    }
+                }
+            ],
+        }
+        if role == "tool"
+        else {"role": "user", "parts": [{"text": '{"ok":true}'}, expected]}
+    )
+
+
+def test_managed_file_audio_slice_survives_the_provider_file_id_rewrite() -> None:
+    managed_file_id: Final = base64.urlsafe_b64encode(
+        b"litellm_proxy:audio/mpeg;unified_id,4f6d1c2e;target_model_names,gemini-4-argon"
+    ).decode()
+    uri: Final = "https://generativelanguage.googleapis.com/v1beta/files/podcast"
+    messages: Final = cast(
+        list[AllMessageValues],
+        [
+            {
+                "role": "user",
+                "content": [{"type": "file", "file": {"file_id": managed_file_id, "audio_metadata": _AUDIO_SLICE}}],
+            }
+        ],
+    )
+    rewritten: Final = update_messages_with_model_file_ids(
+        messages, "deployment-1", {managed_file_id: {"deployment-1": uri}}
+    )
+    result: Final = GoogleAIStudioGeminiConfig()._transform_messages(rewritten, model="gemini-4-argon")
+    assert result == [
+        {
+            "role": "user",
+            "parts": [
+                {"file_data": {"file_uri": uri, "mime_type": "audio/mpeg"}, "audio_metadata": _GEMINI_AUDIO_SLICE},
+                {"text": " "},
+            ],
+        }
+    ]
+
+
 @pytest.mark.parametrize(
     ("provider", "model", "uri", "mime", "nested", "error"),
     [
@@ -360,11 +906,16 @@ def test_tool_uri_policy_follows_provider_and_model_placement(
     messages: Final = _responses_tool_media_history(
         {"type": "input_file", "file_url": uri, "video_metadata": {"fps": 2}, **({"format": mime} if mime else {})}
     )
+    settings: Final = {"drop_params": provider.startswith("vertex")}
     if error:
         with pytest.raises(litellm.BadRequestError, match=error):
-            gemini_convert_messages_with_history(messages, model=model, custom_llm_provider=provider)
+            gemini_convert_messages_with_history(
+                messages, model=model, litellm_params=settings, custom_llm_provider=provider
+            )
         return
-    result: Final = gemini_convert_messages_with_history(messages, model=model, custom_llm_provider=provider)
+    result: Final = gemini_convert_messages_with_history(
+        messages, model=model, litellm_params=settings, custom_llm_provider=provider
+    )
     file: Final = {
         "file_data": {"file_uri": uri, **({"mime_type": "video/mp4"} if provider.startswith("vertex") else {})}
     }
@@ -3161,6 +3712,37 @@ def test_convert_tool_response_with_url_image(content_type: str, nested: bool) -
         [{"function_response": {**response, "parts": [inline]}}] if nested else
         [{"function_response": response}, {**inline, "media_resolution": {"level": "MEDIA_RESOLUTION_HIGH"}}]
     )
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("mime_type", "slice_fields", "gemini_slice"),
+    [
+        ("audio/mpeg", {"audio_metadata": _AUDIO_SLICE}, {"audio_metadata": _GEMINI_AUDIO_SLICE}),
+        (
+            "video/mp4",
+            {"video_metadata": {"start_offset": "5s", "content_layers": ["FRAMES"]}},
+            {"video_metadata": {"startOffset": "5s", "contentLayers": ["FRAMES"]}},
+        ),
+    ],
+)
+def test_sync_https_download_keeps_the_slice_of_an_image_url_part(
+    mime_type: str, slice_fields: dict[str, object], gemini_slice: dict[str, object]
+) -> None:
+    media_url: Final = "https://8.8.8.8/interview-recording"
+    respx.get(media_url).mock(return_value=httpx.Response(200, content=b"media", headers={"content-type": mime_type}))
+    messages: Final = cast(
+        list[AllMessageValues],
+        [
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": media_url, "format": mime_type, **slice_fields}}],
+            }
+        ],
+    )
+    result: Final = GoogleAIStudioGeminiConfig()._transform_messages(messages, model="gemini-4-argon")
+    inline: Final = {"inline_data": {"data": base64.b64encode(b"media").decode(), "mime_type": mime_type}}
+    assert result == [{"role": "user", "parts": [{**inline, **gemini_slice}, {"text": " "}]}]
 
 
 def _assistant_with_image(url: str) -> Message:

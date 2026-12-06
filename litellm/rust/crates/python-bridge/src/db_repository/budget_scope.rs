@@ -4,7 +4,7 @@ use litellm_budget_scopes::{GroupBy, ScopeMatch};
 use litellm_repositories::{
     BudgetScopeRepository, NewScope, PersonalSpendFilter, ScopeLimit, SpendFilter,
 };
-use pyo3::{exceptions::PyValueError, prelude::*};
+use pyo3::prelude::*;
 
 use crate::db::{RustDatabase, map_error};
 
@@ -14,8 +14,7 @@ fn new_scope(
     matches: &str,
     per_member: bool,
 ) -> PyResult<NewScope> {
-    let matches: ScopeMatch =
-        serde_json::from_str(matches).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let matches: ScopeMatch = litellm_host_python::json_parse("a budget scope match", matches)?;
     Ok(NewScope {
         scope_id,
         budget_id,
@@ -208,7 +207,7 @@ impl RustBudgetScopeRepository {
     }
 
     /// Spend per AI tool and member over the ISO dates `[start, end)`, as JSON text rows.
-    #[pyo3(signature = (start, end, *, team_ids=None, org_id=None, user_ids=None, ai_tools=None, excluded_users=Vec::new(), untagged=false))]
+    #[pyo3(signature = (start, end, *, team_ids=None, org_id=None, user_ids=None, ai_tools=None, excluded_users, untagged=false))]
     #[expect(clippy::too_many_arguments, reason = "one argument per filter")]
     fn spend<'py>(
         &self,
