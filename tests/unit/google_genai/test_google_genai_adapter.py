@@ -2493,6 +2493,25 @@ def test_partial_answer_leaves_an_unanswered_call_of_another_function_as_sent() 
     assert results == [(weather_call["id"], '{"temp_c": 18}')]
 
 
+def test_partial_answer_matches_the_function_the_way_pairing_does() -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Look up both"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"args": {"q": "a"}}},
+                {"functionCall": {"args": {"q": "b"}}},
+            ],
+        },
+        {"role": "user", "parts": [{"functionResponse": {"response": {"r": 1}}}]},
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    first_call, second_call = _upstream_tool_calls(messages)
+    results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert results[0] == (first_call["id"], '{"r": 1}')
+    assert [call_id for call_id, _ in results] == [first_call["id"], second_call["id"]]
+
+
 def _weather_call(call_id: str, name: str, city: str) -> dict[str, object]:
     return {"functionCall": {"id": call_id, "name": name, "args": {"city": city}}}
 
