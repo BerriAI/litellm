@@ -10785,6 +10785,29 @@ def test_completion_cost_search_uses_search_tool_input_cost_per_query(
     assert configured_cost == pytest.approx(expected_queries * 0.05)
 
 
+def test_cost_per_token_bills_the_positional_search_query_count(_local_model_cost_map: None) -> None:
+    model: Final = "agentcore/search"
+    billed: Final = cost_per_token(
+        model,
+        0,
+        0,
+        0.0,
+        "agentcore",
+        None,
+        None,
+        None,
+        0,
+        0,
+        None,
+        None,
+        None,
+        3,
+        call_type="search",
+    )
+
+    assert billed == (3 * litellm.model_cost[model]["input_cost_per_query"], 0.0)
+
+
 def test_responses_ws_logging_object_carries_the_completed_responses_id_tier_and_usage() -> None:
     events = [
         {"type": "response.created", "response": {"id": "resp_a", "status": "in_progress"}},

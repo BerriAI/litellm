@@ -2289,7 +2289,25 @@ class _UnsetSystemFingerprint:
 _UNSET_SYSTEM_FINGERPRINT: Final = _UnsetSystemFingerprint()
 
 
+@dataclass(frozen=True, slots=True)
+class ScheduledSdkPricing:
+    model: str
+    prices: ModelInfo
+    data_residency: str | None
+    vertex_location: str | None
+
+
 class ModelResponse(ModelResponseBase):
+    _scheduled_sdk_pricing: ScheduledSdkPricing | None = PrivateAttr(default=None)
+
+    @property
+    def scheduled_sdk_pricing(self) -> ScheduledSdkPricing | None:
+        return self._scheduled_sdk_pricing
+
+    @scheduled_sdk_pricing.setter
+    def scheduled_sdk_pricing(self, pricing: ScheduledSdkPricing) -> None:
+        self._scheduled_sdk_pricing = pricing
+
     choices: list[Choices]
     """The list of completion choices the model generated for the input prompt."""
 
