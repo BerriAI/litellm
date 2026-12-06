@@ -27,6 +27,8 @@ import litellm
 from litellm import Router
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.common_utils.codex_catalog_source import CODEX_OPENAI_CATALOG_URL, CodexCatalogSource
+from litellm.proxy.common_utils.codex_model_catalog import bundled_codex_models
 from litellm.proxy import utils as proxy_utils
 from litellm.proxy.utils import create_model_info_response
 from litellm.types.router import DeploymentModelListingInfo
@@ -640,6 +642,53 @@ def test_codex_defaults_an_unmapped_claude_5_and_later_group_to_a_level_it_can_s
         "high",
         "xhigh",
     ]
+
+
+@pytest.mark.parametrize("params", [{}, {"scope": "expand"}])
+def test_codex_listing_describes_a_model_the_way_openais_catalog_does_for_the_listed_deployments_key(
+    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, params: Mapping[str, str]
+) -> None:
+    """Both listing paths ask OpenAI's Codex catalog with the key the caller's OpenAI deployment sends, so a model
+    OpenAI added after the Codex release is listed with OpenAI's own entry instead of a generic one."""
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "USE_LITELLM_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "api_base", None)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-6.2-sol",
+                "litellm_params": {"model": "openai/gpt-6.2-sol", "api_key": "sk-listing-openai"},
+            }
+        ]
+    )
+    asked: Final[list[str]] = []
+    openai_entry: Final = {
+        **bundled_codex_models()["gpt-5.5"].model_dump(mode="json", exclude_unset=True),
+        "slug": "gpt-6.2-sol",
+        "display_name": "Sol from OpenAI",
+    }
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.host != httpx.URL(CODEX_OPENAI_CATALOG_URL).host:
+            return httpx.Response(404)
+        asked.append(request.headers["authorization"])
+        return httpx.Response(200, json={"models": [openai_entry]})
+
+    upstream_client: Final = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    monkeypatch.setattr(
+        proxy_server, "codex_catalog_source", CodexCatalogSource(lambda: upstream_client, offline=lambda: False)
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+
+    with auth_as():
+        response: Final = client.get("/v1/models", params={**params, "client_version": "0.166.0"})
+
+    assert [model["display_name"] for model in response.json()["models"]] == ["Sol from OpenAI"]
+    assert asked == ["Bearer sk-listing-openai"]
 
 
 @pytest.mark.parametrize("params", [{}, {"scope": "expand"}])
