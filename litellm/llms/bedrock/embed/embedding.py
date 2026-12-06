@@ -15,6 +15,7 @@ from pydantic import ConfigDict, TypeAdapter
 
 import litellm
 from litellm.constants import BEDROCK_EMBEDDING_PROVIDERS_LITERAL
+from litellm.litellm_core_utils.aws_partition import get_aws_region_from_host
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.embedding.transformation import extra_body_fields, with_base64_embeddings
@@ -764,6 +765,7 @@ class BedrockEmbedding(BaseAWSLLM):
             endpoint_url = join_api_base(endpoint_url, "async-invoke")
         else:
             endpoint_url = join_api_base(endpoint_url, f"model/{modelId}/invoke")
+        served_region: Final = get_aws_region_from_host(endpoint_url) or aws_region_name
 
         if batch_data is not None:
             if aembedding:
@@ -775,7 +777,7 @@ class BedrockEmbedding(BaseAWSLLM):
                     credentials=credentials,
                     extra_headers=extra_headers,
                     endpoint_url=endpoint_url,
-                    aws_region_name=aws_region_name,
+                    aws_region_name=served_region,
                     model=model_without_async_route,
                     logging_obj=logging_obj,
                     api_key=api_key,
@@ -791,7 +793,7 @@ class BedrockEmbedding(BaseAWSLLM):
                 credentials=credentials,
                 extra_headers=extra_headers,
                 endpoint_url=endpoint_url,
-                aws_region_name=aws_region_name,
+                aws_region_name=served_region,
                 model=model_without_async_route,
                 logging_obj=logging_obj,
                 api_key=api_key,
@@ -822,7 +824,7 @@ class BedrockEmbedding(BaseAWSLLM):
         ## ROUTING ##
         # Convert CaseInsensitiveDict to regular dict for httpx compatibility
         headers_for_request: Final = dict(prepped.headers) if hasattr(prepped, "headers") else {}
-        set_hidden_param(model_response, "region_name", aws_region_name)
+        set_hidden_param(model_response, "region_name", served_region)
         return cohere_embedding(
             model=model_without_async_route,
             input=input,

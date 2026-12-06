@@ -140,6 +140,35 @@ pub(crate) fn sts_endpoint_region(endpoint: &str) -> Option<String> {
     })
 }
 
+pub fn aws_host_region(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    let labels = host
+        .strip_suffix(".amazonaws.com.cn")
+        .or_else(|| host.strip_suffix(".amazonaws.com"))?;
+    let (_, region) = labels
+        .strip_suffix(".vpce")
+        .unwrap_or(labels)
+        .rsplit_once('.')?;
+    is_aws_region(region).then(|| region.to_string())
+}
+
+fn is_aws_region(label: &str) -> bool {
+    let lowercase =
+        |part: &&str| !part.is_empty() && part.chars().all(|char| char.is_ascii_lowercase());
+    let parts: Vec<&str> = label.split('-').collect();
+    matches!(
+        parts.as_slice(),
+        [area, words @ .., number]
+            if area.len() == 2
+                && lowercase(area)
+                && !words.is_empty()
+                && words.iter().all(lowercase)
+                && !number.is_empty()
+                && number.chars().all(|char| char.is_ascii_digit())
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -194,6 +223,42 @@ mod tests {
         #[case] expected: Option<&str>,
     ) {
         assert_eq!(sts_endpoint_region(endpoint).as_deref(), expected);
+    }
+
+    #[rstest]
+    #[case::commercial(
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/invoke",
+        Some("us-east-1")
+    )]
+    #[case::fips_gov_cloud(
+        "https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com/model/m/invoke",
+        Some("us-gov-west-1")
+    )]
+    #[case::vpc_endpoint(
+        "https://vpce-0abc.bedrock-runtime.eu-west-1.vpce.amazonaws.com/model/m/invoke",
+        Some("eu-west-1")
+    )]
+    #[case::china(
+        "https://bedrock-runtime.cn-north-1.amazonaws.com.cn/model/m/invoke",
+        Some("cn-north-1")
+    )]
+    #[case::custom_host("https://bedrock-gateway.internal.example/model/m/invoke", None)]
+    #[case::iso_partition(
+        "https://bedrock-runtime.us-iso-east-1.c2s.ic.gov/model/m/invoke",
+        None
+    )]
+    #[case::region_is_the_whole_host("https://us-east-1.amazonaws.com/model/m/invoke", None)]
+    #[case::not_a_region("https://bedrock-runtime.amazonaws.com/model/m/invoke", None)]
+    #[case::lookalike_suffix(
+        "https://bedrock-runtime.us-east-1.amazonaws.com.attacker.example/model/m/invoke",
+        None
+    )]
+    #[case::no_scheme("bedrock-runtime.us-east-1.amazonaws.com", None)]
+    fn the_signing_region_is_read_from_an_aws_host(
+        #[case] url: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(aws_host_region(url).as_deref(), expected);
     }
 
     const CONFIG: &str = "[default]\nregion = eu-west-3\n\n[profile work]\noutput = json\nregion=ap-northeast-1\n\n[profile empty]\nregion =\n";
