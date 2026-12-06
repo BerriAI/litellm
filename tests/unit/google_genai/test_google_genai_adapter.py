@@ -2475,30 +2475,70 @@ def test_partial_answer_gives_each_unanswered_call_a_no_result_message() -> None
     assert sorted(tool_result_ids) == sorted(tool_use_ids)
 
 
-def test_repeated_result_for_an_answered_call_keeps_that_call_id() -> None:
-    contents: Final = [
-        {
-            "role": "model",
-            "parts": [
-                {"functionCall": {"id": "a", "name": "get_weather", "args": {"city": "Paris"}}},
-                {"functionCall": {"id": "b", "name": "get_weather", "args": {"city": "Rome"}}},
+def _weather_call(call_id: str, name: str, city: str) -> dict[str, object]:
+    return {"functionCall": {"id": call_id, "name": name, "args": {"city": city}}}
+
+
+def _weather_result(call_id: str, name: str, temp_c: int) -> dict[str, object]:
+    return {"functionResponse": {"id": call_id, "name": name, "response": {"temp_c": temp_c}}}
+
+
+@pytest.mark.parametrize(
+    ("contents", "expected"),
+    [
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        _weather_call("a", "get_weather", "Paris"),
+                        _weather_call("b", "get_weather", "Rome"),
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [_weather_result("a", "get_weather", 18), _weather_result("a", "get_weather", 18)],
+                },
             ],
-        },
-        {
-            "role": "user",
-            "parts": [
-                {"functionResponse": {"id": "a", "name": "get_weather", "response": {"temp_c": 18}}},
-                {"functionResponse": {"id": "a", "name": "get_weather", "response": {"temp_c": 18}}},
+            [
+                ("a", '{"temp_c": 18}'),
+                ("a", '{"temp_c": 18}'),
+                ("b", missing_tool_result_message("b", "get_weather")["content"]),
             ],
-        },
-    ]
+            id="same_function_keeps_the_answered_call_id",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [_weather_call("a", "get_weather", "Paris"), _weather_call("b", "get_time", "Rome")],
+                },
+                {
+                    "role": "user",
+                    "parts": [_weather_result("a", "get_weather", 18), _weather_result("a", "get_time", 9)],
+                },
+            ],
+            [("a", '{"temp_c": 18}'), ("b", '{"temp_c": 9}')],
+            id="other_function_pairs_by_name",
+        ),
+        pytest.param(
+            [
+                {"role": "model", "parts": [_weather_call("a", "get_weather", "Paris")]},
+                {"role": "user", "parts": [_weather_result("a", "get_weather", 18)]},
+                {"role": "model", "parts": [_weather_call("c", "get_weather", "Rome")]},
+                {"role": "user", "parts": [_weather_result("a", "get_weather", 21)]},
+            ],
+            [("a", '{"temp_c": 18}'), ("c", '{"temp_c": 21}')],
+            id="earlier_turn_id_pairs_by_name",
+        ),
+    ],
+)
+def test_result_repeating_an_answered_call_id(
+    contents: list[dict[str, object]], expected: list[tuple[str, str]]
+) -> None:
     messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
     tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
-    assert tool_results == [
-        ("a", '{"temp_c": 18}'),
-        ("a", '{"temp_c": 18}'),
-        ("b", missing_tool_result_message("b", "get_weather")["content"]),
-    ]
+    assert tool_results == expected
 
 
 def test_reply_with_no_function_response_gets_no_made_up_results() -> None:
