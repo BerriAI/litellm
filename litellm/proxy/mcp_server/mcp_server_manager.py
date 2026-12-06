@@ -2117,6 +2117,11 @@ async def _gather_before_relaying_url_elicitation(tasks: Sequence[asyncio.Task[_
 _DETACHED_TOOL_CALLS: Final[set[asyncio.Task[object]]] = set()  # mutable-ok: strong refs keep teardowns from GC
 
 
+def _retrieve_exception(task: asyncio.Task[Sequence[object]]) -> None:
+    if not task.cancelled():
+        _ = task.exception()
+
+
 async def _run_in_cancel_scope(scope: anyio.CancelScope, call: Awaitable[_Gathered]) -> _Gathered | None:
     with scope:
         return await call
@@ -2129,7 +2134,7 @@ async def _gather_tool_call(
     tool_scope: anyio.CancelScope,
     timeout: float,
 ) -> Sequence[object]:
-    """Stop an abandoned tool call through its AnyIO scope, since a native Task.cancel breaks through the
+    """Stop a cancelled or timed-out tool call through its AnyIO scope, since a native Task.cancel breaks through the
     shield around the stdio teardown and the cancelled handler then never returns (#46657)."""
     gathered: Final = asyncio.create_task(_gather_before_relaying_url_elicitation((*hook_tasks, tool_task)))
     try:
@@ -2140,6 +2145,7 @@ async def _gather_tool_call(
             _ = hook_task.cancel()
         _DETACHED_TOOL_CALLS.add(tool_task)
         tool_task.add_done_callback(_DETACHED_TOOL_CALLS.discard)
+        gathered.add_done_callback(_retrieve_exception)
         raise
 
 

@@ -972,9 +972,9 @@ class _StdioTeardownRecorder:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("abandoned_by", ["notifications/cancelled", "timeout"])
-async def test_abandoned_tool_call_tears_down_upstream_under_its_shield(abandoned_by: str):
-    """An abandoned tools/call must stop the upstream without breaking into its shielded teardown and cancel the
+@pytest.mark.parametrize("ended_by", ["notifications/cancelled", "timeout"])
+async def test_cancelled_or_timed_out_tool_call_keeps_teardown_shield(ended_by: str):
+    """A cancelled or timed-out tools/call must stop the upstream without breaking into its shielded teardown and cancel the
     during-call hooks, or the handler never returns and holds the stateful session lock (#46657)."""
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 
@@ -985,7 +985,7 @@ async def test_abandoned_tool_call_tears_down_upstream_under_its_shield(abandone
         server_name="stdio-upstream",
         transport=MCPTransport.stdio,
         auth_type=MCPAuth.none,
-        timeout=0.05 if abandoned_by == "timeout" else 60,
+        timeout=0.05 if ended_by == "timeout" else 60,
     )
     upstream: Final = _StdioTeardownRecorder()
     hook: Final = asyncio.create_task(asyncio.Event().wait())
@@ -1009,7 +1009,7 @@ async def test_abandoned_tool_call_tears_down_upstream_under_its_shield(abandone
             tg.cancel_scope.cancel()
 
     with patch.object(manager, "create_mcp_client", new=AsyncMock(return_value=upstream)):
-        if abandoned_by == "timeout":
+        if ended_by == "timeout":
             with pytest.raises(HTTPException) as raised:
                 await asyncio.wait_for(call(), timeout=10)
             assert raised.value.status_code == 504
