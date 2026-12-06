@@ -2117,10 +2117,6 @@ def test_idp_subject_token_exchange_binds_the_team_claim_and_refuses_a_signed_su
 
 
 def test_idp_jwks_server_error_answers_temporarily_unavailable(tmp_path: Path) -> None:
-    pytest.skip(
-        "BUG: an IdP JWKS answering HTTP 503 makes the gateway /token token-exchange answer 400 invalid_request "
-        "(subject_token rejected) instead of 503 temporarily_unavailable"
-    )
     assert os.environ.get("LITELLM_LICENSE"), (
         "enable_jwt_auth is enterprise-only: these tests need LITELLM_LICENSE (CI forwards it); "
         "without it /token answers 400 'JWT auth is an enterprise only feature; no license is set' "
