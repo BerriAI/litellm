@@ -17,7 +17,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { copyToClipboard as utilCopyToClipboard } from "../utils/dataUtils";
 import { stripMaskedSecrets } from "../utils/maskedSecretUtils";
-import { editableModelExtraParams, parseModelExtraParams } from "../utils/modelEditParams";
+import { changedRoutingParams, editableModelExtraParams, parseModelExtraParams } from "../utils/modelEditParams";
 import { truncateString } from "../utils/textUtils";
 import AutoRouterConnectionTest from "./add_model/auto_router_connection_test";
 import { buildSavedJevConnectionTestRequest } from "./add_model/build_auto_router_routing_test_request";
@@ -285,6 +285,7 @@ export default function ModelInfoView({
         timeout: values.timeout,
         stream_timeout: values.stream_timeout,
         tags: values.tags,
+        ...changedRoutingParams(values, localModelData?.litellm_params ?? {}),
       };
 
       if (isFieldTouched("input_cost")) {
