@@ -1209,6 +1209,7 @@ async def _raise_if_team_write_leaves_projects_short(
     projects: Final = await ProjectRepository(prisma_client).table.find_many(where={"team_id": team_id})
     listed: Final = frozenset(itertools.chain.from_iterable(project.models for project in projects))
     write: Final = TeamRouteWrite(replaced_id=replaced_id, model_info=written_model_info)
+    routed_params: Final = None if write.adds_no_route else written_params
     served: Final = sorted(
         model for model in listed if team_write_serves(llm_router, team_id, public_name, model, write)
     )
@@ -1218,7 +1219,7 @@ async def _raise_if_team_write_leaves_projects_short(
             for model in served
             if (
                 added := limits_added_by_team_write(
-                    policy, llm_router, team_id, public_name, replaced_id, written_params, model
+                    policy, llm_router, team_id, public_name, replaced_id, routed_params, model
                 )
             )
             and (short := _projects_short_on(projects, model, added))

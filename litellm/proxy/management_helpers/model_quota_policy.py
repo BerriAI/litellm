@@ -276,19 +276,26 @@ class TeamRouteWrite:
     replaced_id: str | None
     model_info: Mapping[str, object] | None
 
+    @property
+    def adds_no_route(self) -> bool:
+        """A removal or a paused write: the router leaves a paused deployment out of the route, as if removed."""
+        return self.model_info is None or self.model_info.get("blocked") is True
+
 
 def _team_route_after(
     llm_router: "Router", team_id: str, pattern: str, model: str, write: TeamRouteWrite
 ) -> Sequence[Mapping[str, object]]:
-    written: Final = () if write.model_info is None else ({"model_info": write.model_info},)
+    written: Final = () if write.adds_no_route else ({"model_info": write.model_info},)
     kept: Final = tuple(
         deployment
         for deployment in llm_router.registry().deployments(pattern, source="all", team_id=team_id)
-        if _is_team_deployment(deployment) and _deployment_id(deployment) != write.replaced_id
+        if _is_team_deployment(deployment)
+        and _deployment_id(deployment) != write.replaced_id
+        and not _is_paused(deployment)
     )
     team_router: Final = llm_router.registry().patterns(team=True).get(team_id)
     if kept or written or team_router is None:
-        return tuple(deployment for deployment in (*kept, *written) if not _is_paused(deployment))
+        return (*kept, *written)
     return _route_as_spelled(team_router, model)
 
 

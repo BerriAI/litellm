@@ -8572,6 +8572,44 @@ async def test_team_model_add_goes_through_when_its_projects_meet_the_new_route(
     assert "STORE_MODEL_IN_DB" in error.value.message
 
 
+@pytest.mark.parametrize(
+    ("paused", "outcome"),
+    [
+        pytest.param(True, "STORE_MODEL_IN_DB", id="a-paused-sibling-adds-no-route"),
+        pytest.param(False, "projects video-gen list 'clips-1' without a positive rpm and tpm quota", id="active"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_team_wildcard_sibling_add_counts_toward_project_quota_only_when_it_routes(
+    monkeypatch: pytest.MonkeyPatch, paused: bool, outcome: str
+) -> None:
+    from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model_name_media-team_team-row",
+                "litellm_params": {"model": "runwayml/*"},
+                "model_info": {"id": "team-row", "team_id": "media-team", "team_public_model_name": "clips-*"},
+            }
+        ]
+    )
+    _use_quota_proxy(monkeypatch, _media_team_db("clips-1", {}), router)
+
+    with pytest.raises(ProxyException) as error:
+        await add_new_model(
+            Deployment(
+                model_name="clips-*",
+                litellm_params={"model": "vertex_ai/*", "vertex_project": "qa-project"},
+                model_info={"team_id": "media-team"},
+                blocked=paused,
+            ),
+            _ADMIN,
+        )
+
+    assert outcome in error.value.message
+
+
 @pytest.mark.parametrize("endpoint", ["patch", "put"])
 @pytest.mark.asyncio
 async def test_team_model_update_rejects_moving_its_route_where_its_projects_lack_quota(

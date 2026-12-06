@@ -1265,7 +1265,7 @@ def test_public_wildcard_children_offer_paused_wildcards_only_when_nothing_activ
             {
                 "model_name": "openai/gpt-*",
                 "litellm_params": {"model": "openai/gpt-*", "organization": "narrow"},
-                "model_info": {"id": "narrow", "blocked": True},
+                "model_info": {"id": "narrow", "blocked": True, "db_model": True},
             },
             {
                 "model_name": "openai/*",

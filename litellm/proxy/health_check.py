@@ -474,11 +474,12 @@ def _is_paused_shared_wildcard(deployment: Mapping[str, object]) -> bool:
 def _paused_wildcard_rows(router: "Router", served_name: str) -> tuple[Mapping[str, object], ...]:
     """The paused proxy-wide wildcard deployments that would serve ``served_name`` if resumed.
 
-    Routing leaves them out, so they are read from the configuration for the background check alone, which
-    decides for itself whether a paused deployment is probed.
+    Routing leaves them out, so they are read from every stored row, config and DB alike, for the background
+    check alone, which decides for itself whether a paused deployment is probed.
     """
     paused: Final = PatternMatchRouter()
-    for deployment in router.registry().deployments(source="config"):
+    stored: Final[tuple[object, ...]] = tuple(router.registry().all())
+    for deployment in map(_as_mapping, stored):
         if _is_paused_shared_wildcard(deployment):
             paused.add_pattern(str(deployment["model_name"]), dict(deployment))
     return tuple(
