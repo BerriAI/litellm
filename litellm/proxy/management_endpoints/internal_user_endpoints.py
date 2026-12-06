@@ -1754,6 +1754,14 @@ async def _write_user_update(
     return {"user_id": user_id, "data": row}
 
 
+def _admin_set_limits_refused_on_own_update(existing_user_row: object) -> tuple[str, ...]:
+    if litellm.allow_self_edit_of_user_limits is not True:
+        return ("budget_duration", "models", "tpm_limit", "rpm_limit")
+    if isinstance(existing_user_row, LiteLLM_UserTable) and existing_user_row.rollover_max_budget is not None:
+        return ("budget_duration",)
+    return ()
+
+
 async def _update_single_user_helper(
     user_request: UpdateUserRequest,
     user_api_key_dict: UserAPIKeyAuth,
@@ -1844,12 +1852,7 @@ async def _update_single_user_helper(
             "soft_budget",
             "spend",
             "object_permission",
-            *(
-                ("budget_duration",)
-                if isinstance(existing_user_row, LiteLLM_UserTable)
-                and existing_user_row.rollover_max_budget is not None
-                else ()
-            ),
+            *_admin_set_limits_refused_on_own_update(existing_user_row),
         )
         for _field in _protected_fields:
             if _field in non_default_values or _field in _sent_fields:
