@@ -323,10 +323,38 @@ def test_late_flat_registration_replaces_an_active_scheduled_variant(service_tie
             (11.0, 4.0),
             id="window-input-unset",
         ),
+        pytest.param(
+            {"input_cost_per_token": False, "output_cost_per_token": 4.0},
+            {"input_cost_per_token": 7.0},
+            (9.0, 10.0),
+            (9.0, 4.0),
+            id="window-input-boolean",
+        ),
+        pytest.param(
+            {"input_cost_per_token": 3.0, "output_cost_per_token": "unknown"},
+            {"output_cost_per_token": 7.0},
+            (9.0, 10.0),
+            (3.0, 10.0),
+            id="window-output-unreadable",
+        ),
+        pytest.param(
+            {"input_cost_per_token": " 0.0 ", "output_cost_per_token": 4.0},
+            {"input_cost_per_token": 7.0},
+            (9.0, 10.0),
+            (7.0, 4.0),
+            id="window-input-numeric-string-zero",
+        ),
+        pytest.param(
+            {"input_cost_per_token": -1.0, "output_cost_per_token": 4.0},
+            {"input_cost_per_token": 7.0},
+            (9.0, 10.0),
+            (9.0, 4.0),
+            id="window-input-negative",
+        ),
     ],
 )
 def test_scheduled_off_peak_rates_keep_registered_flat_prices(
-    window_rates: Mapping[str, float | None],
+    window_rates: Mapping[str, object],
     registration: Mapping[str, float],
     before: tuple[float, float],
     inside: tuple[float, float],
@@ -357,7 +385,10 @@ def test_scheduled_off_peak_rates_keep_registered_flat_prices(
     assert (before_schedule, during_window, after_window) == (before, inside, before)
 
 
-def test_scheduled_off_peak_reasoning_uses_the_registered_flat_output_price() -> None:
+@pytest.mark.parametrize(("window_reasoning_rate", "expected"), [(3.0, 8.0), ("unknown", 9.0)])
+def test_scheduled_off_peak_reasoning_replaces_only_a_valid_window_rate(
+    window_reasoning_rate: object, expected: float
+) -> None:
     publish(
         {
             **litellm.model_cost,
@@ -365,7 +396,10 @@ def test_scheduled_off_peak_reasoning_uses_the_registered_flat_output_price() ->
                 **_scheduled_row(
                     {
                         "effective_at": "2026-12-01T00:00:00Z",
-                        "off_peak_pricing": {"hours_utc": "00:00-01:00", "output_cost_per_reasoning_token": 3.0},
+                        "off_peak_pricing": {
+                            "hours_utc": "00:00-01:00",
+                            "output_cost_per_reasoning_token": window_reasoning_rate,
+                        },
                     }
                 ),
                 "output_cost_per_reasoning_token_priority": 9.0,
@@ -382,7 +416,7 @@ def test_scheduled_off_peak_reasoning_uses_the_registered_flat_output_price() ->
     with time_machine.travel(_SWITCH, tick=False):
         billed: Final = generic_cost_per_token(_MODEL, usage, "openai", service_tier="priority", current_time=_SWITCH)
 
-    assert billed == (1.0, 8.0)
+    assert billed == (1.0, expected)
 
 
 def test_a_price_the_customer_registered_wins_over_the_schedule_of_the_cost_map() -> None:

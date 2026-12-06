@@ -154,7 +154,7 @@ from litellm.litellm_core_utils.tool_fields import (
     tools_without_hosted_mcp,
 )
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
-from litellm.rust_bridge._rust import ModelCostMap, RustRegistered
+from litellm.rust_bridge._rust import ModelCostMap, RustPrices, RustRegistered
 from litellm.rust_bridge.catalog import decision
 from litellm.rust_bridge.configuration import Decision
 
@@ -4489,14 +4489,18 @@ def _rate_table_with_flat_prices(
             kept: Final = _without_overridden_rates(rates, overridden_fields)
             if not preserve_off_peak_precedence:
                 return dict(kept)
-            # Stripping a set window rate would expose the rate that the window took precedence over.
+            # Only a billable window rate takes precedence over the underlying rate.
             overrides: Final = itertools.chain.from_iterable(
                 zip(_DIRECTION_RATE_FIELDS[cost_field], itertools.repeat(flat_price))
                 for cost_field, flat_price in flat_prices.items()
             )
             return {
                 **kept,
-                **{rate_field: price for rate_field, price in overrides if rates.get(rate_field) is not None},
+                **{
+                    rate_field: price if RustPrices.is_unit_price(original := rates[rate_field]) else original
+                    for rate_field, price in overrides
+                    if rate_field in rates
+                },
             }
     except ValidationError:
         return table
@@ -4513,7 +4517,7 @@ def without_overridden_price_variants(
     token threshold, for every service tier and batch, in every ``tiered_pricing`` tier and off-peak window, so each
     inherited rate that would stand in for it there, the reasoning-token rate included for output, is dropped, and
     each tier carries the flat price instead. Scheduled windows can also carry the flat price in place of any rate
-    they set, so they still take precedence over the regular rate for that field while the window is open."""
+    they set to a billable value, so they still take precedence over the regular rate while the window is open."""
     flat_prices: Final = MappingProxyType(
         {cost_field: value[cost_field] for cost_field in _TOKEN_COST_FIELDS if value.get(cost_field) is not None}
     )
