@@ -75,8 +75,13 @@ from litellm.litellm_core_utils.model_response_utils import (
 )
 from litellm.litellm_core_utils.prompt_templates.factory import chat_completion_tools_for, is_flat_responses_tool
 from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject, drop_token_ids
+from litellm.litellm_core_utils.stream_usage_chunks import ReportsStreamCacheHit
 from litellm.litellm_core_utils.thread_pool_executor import executor
-from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
+from litellm.llms.base_llm.base_model_iterator import (
+    BaseModelResponseIterator,
+    UpstreamAbortError,
+    upstream_abort_error,
+)
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
@@ -637,12 +642,22 @@ def _with_agent_context(callback: Callable[_CallbackArgs, _CallbackResult]) -> C
     return run
 
 
+def _iterates_a_cached_stream(completion_stream: object) -> bool:
+    inner: Final[object] = (
+        getattr(completion_stream, "streaming_response", None)
+        if isinstance(completion_stream, BaseModelResponseIterator)
+        else None
+    )
+    return isinstance(inner, ReportsStreamCacheHit) and inner.streamed_from_cache
+
+
 class CustomStreamWrapper:
     _earlier_rounds_spend: "BilledRoundsSpend | None" = None
     _drains_upstream_on_disconnect: bool = False
     _upstream_iterator: AsyncIterator[object] | None = None
     _upstream_iterator_source: object = None
     _pending_upstream_read: "asyncio.Future[object] | None" = None
+    _source_streamed_from_cache: bool = False
 
     @property
     def hidden_params(self) -> dict[str, object]:  # mutable-ok: API requires mutation
@@ -676,6 +691,7 @@ class CustomStreamWrapper:
         self.uses_openai_chat_stream = False
         self.logging_obj: LiteLLMLoggingObject = logging_obj
         self.completion_stream = completion_stream
+        self._source_streamed_from_cache = _iterates_a_cached_stream(completion_stream)
         self.sent_first_chunk = False
         self._choice_indexes_given_role: frozenset[int] = frozenset()
         self.sent_last_chunk = False
@@ -2909,7 +2925,7 @@ class CustomStreamWrapper:
             if self._should_fail_on_clean_eof():
                 error: Final = self._stream_eof_error()
                 eof_traceback: Final = traceback.format_exc()
-                self._record_partial_usage_for_failure()
+                _ = self._record_partial_usage_for_failure()
                 threading.Thread(
                     target=_with_agent_context(self.logging_obj.failure_handler),
                     args=(error, eof_traceback),
@@ -3005,7 +3021,7 @@ class CustomStreamWrapper:
         except Exception as e:
             surfaced_error: Final = self._surfaced_error(e)
             traceback_exception: Final = traceback.format_exc()
-            self._record_partial_usage_for_failure()
+            _ = self._record_partial_usage_for_failure()
             # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated
             threading.Thread(
                 target=_with_agent_context(self.logging_obj.failure_handler),
@@ -3257,7 +3273,7 @@ class CustomStreamWrapper:
             if litellm.disable_token_counter is True and self.chunks:
                 await finish_even_if_cancelled(asyncify(self._record_partial_usage_for_failure)())
             else:
-                self._record_partial_usage_for_failure()
+                _ = self._record_partial_usage_for_failure()
         finally:
             self._failure_logging = asyncio.create_task(
                 self.logging_obj.dispatch_attempt_failure_handlers(e, traceback_exception)
@@ -3324,10 +3340,13 @@ class CustomStreamWrapper:
     def record_streamed_usage_for_failure(self) -> bool:
         if self.has_dispatched_failure_logging or not self.chunks:
             return False
-        self._record_partial_usage_for_failure()
-        return True
+        return self._record_partial_usage_for_failure()
 
-    def _record_partial_usage_for_failure(self) -> None:
+    @property
+    def streamed_from_cache(self) -> bool:
+        return self._source_streamed_from_cache
+
+    def _record_partial_usage_for_failure(self) -> bool:
         """
         A stream that breaks mid-flight still billed the provider for the chunks
         already delivered. Recover that partial usage from the chunks seen so
@@ -3337,7 +3356,7 @@ class CustomStreamWrapper:
         so a recovered attempt logs its own usage.
         """
         if self.logging_obj is None or not self.chunks:
-            return
+            return False
         try:
             from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
 
@@ -3348,23 +3367,25 @@ class CustomStreamWrapper:
                 else self.partial_response()
             )
             if partial_response is None:
-                return
+                return False
             usage: Final[object] = getattr(partial_response, "usage", None)
             if not isinstance(usage, Usage):
-                return
+                return False
             if self.custom_llm_provider == "cached_response":
                 self.logging_obj.model_call_details["cache_hit"] = True
             partial_cost: Final = self.logging_obj.response_cost_calculator(result=partial_response) or 0.0
             if self._earlier_rounds_spend is None:
                 self.logging_obj.model_call_details["combined_usage_object"] = usage
                 self.logging_obj.model_call_details["response_cost"] = partial_cost
-                return
-            self.logging_obj.record_failure_after_earlier_rounds(self._earlier_rounds_spend, usage, partial_cost)
+            else:
+                self.logging_obj.record_failure_after_earlier_rounds(self._earlier_rounds_spend, usage, partial_cost)
         except Exception as recover_error:
             verbose_logger.debug(
                 "could not recover partial usage for interrupted stream: %s",
                 recover_error,
             )
+            return False
+        return True
 
     # Delta fields a text-only prefill continuation cannot carry, so a stream
     # that emitted any of them is not eligible for mid-stream continuation.

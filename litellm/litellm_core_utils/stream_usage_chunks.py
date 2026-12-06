@@ -38,3 +38,9 @@ def is_injected_stream_usage_artifact(chunk: object) -> bool:
 @runtime_checkable
 class RecordsPartialStreamUsage(Protocol):
     def record_streamed_usage_for_failure(self) -> bool: ...
+
+
+@runtime_checkable
+class ReportsStreamCacheHit(Protocol):
+    @property
+    def streamed_from_cache(self) -> bool: ...

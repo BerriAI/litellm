@@ -920,6 +920,41 @@ async def test_chat_stream_refused_with_message_logging_off_keeps_the_prompt_fro
 
 
 @pytest.mark.asyncio
+async def test_chat_stream_generic_callback_error_after_stream_end_still_flushes_success_logging(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    """
+    ``post_call_failure_hook`` only routes proxy-level errors (HTTPException,
+    ProxyException, GuardrailRaisedException, or a BlockedPiiEntityError that refused a stream) through failure
+    logging. A
+    callback that dies with any other exception after the stream completed
+    must keep flushing the parked success dispatch, or the request ends with
+    no terminal log at all.
+    """
+    events: list[str] = []
+    request_data: dict[str, object] = {"metadata": {}}
+    logging_obj, upstream = _armed_chat_stream("test_chat_stream_generic_callback_error", request_data, events)
+    monkeypatch.setattr(litellm, "callbacks", [_raising_at_end_of_stream(RuntimeError("callback crashed"))])
+
+    with pytest.raises(RuntimeError):
+        async for _ in proxy_logging.async_post_call_streaming_iterator_hook(
+            response=upstream,
+            user_api_key_dict=make_user_api_key_auth(),
+            request_data=request_data,
+        ):
+            pass
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    snapshot = {
+        "events": events,
+        "args_cleared": logging_obj._deferred_stream_complete_args is None,
+        "failure_usage_recorded": "combined_usage_object" in logging_obj.model_call_details,
+    }
+    assert snapshot == {"events": ["success_dispatched"], "args_cleared": True, "failure_usage_recorded": False}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "error",
     [
@@ -933,7 +968,7 @@ async def test_chat_stream_refused_with_message_logging_off_keeps_the_prompt_fro
     ],
     ids=["streaming_callback_error", "generic_error", "buffering_guardrail_api_error_failing_closed"],
 )
-async def test_chat_stream_error_raised_after_the_stream_completed_bills_it_on_one_failure_row(
+async def test_chat_stream_error_raised_after_the_stream_completed_logs_success_and_no_failure_row(
     proxy_logging, make_user_api_key_auth, monkeypatch, error
 ):
     events: Final[list[str]] = []
@@ -964,10 +999,7 @@ async def test_chat_stream_error_raised_after_the_stream_completed_bills_it_on_o
         route="/chat/completions",
     )
 
-    assert (events, [(failure["total_tokens"], failure["response_cost"] > 0) for failure in failures]) == (
-        [],
-        [(8, True)],
-    )
+    assert (events, failures) == (["success_dispatched"], [])
 
 
 _CUT_MODEL: Final = "gpt-6-luna"
@@ -1243,9 +1275,11 @@ async def test_billing_a_blocked_stream_leaves_the_event_loop_serving_other_requ
     stream: Final = _RecordsWhileTheLoopRuns(loop_ran)
     asyncio.get_running_loop().call_soon(loop_ran.set)
 
-    await ProxyLogging.bill_stream_ended_by_proxy_error({"litellm_logging_obj": logging_obj}, stream)
+    flushed: Final = await ProxyLogging.bill_stream_ended_by_proxy_error(
+        {"litellm_logging_obj": logging_obj}, stream, HTTPException(status_code=400)
+    )
 
-    assert stream.saw_the_loop_run is True
+    assert (stream.saw_the_loop_run, flushed) == (True, False)
 
 
 _FALLBACK_MODEL: Final = "gpt-6.2-sol"

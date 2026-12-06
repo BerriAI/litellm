@@ -1930,6 +1930,7 @@ LITELLM_PROXY_MASTER_KEY_ALIAS: Final = "litellm_proxy_master_key"
 # an LLM-call span for a call that did not happen. See
 # ``ProxyLogging._handle_logging_proxy_only_error``.
 LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL: Final = "litellm_no_upstream_llm_call"
+LITELLM_LOGGING_PROXY_REFUSED_STREAM: Final = "litellm_proxy_refused_stream"
 
 # Key/team metadata fields naming the OTel Resource ``service.name``, highest
 # precedence first. Shared between the OTel v2 tenant router (which reads them

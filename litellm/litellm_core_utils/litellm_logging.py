@@ -62,6 +62,7 @@ from litellm.constants import (
     KUBERNETES_POD_ROUTING_KEY,
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
+    LITELLM_LOGGING_PROXY_REFUSED_STREAM,
     PROVIDER_REQUEST_ID_HEADERS,
     REALTIME_METERED_USAGE_KEY,
     REDACTED_BY_LITELLM,
@@ -785,6 +786,7 @@ class BilledRoundsSpend:
     usage: Usage
     cost: float
     cost_breakdown: CostBreakdown | None
+    cache_hit: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -811,6 +813,9 @@ def _timestamp_seconds(moment: object) -> float | None:
 
 def same_attempt_marker(first: object, second: object) -> bool:
     return first is second or first == second
+
+
+_NO_DISPATCHED_ATTEMPT: Final = object()
 
 
 class UsageObservation(Enum):
@@ -1121,6 +1126,7 @@ class Logging(LiteLLMLoggingBaseClass):
     baseline_observation: "CapturedBaselineObservation | None" = None
     _on_failure_payload_built: "Callable[[], None] | None" = None
     _telemetry_failure_logged_attempt: object = None
+    _failure_dispatched_attempt: object = _NO_DISPATCHED_ATTEMPT
     _active_failure_handlers: int = 0
     _failure_exception_ref: weakref.ref[Exception] | None = None
     v2_scope: RequestScope | None = None
@@ -3459,8 +3465,14 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def record_billed_rounds_for_failure(self, spend: BilledRoundsSpend) -> None:
         """Bill every round of a fully streamed request on the failure log when a post-call hook rejects it."""
+        if spend.cache_hit:
+            self._label_failure_a_cache_hit_unless_a_provider_was_called()
         self.record_partial_usage_for_failure(spend.usage, spend.cost)
         self.cost_breakdown = spend.cost_breakdown
+
+    def _label_failure_a_cache_hit_unless_a_provider_was_called(self) -> None:
+        if "api_call_start_time" not in self.model_call_details:
+            self.model_call_details["cache_hit"] = True
 
     def record_every_round_breakdown(self, cost_breakdown: CostBreakdown | None) -> None:
         self.cost_breakdown = cost_breakdown
@@ -3565,6 +3577,7 @@ class Logging(LiteLLMLoggingBaseClass):
         shared_payload: Final = self.model_call_details.get("standard_logging_object")
         attempt_marker: Final = self.model_call_details.get("current_attempt_api_call_start_time")
         attempt: Final = self.attempt_scoped_copy()
+        self._failure_dispatched_attempt = attempt_marker
 
         def publish() -> None:
             attempt_payload: Final = attempt.model_call_details.get("standard_logging_object")
@@ -3730,10 +3743,17 @@ class Logging(LiteLLMLoggingBaseClass):
         """A post-call hook refused this stream, so its failure log is its only spend row and a success log the
         stream bills later, at teardown, is dropped."""
         self._stream_success_refused = True
+        self.model_call_details[LITELLM_LOGGING_PROXY_REFUSED_STREAM] = True
 
     @property
     def stream_success_refused(self) -> bool:
         return self._stream_success_refused
+
+    @property
+    def failure_dispatched_for_current_attempt(self) -> bool:
+        return same_attempt_marker(
+            self._failure_dispatched_attempt, self.model_call_details.get("current_attempt_api_call_start_time")
+        )
 
     async def mask_refused_stream_failure_log(self) -> None:
         if should_redact_message_logging(self.model_call_details):
@@ -3784,7 +3804,7 @@ class Logging(LiteLLMLoggingBaseClass):
         """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
         usage: Final = getattr(assembled, "usage", None)
         if cache_hit is True:
-            self.model_call_details["cache_hit"] = True
+            self._label_failure_a_cache_hit_unless_a_provider_was_called()
         if isinstance(usage, Usage):
             self.record_partial_usage_for_failure(
                 usage, self.response_cost_calculator(result=assembled, cache_hit=cache_hit) or 0.0

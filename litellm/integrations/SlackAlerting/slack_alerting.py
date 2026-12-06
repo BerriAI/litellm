@@ -27,6 +27,7 @@ from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.constants import (
     HOURS_IN_A_DAY,
+    LITELLM_LOGGING_PROXY_REFUSED_STREAM,
     SLACK_DAILY_REPORT_LOCK_ID,
     SLACK_MODEL_DEPRECATION_LOCK_ID,
 )
@@ -1912,8 +1913,13 @@ Model Info:
         _litellm_params: Final = kwargs.get("litellm_params", {})
         _model_info: Final = _litellm_params.get("model_info", {}) or {}
         model_id: Final = _model_info.get("id", "")
+        exception: Final[object] = kwargs.get("exception")
         try:
-            if "daily_reports" in self.alert_types and not is_answer_without_an_image(kwargs.get("exception")):
+            if (
+                "daily_reports" in self.alert_types
+                and not is_answer_without_an_image(exception)
+                and kwargs.get(LITELLM_LOGGING_PROXY_REFUSED_STREAM) is not True
+            ):
                 try:
                     await self.async_update_daily_reports(
                         DeploymentMetrics(
@@ -1926,15 +1932,15 @@ Model Info:
                 except Exception as e:
                     verbose_logger.debug("Exception raises -%s", e)
 
-            if isinstance(kwargs.get("exception", ""), APIError):
+            if isinstance(exception, APIError):
                 if "outage_alerts" in self.alert_types:
                     await self.outage_alerts(
-                        exception=kwargs["exception"],
+                        exception=exception,
                         deployment_id=model_id,
                     )
 
                 if "region_outage_alerts" in self.alert_types:
-                    await self.region_outage_alerts(exception=kwargs["exception"], deployment_id=model_id)
+                    await self.region_outage_alerts(exception=exception, deployment_id=model_id)
         except Exception:
             pass
 

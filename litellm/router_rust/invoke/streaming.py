@@ -68,6 +68,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     get_hidden_params_dict,
     partial_usage_recorder,
     replace_complexity_router_headers,
+    stream_served_from_cache,
 )
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
@@ -965,6 +966,10 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
             self._source_stream if self._serving_stream is None else self._serving_stream
         )
         return recorder is not None and recorder.record_streamed_usage_for_failure()
+
+    @property
+    def streamed_from_cache(self) -> bool:
+        return stream_served_from_cache(self._source_stream)
 
     def adopt_fallback_response_headers(
         self,

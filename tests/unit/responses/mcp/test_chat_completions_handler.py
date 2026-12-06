@@ -20,11 +20,15 @@ import respx
 from httpx import Response
 from mcp.types import CallToolResult, TextContent
 from mcp.types import Tool as MCPTool
+from prometheus_client import REGISTRY
+from prometheus_client.registry import Collector
+from prometheus_client.samples import Sample
 from starlette.responses import StreamingResponse
 from starlette.types import Message
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
@@ -1590,7 +1594,11 @@ class _ChatRoundRecorder(CustomLogger):
         super().__init__()
         self.logged: tuple[StandardLoggingPayload, ...] = ()
         self.failed: tuple[StandardLoggingPayload, ...] = ()
+        self.provider_calls_started = 0
         self._recorded: Final = asyncio.Condition()
+
+    def log_pre_api_call(self, model: str, messages: object, kwargs: Mapping[str, object]) -> None:
+        self.provider_calls_started += 1
 
     async def async_log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
@@ -2162,6 +2170,28 @@ class _CrashesOnPing(CustomLogger):
             raise ValueError("chunk hook crashed on PING")
 
 
+@pytest.fixture
+def _a_fresh_prometheus_registry() -> Iterator[None]:
+    def _unregister_every_collector() -> None:
+        for collector in tuple(REGISTRY._collector_to_names):
+            REGISTRY.unregister(collector)
+
+    _unregister_every_collector()
+    yield
+    _unregister_every_collector()
+
+
+def _samples_of(metrics: Sequence[Collector]) -> Iterator[Sample]:
+    for metric in metrics:
+        for family in metric.collect():
+            yield from family.samples
+
+
+def _recorded_samples(*metrics: Collector) -> tuple[float, ...]:
+    return tuple(sample.value for sample in _samples_of(metrics) if not sample.name.endswith("_created"))
+
+
+@pytest.mark.usefixtures("_a_fresh_prometheus_registry")
 @pytest.mark.asyncio
 async def test_stream_auto_execute_bridged_to_responses_whose_chunk_hook_crashes_after_the_follow_up_bills_both_rounds(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
@@ -2196,7 +2226,19 @@ async def test_stream_auto_execute_bridged_to_responses_whose_chunk_hook_crashes
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
     recorder: Final = _ChatRoundRecorder()
-    logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-bridged-chunk-hook-crash", stream=True)
+    prometheus: Final = PrometheusLogger()
+    logging_obj: Final = Logging(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Call echo with PING"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="mcp-chat-stream-bridged-chunk-hook-crash",
+        function_id="mcp-chat-stream-bridged-chunk-hook-crash",
+        dynamic_input_callbacks=[recorder],
+        dynamic_async_success_callbacks=[recorder, prometheus],
+        dynamic_async_failure_callbacks=[recorder, prometheus],
+    )
     crash: Final = _CrashesOnPing(logging_obj)
     monkeypatch.setattr(litellm, "callbacks", [_ReleasesEachAnswerOnceItFinishes(), crash])
 
@@ -2222,10 +2264,25 @@ async def test_stream_auto_execute_bridged_to_responses_whose_chunk_hook_crashes
         await recorder.settled(failed=1)
 
     assert json.loads(frames[-2].removeprefix("data: "))["error"]["message"] == "chunk hook crashed on PING"
-    assert (len(respx_mock.calls), recorder.logged, len(recorder.failed)) == (2, (), 1)
+    assert (len(respx_mock.calls), recorder.provider_calls_started, recorder.logged, len(recorder.failed)) == (
+        2,
+        2,
+        (),
+        1,
+    )
     failed: Final = recorder.failed[0]
+    assert (failed["status"], failed["cache_hit"] is True) == ("failure", False)
     assert (failed["prompt_tokens"], failed["completion_tokens"]) == (71 + 149, 19 + 5)
     assert failed["response_cost"] == pytest.approx(_priced_on_gpt_5_6(71, 19) + _priced_on_gpt_5_6(149, 5))
+    assert (
+        _recorded_samples(
+            prometheus.litellm_deployment_state,
+            prometheus.litellm_deployment_failure_responses,
+            prometheus.litellm_deployment_total_requests,
+        )
+        == ()
+    )
+    assert _recorded_samples(prometheus.litellm_llm_api_failed_requests_metric) == (1.0,)
     follow_up_success_logs: Final = tuple(
         log
         for parked in crash.parked_when_it_crashed

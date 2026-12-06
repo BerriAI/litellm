@@ -26,6 +26,7 @@ from litellm.constants import (
     AUTH_OBJECTS_TARGET,
     IMAGE_CALL_TYPES,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
+    LITELLM_LOGGING_PROXY_REFUSED_STREAM,
     PROMETHEUS_OVERFLOW_SERIES_LABEL_VALUE,
     PROXY_LLM_PROVIDER_FALLBACK,
     PROXY_REJECTED_BEFORE_ROUTING_KEY,
@@ -3629,6 +3630,8 @@ class PrometheusLogger(CustomLogger):
             request_kwargs: dict
 
         """
+        if request_kwargs.get(LITELLM_LOGGING_PROXY_REFUSED_STREAM) is True:
+            return
         try:
             verbose_logger.debug("setting remaining tokens requests metric")
             standard_logging_payload: Final = require_attributes(
