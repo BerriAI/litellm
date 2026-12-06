@@ -1666,11 +1666,13 @@ def _anthropic_api_streaming_the_full_reply() -> web.Application:
     return app
 
 
-def _anthropic_api_dropping_the_connection_after_two_words() -> web.Application:
+def _anthropic_api_dropping_the_connection_before(cut_at: str) -> web.Application:
     async def messages(request: web.Request) -> web.StreamResponse:
         response: Final = web.StreamResponse(headers={"content-type": "text/event-stream"})
         await response.prepare(request)
-        await response.write(_FOUR_TREES_AS_ANTHROPIC_MESSAGE_EVENTS.partition("cedar")[0].rpartition("event:")[0].encode())
+        await response.write(
+            _FOUR_TREES_AS_ANTHROPIC_MESSAGE_EVENTS.partition(cut_at)[0].rpartition("event:")[0].encode()
+        )
         transport: Final = request.transport
         assert transport is not None
         transport.close()
@@ -1758,7 +1760,7 @@ async def test_a_provider_that_drops_a_messages_stream_logs_its_failure_once(
 ) -> None:
     logged: Final = _LoggedEvents()
 
-    async with TestServer(_anthropic_api_dropping_the_connection_after_two_words()) as anthropic_api:
+    async with TestServer(_anthropic_api_dropping_the_connection_before("cedar")) as anthropic_api:
         api_base: Final = str(anthropic_api.make_url("")).rstrip("/")
         events, rows = await _stream_through_the_proxy(
             monkeypatch,
@@ -1772,6 +1774,51 @@ async def test_a_provider_that_drops_a_messages_stream_logs_its_failure_once(
     assert "error" in events[-1]
     assert (logged.provider_calls_started, len(logged.successes), len(logged.failures)) == (1, 0, 1)
     assert [row["status"] for row in rows] == ["failure"]
+
+
+def _claude_at(server: TestServer) -> dict[str, object]:
+    return {
+        "model": "anthropic/claude-haiku-5-5",
+        "api_key": "<API_KEY>",
+        "api_base": str(server.make_url("")).rstrip("/"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_block_after_a_messages_stream_fell_back_bills_the_fallback_on_its_failure_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged: Final = _LoggedEvents()
+
+    async with (
+        TestServer(_anthropic_api_dropping_the_connection_before("content_block_start")) as cut_api,
+        TestServer(_anthropic_api_streaming_the_full_reply()) as anthropic_api,
+    ):
+        fallback: Final = _claude_at(anthropic_api)
+        events, rows = await _stream_through_the_proxy(
+            monkeypatch,
+            Router(
+                model_list=[
+                    {"model_name": "luna-primary", "litellm_params": _claude_at(cut_api)},
+                    {"model_name": "luna", "litellm_params": fallback},
+                ],
+                fallbacks=[{"luna-primary": ["luna"]}],
+                num_retries=0,
+            ),
+            [
+                _BlocksTheStreamAtItsEnd(BlockedPiiEntityError(entity_type="EMAIL_ADDRESS", guardrail_name="trees")),
+                ProxyDBLogger(),
+                logged,
+            ],
+            {**_FOUR_TREES_STREAM, "max_tokens": 64, "model": "luna-primary"},
+            "anthropic_messages",
+        )
+
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert events[-1]["error"]["message"].startswith("Blocked entity detected: EMAIL_ADDRESS")
+    assert (logged.provider_calls_started, len(logged.successes), len(logged.failures)) == (2, 0, 2)
+    assert [(row["status"], row["api_base"]) for row in rows] == [("failure", f"{fallback['api_base']}/v1/messages")]
+    assert rows[0]["completion_tokens"] > 0
 
 
 @pytest.mark.asyncio
@@ -2238,6 +2285,187 @@ async def test_a_chunk_hook_crash_on_a_cache_hit_logs_a_cache_hit_that_never_cal
         [failure["cache_hit"] for failure in logged.failures],
         logged.failures_traced_as_provider_calls,
     ) == (0, [True], (False,))
+
+
+class _BlocksTheStreamAfterItsFirstChunk(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="blocks-the-stream-after-its-first-chunk",
+            event_hook=GuardrailEventHooks.post_call,
+            default_on=True,
+        )
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+    ) -> AsyncIterator[object]:
+        async for chunk in response:
+            yield chunk
+            raise HTTPException(status_code=400, detail="cedar is not allowed")
+
+
+@pytest.mark.parametrize(
+    ("primed_by", "prime"),
+    [
+        ("acompletion", {**_FOUR_TREES_STREAM, "stream_options": {"include_usage": True}}),
+        ("aresponses", _FOUR_TREES_AS_A_RESPONSES_STREAM),
+    ],
+    ids=["cached-by-a-chat-call", "cached-by-a-responses-call"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_guardrail_cutting_a_cached_bridged_stream_mid_stream_logs_a_cache_hit_at_no_cost(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    primed_by: Literal["acompletion", "aresponses"],
+    prime: Mapping[str, object],
+) -> None:
+    _serve_the_full_reply_as_responses_events(respx_mock)
+    monkeypatch.setattr(litellm, "cache", Cache(type="local", mode="default_off"))
+    router: Final = _luna_router(_BRIDGED_DEPLOYMENT, cache_responses=True)
+    _, primed = await _stream_through_the_proxy(
+        monkeypatch, router, [ProxyDBLogger()], {**prime, **_USE_THE_CACHE}, primed_by
+    )
+    logged: Final = _LoggedEvents()
+
+    events, rows = await _stream_through_the_proxy(
+        monkeypatch,
+        router,
+        [_BlocksTheStreamAfterItsFirstChunk(), ProxyDBLogger(), logged],
+        {**_FOUR_TREES_STREAM, **_USE_THE_CACHE},
+    )
+
+    assert primed[0]["spend"] > 0
+    assert "error" in events[-1]
+    assert [(row["status"], row["cache_hit"], row["spend"]) for row in rows] == [("failure", "True", 0.0)]
+    assert rows[0]["completion_tokens"] > 0
+    assert (logged.provider_calls_started, [failure["cache_hit"] for failure in logged.failures]) == (0, [True])
+
+
+_CUT_LUNA_API_BASE: Final = "https://cut.example.com/v1"
+
+
+def _cut_the_chat_stream_before_its_first_word(respx_mock: respx.MockRouter) -> None:
+    opening: Final = json.dumps(
+        {
+            "id": "chatcmpl-cut",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gpt-6-luna",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+        }
+    )
+    cut: Final = json.dumps({"error": {"message": "the first deployment is overloaded", "type": "server_error"}})
+    respx_mock.post(f"{_CUT_LUNA_API_BASE}/chat/completions").mock(
+        return_value=httpx.Response(
+            200, text=f"data: {opening}\n\ndata: {cut}\n\n", headers={"content-type": "text/event-stream"}
+        )
+    )
+
+
+def _cut_luna_falling_back_to_bridged_luna() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "luna-primary",
+                "litellm_params": {**_CHAT_API_DEPLOYMENT, "api_base": _CUT_LUNA_API_BASE, "max_retries": 0},
+            },
+            {"model_name": "luna", "litellm_params": dict(_BRIDGED_DEPLOYMENT)},
+        ],
+        fallbacks=[{"luna-primary": ["luna"]}],
+        num_retries=0,
+        cache_responses=True,
+    )
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_guardrail_block_after_a_mid_stream_fallback_to_a_cached_reply_bills_the_fallback_at_no_cost(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _serve_the_full_reply_as_responses_events(respx_mock)
+    _cut_the_chat_stream_before_its_first_word(respx_mock)
+    monkeypatch.setattr(litellm, "cache", Cache(type="local", mode="default_off"))
+    router: Final = _cut_luna_falling_back_to_bridged_luna()
+    _, primed = await _stream_through_the_proxy(
+        monkeypatch, router, [ProxyDBLogger()], {**_FOUR_TREES_AS_A_RESPONSES_STREAM, **_USE_THE_CACHE}, "aresponses"
+    )
+    logged: Final = _LoggedEvents()
+
+    events, rows = await _stream_through_the_proxy(
+        monkeypatch,
+        router,
+        [
+            _BlocksTheStreamAtItsEnd(HTTPException(status_code=400, detail="cedar is not allowed")),
+            ProxyDBLogger(),
+            logged,
+        ],
+        {**_FOUR_TREES_STREAM, **_USE_THE_CACHE, "model": "luna-primary"},
+    )
+
+    costs: Final = {failure["api_base"]: failure["response_cost"] for failure in logged.failures}
+    assert primed[0]["spend"] > 0
+    assert events[-1]["error"]["message"] == "cedar is not allowed"
+    assert [call.request.url.host for call in respx_mock.calls] == ["responses.example.com", "cut.example.com"]
+    assert costs[_BRIDGED_DEPLOYMENT["api_base"]] == 0.0
+    assert [(row["status"], row["cache_hit"], row["spend"]) for row in rows] == [
+        ("failure", "False", costs[_CUT_LUNA_API_BASE])
+    ]
+    assert rows[0]["completion_tokens"] > 0
+
+
+class _BlocksTheStreamAfterItsFirstWord(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="blocks-the-stream-after-its-first-word",
+            event_hook=GuardrailEventHooks.post_call,
+            default_on=True,
+        )
+
+    async def async_post_call_streaming_iterator_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        response: AsyncIterator[ModelResponseStream],
+        request_data: dict[str, object],
+    ) -> AsyncIterator[ModelResponseStream]:
+        async for chunk in response:
+            yield chunk
+            if chunk.choices and chunk.choices[0].delta.content:
+                raise HTTPException(status_code=400, detail="cedar is not allowed")
+
+
+@pytest.mark.parametrize("served_from_the_cache", [True, False], ids=["cached-fallback", "live-fallback"])
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_guardrail_cutting_a_stream_after_a_mid_stream_fallback_bills_what_the_fallback_streamed(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, served_from_the_cache: bool
+) -> None:
+    _serve_the_full_reply_as_responses_events(respx_mock)
+    _cut_the_chat_stream_before_its_first_word(respx_mock)
+    monkeypatch.setattr(litellm, "cache", Cache(type="local", mode="default_off"))
+    router: Final = _cut_luna_falling_back_to_bridged_luna()
+    cache: Final = _USE_THE_CACHE if served_from_the_cache else {}
+    if served_from_the_cache:
+        _ = await _stream_through_the_proxy(
+            monkeypatch, router, [ProxyDBLogger()], {**_FOUR_TREES_AS_A_RESPONSES_STREAM, **cache}, "aresponses"
+        )
+    logged: Final = _LoggedEvents()
+
+    events, rows = await _stream_through_the_proxy(
+        monkeypatch,
+        router,
+        [_BlocksTheStreamAfterItsFirstWord(), ProxyDBLogger(), logged],
+        {**_FOUR_TREES_STREAM, **cache, "model": "luna-primary"},
+    )
+
+    fallback: Final = [failure for failure in logged.failures if failure["api_base"] != _CUT_LUNA_API_BASE]
+    assert events[-1]["error"]["message"] == "cedar is not allowed"
+    assert [(failure["cache_hit"], failure["response_cost"] > 0) for failure in fallback] == [
+        (served_from_the_cache, not served_from_the_cache)
+    ]
+    assert str(fallback[0]["api_base"]).startswith(_BRIDGED_DEPLOYMENT["api_base"])
+    assert [(row["status"], row["api_base"]) for row in rows] == [("failure", fallback[0]["api_base"])]
+    assert rows[0]["completion_tokens"] > 0
+    assert rows[0]["spend"] == pytest.approx(sum(failure["response_cost"] for failure in logged.failures))
 
 
 @pytest.mark.parametrize("served_from_the_cache", [True, False], ids=["cache-hit", "provider-call"])

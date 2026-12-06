@@ -961,15 +961,17 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
     def finish_evidence(self) -> FinishEvidence:
         return self._source_stream.finish_evidence
 
+    @property
+    def _served_by(self) -> object:
+        return self._source_stream if self._serving_stream is None else self._serving_stream
+
     def record_streamed_usage_for_failure(self) -> bool:
-        recorder: Final = partial_usage_recorder(
-            self._source_stream if self._serving_stream is None else self._serving_stream
-        )
+        recorder: Final = partial_usage_recorder(self._served_by)
         return recorder is not None and recorder.record_streamed_usage_for_failure()
 
     @property
     def streamed_from_cache(self) -> bool:
-        return stream_served_from_cache(self._source_stream)
+        return stream_served_from_cache(self._served_by)
 
     def adopt_fallback_response_headers(
         self,

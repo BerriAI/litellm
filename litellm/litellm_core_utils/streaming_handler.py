@@ -3297,7 +3297,7 @@ class CustomStreamWrapper:
             litellm.stream_chunk_builder(
                 chunks=(
                     [chunk.model_copy(update={"usage": None}) for chunk in self.chunks]
-                    if self.custom_llm_provider == "cached_response"
+                    if self._replays_a_cached_reply
                     else self.chunks
                 ),
                 messages=self.messages if isinstance(self.messages, list) else None,
@@ -3346,6 +3346,10 @@ class CustomStreamWrapper:
     def streamed_from_cache(self) -> bool:
         return self._source_streamed_from_cache
 
+    @property
+    def _replays_a_cached_reply(self) -> bool:
+        return self.custom_llm_provider == "cached_response" or self._source_streamed_from_cache
+
     def _record_partial_usage_for_failure(self) -> bool:
         """
         A stream that breaks mid-flight still billed the provider for the chunks
@@ -3371,7 +3375,7 @@ class CustomStreamWrapper:
             usage: Final[object] = getattr(partial_response, "usage", None)
             if not isinstance(usage, Usage):
                 return False
-            if self.custom_llm_provider == "cached_response":
+            if self._replays_a_cached_reply:
                 self.logging_obj.model_call_details["cache_hit"] = True
             partial_cost: Final = self.logging_obj.response_cost_calculator(result=partial_response) or 0.0
             if self._earlier_rounds_spend is None:
