@@ -108,6 +108,9 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     delegate_auth_to_upstream: bool = False
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
+    accepted_audiences: list[str] = Field(default_factory=list)  # mutable-ok: Prisma String[] column
+    required_scopes: list[str] = Field(default_factory=list)  # mutable-ok: Prisma String[] column
+    scopes_jwt_field: str = "scp"
     per_server_oauth_discovery: bool = False
     forward_client_meta: bool = False
     is_byok: bool = False

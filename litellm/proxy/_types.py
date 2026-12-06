@@ -1423,6 +1423,35 @@ def _per_server_oauth_discovery_error() -> ValueError:
     )
 
 
+_NON_EMPTY_STR_LIST_ADAPTER: Final = TypeAdapter(list[str])
+
+
+def _normalize_non_empty_str_list(field_name: str, raw_list: object) -> tuple[str, ...]:
+    try:
+        validated_items: Final = _NON_EMPTY_STR_LIST_ADAPTER.validate_python(raw_list, strict=True)
+    except ValidationError as exc:
+        raise ValueError(f"{field_name} must be a list of non-empty strings.") from exc
+    cleaned: Final = tuple(item.strip() for item in validated_items)
+    if any(not item for item in cleaned):
+        raise ValueError(f"{field_name} must be a list of non-empty strings.")
+    return cleaned
+
+
+def _normalize_jwt_validation_fields(values: object) -> object:
+    if not isinstance(values, Mapping):
+        return values
+    list_updates: Final = {
+        list_field: list(_normalize_non_empty_str_list(list_field, values[list_field]))
+        for list_field in ("accepted_audiences", "required_scopes")
+        if values.get(list_field) is not None
+    }
+    raw_scopes_field: Final[object] = values.get("scopes_jwt_field")
+    scopes_update: Final = (
+        {"scopes_jwt_field": raw_scopes_field.strip() or "scp"} if isinstance(raw_scopes_field, str) else {}
+    )
+    return {**values, **list_updates, **scopes_update}
+
+
 def is_per_server_oauth_discovery_eligible(
     auth_type: object, oauth2_flow: object, delegate_auth_to_upstream: object
 ) -> bool:
@@ -1510,6 +1539,9 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     delegate_auth_to_upstream: bool = False
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
+    accepted_audiences: list[str] | None = None  # mutable-ok: Pydantic JSON list field
+    required_scopes: list[str] | None = None  # mutable-ok: Pydantic JSON list field
+    scopes_jwt_field: str = "scp"
     per_server_oauth_discovery: bool = False
     forward_client_meta: bool = False
     is_byok: bool = False
@@ -1578,6 +1610,11 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
         _reject_unsupported_per_server_oauth_discovery(values, require_auth_type=True)
         return values
 
+    @model_validator(mode="before")
+    @classmethod
+    def validate_jwt_validation_fields(cls, values: object) -> object:
+        return _normalize_jwt_validation_fields(values)
+
 
 class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     server_id: str
@@ -1628,6 +1665,9 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     delegate_auth_to_upstream: bool = False
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
+    accepted_audiences: list[str] | None = None  # mutable-ok: Pydantic JSON list field
+    required_scopes: list[str] | None = None  # mutable-ok: Pydantic JSON list field
+    scopes_jwt_field: str = "scp"
     per_server_oauth_discovery: bool = False
     forward_client_meta: bool = False
     is_byok: bool = False
@@ -1677,6 +1717,11 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     def validate_per_server_oauth_discovery_auth_type(cls, values: object) -> object:
         _reject_unsupported_per_server_oauth_discovery(values, require_auth_type=False)
         return values
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_jwt_validation_fields(cls, values: object) -> object:
+        return _normalize_jwt_validation_fields(values)
 
 
 from litellm.models.mcp_server import (  # noqa: E402
