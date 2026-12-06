@@ -8666,6 +8666,64 @@ async def test_framed_count_still_estimates_while_custom_tokenizer_downloads_fil
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+async def test_framed_count_estimates_with_a_custom_tokenizer_another_count_is_queued_for_behind_full_download_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stuck: Final = "lit-tests/stuck-custom-tokenizer"
+    shared: Final = "lit-tests/shared-custom-tokenizer"
+    counter: Final = _ScriptedCounter({"us.moonshotai.kimi-k3": _provider_reply("kimi", status_code=400)})
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "stuck",
+                    "litellm_params": {"model": "hosted_vllm/my-chat-a", "api_base": "http://127.0.0.1:9/v1"},
+                    "model_info": {"custom_tokenizer": _pinned_custom_tokenizer(stuck)},
+                },
+                {
+                    "model_name": "queued",
+                    "litellm_params": {"model": "hosted_vllm/my-chat-b", "api_base": "http://127.0.0.1:9/v1"},
+                    "model_info": {"custom_tokenizer": _pinned_custom_tokenizer(shared)},
+                },
+                {
+                    "model_name": "kimi",
+                    "litellm_params": {"model": "bedrock/us.moonshotai.kimi-k3"},
+                    "model_info": {"custom_tokenizer": _pinned_custom_tokenizer(shared)},
+                },
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "_get_provider_token_counter", lambda deployment, model: (counter, model, "bedrock")
+    )
+    download_started: Final = threading.Event()
+    hub_released: Final = threading.Event()
+
+    def stuck_download(identifier: str) -> None:
+        if identifier == stuck:
+            download_started.set()
+            hub_released.wait(10)
+
+    _stub_hub_downloads(monkeypatch, stuck_download)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_MAX_RUNNING", 1)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_WAIT_SECONDS", 1)
+    holding_the_slot: Final = asyncio.ensure_future(_counted_by("stuck"))
+    try:
+        await asyncio.to_thread(download_started.wait, 10)
+        queued: Final = asyncio.ensure_future(_counted_by("queued"))
+        await asyncio.wait((queued,), timeout=0.5)
+        framed: Final = await asyncio.wait_for(_count_status("kimi"), 5)
+    finally:
+        hub_released.set()
+    await asyncio.wait_for(asyncio.gather(holding_the_slot, queued), 8)
+
+    assert framed == "local_estimate"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
 async def test_custom_tokenizer_past_the_waiting_loads_answers_503_at_once_without_queueing_a_download(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

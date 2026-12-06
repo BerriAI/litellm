@@ -16094,7 +16094,7 @@ def _tokenizer_load_slot(model: str, loop: asyncio.AbstractEventLoop) -> _Tokeni
 
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
 def _custom_tokenizer_load_slot(
-    custom_tokenizer: _CustomTokenizerKey, loop: asyncio.AbstractEventLoop
+    custom_tokenizer: _CustomTokenizerKey, when_busy: _WhenTokenizerLoadsBusy, loop: asyncio.AbstractEventLoop
 ) -> _TokenizerLoadSlot:
     return _TokenizerLoadSlot(custom_tokenizer)
 
@@ -16107,7 +16107,10 @@ def _base_model_tokenizer_load_slot(
 
 
 def _model_tokenizer_load_slot(
-    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, loop: asyncio.AbstractEventLoop
+    model: str,
+    custom_tokenizer: CustomHuggingfaceTokenizer | None,
+    when_busy: _WhenTokenizerLoadsBusy,
+    loop: asyncio.AbstractEventLoop,
 ) -> _TokenizerLoadSlot:
     if custom_tokenizer is None:
         return _tokenizer_load_slot(model, loop)
@@ -16117,6 +16120,7 @@ def _model_tokenizer_load_slot(
             revision=custom_tokenizer["revision"],
             auth_token=custom_tokenizer["auth_token"],
         ),
+        when_busy,
         loop,
     )
 
@@ -16179,7 +16183,7 @@ async def _model_tokenizer_within_load_wait(
         model,
         custom_tokenizer,
         _model_tokenizer_loads(when_busy),
-        partial(_model_tokenizer_load_slot, model, custom_tokenizer),
+        partial(_model_tokenizer_load_slot, model, custom_tokenizer, when_busy),
         when_busy,
     )
     if isinstance(tokenizer, BaseException) and not _answers_provider_error(tokenizer):
