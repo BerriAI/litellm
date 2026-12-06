@@ -11091,3 +11091,101 @@ kind = "local"
 fresh = "hours72"
 license_gate = true
 note = "enterprise row kept in the core (design 8.17.2): GET /admin/v1/license readable by every administrator licensed, community and lapsed"
+
+[[evidence]]
+id = "g11-azure-passthrough"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /azure/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+  "app::passthrough::provider::azure_route_sends_the_deployment_name_its_api_version_and_its_ad_token_never_the_clients_key",
+  "app::passthrough::provider::azure_client_api_version_is_kept_only_when_the_deployment_lists_it",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-azure-ai-passthrough"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /azure_ai/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+  "domain::passthrough::usage::usage_parser_openai_shaped_cloud_handlers_read_the_openai_usage_and_model",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-bedrock-passthrough"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /bedrock/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+  "app::passthrough::provider::bedrock_route_signs_the_rewritten_model_path_for_the_deployment_region_with_its_identity",
+  "app::passthrough::provider::an_organization_bedrock_deployment_off_its_official_runtime_host_is_unavailable_and_signs_nothing",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-mistral-passthrough"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /mistral/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+  "app::passthrough::provider::openai_shaped_cloud_routes_send_the_deployments_upstream_model_and_its_own_key",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-nvidia-nim-passthrough"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /nvidia_nim/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+  "app::passthrough::provider::openai_shaped_cloud_routes_send_the_deployments_upstream_model_and_its_own_key",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-openrouter-passthrough"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /openrouter/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+  "app::passthrough::provider::openai_shaped_cloud_routes_send_the_deployments_upstream_model_and_its_own_key",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-vllm-passthrough"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /vllm/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+  "app::passthrough::provider::openai_shaped_cloud_routes_send_the_deployments_upstream_model_and_its_own_key",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-watsonx-passthrough"
+rows = [
+  "A2-g11:GET/POST/PUT/DELETE/PATCH /watsonx/{endpoint:path}",
+]
+tests = [
+  "api_http::passthrough_routes::cloud_provider_routes_serve_the_deployment_after_authentication_and_never_the_callers_key",
+  "app::passthrough::provider::watsonx_route_forces_the_deployments_project_and_model_over_the_clients",
+]
+kind = "local"
+fresh = "hours72"
