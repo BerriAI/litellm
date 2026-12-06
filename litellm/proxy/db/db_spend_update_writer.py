@@ -1201,7 +1201,7 @@ class DBSpendUpdateWriter:
                 if accepted:
                     await _track_guardrail_usage_of_cost_row(payload, prisma_client, disable_spend_logs)
                 return accepted
-            if await repository.has_delivery(request_id):
+            if await repository.has_any_delivery((request_id,)):
                 return False
             claimed: Final = await repository.table.create_many(
                 data=[prisma_client.jsonify_object(row)],

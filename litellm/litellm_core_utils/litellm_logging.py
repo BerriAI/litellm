@@ -54,6 +54,7 @@ from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import LLMCachingHandler
 from litellm.caching.redis_batch import flush_post_call_redis_batches
 from litellm.constants import (
+    BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY,
     DEFAULT_MOCK_RESPONSE_COMPLETION_TOKEN_COUNT,
     DEFAULT_MOCK_RESPONSE_PROMPT_TOKEN_COUNT,
     EMPTY_MAPPING,
@@ -2836,9 +2837,7 @@ class Logging(LiteLLMLoggingBaseClass):
             elif router_model_id is None and "model_id" in hidden_params:  # use model_id if not already set
                 router_model_id = hidden_params["model_id"]
 
-        if isinstance(priced_result, LiteLLMBatch) and (
-            not batch_cost_is_final(priced_result) or self._is_batch_poll_without_logging(priced_result)
-        ):
+        if isinstance(priced_result, LiteLLMBatch) and self._batch_read_carries_no_cost(priced_result):
             return 0.0
 
         # Fallback: extract router_model_id from litellm_params when not available
@@ -4687,9 +4686,22 @@ class Logging(LiteLLMLoggingBaseClass):
         finally:
             self._restore_correlation_context()
 
-    def _is_batch_poll_without_logging(self, result: object) -> bool:
+    def _litellm_metadata_flag(self, key: str) -> bool:
         litellm_metadata: Final = (self.litellm_params or {}).get("litellm_metadata") or {}
-        return isinstance(result, LiteLLMBatch) and litellm_metadata.get("batch_ignore_default_logging", False) is True
+        return litellm_metadata.get(key) is True
+
+    def _is_batch_poll_without_logging(self, result: object) -> bool:
+        return isinstance(result, LiteLLMBatch) and self._litellm_metadata_flag("batch_ignore_default_logging")
+
+    def _batch_cost_reported_elsewhere(self) -> bool:
+        return self._litellm_metadata_flag(BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY)
+
+    def _batch_read_carries_no_cost(self, batch: LiteLLMBatch) -> bool:
+        return (
+            not batch_cost_is_final(batch)
+            or self._is_batch_poll_without_logging(batch)
+            or self._batch_cost_reported_elsewhere()
+        )
 
     def _success_handler_body(
         self,
@@ -5319,7 +5331,7 @@ class Logging(LiteLLMLoggingBaseClass):
                         cost_for_built_in_tools_cost_usd_dollar=0.0,
                     )
 
-            elif should_compute_batch_data:
+            elif should_compute_batch_data and not self._batch_cost_reported_elsewhere():
                 batch_result: Final = await handle_completed_batch(
                     batch=result,
                     custom_llm_provider=self.custom_llm_provider,
@@ -5336,6 +5348,9 @@ class Logging(LiteLLMLoggingBaseClass):
                     ),
                 )
 
+                priced_models: Final = frozenset(batch_result.models)
+                if not self.model_call_details.get("model") and len(priced_models) == 1:
+                    self.model_call_details["model"] = next(iter(priced_models))
                 set_hidden_param(result, "response_cost", batch_result.cost)
                 set_hidden_param(result, "batch_models", batch_result.models)
                 set_hidden_param(result, "batch_successful_requests", batch_result.successful_requests)

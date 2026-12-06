@@ -1843,6 +1843,187 @@ async def test_handle_completed_bedrock_batch_prices_from_deployment_model(monke
     assert zero_result.usage.total_tokens == 2800
 
 
+def _nova_row(input_tokens: int, output_tokens: int) -> dict[str, object]:
+    return {
+        "modelInput": {"schemaVersion": "messages-v1", "messages": [{"role": "user", "content": [{"text": "hi"}]}]},
+        "modelOutput": {
+            "output": {"message": {"content": [{"text": "ok"}], "role": "assistant"}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": input_tokens, "outputTokens": output_tokens, "totalTokens": input_tokens + output_tokens},
+        },
+        "recordId": "r",
+    }
+
+
+def _bedrock_job_batch(metadata: dict[str, str]):
+    from litellm.types.llms.openai import Batch
+
+    return Batch(
+        id="arn:aws:bedrock:us-west-2:111122223333:model-invocation-job/abc123",
+        completion_window="24h",
+        created_at=1,
+        endpoint="/v1/chat/completions",
+        input_file_id="s3://bucket/input.jsonl",
+        object="batch",
+        status="completed",
+        output_file_id="s3://bucket/litellm-batch-outputs/abc123/input.jsonl.out",
+        metadata=metadata,
+    )
+
+
+async def _completed_bedrock_batch(
+    monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, object]], metadata: dict[str, str], model_name: str | None
+) -> bu.BatchCostUsageResult:
+    async def fake_fetch(batch: object, custom_llm_provider: str, litellm_params: dict | None = None) -> bytes:
+        return _vertex_jsonl(rows)
+
+    monkeypatch.setattr(bu, "_fetch_batch_output_file_content", fake_fetch)
+    return await bu.handle_completed_batch(
+        _bedrock_job_batch(metadata), custom_llm_provider="bedrock", model_name=model_name
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rows", "metadata", "job_model"),
+    [
+        pytest.param(
+            [_bedrock_row("claude-sonnet-4-6", 19, 5)] * 100,
+            {"model_arn": "arn:aws:bedrock:us-west-2:111122223333:inference-profile/us.anthropic.claude-sonnet-4-6"},
+            "bedrock/us.anthropic.claude-sonnet-4-6",
+            id="anthropic-line-raw-job-status",
+        ),
+        pytest.param(
+            [_nova_row(56, 4)] * 100,
+            {"model_arn": "arn:aws:bedrock:us-west-2:111122223333:inference-profile/us.amazon.nova-2-lite-v1:0"},
+            "bedrock/us.amazon.nova-2-lite-v1:0",
+            id="nova-line-raw-job-status",
+        ),
+        pytest.param(
+            [_bedrock_row("claude-sonnet-4-6", 19, 5)] * 100,
+            {"modelId": "arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-sonnet-4-6"},
+            "bedrock/anthropic.claude-sonnet-4-6",
+            id="anthropic-line-provider-config-retrieve",
+        ),
+        pytest.param(
+            [_bedrock_row("claude-sonnet-4-6", 19, 5)] * 100,
+            {"modelId": "us.anthropic.claude-sonnet-4-6"},
+            "bedrock/us.anthropic.claude-sonnet-4-6",
+            id="anthropic-line-plain-model-id",
+        ),
+    ],
+)
+async def test_bedrock_batch_without_deployment_model_prices_with_the_job_model(
+    monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, object]], metadata: dict[str, str], job_model: str
+) -> None:
+    priced_by_job: Final = await _completed_bedrock_batch(monkeypatch, rows, metadata, model_name=None)
+    priced_by_deployment: Final = await _completed_bedrock_batch(monkeypatch, rows, {}, model_name=job_model)
+
+    assert priced_by_job.cost > 0
+    assert priced_by_job.cost == pytest.approx(priced_by_deployment.cost)
+    assert priced_by_job.models == [job_model]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_batch_deployment_model_wins_over_the_job_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows: Final = [_nova_row(56, 4)] * 100
+    sonnet_job: Final = {
+        "model_arn": "arn:aws:bedrock:us-west-2:111122223333:inference-profile/us.anthropic.claude-sonnet-4-6"
+    }
+
+    deployment_result: Final = await _completed_bedrock_batch(
+        monkeypatch, rows, sonnet_job, model_name="bedrock/us.amazon.nova-2-lite-v1:0"
+    )
+    nova_only_result: Final = await _completed_bedrock_batch(
+        monkeypatch, rows, {}, model_name="bedrock/us.amazon.nova-2-lite-v1:0"
+    )
+
+    assert deployment_result.cost == pytest.approx(nova_only_result.cost)
+    assert deployment_result.models == ["bedrock/us.amazon.nova-2-lite-v1:0"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_group", ("claude-sonnet-batch", "bedrock/claude-sonnet-batch"))
+async def test_bedrock_batch_read_by_its_model_group_name_prices_with_the_job_model(
+    monkeypatch: pytest.MonkeyPatch, model_group: str
+) -> None:
+    rows: Final = [_bedrock_row("claude-sonnet-4-6", 19, 5)] * 100
+    sonnet_job: Final = {
+        "model_arn": "arn:aws:bedrock:us-west-2:111122223333:inference-profile/us.anthropic.claude-sonnet-4-6"
+    }
+
+    priced_by_group: Final = await _completed_bedrock_batch(monkeypatch, rows, sonnet_job, model_name=model_group)
+    priced_by_job: Final = await _completed_bedrock_batch(monkeypatch, rows, sonnet_job, model_name=None)
+
+    assert priced_by_group.cost > 0
+    assert priced_by_group.cost == pytest.approx(priced_by_job.cost)
+    assert priced_by_group.models == ["bedrock/us.anthropic.claude-sonnet-4-6"]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_batch_read_by_a_model_group_on_a_job_that_names_no_model_keeps_the_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile_job: Final = {
+        "model_arn": "arn:aws:bedrock:us-west-2:111122223333:application-inference-profile/a1b2c3d4e5f6"
+    }
+
+    result: Final = await _completed_bedrock_batch(
+        monkeypatch, [_bedrock_row("claude-sonnet-4-6", 19, 5)] * 2, profile_job, model_name="claude-sonnet-batch"
+    )
+
+    assert result.models == ["claude-sonnet-batch"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "job_arn",
+    (
+        "arn:aws:bedrock:us-west-2:111122223333:application-inference-profile/a1b2c3d4e5f6",
+        "arn:aws:bedrock:us-west-2:111122223333:custom-model/anthropic.claude-sonnet-4-6/a1b2c3d4e5f6",
+        "arn:aws:bedrock:us-west-2:111122223333:imported-model/a1b2c3d4e5f6",
+        "arn:aws:bedrock:us-west-2:111122223333:provisioned-model/a1b2c3d4e5f6",
+        "arn:aws:bedrock:us-west-2",
+        "",
+    ),
+    ids=(
+        "application_inference_profile",
+        "custom_model",
+        "imported_model",
+        "provisioned_model",
+        "malformed_arn",
+        "no_job_model",
+    ),
+)
+async def test_bedrock_batch_on_a_job_that_names_no_model_keeps_the_line_models(
+    monkeypatch: pytest.MonkeyPatch, job_arn: str
+) -> None:
+    result: Final = await _completed_bedrock_batch(
+        monkeypatch, [_bedrock_row("claude-sonnet-4-6", 19, 5)] * 2, {"model_arn": job_arn}, model_name=None
+    )
+
+    assert result.models == ["claude-sonnet-4-6", "claude-sonnet-4-6"]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_batch_job_in_a_region_with_its_own_price_row_prices_from_that_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_id: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+    rows: Final = [_bedrock_row("claude-sonnet-4-5-20250929", 19, 5)] * 100
+    govcloud_job: Final = {"model_arn": f"arn:aws-us-gov:bedrock:us-gov-west-1::foundation-model/{model_id}"}
+
+    priced_by_job: Final = await _completed_bedrock_batch(monkeypatch, rows, govcloud_job, model_name=None)
+    priced_by_regional_row: Final = await _completed_bedrock_batch(
+        monkeypatch, rows, {}, model_name=f"bedrock/us-gov-west-1/{model_id}"
+    )
+    priced_by_base_row: Final = await _completed_bedrock_batch(monkeypatch, rows, {}, model_name=f"bedrock/{model_id}")
+
+    assert priced_by_base_row.cost > 0
+    assert priced_by_job.cost == pytest.approx(priced_by_regional_row.cost)
+    assert priced_by_job.cost != pytest.approx(priced_by_base_row.cost)
+
+
 @pytest.mark.asyncio
 async def test_handle_completed_batch_honors_deployment_pricing(monkeypatch) -> None:
     """A deployment's configured rates must win over the global cost map."""

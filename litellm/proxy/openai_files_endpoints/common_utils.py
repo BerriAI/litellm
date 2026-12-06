@@ -5,7 +5,7 @@ import itertools
 import logging
 import mimetypes
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import IntEnum
@@ -26,7 +26,7 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import MAX_FILE_LIST_LIMIT
-from litellm.litellm_core_utils.batch_utils import batch_cost_is_final
+from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX, batch_cost_is_final
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -41,13 +41,15 @@ from litellm.llms.gemini.files.utils import gemini_file_id
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_V1_URI_PREFIX
 from litellm.proxy._types import ProxyException
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.repositories.chunked_in import count_in
 from litellm.repositories.managed_file_repository import ManagedFileRepository
+from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import (
     ManagedObjectRepository,
 )
 from litellm.router_api import RoutingContext
 from litellm.types.llms.openai import OpenAIFilesPurpose
-from litellm.types.utils import SpecialEnums
+from litellm.types.utils import CallTypes, SpecialEnums
 
 if TYPE_CHECKING:
     from fastapi import Request
@@ -2099,6 +2101,102 @@ async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "
         verbose_proxy_logger.warning("Could not read unmanaged batch %s, so its retrieve bills it: %s", batch_id, e)
         return False
     return batch_row is not None and poller.owns_unmanaged_batch_cost(batch_row)
+
+
+async def managed_batch_counterpart_id(
+    batch_id: str, unified_batch_id: str | Literal[False], prisma_client: "PrismaClient | None"
+) -> str | None:
+    if prisma_client is None:
+        return None
+    try:
+        managed_row: Final = await ManagedObjectRepository(prisma_client).table.find_first(
+            where={"unified_object_id": batch_id, "file_purpose": "batch"}
+            if unified_batch_id
+            else {"model_object_id": batch_id, "file_purpose": "batch", "unified_object_id": {"not": batch_id}}
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
+        verbose_proxy_logger.warning("Could not read managed batch %s, so its retrieve bills it: %s", batch_id, e)
+        return None
+    if managed_row is None:
+        return None
+    return managed_row.model_object_id if unified_batch_id else managed_row.unified_object_id
+
+
+def _deployment_batch_provider(deployment: Mapping[str, object]) -> str:
+    litellm_params: Final = as_str_mapping(deployment.get("litellm_params")) or MappingProxyType({})
+    configured_provider: Final = litellm_params.get("custom_llm_provider")
+    if isinstance(configured_provider, str) and configured_provider:
+        return configured_provider
+    model: Final = litellm_params.get("model")
+    return model.split("/", 1)[0] if isinstance(model, str) and "/" in model else "openai"
+
+
+def _names_a_batch_create_routes_by(deployment: Mapping[str, object]) -> tuple[str, ...]:
+    model_info: Final = as_str_mapping(deployment.get("model_info")) or MappingProxyType({})
+    return tuple(
+        name
+        for name in (deployment.get("model_name"), model_info.get("team_public_model_name"), model_info.get("id"))
+        if isinstance(name, str) and name
+    )
+
+
+def model_names_served_for_provider(llm_router: "Router | None", custom_llm_provider: str | None) -> frozenset[str]:
+    if llm_router is None:
+        return frozenset()
+    deployments: Final = (as_str_mapping(item) for item in iter_items(llm_router.registry().all() or []))
+    provider_deployments: Final = (
+        deployment
+        for deployment in deployments
+        if deployment is not None
+        and (custom_llm_provider is None or _deployment_batch_provider(deployment) == custom_llm_provider)
+    )
+    return frozenset(itertools.chain.from_iterable(map(_names_a_batch_create_routes_by, provider_deployments)))
+
+
+async def batch_cost_already_charged(
+    batch_id: str, other_batch_ids: Iterable[str], prisma_client: "PrismaClient | None"
+) -> bool:
+    if prisma_client is None:
+        return False
+    cost_row_ids: Final = tuple(
+        f"{charged_id}{BATCH_COST_REQUEST_ID_SUFFIX}" for charged_id in itertools.chain((batch_id,), other_batch_ids)
+    )
+    repository: Final = SpendLogsRepository(prisma_client)
+    try:
+        charged: Final = await count_in(
+            repository.table,
+            "request_id",
+            cost_row_ids,
+            where={"call_type": CallTypes.aretrieve_batch.value, "status": "success", "spend": {"gt": 0}},
+        ) > 0 or await repository.has_any_delivery(cost_row_ids)
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
+        verbose_proxy_logger.warning(
+            "Could not read the cost rows of batch %s, so its retrieve bills it: %s", batch_id, e
+        )
+        return False
+    return charged
+
+
+def deployment_batch_provider(llm_router: "Router | None", model_id: str) -> str | None:
+    deployment: Final = None if llm_router is None else as_str_mapping(llm_router.registry().deployment_dict(model_id))
+    return None if deployment is None else _deployment_batch_provider(deployment)
+
+
+async def batch_charged_under_any_id(
+    raw_batch_id: str,
+    managed_batch_id: str | None,
+    llm_router: "Router | None",
+    custom_llm_provider: str | None,
+    prisma_client: "PrismaClient | None",
+) -> bool:
+    managed_batch_ids: Final = () if managed_batch_id is None else (managed_batch_id,)
+    model_encoded_ids: Final = (
+        encode_file_id_with_model(raw_batch_id, model_name, id_type="batch")
+        for model_name in model_names_served_for_provider(llm_router, custom_llm_provider)
+    )
+    return await batch_cost_already_charged(
+        raw_batch_id, itertools.chain(managed_batch_ids, model_encoded_ids), prisma_client
+    )
 
 
 def created_batch_endpoint(provider_batch: "LiteLLMBatch", stored_batch: "LiteLLMBatch | None") -> str:

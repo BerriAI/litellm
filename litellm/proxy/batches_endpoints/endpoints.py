@@ -17,7 +17,10 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.batches.main import CancelBatchRequest, RetrieveBatchRequest
-from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
+from litellm.constants import (
+    BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY,
+    UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
+)
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, has_attributes, int_of, iter_items
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
@@ -55,6 +58,8 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     add_deployment_model_info,
     apply_team_provider_credentials,
     authorize_model_for_key,
+    batch_charged_under_any_id,
+    batch_cost_already_charged,
     batch_cost_poller_is_active,
     batch_cost_poller_owns_unmanaged_batch,
     created_batch_endpoint,
@@ -70,6 +75,8 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     get_original_file_id,
     is_base64_encoded_unified_file_id,
     is_litellm_executed_batch,
+    managed_batch_counterpart_id,
+    model_names_served_for_provider,
     prepare_data_with_credentials,
     update_batch_in_database,
     validate_managed_id_requirement,
@@ -189,6 +196,54 @@ def _litellm_metadata_of(data: MutableMapping[str, object]) -> MutableMapping[st
     created: Final[dict[str, object]] = {}  # mutable-ok: the logging layer copies and extends this mapping
     data["litellm_metadata"] = created  # rebind-ok: the success handler reads the request's own mapping
     return created
+
+
+async def _batch_cost_reported_elsewhere(
+    batch_id: str,
+    unified_batch_id: str | Literal[False],
+    model_from_id: str | None,
+    requested_provider: str | None,
+    llm_router: Router | None,
+    prisma_client: PrismaClient | None,
+) -> bool:
+    if model_from_id is not None:
+        return await batch_cost_already_charged(batch_id, (get_original_file_id(batch_id),), prisma_client)
+    counterpart_id: Final = await managed_batch_counterpart_id(batch_id, unified_batch_id, prisma_client)
+    counterpart_ids: Final = () if counterpart_id is None else (counterpart_id,)
+    if unified_batch_id:
+        return await batch_cost_already_charged(batch_id, counterpart_ids, prisma_client)
+    if counterpart_id is not None and batch_cost_poller_is_active():
+        return True
+    return await batch_charged_under_any_id(batch_id, counterpart_id, llm_router, requested_provider, prisma_client)
+
+
+def _model_encoded_batch_for_client(
+    provider_batch: LiteLLMBatch, model_from_id: str, raw_reads_rebuild_its_id: bool
+) -> LiteLLMBatch:
+    client_batch: Final = provider_batch if raw_reads_rebuild_its_id else provider_batch.model_copy()
+    encode_batch_response_ids(client_batch, model=model_from_id)
+    return client_batch
+
+
+async def _batch_read_accounting_flags(
+    batch_id: str,
+    unified_batch_id: str | Literal[False],
+    model_from_id: str | None,
+    requested_provider: str | None,
+    llm_router: Router | None,
+    prisma_client: PrismaClient | None,
+) -> Mapping[str, bool]:
+    if unified_batch_id and batch_cost_poller_is_active():
+        return MappingProxyType({"batch_ignore_default_logging": True})
+    if not unified_batch_id and await batch_cost_poller_owns_unmanaged_batch(batch_id, prisma_client):
+        return MappingProxyType(
+            {"batch_ignore_default_logging": True, UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: True}
+        )
+    if await _batch_cost_reported_elsewhere(
+        batch_id, unified_batch_id, model_from_id, requested_provider, llm_router, prisma_client
+    ):
+        return MappingProxyType({BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY: True})
+    return MappingProxyType({})
 
 
 def _raise_not_found_when_openai_fallback_unservable(
@@ -734,17 +789,17 @@ async def retrieve_batch(
                 "Batch %s is in non-terminal state %s, syncing with provider", batch_id, response.status
             )
 
-        poller_owns_unmanaged_batch: Final = not unified_batch_id and await batch_cost_poller_owns_unmanaged_batch(
-            batch_id, prisma_client
+        requested_provider: Final = (
+            provider
+            or get_custom_llm_provider_from_request_headers(request=request)
+            or get_custom_llm_provider_from_request_query(request=request)
         )
-        poller_owns_accounting: Final = (
-            batch_cost_poller_is_active() if unified_batch_id else poller_owns_unmanaged_batch
+        accounting_flags: Final = await _batch_read_accounting_flags(
+            batch_id, unified_batch_id, model_from_id, requested_provider, llm_router, prisma_client
         )
-        if poller_owns_accounting:
-            accounting_metadata: Final = _litellm_metadata_of(data)
-            accounting_metadata["batch_ignore_default_logging"] = True
-            if poller_owns_unmanaged_batch:
-                accounting_metadata[UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY] = True
+        if accounting_flags:
+            _litellm_metadata_of(data).update(accounting_flags)
+        poller_owns_accounting: Final = accounting_flags.get("batch_ignore_default_logging") is True
 
         # Retrieve from provider (for non-terminal states or if DB lookup failed)
         # SCENARIO 1: Batch ID is encoded with model info
@@ -772,12 +827,14 @@ async def retrieve_batch(
             _litellm_metadata_of(data).setdefault("model_group", model_from_id)
 
             # Retrieve batch using model credentials
-            response = await litellm.aretrieve_batch(
-                custom_llm_provider=credentials["custom_llm_provider"],
-                **data,
+            response = _model_encoded_batch_for_client(
+                await litellm.aretrieve_batch(
+                    custom_llm_provider=credentials["custom_llm_provider"],
+                    **data,
+                ),
+                model_from_id,
+                raw_reads_rebuild_its_id=model_from_id in model_names_served_for_provider(llm_router, None),
             )
-
-            encode_batch_response_ids(response, model=model_from_id)
 
             verbose_proxy_logger.debug(
                 "Retrieved batch using model: %s, original_id: %s", model_from_id, original_batch_id
@@ -799,11 +856,6 @@ async def retrieve_batch(
 
         # SCENARIO 3: Fallback to custom_llm_provider (uses env variables)
         else:
-            requested_provider: Final = (
-                provider
-                or get_custom_llm_provider_from_request_headers(request=request)
-                or get_custom_llm_provider_from_request_query(request=request)
-            )
             custom_llm_provider: Final = requested_provider or "openai"
             await apply_team_provider_credentials(
                 data=data,

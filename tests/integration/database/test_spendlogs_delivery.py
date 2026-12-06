@@ -810,6 +810,44 @@ async def test_ledger_batch_retrieves_charge_once_in_every_logging_mode(
     ).fetchall() == [("batch_completed", completed["accounting_payload"])]
 
 
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.asyncio
+async def test_a_batch_charged_under_its_raw_id_reads_as_charged_by_its_proxy_id_after_its_spend_log_is_gone(
+    delivery_database, delivery_client, monkeypatch, disabled
+):
+    from types import SimpleNamespace
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+    from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_already_charged
+    from litellm.proxy.utils import jsonify_object
+
+    raw_batch_id = "arn:aws:bedrock:us-west-2:123456789012:model-invocation-job/k8o4"
+    cost_row = {
+        **_row(f"{raw_batch_id}_batch_cost"),
+        "call_type": "aretrieve_batch",
+        "status": "success",
+        "spend": 0.5,
+        "accounting_payload": {
+            "request_id": f"{raw_batch_id}_batch_cost",
+            "call_type": "aretrieve_batch",
+            "status": "success",
+            "spend": 0.5,
+        },
+    }
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    client = SimpleNamespace(db=delivery_client, writer_db=delivery_client, jsonify_object=jsonify_object)
+
+    assert await batch_cost_already_charged("batch_proxy_id", (raw_batch_id,), client) is False
+    assert await DBSpendUpdateWriter()._claim_settle_once_cost_row(
+        payload=cost_row, prisma_client=client, disable_spend_logs=disabled
+    )
+    delivery_database.execute('DELETE FROM "LiteLLM_SpendLogs"')
+
+    assert await batch_cost_already_charged("batch_proxy_id", (raw_batch_id,), client) is True
+    assert await batch_cost_already_charged("batch_other_proxy_id", ("other-raw-id",), client) is False
+
+
 @pytest.mark.parametrize("setting", ["retention_days", "batch_size"])
 @pytest.mark.asyncio
 async def test_invalid_cleanup_settings_preserve_receipts(delivery_database, delivery_client, setting):
