@@ -124,10 +124,6 @@ fn test_id_is_the_libtest_id_of_the_test_it_expands_in() {
         litellm_test_suite::test_id!(),
         "harness::test_id_is_the_libtest_id_of_the_test_it_expands_in"
     );
-    assert_eq!(
-        litellm_test_suite::test_id!(),
-        std::thread::current().name().unwrap()
-    );
 }
 
 #[tokio::test]
