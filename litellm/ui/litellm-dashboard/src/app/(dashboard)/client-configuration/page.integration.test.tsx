@@ -2,6 +2,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { chooseSelectOption, renderWithProviders, screen, testQueryClient } from "../../../../tests/test-utils";
 import ClientConfigurationPage from "./page";
+import { configurationFile } from "./clientFiles";
 
 vi.unmock("@/app/(dashboard)/hooks/useAuthorized");
 
@@ -284,4 +285,16 @@ it("writes the gateway's reported context limit for a single curated Claude Code
   });
   await user.click(screen.getByRole("button", { name: "Clear all" }));
   expect(screen.queryByRole("button", { name: "Copy file" })).not.toBeInTheDocument();
+});
+
+it.each([
+  ["route", "route[1m]"],
+  ["route[1m]", "route"],
+])("omits conflicting compaction limits when %s precedes %s", (first, second) => {
+  const limits: Record<string, number> = { route: 240000, "route[1m]": 1000000, other: 320000 };
+  const models = [first, second, "other"].map((id) => ({ id, contextWindow: limits[id] }));
+  const file = configurationFile("claudeCode", "https://gateway.example", first, models);
+  const settings = JSON.parse(file.text);
+  expect(settings.modelSettings).toEqual({ other: { autoCompactWindow: 320000 } });
+  expect(settings.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBeUndefined();
 });

@@ -98,13 +98,11 @@ function claudeContextSettings(models: ClientModel[]) {
   const window = models[0]?.contextWindow;
   const validWindow = window !== undefined && Number.isSafeInteger(window) && window > 0;
   const sharedWindow = validWindow && models.every((row) => row.contextWindow === window) ? window : undefined;
-  const limits = new Map<string, number | undefined>();
-  for (const { id, contextWindow } of models) {
-    const key = id.replace(/\[1m\]$/i, "");
-    const consistent = !limits.has(key) || limits.get(key) === contextWindow;
-    limits.set(key, consistent ? contextWindow : undefined);
-  }
-  const settings = Array.from(limits).flatMap(([id, limit]) =>
+  const entries = models.map(({ id, contextWindow }) => [id.replace(/\[1m\]$/i, ""), contextWindow] as const);
+  const limits = new Map(entries);
+  const conflicting = new Set(entries.filter(([id, limit]) => limits.get(id) !== limit).map(([id]) => id));
+  const consistentLimits = Array.from(limits).filter(([id]) => !conflicting.has(id));
+  const settings = consistentLimits.flatMap(([id, limit]) =>
     limit && Number.isSafeInteger(limit) && limit >= 100_000 ? [[id, { autoCompactWindow: limit }] as const] : [],
   );
   return {
