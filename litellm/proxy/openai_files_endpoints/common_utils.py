@@ -324,10 +324,12 @@ def get_batch_id_from_unified_batch_id(file_id: str) -> str:
     # Ensure file_id is a string and not a mock object
     if not isinstance(file_id, str):
         return ""
-    if "llm_batch_id" in file_id:
+    if "llm_batch_id:" in file_id:
         batch_id = file_id.split("llm_batch_id:", 1)[1]
-    else:
+    elif "generic_response_id:" in file_id:
         batch_id = file_id.split("generic_response_id:", 1)[1]
+    else:
+        return file_id
     return re.split(r"[;,]", batch_id, maxsplit=1)[0]
 
 
