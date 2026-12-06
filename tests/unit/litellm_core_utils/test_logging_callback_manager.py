@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import os
 import threading
 from collections.abc import Iterator, Mapping
@@ -58,6 +59,27 @@ def test_add_function_callback():
 
     manager.add_litellm_callback(test_func)
     assert litellm.callbacks.count(test_func) == 1
+
+
+def test_add_callable_callbacks_without_name_are_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Metrics:
+        async def __call__(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
+            return None
+
+    def success_callback(**kwargs: object) -> None:
+        return None
+
+    metrics: Final = Metrics()
+    partial_callback: Final = functools.partial(success_callback)
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    manager = LoggingCallbackManager()
+    for _ in range(3):
+        manager.add_litellm_callback(metrics)
+        manager.add_litellm_callback(partial_callback)
+
+    assert litellm.callbacks.count(metrics) == 1
+    assert litellm.callbacks.count(partial_callback) == 1
 
 
 def test_add_custom_logger(mock_custom_logger):
