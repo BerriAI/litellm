@@ -1755,6 +1755,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 | §8.22.4 db_exceptions 旁路 | 有界队列与补写 | 68 |
 | §8.22.5 授权核实结论 | 门控的渠道 | 64 |
 | §8.22.6 管理 API | integrations、logging-policy、guardrails、guardrail-drivers、content-filter-lists、guardrail-usage、alert-*、email-event-settings | 18、44、69；`policies*` 归 P9 |
+| §8.22.6 列表的可见范围（实现期回写 2026-12-06，L7 visible-scope-ssot） | integrations、exports、plugin consents、guardrails、content-filter-lists、guardrail-usage 的列表收窄只取 `domain::admin::visible_scope`（`Visibility::of`）；读不到该资源的调用者得到无 `next` 的空页；integrations 页查询排除 internal consumer；平台读者的 guardrail 列表只含全局行（E-T44-7，与按 id 读取不一致，待用户裁定） | 18、44 |
 | §8.11.6 guardrail 部分 | 资源与门控 `scoped_guardrails` | 44、39 |
 | §8.11.9 集成与告警部分 | 资源与门控 | 18、69、64、14 |
 | §8.6 during_call 语义 | 每 attempt 重复触发 | 40（D9） |
