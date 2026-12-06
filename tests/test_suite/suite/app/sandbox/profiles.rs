@@ -368,6 +368,48 @@ async fn another_orgs_profile_is_absent_from_the_list_and_404_on_get() {
 }
 
 #[tokio::test]
+async fn an_org_admin_who_is_also_a_team_admin_elsewhere_lists_the_profiles_it_can_get() {
+    bounded(async {
+        let env = env("sandbox_profile_mixed_scope").await;
+        let parent = env.global("shared").await;
+        env.grant_to_a(parent).await;
+        let mine = env.derive(parent, "mine", keep()).await.unwrap();
+        let mixed = Actor {
+            subject: Subject {
+                caller: Caller::Session {
+                    user: UserId::new(env.a.user),
+                },
+                grants: vec![
+                    RoleGrant {
+                        role: Role::OrgAdmin,
+                        scope: RoleScope::Org(env.org_a()),
+                    },
+                    RoleGrant {
+                        role: Role::TeamAdmin,
+                        scope: RoleScope::Team(litellm_domain::ids::TeamId::new(env.b.team)),
+                    },
+                ],
+            },
+            audit_id: "mixed".to_owned(),
+        };
+        let listed: BTreeSet<_> = env
+            .svc
+            .list(&mixed)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|profile| profile.id)
+            .collect();
+        assert_eq!(listed, BTreeSet::from([parent, mine]), "ruling 139: the union reach");
+        for id in [parent, mine] {
+            assert_eq!(env.svc.get(&mixed, id).await.unwrap().id, id);
+        }
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_derived_profile_tightens_and_keeps_tightening_when_the_parent_changes() {
     bounded(async {
         let env = env("sandbox_derive_service").await;

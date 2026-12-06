@@ -84,8 +84,12 @@ pub(crate) fn reached_orgs(
 }
 
 /// The part of the visible scope of `resource` that a platform repository can honour: every row
-/// for a platform role, the rows of these organizations for organization roles. Any other scope
-/// (a team, a project, own objects, nothing) is `None`, so the caller is refused.
+/// for a platform role, the rows of these organizations for organization roles. A mixed scope (an
+/// organization admin who is also a team member elsewhere) reaches the union of what each grant
+/// reaches, so its organizations' rows stay listed exactly as `authorize` lets it get them
+/// (ruling 139); the team, project and own-object parts add no organization-owned row. A scope
+/// with no organization at all (a team, a project, own objects, nothing) is `None`, so the caller
+/// is refused.
 pub(crate) fn admin_reach(
     actor: &Actor,
     resource: litellm_domain::authz::AdminResource,
@@ -94,11 +98,14 @@ pub(crate) fn admin_reach(
     use litellm_ports::platform::AdminReach;
     match visible_scope(&actor.subject, resource) {
         VisibleScope::Platform => Some(AdminReach::All),
-        VisibleScope::Orgs(orgs) => Some(AdminReach::Orgs(orgs.into_iter().collect())),
-        VisibleScope::Teams(_)
+        VisibleScope::Orgs(orgs) | VisibleScope::Scoped { orgs, .. } if !orgs.is_empty() => {
+            Some(AdminReach::Orgs(orgs.into_iter().collect()))
+        }
+        VisibleScope::Orgs(_)
+        | VisibleScope::Scoped { .. }
+        | VisibleScope::Teams(_)
         | VisibleScope::Projects(_)
         | VisibleScope::Own { .. }
-        | VisibleScope::Scoped { .. }
         | VisibleScope::Nothing => None,
     }
 }

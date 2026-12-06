@@ -1762,7 +1762,9 @@
 | §8.11 总述"列表的可见范围只有一处来源"（visible-scope-sweep 2026-12-06，审计 I36–I74） | 管理列表与 get 的范围只取 `visible_scope`（`admin_reach`、`reached_orgs`），在查询里收窄；删除 5 处 `actor_orgs` 副本与 `list_all` 加内存过滤 | visible-scope-sweep 车道（不编号） | 用例见进度台账本车道一节 |
 | §8.11.5 MCP 列表（I41–I47）、§8.10.23 | servers、toolsets、openapi specs、grants、sessions 与 `me` 视图按可见范围读取 | visible-scope-sweep 车道 | 归属 P7，本车道只改授权与范围 |
 | §8.11.9 alerting（I68–I72） | 告警历史与通道、路由、静默、检测器设置按可见范围读取 | visible-scope-sweep 车道 | 归属 P8 |
-| §8.11.8 `system/egress-ips`（I76，协调方裁定） | 改为 `system:read` | visible-scope-sweep 车道 | 矩阵行与 403 用例 |
+| §8.11.8 `system/egress-ips`（I76，协调方裁定） | 改为 `system:read`，另放行持有某组织 `mcp_servers:write` 的调用方（裁定 139） | visible-scope-sweep 车道 | 矩阵行与 403 用例 |
+| §8.11 总述 `admin_reach` 混合范围（裁定 139） | 混合范围取并集，列表与 get 一致 | visible-scope-sweep 车道 | 用例 `an_org_admin_who_is_also_a_team_admin_elsewhere_lists_the_profiles_it_can_get` |
+| §8.10 `mcp-sessions` `org_id`（裁定 139，I45） | 平台与多组织读者必须指定 | visible-scope-sweep 车道 | 设计与路由文档回写 |
 | §8.10.16 默认价格（I75，协调方裁定，裁定 108、116） | 声明或改变 server 默认价格要求 `mcp-tool-prices` 写 | visible-scope-sweep 车道 | 归属 P7；矩阵行 |
 | §8.23.7 `GET /v1/agents`（裁定 124，I73）、agent identity（I36） | 列表与 A2A card 同一可达规则；identity 读与 agent 读同一目标 | visible-scope-sweep 车道 | 归属 P9 |
 | §8.23.6 harness session 读取（I74） | `owns_or_administers` | visible-scope-sweep 车道 | 归属 P9 |
