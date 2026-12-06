@@ -4116,7 +4116,7 @@ class SSOAuthenticationHandler:
         user_role: str | None = None
 
         if user_email is not None and os.getenv("ALLOWED_EMAIL_DOMAINS") is not None:
-            email_domain: Final = user_email.split("@")[1]
+            email_domain: Final = user_email.split("@", 1)[1] if "@" in user_email else ""
             allowed_domains: Final = os.getenv("ALLOWED_EMAIL_DOMAINS").split(",")
             if email_domain not in allowed_domains:
                 raise HTTPException(
