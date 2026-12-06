@@ -3797,3 +3797,495 @@ async def test_routing_tags_that_fail_open_onto_a_boundary_peer_are_served_by_it
 
     assert response._hidden_params["model_id"] == "default-peer"
     assert handler.await_args.kwargs["input"][0]["encrypted_content"] == "blob-from-a"
+
+
+def _fallback_group_deployment(model_name: str, deployment_id: str, model: str = "openai/gpt-5.6") -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {
+            "model": model,
+            "api_base": f"https://{deployment_id}.example.invalid/v1",
+            "api_key": f"key-{deployment_id}",
+        },
+        "model_info": {"id": deployment_id},
+    }
+
+
+def _wrapped_reasoning_item(
+    origin: str,
+    *,
+    raw_id: str,
+    blob: str,
+    summary_text: str,
+    status: str = "completed",
+) -> dict[str, object]:
+    return {
+        "type": "reasoning",
+        "id": ResponsesAPIRequestUtils._build_encrypted_item_id(origin, raw_id),
+        "summary": [{"type": "summary_text", "text": summary_text}],
+        "encrypted_content": ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(blob, origin),
+        "status": status,
+    }
+
+
+@pytest.mark.asyncio
+async def test_cross_group_fallback_preserves_fallback_deployments_own_reasoning() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            _fallback_group_deployment("m", "dep-a"),
+            _fallback_group_deployment("m-b", "dep-b"),
+        ],
+        fallbacks=[{"m": ["m-b"]}],
+        enable_pre_call_checks=True,
+        optional_pre_call_checks=["encrypted_content_affinity"],
+        num_retries=0,
+    )
+    seen: Final[list[tuple[str, list[dict[str, object]]]]] = []  # mutable-ok: records per-attempt wire payloads
+
+    async def upstream(*, litellm_params, input, **_kwargs):
+        seen.append((str(litellm_params.api_base), [dict(item) for item in input] if isinstance(input, list) else []))
+        if "dep-a" in str(litellm_params.api_base):
+            raise litellm.InternalServerError("upstream A unavailable", llm_provider="openai", model="gpt-5.6")
+        return _build_mock_response(
+            output_items=[
+                {
+                    "id": "rs_b1",
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "thinking on B"}],
+                    "encrypted_content": "rsn_blob_b1",
+                    "status": "completed",
+                },
+                {
+                    "id": "msg_b1",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "ok from B", "annotations": []}],
+                },
+            ],
+            response_id="resp_b1",
+        )
+
+    try:
+        with patch(
+            "litellm.llms.custom_httpx.llm_http_handler.BaseLLMHTTPHandler.async_response_api_handler",
+            new=AsyncMock(side_effect=upstream),
+        ):
+            turn1: Final = await router.aresponses(
+                model="m",
+                store=False,
+                include=["reasoning.encrypted_content"],
+                input="hi",
+                litellm_metadata={},
+            )
+            turn1_output: Final = turn1.model_dump(exclude_none=True, mode="json")["output"]
+            seen.clear()
+
+            turn2_input: Final[list[dict[str, object]]] = [
+                {"type": "message", "role": "user", "content": "hi"},
+                *turn1_output,
+                {"type": "message", "role": "user", "content": "follow-up"},
+            ]
+            caller_snapshot: Final = [dict(item) for item in turn2_input]
+
+            turn2: Final = await router.aresponses(
+                model="m",
+                store=False,
+                include=["reasoning.encrypted_content"],
+                input=turn2_input,
+                litellm_metadata={},
+            )
+    finally:
+        router.retire()
+
+    assert turn2._hidden_params["model_id"] == "dep-b"
+    assert len(seen) == 2
+    assert "dep-a" in seen[0][0]
+    assert seen[0][1][1] == {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thinking on B"}]}
+    assert "dep-b" in seen[1][0]
+    assert seen[1][1][1] == {
+        "id": "rs_b1",
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "thinking on B"}],
+        "encrypted_content": "rsn_blob_b1",
+        "status": "completed",
+    }
+    assert turn2_input == caller_snapshot
+
+
+@pytest.mark.asyncio
+async def test_cross_group_fallback_pins_to_origin_in_multi_deployment_fallback_group() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            _fallback_group_deployment("m", "dep-a"),
+            _fallback_group_deployment("m-b", "dep-b1"),
+            _fallback_group_deployment("m-b", "dep-b2"),
+        ],
+        fallbacks=[{"m": ["m-b"]}],
+        enable_pre_call_checks=True,
+        optional_pre_call_checks=["encrypted_content_affinity"],
+        num_retries=0,
+    )
+    seen: Final[list[tuple[str, list[dict[str, object]]]]] = []  # mutable-ok: records per-attempt wire payloads
+
+    async def upstream(*, litellm_params, input, **_kwargs):
+        seen.append((str(litellm_params.api_base), [dict(item) for item in input] if isinstance(input, list) else []))
+        if "dep-a" in str(litellm_params.api_base):
+            raise litellm.InternalServerError("upstream A unavailable", llm_provider="openai", model="gpt-5.6")
+        return _build_mock_response(output_items=[], response_id="resp_b2")
+
+    try:
+        with patch(
+            "litellm.llms.custom_httpx.llm_http_handler.BaseLLMHTTPHandler.async_response_api_handler",
+            new=AsyncMock(side_effect=upstream),
+        ):
+            for _ in range(5):
+                seen.clear()
+                response = await router.aresponses(
+                    model="m",
+                    store=False,
+                    input=[
+                        _wrapped_reasoning_item("dep-b2", raw_id="rs_b2", blob="rsn_blob_b2", summary_text="from b2"),
+                        {"type": "message", "role": "user", "content": "follow-up"},
+                    ],
+                    litellm_metadata={},
+                )
+                assert response._hidden_params["model_id"] == "dep-b2"
+                assert "dep-b2" in seen[-1][0]
+                assert seen[-1][1][0]["encrypted_content"] == "rsn_blob_b2"
+                assert seen[-1][1][0]["id"] == "rs_b2"
+    finally:
+        router.retire()
+
+
+@pytest.mark.asyncio
+async def test_cross_group_fallback_preserves_fallback_reasoning_in_mixed_origin_history() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            _fallback_group_deployment("m", "dep-a"),
+            _fallback_group_deployment("m-b", "dep-b"),
+        ],
+        fallbacks=[{"m": ["m-b"]}],
+        enable_pre_call_checks=True,
+        optional_pre_call_checks=["encrypted_content_affinity"],
+        num_retries=0,
+    )
+    seen: Final[list[tuple[str, list[dict[str, object]]]]] = []  # mutable-ok: records per-attempt wire payloads
+
+    async def upstream(*, litellm_params, input, **_kwargs):
+        seen.append((str(litellm_params.api_base), [dict(item) for item in input] if isinstance(input, list) else []))
+        if "dep-a" in str(litellm_params.api_base):
+            raise litellm.InternalServerError("upstream A unavailable", llm_provider="openai", model="gpt-5.6")
+        return _build_mock_response(output_items=[], response_id="resp_b3")
+
+    try:
+        with patch(
+            "litellm.llms.custom_httpx.llm_http_handler.BaseLLMHTTPHandler.async_response_api_handler",
+            new=AsyncMock(side_effect=upstream),
+        ):
+            response: Final = await router.aresponses(
+                model="m",
+                store=False,
+                input=[
+                    _wrapped_reasoning_item("dep-a", raw_id="rs_a1", blob="gAAAA_blob_a1", summary_text="turn 1 on A"),
+                    _wrapped_reasoning_item("dep-b", raw_id="rs_b2", blob="rsn_blob_b2", summary_text="turn 2 on B"),
+                    {"type": "message", "role": "user", "content": "turn 3"},
+                ],
+                litellm_metadata={},
+            )
+    finally:
+        router.retire()
+
+    assert response._hidden_params["model_id"] == "dep-b"
+    assert len(seen) == 2
+    assert "dep-a" in seen[0][0]
+    assert seen[0][1][0]["encrypted_content"] == "gAAAA_blob_a1"
+    assert seen[0][1][1] == {"type": "reasoning", "summary": [{"type": "summary_text", "text": "turn 2 on B"}]}
+    assert "dep-b" in seen[1][0]
+    assert seen[1][1][0] == {"type": "reasoning", "summary": [{"type": "summary_text", "text": "turn 1 on A"}]}
+    assert seen[1][1][1] == {
+        "id": "rs_b2",
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "turn 2 on B"}],
+        "encrypted_content": "rsn_blob_b2",
+        "status": "completed",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("minted_by", "expected_b_blob", "expected_c_blob"),
+    [
+        ("dep-c", None, "rsn_blob_origin"),
+        ("dep-b", "rsn_blob_origin", None),
+    ],
+    ids=["origin-is-second-fallback", "origin-is-first-fallback"],
+)
+async def test_multi_hop_fallback_isolates_reasoning_per_hop(
+    minted_by: str,
+    expected_b_blob: str | None,
+    expected_c_blob: str | None,
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            _fallback_group_deployment("m", "dep-a"),
+            _fallback_group_deployment("m-b", "dep-b"),
+            _fallback_group_deployment("m-c", "dep-c"),
+        ],
+        fallbacks=[{"m": ["m-b", "m-c"]}],
+        enable_pre_call_checks=True,
+        optional_pre_call_checks=["encrypted_content_affinity"],
+        num_retries=0,
+    )
+    seen: Final[list[tuple[str, list[dict[str, object]]]]] = []  # mutable-ok: records per-attempt wire payloads
+
+    async def upstream(*, litellm_params, input, **_kwargs):
+        base: Final = str(litellm_params.api_base)
+        seen.append((base, [dict(item) for item in input] if isinstance(input, list) else []))
+        if "dep-a" in base or "dep-b" in base:
+            raise litellm.InternalServerError("upstream unavailable", llm_provider="openai", model="gpt-5.6")
+        return _build_mock_response(output_items=[], response_id="resp_c")
+
+    try:
+        with patch(
+            "litellm.llms.custom_httpx.llm_http_handler.BaseLLMHTTPHandler.async_response_api_handler",
+            new=AsyncMock(side_effect=upstream),
+        ):
+            response: Final = await router.aresponses(
+                model="m",
+                store=False,
+                input=[
+                    _wrapped_reasoning_item(
+                        minted_by, raw_id="rs_origin", blob="rsn_blob_origin", summary_text="prior thought"
+                    ),
+                    {"type": "message", "role": "user", "content": "next turn"},
+                ],
+                litellm_metadata={},
+            )
+    finally:
+        router.retire()
+
+    assert response._hidden_params["model_id"] == "dep-c"
+    assert len(seen) == 3
+    assert seen[0][1][0].get("encrypted_content") is None
+    assert seen[1][1][0].get("encrypted_content") == expected_b_blob
+    assert seen[2][1][0].get("encrypted_content") == expected_c_blob
+
+
+@pytest.mark.asyncio
+async def test_primary_recovery_strips_fallback_deployments_reasoning() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            _fallback_group_deployment("m", "dep-a"),
+            _fallback_group_deployment("m-b", "dep-b"),
+        ],
+        fallbacks=[{"m": ["m-b"]}],
+        enable_pre_call_checks=True,
+        optional_pre_call_checks=["encrypted_content_affinity"],
+        num_retries=0,
+    )
+    handler: Final = AsyncMock(return_value=_build_mock_response(output_items=[], response_id="resp_a_recovered"))
+
+    try:
+        with patch(
+            "litellm.llms.custom_httpx.llm_http_handler.BaseLLMHTTPHandler.async_response_api_handler",
+            new=handler,
+        ):
+            response: Final = await router.aresponses(
+                model="m",
+                store=False,
+                input=[
+                    _wrapped_reasoning_item("dep-b", raw_id="rs_b1", blob="rsn_blob_b1", summary_text="from B"),
+                    {"type": "message", "role": "user", "content": "primary is back"},
+                ],
+                litellm_metadata={},
+            )
+    finally:
+        router.retire()
+
+    assert response._hidden_params["model_id"] == "dep-a"
+    assert handler.await_count == 1
+    assert handler.await_args.kwargs["input"][0] == {
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "from B"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_per_group_affinity_on_primary_preserves_fallback_reasoning() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            _fallback_group_deployment("m", "dep-a"),
+            _fallback_group_deployment("m-b", "dep-b"),
+        ],
+        fallbacks=[{"m": ["m-b"]}],
+        enable_pre_call_checks=True,
+        model_group_affinity_config={"m": ["encrypted_content_affinity"]},
+        num_retries=0,
+    )
+    seen: Final[list[tuple[str, list[dict[str, object]]]]] = []  # mutable-ok: records per-attempt wire payloads
+
+    async def upstream(*, litellm_params, input, **_kwargs):
+        seen.append((str(litellm_params.api_base), [dict(item) for item in input] if isinstance(input, list) else []))
+        if "dep-a" in str(litellm_params.api_base):
+            raise litellm.InternalServerError("upstream A unavailable", llm_provider="openai", model="gpt-5.6")
+        return _build_mock_response(output_items=[], response_id="resp_b_per_group")
+
+    try:
+        with patch(
+            "litellm.llms.custom_httpx.llm_http_handler.BaseLLMHTTPHandler.async_response_api_handler",
+            new=AsyncMock(side_effect=upstream),
+        ):
+            response: Final = await router.aresponses(
+                model="m",
+                store=False,
+                input=[
+                    _wrapped_reasoning_item("dep-b", raw_id="rs_b1", blob="rsn_blob_b1", summary_text="from B"),
+                    {"type": "message", "role": "user", "content": "follow-up"},
+                ],
+                litellm_metadata={},
+            )
+    finally:
+        router.retire()
+
+    assert response._hidden_params["model_id"] == "dep-b"
+    assert len(seen) == 2
+    assert seen[0][1][0].get("encrypted_content") is None
+    assert seen[1][1][0]["encrypted_content"] == "rsn_blob_b1"
+    assert seen[1][1][0]["id"] == "rs_b1"
+
+
+@pytest.mark.asyncio
+async def test_cross_group_fallback_preserves_anthropic_messages_reasoning_for_fallback_origin() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            _fallback_group_deployment("m", "dep-a", model="openai/gpt-5-codex"),
+            _fallback_group_deployment("m-b", "dep-b", model="openai/gpt-5-codex"),
+        ],
+        fallbacks=[{"m": ["m-b"]}],
+        enable_pre_call_checks=True,
+        optional_pre_call_checks=["encrypted_content_affinity"],
+        num_retries=0,
+    )
+    seen: Final[list[tuple[str, list[dict[str, object]]]]] = []  # mutable-ok: records per-attempt wire payloads
+
+    async def upstream(*, litellm_params, input, **_kwargs):
+        seen.append((str(litellm_params.api_base), [dict(item) for item in input] if isinstance(input, list) else []))
+        if "dep-a" in str(litellm_params.api_base):
+            raise litellm.InternalServerError("upstream A unavailable", llm_provider="openai", model="gpt-5-codex")
+        return _build_mock_response(
+            output_items=[
+                {
+                    "id": "msg_b1",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "ok from B", "annotations": []}],
+                }
+            ],
+            response_id="resp_msg_b1",
+        )
+
+    messages: Final = _bridge_replayed_anthropic_messages(minted_by="dep-b")
+    caller_assistant_content: Final = list(messages[1]["content"])
+
+    try:
+        with patch(
+            "litellm.llms.custom_httpx.llm_http_handler.BaseLLMHTTPHandler.async_response_api_handler",
+            new=AsyncMock(side_effect=upstream),
+        ):
+            await router.aanthropic_messages(
+                model="m",
+                max_tokens=64,
+                messages=messages,
+                litellm_metadata={},
+            )
+    finally:
+        router.retire()
+
+    assert len(seen) == 2
+    assert "dep-a" in seen[0][0]
+    assert not any(item.get("encrypted_content") for item in seen[0][1])
+    assert "dep-b" in seen[1][0]
+    b_encrypted: Final = [item.get("encrypted_content") for item in seen[1][1] if item.get("encrypted_content")]
+    assert b_encrypted == ["gAAAAA_turn_one", "gAAAAA_turn_one"]
+    assert messages[1]["content"] == caller_assistant_content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_mode", ["direct-origin", "boundary-peer"])
+async def test_secondary_origin_pin_does_not_attribute_unmarked_reasoning_to_selected_deployment(
+    target_mode: str,
+) -> None:
+    target_deployment: Final = (
+        _fallback_group_deployment("m-b", "dep-b")
+        if target_mode == "direct-origin"
+        else {
+            "model_name": "m-b",
+            "litellm_params": {
+                "model": "openai/gpt-5.6",
+                "api_base": "https://dep-b.example.invalid/v1",
+                "api_key": "key-dep-b",
+            },
+            "model_info": {"id": "dep-b-peer"},
+        }
+    )
+    model_list: Final = [
+        _fallback_group_deployment("m", "dep-a"),
+        *(
+            [_fallback_group_deployment("m-b-origin", "dep-b"), target_deployment]
+            if target_mode == "boundary-peer"
+            else [target_deployment]
+        ),
+    ]
+    router: Final = litellm.Router(
+        model_list=model_list,
+        enable_pre_call_checks=True,
+        optional_pre_call_checks=["encrypted_content_affinity"],
+        num_retries=0,
+    )
+    seen: Final[list[list[dict[str, object]]]] = []  # mutable-ok: records wire payloads
+
+    async def upstream(*, input, **_kwargs):
+        seen.append([dict(item) for item in input] if isinstance(input, list) else [])
+        return _build_mock_response(output_items=[], response_id="resp_b_clean")
+
+    try:
+        with patch(
+            "litellm.llms.custom_httpx.llm_http_handler.BaseLLMHTTPHandler.async_response_api_handler",
+            new=AsyncMock(side_effect=upstream),
+        ):
+            response: Final = await router.aresponses(
+                model="m-b",
+                store=False,
+                input=[
+                    _wrapped_reasoning_item("dep-a", raw_id="rs_a1", blob="gAAAA_marked_a", summary_text="marked A"),
+                    {
+                        "type": "reasoning",
+                        "id": "rs_a_unmarked",
+                        "summary": [{"type": "summary_text", "text": "unmarked A"}],
+                        "encrypted_content": "gAAAA_unmarked_a",
+                        "status": "completed",
+                    },
+                    _wrapped_reasoning_item("dep-b", raw_id="rs_b1", blob="rsn_marked_b", summary_text="marked B"),
+                    {"type": "message", "role": "user", "content": "next turn"},
+                ],
+                litellm_metadata={},
+            )
+    finally:
+        router.retire()
+
+    expected_id: Final = "dep-b" if target_mode == "direct-origin" else "dep-b-peer"
+    assert response._hidden_params["model_id"] == expected_id
+    assert len(seen) == 1
+    assert seen[0][:3] == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "marked A"}]},
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "unmarked A"}]},
+        {
+            "id": "rs_b1",
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "marked B"}],
+            "encrypted_content": "rsn_marked_b",
+            "status": "completed",
+        },
+    ]
