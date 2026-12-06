@@ -569,6 +569,12 @@ async fn authorization_server<S: OAuthFlows, A: SessionFlows>(
     // The path-appended forms of a resource URL (`mcp/{name}`, `{name}/mcp`) name the same server
     // as the bare name does, as they do for the protected resource document.
     let trimmed = rest.trim_matches('/');
+    // Behind a root path the BYOK document is also published under that root, which is the path
+    // of `public_base_url` only, never anything the request carries; any other root falls through
+    // to the server lookup and answers as an unknown name does.
+    if under_base_root(cfg, trimmed) == Some(BYOK_BASE) {
+        return json_ok(&byok_metadata(cfg));
+    }
     let named = trimmed
         .strip_prefix("mcp/")
         .or_else(|| trimmed.strip_suffix("/mcp"))
@@ -1458,6 +1464,17 @@ async fn introspect<S: OAuthFlows, Au: AdminAuthority>(
         ))),
         Err(error) => error_body(&error),
     }
+}
+
+/// `rest` without the path of the configured external base (`/litellm` of
+/// `https://gw.example/litellm`) and the `/` after it; `None` when the base has no path or `rest`
+/// does not start with exactly that path segment by segment.
+fn under_base_root<'r>(cfg: &litellm_app::oauth::OAuthConfig, rest: &'r str) -> Option<&'r str> {
+    let root = cfg.public_base.path().trim_matches('/');
+    if root.is_empty() {
+        return None;
+    }
+    rest.strip_prefix(root)?.strip_prefix('/')
 }
 
 /// The authorization server metadata of the BYOK page flow: its own issuer, authorization code

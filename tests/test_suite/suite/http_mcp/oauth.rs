@@ -1140,6 +1140,22 @@ async fn byok_metadata_under_the_public_base_root_path_names_the_rooted_issuer_a
         assert_eq!(refused.status, StatusCode::NOT_FOUND, "{path}");
         assert_eq!(answer(&refused), answer(&nobody), "{path}");
     }
+    // The unrooted form keeps its answer.
+    let bare = get(&app, "/.well-known/oauth-authorization-server/v1/mcp/oauth").await;
+    assert_eq!(bare.status, StatusCode::OK);
+    assert_eq!(bare.body["issuer"], issuer);
+
+    // A base without a path has no root: the rooted form is an unknown name.
+    let (rootless, _) = app_for(BASE, 100, &[]);
+    let path = "/.well-known/oauth-authorization-server/litellm/v1/mcp/oauth";
+    let refused = get(&rootless, path).await;
+    let nobody = get(
+        &rootless,
+        "/.well-known/oauth-authorization-server/nobody-uses-this",
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{path}");
+    assert_eq!(answer(&refused), answer(&nobody), "{path}");
 }
 
 #[tokio::test]
