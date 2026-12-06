@@ -173,6 +173,11 @@ impl AzureAuth {
         let mut last_error = None;
         for (index, (_, source)) in order {
             match source.get_token(&[scope], None).await {
+                // The SDK reads an Entra answer with every field defaulted, so an answer without an
+                // `access_token` arrives as an empty token: it is no token (fail closed).
+                Ok(token) if token.token.secret().is_empty() => {
+                    last_error = Some("the token answer carried no access token".to_owned());
+                }
                 Ok(token) => {
                     self.working.store(index, Ordering::Relaxed);
                     return Ok(SecretValue::new(token.token.secret()));
