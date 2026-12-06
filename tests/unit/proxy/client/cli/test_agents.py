@@ -37,7 +37,6 @@ from litellm.proxy.client.cli.commands.auth import save_token
 from litellm.proxy.client.cli.commands.claude_settings import ClaudeSettingsError
 from litellm.proxy.client.cli.commands.config import save_config
 from litellm.proxy.client.cli.main import cli as lite
-from litellm.proxy.common_utils.codex_model_catalog import CODEX_CATALOG_RELEASE_HEADER
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -57,10 +56,9 @@ def _default_of(func, param):
 
 
 class _FakeResponse:
-    def __init__(self, status_code, body=None, headers=None):
+    def __init__(self, status_code, body=None):
         self.status_code = status_code
         self.content = json.dumps(body).encode() if body is not None else b""
-        self.headers = headers or {}
 
     def json(self):
         return json.loads(self.content)
@@ -1046,28 +1044,6 @@ class TestCodexModelSync:
         )
 
     @staticmethod
-    def _served_windows(
-        *entries: tuple[str, int], release: str | None = "0.165.0", max_context_window: int | None = 1000000
-    ) -> _FakeResponse:
-        return _FakeResponse(
-            200,
-            {
-                "models": [
-                    {
-                        "slug": slug,
-                        "display_name": slug,
-                        "priority": 0,
-                        "visibility": "list",
-                        "context_window": window,
-                        "max_context_window": max_context_window,
-                    }
-                    for slug, window in entries
-                ]
-            },
-            {CODEX_CATALOG_RELEASE_HEADER: release} if release is not None else {},
-        )
-
-    @staticmethod
     def _deployments(*deployments: Mapping[str, object]) -> _FakeResponse:
         return _FakeResponse(200, {"data": list(deployments)})
 
@@ -1213,61 +1189,88 @@ class TestCodexModelSync:
 
         assert self._entries(tmp_path)["gpt-5.5"]["service_tiers"] == expected
 
+    @staticmethod
+    def _terra(max_context_window: int | None = 1000000) -> _FakeRun:
+        return _FakeRun(
+            stock=json.dumps({"models": [{**_STOCK_MODELS["gpt-5.6-terra"], "max_context_window": max_context_window}]})
+        )
+
+    @staticmethod
+    def _configured_group(name: str, *limits: int | None) -> dict[str, object]:
+        return {"model_group": name, "max_input_tokens": 922000, "configured_max_input_tokens": list(limits)}
+
     @pytest.mark.parametrize(
-        ("listed", "deployments", "max_context_window", "expected"),
+        ("listed", "limits", "max_context_window", "expected"),
         [
-            ("gpt-5.6-terra", 2, None, 872000),
-            ("terra-long", 2, None, 872000),
-            ("gpt-5.6-terra", 0, None, 872000),
-            ("gpt-5.6-terra", 2, 600000, 600000),
+            ("gpt-5.6-terra", (922000, 922000), 1000000, 922000),
+            ("terra-long", (922000,), 1000000, 922000),
+            ("gpt-5.6-terra", (922000, 400000), 1000000, 400000),
+            ("gpt-5.6-terra", (922000,), 600000, 600000),
         ],
         ids=[
             "stock_slug",
             "alias_of_a_stock_model",
-            "a_name_with_no_deployment_row",
+            "smallest_deployment_limit",
             "capped_at_the_installed_codex_max_context_window",
         ],
     )
-    def test_a_name_whose_deployments_set_max_input_tokens_takes_the_window_the_proxy_serves(
-        self, tmp_path, listed, deployments, max_context_window, expected
+    def test_a_name_whose_deployments_set_max_input_tokens_takes_the_window_they_give(
+        self, tmp_path, listed, limits, max_context_window, expected
     ):
-        terra = {**_STOCK_MODELS["gpt-5.6-terra"], "max_context_window": max_context_window}
         self._sync(
             self._listing(self._row(listed, max_input_tokens=922000)),
             tmp_path,
-            model_info=self._deployments(
-                *[self._deployment(listed, "openai/gpt-5.6-terra", max_input_tokens=922000)] * deployments
-            ),
-            served=self._served_windows((listed, 872000)),
-            run=_FakeRun(stock=json.dumps({"models": [terra]})),
+            model_info=self._deployments(self._deployment(listed, "openai/gpt-5.6-terra", max_input_tokens=922000)),
+            groups=(self._configured_group(listed, *limits),),
+            run=self._terra(max_context_window),
         )
 
         assert self._entries(tmp_path)[listed]["context_window"] == expected
 
     @pytest.mark.parametrize(
-        ("release", "max_context_window"),
-        [(None, 872000), ("0.166.0", 872000), ("0.165.0", None)],
-        ids=["proxy_names_no_release", "proxy_built_it_from_another_release", "proxy_served_its_fallback_entry"],
+        "groups",
+        [
+            ({"model_group": "gpt-5.6-terra", "max_input_tokens": 922000, "configured_max_input_tokens": [None]},),
+            ({"model_group": "gpt-5.6-terra", "max_input_tokens": 922000},),
+            500,
+        ],
+        ids=["no_deployment_sets_one", "proxy_lists_no_configured_limits", "model_group_info_fails"],
     )
-    def test_a_window_the_installed_codex_release_did_not_decide_leaves_the_installed_codex_window(
-        self, tmp_path, release, max_context_window
-    ):
-        slugs = ("gpt-5.5", "gpt-5.6-terra")
+    def test_a_name_whose_deployments_set_no_max_input_tokens_keeps_the_installed_codex_window(self, tmp_path, groups):
         self._sync(
-            self._listing(*(self._row(slug, max_input_tokens=922000) for slug in slugs)),
+            self._listing(self._row("gpt-5.6-terra", max_input_tokens=922000)),
             tmp_path,
             model_info=self._deployments(
-                *(self._deployment(slug, f"openai/{slug}", max_input_tokens=922000) for slug in slugs)
+                self._deployment("gpt-5.6-terra", "openai/gpt-5.6-terra", max_input_tokens=922000)
             ),
-            served=self._served_windows(
-                ("gpt-5.5", 500000), ("gpt-5.6-terra", 922000), release=release, max_context_window=max_context_window
-            ),
+            groups=groups,
+            run=self._terra(),
         )
 
-        entries = self._entries(tmp_path)
-        assert [entries[slug]["context_window"] for slug in slugs] == [
-            _STOCK_MODELS[slug]["context_window"] for slug in slugs
+        assert (
+            self._entries(tmp_path)["gpt-5.6-terra"]["context_window"]
+            == _STOCK_MODELS["gpt-5.6-terra"]["context_window"]
+        )
+
+    def test_a_configured_window_needs_no_served_catalog_and_no_extra_request(self, tmp_path):
+        captured, _ = self._sync(
+            self._listing(self._row("gpt-5.6-terra", max_input_tokens=922000)),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("gpt-5.6-terra", "openai/gpt-5.6-terra", max_input_tokens=922000)
+            ),
+            groups=(self._configured_group("gpt-5.6-terra", 922000),),
+            served=_FakeResponse(500),
+            run=self._terra(),
+        )
+
+        assert self._entries(tmp_path)["gpt-5.6-terra"]["context_window"] == 922000
+        assert captured["urls"] == [
+            "http://localhost:4000/v1/models",
+            "http://localhost:4000/v1/model/info",
+            "http://localhost:4000/model_group/info",
         ]
+        assert captured["warnings"] == []
 
     def test_the_served_catalog_is_asked_for_with_the_installed_codex_version_and_the_key(self, tmp_path):
         captured, _ = self._sync(
@@ -1321,7 +1324,6 @@ class TestCodexModelSync:
         ("model_info", "served", "run", "expected"),
         [
             ({}, None, None, []),
-            ({"max_input_tokens": 922000}, _FakeResponse(500), None, []),
             (
                 {"display_name": "Configured"},
                 _FakeResponse(500),
@@ -1338,7 +1340,7 @@ class TestCodexModelSync:
                 ["litellm: Codex keeps its own display names and service tiers: `codex --version` printed no version"],
             ),
         ],
-        ids=["nothing_configured", "only_an_input_limit_is_set", "served_catalog_fails", "codex_version_unreadable"],
+        ids=["nothing_configured", "served_catalog_fails", "codex_version_unreadable"],
     )
     def test_a_configured_name_left_on_the_installed_codex_values_is_reported(
         self, tmp_path, model_info, served, run, expected

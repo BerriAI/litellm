@@ -35,6 +35,14 @@ class PatchModelRequest(updateDeployment):
 
 
 class ModelGroupInfoProxy(ModelGroupInfo):
+    configured_max_input_tokens: tuple[int | None, ...] = Field(
+        default=(),
+        description=(
+            "The max_input_tokens each deployment a request to this model group can route to sets in its own "
+            "model_info, null for a deployment that sets none. Unlike max_input_tokens, a limit only the cost map "
+            "gives is left out"
+        ),
+    )
     supports_background_chat: bool = Field(
         default=False, description="Whether cache-backed background Responses runs are enabled for this model group"
     )

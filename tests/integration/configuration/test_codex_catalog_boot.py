@@ -344,9 +344,7 @@ def _catalog_override(argv: Sequence[JsonValue]) -> str | None:
 
 def test_lite_codex_writes_the_shared_catalog(gateway: Gateway, tmp_path: Path) -> None:
     """`lite codex` writes the installed Codex's own entry for a proxy model whose name is a stock slug and
-    the fallback entry for any other, each under the display name and service tiers the proxy serves for it. The
-    stock entry keeps the installed Codex's window, since a proxy that does not know the model serves its fallback
-    entry, whose window can be the cost map's."""
+    the fallback entry for any other, each under the display name and service tiers the proxy serves for it."""
     stock_slug: Final = f"codex-stock-{uuid.uuid4().hex}"
     stock_display_name: Final = "Stock Model via LiteLLM"
     stock_tiers: Final = [{"id": "priority", "name": "Fast", "description": "1.5x speed"}]
@@ -361,18 +359,12 @@ def test_lite_codex_writes_the_shared_catalog(gateway: Gateway, tmp_path: Path) 
                 "service_tiers": stock_tiers,
                 "default_service_tier": None,
                 "supported_reasoning_levels": [{"effort": "high", "description": "thinks longer"}],
-                "context_window": 272000,
-                "max_context_window": 1000000,
             }
         ]
     }
     launch_path, environment = _install_shim(tmp_path, stock)
     with gateway.scenario() as scenario:
-        _new_model(
-            scenario,
-            stock_slug,
-            {"service_tiers": ["ultrafast"], "display_name": stock_display_name, "max_input_tokens": 600000},
-        )
+        _new_model(scenario, stock_slug, {"service_tiers": ["ultrafast"], "display_name": stock_display_name})
         fallback: Final = scenario.model(model_info={"service_tiers": ["priority"]})
         key: Final = scenario.key(models=[stock_slug, fallback])
         completed: Final = _run_lite_codex(gateway, key, environment)
@@ -410,13 +402,11 @@ def test_lite_codex_writes_the_shared_catalog(gateway: Gateway, tmp_path: Path) 
         assert file_entries[stock_slug]["supported_reasoning_levels"] == [
             {"effort": "high", "description": "thinks longer"}
         ]
-        assert file_entries[stock_slug]["context_window"] == 272000, file_entries[stock_slug]
         assert file_entries[fallback]["service_tiers"] == [_generic_tier("priority")], file_entries[fallback]
         assert file_entries[fallback]["display_name"] == fallback, file_entries[fallback]
         assert string_value(file_entries[fallback]["base_instructions"]), fallback
         assert served[stock_slug]["service_tiers"] == [_generic_tier("ultrafast")], served[stock_slug]
         assert served[stock_slug]["display_name"] == stock_display_name, served[stock_slug]
-        assert served[stock_slug]["context_window"] == 600000, served[stock_slug]
         assert served[fallback]["service_tiers"] == [_generic_tier("priority")], served[fallback]
 
 

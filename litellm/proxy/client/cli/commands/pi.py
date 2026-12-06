@@ -50,11 +50,13 @@ class PiSyncError:
 
 @dataclass(frozen=True, slots=True)
 class ModelLimits:
-    """What /model_group/info says about one model group; `supported_reasoning_efforts` is None when unknown."""
+    """What /model_group/info says about one model group; `supported_reasoning_efforts` is None when unknown,
+    and `configured_max_input_tokens` holds the limit each deployment's own model_info sets, None where it sets none."""
 
     context_window: int | None
     max_tokens: int | None
     supported_reasoning_efforts: tuple[str, ...] | None = None
+    configured_max_input_tokens: tuple[int | None, ...] = ()
 
 
 _NonEmptyString = Annotated[str, StringConstraints(min_length=1)]
@@ -85,6 +87,7 @@ class _ModelGroup(LiteLLMBaseModel):
     max_input_tokens: float | None = None
     max_output_tokens: float | None = None
     supported_reasoning_efforts: tuple[str, ...] | None = None
+    configured_max_input_tokens: tuple[int | None, ...] = ()
 
 
 class _ModelGroupList(LiteLLMBaseModel):
@@ -163,6 +166,7 @@ def fetch_model_limits(
                 context_window=int(group.max_input_tokens) if group.max_input_tokens else None,
                 max_tokens=int(group.max_output_tokens) if group.max_output_tokens else None,
                 supported_reasoning_efforts=group.supported_reasoning_efforts,
+                configured_max_input_tokens=group.configured_max_input_tokens,
             )
             for group in listing.data
         }

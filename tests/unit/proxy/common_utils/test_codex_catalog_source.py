@@ -12,7 +12,7 @@ from litellm.proxy.common_utils.codex_catalog_source import (
     CodexCatalogSource,
     bundled_codex_stock,
 )
-from litellm.proxy.common_utils.codex_model_catalog import CODEX_BUNDLED_RELEASE, bundled_codex_models
+from litellm.proxy.common_utils.codex_model_catalog import bundled_codex_models
 
 _TTL: Final = 3600.0
 
@@ -90,10 +90,10 @@ async def test_each_codex_version_gets_its_own_release_and_a_missing_tag_does_no
 
     served: Final = {version: await source.stock(version) for version in ("0.166.0", "0.171.0-alpha.2", "0.0.0")}
 
-    assert {version: (list(stock.models), stock.instructions, stock.release) for version, stock in served.items()} == {
-        "0.166.0": (["gpt-from-0.166.0"], "prompt of 0.166.0", "0.166.0"),
-        "0.171.0-alpha.2": (["gpt-from-alpha"], "prompt of alpha", "0.171.0-alpha.2"),
-        "0.0.0": (list(bundled_codex_models()), bundled_codex_stock().instructions, CODEX_BUNDLED_RELEASE),
+    assert {version: (list(stock.models), stock.instructions) for version, stock in served.items()} == {
+        "0.166.0": (["gpt-from-0.166.0"], "prompt of 0.166.0"),
+        "0.171.0-alpha.2": (["gpt-from-alpha"], "prompt of alpha"),
+        "0.0.0": (list(bundled_codex_models()), bundled_codex_stock().instructions),
     }
 
 

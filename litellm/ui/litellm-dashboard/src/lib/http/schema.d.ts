@@ -42918,6 +42918,12 @@ export interface components {
         ModelGroupInfoProxy: {
             /** Configurable Clientside Auth Params */
             configurable_clientside_auth_params?: (string | components["schemas"]["ConfigurableClientsideParamsCustomAuth-Output"])[] | null;
+            /**
+             * Configured Max Input Tokens
+             * @description The max_input_tokens each deployment a request to this model group can route to sets in its own model_info, null for a deployment that sets none. Unlike max_input_tokens, a limit only the cost map gives is left out
+             * @default []
+             */
+            configured_max_input_tokens: (number | null)[];
             /** Custom Metadata */
             custom_metadata?: {
                 [key: string]: string | number | boolean;

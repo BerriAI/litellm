@@ -1683,6 +1683,53 @@ def test_get_model_group_info_serves_the_target_groups_custom_fields_on_an_alias
     }
 
 
+@pytest.mark.parametrize(
+    ("team_id", "expected"),
+    [
+        (None, {"terra": (922000, None), "terra-alias": (922000, None), "plain": (None,)}),
+        ("team-a", {"terra": (922000, None, 400000), "terra-alias": (922000, None, 400000), "plain": (None,)}),
+    ],
+    ids=["no_team", "team_deployment_included"],
+)
+def test_get_model_group_info_lists_the_max_input_tokens_each_routable_deployment_sets_itself(
+    team_id: str | None, expected: dict[str, tuple[int | None, ...]]
+) -> None:
+    from litellm.proxy.proxy_server import get_model_group_info
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "terra",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake-0"},
+                "model_info": {"max_input_tokens": 922000},
+            },
+            {"model_name": "terra", "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake-1"}},
+            {
+                "model_name": "terra",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake-2"},
+                "model_info": {"max_input_tokens": 400000, "team_id": "team-a"},
+            },
+            {
+                "model_name": "plain",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake-3"},
+                "model_info": {
+                    "key": "gpt-4o",
+                    "max_input_tokens": litellm.model_cost["gpt-4o"]["max_input_tokens"],
+                },
+            },
+        ],
+        model_group_alias={"terra-alias": "terra"},
+    )
+
+    groups: Final = get_model_group_info(
+        llm_router=router, all_models_str=list(expected), model_group=None, team_id=team_id
+    )
+
+    by_name: Final = {group.model_group: group for group in groups}
+    assert {name: group.configured_max_input_tokens for name, group in by_name.items()} == expected
+    assert by_name["plain"].max_input_tokens == litellm.model_cost["gpt-4o"]["max_input_tokens"]
+
+
 @pytest.fixture
 def mock_team_data():
     return [

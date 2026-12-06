@@ -67,9 +67,7 @@ if TYPE_CHECKING:
     from litellm.types.proxy.model_listing import ModelInfoResponse
 
 CODEX_BASE_INSTRUCTIONS_PATH: Final = Path(__file__).with_name("codex_base_instructions.md")
-CODEX_BUNDLED_RELEASE: Final = "0.166.0"
-CODEX_BUNDLED_MODELS_PATH: Final = Path(__file__).with_name(f"codex_bundled_models_{CODEX_BUNDLED_RELEASE}.json")
-CODEX_CATALOG_RELEASE_HEADER: Final = "x-litellm-codex-catalog-release"
+CODEX_BUNDLED_MODELS_PATH: Final = Path(__file__).with_name("codex_bundled_models_0.166.0.json")
 CodexBedrockEndpoint: TypeAlias = Literal["bedrock", "bedrock_mantle"]
 CODEX_BEDROCK_MODELS_MINIMAL_CLIENT_VERSION: Final = "0.148.0"
 CODEX_BEDROCK_MODELS_PATHS: Final[Mapping[CodexBedrockEndpoint, Path]] = MappingProxyType(
