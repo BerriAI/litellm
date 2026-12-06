@@ -11,6 +11,7 @@ use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::policy::{
     ClientCredentials, ClientCredentialsMode, DeploymentParams, RoutingPolicy,
 };
+use litellm_test_suite::fake_ollama::{Behavior, FakeOllama, Step};
 use litellm_test_suite::faults::{Fault, FaultProxy};
 use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::{Value, json};
@@ -325,6 +326,177 @@ async fn num_retries_narrowed() {
             "{wider:?}"
         );
         assert_eq!(attempts(&rig), 6);
+        rig.close().await;
+    })
+    .await;
+}
+
+/// A.3.13.1 `disable_fallbacks` (only narrows): a failure that would reach the group's fallback
+/// group stops at the original group when the request turns fallbacks off, and reaches it when not.
+#[tokio::test]
+async fn disable_fallbacks_keeps_a_failed_call_off_the_fallback_group_that_it_would_otherwise_reach()
+{
+    bounded(async {
+        let mut rig = Rig::open("inf_disable_fallbacks", Setup::default()).await;
+        let (first_proxy, second_proxy) = (recorder().await, recorder().await);
+        let second = rig.group("backup", ModelGroupKind::Exact, quick(|_| {})).await;
+        rig.deployment(second, "mistral", base_of(second_proxy.addr()), "mistral-small-latest")
+            .await;
+        let first = rig
+            .group("primary", ModelGroupKind::Exact, quick(|r| r.fallbacks.generic = vec![second]))
+            .await;
+        rig.deployment(first, "mistral", base_of(first_proxy.addr()), "mistral-small-latest")
+            .await;
+        rig.publish().await;
+        let off = rig
+            .call(
+                with("primary", json!({"num_retries": 0, "disable_fallbacks": true})),
+                &[],
+            )
+            .await;
+        assert!(matches!(off, Err(AppError::Upstream(_))), "{off:?}");
+        assert_eq!(first_proxy.captured_requests().len(), 1, "the original group was called");
+        assert!(
+            second_proxy.captured_requests().is_empty(),
+            "fallbacks turned off never reach the fallback group"
+        );
+        let on = rig
+            .call(with("primary", json!({"num_retries": 0})), &[])
+            .await;
+        assert!(matches!(on, Err(AppError::Upstream(_))), "{on:?}");
+        assert_eq!(
+            second_proxy.captured_requests().len(),
+            1,
+            "without the control the same failure reaches the fallback group"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+/// How long the slow upstream of the timeout cases holds its answer back.
+const SLOW_ANSWER: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+fn ollama_answer() -> Value {
+    json!({ "model": "llama3", "created_at": "2026-11-05T10:00:00Z",
+            "message": { "role": "assistant", "content": "hello" }, "done": true,
+            "done_reason": "stop", "prompt_eval_count": 11, "eval_count": 3 })
+}
+
+async fn ollama_group(rig: &mut Rig, name: &str, upstream: &FakeOllama) {
+    let group = rig.group(name, ModelGroupKind::Exact, quick(|_| {})).await;
+    rig.deployment(
+        group,
+        "ollama",
+        url::Url::parse(&upstream.base_url()).unwrap(),
+        "llama3",
+    )
+    .await;
+    rig.publish().await;
+}
+
+/// A.3.13.1 `timeout`, `request_timeout` and `x-litellm-timeout` (`Narrow`, mapped to
+/// `total_non_stream`): each, shorter than a slow upstream, ends the call with a timeout before the
+/// upstream answers, and the failure is the request's (§8.3), so the one deployment is not cooled
+/// and the next call without the control is served.
+#[tokio::test]
+async fn a_request_timeout_shorter_than_a_slow_upstream_ends_the_call_as_a_timeout_and_never_cools_the_deployment()
+ {
+    bounded(async {
+        let mut rig = Rig::open("inf_request_timeout", Setup::default()).await;
+        let upstream = FakeOllama::start(Behavior::After(
+            SLOW_ANSWER,
+            Box::new(Behavior::Json(ollama_answer())),
+        ))
+        .await
+        .unwrap();
+        ollama_group(&mut rig, "slow", &upstream).await;
+        let narrow = json!({"num_retries": 0, "disable_fallbacks": true});
+        let cases: [(&str, Value, Vec<(&str, &str)>); 3] = [
+            (
+                "timeout",
+                json!({"timeout": 0.3, "num_retries": 0, "disable_fallbacks": true}),
+                Vec::new(),
+            ),
+            (
+                "request_timeout",
+                json!({"request_timeout": 0.3, "num_retries": 0, "disable_fallbacks": true}),
+                Vec::new(),
+            ),
+            ("x-litellm-timeout", narrow.clone(), vec![("x-litellm-timeout", "0.3")]),
+        ];
+        for (control, litellm, headers) in cases {
+            let started = std::time::Instant::now();
+            let outcome = rig.call(with("slow", litellm), &headers).await;
+            assert!(
+                matches!(&outcome, Err(AppError::Upstream(e)) if e.class == UpstreamErrorClass::Timeout),
+                "{control}: {outcome:?}"
+            );
+            assert!(
+                started.elapsed() < SLOW_ANSWER,
+                "{control}: the call ended at the request's timeout, not the upstream's answer: {:?}",
+                started.elapsed()
+            );
+        }
+        assert_eq!(upstream.requests_to("/api/chat").len(), 3);
+        let served = rig.call(with("slow", narrow), &[]).await;
+        assert!(
+            matches!(&served, Ok(response) if response.status == 200),
+            "a timeout the caller chose does not cool the deployment: {served:?}"
+        );
+        assert_eq!(upstream.requests_to("/api/chat").len(), 4);
+        rig.close().await;
+    })
+    .await;
+}
+
+/// A.3.13.1 `stream_timeout` and `x-litellm-stream-timeout` (`Narrow`, mapped to `ttft` and
+/// `idle`): a stream whose upstream goes silent after its first frame ends at the request's idle
+/// timeout with an error and without the terminator.
+#[tokio::test]
+async fn a_stream_timeout_shorter_than_a_silent_upstream_ends_the_stream_with_an_error_and_no_done()
+{
+    bounded(async {
+        let mut rig = Rig::open("inf_stream_timeout", Setup::default()).await;
+        let frame = Step::Line(
+            json!({ "model": "llama3", "created_at": "2026-11-05T10:00:00Z",
+                    "message": { "role": "assistant", "content": "hel" }, "done": false })
+            .to_string(),
+        );
+        let upstream = FakeOllama::start(Behavior::Stream(vec![frame, Step::Hang]))
+            .await
+            .unwrap();
+        ollama_group(&mut rig, "silent", &upstream).await;
+        let streamed = |litellm: Value| {
+            json!({"model": "silent", "stream": true, "max_tokens": 5,
+                   "messages": [{"role": "user", "content": "hi"}], "litellm": litellm})
+        };
+        let cases: [(&str, Value, Vec<(&str, &str)>); 2] = [
+            (
+                "stream_timeout",
+                json!({"stream_timeout": 0.3, "num_retries": 0, "disable_fallbacks": true}),
+                Vec::new(),
+            ),
+            (
+                "x-litellm-stream-timeout",
+                json!({"num_retries": 0, "disable_fallbacks": true}),
+                vec![("x-litellm-stream-timeout", "0.3")],
+            ),
+        ];
+        for (control, litellm, headers) in cases {
+            let started = std::time::Instant::now();
+            let response = rig.call(streamed(litellm), &headers).await.unwrap();
+            let frames = super::stream::all_frames(super::stream::body_of(response)).await;
+            let body = frames.concat();
+            assert!(body.contains("hel"), "{control}: {body}");
+            assert!(body.contains("\"error\""), "{control}: the stream ends with an error: {body}");
+            assert!(!body.contains("[DONE]"), "{control}: {body}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "{control}: the silent stream ended at the request's idle timeout: {:?}",
+                started.elapsed()
+            );
+        }
         rig.close().await;
     })
     .await;
