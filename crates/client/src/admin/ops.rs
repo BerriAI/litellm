@@ -475,6 +475,7 @@ pub const OPS: &[Op] = &[
     Op { id: "put_admin_v1_sandbox_tools_id", method: "PUT", path: "/admin/v1/sandbox-tools/{id}" },
     Op { id: "get_admin_v1_search_tools", method: "GET", path: "/admin/v1/search-tools" },
     Op { id: "post_admin_v1_search_tools", method: "POST", path: "/admin/v1/search-tools" },
+    Op { id: "get_admin_v1_search_tools_callable", method: "GET", path: "/admin/v1/search-tools/callable" },
     Op { id: "get_admin_v1_search_tools_providers", method: "GET", path: "/admin/v1/search-tools/providers" },
     Op { id: "delete_admin_v1_search_tools_id", method: "DELETE", path: "/admin/v1/search-tools/{id}" },
     Op { id: "get_admin_v1_search_tools_id", method: "GET", path: "/admin/v1/search-tools/{id}" },

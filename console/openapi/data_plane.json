@@ -4016,12 +4016,89 @@
           }
         }
       },
+      "post": {
+        "tags": [
+          "vector_stores"
+        ],
+        "summary": "POST /indexes/{id}/files/{file_id}",
+        "operationId": "post_indexes_id_files_file_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
       "delete": {
         "tags": [
           "vector_stores"
         ],
         "summary": "DELETE /indexes/{id}/files/{file_id}",
         "operationId": "delete_indexes_id_files_file_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/indexes/{id}/files/{file_id}/content": {
+      "get": {
+        "tags": [
+          "vector_stores"
+        ],
+        "summary": "GET /indexes/{id}/files/{file_id}/content",
+        "operationId": "get_indexes_id_files_file_id_content",
         "parameters": [
           {
             "name": "id",
@@ -5528,6 +5605,42 @@
         "parameters": [
           {
             "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/models/{spec}": {
+      "post": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "POST /models/{*spec}",
+        "operationId": "post_models_spec",
+        "parameters": [
+          {
+            "name": "spec",
             "in": "path",
             "required": true,
             "schema": {
@@ -7080,12 +7193,89 @@
           }
         }
       },
+      "post": {
+        "tags": [
+          "vector_stores"
+        ],
+        "summary": "POST /openai/v1/indexes/{id}/files/{file_id}",
+        "operationId": "post_openai_v1_indexes_id_files_file_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
       "delete": {
         "tags": [
           "vector_stores"
         ],
         "summary": "DELETE /openai/v1/indexes/{id}/files/{file_id}",
         "operationId": "delete_openai_v1_indexes_id_files_file_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/openai/v1/indexes/{id}/files/{file_id}/content": {
+      "get": {
+        "tags": [
+          "vector_stores"
+        ],
+        "summary": "GET /openai/v1/indexes/{id}/files/{file_id}/content",
+        "operationId": "get_openai_v1_indexes_id_files_file_id_content",
         "parameters": [
           {
             "name": "id",
@@ -8284,12 +8474,89 @@
           }
         }
       },
+      "post": {
+        "tags": [
+          "vector_stores"
+        ],
+        "summary": "POST /openai/v1/vector_stores/{id}/files/{file_id}",
+        "operationId": "post_openai_v1_vector_stores_id_files_file_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
       "delete": {
         "tags": [
           "vector_stores"
         ],
         "summary": "DELETE /openai/v1/vector_stores/{id}/files/{file_id}",
         "operationId": "delete_openai_v1_vector_stores_id_files_file_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/openai/v1/vector_stores/{id}/files/{file_id}/content": {
+      "get": {
+        "tags": [
+          "vector_stores"
+        ],
+        "summary": "GET /openai/v1/vector_stores/{id}/files/{file_id}/content",
+        "operationId": "get_openai_v1_vector_stores_id_files_file_id_content",
         "parameters": [
           {
             "name": "id",
@@ -13043,12 +13310,89 @@
           }
         }
       },
+      "post": {
+        "tags": [
+          "vector_stores"
+        ],
+        "summary": "POST /v1/indexes/{id}/files/{file_id}",
+        "operationId": "post_v1_indexes_id_files_file_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
       "delete": {
         "tags": [
           "vector_stores"
         ],
         "summary": "DELETE /v1/indexes/{id}/files/{file_id}",
         "operationId": "delete_v1_indexes_id_files_file_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/files/{file_id}/content": {
+      "get": {
+        "tags": [
+          "vector_stores"
+        ],
+        "summary": "GET /v1/indexes/{id}/files/{file_id}/content",
+        "operationId": "get_v1_indexes_id_files_file_id_content",
         "parameters": [
           {
             "name": "id",
@@ -15196,12 +15540,89 @@
           }
         }
       },
+      "post": {
+        "tags": [
+          "vector_stores"
+        ],
+        "summary": "POST /v1/vector_stores/{id}/files/{file_id}",
+        "operationId": "post_v1_vector_stores_id_files_file_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
       "delete": {
         "tags": [
           "vector_stores"
         ],
         "summary": "DELETE /v1/vector_stores/{id}/files/{file_id}",
         "operationId": "delete_v1_vector_stores_id_files_file_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/vector_stores/{id}/files/{file_id}/content": {
+      "get": {
+        "tags": [
+          "vector_stores"
+        ],
+        "summary": "GET /v1/vector_stores/{id}/files/{file_id}/content",
+        "operationId": "get_v1_vector_stores_id_files_file_id_content",
         "parameters": [
           {
             "name": "id",
@@ -16269,12 +16690,89 @@
           }
         }
       },
+      "post": {
+        "tags": [
+          "vector_stores"
+        ],
+        "summary": "POST /vector_stores/{id}/files/{file_id}",
+        "operationId": "post_vector_stores_id_files_file_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
       "delete": {
         "tags": [
           "vector_stores"
         ],
         "summary": "DELETE /vector_stores/{id}/files/{file_id}",
         "operationId": "delete_vector_stores_id_files_file_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/vector_stores/{id}/files/{file_id}/content": {
+      "get": {
+        "tags": [
+          "vector_stores"
+        ],
+        "summary": "GET /vector_stores/{id}/files/{file_id}/content",
+        "operationId": "get_vector_stores_id_files_file_id_content",
         "parameters": [
           {
             "name": "id",

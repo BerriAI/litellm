@@ -20620,6 +20620,37 @@
         }
       }
     },
+    "/admin/v1/search-tools/callable": {
+      "get": {
+        "tags": [
+          "search-tools"
+        ],
+        "summary": "search-tools: callable",
+        "operationId": "get_admin_v1_search_tools_callable",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallableSearchToolViewPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/search-tools/providers": {
       "get": {
         "tags": [
@@ -28339,6 +28370,57 @@
           }
         }
       },
+      "CallableSearchToolView": {
+        "type": "object",
+        "description": "A search tool as a caller names it: no credential, no settings, no fallbacks.",
+        "required": [
+          "id",
+          "name",
+          "provider",
+          "info"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "info": {
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner_org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": "string"
+          }
+        }
+      },
+      "CallableSearchToolViewPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CallableSearchToolView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "CaptureCheckView": {
         "type": "object",
         "description": "Captured against billed spend of one provider and day; `ratio` is null when nothing was billed.",
@@ -35800,6 +35882,13 @@
               "type": "object"
             }
           },
+          "navigation": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The `ui-settings` page lists that bind this caller: `nav_visibility` (pages the navigation\nlists) and `page_access` (pages the console opens); an empty list sets no limit, both are\nempty for a holder of `ui_settings:write`; null when they could not be read (the console\nthen opens no page)."
+          },
           "orgs": {
             "type": "array",
             "items": {
@@ -40550,7 +40639,9 @@
       "SandboxProfileCreateBody": {
         "type": "object",
         "required": [
-          "name"
+          "name",
+          "price_per_second",
+          "price_per_session"
         ],
         "properties": {
           "allowed_harnesses": {
@@ -40647,17 +40738,12 @@
             "minimum": 0
           },
           "price_per_second": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "A decimal, as a number or a string."
+            "type": "string",
+            "description": "Required: a decimal, as a number or a string; 0 for a free profile."
           },
           "price_per_session": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string",
+            "description": "Required: a decimal, as a number or a string; 0 for a free profile."
           }
         },
         "additionalProperties": false
@@ -40667,7 +40753,9 @@
         "required": [
           "backend",
           "max_session_seconds",
-          "max_turn_seconds"
+          "max_turn_seconds",
+          "price_per_second",
+          "price_per_session"
         ],
         "properties": {
           "allowed_harnesses": {
@@ -40737,17 +40825,12 @@
             "minimum": 0
           },
           "price_per_second": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "A decimal, as a number or a string."
+            "type": "string",
+            "description": "Required: a decimal, as a number or a string; 0 for a free profile."
           },
           "price_per_session": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string",
+            "description": "Required: a decimal, as a number or a string; 0 for a free profile."
           }
         },
         "additionalProperties": false
@@ -40763,6 +40846,9 @@
           "max_turn_seconds",
           "egress_policy",
           "allowed_harnesses",
+          "price_per_second",
+          "price_per_session",
+          "price_unstated",
           "created_at",
           "updated_at",
           "version"
@@ -40848,16 +40934,14 @@
             "minimum": 0
           },
           "price_per_second": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "price_per_session": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
+          },
+          "price_unstated": {
+            "type": "boolean",
+            "description": "The profile was written before prices were required and bills 0 until it is repriced."
           },
           "updated_at": {
             "type": "string"
@@ -41971,6 +42055,17 @@
           "target_type": {
             "type": "string",
             "description": "`key`, `team` or `user`."
+          },
+          "verdicts": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ShadowEvalSliceView",
+                "description": "This target's own verdicts (`group` is the target id); on the read of one job only, `null`\nin a list and while the leg has no judged attempt."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -42030,6 +42125,71 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "ShadowEvalSliceView": {
+        "type": "object",
+        "description": "The judged attempts of one slice of a job (error attempts left out).",
+        "required": [
+          "group",
+          "turns",
+          "real_win_rate_pct",
+          "shadow_win_rate_pct",
+          "tie_rate_pct",
+          "avg_judge_confidence",
+          "real_spend",
+          "shadow_spend",
+          "cache_hit_turns",
+          "unpriced_turns"
+        ],
+        "properties": {
+          "avg_judge_confidence": {
+            "type": "number",
+            "format": "double",
+            "description": "Mean of the recorded judge confidences, three decimals."
+          },
+          "cache_hit_turns": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Judged turns the response cache served; left out of both spends.",
+            "minimum": 0
+          },
+          "group": {
+            "type": "string",
+            "description": "The tier (`UNCLASSIFIED` when the real turn was not classified), the model that served the\nreal arm, the router group id (`unknown` when not recorded), or the target id."
+          },
+          "real_spend": {
+            "type": "string",
+            "description": "What the real arm cost on the turns the response cache did not serve: the call plus the\nclassifier cost that was reported."
+          },
+          "real_win_rate_pct": {
+            "type": "number",
+            "format": "double",
+            "description": "Share of judged turns the real arm won, in percent with one decimal."
+          },
+          "shadow_spend": {
+            "type": "string",
+            "description": "What the shadow arm cost on the same turns, the judge left out."
+          },
+          "shadow_win_rate_pct": {
+            "type": "number",
+            "format": "double"
+          },
+          "tie_rate_pct": {
+            "type": "number",
+            "format": "double"
+          },
+          "turns": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "unpriced_turns": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Judged turns whose real-arm classifier cost was not recorded; `real_spend` counts that cost\nas nothing on them.",
+            "minimum": 0
           }
         }
       },
@@ -42127,6 +42287,83 @@
         },
         "additionalProperties": false
       },
+      "ShadowEvalSummariesView": {
+        "type": "object",
+        "description": "A job's verdicts, computed at read time from its judged attempts.",
+        "required": [
+          "by_tier",
+          "by_model",
+          "by_router",
+          "judged",
+          "unpriced_turns",
+          "errors",
+          "judge_cost",
+          "overall_shadow_win_rate_pct",
+          "overall_tie_rate_pct",
+          "sampled_real_spend",
+          "sampled_shadow_spend",
+          "funnel"
+        ],
+        "properties": {
+          "by_model": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShadowEvalSliceView"
+            },
+            "description": "By the model that served the real arm."
+          },
+          "by_router": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShadowEvalSliceView"
+            },
+            "description": "By router arm; every arm of a job is judged on the same sampled turns."
+          },
+          "by_tier": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShadowEvalSliceView"
+            }
+          },
+          "errors": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "funnel": {
+            "$ref": "#/components/schemas/ShadowEvalFunnelView",
+            "description": "The funnel summed over the legs."
+          },
+          "judge_cost": {
+            "type": "string"
+          },
+          "judged": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "overall_shadow_win_rate_pct": {
+            "type": "number",
+            "format": "double"
+          },
+          "overall_tie_rate_pct": {
+            "type": "number",
+            "format": "double"
+          },
+          "sampled_real_spend": {
+            "type": "string"
+          },
+          "sampled_shadow_spend": {
+            "type": "string"
+          },
+          "unpriced_turns": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Judged turns whose real-arm classifier cost was not recorded.",
+            "minimum": 0
+          }
+        }
+      },
       "ShadowEvalView": {
         "type": "object",
         "required": [
@@ -42189,6 +42426,17 @@
           },
           "shadow_percentage": {
             "type": "string"
+          },
+          "summaries": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ShadowEvalSummariesView",
+                "description": "On the read of one job only; `null` in a list and while nothing was judged."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },

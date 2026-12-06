@@ -752,6 +752,23 @@ pub struct CachePolicyReply {
     pub cache_policy: CachePolicyBody,
     pub version: i64,
 }
+#[doc = "A search tool as a caller names it: no credential, no settings, no fallbacks."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct CallableSearchToolView {
+    pub id: ::std::string::String,
+    pub info: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
+    pub name: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub owner_org_id: ::std::option::Option<::std::string::String>,
+    pub provider: ::std::string::String,
+}
+#[doc = "`CallableSearchToolViewPage`"]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct CallableSearchToolViewPage {
+    pub items: ::std::vec::Vec<CallableSearchToolView>,
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub next_cursor: ::std::option::Option<::std::string::String>,
+}
 #[doc = "Captured against billed spend of one provider and day; `ratio` is null when nothing was billed."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct CaptureCheckView {
@@ -3257,6 +3274,10 @@ pub struct MeReply {
     pub caller: ::std::string::String,
     pub features: ::std::collections::HashMap<::std::string::String, bool>,
     pub grants: ::std::vec::Vec<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
+    #[doc = "The `ui-settings` page lists that bind this caller: `nav_visibility` (pages the navigation\nlists) and `page_access` (pages the console opens); an empty list sets no limit, both are\nempty for a holder of `ui_settings:write`; null when they could not be read (the console\nthen opens no page)."]
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub navigation:
+        ::std::option::Option<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
     pub orgs: ::std::vec::Vec<::std::string::String>,
     pub permissions: ::std::vec::Vec<::std::string::String>,
     pub roles: ::std::vec::Vec<::serde_json::Map<::std::string::String, ::serde_json::Value>>,
@@ -4894,11 +4915,10 @@ pub struct SandboxProfileCreateBody {
     pub parent_profile_id: ::std::option::Option<::std::string::String>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub pids: ::std::option::Option<i32>,
-    #[doc = "A decimal, as a number or a string."]
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub price_per_second: ::std::option::Option<::std::string::String>,
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub price_per_session: ::std::option::Option<::std::string::String>,
+    #[doc = "Required: a decimal, as a number or a string; 0 for a free profile."]
+    pub price_per_second: ::std::string::String,
+    #[doc = "Required: a decimal, as a number or a string; 0 for a free profile."]
+    pub price_per_session: ::std::string::String,
 }
 #[doc = "`SandboxProfilePutBody`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -4921,11 +4941,10 @@ pub struct SandboxProfilePutBody {
     pub memory_mib: ::std::option::Option<i64>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub pids: ::std::option::Option<i32>,
-    #[doc = "A decimal, as a number or a string."]
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub price_per_second: ::std::option::Option<::std::string::String>,
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub price_per_session: ::std::option::Option<::std::string::String>,
+    #[doc = "Required: a decimal, as a number or a string; 0 for a free profile."]
+    pub price_per_second: ::std::string::String,
+    #[doc = "Required: a decimal, as a number or a string; 0 for a free profile."]
+    pub price_per_session: ::std::string::String,
 }
 #[doc = "A sandbox profile; decimals (`cpu` and the prices) are strings."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -4952,10 +4971,10 @@ pub struct SandboxProfileView {
     pub parent_profile_id: ::std::option::Option<::std::string::String>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub pids: ::std::option::Option<i32>,
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub price_per_second: ::std::option::Option<::std::string::String>,
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub price_per_session: ::std::option::Option<::std::string::String>,
+    pub price_per_second: ::std::string::String,
+    pub price_per_session: ::std::string::String,
+    #[doc = "The profile was written before prices were required and bills 0 until it is repriced."]
+    pub price_unstated: bool,
     pub updated_at: ::std::string::String,
     pub version: i64,
 }
@@ -5335,6 +5354,8 @@ pub struct ShadowEvalLegView {
     pub target_id: ::std::string::String,
     #[doc = "`key`, `team` or `user`."]
     pub target_type: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub verdicts: ::std::option::Option<ShadowEvalSliceView>,
 }
 #[doc = "`ShadowEvalOutcomesView`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -5352,6 +5373,27 @@ pub struct ShadowEvalPage {
     pub items: ::std::vec::Vec<ShadowEvalView>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub next_cursor: ::std::option::Option<::std::string::String>,
+}
+#[doc = "The judged attempts of one slice of a job (error attempts left out)."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct ShadowEvalSliceView {
+    #[doc = "Mean of the recorded judge confidences, three decimals."]
+    pub avg_judge_confidence: f64,
+    #[doc = "Judged turns the response cache served; left out of both spends."]
+    pub cache_hit_turns: i64,
+    #[doc = "The tier (`UNCLASSIFIED` when the real turn was not classified), the model that served the\nreal arm, the router group id (`unknown` when not recorded), or the target id."]
+    pub group: ::std::string::String,
+    #[doc = "What the real arm cost on the turns the response cache did not serve: the call plus the\nclassifier cost that was reported."]
+    pub real_spend: ::std::string::String,
+    #[doc = "Share of judged turns the real arm won, in percent with one decimal."]
+    pub real_win_rate_pct: f64,
+    #[doc = "What the shadow arm cost on the same turns, the judge left out."]
+    pub shadow_spend: ::std::string::String,
+    pub shadow_win_rate_pct: f64,
+    pub tie_rate_pct: f64,
+    pub turns: i64,
+    #[doc = "Judged turns whose real-arm classifier cost was not recorded; `real_spend` counts that cost\nas nothing on them."]
+    pub unpriced_turns: i64,
 }
 #[doc = "`ShadowEvalStartBody`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -5389,6 +5431,26 @@ pub struct ShadowEvalStartBody {
     #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
     pub user_ids: ::std::vec::Vec<::std::string::String>,
 }
+#[doc = "A job's verdicts, computed at read time from its judged attempts."]
+#[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+pub struct ShadowEvalSummariesView {
+    #[doc = "By the model that served the real arm."]
+    pub by_model: ::std::vec::Vec<ShadowEvalSliceView>,
+    #[doc = "By router arm; every arm of a job is judged on the same sampled turns."]
+    pub by_router: ::std::vec::Vec<ShadowEvalSliceView>,
+    pub by_tier: ::std::vec::Vec<ShadowEvalSliceView>,
+    pub errors: i64,
+    #[doc = "The funnel summed over the legs."]
+    pub funnel: ShadowEvalFunnelView,
+    pub judge_cost: ::std::string::String,
+    pub judged: i64,
+    pub overall_shadow_win_rate_pct: f64,
+    pub overall_tie_rate_pct: f64,
+    pub sampled_real_spend: ::std::string::String,
+    pub sampled_shadow_spend: ::std::string::String,
+    #[doc = "Judged turns whose real-arm classifier cost was not recorded."]
+    pub unpriced_turns: i64,
+}
 #[doc = "`ShadowEvalView`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
 pub struct ShadowEvalView {
@@ -5406,6 +5468,8 @@ pub struct ShadowEvalView {
     pub org_id: ::std::option::Option<::std::string::String>,
     pub router_group_ids: ::std::vec::Vec<::std::string::String>,
     pub shadow_percentage: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub summaries: ::std::option::Option<ShadowEvalSummariesView>,
 }
 #[doc = "A hosted skill as listed and shown."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]

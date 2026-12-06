@@ -5465,6 +5465,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/v1/search-tools/callable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** search-tools: callable */
+        get: operations["get_admin_v1_search_tools_callable"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/v1/search-tools/providers": {
         parameters: {
             query?: never;
@@ -7509,6 +7526,18 @@ export interface components {
             /** Format: int64 */
             version: number;
         };
+        /** @description A search tool as a caller names it: no credential, no settings, no fallbacks. */
+        CallableSearchToolView: {
+            id: string;
+            info: Record<string, never>;
+            name: string;
+            owner_org_id?: string | null;
+            provider: string;
+        };
+        CallableSearchToolViewPage: {
+            items: components["schemas"]["CallableSearchToolView"][];
+            next_cursor: string | null;
+        };
         /** @description Captured against billed spend of one provider and day; `ratio` is null when nothing was billed. */
         CaptureCheckView: {
             billed: string;
@@ -9413,6 +9442,13 @@ export interface components {
                 [key: string]: boolean;
             };
             grants: Record<string, never>[];
+            /**
+             * @description The `ui-settings` page lists that bind this caller: `nav_visibility` (pages the navigation
+             *     lists) and `page_access` (pages the console opens); an empty list sets no limit, both are
+             *     empty for a holder of `ui_settings:write`; null when they could not be read (the console
+             *     then opens no page).
+             */
+            navigation?: Record<string, never> | null;
             orgs: string[];
             permissions: string[];
             roles: Record<string, never>[];
@@ -10580,9 +10616,10 @@ export interface components {
             parent_profile_id?: string | null;
             /** Format: int32 */
             pids?: number | null;
-            /** @description A decimal, as a number or a string. */
-            price_per_second?: string | null;
-            price_per_session?: string | null;
+            /** @description Required: a decimal, as a number or a string; 0 for a free profile. */
+            price_per_second: string;
+            /** @description Required: a decimal, as a number or a string; 0 for a free profile. */
+            price_per_session: string;
         };
         SandboxProfilePutBody: {
             allowed_harnesses?: string[];
@@ -10601,9 +10638,10 @@ export interface components {
             memory_mib?: number | null;
             /** Format: int32 */
             pids?: number | null;
-            /** @description A decimal, as a number or a string. */
-            price_per_second?: string | null;
-            price_per_session?: string | null;
+            /** @description Required: a decimal, as a number or a string; 0 for a free profile. */
+            price_per_second: string;
+            /** @description Required: a decimal, as a number or a string; 0 for a free profile. */
+            price_per_session: string;
         };
         /** @description A sandbox profile; decimals (`cpu` and the prices) are strings. */
         SandboxProfileView: {
@@ -10627,8 +10665,10 @@ export interface components {
             parent_profile_id?: string | null;
             /** Format: int32 */
             pids?: number | null;
-            price_per_second?: string | null;
-            price_per_session?: string | null;
+            price_per_second: string;
+            price_per_session: string;
+            /** @description The profile was written before prices were required and bills 0 until it is repriced. */
+            price_unstated: boolean;
             updated_at: string;
             /** Format: int64 */
             version: number;
@@ -10929,6 +10969,7 @@ export interface components {
             target_id: string;
             /** @description `key`, `team` or `user`. */
             target_type: string;
+            verdicts?: components["schemas"]["ShadowEvalSliceView"] | null;
         };
         ShadowEvalOutcomesView: {
             /** Format: int64 */
@@ -10945,6 +10986,48 @@ export interface components {
         ShadowEvalPage: {
             items: components["schemas"]["ShadowEvalView"][];
             next_cursor?: string | null;
+        };
+        /** @description The judged attempts of one slice of a job (error attempts left out). */
+        ShadowEvalSliceView: {
+            /**
+             * Format: double
+             * @description Mean of the recorded judge confidences, three decimals.
+             */
+            avg_judge_confidence: number;
+            /**
+             * Format: int64
+             * @description Judged turns the response cache served; left out of both spends.
+             */
+            cache_hit_turns: number;
+            /**
+             * @description The tier (`UNCLASSIFIED` when the real turn was not classified), the model that served the
+             *     real arm, the router group id (`unknown` when not recorded), or the target id.
+             */
+            group: string;
+            /**
+             * @description What the real arm cost on the turns the response cache did not serve: the call plus the
+             *     classifier cost that was reported.
+             */
+            real_spend: string;
+            /**
+             * Format: double
+             * @description Share of judged turns the real arm won, in percent with one decimal.
+             */
+            real_win_rate_pct: number;
+            /** @description What the shadow arm cost on the same turns, the judge left out. */
+            shadow_spend: string;
+            /** Format: double */
+            shadow_win_rate_pct: number;
+            /** Format: double */
+            tie_rate_pct: number;
+            /** Format: int64 */
+            turns: number;
+            /**
+             * Format: int64
+             * @description Judged turns whose real-arm classifier cost was not recorded; `real_spend` counts that cost
+             *     as nothing on them.
+             */
+            unpriced_turns: number;
         };
         ShadowEvalStartBody: {
             /** @description A reverse job's fixed comparison model. */
@@ -10969,6 +11052,32 @@ export interface components {
             team_ids?: string[];
             user_ids?: string[];
         };
+        /** @description A job's verdicts, computed at read time from its judged attempts. */
+        ShadowEvalSummariesView: {
+            /** @description By the model that served the real arm. */
+            by_model: components["schemas"]["ShadowEvalSliceView"][];
+            /** @description By router arm; every arm of a job is judged on the same sampled turns. */
+            by_router: components["schemas"]["ShadowEvalSliceView"][];
+            by_tier: components["schemas"]["ShadowEvalSliceView"][];
+            /** Format: int64 */
+            errors: number;
+            /** @description The funnel summed over the legs. */
+            funnel: components["schemas"]["ShadowEvalFunnelView"];
+            judge_cost: string;
+            /** Format: int64 */
+            judged: number;
+            /** Format: double */
+            overall_shadow_win_rate_pct: number;
+            /** Format: double */
+            overall_tie_rate_pct: number;
+            sampled_real_spend: string;
+            sampled_shadow_spend: string;
+            /**
+             * Format: int64
+             * @description Judged turns whose real-arm classifier cost was not recorded.
+             */
+            unpriced_turns: number;
+        };
         ShadowEvalView: {
             active: boolean;
             baseline_model?: string | null;
@@ -10982,6 +11091,7 @@ export interface components {
             org_id?: string | null;
             router_group_ids: string[];
             shadow_percentage: string;
+            summaries?: components["schemas"]["ShadowEvalSummariesView"] | null;
         };
         /** @description A hosted skill as listed and shown. */
         SkillAdminView: {
@@ -27295,6 +27405,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SearchToolView"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_admin_v1_search_tools_callable: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CallableSearchToolViewPage"];
                 };
             };
             /** @description Error */
