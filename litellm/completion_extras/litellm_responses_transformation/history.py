@@ -161,6 +161,11 @@ def _parsed_output_item(item: object) -> _OutputItem | None:
         return None
 
 
+def message_item_phase(item: object) -> Phase | None:
+    parsed: Final = _parsed_output_item(item)
+    return parsed.phase if isinstance(parsed, _OutputMessage) else None
+
+
 def _is_message(item: object) -> bool:
     try:
         _AnyMessage.model_validate(_as_json(item))
@@ -360,6 +365,8 @@ def _message_texts(entries: Sequence[_MessageEntry], content: str) -> tuple[tupl
 def _replay_message_texts(entries: Sequence[_MessageEntry], message: _ChatMessage) -> tuple[tuple[str, ...], ...]:
     commentary: Final = message.provider_specific_fields.commentary if message.provider_specific_fields else None
     if commentary is None:
+        if sum(sum(entry.parts) for entry in entries) == len(message.content or ""):
+            return _message_texts(entries, message.content or "")
         bounds: Final = tuple(
             accumulate(
                 (
@@ -393,6 +400,38 @@ def _replay_message_texts(entries: Sequence[_MessageEntry], message: _ChatMessag
 
 def _entry_texts(entry: _MessageEntry, source: str, offset: int) -> tuple[str, ...]:
     return _message_texts((entry,), source[offset : offset + sum(entry.parts)])[0]
+
+
+class _StoredReplay(_Frozen):
+    commentary: str | None = None
+    openai_responses_replay: _Replay
+
+
+def phased_message_texts(provider_specific_fields: object, content: str) -> tuple[tuple[str, Phase | None], ...]:
+    try:
+        stored: Final = _StoredReplay.model_validate(provider_specific_fields)
+    except ValidationError:
+        return ()
+    entries: Final = tuple(entry for entry in stored.openai_responses_replay.items if isinstance(entry, _MessageEntry))
+    visible: Final = tuple(entry for entry in entries if stored.commentary is None or entry.phase != "commentary")
+    if all(entry.phase is None for entry in visible):
+        return ()
+    lengths: Final = tuple(sum(entry.parts) for entry in visible)
+    separated: Final = stored.commentary is None and sum(lengths) != len(content)
+    bounds: Final = tuple(
+        accumulate(
+            (
+                length + (2 if separated and index and visible[index].phase == "commentary" else 0)
+                for index, length in enumerate(lengths)
+            ),
+            initial=0,
+        )
+    )
+    if bounds[-1] != len(content):
+        return ()
+    return tuple(
+        (content[start:end], entry.phase) for (start, end), entry in zip(pairwise(bounds), visible, strict=True)
+    )
 
 
 def _message_item(texts: Sequence[str], phase: Phase | None) -> Mapping[str, object]:

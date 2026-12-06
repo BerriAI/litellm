@@ -52,6 +52,7 @@ attributes! {
     /// Other names this entry is served under.
     aliases: Vec<String>,
     audio_transcription_config: String,
+    bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_strict_tools: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
     bedrock_output_config_effort_ceiling: EffortLevel,
@@ -67,6 +68,8 @@ attributes! {
     input_dbu_cost_per_token: Dbu,
     /// LiteLLM provider slug; one of https://docs.litellm.ai/docs/providers.
     litellm_provider: String,
+    /// Maximum input plus output tokens of one request, when the provider counts both against one shared window.
+    max_context_tokens: u64 as Count,
     /// Maximum prompt/context tokens the model accepts.
     max_input_tokens: u64 as Count,
     /// Maximum tokens the model can generate in one response.
@@ -75,6 +78,8 @@ attributes! {
     max_tokens: u64 as Count,
     /// Free-form notes about the entry (e.g. pricing derivation).
     metadata: BTreeMap<String, Value>,
+    /// Input tokens billed per request even when the prompt is shorter.
+    min_billed_input_tokens: u64 as Count,
     /// Primary API surface / task type of the model.
     mode: Mode,
     /// Databricks units, not USD.
@@ -97,6 +102,8 @@ attributes! {
     source: String,
     /// Model the provider recommends migrating to before `deprecation_date`, as a catalog key when one exists.
     successor_model: String,
+    /// Whether the provider keeps serving this name with `successor_model` after `deprecation_date` instead of shutting it down.
+    routes_to_successor: bool,
     /// URL of the provider page or feed `deprecation_date` was read from.
     deprecation_source: String,
     /// Audio container formats the model can return.
@@ -118,6 +125,7 @@ attributes! {
     token_count_responses_tool_framing: u64 as NumericCount,
     token_count_tokenizer: TokenCountTokenizer,
     token_count_tool_framing: u64 as NumericCount,
+    token_count_tool_template: TokenCountToolTemplate,
     /// Provider default tokens-per-minute limit.
     tpm: u64 as Count,
     use_openai_responses_path: bool,
@@ -163,6 +171,16 @@ pub enum FreeRequestPeriod {
 #[serde(rename_all = "snake_case")]
 pub enum TokenCountTokenizer {
     KimiK3,
+}
+
+/// Grok chat template whose tool rendering counts this entry's tools.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, Hash, strum::VariantArray)]
+pub enum TokenCountToolTemplate {
+    #[serde(rename = "grok-4.1")]
+    Grok41,
+    #[serde(rename = "grok-4.3")]
+    Grok43,
 }
 
 /// Whether web search is billed per query or per prompt.
@@ -311,6 +329,10 @@ mod tests {
     #[case::negative_dbu("input_dbu_cost_per_token", json!(-1), false)]
     #[case::successor_model("successor_model", json!("gpt-6-luna"), true)]
     #[case::successor_model_not_a_name("successor_model", json!(["gpt-6-luna"]), false)]
+    #[case::routes_to_successor("routes_to_successor", json!(true), true)]
+    #[case::routes_to_successor_not_a_flag("routes_to_successor", json!("yes"), false)]
+    #[case::reasoning_signer("bedrock_converse_reasoning_signer", json!("oai"), true)]
+    #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
     #[case::deprecation_source("deprecation_source", json!("https://developers.openai.com/api/docs/deprecations"), true)]
     #[case::deprecation_source_not_a_url_string("deprecation_source", json!(7), false)]
     #[case::thinking_on_by_default("thinking_on_by_default", json!(true), true)]
@@ -331,6 +353,8 @@ mod tests {
     #[case::responses_framing_as_a_flag("token_count_responses_framing", json!(false), false)]
     #[case::responses_tool_framing("token_count_responses_tool_framing", json!(267), true)]
     #[case::responses_tool_framing_written_as_text("token_count_responses_tool_framing", json!("267"), false)]
+    #[case::tool_template("token_count_tool_template", json!("grok-4.3"), true)]
+    #[case::unknown_tool_template("token_count_tool_template", json!("grok-9"), false)]
     fn each_attribute_reads_its_own_type(
         #[case] key: &str,
         #[case] value: Value,

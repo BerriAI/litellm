@@ -18,6 +18,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Mapping
 from typing import Final, Literal
 from unittest.mock import AsyncMock, patch
 
@@ -33,7 +34,8 @@ from litellm.batches.batch_utils import (
     calculate_batch_cost_and_usage,
     get_file_content_as_dictionary,
 )
-from litellm.cost_calculator import batch_cost_calculator
+from litellm.cost.batch.calculator import batch_cost_calculator
+from litellm.types.llms.openai import BatchInputFormat
 from litellm.types.utils import LiteLLMBatch, ModelInfo, Usage
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -573,7 +575,7 @@ def test_aggregate_counts_successful_and_failed_requests(monkeypatch):
 
 
 def test_aggregate_returns_batch_cost_usage_result_dataclass(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (0.4, 0.6))
     result = bu._aggregate_batch_cost_usage_models(
@@ -596,7 +598,7 @@ def test_aggregate_returns_batch_cost_usage_result_dataclass(monkeypatch):
 
 def test_cost_without_model_info_prices_each_row_by_its_response_model(monkeypatch):
     # model_info is None -> batch_cost_calculator per successful row, model from the response body.
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     calls = []
 
@@ -648,7 +650,7 @@ def test_empty_body_line_does_not_zero_whole_batch():
 
 def test_cost_from_content_model_info_path(monkeypatch):
     # model_info set -> batch_cost_calculator(prompt_cost, completion_cost).
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (0.1, 0.2))
     rows = [
@@ -669,7 +671,7 @@ def test_aggregate_consumes_entries_in_a_single_pass(monkeypatch):
     """A one-shot generator: any implementation that iterates the entries twice
     (e.g. separate cost and usage passes) sees nothing on the second pass and
     returns wrong totals for at least one of cost/usage/models."""
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (0.25, 0.25))
     one_shot = (row for row in [_success_row(usage=_usage(10, 5)), _failed_row(), _success_row(usage=_usage(20, 10))])
@@ -740,7 +742,7 @@ async def test_calculate_vertex_disable_transform_needs_model_name(monkeypatch):
 
 
 def test_vertex_cost_and_usage_aggregation(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (0.1, 0.2))
     responses = [
@@ -814,7 +816,7 @@ def test_vertex_batch_usage_preserves_modality_token_details(monkeypatch):
 
 
 def test_vertex_cost_skips_none_response_body(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (1.0, 0.0))
     responses = [
@@ -840,7 +842,7 @@ def test_vertex_cost_skips_none_response_body(monkeypatch):
 
 def test_vertex_usage_total_token_fallback(monkeypatch):
     # no totalTokenCount -> falls back to prompt + completion.
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (0.0, 0.0))
     responses = [{"response": {"usageMetadata": {"promptTokenCount": 8, "candidatesTokenCount": 4}}}]
@@ -851,7 +853,7 @@ def test_vertex_usage_total_token_fallback(monkeypatch):
 
 def test_vertex_cost_error_in_line_is_swallowed(monkeypatch):
     # a cost error on one line must not abort aggregation; usage still tallies.
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     def _boom(**kw):
         raise RuntimeError("price map miss")
@@ -881,7 +883,7 @@ def test_vertex_cost_error_in_line_is_swallowed(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_calculate_batch_cost_and_usage_orchestration(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     rows = [_success_row(model="gpt-4o", usage=_usage(10, 5))]
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (1.5, 1.0))
@@ -1292,7 +1294,7 @@ async def test_handle_completed_batch_orchestration(monkeypatch):
     async def fake_fetch(batch, custom_llm_provider, litellm_params=None):
         return _vertex_jsonl(rows)
 
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(bu, "_fetch_batch_output_file_content", fake_fetch)
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (2.0, 1.3))
@@ -1588,7 +1590,7 @@ def test_bedrock_cost_uses_deployment_model_name():
 
 
 def test_anthropic_total_usage_sums_succeeded_only(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (0.0, 0.0))
     rows = [
@@ -1603,7 +1605,7 @@ def test_anthropic_total_usage_sums_succeeded_only(monkeypatch):
 
 
 def test_anthropic_total_usage_aggregates_cache_token_details(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (0.0, 0.0))
     rows = [
@@ -1656,7 +1658,7 @@ def test_anthropic_cost_applies_batch_discount_and_cache_pricing():
 
 
 def test_anthropic_cost_without_model_info_uses_batch_cost_calculator(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     seen = []
 
@@ -1682,7 +1684,7 @@ def test_anthropic_cost_without_model_info_uses_batch_cost_calculator(monkeypatc
 
 
 def test_anthropic_batch_models_collected_from_succeeded_rows(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (0.0, 0.0))
     rows = [
@@ -2219,7 +2221,7 @@ def _native_vertex_row(usage_metadata: dict, *, grounded: bool, model_version: s
 
 
 def _capture_cost_calls(monkeypatch, prompt_cost=0.5, completion_cost=0.25) -> list:
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     calls: list = []
 
@@ -2307,6 +2309,48 @@ async def test_raw_vertex_claude_rows_are_priced_like_with_the_native_output_fla
     assert unflagged.cost > 0
     assert (unflagged.successful_requests, unflagged.failed_requests) == (1, 1)
     assert (unflagged.cost, unflagged.usage.total_tokens) == (flagged.cost, flagged.usage.total_tokens)
+
+
+@pytest.mark.asyncio
+async def test_gemini_malformed_rows_without_output_are_billed_like_with_the_native_output_flag(monkeypatch):
+    from litellm.llms.vertex_ai.files.transformation import VertexAIFilesConfig
+
+    def native_row(custom_id: str, candidate: Mapping[str, object]) -> Mapping[str, object]:
+        return {
+            "status": "",
+            "processed_time": "2026-11-23T18:13:16.826+00:00",
+            "request": {"contents": [], "labels": {"litellm_custom_id": custom_id}},
+            "response": {
+                "candidates": [candidate],
+                "modelVersion": "gemini-3.8-flash",
+                "usageMetadata": {"promptTokenCount": 900, "candidatesTokenCount": 40, "totalTokenCount": 940},
+            },
+        }
+
+    native_rows: Final = [
+        native_row("ok", {"content": {"role": "model", "parts": [{"text": "Paris is 12C."}]}, "finishReason": "STOP"}),
+        native_row("malformed", {"content": {"role": "model", "parts": []}, "finishReason": "MALFORMED_FUNCTION_CALL"}),
+    ]
+    transformed: Final = VertexAIFilesConfig()._try_transform_vertex_batch_output_to_openai(
+        "\n".join(json.dumps(row) for row in native_rows).encode("utf-8")
+    )
+    openai_rows: Final = [json.loads(line) for line in transformed.decode("utf-8").splitlines()]
+
+    async def cost(rows: list[Mapping[str, object]], flag: bool) -> bu.BatchCostUsageResult:
+        monkeypatch.setattr(litellm, "disable_vertex_batch_output_transformation", flag, raising=False)
+        return await bu.calculate_batch_cost_and_usage(
+            file_content_dictionary=rows, custom_llm_provider="vertex_ai", model_name="gemini-3.8-flash"
+        )
+
+    from_openai_rows: Final = await cost(openai_rows, False)
+    from_native_rows: Final = await cost(native_rows, True)
+
+    assert from_native_rows.cost > 0
+    assert (from_openai_rows.cost, from_openai_rows.usage.total_tokens) == (
+        pytest.approx(from_native_rows.cost),
+        from_native_rows.usage.total_tokens,
+    )
+    assert (from_openai_rows.successful_requests, from_openai_rows.failed_requests) == (1, 1)
 
 
 @pytest.mark.asyncio
@@ -2513,7 +2557,7 @@ def test_native_vertex_row_without_model_version_under_a_wildcard_deployment_bil
 
 
 def test_native_vertex_row_the_cost_map_cannot_price_is_billed_at_zero_and_the_rest_still_bills(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     def _calc(**kw):
         if kw["model"] == "gemini-unpriced":
@@ -2924,7 +2968,7 @@ async def test_batch_cost_calculator(sample_file_content_dict):
 
     so we expect the cost to be (0.3 + 0.2) * 2 = 1.0, split 0.6 / 0.4
     """
-    with patch("litellm.cost_calculator.batch_cost_calculator", return_value=(0.3, 0.2)):
+    with patch("litellm.cost.batch.calculator.batch_cost_calculator", return_value=(0.3, 0.2)):
         result = _aggregate_batch_cost_usage_models(
             entries=sample_file_content_dict,
             custom_llm_provider="openai",
@@ -3559,3 +3603,63 @@ async def test_gemini_native_output_rows_are_priced_from_usage_metadata(monkeypa
     assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (3, 62, 65)
     assert result.cost == pytest.approx((3 * 3.75e-7) + (62 * 1.875e-6))
     assert (result.successful_requests, result.failed_requests) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    ("entry", "body"),
+    [
+        (
+            {"request": {"contents": [{"parts": [{"text": "hello"}]}]}},
+            {"messages": [{"role": "user", "content": "hello"}]},
+        ),
+        (
+            {
+                "modelInput": {
+                    "system": [{"text": "brief"}],
+                    "messages": [{"role": "user", "content": [{"text": "hello"}]}],
+                }
+            },
+            {"messages": [{"role": "system", "content": "brief"}, {"role": "user", "content": "hello"}]},
+        ),
+        (
+            {"request": {"messages": [{"role": "user", "content": "hello"}]}},
+            {"messages": [{"role": "user", "content": "hello"}]},
+        ),
+        ({"request": {"content": {"parts": [{"text": "hello"}]}}}, {"input": "hello"}),
+        (
+            {"request": {"content": {"parts": [{"text": "hello"}]}, "embed_content_config": {"auto_truncate": True}}},
+            {"input": "hello"},
+        ),
+        (
+            {
+                "modelInput": {
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "max_completion_tokens": 5,
+                    "service_tier": "priority",
+                }
+            },
+            {"messages": [{"role": "user", "content": "hello"}]},
+        ),
+        (
+            {"request": {"content": {"parts": [{"text": "hello"}]}, "title": "greeting"}},
+            {"input": "greeting\nhello"},
+        ),
+        ({"modelInput": {"inputText": "hello"}}, {"input": "hello"}),
+        ({"modelInput": {"prompt": "hello"}}, {"prompt": "hello"}),
+    ],
+)
+def test_native_row_matches_canonical_input_count(entry: Mapping[str, object], body: Mapping[str, object]) -> None:
+    canonical: Final = bu.count_entry_tokens({"body": body})
+    assert canonical is not None and canonical > 0
+    counter: Final = bu.batch_row_counter(BatchInputFormat.VERTEX if "request" in entry else BatchInputFormat.BEDROCK)
+    assert counter is not None
+    assert counter(entry) == canonical
+
+
+def test_file_format_selects_only_its_own_parser() -> None:
+    entry: Final = {"body": {"input": "hello"}, "request": {"content": {"parts": [{"text": "hello world"}]}}}
+    vertex: Final = bu.batch_row_counter(BatchInputFormat.VERTEX)
+    assert vertex is not None
+    assert vertex(entry) == bu.count_entry_tokens({"body": {"input": "hello world"}})
+    assert vertex({"body": {"input": "hello"}}) is None
+    assert bu.batch_row_counter(BatchInputFormat.UNKNOWN) is None

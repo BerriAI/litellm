@@ -10,10 +10,6 @@ import { AgentFormField, type AgentFormValues } from "./AgentFormKit";
 import { entraTenantFromIssuer, IDENTITY_UUID_PATTERN } from "./agent_identity";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
 
-const PROVIDER_OPTIONS: { value: string; labelKey: ParseKeys }[] = [
-  { value: "none", labelKey: "agents.identityFields.providers.none" },
-  { value: "microsoft_entra", labelKey: "agents.identityFields.providers.microsoftEntra" },
-];
 const EXECUTION_MODE_OPTIONS: { value: string; labelKey: ParseKeys }[] = [
   { value: "autonomous", labelKey: "agents.identityFields.executionModes.autonomous" },
   { value: "delegated", labelKey: "agents.identityFields.executionModes.delegated" },
@@ -26,6 +22,10 @@ const EXECUTION_OPTIONS: { value: string; labelKey: ParseKeys }[] = [
 
 export const AgentIdentityFields = ({ accessToken }: { accessToken: string | null }) => {
   const { t } = useTranslation();
+  const providerOptions = [
+    { value: "none", label: t("agents.identityFields.providers.none") },
+    { value: "microsoft_entra", label: "Microsoft Entra ID" },
+  ];
   const provider = useWatch<AgentFormValues>({ name: "identity_provider" });
   const mode = useWatch<AgentFormValues>({ name: "execution_mode" });
   const showScopes = mode !== "autonomous" && mode !== undefined;
@@ -68,18 +68,14 @@ export const AgentIdentityFields = ({ accessToken }: { accessToken: string | nul
         </div>
         <AgentFormField name="identity_provider" label={t("agents.identityFields.provider")} defaultValue="none">
           {({ value, onChange, id }) => (
-            <Select
-              items={PROVIDER_OPTIONS.map((option) => ({ value: option.value, label: t(option.labelKey) }))}
-              value={typeof value === "string" ? value : "none"}
-              onValueChange={onChange}
-            >
+            <Select items={providerOptions} value={typeof value === "string" ? value : "none"} onValueChange={onChange}>
               <SelectTrigger id={id}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {PROVIDER_OPTIONS.map((option) => (
+                {providerOptions.map((option) => (
                   <SelectItem key={option.value} value={option.value}>
-                    {t(option.labelKey)}
+                    {option.label}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -144,30 +140,7 @@ export const AgentIdentityFields = ({ accessToken }: { accessToken: string | nul
                 />
               )}
             </AgentFormField>
-            <AgentFormField
-              name="execution_mode"
-              label={t("agents.identityFields.executionMode")}
-              defaultValue="autonomous"
-            >
-              {({ value, onChange, id }) => (
-                <Select
-                  items={EXECUTION_MODE_OPTIONS.map((option) => ({ value: option.value, label: t(option.labelKey) }))}
-                  value={typeof value === "string" ? value : "autonomous"}
-                  onValueChange={onChange}
-                >
-                  <SelectTrigger id={id}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {EXECUTION_MODE_OPTIONS.map((option) => (
-                      <SelectItem key={option.value} value={option.value}>
-                        {t(option.labelKey)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              )}
-            </AgentFormField>
+            <ExecutionModeField />
             <AgentFormField
               name="identity_service_principal_id"
               label={t("agents.identityFields.servicePrincipal.label")}
@@ -232,30 +205,63 @@ export const AgentIdentityFields = ({ accessToken }: { accessToken: string | nul
                 <p className="text-sm text-muted-foreground">{t("agents.identityFields.requiredScopes.note")}</p>
               </>
             )}
-            <AgentFormField name="enabled" label={t("agents.identityFields.executionLabel")} defaultValue={true}>
-              {({ value, onChange, id }) => (
-                <Select
-                  items={EXECUTION_OPTIONS.map((option) => ({ value: option.value, label: t(option.labelKey) }))}
-                  value={value === false ? "disabled" : "enabled"}
-                  onValueChange={(next) => onChange(next === "enabled")}
-                >
-                  <SelectTrigger id={id}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {EXECUTION_OPTIONS.map((option) => (
-                      <SelectItem key={option.value} value={option.value}>
-                        {t(option.labelKey)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              )}
-            </AgentFormField>
+            <ExecutionField />
             <p className="text-sm text-muted-foreground">{t("agents.identityFields.verificationNote")}</p>
           </>
         )}
       </section>
     </>
+  );
+};
+
+const ExecutionModeField = () => {
+  const { t } = useTranslation();
+  return (
+    <AgentFormField name="execution_mode" label={t("agents.identityFields.executionMode")} defaultValue="autonomous">
+      {({ value, onChange, id }) => (
+        <Select
+          items={EXECUTION_MODE_OPTIONS.map((option) => ({ value: option.value, label: t(option.labelKey) }))}
+          value={typeof value === "string" ? value : "autonomous"}
+          onValueChange={onChange}
+        >
+          <SelectTrigger id={id}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {EXECUTION_MODE_OPTIONS.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
+                {t(option.labelKey)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      )}
+    </AgentFormField>
+  );
+};
+
+const ExecutionField = () => {
+  const { t } = useTranslation();
+  return (
+    <AgentFormField name="enabled" label={t("agents.identityFields.executionLabel")} defaultValue={true}>
+      {({ value, onChange, id }) => (
+        <Select
+          items={EXECUTION_OPTIONS.map((option) => ({ value: option.value, label: t(option.labelKey) }))}
+          value={value === false ? "disabled" : "enabled"}
+          onValueChange={(next) => onChange(next === "enabled")}
+        >
+          <SelectTrigger id={id}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {EXECUTION_OPTIONS.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
+                {t(option.labelKey)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      )}
+    </AgentFormField>
   );
 };

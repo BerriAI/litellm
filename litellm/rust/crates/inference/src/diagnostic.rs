@@ -41,7 +41,7 @@ impl Drop for Completion {
     }
 }
 
-pub fn provider(model: &str, provider: &str) {
+pub fn record_provider(model: &str, provider: &str) {
     let span = Span::current();
     span.record("resolved_model", model);
     span.record("provider", provider);
@@ -160,7 +160,7 @@ mod tests {
     struct Capture(mpsc::Sender<Value>);
 
     impl Sink for Capture {
-        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        fn is_enabled(&self, metadata: &Metadata<'_>) -> bool {
             *metadata.level() <= tracing::Level::INFO
         }
         fn emit(&self, record: &Record) {

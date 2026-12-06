@@ -6,7 +6,7 @@ from typing import Final, TypeVar
 from typing_extensions import Never
 
 from litellm._internal_context import with_service_target
-from litellm.caching.redis_batch import Batch, NativePending, active_request_redis_batches
+from litellm.caching.redis_batch import Batch, RustPending, active_request_redis_batches
 from litellm.redis.stores._route import Reply, Route, as_tuple, post_call_request, route
 from litellm.redis.stores.rate_limits.handle import RateLimitsHandle
 from litellm.redis.stores.rate_limits.types import (
@@ -59,7 +59,7 @@ async def _no_redis() -> Never:
     raise RuntimeError("the rate limiter has no Redis to run its scripts on")
 
 
-def _script(pending: NativePending[_T] | None, target: Route) -> Reply[_T]:
+def _script(pending: RustPending[_T] | None, target: Route) -> Reply[_T]:
     """A script's reply; one declared without Redis raises where it is awaited, like a failed script."""
     return Reply(_no_redis) if pending is None else target.result(pending)
 
@@ -70,6 +70,14 @@ class RateLimitStore:
 
     def __init__(self, handle: RateLimitsHandle) -> None:
         self._handle: Final = handle
+
+    def flush_local(self) -> None:
+        """Drops everything this process holds in memory and leaves Redis alone, for test harnesses that reuse a process."""
+        self._handle.flush_local()
+
+    @property
+    def handle(self) -> object:
+        return self._handle
 
     @property
     def has_redis(self) -> bool:
@@ -98,6 +106,24 @@ class RateLimitStore:
         if local is not None or not self.has_redis:
             return local
         return await self._handle.get(entry, backfill_ttl_seconds=backfill_ttl)
+
+    @with_service_target(RATE_LIMITS_TARGET)
+    async def get_from_redis(self, counter: RateLimitCounter, backfill_ttl: float | None = None) -> LocalValue | None:
+        """Redis, never memory, for a count every worker must agree on: ``DualCache.async_get_cache`` answers from
+        memory first, and a worker's own copy carries just the usage it served itself. The count read is written
+        back to a memory that holds nothing for ``backfill_ttl``, as ``DualCache`` backfilled a miss; a copy the limiter
+        keeps for the whole window is left alone, so a Redis outage still falls back to it. Without Redis memory is
+        all there is."""
+        if not self.has_redis:
+            return self._handle.get_local(counter)
+        _window, count = await self.read_counters([counter], batch=Batch.NONE)
+        if count is None:
+            return None
+        number: Final = float(count)
+        value: Final[LocalValue] = int(number) if number.is_integer() else number
+        if self._handle.get_local(counter) is None:
+            self._handle.set_local(counter, value, backfill_ttl)
+        return value
 
     @with_service_target(RATE_LIMITS_TARGET)
     def sliding_window(

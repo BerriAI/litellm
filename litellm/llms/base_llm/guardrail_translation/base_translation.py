@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Optional, Protocol
 
@@ -31,14 +31,17 @@ class StreamTransformSink:
     accumulated text per choice (``mutated_text_per_choice``, keyed by
     ``StreamingChoices.index``) and the per-choice trailing holdback the guardrail
     requested (``holdback_per_choice``, from ``stream_holdback_chars``) are
-    reported here instead of in place. Only the OpenAI chat handler populates this
-    today; the hook passes a fresh sink per round and reads it afterwards. A
+    reported here instead of in place. The OpenAI chat handler populates both, and
+    the A2A handler reports the rewritten text of each streamed reply keyed by its
+    position, since an A2A event is sent as soon as it is scanned. The hook passes
+    a fresh sink per round and reads it afterwards. A
     mutable dataclass is deliberate: it is a write-once output parameter for a
     single call, not shared state.
     """
 
     mutated_text_per_choice: dict[int, str] = field(default_factory=dict)
     holdback_per_choice: dict[int, int] = field(default_factory=dict)
+    commentary_per_choice: Mapping[int, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,7 +121,7 @@ class BaseTranslation(ABC):
         transformed: Final[dict[str, object]] = {}
         for key, value in user_dict.items():
             # Skip None values and internal fields
-            if value is None or key.startswith("_"):
+            if value is None or key.startswith("_") or key in ("parent_otel_span", "user_api_key_parent_otel_span"):
                 continue
 
             # If key already has the prefix, use as-is, otherwise add prefix
@@ -157,7 +160,7 @@ class BaseTranslation(ABC):
     @abstractmethod
     async def process_input_messages(
         self,
-        data: dict,
+        data: dict[str, object],
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: Optional["LiteLLMLoggingObj"] = None,
     ) -> Any:
@@ -174,7 +177,7 @@ class BaseTranslation(ABC):
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: Optional["LiteLLMLoggingObj"] = None,
         user_api_key_dict: Optional["UserAPIKeyAuth"] = None,
-        request_data: dict | None = None,
+        request_data: dict[str, object] | None = None,
     ) -> Any:
         """
         Process output response with guardrails.
@@ -192,7 +195,7 @@ class BaseTranslation(ABC):
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: Optional["LiteLLMLoggingObj"] = None,
         user_api_key_dict: Optional["UserAPIKeyAuth"] = None,
-        request_data: dict | None = None,
+        request_data: dict[str, object] | None = None,
         stream_transform_sink: StreamTransformSink | None = None,
         deliver_ended_stream_rewrites: bool = False,
     ) -> object:
@@ -217,6 +220,24 @@ class BaseTranslation(ABC):
         """Whether the end-of-stream round scans ``guardrail`` even when a sampled round already covered every
         text, because this translation hands that guardrail marks only the ended round carries."""
         return False
+
+    def starts_client_tool_call(self, item: object) -> bool:
+        """Whether this one stream item starts or carries a tool call the client runs. Read from the item alone,
+        so holding tool calls for a guardrail's end-of-stream verdict never re-walks the stream.
+
+        The base answer is True for a translation that scans its stream: one that cannot tell a tool call apart
+        holds its whole stream for the verdict, so a guardrail that asks for the hold never has one released
+        early. A translation that never scans a stream gives no verdict to hold for, so its stream stays live.
+        A translation whose stream carries no tool calls answers False."""
+        from litellm.integrations.custom_logger import subclass_overrides_hook
+
+        return subclass_overrides_hook(type(self), "process_output_streaming_response", BaseTranslation)
+
+    def split_whole_stream_frames(self, carried: object | None, item: object) -> tuple[object | None, object | None]:
+        """Cut a stream item at the last frame boundary of the wire format. Returns the whole frames in ``carried``
+        plus ``item`` (None while no frame has completed) and the unterminated rest to carry into the next item
+        (None when ``item`` ends on a boundary). A stream whose items are whole events keeps ``item`` as it is."""
+        return item, carried
 
     def released_stream_as_ended(self, responses_so_far: Sequence[object]) -> tuple[object, ...]:
         """The chunks a client left the stream with, closed the way this endpoint ends a stream, so the
@@ -267,7 +288,9 @@ class BaseTranslation(ABC):
         """
         return None
 
-    def get_structured_messages(self, data: dict, *, keep_tool_errors: bool = False) -> list["AllMessageValues"] | None:
+    def get_structured_messages(
+        self, data: dict[str, object], *, keep_tool_errors: bool = False
+    ) -> list["AllMessageValues"] | None:
         """
         Convert request data to OpenAI-spec structured messages.
 
@@ -278,7 +301,7 @@ class BaseTranslation(ABC):
         """
         return None
 
-    def extract_request_tool_names(self, data: dict) -> list[str]:
+    def extract_request_tool_names(self, data: dict[str, object]) -> list[str]:
         """
         Extract tool names from the request body for allowlist/policy checks.
         Override in tool-capable handlers; default returns [].
