@@ -809,7 +809,11 @@ impl<H: RouterHost> Call<'_, H> {
                         response.attempted_fallbacks = hop;
                         return Ok(response);
                     }
-                    Err(raised) if ends_call(&raised) || may_have_created(&raised) => {
+                    Err(raised)
+                        if ends_call(&raised)
+                            || may_have_created(&raised)
+                            || self.raises_without_fallback(snapshot, request, &raised) =>
+                    {
                         return Err(Some(raised));
                     }
                     Err(raised) => last_hop_error = Some(raised),

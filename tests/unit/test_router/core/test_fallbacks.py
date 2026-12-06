@@ -959,6 +959,25 @@ async def test_a_bad_request_does_not_fall_back_when_fallback_on_unsupported_par
 
 
 @pytest.mark.asyncio
+async def test_a_bad_request_on_a_fallback_hop_does_not_continue_when_fallback_on_unsupported_params_is_off(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core = build(
+        make_core,
+        model_list=[deployment("a", "a"), deployment("b", "b"), deployment("c", "c")],
+        fallbacks=[{"a": ["b", "c"]}],
+        fallback_on_unsupported_params=False,
+    )
+    host.answer("openai/a", server_error())
+    host.answer("openai/b", bad_request())
+
+    with pytest.raises(litellm.BadRequestError):
+        await complete(core)
+
+    assert host.deployments_called("acompletion") == ["a", "b"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("error", "fallback_on_unsupported_params"),
     [
