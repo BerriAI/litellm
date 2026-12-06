@@ -8,6 +8,7 @@ mod credentials;
 pub(crate) mod draft_oauth;
 mod envelope_binding;
 pub(crate) mod features;
+mod gateway_authenticate;
 mod jobs;
 pub(crate) mod round;
 mod semantic_filter;
