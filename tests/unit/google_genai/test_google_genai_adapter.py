@@ -2524,3 +2524,21 @@ async def test_streaming_generate_content_accumulates_and_flushes_tool_call_ids(
         {"name": "no_id_tool", "args": {}},
         {"id": "toolu_stream_2", "name": "list_dir", "args": {}},
     ]
+
+
+@pytest.mark.asyncio
+async def test_streaming_tool_call_id_arriving_in_its_own_chunk_is_kept() -> None:
+    stream_chunks: Final = (
+        _tool_call_stream_chunk(None, "get_weather", "", 0),
+        _tool_call_stream_chunk("toolu_late", None, None, 0),
+        _tool_call_stream_chunk(None, None, '{"city": "Paris"}', 0),
+    )
+
+    async def completion_stream() -> AsyncIterator[ModelResponseStream]:
+        for item in stream_chunks:
+            yield item
+
+    events: Final = [event async for event in GoogleGenAIStreamWrapper(completion_stream=completion_stream())]
+    streamed_parts: Final = chain.from_iterable(event["candidates"][0]["content"]["parts"] for event in events)
+    streamed_calls: Final = [part["functionCall"] for part in streamed_parts if "functionCall" in part]
+    assert streamed_calls == [{"id": "toolu_late", "name": "get_weather", "args": {"city": "Paris"}}]

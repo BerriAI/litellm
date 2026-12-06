@@ -97,6 +97,9 @@ _EXPECTED_ANTHROPIC_TOOLS: Final = [
     },
 ]
 
+_OPENAI_TOOL_CALL_ID: Final = "call_weather1"
+_ANTHROPIC_TOOL_USE_ID: Final = "toolu_1"
+
 _OPENAI_REPLY: Final = {
     "id": "chatcmpl-wire1",
     "object": "chat.completion",
@@ -110,7 +113,7 @@ _OPENAI_REPLY: Final = {
                 "content": "checking now",
                 "tool_calls": [
                     {
-                        "id": "call_weather1",
+                        "id": _OPENAI_TOOL_CALL_ID,
                         "type": "function",
                         "function": {"name": "get_weather", "arguments": '{"city":"SF"}'},
                     }
@@ -129,26 +132,30 @@ _ANTHROPIC_REPLY: Final = {
     "model": "claude-haiku-4-5",
     "content": [
         {"type": "text", "text": "checking now"},
-        {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "SF"}},
+        {"type": "tool_use", "id": _ANTHROPIC_TOOL_USE_ID, "name": "get_weather", "input": {"city": "SF"}},
     ],
     "stop_reason": "tool_use",
     "usage": {"input_tokens": 20, "output_tokens": 9},
 }
 
-_EXPECTED_CANDIDATES: Final = [
-    {
-        "content": {
-            "parts": [
-                {"text": "checking now"},
-                {"functionCall": {"name": "get_weather", "args": {"city": "SF"}}},
-            ],
-            "role": "model",
-        },
-        "finishReason": "STOP",
-        "index": 0,
-        "safetyRatings": [],
-    }
-]
+
+def _expected_candidates(tool_call_id: str) -> list[dict]:
+    return [
+        {
+            "content": {
+                "parts": [
+                    {"text": "checking now"},
+                    {"functionCall": {"id": tool_call_id, "name": "get_weather", "args": {"city": "SF"}}},
+                ],
+                "role": "model",
+            },
+            "finishReason": "STOP",
+            "index": 0,
+            "safetyRatings": [],
+        }
+    ]
+
+
 _EXPECTED_USAGE: Final = {"promptTokenCount": 20, "candidatesTokenCount": 9, "totalTokenCount": 29}
 
 
@@ -181,7 +188,7 @@ def _openai_stream_frames() -> tuple[bytes, ...]:
                             "tool_calls": [
                                 {
                                     "index": 0,
-                                    "id": "call_weather1",
+                                    "id": _OPENAI_TOOL_CALL_ID,
                                     "type": "function",
                                     "function": {"name": "get_weather", "arguments": '{"ci'},
                                 }
@@ -215,7 +222,7 @@ def _openai_stream_frames() -> tuple[bytes, ...]:
     )
 
 
-def _expected_gemini_stream_frames(usage: Mapping[str, int] | None) -> list[dict]:
+def _expected_gemini_stream_frames(usage: Mapping[str, int] | None, tool_call_id: str) -> list[dict]:
     return [
         {
             "candidates": [
@@ -231,7 +238,9 @@ def _expected_gemini_stream_frames(usage: Mapping[str, int] | None) -> list[dict
             "candidates": [
                 {
                     "content": {
-                        "parts": [{"functionCall": {"name": "get_weather", "args": {"city": "SF"}}}],
+                        "parts": [
+                            {"functionCall": {"id": tool_call_id, "name": "get_weather", "args": {"city": "SF"}}}
+                        ],
                         "role": "model",
                     },
                     "finishReason": None,
@@ -381,7 +390,7 @@ def test_generate_content_adapts_openai_backend_request_and_response(
         )
         assert response.status_code == 200, response.text
         body: Final = JSON_OBJECT.validate_json(response.content)
-        assert body["candidates"] == _EXPECTED_CANDIDATES, response.text
+        assert body["candidates"] == _expected_candidates(_OPENAI_TOOL_CALL_ID), response.text
         assert body["usageMetadata"] == _EXPECTED_USAGE, response.text
         assert [(r.method, r.target) for r in wire.drain()] == [("POST", "/v1/chat/completions")]
 
@@ -422,7 +431,7 @@ def test_generate_content_adapts_anthropic_backend_request_and_response(
         )
         assert response.status_code == 200, response.text
         body: Final = JSON_OBJECT.validate_json(response.content)
-        assert body["candidates"] == _EXPECTED_CANDIDATES, response.text
+        assert body["candidates"] == _expected_candidates(_ANTHROPIC_TOOL_USE_ID), response.text
         assert body["usageMetadata"] == _EXPECTED_USAGE, response.text
         assert [(r.method, r.target) for r in wire.drain()] == [("POST", "/v1/messages")]
 
@@ -476,7 +485,7 @@ def test_stream_generate_content_adapts_openai_sse_to_gemini_frames(gateway: Gat
         }, text
         assert [
             {key: value for key, value in frame.items() if key != "usageMetadata"} for frame in parsed
-        ] == _expected_gemini_stream_frames(None), text
+        ] == _expected_gemini_stream_frames(None, _OPENAI_TOOL_CALL_ID), text
         assert [(r.method, r.target) for r in wire.drain()] == [("POST", "/v1/chat/completions")]
 
 
@@ -521,7 +530,7 @@ def test_generate_content_adapter_accepts_snake_case_generation_config(gateway: 
         response: Final = gateway.request("POST", f"/v1beta/models/{model}:generateContent", request_body, key=key)
         assert response.status_code == 200, response.text
         body: Final = JSON_OBJECT.validate_json(response.content)
-        assert body["candidates"] == _EXPECTED_CANDIDATES, response.text
+        assert body["candidates"] == _expected_candidates(_OPENAI_TOOL_CALL_ID), response.text
         assert body["usageMetadata"] == _EXPECTED_USAGE, response.text
         assert [(r.method, r.target) for r in wire.drain()] == [("POST", "/v1/chat/completions")], response.text
 
@@ -562,7 +571,8 @@ def test_stream_generate_content_adapter_reports_upstream_usage(gateway: Gateway
         frames_out: Final = [part for part in response.text.split("\n\n") if part]
         parsed: Final = [json.loads(part.removeprefix("data: ")) for part in frames_out]
         assert parsed == _expected_gemini_stream_frames(
-            {"promptTokenCount": 20, "candidatesTokenCount": 9, "totalTokenCount": 29}
+            {"promptTokenCount": 20, "candidatesTokenCount": 9, "totalTokenCount": 29},
+            _OPENAI_TOOL_CALL_ID if backend == "openai" else _ANTHROPIC_TOOL_USE_ID,
         ), response.text
         assert [(r.method, r.target) for r in wire.drain()] == [
             ("POST", "/v1/chat/completions" if backend == "openai" else "/v1/messages")
@@ -603,7 +613,7 @@ def _anthropic_stream_frames() -> tuple[bytes, ...]:
             {
                 "type": "content_block_start",
                 "index": 1,
-                "content_block": {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}},
+                "content_block": {"type": "tool_use", "id": _ANTHROPIC_TOOL_USE_ID, "name": "get_weather", "input": {}},
             },
         ),
         frame(
@@ -677,7 +687,7 @@ def test_stream_generate_content_adapts_anthropic_sse_to_gemini_frames(gateway: 
         }, text
         assert [
             {key: value for key, value in frame.items() if key != "usageMetadata"} for frame in parsed
-        ] == _expected_gemini_stream_frames(None), text
+        ] == _expected_gemini_stream_frames(None, _ANTHROPIC_TOOL_USE_ID), text
         assert [(r.method, r.target) for r in wire.drain()] == [("POST", "/v1/messages")]
 
 
@@ -713,7 +723,7 @@ def test_generate_content_adapts_openai_tool_loop_history_and_inline_image(gatew
         )
         assert response.status_code == 200, response.text
         body: Final = JSON_OBJECT.validate_json(response.content)
-        assert body["candidates"] == _EXPECTED_CANDIDATES, response.text
+        assert body["candidates"] == _expected_candidates(_OPENAI_TOOL_CALL_ID), response.text
         assert body["usageMetadata"] == _EXPECTED_USAGE, response.text
         assert [(r.method, r.target) for r in wire.drain()] == [("POST", "/v1/chat/completions")]
 
@@ -744,7 +754,7 @@ def test_generate_content_adapts_anthropic_tool_loop_history_and_inline_image(ga
         )
         assert response.status_code == 200, response.text
         body: Final = JSON_OBJECT.validate_json(response.content)
-        assert body["candidates"] == _EXPECTED_CANDIDATES, response.text
+        assert body["candidates"] == _expected_candidates(_ANTHROPIC_TOOL_USE_ID), response.text
         assert body["usageMetadata"] == _EXPECTED_USAGE, response.text
         assert [(r.method, r.target) for r in wire.drain()] == [("POST", "/v1/messages")]
 
@@ -776,7 +786,7 @@ def test_generate_content_adapter_keeps_camel_case_inline_data(gateway: Gateway)
         )
         assert response.status_code == 200, response.text
         body: Final = JSON_OBJECT.validate_json(response.content)
-        assert body["candidates"] == _EXPECTED_CANDIDATES, response.text
+        assert body["candidates"] == _expected_candidates(_OPENAI_TOOL_CALL_ID), response.text
         assert [(r.method, r.target) for r in wire.drain()] == [("POST", "/v1/chat/completions")], response.text
 
 
