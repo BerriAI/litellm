@@ -2296,6 +2296,35 @@ def test_a_proxy_wide_route_taking_over_after_a_write_counts_only_deployments_op
     assert after == ModelRoute(providers=frozenset({"openai"}))
 
 
+def test_a_broader_team_route_taking_over_after_a_pause_counts_only_deployments_open_to_the_team():
+    from litellm.proxy.management_helpers.model_quota_policy import TeamRouteWrite, team_route_after_write
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": f"model_name_media-team_{model_id}",
+                "litellm_params": {"model": f"{provider}/*"},
+                "model_info": {
+                    "id": model_id,
+                    "team_id": "media-team",
+                    "team_public_model_name": pattern,
+                    "access_windows": access_windows,
+                },
+            }
+            for pattern, model_id, provider, access_windows in (
+                ("audio-hd-*", "t9", "runwayml", None),
+                ("audio-*", "open", "azure", None),
+                ("audio-*", "reserved", "anthropic", _ALL_DAY_FOR_ANOTHER_TEAM),
+            )
+        ]
+    )
+    write: Final = TeamRouteWrite(replaced_id="t9", model_info={"blocked": True})
+
+    after: Final = team_route_after_write(router, "media-team", "audio-hd-*", "t9", None, "audio-hd-1", write)
+
+    assert after == ModelRoute(team_deployments=frozenset({TeamDeployment(provider="azure", called_model="hd-1")}))
+
+
 @pytest.mark.parametrize(
     ("shared_order", "written_model_info", "route"),
     [

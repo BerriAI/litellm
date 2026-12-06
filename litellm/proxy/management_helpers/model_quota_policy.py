@@ -384,10 +384,11 @@ def _route_once_team_pattern_gives_way(
         llm_router, team_id, requests[:1] if team_serves_as_spelled else requests
     )
     if team is not None and not _proxy_wide_route_outranks(team_id, proxy_wide, team.deployments):
+        open_to_team: Final = filter_reserved_deployments(team.deployments, team_id, datetime.now(timezone.utc))
         return ModelRoute(
             team_deployments=frozenset(
                 team_deployment(_served_under(deployment.get("litellm_params"), team.regex, team.request))
-                for deployment in team.deployments
+                for deployment in open_to_team.deployments
             )
         )
     if not proxy_wide:
