@@ -2337,6 +2337,20 @@ def _weather_result(call_id: str, name: str, temp_c: int) -> dict[str, object]:
         ),
         pytest.param(
             [
+                {
+                    "role": "model",
+                    "parts": [_weather_call("a", "get_weather", "Paris"), _weather_call("b", "get_time", "Rome")],
+                },
+                {
+                    "role": "user",
+                    "parts": [_weather_result("a", "get_time", 9), _weather_result("a", "get_weather", 18)],
+                },
+            ],
+            [("b", '{"temp_c": 9}'), ("a", '{"temp_c": 18}')],
+            id="other_function_first_pairs_by_name",
+        ),
+        pytest.param(
+            [
                 {"role": "model", "parts": [_weather_call("a", "get_weather", "Paris")]},
                 {"role": "user", "parts": [_weather_result("a", "get_weather", 18)]},
                 {"role": "model", "parts": [_weather_call("c", "get_weather", "Rome")]},
@@ -2345,9 +2359,22 @@ def _weather_result(call_id: str, name: str, temp_c: int) -> dict[str, object]:
             [("a", '{"temp_c": 18}'), ("c", '{"temp_c": 21}')],
             id="earlier_turn_id_pairs_by_name",
         ),
+        pytest.param(
+            [
+                {"role": "model", "parts": [_weather_call("a", "get_weather", "Paris")]},
+                {"role": "user", "parts": [_weather_result("a", "get_weather", 18)]},
+                {"role": "model", "parts": [_weather_call("a", "get_weather", "Rome")]},
+                {
+                    "role": "user",
+                    "parts": [_weather_result("a", "get_weather", 21), _weather_result("a", "get_weather", 21)],
+                },
+            ],
+            [("a", '{"temp_c": 18}'), ("a_2", '{"temp_c": 21}'), ("a_2", '{"temp_c": 21}')],
+            id="repeat_in_a_later_turn_keeps_that_turn_call_id",
+        ),
     ],
 )
-def test_result_repeating_an_answered_call_id(
+def test_result_id_pairs_only_with_a_call_of_the_same_function(
     contents: list[dict[str, object]], expected: list[tuple[str, str]]
 ) -> None:
     messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)

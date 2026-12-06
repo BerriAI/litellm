@@ -1,7 +1,6 @@
 import json
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
-from enum import Enum
 from itertools import chain, count, groupby
 from types import MappingProxyType
 from typing import Any, Final, TypeAlias, TypeVar, cast
@@ -216,21 +215,11 @@ def _genai_function_call_part(call_id: str | None, name: str, args: Mapping[str,
     return {"functionCall": function_call}
 
 
-class _PendingQueueKind(Enum):
-    EXPLICIT = "explicit"
-    DEFAULT = "default"
-
-
-class _RegisteredCall(NamedTuple):
-    call_id: str
-    name: str | None
-
-
 class _PendingToolCalls:
     def __init__(self) -> None:
         self._unmatched: Final = dict[str, str | None]()
-        self._queues: Final = defaultdict[tuple[_PendingQueueKind, str], deque[str]](deque)
-        self._first_call_by_explicit_id: Final = dict[str, _RegisteredCall]()
+        self._queues: Final = defaultdict[tuple[str, str | None], deque[str]](deque)
+        self._first_call_by_explicit_id: Final = dict[tuple[str, str], str]()
 
     def clear(self) -> None:
         self._unmatched.clear()
@@ -239,13 +228,13 @@ class _PendingToolCalls:
 
     def add(self, call_id: str, name: str | None, explicit_id: str | None, default_id: str) -> None:
         self._unmatched[call_id] = name
-        self._queues[_PendingQueueKind.DEFAULT, default_id].append(call_id)
+        self._queues[default_id, None].append(call_id)
         if explicit_id is not None:
-            self._queues[_PendingQueueKind.EXPLICIT, explicit_id].append(call_id)
-            self._first_call_by_explicit_id.setdefault(explicit_id, _RegisteredCall(call_id, name))
+            self._queues[default_id, explicit_id].append(call_id)
+            self._first_call_by_explicit_id.setdefault((default_id, explicit_id), call_id)
 
-    def _claim(self, call_id: str) -> str | None:
-        if call_id not in self._unmatched:
+    def _claim(self, call_id: str, default_id: str) -> str | None:
+        if call_id not in self._unmatched or _default_tool_call_id(self._unmatched[call_id]) != default_id:
             return None
         del self._unmatched[call_id]
         return call_id
@@ -253,10 +242,10 @@ class _PendingToolCalls:
     def unanswered(self) -> tuple[tuple[str, str | None], ...]:
         return tuple(self._unmatched.items())
 
-    def _pop(self, kind: _PendingQueueKind, key: str) -> str | None:
-        queue: Final = self._queues.get((kind, key))
+    def _pop(self, default_id: str, explicit_id: str | None) -> str | None:
+        queue: Final = self._queues.get((default_id, explicit_id))
         while queue:
-            if (claimed := self._claim(queue.popleft())) is not None:
+            if (claimed := self._claim(queue.popleft(), default_id)) is not None:
                 return claimed
         return None
 
@@ -264,23 +253,16 @@ class _PendingToolCalls:
         client_id: Final = _client_id(response.get("id"))
         if client_id is None:
             return None
+        default_id: Final = _default_tool_call_id(response.get("name"))
         return (
-            self._pop(_PendingQueueKind.EXPLICIT, client_id)
-            or self._claim(cap_tool_call_id_length(client_id))
-            or self._answered_call(client_id, response.get("name"))
+            self._pop(default_id, client_id)
+            or self._claim(cap_tool_call_id_length(client_id), default_id)
+            or self._first_call_by_explicit_id.get((default_id, client_id))
         )
-
-    def _answered_call(self, explicit_id: str, name: str | None) -> str | None:
-        first_call: Final = self._first_call_by_explicit_id.get(explicit_id)
-        if first_call is None or first_call.name != name:
-            return None
-        return first_call.call_id
 
     def match_name(self, response: _GenAIFunctionResponse) -> str:
         default_id: Final = _default_tool_call_id(response.get("name"))
-        return self._pop(_PendingQueueKind.DEFAULT, default_id) or cap_tool_call_id_length(
-            _client_id(response.get("id")) or default_id
-        )
+        return self._pop(default_id, None) or cap_tool_call_id_length(_client_id(response.get("id")) or default_id)
 
 
 def _reconcile_tool_call_ids(entries: Iterable[_ContentEntry]) -> Iterator[AllMessageValues]:
