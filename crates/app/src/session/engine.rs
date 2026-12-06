@@ -852,14 +852,23 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> Driver<'_, S, A> {
     async fn on_client(&mut self, frame: Bytes) -> Option<SessionEnd> {
         self.live.last_activity = Instant::now();
         let kind = S::classify_client(&frame);
-        match kind {
-            ClientFrameKind::Invalid => {
-                let error = S::error_frame("invalid_event", "the event is not valid");
-                if !self.send_client(error).await {
-                    return Some(self.finish(Close::ClientGone).await);
-                }
-                return None;
+        if kind == ClientFrameKind::Invalid {
+            let error = S::error_frame("invalid_event", "the event is not valid");
+            if !self.send_client(error).await {
+                return Some(self.finish(Close::ClientGone).await);
             }
+            return None;
+        }
+        // A refused frame never reaches the upstream and counts toward nothing the window bills
+        // (user rulings 2026-12-06, ruling 100 and ruling 123).
+        if let Some(error) = S::refuse_client(&frame, kind, &self.live.overrides) {
+            tracing::warn!(event = "session_client_frame_refused");
+            if !self.send_client(error).await {
+                return Some(self.finish(Close::ClientGone).await);
+            }
+            return None;
+        }
+        match kind {
             ClientFrameKind::AudioAppend { bytes } => {
                 self.live.window.audio_in_bytes =
                     self.live.window.audio_in_bytes.saturating_add(bytes);
@@ -875,14 +884,8 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> Driver<'_, S, A> {
             ClientFrameKind::SessionUpdate
             | ClientFrameKind::AudioCommit
             | ClientFrameKind::ResponseCreate
-            | ClientFrameKind::Other => {}
-        }
-        if let Some(error) = S::refuse_client(&frame, kind, &self.live.overrides) {
-            tracing::warn!(event = "session_client_frame_refused");
-            if !self.send_client(error).await {
-                return Some(self.finish(Close::ClientGone).await);
-            }
-            return None;
+            | ClientFrameKind::Other
+            | ClientFrameKind::Invalid => {}
         }
         let forwarded = S::rewrite_client(frame, kind, &self.live.overrides);
         if self.send_upstream(forwarded).await {
