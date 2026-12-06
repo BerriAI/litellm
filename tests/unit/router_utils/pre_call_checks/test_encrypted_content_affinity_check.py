@@ -3799,13 +3799,16 @@ async def test_routing_tags_that_fail_open_onto_a_boundary_peer_are_served_by_it
     assert handler.await_args.kwargs["input"][0]["encrypted_content"] == "blob-from-a"
 
 
-def _fallback_group_deployment(model_name: str, deployment_id: str, model: str = "openai/gpt-5.6") -> dict[str, object]:
+def _fallback_group_deployment(
+    model_name: str, deployment_id: str, model: str = "openai/gpt-5.6", *, weight: int | None = None
+) -> dict[str, object]:
     return {
         "model_name": model_name,
         "litellm_params": {
             "model": model,
             "api_base": f"https://{deployment_id}.example.invalid/v1",
             "api_key": f"key-{deployment_id}",
+            **({"weight": weight} if weight is not None else {}),
         },
         "model_info": {"id": deployment_id},
     }
@@ -3918,10 +3921,11 @@ async def test_cross_group_fallback_pins_to_origin_in_multi_deployment_fallback_
     router: Final = litellm.Router(
         model_list=[
             _fallback_group_deployment("m", "dep-a"),
-            _fallback_group_deployment("m-b", "dep-b1"),
-            _fallback_group_deployment("m-b", "dep-b2"),
+            _fallback_group_deployment("m-b", "dep-b1", weight=1),
+            _fallback_group_deployment("m-b", "dep-b2", weight=0),
         ],
         fallbacks=[{"m": ["m-b"]}],
+        routing_strategy="simple-shuffle",
         enable_pre_call_checks=True,
         optional_pre_call_checks=["encrypted_content_affinity"],
         num_retries=0,
@@ -3939,23 +3943,27 @@ async def test_cross_group_fallback_pins_to_origin_in_multi_deployment_fallback_
             "litellm.llms.custom_httpx.llm_http_handler.BaseLLMHTTPHandler.async_response_api_handler",
             new=AsyncMock(side_effect=upstream),
         ):
-            for _ in range(5):
-                seen.clear()
-                response = await router.aresponses(
-                    model="m",
-                    store=False,
-                    input=[
-                        _wrapped_reasoning_item("dep-b2", raw_id="rs_b2", blob="rsn_blob_b2", summary_text="from b2"),
-                        {"type": "message", "role": "user", "content": "follow-up"},
-                    ],
-                    litellm_metadata={},
-                )
-                assert response._hidden_params["model_id"] == "dep-b2"
-                assert "dep-b2" in seen[-1][0]
-                assert seen[-1][1][0]["encrypted_content"] == "rsn_blob_b2"
-                assert seen[-1][1][0]["id"] == "rs_b2"
+            response: Final = await router.aresponses(
+                model="m",
+                store=False,
+                input=[
+                    _wrapped_reasoning_item("dep-b2", raw_id="rs_b2", blob="rsn_blob_b2", summary_text="from b2"),
+                    {"type": "message", "role": "user", "content": "follow-up"},
+                ],
+                litellm_metadata={},
+            )
     finally:
         router.retire()
+
+    assert response._hidden_params["model_id"] == "dep-b2"
+    assert [base for base, _ in seen] == ["https://dep-a.example.invalid/v1", "https://dep-b2.example.invalid/v1"]
+    assert seen[1][1][0] == {
+        "type": "reasoning",
+        "id": "rs_b2",
+        "summary": [{"type": "summary_text", "text": "from b2"}],
+        "encrypted_content": "rsn_blob_b2",
+        "status": "completed",
+    }
 
 
 @pytest.mark.asyncio
