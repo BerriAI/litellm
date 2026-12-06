@@ -110,6 +110,9 @@ pub struct LoadReport {
     /// Ids and aliases that were served before and have no version now: their file is gone or
     /// was refused without a last-good version.
     pub unavailable: BTreeSet<String>,
+    /// Ids of running attested specs whose attestation stopped counting at this read (flagged
+    /// breached or withdrawn); each breach is listed once. Set by `AppendedSpecs::refresh`.
+    pub breached: Vec<String>,
 }
 
 fn names_of(spec: &ValidatedSpec) -> impl Iterator<Item = String> + '_ {

@@ -9,7 +9,8 @@ use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{CatalogVersionId, DeploymentId, ModelGroupId};
 use litellm_domain::money::Quantity;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint, UnsupportedPolicy};
-use litellm_infra_providers_compat::bound::SpecCostBound;
+use litellm_infra_providers_compat::appended::AppendedSpecs;
+use litellm_infra_providers_compat::bound::{CapTrust, SpecCostBound};
 use litellm_infra_providers_compat::params::{
     ContentRefused, ParamReport, apply, apply_content, to_upstream_json,
 };
@@ -18,13 +19,15 @@ use litellm_infra_providers_compat::spec::{
     BaseUrlMissing, ContentMode, KnownIds, OverrideRefused, ProviderSpec, RuleOverlap, SpecError,
     SpecProtocol, ValidatedSpec, spec_hash,
 };
-use litellm_infra_providers_compat::validate::{validate, validate_appended};
+use litellm_infra_providers_compat::validate::{SpecSet, validate, validate_appended};
+use litellm_infra_tokenizer::builtin_names;
 use litellm_ports::clock::Clock;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
     CostBoundProvider, DeploymentView, FrozenBody, FrozenRequest, ParamMatrix, PriceLookup,
-    Protocol, ProtocolSet, ProviderId, UnsupportedParam,
+    Protocol, ProtocolSet, ProviderId, ProviderRegistry, UnsupportedParam,
 };
+use litellm_ports::spec_attestation::ServedSpecs;
 use litellm_protocol::chat;
 use rust_decimal::Decimal;
 use ulid::Ulid;
@@ -756,8 +759,14 @@ fn bound_of(text: &str, f: Frozen) -> Result<UpperBound, Unboundable> {
 }
 
 fn bound_with(spec: ValidatedSpec, f: Frozen) -> Result<UpperBound, Unboundable> {
-    let spec = Arc::new(spec);
-    let bound = SpecCostBound::new(spec, Arc::new(RealCatalog), Arc::new(FixedClock), 100);
+    bound_by(&cost_bound(Arc::new(spec)), f)
+}
+
+fn cost_bound(spec: Arc<ValidatedSpec>) -> SpecCostBound {
+    SpecCostBound::new(spec, Arc::new(RealCatalog), Arc::new(FixedClock), 100)
+}
+
+fn bound_by(bound: &SpecCostBound, f: Frozen) -> Result<UpperBound, Unboundable> {
     let row = DeploymentRow {
         upstream_model: f.model.to_owned(),
         ..row()
@@ -1869,4 +1878,127 @@ fn allowed_values_name_a_supported_parameter_and_list_values_it_can_take() {
             name: "stream_options.".to_owned(),
         },
     );
+}
+
+// ---- A breached attestation revokes the enforced output cap ([用户裁定 2026-12-06：ruling 88]) ----
+
+const OUTPUT_CAP_NOT_ENFORCED: Unboundable = Unboundable {
+    unit: "output_text",
+    reason: "output_cap_not_enforced",
+};
+
+/// A trust source a test switches, recording which spec each bound asked about.
+#[derive(Default)]
+struct SwitchedTrust {
+    revoked: std::sync::atomic::AtomicBool,
+    asked: std::sync::Mutex<Vec<(String, [u8; 32])>>,
+}
+
+impl CapTrust for SwitchedTrust {
+    fn cap_trusted(&self, spec_id: &str, hash: &[u8; 32]) -> bool {
+        self.asked.lock().unwrap().push((spec_id.to_owned(), *hash));
+        !self.revoked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn a_revoked_cap_makes_every_new_bound_of_the_spec_unboundable_under_the_hard_budget_rule() {
+    let spec = Arc::new(valid(BASE));
+    let hash = spec.hash();
+    let trust = Arc::new(SwitchedTrust::default());
+    let bound =
+        cost_bound(Arc::clone(&spec)).with_cap_trust(Arc::clone(&trust) as Arc<dyn CapTrust>);
+
+    assert!(
+        bound_by(&bound, Frozen::default()).is_ok(),
+        "the cap is trusted before a breach"
+    );
+    assert_eq!(*trust.asked.lock().unwrap(), [("acme_ai".to_owned(), hash)]);
+
+    trust
+        .revoked
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = bound_by(&bound, Frozen::default()).unwrap_err();
+    assert_eq!(refused, OUTPUT_CAP_NOT_ENFORCED);
+    // Not a price reason: a hard budget refuses it at admission, a call with no hard budget
+    // follows the existing rule for an unboundable call.
+    assert!(!refused.refused_under_every_scope());
+    let client_cap = Frozen {
+        max_tokens: Some(16),
+        ..Frozen::default()
+    };
+    assert_eq!(bound_by(&bound, client_cap), Err(OUTPUT_CAP_NOT_ENFORCED));
+}
+
+#[test]
+fn a_spec_without_a_trust_source_keeps_its_declared_cap() {
+    assert!(bound_by(&cost_bound(Arc::new(valid(BASE))), Frozen::default()).is_ok());
+}
+
+fn served_attested(case: &str) -> (Arc<AppendedSpecs>, [u8; 32]) {
+    let d = litellm_test_suite::dist_dir(case).unwrap();
+    std::fs::write(
+        d.join("acme.toml"),
+        edited(&[(r#"trust = "unverified""#, r#"trust = "attested""#)]),
+    )
+    .unwrap();
+    let builtin =
+        SpecSet::builtin(&builtin_names(), &litellm_infra_providers_openai::QUIRKS).unwrap();
+    let specs = AppendedSpecs::load(std::slice::from_ref(&d), &builtin, builtin_names());
+    let hash = specs.loaded().get("acme_ai").unwrap().hash();
+    specs.refresh(&BTreeSet::from([("acme_ai".to_owned(), hash)]));
+    specs.built(&Arc::new(ProviderRegistry::default()));
+    (specs, hash)
+}
+
+#[test]
+fn a_breach_read_by_the_served_specs_revokes_the_running_cap_and_is_reported_once() {
+    let (specs, hash) = served_attested("spec_bound_breach_revokes_cap");
+    let running = Arc::clone(specs.loaded().get("acme_ai").unwrap());
+    let bound = cost_bound(running).with_cap_trust(Arc::clone(&specs) as Arc<dyn CapTrust>);
+    let attested = BTreeSet::from([("acme_ai".to_owned(), hash)]);
+
+    let report = specs.refresh(&attested);
+    assert!(report.breached.is_empty());
+    assert!(
+        bound_by(&bound, Frozen::default()).is_ok(),
+        "an attested cap is trusted"
+    );
+
+    // The breach flag takes the attestation out of the attested set the next read returns.
+    let report = specs.refresh(&BTreeSet::new());
+    assert_eq!(report.breached, ["acme_ai"], "the breach is reported");
+    assert_eq!(
+        bound_by(&bound, Frozen::default()),
+        Err(OUTPUT_CAP_NOT_ENFORCED)
+    );
+    assert_eq!(
+        specs.attested("acme_ai"),
+        Some(("acme_ai".to_owned(), hash)),
+        "the breach review keeps naming the running spec"
+    );
+
+    let report = specs.refresh(&BTreeSet::new());
+    assert!(report.breached.is_empty(), "one breach is reported once");
+    assert_eq!(
+        bound_by(&bound, Frozen::default()),
+        Err(OUTPUT_CAP_NOT_ENFORCED)
+    );
+
+    // Attesting the same hash again is the review: the cap is trusted again, and a later breach
+    // is a new one.
+    assert!(specs.refresh(&attested).breached.is_empty());
+    assert!(bound_by(&bound, Frozen::default()).is_ok());
+    assert_eq!(specs.refresh(&BTreeSet::new()).breached, ["acme_ai"]);
+}
+
+#[test]
+fn a_running_unverified_spec_is_never_reported_breached() {
+    let d = litellm_test_suite::dist_dir("spec_bound_unverified_not_breached").unwrap();
+    std::fs::write(d.join("acme.toml"), BASE).unwrap();
+    let builtin =
+        SpecSet::builtin(&builtin_names(), &litellm_infra_providers_openai::QUIRKS).unwrap();
+    let specs = AppendedSpecs::load(std::slice::from_ref(&d), &builtin, builtin_names());
+    specs.built(&Arc::new(ProviderRegistry::default()));
+    assert!(specs.refresh(&BTreeSet::new()).breached.is_empty());
 }

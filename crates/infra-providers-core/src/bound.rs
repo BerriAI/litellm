@@ -52,6 +52,16 @@ const THINKING_ALWAYS_ON_CAPABILITY: &str = "thinking_always_on";
 /// Content part types that carry a file or PDF in any of the OpenAI and Anthropic shapes.
 const FILE_PARTS: [&str; 3] = ["file", "document", "input_file"];
 const REASONING_OFF: &str = "none";
+
+/// Whether the enforced output cap a spec declares is still vouched for (design §7.4.6,
+/// [用户裁定 2026-12-06：ruling 88]). An appended spec's adapter keeps the spec it was built
+/// from until the next start; once the attestation that spec was served under is flagged
+/// breached, its cap is no longer trusted for any new call.
+pub trait CapTrust: Send + Sync {
+    /// False once the attestation of the spec `spec_id` at `hash` is breached.
+    fn cap_trusted(&self, spec_id: &str, hash: &[u8; 32]) -> bool;
+}
+
 #[derive(Clone)]
 pub struct SpecCostBound {
     spec: Arc<ValidatedSpec>,
@@ -59,6 +69,8 @@ pub struct SpecCostBound {
     clock: Arc<dyn Clock>,
     /// `cost_bound.estimate_margin_permille` (E-T10-1 ①), applied to a `count_tokens` input.
     estimate_margin_permille: u32,
+    /// Read on every bound; `None` for a spec whose trust cannot change while it runs (built-in).
+    cap_trust: Option<Arc<dyn CapTrust>>,
 }
 
 impl SpecCostBound {
@@ -73,7 +85,23 @@ impl SpecCostBound {
             prices,
             clock,
             estimate_margin_permille,
+            cap_trust: None,
         }
+    }
+
+    /// This bound reading `trust` before it trusts the spec's enforced output cap.
+    pub fn with_cap_trust(mut self, trust: Arc<dyn CapTrust>) -> SpecCostBound {
+        self.cap_trust = Some(trust);
+        self
+    }
+
+    /// The spec declares its output cap enforced and nothing has revoked that since.
+    fn cap_enforced(&self, cb: &CostBoundSpec) -> bool {
+        cb.output_cap_enforced
+            && self
+                .cap_trust
+                .as_ref()
+                .is_none_or(|trust| trust.cap_trusted(&self.spec.spec().id, &self.spec.hash()))
     }
 
     /// Input: the counted tokens (an estimating `count_tokens` widened by the margin) plus the
@@ -142,7 +170,7 @@ impl SpecCostBound {
         };
         let unenforced = SpecProtocol::of(req.body.protocol())
             .is_some_and(|p| cb.output_cap_unenforced.contains(&p));
-        if !cb.output_cap_enforced || unenforced {
+        if !self.cap_enforced(cb) || unenforced {
             return Err(fail("output_text", "output_cap_not_enforced"));
         }
         let reasoning = caps.supports.contains(REASONING_CAPABILITY)

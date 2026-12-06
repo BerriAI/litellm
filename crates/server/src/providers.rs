@@ -206,7 +206,7 @@ fn anthropic_deps(deps: &CompatDeps, betas: BetaPolicy) -> AnthropicDeps {
 /// consumed by its ports, so the one that formats credentials is a second instance.
 pub(crate) fn build(
     specs: &SpecSet,
-    appended: &AppendedSpecs,
+    appended: &Arc<AppendedSpecs>,
     aliases: &AliasTable,
     deps: &CompatDeps,
     native: NativeDeps,
@@ -249,7 +249,7 @@ pub(crate) fn build(
             ),
             &rest_deps,
         ),
-        litellm_infra_providers_compat::appended(deps, &appended.loaded())?,
+        litellm_infra_providers_compat::appended(deps, appended)?,
     ]
     .concat();
     Ok(Providers {
@@ -1111,6 +1111,15 @@ async fn reload_once(specs: &AppendedSpecs, attestations: &PgSpecAttestationRepo
         }
     };
     let report = specs.refresh(&attested);
+    // Once per breach ([用户裁定 2026-12-06：ruling 88]): from this read on the spec's output cap
+    // is not trusted, so a hard-budget call through it is refused at admission.
+    for spec_id in &report.breached {
+        tracing::error!(
+            event = "appended_spec_attestation_breached",
+            spec_id,
+            "the attestation of a running appended spec is no longer in force; its output cap is not trusted until it is attested again"
+        );
+    }
     if !report.loaded.is_empty() || !report.unavailable.is_empty() {
         tracing::warn!(
             event = "appended_provider_specs_changed",

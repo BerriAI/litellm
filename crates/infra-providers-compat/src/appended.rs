@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use litellm_infra_providers_core::spec::KnownIds;
+use litellm_infra_providers_core::bound::CapTrust;
+use litellm_infra_providers_core::spec::{KnownIds, Trust};
 use litellm_ports::catalog::StoredSpec;
 use litellm_ports::provider::ProviderRegistry;
 use litellm_ports::spec_attestation::{AttestedSpec, ServedSpecs};
@@ -24,6 +25,8 @@ pub struct AppendedSpecs {
     tokenizers: Vec<&'static str>,
     /// The specs the adapters were built from, with the trust they had then.
     running: Mutex<LoadedSpecs>,
+    /// The running attested specs whose attestation is no longer in force (breached).
+    breached: Mutex<BTreeSet<AttestedSpec>>,
     registry: OnceLock<Arc<ProviderRegistry>>,
     current: Mutex<LoadedSpecs>,
 }
@@ -54,6 +57,7 @@ impl AppendedSpecs {
             builtin_known,
             tokenizers,
             running: Mutex::new(LoadedSpecs::default()),
+            breached: Mutex::new(BTreeSet::new()),
             registry: OnceLock::new(),
             current: Mutex::new(loaded),
         })
@@ -85,7 +89,9 @@ impl AppendedSpecs {
     }
 
     /// Reads the directories again with the attestations in force. The ids of the built-in
-    /// adapters, native ones included, stay unavailable to a file.
+    /// adapters, native ones included, stay unavailable to a file. A running attested spec whose
+    /// attestation is no longer in force is breached from this read on: its adapters stop
+    /// trusting its output cap ([用户裁定 2026-12-06：ruling 88]), and the report lists it once.
     pub fn refresh(&self, attested: &BTreeSet<(String, [u8; 32])>) -> LoadReport {
         let adapters = lock(&self.running).names();
         let known = match self.registry.get() {
@@ -97,17 +103,40 @@ impl AppendedSpecs {
             ),
             None => self.builtin_known.clone(),
         };
-        let mut current = lock(&self.current);
-        let (loaded, report) = spec_loader::load(
-            &self.dirs,
-            &known,
-            &self.tokenizers,
-            builtin_registry(),
-            &|id, hash| attested.contains(&(id.to_owned(), *hash)),
-            &current,
-        );
-        *current = loaded;
+        let mut report = {
+            let mut current = lock(&self.current);
+            let (loaded, report) = spec_loader::load(
+                &self.dirs,
+                &known,
+                &self.tokenizers,
+                builtin_registry(),
+                &|id, hash| attested.contains(&(id.to_owned(), *hash)),
+                &current,
+            );
+            *current = loaded;
+            report
+        };
+        let now_breached: BTreeSet<AttestedSpec> = lock(&self.running)
+            .iter()
+            .filter(|spec| spec.spec().trust == Trust::Attested)
+            .map(|spec| (spec.spec().id.clone(), spec.hash()))
+            .filter(|running| !attested.contains(running))
+            .collect();
+        let mut breached = lock(&self.breached);
+        report.breached = now_breached
+            .difference(&breached)
+            .map(|(id, _)| id.clone())
+            .collect();
+        *breached = now_breached;
         report
+    }
+}
+
+impl CapTrust for AppendedSpecs {
+    /// The output cap of the running spec `spec_id` at `hash` is trusted until its attestation is
+    /// read as breached; the same running set answers [`ServedSpecs::attested`].
+    fn cap_trusted(&self, spec_id: &str, hash: &[u8; 32]) -> bool {
+        !lock(&self.breached).contains(&(spec_id.to_owned(), *hash))
     }
 }
 
