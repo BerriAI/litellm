@@ -74,6 +74,7 @@ from litellm.llms.anthropic.messages.stream_assembly import (
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     message_commentary,
+    speech_style,
     stream_item_field,
     stream_item_items,
     write_message_commentary,
@@ -145,6 +146,8 @@ def _message_text_fields(message: object) -> Iterator[tuple[object, str, str]]:
         for item in stream_item_items(message, "content"):
             if isinstance(text := stream_item_field(item, "text"), str):
                 yield item, "text", text
+            if style := speech_style(item):
+                yield item, "speech_metadata", style
 
 
 def _write_attribute(target: object, name: str, value: object) -> None:
@@ -1481,6 +1484,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         for (target, key, _), replacement in zip(fields, replacements):
             if key == "commentary":
                 write_message_commentary(target, replacement)
+            elif key == "speech_metadata" and isinstance(target, dict):
+                target[key] = {**target[key], "style": replacement}
             elif isinstance(target, dict):
                 target[key] = replacement
             else:

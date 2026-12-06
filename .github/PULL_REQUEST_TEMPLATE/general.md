@@ -155,11 +155,11 @@ If you're seeing a delay in your PR being merged, ping the LiteLLM Team on [Slac
 
 ## Validation Suite
 
-The LiteLLM team records these checks when it runs them. External contributors can leave the boxes pending and share their test results under Screenshots / Proof of Fix
+External contributors can omit this section and share their test results under Screenshots / Proof of Fix. LiteLLM maintainers add this section when they run the checks
 
 <!-- Keep one checkbox per skill. Replace the row when a new run finishes.
      Example: - [x] /qa PASSED on <full tested SHA>
-     Under each finished row, put the actual evidence in a <details> block with a <summary>Proof</summary>.
+     Put a collapsed Proof block immediately below each finished checkbox within Details.
      Use the commit the run tested. A passing pre-merge run must cover the latest
      production-code-changing commit or later. Leave the box unchecked until the skill passes.
      The post-merge audit records the tested merge commit. The nightly gauntlet records the tested PR head -->

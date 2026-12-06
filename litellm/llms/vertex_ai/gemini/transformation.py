@@ -78,6 +78,7 @@ from litellm.types.llms.vertex_ai import (
     PartType,
     RequestBody,
     SafetSettingsConfig,
+    SpeechMetadataType,
     SystemInstructions,
     ToolConfig,
     Tools,
@@ -85,13 +86,16 @@ from litellm.types.llms.vertex_ai import (
 from litellm.types.utils import LlmProviders
 
 from ..common_utils import (
+    SpeechMetadataRejected,
     check_text_in_content,
     gemini_fetches_url_itself,
     gemini_media_capability,
+    gemini_takes_speech_metadata,
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
     get_supports_system_message,
     normalize_youtube_url,
+    raise_speech_metadata_rejected,
     with_forced_bare_root_unions_on_parameters,
     with_integer_enums_that_fit,
     youtube_video_mime_type,
@@ -387,6 +391,20 @@ def _message_fields(raw: object) -> Mapping[object, object] | None:
     return dumped if isinstance(dumped, dict) else None
 
 
+def _assistant_image_may_need_sync_fetch(image_item: object) -> bool:
+    fields: Final = as_str_mapping(image_item)
+    if fields is None:
+        return False
+    if _image_url_payload_may_need_sync_gcs_metadata_fetch(fields.get("image_url")):
+        return True
+    source: Final = _assistant_image_source(fields, drop_params=True)
+    return (
+        isinstance(source, GeminiMediaSource)
+        and source.url.startswith(("http://", "https://"))
+        and _vertex_inlines(RemoteMedia(source.url, {"format": source.format}, "file"))
+    )
+
+
 def openai_messages_may_need_sync_media_fetch(
     messages: Sequence[object],
     custom_llm_provider: str = "vertex_ai",
@@ -401,13 +419,8 @@ def openai_messages_may_need_sync_media_fetch(
     for raw in messages:
         if (msg := _message_fields(raw)) is None:
             continue
-        images_field = msg.get("images")
-        if isinstance(images_field, list):
-            for image_item in images_field:
-                if not isinstance(image_item, dict):
-                    continue
-                if _image_url_payload_may_need_sync_gcs_metadata_fetch(image_item.get("image_url")):
-                    return True
+        if any(map(_assistant_image_may_need_sync_fetch, as_object_list(msg.get("images")) or ())):
+            return True
 
         content = msg.get("content")
         if not isinstance(content, list):
@@ -1184,6 +1197,46 @@ def _is_blank_user_message(message: AllMessageValues) -> bool:
     return fields is not None and is_blank_content(fields.get("content"))
 
 
+def _speech_metadata(value: object) -> SpeechMetadataType | None:
+    fields: Final = as_str_mapping(value)
+    if fields is None or not fields.keys() <= {"style", "speaker"}:
+        return None
+    style: Final = fields.get("style")
+    speaker: Final = fields.get("speaker")
+    if not isinstance(style, str | None) or not isinstance(speaker, str | None):
+        return None
+    if style and speaker:
+        return SpeechMetadataType(style=style, speaker=speaker)
+    if speaker:
+        return SpeechMetadataType(speaker=speaker)
+    return SpeechMetadataType(style=style) if style else SpeechMetadataType()
+
+
+_ASSISTANT_SPEECH_METADATA_REJECTED: Final = SpeechMetadataRejected(
+    "speech_metadata goes only on user messages. Move it, or set drop_params to ignore it."
+)
+
+
+def _gemini_user_text_part(
+    element: ChatCompletionTextObject, model: str | None, custom_llm_provider: str | None, drop_params: bool
+) -> PartType | SpeechMetadataRejected:
+    text_part: Final = PartType(text=element["text"])
+    if element.get("speech_metadata") is None or model is None:
+        return text_part
+    metadata: Final = _speech_metadata(element.get("speech_metadata"))
+    if metadata is not None and not metadata:
+        return text_part
+    if metadata is not None and gemini_takes_speech_metadata(model, custom_llm_provider, drop_params):
+        return PartType(text=element["text"], speechMetadata=metadata)
+    if drop_params:
+        return text_part
+    return SpeechMetadataRejected(
+        f"{model} does not support speech_metadata. Remove it, or set drop_params to ignore it."
+        if metadata is not None
+        else "speech_metadata takes only string style and speaker fields. Fix it, or set drop_params to ignore it."
+    )
+
+
 def _gemini_blank_last_user_turn(
     last_user_span: Sequence[AllMessageValues], contents: Sequence[ContentType]
 ) -> ContentType | None:
@@ -1242,7 +1295,9 @@ def gemini_convert_messages_with_history(
                     for element_idx, element in enumerate(_message_content):
                         if element["type"] == "text" and "text" in element and len(element["text"]) > 0:
                             element = cast(ChatCompletionTextObject, element)
-                            _part = PartType(text=element["text"])
+                            _part = _gemini_user_text_part(element, model, custom_llm_provider, drop_params)
+                            if isinstance(_part, SpeechMetadataRejected):
+                                raise_speech_metadata_rejected(_part, model, custom_llm_provider)
                             _parts.append(_part)
                         elif (
                             media_part := _gemini_history_media_part(
@@ -1303,6 +1358,10 @@ def gemini_convert_messages_with_history(
                     for element in _message_content:
                         if isinstance(element, dict):
                             if element["type"] == "text":
+                                if element.get("speech_metadata") is not None and not drop_params:
+                                    raise_speech_metadata_rejected(
+                                        _ASSISTANT_SPEECH_METADATA_REJECTED, model, custom_llm_provider
+                                    )
                                 _part = PartType(text=element["text"])
                                 _parts.append(_part)
                             elif (
