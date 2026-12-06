@@ -486,3 +486,49 @@ def test_embedding_nvidia_nim_sends_extra_body_fields_without_an_extra_body_key(
     request_body: Final = transport.request_bodies[0]
     assert "extra_body" not in request_body
     assert (request_body["input_type"], request_body["truncate"]) == ("query", "END")
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "google/recurrentgemma-2b",
+        "nvidia/nemotron-4-340b-instruct",
+        "nvidia/nemotron-4-340b-reward",
+        "google/codegemma-1.1-7b",
+        "meta/llama3-70b-instruct",
+    ],
+)
+def test_nvidia_nim_supported_params_include_max_retries(model: str):
+    from litellm.llms.nvidia_nim.chat.transformation import NvidiaNimConfig
+
+    assert "max_retries" in NvidiaNimConfig().get_supported_openai_params(model)
+
+
+def test_nvidia_nim_respects_max_retries_zero_on_503():
+    from openai import OpenAI
+
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(
+            503,
+            json={"error": {"message": "unavailable", "type": "server_error"}},
+        )
+
+    client: Final = OpenAI(
+        api_key="fake-api-key",
+        base_url="https://nvidia-nim.test/v1",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    with pytest.raises(litellm.ServiceUnavailableError):
+        litellm.completion(
+            model="nvidia_nim/meta/llama3-70b-instruct",
+            messages=[{"role": "user", "content": "hi"}],
+            max_retries=0,
+            client=client,
+        )
+
+    assert attempts == 1
