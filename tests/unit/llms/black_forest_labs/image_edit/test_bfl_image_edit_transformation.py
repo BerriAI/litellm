@@ -5,8 +5,10 @@ Note: Polling tests are now in test_bfl_image_edit_handler.py
 since polling logic was moved to the handler.
 """
 
+import asyncio
 import base64
 import json
+import threading
 import time
 from io import BytesIO
 from typing import Dict, List
@@ -15,10 +17,12 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
-
+import litellm
+from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.llms.black_forest_labs.image_edit import (
     transformation as bfl_transformation,
 )
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.black_forest_labs.image_edit.transformation import (
     BlackForestLabsImageEditConfig,
 )
@@ -26,6 +30,12 @@ from litellm.llms.black_forest_labs.common_utils import BlackForestLabsError
 from litellm.types.images.main import ImageEditOptionalRequestParams
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import ImageObject, ImageResponse
+from tests.unit.litellm_core_utils.image_probe_server import (
+    LARGE_IMAGE_REPEATS,
+    MEBIBYTE,
+    large_chunked_image,
+    running_probe_server,
+)
 
 
 class TestBlackForestLabsImageEditTransformation:
@@ -315,8 +325,8 @@ async def test_async_transform_image_edit_request_downloads_url_images_with_the_
         fetched.append((url, kwargs.get("timeout")))
         return httpx.Response(200, content=served, request=httpx.Request("GET", url))
 
-    monkeypatch.setattr(bfl_transformation, "safe_get", forbid_sync_fetch)
-    monkeypatch.setattr(bfl_transformation, "async_safe_get", serve)
+    monkeypatch.setattr(bfl_transformation, "fetch_remote_image", forbid_sync_fetch)
+    monkeypatch.setattr(bfl_transformation, "async_fetch_remote_image", serve)
 
     data, files = await BlackForestLabsImageEditConfig().async_transform_image_edit_request(
         model="flux-kontext-pro",
@@ -338,8 +348,8 @@ async def test_async_transform_image_edit_request_never_fetches_for_local_images
     def refuse(*args, **kwargs):
         raise AssertionError("no network fetch expected for local image bytes")
 
-    monkeypatch.setattr(bfl_transformation, "safe_get", refuse)
-    monkeypatch.setattr(bfl_transformation, "async_safe_get", refuse)
+    monkeypatch.setattr(bfl_transformation, "fetch_remote_image", refuse)
+    monkeypatch.setattr(bfl_transformation, "async_fetch_remote_image", refuse)
 
     data, _ = await BlackForestLabsImageEditConfig().async_transform_image_edit_request(
         model="flux-kontext-pro",
@@ -361,8 +371,8 @@ async def test_async_transform_image_edit_request_downloads_only_the_first_url_o
         fetched.append(url)
         return httpx.Response(200, content=b"first-bytes", request=httpx.Request("GET", url))
 
-    monkeypatch.setattr(bfl_transformation, "safe_get", lambda *args, **kwargs: pytest.fail("sync fetch ran"))
-    monkeypatch.setattr(bfl_transformation, "async_safe_get", serve)
+    monkeypatch.setattr(bfl_transformation, "fetch_remote_image", lambda *args, **kwargs: pytest.fail("sync fetch ran"))
+    monkeypatch.setattr(bfl_transformation, "async_fetch_remote_image", serve)
 
     data, _ = await BlackForestLabsImageEditConfig().async_transform_image_edit_request(
         model="flux-kontext-pro",
@@ -375,3 +385,35 @@ async def test_async_transform_image_edit_request_downloads_only_the_first_url_o
 
     assert fetched == ["https://cdn.example/a.png"]
     assert base64.b64decode(data["input_image"]) == b"first-bytes"
+
+
+async def _edit_image_at(mode, url):
+    config = BlackForestLabsImageEditConfig()
+    request = {
+        "model": "flux-kontext-pro",
+        "prompt": "Add a red hat",
+        "image": url,
+        "image_edit_optional_request_params": {},
+        "litellm_params": GenericLiteLLMParams(),
+        "headers": {},
+    }
+    if mode == "sync":
+        return config.transform_image_edit_request(**request)
+    return await config.async_transform_image_edit_request(**request)
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_image_edit_refuses_a_url_image_over_the_size_limit_without_downloading_all_of_it(monkeypatch, mode):
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler())
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler())
+    monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 1)
+    finished = threading.Event()
+
+    with running_probe_server() as server:
+        url = server.serve("/photo.png", large_chunked_image(finished))
+        with pytest.raises(litellm.ImageFetchError, match="exceeds maximum allowed size"):
+            await _edit_image_at(mode, url)
+        assert await asyncio.to_thread(finished.wait, 30)
+
+    assert server.sent["/photo.png"] < LARGE_IMAGE_REPEATS * MEBIBYTE // 4

@@ -5,8 +5,9 @@ Helper functions to handle images passed in messages
 import asyncio
 import base64
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing, closing
 from dataclasses import dataclass
 from functools import partial
 from itertools import accumulate, chain, takewhile, tee
@@ -43,44 +44,41 @@ def _header_value(response: Response, name: str) -> str | None:
         return None
 
 
+def _download_limit(max_bytes: int | None) -> int:
+    size_cap: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
+    return size_cap if max_bytes is None else min(max_bytes, size_cap)
+
+
+def _ensure_downloads_enabled(url: str) -> None:
+    if MAX_IMAGE_URL_DOWNLOAD_SIZE_MB == 0:
+        raise litellm.ImageFetchError(
+            f"Error: Image URL download is disabled (MAX_IMAGE_URL_DOWNLOAD_SIZE_MB=0). url={url}"
+        )
+
+
+def _within_size_limit(response: Response, url: str, download_budget: int | None) -> Response:
+    if download_budget is not None and len(response.content) > download_budget:
+        raise litellm.ImageFetchError(f"Image download exceeds the remaining request budget of {download_budget} bytes")
+    if len(response.content) > _download_limit(None):
+        raise litellm.ImageFetchError(
+            f"Error: Image size exceeds maximum allowed size ({MAX_IMAGE_URL_DOWNLOAD_SIZE_MB}MB). url={url}"
+        )
+    return response
+
+
 def _process_image_response(response: Response, url: str, download_budget: int | None = None) -> str:
     if response.status_code != 200:
         raise litellm.ImageFetchError(
             f"Error: Unable to fetch image from URL. Status code: {response.status_code}, url={url}"
         )
 
-    if download_budget is not None and len(response.content) > download_budget:
-        raise litellm.ImageFetchError(f"Image download exceeds the remaining request budget of {download_budget} bytes")
-
-    # Check size before downloading if Content-Length header is present
-    content_length: Final = _header_value(response, "Content-Length")
-    if content_length is not None:
-        size_mb = int(content_length) / (1024 * 1024)
-        if size_mb > MAX_IMAGE_URL_DOWNLOAD_SIZE_MB:
-            raise litellm.ImageFetchError(
-                f"Error: Image size ({size_mb:.2f}MB) exceeds maximum allowed size ({MAX_IMAGE_URL_DOWNLOAD_SIZE_MB}MB). url={url}"
-            )
-
-    # Stream download with size checking to prevent downloading huge files
-    max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
-    image_bytes: Final = bytearray()
-    bytes_downloaded = 0
-
-    for chunk in response.iter_bytes(chunk_size=8192):
-        bytes_downloaded += len(chunk)
-        if bytes_downloaded > max_bytes:
-            size_mb = bytes_downloaded / (1024 * 1024)
-            raise litellm.ImageFetchError(
-                f"Error: Image size ({size_mb:.2f}MB) exceeds maximum allowed size ({MAX_IMAGE_URL_DOWNLOAD_SIZE_MB}MB). url={url}"
-            )
-        image_bytes.extend(chunk)
-
+    image_bytes: Final = _within_size_limit(response, url, download_budget).content
     base64_image: Final = base64.b64encode(image_bytes).decode("utf-8")
 
     try:
         img_type: Final = infer_content_type_from_url_and_content(
             url=url,
-            content=bytes(image_bytes),
+            content=image_bytes,
             current_content_type=_header_value(response, "Content-Type"),
         )
     except ValueError as e:
@@ -124,11 +122,7 @@ async def async_convert_url_to_base64(
     if url.startswith("data:") and ";base64," in url:
         return url
 
-    # If MAX_IMAGE_URL_DOWNLOAD_SIZE_MB is 0, block all image downloads
-    if MAX_IMAGE_URL_DOWNLOAD_SIZE_MB == 0:
-        raise litellm.ImageFetchError(
-            f"Error: Image URL download is disabled (MAX_IMAGE_URL_DOWNLOAD_SIZE_MB=0). url={url}"
-        )
+    _ensure_downloads_enabled(url)
 
     cached_result: Final = _cached_image(url, max_bytes)
     if cached_result:
@@ -137,15 +131,8 @@ async def async_convert_url_to_base64(
     client: Final = litellm.module_level_aclient
     for attempt_timeout in _attempt_timeouts(timeout):
         try:
-            response = (
-                await async_safe_get(client, url, timeout=attempt_timeout)
-                if max_bytes is None
-                else await async_safe_get(
-                    _AsyncBodyPrefixReader(client.client),
-                    url,
-                    timeout=attempt_timeout,
-                    max_response_bytes=max_bytes + 1,
-                )
+            response = await async_safe_get(
+                _AsyncImageBodyReader(client.client, url, max_bytes), url, timeout=attempt_timeout
             )
             return _process_image_response(response, url, max_bytes)
         except litellm.ImageFetchError:
@@ -163,11 +150,7 @@ def convert_url_to_base64(
     if url.startswith("data:") and ";base64," in url:
         return url
 
-    # If MAX_IMAGE_URL_DOWNLOAD_SIZE_MB is 0, block all image downloads
-    if MAX_IMAGE_URL_DOWNLOAD_SIZE_MB == 0:
-        raise litellm.ImageFetchError(
-            f"Error: Image URL download is disabled (MAX_IMAGE_URL_DOWNLOAD_SIZE_MB=0). url={url}"
-        )
+    _ensure_downloads_enabled(url)
 
     cached_result: Final = _cached_image(url, max_bytes)
     if cached_result:
@@ -176,11 +159,7 @@ def convert_url_to_base64(
     client: Final = litellm.module_level_client
     for attempt_timeout in _attempt_timeouts(timeout):
         try:
-            response = safe_get(
-                client if max_bytes is None else _ImageBodyReader(client.client, max_bytes + 1),
-                url,
-                timeout=attempt_timeout,
-            )
+            response = safe_get(_ImageBodyReader(client.client, url, max_bytes), url, timeout=attempt_timeout)
             return _process_image_response(response, url, max_bytes)
         except litellm.ImageFetchError:
             raise
@@ -191,6 +170,20 @@ def convert_url_to_base64(
     raise litellm.ImageFetchError(
         f"Error: Unable to fetch image from URL after 3 attempts. url={url}",
     )
+
+
+def fetch_remote_image(client: httpx.Client, url: str, timeout: float | httpx.Timeout | None = None) -> Response:
+    _ensure_downloads_enabled(url)
+    response: Final = safe_get(_ImageBodyReader(client, url), url, timeout=timeout)
+    return _within_size_limit(response, url, None)
+
+
+async def async_fetch_remote_image(
+    client: httpx.AsyncClient, url: str, timeout: float | httpx.Timeout | None = None
+) -> Response:
+    _ensure_downloads_enabled(url)
+    response: Final = await async_safe_get(_AsyncImageBodyReader(client, url), url, timeout=timeout)
+    return _within_size_limit(response, url, None)
 
 
 _REMOTE_URL_PREFIXES: Final = ("http://", "https://")
@@ -258,6 +251,9 @@ _ASYNC_PDF_PROBE_FAILURES: Final = (*_PDF_PROBE_FAILURES, asyncio.TimeoutError)
 _PDF_PROBE_VERDICT_TTL: Final = 600
 _PDF_PROBE_FAILURE_TTL: Final = 60
 _DECODED_BODY_HEADERS: Final = frozenset({"content-encoding", "content-length", "transfer-encoding"})
+_DECOMPRESSED_CODINGS: Final = frozenset({"gzip", "deflate", "br", "zstd"})
+_BOUNDED_DECOMPRESSIONS: Final = frozenset({(), ("gzip",), ("deflate",)})
+_UNCOMPRESSED: Final = frozenset({()})
 
 
 def _bare_media_type(media_type: str) -> str:
@@ -307,6 +303,78 @@ def _with_body_prefix(response: Response, prefix: bytes) -> Response:
     )
 
 
+def _decompressed_codings(response: Response) -> tuple[str, ...]:
+    codings: Final = (
+        coding.strip().lower() for coding in response.headers.get_list("Content-Encoding", split_commas=True)
+    )
+    return tuple(coding for coding in codings if coding in _DECOMPRESSED_CODINGS)
+
+
+def _readable_codings(budget: int | None) -> frozenset[tuple[str, ...]]:
+    return _BOUNDED_DECOMPRESSIONS if budget is None else _UNCOMPRESSED
+
+
+def _sends_image_body(response: Response, source_url: str, budget: int | None) -> bool:
+    if not response.is_success:
+        return False
+    codings: Final = _decompressed_codings(response)
+    if codings not in _readable_codings(budget):
+        raise litellm.ImageFetchError(
+            f"Error: Image server compressed the image with {', '.join(codings)}, which the proxy cannot "
+            f"decompress within the image size limit. url={source_url}"
+        )
+    return True
+
+
+def _get_request(
+    client: httpx.Client | httpx.AsyncClient,
+    url: str,
+    headers: Mapping[str, str] | None,
+    timeout: float | httpx.Timeout | None,
+) -> httpx.Request:
+    return client.build_request("GET", url, headers=headers, timeout=USE_CLIENT_DEFAULT if timeout is None else timeout)
+
+
+def _accepted_encodings(budget: int | None) -> str:
+    return ", ".join(sorted(frozenset(chain.from_iterable(_readable_codings(budget))))) or "identity"
+
+
+def _with_accepted_encodings(headers: Mapping[str, str] | None, budget: int | None) -> Mapping[str, str]:
+    return {**(headers or {}), "Accept-Encoding": _accepted_encodings(budget)}
+
+
+def _read_last_hop(
+    client: httpx.Client,
+    request: httpx.Request,
+    follow_redirects: bool,
+    read: Callable[[Response], Response],
+    redirects_left: int,
+) -> Response:
+    with closing(client.send(request, stream=True, follow_redirects=False)) as response:
+        next_request: Final = response.next_request if follow_redirects else None
+        if next_request is None:
+            return read(response)
+    if redirects_left == 0:
+        raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=next_request)
+    return _read_last_hop(client, next_request, follow_redirects, read, redirects_left - 1)
+
+
+async def _async_read_last_hop(
+    client: httpx.AsyncClient,
+    request: httpx.Request,
+    follow_redirects: bool,
+    read: Callable[[Response], Awaitable[Response]],
+    redirects_left: int,
+) -> Response:
+    async with aclosing(await client.send(request, stream=True, follow_redirects=False)) as response:
+        next_request: Final = response.next_request if follow_redirects else None
+        if next_request is None:
+            return await read(response)
+    if redirects_left == 0:
+        raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=next_request)
+    return await _async_read_last_hop(client, next_request, follow_redirects, read, redirects_left - 1)
+
+
 @dataclass(frozen=True, slots=True)
 class _BodyPrefixReader:
     client: httpx.Client
@@ -321,21 +389,19 @@ class _BodyPrefixReader:
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
     ) -> Response:
-        with self.client.stream(
-            "GET",
-            url,
-            headers=headers,
-            follow_redirects=follow_redirects,
-            timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
-        ) as response:
-            prefix: Final = b"".join(_signature_window_chunks(response.iter_bytes(), self.deadline))
-            return _with_body_prefix(response, prefix[:_PDF_SIGNATURE_WINDOW])
+        request: Final = _get_request(self.client, url, headers, timeout)
+        return _read_last_hop(self.client, request, follow_redirects, self._read_prefix, self.client.max_redirects)
+
+    def _read_prefix(self, response: Response) -> Response:
+        prefix: Final = b"".join(_signature_window_chunks(response.iter_bytes(), self.deadline))
+        return _with_body_prefix(response, prefix[:_PDF_SIGNATURE_WINDOW])
 
 
 @dataclass(frozen=True, slots=True)
 class _ImageBodyReader:
     client: httpx.Client
-    max_bytes: int
+    source_url: str
+    budget: int | None = None
 
     def get(
         self,
@@ -346,16 +412,39 @@ class _ImageBodyReader:
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
     ) -> Response:
-        with self.client.stream(
-            "GET",
-            url,
-            headers={**(headers or {}), "Accept-Encoding": "identity"},
-            follow_redirects=follow_redirects,
-            timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
-        ) as response:
-            if (response.headers.get("content-encoding") or "identity").lower() != "identity":
-                raise litellm.ImageFetchError("Error: A download with a size limit needs an uncompressed response")
-            return _with_body_prefix(response, next(response.iter_bytes(self.max_bytes), b""))
+        request: Final = _get_request(self.client, url, _with_accepted_encodings(headers, self.budget), timeout)
+        return _read_last_hop(self.client, request, follow_redirects, self._read_body, self.client.max_redirects)
+
+    def _read_body(self, response: Response) -> Response:
+        sends_body: Final = _sends_image_body(response, self.source_url, self.budget)
+        body: Final = next(response.iter_bytes(_download_limit(self.budget) + 1), b"") if sends_body else b""
+        return _with_body_prefix(response, body)
+
+
+@dataclass(frozen=True, slots=True)
+class _AsyncImageBodyReader:
+    client: httpx.AsyncClient
+    source_url: str
+    budget: int | None = None
+
+    async def get(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        follow_redirects: bool = False,
+        timeout: float | httpx.Timeout | None = None,
+        max_response_bytes: int | None = None,
+    ) -> Response:
+        request: Final = _get_request(self.client, url, _with_accepted_encodings(headers, self.budget), timeout)
+        return await _async_read_last_hop(
+            self.client, request, follow_redirects, self._read_body, self.client.max_redirects
+        )
+
+    async def _read_body(self, response: Response) -> Response:
+        sends_body: Final = _sends_image_body(response, self.source_url, self.budget)
+        body: Final = await anext(response.aiter_bytes(_download_limit(self.budget) + 1), b"") if sends_body else b""
+        return _with_body_prefix(response, body)
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,14 +460,14 @@ class _AsyncBodyPrefixReader:
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
     ) -> Response:
-        async with self.client.stream(
-            "GET",
-            url,
-            headers=headers,
-            follow_redirects=follow_redirects,
-            timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
-        ) as response:
-            return _with_body_prefix(response, await anext(response.aiter_bytes(max_response_bytes), b""))
+        request: Final = _get_request(self.client, url, headers, timeout)
+        read_prefix: Final = partial(self._read_prefix, max_response_bytes=max_response_bytes)
+        return await _async_read_last_hop(
+            self.client, request, follow_redirects, read_prefix, self.client.max_redirects
+        )
+
+    async def _read_prefix(self, response: Response, max_response_bytes: int | None) -> Response:
+        return _with_body_prefix(response, await anext(response.aiter_bytes(max_response_bytes), b""))
 
 
 def _cached_pdf_verdict(url: str) -> bool | None:

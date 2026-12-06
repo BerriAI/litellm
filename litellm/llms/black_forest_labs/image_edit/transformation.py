@@ -20,7 +20,8 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.litellm_core_utils.core_helpers import as_object_list, has_attributes
-from litellm.litellm_core_utils.url_utils import async_safe_get, join_api_base, safe_get
+from litellm.litellm_core_utils.prompt_templates.image_handling import async_fetch_remote_image, fetch_remote_image
+from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.images.main import ImageEditOptionalRequestParams
@@ -226,7 +227,7 @@ class BlackForestLabsImageEditConfig(BaseImageEditConfig):
             return self._read_image_bytes(image_list[0], depth=depth + 1, max_depth=max_depth)
         elif isinstance(image, str):
             if image.startswith(("http://", "https://")):
-                response: Final = safe_get(litellm.module_level_client, image, timeout=60.0)
+                response: Final = fetch_remote_image(litellm.module_level_client.client, image, timeout=60.0)
                 response.raise_for_status()
                 return response.content
             else:
@@ -312,7 +313,7 @@ class BlackForestLabsImageEditConfig(BaseImageEditConfig):
         candidate: Final = image[0] if isinstance(image, list) and image else image
         if not isinstance(candidate, str) or not candidate.startswith(("http://", "https://")):
             return None
-        response: Final = await async_safe_get(litellm.module_level_aclient, candidate, timeout=60.0)
+        response: Final = await async_fetch_remote_image(litellm.module_level_aclient.client, candidate, timeout=60.0)
         response.raise_for_status()
         return response.content
 
