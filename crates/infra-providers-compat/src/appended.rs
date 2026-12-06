@@ -1,7 +1,9 @@
 //! The specs appended from `providers.spec_dirs` as served now (design §7.4.6, plan P5 Task 12).
 //! The adapters are built once, from the specs loaded at startup; a later [`AppendedSpecs::refresh`]
 //! keeps the served view current: which names a spec serves and which spec carries an attestation.
-//! A changed or new spec gets its adapter at the next start.
+//! A changed or new spec gets its adapter at the next start. Until then the attestation a contract
+//! breach is charged to is the one of the spec the running adapter was built from, never the one
+//! of a file that changed since.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -20,8 +22,8 @@ pub struct AppendedSpecs {
     dirs: Vec<PathBuf>,
     builtin_known: KnownIds,
     tokenizers: Vec<&'static str>,
-    /// The ids and aliases the adapters were built for.
-    adapters: Mutex<BTreeSet<String>>,
+    /// The specs the adapters were built from, with the trust they had then.
+    running: Mutex<LoadedSpecs>,
     registry: OnceLock<Arc<ProviderRegistry>>,
     current: Mutex<LoadedSpecs>,
 }
@@ -51,7 +53,7 @@ impl AppendedSpecs {
             dirs: dirs.to_vec(),
             builtin_known,
             tokenizers,
-            adapters: Mutex::new(BTreeSet::new()),
+            running: Mutex::new(LoadedSpecs::default()),
             registry: OnceLock::new(),
             current: Mutex::new(loaded),
         })
@@ -74,9 +76,9 @@ impl AppendedSpecs {
             .collect()
     }
 
-    /// Records which names the built adapters serve and hands over the registry they are in.
+    /// Records the specs the adapters were built from and hands over the registry they are in.
     pub fn built(&self, registry: &Arc<ProviderRegistry>) {
-        *lock(&self.adapters) = lock(&self.current).names();
+        *lock(&self.running) = lock(&self.current).clone();
         if self.registry.set(Arc::clone(registry)).is_err() {
             tracing::debug!("the adapter registry was already handed over; keeping the first");
         }
@@ -85,7 +87,7 @@ impl AppendedSpecs {
     /// Reads the directories again with the attestations in force. The ids of the built-in
     /// adapters, native ones included, stay unavailable to a file.
     pub fn refresh(&self, attested: &BTreeSet<(String, [u8; 32])>) -> LoadReport {
-        let adapters = lock(&self.adapters).clone();
+        let adapters = lock(&self.running).names();
         let known = match self.registry.get() {
             Some(registry) => self.builtin_known.with(
                 registry
@@ -110,11 +112,15 @@ impl AppendedSpecs {
 }
 
 impl ServedSpecs for AppendedSpecs {
+    /// The attested spec a running adapter under `name` was built from: a spec whose file changed
+    /// since keeps answering with the hash that adapter runs, and a name with no adapter yet has
+    /// none.
     fn attested(&self, name: &str) -> Option<AttestedSpec> {
-        lock(&self.current).attested(name)
+        lock(&self.running).attested(name)
     }
 
     fn serves(&self, provider: &str) -> bool {
-        lock(&self.current).names().contains(provider) || !lock(&self.adapters).contains(provider)
+        lock(&self.current).names().contains(provider)
+            || !lock(&self.running).names().contains(provider)
     }
 }
