@@ -93,14 +93,29 @@ impl PoolName {
         }
     }
 
-    fn index(self) -> usize {
+    /// This pool's entry of a per-pool array kept in `ALL` order.
+    pub(crate) fn slot<T>(self, slots: &[T; 6]) -> &T {
+        let [auth, admission, admin, jobs, analytics, logging] = slots;
         match self {
-            PoolName::Auth => 0,
-            PoolName::Admission => 1,
-            PoolName::Admin => 2,
-            PoolName::Jobs => 3,
-            PoolName::Analytics => 4,
-            PoolName::Logging => 5,
+            PoolName::Auth => auth,
+            PoolName::Admission => admission,
+            PoolName::Admin => admin,
+            PoolName::Jobs => jobs,
+            PoolName::Analytics => analytics,
+            PoolName::Logging => logging,
+        }
+    }
+
+    /// As [`PoolName::slot`], mutable.
+    pub(crate) fn slot_mut<T>(self, slots: &mut [T; 6]) -> &mut T {
+        let [auth, admission, admin, jobs, analytics, logging] = slots;
+        match self {
+            PoolName::Auth => auth,
+            PoolName::Admission => admission,
+            PoolName::Admin => admin,
+            PoolName::Jobs => jobs,
+            PoolName::Analytics => analytics,
+            PoolName::Logging => logging,
         }
     }
 }
@@ -199,9 +214,7 @@ impl PgPools {
             cfg.admission_statement_timeout.as_millis().to_string(),
         )]);
         let retired: Arc<[RetireMark; 6]> = Arc::default();
-        let mut opened = Vec::with_capacity(PoolName::ALL.len());
-        let mut first_expiry: Option<SystemTime> = None;
-        for name in PoolName::ALL {
+        let open = async |name: PoolName| -> Result<(Refreshed, Option<SystemTime>), PoolError> {
             let (base, size) = match name {
                 PoolName::Auth => (&primary, cfg.sizes.auth),
                 PoolName::Admission => (&admission_opts, cfg.sizes.admission),
@@ -211,25 +224,34 @@ impl PgPools {
                 PoolName::Logging => (&primary, cfg.sizes.logging),
             };
             let (options, expires_at) = credential.issue(base.clone()).await?;
-            if let Some(at) = expires_at {
-                first_expiry = Some(first_expiry.map_or(at, |first| first.min(at)));
-            }
             let pool = open_pool(options, size, cfg, Arc::clone(&retired), name).await?;
-            opened.push(Refreshed {
+            let refreshed = Refreshed {
                 name: name.as_str(),
                 pool,
                 base: base.clone(),
-            });
-        }
-        let pool = |name: PoolName| opened[name.index()].pool.clone();
+            };
+            Ok((refreshed, expires_at))
+        };
+        // Opened one after the other, in `PoolName::ALL` order.
+        let opened = [
+            open(PoolName::Auth).await?,
+            open(PoolName::Admission).await?,
+            open(PoolName::Admin).await?,
+            open(PoolName::Jobs).await?,
+            open(PoolName::Analytics).await?,
+            open(PoolName::Logging).await?,
+        ];
+        let first_expiry = opened.iter().filter_map(|(_, at)| *at).min();
+        let [auth, admission, admin, jobs, analytics, logging] =
+            opened.map(|(refreshed, _)| refreshed);
         let pools = PgPools {
             close_timeout: cfg.close_timeout,
-            auth: pool(PoolName::Auth),
-            admission: pool(PoolName::Admission),
-            admin: pool(PoolName::Admin),
-            jobs: pool(PoolName::Jobs),
-            analytics: pool(PoolName::Analytics),
-            logging: pool(PoolName::Logging),
+            auth: auth.pool.clone(),
+            admission: admission.pool.clone(),
+            admin: admin.pool.clone(),
+            jobs: jobs.pool.clone(),
+            analytics: analytics.pool.clone(),
+            logging: logging.pool.clone(),
             analytics_on_replica: cfg.read_replica_url.is_some(),
             credential: credential.clone(),
             retired,
@@ -238,7 +260,7 @@ impl PgPools {
         if let (PgCredential::RdsIam(iam), Some(first_expiry)) = (&credential, first_expiry) {
             tokio::spawn(refresh_tokens(
                 Arc::clone(iam),
-                opened,
+                vec![auth, admission, admin, jobs, analytics, logging],
                 first_expiry,
                 pools.stop.0.clone(),
             ));
@@ -272,7 +294,7 @@ impl PgPools {
     /// Rebuilds pool `name` without dropping a connection in use: every connection open now is
     /// closed the next time it is acquired, and the pool opens new ones in their place.
     pub fn rebuild(&self, name: PoolName) {
-        self.retired[name.index()].set(Instant::now());
+        name.slot(&self.retired).set(Instant::now());
         tracing::warn!(
             event = "db_pool_rebuilt",
             pool = name.as_str(),
@@ -397,7 +419,7 @@ async fn open_pool(
         .min_connections(1)
         .acquire_timeout(cfg.acquire_timeout)
         .before_acquire(move |_, meta| {
-            let keep = retired[name.index()].keeps(meta.age);
+            let keep = name.slot(&retired).keeps(meta.age);
             Box::pin(async move { Ok(keep) })
         })
         .connect_with(opts)

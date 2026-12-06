@@ -1906,36 +1906,50 @@ async fn embed(port: u16, key: &str, inputs: usize) -> Reply {
     .await
 }
 
-/// PostgreSQL's next transaction id: it advances only for transactions that write, and at once,
-/// unlike `pg_stat_database.xact_commit`, whose per-backend counts reach the shared statistics
-/// up to ten seconds late.
-/// Notes, in the gateway's own database, every transaction that writes `billing_operations`.
-/// The transaction id counter is shared by every database of the cluster, so it also counts the
-/// transactions of tests running beside this one; a statement trigger counts the ledger's own.
+/// The sequence that counts the transactions [`track_ledger_writers`] noted.
+const LEDGER_WRITER_COUNT: &str = "test_ledger_writer_count";
+
+/// Notes, in the gateway's own database, every transaction that writes `billing_operations`: a
+/// statement trigger records each writing transaction id once and advances a counting sequence
+/// the first time it sees one. The transaction id counter is shared by every database of the
+/// cluster, so it would also count the transactions of tests running beside this one. One `DO`
+/// statement, so the setup is a single compile-time checked query.
 async fn track_ledger_writers(gateway: &Gateway) {
-    sqlx::raw_sql(
-        r#"CREATE TABLE test_ledger_writers (xid text PRIMARY KEY);
-           CREATE FUNCTION test_note_ledger_writer() RETURNS trigger LANGUAGE plpgsql AS $$
+    sqlx::query!(
+        r#"DO $setup$
            BEGIN
-               INSERT INTO test_ledger_writers VALUES (pg_current_xact_id()::text)
-                   ON CONFLICT DO NOTHING;
-               RETURN NULL;
-           END $$;
-           CREATE TRIGGER test_ledger_writer
-               AFTER INSERT OR UPDATE OR DELETE ON billing_operations
-               FOR EACH STATEMENT EXECUTE FUNCTION test_note_ledger_writer();"#,
+               CREATE TABLE test_ledger_writers (xid text PRIMARY KEY);
+               CREATE SEQUENCE test_ledger_writer_count;
+               CREATE FUNCTION test_note_ledger_writer() RETURNS trigger LANGUAGE plpgsql AS $fn$
+               BEGIN
+                   INSERT INTO test_ledger_writers VALUES (pg_current_xact_id()::text)
+                       ON CONFLICT DO NOTHING;
+                   IF FOUND THEN
+                       PERFORM nextval('test_ledger_writer_count');
+                   END IF;
+                   RETURN NULL;
+               END $fn$;
+               CREATE TRIGGER test_ledger_writer
+                   AFTER INSERT OR UPDATE OR DELETE ON billing_operations
+                   FOR EACH STATEMENT EXECUTE FUNCTION test_note_ledger_writer();
+           END $setup$"#
     )
     .execute(gateway.pool())
     .await
     .unwrap();
 }
 
-/// The transactions that have written `billing_operations` since [`track_ledger_writers`].
+/// The transactions that have written `billing_operations` since [`track_ledger_writers`]. The
+/// sequence is named by a bound value, so the query checks at compile time against a schema that
+/// does not hold it; a sequence never advanced reads as zero.
 async fn ledger_writers(gateway: &Gateway) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM test_ledger_writers")
-        .fetch_one(gateway.pool())
-        .await
-        .unwrap()
+    sqlx::query_scalar!(
+        r#"SELECT COALESCE(pg_sequence_last_value($1::text::regclass), 0) AS "count!""#,
+        LEDGER_WRITER_COUNT
+    )
+    .fetch_one(gateway.pool())
+    .await
+    .unwrap()
 }
 
 /// Design §11 (embeddings 2048 inputs through a max_batch = 1 provider: only 2+1 PostgreSQL

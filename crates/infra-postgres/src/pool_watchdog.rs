@@ -114,11 +114,11 @@ impl PoolWatchdog {
     /// Probes every pool once and rebuilds those found broken; the result names each rebuild.
     pub async fn check(&mut self) -> Vec<PoolRebuilt> {
         let mut rebuilt = Vec::new();
-        for (index, name) in PoolName::ALL.into_iter().enumerate() {
+        for name in PoolName::ALL {
             let pool = self.pools.pool(name).clone();
             let found = probe(&pool, self.cfg.probe_timeout, self.pools.on_primary(name)).await;
             let now = Instant::now();
-            let watch = &mut self.watched[index];
+            let watch = name.slot_mut(&mut self.watched);
             let (reason, detail, wait) = match found {
                 Probe::Healthy => {
                     watch.read_only_streak = 0;

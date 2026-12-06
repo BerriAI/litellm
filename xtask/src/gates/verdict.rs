@@ -252,8 +252,10 @@ impl Verdict {
         let extra = self.gates.iter().enumerate().filter_map(|(index, gate)| {
             if !expected.contains(&gate.gate.as_str()) {
                 Some(format!("unknown gate `{}`", gate.gate))
-            } else if self.gates[..index]
+            } else if self
+                .gates
                 .iter()
+                .take(index)
                 .any(|seen| seen.gate == gate.gate)
             {
                 Some(format!("duplicate gate `{}`", gate.gate))

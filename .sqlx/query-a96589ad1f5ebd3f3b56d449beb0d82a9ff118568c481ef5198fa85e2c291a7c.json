@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DO $setup$\n           BEGIN\n               CREATE TABLE test_ledger_writers (xid text PRIMARY KEY);\n               CREATE SEQUENCE test_ledger_writer_count;\n               CREATE FUNCTION test_note_ledger_writer() RETURNS trigger LANGUAGE plpgsql AS $fn$\n               BEGIN\n                   INSERT INTO test_ledger_writers VALUES (pg_current_xact_id()::text)\n                       ON CONFLICT DO NOTHING;\n                   IF FOUND THEN\n                       PERFORM nextval('test_ledger_writer_count');\n                   END IF;\n                   RETURN NULL;\n               END $fn$;\n               CREATE TRIGGER test_ledger_writer\n                   AFTER INSERT OR UPDATE OR DELETE ON billing_operations\n                   FOR EACH STATEMENT EXECUTE FUNCTION test_note_ledger_writer();\n           END $setup$",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "a96589ad1f5ebd3f3b56d449beb0d82a9ff118568c481ef5198fa85e2c291a7c"
+}

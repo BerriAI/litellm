@@ -323,7 +323,7 @@ fn naming(agent: AgentId) -> HeaderMap {
     let value = HeaderValue::from_str(&agent.to_string()).unwrap();
     AGENT_HEADERS
         .iter()
-        .map(|name| (HeaderName::from_static(*name), value.clone()))
+        .map(|name| (HeaderName::from_static(name), value.clone()))
         .collect()
 }
 

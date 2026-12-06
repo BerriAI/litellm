@@ -595,7 +595,7 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
             }
             Searched::NotAsked(error) => (Err(error), CallEnd::NotInvoked, Usage::estimated()),
         };
-        let item = ticket.operations().first().and_then(|admitted| {
+        let item = ticket.operations().first().map(|admitted| {
             let pricing = Pricing {
                 prices: &prices,
                 adjustments: &adjustments,
@@ -614,22 +614,13 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
             };
             // Usage that cannot be priced settles at the reservation, never at 0 and never left
             // to lease recovery (user rulings 2026-12-05).
-            Some(
-                settle_item_for_end(admitted.id, end, detail(usage), &pricing).unwrap_or_else(
-                    |error| {
-                        tracing::warn!(
-                            event = "vector_store_search_settled_at_reservation",
-                            %error
-                        );
-                        settle_item_at_reservation(
-                            admitted.id,
-                            detail(Usage::estimated()),
-                            &pricing,
-                            None,
-                        )
-                    },
-                ),
-            )
+            settle_item_for_end(admitted.id, end, detail(usage), &pricing).unwrap_or_else(|error| {
+                tracing::warn!(
+                    event = "vector_store_search_settled_at_reservation",
+                    %error
+                );
+                settle_item_at_reservation(admitted.id, detail(Usage::estimated()), &pricing, None)
+            })
         });
         if let Err(error) = settle_with_retries(
             &*svc.admission,

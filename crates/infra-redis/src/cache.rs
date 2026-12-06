@@ -34,6 +34,8 @@ use crate::script::Script;
 const HEADER_LEN: usize = 8;
 /// Added to a fence's lifetime beyond the longest a buffered write can take to land.
 const FENCE_MARGIN: Duration = Duration::from_secs(1);
+/// The `(keys, args)` of one script call of a pipeline.
+type ScriptCall = (Vec<String>, Vec<Vec<u8>>);
 
 /// The write buffer settings of the bootstrap `[cache.redis_batch]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,7 +241,7 @@ impl RedisCache {
             return None;
         }
         let mut flushed = Flushed::default();
-        let mut teams: BTreeMap<TeamId, Vec<(Vec<String>, Vec<Vec<u8>>)>> = BTreeMap::new();
+        let mut teams: BTreeMap<TeamId, Vec<ScriptCall>> = BTreeMap::new();
         for (k, pending) in batch {
             let Some(remaining) = left(&pending.entry, pending.at) else {
                 flushed.expired += 1;
