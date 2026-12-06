@@ -51,6 +51,9 @@ const legacyBuild = (values: Record<string, any>, ui: EditServerUiState) => {
     delegate_auth_to_upstream: delegateAuthToUpstreamRaw,
     oauth_passthrough: oauthPassthroughRaw,
     dcr_bridge: dcrBridgeRaw,
+    accepted_audiences: acceptedAudiencesRaw,
+    required_scopes: requiredScopesRaw,
+    scopes_jwt_field: scopesJwtFieldRaw,
     token_validation_json: rawTokenValidationJson,
     ...restValues
   } = values;
@@ -266,6 +269,31 @@ const legacyBuild = (values: Record<string, any>, ui: EditServerUiState) => {
     dcr_bridge: isClientForwardedTokenMode(restValues.auth_type)
       ? Boolean(dcrBridgeRaw ?? mcpServer.dcr_bridge)
       : false,
+    ...(restValues.auth_type === AUTH_TYPE.TRUE_PASSTHROUGH
+      ? {
+          accepted_audiences: Array.isArray(acceptedAudiencesRaw ?? mcpServer.accepted_audiences)
+            ? (acceptedAudiencesRaw ?? mcpServer.accepted_audiences ?? [])
+                .filter((item: unknown): item is string => typeof item === "string" && item.trim() !== "")
+                .map((item: string) => item.trim())
+            : [],
+          required_scopes: Array.isArray(requiredScopesRaw ?? mcpServer.required_scopes)
+            ? (requiredScopesRaw ?? mcpServer.required_scopes ?? [])
+                .filter((item: unknown): item is string => typeof item === "string" && item.trim() !== "")
+                .map((item: string) => item.trim())
+            : [],
+          scopes_jwt_field:
+            typeof (scopesJwtFieldRaw ?? mcpServer.scopes_jwt_field) === "string" &&
+            String(scopesJwtFieldRaw ?? mcpServer.scopes_jwt_field).trim() !== ""
+              ? String(scopesJwtFieldRaw ?? mcpServer.scopes_jwt_field).trim()
+              : "scp",
+        }
+      : mcpServer.auth_type === AUTH_TYPE.TRUE_PASSTHROUGH
+        ? {
+            accepted_audiences: [],
+            required_scopes: [],
+            scopes_jwt_field: "scp",
+          }
+        : {}),
     ...(restValues.auth_type === AUTH_TYPE.OAUTH2 && restValues.oauth_flow_type
       ? {
           oauth2_flow:
@@ -455,4 +483,62 @@ it.each([
   expect(result.kind).toBe("ok");
   if (result.kind !== "ok") throw new Error("Expected valid MCP server payload");
   expect(result.payload.credentials).toEqual({ scopes: expected, client_id: null, client_secret: null });
+});
+
+it("saves, clears, and resets JWT validation fields on true_passthrough edit and auth_type change", () => {
+  const savedUi: EditServerUiState = {
+    ...baseUi,
+    mcpServer: {
+      ...baseUi.mcpServer,
+      auth_type: AUTH_TYPE.TRUE_PASSTHROUGH,
+      accepted_audiences: ["api://old"],
+      required_scopes: ["Old.Scope"],
+      scopes_jwt_field: "roles",
+    },
+  };
+
+  const updated = buildEditServerPayload(
+    {
+      auth_type: AUTH_TYPE.TRUE_PASSTHROUGH,
+      transport: "http",
+      accepted_audiences: [" api://new "],
+      required_scopes: [" Mcp.Invoke "],
+      scopes_jwt_field: " groups ",
+    },
+    savedUi,
+  );
+  expect(updated.kind).toBe("ok");
+  if (updated.kind !== "ok") throw new Error("Expected ok");
+  expect(updated.payload.accepted_audiences).toEqual(["api://new"]);
+  expect(updated.payload.required_scopes).toEqual(["Mcp.Invoke"]);
+  expect(updated.payload.scopes_jwt_field).toBe("groups");
+
+  const cleared = buildEditServerPayload(
+    {
+      auth_type: AUTH_TYPE.TRUE_PASSTHROUGH,
+      transport: "http",
+      accepted_audiences: [],
+      required_scopes: [],
+      scopes_jwt_field: "",
+    },
+    savedUi,
+  );
+  expect(cleared.kind).toBe("ok");
+  if (cleared.kind !== "ok") throw new Error("Expected ok");
+  expect(cleared.payload.accepted_audiences).toEqual([]);
+  expect(cleared.payload.required_scopes).toEqual([]);
+  expect(cleared.payload.scopes_jwt_field).toBe("scp");
+
+  const switchedAuth = buildEditServerPayload(
+    {
+      auth_type: AUTH_TYPE.NONE,
+      transport: "http",
+    },
+    savedUi,
+  );
+  expect(switchedAuth.kind).toBe("ok");
+  if (switchedAuth.kind !== "ok") throw new Error("Expected ok");
+  expect(switchedAuth.payload.accepted_audiences).toEqual([]);
+  expect(switchedAuth.payload.required_scopes).toEqual([]);
+  expect(switchedAuth.payload.scopes_jwt_field).toBe("scp");
 });
