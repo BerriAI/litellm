@@ -203,6 +203,7 @@ async fn no_canary_appears_in_any_sink_after_the_full_p9_flow() {
         "card": {"name": "canary-agent"},
         "backend_kind": "a2a",
         "backend_url": "https://agent.example.com/",
+        "price": {"cost_per_query": "0"},
         "static_headers": {"x-agent-token": canaries.value("agent_static_header")},
         "kill_switch": {
             "url": "https://hook.example.com/",

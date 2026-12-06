@@ -11,6 +11,7 @@ use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
 use http::StatusCode;
+use litellm_app::admin::failure::{AdminFailure, FieldError};
 use litellm_app::agents::{
     AgentError, AgentFlows, CredentialEdit, CredentialEdits, DiscoverRequest, DiscoveryMode, Fired,
     Grantee, IdempotencyRequest, MASK,
@@ -19,9 +20,10 @@ use litellm_domain::ids::{
     AgentId, CredentialId, GrantId, McpServerId, ModelGroupId, OrgId, ProjectId, TeamId, UserId,
 };
 use litellm_domain::platform::agent::kill_switch::KillSwitchConfig;
-use litellm_domain::platform::agent::price::AgentPrice;
+use litellm_domain::platform::agent::price::{AgentPrice, PriceGap, rate};
 use litellm_domain::platform::agent::record::{
-    Agent, AgentDefinition, AgentMcpTool, AgentSpec, CardVersion, ExecutionMode, ModelGroupRef,
+    Agent, AgentDefinition, AgentMcpTool, AgentSpec, CardVersion, ExecutionMode,
+    MODEL_GROUP_BACKEND, ModelGroupRef,
 };
 
 use serde::{Deserialize, Deserializer};
@@ -337,7 +339,22 @@ fn kill_switch_of(
     Ok((Some(config), edit_of(sent)))
 }
 
+/// The refusal of a body whose price leaves a unit the agent is metered by without a rate (ruling
+/// 71): 422 naming `price`. A free agent states `cost_per_query` 0.
+fn price_unstated(gap: PriceGap) -> AdminError {
+    AdminFailure::Validation {
+        fields: vec![FieldError {
+            path: "price".to_owned(),
+            reason: gap.to_string(),
+        }],
+    }
+    .into()
+}
+
 fn spec_of(body: AgentBody) -> Result<(AgentSpec, CredentialEdits), AdminError> {
+    if body.backend_kind != MODEL_GROUP_BACKEND {
+        rate(body.price.as_ref()).map_err(price_unstated)?;
+    }
     let card_version = match body.card_version.as_deref() {
         None => CardVersion::V1_0,
         Some(text) => text

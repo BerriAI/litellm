@@ -14,7 +14,7 @@ use litellm_domain::platform::agent::kill_switch::{
     KillOutcome, RESPONSE_BODY_MAX_CHARS, outcome, truncate,
 };
 use litellm_domain::platform::agent::price::{
-    AgentPrice, Estimate, cost, estimate_tokens, upper_bound,
+    AgentPrice, AgentRate, Estimate, PriceGap, cost, estimate_tokens, rate, upper_bound,
 };
 use litellm_domain::platform::agent::record::CardVersion;
 use litellm_domain::platform::agent::rpc::{
@@ -652,63 +652,73 @@ fn dec(raw: &str) -> Decimal {
     raw.parse().expect(raw)
 }
 
+fn unit(raw: &str) -> UnitPrice {
+    UnitPrice::new(dec(raw)).expect(raw)
+}
+
 #[test]
-fn cost_priority_custom_then_per_query_then_token_then_zero() {
-    let full = price(Some("0.5"), Some("0.001"), Some("0.002"));
-    let usage = est(1000, 500);
-
+fn a_price_that_leaves_a_metered_unit_unrated_is_a_gap_and_a_free_agent_states_zero() {
+    assert_eq!(rate(None), Err(PriceGap::Missing), "no price is not free");
     assert_eq!(
-        cost(&full, Some(dec("9")), &usage),
-        Ok(Money::new(dec("9")))
+        rate(Some(&price(None, None, None))),
+        Err(PriceGap::Missing),
+        "a price with no rate is not free"
     );
     assert_eq!(
-        cost(&full, Some(Decimal::ZERO), &usage),
-        Ok(Money::ZERO),
-        "a custom zero is a cost, not an absent one"
-    );
-    assert_eq!(cost(&full, None, &usage), Ok(Money::new(dec("0.5"))));
-
-    let tokens = price(None, Some("0.001"), Some("0.002"));
-    assert_eq!(cost(&tokens, None, &usage), Ok(Money::new(dec("2.000"))));
-
-    let input_only = price(None, Some("0.001"), None);
-    assert_eq!(
-        cost(&input_only, None, &usage),
-        Ok(Money::new(dec("1.000")))
-    );
-    let output_only = price(None, None, Some("0.002"));
-    assert_eq!(
-        cost(&output_only, None, &usage),
-        Ok(Money::new(dec("1.000")))
-    );
-
-    assert_eq!(
-        cost(&price(None, None, None), None, &usage),
-        Ok(Money::ZERO)
+        rate(Some(&price(None, Some("0.001"), None))),
+        Err(PriceGap::TokenSide),
+        "the output side has no price"
     );
     assert_eq!(
-        cost(&price(Some("0"), Some("1"), Some("1")), None, &usage),
-        Ok(Money::ZERO),
-        "a per-query price of zero still outranks token prices"
+        rate(Some(&price(None, None, Some("0.002")))),
+        Err(PriceGap::TokenSide),
+        "the input side has no price"
+    );
+    assert_eq!(
+        rate(Some(&price(Some("0"), None, None))),
+        Ok(AgentRate::PerQuery(UnitPrice::ZERO)),
+        "a free agent states 0"
+    );
+    assert_eq!(
+        rate(Some(&price(Some("0.5"), Some("0.001"), None))),
+        Ok(AgentRate::PerQuery(unit("0.5"))),
+        "a per-query price outranks token prices"
+    );
+    assert_eq!(
+        rate(Some(&price(None, Some("0"), Some("0.002")))),
+        Ok(AgentRate::Tokens {
+            input: UnitPrice::ZERO,
+            output: unit("0.002"),
+        }),
+        "a free side states 0"
     );
 }
 
 #[test]
-fn a_negative_custom_cost_is_never_a_credit() {
+fn cost_is_the_per_query_price_or_each_token_price_times_its_side() {
+    let usage = est(1000, 500);
     assert_eq!(
-        cost(&price(None, None, None), Some(dec("-3")), &est(0, 0)),
+        cost(&AgentRate::PerQuery(unit("0.5")), &usage),
+        Ok(Money::new(dec("0.5")))
+    );
+    assert_eq!(
+        cost(&AgentRate::PerQuery(UnitPrice::ZERO), &usage),
         Ok(Money::ZERO)
     );
+    let tokens = AgentRate::Tokens {
+        input: unit("0.001"),
+        output: unit("0.002"),
+    };
+    assert_eq!(cost(&tokens, &usage), Ok(Money::new(dec("2.000"))));
 }
 
 #[test]
 fn token_cost_overflow_is_an_error_not_a_wrapped_value() {
-    let huge = AgentPrice {
-        cost_per_query: None,
-        input_cost_per_token: Some(UnitPrice::new(Decimal::MAX).expect("non-negative")),
-        output_cost_per_token: None,
+    let huge = AgentRate::Tokens {
+        input: UnitPrice::new(Decimal::MAX).expect("non-negative"),
+        output: UnitPrice::ZERO,
     };
-    assert_eq!(cost(&huge, None, &est(2, 0)), Err(MoneyError::Overflow));
+    assert_eq!(cost(&huge, &est(2, 0)), Err(MoneyError::Overflow));
 }
 
 #[test]
@@ -912,18 +922,12 @@ fn push_configuration_urls_must_be_https_and_public_wherever_they_sit() {
 
 #[test]
 fn the_upper_bound_of_a_call_is_its_flat_price_or_its_token_prices_at_the_output_cap() {
-    let unit = |text: &str| UnitPrice::new(text.parse::<Decimal>().unwrap()).unwrap();
-    let money = |text: &str| Money::new(text.parse::<Decimal>().unwrap());
-    let flat = AgentPrice {
-        cost_per_query: Some(unit("0.25")),
-        output_cost_per_token: Some(unit("0.5")),
-        ..AgentPrice::default()
-    };
+    let money = |text: &str| Money::new(dec(text));
+    let flat = AgentRate::PerQuery(unit("0.25"));
     assert_eq!(upper_bound(&flat, 100, None), Ok(Some(money("0.25"))));
-    let tokens = AgentPrice {
-        input_cost_per_token: Some(unit("0.001")),
-        output_cost_per_token: Some(unit("0.002")),
-        ..AgentPrice::default()
+    let tokens = AgentRate::Tokens {
+        input: unit("0.001"),
+        output: unit("0.002"),
     };
     assert_eq!(upper_bound(&tokens, 100, Some(10)), Ok(Some(money("0.12"))));
     assert_eq!(
@@ -931,14 +935,13 @@ fn the_upper_bound_of_a_call_is_its_flat_price_or_its_token_prices_at_the_output
         Ok(None),
         "no cap, no bound"
     );
-    let input_only = AgentPrice {
-        input_cost_per_token: Some(unit("0.001")),
-        ..AgentPrice::default()
+    let free_input = AgentRate::Tokens {
+        input: UnitPrice::ZERO,
+        output: unit("0.002"),
     };
-    assert_eq!(upper_bound(&input_only, 100, None), Ok(Some(money("0.1"))));
     assert_eq!(
-        upper_bound(&AgentPrice::default(), 100, None),
-        Ok(Some(Money::ZERO))
+        upper_bound(&free_input, 100, Some(10)),
+        Ok(Some(money("0.02")))
     );
 }
 
