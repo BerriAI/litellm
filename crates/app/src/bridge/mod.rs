@@ -3,7 +3,6 @@
 
 pub mod audio_speech;
 pub mod b1;
-pub mod b10;
 pub mod b2;
 pub mod b3;
 pub mod b4;
@@ -26,7 +25,8 @@ pub(crate) use lossy::Recorder;
 pub use lossy::{BridgeError, Fidelity, LossyReport};
 pub use select::select_target;
 
-/// The 18 bridges of the §7.5.2 matrix.
+/// The 15 bridges of the §7.5.2 matrix. A2A has no bridge: A2A requests reach only
+/// `AgentCaller`, whose text contract (§8.23.7.1) is the a2a → chat realisation (ruling 72).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Bridge {
     B1,
@@ -44,18 +44,13 @@ pub enum Bridge {
     B9a,
     B9b,
     B9c,
-    B10a,
-    B10b,
-    B10c,
 }
 
 impl Bridge {
     /// The matrix cell for `source` → `target`; `None` on the diagonal and for peripheral
     /// targets (R2).
     pub fn between(source: Protocol, target: Protocol) -> Option<Bridge> {
-        use Protocol::{
-            A2a, Chat, GenerateContent, Interactions, Messages, Responses, TextCompletion,
-        };
+        use Protocol::{Chat, GenerateContent, Interactions, Messages, Responses, TextCompletion};
         match (source, target) {
             (Chat, Messages) => Some(Bridge::B1),
             (Chat, Responses) => Some(Bridge::B2),
@@ -72,9 +67,6 @@ impl Bridge {
             (Interactions, Chat) => Some(Bridge::B9a),
             (Interactions, Messages) => Some(Bridge::B9b),
             (Interactions, Responses) => Some(Bridge::B9c),
-            (A2a, Chat) => Some(Bridge::B10a),
-            (A2a, Messages) => Some(Bridge::B10b),
-            (A2a, Responses) => Some(Bridge::B10c),
             _ => None,
         }
     }
@@ -97,9 +89,6 @@ impl Bridge {
             Bridge::B9a => "b9a",
             Bridge::B9b => "b9b",
             Bridge::B9c => "b9c",
-            Bridge::B10a => "b10a",
-            Bridge::B10b => "b10b",
-            Bridge::B10c => "b10c",
         }
     }
 }

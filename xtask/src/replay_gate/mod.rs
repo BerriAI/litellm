@@ -25,7 +25,7 @@ const BRIDGE_SUCCESSES_PER_MODE: u64 = 2;
 const STREAM_MODES: u64 = 2;
 const CLIENT_PROTOCOLS: u64 = 2;
 const ROUTING_PATTERNS: u64 = 6;
-const BRIDGE_COUNT: u64 = 18;
+const BRIDGE_COUNT: u64 = 15;
 /// A cell must have been recorded within this many days of the cut-over run (adr_010 section 3).
 pub const FRESHNESS_DAYS: i64 = 90;
 const SECONDS_PER_DAY: i64 = 86_400;
@@ -259,9 +259,9 @@ fn bridge_lossy_rows(design: &str) -> Result<u64, XtaskError> {
         }
     }
     let rows = rows.saturating_sub(tables);
-    if tables != 10 {
+    if tables != 9 {
         return Err(design_error(format!(
-            "section 7.5.3 has {tables} lossy-field tables instead of 10 (B1 to B10)"
+            "section 7.5.3 has {tables} lossy-field tables instead of 9 (B1 to B9)"
         )));
     }
     Ok(rows)

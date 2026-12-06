@@ -927,7 +927,7 @@ rows = [
 ]
 tests = [
   "client::data_plane::model_id_is_one_path_segment_and_expand_is_a_query",
-  "e2e::replay_all::generate_content_and_a2a_clients_take_the_model_from_the_recorded_request",
+  "e2e::replay_all::generate_content_clients_take_the_model_from_the_recorded_request",
 ]
 kind = "local"
 fresh = "hours72"

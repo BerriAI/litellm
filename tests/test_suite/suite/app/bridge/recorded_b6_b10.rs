@@ -1,4 +1,4 @@
-//! Response and stream directions of B6 to B10 (§7.5.3, §7.5.5, D18). Fixtures are built from
+//! Response and stream directions of B6 to B9 (§7.5.3, §7.5.5, D18). Fixtures are built from
 //! the providers' documentation examples and labelled "doc example, not recorded"; the
 //! `recorded_*` cases replay samples under `fixtures/replay/bridges/<bridge>/<row>/` and skip
 //! (registered in the live register, E-LIVE-1) while the sample is missing.
@@ -8,9 +8,8 @@ use litellm_app::bridge::b1::JsonAnswer;
 use litellm_app::bridge::b7::{
     IdRestore, ReplyCx, ResponseError, StreamFault, Streamed, merge_fan_out,
 };
-use litellm_app::bridge::b10::TaskIds;
 use litellm_app::bridge::{
-    Bridge, BridgeError, EffortTable, Fidelity, LossyReport, ModelCaps, b6, b7, b8, b9, b10,
+    Bridge, BridgeError, EffortTable, Fidelity, LossyReport, ModelCaps, b6, b7, b8, b9,
 };
 use litellm_domain::router::policy::UnsupportedPolicy::{self, Drop, Reject};
 use litellm_protocol::{chat, completions, generate_content as gc, messages, responses};
@@ -46,13 +45,6 @@ fn with_reasoning<T>(
         reasoning_requested,
         json_answer: JsonAnswer::default(),
     })
-}
-
-fn task() -> TaskIds<'static> {
-    TaskIds {
-        task_id: "task-1",
-        context_id: "ctx-1",
-    }
 }
 
 fn none() -> IdRestore {
@@ -510,53 +502,6 @@ fn b9_outputs_status_and_usage_come_from_the_target() {
     );
 }
 
-// ---- B10 ------------------------------------------------------------------------------------
-
-#[test]
-fn b10_task_completes_with_text_artifact_and_reports_what_it_cannot_carry() {
-    let dst = messages_with(
-        json!([{"type": "thinking", "thinking": "t", "signature": "s"}, {"type": "text", "text": "hi"}]),
-        "end_turn",
-    );
-    let (out, report) =
-        with_cx(Reject, &none(), |cx| b10::from_messages(dst, &task(), cx)).unwrap();
-    let out = to_json(&out);
-    assert_eq!(out["kind"], json!("task"));
-    assert_eq!(out["status"]["state"], json!("completed"));
-    assert_eq!(
-        out["artifacts"][0]["parts"],
-        json!([{"kind": "text", "text": "hi"}])
-    );
-    assert!(has(&report, "reasoning", Fidelity::Lossy));
-    assert!(has(&report, "usage", Fidelity::Lossy));
-}
-
-#[test]
-fn b10_refusal_fails_the_task() {
-    let dst = messages_with(json!([{"type": "text", "text": "I cannot"}]), "refusal");
-    let (out, _) = with_cx(Reject, &none(), |cx| b10::from_messages(dst, &task(), cx)).unwrap();
-    let out = to_json(&out);
-    assert_eq!(out["status"]["state"], json!("failed"));
-    assert_eq!(
-        out["status"]["message"]["parts"],
-        json!([{"kind": "text", "text": "I cannot"}])
-    );
-}
-
-#[test]
-fn b10_tool_calls_cannot_be_carried() {
-    let err = with_cx(Reject, &none(), |cx| {
-        b10::from_chat(chat_with_call("{}"), &task(), cx)
-    })
-    .unwrap_err();
-    assert_eq!(
-        err,
-        ResponseError::Bridge(BridgeError::Unsupported {
-            field: "tool_calls".to_owned()
-        })
-    );
-}
-
 // ---- R5 on responses: unknown content is refused or reported, never dropped silently --------
 
 fn unknown_block() -> messages::Response {
@@ -587,7 +532,6 @@ fn unknown_target_content_is_refused_or_counted_on_every_source() {
     check!(|dst, cx: &ReplyCx<'_>| b7::from_messages(dst, cx));
     check!(|dst, cx: &ReplyCx<'_>| b8::from_messages(dst, cx));
     check!(|dst, cx: &ReplyCx<'_>| b9::from_messages(dst, cx));
-    check!(|dst, cx: &ReplyCx<'_>| b10::from_messages(dst, &task(), cx));
 }
 
 #[test]
@@ -657,13 +601,6 @@ fn for_each_source(dst: &responses::Response, thought: &str, secret: &str) {
         {
             let (o, r) =
                 with_cx(Reject, &none(), |cx| b7::from_responses(dst.clone(), cx)).unwrap();
-            (to_json(&o), r)
-        },
-        {
-            let (o, r) = with_cx(Reject, &none(), |cx| {
-                b10::from_responses(dst.clone(), &task(), cx)
-            })
-            .unwrap();
             (to_json(&o), r)
         },
     ];
@@ -1086,7 +1023,6 @@ async fn empty_stream_is_a_fault_on_every_source() {
     empty!(|s, cx: &ReplyCx<'_>| b7::stream_from_messages(s, cx));
     empty!(|s, cx: &ReplyCx<'_>| b8::stream_from_messages(s, cx));
     empty!(|s, cx: &ReplyCx<'_>| b9::stream_from_messages(s, cx));
-    empty!(|s, cx: &ReplyCx<'_>| b10::stream_from_messages(s, &task(), cx));
 }
 
 #[tokio::test]
@@ -1267,38 +1203,6 @@ async fn b7_stream_text_finish_and_usage_chunks() {
 }
 
 #[tokio::test]
-async fn b10_stream_emits_status_and_artifact_updates() {
-    let dst = feed::<messages::StreamEvent>(messages_stream(text_blocks(), "end_turn"));
-    let out = with_cx(Reject, &none(), |cx| {
-        collect(b10::stream_from_messages(dst, &task(), cx))
-    })
-    .await;
-    let events: Vec<Value> = out
-        .events
-        .iter()
-        .map(|e| serde_json::to_value(e).unwrap())
-        .collect();
-    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
-    assert_eq!(
-        kinds,
-        [
-            "status-update",
-            "artifact-update",
-            "artifact-update",
-            "status-update"
-        ]
-    );
-    assert_eq!(events[0]["status"]["state"], json!("working"));
-    assert_eq!(events[1]["append"], json!(false));
-    assert_eq!(events[1]["lastChunk"], json!(false));
-    assert_eq!(events[2]["append"], json!(true));
-    assert_eq!(events[2]["lastChunk"], json!(true));
-    assert_eq!(events[3]["status"]["state"], json!("completed"));
-    assert_eq!(events[3]["final"], json!(true));
-    assert!(has(&out.report.unwrap(), "usage", Fidelity::Lossy));
-}
-
-#[tokio::test]
 async fn b9_stream_events_carry_text_thought_and_usage() {
     let mut blocks = thinking_blocks();
     blocks.extend(vec![
@@ -1375,14 +1279,6 @@ fn run_b9(dst: Value) -> (Value, LossyReport) {
     (to_json(&out), report)
 }
 
-fn run_b10(dst: Value) -> (Value, LossyReport) {
-    let (out, report) = with_cx(Reject, &none(), |cx| {
-        b10::from_messages(parse(dst), &task(), cx)
-    })
-    .unwrap();
-    (to_json(&out), report)
-}
-
 #[test]
 fn recorded_b6_thinking_to_reasoning() {
     replay(
@@ -1450,16 +1346,6 @@ fn recorded_b9_outputs_from_target() {
         "b9b",
         "outputs",
         run_b9,
-    );
-}
-
-#[test]
-fn recorded_b10_message_stream_events() {
-    replay(
-        "bridge::recorded::b10_message_stream_events",
-        "b10b",
-        "message_send",
-        run_b10,
     );
 }
 

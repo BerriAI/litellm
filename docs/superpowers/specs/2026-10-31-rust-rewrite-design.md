@@ -743,7 +743,7 @@ UsageEvent 的计费依据由 §8.7.1 的结算依据矩阵决定：`rejected`�
 - `litellm-protocol` 为每个协议族定义强类型：`chat`、`messages`、`responses`、`embeddings`（来源：移植 `llms-types`，补 embeddings），未知字段保留在 `extra` 以便透传。
 - 每个 provider 适配器**原生实现**它真正支持的协议族。
 - 协议不匹配时走 `app::bridge` 中的**显式桥接器**，桥接器声明自己有损的字段，有损转换写入 trace attribute。`previous_response_id` 的历史展开在 §4.2 第 2 步完成（与协议无关），桥接器拿到的已是完整 input。
-- **桥接矩阵**（源协议 = 客户端调用的端点，目标协议 = deployment 原生支持的协议）覆盖 chat、messages、responses、text_completion、generateContent、interactions、a2a 七个对话类协议，共 18 个桥接器；矩阵、目标选择规则与逐桥接器的有损字段表见 §7.5（唯一权威表）。以下规则适用于全部桥接器：
+- **桥接矩阵**（源协议 = 客户端调用的端点，目标协议 = deployment 原生支持的协议）覆盖 chat、messages、responses、text_completion、generateContent、interactions 六个对话类源协议，共 15 个桥接器（a2a 不经桥接，见 §7.5.2 矩阵后的裁定 72 条目）；矩阵、目标选择规则与逐桥接器的有损字段表见 §7.5（唯一权威表）。以下规则适用于全部桥接器：
   - **禁止链式桥接**：一次调用最多经过一个桥接器；矩阵中没有直接桥接的组合，该 deployment 视为不支持此协议，从候选集剔除。
   - 每个桥接器附有损字段表并有测试，重点映射：`reasoning_effort` ↔ `thinking.budget_tokens`（按目标模型的档位表换算）；Anthropic thinking `signature` 只能回传给同一 provider，跨 provider 时剥离 thinking 块并记录有损；chat 流的 `reasoning_content` ↔ messages 的 `thinking_delta` ↔ responses 的 `reasoning` item；`cache_control` ↔ Bedrock `cachePoint`（Gemini 无对应语义时记录有损）；tool call id 格式按目标 provider 规范化并在响应中还原。
   - **对话中途的有损跨协议 fallback 默认禁止**：请求历史中含 thinking signature、加密 reasoning、provider 专有 item 时，fallback 到需要有损桥接的目标会被跳过；group 可显式开启"允许有损 fallback"。
@@ -1498,10 +1498,12 @@ deployment 可以覆盖的只有：`base_url`（仅当 `base_url_override = depl
 | text_completion | B7a | B7b | B7c | 原生 | R2 | R2 | R2 |
 | generateContent | B8a | B8b | B8c | R2 | 原生 | R2 | R2 |
 | interactions | B9a | B9b | B9c | R2 | R2 | 原生 | R2 |
-| a2a | B10a | B10b | B10c | R2 | R2 | R2 | 原生 |
+| a2a | 无（裁定 72） | 无（裁定 72） | 无（裁定 72） | R2 | R2 | R2 | 原生 |
 
-共 18 个桥接器，全部位于 `app::bridge`，每个是一对纯函数（请求方向、响应与流方向）加有损字段表。provider 适配器不包含任何跨协议桥接代码，新增 provider 只需声明原生协议，桥接可达性由矩阵自动推导。
- **[实现期回写 2026-12-05，收尾核对，截至 main `87106d40e0`]**：18 个桥接器的纯函数都在 `app::bridge`，但"可达性由矩阵自动推导"尚未成立：端点只有 completions（B7a）、messages（B3）、responses（B5）与 generateContent（B8a–c）覆盖 `serves_bridge`，chat 端点仍为 false（`app/inference/mod.rs`），其余桥接器（B1、B2、B4、B6、B7b、B7c、B9、B10）没有端点接入，相应请求得到 `BridgeUnavailable`；接线归 bridges-wiring 线。**[合并回写 2026-12-05]** 本条已由 bridges-wiring 的回写取代：B1、B2、B4、B6、B7b、B7c、B9 均已接线，B10 仍为 DESIGN-GAP（见 §7.5.3 管道接线条目）。
+**[用户裁定 2026-12-06：ruling 72] B10 a2a↔chat 桥接已删除。** a2a 不是任何桥接器的源协议：`Bridge::between(A2a, _)` 为 `None`，`select_target` 对 a2a 源只在 deployment 原生支持 a2a 时返回（R1），不会为 a2a 请求选中 chat、messages 或 responses deployment。A2A 请求只进入 `AgentCaller`（§8.23.7），以模型组为后端的 agent 由 §8.23.7.1 的文本契约（`message_text` 只接受全为 text part 的 message，其余 part 400 `-32602`；回答经 `message_answer` 作 JSON-RPC result）实现 a2a→chat，这就是 a2a→chat 的唯一实现。`app::bridge::b10`、其测试与 B10 的录制格（`bridges/b10a–c`、replay 驱动的 a2a 客户端）一并删除，§7.5.3 不再有 B10 有损字段表，adr_010 的桥接格数为 15。本条取代 §7.5.2、§7.5.3 管道接线条目与 §8.23.7.1 入口二中关于 B10 归属与 DESIGN-GAP 的旧回写。
+
+共 15 个桥接器（[用户裁定 2026-12-06：ruling 72] B10 已删除），全部位于 `app::bridge`，每个是一对纯函数（请求方向、响应与流方向）加有损字段表。provider 适配器不包含任何跨协议桥接代码，新增 provider 只需声明原生协议，桥接可达性由矩阵自动推导。
+ **[实现期回写 2026-12-05，收尾核对，截至 main `87106d40e0`]**：18 个桥接器的纯函数都在 `app::bridge`，但"可达性由矩阵自动推导"尚未成立：端点只有 completions（B7a）、messages（B3）、responses（B5）与 generateContent（B8a–c）覆盖 `serves_bridge`，chat 端点仍为 false（`app/inference/mod.rs`），其余桥接器（B1、B2、B4、B6、B7b、B7c、B9、B10）没有端点接入，相应请求得到 `BridgeUnavailable`；接线归 bridges-wiring 线。**[合并回写 2026-12-05]** 本条已由 bridges-wiring 的回写取代：B1、B2、B4、B6、B7b、B7c、B9 均已接线，B10 已删除，见上文裁定 72 条目。
 旧系统对应实现（用于有损字段表的核对，不复用代码）：
 
 | 桥接 | 旧系统实现 |
@@ -1515,7 +1517,6 @@ deployment 可以覆盖的只有：`base_url`（仅当 `base_url_override = depl
 | B7 text_completion→* | `litellm/main.py` 的 `text_completion`（prompt 转 messages），`litellm/llms/base_llm/bridges/completion_transformation.py` |
 | B8 generateContent→* | `litellm/google_genai/adapters/` |
 | B9 interactions→* | `litellm/interactions/litellm_responses_transformation/` |
-| B10 a2a→* | `litellm/a2a_protocol/litellm_completion_bridge/` |
 
 旧系统中多数"源→非 chat 目标"组合是经 chat 的链式转换实现的（例如 generateContent 请求打到 responses-only 模型）。新系统用直接桥覆盖这些组合，避免链式损失叠加。
 
@@ -1650,26 +1651,15 @@ deployment 可以覆盖的只有：`base_url`（仅当 `base_url_override = depl
 | 内置工具 | 同 B8 |
 | 响应 | Mapped：outputs 由目标响应生成；旧系统 interactions 后台成本轮询（`litellm/interactions/background_cost_polling.py`）只在原生目标的 background 模式下需要，由 §8.18.6 的异步作业轮询承接 |
 
-**B10 a2a → chat / messages / responses**
-
-| 字段 | 处理 |
-|---|---|
-| `message.parts` 的 `text` | Mapped |
-| `data` part | Lossy：序列化为 JSON 文本 |
-| `file` part（bytes） | Mapped：图片/PDF 内容块；其他类型 Unsupported |
-| `file` part（uri） | Mapped：经 UrlPolicy 取回 |
-| `contextId` | Mapped：会话 id（§8.3 亲和键）；历史由 A2A 任务存储（§8.23）展开后交给桥接器 |
-| `taskId` 续接、`input-required` 状态 | Mapped：任务状态只有 `completed`/`failed`（模型调用无中间态） |
-| `pushNotificationConfig` | Unsupported |
-| `message/stream` | Mapped：目标流转为 `status-update` 与 `artifact-update` 事件 |
+**B10 a2a → chat / messages / responses**：[用户裁定 2026-12-06：ruling 72] 已删除，无有损字段表；见 §7.5.2 矩阵后的裁定 72 条目。
 
 **实现期回写（P3，计划 D18、E-T12-1、E-T13-1、E-T13-2、E-T13-3、E-T21-1 S2、E-T24-1，正式记录见 `adr_024`、`adr_027`）** **[设计方决定]**：
-- **必然导致上游 400 的映射一律在请求方向修正**：对话中段的 system 轮按参考实现的放置规则处理，不得产生 `[user, system, user]`，也不得插入 `tool_use` 与 `tool_result` 之间；thinking 预算大于等于 `max_tokens` 时夹到 `max_tokens − 1`，`max_tokens` 不超过 1024 时去掉 thinking 并记 `Lossy`；发往 Anthropic 形目标的 tool id 不符合 `^[a-zA-Z0-9_-]+$` 时改写（加哈希后缀，同一请求内一一对应），B2、B4、B5 透传；开启 thinking 而历史含 `tool_use` 且 thinking 块已被剥离时去掉 thinking 记 `Lossy`；强制工具（结构化输出、`any` 或指定工具）与 thinking 同时出现时去掉 thinking 记 `Lossy`；非同族 provider 的 `file_id` 为 `Unsupported`；B2、B5 的推理参数以 `caps.reasoning` 为门；B4 的 web_search 检查能力并支持 `allowed_domains`、`user_location`。共享辅助 `sendable_thinking`：开启 thinking 时 `temperature ≠ 1`、`top_k` 去掉并记 `Lossy`，`top_p` 不在 [0.95, 1] 区间也去掉并记 `Lossy`（Anthropic 必然 400 的约束），B1 至 B10 统一受益。
+- **必然导致上游 400 的映射一律在请求方向修正**：对话中段的 system 轮按参考实现的放置规则处理，不得产生 `[user, system, user]`，也不得插入 `tool_use` 与 `tool_result` 之间；thinking 预算大于等于 `max_tokens` 时夹到 `max_tokens − 1`，`max_tokens` 不超过 1024 时去掉 thinking 并记 `Lossy`；发往 Anthropic 形目标的 tool id 不符合 `^[a-zA-Z0-9_-]+$` 时改写（加哈希后缀，同一请求内一一对应），B2、B4、B5 透传；开启 thinking 而历史含 `tool_use` 且 thinking 块已被剥离时去掉 thinking 记 `Lossy`；强制工具（结构化输出、`any` 或指定工具）与 thinking 同时出现时去掉 thinking 记 `Lossy`；非同族 provider 的 `file_id` 为 `Unsupported`；B2、B5 的推理参数以 `caps.reasoning` 为门；B4 的 web_search 检查能力并支持 `allowed_domains`、`user_location`。共享辅助 `sendable_thinking`：开启 thinking 时 `temperature ≠ 1`、`top_k` 去掉并记 `Lossy`，`top_p` 不在 [0.95, 1] 区间也去掉并记 `Lossy`（Anthropic 必然 400 的约束），B1 至 B9 统一受益。
 - **空内容与工具选择**：无工具时不发 `tool_choice`（记 `Lossy`），`Named` 不在工具列表中返回 `Malformed`；不向 Anthropic 形目标发送空文本块与空 system 字符串（与 B1 一致）；空字符串不携带信息，assistant `content: ""` 与 `tool_calls` 同在时静默跳过，不记 `Lossy`，跳过后该消息无任何内容才记 `messages.content`，空白 system 记 `system`，空 messages 判定在共享的 `Turns::finish`，统一返回 `Malformed messages`。`store`、`includeThoughts`、`thinking_summaries` 未转发即标 `Lossy`，不得标 `Mapped`。
-- **图片与 A2A**：§8.4 规定管道在第 5 步之前取图，桥接需要时把 http 图片内联为 data URL，桥接器的 `Unsupported` 只作兜底。A2A 桥接接收 `history: &[a2a::Message]`（由任务存储展开的历史，§8.23.7，P9 传入）；无 `kind` 的部分按参考实现视为文本，非字符串的 `text` 或 `kind` 在 `a2a::Part` 反序列化即被拒；B8、B10 带 `stream: bool` 参数（由端点或方法决定流式），code execution 与 URL context 一律 `Unsupported`，Gemini 无 id 的调用取 `call_<n>` 并经 `ToolIds` 配对。
+- **图片与 A2A**：§8.4 规定管道在第 5 步之前取图，桥接需要时把 http 图片内联为 data URL，桥接器的 `Unsupported` 只作兜底。[用户裁定 2026-12-06：ruling 72] A2A 桥接已删除（见 §7.5.2 矩阵后条目），A2A part 的读法只剩 §8.23.7.1 文本契约；B8 带 `stream: bool` 参数（由端点或方法决定流式），code execution 与 URL context 一律 `Unsupported`，Gemini 无 id 的调用取 `call_<n>` 并经 `ToolIds` 配对。
 - **`LossyReport` 的安全约束（E-T12-1 ⑥）**：以集合去重，最多记录 64 个名称，其余合并为 `extra.*` 并带 `omitted` 计数与被省略项中最差的 fidelity，名称限 64 字符 `[A-Za-z0-9_.-]`，否则记 `extra.invalid_name`（拒绝错误中的字段名同样清洗），`unknown()` 带路径前缀，防止 drop 策略下的未知键爆炸（5 万个未知键 5 s 内完成、报告不超过 65 项）。`OutputCapRequired` 与 `Malformed` 均映射 400，`BridgeUnavailable` 映射 501（§6.5）。
 - **桥接需要时只排除该部署（E-T21-1 S2）**：候选需要桥接而桥接不可用时只排除该 deployment 并继续选择，不使整次调用失败。
-- **管道接线（P5 Task 5c，用户裁定 2026-11-09）**：`app::inference` 在所选 deployment 的适配器原生不支持端点协议时，经 `Bridge::between(端点协议, Chat)` 取桥接器，只对端点声明 `serves_bridge` 的桥接（Messages 为 B3，Responses 为 B5）生效，其余候选只排除该 deployment。请求方向由 `to_chat` 产出 chat 请求并把 `LossyReport` 记入指标，响应方向（非流式、流式）由 `from_chat_response`、`from_chat_stream` 还原为端点自己的形态，提交点、断流处理与用量块仍属于端点。计费用量始终是 chat 适配器上报的用量。上游只带外上报用量时（`StreamItem::Usage` 而无 usage chunk），在桥接流末尾补一个 OpenAI 形态的收尾用量块（F-43-1），使客户端看到的用量与账本一致。B3 与 B5 不改写请求中的 tool call id，响应方向无需还原。`ModelCaps` 由目录 capabilities 推导（`ModelCaps::of_catalog`），推理预算档位表来自 `[bridge]` 配置段（`effort_budgets` 为全局表，`models.<名称>` 按模型覆盖，五档预算须正且不递减）。已原生提供 Responses 的 deployment 仍走 B4 与 B6，不在本接线范围。 **[实现期回写 2026-12-05，收尾核对，截至 main `87106d40e0`]**：末句"仍走 B4 与 B6"只是矩阵上的目标，B4、B6 目前没有端点接入（见 §7.5.2 矩阵后的收尾核对）；该收尾核对已由本条后面的 bridges-wiring 回写取代（B4、B6 已接线）。 **[实现期回写 2026-12-05，bridges-wiring：矩阵可达性落实]** 端点的 `serves_bridge` 现为：chat B1、B2；messages B3、B4；responses B5、B6；completions B7a、B7b、B7c；generateContent B8a、B8b、B8c；interactions（`background=false`）B9a、B9b、B9c。选择仍由 `select_target`（R1–R4，与路由器同一函数）决定，`attempt.rs::target_bridge` 按目标协议调用 `to_chat`/`to_messages`/`to_responses`。B1 的强制 JSON 工具：请求方向把 `response_format: json_schema` 转为强制工具时，`CallEndpoint::json_answer`（仅 chat 覆盖，`JsonAnswer::of`）记下该意图，经 `TargetBridge.json_answer` 进入 `ReplyCx.json_answer`，B1 响应与流方向把该工具调用还原为 content、`finish_reason` 还原为 `stop`。interactions 的入口闸门（`check`、`reject_foreign_pointers`、`store=false`）在桥接前照常执行。结算不变：一次结算，用量取目标适配器上报的 Usage；带外收尾用量规则按 [用户裁定 2026-12-05：裁定 50，桥接流带外收尾用量按现状接受（fail closed）] 处理。**B10 未接线（DESIGN-GAP）**：A2A 请求只进入 `AgentCaller`（§8.23.7），agent 的 `backend_kind` 只有 `a2a` 与平台桥接适配器，没有"以模型组/deployment 为后端"的 agent，因此 a2a 请求不会落在 chat、messages 或 responses deployment 上，B10a–c 没有可服务的入口；要接线须先定 agent 指向模型组的登记契约（字段、授权、计费归属），待用户裁定。
+- **管道接线（P5 Task 5c，用户裁定 2026-11-09）**：`app::inference` 在所选 deployment 的适配器原生不支持端点协议时，经 `Bridge::between(端点协议, Chat)` 取桥接器，只对端点声明 `serves_bridge` 的桥接（Messages 为 B3，Responses 为 B5）生效，其余候选只排除该 deployment。请求方向由 `to_chat` 产出 chat 请求并把 `LossyReport` 记入指标，响应方向（非流式、流式）由 `from_chat_response`、`from_chat_stream` 还原为端点自己的形态，提交点、断流处理与用量块仍属于端点。计费用量始终是 chat 适配器上报的用量。上游只带外上报用量时（`StreamItem::Usage` 而无 usage chunk），在桥接流末尾补一个 OpenAI 形态的收尾用量块（F-43-1），使客户端看到的用量与账本一致。B3 与 B5 不改写请求中的 tool call id，响应方向无需还原。`ModelCaps` 由目录 capabilities 推导（`ModelCaps::of_catalog`），推理预算档位表来自 `[bridge]` 配置段（`effort_budgets` 为全局表，`models.<名称>` 按模型覆盖，五档预算须正且不递减）。已原生提供 Responses 的 deployment 仍走 B4 与 B6，不在本接线范围。 **[实现期回写 2026-12-05，收尾核对，截至 main `87106d40e0`]**：末句"仍走 B4 与 B6"只是矩阵上的目标，B4、B6 目前没有端点接入（见 §7.5.2 矩阵后的收尾核对）；该收尾核对已由本条后面的 bridges-wiring 回写取代（B4、B6 已接线）。 **[实现期回写 2026-12-05，bridges-wiring：矩阵可达性落实]** 端点的 `serves_bridge` 现为：chat B1、B2；messages B3、B4；responses B5、B6；completions B7a、B7b、B7c；generateContent B8a、B8b、B8c；interactions（`background=false`）B9a、B9b、B9c。选择仍由 `select_target`（R1–R4，与路由器同一函数）决定，`attempt.rs::target_bridge` 按目标协议调用 `to_chat`/`to_messages`/`to_responses`。B1 的强制 JSON 工具：请求方向把 `response_format: json_schema` 转为强制工具时，`CallEndpoint::json_answer`（仅 chat 覆盖，`JsonAnswer::of`）记下该意图，经 `TargetBridge.json_answer` 进入 `ReplyCx.json_answer`，B1 响应与流方向把该工具调用还原为 content、`finish_reason` 还原为 `stop`。interactions 的入口闸门（`check`、`reject_foreign_pointers`、`store=false`）在桥接前照常执行。结算不变：一次结算，用量取目标适配器上报的 Usage；带外收尾用量规则按 [用户裁定 2026-12-05：裁定 50，桥接流带外收尾用量按现状接受（fail closed）] 处理。**[用户裁定 2026-12-06：ruling 72] B10 已删除**：A2A 请求只进入 `AgentCaller`（§8.23.7），a2a→chat 由 §8.23.7.1 文本契约实现，见 §7.5.2 矩阵后条目。
 
 #### 7.5.4 非对话类桥接
 
@@ -6048,12 +6038,12 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 
 ##### 8.23.7.1 存储的 agent 定义（以模型组为后端）[用户裁定 2026-12-05：存储的 agent 定义，设计并实现]
 
-本节一份契约同时补上两处缺口：B10（a2a 请求落到以模型组为后端的 agent，§7.5.2 矩阵可达性）与控制台 playground 的 agent builder（A.3.11，此前 `unavailable`）。
+本节一份契约同时补上两处缺口：a2a 请求落到以模型组为后端的 agent（[用户裁定 2026-12-06：ruling 72] 这是 a2a→chat 的唯一实现，B10 桥接已删除，见 §7.5.2 矩阵后条目）与控制台 playground 的 agent builder（A.3.11，此前 `unavailable`）。
 
 **旧系统行为（已核实，`a713ed6bab`）**
 - builder（`ui/litellm-dashboard/.../playground/components/chat_ui/AgentBuilderView.tsx`、`llm_calls/fetch_agents.tsx`）把 agent 存成一个模型部署：`POST /model/new`，`model_name` 为 agent 名，`litellm_params.model = litellm_agent/<底层模型>`，另带 `litellm_system_prompt`、`tools`（`{"type":"mcp","server_url":"litellm_proxy/mcp/<server>","allowed_tools":[...],"require_approval":...}`）与 `temperature`、`max_tokens`；列表取 `/model/info` 中前缀为 `litellm_agent/` 的部署。`/model/new` 只有 proxy admin（或 team model 的 team admin）可调。
 - 调用：`POST /v1/chat/completions`，`model` 为 agent 名。路由去掉前缀（`router.py:5907`，`LiteLLMAgentModelResolver`），`main.py:5860` 把 system prompt 并入第一条 system 消息；部署参数按 `{**filtered_data, **kwargs}` 合并（`router.py:5950`），所以客户端的 `tools` 会覆盖保存的工具。**不对等的部分**：客户端覆盖工具或稀释 system prompt 是放宽，这里不允许；部署式存储（agent 即部署）改为 agent registry 中的一行，id 由网关分配。
-- 参考实现没有让这类 agent 走 A2A；本节的 A2A 入口（B10）是新增。
+- 参考实现没有让这类 agent 走 A2A；本节的 A2A 入口（入口二）是新增。
 
 **数据模型**：沿用 `agents` 表，不另建平行注册表（SSOT：id、名称、所有者、启用、grant、`allowed_agents` 交集、card、审计都复用 §8.23.7）。`backend_kind = 'model_group'` 的行即存储的 agent 定义，新增列：
 - `model_group_id uuid REFERENCES model_groups (id)`：后端模型组，按 id 固定，组改名或删除后重建同名组都不会被跟随（模型组为软删除，失效见"调用如何解析"第 3 步）；
@@ -6076,7 +6066,7 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 
 **调用如何解析**
 - 入口一（对等参考的调用面）：`POST /v1/chat/completions`，`model = a2a/<agent 名或 id>`（§8.23.7 既有入口；边缘先按 `/a2a` 路由认证，判定 key 的路由白名单）。
-- 入口二（B10）：`POST /a2a/{agent}`、`/a2a/{agent}/message/send`、`/v1/a2a/{agent}/message/send` 的 `message/send` 与 `message/stream`。A2A message 按桥接 agent 的同一文本契约变为 chat 请求：只接受全为 text part 的 message（`message_text`，其余 part 400 `-32602`，不静默丢弃），作一条 user 消息；回答取第一个 choice 的文本，经 `message_answer` 作 JSON-RPC result（`kind = message`）。**[实现期回写 2026-12-05]** 不经 `b10::to_chat`/`from_chat`：B10 对 A2A 文件与数据 part 的有损映射在这里没有调用方需要，文本契约与桥接 agent 一致、面更小；B10 的接线仍属 bridges-wiring lane。`message/stream` 取回整段答案后发 task、working、artifact、completed 四个事件（与桥接 agent 同一规则，§8.23.7 桥接 (3)），所以流开始时结算已覆盖其内容。`message/send`、`message/stream` 以外的方法（`tasks/*`、push 配置、扩展 card）回 HTTP 404 `-32601`。card 照常由存储的 card 改写网关地址给出。没有任务存储，`contextId` 不召回历史，每条 message 是单轮（DESIGN-GAP，见下）。
+- 入口二（A2A 文本契约）：`POST /a2a/{agent}`、`/a2a/{agent}/message/send`、`/v1/a2a/{agent}/message/send` 的 `message/send` 与 `message/stream`。A2A message 按桥接 agent 的同一文本契约变为 chat 请求：只接受全为 text part 的 message（`message_text`，其余 part 400 `-32602`，不静默丢弃），作一条 user 消息；回答取第一个 choice 的文本，经 `message_answer` 作 JSON-RPC result（`kind = message`）。**[用户裁定 2026-12-06：ruling 72]** 本文本契约即 a2a→chat 的实现，B10 桥接已删除（见 §7.5.2 矩阵后条目）。`message/stream` 取回整段答案后发 task、working、artifact、completed 四个事件（与桥接 agent 同一规则，§8.23.7 桥接 (3)），所以流开始时结算已覆盖其内容。`message/send`、`message/stream` 以外的方法（`tasks/*`、push 配置、扩展 card）回 HTTP 404 `-32601`。card 照常由存储的 card 改写网关地址给出。没有任务存储，`contextId` 不召回历史，每条 message 是单轮（DESIGN-GAP，见下）。
 - 两个入口共用 `AgentCaller::defined_chat`（`app::agents::call`），步骤固定：
   1. `reachable`（与所有 agent 相同：可见、启用、非托管身份、key 与 team 的 agent 授权交集），另加作用域收窄：team 作用域只对 `principal.team == owner_team` 的调用方可见，user 作用域还要求 `principal.user == owner_user`（领域函数 `AgentSpec::admits_caller`，在 `reachable` 的名称匹配与 `GET /v1/agents` 的数据面列表中施加）；不可达一律 404。**[实现期回写 2026-12-05]** 不放进 `list_visible` 的 SQL：管理面读者以 `team = None` 调 `list_visible`（组织管理员要看见本组织所有 team 的定义），SQL 收窄会把它们一起藏掉；
   2. `require_trace_id` 照常检查（400）；
@@ -7737,7 +7727,7 @@ Redis 键空间统一前缀 `lgw:`，同一限流作用域使用 hash tag `{scop
 | 请求级控制参数：旧散落字段、`litellm` 对象未知字段、`Capability` 类参数无授权、头与体冲突 | 均返回 400 并指出新参数名；无授权的 `Capability` 参数被拒绝并计数；mock 与故障注入走零费用迁移（§8.4.1、附录 A.3.13） |
 | 通配 group：目录外模型 `allow_unpriced` 在硬预算作用域、补价后重算 | 硬预算作用域准入拒绝；软预算作用域按 `price_missing` 结算并告警，补价后生成 `spend_adjustment` 而不改写原事件（§8.4.2） |
 | 追加 provider spec：`unverified` 声明输出上限、spec 内容变化后的证明 | `unverified` 在硬预算作用域不可用；内容变化使证明失效，回到 `unverified` 行为（§7.4.6） |
-| 桥接矩阵 18 个桥接器的有损字段表 | 每行至少一条真实录制用例，`reject`/`drop` 行为与有损计数符合 §7.5.3 |
+| 桥接矩阵 15 个桥接器的有损字段表（[用户裁定 2026-12-06：ruling 72] B10 已删除） | 每行至少一条真实录制用例，`reject`/`drop` 行为与有损计数符合 §7.5.3 |
 
 **压力验收**。工具为 k6（`constant-arrival-rate` 开环执行器，避免协调遗漏，版本记入每次运行报告）加 `xtask` 中的 Rust TTFB 探针（k6 无法为 SSE 首个内容事件打时间戳；hyper + HdrHistogram），Session 合并事务与 outbox 批次从 100% 采样的原始 span 测量。测量包含 PG 同步提交的端到端开销，覆盖同组织热点账户和多组织负载。目标、硬件、数据库 RTT、同步复制拓扑、负载模型与门槛 G1–G9 已于 P0-R 冻结（`docs/adrs/adr_007_performance_gates_and_benchmark_baseline.md`），不能测试后降低阈值；压测脚本在 P2 实现。另检查未决 operation 的数量、最老年龄和恢复耗时，确保容量限制与告警能阻止无限积压
 
@@ -9137,7 +9127,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | POST | `/model_group/make_public` | `P/management_endpoints/model_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::organization_model_lifecycle_answers_alike_unlicensed_lapsed_and_licensed`） |
 | POST | `/model_hub/update_useful_links` | `P/management_endpoints/model_management_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::hub_useful_links_are_https_only_and_platform_written`） |
 | GET | `[/v1]/models` | `P/proxy_server.py` |  | 已验收（用例 `api_http::inference::models_list_only_accessible_and_get_hides_existence`） |
-| GET | `[/v1]/models/{model_id}` | `P/proxy_server.py` |  | 已验收（用例 `client::data_plane::model_id_is_one_path_segment_and_expand_is_a_query`、`e2e::replay_all::generate_content_and_a2a_clients_take_the_model_from_the_recorded_request`，用例在未合入分支 feature/p11-client-cli、feature/p3p4-remainder，合入后生效） |
+| GET | `[/v1]/models/{model_id}` | `P/proxy_server.py` |  | 已验收（用例 `client::data_plane::model_id_is_one_path_segment_and_expand_is_a_query`、`e2e::replay_all::generate_content_clients_take_the_model_from_the_recorded_request`，用例在未合入分支 feature/p11-client-cli、feature/p3p4-remainder，合入后生效） |
 | GET | `/v1/unified_access_group` | `P/management_endpoints/access_group_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::grants_access_groups_and_meta_roles`；新路径 `GET`） |
 | POST | `/v1/unified_access_group` | `P/management_endpoints/access_group_endpoints.py` |  | 已验收（用例 `http_identity::admin_tenancy_objects::grants_access_groups_and_meta_roles`；新路径 `POST`） |
 | DELETE | `/v1/unified_access_group/{access_group_id}` | `P/management_endpoints/access_group_endpoints.py` |  | 已验收（用例 `http_identity::admin_models::legacy_routes::access_group_rename_and_delete_serve_every_legacy_family`） |
