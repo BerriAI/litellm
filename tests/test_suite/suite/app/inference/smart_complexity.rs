@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use litellm_app::error::AppError;
 use litellm_app::router::smart::complexity::ComplexityStrategy;
 use litellm_app::router::smart::hook::{SmartRuntime, SmartStrategy};
 use litellm_domain::admission::models::ModelGroupKind;
@@ -352,24 +353,42 @@ fn from_tier_model(policy: bool) -> Value {
     }, "max_tokens_from_tier_model": policy})
 }
 
+/// User ruling 2026-12-06 (ruling 97): only the tiers whose models can produce the caller's output
+/// cap are eligible; with none eligible the call is refused with 400 naming the limit, never
+/// routed at a lower cap (it used to be lowered to the tier's ceiling).
 #[tokio::test]
-async fn a_caller_cap_above_the_tier_cap_is_lowered_to_it() {
+async fn a_caller_cap_above_every_tier_capacity_is_refused_with_the_limit_named() {
     bounded(async {
-        let (ceiling, sent, reserved, asked) = capped_call(
-            "inf_complexity_cap_lowered",
+        let rig = open(
+            "inf_complexity_cap_refused",
             from_tier_model(true),
-            |ceiling| Some(ceiling.saturating_add(1000)),
+            &[("cheap", true)],
         )
         .await;
-
-        assert!(asked.unwrap() > ceiling);
-        assert_eq!(sent, Some(ceiling));
-        assert_eq!(
-            output_cap(&reserved),
-            Some(ceiling),
-            "the reservation is the caller's cap after admission's max_output (the group's \
-             output ceiling); the tier cap never raises it and the sent cap fits it"
+        let ceiling = rig
+            .stack
+            .running
+            .handle
+            .load()
+            .catalog
+            .as_deref()
+            .and_then(|catalog| catalog.entry(PRICED_MODEL))
+            .and_then(|entry| entry.capabilities.max_output_tokens)
+            .unwrap();
+        let refused = rig
+            .call(
+                json!({ "model": "auto", "max_tokens": ceiling + 1000,
+                        "messages": [{ "role": "user", "content": "hello" }] }),
+                &[],
+            )
+            .await;
+        assert!(
+            matches!(&refused, Err(AppError::InvalidRequest { reason })
+                if reason.contains(&ceiling.to_string())),
+            "{refused:?}"
         );
+        assert!(rig.stub.seen.lock().unwrap().is_empty(), "nothing was routed");
+        rig.close().await;
     })
     .await;
 }

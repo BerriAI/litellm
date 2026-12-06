@@ -1568,11 +1568,23 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         if row.kind != ModelGroupKind::SmartRouter {
             return Ok(None);
         }
-        let candidates = self
+        let mut candidates = self
             .svc
             .smart
             .candidates(snapshot, principal, row)
             .map_err(|failure| smart_refusal(failure, row.id))?;
+        // User ruling 2026-12-06 (ruling 97): with a client output cap, only the candidates whose
+        // models can produce it are eligible; none eligible is a 400 naming the largest limit.
+        if let Some(asked) = max_tokens {
+            let capacity_of = |group: ModelGroupId| {
+                context_capacity(snapshot, &group_deployments(snapshot, principal, group), None)
+            };
+            let largest = candidates.iter().filter_map(|c| capacity_of(*c)).max();
+            candidates.retain(|candidate| capacity_of(*candidate).is_none_or(|cap| cap >= asked));
+            if candidates.is_empty() {
+                check_requested_output(Some(asked), largest)?;
+            }
+        }
         Ok(Some(SmartState {
             router: row.clone(),
             candidates,
@@ -1813,6 +1825,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &f.controls,
             outcome.target.clone(),
         )?;
+        // User ruling 2026-12-06 (ruling 97): a tier whose models cannot produce the client's
+        // output cap is not eligible: refused with 400 naming the limit, never served lower.
+        if let Some(asked) = state.max_tokens {
+            let rows = group_deployments(&f.snapshot, &f.principal, requested.group);
+            let capacity = context_capacity(&f.snapshot, &rows, requested.captured.as_deref());
+            check_requested_output(Some(asked), capacity)?;
+        }
         if E::PROTOCOL == Protocol::Messages && svc.smart.learns(outcome.decision.router_type) {
             state.caller_parameters = f.body.as_object().and_then(|body| {
                 litellm_domain::smart_routing::baseline::capture_parameters(body, true)
@@ -1848,11 +1867,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             let cap = svc.admission.max_output(
                 &f.principal,
                 requested.group,
-                outcome
-                    .params
-                    .max_tokens
-                    .map(u64::from)
-                    .or(state.max_tokens),
+                // A tier's own cap may raise the client's, never lower it (ruling 97).
+                match (outcome.params.max_tokens.map(u64::from), state.max_tokens) {
+                    (Some(tier), Some(client)) => Some(tier.max(client)),
+                    (tier, client) => tier.or(client),
+                },
                 context_capacity(&f.snapshot, &rows, requested.captured.as_deref()),
             )?;
             if cap > f.max_output {
