@@ -651,7 +651,7 @@ class CreateFineTuningJobRequest(TypedDict, total=False):
     metadata: ReadOnly[Mapping[str, str] | None]
     method: ReadOnly[Mapping[str, object]]
     seed: ReadOnly[int]
-    extra_body: ReadOnly[Mapping[str, object]]
+    extra_body: ReadOnly[Mapping[str, object] | None]
     extra_query: ReadOnly[Mapping[str, object]]
     timeout: ReadOnly[float | None]
     extra_headers: Mapping[str, str] | None  # writable-ok: each resend numbers its own copy's headers

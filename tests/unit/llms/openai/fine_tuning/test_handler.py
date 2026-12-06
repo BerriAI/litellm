@@ -1,6 +1,6 @@
 import json
 from collections.abc import Coroutine
-from typing import Final
+from typing import Final, cast
 
 import httpx
 import pytest
@@ -49,9 +49,7 @@ SENT_BODY: Final = {
 }
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
-@pytest.mark.parametrize(
+HANDLERS: Final = pytest.mark.parametrize(
     ("handler", "api_base", "api_version", "route", "provider_body"),
     [
         (OpenAIFineTuningAPI(), f"{API_BASE}/v1", None, f"{API_BASE}/v1/fine_tuning/jobs", {}),
@@ -59,6 +57,11 @@ SENT_BODY: Final = {
     ],
     ids=["openai", "azure"],
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+@HANDLERS
 async def test_a_direct_handler_create_sends_every_job_field_query_and_timeout_it_was_given(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
@@ -88,4 +91,45 @@ async def test_a_direct_handler_create_sends_every_job_field_query_and_timeout_i
     assert json.loads(request.content) == {**SENT_BODY, **provider_body}
     assert request.url.params["q"] == "1"
     assert request.extensions["timeout"]["read"] == 7.5
+    assert job.id == PROVIDER_JOB["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+@HANDLERS
+async def test_a_direct_handler_create_with_extra_body_none_sends_keys_it_has_no_argument_for(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    handler: OpenAIFineTuningAPI,
+    api_base: str,
+    api_version: str | None,
+    route: str,
+    provider_body: dict[str, int],
+    is_async: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    sent: Final = respx_mock.post(url__startswith=route).mock(return_value=httpx.Response(200, json=PROVIDER_JOB))
+    job_data: Final = cast(
+        CreateFineTuningJobRequest,
+        {"model": "gpt-4.1-nano-2025-04-14", "training_file": "file-abc123", "extra_body": None, "user": "team-a"},
+    )
+
+    created: Final = handler.create_fine_tuning_job(
+        _is_async=is_async,
+        create_fine_tuning_job_data=job_data,
+        api_key="sk-test",
+        api_base=api_base,
+        api_version=api_version,
+        timeout=600.0,
+        max_retries=0,
+        organization=None,
+    )
+    job: Final = await created if isinstance(created, Coroutine) else created
+
+    assert json.loads(sent.calls.last.request.content) == {
+        "model": "gpt-4.1-nano-2025-04-14",
+        "training_file": "file-abc123",
+        "user": "team-a",
+        **provider_body,
+    }
     assert job.id == PROVIDER_JOB["id"]

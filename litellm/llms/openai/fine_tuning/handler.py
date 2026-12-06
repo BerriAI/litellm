@@ -58,13 +58,25 @@ def litellm_fine_tuning_job_from_response(response: FineTuningJob, is_azure: boo
 _litellm_fine_tuning_job_from_response = litellm_fine_tuning_job_from_response
 
 
+_SDK_CREATE_ARGUMENTS: Final = frozenset(
+    {
+        "model",
+        "training_file",
+        "suffix",
+        "validation_file",
+        "seed",
+        "extra_headers",
+        "extra_query",
+        "extra_body",
+        "timeout",
+    }
+)
+
+
 def _body_wider_than_the_sdk_types(request: CreateFineTuningJobRequest) -> Mapping[str, object]:
     return {
-        **({"hyperparameters": request["hyperparameters"]} if "hyperparameters" in request else {}),
-        **({"integrations": request["integrations"]} if "integrations" in request else {}),
-        **({"metadata": request["metadata"]} if "metadata" in request else {}),
-        **({"method": request["method"]} if "method" in request else {}),
-        **request.get("extra_body", {}),
+        **{key: value for key, value in request.items() if key not in _SDK_CREATE_ARGUMENTS},
+        **(request.get("extra_body") or {}),
     }
 
 
