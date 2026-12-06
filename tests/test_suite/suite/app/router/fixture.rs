@@ -750,6 +750,7 @@ pub(crate) struct Ask {
     pub(crate) protocol: Protocol,
     pub(crate) controls: RoutingControls,
     pub(crate) continuity: Option<litellm_domain::router::ContinuityDomain>,
+    pub(crate) origin: Option<DeploymentId>,
     pub(crate) affinity: Option<AffinityKey>,
     pub(crate) estimated_tokens: u64,
     pub(crate) budget: RequestBudget,
@@ -770,6 +771,7 @@ pub(crate) fn ask(group: ModelGroupId) -> Ask {
         protocol: Protocol::Chat,
         controls: RoutingControls::default(),
         continuity: None,
+        origin: None,
         affinity: None,
         estimated_tokens: 1,
         budget: RequestBudget {
@@ -796,6 +798,7 @@ impl Fx {
                 protocol: ask.protocol,
                 controls: &ask.controls,
                 continuity: ask.continuity.clone(),
+                origin: ask.origin,
                 affinity: ask.affinity.clone(),
                 estimated_tokens: ask.estimated_tokens,
                 budget: ask.budget,

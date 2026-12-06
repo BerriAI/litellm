@@ -41,6 +41,10 @@ pub struct SelectionInput {
     pub continuity: Option<ContinuityDomain>,
     pub region: Option<String>,
     pub estimated_tokens: u64,
+    /// The deployment that served the stored parent Response the request continues (appendix
+    /// A.3.6 `responses_api_deployment`): chosen ahead of affinity when it passes ①–④, otherwise
+    /// ignored, so it never widens the candidates.
+    pub origin_target: Option<DeploymentId>,
     pub affinity_target: Option<DeploymentId>,
     pub strategy: Strategy,
     /// The deployment type the LAR-1 strategy looks for, from the request's `metadata.lar1`.
@@ -103,12 +107,21 @@ pub fn select(input: &SelectionInput, draw: u64) -> Selection {
         .iter()
         .map(|c| (c, screen(input, c)))
         .collect();
-    let affinity = input.affinity_target.filter(|target| {
-        screened
-            .iter()
-            .any(|(c, verdict)| c.deployment == *target && verdict.is_ok())
-    });
-    if let Some(deployment) = affinity {
+    let admitted = |target: Option<DeploymentId>| {
+        target.filter(|target| {
+            screened
+                .iter()
+                .any(|(c, verdict)| c.deployment == *target && verdict.is_ok())
+        })
+    };
+    if let Some(deployment) = admitted(input.origin_target) {
+        return Selection::Chosen {
+            deployment,
+            affinity_hit: false,
+            filtered: rejected(&screened),
+        };
+    }
+    if let Some(deployment) = admitted(input.affinity_target) {
         return Selection::Chosen {
             deployment,
             affinity_hit: true,

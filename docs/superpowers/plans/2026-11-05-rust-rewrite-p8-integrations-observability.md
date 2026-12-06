@@ -2069,3 +2069,33 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 追加任务：SMTP 事件邮件的授权门控（2026-12-06，用户裁定 ruling 74）
+
+### Task 73: `email_events` FeatureId 与 SMTP 事件邮件门控（§8.17.4 表 B、表 C，§8.22.3，附录 A.3.1 smtp_email、A.3.8）
+
+**Files:**
+- Modify: `crates/domain/src/license/feature.rs`（`FeatureId::EmailEvents` = `email_events`，`skip_with_alert`，平台作用域，计数 43）
+- Modify: `crates/app/src/alerting/email_events.rs`（`event_mail_feature`）、`crates/app/src/alerting/channels.rs`（`EMAIL_EVENTS_UNLICENSED`，`send` 在投递前判定，无门控时失败关闭）、`crates/app/src/alerting/invitation.rs`（`EmailInvitationDelivery::new` 必须带门控）、`crates/app/src/alerting/mod.rs`
+- Modify: `crates/server/src/p8_wiring.rs`、`crates/server/src/identity_wiring.rs`、`crates/server/src/startup.rs`（邀请投递在身份装配内用同一个 `Gate` 构造）
+- Modify: `docs/parity/ledger.toml`（证据 `a3-1-54-license`，`license_gate = true`）
+- Test: `tests/test_suite/suite/app/alerting/key_mail.rs`、`tests/test_suite/suite/app/alerting/invitation.rs`、`tests/test_suite/suite/domain/license.rs`
+
+- [x] **Step 1: 测试**：`app::alerting::key_mail::the_smtp_event_mail_is_sent_only_while_the_license_grants_email_events`（未授权不发并给原因、授权后发送、授权中途失效后停发）、`app::alerting::key_mail::an_smtp_event_mail_without_a_license_gate_is_not_sent`、`app::alerting::key_mail::only_the_smtp_event_mails_need_email_events_and_the_budget_mail_stays_core`、`app::alerting::invitation::the_invitation_mail_is_sent_only_while_the_license_grants_email_events`；`domain::license` 的注册表用例更新为 43 个 id。
+- [x] **Step 2: 实现**（见 Files）。
+- [ ] **Step 3: 编译与运行**：由协调者在编译槽内执行 `cargo test --release --test test_suite -- app::alerting::key_mail app::alerting::invitation domain::license infra_alerting::gated xtask::parity`；`cargo sqlx prepare`（新 `query!` 文本见报告）。
+- [x] **Step 4: 回写**：设计 §8.17.4 表 B 与表 C、§8.22.3 表与裁定段、附录 A.3.1 smtp_email 行、A.3.8 渠道段、P6 门控状态段计数。
+
+### 设计 ↔ 计划对照表（ruling 74 补行）
+
+| 设计条目 | 本计划中的对应 | 归属与说明 |
+|---|---|---|
+| §8.17.4 表 B：`smtp_email.py` 行改为 `email_events` | Task 73 | P8，ruling 74 |
+| §8.17.4 表 C：`email_events` 行（`skip_with_alert`，失败关闭，原因可观测） | Task 73 | P8，ruling 74 |
+| §8.22.3 email 事件邮件行与 ruling 74 段 | Task 73 | P8，ruling 74 |
+| 附录 A.3.1 `smtp_email [ENT]` 行：授权门控证据 | Task 73 | P8，ruling 74 |
+| 附录 A.3.8 渠道段：只列已注册的特性 | Task 73 | P8，ruling 74 |
+
+### 双向审查结论（ruling 74）
+
+**核对范围**：上表五个设计条目与 Task 73。**正向**：ruling 74 的要求（新增特性、门控 SMTP 事件邮件、未授权不发且原因可观测、授权发送、授权中途失效停发、R10 证据、设计三处改写、A.3.8 特性名）均有对应实现、用例或回写。**反向**：Task 73 每个改动文件都追溯到上表各行。**不匹配清单**：无。

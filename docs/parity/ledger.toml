@@ -7452,7 +7452,22 @@ tests = [
 ]
 kind = "local"
 fresh = "hours72"
-note = "passed in the full release-fast run at e4bbc59ed1 (12919 passed); no license_gate: the row is marked [ENT] but no test covers a license feature for SMTP event mail (FeatureId has no SMTP variant), so R10 stays open for this row"
+note = "passed in the full release-fast run at e4bbc59ed1 (12919 passed); the license gate is evidence a3-1-54-license (ruling 74, email_events)"
+
+[[evidence]]
+id = "a3-1-54-license"
+rows = [
+  "A3.1:smtp_email",
+]
+tests = [
+  "app::alerting::key_mail::the_smtp_event_mail_is_sent_only_while_the_license_grants_email_events",
+  "app::alerting::key_mail::an_smtp_event_mail_without_a_license_gate_is_not_sent",
+  "app::alerting::invitation::the_invitation_mail_is_sent_only_while_the_license_grants_email_events",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "[用户裁定 2026-12-06：ruling 74] SMTP event mail is gated by email_events: licensed sends, unlicensed sends nothing with reason email_events_unlicensed, a license lapsing mid-run stops the next mail; written, not yet run"
 
 [[evidence]]
 id = "a3-2-01"

@@ -295,13 +295,15 @@ impl Core {
     }
 
     /// Invitation links reach the invited address through the platform SMTP channel only.
-    pub(crate) fn invitation_delivery(&self) -> MailDelivery {
+    /// The mail is an event mail: it is sent only while `gate` grants `email_events` (ruling 74).
+    pub(crate) fn invitation_delivery(&self, gate: Arc<dyn RuntimeGate>) -> MailDelivery {
         EmailInvitationDelivery::new(
             PlatformMailer {
                 channels: Arc::clone(&self.alerts) as Arc<dyn AlertAdminRepo>,
                 env: Arc::clone(&self.env) as Arc<dyn ChannelEnv>,
             },
             Arc::clone(&self.alerts) as Arc<dyn EmailEventSettings>,
+            gate,
         )
     }
 }

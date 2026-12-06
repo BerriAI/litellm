@@ -4,11 +4,14 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use litellm_domain::ids::{DeploymentId, UserId};
+use litellm_domain::router::ContinuityDomain;
 use litellm_domain::router::affinity::{AffinityKey, AffinityMode};
 use litellm_domain::router::policy::AffinityPolicy;
 use litellm_ports::health::HealthStore;
+use ulid::Ulid;
 
-use super::fixture::{World, ask, routing};
+use super::fixture::{World, ask, credential_row, routing};
 use crate::support::bounded;
 
 fn session_affinity() -> AffinityPolicy {
@@ -161,6 +164,121 @@ async fn an_affinity_hit_refreshes_the_mapping_ttl() {
             .await
             .unwrap();
         assert!(left > 30_000, "{left}");
+    })
+    .await;
+}
+
+/// Appendix A.3.6 `responses_api_deployment`: a continuation (`previous_response_id`) goes back to
+/// the deployment that served the parent Response while that deployment is a healthy candidate of
+/// the resolved group, ahead of the strategy's pick.
+#[tokio::test]
+async fn a_continuation_returns_to_the_parents_deployment_while_it_is_healthy() {
+    bounded(async {
+        let mut w = World::new();
+        let g = w.group("gpt", Default::default());
+        let origin = w.deployment(g, "openai");
+        w.deployment_with(g, "openai", |row| row.weight = 1000);
+        let fx = w.start("router_origin_pinned").await;
+
+        let mut request = ask(g);
+        request.origin = Some(origin);
+        for _ in 0..4 {
+            let decision = fx.route(&request).await.unwrap();
+            assert_eq!(
+                (decision.deployment.id, decision.affinity_hit),
+                (origin, false)
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_continuation_routes_normally_when_the_parents_deployment_is_cooling() {
+    bounded(async {
+        let mut w = World::new();
+        let g = w.group("gpt", Default::default());
+        let origin = w.deployment(g, "openai");
+        let other = w.deployment(g, "openai");
+        let fx = w.start("router_origin_cooling").await;
+        fx.cool(origin, 30_000).await;
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+
+        let mut request = ask(g);
+        request.origin = Some(origin);
+
+        assert_eq!(fx.route(&request).await.unwrap().deployment.id, other);
+    })
+    .await;
+}
+
+/// The parent's deployment never widens the group: one of another group, or one that left the
+/// configuration, is ignored and the request is routed within its own group.
+#[tokio::test]
+async fn a_continuation_ignores_a_parent_deployment_outside_the_group_or_gone() {
+    bounded(async {
+        let mut w = World::new();
+        let g = w.group("gpt", Default::default());
+        let elsewhere = w.group("claude", Default::default());
+        let own = w.deployment(g, "openai");
+        let foreign = w.deployment_with(elsewhere, "openai", |row| row.weight = 1000);
+        let fx = w.start("router_origin_outside").await;
+
+        for origin in [foreign, DeploymentId::new(Ulid::new())] {
+            let mut request = ask(g);
+            request.origin = Some(origin);
+            assert_eq!(fx.route(&request).await.unwrap().deployment.id, own);
+        }
+    })
+    .await;
+}
+
+/// The parent's deployment never crosses the credential continuity domain (§8.3).
+#[tokio::test]
+async fn a_continuation_never_leaves_the_continuity_domain_for_the_parents_deployment() {
+    bounded(async {
+        let mut w = World::new();
+        let (bound, other) = (w.stored_credential(), w.stored_credential());
+        let g = w.group("gpt", Default::default());
+        let in_domain = w.deployment_with(g, "openai", |row| row.credential_id = Some(bound));
+        let origin = w.deployment_with(g, "openai", |row| row.credential_id = Some(other));
+        let fx = w.start("router_origin_continuity").await;
+
+        let mut request = ask(g);
+        request.origin = Some(origin);
+        request.continuity = Some(ContinuityDomain::Credential(bound));
+
+        assert_eq!(fx.route(&request).await.unwrap().deployment.id, in_domain);
+    })
+    .await;
+}
+
+/// A parent served by a deployment the caller may not use (another user's credential) never pins
+/// the caller to it: authorization runs before the parent's deployment is considered.
+#[tokio::test]
+async fn a_parent_deployment_the_caller_may_not_use_is_never_chosen() {
+    bounded(async {
+        let mut w = World::new();
+        let (owner, stranger) = (UserId::new(Ulid::new()), UserId::new(Ulid::new()));
+        let g = w.private_group(None, "private");
+        let owned_credential = credential_row(Some(w.org), Some(owner));
+        let owned_credential_id = owned_credential.id;
+        w.org_credentials.push(owned_credential);
+        let shared = w.deployment(g, "openai");
+        let owned = w.deployment_with(g, "openai", |row| {
+            row.credential_id = Some(owned_credential_id);
+            row.weight = 1000;
+        });
+        let mut fx = w.start("router_origin_unauthorized").await;
+        let mut request = ask(g);
+        request.origin = Some(owned);
+
+        fx.principal.user = Some(owner);
+        assert_eq!(fx.route(&request).await.unwrap().deployment.id, owned);
+        fx.principal.user = Some(stranger);
+        for _ in 0..4 {
+            assert_eq!(fx.route(&request).await.unwrap().deployment.id, shared);
+        }
     })
     .await;
 }

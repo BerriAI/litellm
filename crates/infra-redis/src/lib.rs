@@ -42,7 +42,7 @@ pub mod token_lock;
 pub use alert_windows::RedisAlertWindows;
 pub use background_wake::RedisEventWake;
 pub use budget_window::RedisBudgetWindow;
-pub use cache::RedisCache;
+pub use cache::{RedisCache, WriteBatch};
 pub use cache_admin::RedisCacheAdmin;
 pub use client::{RedisClient, RedisStatus};
 pub use compression_store::RedisOriginals;

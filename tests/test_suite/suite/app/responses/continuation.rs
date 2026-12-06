@@ -10,9 +10,10 @@ use serde_json::json;
 use ulid::Ulid;
 
 use super::{
-    MODEL, ask, complete, create, create_as, id_of, items, member_key, other_team_key, row, seed,
-    world,
+    MODEL, PRICED_MODEL, ask, complete, create, create_as, id_of, items, member_key,
+    other_team_key, row, seed, world,
 };
+use crate::app::inference::rig::{STUB_RESPONSES, closed_base};
 use crate::support::bounded;
 
 fn not_found<T: std::fmt::Debug>(result: &Result<T, AppError>) -> bool {
@@ -235,6 +236,41 @@ async fn continuation_parent_deleted_between_prepare_and_admit_is_404() {
             0,
             "the refused admission left no reservation"
         );
+        w.rig.close().await;
+    })
+    .await;
+}
+
+/// Appendix A.3.6 `responses_api_deployment` (ruling 69): a continuation is routed first to the
+/// deployment that served its parent, so every link of a chain stays on that deployment while it
+/// is healthy, although the group load-balances over two. The parent visibility checks run before
+/// routing (`continuation_requires_same_team_and_owner`).
+#[tokio::test]
+async fn a_continuation_chain_stays_on_the_deployment_that_served_its_parent() {
+    bounded(async {
+        let mut w = world("resp_origin_pinned").await;
+        let second = w
+            .rig
+            .deployment(w.group, STUB_RESPONSES, closed_base(), PRICED_MODEL)
+            .await;
+        w.rig.publish().await;
+        let mut parent = complete(create(&w.rig, ask("hi")).await.unwrap());
+        let origin = row(&w.rig, &id_of(&parent))
+            .await
+            .unwrap()
+            .origin_deployment;
+        assert!(
+            origin == Some(w.deployment) || origin == Some(second),
+            "{origin:?}"
+        );
+        for _ in 0..6 {
+            let next = complete(create(&w.rig, follow_up(&parent.id)).await.unwrap());
+            assert_eq!(
+                row(&w.rig, &id_of(&next)).await.unwrap().origin_deployment,
+                origin
+            );
+            parent = next;
+        }
         w.rig.close().await;
     })
     .await;

@@ -587,6 +587,7 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
                     protocol,
                     controls: &routing,
                     continuity: None,
+                    origin: None,
                     affinity: None,
                     estimated_tokens,
                     budget: RequestBudget {

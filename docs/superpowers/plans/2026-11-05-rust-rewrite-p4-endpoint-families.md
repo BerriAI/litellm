@@ -1029,3 +1029,35 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 追加任务：responses_api_deployment（2026-12-06，用户裁定 ruling 69）
+
+### Task 30: 续接请求先路由到父 Response 的 deployment（附录 A.3.6 `responses_api_deployment`，§8.3、§8.15）
+
+**Files:**
+- Modify: `crates/domain/src/router/select.rs`（`SelectionInput::origin_target`，在亲和之前、只在通过 ①–④ 的候选中生效）
+- Modify: `crates/app/src/router/mod.rs`（`RouteRequest::origin`，填入 `SelectionInput`，命中时记 debug 事件）
+- Modify: `crates/app/src/inference/responses.rs`（`ParentLink::origin` 取自通过可见性检查的父行 `origin_deployment`）
+- Modify: `crates/app/src/inference/attempt.rs`（每次 attempt 从 `PreparedMeta.parent` 填 `RouteRequest::origin`）
+- Modify: `crates/app/src/session/engine.rs`、`crates/app/src/session/helpers.rs`、`crates/app/src/subcall/runner.rs`（无父 Response 的路由请求：`origin: None`）
+- Test: `tests/test_suite/suite/domain/router/select.rs`、`tests/test_suite/suite/app/router/affinity.rs`、`tests/test_suite/suite/app/router/fixture.rs`、`tests/test_suite/suite/app/router/priority_queue.rs`、`tests/test_suite/suite/app/responses/continuation.rs`、`tests/test_suite/suite/app/responses/mod.rs`
+
+- [x] **Step 1: 测试**：`domain::router::select::origin_target_comes_before_affinity_only_when_it_passes_every_filter`；`app::router::affinity::a_continuation_returns_to_the_parents_deployment_while_it_is_healthy`、`a_continuation_routes_normally_when_the_parents_deployment_is_cooling`、`a_continuation_ignores_a_parent_deployment_outside_the_group_or_gone`、`a_continuation_never_leaves_the_continuity_domain_for_the_parents_deployment`、`a_parent_deployment_the_caller_may_not_use_is_never_chosen`；`app::responses::continuation::a_continuation_chain_stays_on_the_deployment_that_served_its_parent`（父资源可见性先于路由由既有 `continuation_requires_same_team_and_owner` 覆盖）。
+- [x] **Step 2: 实现**（见 Files）。
+- [ ] **Step 3: 编译与运行**：由协调者在编译槽内执行 `cargo test --release --test test_suite -- origin_target_comes_before_affinity a_continuation_ a_parent_deployment_the_caller_may_not_use`。
+- [x] **Step 4: 回写**：设计附录 A.3.6 行改为"实现中"并列用例，阶段归属段后追加 [用户裁定 2026-12-06：ruling 69]，§8.3 亲和条目后追加一条。
+
+### 设计 ↔ 计划对照表（ruling 69 补行）
+
+| 设计条目 | 本计划中的对应 | 归属与说明 |
+|---|---|---|
+| §8.3 候选选择流程：父 Response 的 deployment 在 ⑤ 亲和之前、只在通过 ①–④ 时生效 | Task 30 | P4，ruling 69 |
+| §8.3 连续性域：父 deployment 不越过连续性域 | Task 30 | P4，ruling 69 |
+| §8.15 续接：父行先通过可见性检查，再读出 `origin_deployment_id` | Task 30 | P4，ruling 69 |
+| 附录 A.3.6 `responses_api_deployment` 行 | Task 30 | P4，ruling 69 |
+
+### 双向审查结论（ruling 69）
+
+**核对范围**：设计 §8.3 候选选择与连续性域条目、§8.15 续接、附录 A.3.6 `responses_api_deployment` 行与 ruling 69 段；本节 Task 30。
+
+**正向**：ruling 69 的每条要求（健康时钉选、不健康/不在组内/已移除时回到正常路由、不扩大 group、不越过连续性域、不绕过父资源可见性）在 Task 30 Step 1 都有用例。**反向**：Task 30 的每个改动文件都追溯到上表四行，无超范围项。**不匹配清单**：无。
