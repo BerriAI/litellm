@@ -1098,6 +1098,50 @@ async fn byok_metadata_and_routes_are_their_own_authorization_server() {
     assert_eq!(resource.body["authorization_servers"], json!([issuer]));
 }
 
+/// Design A.2 g14 (`/.well-known/oauth-authorization-server/{root_path:path}/v1/mcp/oauth`, after
+/// the reference's `byok_prefixed_authorization_server_metadata`): behind a root path, the BYOK
+/// document is published under that root, which is the path of `public_base_url` and never comes
+/// from the request, and names the rooted issuer. Any other root answers 404, as an unknown
+/// server name does.
+#[tokio::test]
+async fn byok_metadata_under_the_public_base_root_path_names_the_rooted_issuer_and_another_root_is_404()
+ {
+    let base = format!("{BASE}/litellm");
+    let (app, _) = app_for(&base, 100, &[]);
+    let issuer = format!("{base}/v1/mcp/oauth");
+    let doc = get(
+        &app,
+        "/.well-known/oauth-authorization-server/litellm/v1/mcp/oauth",
+    )
+    .await;
+    assert_eq!(doc.status, StatusCode::OK, "{}", doc.body);
+    assert_eq!(doc.body["issuer"], issuer);
+    assert_eq!(
+        doc.body["authorization_endpoint"],
+        format!("{issuer}/authorize")
+    );
+    assert_eq!(doc.body["token_endpoint"], format!("{issuer}/token"));
+    assert_eq!(
+        doc.body["code_challenge_methods_supported"],
+        json!(["S256"])
+    );
+    assert_eq!(
+        doc.body["grant_types_supported"],
+        json!(["authorization_code"])
+    );
+    for other in ["other", "litellm/extra", "litellmx"] {
+        let path = format!("/.well-known/oauth-authorization-server/{other}/v1/mcp/oauth");
+        let refused = get(&app, &path).await;
+        let nobody = get(
+            &app,
+            "/.well-known/oauth-authorization-server/nobody-uses-this",
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(answer(&refused), answer(&nobody), "{path}");
+    }
+}
+
 #[tokio::test]
 async fn byok_flow_requires_a_login_session_and_answers_token_errors_as_rfc6749() {
     let (app, _) = app_for(BASE, 100, &[]);
