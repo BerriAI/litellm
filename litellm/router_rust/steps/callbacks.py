@@ -334,12 +334,14 @@ class OptionalChecks:
             existing.ctx = self._ctx  # pyright: ignore[reportAttributeAccessIssue]  # the core's RoutingContext serves registry()
             existing.enable_global_affinity = existing.enable_global_affinity or enable_global_affinity
             existing.model_group_affinity_config = self.model_group_affinity_config or {}
+            existing.is_priority_group = self._is_priority_group
             check: EncryptedContentAffinityCheck = existing  # rebind-ok: the check to move
         else:
             check = EncryptedContentAffinityCheck(  # rebind-ok: the check to move
                 ctx=self._ctx,  # pyright: ignore[reportArgumentType]  # see above
                 enable_global_affinity=enable_global_affinity,
                 model_group_affinity_config=self.model_group_affinity_config,
+                is_priority_group=self._is_priority_group,
             )
             self._own(check)
         _move_before_deployment_affinity(self.optional_callbacks, check)
