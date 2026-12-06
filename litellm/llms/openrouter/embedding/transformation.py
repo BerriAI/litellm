@@ -12,6 +12,11 @@ from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    finite_cost,
+    set_response_cost_in_hidden_params,
+)
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
@@ -133,11 +138,16 @@ class OpenrouterEmbeddingConfig(BaseEmbeddingConfig):
         # OpenRouter returns standard OpenAI-compatible embedding response
         response_json: Final = decoded_json(raw_response)
 
-        return convert_to_model_response_object(
+        convert_to_model_response_object(
             response_object=response_json,
             model_response_object=model_response,
             response_type="embedding",
         )
+        usage: Final = as_str_mapping(response_json.get("usage")) if isinstance(response_json, dict) else None
+        cost: Final = finite_cost(usage.get("cost")) if usage is not None else None
+        if cost is not None and cost >= 0:
+            set_response_cost_in_hidden_params(model_response, cost)
+        return model_response
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         """
