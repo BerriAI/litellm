@@ -1,11 +1,14 @@
 import os
+import re
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
-import litellm
 import pytest
-from pydantic import ValidationError
+import respx
+from pydantic import TypeAdapter, ValidationError
 
+import litellm
 from litellm.llms.base_llm.audio_transcription.transformation import (
     BaseAudioTranscriptionConfig,
 )
@@ -213,3 +216,32 @@ def test_mistral_audio_transcription_response_transform_keeps_a_malformed_text_f
         MistralAudioTranscriptionConfig().transform_audio_transcription_response(raw_response)
 
     assert "sensitive" not in str(exc_info.value)
+
+
+@pytest.mark.respx()
+def test_mistral_transcription_sends_list_and_dict_params_as_mistral_reads_them(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://api.mistral.ai/v1/audio/transcriptions").mock(
+        return_value=httpx.Response(200, json={"model": "voxtral-mini-latest", "text": "hi", "language": "en"})
+    )
+
+    _ = litellm.transcription(  # pyright: ignore[reportUnknownMemberType]  # transcription() takes untyped **kwargs
+        model="mistral/voxtral-mini-latest",
+        file=("call.wav", b"RIFF0000WAVE", "audio/wav"),
+        api_key="test-key",
+        context_bias=["LiteLLM", "Alder Creek Design"],
+        diarize=True,
+        speaker_references={"Alice": "https://example.com/alice.wav"},
+    )
+
+    sent: Final = [
+        (name.decode(), value.decode())
+        for name, value in TypeAdapter(list[tuple[bytes, bytes]]).validate_python(
+            re.findall(rb'name="([^"]+)"\r\n(?:[^\r\n]+\r\n)*\r\n(.*?)\r\n--', route.calls.last.request.content, re.S)
+        )
+    ]
+    # One context_bias field per entry: https://docs.mistral.ai/studio/audio/speech-to-text/bias-context-and-vocabulary
+    # speaker_references as JSON: mistralai SDK AudioTranscriptionRequest, MultipartFormMetadata(json=True). Checked 2026-12-06.
+    assert ("context_bias", "LiteLLM") in sent
+    assert ("context_bias", "Alder Creek Design") in sent
+    assert ("speaker_references", '{"Alice": "https://example.com/alice.wav"}') in sent
+    assert ("diarize", "true") in sent
