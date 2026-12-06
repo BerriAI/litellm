@@ -4,18 +4,23 @@
 //! SIGTERM does to new background Responses and new WebSockets.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use litellm_domain::jobs::JobKind;
+use litellm_domain::managed::ManagedId;
 use litellm_infra_telemetry::metrics::{MetricsRegistry, closed_label};
 use litellm_ports::async_jobs::{JobMetrics, PollOutcome};
+use litellm_test_suite::tenant::TenantFixture;
 use litellm_test_suite::workspace_root;
+use serde_json::{Value, json};
 use serial_test::serial;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::config::check_config;
-use super::p3_wiring::{Live, Setup, post_request, send};
+use super::p3_wiring::{Gateway, Live, Reply, Setup, UPSTREAM_KEY, post_request, send, test_key};
 use super::{Fixture, STARTUP, set};
 
 const SECTIONS: [&str; 6] = [
@@ -855,7 +860,7 @@ async fn fine_tuning_routes_are_core_and_an_unlicensed_server_never_answers_lice
 
     let port = live.server.port();
     let key = live.gateway.key().to_owned();
-    let unlicensed = |reply: &super::p3_wiring::Reply, what: &str| {
+    let unlicensed = |reply: &Reply, what: &str| {
         assert_ne!(reply.status, 403, "{what}: {}", reply.body);
         assert!(
             !reply.body.contains("license"),
@@ -864,7 +869,7 @@ async fn fine_tuning_routes_are_core_and_an_unlicensed_server_never_answers_lice
         );
     };
     let managed = |prefix: &str| {
-        litellm_domain::managed::ManagedId::generate(prefix, ulid::Ulid::new())
+        ManagedId::generate(prefix, ulid::Ulid::new())
             .unwrap()
             .to_string()
     };
@@ -874,7 +879,7 @@ async fn fine_tuning_routes_are_core_and_an_unlicensed_server_never_answers_lice
         assert_eq!(listed.status, 200, "GET {base}: {}", listed.body);
         assert!(listed.json()["data"].is_array(), "GET {base}");
 
-        let body = serde_json::json!({"model": "chat-main", "training_file": managed("file")});
+        let body = json!({"model": RESOURCE_GROUP, "training_file": managed("file")});
         let created = send(
             port,
             &call_request("POST", base, Some(&key), &body.to_string()),
@@ -1177,4 +1182,626 @@ async fn local_skill_routes_and_public_discovery_are_served() {
     )
     .await;
     assert_eq!(archive.status, 404, "{}", archive.body);
+}
+
+/// The three prefixes of the OpenAI-shaped data plane routes.
+const PREFIXES: [&str; 3] = ["/v1", "", "/openai/v1"];
+/// The group of the seed of [`resource_gateway`].
+const RESOURCE_GROUP: &str = "chat-main";
+/// A real catalog row with batch prices, a context window and an output cap; the
+/// `openai/container` row prices the container session.
+const RESOURCE_MODEL: &str = "gpt-4o-mini";
+const PEER_CREATED_AT: u64 = 1_700_000_000;
+
+/// One request the peer was sent; a body that is not JSON (a multipart upload) is `null`.
+#[derive(Clone, Debug)]
+struct PeerRequest {
+    method: String,
+    path: String,
+    body: Value,
+}
+
+#[derive(Default)]
+struct PeerLog {
+    requests: Mutex<Vec<PeerRequest>>,
+    created: AtomicUsize,
+}
+
+/// The OpenAI routes the adapter calls for files, batches, assistants, threads and their runs,
+/// containers and evals and their runs: a local protocol peer (D2 narrow exception, as the peer of
+/// `e2e::p4_exit`) whose answers are the documented object shapes
+/// (https://platform.openai.com/docs/api-reference, doc examples, not recorded). It keeps every
+/// request, and every id it hands out contains `peer`, so a case can prove that none reaches a
+/// client and that the gateway sent the provider its own ids. The real provider bytes stay live
+/// debt (`e2e::p4_batches_live`, `e2e::p4_openai_live`).
+struct OpenAiResourcePeer {
+    base: String,
+    log: Arc<PeerLog>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn peer_batch(id: &str, status: &str, input_file_id: Option<&Value>) -> Value {
+    let mut batch = json!({
+        "id": id, "object": "batch", "endpoint": "/v1/chat/completions",
+        "completion_window": "24h", "status": status, "output_file_id": null,
+        "error_file_id": null, "created_at": PEER_CREATED_AT,
+        "request_counts": {"total": 1, "completed": 0, "failed": 0}
+    });
+    if let (Some(map), Some(file)) = (batch.as_object_mut(), input_file_id) {
+        map.insert("input_file_id".to_owned(), file.clone());
+    }
+    batch
+}
+
+fn peer_run(thread: &str, run: &str, status: &str) -> Value {
+    json!({
+        "id": run, "object": "thread.run", "created_at": PEER_CREATED_AT, "thread_id": thread,
+        "assistant_id": "asst_peer_assistant", "status": status, "required_action": null,
+        "last_error": null, "model": RESOURCE_MODEL, "instructions": null, "tools": [],
+        "metadata": {}, "usage": null
+    })
+}
+
+fn peer_eval(id: &str, name: &Value) -> Value {
+    json!({
+        "id": id, "object": "eval", "name": name, "created_at": PEER_CREATED_AT,
+        "data_source_config": {"type": "custom", "schema": {"type": "object"}},
+        "testing_criteria": [], "metadata": {}
+    })
+}
+
+fn peer_eval_run(eval: &str, run: &str, status: &str) -> Value {
+    json!({
+        "id": run, "object": "eval.run", "eval_id": eval, "status": status,
+        "model": RESOURCE_MODEL, "name": "run", "created_at": PEER_CREATED_AT,
+        "per_model_usage": null, "report_url": "https://platform.openai.com/evaluations"
+    })
+}
+
+/// The documented answer to `method path`, `None` for a route the peer does not serve. `n`
+/// numbers the objects it creates.
+fn peer_answer(method: &str, path: &str, body: &Value, n: usize) -> Option<Value> {
+    let segments: Vec<&str> = path.strip_prefix("/v1/")?.split('/').collect();
+    let at = PEER_CREATED_AT;
+    let answer = match (method, segments.as_slice()) {
+        ("POST", ["files"]) => json!({
+            "id": format!("file-peer{n}"), "object": "file", "bytes": 1, "created_at": at,
+            "filename": "input.jsonl", "purpose": "batch", "status": "processed"
+        }),
+        ("POST", ["batches"]) => peer_batch(
+            &format!("batch_peer{n}"),
+            "validating",
+            body.get("input_file_id"),
+        ),
+        ("GET", ["batches", id]) => peer_batch(id, "in_progress", None),
+        ("POST", ["batches", id, "cancel"]) => peer_batch(id, "cancelling", None),
+        ("POST", ["assistants"]) => json!({
+            "id": format!("asst_peer{n}"), "object": "assistant", "created_at": at,
+            "name": body["name"], "model": body["model"], "instructions": null, "tools": [],
+            "metadata": {}
+        }),
+        ("GET", ["assistants", id]) => json!({
+            "id": id, "object": "assistant", "created_at": at, "model": RESOURCE_MODEL,
+            "tools": [], "metadata": {}
+        }),
+        ("POST", ["threads"]) => json!({
+            "id": format!("thread_peer{n}"), "object": "thread", "created_at": at, "metadata": {}
+        }),
+        ("GET", ["threads", id]) => json!({
+            "id": id, "object": "thread", "created_at": at, "metadata": {}
+        }),
+        ("POST", ["threads", thread, "runs"]) => {
+            peer_run(thread, &format!("run_peer{n}"), "queued")
+        }
+        ("GET", ["threads", thread, "runs", run]) => peer_run(thread, run, "in_progress"),
+        ("POST", ["threads", thread, "runs", run, "cancel"]) => peer_run(thread, run, "cancelling"),
+        ("POST", ["containers"]) => json!({
+            "id": format!("cntr_peer{n}"), "object": "container", "created_at": at,
+            "status": "running", "name": body["name"]
+        }),
+        ("GET", ["containers", id]) => json!({
+            "id": id, "object": "container", "created_at": at, "status": "running"
+        }),
+        ("POST", ["evals"]) => peer_eval(&format!("eval_peer{n}"), &body["name"]),
+        ("GET", ["evals", id]) | ("POST", ["evals", id, "cancel"]) => peer_eval(id, &Value::Null),
+        ("POST", ["evals", eval, "runs"]) => {
+            peer_eval_run(eval, &format!("evalrun_peer{n}"), "queued")
+        }
+        ("GET", ["evals", eval, "runs", run]) => peer_eval_run(eval, run, "in_progress"),
+        ("POST", ["evals", eval, "runs", run]) => peer_eval_run(eval, run, "canceled"),
+        _ => return None,
+    };
+    Some(answer)
+}
+
+async fn peer_route(
+    axum::extract::State(log): axum::extract::State<Arc<PeerLog>>,
+    method: http::Method,
+    uri: http::Uri,
+    body: bytes::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let path = uri.path().to_owned();
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    log.requests
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(PeerRequest {
+            method: method.to_string(),
+            path: path.clone(),
+            body: body.clone(),
+        });
+    let n = log.created.fetch_add(1, Ordering::SeqCst) + 1;
+    let (status, answer) = match peer_answer(method.as_str(), &path, &body, n) {
+        Some(answer) => (http::StatusCode::OK, answer),
+        None => (
+            http::StatusCode::NOT_FOUND,
+            json!({"error": {"message": "No such route.", "type": "invalid_request_error",
+                             "param": null, "code": null}}),
+        ),
+    };
+    (
+        status,
+        [(http::header::CONTENT_TYPE, "application/json")],
+        answer.to_string(),
+    )
+        .into_response()
+}
+
+impl OpenAiResourcePeer {
+    async fn start() -> OpenAiResourcePeer {
+        let log = Arc::new(PeerLog::default());
+        let app = axum::Router::new()
+            .fallback(peer_route)
+            .with_state(Arc::clone(&log));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        OpenAiResourcePeer { base, log, task }
+    }
+
+    fn requests(&self) -> Vec<PeerRequest> {
+        self.log
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The requests of `method` whose path `matches`.
+    fn sent(&self, method: &str, matches: impl Fn(&[&str]) -> bool) -> Vec<PeerRequest> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.method == method)
+            .filter(|request| {
+                let segments: Vec<&str> = request.path.split('/').collect();
+                matches(segments.as_slice())
+            })
+            .collect()
+    }
+
+    /// Waits until the peer was sent a `method` request whose path `matches`.
+    async fn wait_for(
+        &self,
+        method: &str,
+        matches: impl Fn(&[&str]) -> bool,
+        gateway_output: impl Fn() -> String,
+    ) -> PeerRequest {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(request) = self.sent(method, &matches).into_iter().next() {
+                return request;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the peer was not sent the {method} request; it got {:?}; the gateway wrote:\n{}",
+                self.requests(),
+                gateway_output()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+impl Drop for OpenAiResourcePeer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A gateway whose group [`RESOURCE_GROUP`] is served by one OpenAI deployment at `peer`, and the
+/// key of a second organization that the restarted server knows.
+async fn resource_gateway(case: &str, peer: &OpenAiResourcePeer) -> (Gateway, String) {
+    let seed = format!(
+        r#"
+[[credentials]]
+name = "openai-main"
+kind = "api_key"
+payload = {{ api_key = "{UPSTREAM_KEY}" }}
+
+[[model_groups]]
+name = "{RESOURCE_GROUP}"
+
+[[deployments]]
+model_group = "{RESOURCE_GROUP}"
+provider = "openai"
+endpoint = {{ kind = "url", base_url = "{}" }}
+upstream_model = "{RESOURCE_MODEL}"
+credential = "openai-main"
+"#,
+        peer.base
+    );
+    let mut gateway = Gateway::open_seeded_configured(case, &seed, None, |_, _| {}).await;
+    let other = test_key();
+    TenantFixture::insert_org_team_key_with_secret(gateway.pool(), &other)
+        .await
+        .unwrap();
+    gateway.restart(&format!("{case}_restart"), |_| {}).await;
+    (gateway, other)
+}
+
+/// `POST path` with `body` as `key`, which must answer 200 with a gateway id and no provider id.
+async fn created_id(gateway: &Gateway, key: &str, path: &str, body: &Value) -> String {
+    let created = send(
+        gateway.port(),
+        &call_request("POST", path, Some(key), &body.to_string()),
+    )
+    .await;
+    assert_eq!(
+        created.status,
+        200,
+        "POST {path}: {}\n{}",
+        created.body,
+        gateway.server.output_text()
+    );
+    assert!(
+        !created.body.contains("peer"),
+        "POST {path}: a provider id reached the client: {}",
+        created.body
+    );
+    let id = created.json()["id"].as_str().unwrap().to_owned();
+    assert!(ManagedId::parse(&id).is_ok(), "POST {path}: {id}");
+    id
+}
+
+fn eval_body() -> Value {
+    json!({
+        "model": RESOURCE_GROUP,
+        "name": "exact-match",
+        "data_source_config": {
+            "type": "custom",
+            "item_schema": {"type": "object", "properties": {"a": {"type": "string"},
+                                                            "b": {"type": "string"}}},
+            "include_sample_schema": false
+        },
+        "testing_criteria": [{
+            "type": "string_check", "name": "match", "input": "{{item.a}}",
+            "reference": "{{item.b}}", "operation": "eq"
+        }]
+    })
+}
+
+/// The `/{provider}/v1/batches` aliases with a managed batch over the real server (design
+/// §8.18.6.4 ①, after the reference's managed branch): create through the alias makes the batch
+/// on the deployment of its input file; get and cancel under any provider prefix answer the
+/// caller's batch exactly as the unprefixed route does, the prefix selecting no deployment and
+/// widening no visibility, so another organization gets a 404 and its cancel never reaches the
+/// provider.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_provider_prefixed_batch_route_serves_the_callers_managed_batch_and_hides_it_from_another_organization()
+ {
+    let peer = OpenAiResourcePeer::start().await;
+    let (gateway, other) = resource_gateway("server_batch_alias_managed", &peer).await;
+    let (port, key) = (gateway.port(), gateway.key().to_owned());
+
+    let line = json!({"custom_id": "request-1", "method": "POST", "url": "/v1/chat/completions",
+                      "body": {"model": RESOURCE_GROUP, "max_tokens": 16,
+                               "messages": [{"role": "user", "content": "hi"}]}});
+    let boundary = "aliasboundary";
+    let multipart = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"target_model_names\"\r\n\r\n{RESOURCE_GROUP}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"input.jsonl\"\r\n\
+         Content-Type: application/jsonl\r\n\r\n{line}\r\n--{boundary}--\r\n"
+    );
+    let file = send(
+        port,
+        &format!(
+            "POST /v1/files HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+             Authorization: Bearer {key}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\n\
+             Content-Length: {}\r\n\r\n{multipart}",
+            multipart.len()
+        ),
+    )
+    .await;
+    assert_eq!(file.status, 200, "{}", file.body);
+    let file_id = file.json()["id"].as_str().unwrap().to_owned();
+
+    let batch = created_id(
+        &gateway,
+        &key,
+        "/openai/v1/batches",
+        &json!({"input_file_id": file_id, "endpoint": "/v1/chat/completions",
+                "completion_window": "24h"}),
+    )
+    .await;
+    let submitted = peer.sent("POST", |path| path == ["", "v1", "batches"]);
+    assert_eq!(submitted.len(), 1, "{:?}", peer.requests());
+    assert!(
+        submitted[0].body["input_file_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("file-peer")),
+        "the provider gets its own file id, never the gateway's: {:?}",
+        submitted[0].body
+    );
+
+    for prefix in ["/v1", "/openai/v1", "/azure/v1"] {
+        let path = format!("{prefix}/batches/{batch}");
+        let read = send(port, &call_request("GET", &path, Some(&key), "")).await;
+        assert_eq!(read.status, 200, "GET {path}: {}", read.body);
+        assert_eq!(read.json()["id"], batch.as_str(), "GET {path}");
+        assert!(!read.body.contains("peer"), "GET {path}: {}", read.body);
+        let foreign = send(port, &call_request("GET", &path, Some(&other), "")).await;
+        assert_eq!(
+            foreign.status, 404,
+            "GET {path} elsewhere: {}",
+            foreign.body
+        );
+        let cancel = format!("{path}/cancel");
+        let foreign = send(port, &call_request("POST", &cancel, Some(&other), "")).await;
+        assert_eq!(
+            foreign.status, 404,
+            "POST {cancel} elsewhere: {}",
+            foreign.body
+        );
+    }
+    let cancelled_upstream =
+        |path: &[&str]| path.len() == 5 && path[2] == "batches" && path[4] == "cancel";
+    assert!(
+        peer.sent("POST", cancelled_upstream).is_empty(),
+        "another organization's cancel reached the provider"
+    );
+
+    let cancel = send(
+        port,
+        &call_request(
+            "POST",
+            &format!("/openai/v1/batches/{batch}/cancel"),
+            Some(&key),
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(cancel.status, 200, "{}", cancel.body);
+    assert!(!cancel.body.contains("peer"), "{}", cancel.body);
+    peer.wait_for("POST", cancelled_upstream, || gateway.server.output_text())
+        .await;
+}
+
+/// The create routes of assistants, threads, containers and evals over the real server (design
+/// §8.18.3 C, §8.18.7): under every prefix a well-formed create is made on the deployment of the
+/// placing group, answers the gateway id only, reads back for its owner, lists for its owner
+/// alone and is one 404 for another organization. The provider gets the deployment's model and
+/// never the placing `model` of a resource that has none of its own.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn resource_creates_on_every_prefix_belong_to_the_caller_and_never_show_a_provider_id() {
+    let peer = OpenAiResourcePeer::start().await;
+    let (gateway, other) = resource_gateway("server_resource_creates", &peer).await;
+    let (port, key) = (gateway.port(), gateway.key().to_owned());
+    let creates = [
+        (
+            "/assistants",
+            json!({"model": RESOURCE_GROUP, "name": "helper"}),
+            true,
+        ),
+        ("/threads", json!({"model": RESOURCE_GROUP}), false),
+        (
+            "/containers",
+            json!({"model": RESOURCE_GROUP, "name": "sandbox"}),
+            true,
+        ),
+        ("/evals", eval_body(), true),
+    ];
+    for prefix in PREFIXES {
+        for (tail, body, listed) in &creates {
+            let path = format!("{prefix}{tail}");
+            let id = created_id(&gateway, &key, &path, body).await;
+            let one = format!("{path}/{id}");
+            let read = send(port, &call_request("GET", &one, Some(&key), "")).await;
+            assert_eq!(read.status, 200, "GET {one}: {}", read.body);
+            assert_eq!(read.json()["id"], id.as_str(), "GET {one}");
+            assert!(!read.body.contains("peer"), "GET {one}: {}", read.body);
+            let foreign = send(port, &call_request("GET", &one, Some(&other), "")).await;
+            assert_eq!(foreign.status, 404, "GET {one} elsewhere: {}", foreign.body);
+            if *listed {
+                let page = send(port, &call_request("GET", &path, Some(&key), "")).await;
+                assert_eq!(page.status, 200, "GET {path}: {}", page.body);
+                assert!(
+                    page.body.contains(&id),
+                    "GET {path} lists {id}: {}",
+                    page.body
+                );
+                let elsewhere = send(port, &call_request("GET", &path, Some(&other), "")).await;
+                assert_eq!(
+                    elsewhere.status, 200,
+                    "GET {path} elsewhere: {}",
+                    elsewhere.body
+                );
+                assert!(
+                    !elsewhere.body.contains(&id),
+                    "GET {path} elsewhere: {}",
+                    elsewhere.body
+                );
+            }
+        }
+    }
+
+    let assistants = peer.sent("POST", |path| path == ["", "v1", "assistants"]);
+    assert_eq!(assistants.len(), 3, "{:?}", peer.requests());
+    assert!(
+        assistants
+            .iter()
+            .all(|sent| sent.body["model"] == RESOURCE_MODEL),
+        "the provider gets the deployment's model, not the group name: {assistants:?}"
+    );
+    for family in ["threads", "containers", "evals"] {
+        let made = peer.sent("POST", |path| path == ["", "v1", family]);
+        assert_eq!(made.len(), 3, "{family}: {:?}", peer.requests());
+        assert!(
+            made.iter().all(|sent| sent.body.get("model").is_none()),
+            "{family}: the placing model is not part of the resource: {made:?}"
+        );
+    }
+}
+
+/// Eval runs, eval cancel and assistants runs over the real server (design §8.18.3 D): a run of
+/// the caller's eval or thread is started on the deployment that holds them, with the provider's
+/// own ids in the request and only gateway ids in the answer; `POST /v1/evals/{id}/runs/{run}`
+/// and `POST /v1/evals/{id}/cancel` reach the provider for the owner and are one 404 for another
+/// organization, whose requests never reach it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn eval_and_thread_runs_start_with_provider_ids_and_cancel_only_for_their_owner() {
+    let peer = OpenAiResourcePeer::start().await;
+    let (gateway, other) = resource_gateway("server_resource_runs", &peer).await;
+    let (port, key) = (gateway.port(), gateway.key().to_owned());
+    let output = || gateway.server.output_text();
+
+    let eval = created_id(&gateway, &key, "/v1/evals", &eval_body()).await;
+    let run_body = json!({
+        "name": "nightly",
+        "data_source": {"type": "jsonl", "source": {"type": "file_content",
+                                                     "content": [{"item": {"a": "x", "b": "x"}}]}}
+    });
+    for prefix in PREFIXES {
+        let path = format!("{prefix}/evals/{eval}/runs");
+        let foreign = send(
+            port,
+            &call_request("POST", &path, Some(&other), &run_body.to_string()),
+        )
+        .await;
+        assert_eq!(
+            foreign.status, 404,
+            "POST {path} elsewhere: {}",
+            foreign.body
+        );
+    }
+    let run = created_id(&gateway, &key, &format!("/v1/evals/{eval}/runs"), &run_body).await;
+    let started = peer.sent("POST", |path| {
+        path.len() == 5 && path[2] == "evals" && path[4] == "runs"
+    });
+    assert_eq!(started.len(), 1, "{:?}", peer.requests());
+    assert!(
+        started[0].path.starts_with("/v1/evals/eval_peer"),
+        "the run is started under the provider's eval id: {}",
+        started[0].path
+    );
+    assert_eq!(started[0].body["data_source"], run_body["data_source"]);
+
+    let run_cancelled = |path: &[&str]| path.len() == 6 && path[2] == "evals" && path[4] == "runs";
+    for prefix in PREFIXES {
+        let path = format!("{prefix}/evals/{eval}/runs/{run}");
+        let foreign = send(port, &call_request("POST", &path, Some(&other), "")).await;
+        assert_eq!(
+            foreign.status, 404,
+            "POST {path} elsewhere: {}",
+            foreign.body
+        );
+    }
+    assert!(
+        peer.sent("POST", run_cancelled).is_empty(),
+        "a foreign run cancel reached the provider"
+    );
+    let cancelled = send(
+        port,
+        &call_request(
+            "POST",
+            &format!("/openai/v1/evals/{eval}/runs/{run}"),
+            Some(&key),
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    assert_eq!(cancelled.json()["id"], run.as_str());
+    assert!(!cancelled.body.contains("peer"), "{}", cancelled.body);
+    peer.wait_for("POST", run_cancelled, output).await;
+
+    let eval_cancelled =
+        |path: &[&str]| path.len() == 5 && path[2] == "evals" && path[4] == "cancel";
+    for prefix in PREFIXES {
+        let path = format!("{prefix}/evals/{eval}/cancel");
+        let foreign = send(port, &call_request("POST", &path, Some(&other), "")).await;
+        assert_eq!(
+            foreign.status, 404,
+            "POST {path} elsewhere: {}",
+            foreign.body
+        );
+    }
+    assert!(
+        peer.sent("POST", eval_cancelled).is_empty(),
+        "a foreign eval cancel reached the provider"
+    );
+    let cancelled = send(
+        port,
+        &call_request("POST", &format!("/evals/{eval}/cancel"), Some(&key), ""),
+    )
+    .await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    assert_eq!(cancelled.json()["id"], eval.as_str());
+    assert!(!cancelled.body.contains("peer"), "{}", cancelled.body);
+    peer.wait_for("POST", eval_cancelled, output).await;
+
+    let assistant = created_id(
+        &gateway,
+        &key,
+        "/v1/assistants",
+        &json!({"model": RESOURCE_GROUP, "name": "runner"}),
+    )
+    .await;
+    let thread = created_id(
+        &gateway,
+        &key,
+        "/v1/threads",
+        &json!({"model": RESOURCE_GROUP}),
+    )
+    .await;
+    let body = json!({"assistant_id": assistant, "max_completion_tokens": 64});
+    for prefix in ["/v1", ""] {
+        let path = format!("{prefix}/threads/{thread}/runs");
+        let foreign = send(
+            port,
+            &call_request("POST", &path, Some(&other), &body.to_string()),
+        )
+        .await;
+        assert_eq!(
+            foreign.status, 404,
+            "POST {path} elsewhere: {}",
+            foreign.body
+        );
+        created_id(&gateway, &key, &path, &body).await;
+    }
+    let runs = peer.sent("POST", |path| {
+        path.len() == 5 && path[2] == "threads" && path[4] == "runs"
+    });
+    assert_eq!(runs.len(), 2, "{:?}", peer.requests());
+    for sent in &runs {
+        assert!(
+            sent.path.starts_with("/v1/threads/thread_peer"),
+            "{}",
+            sent.path
+        );
+        assert!(
+            sent.body["assistant_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("asst_peer")),
+            "the provider gets its own assistant id, never the gateway's: {:?}",
+            sent.body
+        );
+        assert!(sent.body.get("model").is_none(), "{:?}", sent.body);
+    }
 }
