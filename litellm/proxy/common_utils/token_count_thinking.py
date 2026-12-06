@@ -21,9 +21,7 @@ _ANTHROPIC_THINKING_OPTIONS: Final = ("thinking", "output_config")
 _CHAT_REASONING_PARAMS: Final = ("reasoning_effort", "thinking")
 _OPTIONAL_PARAM_SWITCHES: Final = ("reasoning", "chat_template_kwargs", "extra_body")
 _NATIVE_RESPONSES_SWITCHES: Final = ("reasoning_effort", "reasoning", "extra_body")
-_NATIVE_RESPONSES_HOST_SWITCHES: Final[frozenset[TokenCountThinkingSwitch]] = frozenset(
-    ("reasoning.effort", "reasoning.enabled")
-)
+_NATIVE_RESPONSES_HOST_SWITCHES: Final[frozenset[TokenCountThinkingSwitch]] = frozenset(("reasoning.effort",))
 _FIELD_SWITCHES: Final = ("reasoning_effort", "thinking")
 _OBJECT_SWITCHES: Final = (
     ("reasoning", ("effort", "enabled")),
@@ -196,8 +194,9 @@ def _native_responses_sent(request: Mapping[str, object], deployment: CountedDep
 
 
 def _native_responses_thinking(request: Mapping[str, object], deployment: CountedDeployment) -> bool | None:
-    host_switches: Final = deployment.host_switches | _NATIVE_RESPONSES_HOST_SWITCHES
-    return requested_thinking(_read_by_host(_native_responses_sent(request, deployment), host_switches))
+    return requested_thinking(
+        _read_by_host(_native_responses_sent(request, deployment), _NATIVE_RESPONSES_HOST_SWITCHES)
+    )
 
 
 def _host_thinking(switches: Mapping[str, object], deployment: CountedDeployment) -> bool | None:
