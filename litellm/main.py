@@ -206,8 +206,10 @@ from litellm.utils import (
     mock_completion_streaming_obj,
     pre_process_non_default_params,
     read_config_args,
+    reasoning_effort_with_false_as_none,
     should_run_mock_completion,
     supports_httpx_timeout,
+    thinking_with_false_resolved,
     validate_and_fix_openai_messages,
     validate_and_fix_openai_tools,
     validate_and_fix_thinking_param,
@@ -532,7 +534,7 @@ async def acompletion(
     model_list: list | None = None,  # pass in a list of api_base,keys, etc.
     extra_headers: dict | None = None,
     # Optional liteLLM function params
-    thinking: AnthropicThinkingParam | None = None,
+    thinking: AnthropicThinkingParam | bool | None = None,
     web_search_options: OpenAIWebSearchOptions | None = None,
     include_server_side_tool_invocations: bool | None = None,
     # Session management
@@ -5545,7 +5547,7 @@ def completion(
     api_key: str | None = None,
     model_list: list | None = None,  # pass in a list of api_base,keys, etc.
     # Optional liteLLM function params
-    thinking: AnthropicThinkingParam | None = None,
+    thinking: AnthropicThinkingParam | bool | None = None,
     # Session management
     shared_session: Optional["ClientSession"] = None,
     # Per-request JSON schema validation (overrides litellm.enable_json_schema_validation)
@@ -6005,6 +6007,14 @@ def completion(
             if bridges_to_responses_api
             else kwargs.get("allowed_openai_params")
         )
+        thinking_base_model: Final = base_model if isinstance(base_model, str) and base_model else None
+        reasoning_effort_for_route: Final = reasoning_effort_with_false_as_none(
+            thinking,
+            reasoning_effort,
+            model=model,
+            base_model=thinking_base_model,
+            custom_llm_provider=custom_llm_provider,
+        )
         optional_param_args: Final = {
             "functions": functions,
             "function_call": function_call,
@@ -6036,9 +6046,15 @@ def completion(
             "api_version": api_version,
             "parallel_tool_calls": parallel_tool_calls,
             "messages": messages,
-            "reasoning_effort": reasoning_effort,
+            "reasoning_effort": reasoning_effort_for_route,
             "verbosity": verbosity,
-            "thinking": thinking,
+            "thinking": thinking_with_false_resolved(
+                thinking,
+                reasoning_effort,
+                model=model,
+                base_model=thinking_base_model,
+                custom_llm_provider=custom_llm_provider,
+            ),
             "web_search_options": web_search_options,
             "include_server_side_tool_invocations": (
                 include_server_side_tool_invocations
@@ -6053,7 +6069,7 @@ def completion(
             "base_model": base_model,
         }
         provider_reasoning_effort: Final = reasoning_effort_with_summary_alias(
-            reasoning_effort,
+            reasoning_effort_for_route,
             non_default_params,
             accepts_summary=provider_config is not None
             and provider_config.accepts_reasoning_summary_in_reasoning_effort,

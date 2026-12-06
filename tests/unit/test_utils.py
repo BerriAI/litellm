@@ -4200,11 +4200,6 @@ class TestValidateAndFixThinkingParam:
             "budget_tokens": DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
         }
 
-    def test_bool_false_returns_none(self):
-        from litellm.utils import validate_and_fix_thinking_param
-
-        assert validate_and_fix_thinking_param(thinking=False) is None
-
 
 _FIREWORKS_MODELS = [
     (

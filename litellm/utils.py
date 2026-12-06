@@ -9084,20 +9084,18 @@ def validate_and_fix_openai_tools(tools: list | None) -> list[dict] | None:
 
 def validate_and_fix_thinking_param(
     thinking: AnthropicThinkingParam | bool | None,
-) -> AnthropicThinkingParam | None:
+) -> AnthropicThinkingParam | Literal[False] | None:
     """
-    Coerces bool thinking values (True becomes enabled with the default medium budget, False becomes None)
-    and normalizes camelCase keys in the thinking param to snake_case.
-    Handles clients that send budgetTokens instead of budget_tokens.
+    Coerces thinking=True to enabled with the default medium budget, keeps thinking=False for
+    completion() to resolve once the provider is known, and normalizes camelCase keys in the
+    thinking param to snake_case. Handles clients that send budgetTokens instead of budget_tokens.
     """
     if thinking is True:
         return cast(
             "AnthropicThinkingParam",
             {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET},
         )
-    if thinking is False:
-        return None
-    if thinking is None or not isinstance(thinking, dict):
+    if thinking is None or thinking is False or not isinstance(thinking, dict):
         return thinking
     normalized: Final = dict(thinking)
     if "budgetTokens" in normalized and "budget_tokens" not in normalized:
@@ -9105,6 +9103,74 @@ def validate_and_fix_thinking_param(
     elif "budgetTokens" in normalized and "budget_tokens" in normalized:
         normalized.pop("budgetTokens")
     return cast("AnthropicThinkingParam", normalized)
+
+
+_ROUTES_SENDING_ANTHROPIC_THINKING: Final = frozenset(
+    ("anthropic", "azure_ai", "bedrock", "bedrock_mantle", "databricks", "litellm_proxy", "snowflake", "vertex_ai")
+)
+_ROUTES_TURNING_THINKING_OFF_WITH_EFFORT_NONE: Final = frozenset(("openrouter",))
+
+
+def _cost_map_says_how_model_thinks(model: str, custom_llm_provider: str) -> bool:
+    try:
+        info: Final = get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for unmapped models
+        return False
+    return any(
+        flag is not None
+        for flag in (info.get("supports_reasoning"), info.get("thinking_on_by_default"), info.get("thinking_always_on"))
+    )
+
+
+def _false_leaves_thinking_on(
+    thinking: AnthropicThinkingParam | Literal[False] | None,
+    reasoning_effort: str | None,
+    *,
+    model: str,
+    base_model: str | None,
+    custom_llm_provider: str,
+) -> bool:
+    if thinking is not False or reasoning_effort not in (None, "none"):
+        return False
+    deciding_model: Final = (
+        model if base_model is None or _cost_map_says_how_model_thinks(model, custom_llm_provider) else base_model
+    )
+    return litellm.AnthropicModelInfo.thinks_unless_disabled(deciding_model, custom_llm_provider)
+
+
+def thinking_with_false_resolved(
+    thinking: AnthropicThinkingParam | Literal[False] | None,
+    reasoning_effort: str | None,
+    *,
+    model: str,
+    base_model: str | None,
+    custom_llm_provider: str,
+) -> AnthropicThinkingParam | Literal[False] | None:
+    if thinking is not False:
+        return thinking
+    disabled: Final[AnthropicThinkingParam] = {"type": "disabled"}
+    omitting_thinking_keeps_it_on: Final = custom_llm_provider in _ROUTES_SENDING_ANTHROPIC_THINKING and (
+        _false_leaves_thinking_on(
+            thinking, reasoning_effort, model=model, base_model=base_model, custom_llm_provider=custom_llm_provider
+        )
+    )
+    return disabled if omitting_thinking_keeps_it_on else None
+
+
+def reasoning_effort_with_false_as_none(
+    thinking: AnthropicThinkingParam | Literal[False] | None,
+    reasoning_effort: str | None,
+    *,
+    model: str,
+    base_model: str | None,
+    custom_llm_provider: str,
+) -> str | None:
+    effort_none_turns_thinking_off: Final = custom_llm_provider in _ROUTES_TURNING_THINKING_OFF_WITH_EFFORT_NONE and (
+        _false_leaves_thinking_on(
+            thinking, reasoning_effort, model=model, base_model=base_model, custom_llm_provider=custom_llm_provider
+        )
+    )
+    return "none" if effort_none_turns_thinking_off else reasoning_effort
 
 
 def cleanup_none_field_in_message(message: AllMessageValues):
