@@ -731,6 +731,7 @@ publicai_models: Set[str] = set()
 darkbloom_models: Set[str] = set()
 openinfer_models: Final[Set[str]] = set()
 kyma_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+apistore_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 streamlake_models: Final[Set[str]] = set()
 resetdata_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 wally_models: Final[Set[str]] = set()
@@ -916,6 +917,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "darkbloom": darkbloom_models,
             "openinfer": openinfer_models,
             "kyma": kyma_models,
+            "apistore": apistore_models,
             "streamlake": streamlake_models,
             "resetdata": resetdata_models,
             "wally": wally_models,
@@ -1227,6 +1229,7 @@ def _known_models() -> frozenset[str]:
         | darkbloom_models
         | openinfer_models
         | kyma_models
+        | apistore_models
         | streamlake_models
         | resetdata_models
         | wally_models
@@ -1370,6 +1373,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "darkbloom": darkbloom_models,
         "openinfer": openinfer_models,
         "kyma": kyma_models,
+        "apistore": apistore_models,
         "streamlake": streamlake_models,
         "resetdata": resetdata_models,
         "wally": wally_models,
