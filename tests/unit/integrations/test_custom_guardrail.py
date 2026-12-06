@@ -3977,3 +3977,34 @@ def test_responses_guardrail_messages_name_namespaced_calls_by_their_full_name()
     assert [call["function"]["name"] for call in tool_calls] == [
         "mcp__codex_apps__github_enterprise_connector_prod__search_issues_in_repository"
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["allow", "mask"])
+async def test_apply_guardrail_baseline_tolerates_unpicklable_inputs(outcome):
+    """Runtime state in ``inputs`` (an OTel span carries a thread lock) must not 500 the
+    request: the baseline keeps the original reference for the keys it cannot copy, so the
+    guardrail still runs and allow/mask is still decided from the copyable keys."""
+    import threading
+
+    class Unpicklable:
+        def __init__(self):
+            self._lock = threading.Lock()  # deepcopy raises TypeError: cannot pickle '_thread.lock'
+
+    class TolerantGuardrail(CustomGuardrail):
+        async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+            if outcome == "mask":
+                return {**inputs, "texts": ["[MASKED]"]}
+            return inputs
+
+    guardrail = TolerantGuardrail(guardrail_name="baseline-tolerant")
+    request_data = {"metadata": {}}
+    result = await guardrail.apply_guardrail(
+        inputs={"texts": ["secret"], "runtime_state": Unpicklable()},
+        request_data=request_data,
+        input_type="request",
+    )
+    assert result["texts"] == (["[MASKED]"] if outcome == "mask" else ["secret"])
+    entry = request_data["metadata"]["standard_logging_guardrail_information"][0]
+    assert entry["guardrail_status"] == "success"
+    assert entry["guardrail_response"] == outcome
