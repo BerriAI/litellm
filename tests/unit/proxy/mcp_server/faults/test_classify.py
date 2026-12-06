@@ -47,6 +47,42 @@ def test_credential_code_with_gateway_stored_credentials_indicts_gateway():
     assert fault.code == "invalid_client"
 
 
+def test_dead_refresh_token_reported_as_unauthorized_client_asks_the_caller_to_reauthorize():
+    fault = classify_upstream_token_rejection(
+        _response(403, json_body={"error": "unauthorized_client", "error_description": "refresh_token is invalid"}),
+        credential_source="gateway_stored",
+        log_context="srv",
+        grant_type="refresh_token",
+    )
+    assert fault == CallerRejected(code="invalid_grant", description="refresh_token is invalid")
+
+
+@pytest.mark.parametrize(
+    ("code", "grant_type"),
+    [("unauthorized_client", "authorization_code"), ("unauthorized_client", None), ("invalid_client", "refresh_token")],
+)
+def test_gateway_credential_rejection_outside_a_refresh_unauthorized_client_still_indicts_gateway(
+    code: str, grant_type: str | None
+) -> None:
+    fault = classify_upstream_token_rejection(
+        _response(403, json_body={"error": code, "error_description": "refresh_token is invalid"}),
+        credential_source="gateway_stored",
+        log_context="srv",
+        grant_type=grant_type,
+    )
+    assert fault == GatewayRejected(code=code)
+
+
+def test_refresh_unauthorized_client_with_caller_supplied_credentials_keeps_its_code():
+    fault = classify_upstream_token_rejection(
+        _response(403, json_body={"error": "unauthorized_client"}),
+        credential_source="caller_supplied",
+        log_context="srv",
+        grant_type="refresh_token",
+    )
+    assert fault == CallerRejected(code="unauthorized_client")
+
+
 def test_credential_code_with_caller_supplied_credentials_stays_caller_fault():
     fault = classify_upstream_token_rejection(
         _response(401, json_body={"error": "invalid_client"}),

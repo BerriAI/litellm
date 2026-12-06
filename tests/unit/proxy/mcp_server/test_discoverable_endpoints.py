@@ -5148,6 +5148,65 @@ async def test_oauth_authorize_prefers_request_scope_over_server_config():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("grant_type", "expected_status", "expected_error"),
+    [("refresh_token", 400, "invalid_grant"), ("authorization_code", 502, "server_error")],
+)
+async def test_token_endpoint_upstream_unauthorized_client_asks_for_sign_in_only_on_refresh(
+    grant_type: str, expected_status: int, expected_error: str
+) -> None:
+    import httpx
+    from fastapi import Request
+
+    from litellm.proxy._types import MCPTransport
+    from litellm.proxy.mcp_server.discoverable_endpoints import exchange_token_with_server
+    from litellm.types.mcp import MCPAuth
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    server = MCPServer(
+        server_id="atlassian_mcp",
+        name="atlassian_mcp",
+        server_name="atlassian_mcp",
+        alias="atlassian_mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.oauth2,
+        client_id="gateway-client",
+        client_secret="gateway-client-credential",
+        authorization_url="https://idp.example.com/authorize",
+        token_url="https://idp.example.com/oauth/token",
+    )
+    mock_request = MagicMock(spec=Request)
+    mock_request.base_url = "https://proxy.litellm.example/"
+    mock_request.headers = {}
+    upstream_response = httpx.Response(
+        403,
+        json={"error": "unauthorized_client", "error_description": "refresh_token is invalid"},
+        request=httpx.Request("POST", "https://idp.example.com/oauth/token"),
+    )
+    fake_http_client = MagicMock()
+    fake_http_client.post = AsyncMock(return_value=upstream_response)
+
+    with patch(
+        "litellm.proxy.mcp_server.discoverable_endpoints.get_async_httpx_client",
+        return_value=fake_http_client,
+    ):
+        response = await exchange_token_with_server(
+            request=mock_request,
+            mcp_server=server,
+            grant_type=grant_type,
+            code="auth-code" if grant_type == "authorization_code" else None,
+            redirect_uri="https://proxy.litellm.example/callback" if grant_type == "authorization_code" else None,
+            client_id="gateway-client",
+            client_secret=None,
+            code_verifier=None,
+            refresh_token="dead-refresh" if grant_type == "refresh_token" else None,
+        )
+
+    assert response.status_code == expected_status, response.body
+    assert json.loads(response.body)["error"] == expected_error, response.body
+
+
+@pytest.mark.asyncio
 async def test_token_endpoint_refresh_token_grant():
     """Test that token endpoint supports refresh_token grant type."""
     try:
