@@ -350,6 +350,16 @@
       "/v1/messages"
     ]
   },
+  "cysuo": {
+    "base_url": "https://api.cysuo.com/v1",
+    "api_key_env": "CYSUO_API_KEY",
+    "api_base_env": "CYSUO_API_BASE",
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/responses",
+      "/v1/messages"
+    ]
+  },
   "refuseless": {
     "base_url": "https://api.refuseless.com/v1",
     "api_key_env": "REFUSELESS_API_KEY",

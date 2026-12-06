@@ -19260,6 +19260,202 @@
         "supports_system_messages": true,
         "supports_tool_choice": false
     },
+    "cysuo/deepseek-v4-flash-0731": {
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "cysuo",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://cysuo.com/model-market/deepseek-v4-flash-0731",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": false
+    },
+    "cysuo/deepseek-v4-pro": {
+        "litellm_provider": "cysuo",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "source": "https://cysuo.com/model-market/deepseek-v4-pro",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": false
+    },
+    "cysuo/deepseek-v4-pro-0813": {
+        "input_cost_per_token": 1.32e-06,
+        "litellm_provider": "cysuo",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "output_cost_per_token": 3.96e-06,
+        "source": "https://cysuo.com/model-market/deepseek-v4-pro-0813",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": false
+    },
+    "cysuo/deepseek-v4.1-flash": {
+        "litellm_provider": "cysuo",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "source": "https://cysuo.com/model-market/deepseek-v4.1-flash",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
+    "cysuo/deepseek-v4.1-flash-1017": {
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "cysuo",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://cysuo.com/model-market/deepseek-v4.1-flash-1017",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
+    "cysuo/ernie-5.1": {
+        "input_cost_per_token": 5.96552e-07,
+        "litellm_provider": "cysuo",
+        "max_input_tokens": 119000,
+        "max_output_tokens": 65536,
+        "metadata": {
+            "comment": "Baidu Qianfan online list price (https://cloud.baidu.com/doc/qianfan/s/wmh4sv6ya, checked 2026-12-03): 4 CNY input and 18 CNY output per million tokens for inputs up to 32K, converted once at the 2026-12-03 central parity rate of 6.7052 CNY per USD. The long-input tier is omitted."
+        },
+        "mode": "chat",
+        "output_cost_per_token": 2.684484e-06,
+        "source": "https://cysuo.com/model-market/ernie-5.1",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/messages"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": false
+    },
+    "cysuo/glm-5.1": {
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "cysuo",
+        "max_input_tokens": 200000,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://cysuo.com/model-market/glm-5.1",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": false
+    },
+    "cysuo/glm-5.2": {
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "cysuo",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://cysuo.com/model-market/glm-5.2",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": false
+    },
+    "cysuo/glm-5.3": {
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "cysuo",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://cysuo.com/model-market/glm-5.3",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": false
+    },
+    "cysuo/glm-5.3-flash": {
+        "input_cost_per_token": 1.5e-07,
+        "litellm_provider": "cysuo",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 5e-07,
+        "source": "https://cysuo.com/model-market/glm-5.3-flash",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
     "dashscope/deepseek-v4-flash": {
         "cache_read_input_token_cost": 4e-08,
         "input_cost_per_token": 2e-07,
