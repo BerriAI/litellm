@@ -1211,7 +1211,7 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
 
     @property
     def streamed_from_cache(self) -> bool:
-        return stream_served_from_cache(self._source_stream)
+        return stream_served_from_cache(self._source_stream if self._serving_stream is None else self._serving_stream)
 
     def adopt_fallback_response_headers(
         self,

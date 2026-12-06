@@ -70,6 +70,7 @@ from litellm.proxy.proxy_server import (
 )
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy.utils import ProxyLogging
+from litellm.router_utils.cooldown_handlers import get_cooldown_deployments
 from litellm.router_utils.router_callbacks.track_deployment_metrics import get_deployment_failures_for_current_minute
 from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
 from litellm.types.integrations.slack_alerting import AlertType, SlackAlertingCacheKeys
@@ -1460,6 +1461,181 @@ async def test_a_chunk_hook_crash_on_a_cache_hit_logs_a_cache_hit_that_never_cal
         [failure["cache_hit"] for failure in logged.failures],
         logged.failures_without_a_provider_call,
     ) == (0, [True], (True,))
+
+
+@pytest.mark.parametrize(
+    ("primed_by", "prime"),
+    [
+        ("acompletion", {**_FOUR_TREES_STREAM, "stream_options": {"include_usage": True}}),
+        ("aresponses", _FOUR_TREES_AS_A_RESPONSES_STREAM),
+    ],
+    ids=["cached-by-a-chat-call", "cached-by-a-responses-call"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_guardrail_cutting_a_cached_bridged_stream_mid_stream_logs_a_cache_hit_at_no_cost(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    primed_by: Literal["acompletion", "aresponses"],
+    prime: Mapping[str, object],
+) -> None:
+    _serve_the_full_reply_as_responses_events(respx_mock)
+    monkeypatch.setattr(litellm, "cache", Cache(type="local", mode="default_off"))
+    router: Final = _luna_router(_BRIDGED_DEPLOYMENT, cache_responses=True)
+    _, primed = await _stream_through_the_proxy(
+        monkeypatch, router, [ProxyDBLogger()], _LoggedEvents(), {**prime, **_USE_THE_CACHE}, primed_by
+    )
+    logged: Final = _LoggedEvents()
+    response, spend_writer = await _open_a_proxy_stream(
+        monkeypatch,
+        router,
+        [_BlocksTheStreamAfterItsFirstChunk(), ProxyDBLogger()],
+        logged,
+        {**_FOUR_TREES_STREAM, **_USE_THE_CACHE},
+    )
+
+    with pytest.raises(HTTPException, match="cedar is not allowed"):
+        _ = [part async for part in response.body_iterator]
+    rows: Final = await _logged_spend_rows(logged, spend_writer)
+
+    assert primed[0]["spend"] > 0
+    assert [(row["status"], row["cache_hit"], row["spend"]) for row in rows] == [("failure", "True", 0.0)]
+    assert rows[0]["completion_tokens"] > 0
+    assert (logged.provider_calls_started, [failure["cache_hit"] for failure in logged.failures]) == (0, [True])
+
+
+_CUT_LUNA_API_BASE: Final = "https://cut.example.com/v1"
+
+
+def _cut_the_chat_stream_before_its_first_word(respx_mock: respx.MockRouter) -> None:
+    opening: Final = json.dumps(
+        {
+            "id": "chatcmpl-cut",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gpt-6-luna",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+        }
+    )
+    cut: Final = json.dumps({"error": {"message": "the first deployment is overloaded", "type": "server_error"}})
+    respx_mock.post(f"{_CUT_LUNA_API_BASE}/chat/completions").mock(
+        return_value=httpx.Response(
+            200, text=f"data: {opening}\n\ndata: {cut}\n\n", headers={"content-type": "text/event-stream"}
+        )
+    )
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_guardrail_block_after_a_mid_stream_fallback_to_a_cached_reply_bills_the_fallback_at_no_cost(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _serve_the_full_reply_as_responses_events(respx_mock)
+    _cut_the_chat_stream_before_its_first_word(respx_mock)
+    monkeypatch.setattr(litellm, "cache", Cache(type="local", mode="default_off"))
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "luna-primary",
+                "litellm_params": {**_CHAT_API_DEPLOYMENT, "api_base": _CUT_LUNA_API_BASE, "max_retries": 0},
+            },
+            {"model_name": "luna", "litellm_params": dict(_BRIDGED_DEPLOYMENT)},
+        ],
+        fallbacks=[{"luna-primary": ["luna"]}],
+        num_retries=0,
+        cache_responses=True,
+    )
+    _, primed = await _stream_through_the_proxy(
+        monkeypatch,
+        router,
+        [ProxyDBLogger()],
+        _LoggedEvents(),
+        {**_FOUR_TREES_AS_A_RESPONSES_STREAM, **_USE_THE_CACHE},
+        "aresponses",
+    )
+    logged: Final = _LoggedEvents()
+    response, spend_writer = await _open_a_proxy_stream(
+        monkeypatch,
+        router,
+        [_BlocksTheStreamAtItsEnd(HTTPException(status_code=400, detail="cedar is not allowed")), ProxyDBLogger()],
+        logged,
+        {**_FOUR_TREES_STREAM, **_USE_THE_CACHE, "model": "luna-primary"},
+    )
+
+    with pytest.raises(HTTPException, match="cedar is not allowed"):
+        _ = [part async for part in response.body_iterator]
+    rows: Final = await _logged_spend_rows(logged, spend_writer)
+
+    assert primed[0]["spend"] > 0
+    assert [call.request.url.host for call in respx_mock.calls] == ["responses.example.com", "cut.example.com"]
+    assert [(row["status"], row["cache_hit"], row["spend"]) for row in rows] == [("failure", "False", 0.0)]
+    assert rows[0]["completion_tokens"] > 0
+
+
+def _two_luna_deployments_that_cool_on_their_first_failure() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "luna",
+                "litellm_params": {**_CHAT_API_DEPLOYMENT, "max_retries": 0},
+                "model_info": {"id": luna_id},
+            }
+            for luna_id in ("luna-a", "luna-b")
+        ],
+        allowed_fails=0,
+        cooldown_time=60,
+        num_retries=0,
+    )
+
+
+_GUARDRAIL_VENDOR_OUTAGE: Final = GuardrailRaisedException(
+    guardrail_name="trees", message="guardrail vendor retries exhausted", status_code=500
+)
+
+
+@pytest.mark.parametrize("refused_by", ["a-guardrail-block", "a-chunk-hook-crash"])
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_stream_the_proxy_refused_with_a_server_error_keeps_its_deployment_out_of_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    refused_by: Literal["a-guardrail-block", "a-chunk-hook-crash"],
+) -> None:
+    _serve_the_full_reply_as_chat_events(respx_mock)
+    router: Final = _two_luna_deployments_that_cool_on_their_first_failure()
+    handled: Final = _watch_the_sync_failure_callbacks(monkeypatch)
+    refusal: Final[list[object]] = (
+        [_HoldsTheWholeStream(), _CrashesOnCedar(_GUARDRAIL_VENDOR_OUTAGE)]
+        if refused_by == "a-chunk-hook-crash"
+        else [_BlocksTheStreamAtItsEnd(_GUARDRAIL_VENDOR_OUTAGE)]
+    )
+
+    response, _ = await _open_a_proxy_stream(monkeypatch, router, refusal, _LoggedEvents())
+    events: Final = [_sse_text(part) async for part in response.body_iterator]
+
+    assert "guardrail vendor retries exhausted" in events[-1]
+    assert await asyncio.to_thread(handled.wait, 10)
+    assert get_cooldown_deployments(router, None) == []
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_provider_server_error_on_a_stream_puts_its_deployment_in_cooldown(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post("https://chat.example.com/v1/chat/completions").mock(
+        return_value=httpx.Response(500, json={"error": {"message": "luna is overloaded", "type": "server_error"}})
+    )
+    router: Final = _two_luna_deployments_that_cool_on_their_first_failure()
+    handled: Final = _watch_the_sync_failure_callbacks(monkeypatch)
+    logged: Final = _LoggedEvents()
+
+    with pytest.raises(litellm.InternalServerError, match="luna is overloaded"):
+        _ = await _open_a_proxy_stream(monkeypatch, router, [], logged)
+
+    assert await asyncio.to_thread(handled.wait, 10)
+    await asyncio.wait_for(logged.failed.wait(), timeout=5)
+    assert get_cooldown_deployments(router, None) == [logged.failures[0]["model_id"]]
 
 
 @pytest.mark.respx(assert_all_called=False)
