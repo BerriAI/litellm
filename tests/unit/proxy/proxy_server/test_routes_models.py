@@ -811,8 +811,8 @@ async def test_model_listing_deduplicates_a_model_name_shared_by_two_deployments
 ) -> None:
     router: Final = Router(
         model_list=[
-            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-fake"}},
-            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-fake"}},
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "test-key"}},
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "test-key"}},
         ]
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
