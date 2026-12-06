@@ -6236,10 +6236,10 @@ class TestHandleLLMApiExceptionFramingHeaders:
     proxy builds its own response, or they conflict with the framing the proxy
     itself sets. Non-framing headers must survive unchanged."""
 
-    async def _invoke(self, exc: Exception, callback_headers: dict | None = None):
+    async def _invoke(self, exc: Exception, callback_headers: dict | None = None, data: dict | None = None):
         from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 
-        processor = ProxyBaseLLMRequestProcessing(data={})
+        processor = ProxyBaseLLMRequestProcessing(data=data or {})
         user_api_key_dict = UserAPIKeyAuth(api_key="sk-test")
         proxy_logging_obj = MagicMock()
         proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
@@ -6335,6 +6335,102 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert "content-length" not in proxy_exc.headers
         assert proxy_exc.headers["x-custom-safe"] == "1"
         assert proxy_exc.headers["x-request-id"] == "abc-123"
+
+    @pytest.mark.parametrize(
+        ("raised_as_proxy_exception", "answered_authorization"),
+        [(False, None), (True, "<GUARDRAIL_CREDENTIAL>")],
+        ids=["http-exception", "proxy-exception"],
+    )
+    async def test_drops_headers_http_cannot_carry_and_credentials_only_from_an_http_exception(
+        self, raised_as_proxy_exception: bool, answered_authorization: str | None
+    ):
+        from litellm.proxy._types import ProxyException
+
+        raised_headers: Final = {
+            "retry-after": "3",
+            "authorization": "<GUARDRAIL_CREDENTIAL>",
+            "x-busy-reason": "queue full \u2192 retry",
+            "x-split": "1\r\nSet-Cookie: session=stolen",
+        }
+        exc: Final = (
+            ProxyException(message="busy", type="rate_limit_error", param=None, code=429, headers=dict(raised_headers))
+            if raised_as_proxy_exception
+            else HTTPException(status_code=429, detail="busy", headers=dict(raised_headers))
+        )
+
+        proxy_exc: Final = await self._invoke(exc)
+
+        assert proxy_exc.code == "429"
+        assert proxy_exc.headers["retry-after"] == "3"
+        assert proxy_exc.headers.get("authorization") == answered_authorization
+        assert not {"x-busy-reason", "x-split"} & proxy_exc.headers.keys(), proxy_exc.headers
+
+    @pytest.mark.parametrize("freeze", [dict, MappingProxyType])
+    async def test_keeps_the_hook_headers_without_writing_into_the_raised_ones(
+        self, freeze: Callable[[dict[str, str]], Mapping[str, str]]
+    ) -> None:
+        raised_headers: Final = freeze({"retry-after": "3"})
+
+        proxy_exc: Final = await self._invoke(
+            HTTPException(status_code=429, detail="busy", headers=raised_headers), callback_headers={"x-pod": "pod-1"}
+        )
+
+        assert proxy_exc.headers["retry-after"] == "3"
+        assert proxy_exc.headers["x-pod"] == "pod-1"
+        assert dict(raised_headers) == {"retry-after": "3"}
+
+    async def test_keeps_credential_named_headers_the_hook_sets_and_drops_raised_ones(self) -> None:
+        raised: Final = HTTPException(
+            status_code=429, detail="busy", headers={"retry-after": "3", "x-api-key": "<GUARDRAIL_API_KEY>"}
+        )
+
+        proxy_exc: Final = await self._invoke(raised, callback_headers={"authorization": "<OPERATOR_CREDENTIAL>"})
+
+        assert proxy_exc.headers["authorization"] == "<OPERATOR_CREDENTIAL>"
+        assert "x-api-key" not in proxy_exc.headers
+
+    async def test_a_hook_header_replaces_a_raised_one_spelled_in_another_case(self) -> None:
+        raised: Final = HTTPException(
+            status_code=429, detail="busy", headers={"Retry-After": "3", "X-Request-Id": "raised"}
+        )
+
+        proxy_exc: Final = await self._invoke(raised, callback_headers={"x-request-id": "set-by-hook"})
+
+        assert [value for name, value in proxy_exc.headers.items() if name.lower() == "x-request-id"] == [
+            "set-by-hook"
+        ]
+
+    async def test_a_raised_proxy_error_keeps_its_differently_cased_call_id_beside_the_logged_one(self) -> None:
+        from litellm.proxy._types import ProxyException
+
+        raised: Final = ProxyException(
+            message="nope", type="None", param=None, code=400, headers={"X-Litellm-Call-Id": "hook-call-id"}
+        )
+
+        proxy_exc: Final = await self._invoke(raised, data={"litellm_call_id": "logged-call-id"})
+
+        assert {name: value for name, value in proxy_exc.headers.items() if name.lower() == "x-litellm-call-id"} == {
+            "X-Litellm-Call-Id": "hook-call-id",
+            "x-litellm-call-id": "logged-call-id",
+        }
+
+    def test_an_http_exceptions_relayable_headers_survive_the_conversion_under_the_callers(self) -> None:
+        from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
+
+        raised: Final = HTTPException(
+            status_code=429,
+            detail="busy",
+            headers={
+                "Retry-After": "3",
+                "Content-Length": "1",
+                "Authorization": "<GUARDRAIL_CREDENTIAL>",
+                "X-Litellm-Call-Id": "raised",
+            },
+        )
+
+        converted: Final = proxy_exception_from_http_exception(raised, {"x-litellm-call-id": "call-1"})
+
+        assert converted.headers == {"Retry-After": "3", "x-litellm-call-id": "call-1"}
 
 
 class _FakeClock:
@@ -12470,7 +12566,7 @@ class TestStreamingClientDisconnectBilling:
             logging_obj=logging_obj,
             stream_options=None,
         )
-        routed: Final = await open_attempt_stream(stream_attempt, provider_stream)
+        routed: Final = await open_attempt_stream(stream_attempt, provider_stream, None)
         assert isinstance(routed, CustomStreamWrapper)
         return routed
 
@@ -12857,7 +12953,7 @@ class TestStreamingClientDisconnectBilling:
             logging_obj=logging_obj,
             stream_options=None,
         )
-        routed: Final = await open_attempt_stream(stream_attempt, provider_stream)
+        routed: Final = await open_attempt_stream(stream_attempt, provider_stream, None)
         assert isinstance(routed, CustomStreamWrapper)
         delivered: Final = await routed.__aiter__().__anext__()
         assert delivered.choices[0].finish_reason is None
@@ -13577,6 +13673,7 @@ class TestStreamingClientDisconnectBilling:
 
         logging_obj: Final = MagicMock(spec=LiteLLMLoggingObj)
         logging_obj.model_call_details = {}
+        logging_obj.stream_success_refused = False
         stream: Final = _SlowPartialStream()
         other_request: Final = asyncio.create_task(_serve_other_request())
 
@@ -16748,6 +16845,35 @@ async def test_handle_llm_api_exception_forwards_provider_headers_on_http_status
 
     assert exc_info.value.headers is not None
     assert exc_info.value.headers["llm_provider-x-amzn-requestid"] == "req-passthrough-500"
+
+
+@pytest.mark.asyncio
+async def test_a_hooks_credential_named_header_reaches_the_client_when_the_call_fails_with_an_http_status_error():
+    import httpx
+    from starlette.requests import Request
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.proxy_server import otlp_http_exception_handler
+
+    request: Final = httpx.Request("POST", "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/converse")
+    response: Final = httpx.Response(status_code=503, content=b'{"message": "busy"}', request=request)
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={"x-api-key": "<HOOK_API_KEY>"})
+
+    with pytest.raises(HTTPException) as exc_info:
+        await ProxyBaseLLMRequestProcessing(data={})._handle_llm_api_exception(
+            e=httpx.HTTPStatusError("busy", request=request, response=response),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    answered: Final = await otlp_http_exception_handler(
+        Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []}), exc_info.value
+    )
+
+    assert answered is not None
+    assert answered.status_code == 503
+    assert answered.headers["x-api-key"] == "<HOOK_API_KEY>"
 
 
 @pytest.mark.asyncio

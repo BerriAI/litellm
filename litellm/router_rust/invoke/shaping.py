@@ -8,8 +8,9 @@ the same precedence and the same oddities. Nothing here reads a Python router.
 """
 
 import dataclasses
+import math
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
-from functools import partial
+from functools import cache, partial
 from itertools import product
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
@@ -436,6 +437,41 @@ def stream_timeout(shaping: Shaping, kwargs: Mapping[str, object], data: Mapping
     )
 
 
+def _stream_ttft_seconds(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        seconds: Final = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
+def is_requested_stream_ttft_timeout(value: object) -> bool:
+    """Only a positive finite number overrides the deployment value, as a request's ``stream_timeout`` does."""
+    return _stream_ttft_seconds(value) is not None
+
+
+@cache
+def _warn_unusable_deployment_stream_ttft_timeout(value: str) -> None:
+    verbose_router_logger.warning(
+        "stream_ttft_timeout=%s is not a positive number of seconds, so streams on this deployment have no "
+        "first-output deadline",
+        value,
+    )
+
+
+def stream_ttft_timeout(kwargs: Mapping[str, object], deployment_params: Mapping[str, object]) -> float | None:
+    requested: Final = _stream_ttft_seconds(kwargs.get("stream_ttft_timeout"))
+    if requested is not None:
+        return requested
+    configured: Final = deployment_params.get("stream_ttft_timeout")
+    seconds: Final = _stream_ttft_seconds(configured)
+    if seconds is None and configured is not None:
+        _warn_unusable_deployment_stream_ttft_timeout(repr(configured))
+    return seconds
+
+
 def non_stream_timeout(shaping: Shaping, kwargs: Mapping[str, object], data: Mapping[str, object]) -> object:
     """``_get_non_stream_timeout``."""
     return (
@@ -845,6 +881,9 @@ def update_kwargs_with_deployment(
         model_info
     )
     _set_timeouts(shaping, deployment_params, kwargs, function_name, splits_stream_timeout)
+    ttft_timeout: Final = stream_ttft_timeout(kwargs, deployment_params)
+    if kwargs.get("stream") and ttft_timeout is not None:
+        kwargs["stream_ttft_timeout"] = ttft_timeout  # rebind-ok: the attempt's kwargs are shaped in place
 
     if router_config_requests_stream_usage(kwargs, (deployment_params, defaults)):
         kwargs[  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
