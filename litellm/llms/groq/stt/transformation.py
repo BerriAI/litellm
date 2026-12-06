@@ -70,6 +70,7 @@ class GroqSTTConfig:
             "response_format",
             "temperature",
             "language",
+            "timestamp_granularities",
         ]
 
     def get_supported_openai_response_formats_stt(self) -> list[str]:
