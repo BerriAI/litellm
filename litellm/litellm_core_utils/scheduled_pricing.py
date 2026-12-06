@@ -66,7 +66,7 @@ def _due_price_changes(row: Mapping[str, object], now: datetime) -> Mapping[str,
 
     overrides: Final = {key: row.get(key) for key in protected}
     compatible_prices: Final = without_overridden_price_variants(
-        scheduled_prices, overrides, preserve_off_peak_precedence=True
+        scheduled_prices, overrides, preserve_scheduled_precedence=True
     )
     # A masked variant may already be live if the flat rate was registered after the switch.
     changes: Final = ((key, compatible_prices.get(key)) for key in scheduled_prices)

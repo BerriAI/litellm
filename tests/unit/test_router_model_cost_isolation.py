@@ -38,6 +38,7 @@ from litellm.litellm_core_utils.scheduled_pricing import ScheduledPrices
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.proxy.auth.auth_checks import is_model_cost_zero
+from litellm.types.utils import CompletionTokensDetailsWrapper
 from litellm.types.router import (
     Deployment,
     DeploymentTypedDict,
@@ -382,6 +383,105 @@ def test_catalog_schedule_off_peak_keeps_registered_flat_prices(
         after: Final = price()
 
     assert (before, during, after) == (outside, during_window, outside)
+
+
+@pytest.mark.parametrize(
+    ("rates", "registration", "expected_output_cost"),
+    [
+        pytest.param(
+            {"tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 1.0}]},
+            {"output_cost_per_token": 8.0, "output_cost_per_reasoning_token": 4.0},
+            12.0,
+            id="input-only-tier",
+        ),
+        pytest.param(
+            {"off_peak_pricing": {"hours_utc": "01:00-02:00", "output_cost_per_reasoning_token": 4.0}},
+            {"output_cost_per_token": 8.0, "output_cost_per_reasoning_token": 4.0},
+            12.0,
+            id="off-peak-explicit-reasoning",
+        ),
+        pytest.param(
+            {"off_peak_pricing": {"hours_utc": "01:00-02:00", "output_cost_per_reasoning_token": 4.0}},
+            {"output_cost_per_token": 8.0},
+            16.0,
+            id="off-peak-flat-output",
+        ),
+    ],
+)
+def test_scheduled_tables_keep_registered_reasoning_prices(
+    monkeypatch: pytest.MonkeyPatch,
+    schedule_epoch: Mock,
+    rates: Mapping[str, object],
+    registration: Mapping[str, float],
+    expected_output_cost: float,
+) -> None:
+    model: Final = "scheduled-reasoning"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 2.0,
+                "scheduled_pricing": [{"effective_at": "2028-01-01T01:00:00Z", **rates}],
+            }
+        },
+    )
+    litellm.register_model({model: dict(registration)}, persist_across_reloads=False)
+    usage: Final = litellm.Usage(
+        prompt_tokens=1,
+        completion_tokens=2,
+        total_tokens=3,
+        completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=1),
+    )
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+    with pinned_billing_time(datetime(2028, 1, 1, 1, tzinfo=timezone.utc)):
+        assert litellm.cost_per_token(model, custom_llm_provider="openai", usage_object=usage) == (
+            1.0,
+            expected_output_cost,
+        )
+
+
+@pytest.mark.parametrize(("registered", "invalid"), [(0.0, False), (1.0, True)])
+def test_later_invalid_off_peak_price_restores_priority(
+    monkeypatch: pytest.MonkeyPatch, schedule_epoch: Mock, registered: float, invalid: bool
+) -> None:
+    model: Final = "scheduled-invalid-rollover"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 3.0,
+                "input_cost_per_token_priority": 9.0,
+                "output_cost_per_token": 2.0,
+                "scheduled_pricing": [
+                    {
+                        "effective_at": "2028-01-01T01:00:00Z",
+                        "off_peak_pricing": {"hours_utc": "01:00-03:00", "input_cost_per_token": 3.0},
+                    },
+                    {
+                        "effective_at": "2028-01-01T02:00:00Z",
+                        "off_peak_pricing": {"hours_utc": "01:00-03:00", "input_cost_per_token": invalid},
+                    },
+                ],
+            }
+        },
+    )
+    litellm.register_model({model: {"input_cost_per_token": registered}}, persist_across_reloads=False)
+    price: Final = partial(litellm.cost_per_token, model, 1, 1, custom_llm_provider="openai", service_tier="priority")
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+    with pinned_billing_time(datetime(2028, 1, 1, 1, tzinfo=timezone.utc)):
+        before: Final = price()
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 7200
+    with pinned_billing_time(datetime(2028, 1, 1, 2, tzinfo=timezone.utc)):
+        during: Final = price()
+
+    assert (before, during) == ((registered, 2.0), (9.0, 2.0))
 
 
 def test_schedule_checked_pricing_caches_keep_lru_attributes(scheduled_backend: str, schedule_epoch: Mock) -> None:

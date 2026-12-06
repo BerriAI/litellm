@@ -3458,18 +3458,19 @@ def _rate_table_with_flat_prices(
     overridden_fields: tuple[str, ...],
     flat_prices: Mapping[str, object],
     *,
-    preserve_off_peak_precedence: bool,
+    scheduled_rates: Mapping[str, object] | None,
 ) -> object:
     try:
         if name == "tiered_pricing":
+            tier_rates: Final = flat_prices if scheduled_rates is None else scheduled_rates
             return [
-                {**_without_overridden_rates(tier, overridden_fields), **flat_prices}
+                {**_without_overridden_rates(tier, overridden_fields), **tier_rates}
                 for tier in _RATE_TIERS.validate_python(table)
             ]
         if name == "off_peak_pricing":
             rates: Final = _RATE_TABLE.validate_python(table)
             kept: Final = _without_overridden_rates(rates, overridden_fields)
-            if not preserve_off_peak_precedence:
+            if scheduled_rates is None:
                 return dict(kept)
 
             from litellm.litellm_core_utils.llm_cost_calc.utils import parse_off_peak_rate
@@ -3481,9 +3482,9 @@ def _rate_table_with_flat_prices(
             return {
                 **kept,
                 **{
-                    rate: price if parse_off_peak_rate(rates[rate]) is not None else rates[rate]
+                    rate: scheduled_rates.get(rate, price)
                     for rate, price in overrides
-                    if rate in rates
+                    if parse_off_peak_rate(rates.get(rate)) is not None
                 },
             }
     except ValidationError:
@@ -3495,13 +3496,13 @@ def without_overridden_price_variants(
     entry: Mapping[str, object],
     value: Mapping[str, object],
     *,
-    preserve_off_peak_precedence: bool = False,
+    preserve_scheduled_precedence: bool = False,
 ) -> Mapping[str, object]:
     """A caller's flat ``input_cost_per_token`` / ``output_cost_per_token`` is that direction's price above every
     token threshold, for every service tier and batch, in every ``tiered_pricing`` tier and off-peak window, so each
     inherited rate that would stand in for it there, the reasoning-token rate included for output, is dropped, and
-    each tier carries the flat price instead. Scheduled windows can carry the flat price in place of a rate
-    that billing would apply, so they still take precedence while the window is open."""
+    each tier carries the flat price instead. Scheduled tables keep a more specific registered rate when set.
+    Scheduled windows only carry rates that billing would apply in that window."""
     flat_prices: Final = MappingProxyType(
         {cost_field: value[cost_field] for cost_field in _TOKEN_COST_FIELDS if value.get(cost_field) is not None}
     )
@@ -3510,6 +3511,11 @@ def without_overridden_price_variants(
     )
     if not overridden_fields:
         return entry
+    scheduled_rates: Final = (
+        MappingProxyType({rate: value[rate] for rate in overridden_fields if value.get(rate) is not None})
+        if preserve_scheduled_precedence
+        else None
+    )
     return MappingProxyType(
         {
             name: _rate_table_with_flat_prices(
@@ -3517,7 +3523,7 @@ def without_overridden_price_variants(
                 field_value,
                 overridden_fields,
                 flat_prices,
-                preserve_off_peak_precedence=preserve_off_peak_precedence,
+                scheduled_rates=scheduled_rates,
             )
             for name, field_value in entry.items()
             if not _is_overridden_rate(name, overridden_fields)
