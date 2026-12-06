@@ -17,7 +17,7 @@ use litellm_domain::passthrough::provider::{
     exact_path, headers, methods, route_of, takes_deployment_credential, valid_azure_deployment,
     valid_region,
 };
-use litellm_domain::passthrough::route::{HttpMethod, PassthroughRoute};
+use litellm_domain::passthrough::route::{HttpMethod, PassthroughRoute, suffix_of};
 use litellm_domain::passthrough::usage::{Exchange, Handler, parser};
 use litellm_domain::router::policy::Endpoint;
 use litellm_ports::config::DeploymentRow;
@@ -391,6 +391,16 @@ impl PassthroughService {
         prefix: &str,
         req: &mut PassthroughRequest,
     ) -> Result<PassthroughTarget, AppError> {
+        // A path that leaves the provider prefix is not a route at all: it is refused before the
+        // model is resolved or priced, so an escape attempt reads the same whatever it names.
+        let route = match exact_path(handler) {
+            Some(exact) => {
+                PassthroughRoute::configured(&format!("{prefix}{exact}"), methods(handler), false)
+            }
+            None => PassthroughRoute::configured(prefix, methods(handler), true),
+        }
+        .map_err(|_| AppError::Internal("the provider route is not valid"))?;
+        suffix_of(&route, &req.path).map_err(|_| AppError::NotFound)?;
         let snapshot = self.p.snapshot.load();
         let model = parser(handler)
             .request_model(&Exchange {
@@ -438,15 +448,7 @@ impl PassthroughService {
         Ok(PassthroughTarget {
             id: PassthroughEndpointId::new(deployment.id.ulid()),
             org: deployment.owner_org,
-            route: match exact_path(handler) {
-                Some(exact) => PassthroughRoute::configured(
-                    &format!("{prefix}{exact}"),
-                    methods(handler),
-                    false,
-                ),
-                None => PassthroughRoute::configured(prefix, methods(handler), true),
-            }
-            .map_err(|_| AppError::Internal("the provider route is not valid"))?,
+            route,
             base: match (exact_path(handler), &cloud) {
                 (Some(exact), _) => rooted(base, exact),
                 (None, Some(_)) => cloud_base(handler, base, suffix),
