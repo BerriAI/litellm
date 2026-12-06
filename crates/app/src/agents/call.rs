@@ -228,6 +228,108 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
+/// The top-level params each forwarded method takes besides `message/send` and `message/stream`,
+/// whose params are read into their protocol type (A2A 0.3 §7).
+fn method_params(method: Method) -> &'static [&'static str] {
+    match method {
+        Method::MessageSend | Method::MessageStream => &[],
+        Method::TasksGet => &["id", "historyLength", "metadata"],
+        Method::TasksList => &[
+            "contextId",
+            "status",
+            "pageSize",
+            "pageToken",
+            "historyLength",
+            "lastUpdatedAfter",
+            "includeArtifacts",
+            "metadata",
+        ],
+        Method::TasksCancel | Method::TasksResubscribe | Method::PushConfigList => {
+            &["id", "metadata"]
+        }
+        Method::PushConfigSet => &["taskId", "pushNotificationConfig"],
+        Method::PushConfigGet | Method::PushConfigDelete => {
+            &["id", "pushNotificationConfigId", "metadata"]
+        }
+        Method::GetAuthenticatedExtendedCard => &[],
+    }
+}
+
+/// Whether the card the administrator stored for `agent` declares push notifications.
+fn pushes(agent: &Agent) -> bool {
+    agent.spec.card.pointer("/capabilities/pushNotifications") == Some(&Value::Bool(true))
+}
+
+/// The first key `extra` holds below `at`, as the refusal names it.
+fn unknown_in(at: &str, extra: &litellm_protocol::Extra) -> Result<(), String> {
+    match extra.keys().next() {
+        Some(key) if at.is_empty() => Err(format!("Invalid params: `{key}` is not accepted")),
+        Some(key) => Err(format!("Invalid params: `{at}.{key}` is not accepted")),
+        None => Ok(()),
+    }
+}
+
+/// Why the params of a request for a native A2A agent may not go to it under the agent's
+/// credential headers (user ruling 122): a key its method does not take, at the top level or in
+/// the message, its parts and its configuration; or a push notification configuration (a
+/// callback the agent would call) for an agent whose stored card does not declare push
+/// notifications.
+fn screened_params(agent: &Agent, request: &RpcRequest) -> Result<(), String> {
+    let push = matches!(
+        request.method,
+        Method::PushConfigSet
+            | Method::PushConfigGet
+            | Method::PushConfigList
+            | Method::PushConfigDelete
+    );
+    if push && !pushes(agent) {
+        return Err("Invalid params: this agent takes no push notifications".to_owned());
+    }
+    if !matches!(request.method, Method::MessageSend | Method::MessageStream) {
+        let allowed = method_params(request.method);
+        let unknown = request
+            .params
+            .as_object()
+            .and_then(|fields| fields.keys().find(|key| !allowed.contains(&key.as_str())));
+        return match unknown {
+            Some(key) => Err(format!("Invalid params: `{key}` is not accepted")),
+            None => Ok(()),
+        };
+    }
+    let params: litellm_protocol::a2a::MessageSendParams =
+        serde_json::from_value(request.params.clone())
+            .map_err(|_| "Invalid params: the message cannot be read".to_owned())?;
+    unknown_in("", &params.extra)?;
+    unknown_in("message", &params.message.extra)?;
+    for part in &params.message.parts {
+        match part {
+            litellm_protocol::a2a::Part::Text(text) => unknown_in("message.parts", &text.extra)?,
+            litellm_protocol::a2a::Part::Data(data) => unknown_in("message.parts", &data.extra)?,
+            litellm_protocol::a2a::Part::File(file) => {
+                unknown_in("message.parts", &file.extra)?;
+                match &file.file {
+                    litellm_protocol::a2a::File::Bytes(inline) => {
+                        unknown_in("message.parts.file", &inline.extra)?;
+                    }
+                    litellm_protocol::a2a::File::Uri(uri) => {
+                        unknown_in("message.parts.file", &uri.extra)?;
+                    }
+                }
+            }
+            litellm_protocol::a2a::Part::Other(_) => {
+                return Err("Invalid params: a message part kind is not accepted".to_owned());
+            }
+        }
+    }
+    if let Some(configuration) = &params.configuration {
+        unknown_in("configuration", &configuration.extra)?;
+        if configuration.push_notification_config.is_some() && !pushes(agent) {
+            return Err("Invalid params: this agent takes no push notifications".to_owned());
+        }
+    }
+    Ok(())
+}
+
 fn rpc(status: u16, id: &Value, code: ErrorCode, message: &str) -> AgentBody {
     AgentBody::Json {
         status,
@@ -590,6 +692,11 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             rpc_request.method,
             Method::MessageSend | Method::MessageStream
         );
+        if agent.spec.backend_kind == A2A_BACKEND
+            && let Err(message) = screened_params(&agent, &rpc_request)
+        {
+            return Ok(plain(rpc(400, &id, ErrorCode::InvalidParams, &message)));
+        }
         if sends && let Some(refusal) = self.guarded(principal, &agent, &rpc_request).await {
             return Ok(plain(refusal));
         }
