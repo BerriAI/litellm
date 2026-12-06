@@ -16090,6 +16090,8 @@
         "mode": "chat",
         "output_cost_per_token": 2.6e-07,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-7b-instruct.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/eu-west-3/mistral.mistral-large-2402-v1:0": {
@@ -16100,6 +16102,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.56e-05,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-large.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true
     },
     "bedrock/eu-west-3/mistral.mixtral-8x7b-instruct-v0:1": {
@@ -16113,6 +16117,8 @@
         "mode": "chat",
         "output_cost_per_token": 9.1e-07,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mixtral-8x7b-instruct.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/eu-south-1/minimax.minimax-m2.1": {
@@ -16470,6 +16476,8 @@
         "mode": "chat",
         "output_cost_per_token": 2e-07,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-7b-instruct.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/us-east-1/mistral.mistral-large-2402-v1:0": {
@@ -16480,6 +16488,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.2e-05,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-large.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true
     },
     "bedrock/us-east-1/mistral.mixtral-8x7b-instruct-v0:1": {
@@ -16493,6 +16503,8 @@
         "mode": "chat",
         "output_cost_per_token": 7e-07,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mixtral-8x7b-instruct.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/us-east-1/deepseek.v3.2": {
@@ -17159,6 +17171,8 @@
         "mode": "chat",
         "output_cost_per_token": 2e-07,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-7b-instruct.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/us-west-2/mistral.mistral-large-2402-v1:0": {
@@ -17169,6 +17183,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.2e-05,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-large.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true
     },
     "bedrock/us-west-2/mistral.mixtral-8x7b-instruct-v0:1": {
@@ -17182,6 +17198,8 @@
         "mode": "chat",
         "output_cost_per_token": 7e-07,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mixtral-8x7b-instruct.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/us-west-2/deepseek.v3.2": {
@@ -27555,6 +27573,7 @@
         "mode": "chat",
         "output_cost_per_token": 6e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-pixtral-large.md",
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true,
         "supports_tool_choice": false
     },
@@ -45741,6 +45760,8 @@
         "mode": "chat",
         "output_cost_per_token": 2e-07,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-7b-instruct.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "mistral.mistral-large-2402-v1:0": {
@@ -45752,6 +45773,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.2e-05,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-large.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true
     },
     "mistral.mistral-large-2407-v1:0": {
@@ -45763,6 +45786,7 @@
         "mode": "chat",
         "output_cost_per_token": 6e-06,
         "source": "https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/bedrock/USD/current/bedrock.json",
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true,
         "supports_tool_choice": true
     },
@@ -45801,6 +45825,8 @@
         "output_cost_per_token": 3e-06,
         "output_cost_per_token_batches": 1.5e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-small.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true
     },
     "mistral.mixtral-8x7b-instruct-v0:1": {
@@ -45815,6 +45841,8 @@
         "mode": "chat",
         "output_cost_per_token": 7e-07,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mixtral-8x7b-instruct.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "mistral.voxtral-mini-3b-2507": {
@@ -55338,6 +55366,7 @@
         "mode": "chat",
         "output_cost_per_token": 6e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-pixtral-large.md",
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true,
         "supports_tool_choice": false
     },
@@ -83657,6 +83686,7 @@
         "mode": "chat",
         "output_cost_per_token": 6e-06,
         "source": "https://aws.amazon.com/bedrock/pricing/",
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true,
         "supports_tool_choice": false
     },
@@ -114627,6 +114657,8 @@
         "mode": "chat",
         "output_cost_per_token": 2.4e-07,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/ap-south-1/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/ap-south-1/mistral.mistral-large-2402-v1:0": {
@@ -114637,6 +114669,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.44e-05,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/ap-south-1/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true
     },
     "bedrock/ap-south-1/mistral.mistral-large-3-675b-instruct": {
@@ -114670,6 +114704,8 @@
         "mode": "chat",
         "output_cost_per_token": 8.4e-07,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/ap-south-1/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/ap-south-1/mistral.voxtral-mini-3b-2507": {
@@ -115329,6 +115365,8 @@
         "mode": "chat",
         "output_cost_per_token": 2.6e-07,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/ap-southeast-2/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/ap-southeast-2/mistral.mistral-large-2402-v1:0": {
@@ -115339,6 +115377,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.56e-05,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/ap-southeast-2/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true
     },
     "bedrock/ap-southeast-2/mistral.mixtral-8x7b-instruct-v0:1": {
@@ -115352,6 +115392,8 @@
         "mode": "chat",
         "output_cost_per_token": 9.1e-07,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/ap-southeast-2/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/ap-southeast-2/moonshotai.kimi-k2.5": {
@@ -116031,6 +116073,8 @@
         "mode": "chat",
         "output_cost_per_token": 2.3e-07,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/ca-central-1/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/ca-central-1/mistral.mistral-large-2402-v1:0": {
@@ -116041,6 +116085,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.38e-05,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/ca-central-1/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true
     },
     "bedrock/ca-central-1/mistral.mixtral-8x7b-instruct-v0:1": {
@@ -116054,6 +116100,8 @@
         "mode": "chat",
         "output_cost_per_token": 8.1e-07,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/ca-central-1/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/ca-west-1/amazon.nova-2-lite-v1:0": {
@@ -118248,6 +118296,8 @@
         "mode": "chat",
         "output_cost_per_token": 2.2e-07,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/eu-west-1/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/eu-west-1/mistral.mistral-large-2402-v1:0": {
@@ -118258,6 +118308,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.3e-05,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/eu-west-1/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true
     },
     "bedrock/eu-west-1/mistral.mixtral-8x7b-instruct-v0:1": {
@@ -118271,6 +118323,8 @@
         "mode": "chat",
         "output_cost_per_token": 7.6e-07,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/eu-west-1/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/eu-west-1/mistral.voxtral-mini-3b-2507": {
@@ -118924,6 +118978,8 @@
         "mode": "chat",
         "output_cost_per_token": 2.6e-07,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/eu-west-2/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/eu-west-2/mistral.mistral-large-2402-v1:0": {
@@ -118934,6 +118990,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.56e-05,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/eu-west-2/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true
     },
     "bedrock/eu-west-2/mistral.mixtral-8x7b-instruct-v0:1": {
@@ -118947,6 +119005,8 @@
         "mode": "chat",
         "output_cost_per_token": 9.1e-07,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/eu-west-2/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/eu-west-2/moonshotai.kimi-k2.5": {
@@ -119902,6 +119962,8 @@
         "mode": "chat",
         "output_cost_per_token": 3.4e-07,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/sa-east-1/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/sa-east-1/mistral.mistral-large-2402-v1:0": {
@@ -119912,6 +119974,8 @@
         "mode": "chat",
         "output_cost_per_token": 2.02e-05,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/sa-east-1/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true
     },
     "bedrock/sa-east-1/mistral.mistral-large-3-675b-instruct": {
@@ -119945,6 +120009,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.18e-06,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/sa-east-1/index.json",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/sa-east-1/mistral.voxtral-mini-3b-2507": {
