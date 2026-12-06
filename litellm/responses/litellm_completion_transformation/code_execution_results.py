@@ -199,9 +199,17 @@ def converted_with_code_runs_replayed(
 ) -> Sequence[_MessageT]:
     if isinstance(input, str):
         return convert(input)
-    results: Final = MappingProxyType(
-        {run.id: _anthropic_code_run_result(run) for run in map(_claude_code_run, input) if run is not None}
+    runs: Final = tuple(map(_claude_code_run, input))
+    first_seen: Final = MappingProxyType(
+        {run.id: index for index, run in reversed(tuple(enumerate(runs))) if run is not None}
     )
-    if not results:
+    if not first_seen:
         return convert(input)
-    return tuple(with_server_tool_results(message, results) for message in convert(list(map(_replayed_item, input))))
+    kept: Final = tuple(
+        (item, run)
+        for index, (item, run) in enumerate(zip(input, runs, strict=True))
+        if run is None or first_seen[run.id] == index
+    )
+    results: Final = MappingProxyType({run.id: _anthropic_code_run_result(run) for _, run in kept if run is not None})
+    replayed: Final = [_replayed_item(item) for item, _ in kept]
+    return tuple(with_server_tool_results(message, results) for message in convert(replayed))

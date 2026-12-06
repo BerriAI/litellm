@@ -242,6 +242,7 @@ class ResponsesSessionHandler:
         stored_turns: StoredTurns | None = None,
         replays_runs_in_order: bool = False,
         keeps_assistant_block_order: bool = False,
+        replays_claude_code_runs: bool = False,
     ) -> ChatCompletionSession:
         """
         Return the chat completion message history for a previous response id
@@ -289,6 +290,7 @@ class ResponsesSessionHandler:
                     item_cache_control=item_cache_control,
                     replays_runs_in_order=replays_runs_in_order,
                     keeps_assistant_block_order=keeps_assistant_block_order,
+                    replays_claude_code_runs=replays_claude_code_runs,
                 )
             )
 
@@ -359,6 +361,7 @@ class ResponsesSessionHandler:
         item_cache_control: bool = False,
         replays_runs_in_order: bool = False,
         keeps_assistant_block_order: bool = False,
+        replays_claude_code_runs: bool = False,
     ):
         """
         Extend the chat completion message history with the spend log payload
@@ -398,7 +401,7 @@ class ResponsesSessionHandler:
                     replay_reasoning=True,
                     item_cache_control=item_cache_control,
                     replay_tool_search=True,
-                    replay_claude_code_runs=keeps_assistant_block_order,
+                    replay_claude_code_runs=replays_claude_code_runs,
                     keeps_assistant_block_order=keeps_assistant_block_order,
                 )
             )
@@ -416,7 +419,7 @@ class ResponsesSessionHandler:
                     replay_reasoning=True,
                     item_cache_control=item_cache_control,
                     replay_tool_search=True,
-                    replay_claude_code_runs=keeps_assistant_block_order,
+                    replay_claude_code_runs=replays_claude_code_runs,
                     keeps_assistant_block_order=keeps_assistant_block_order,
                 )
             )

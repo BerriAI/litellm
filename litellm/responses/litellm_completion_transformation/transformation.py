@@ -180,6 +180,7 @@ from .tool_search import (
     is_server_tool_search_tool,
     provider_builds_anthropic_request,
     provider_replays_thinking_in_order,
+    provider_takes_claude_code_runs,
     request_runs_tool_search,
     route_runs_tool_search,
     tool_search_call_ids,
@@ -837,6 +838,13 @@ def _builds_anthropic_request(model: str, custom_llm_provider: str | None) -> bo
         return False
 
 
+def _takes_claude_code_runs(model: str, custom_llm_provider: str | None) -> bool:
+    try:
+        return provider_takes_claude_code_runs(model, custom_llm_provider)
+    except litellm.BadRequestError:
+        return False
+
+
 def _replays_runs_in_order(model: str, custom_llm_provider: str | None) -> bool:
     try:
         return provider_replays_thinking_in_order(model, custom_llm_provider)
@@ -1149,7 +1157,8 @@ class LiteLLMCompletionResponsesConfig:
             item_cache_control=keeps_item_marks,
             replay_tool_search=holds_tool_search_items(input)
             and request_runs_tool_search(request_tools or (), model, custom_llm_provider),
-            replay_claude_code_runs=holds_claude_code_runs(input) and builds_anthropic_request,
+            replay_claude_code_runs=holds_claude_code_runs(input)
+            and _takes_claude_code_runs(model, custom_llm_provider),
             keeps_assistant_block_order=builds_anthropic_request,
         )
         converted_messages: Final = (
@@ -1335,6 +1344,7 @@ class LiteLLMCompletionResponsesConfig:
             stored_turns=stored_turns,
             replays_runs_in_order=_replays_runs_in_order(model, provider),
             keeps_assistant_block_order=_builds_anthropic_request(model, provider),
+            replays_claude_code_runs=_takes_claude_code_runs(model, provider),
         )
         chat_completion_session: Final = (
             await lookup(previous_response_id)

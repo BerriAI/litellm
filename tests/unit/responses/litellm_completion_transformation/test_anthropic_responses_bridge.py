@@ -2401,6 +2401,96 @@ def test_resent_failed_code_run_without_its_error_tells_claude_the_run_was_unava
     ]
 
 
+_RESENT_CODE_RUN: Final = {
+    "type": "code_interpreter_call",
+    "id": "srvtoolu_01Run",
+    "code": "c1",
+    "status": "completed",
+    "outputs": [{"type": "logs", "logs": "o1"}],
+    "container_id": "c1",
+}
+_CODE_RUN_ROUTES: Final = pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "sends_code_run"),
+    [
+        ("claude-sonnet-5-5", "anthropic", True),
+        ("claude-deployment", "azure_ai", True),
+        ("claude-sonnet-5-5", "vertex_ai", False),
+        ("invoke/us.anthropic.claude-sonnet-5-5", "bedrock", False),
+    ],
+    ids=["anthropic", "azure_ai", "vertex_ai", "bedrock_invoke"],
+)
+
+
+def _provider_body(model: str, custom_llm_provider: str, messages: Sequence[object]) -> str:
+    chat_config: Final = ProviderConfigManager.get_provider_chat_config(
+        model=model, provider=LlmProviders(custom_llm_provider)
+    )
+    assert chat_config is not None
+    body: Final = chat_config.transform_request(
+        model=model, messages=list(messages), optional_params={}, litellm_params={}, headers={}
+    )
+    return json.dumps(body, default=str)
+
+
+@_CODE_RUN_ROUTES
+def test_resent_claude_code_run_goes_back_only_to_claude_routes_that_take_code_runs(
+    model: str, custom_llm_provider: str, sends_code_run: bool
+) -> None:
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=[{"role": "user", "content": "t1"}, _RESENT_CODE_RUN, {"role": "user", "content": "t2"}],
+        responses_api_request={},
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    body: Final = _provider_body(model, custom_llm_provider, request["messages"])
+
+    assert ("bash_code_execution" in body) is sends_code_run
+    assert '"t2"' in body
+
+
+@_CODE_RUN_ROUTES
+@pytest.mark.asyncio
+async def test_previous_response_id_sends_a_stored_code_run_only_to_claude_routes_that_take_code_runs(
+    model: str, custom_llm_provider: str, sends_code_run: bool
+) -> None:
+    stored_turn: Final = {
+        "request_id": "chatcmpl-code-run-turn",
+        "call_type": "aresponses",
+        "session_id": "session-code-run",
+        "proxy_server_request": {"model": _MODEL, "input": [{"role": "user", "content": "t1"}]},
+        "response": {"object": "response", "output": [_RESENT_CODE_RUN]},
+    }
+
+    messages: Final = await _follow_up_messages_after(
+        stored_turn, model, custom_llm_provider, tools=(), previous_response_id="chatcmpl-code-run-turn"
+    )
+
+    body: Final = _provider_body(model, custom_llm_provider, messages)
+    assert ("bash_code_execution" in body) is sends_code_run
+    assert '"t1"' in body
+
+
+def test_the_same_claude_code_run_resent_twice_reaches_anthropic_once(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "a2"})
+    )
+
+    litellm.responses(
+        model=_MODEL,
+        input=[
+            {"role": "user", "content": "t1"},
+            _RESENT_CODE_RUN,
+            _RESENT_CODE_RUN,
+            {"role": "user", "content": "t2"},
+        ],
+        tools=list(_CODE_EXECUTION_TOOLS),
+        api_key="mock_api_key",
+    )
+
+    assert _sent_assistant_content(route) == [_CODE_RUN, _CODE_RUN_RESULT]
+
+
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 def test_code_run_result_of_a_shape_claude_never_documented_comes_back_as_a_finished_run_without_outputs(
     respx_mock: respx.MockRouter, stream: bool
