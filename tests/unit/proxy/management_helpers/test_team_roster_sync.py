@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import Final, Literal
 
 import pytest
+from prisma import Json
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm.proxy.common_utils.cache_invalidation_pubsub as pubsub_module
@@ -86,6 +87,12 @@ def _clause_matches(row: Mapping[str, object], field: str, clause: object) -> bo
         return row.get(field) in set(_STRINGS.validate_python(operator["in"]))
     if "has" in operator:
         return operator["has"] in _STRINGS.validate_python(row.get(field) or [])
+    if "path" in operator:
+        equals: Final = operator["equals"]
+        assert isinstance(equals, Json)
+        return _FILTER.validate_python(row.get(field) or {}).get(_STRINGS.validate_python(operator["path"])[0]) == (
+            equals.data
+        )
     raise AssertionError(f"unsupported filter {field}={clause!r}")
 
 
@@ -111,6 +118,10 @@ class _Rows:
     async def find_unique(self, where: Mapping[str, object]) -> _Record | None:
         self._ran("find_unique")
         return next((_Record.model_validate(r) for r in self.rows if _matches(r, where)), None)
+
+    async def count(self, where: Mapping[str, object]) -> int:
+        self._ran("count")
+        return sum(1 for r in self.rows if _matches(r, where))
 
     async def delete_many(self, where: Mapping[str, object]) -> int:
         self._ran("delete_many")
@@ -196,6 +207,7 @@ class _Db:
         tokens: Sequence[Mapping[str, object]],
         budgets: Sequence[Mapping[str, object]],
         team_deleted_before_update: bool = False,
+        credentials: Sequence[Mapping[str, object]] = (),
     ) -> None:
         self.litellm_usertable = _UserTable(ledger, users)
         self.litellm_teamtable = _TeamTable(ledger, teams, team_deleted_before_update)
@@ -205,6 +217,7 @@ class _Db:
         self.litellm_verificationtoken = _Rows("verificationtoken", ledger, tokens)
         self.litellm_deletedverificationtoken = _Rows("deletedverificationtoken", ledger)
         self.litellm_budgettable = _Rows("budgettable", ledger, budgets)
+        self.litellm_credentialstable = _Rows("credentialstable", ledger, credentials)
 
     @asynccontextmanager
     async def tx(self):
@@ -260,14 +273,15 @@ class _FakePrisma:
         fail_commit: bool = False,
         replica_teams: Sequence[LiteLLM_TeamTable] | None = None,
         team_deleted_before_update: bool = False,
+        credentials: Sequence[Mapping[str, object]] = (),
     ) -> None:
         """``db`` is the routed client, which a read replica may serve; ``writer_db`` is the writer."""
         self.ledger = _Ledger()
         self.writer_db = _Db(
-            self.ledger, users, teams, memberships, tokens, budgets, team_deleted_before_update
+            self.ledger, users, teams, memberships, tokens, budgets, team_deleted_before_update, credentials
         )
         self.db = (
-            _Db(self.ledger, users, replica_teams, memberships, tokens, budgets)
+            _Db(self.ledger, users, replica_teams, memberships, tokens, budgets, credentials=credentials)
             if replica_teams is not None
             else self.writer_db
         )
