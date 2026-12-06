@@ -122,7 +122,10 @@ const OPENAPI_SCHEMA = {
           soft_budget: { type: "number", title: "Soft Budget" },
           blocked: { type: "boolean", title: "Blocked" },
           model_max_budget: {
-            anyOf: [{ type: "object", additionalProperties: { $ref: "#/components/schemas/BudgetConfig" } }, { type: "null" }],
+            anyOf: [
+              { type: "object", additionalProperties: { $ref: "#/components/schemas/BudgetConfig" } },
+              { type: "null" },
+            ],
             title: "Model Max Budget",
           },
           max_budget: { type: "number", title: "Max Budget" },
@@ -655,7 +658,10 @@ describe("CreateKey", () => {
       expect(await screen.findByLabelText("Soft Budget")).toBeInTheDocument();
       expect(screen.queryByRole("textbox", { name: /^Model Max Budget/i })).not.toBeInTheDocument();
 
-      for (const [index, [model, limit]] of [["model-a", "0.2"], ["model-b", "0.8"]].entries()) {
+      for (const [index, [model, limit]] of [
+        ["model-a", "0.2"],
+        ["model-b", "0.8"],
+      ].entries()) {
         await userEvent.click(screen.getByRole("button", { name: /Add Model Budget/i }));
         await userEvent.click(screen.getAllByPlaceholderText("Select model")[index]);
         await userEvent.click(await screen.findByRole("option", { name: model }));
