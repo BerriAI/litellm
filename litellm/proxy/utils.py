@@ -101,6 +101,7 @@ from litellm.proxy.common_utils.hook_cache import HookCache
 from litellm.proxy.common_utils.openai_error_payload import (
     attribute_of,
     error_status_code,
+    litellm_call_id_headers,
     openai_shaped_proxy_exception,
     with_litellm_call_id,
 )
@@ -10637,7 +10638,7 @@ def handle_exception_on_proxy(e: Exception, litellm_call_id: str | None = None) 
     if isinstance(e, ProxyException):
         return with_litellm_call_id(e, litellm_call_id)
     if isinstance(e, HTTPException):
-        return with_litellm_call_id(openai_shaped_proxy_exception(e, str(e.detail), e.status_code), litellm_call_id)
+        return openai_shaped_proxy_exception(e, str(e.detail), e.status_code, litellm_call_id_headers(litellm_call_id))
     if should_report_bug(e):
         verbose_proxy_logger.error(bug_report_notice(build_proxy_bug_report(e)))
     message: Final = _client_message(e)
