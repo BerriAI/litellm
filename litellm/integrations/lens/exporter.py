@@ -17,7 +17,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.integrations.clickhouse.clickhouse_spend_logger import spend_log_row_from_payload
 from litellm.integrations.clickhouse.spend_log_types import SpendLogPayload
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.integrations.lens.policy import blocked_lens_owners, lens_policy_for_call
+from litellm.integrations.lens.policy import lens_owner_restrictions, lens_policy_for_call
 
 if TYPE_CHECKING:
     from prometheus_client import Counter as PrometheusCounter
@@ -257,13 +257,14 @@ class LensExporter(CustomLogger):
 
     async def _allowed_records(self, batch: tuple[_QueuedRecord, ...]) -> tuple[_QueuedRecord, ...]:
         owners: Final = frozenset(record.owner for record in batch if record.owner is not None)
-        blocked: Final = await blocked_lens_owners(owners)
-        if blocked is None:
-            unowned: Final = tuple(record for record in batch if record.owner is None)
-            self._drop(len(batch) - len(unowned))
+        if not owners:
+            return batch
+        restrictions: Final = await lens_owner_restrictions(owners)
+        unavailable: Final = owners - restrictions.keys()
+        if unavailable:
+            self._drop(sum(record.owner in unavailable for record in batch))
             self._log_failure("owner privacy unavailable")
-            return unowned
-        return tuple(record for record in batch if record.owner not in blocked) if blocked else batch
+        return tuple(record for record in batch if record.owner is None or restrictions.get(record.owner) is False)
 
     async def _send(self, batch: tuple[_QueuedRecord, ...]) -> None:
         remaining = batch  # rebind-ok: a retry must discard any records newly excluded since the last attempt

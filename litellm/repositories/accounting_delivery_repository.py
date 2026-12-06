@@ -100,6 +100,10 @@ _DELIVERIES: Final = TypeAdapter(tuple[_Delivery, ...])
 _CLAIMED: Final = TypeAdapter(tuple[_ClaimedDelivery, ...])
 _PAYLOAD: Final = TypeAdapter(dict[str, object])
 _TIMEOUT: Final = timedelta(seconds=60)
+_TRY_DRAIN_SLOT: Final = """SELECT 1 AS acquired WHERE CASE
+    WHEN pg_try_advisory_xact_lock('"LiteLLM_SpendLogDelivery"'::regclass::integer, 1) THEN TRUE
+    ELSE pg_try_advisory_xact_lock('"LiteLLM_SpendLogDelivery"'::regclass::integer, 2)
+END"""
 _CLAIM: Final = """SELECT delivery_id, attempts, accounting_payload::text AS accounting_payload
 FROM "LiteLLM_SpendLogDelivery"
 WHERE state = 'pending' AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
@@ -157,6 +161,7 @@ _CONTENDED_GROUP_LIMIT: Final = 2
 _SPLIT_SECONDS: Final = 5.0
 _SPLIT_LIMIT_REACHED: Final = "SplitLimitReached"
 _CLAIM_LOST: Final = "ClaimLost"
+_DRAIN_SLOTS_BUSY: Final = "DrainSlotsBusy"
 
 _Claim = TypeAliasType("_Claim", tuple[_Delivery, DeliveryProjection])
 _Claimer = TypeAliasType(
@@ -297,14 +302,16 @@ class AccountingDeliveryRepository:
                 await transaction.execute_raw(_UNDECODABLE, undecodable)
             return tuple((row, projection) for row, projection in decoded if projection is not None), undecodable
 
-        return await self._apply_claimed(claim, apply, max_attempts, lock_group)
+        return await self._apply_claimed(claim, apply, max_attempts, lock_group) or DeliveryBatchResult()
 
     async def _apply_claimed(
         self, claim: _Claimer, apply: _Apply[_Applied], max_attempts: int, lock_group: LockGroup
-    ) -> DeliveryBatchResult[_Applied]:
+    ) -> DeliveryBatchResult[_Applied] | None:
         claimed: tuple[_Claim, ...] = ()  # rebind-ok: preserve claims for retry accounting after rollback
         try:
             async with self._database.tx(timeout=_TIMEOUT) as transaction:
+                if not await transaction.query_raw(_TRY_DRAIN_SLOT):
+                    return None
                 claimed, parked = await claim(transaction)  # rebind-ok: retain claimed identities after rollback
                 committed: Final = await _apply(transaction, claimed, apply) if claimed else ()
             return DeliveryBatchResult(applied=len(claimed), parked=parked, committed=committed)
@@ -326,17 +333,20 @@ class AccountingDeliveryRepository:
     ) -> AsyncIterator[DeliveryBatchResult[_Applied]]:
         deadline: Final = self._clock() + _SPLIT_SECONDS
         contended = 0  # rebind-ok: a lock wider than one group would cost every remaining group another lock wait
-        for group in groups:
+        for index, group in enumerate(groups):
             if contended >= _CONTENDED_GROUP_LIMIT or self._clock() >= deadline:
                 yield DeliveryBatchResult(deferred=len(group), error=_SPLIT_LIMIT_REACHED)
                 continue
             result = await self._apply_group(group, apply, max_attempts)
+            if result is None:
+                yield DeliveryBatchResult(deferred=sum(len(rest) for rest in groups[index:]), error=_DRAIN_SLOTS_BUSY)
+                return
             contended += int(result.deferred > 0)
             yield result
 
     async def _apply_group(
         self, group: tuple[_Claim, ...], apply: _Apply[_Applied], max_attempts: int
-    ) -> DeliveryBatchResult[_Applied]:
+    ) -> DeliveryBatchResult[_Applied] | None:
         projections: Final = MappingProxyType({row.delivery_id: projection for row, projection in group})
 
         async def reclaim(transaction: LedgerTransaction) -> tuple[tuple[_Claim, ...], tuple[str, ...]]:
@@ -372,13 +382,16 @@ class AccountingDeliveryRepository:
             if self._clock() >= deadline:
                 return
             result = await self._apply_one(claim, apply, max_attempts)
+            if result is None:
+                yield DeliveryBatchResult(deferred=1, error=_DRAIN_SLOTS_BUSY)
+                return
             yield result
             if _claim_lost(result):
                 return
 
     async def _apply_one(
         self, claim: _Claim, apply: _Apply[_Applied], max_attempts: int
-    ) -> DeliveryBatchResult[_Applied]:
+    ) -> DeliveryBatchResult[_Applied] | None:
         snapshot, projection = claim
 
         async def retake(transaction: LedgerTransaction) -> tuple[tuple[_Claim, ...], tuple[str, ...]]:
