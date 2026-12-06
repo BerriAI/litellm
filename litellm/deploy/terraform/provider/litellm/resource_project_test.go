@@ -1,13 +1,16 @@
 package litellm
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"testing"
 
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
 const projectInfoBody = `{
@@ -232,5 +235,37 @@ func TestResourceLiteLLMProjectDelete(t *testing.T) {
 	}
 	if d.Id() != "" {
 		t.Fatalf("expected ID cleared after delete, got %q", d.Id())
+	}
+}
+
+func TestResourceLiteLLMProjectUpdateSendsBlockedFalse(t *testing.T) {
+	var updatePayload map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/project/update" {
+			json.NewDecoder(r.Body).Decode(&updatePayload)
+		}
+		w.Write([]byte(projectInfoBody))
+	}))
+	defer srv.Close()
+
+	res := resourceLiteLLMProject()
+	priorData := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{"team_id": "team-1", "blocked": true})
+	priorData.SetId("proj-123")
+	prior := priorData.State()
+	diff, err := res.Diff(context.Background(), prior, terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_id": "team-1",
+		"blocked": false,
+	}), nil)
+	if err != nil {
+		t.Fatalf("diff failed: %v", err)
+	}
+	diff.RawConfig = cty.ObjectVal(map[string]cty.Value{"team_id": cty.StringVal("team-1"), "blocked": cty.False})
+
+	if _, diags := res.Apply(context.Background(), prior, diff, NewClient(srv.URL, "test-key", true)); diags.HasError() {
+		t.Fatalf("apply failed: %+v", diags)
+	}
+
+	if got, present := updatePayload["blocked"]; !present || got != false {
+		t.Fatalf("update payload blocked = %v (present=%v), want false so the proxy unblocks the project", got, present)
 	}
 }
