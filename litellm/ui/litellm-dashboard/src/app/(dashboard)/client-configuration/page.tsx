@@ -40,6 +40,7 @@ function scopeOptions(teams: ReturnType<typeof useAllTeams>["data"], individual:
         value: `team:${team.team_id}`,
         teamId: team.team_id,
         label: team.team_alias || team.team_id,
+        sublabel: team.team_alias ? team.team_id : undefined,
       })),
     ...(individual ? [{ value: "individual", teamId: undefined, label }] : []),
   ];
@@ -170,7 +171,9 @@ export default function ClientConfigurationPage() {
         </PageTabsList>
         <PageTabsContent value={client}>
           <section className="space-y-3">
-            <h2 className="text-base font-semibold">{t("clientConfiguration.models")}</h2>
+            <h2 className="text-base font-semibold">
+              {t(client === "claudeDesktop" ? "clientConfiguration.gatewayModels" : "clientConfiguration.models")}
+            </h2>
             {status ? (
               <p role="status" className="text-sm text-muted-foreground">
                 {t(`clientConfiguration.${status}`)}

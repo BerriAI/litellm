@@ -73,7 +73,7 @@ export async function listClientModels(
     const chatModels = data.filter(({ mode }) => !mode || mode === "chat" || mode === "responses");
     const names = chatModels.map(({ id }) => id).filter((id) => !id.includes("*") && matchesScope(id));
     return {
-      names: client === "claudeDesktop" && !personal ? names.filter((id) => /claude|anthropic/i.test(id)) : names,
+      names,
       catalog: null,
     };
   });

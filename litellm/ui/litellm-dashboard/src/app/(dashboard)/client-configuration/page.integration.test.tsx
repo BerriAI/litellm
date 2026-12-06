@@ -55,7 +55,7 @@ it("copies the selected scope's config and complete Codex catalog and hides the 
   await user.click(await screen.findByRole("button", { name: "Copy catalog" }));
   expect(JSON.parse(await navigator.clipboard.readText())).toEqual({ models: [entry] });
   const scope = screen.getByRole("combobox", { name: "Team or individual" });
-  await chooseSelectOption(user, scope, "Beta");
+  await chooseSelectOption(user, scope, /Beta/);
   expect(screen.queryByRole("button", { name: "Copy file" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "alpha-chat" })).not.toBeInTheDocument();
   beta.resolve(Response.json({ models: [] }));
@@ -107,9 +107,10 @@ it("copies the chosen Claude Code model and a discoverable Claude Desktop gatewa
       credential: { kind: "static", authScheme: "bearer" },
     },
   });
-  expect(screen.queryByText("code-model")).not.toBeInTheDocument();
+  expect(screen.getByText("code-model")).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "Gateway models" })).toBeInTheDocument();
   await user.click(screen.getByRole("combobox", { name: "Team or individual" }));
-  expect(await screen.findByRole("option", { name: "Beta" })).toBeInTheDocument();
+  expect(await screen.findByRole("option", { name: /Beta/ })).toBeInTheDocument();
   expect(screen.queryByRole("option", { name: "Individual" })).not.toBeInTheDocument();
 });
 
@@ -183,7 +184,7 @@ it.each<[string, string[]]>([
         : "Individual is available when your personal model assignments can be verified.",
     );
     await user.click(screen.getByRole("combobox", { name: "Team or individual" }));
-    expect(await screen.findByRole("option", { name: "Beta" })).toBeInTheDocument();
+    expect(await screen.findByRole("option", { name: /Beta/ })).toBeInTheDocument();
     expect(screen.queryByRole("option", { name: "Individual" })).not.toBeInTheDocument();
   },
 );

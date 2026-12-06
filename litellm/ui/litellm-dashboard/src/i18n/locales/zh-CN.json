@@ -1,5 +1,6 @@
 {
   "clientConfiguration": {
+    "gatewayModels": "网关模型",
     "personalCatalogHint": "将此 Codex 0.166.0 目录保存为 litellm-models.json，与 config.toml 放在同一目录下。",
     "personalDisabled": "此账户已禁用个人密钥。",
     "personalUnverified": "可以验证个人模型分配时，才会显示个人选项。",
@@ -19,7 +20,7 @@
     "codex": "将 config.toml 合并到 ~/.codex/config.toml，并将 LITELLM_API_KEY 设置为此范围的虚拟密钥。",
     "codexDesktop": "将 config.toml 合并到 ~/.codex/config.toml，在 ~/.codex/.env 中设置 LITELLM_API_KEY 并重启应用。",
     "claudeCode": "将 settings.json 合并到 ~/.claude/settings.json。在启动 Claude Code 前，将 ANTHROPIC_AUTH_TOKEN 设置为此范围的虚拟密钥。 在当前会话中取消设置已有的 ANTHROPIC_API_KEY。",
-    "claudeDesktop": "保存文件，打开开发者菜单中的第三方推理配置并导入文件。输入此范围的虚拟密钥并应用更改。",
+    "claudeDesktop": "保存文件，打开开发者菜单中的第三方推理配置并导入文件。输入此范围的虚拟密钥并应用更改。 Claude Desktop 会从此列表中选择兼容的模型。",
     "catalogHint": "此快照适用于 Codex 0.166.0。其他版本请使用复制的配置中的实时目录。如需使用快照，请保存文件，并在 config.toml 顶部将 model_catalog_json 设为其绝对路径。",
     "client": "客户端"
   },
