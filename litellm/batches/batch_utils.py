@@ -448,7 +448,9 @@ def _aggregate_batch_cost_usage_models(
         batch_usage_by_model=_batch_usage_by_model(tuple((stats.model, stats.usage) for stats in line_stats)),
         batch_unknown_usage_requests=sum(stats.usage is None for stats in line_stats),
     )
-    batch_models: Final = [model_name] if model_name else [stats.model for stats in line_stats if stats.model]
+    batch_models: Final = (
+        [model_name] if model_name else list(dict.fromkeys(stats.model for stats in line_stats if stats.model))
+    )
     total_prompt_cost: Final = sum((stats.prompt_cost for stats in line_stats), 0.0)
     total_completion_cost: Final = sum((stats.completion_cost for stats in line_stats), 0.0)
     total_cost: Final = total_prompt_cost + total_completion_cost

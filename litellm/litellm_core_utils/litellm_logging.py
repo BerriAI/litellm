@@ -5446,6 +5446,8 @@ class Logging(LiteLLMLoggingBaseClass):
                     total_cost=batch_result.cost,
                     cost_for_built_in_tools_cost_usd_dollar=0.0,
                 )
+            if has_explicit_batch_data or should_compute_batch_data:
+                self.model_call_details.pop("response_cost_failure_debug_information", None)
 
         self.truncated_messages_for_logging = await truncate_base64_in_messages_async(
             StandardLoggingPayloadSetup.append_system_prompt_messages(

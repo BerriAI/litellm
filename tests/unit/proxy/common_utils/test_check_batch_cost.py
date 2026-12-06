@@ -3711,9 +3711,7 @@ class TestMultiPodBatchCostClaim:
         assert payload["completion_tokens"] == successes * 20
         assert payload["hidden_params"]["batch_successful_requests"] == successes
         assert payload["hidden_params"]["batch_failed_requests"] == failures
-        assert payload["hidden_params"]["batch_models"] == (
-            ["batch-test-model"] if deployment_model == "openai/batch-test-model" else ["batch-test-model"] * successes
-        )
+        assert payload["hidden_params"]["batch_models"] == (["batch-test-model"] if successes else [])
 
         metadata: Final = payload["metadata"]
         if with_creator_context:
