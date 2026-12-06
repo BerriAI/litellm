@@ -3380,6 +3380,7 @@ class ProxyBaseLLMRequestProcessing:
         timeout: float | httpx.Timeout | None = None,
         litellm_logging_obj: LiteLLMLoggingObj | None = None,
         read_timing_from_logging_obj: bool = True,
+        additional_headers: Mapping[str, object] | None = None,
         **kwargs: object,
     ) -> dict[str, str]:
         exclude_values: Final = {"", None, "None"}
@@ -3409,6 +3410,7 @@ class ProxyBaseLLMRequestProcessing:
         model_name: Final = ProxyBaseLLMRequestProcessing._get_deployment_model_name(litellm_logging_obj)
         classifier_cost: Final = _classifier_cost_from_request_data(request_data)
 
+        extra_headers: Final[Mapping[str, object]] = {**(additional_headers or {}), **kwargs}
         headers: Final = {
             "x-litellm-call-id": resolved_call_id,
             "x-litellm-model-id": model_id,
@@ -3443,7 +3445,7 @@ class ProxyBaseLLMRequestProcessing:
                 str(fastest_response_batch_completion) if fastest_response_batch_completion is not None else None
             ),
             "x-litellm-timeout": str(timeout) if timeout is not None else None,
-            **{k: str(v) for k, v in kwargs.items()},
+            **{k: str(v) for k, v in extra_headers.items()},
         }
         if request_data:
             cache_policy: Final = semantic_cache_policy(request_data)
@@ -4157,25 +4159,42 @@ class ProxyBaseLLMRequestProcessing:
         version: str | None,
         callback_headers: Mapping[str, str],
     ) -> Mapping[str, str]:
-        """The streaming response headers describing `hidden_params`' deployment."""
+        """Build headers for whichever deployment served the stream."""
+        raw_cache_key: Final = hidden_params.get("cache_key")
+        raw_api_base: Final = hidden_params.get("api_base")
+        raw_batch_completion: Final = hidden_params.get("fastest_response_batch_completion")
+        raw_additional_headers: Final = hidden_params.get("additional_headers")
+        additional_headers: Final[Mapping[str, object]] = (
+            _REQUEST_FIELDS.validate_python(raw_additional_headers)
+            if isinstance(raw_additional_headers, Mapping)
+            else {}
+        )
+        response_cost: Final = (
+            stream_response_cost_header_value(served_image, hidden_params, logging_obj) if served_image else None
+        )
+        headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+            user_api_key_dict=user_api_key_dict,
+            call_id=logging_obj.litellm_call_id,
+            model_id=self._get_model_id_from_response(hidden_params, self.data),
+            cache_key=raw_cache_key if isinstance(raw_cache_key, str) else "",
+            api_base=raw_api_base if isinstance(raw_api_base, str) else "",
+            version=version,
+            response_cost=response_cost,
+            model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
+            fastest_response_batch_completion=raw_batch_completion if isinstance(raw_batch_completion, bool) else None,
+            request_data=self.data,
+            hidden_params=hidden_params,
+            litellm_logging_obj=logging_obj,
+            additional_headers=additional_headers,
+        )
+        merged_headers: Final = {**headers, **callback_headers}
+        if served_image:
+            return MappingProxyType(merged_headers)
         return MappingProxyType(
             {
-                **ProxyBaseLLMRequestProcessing.get_custom_headers(
-                    user_api_key_dict=user_api_key_dict,
-                    call_id=logging_obj.litellm_call_id,
-                    model_id=self._get_model_id_from_response(hidden_params, self.data),
-                    cache_key=hidden_params.get("cache_key") or "",
-                    api_base=hidden_params.get("api_base") or "",
-                    version=version,
-                    response_cost=stream_response_cost_header_value(served_image, hidden_params, logging_obj),
-                    model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
-                    fastest_response_batch_completion=hidden_params.get("fastest_response_batch_completion"),
-                    request_data=self.data,
-                    hidden_params=hidden_params,
-                    litellm_logging_obj=logging_obj,
-                    **(hidden_params.get("additional_headers") or MappingProxyType({})),
-                ),
-                **callback_headers,
+                key: value
+                for key, value in merged_headers.items()
+                if not key.lower().startswith("x-litellm-response-cost")
             }
         )
 
