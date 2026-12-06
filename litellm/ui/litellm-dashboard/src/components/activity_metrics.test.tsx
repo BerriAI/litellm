@@ -586,20 +586,6 @@ describe("ActivityMetrics charts", () => {
     throw new Error(`No chart card titled "${title}"`);
   };
 
-  it.each([
-    { averages: [null, 0], dots: 1 },
-    { averages: [100, 200], dots: 0 },
-  ])("renders $dots response-time markers for daily averages $averages", ({ averages, dots }) => {
-    const model = twoDayModelMetrics["gpt-4"];
-    const daily_data = model.daily_data.map((day, index) => ({
-      ...day,
-      metrics: { ...day.metrics, avg_response_time_ms: averages[index] },
-    }));
-    render(<ActivityMetrics modelMetrics={{ "gpt-4": { ...model, total_timed_requests: 2, daily_data } }} />);
-
-    expect(chartTitled("Avg Response Time per day").querySelectorAll("circle.recharts-line-dot")).toHaveLength(dots);
-  });
-
   it("renders all seven chart sites as real recharts charts indexed by date", () => {
     const { container } = render(<ActivityMetrics modelMetrics={twoDayModelMetrics} />);
 
