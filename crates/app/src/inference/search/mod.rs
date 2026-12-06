@@ -16,4 +16,6 @@ pub use probe::{ProbeCheck, ProbeError, ProbeReport, SearchToolProbe, SearchTool
 pub use litellm_ports::config::Grantee;
 pub use litellm_ports::platform::PolicyHolder;
 pub use litellm_ports::platform::{SearchToolGrant, SearchToolSettings, StoredSearchTool};
-pub use service::{CreateSearchTool, SearchToolError, SearchToolFlows, SearchToolService};
+pub use service::{
+    CallableSearchTool, CreateSearchTool, SearchToolError, SearchToolFlows, SearchToolService,
+};

@@ -6618,7 +6618,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（已决定�
 | `sandbox-profiles`、`sandbox-tools` | CRUD | platform_admin / org_admin（只能收紧） | 无（旧为配置） |
 | `harness`（数据面 `/v1/harness/*`） | 会话、turn、审批 | key 加 `allowed_harnesses` | 无（旧为 SDK） |
 | `agents`（含 identity、kill-switch、make-public、discover）、`verified-subjects` | CRUD 与动作 | platform_admin / org_admin；make-public 只允许 platform_admin | `/v1/agents*`、`/v1/a2a/discover`、`/agent/daily/activity` |
-| `search-tools`（含 test-connection、providers） | CRUD | platform_admin / org_admin；列表允许成员（对等） | `/search_tools/*` |
+| `search-tools`（含 test-connection、providers） | CRUD | platform_admin / org_admin；列表允许成员（对等）。[用户裁定 2026-12-06：ruling 86] 成员与 team_admin 经 `GET /admin/v1/search-tools/callable` 列出本团队可见的工具（本组织自有的，以及授予本组织或本团队的全局工具；范围取 `visible_scope`，与 `authorize` 同一规则），每项只含调用所需字段 `id`、`owner_org_id`、`name`、`provider`、`info`，不含 credential id、params、fallbacks 与版本；其他团队或组织的工具不出现，viewer 与 project_admin 无权（403）；创建、修改、删除与授予仍只属 platform_admin / org_admin。矩阵行见 `authz_matrix.toml`，用例 `app::inference::search::a_member_lists_only_its_teams_tools_with_callable_fields_and_writes_nothing`、`http_identity::admin_search_tools::a_member_lists_callable_tools_without_credential_or_settings_and_cannot_write` | `/search_tools/*` |
 | `telemetry/settings`、`telemetry/reports`（附录 A.4：不适用，§16.1） | 读写 | platform_admin；读允许 platform_viewer | `/telemetry/*` |
 | `workflows/runs`（含 events、messages） | CRUD | `workflows:write` scope；读见 8.23.14 | `/v1/workflows/*` |
 | `claude-code-plugins` | CRUD、enable、disable | platform_admin / org_admin | `/claude-code/*` |

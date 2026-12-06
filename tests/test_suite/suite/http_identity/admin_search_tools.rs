@@ -387,3 +387,98 @@ async fn test_connection_maps_rate_limit_and_missing_tool() {
     let missing = probe_reply(Err(ProbeError::Tool(SearchToolError::NotFound))).await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }
+
+/// Ruling 86: `GET /admin/v1/search-tools/callable` lets a team member list its team's tools with
+/// the callable fields only (no credential id, no settings, no fallbacks, no version); the
+/// management routes stay refused to the member and the viewer reads nothing.
+#[tokio::test]
+async fn a_member_lists_callable_tools_without_credential_or_settings_and_cannot_write() {
+    bounded(async {
+        let env = env("search_http_callable").await;
+        let team = litellm_domain::ids::TeamId::new(env.ids.team);
+        let member = router(
+            env.ids.user,
+            RoleGrant {
+                role: Role::Member,
+                scope: RoleScope::Team(team),
+            },
+            &env.pools,
+        );
+        let viewer = router(
+            env.ids.user,
+            RoleGrant {
+                role: Role::Viewer,
+                scope: RoleScope::Team(team),
+            },
+            &env.pools,
+        );
+        let credential = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO credentials (id, owner_org, name, credential_kind, ciphertext,
+                                      wrapped_dek, kek_id)
+             VALUES ($1, NULL, 'platform-search', 'api_key', $2, $3, 'kek')",
+            to_uuid(credential),
+            b"canary-ciphertext".as_slice(),
+            b"w".as_slice()
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let created = Req::post("/admin/v1/search-tools")
+            .json(&json!({"name": "web", "provider": "brave", "credential_id": credential,
+                          "params": {"country": "us"}, "info": {"description": "the web"}}))
+            .send(&env.platform)
+            .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let id = body_json(created).await["id"].as_str().unwrap().to_owned();
+        let none_yet = body_json(
+            Req::get("/admin/v1/search-tools/callable")
+                .send(&member)
+                .await,
+        )
+        .await;
+        assert_eq!(
+            none_yet["items"],
+            json!([]),
+            "an ungranted global tool is hidden"
+        );
+        let grant = Req::post(&format!("/admin/v1/search-tools/{id}/grants"))
+            .json(&json!({"kind": "team", "id": team}))
+            .send(&env.platform)
+            .await;
+        assert_eq!(grant.status(), StatusCode::CREATED);
+
+        let listed = Req::get("/admin/v1/search-tools/callable")
+            .send(&member)
+            .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed = body_json(listed).await;
+        assert_eq!(
+            listed["items"],
+            json!([{"id": id, "owner_org_id": null, "name": "web", "provider": "brave",
+                    "info": {"description": "the web"}}])
+        );
+        let text = listed.to_string();
+        let credential_text = credential.to_string();
+        for leaked in [credential_text.as_str(), "country", "canary-ciphertext"] {
+            assert!(!text.contains(leaked), "`{leaked}` reached a member");
+        }
+
+        let refused = Req::get("/admin/v1/search-tools/callable")
+            .send(&viewer)
+            .await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let write = Req::post("/admin/v1/search-tools")
+            .json(&json!({"name": "mine", "provider": "brave",
+                          "owner_org_id": OrgId::new(env.ids.org)}))
+            .send(&member)
+            .await;
+        assert_eq!(write.status(), StatusCode::FORBIDDEN);
+        let delete = Req::new(Method::DELETE, &format!("/admin/v1/search-tools/{id}"))
+            .send(&member)
+            .await;
+        assert!(delete.status().is_client_error(), "{}", delete.status());
+        env.close().await;
+    })
+    .await;
+}

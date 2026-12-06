@@ -500,8 +500,8 @@ rows = [
   ["member", "own_object", "PolicyAttachments", "write", "deny"],
   ["viewer", "own_team", "PolicyAttachments", "read", "deny"],
   ["billing_admin", "platform", "PolicyAttachments", "read", "deny"],
-  # search tools (design 8.23.26: platform_admin / org_admin write). The design's "列表允许成员" is not
-  # served through this resource today, so no member read row is pinned here (lane report, DESIGN-GAP)
+  # search tools (design 8.23.26: platform_admin / org_admin write; [用户裁定 2026-12-06：ruling 86] a member and a
+  # team_admin read the tools their own team can see, callable fields only, never another team's; viewer reads none)
   ["platform_admin", "platform", "SearchTools", "write", "allow"],
   ["platform_admin", "other_org", "SearchTools", "write", "allow"],
   ["platform_viewer", "platform", "SearchTools", "read", "allow"],
@@ -517,6 +517,19 @@ rows = [
   ["member", "own_object", "SearchTools", "write", "deny"],
   ["viewer", "own_team", "SearchTools", "write", "deny"],
   ["billing_admin", "platform", "SearchTools", "write", "deny"],
+  ["member", "own_team", "SearchTools", "read", "allow"],
+  ["member", "own_team", "SearchTools", "write", "deny"],
+  ["member", "own_object", "SearchTools", "read", "allow"],
+  ["member", "other_team_same_org", "SearchTools", "read", "deny"],
+  ["member", "own_org", "SearchTools", "read", "deny"],
+  ["member", "other_org", "SearchTools", "read", "deny"],
+  ["team_admin", "own_team", "SearchTools", "read", "allow"],
+  ["team_admin", "other_team_same_org", "SearchTools", "read", "deny"],
+  ["team_admin", "own_org", "SearchTools", "read", "deny"],
+  ["team_admin", "other_org", "SearchTools", "read", "deny"],
+  ["viewer", "own_team", "SearchTools", "read", "deny"],
+  ["project_admin", "own_project", "SearchTools", "read", "deny"],
+  ["billing_admin", "platform", "SearchTools", "read", "deny"],
   # sandbox profiles and tools (design 8.23.6, 8.23.26: platform_admin / org_admin, an organization only
   # narrows); sandbox instances (design 8.10.23: list and forced reclaim are platform_admin's; platform_viewer
   # reads everything, 6.2)
