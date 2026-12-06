@@ -725,7 +725,7 @@ async fn a_primary_pool_whose_sessions_turn_read_only_is_rebuilt_with_a_doubling
 #[tokio::test]
 async fn rds_iam_pools_connect_to_real_rds_with_a_signed_token() {
     let Some(env) = live::require(
-        "infra_postgres::pools::rds_iam_pools_connect_to_real_rds_with_a_signed_token",
+        &litellm_test_suite::test_id!(),
         &[
             "LITELLM_TEST_AWS_REGION",
             "LITELLM_TEST_RDS_HOST",
