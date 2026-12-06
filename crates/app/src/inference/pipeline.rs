@@ -248,6 +248,24 @@ fn invalid(reason: &str) -> AppError {
     }
 }
 
+/// User ruling 2026-12-06 (ruling 77): an output cap the client asks for (`max_tokens` or its
+/// protocol's equivalent) above the most the group's models can produce is refused with 400
+/// naming the limit, never lowered to it. A group whose capacity is unknown takes the value as
+/// asked.
+fn check_requested_output(
+    requested: Option<u64>,
+    capacity: Option<u64>,
+) -> Result<(), AppError> {
+    match (requested, capacity) {
+        (Some(asked), Some(limit)) if asked > limit => Err(AppError::InvalidRequest {
+            reason: format!(
+                "the requested output cap of {asked} tokens is above the model's limit of {limit} tokens"
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Whether a request offers the model tools or functions to call.
 fn offers_tools(request: &Value) -> bool {
     ["tools", "functions"].iter().any(|key| {
@@ -1703,12 +1721,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     ) -> Result<u64, AppError> {
         let admission = &self.svc.admission;
         let Some(state) = smart else {
-            return Ok(admission.max_output(
-                principal,
-                group,
-                max_tokens,
-                context_capacity(snapshot, rows, captured),
-            )?);
+            let capacity = context_capacity(snapshot, rows, captured);
+            check_requested_output(max_tokens, capacity)?;
+            return Ok(admission.max_output(principal, group, max_tokens, capacity)?);
         };
         let mut largest: Option<u64> = None;
         let mut refusal = None;

@@ -414,8 +414,11 @@ async fn request_credential_failures_do_not_cool_down_the_shared_deployment() {
     .await;
 }
 
+/// User ruling 2026-12-06 (ruling 77): `max_tokens` and `max_completion_tokens` above the model's
+/// capacity are refused with 400 naming the limit, never lowered; nothing reaches the provider.
+/// The request's cap is the smaller of the two, so both above capacity is what refuses it.
 #[tokio::test]
-async fn both_output_caps_are_tightened() {
+async fn both_output_caps_above_capacity_are_refused() {
     bounded(async {
         let mut rig = Rig::open("inf_both_caps", Setup::default()).await;
         stubbed(&mut rig, "capped").await;
@@ -429,20 +432,22 @@ async fn both_output_caps_are_tightened() {
             .and_then(|catalog| catalog.entry(PRICED_MODEL))
             .and_then(|entry| entry.capabilities.max_output_tokens)
             .unwrap();
-        rig.call(
-            serde_json::json!({"model": "capped", "max_tokens": 100_000_000u64,
-                               "max_completion_tokens": 90_000_000u64,
-                               "messages": [{"role": "user", "content": "hi"}]}),
-            &[],
-        )
-        .await
-        .unwrap();
-        let (plain, completion) = {
-            let seen = rig.stub.seen.lock().unwrap();
-            (seen[0].max_tokens, seen[0].max_completion_tokens)
-        };
-        assert_eq!(plain, Some(capacity));
-        assert_eq!(completion, Some(capacity));
+        for (plain, completion) in [(capacity + 1, capacity + 2), (capacity + 2, capacity + 1)] {
+            let outcome = rig
+                .call(
+                    serde_json::json!({"model": "capped", "max_tokens": plain,
+                                       "max_completion_tokens": completion,
+                                       "messages": [{"role": "user", "content": "hi"}]}),
+                    &[],
+                )
+                .await;
+            assert!(
+                matches!(&outcome, Err(AppError::InvalidRequest { reason })
+                    if reason.contains(&capacity.to_string())),
+                "{plain}/{completion}: {outcome:?}"
+            );
+        }
+        assert!(rig.stub.seen.lock().unwrap().is_empty(), "nothing reached the provider");
         rig.close().await;
     })
     .await;
@@ -650,7 +655,7 @@ async fn the_frozen_request_keeps_no_litellm_object_or_request_key() {
             .await;
         rig.publish().await;
         rig.call(
-            serde_json::json!({"model": "clean", "max_tokens": 77_000_000u64,
+            serde_json::json!({"model": "clean", "max_tokens": 77u64,
                                "messages": [{"role": "user", "content": "hi"}],
                                "litellm": {"credentials": {"api_key": "caller-secret-key"},
                                            "spend_metadata": {"a": 1}}}),
@@ -665,10 +670,6 @@ async fn the_frozen_request_keeps_no_litellm_object_or_request_key() {
             assert!(
                 !text.contains("litellm") && !text.contains("caller-secret-key"),
                 "{text}"
-            );
-            assert!(
-                !text.contains("77000000"),
-                "the loose cap must not survive: {text}"
             );
         }
         rig.close().await;

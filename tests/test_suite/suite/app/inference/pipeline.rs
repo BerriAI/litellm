@@ -403,10 +403,13 @@ async fn an_unpriced_model_is_refused_under_no_soft_or_hard_budget() {
     }
 }
 
+/// User ruling 2026-12-06 (ruling 77, replaces D-T5): a client `max_tokens` above the model's
+/// output capacity is refused with 400 naming the limit, never lowered and sent upstream; a cap
+/// within capacity is sent unchanged.
 #[tokio::test]
-async fn chat_max_tokens_above_capacity_is_tightened() {
+async fn chat_max_tokens_above_capacity_is_refused_with_the_limit_named() {
     bounded(async {
-        let mut rig = Rig::open("inf_tighten", Setup::default()).await;
+        let mut rig = Rig::open("inf_cap_refused", Setup::default()).await;
         let group = rig
             .group("capped", ModelGroupKind::Exact, quick(|_| {}))
             .await;
@@ -419,22 +422,6 @@ async fn chat_max_tokens_above_capacity_is_tightened() {
         )
         .await;
         rig.publish().await;
-        let outcome = rig
-            .call(
-                json!({"model": "capped", "max_tokens": 100_000_000,
-                       "messages": [{"role": "user", "content": "hi"}],
-                       "litellm": {"num_retries": 0}}),
-                &[],
-            )
-            .await;
-        assert!(matches!(outcome, Err(AppError::Upstream(_))), "{outcome:?}");
-        let sent = body_of(&proxy.captured_requests()[0])["max_tokens"]
-            .as_u64()
-            .unwrap();
-        assert!(
-            sent < 100_000_000,
-            "the client's cap was sent upstream: {sent}"
-        );
         let capacity = rig
             .stack
             .running
@@ -445,7 +432,34 @@ async fn chat_max_tokens_above_capacity_is_tightened() {
             .and_then(|catalog| catalog.entry("mistral/mistral-small-latest"))
             .and_then(|entry| entry.capabilities.max_output_tokens)
             .unwrap();
-        assert_eq!(sent, capacity, "the catalog's output capacity of the model");
+        let outcome = rig
+            .call(
+                json!({"model": "capped", "max_tokens": capacity + 1,
+                       "messages": [{"role": "user", "content": "hi"}],
+                       "litellm": {"num_retries": 0}}),
+                &[],
+            )
+            .await;
+        assert!(
+            matches!(&outcome, Err(AppError::InvalidRequest { reason })
+                if reason.contains(&capacity.to_string())),
+            "{outcome:?}"
+        );
+        assert!(proxy.captured_requests().is_empty(), "nothing went upstream");
+        assert_eq!(rig.stack.operations().await, 0, "nothing was reserved");
+        let at_limit = rig
+            .call(
+                json!({"model": "capped", "max_tokens": capacity,
+                       "messages": [{"role": "user", "content": "hi"}],
+                       "litellm": {"num_retries": 0}}),
+                &[],
+            )
+            .await;
+        assert!(matches!(at_limit, Err(AppError::Upstream(_))), "{at_limit:?}");
+        let sent = body_of(&proxy.captured_requests()[0])["max_tokens"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(sent, capacity, "a cap at the limit is sent as asked");
         let small = rig
             .call(
                 json!({"model": "capped", "max_tokens": 7,

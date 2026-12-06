@@ -181,7 +181,7 @@
 | D4 | **E-FR-1 S2：`AdmissionService` 是调用路径账本编排的唯一入口**；删除 `app::billing::Billing`；其 `settle_end`/`settle_partial` 的定价逻辑改为纯函数 `billing::settle_item_for_end(op, end, detail, &Pricing) -> Result<SettleItem, BillingError>`、`billing::settle_item_partial(op, e, admitted_prompt, detail, &Pricing) -> Result<SettleItem, BillingError>`，由管道组装后交 `AdmissionService::settle`；人工结案移入 `billing::ManualResolution<R>::{resolve_as, resolve_not_executed_as}`（不是调用编排） | 两个入口会各自演化出不同的补偿/租约语义；`AdmissionService` 已承担许可、租约与补偿 | 2 |
 | D5 | **E-FR-1 N2**：infra-postgres 所有 id 生成（operation、event、reservation、outbox、catalog、end user、partition 报告）改经构造时注入的 `Arc<dyn IdGen>`；删除 infra 中全部 `Ulid::new()` | §11 只有 `Clock`/`IdGen` 可替换；回放需要确定性 id | 2 |
 | D6 | **E-T24-1：引入 `EndpointFamily::Provisioned`**（持久化名 `provisioned`），PTU 固定成本计提改用它 | PTU 不是 chat 调用，按族统计计入 chat 会虚增 chat 用量；加法变更、无存量数据（删除重建） | 2 |
-| D7 | **E-T21-5：发往上游的 `max_tokens` 一律用收紧后的输出上界**（`AdmissionService::max_output` 的结果，按 spec `output_cap_param` 改名）；客户端值被收紧时写 trace `litellm.output_cap_tightened = true`；parity 用例 `chat_max_tokens_above_capacity_is_tightened` 记录与旧系统（原值透传）的差异 | §8.2"必须将输出限制实际传给上游"——上界所用的值必须是上游执行的值；附录 A.3.3.1 增 D-T5 行 | 21、45 |
+| D7 | **[用户裁定 2026-12-06：ruling 77] 已取代：客户端输出上限超过容量时 400 拒绝并写明上限，不收紧；用例 `chat_max_tokens_above_capacity_is_refused_with_the_limit_named`。** 原文：| D7 | **E-T21-5：发往上游的 `max_tokens` 一律用收紧后的输出上界**（`AdmissionService::max_output` 的结果，按 spec `output_cap_param` 改名）；客户端值被收紧时写 trace `litellm.output_cap_tightened = true`；parity 用例 `chat_max_tokens_above_capacity_is_tightened` 记录与旧系统（原值透传）的差异 | §8.2"必须将输出限制实际传给上游"——上界所用的值必须是上游执行的值；附录 A.3.3.1 增 D-T5 行 | 21、45 |
 | D8 | **E-T21-2/E-T23-2：`[ratelimit] fail_open`（默认 false）随请求路径接线**；`LocalLimiter` 的存活实例数由 server 中一个每 15 s 的循环读 `InstanceRegistry::live_instances(ttl)` 写入 `watch::Sender<u32>`（与心跳同周期，读失败保持上次值并 WARN） | 唯一读者在 P3 才有调用方 | 26 |
 | D9 | **E-T21-4：`x-litellm-priority` 与 `litellm.priority`**（A.3.13.1，`Narrow`）解析为 class 标签填入 `CallPlan.requested_class`；只能降级由 domain `effective_class` 保证；头体冲突 400 | 单一来源 | 8、21 |
 | D10 | **AdmissionFailure / AppError → HTTP**（E-T21-1）：错误码只取 `AdmissionFailure::code()`；`unavailable()` → 503 `server_error`/`api_error`；`InvalidPlan` → 500 并记 ERROR `invalid_plan`；429 写 `Retry-After`（整数秒，向上取整）与 `retry-after-ms`，`reset_at` 写 `x-ratelimit-reset-*`，`limit_is_zero` 不写两者；限流头取最紧作用域（P2 `RateLimitHeaders`）；完整映射表见 Task 24 | §4.3、§6.5、A.3.3.1 | 24 |
@@ -1235,3 +1235,14 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 ### 双向审查结论（ruling 71 补行）
 
 **核对范围**：本节三行与设计 §8.4.2.2、§8.4.2.3、§11 测试表行的 ruling 71 回写。**正向**：三个设计条目各有一行。**反向**：本节只追加 unpriced-admission lane 的实现，均可追溯到上述条目。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 77，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.2 输出上界收紧（E-T21-5）回写：客户端输出上限超过容量 400 拒绝 | D7 取代：`app::inference::pipeline::check_requested_output`（`output_cap_over` 非 router 路径，准入前）；测试 `app::inference::pipeline::chat_max_tokens_above_capacity_is_refused_with_the_limit_named`、`app::inference::success::both_output_caps_above_capacity_are_refused` | 已实现，待编译验证 |
+| 附录 A.3.3.1 D-T5 行 | 同上 | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 77 补行）
+
+**核对范围**：本节两行与设计 §8.2 E-T21-5 段、A.3.3.1 D-T5 行的 ruling 77 回写。**正向**：两个设计条目各有一行。**反向**：本节只追加该拒绝的实现，可追溯。**不匹配清单**：fallback 组重新收紧与 smart router 档位上限未改（DESIGN-GAP，已在设计回写中标出）。

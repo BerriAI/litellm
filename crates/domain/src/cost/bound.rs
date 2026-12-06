@@ -331,7 +331,9 @@ pub fn unit_upper_bound(unit: BoundUnit, inp: &BoundInputs) -> Result<Quantity, 
 /// `max_tokens`, else the model group's `default_max_output_tokens`, else the served model's
 /// context (output) capacity; with none of them the output is unboundable, so a hard-budget
 /// scope rejects the call. A known context capacity also caps the chosen value: the model never
-/// produces more, so neither the reservation nor the cap sent upstream exceeds it.
+/// produces more, so neither the reservation nor the cap sent upstream exceeds it. The request
+/// pipeline refuses a client cap above the requested group's capacity with 400 naming the limit
+/// before it gets here (user ruling 2026-12-06, ruling 77).
 pub fn output_cap(
     max_tokens: Option<u64>,
     group_default: Option<u64>,
