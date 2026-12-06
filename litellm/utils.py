@@ -1126,10 +1126,20 @@ def is_gemini_tts_model(model: str) -> bool:
     return "gemini" in model_name and "tts" in model_name
 
 
+_ASYNC_CALL_FLAGS: Final = (
+    "aembedding",
+    "atext_completion",
+    "acompletion",
+    "aimg_generation",
+    "atranscription",
+    "arerank",
+    "_arealtime",
+)
 _THOUGHT_SIGNATURE_CALL_TYPES: Final = frozenset(
     {CallTypes.completion.value, CallTypes.acompletion.value, CallTypes.anthropic_messages.value}
 )
 _MESSAGE_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_TOOL_CALL_SEQUENCE: Final = TypeAdapter(Sequence[object])
 
 
 class _ToolCallIdRef(BaseModel):
@@ -1171,7 +1181,7 @@ def _unsigned_tool_call(call: object, separator: str) -> object:
 
 def _unsigned_tool_calls(value: object, separator: str) -> object:
     try:
-        calls: Final = _TOOL_LIST.validate_python(value, strict=True)
+        calls: Final = _TOOL_CALL_SEQUENCE.validate_python(value, strict=True)
     except ValidationError:
         return value
     return [_unsigned_tool_call(call, separator) for call in calls]
@@ -1204,8 +1214,23 @@ def _target_provider(model: str, declared: object) -> str | None:
         return None
 
 
+def _keeps_thought_signatures(model: str, provider: str | None, base_model: object) -> bool:
+    if _is_gemini_model(model, provider):
+        return True
+    if provider not in ("vertex_ai", "vertex_ai_beta"):
+        return False
+    from litellm.llms.vertex_ai.common_utils import uses_vertex_gemini_api
+
+    return uses_vertex_gemini_api(model.removeprefix(f"{provider}/"), {"base_model": base_model})
+
+
 def messages_without_foreign_thought_signatures(
-    call_type: str, model: object, messages: object, custom_llm_provider: object
+    call_type: str,
+    model: object,
+    messages: object,
+    custom_llm_provider: object,
+    *,
+    base_model: object = None,
 ) -> Sequence[object] | None:
     """Messages with Gemini thought signatures cut from tool call ids, or None when the call's target keeps them.
 
@@ -1222,7 +1247,7 @@ def messages_without_foreign_thought_signatures(
         tool_call_id is not None and THOUGHT_SIGNATURE_SEPARATOR in tool_call_id
         for tool_call_id in itertools.chain.from_iterable(map(_tool_call_ids, message_list))
     )
-    if not signed or _is_gemini_model(model, _target_provider(model, custom_llm_provider)):
+    if not signed or _keeps_thought_signatures(model, _target_provider(model, custom_llm_provider), base_model):
         return None
     verbose_logger.debug("Removing thought signatures from tool call IDs for non-Gemini model %s", model)
     return [_unsigned_message(message, THOUGHT_SIGNATURE_SEPARATOR) for message in message_list]
@@ -2562,6 +2587,7 @@ def client(original_function):
                 _OPAQUE_VALUE.validate_python(model),
                 _OPAQUE_VALUE.validate_python(kwargs.get("messages")),
                 _OPAQUE_VALUE.validate_python(kwargs.get("custom_llm_provider")),
+                base_model=_OPAQUE_VALUE.validate_python(kwargs.get("base_model")),
             )
             if signature_free_messages is not None:
                 kwargs["messages"] = signature_free_messages
@@ -2597,17 +2623,10 @@ def client(original_function):
                 f"SYNC kwargs[caching]: {kwargs.get('caching', False)}; litellm.cache: {litellm.cache}; kwargs.get('cache')['no-cache']: {kwargs.get('cache', {}).get('no-cache', False)}"
             )
             if (
-                (
-                    (kwargs.get("caching", None) is None and litellm.cache is not None)
-                    or kwargs.get("caching", False) is True
-                )
-                and kwargs.get("aembedding", False) is not True
-                and kwargs.get("atext_completion", False) is not True
-                and kwargs.get("acompletion", False) is not True
-                and kwargs.get("aimg_generation", False) is not True
-                and kwargs.get("atranscription", False) is not True
-                and kwargs.get("arerank", False) is not True
-                and kwargs.get("_arealtime", False) is not True
+                (kwargs.get("caching", None) is None and litellm.cache is not None)
+                or kwargs.get("caching", False) is True
+            ) and not any(
+                kwargs.get(flag) is True for flag in _ASYNC_CALL_FLAGS
             ):  # allow users to control returning cached responses from the completion function
                 # checking cache
                 verbose_logger.debug("INSIDE CHECKING SYNC CACHE")
@@ -2852,6 +2871,7 @@ def client(original_function):
                 _OPAQUE_VALUE.validate_python(model),
                 _OPAQUE_VALUE.validate_python(kwargs.get("messages")),
                 _OPAQUE_VALUE.validate_python(kwargs.get("custom_llm_provider")),
+                base_model=_OPAQUE_VALUE.validate_python(kwargs.get("base_model")),
             )
             if signature_free_messages is not None:
                 kwargs["messages"] = signature_free_messages
