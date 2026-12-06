@@ -31695,7 +31695,10 @@
         "output_cost_per_token_flex": 1.25e-06,
         "output_cost_per_token_priority": 4.5e-06,
         "supports_audio_input": true,
-        "supports_image_size": false
+        "supports_image_size": false,
+        "deprecation_date": "2026-12-01",
+        "successor_model": "gemini/gemini-3.5-flash-lite",
+        "routes_to_successor": true
     },
     "gemini/gemini-2.5-flash-image": {
         "cache_read_input_token_cost": 3e-08,
@@ -32255,7 +32258,10 @@
         "input_cost_per_token_flex": 6.25e-07,
         "output_cost_per_token_batches": 5e-06,
         "output_cost_per_token_flex": 5e-06,
-        "supports_url_context": true
+        "supports_url_context": true,
+        "deprecation_date": "2026-12-01",
+        "successor_model": "gemini/gemini-3.8-flash",
+        "routes_to_successor": true
     },
     "gemini/gemini-2.5-computer-use-preview-10-2025": {
         "deprecation_date": "2026-07-28",
@@ -32400,6 +32406,7 @@
         "supports_audio_input": true,
         "supports_audio_output": false,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_parallel_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -32739,6 +32746,7 @@
         "supports_audio_output": false,
         "supports_audio_input": true,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_parallel_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
