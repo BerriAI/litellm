@@ -92,10 +92,10 @@ describe("ResourceActivity", () => {
           { ...day, date: "2026-11-02", metrics: { ...day.metrics, timed_requests: 1, total_response_time_ms: 0 } },
         ],
       });
-      const { container } = render(<ResourceActivity scope="model" id="example-model" />);
+      render(<ResourceActivity scope="model" id="example-model" />);
 
-      expect(await screen.findByText("Avg Response Time per day")).toBeInTheDocument();
-      expect(container.querySelectorAll("circle.recharts-line-dot")).toHaveLength(markers);
+      const title = await screen.findByRole("heading", { name: "Avg Response Time per day" });
+      expect(title.closest("section")?.querySelectorAll("circle.recharts-line-dot")).toHaveLength(markers);
     },
   );
 
