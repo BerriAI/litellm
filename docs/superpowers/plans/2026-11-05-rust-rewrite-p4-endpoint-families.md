@@ -1107,7 +1107,7 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 
 ## 追加任务：responses_api_deployment（2026-12-06，用户裁定 ruling 69）
 
-### Task 30: 续接请求先路由到父 Response 的 deployment（附录 A.3.6 `responses_api_deployment`，§8.3、§8.15）
+### Task 34: 续接请求先路由到父 Response 的 deployment（附录 A.3.6 `responses_api_deployment`，§8.3、§8.15）
 
 **Files:**
 - Modify: `crates/domain/src/router/select.rs`（`SelectionInput::origin_target`，在亲和之前、只在通过 ①–④ 的候选中生效）
@@ -1126,16 +1126,16 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 
 | 设计条目 | 本计划中的对应 | 归属与说明 |
 |---|---|---|
-| §8.3 候选选择流程：父 Response 的 deployment 在 ⑤ 亲和之前、只在通过 ①–④ 时生效 | Task 30 | P4，ruling 69 |
-| §8.3 连续性域：父 deployment 不越过连续性域 | Task 30 | P4，ruling 69 |
-| §8.15 续接：父行先通过可见性检查，再读出 `origin_deployment_id` | Task 30 | P4，ruling 69 |
-| 附录 A.3.6 `responses_api_deployment` 行 | Task 30 | P4，ruling 69 |
+| §8.3 候选选择流程：父 Response 的 deployment 在 ⑤ 亲和之前、只在通过 ①–④ 时生效 | Task 34 | P4，ruling 69 |
+| §8.3 连续性域：父 deployment 不越过连续性域 | Task 34 | P4，ruling 69 |
+| §8.15 续接：父行先通过可见性检查，再读出 `origin_deployment_id` | Task 34 | P4，ruling 69 |
+| 附录 A.3.6 `responses_api_deployment` 行 | Task 34 | P4，ruling 69 |
 
 ### 双向审查结论（ruling 69）
 
-**核对范围**：设计 §8.3 候选选择与连续性域条目、§8.15 续接、附录 A.3.6 `responses_api_deployment` 行与 ruling 69 段；本节 Task 30。
+**核对范围**：设计 §8.3 候选选择与连续性域条目、§8.15 续接、附录 A.3.6 `responses_api_deployment` 行与 ruling 69 段；本节 Task 34。
 
-**正向**：ruling 69 的每条要求（健康时钉选、不健康/不在组内/已移除时回到正常路由、不扩大 group、不越过连续性域、不绕过父资源可见性）在 Task 30 Step 1 都有用例。**反向**：Task 30 的每个改动文件都追溯到上表四行，无超范围项。**不匹配清单**：无。
+**正向**：ruling 69 的每条要求（健康时钉选、不健康/不在组内/已移除时回到正常路由、不扩大 group、不越过连续性域、不绕过父资源可见性）在 Task 34 Step 1 都有用例。**反向**：Task 34 的每个改动文件都追溯到上表四行，无超范围项。**不匹配清单**：无。
 
 ## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 97，unpriced-admission lane）
 
