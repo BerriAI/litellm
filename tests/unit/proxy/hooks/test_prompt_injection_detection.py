@@ -439,3 +439,27 @@ async def test_prompt_injection_llm_eval():
         pytest.fail(f"Expected the call to fail")
     except Exception as e:
         pass
+
+
+
+@pytest.mark.asyncio
+async def test_prompt_injection_detection_fails_closed_on_unexpected_error(monkeypatch):
+    """Unexpected errors during detection must fail closed rather than returning None."""
+    from unittest.mock import AsyncMock
+
+    from litellm.proxy.hooks.prompt_injection_detection import _PROXY_PromptInjectionDetection
+
+    hook = _PROXY_PromptInjectionDetection()
+    monkeypatch.setattr(
+        hook,
+        "check_user_input_similarity_off_loop",
+        AsyncMock(side_effect=RuntimeError("unexpected detector failure")),
+    )
+
+    with pytest.raises(RuntimeError, match="unexpected detector failure"):
+        await hook.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+            cache=DualCache(),
+            data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]},
+            call_type="completion",
+        )

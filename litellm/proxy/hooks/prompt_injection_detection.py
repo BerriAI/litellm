@@ -216,6 +216,9 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             verbose_proxy_logger.exception(
                 "litellm.proxy.hooks.prompt_injection_detection.py::async_pre_call_hook(): Exception occured - %s", e
             )
+            # Fail closed on unexpected errors so malformed inputs or internal failures
+            # cannot silently bypass prompt injection detection.
+            raise
 
     async def async_moderation_hook(
         self,
