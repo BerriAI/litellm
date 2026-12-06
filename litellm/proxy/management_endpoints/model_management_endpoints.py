@@ -1209,7 +1209,7 @@ async def _raise_if_team_write_leaves_projects_short(
     projects: Final = await ProjectRepository(prisma_client).table.find_many(where={"team_id": team_id})
     listed: Final = frozenset(itertools.chain.from_iterable(project.models for project in projects))
     write: Final = TeamRouteWrite(replaced_id=replaced_id, model_info=written_model_info)
-    routed_params: Final = None if write.adds_no_route else written_params
+    routed_params: Final = None if "*" in public_name and write.adds_no_route else written_params
     served: Final = sorted(
         model for model in listed if team_write_serves(llm_router, team_id, public_name, model, write)
     )
@@ -2255,6 +2255,7 @@ async def _set_model_blocked_status(
     litellm_changed_by: str | None,
 ) -> LiteLLM_ProxyModelTable | None:
     from litellm.proxy.proxy_server import (
+        general_settings_view,
         litellm_proxy_admin_name,
         llm_router,
         prisma_client,
@@ -2303,6 +2304,20 @@ async def _set_model_blocked_status(
                 code=status.HTTP_404_NOT_FOUND,
                 param=None,
             )
+
+        await _raise_if_team_update_leaves_projects_short(
+            prisma_client=prisma_client,
+            general_settings=general_settings_view(),
+            llm_router=llm_router,
+            existing=db_model,
+            written_team_id=db_model.model_info.team_id,
+            written_name=db_model.model_info.team_public_model_name or db_model.model_name,
+            incoming_params=None,
+            remaining_params=db_model.litellm_params,
+            incoming_model_info=None,
+            clears_wildcard_order=False,
+            incoming_blocked=blocked,
+        )
 
         updated_model: Final = await ModelRepository(prisma_client).table.update(
             where={"model_id": data.model_id},

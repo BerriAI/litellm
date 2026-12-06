@@ -1721,6 +1721,42 @@ def test_team_model_write_adds_only_the_limits_its_new_route_requires(
     ) == frozenset(added)
 
 
+@pytest.mark.parametrize(
+    ("public_name", "model", "providers"),
+    [
+        pytest.param(
+            "media-latest", "media-latest", {"runwayml", "vertex_ai"}, id="a-named-route-keeps-its-paused-row"
+        ),
+        pytest.param("media-*", "media-latest", {"runwayml"}, id="a-wildcard-route-leaves-its-paused-row-out"),
+    ],
+)
+def test_team_route_after_a_write_counts_a_paused_sibling_only_on_a_named_route(
+    public_name: str, model: str, providers: set[str]
+):
+    from litellm.proxy.management_helpers.model_quota_policy import team_route_after_write
+
+    router: Final = litellm.Router(
+        model_list=[
+            _team_deployment(public_name, "t1", _RUNWAY_PARAMS),
+            {
+                "model_name": "model_name_media-team_t2",
+                "litellm_params": dict(_VERTEX_PARAMS),
+                "model_info": {
+                    "id": "t2",
+                    "team_id": "media-team",
+                    "team_public_model_name": public_name,
+                    "blocked": True,
+                },
+            },
+        ]
+    )
+
+    after: Final = team_route_after_write(router, "media-team", public_name, None, None, model)
+
+    assert after is not None
+    assert {deployment.provider for deployment in after.team_deployments} == providers
+
+
 def test_quota_route_of_an_alias_reads_the_team_deployments_its_target_routes_to():
     router: Final = litellm.Router(
         model_list=[

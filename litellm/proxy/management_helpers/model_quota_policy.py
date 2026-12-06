@@ -375,7 +375,9 @@ def team_route_after_write(
     kept: Final = tuple(
         deployment.get("litellm_params")
         for deployment in deployments
-        if _is_team_deployment(deployment) and _deployment_id(deployment) != replaced_id and not _is_paused(deployment)
+        if _is_team_deployment(deployment)
+        and _deployment_id(deployment) != replaced_id
+        and not ("*" in public_name and _is_paused(deployment))
     )
     team_params: Final = kept if written_params is None else (*kept, written_params)
     target: Final = _routable_name(llm_router, model)

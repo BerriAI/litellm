@@ -8572,6 +8572,31 @@ async def test_team_model_add_goes_through_when_its_projects_meet_the_new_route(
     assert "STORE_MODEL_IN_DB" in error.value.message
 
 
+@pytest.mark.parametrize("paused", [False, True], ids=["active", "paused"])
+@pytest.mark.asyncio
+async def test_named_team_model_add_is_checked_by_its_written_route_whether_or_not_paused(
+    monkeypatch: pytest.MonkeyPatch, paused: bool
+) -> None:
+    from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+    _use_quota_proxy(
+        monkeypatch, _media_team_db("jev-latest", {}), _quota_router("jev-latest", {"model": "openai/jev-latest"})
+    )
+
+    with pytest.raises(ProxyException) as error:
+        await add_new_model(
+            Deployment(
+                model_name="jev-latest",
+                litellm_params={**_TEAM_VERTEX, "rpm": 10, "tpm": 1000},
+                model_info={"team_id": "media-team"},
+                blocked=paused,
+            ),
+            _ADMIN,
+        )
+
+    assert error.value.message.startswith("projects video-gen list 'jev-latest' without a positive rpm and tpm quota")
+
+
 @pytest.mark.parametrize(
     ("paused", "outcome"),
     [
@@ -8910,6 +8935,103 @@ async def test_team_model_update_rejects_moving_to_a_provider_that_needs_limits_
 
     assert error.value.code == "400"
     assert error.value.message == _missing_limits_message("rpm and tpm", "media-latest")
+    prisma.db.litellm_proxymodeltable.update.assert_not_called()
+
+
+def _pause_route_proxy(monkeypatch: pytest.MonkeyPatch, team_id: str | None, paused: bool) -> MagicMock:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints import model_management_endpoints as endpoints
+
+    scope: Final = {"team_id": team_id, "team_public_model_name": "clips-*"} if team_id else {}
+    stored_name: Final = "model_name_media-team_team-row" if team_id else "clips-*"
+    params: Final = {"model": "vertex_ai/*", "vertex_project": "qa-project"}
+    row: Final = LiteLLM_ProxyModelTable(
+        model_id="team-row",
+        model_name=stored_name,
+        litellm_params=dict(params),
+        model_info={"id": "team-row", **scope},
+        blocked=paused,
+        created_by="admin",
+        updated_by="admin",
+    )
+    limits: Final = {"model_rpm_limit": {"clips-1": 5}, "model_tpm_limit": {"clips-1": 500}}
+    prisma: Final = _media_team_db("clips-1", limits)
+    prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=row)
+    prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=row)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": stored_name,
+                "litellm_params": dict(params),
+                "model_info": {"id": "team-row", **scope, "blocked": paused},
+            }
+        ]
+    )
+    _use_quota_proxy(monkeypatch, prisma, router)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(
+        endpoints, "clear_cache", AsyncMock(return_value=ReconcileOutcome(still_desired=None, live_after=None))
+    )
+    monkeypatch.setattr(endpoints, "create_object_audit_log", AsyncMock(return_value=None))
+    return prisma
+
+
+def _pause_route_call(blocked: bool) -> Awaitable[object]:
+    from litellm.proxy._types import BlockModelRequest
+    from litellm.proxy.management_endpoints.model_management_endpoints import block_model, unblock_model
+
+    handler: Final = block_model if blocked else unblock_model
+    return handler(
+        data=BlockModelRequest(model_id="team-row"),
+        http_request=MagicMock(),
+        user_api_key_dict=_ADMIN,
+        litellm_changed_by=None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("team_id", "blocked", "projects_read"),
+    [
+        pytest.param("media-team", True, 1, id="pausing-a-team-route"),
+        pytest.param("media-team", False, 1, id="resuming-a-team-route"),
+        pytest.param(None, True, 0, id="pausing-a-proxy-wide-route"),
+        pytest.param(None, False, 0, id="resuming-a-proxy-wide-route"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_block_routes_check_a_team_route_against_its_projects_before_saving(
+    monkeypatch: pytest.MonkeyPatch, team_id: str | None, blocked: bool, projects_read: int
+) -> None:
+    prisma: Final = _pause_route_proxy(monkeypatch, team_id, paused=not blocked)
+
+    await _pause_route_call(blocked)
+
+    assert prisma.db.litellm_projecttable.find_many.await_count == projects_read
+    assert prisma.db.litellm_proxymodeltable.update.await_args.kwargs["data"]["blocked"] is blocked
+
+
+@pytest.mark.parametrize("blocked", [True, False], ids=["block", "unblock"])
+@pytest.mark.asyncio
+async def test_block_routes_save_nothing_when_the_project_check_does_not_complete(
+    monkeypatch: pytest.MonkeyPatch, blocked: bool
+) -> None:
+    from litellm.proxy.management_endpoints import model_management_endpoints as endpoints
+
+    prisma: Final = _pause_route_proxy(monkeypatch, "media-team", paused=not blocked)
+    check: Final = AsyncMock(side_effect=RuntimeError("project check unavailable"))
+    monkeypatch.setattr(endpoints, "_raise_if_team_write_leaves_projects_short", check)
+
+    with pytest.raises(ProxyException):
+        await _pause_route_call(blocked)
+
+    received: Final = check.await_args.kwargs
+    assert (
+        received["team_id"],
+        received["public_name"],
+        received["replaced_id"],
+        received["written_params"]["model"],
+        received["written_model_info"]["blocked"],
+    ) == ("media-team", "clips-*", "team-row", "vertex_ai/*", blocked)
     prisma.db.litellm_proxymodeltable.update.assert_not_called()
 
 
