@@ -26,6 +26,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_runtime_chat_completions_is_default,
     get_bedrock_chat_config,
 )
+from litellm.litellm_core_utils import model_cost_table
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
 APPLICATION_INFERENCE_PROFILE_ARN = "arn:aws:bedrock:us-west-2:123412341234:application-inference-profile/a1b2c3"
@@ -1247,6 +1248,100 @@ def test_gpt_sampling_params_reach_aws_with_reasoning_effort_none(local_cost_map
     assert str(requests[0].url).endswith("/openai/v1/chat/completions")
     assert body["reasoning_effort"] == "none"
     assert {key: body[key] for key in GPT_PARAMS_TIED_TO_REASONING_OFF} == GPT_PARAMS_TIED_TO_REASONING_OFF
+
+
+_NO_SAMPLING_MODEL: Final = "us.example.no-sampling-model"
+
+
+@pytest.fixture
+def no_sampling_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(
+        model_cost_table.published(),
+        _NO_SAMPLING_MODEL,
+        {"litellm_provider": "bedrock_converse", "mode": "chat", "supports_sampling_params": False},
+    )
+
+
+@pytest.mark.parametrize("model", [_NO_SAMPLING_MODEL, f"us-east-1/{_NO_SAMPLING_MODEL}"])
+def test_sampling_flagged_row_refuses_or_drops_temperature_and_top_p_while_reasoning(
+    no_sampling_row: None, model: str
+) -> None:
+    request: Final = {"temperature": 0.2, "top_p": 0.9, "max_tokens": 64}
+    with pytest.raises(litellm.UnsupportedParamsError, match="temperature"):
+        AmazonBedrockRuntimeChatCompletionsConfig().map_openai_params(
+            non_default_params=request, optional_params={}, model=model, drop_params=False
+        )
+
+    mapped: Final = AmazonBedrockRuntimeChatCompletionsConfig().map_openai_params(
+        non_default_params=request, optional_params={}, model=model, drop_params=True
+    )
+
+    assert mapped == {"max_completion_tokens": 64}
+
+
+def test_sampling_flagged_row_keeps_temperature_and_top_p_at_an_effort_none_it_allows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        model_cost_table.published(),
+        _NO_SAMPLING_MODEL,
+        {
+            "litellm_provider": "bedrock_converse",
+            "mode": "chat",
+            "supports_sampling_params": False,
+            "supports_none_reasoning_effort": True,
+        },
+    )
+    monkeypatch.setattr(litellm, "bedrock_converse_models", {*litellm.bedrock_converse_models, _NO_SAMPLING_MODEL})
+    mapped: Final = AmazonBedrockRuntimeChatCompletionsConfig().map_openai_params(
+        non_default_params={"temperature": 0.2, "top_p": 0.9, "reasoning_effort": "none"},
+        optional_params={},
+        model=_NO_SAMPLING_MODEL,
+        drop_params=False,
+    )
+
+    assert {key: mapped.get(key) for key in ("temperature", "top_p")} == {"temperature": 0.2, "top_p": 0.9}
+
+
+def test_sampling_flagged_row_refuses_temperature_at_an_effort_none_it_does_not_allow(no_sampling_row: None) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match="temperature") as refused:
+        AmazonBedrockRuntimeChatCompletionsConfig().map_openai_params(
+            non_default_params={"temperature": 0.2, "reasoning_effort": "none"},
+            optional_params={},
+            model=_NO_SAMPLING_MODEL,
+            drop_params=False,
+        )
+
+    assert "reasoning_effort to 'none'" not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["us.openai.gpt-daybreak-blue-5.6-sol", "us.openai.gpt-daybreak-blue-99-example"],
+    ids=["listed-daybreak-row", "unlisted-daybreak-name"],
+)
+def test_daybreak_drops_every_param_its_gpt_base_refuses_while_reasoning(local_cost_map: None, model: str) -> None:
+    mapped: Final = AmazonBedrockRuntimeChatCompletionsConfig().map_openai_params(
+        non_default_params={**GPT_PARAMS_TIED_TO_REASONING_OFF, "max_tokens": 64},
+        optional_params={},
+        model=model,
+        drop_params=True,
+    )
+
+    assert mapped == {"max_completion_tokens": 64}
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["us.openai.gpt-5.6-sol", "us.openai.gpt-daybreak-blue-5.6-sol", "us.openai.gpt-daybreak-blue-99-example"],
+    ids=["gpt", "listed-daybreak-row", "unlisted-daybreak-name"],
+)
+def test_temperature_1_reaches_aws_while_reasoning(local_cost_map: None, model: str) -> None:
+    mapped: Final = AmazonBedrockRuntimeChatCompletionsConfig().map_openai_params(
+        non_default_params={"temperature": 1}, optional_params={}, model=model, drop_params=False
+    )
+
+    assert mapped == {"temperature": 1}
 
 
 def test_split_reasoning_tag_splits_leading_tag():

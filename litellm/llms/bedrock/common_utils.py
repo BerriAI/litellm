@@ -82,6 +82,7 @@ _ERROR_REQUEST_URL: Final = "https://docs.litellm.ai/docs"
 _OPENAI_FAMILY_MODEL_RE: Final = re.compile(r"(^|[./])openai\.")
 _OPENAI_GPT_VERSION_RE: Final = re.compile(r"(^|[./])openai\.gpt-(\d{1,3})(?!\d)(?:\.(\d{1,3})(?!\d))?")
 _BEDROCK_RUNTIME_CHAT_COMPLETIONS_DEFAULT_SINCE: Final = (5, 6)
+_OPENAI_DAYBREAK_MODEL_MARKER: Final = "gpt-daybreak-"
 _XAI_GROK_MODEL_RE: Final = re.compile(r"(^|[./])xai\.grok-")
 _BEDROCK_RUNTIME_CHAT_COMPLETIONS_ENDPOINT: Final = "/v1/chat/completions"
 BEDROCK_RUNTIME_OPENAI_CHAT_ROUTE_SUFFIXES: Final = (
@@ -1397,6 +1398,20 @@ def bedrock_converse_supports_tool_result_images(model: str) -> bool:
 def bedrock_model_is_openai_gpt(model: str) -> bool:
     """A GPT-5.x or GPT-6.x id, never GPT-OSS: the families whose sampling params AWS ties to reasoning being off."""
     return _openai_gpt_version(model) is not None
+
+
+def bedrock_model_is_openai_daybreak(model: str) -> bool:
+    return _OPENAI_DAYBREAK_MODEL_MARKER in model
+
+
+def bedrock_price_map_declares(model: str, flag: str) -> bool:
+    return any(entry is not None and isinstance(entry.get(flag), bool) for entry in _bedrock_price_map_entries(model))
+
+
+def bedrock_openai_gpt_base_model(model: str) -> str | None:
+    if not bedrock_model_is_openai_gpt(model):
+        return None
+    return split_bedrock_region_path(model)[1].partition("openai.")[2]
 
 
 def bedrock_runtime_chat_completions_serves_reasoning_inline(model: str) -> bool:

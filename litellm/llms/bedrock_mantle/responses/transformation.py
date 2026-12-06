@@ -26,7 +26,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils import model_cost_table
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import with_sanitized_schema_at
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     chat_completion_prompt_cache_breakpoint_for_wire,
@@ -36,13 +36,18 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.responses.codex_compat import drop_unsupported_tools, normalize_codex_input_items
 from litellm.llms.base_llm.responses.transformation import ReasoningSummaryLevel
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, sign_aws_request
-from litellm.llms.bedrock.common_utils import BedrockError
+from litellm.llms.bedrock.common_utils import (
+    BedrockError,
+    bedrock_model_is_openai_daybreak,
+    bedrock_model_is_openai_gpt,
+)
 from litellm.llms.bedrock_mantle.common_utils import (
     MANTLE_HOST_RE,
     BedrockMantleAuthMixin,
     drop_schema_keywords_gemma_4_rejects,
     mantle_supports_all_json_schema_keywords,
     mantle_url_region,
+    split_mantle_region_prefix,
     with_values_gemma_4_accepts,
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
@@ -76,6 +81,14 @@ _JSON_ARRAY: Final = TypeAdapter(list[object])
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _BEDROCK_MANTLE_SUPPORTED_SERVICE_TIERS: Final = frozenset({"auto", "default"})
 _BEDROCK_MANTLE_OPENAI_PATH_SUPPORTED_REASONING_SUMMARIES: Final = frozenset({"auto"})
+
+
+def _declared_effort_none(row: object) -> bool | None:
+    match as_str_mapping(row):
+        case {"supports_none_reasoning_effort": bool(declared)}:
+            return declared
+        case _:
+            return None
 
 
 def _prompt_cache_breakpoint_as_sent_or_none(marker: object) -> object:
@@ -359,6 +372,31 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
     @staticmethod
     def _model_map_lookup_name(model: str) -> str:
         return model.split("/")[-1].removeprefix("openai.")
+
+    def _model_map_row_keys(self, model: str) -> tuple[str, ...]:
+        region, bare = split_mantle_region_prefix(model)
+        regional: Final = (f"bedrock_mantle/{region}/{bare}",) if region else ()
+        return (*regional, f"bedrock_mantle/{bare}")
+
+    def _is_undeclared_daybreak(self, model: str) -> bool:
+        return bedrock_model_is_openai_daybreak(model) and self._sampling_row(model) is None
+
+    def _follows_gpt_5_sampling_rule(self, model: str) -> bool:
+        return (
+            super()._follows_gpt_5_sampling_rule(model)
+            or bedrock_model_is_openai_gpt(model)
+            or self._is_undeclared_daybreak(model)
+        )
+
+    def _row_refuses_effort_none(self, model: str) -> bool:
+        rows: Final = model_cost_table.published()
+        declared: Final = (_declared_effort_none(rows.get(key)) for key in self._model_map_row_keys(model))
+        return next((flag for flag in declared if flag is not None), None) is False
+
+    def _allows_effort_none(self, model: str, follows_gpt_5_rule: bool) -> bool:
+        return not self._row_refuses_effort_none(model) and (
+            self._is_undeclared_daybreak(model) or super()._allows_effort_none(model, follows_gpt_5_rule)
+        )
 
     def map_openai_params(
         self,
