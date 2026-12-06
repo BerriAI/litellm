@@ -57,6 +57,30 @@ pub struct Key {
     /// The key's `metadata`, which the proxy logs as `user_api_key_auth_metadata`. It holds only
     /// what [`Metadata`] reads, so no callback settings and no credential.
     metadata: Arc<Map<String, serde_json::Value>>,
+    /// The `team_spend` and `team_max_budget` the cached key copies from its team, which the proxy
+    /// logs as `user_api_key_team_spend` and `user_api_key_team_max_budget`.
+    team_budget_copy: TeamBudgetCopy,
+    /// The `user_email` and `user_spend` the cached key holds, which the proxy logs for a key whose
+    /// owner it read no row of.
+    owner_copy: OwnerCopy,
+}
+
+/// What a cached key copies of its team's budget.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TeamBudgetCopy {
+    /// The key's `team_spend`.
+    pub(crate) spend: Option<f64>,
+    /// The key's `team_max_budget`.
+    pub(crate) max: Option<f64>,
+}
+
+/// What a cached key holds of its owner.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct OwnerCopy {
+    /// The key's `user_email`.
+    pub(crate) email: Option<Arc<str>>,
+    /// The key's `user_spend`.
+    pub(crate) spend: Option<f64>,
 }
 
 impl StoredKey for Key {
@@ -97,6 +121,14 @@ impl Key {
     pub(crate) fn metadata(&self) -> &Map<String, serde_json::Value> {
         &self.metadata
     }
+
+    pub(crate) fn team_budget_copy(&self) -> TeamBudgetCopy {
+        self.team_budget_copy
+    }
+
+    pub(crate) fn owner_copy(&self) -> &OwnerCopy {
+        &self.owner_copy
+    }
 }
 
 #[cfg(test)]
@@ -118,6 +150,8 @@ impl Key {
             aliased: false,
             budget_reset_at: None,
             metadata: Arc::default(),
+            team_budget_copy: TeamBudgetCopy::default(),
+            owner_copy: OwnerCopy::default(),
         }
     }
 
@@ -132,6 +166,18 @@ impl Key {
     pub(crate) fn with_name(self, name: &str) -> Self {
         Self {
             name: Some(Arc::from(name)),
+            ..self
+        }
+    }
+
+    pub(crate) fn with_copies(
+        self,
+        team_budget_copy: TeamBudgetCopy,
+        owner_copy: OwnerCopy,
+    ) -> Self {
+        Self {
+            team_budget_copy,
+            owner_copy,
             ..self
         }
     }
@@ -154,6 +200,8 @@ impl Key {
             aliased: false,
             budget_reset_at: None,
             metadata: Arc::default(),
+            team_budget_copy: TeamBudgetCopy::default(),
+            owner_copy: OwnerCopy::default(),
         }
     }
 }
@@ -415,6 +463,14 @@ pub(super) fn read(key: &KeyEntry) -> Result<Keyed<Key>, &'static str> {
             aliased,
             budget_reset_at: key.budget_reset_at,
             metadata: Arc::new(logged_metadata),
+            team_budget_copy: TeamBudgetCopy {
+                spend: key.team_spend,
+                max: key.team_max_budget,
+            },
+            owner_copy: OwnerCopy {
+                email: key.user_email.as_deref().map(Arc::from),
+                spend: key.user_spend,
+            },
         },
     })
 }

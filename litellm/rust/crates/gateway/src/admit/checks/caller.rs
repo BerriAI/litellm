@@ -14,12 +14,13 @@ use crate::{
 /// Each caller the core hands back is matched by name, with no catch-all, so a caller the Rust
 /// host learns to serve does not compile here until it is named Rust or not. A credential the
 /// core did not authenticate is over the error's name. A JWT's body is read before auth so the
-/// core can decide on its model. A key that holds a team, owner, organization or project stays
-/// with Python over the first unserved column or association. This also applies to mapped keys.
-/// Python resolves a JWT customer claim after auth and applies its budgets and models. A key
-/// that sends the team header also stays with Python, which reads that header after auth.
-/// A JWT whose caller belongs to a team or names a user is served, unless its team or its user
-/// holds a column nothing Rust reads yet, which it goes to Python over.
+/// core can decide on its model. A key, mapped or not, or a JWT that belongs to a team or names a
+/// user is served, unless its team, its user or its membership holds a column nothing Rust
+/// reads yet, which it goes to Python over. A key that only copies its team goes to Python over
+/// `team`, and one in an organization or a project over the first unserved column or
+/// `organization` or `project`. Python resolves a JWT customer claim after auth and applies its
+/// budgets and models. A key that sends the team header also stays with Python, which reads that
+/// header after auth.
 pub(super) fn caller(
     admit: &Admit,
     request: &Parts,
@@ -39,7 +40,7 @@ pub(super) fn caller(
         Ok(caller) => {
             let key_team = || {
                 let project = caller.affiliation.project.as_ref();
-                unserved_key_holder(&caller.affiliation.holder)
+                unserved_held(&caller.affiliation.holder)
                     .or_else(|| {
                         caller.affiliation.org.as_ref().map(|org| {
                             org.as_stored()
@@ -75,13 +76,6 @@ pub(super) fn caller(
             <&'static str>::from(error),
         )),
     }
-}
-
-/// What keeps a key's holder with Python, if it holds a team or an owner.
-fn unserved_key_holder(holder: &Holder<RustRows>) -> Option<&'static str> {
-    unserved_held(holder)
-        .or_else(|| holder.team().map(|_| "team"))
-        .or_else(|| holder.user().map(|_| "user"))
 }
 
 /// The first column the holder's team, then its user and membership, holds that nothing Rust
@@ -175,14 +169,14 @@ mod tests {
     use litellm_config::Config;
     use litellm_gateway_auth::Authenticated;
     use litellm_gateway_auth_core::{
-        Affiliation, Caller,
-        record::{Budget, EndUserRecord},
+        Affiliation, Caller, TeamCopy,
+        record::{Budget, EndUserRecord, MembershipRecord, TeamRecord, UserRecord},
     };
     use rstest::rstest;
 
     use super::*;
     use crate::{
-        host::{Key, RustRows},
+        host::{Key, RustRows, auth::UserRow},
         test_support::master,
     };
 
@@ -257,20 +251,83 @@ mod tests {
         })
     }
 
-    /// The standard logging payload of a Rust call logs a team's, owner's and project's id and
-    /// alias but none of their spend, budget or email, so a key that names any of them must stay
-    /// with Python until the builder logs those too.
+    fn team_row(max_budget: Option<f64>, soft_budget: Option<f64>) -> Team<RustRows> {
+        Team::Row(TeamRecord {
+            team_id: "t1".to_owned(),
+            budget: Budget {
+                max: max_budget,
+                spend: 0.0,
+            },
+            budget_duration: max_budget.map(|_| "30d".to_owned()),
+            soft_budget,
+            ..TeamRecord::default()
+        })
+    }
+
+    fn user_row(max_budget: Option<f64>) -> Named<UserRow> {
+        Named::Stored(UserRow::from(UserRecord {
+            user_id: "u1".to_owned(),
+            budget: Budget {
+                max: max_budget,
+                spend: 0.0,
+            },
+            ..UserRecord::default()
+        }))
+    }
+
+    fn membership(max_budget: Option<f64>) -> MembershipRecord {
+        MembershipRecord {
+            user_id: "u1".to_owned(),
+            team_id: "t1".to_owned(),
+            budget: Budget {
+                max: max_budget,
+                spend: 0.0,
+            },
+            ..MembershipRecord::default()
+        }
+    }
+
+    fn refusal_of(caller: Authenticated<RustRows>) -> Option<Reason> {
+        let (parts, ()) = axum::http::Request::new(()).into_parts();
+        super::caller(&reserving(false), &parts, &Ok(caller))
+    }
+
     #[rstest]
-    #[case::a_key_in_a_team(key_of(Holder::Team(Team::Unstored("t1".to_owned())), None), "team")]
-    #[case::a_key_with_an_owner(key_of(Holder::User(Named::Unstored("u1".to_owned())), None), "user")]
+    #[case::a_key_in_a_team_no_row_stands_behind(key_of(Holder::Team(Team::Unstored("t1".to_owned())), None))]
+    #[case::a_key_with_an_owner_no_row_stands_behind(key_of(Holder::User(Named::Unstored("u1".to_owned())), None))]
+    #[case::a_key_in_a_budgeted_team(key_of(Holder::Team(team_row(Some(10.0), None)), None))]
+    #[case::a_key_with_a_budgeted_owner(key_of(Holder::User(user_row(Some(10.0))), None))]
+    #[case::a_member_key_with_a_member_budget(key_of(
+        Holder::Member {
+            user: user_row(Some(5.0)),
+            team: team_row(Some(10.0), None),
+            membership: Some(membership(Some(2.0))),
+        },
+        None
+    ))]
+    fn a_key_in_a_team_or_with_an_owner_is_served(#[case] caller: Authenticated<RustRows>) {
+        assert_eq!(refusal_of(caller), None);
+    }
+
+    #[rstest]
+    #[case::a_key_copy_of_its_team(
+        key_of(
+            Holder::Team(Team::KeyCopy(TeamCopy { team_id: "t1".to_owned(), object_permission: None })),
+            None
+        ),
+        "team"
+    )]
+    #[case::a_team_with_a_soft_budget(
+        key_of(Holder::Team(team_row(None, Some(5.0))), None),
+        "soft_budget"
+    )]
     #[case::a_key_in_a_project(key_of(Holder::Nobody, Some("p1")), "project")]
-    fn a_key_in_a_team_with_an_owner_or_in_a_project_goes_to_python(
+    fn a_key_whose_team_or_project_holds_what_nothing_rust_reads_goes_to_python(
         #[case] caller: Authenticated<RustRows>,
         #[case] over: &'static str,
     ) {
-        let (parts, ()) = axum::http::Request::new(()).into_parts();
         assert_eq!(
-            super::caller(&reserving(false), &parts, &Ok(caller)),
+            refusal_of(caller),
             Some(Reason::new(Refused::Credential, over))
         );
     }

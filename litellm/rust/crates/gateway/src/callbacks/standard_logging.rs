@@ -3,17 +3,16 @@
 //! `litellm/litellm_core_utils/litellm_logging.py` builds it for the same call, and its
 //! `StandardLoggingPayloadSetup` helpers.
 //!
-//! The caller keys are the labels of what the call is charged to: the key, its owner's id, the
-//! team, organization and project ids and aliases, and the end user. Every input that would change
-//! a key from the value set here is one admit sends to Python: a key with a team, owner or project
-//! (whose spend, budget and email this logs none of), a budget Python reserves against, any
-//! `x-litellm-*` header but the call id, body `metadata` beyond `user_id`, an MCP server that
-//! forwards headers, and any `litellm_settings` or `general_settings` key the config types do not
-//! name (`request_correlation_in_logs`, cold storage, `extra_spend_tag_headers`, guardrails,
-//! prompt management, vector stores). So the keys those inputs fill (`session_id`, the team's and
-//! owner's spend, budget and email, the customer and app keys, `spend_logs_metadata`,
-//! `cold_storage_object_key`, `guardrail_information`, the autorouter keys, `classifier_*`) keep
-//! the values Python logs without them.
+//! The caller keys are what the call is charged to: the key, its owner's id, email, spend and
+//! budget, the team's id, alias, spend and budget, the organization and project ids and aliases,
+//! and the end user. Every input that would change a key from the value set here is one admit
+//! sends to Python: a key in a project, a budget Python reserves against, any `x-litellm-*` header
+//! but the call id, body `metadata` beyond `user_id`, an MCP server that forwards headers, and any
+//! `litellm_settings` or `general_settings` key the config types do not name
+//! (`request_correlation_in_logs`, cold storage, `extra_spend_tag_headers`, guardrails, prompt
+//! management, vector stores). So the keys those inputs fill (`session_id`, the customer and app
+//! keys, `spend_logs_metadata`, `cold_storage_object_key`, `guardrail_information`, the autorouter
+//! keys, `classifier_*`) keep the values Python logs without them.
 //!
 //! The cost keys are those of the cost the served attempt's route settled, as Python's
 //! `record_route_cost` stores it. A call the route left unpriced logs what Python logs for a call
@@ -72,9 +71,9 @@ pub fn failed_on(entries: &CallState) -> Option<&str> {
 }
 
 /// `user_api_key_*` of the key the call is charged to, as `get_sanitized_user_information_from_key`
-/// stamps it: the key, its owner, the team, organization and project labels it names and the
-/// end user. The team's and owner's spend, budget and email stay unset because admit sends a key
-/// with a team or owner row to Python, and no customer or app is served in Rust.
+/// stamps it: the key, its owner with its email, spend and budget, the team with its spend and
+/// budget, the organization and project labels it names and the end user. No customer or app is
+/// served in Rust.
 fn caller(charged: &Charged, request_route: Option<&str>) -> Caller {
     let Charged {
         key_hash,
@@ -88,6 +87,11 @@ fn caller(charged: &Charged, request_route: Option<&str>) -> Caller {
         max_budget,
         budget_reset_at,
         metadata,
+        user_email,
+        user_spend,
+        user_max_budget,
+        team_spend,
+        team_max_budget,
     } = charged;
     Caller {
         key: Key {
@@ -102,12 +106,19 @@ fn caller(charged: &Charged, request_route: Option<&str>) -> Caller {
         },
         user: User {
             id: user_id.clone(),
-            ..User::default()
+            email: user_email.clone(),
+            budget: Budget {
+                spend: *user_spend,
+                max: *user_max_budget,
+            },
         },
         team: Team {
             id: team.as_ref().map(|team| team.id.clone()),
             alias: team.as_ref().and_then(|team| team.alias.clone()),
-            ..Team::default()
+            budget: Budget {
+                spend: *team_spend,
+                max: *team_max_budget,
+            },
         },
         organization: named_from_label(org.as_ref()),
         project: named_from_label(project.as_ref()),
