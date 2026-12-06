@@ -91,7 +91,7 @@ async def test_vendor_credential_state_agrees_with_egress_token_resolution(monke
     assert connect == ("present" if egress_has_token else "absent")
 
 
-async def test_reconnecting_after_a_dead_grant_keeps_the_scopes_it_had(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_reauthorizing_after_a_dead_grant_uses_the_requested_scope(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.mcp_server import db as mcp_db
     from litellm.proxy.mcp_server import discoverable_endpoints
 
@@ -108,7 +108,7 @@ async def test_reconnecting_after_a_dead_grant_keeps_the_scopes_it_had(monkeypat
 
     granted: Final = await discoverable_endpoints._managed_authorization_scope(MagicMock(), server, "read", "user-1")
 
-    assert (set((granted[0] or "").split()), granted[1]) == ({"read", "write"}, "user-1")
+    assert (set((granted[0] or "").split()), granted[1]) == ({"read"}, "user-1")
 
 
 # Fixture to mock IP address check for all MCP tests
@@ -5621,8 +5621,20 @@ def _bridge_mock_request(cookie: str | None = None) -> MagicMock:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("auth_type_value", ["true_passthrough", "oauth_delegate"])
-async def test_authorize_bridge_relay_passes_client_params_verbatim(auth_type_value):
+@pytest.mark.parametrize(
+    ("auth_type_value", "scope", "server_scopes", "expected_scope"),
+    [
+        ("true_passthrough", None, ["configured.read"], ["configured.read"]),
+        ("oauth_delegate", None, ["configured.read"], ["configured.read"]),
+        ("true_passthrough", "", ["configured.read"], None),
+        ("oauth_delegate", "", ["configured.read"], None),
+        ("true_passthrough", "requested.read", ["configured.read"], ["requested.read"]),
+        ("oauth_delegate", "requested.read", ["configured.read"], ["requested.read"]),
+    ],
+)
+async def test_authorize_bridge_relay_passes_client_params_verbatim(
+    auth_type_value, scope, server_scopes, expected_scope
+):
     """The bridge relay arm (registration relayed upstream, no admin-configured client) passes the
     client's client_id, redirect_uri, state, and PKCE through verbatim: the code returns straight
     to the client's own redirect URI, so the gateway sets no state cookie, injects no /callback,
@@ -5636,12 +5648,13 @@ async def test_authorize_bridge_relay_passes_client_params_verbatim(auth_type_va
 
     response = await authorize_with_server(
         request=_bridge_mock_request(),
-        mcp_server=_bridge_server(auth_type=MCPAuth(auth_type_value)),
+        mcp_server=_bridge_server(auth_type=MCPAuth(auth_type_value)).model_copy(update={"scopes": server_scopes}),
         client_id="dcr-client-123",
         redirect_uri=_BRIDGE_CLIENT_REDIRECT,
         state="client-state",
         code_challenge="chal",
         code_challenge_method="S256",
+        scope=scope,
     )
 
     assert response.status_code == 307
@@ -5653,6 +5666,7 @@ async def test_authorize_bridge_relay_passes_client_params_verbatim(auth_type_va
     assert query["state"] == ["client-state"]
     assert query["code_challenge"] == ["chal"]
     assert query["code_challenge_method"] == ["S256"]
+    assert query.get("scope") == expected_scope
     assert "litellm.example.com" not in location
     assert "set-cookie" not in {key.lower() for key in response.headers.keys()}
 
@@ -8552,7 +8566,9 @@ async def test_resolve_active_litellm_key_rejects_blocked_key(proxy_globals, rus
 
 
 @pytest.mark.asyncio
-async def test_resolve_active_litellm_key_fails_closed_on_malformed_expiry(proxy_globals, rust_auth_stores: RustAuthStores):
+async def test_resolve_active_litellm_key_fails_closed_on_malformed_expiry(
+    proxy_globals, rust_auth_stores: RustAuthStores
+):
     """A key whose stored expires string does not parse must fail closed to no-hash (the mint then
     returns invalid_request), not surface an unhandled 500. The active-state check runs outside the
     resolver's try, so it must be total over a bad expires rather than letting datetime.fromisoformat
@@ -8614,7 +8630,9 @@ async def test_resolve_active_litellm_key_db_outage_is_unavailable(proxy_globals
 
 
 @pytest.mark.asyncio
-async def test_resolve_active_litellm_key_permanent_engine_fault_is_faulted(proxy_globals, rust_auth_stores: RustAuthStores):
+async def test_resolve_active_litellm_key_permanent_engine_fault_is_faulted(
+    proxy_globals, rust_auth_stores: RustAuthStores
+):
     """A query engine that is missing or version-skewed cannot resolve any key until the deployment is
     repaired, so the resolver reports "faulted" (still statused 503 by the mint) rather than "unavailable",
     whose wording promises the outage is transient and asks the client to retry."""
@@ -8626,7 +8644,9 @@ async def test_resolve_active_litellm_key_permanent_engine_fault_is_faulted(prox
         _resolve_active_litellm_key,
     )
 
-    rust_auth_stores.key.rows[hash_token("sk-during-engine-fault")] = BinaryNotFoundError("query engine binary not found")
+    rust_auth_stores.key.rows[hash_token("sk-during-engine-fault")] = BinaryNotFoundError(
+        "query engine binary not found"
+    )
 
     proxy_globals.user_api_key_cache = UserApiKeyCache()
     proxy_globals.prisma_client = object()
@@ -15228,29 +15248,33 @@ async def test_saved_refresh_metadata_is_bound_to_the_callers_stored_grant(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "prior_scopes, waiting, scope, expected",
+    "prior_scopes, waiting, scope, server_scopes, expected",
     [
-        (["tools.read"], None, "tools.write", "tools.read tools.write"),
-        (None, None, "tools.write", "tools.write"),
-        ([], None, "tools.write", "tools.write"),
-        (["logs_read_data", "dashboards_read"], None, "mcp_all", "mcp_all"),
-        (["logs_read_data", "dashboards_read"], None, "openid mcp_all", "openid mcp_all"),
-        (["tools.read"], None, "mcp_allowed", "tools.read mcp_allowed"),
-        (["repo"], ["gist", "notifications"], "repo", "repo gist notifications"),
-        (["repo"], ["gist"], "repo", "repo gist"),
-        (["repo"], [""], "repo", "repo"),
-        (["logs_read_data"], ["admin"], "mcp_all", "admin mcp_all"),
+        (["tools.read"], None, "tools.write", ["tools.read"], "tools.write"),
+        (None, None, "tools.write", ["tools.read"], "tools.write"),
+        ([], None, "tools.write", ["tools.read"], "tools.write"),
+        (["logs_read_data", "dashboards_read"], None, "mcp_all", ["tools.read"], "mcp_all"),
+        (["logs_read_data", "dashboards_read"], None, "openid mcp_all", ["tools.read"], "openid mcp_all"),
+        (["tools.read"], None, "mcp_allowed", ["tools.read"], "mcp_allowed"),
+        (["tools.read"], ["tools.write"], "tools.write", ["tools.read"], "tools.read tools.write"),
+        (["repo"], ["gist", "notifications"], "repo", ["tools.read"], "repo gist notifications"),
+        (["repo"], ["gist"], "repo", ["tools.read"], "repo gist"),
+        (["repo", "admin"], [""], "repo", ["tools.read"], "repo"),
+        (["logs_read_data"], ["admin"], "mcp_all", ["tools.read"], "admin mcp_all"),
+        (None, None, None, ["configured.read"], "configured.read"),
+        (["previous_scope"], None, "", ["configured.read"], None),
+        (tuple(f"previous_scope_{index}" for index in range(300)), None, None, None, None),
     ],
 )
-async def test_managed_authorize_retains_the_previous_grant_except_for_a_wildcard_request(
+async def test_managed_authorize_uses_only_the_current_scope(
     jwt_oauth_identity: tuple[_JwtOAuthConfig, "RSAPrivateKey"],
     monkeypatch: pytest.MonkeyPatch,
-    prior_scopes: list[str] | None,
+    prior_scopes: list[str] | tuple[str, ...] | None,
     waiting: list[str] | None,
-    scope: str,
-    expected: str,
+    scope: str | None,
+    server_scopes: list[str] | None,
+    expected: str | None,
 ) -> None:
-    from types import SimpleNamespace
     from urllib.parse import parse_qs, urlsplit
 
     from litellm.proxy import proxy_server
@@ -15260,7 +15284,7 @@ async def test_managed_authorize_retains_the_previous_grant_except_for_a_wildcar
 
     _, signing_key = jwt_oauth_identity
     monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
-    server = _cimd_oauth_server().model_copy(update={"client_id": "scope-client", "scopes": ["tools.read"]})
+    server = _cimd_oauth_server().model_copy(update={"client_id": "scope-client", "scopes": server_scopes})
     global_mcp_server_manager.registry[server.server_id] = server
     credential = db.encrypt_value_helper(
         json.dumps(
@@ -15286,29 +15310,72 @@ async def test_managed_authorize_retains_the_previous_grant_except_for_a_wildcar
         code_challenge="challenge",
         code_challenge_method="S256",
     )
-    assert parse_qs(urlsplit(response.headers["location"]).query)["scope"] == [expected]
-    assert table.find_unique.call_args.kwargs["where"] == {
-        "user_id_server_id": {"user_id": "jwt-owner", "server_id": server.server_id}
-    }
+    query = parse_qs(urlsplit(response.headers["location"]).query)
+    assert len(response.headers["set-cookie"]) < 4096
+    assert query.get("scope") == ([expected] if expected is not None else None)
+
+
+@pytest.mark.asyncio
+async def test_managed_authorize_empty_scope_does_not_append_refresh_scope(
+    jwt_oauth_identity: tuple[_JwtOAuthConfig, "RSAPrivateKey"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    _, signing_key = jwt_oauth_identity
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    server = _cimd_oauth_server().model_copy(
+        update={
+            "client_id": "scope-client",
+            "scopes": ["configured.read", "offline_access"],
+            "authorization_server_metadata": {
+                "issuer": "https://idp.example.com",
+                "authorization_endpoint": "https://idp.example.com/authorize",
+                "token_endpoint": "https://idp.example.com/token",
+                "scopes_supported": ["configured.read", "offline_access"],
+            },
+        }
+    )
+    global_mcp_server_manager.registry[server.server_id] = server
+    request = _token_request(
+        {"Authorization": f"Bearer {_oauth_identity_jwt(signing_key, scope='litellm_proxy_admin')}"}
+    )
+    response = await endpoints.authorize_with_server(
+        request,
+        server,
+        "scope-client",
+        "http://127.0.0.1:9/cb",
+        scope="",
+        code_challenge="challenge",
+        code_challenge_method="S256",
+    )
+    query = parse_qs(urlsplit(response.headers["location"]).query)
+    assert query.get("scope") is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "server_scopes, returned_scope, expected",
+    "server_scopes, requested_scope, returned_scope, expected",
     [
-        (None, None, ["tools.read", "tools.write"]),
-        (None, "tools.read", ["tools.read"]),
-        (None, "", []),
-        (["tools.read", "offline_access"], None, ["tools.read", "tools.write", "offline_access"]),
-        (["tools.read", "offline_access"], "tools.read", ["tools.read"]),
-        (["tools.read", "offline_access"], "", []),
+        (None, "tools.read", None, ["tools.read"]),
+        (None, "tools.read", "tools.read", ["tools.read"]),
+        (None, "tools.write", "tools.read", ["tools.read"]),
+        (None, "tools.read", "", []),
+        (["tools.read", "offline_access"], "tools.read", None, ["tools.read", "offline_access"]),
+        (["tools.read", "offline_access"], "tools.read", "tools.read", ["tools.read"]),
+        (["tools.read", "offline_access"], "tools.read", "", []),
+        (None, None, None, None),
     ],
 )
-async def test_managed_code_exchange_preserves_requested_scope_only_when_omitted(
+async def test_managed_code_exchange_uses_only_the_current_grant_scope(
     jwt_oauth_identity,
     monkeypatch,
     respx_mock,
     server_scopes,
+    requested_scope,
     returned_scope,
     expected,
 ):
@@ -15326,7 +15393,16 @@ async def test_managed_code_exchange_preserves_requested_scope_only_when_omitted
     server = _cimd_oauth_server().model_copy(update={"client_id": "scope-client", "scopes": server_scopes})
     global_mcp_server_manager.registry[server.server_id] = server
     table = proxy_server.prisma_client.db.litellm_mcpusercredentials
-    table.find_unique = AsyncMock(return_value=None)
+    prior_credential = db.encrypt_value_helper(
+        json.dumps(
+            {
+                "type": "oauth2",
+                "access_token": "old-access",
+                "scopes": ["tools.read", "tools.write", "admin"],
+            }
+        )
+    )
+    table.find_unique = AsyncMock(return_value=SimpleNamespace(credential_b64=prior_credential))
     table.upsert = AsyncMock()
     request = _token_request(
         {"Authorization": f"Bearer {_oauth_identity_jwt(signing_key, scope='litellm_proxy_admin')}"}
@@ -15336,7 +15412,7 @@ async def test_managed_code_exchange_preserves_requested_scope_only_when_omitted
         server,
         "scope-client",
         "http://127.0.0.1:9/cb",
-        scope="tools.read tools.write",
+        scope=requested_scope,
         code_challenge="challenge",
         code_challenge_method="S256",
     )
@@ -15368,7 +15444,7 @@ async def test_managed_code_exchange_preserves_requested_scope_only_when_omitted
     assert parse_qs(upstream.calls[0].request.content.decode())["code"] == ["provider-code"]
     saved = db.decode_oauth_payload(table.upsert.call_args.kwargs["data"]["create"]["credential_b64"])
     assert saved is not None and saved.get("scopes") == expected
-    assert json.loads(exchanged.body)["scope"] == " ".join(expected or ())
+    assert json.loads(exchanged.body).get("scope") == (" ".join(expected) if expected is not None else None)
 
 
 @pytest.mark.asyncio
@@ -15615,14 +15691,14 @@ async def test_client_echoing_gateway_resource_metadata_still_requests_refresh_a
 @pytest.mark.parametrize(
     "prior_scopes, waiting, scope, expected",
     [
-        (["tools.read"], None, "tools.write", "tools.read tools.write offline_access"),
-        (["tools.read", "offline_access"], None, "tools.write", "tools.read offline_access tools.write"),
+        (["tools.read"], None, "tools.write", "tools.write offline_access"),
+        (["tools.read", "offline_access"], None, "tools.write", "tools.write offline_access"),
         (["repo"], ["gist"], "repo", "repo gist offline_access"),
         (["tools.read", "offline_access"], None, "mcp_all", "mcp_all offline_access"),
         (["tools.read"], None, "openid mcp_all", "openid mcp_all offline_access"),
     ],
 )
-async def test_managed_authorize_adds_refresh_access_after_merging_the_previous_grant(
+async def test_managed_authorize_adds_refresh_access_without_previous_grant_scopes(
     jwt_oauth_identity: tuple[_JwtOAuthConfig, "RSAPrivateKey"],
     monkeypatch: pytest.MonkeyPatch,
     prior_scopes: list[str],
