@@ -1246,3 +1246,14 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 ### 双向审查结论（ruling 77 补行）
 
 **核对范围**：本节两行与设计 §8.2 E-T21-5 段、A.3.3.1 D-T5 行的 ruling 77 回写。**正向**：两个设计条目各有一行。**反向**：本节只追加该拒绝的实现，可追溯。**不匹配清单**：fallback 组重新收紧与 smart router 档位上限未改（DESIGN-GAP，已在设计回写中标出）。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 97，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.2 E-T21-5 回写 ruling 97 ①：fallback 不降低客户端上限，容量不足者跳过，全部跳过时带头与字段 | `inference::attempt::{next_target, skipped_for_capacity, fits_requested_output, output_cap_for}`、`Frozen.requested_output`、`AppError::UpstreamFallbacksSkipped`（api-http 头 `x-litellm-fallbacks-skipped-for-capacity`、字段 `fallbacks_skipped_for_capacity`）；测试 `app::inference::pipeline::a_fallback_too_small_for_the_client_cap_is_skipped_and_the_cap_is_never_lowered`、`api_http::error::an_upstream_error_after_skipped_fallbacks_says_how_many_were_skipped` | 已实现，待编译验证 |
+| §8.2 E-T21-5 回写 ruling 97 ②：smart router 只有容量覆盖客户端上限的档位有资格，无则 400 | `inference::pipeline::{smart_state, route_smart}`；测试 `app::inference::smart_complexity::a_caller_cap_above_every_tier_capacity_is_refused_with_the_limit_named` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 97 补行）
+
+**核对范围**：本节两行与设计 §8.2 E-T21-5 段 ruling 97 回写的 ①②。**正向**：两条各有一行（③ 见 P4 计划）。**反向**：本节只追加 ruling 97 的实现，可追溯。**不匹配清单**：无。

@@ -1029,3 +1029,13 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 97，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.2 E-T21-5 回写 ruling 97 ③：realtime client secret 的输出上限超过模型上限 400，不收紧 | `session::helpers::check_session_caps`（准入前）、`constrain` 只填缺省或 null；测试 `api_http::realtime_routes::short_lived_key_requests_are_refused_unless_unambiguous_and_bounded` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 97 补行）
+
+**核对范围**：本节一行与设计 §8.2 E-T21-5 段 ruling 97 回写的 ③。**正向**：有一行。**反向**：只追加该实现，可追溯。**不匹配清单**：WebSocket `session.update` 帧中 `max_response_output_tokens` 的收紧（`session::realtime::rewrite_client`）不在 ruling 97 列出的三项内，未改，见 lane 报告。
