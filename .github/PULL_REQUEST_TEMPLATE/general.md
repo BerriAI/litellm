@@ -6,14 +6,14 @@
 
 ## Description
 
-<!-- AI agents may write this section. In 2-3 sentences of plain English, explain what the PR does for users and why,
+<!-- AI agents may write this section. In 1-3 sentences of plain English, explain what the PR does for users and why,
      as if explaining the change to a teammate. When updating an existing PR, keep whatever the author wrote. Keep this heading
      No bullets, tables, or code names here. Caveats come right below this section, and everything else goes inside the Details block
      When the PR breaks a supported public contract (see the conventional commits rule in AGENTS.md),
      add one sentence here, on its own line with a blank line before it, starting "Breaking change:" naming who is affected and what to change before upgrading, and put `!`
      after the type or scope in the title, e.g. `refactor(proxy)!: ...`. Never add either one to a PR that does not meet that bar -->
 
-[insert 2-3 sentence description here]
+[insert 1-3 sentence description here]
 
 ## Caveats
 
@@ -152,6 +152,23 @@ If you're seeing a delay in your PR being merged, ping the LiteLLM Team on [Slac
      If the change applies to all three LLM endpoints (/v1/responses, /v1/chat/completions, /v1/messages), make each endpoint its own case, not just one
      For UI changes: before/after screenshots under the same headings
      If the main use case runs through a coding tool like Claude Code or Codex, drive that tool interactively the way the user does (never `claude -p`, `codex exec`, or curl on its own) and embed before/after screenshots of its pane under the same headings; curl replays and headless runs can follow as extra cases, never as the only proof -->
+
+## Validation Suite
+
+External contributors can omit this section and share their test results under Screenshots / Proof of Fix. LiteLLM maintainers add this section when they run the checks
+
+<!-- Keep one checkbox per skill. Replace the row when a new run finishes.
+     Example: - [x] /qa PASSED on <full tested SHA>
+     Put a collapsed Proof block immediately below each finished checkbox within Details.
+     Use the commit the run tested. A passing pre-merge run must cover the latest
+     production-code-changing commit or later. Leave the box unchecked until the skill passes.
+     The post-merge audit records the tested merge commit. The nightly gauntlet records the tested PR head -->
+
+- [ ] /live-pr-risk Pending
+- [ ] /qa Pending
+- [ ] /caveats Pending
+- [ ] /audit Pending after merge
+- [ ] /gauntlet Pending nightly review
 
 ## Type
 

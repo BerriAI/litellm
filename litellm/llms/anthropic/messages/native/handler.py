@@ -91,7 +91,7 @@ from ..safeguards import (
     proxy_serves_safeguards,
     with_safeguard_results,
 )
-from ..utils import RESPONSES_API_PROVIDERS
+from ..utils import RESPONSES_API_PROVIDERS, messages_with_valid_roles
 from .interceptors import get_messages_interceptors
 from .utils import (
     AnthropicMessagesRequestUtils,
@@ -942,7 +942,12 @@ def anthropic_messages_handler(
         _refuse_deferred_tools(
             native_stop_sequences_refusal(deferred_tools, stop_sequences, request_tools), drops_deferred_tools_setting
         )
-        request_messages: Final = cast("list[dict[str, object]]", messages)  # cast-ok: the handler takes untyped dicts
+        request_messages: Final = messages_with_valid_roles(
+            cast("list[dict[str, object]]", messages),  # cast-ok: the handler takes untyped dicts
+            original_model,
+            custom_llm_provider,
+            litellm_params.drop_params,
+        )
         from ..deferred_tool_emulation import deferred_tool_emulation, deferred_tools_messages
 
         emulation: Final = deferred_tool_emulation(

@@ -44,6 +44,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     StreamTransformSink,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    MessageTextSlot,
     blocked_chat_stream_usage,
     choice_payload,
     choice_refusal,
@@ -54,6 +55,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     list_field,
     merge_guardrailed_scoped_messages,
     merge_returned_tools_into_request_tools,
+    message_speech_styles,
     openai_tool_name,
     role_out_of_guardrail_scope,
     scoped_structured_message_indices,
@@ -62,6 +64,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     stream_item_items,
     tool_calls_in_guardrail_scope,
     unappliable_request_rewrite,
+    with_speech_style,
 )
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -145,7 +148,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         texts_to_check: Final[list[str]] = []
         images_to_check: Final[list[str]] = []
         tool_calls_to_check: Final[list[ChatCompletionToolParam]] = []
-        text_task_mappings: Final[list[tuple[int, int | None]]] = []
+        text_task_mappings: Final[list[MessageTextSlot]] = []
         tool_call_task_mappings: Final[list[tuple[int, int]]] = []
 
         # Step 1: Extract all text content, images, and tool calls
@@ -346,7 +349,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         texts_to_check: list[str],
         images_to_check: list[str],
         tool_calls_to_check: list[ChatCompletionToolParam],
-        text_task_mappings: list[tuple[int, int | None]],
+        text_task_mappings: list[MessageTextSlot],
         tool_call_task_mappings: list[tuple[int, int]],
         skip_system_message: bool = False,
         skip_tool_message: bool = False,
@@ -377,6 +380,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 text_task_mappings.append((msg_idx, None))
 
             elif isinstance(content, list):
+                for content_idx, style in message_speech_styles(message):
+                    texts_to_check.append(style)
+                    text_task_mappings.append((msg_idx, content_idx, "style"))
+
                 # List content (e.g., multimodal with text and images)
                 for content_idx, content_item in enumerate(content):
                     # Extract text
@@ -408,7 +415,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         self,
         messages: list[dict[str, object]],
         responses: list[str],
-        task_mappings: list[tuple[int, int | None]],
+        task_mappings: list[MessageTextSlot],
     ) -> None:
         """
         Apply guardrail responses back to input message text content.
@@ -428,6 +435,11 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             if isinstance(content, str) and content_idx_optional is None:
                 # Replace string content with guardrail response
                 messages[msg_idx]["content"] = guardrail_response
+
+            elif isinstance(content, list) and len(mapping) == 3:
+                content[mapping[1]]["speech_metadata"] = with_speech_style(
+                    messages[msg_idx], mapping[1], guardrail_response
+                )
 
             elif isinstance(content, list) and content_idx_optional is not None:
                 # Replace specific text item in list content

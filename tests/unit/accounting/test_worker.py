@@ -52,11 +52,13 @@ def _lock_timeout() -> DataError:
     )
 
 
-class _FakeLedger(Protocol):
+class _LedgerSQL(Protocol):
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]: ...
 
     async def execute(self, query: str, *args: object) -> int: ...
 
+
+class _FakeLedger(_LedgerSQL, Protocol):
     def update_key(self, *, where: object, data: object) -> None: ...
 
 
@@ -105,10 +107,20 @@ def _deferred_total() -> float:
     return next(sample.value for sample in family.samples if sample.name == family.name + "_total")
 
 
-def _database_over(ledger: _FakeLedger) -> PrismaClient:
+def _transaction_over(ledger: _LedgerSQL) -> MagicMock:
+    async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if "pg_try_advisory_xact_lock" in statement:
+            return ({"acquired": 1},)
+        return await ledger.query(statement, *args)
+
     transaction: Final = MagicMock()
-    transaction.query_raw = AsyncMock(side_effect=ledger.query)
+    transaction.query_raw = AsyncMock(side_effect=query)
     transaction.execute_raw = AsyncMock(side_effect=ledger.execute)
+    return transaction
+
+
+def _database_over(ledger: _FakeLedger) -> PrismaClient:
+    transaction: Final = _transaction_over(ledger)
     batcher: Final = MagicMock()
     batcher.litellm_verificationtoken.update_many.side_effect = ledger.update_key
     transaction.batch_.return_value.__aenter__ = AsyncMock(return_value=batcher)
@@ -226,9 +238,7 @@ async def test_customer_daily_and_lifetime_totals_commit_once_after_delivery_rep
     fail_acknowledgement: bool,
 ) -> None:
     ledger: Final = _CustomerLedger(fail_acknowledgement)
-    transaction: Final = MagicMock()
-    transaction.query_raw = AsyncMock(side_effect=ledger.query)
-    transaction.execute_raw = AsyncMock(side_effect=ledger.execute)
+    transaction: Final = _transaction_over(ledger)
     batcher: Final = MagicMock()
     batcher.litellm_customerorganizationtable.update_many.side_effect = partial(ledger.update_entity, "organization")
     batcher.litellm_customerteamtable.update_many.side_effect = partial(ledger.update_entity, "team")
