@@ -498,6 +498,9 @@ class CredentialLiteLLMParams(LiteLLMBaseModel):
     # Server-set when a client redirects api_base. Declared so it survives the strict dump the
     # other federation fields above are declared for, rather than being rebuilt away in transit.
     anthropic_disable_workload_identity_federation: bool | None = None
+    # Opt-in per-deployment flattening of Claude Code tool blocks (tool_reference, tool_addition,
+    # tool_removal, tool_search_tool_result) to text for non-native Anthropic-compatible backends.
+    flatten_claude_code_tool_blocks: bool | None = None
 
     ## OPENAI WORKLOAD IDENTITY FEDERATION ##
     openai_identity_provider_id: str | None = None
