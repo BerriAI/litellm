@@ -60,7 +60,7 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
 
     def test_violation(self, test_str: str):
         for word in self.banned_keywords_list:
-            if word in test_str.lower():
+            if word.lower() in test_str.lower():
                 raise HTTPException(
                     status_code=400,
                     detail={"error": f"Keyword banned. Keyword={word}"},
