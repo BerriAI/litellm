@@ -6914,6 +6914,52 @@ async def test_response_model_echoes_the_name_the_client_sent_before_auth_rewrot
 
 
 @pytest.mark.asyncio
+async def test_a_router_answer_of_none_fails_closed_instead_of_a_200_null_body(monkeypatch):
+    """#56696: when every attempt fails and the router still hands back None, the proxy must raise
+    a 502 rather than serialise ``null`` under HTTP 200, which clients read as an empty success."""
+    import litellm.proxy.common_request_processing as cpr
+
+    async def llm():
+        return None
+
+    async def fake_route_request(**_kwargs):
+        return llm()
+
+    logging_obj = MagicMock(litellm_call_id="call-id", defer_async_logging=False)
+    proxy_logging = MagicMock(spec=ProxyLogging)
+    proxy_logging.during_call_hook = AsyncMock(return_value=None)
+    proxy_logging.post_call_success_hook = AsyncMock(side_effect=lambda data, user_api_key_dict, response: response)
+    proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
+    proxy_logging._callback_capabilities_cache = {}
+    monkeypatch.setattr(cpr, "route_request", fake_route_request)
+
+    processor = ProxyBaseLLMRequestProcessing(data={"model": "claude-sonnet-5", "messages": []})
+    monkeypatch.setattr(
+        processor,
+        "common_processing_pre_call_logic",
+        AsyncMock(return_value=({"model": "claude-sonnet-5"}, logging_obj)),
+    )
+    monkeypatch.setattr(processor, "_has_post_call_guardrails", MagicMock(return_value=False))
+    scope = {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": [], "query_string": b""}
+
+    with pytest.raises(litellm.BadGatewayError) as raised:
+        await processor.base_process_llm_request(
+            request=Request(scope),
+            fastapi_response=Response(),
+            user_api_key_dict=ProxyUserAPIKeyAuth(),
+            proxy_logging_obj=proxy_logging,
+            general_settings={},
+            proxy_config=MagicMock(spec=ProxyConfig),
+            route_type="acompletion",
+            version=None,
+        )
+
+    assert raised.value.status_code == 502
+    assert raised.value.model == "claude-sonnet-5"
+    proxy_logging.post_call_success_hook.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body", "route_type", "expected"),
     [
