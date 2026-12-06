@@ -3,7 +3,7 @@ import contextlib
 import contextvars
 import json
 import os
-from collections.abc import Coroutine, Iterator, Sequence
+from collections.abc import AsyncIterator, Coroutine, Iterator, Sequence
 from datetime import datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
@@ -16,7 +16,9 @@ import pytest
 from fastapi import HTTPException
 from mcp import ReadResourceResult, Resource
 from mcp.server.context import ServerRequestContext
+from mcp.server.mcpserver import MCPServer as UpstreamServer
 from mcp.server.models import InitializationOptions
+from mcp.shared.message import SessionMessage
 from mcp.types import (
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
@@ -46,6 +48,7 @@ from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
 from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
 from litellm.types.mcp import MCPAuth
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthMetadata, MCPServer, PinnedMCPTool
+from tests._support.clock_loops import AutojumpClockLoop
 
 
 def test_mcp_available_on_sdk2():
@@ -945,52 +948,62 @@ async def test_call_tool_m2m_skips_authorization_headers():
     assert extra_headers.get("X-Custom") == "trace"
 
 
-class _StdioTeardownRecorder:
-    """Upstream double whose call never answers and whose teardown runs under an AnyIO shield, as the stdio
-    transport's does. It counts native cancels that break into that shield."""
+class _StdioUpstream:
+    """The stdio transport replaced at the MCP SDK boundary: a real MCP server over memory streams whose tool never
+    answers, torn down under an AnyIO shield as stdio_client does. It counts native cancels that break into that shield."""
 
     def __init__(self) -> None:
         self.call_started: Final = asyncio.Event()
         self.teardown_done: Final = asyncio.Event()
         self.teardown_runs = 0
         self.cancels_inside_shield = 0
+        self._server: Final = UpstreamServer("stdio-upstream")
 
-    async def call_tool(self, *_: object, **__: object) -> CallToolResult:
-        self.call_started.set()
-        try:
+        @self._server.tool()
+        async def long_job() -> str:
+            self.call_started.set()
             await asyncio.Event().wait()
-        finally:
-            self.teardown_runs += 1
-            with anyio.CancelScope(shield=True):
-                for _ in range(10):
-                    try:
-                        await asyncio.sleep(0)
-                    except asyncio.CancelledError:
-                        self.cancels_inside_shield += 1
-            self.teardown_done.set()
-        return CallToolResult(content=[])
+            return "unreachable"
+
+    @contextlib.asynccontextmanager
+    async def stdio_client(self, _params: object) -> AsyncIterator[tuple[object, object]]:
+        server_to_client_send, client_receive = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+        client_to_server_send, server_receive = anyio.create_memory_object_stream[SessionMessage](0)
+        lowlevel: Final = self._server._lowlevel_server
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(lowlevel.run, server_receive, server_to_client_send, lowlevel.create_initialization_options())
+            try:
+                yield client_receive, client_to_server_send
+            finally:
+                self.teardown_runs += 1
+                with anyio.CancelScope(shield=True):
+                    for _ in range(10):
+                        try:
+                            await asyncio.sleep(0)
+                        except asyncio.CancelledError:
+                            self.cancels_inside_shield += 1
+                tg.cancel_scope.cancel()
+                self.teardown_done.set()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("ended_by", ["notifications/cancelled", "timeout"])
-async def test_cancelled_or_timed_out_tool_call_keeps_teardown_shield(ended_by: str):
-    """A cancelled or timed-out tools/call must stop the upstream without breaking into its shielded teardown and cancel the
-    during-call hooks, or the handler never returns and holds the stateful session lock (#46657)."""
+def _stdio_tool_call(
+    monkeypatch: pytest.MonkeyPatch, upstream: _StdioUpstream, hook: asyncio.Task[object], timeout: float
+) -> Coroutine[object, object, object]:
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 
-    manager: Final = MCPServerManager()
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+    monkeypatch.setattr("litellm.mcp_client.client.stdio_client", upstream.stdio_client)
     server: Final = MCPServer(
         server_id="stdio-upstream",
         name="stdio-upstream",
         server_name="stdio-upstream",
         transport=MCPTransport.stdio,
         auth_type=MCPAuth.none,
-        timeout=0.05 if ended_by == "timeout" else 60,
+        command="npx",
+        args=["stdio-upstream"],
+        timeout=timeout,
     )
-    upstream: Final = _StdioTeardownRecorder()
-    hook: Final = asyncio.create_task(asyncio.Event().wait())
-    call: Final = partial(
-        manager._call_regular_mcp_tool,
+    return MCPServerManager()._call_regular_mcp_tool(
         mcp_server=server,
         original_tool_name="long_job",
         arguments={},
@@ -1002,25 +1015,65 @@ async def test_cancelled_or_timed_out_tool_call_keeps_teardown_shield(ended_by: 
         proxy_logging_obj=None,
     )
 
-    async def cancelled_by_client() -> None:
+
+def _run_on_autojump_clock(main: Callable[[], Coroutine[object, object, None]]) -> None:
+    loop: Final = AutojumpClockLoop()
+    try:
+        loop.run_until_complete(main())
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
+
+
+def test_cancelled_tool_call_stops_the_upstream_without_breaking_into_its_teardown_shield(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """notifications/cancelled must stop the upstream through its AnyIO scope: a re-delivered native cancel breaks into
+    the shielded stdio teardown, and the handler then never returns and holds the stateful session lock (#46657)."""
+    upstream: Final = _StdioUpstream()
+
+    async def main() -> None:
+        # A during-call hook with no guardrail configured has already returned by the time the client cancels.
+        hook: Final = asyncio.create_task(asyncio.sleep(0))
         async with anyio.create_task_group() as tg:
-            tg.start_soon(call)
+            tg.start_soon(partial(_stdio_tool_call, monkeypatch, upstream, hook, timeout=60))
             await upstream.call_started.wait()
             tg.cancel_scope.cancel()
-
-    with patch.object(manager, "create_mcp_client", new=AsyncMock(return_value=upstream)):
-        if ended_by == "timeout":
-            with pytest.raises(HTTPException) as raised:
-                await asyncio.wait_for(call(), timeout=10)
-            assert raised.value.status_code == 504
-        else:
-            await asyncio.wait_for(cancelled_by_client(), timeout=10)
         await asyncio.wait_for(upstream.teardown_done.wait(), timeout=10)
-        _ = await asyncio.wait({hook}, timeout=10)
+
+    _run_on_autojump_clock(main)
 
     assert upstream.teardown_runs == 1
     assert upstream.cancels_inside_shield == 0
-    assert hook.cancelled()
+
+
+def test_timed_out_tool_call_returns_504_after_its_hooks_record_the_cancellation(monkeypatch: pytest.MonkeyPatch):
+    """Failure logging runs as soon as the 504 propagates, so the cancelled during-call hooks must have recorded their
+    outcome (Noma's not_run) by then, while the upstream teardown keeps its shield."""
+    upstream: Final = _StdioUpstream()
+    hook_records: Final[list[str]] = []
+
+    async def during_call_hook() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            hook_records.append("not_run")
+            raise
+
+    async def main() -> None:
+        hook: Final = asyncio.create_task(during_call_hook())
+        with pytest.raises(HTTPException) as raised:
+            await _stdio_tool_call(monkeypatch, upstream, hook, timeout=5)
+        assert raised.value.status_code == 504
+        assert hook_records == ["not_run"]
+        assert hook.cancelled()
+        await asyncio.wait_for(upstream.teardown_done.wait(), timeout=10)
+
+    _run_on_autojump_clock(main)
+
+    assert upstream.call_started.is_set()
+    assert upstream.teardown_runs == 1
+    assert upstream.cancels_inside_shield == 0
 
 
 @pytest.mark.asyncio
