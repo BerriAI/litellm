@@ -191,7 +191,7 @@ from litellm.secret_managers.main import str_to_bool
 from litellm.types.proxy.agent_identity import AgentStamp
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
-from litellm.types.router import DeploymentTypedDict
+from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict
 from litellm.utils import get_utc_datetime
 from litellm.vector_stores.vector_store_registry import listed_vector_store_ids, vector_store_ids_in_tool
 
@@ -807,6 +807,28 @@ def _model_group_has_pricing(model: str, llm_router: "Router") -> bool:
             return True
 
     return False
+
+
+def _serves_a_wildcard(litellm_params: LiteLLMParamsTypedDict) -> bool:
+    return "model" in litellm_params and "*" in litellm_params["model"]
+
+
+def _is_open_wildcard_group(model: str, llm_router: "Router") -> bool:
+    deployments: Final = llm_router.registry().deployments(model) or ()
+    return (
+        "*" in model
+        and len(deployments) > 0
+        and all(_serves_a_wildcard(deployment["litellm_params"]) for deployment in deployments)
+    )
+
+
+def _is_watsonx_open_wildcard_pick(route: str, model: str | Sequence[str] | None, llm_router: Router | None) -> bool:
+    return (
+        route.startswith("/watsonx/")
+        and isinstance(model, str)
+        and llm_router is not None
+        and _is_open_wildcard_group(model, llm_router)
+    )
 
 
 def model_has_no_cost_mapping(model: str | None, llm_router: Router | None) -> bool:
@@ -1464,7 +1486,9 @@ async def common_checks(
 
     unpriced_models: Final = (
         _unpriced_models_in_request(model=_model, llm_router=llm_router)
-        if litellm.block_requests_for_models_without_pricing and RouteChecks.runs_inference_checks(route=route)
+        if litellm.block_requests_for_models_without_pricing
+        and RouteChecks.runs_inference_checks(route=route)
+        and not _is_watsonx_open_wildcard_pick(route=route, model=_model, llm_router=llm_router)
         else ()
     )
     if unpriced_models:

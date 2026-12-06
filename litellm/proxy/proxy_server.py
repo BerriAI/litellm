@@ -16773,6 +16773,19 @@ async def _first_caller_allowed_deployment(
     return next((d for d in team_usable if d in tag_allowed), None)
 
 
+async def caller_tags_allow_deployment(model: str, deployment: Mapping[str, object], caller: UserAPIKeyAuth) -> bool:
+    settings: Final = await _caller_router_settings(caller)
+    select_request: Final = {
+        "model": model,
+        **_router_settings_kwargs(settings),
+        **_caller_routing_kwargs(caller, MappingProxyType({})),
+    }
+    group: Final = tuple(
+        member for member in _routable_count_deployments(model, select_request) if member != deployment
+    )
+    return await _first_caller_allowed_deployment(model, select_request, (deployment, *group)) == deployment
+
+
 async def _caller_served_count_model(model: str, caller: UserAPIKeyAuth | None, settings: Mapping[str, object]) -> str:
     if caller is None:
         return model
