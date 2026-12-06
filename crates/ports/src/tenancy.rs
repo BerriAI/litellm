@@ -220,6 +220,12 @@ pub enum TenancyError {
     /// `DomainError::CascadeConflict`, 409).
     #[error("cascade conflict: {count} blocking {kind:?}")]
     CascadeConflict { kind: ConflictKind, count: u64 },
+    /// Deleting an organization while `count` provider copies of managed resources (bindings
+    /// that are `creating`, `active` or `deleting` on a resource that is not `deleted`) sit on
+    /// the private deployments the deletion would remove; `kinds` names their resource kinds
+    /// (§8.18.6.7, user ruling 79 of 2026-12-06; 409).
+    #[error("cascade conflict: {count} provider copies of {kinds:?} remain")]
+    ResourceBindings { count: u64, kinds: Vec<String> },
     #[error("invalid input: {0}")]
     Validation(String),
     /// The write uses a feature the license does not grant (403 `license_required`).

@@ -24,7 +24,7 @@ use litellm_ports::secrets::{
     DekRepoError, DekRowId, DekShredRepo, Envelope, KekId, KekState, KekStore, RewrapPhase,
     SealedRecord, ShredBlock, ShredOutcome, TeamDekError, WrappedDekRepo,
 };
-use litellm_ports::tenancy::CascadeMode;
+use litellm_ports::tenancy::{CascadeMode, TenancyError};
 use litellm_test_suite::pg::test_pool_sizes;
 use litellm_util::secret::SecretValue;
 use rand::RngCore;
@@ -1157,6 +1157,137 @@ async fn a_shredded_credential_is_left_out_of_the_kek_rewrap() {
             .collect();
         assert!(credentials.contains(&DekRowId::Credential(live)));
         assert!(!credentials.contains(&DekRowId::Credential(shredded)));
+        e.close().await;
+    })
+    .await;
+}
+
+impl Env {
+    /// A deployment private to `org`, in a model group of `org`.
+    async fn private_deployment(&self, org: OrgId) -> sqlx::types::Uuid {
+        let group = to_uuid(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO model_groups (id, owner_org, name) VALUES ($1, $2, $3)",
+            group,
+            to_uuid(org.ulid()),
+            format!("group-{group}")
+        )
+        .execute(&self.h.pool)
+        .await
+        .unwrap();
+        let deployment = to_uuid(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, upstream_model)
+             VALUES ($1, $2, $3, 'openai', '{}'::jsonb, 'gpt-test')",
+            deployment,
+            group,
+            to_uuid(org.ulid())
+        )
+        .execute(&self.h.pool)
+        .await
+        .unwrap();
+        deployment
+    }
+
+    async fn bind(&self, resource: &str, deployment: sqlx::types::Uuid, state: &str) {
+        sqlx::query!(
+            "INSERT INTO managed_resource_bindings
+               (resource_id, deployment_id, provider_resource_id_enc, state)
+             VALUES ($1, $2, '\\x01', $3)",
+            resource,
+            deployment,
+            state
+        )
+        .execute(&self.h.pool)
+        .await
+        .unwrap();
+    }
+
+    /// An organization whose deleted team left a `deleting` file bound in `binding` state on a
+    /// deployment private to the organization.
+    async fn bound_org(&self, binding: &str) -> (OrgId, String) {
+        let (org, team) = self.team().await;
+        let resource = self.resource(org, team, "deleting").await;
+        self.delete(team).await;
+        let deployment = self.private_deployment(org).await;
+        self.bind(&resource, deployment, binding).await;
+        (org, resource)
+    }
+
+    async fn org_live(&self, org: OrgId) -> bool {
+        sqlx::query_scalar!(
+            r#"SELECT deleted_at IS NULL AS "live!" FROM organizations WHERE id = $1"#,
+            to_uuid(org.ulid())
+        )
+        .fetch_one(&self.h.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn org_delete_audits(&self, org: OrgId) -> i64 {
+        sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM audit_log
+                WHERE action = 'organization.delete' AND target_id = $1"#,
+            org.to_string()
+        )
+        .fetch_one(&self.h.pool)
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn org_deletion_is_refused_while_a_private_deployment_holds_a_live_binding() {
+    bounded(async {
+        let e = env("org_delete_bound_deployments").await;
+        for state in ["creating", "active", "deleting"] {
+            let (org, resource) = e.bound_org(state).await;
+            assert_eq!(
+                e.h.tenancy.delete_org(&e.h.root, org).await,
+                Err(TenancyError::ResourceBindings {
+                    count: 1,
+                    kinds: vec!["file".to_owned()],
+                }),
+                "{state}"
+            );
+            assert!(e.org_live(org).await, "{state}: nothing was written");
+            assert_eq!(e.org_delete_audits(org).await, 0, "{state}");
+            assert_eq!(e.org_effect(org).await, None, "{state}");
+
+            e.set_resource_state(&resource, "deleted").await;
+            e.delete_org(org).await;
+            assert!(!e.org_live(org).await, "{state}: allowed once the resource is deleted");
+            assert_eq!(e.org_delete_audits(org).await, 1, "{state}");
+        }
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn bindings_that_ended_or_belong_to_other_orgs_do_not_block_an_org_deletion() {
+    bounded(async {
+        let e = env("org_delete_bound_other").await;
+        let (blocked, _) = e.bound_org("active").await;
+        for state in ["deleted", "failed"] {
+            let (org, _) = e.bound_org(state).await;
+            e.delete_org(org).await;
+            assert!(!e.org_live(org).await, "{state}");
+        }
+        let (org, team) = e.team().await;
+        let resource = e.resource(org, team, "deleting").await;
+        e.delete(team).await;
+        let foreign = e.private_deployment(blocked).await;
+        e.bind(&resource, foreign, "active").await;
+        e.delete_org(org).await;
+        assert!(!e.org_live(org).await, "a copy on another org's deployment is not this org's");
+        assert!(matches!(
+            e.h.tenancy.delete_org(&e.h.root, blocked).await,
+            Err(TenancyError::ResourceBindings { count: 2, .. })
+        ));
+        assert!(e.org_live(blocked).await);
         e.close().await;
     })
     .await;

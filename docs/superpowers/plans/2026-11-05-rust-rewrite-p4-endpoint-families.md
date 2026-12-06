@@ -743,6 +743,20 @@ OD-1 已裁定 P4 在 OpenAI 线格式上实现全部新端口。核对代码：
 - [x] **Step 2: 实现**（写入未编译，待 slot）。
 - [ ] **Step 3: slot 内** `xtask sqlx-prepare`、过滤测试 `app::async_jobs` 与变异。
 
+### Task 32: 删除组织在其私有 deployment 仍有绑定时拒绝（§8.18.6.7；用户裁定 79，审计 G25(b)，2026-12-06）
+
+**Files:**
+- Modify: `crates/infra-postgres/src/tenancy.rs`（`refuse_bound_deployments`，由 `retire_org_resources` 在锁 model group 之后调用）、`crates/ports/src/tenancy.rs`（`TenancyError::ResourceBindings { count, kinds }`）、`crates/ports/src/keys.rs`（映射）、`crates/app/src/admin/failure.rs` 与 `scope.rs`（`AdminFailure::ResourceBindings`）、`crates/api-http/src/admin/error.rs`（409 `cascade_conflict`，`details.kind = "ResourceBindings"`、`count`、`resource_kinds`）
+- Test: `tests/test_suite/suite/app/dek_shred.rs`
+
+**Interfaces:**
+- Consumes: Task 12 的绑定状态机，P2 的组织删除级联。
+- Produces: 将被软删除的 deployment 上有 `creating`、`active`、`deleting` 且资源未 `deleted` 的绑定时，组织删除 409 并给出数量与资源种类，什么都不写。
+
+- [x] **Step 1: 写测试** `org_deletion_is_refused_while_a_private_deployment_holds_a_live_binding`、`bindings_that_ended_or_belong_to_other_orgs_do_not_block_an_org_deletion`。
+- [x] **Step 2: 实现**（写入未编译，待 slot）。
+- [ ] **Step 3: slot 内** `xtask sqlx-prepare`、过滤测试 `app::dek_shred`、`app::cascade`、`api_http::admin` 与变异。
+
 ---
 
 ## 并行性说明
@@ -840,7 +854,7 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 - **E-FU-6（用户裁定 45，2026-12-05）**：azure、azure_ai、bedrock、mistral、openrouter、vllm、watsonx、nvidia_nim 加入 UD-28 封闭表，codex×2、gigachat、langfuse、milvus、openai_passthrough（HTTP）、typesafe 不适用。实现与裁定见设计 §8.18.9 UD-28 第 8 步（上游模型替换、`resolve_deployment`、bedrock 官方主机与区域、api-version 白名单、watsonx 作用域、无价与不计量路由准入前拒绝、`Rater` 回退模型），lane `passthrough-cloud`（分支 `feature/passthrough-cloud`），写入未编译，待 slot 编译与 `xtask openapi` 重新生成 `console/openapi/data_plane.json`。
 - **E-FU-7（实现期回写 2026-12-06，审计 G4，Task 30）**：组织私有凭证的延迟 crypto-shred 复用 `deferred_effects` 与 `dek_crypto_shred`（新 kind `org_credential_shred`），前置条件取"该组织每个 team 的 DEK shred 已完成"，凭证行清空密文与包裹密钥后保留并标 `shredded_at`，KEK rewrap 跳过这些行。设计 §6.1 与 §8.16 回写、ADR-037 未决项更新。lane `shred-job-replay`（分支 `feature/shred-job-replay`），写入未编译。
 - **E-FU-8（实现期回写 2026-12-06，审计 G15，Task 31）**：作业轮询在提交请求的 `within_request` 任务域内执行。审计建议在 `async_jobs` 上存 request id（DDL），本 lane 改为领取时读 operation 行的 `request_id`：领取本就要求 operation 行存在，多存一列会破坏单一来源。设计 §8.12 `[http.record]` 回写。
-- **E-FU-9（2026-12-06 复核，审计 G25，未实现，待用户裁定）**：E-FU-4 报告留下的两项仍在：① `FileCopier::discard` 自身失败时 provider 上的副本无人接管（只记 ERROR）；② 删除组织在同一事务软删除其私有 deployment，这些 deployment 上的绑定之后在补偿里因"deployment 不在配置"失败，超预算 `orphaned`，provider 副本留在上游。两项在设计 §8.18.10 与 §8.18.6.7 记为"已知边界"，现有契约没有给出补偿形态，选项见 lane 报告，不自行发明。
+- **E-FU-9（2026-12-06 复核，审计 G25，未实现，待用户裁定）**：E-FU-4 报告留下的两项仍在：① `FileCopier::discard` 自身失败时 provider 上的副本无人接管（只记 ERROR）；② 删除组织在同一事务软删除其私有 deployment，这些 deployment 上的绑定之后在补偿里因"deployment 不在配置"失败，超预算 `orphaned`，provider 副本留在上游。两项在设计 §8.18.10 与 §8.18.6.7 记为"已知边界"，现有契约没有给出补偿形态，选项见 lane 报告，不自行发明。 **[用户裁定 2026-12-06：ruling 79]** ② 按选项 A：删除组织在其将软删除的私有 deployment 上仍有存活绑定时 409，见 Task 32。
 
 ## 设计 ↔ 计划对照表
 
@@ -934,7 +948,8 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 | §8.12 `[http.record]` 打标 | 作业轮询的 provider 调用在提交请求的 `request_id` 任务域内 | 31（E-FU-8） |
 | §8.18.6.3 轮询归属 | 领取读 operation 的 `request_id`，`poll_one` 包住整次轮询 | 31 |
 | §8.18.10 FileCopier 已知边界 | 副本删除失败无补偿 | 不在计划内：待用户裁定（E-FU-9） |
-| §8.18.6.7 删除组织的私有 deployment 绑定 | 软删除后补偿失败转 `orphaned` | 不在计划内：待用户裁定（E-FU-9） |
+| §8.18.6.7 删除组织的私有 deployment 绑定 | 有存活绑定时 409（数量与资源种类），不写任何行 | 32（用户裁定 79） |
+| §8.18.6.7 删除组织 错误路径与并发 | deployment `FOR UPDATE` 后计数，资源 `deleted` 后放行，其他组织不受影响 | 32 |
 
 ### 反向（任务 → 设计条目）
 
@@ -973,6 +988,7 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 | 29 | §14 ADR，路线图退出条件与 live 欠账，附录 A.2/A.3 状态，OD-4/5/6/9/10/13 回写，路线图与设计 A.3.3.1 对 P2 `enqueued_tokens` 的更正 |
 | 30 | §6.1 删除 Organization 行（组织私有凭证延迟 crypto-shred），§8.16 `dek_crypto_shred` 行，§8.13 KEK rewrap |
 | 31 | §8.12 `[http.record]` 打标，§8.18.6.3 轮询归属 |
+| 32 | §8.18.6.7 删除组织的私有 deployment 绑定（用户裁定 79） |
 
 ### 核对范围与结论
 

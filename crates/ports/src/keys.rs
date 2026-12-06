@@ -245,6 +245,7 @@ impl From<TenancyError> for KeyError {
             TenancyError::LicenseRequired { feature } => KeyError::LicenseRequired { feature },
             other @ (TenancyError::Conflict(_)
             | TenancyError::CascadeConflict { .. }
+            | TenancyError::ResourceBindings { .. }
             | TenancyError::LicenseLimit(_)) => KeyError::Persistence(other.to_string()),
         }
     }
