@@ -2257,6 +2257,79 @@ def test_team_route_after_a_wildcard_write_is_the_route_the_router_serves(
     assert after == route
 
 
+def test_a_proxy_wide_route_taking_over_after_a_write_counts_only_deployments_open_to_the_team():
+    from litellm.proxy.management_helpers.model_quota_policy import TeamRouteWrite, team_route_after_write
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "audio-hd-*",
+                "litellm_params": {"model": "openai/*"},
+                "model_info": {"id": "open", "wildcard_order": 1},
+            },
+            {
+                "model_name": "audio-hd-*",
+                "litellm_params": {"model": "anthropic/*"},
+                "model_info": {"id": "reserved", "wildcard_order": 1, "access_windows": _ALL_DAY_FOR_ANOTHER_TEAM},
+            },
+            *(
+                {
+                    "model_name": f"model_name_media-team_{model_id}",
+                    "litellm_params": {"model": "runwayml/*"},
+                    "model_info": {
+                        "id": model_id,
+                        "team_id": "media-team",
+                        "team_public_model_name": "audio-*",
+                        "wildcard_order": order,
+                    },
+                }
+                for model_id, order in (("t5", 0), ("t6", None))
+            ),
+        ]
+    )
+    write: Final = TeamRouteWrite(replaced_id="t5", model_info={"wildcard_order": 0, "blocked": True})
+
+    after: Final = team_route_after_write(router, "media-team", "audio-*", "t5", None, "audio-hd-1", write)
+
+    assert after == ModelRoute(providers=frozenset({"openai"}))
+
+
+@pytest.mark.parametrize(
+    ("shared_order", "written_model_info", "route"),
+    [
+        pytest.param(
+            None,
+            {"blocked": True},
+            ModelRoute(team_deployments=frozenset({TeamDeployment(provider="azure", called_model="hd-1")})),
+            id="pausing-it-leaves-the-broader-team-route",
+        ),
+        pytest.param(
+            1,
+            {"blocked": True},
+            ModelRoute(providers=frozenset({"openai"})),
+            id="pausing-it-leaves-a-proxy-wide-route-ordered-ahead-of-the-broader-team-route",
+        ),
+    ],
+)
+def test_team_route_after_pausing_the_last_narrower_team_wildcard_member(
+    shared_order: int | None, written_model_info: Mapping[str, object], route: ModelRoute
+):
+    from litellm.proxy.management_helpers.model_quota_policy import TeamRouteWrite, team_route_after_write
+
+    router: Final = _pausable_router(
+        (
+            ("audio-hd-*", "shared", None, "openai", shared_order, False),
+            ("audio-hd-*", "t9", "media-team", "runwayml", None, False),
+            ("audio-*", "t5", "media-team", "azure", None, False),
+        )
+    )
+    write: Final = TeamRouteWrite(replaced_id="t9", model_info=written_model_info)
+
+    after: Final = team_route_after_write(router, "media-team", "audio-hd-*", "t9", None, "audio-hd-1", write)
+
+    assert after == route
+
+
 @pytest.mark.parametrize(
     ("model", "added"),
     [
