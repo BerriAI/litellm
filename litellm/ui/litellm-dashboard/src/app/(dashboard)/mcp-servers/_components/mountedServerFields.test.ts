@@ -377,7 +377,17 @@ describe("edit root: exact mounted set per auth configuration", () => {
     expectEditSets(
       { transport: "http", auth_type: "true_passthrough" },
       {
-        root: [...ALWAYS, "url", "auth_type", "dcr_bridge", "env_vars", ...PERMS],
+        root: [
+          ...ALWAYS,
+          "url",
+          "auth_type",
+          "dcr_bridge",
+          "accepted_audiences",
+          "required_scopes",
+          "scopes_jwt_field",
+          "env_vars",
+          ...PERMS,
+        ],
         credentials: ["client_id", "client_secret"],
       },
     );

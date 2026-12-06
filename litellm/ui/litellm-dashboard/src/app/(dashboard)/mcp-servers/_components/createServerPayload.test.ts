@@ -310,3 +310,33 @@ describe("buildCreateServerPayload mcp_info", () => {
     expect(payload.stdio_config).toBeUndefined();
   });
 });
+
+describe("buildCreateServerPayload JWT validation fields", () => {
+  it("trims and sends JWT validation fields for true_passthrough servers", () => {
+    const payload = payloadOf(
+      build({
+        auth_type: "true_passthrough",
+        accepted_audiences: [" api://att-billing ", "  "],
+        required_scopes: [" Mcp.Invoke "],
+        scopes_jwt_field: " roles ",
+      }),
+    );
+    expect(payload.accepted_audiences).toEqual(["api://att-billing"]);
+    expect(payload.required_scopes).toEqual(["Mcp.Invoke"]);
+    expect(payload.scopes_jwt_field).toBe("roles");
+  });
+
+  it("omits JWT validation fields for non-true_passthrough servers", () => {
+    const payload = payloadOf(
+      build({
+        auth_type: "none",
+        accepted_audiences: ["api://att-billing"],
+        required_scopes: ["Mcp.Invoke"],
+        scopes_jwt_field: "roles",
+      }),
+    );
+    expect(payload.accepted_audiences).toBeUndefined();
+    expect(payload.required_scopes).toBeUndefined();
+    expect(payload.scopes_jwt_field).toBeUndefined();
+  });
+});
