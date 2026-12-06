@@ -10404,11 +10404,21 @@ def test_completion_sends_tool_calls_given_as_a_generator() -> None:
 @pytest.mark.parametrize(
     ("call_metadata", "keeps_signature"),
     [
-        ({"metadata": {"model_group": "gemini-flash"}}, True),
-        ({"litellm_metadata": {"model_group": "gemini-flash"}}, True),
-        ({"metadata": {"model_group": "proxy-o56"}}, False),
-        ({"metadata": {"model_group": None}}, False),
-        ({"metadata": {"model_group": "gemini-flash"}, "litellm_metadata": {"model_group": "proxy-o56"}}, False),
+        ({"metadata": {"deployment_model_name": "gemini-flash"}}, True),
+        ({"litellm_metadata": {"deployment_model_name": "gemini-flash"}}, True),
+        ({"metadata": {"deployment_model_name": "proxy-o56"}}, False),
+        ({"metadata": {"deployment_model_name": None}}, False),
+        (
+            {
+                "metadata": {"deployment_model_name": "gemini-flash"},
+                "litellm_metadata": {"deployment_model_name": "proxy-o56"},
+            },
+            False,
+        ),
+        (
+            {"metadata": {"deployment_model_name": "gemini-flash"}, "litellm_metadata": {"user_api_key_hash": "k"}},
+            True,
+        ),
     ],
 )
 def test_completion_to_a_litellm_proxy_keeps_signatures_only_under_a_proxy_model_name_with_gemini(
@@ -10428,6 +10438,47 @@ def test_completion_to_a_litellm_proxy_keeps_signatures_only_under_a_proxy_model
         ],
         client=_recording_openai_client(sent_bodies),
         **call_metadata,
+    )
+
+    sent_id: Final = signed_id if keeps_signature else "call_1"
+    assert [sent_bodies[0]["messages"][1]["tool_calls"][0]["id"], sent_bodies[0]["messages"][2]["tool_call_id"]] == [
+        sent_id,
+        sent_id,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("requested_model", "keeps_signature"),
+    [("gemini-latest", False), ("proxy-o41", False), ("chain", True), ("gemini-chain", True)],
+)
+def test_router_judges_litellm_proxy_signatures_by_the_deployment_group_not_the_alias_called(
+    requested_model: str, keeps_signature: bool
+) -> None:
+    sent_bodies: Final[list[object]] = []
+    signed_id: Final = f"call_1{THOUGHT_SIGNATURE_SEPARATOR}c2ln"
+    tool_call: Final = {"id": signed_id, "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "proxy-o41",
+                "litellm_params": {"model": "litellm_proxy/gpt-4.1", "api_base": "https://gateway.example.com/v1"},
+            },
+            {
+                "model_name": "gemini-chain",
+                "litellm_params": {"model": "litellm_proxy/flash", "api_base": "https://gateway.example.com/v1"},
+            },
+        ],
+        model_group_alias={"gemini-latest": "proxy-o41", "chain": "gemini-chain"},
+    )
+
+    router.completion(
+        model=requested_model,
+        messages=[
+            {"role": "user", "content": "What's the weather in Paris?"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            {"role": "tool", "tool_call_id": signed_id, "content": "18C and sunny"},
+        ],
+        client=_recording_openai_client(sent_bodies),
     )
 
     sent_id: Final = signed_id if keeps_signature else "call_1"
