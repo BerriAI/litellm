@@ -1,6 +1,7 @@
 # What is this?
 ## Common Utility file for Logging handler
 # Logging function -> log the exact model details + what's being sent | Non-Blocking
+import asyncio
 import copy
 import datetime
 import functools
@@ -115,6 +116,7 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages,
     truncate_base64_in_messages_async,
 )
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
@@ -909,6 +911,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._async_success_enqueued: bool = False
         self._sync_success_scheduled: bool = False
         self.on_detached_stream_failure: Callable[[Exception], Awaitable[None]] | None = None
+        self._finished_batch_pricing: asyncio.Future[BatchCostUsageResult] | None = None
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
 
     def copy_for_new_call(self, litellm_call_id: str, start_time: datetime.datetime) -> "Logging":
@@ -3344,6 +3347,18 @@ class Logging(LiteLLMLoggingBaseClass):
         finally:
             self._restore_correlation_context()
 
+    def _log_batch_priced_after_deadline(
+        self,
+        result: object,
+        start_time: datetime.datetime | None,
+        end_time: datetime.datetime | None,
+        pricing: asyncio.Future[BatchCostUsageResult],
+    ) -> None:
+        if not pricing.cancelled():
+            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
+                self.async_success_handler(result=result, start_time=start_time, end_time=end_time)
+            )
+
     def _success_handler_body(
         self,
         result: object = None,
@@ -3882,26 +3897,36 @@ class Logging(LiteLLMLoggingBaseClass):
                     ),
                     model=deployment_model,
                 )
-                batch_result: Final = await finished_batch_cost(
-                    key=json.dumps(
-                        (
-                            batch_provider,
-                            finished_batch.id,
-                            finished_batch.output_file_id,
-                            deployment_model,
-                            self.get_router_model_id(),
-                            batch_vertex_location,
-                        )
-                    ),
-                    price=lambda: handle_completed_batch(
-                        batch=finished_batch,
-                        custom_llm_provider=self.custom_llm_provider,
-                        model_name=deployment_model,
-                        litellm_params=self.litellm_params,
-                        model_info=self.get_router_deployment_model_info(),
-                        vertex_location=batch_vertex_location,
-                    ),
+                pricing: Final = self._finished_batch_pricing or asyncio.ensure_future(
+                    finished_batch_cost(
+                        key=json.dumps(
+                            (
+                                batch_provider,
+                                finished_batch.id,
+                                finished_batch.output_file_id,
+                                deployment_model,
+                                self.get_router_model_id(),
+                                batch_vertex_location,
+                            )
+                        ),
+                        price=lambda: handle_completed_batch(
+                            batch=finished_batch,
+                            custom_llm_provider=self.custom_llm_provider,
+                            model_name=deployment_model,
+                            litellm_params=self.litellm_params,
+                            model_info=self.get_router_deployment_model_info(),
+                            vertex_location=batch_vertex_location,
+                        ),
+                    )
                 )
+                self._finished_batch_pricing = pricing
+                try:
+                    batch_result: Final = await asyncio.shield(pricing)
+                except asyncio.CancelledError:
+                    pricing.add_done_callback(
+                        functools.partial(self._log_batch_priced_after_deadline, result, start_time, end_time)
+                    )
+                    raise
                 models_in_batch: Final = frozenset(batch_result.models)
                 if (batch_provider or "").startswith("vertex_ai") and len(models_in_batch) == 1:
                     self.model_call_details["model"] = next(iter(models_in_batch))
