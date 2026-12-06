@@ -35,7 +35,12 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.utils import InternalUsageCache, hash_token
 from litellm.router_api import ChangeSet
 from litellm.router_rust.core import RustCore
-from litellm.router_rust.invoke.streaming import StreamAttempt, first_output_deadline, open_attempt_stream
+from litellm.router_rust.invoke.streaming import (
+    MAX_HELD_PRE_OUTPUT_CHAT_CHUNKS,
+    StreamAttempt,
+    first_output_deadline,
+    open_attempt_stream,
+)
 from litellm.router_rust.surface.health import logged_call
 from litellm.router_utils.cooldown_handlers import is_caller_timeout_408
 from litellm.types.integrations.custom_logger import WEBSEARCH_INTERCEPTION_PREFIX, as_converted_stream
@@ -1411,6 +1416,41 @@ async def test_stream_ttft_counts_chat_reasoning_details_as_first_output_only_wh
 
 
 @pytest.mark.asyncio
+async def test_stream_ttft_keeps_its_deadline_after_more_silent_chat_chunks_than_it_holds(
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+) -> None:
+    hidden_reasoning: Final = (
+        0.0,
+        _ttft_chat_chunk({"reasoning_details": [{"type": "reasoning.encrypted", "data": "gAAAAB-hidden"}]}),
+    )
+
+    async def reasons_past_the_hold_then_answers_late(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_TTFTByteStream(
+                stream_clock,
+                (
+                    (0.0, _ttft_chat_chunk({"role": "assistant"})),
+                    *((hidden_reasoning,) * (MAX_HELD_PRE_OUTPUT_CHAT_CHUNKS + 50)),
+                    (0.3, _ttft_chat_chunk({"content": "primary"}, "stop")),
+                    (0.0, b"data: [DONE]\n\n"),
+                ),
+            ),
+        )
+
+    route: Final = respx_mock.post("https://ttft.invalid/v1/chat/completions").mock(
+        side_effect=[
+            reasons_past_the_hold_then_answers_late,
+            httpx.Response(200, content=_ttft_chat_chunk({"content": "fallback"}, "stop") + b"data: [DONE]\n\n"),
+        ]
+    )
+    assert await _ttft_answer_text(_ttft_router(), "chat/completions") == "fallback"
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
 async def test_stream_ttft_counts_a_streamed_refusal_as_first_output(
     stream_clock: _ManualClock,
     respx_mock: respx.MockRouter,
@@ -2093,6 +2133,45 @@ async def test_stream_ttft_responses_counts_hidden_reasoning_items_as_no_output(
         "response.completed",
     )
     assert tuple(event.delta for event in events if event.type == "response.output_text.delta") == (served,)
+    assert route.call_count == (2 if served == "fallback" else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reasoning_item, served",
+    (
+        ({**_TTFT_REASONING_ITEM, "encrypted_content": "gAAAAB-hidden"}, "fallback"),
+        ({**_TTFT_REASONING_ITEM, "summary": [{"type": "summary_text", "text": ""}]}, "fallback"),
+        ({**_TTFT_REASONING_ITEM, "summary": [{"type": "summary_text", "text": "Checking the docs"}]}, "primary"),
+        ({**_TTFT_REASONING_ITEM, "content": [{"type": "reasoning_text", "text": "Let me check"}]}, "primary"),
+    ),
+    ids=("encrypted", "empty-summary", "summary", "reasoning-text"),
+)
+async def test_stream_ttft_responses_counts_a_finished_reasoning_item_as_output_only_when_it_shows_text(
+    reasoning_item: Mapping[str, object],
+    served: str,
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+) -> None:
+    route: Final = respx_mock.post("https://ttft.invalid/v1/responses").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                stream=_TTFTByteStream(
+                    stream_clock,
+                    (
+                        (0.0, _ttft_response_event("response.created", "primary")),
+                        (0.01, _ttft_output_item_event("response.output_item.done", reasoning_item)),
+                        (0.3, _ttft_response_event("response.output_text.delta", "primary")),
+                        (0.0, _ttft_response_event("response.completed", "primary")),
+                    ),
+                ),
+            ),
+            httpx.Response(200, content=_ttft_answer("responses", "fallback")),
+        ]
+    )
+    assert await _ttft_answer_text(_ttft_router(), "responses") == served
     assert route.call_count == (2 if served == "fallback" else 1)
 
 

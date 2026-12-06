@@ -72,6 +72,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
+    as_object_list,
     as_str_mapping,
     attribute_items,
     finish_evidence_of,
@@ -1982,10 +1983,13 @@ def _responses_stream_holds_event(item: object, held_event_count: int) -> bool:
     return getattr(item, "type", None) in PRE_OUTPUT_LIFECYCLE_EVENT_TYPES
 
 
-def _responses_output_item_type(event: object) -> object:
-    output_item: Final = getattr(event, "item", None)
-    fields: Final = as_str_mapping(output_item)
-    return fields.get("type") if fields is not None else getattr(output_item, "type", None)
+def _responses_item_field(item: object, name: str) -> object:
+    fields: Final = as_str_mapping(item)
+    return fields.get(name) if fields is not None else getattr(item, name, None)
+
+
+def _responses_parts_show_text(parts: object) -> bool:
+    return any(_responses_item_field(part, "text") for part in as_object_list(parts) or ())
 
 
 def _responses_event_is_model_output(item: object) -> bool:
@@ -1994,7 +1998,12 @@ def _responses_event_is_model_output(item: object) -> bool:
     event_type: Final = getattr(item, "type", None)
     if event_type in PRE_OUTPUT_LIFECYCLE_EVENT_TYPES or event_type in _RESPONSES_EMPTY_ANNOUNCEMENT_EVENT_TYPES:
         return False
-    return event_type != "response.output_item.done" or _responses_output_item_type(item) != "reasoning"
+    output_item: Final = getattr(item, "item", None)
+    return (
+        event_type != "response.output_item.done"
+        or _responses_item_field(output_item, "type") != "reasoning"
+        or any(_responses_parts_show_text(_responses_item_field(output_item, name)) for name in ("summary", "content"))
+    )
 
 
 def _responses_holds_before_output(
