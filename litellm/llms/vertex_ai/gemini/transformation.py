@@ -7,8 +7,9 @@ Why separate file? Make it easy to see how transformation works
 import os
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from urllib.parse import quote
 
@@ -38,6 +39,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     gemini_media_source,
     gemini_tool_media_needs_download,
     get_thought_signature_from_tool,
+    require_well_formed_slices,
     response_schema_prompt,
     skip_unfetched_media,
 )
@@ -161,9 +163,64 @@ def _convert_detail_to_media_resolution_enum(
     return None
 
 
-def changes_gemini_media_settings(detail: str | None, video_metadata: Mapping[str, object] | None) -> bool:
-    return _convert_detail_to_media_resolution_enum(detail) is not None or bool(
-        gemini_video_metadata_from_openai(video_metadata or {})
+_HONORED_IN_VERTEX_USER_MESSAGES: Final = frozenset({"detail", "video_metadata"})
+
+
+def vertex_supported_media_source(
+    source: GeminiMediaSource,
+    *,
+    in_tool_result: bool,
+    is_video_url: bool,
+    model: str | None,
+    custom_llm_provider: str,
+    drop_params: bool,
+) -> GeminiMediaSource:
+    video_metadata: Final = source.video_metadata or {}
+    kept_video_metadata: Final = MappingProxyType(
+        {key: value for key, value in video_metadata.items() if key != "content_layers"}
+    )
+    settings: Final = (
+        (
+            "detail",
+            in_tool_result and is_video_url and _convert_detail_to_media_resolution_enum(source.detail) is not None,
+        ),
+        (
+            "video_metadata",
+            in_tool_result and is_video_url and bool(gemini_video_metadata_from_openai(kept_video_metadata)),
+        ),
+        ("video_metadata.content_layers", bool(video_metadata.get("content_layers"))),
+        ("document_metadata", bool(source.document_metadata)),
+        ("spreadsheet_metadata", bool(source.spreadsheet_metadata)),
+        ("audio_metadata", bool(source.audio_metadata)),
+    )
+    ignored: Final = tuple(name for name, is_set in settings if is_set)
+    if ignored and not drop_params:
+        location: Final = " inside a tool result" if in_tool_result else ""
+        honored_in_user_message: Final = (
+            in_tool_result
+            and not video_metadata.get("content_layers")
+            and set(ignored) <= _HONORED_IN_VERTEX_USER_MESSAGES
+        )
+        fixes: Final = (
+            "Move the media to a user message, use a gemini/ model"
+            if honored_in_user_message
+            else "Use a gemini/ model"
+        )
+        raise litellm.BadRequestError(
+            message=(
+                f"Vertex ignores {', '.join(ignored)} on media{location}. "
+                f"{fixes}, remove them, or set drop_params=True."
+            ),
+            model=model or "",
+            llm_provider=custom_llm_provider,
+        )
+    return replace(
+        source,
+        detail=None if in_tool_result else source.detail,
+        video_metadata=None if in_tool_result else kept_video_metadata,
+        document_metadata=None,
+        spreadsheet_metadata=None,
+        audio_metadata=None,
     )
 
 
@@ -660,7 +717,14 @@ def encode_gemini_media_source(
         custom_llm_provider=custom_llm_provider,
         max_download_bytes=source.max_download_bytes,
     )
-    return {**part, **encode_gemini_file_inspection_metadata(source.document_metadata, source.spreadsheet_metadata)}
+    return {
+        **part,
+        **encode_gemini_file_inspection_metadata(
+            document_metadata=source.document_metadata,
+            spreadsheet_metadata=source.spreadsheet_metadata,
+            audio_metadata=source.audio_metadata,
+        ),
+    }
 
 
 def snake_to_camel(snake_str: str) -> str:
@@ -672,38 +736,45 @@ def snake_to_camel(snake_str: str) -> str:
 _snake_to_camel = snake_to_camel
 
 
+def _camel_case_keys(metadata: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    return None if metadata is None else {snake_to_camel(key): value for key, value in metadata.items()}
+
+
 def encode_gemini_file_inspection_metadata(
+    *,
     document_metadata: Mapping[str, object] | None,
     spreadsheet_metadata: Mapping[str, object] | None,
-    media_resolution: Mapping[str, str] | None = None,
+    audio_metadata: Mapping[str, object] | None,
 ) -> GeminiFileInspectionMetadata:
     return gemini_file_inspection_metadata(
-        {snake_to_camel(key): value for key, value in document_metadata.items()}
-        if document_metadata is not None
-        else None,
-        {snake_to_camel(key): value for key, value in spreadsheet_metadata.items()}
-        if spreadsheet_metadata is not None
-        else None,
-        media_resolution,
+        document_metadata=_camel_case_keys(document_metadata),
+        spreadsheet_metadata=_camel_case_keys(spreadsheet_metadata),
+        audio_metadata=_camel_case_keys(audio_metadata),
     )
 
 
 def gemini_file_inspection_metadata(
+    *,
     document_metadata: Mapping[str, object] | None,
     spreadsheet_metadata: Mapping[str, object] | None,
-    media_resolution: Mapping[str, str] | None = None,
+    audio_metadata: Mapping[str, object] | None,
 ) -> GeminiFileInspectionMetadata:
     document: Final = (
         GeminiFileInspectionMetadata(document_metadata=document_metadata)
         if document_metadata is not None
         else GeminiFileInspectionMetadata()
     )
-    selection: Final[GeminiFileInspectionMetadata] = (
-        {**document, "spreadsheet_metadata": spreadsheet_metadata} if spreadsheet_metadata is not None else document
+    spreadsheet: Final = (
+        GeminiFileInspectionMetadata(spreadsheet_metadata=spreadsheet_metadata)
+        if spreadsheet_metadata is not None
+        else GeminiFileInspectionMetadata()
     )
-    if media_resolution is None:
-        return selection
-    return {**selection, "media_resolution": media_resolution}
+    audio: Final = (
+        GeminiFileInspectionMetadata(audio_metadata=audio_metadata)
+        if audio_metadata is not None
+        else GeminiFileInspectionMetadata()
+    )
+    return document | spreadsheet | audio
 
 
 def camel_to_snake(camel_str: str) -> str:
@@ -1064,9 +1135,24 @@ def _gemini_history_media_part(
                 )
             raise Exception("Unknown file type. Please pass in a file_id or file_data")
         return None
+    checked_source: Final = require_well_formed_slices(
+        source, model=model, custom_llm_provider=provider, drop_params=drop_params
+    )
+    sent_source: Final = (
+        vertex_supported_media_source(
+            checked_source,
+            in_tool_result=False,
+            is_video_url=content.get("type") == "video_url",
+            model=model,
+            custom_llm_provider=provider,
+            drop_params=drop_params,
+        )
+        if custom_llm_provider in ("vertex_ai", "vertex_ai_beta")
+        else checked_source
+    )
     try:
         part: Final = encode_gemini_media_source(
-            source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
+            sent_source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
         )
     except litellm.ImageFetchError:
         if content.get("type") != "video_url":
@@ -1367,10 +1453,55 @@ _gemini_convert_messages_with_history = gemini_convert_messages_with_history
 _LITELLM_INTERNAL_EXTRA_BODY_KEYS: Final[frozenset[str]] = frozenset({"cache", "tags"})
 
 
-def _pop_and_merge_extra_body(data: RequestBody, optional_params: dict) -> None:
+_CALLER_PICKS_FUNCTIONS: Final = frozenset(("mode", "allowedFunctionNames", "allowed_function_names"))
+
+
+def tool_config_keeping_tool_choice(built: object, caller: object) -> Mapping[str, object] | None:
+    built_fields: Final = as_str_mapping(built)
+    caller_fields: Final = as_str_mapping(caller)
+    if built_fields is None or caller_fields is None:
+        return None
+    built_calling: Final = as_str_mapping(built_fields.get("functionCallingConfig"))
+    caller_calling: Final = as_str_mapping(caller_fields.get("functionCallingConfig"))
+    if built_calling is None or caller_calling is None or not _CALLER_PICKS_FUNCTIONS.isdisjoint(caller_calling):
+        return None
+    return {**built_fields, **caller_fields, "functionCallingConfig": {**built_calling, **caller_calling}}
+
+
+_STREAMED_ARGS_FLAG_PATH: Final = (
+    frozenset(("toolConfig", "tool_config")),
+    frozenset(("functionCallingConfig", "function_calling_config")),
+    frozenset(("streamFunctionCallArguments", "stream_function_call_arguments")),
+)
+
+
+def _without_path(fields: Mapping[str, object], path: tuple[frozenset[str], ...]) -> dict[str, object]:
+    keys, rest = path[0], path[1:]
+    if not rest:
+        return {key: value for key, value in fields.items() if key not in keys}
+    narrowed: Final = {
+        key: _nested_without_path(value, rest) if key in keys else value for key, value in fields.items()
+    }
+    return {key: value for key, value in narrowed.items() if key not in keys or value != {}}
+
+
+def _nested_without_path(value: object, path: tuple[frozenset[str], ...]) -> object:
+    fields: Final = as_str_mapping(value)
+    return value if fields is None else _without_path(fields, path)
+
+
+def without_streamed_args_flag(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return _without_path(fields, _STREAMED_ARGS_FLAG_PATH)
+
+
+def _pop_and_merge_extra_body(data: RequestBody, optional_params: dict, drops_streamed_args_flag: bool) -> None:
     """Pop extra_body from optional_params and shallow-merge into data, deep-merging dict values."""
-    extra_body: Final[dict | None] = optional_params.pop("extra_body", None)
+    popped: Final = cast(Mapping[str, object] | None, optional_params.pop("extra_body", None))  # cast-ok: untyped dict
+    extra_body: Final = (
+        without_streamed_args_flag(popped) if popped is not None and drops_streamed_args_flag else popped
+    )
     if extra_body is not None:
+        tool_config: Final = tool_config_keeping_tool_choice(data.get("toolConfig"), extra_body.get("toolConfig"))
         data_dict: Final[dict] = data
         for k, v in extra_body.items():
             if k in _LITELLM_INTERNAL_EXTRA_BODY_KEYS:
@@ -1379,6 +1510,8 @@ def _pop_and_merge_extra_body(data: RequestBody, optional_params: dict) -> None:
                 data_dict[k].update(v)
             else:
                 data_dict[k] = v
+        if tool_config is not None:
+            data_dict["toolConfig"] = tool_config
 
 
 class _CallerToolConfig(TypedDict, total=False):
@@ -1528,6 +1661,7 @@ def transform_request_body(
     custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
     litellm_params: dict[str, object],
     cached_content: str | None,
+    stream: bool | None = None,
 ) -> RequestBody:
     """
     Common transformation logic across sync + async Gemini /generateContent calls.
@@ -1640,7 +1774,9 @@ def transform_request_body(
         # Only add labels for Vertex AI endpoints (not Google GenAI/AI Studio) and only if non-empty
         if labels and custom_llm_provider != LlmProviders.GEMINI:
             data["labels"] = labels
-        _pop_and_merge_extra_body(data, optional_params)
+        _pop_and_merge_extra_body(
+            data, optional_params, stream is False and drops_unsupported_params(request_params.get("drop_params"))
+        )
         if custom_llm_provider != LlmProviders.GEMINI and vertex_request_label_fields():
             merged_labels: Final = pop_vertex_request_labels({"labels": data.pop("labels", None)}, litellm_params)
             if merged_labels:
@@ -1671,6 +1807,7 @@ def sync_transform_request_body(
     vertex_location: str | None,
     vertex_auth_header: str | None,
     context_caching: bool = True,
+    stream: bool | None = None,
 ) -> RequestBody:
     from ..context_caching.vertex_ai_context_caching import ContextCachingEndpoints
 
@@ -1711,6 +1848,7 @@ def sync_transform_request_body(
             litellm_params=litellm_params,
             cached_content=cached_content,
             optional_params=optional_params,
+            stream=stream,
         ),
         model,
         custom_llm_provider,
@@ -1812,6 +1950,7 @@ async def async_transform_request_body(
     vertex_location: str | None,
     vertex_auth_header: str | None,
     context_caching: bool = True,
+    stream: bool | None = None,
 ) -> RequestBody:
     from ..context_caching.vertex_ai_context_caching import ContextCachingEndpoints
 
@@ -1856,6 +1995,7 @@ async def async_transform_request_body(
         litellm_params=litellm_params,
         cached_content=cached_content,
         optional_params=optional_params,
+        stream=stream,
     )
     request_body: Final[RequestBody] = (
         await asyncify(transform)()

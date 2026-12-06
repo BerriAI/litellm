@@ -3696,7 +3696,9 @@ def test_aligned_json_schemas_a_worker_keeps_between_uploads_stay_small(
 
     _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _many_fields_union(-1, field_count, null_branches))
     gc.collect()
-    tracemalloc.start(16)
+    # 4 frames reach from json.dumps's encoder back to the vertex files code that called it, and each
+    # extra frame makes every allocation of these 8000-field schemas slower to trace
+    tracemalloc.start(4)
     try:
         for seed in range(8):
             _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _many_fields_union(seed, field_count, null_branches))

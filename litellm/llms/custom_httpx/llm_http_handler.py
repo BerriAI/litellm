@@ -120,6 +120,10 @@ from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_
 from litellm.litellm_core_utils.get_llm_provider_logic import get_provider_affinity_header
 from litellm.litellm_core_utils.get_provider_specific_headers import override_headers
 from litellm.litellm_core_utils.llm_request_utils import serialize_multipart_form_fields
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
+    rejects_encrypted_reasoning,
+    warn_resending_without_rejected_reasoning,
+)
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
 from litellm.litellm_core_utils.realtime_errors import (
     close_after_upstream_handshake_refusal,
@@ -197,6 +201,7 @@ from litellm.responses.streaming_iterator import (
     TokenLimitCallback,
     with_token_limit_checks,
 )
+from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.containers.main import (
     ContainerFileListResponse,
     ContainerListResponse,
@@ -331,6 +336,29 @@ def _stored_response_signed_headers(
 
 def _requested_stream(response_api_optional_request_params: Mapping[str, object]) -> object:
     return response_api_optional_request_params.get("stream", False)
+
+
+def _input_without_rejected_reasoning(
+    request_input: str | ResponseInputParam, error: BaseLLMException, custom_llm_provider: str, model: str
+) -> ResponseInputParam | None:
+    """The input to resend once without the encrypted reasoning the backend refused, else ``None``."""
+    if isinstance(request_input, str) or error.status_code != 400:
+        return None
+    if not rejects_encrypted_reasoning(None, None, error.message):
+        return None
+    stripped: Final = list(request_input)
+    ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(stripped)
+    if stripped == list(request_input):
+        return None
+    warn_resending_without_rejected_reasoning(
+        provider=custom_llm_provider,
+        model=model,
+        status_code=error.status_code,
+        code=None,
+        body=None,
+        text=error.message,
+    )
+    return stripped
 
 
 def _rust_responses_websocket_enabled(
@@ -3393,7 +3421,45 @@ class BaseLLMHTTPHandler:
             litellm_params=litellm_params,
             logging_obj=logging_obj,
         )
+        send: Final = partial(
+            self._sync_response_api_request,
+            model=model,
+            responses_api_provider_config=responses_api_provider_config,
+            response_api_optional_request_params=response_api_optional_request_params,
+            custom_llm_provider=custom_llm_provider,
+            litellm_params=litellm_params,
+            logging_obj=logging_obj,
+            extra_headers=extra_headers,
+            extra_body=extra_body,
+            timeout=timeout,
+            client=client,
+            fake_stream=fake_stream,
+            litellm_metadata=litellm_metadata,
+        )
+        try:
+            return send(input=input)
+        except BaseLLMException as error:
+            retry_input: Final = _input_without_rejected_reasoning(input, error, custom_llm_provider, model)
+            if retry_input is None:
+                raise
+            return send(input=retry_input)
 
+    def _sync_response_api_request(
+        self,
+        model: str,
+        input: str | ResponseInputParam,
+        responses_api_provider_config: BaseResponsesAPIConfig,
+        response_api_optional_request_params: dict[str, Any],  # mutable-ok: callees take this same dict
+        custom_llm_provider: str,
+        litellm_params: GenericLiteLLMParams,
+        logging_obj: LiteLLMLoggingObj,
+        extra_headers: Mapping[str, object] | None,
+        extra_body: Mapping[str, object] | None,
+        timeout: float | httpx.Timeout | None,
+        client: HTTPHandler | AsyncHTTPHandler | None,
+        fake_stream: bool,
+        litellm_metadata: dict[str, object] | None,  # mutable-ok: callees take this same dict
+    ) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
         if client is None or not isinstance(client, HTTPHandler):
             sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
         else:
@@ -3591,6 +3657,47 @@ class BaseLLMHTTPHandler:
         Async version of the responses API handler.
         Uses async HTTP client to make requests.
         """
+        send: Final = partial(
+            self._async_response_api_request,
+            model=model,
+            responses_api_provider_config=responses_api_provider_config,
+            response_api_optional_request_params=response_api_optional_request_params,
+            custom_llm_provider=custom_llm_provider,
+            litellm_params=litellm_params,
+            logging_obj=logging_obj,
+            extra_headers=extra_headers,
+            extra_body=extra_body,
+            timeout=timeout,
+            client=client,
+            fake_stream=fake_stream,
+            litellm_metadata=litellm_metadata,
+            shared_session=shared_session,
+        )
+        try:
+            return await send(input=input)
+        except BaseLLMException as error:
+            retry_input: Final = _input_without_rejected_reasoning(input, error, custom_llm_provider, model)
+            if retry_input is None:
+                raise
+            return await send(input=retry_input)
+
+    async def _async_response_api_request(
+        self,
+        model: str,
+        input: str | ResponseInputParam,
+        responses_api_provider_config: BaseResponsesAPIConfig,
+        response_api_optional_request_params: dict[str, Any],  # mutable-ok: callees take this same dict
+        custom_llm_provider: str,
+        litellm_params: GenericLiteLLMParams,
+        logging_obj: LiteLLMLoggingObj,
+        extra_headers: Mapping[str, object] | None,
+        extra_body: Mapping[str, object] | None,
+        timeout: float | httpx.Timeout | None,
+        client: HTTPHandler | AsyncHTTPHandler | None,
+        fake_stream: bool,
+        litellm_metadata: dict[str, object] | None,  # mutable-ok: callees take this same dict
+        shared_session: Optional["ClientSession"],
+    ) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
         if client is None or not isinstance(client, AsyncHTTPHandler):
             verbose_logger.debug(
                 "Creating HTTP client for responses API with shared_session: %s",
@@ -6723,7 +6830,7 @@ class BaseLLMHTTPHandler:
                     depth=depth,
                     max_loops=max_loops,
                     model=model,
-                    answered_at_cap=callback.answers_tool_calls_at_agentic_loop_cap(custom_llm_provider),
+                    answered_at_cap=callback.answers_tool_calls_at_agentic_loop_cap(custom_llm_provider, api_surface),
                 )
             except AgenticLoopSafetyError as e:
                 if not self._can_replace_turn_with_terminal_response(stream, api_surface):
