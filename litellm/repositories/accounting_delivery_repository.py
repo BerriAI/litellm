@@ -1,6 +1,6 @@
 import json
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from itertools import chain
@@ -100,6 +100,10 @@ _DELIVERIES: Final = TypeAdapter(tuple[_Delivery, ...])
 _CLAIMED: Final = TypeAdapter(tuple[_ClaimedDelivery, ...])
 _PAYLOAD: Final = TypeAdapter(dict[str, object])
 _TIMEOUT: Final = timedelta(seconds=60)
+_TRY_DRAIN_SLOT: Final = """SELECT 1 AS acquired WHERE CASE
+    WHEN pg_try_advisory_xact_lock('"LiteLLM_SpendLogDelivery"'::regclass::integer, 1) THEN TRUE
+    ELSE pg_try_advisory_xact_lock('"LiteLLM_SpendLogDelivery"'::regclass::integer, 2)
+END"""
 _CLAIM: Final = """SELECT delivery_id, attempts, accounting_payload::text AS accounting_payload
 FROM "LiteLLM_SpendLogDelivery"
 WHERE state = 'pending' AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
@@ -135,18 +139,23 @@ _STORAGE: Final = """SELECT (SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery" WHE
 _UNDECODABLE: Final = """UPDATE "LiteLLM_SpendLogDelivery"
 SET state = 'parked', attempts = attempts + 1, last_error = 'UndecodablePayload'
 WHERE delivery_id = ANY($1::text[]) AND state = 'pending'"""
-_RECLAIM: Final = """SELECT delivery_id, attempts FROM "LiteLLM_SpendLogDelivery"
-WHERE delivery_id = ANY($1::text[]) AND state = 'pending' AND attempts = 0
-ORDER BY delivery_id FOR UPDATE SKIP LOCKED"""
+_RECLAIM: Final = """SELECT delivery.delivery_id, delivery.attempts
+FROM "LiteLLM_SpendLogDelivery" AS delivery
+JOIN jsonb_to_recordset($1::jsonb) AS claimed(delivery_id text, attempts integer)
+  ON claimed.delivery_id = delivery.delivery_id AND claimed.attempts = delivery.attempts
+WHERE delivery.state = 'pending' AND delivery.next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
+ORDER BY delivery.delivery_id FOR UPDATE OF delivery SKIP LOCKED"""
 _DEFERRED: Final = """WITH deferred AS (
-    SELECT delivery_id
-    FROM "LiteLLM_SpendLogDelivery"
-    WHERE delivery_id = ANY($1::text[]) AND state = 'pending' AND attempts = 0
-    ORDER BY delivery_id
-    FOR UPDATE SKIP LOCKED
+    SELECT delivery.delivery_id
+    FROM "LiteLLM_SpendLogDelivery" AS delivery
+    JOIN jsonb_to_recordset($1::jsonb) AS claimed(delivery_id text, attempts integer)
+      ON claimed.delivery_id = delivery.delivery_id AND claimed.attempts = delivery.attempts
+    WHERE delivery.state = 'pending' AND delivery.next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
+    ORDER BY delivery.delivery_id
+    FOR UPDATE OF delivery SKIP LOCKED
 )
 UPDATE "LiteLLM_SpendLogDelivery" AS delivery
-SET next_attempt_at = (NOW() AT TIME ZONE 'UTC') + make_interval(secs => 10 * (0.5 + random()))
+SET next_attempt_at = (NOW() AT TIME ZONE 'UTC') + make_interval(secs => 10 * (0.5 + random())), last_error = $2
 FROM deferred
 WHERE delivery.delivery_id = deferred.delivery_id"""
 _RETAKE: Final = """SELECT delivery_id, attempts FROM "LiteLLM_SpendLogDelivery"
@@ -157,6 +166,8 @@ _CONTENDED_GROUP_LIMIT: Final = 2
 _SPLIT_SECONDS: Final = 5.0
 _SPLIT_LIMIT_REACHED: Final = "SplitLimitReached"
 _CLAIM_LOST: Final = "ClaimLost"
+_LOCK_TIMEOUT: Final = "LockTimeout"
+_DRAIN_SLOTS_BUSY: Final = "DrainSlotsBusy"
 
 _Claim = TypeAliasType("_Claim", tuple[_Delivery, DeliveryProjection])
 _Claimer = TypeAliasType(
@@ -168,6 +179,14 @@ _Apply = TypeAliasType(
     type_params=(_Applied,),
 )
 LockGroup = TypeAliasType("LockGroup", Callable[[DeliveryProjection], tuple[str, ...]])
+
+
+class GroupLockTimeout(Exception):
+    """A lock timeout on a lock group's own lock, which Postgres reports with the same code as one on a row."""
+
+    def __init__(self, group: str) -> None:
+        super().__init__(group)
+        self.group: Final = group
 
 
 def _decoded(delivery: _ClaimedDelivery) -> DeliveryProjection | None:
@@ -190,7 +209,7 @@ def _is_permanent_failure(error: Exception) -> bool:
 def _is_lock_timeout(error: Exception) -> bool:
     from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
-    return PrismaDBExceptionHandler.is_lock_timeout_error(error)
+    return isinstance(error, GroupLockTimeout) or PrismaDBExceptionHandler.is_lock_timeout_error(error)
 
 
 def _is_unavailable(error: Exception) -> bool:
@@ -203,6 +222,14 @@ def _is_contention(error: Exception) -> bool:
     from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
     return _is_lock_timeout(error) or PrismaDBExceptionHandler.is_transaction_expired_error(error)
+
+
+def _error_label(error: Exception) -> str:
+    return _LOCK_TIMEOUT if _is_lock_timeout(error) else type(error).__name__
+
+
+def _snapshot(deliveries: Iterable[_Delivery]) -> str:
+    return json.dumps([{"delivery_id": row.delivery_id, "attempts": row.attempts} for row in deliveries])
 
 
 def _one_lock_group(delivery: DeliveryProjection) -> tuple[str, ...]:
@@ -297,56 +324,77 @@ class AccountingDeliveryRepository:
                 await transaction.execute_raw(_UNDECODABLE, undecodable)
             return tuple((row, projection) for row, projection in decoded if projection is not None), undecodable
 
-        return await self._apply_claimed(claim, apply, max_attempts, lock_group)
+        return await self._apply_claimed(claim, apply, max_attempts, lock_group) or DeliveryBatchResult()
 
     async def _apply_claimed(
         self, claim: _Claimer, apply: _Apply[_Applied], max_attempts: int, lock_group: LockGroup
-    ) -> DeliveryBatchResult[_Applied]:
+    ) -> DeliveryBatchResult[_Applied] | None:
         claimed: tuple[_Claim, ...] = ()  # rebind-ok: preserve claims for retry accounting after rollback
         try:
             async with self._database.tx(timeout=_TIMEOUT) as transaction:
+                if not await transaction.query_raw(_TRY_DRAIN_SLOT):
+                    return None
                 claimed, parked = await claim(transaction)  # rebind-ok: retain claimed identities after rollback
                 committed: Final = await _apply(transaction, claimed, apply) if claimed else ()
             return DeliveryBatchResult(applied=len(claimed), parked=parked, committed=committed)
         except Exception as error:  # noqa: BLE001  # roll back all destinations before recording a retry
             if not claimed:
                 raise
-            if len(claimed) > 1 and all(row.attempts for row, _ in claimed):
-                return await self._apply_retries_singly(claimed, apply, max_attempts, error)
-            fresh_contention: Final = _is_contention(error) and not any(row.attempts for row, _ in claimed)
-            groups: Final = _lock_groups(claimed, lock_group) if fresh_contention else ()
+            retries: Final = len(claimed) > 1 and all(row.attempts for row, _ in claimed)
+            splits: Final = _is_lock_timeout(error) if retries else _is_contention(error)
+            groups: Final = _lock_groups(claimed, lock_group) if splits else ()
             if len(groups) > 1:
-                return _combined(tuple([result async for result in self._apply_groups(groups, apply, max_attempts)]))
-            if fresh_contention and _is_lock_timeout(error):
+                split: Final = self._apply_groups(groups, apply, max_attempts, lock_group, error)
+                return _combined(tuple([result async for result in split]))
+            if _is_lock_timeout(error) and (not retries or isinstance(error, GroupLockTimeout)):
                 return await self._defer(claimed, error)
+            if retries:
+                return await self._apply_retries_singly(claimed, apply, max_attempts, error)
             return await self._record_failure(tuple(row for row, _ in claimed), error, max_attempts)
 
     async def _apply_groups(
-        self, groups: tuple[tuple[_Claim, ...], ...], apply: _Apply[_Applied], max_attempts: int
+        self,
+        groups: tuple[tuple[_Claim, ...], ...],
+        apply: _Apply[_Applied],
+        max_attempts: int,
+        lock_group: LockGroup,
+        error: Exception,
     ) -> AsyncIterator[DeliveryBatchResult[_Applied]]:
+        """Groups that need the lock that just timed out step aside without waiting on it again and count as the
+        first held group, so a split waits on no more locks than one that tried them again."""
+        held: Final = error.group if isinstance(error, GroupLockTimeout) else None
+        timed_out: Final = tuple(group for group in groups if held in lock_group(group[0][1]))
+        for aside in timed_out:
+            yield await self._defer(aside, error)
         deadline: Final = self._clock() + _SPLIT_SECONDS
-        contended = 0  # rebind-ok: a lock wider than one group would cost every remaining group another lock wait
-        for group in groups:
+        waiting: Final = tuple(group for group in groups if held not in lock_group(group[0][1]))
+        contended = int(bool(timed_out))  # rebind-ok: each held group costs the remaining ones another lock wait
+        for index, group in enumerate(waiting):
             if contended >= _CONTENDED_GROUP_LIMIT or self._clock() >= deadline:
                 yield DeliveryBatchResult(deferred=len(group), error=_SPLIT_LIMIT_REACHED)
                 continue
-            result = await self._apply_group(group, apply, max_attempts)
+            result = await self._apply_group(group, apply, max_attempts, lock_group)
+            if result is None:
+                yield DeliveryBatchResult(deferred=sum(len(rest) for rest in waiting[index:]), error=_DRAIN_SLOTS_BUSY)
+                return
             contended += int(result.deferred > 0)
             yield result
 
     async def _apply_group(
-        self, group: tuple[_Claim, ...], apply: _Apply[_Applied], max_attempts: int
-    ) -> DeliveryBatchResult[_Applied]:
+        self, group: tuple[_Claim, ...], apply: _Apply[_Applied], max_attempts: int, lock_group: LockGroup
+    ) -> DeliveryBatchResult[_Applied] | None:
         projections: Final = MappingProxyType({row.delivery_id: projection for row, projection in group})
 
         async def reclaim(transaction: LedgerTransaction) -> tuple[tuple[_Claim, ...], tuple[str, ...]]:
-            rows: Final = _DELIVERIES.validate_python(await transaction.query_raw(_RECLAIM, tuple(projections)))
+            rows: Final = _DELIVERIES.validate_python(
+                await transaction.query_raw(_RECLAIM, _snapshot(row for row, _ in group))
+            )
             return tuple((row, projections[row.delivery_id]) for row in rows), ()
 
         try:
-            return await self._apply_claimed(reclaim, apply, max_attempts, _one_lock_group)
+            return await self._apply_claimed(reclaim, apply, max_attempts, lock_group)
         except Exception as error:  # noqa: BLE001  # earlier groups committed and still need their cache refresh
-            return DeliveryBatchResult(deferred=len(group), error=type(error).__name__)
+            return DeliveryBatchResult(deferred=len(group), error=_error_label(error))
 
     async def _apply_retries_singly(
         self, claimed: tuple[_Claim, ...], apply: _Apply[_Applied], max_attempts: int, error: Exception
@@ -360,7 +408,7 @@ class AccountingDeliveryRepository:
         lost: Final = bool(tried) and _claim_lost(tried[-1])
         untried: Final[DeliveryBatchResult[Never]] = DeliveryBatchResult(
             deferred=len(claimed) - len(tried),
-            error=_CLAIM_LOST if lost else _SPLIT_LIMIT_REACHED if len(tried) < len(alone) else type(error).__name__,
+            error=_CLAIM_LOST if lost else _SPLIT_LIMIT_REACHED if len(tried) < len(alone) else _error_label(error),
         )
         return _combined((*tried, untried))
 
@@ -372,13 +420,16 @@ class AccountingDeliveryRepository:
             if self._clock() >= deadline:
                 return
             result = await self._apply_one(claim, apply, max_attempts)
+            if result is None:
+                yield DeliveryBatchResult(deferred=1, error=_DRAIN_SLOTS_BUSY)
+                return
             yield result
             if _claim_lost(result):
                 return
 
     async def _apply_one(
         self, claim: _Claim, apply: _Apply[_Applied], max_attempts: int
-    ) -> DeliveryBatchResult[_Applied]:
+    ) -> DeliveryBatchResult[_Applied] | None:
         snapshot, projection = claim
 
         async def retake(transaction: LedgerTransaction) -> tuple[tuple[_Claim, ...], tuple[str, ...]]:
@@ -390,12 +441,12 @@ class AccountingDeliveryRepository:
         try:
             return await self._apply_claimed(retake, apply, max_attempts, _one_lock_group)
         except Exception as error:  # noqa: BLE001  # deliveries already retried in this pass keep their outcome
-            return DeliveryBatchResult(deferred=1, error=type(error).__name__)
+            return DeliveryBatchResult(deferred=1, error=_error_label(error))
 
     async def _defer(self, claimed: tuple[_Claim, ...], error: Exception) -> DeliveryBatchResult[Never]:
         async with self._database.tx(timeout=_TIMEOUT) as transaction:
-            await transaction.execute_raw(_DEFERRED, tuple(row.delivery_id for row, _ in claimed))
-        return DeliveryBatchResult(deferred=len(claimed), error=type(error).__name__)
+            await transaction.execute_raw(_DEFERRED, _snapshot(row for row, _ in claimed), _error_label(error))
+        return DeliveryBatchResult(deferred=len(claimed), error=_error_label(error))
 
     async def _record_failure(
         self, claimed: tuple[_Delivery, ...], error: Exception, max_attempts: int
@@ -405,13 +456,13 @@ class AccountingDeliveryRepository:
             updated: Final = _DELIVERIES.validate_python(
                 await transaction.query_raw(
                     _FAILED,
-                    json.dumps([{"delivery_id": row.delivery_id, "attempts": row.attempts} for row in claimed]),
-                    type(error).__name__,
+                    _snapshot(claimed),
+                    _error_label(error),
                     "parked" if parked else "pending",
                 )
             )
         return DeliveryBatchResult(
             failed=len(claimed),
             parked=tuple(row.delivery_id for row in updated) if parked else (),
-            error=type(error).__name__,
+            error=_error_label(error),
         )

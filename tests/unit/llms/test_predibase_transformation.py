@@ -10,6 +10,7 @@ import litellm
 from litellm.llms.predibase.chat.handler import PredibaseChatCompletion
 from litellm.llms.predibase.chat.transformation import PredibaseConfig
 from litellm.llms.predibase.common_utils import PredibaseError
+from litellm.types.llms.openai import AllMessageValues
 from litellm.utils import Choices, Message, ModelResponse
 
 
@@ -686,3 +687,43 @@ async def test_predibase_stream_keeps_unicode_line_separators_inside_a_token(
     contents: Final = await _streamed_contents(sync_stream)
 
     assert contents == [_LINE_SEPARATED_TEXT, None]
+
+
+_SPOKEN_QUESTION: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+_TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"][0]]}]
+
+
+def test_predibase_estimated_usage_leaves_out_the_audio_it_never_sends():
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
+        return (
+            PredibaseConfig()
+            .transform_response(
+                model="predibase-model",
+                raw_response=httpx.Response(
+                    status_code=200,
+                    json={"generated_text": "ok", "details": {"tokens": [], "finish_reason": "stop"}},
+                ),
+                model_response=_build_model_response(),
+                logging_obj=Mock(),
+                request_data={"inputs": "What does the audio say?", "parameters": {}},
+                messages=messages,
+                optional_params={},
+                litellm_params={},
+                encoding=None,
+                api_key="test-key",
+            )
+            .usage.prompt_tokens
+        )
+
+    assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)

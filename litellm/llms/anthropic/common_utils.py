@@ -2928,6 +2928,15 @@ def anthropic_server_call_fields(holder: object) -> Mapping[str, object]:
     return MappingProxyType({key: fields[key] for key in _SERVER_CALL_FIELD_KEYS if fields.get(key)})
 
 
+def is_signed_or_visible_thinking_block(block: object) -> bool:
+    fields: Final = as_str_mapping(block)
+    return (
+        fields is not None
+        and fields.get("type") == "thinking"
+        and bool(fields.get("thinking") or fields.get("signature"))
+    )
+
+
 def message_dict_with_server_tool_calls(message: object) -> object:
     mapping: Final = validated_object_mapping(message)
     server_tool_calls: Final = anthropic_server_tool_call_params(message)
