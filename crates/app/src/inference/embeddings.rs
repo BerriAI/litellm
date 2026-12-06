@@ -222,6 +222,14 @@ impl CallEndpoint for EmbeddingsEndpoint {
     const BATCHED: bool = true;
     const GENERATES: bool = false;
 
+    fn unknown_keys(req: &Request) -> Vec<String> {
+        super::extra_gate::top_level(&req.extra)
+    }
+
+    fn top_extra(req: &mut Request) -> Option<&mut Extra> {
+        Some(&mut req.extra)
+    }
+
     fn model(req: &Request) -> &str {
         &req.model
     }

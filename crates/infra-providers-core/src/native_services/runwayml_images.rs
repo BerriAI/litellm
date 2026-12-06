@@ -79,6 +79,10 @@ impl ServiceImpl for RunwaymlImages {
         SpecService::ImagesGenerate
     }
 
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        &["seed"]
+    }
+
     fn bounded_by_request(&self) -> bool {
         true
     }

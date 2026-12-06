@@ -375,6 +375,14 @@ impl CallEndpoint for AssistantsRunCreate {
     const DONE: Option<&'static [u8]> = Some(DONE_FRAME);
     const SINGLE_ATTEMPT: bool = true;
 
+    fn unknown_keys(req: &RunStart) -> Vec<String> {
+        super::extra_gate::top_level(&req.body.extra)
+    }
+
+    fn top_extra(req: &mut RunStart) -> Option<&mut litellm_protocol::Extra> {
+        Some(&mut req.body.extra)
+    }
+
     fn model(req: &RunStart) -> &str {
         &req.model
     }

@@ -409,6 +409,20 @@ impl ServiceImpl for SonioxTranscription {
         SpecService::AudioTranscription
     }
 
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        &[
+            LANGUAGE_HINTS,
+            CONTEXT,
+            TRANSLATION,
+            CLIENT_REFERENCE_ID,
+            "enable_speaker_diarization",
+            "enable_language_identification",
+            "language_hints_strict",
+            "context[*",
+            "translation[*",
+        ]
+    }
+
     fn bounded_by_request(&self) -> bool {
         true
     }

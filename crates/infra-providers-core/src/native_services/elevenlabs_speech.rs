@@ -135,6 +135,10 @@ impl ServiceImpl for ElevenLabsSpeech {
         SpecService::AudioSpeech
     }
 
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        &FORWARDED
+    }
+
     fn bounded_by_request(&self) -> bool {
         true
     }

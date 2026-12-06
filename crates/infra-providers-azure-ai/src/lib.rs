@@ -520,6 +520,20 @@ impl Provider for AzureAiAdapter {
         ProviderId(PROVIDER_ID.to_owned())
     }
 
+    /// The keys of a protocol are the ones the spec that serves it on this deployment takes
+    /// (user ruling 122).
+    fn accepted_extra(
+        &self,
+        protocol: Protocol,
+        d: &DeploymentView<'_>,
+    ) -> std::collections::BTreeSet<String> {
+        if family_of_deployment(d).contains(protocol) {
+            self.services.accepted_extra(protocol, d)
+        } else {
+            self.inner(d).accepted_extra(protocol, d)
+        }
+    }
+
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities {
         let own = self.inner(d).capabilities(d);
         let own = if is_cohere_embed(&upstream_model_of(d.row, d.captured_model)) {

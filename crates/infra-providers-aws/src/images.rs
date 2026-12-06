@@ -36,7 +36,7 @@ const SUPPORTED: [&str; 8] = [
     "user",
     "stream",
 ];
-const MASK_PROMPT: &str = "mask_prompt";
+pub(crate) const MASK_PROMPT: &str = "mask_prompt";
 const IMAGE_FIELD: &str = "image";
 const DEFAULT_SIZE: &str = "1024x1024";
 const DEFAULT_QUALITY: &str = "standard";

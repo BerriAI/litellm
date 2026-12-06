@@ -109,6 +109,14 @@ impl CallEndpoint for CompactEndpoint {
     const PROTOCOL: Protocol = Protocol::Responses;
     const DONE: Option<&'static [u8]> = None;
 
+    fn unknown_keys(req: &CompactRequest) -> Vec<String> {
+        super::extra_gate::compact_keys(req)
+    }
+
+    fn top_extra(req: &mut CompactRequest) -> Option<&mut litellm_protocol::Extra> {
+        Some(&mut req.extra)
+    }
+
     fn model(req: &CompactRequest) -> &str {
         &req.model
     }

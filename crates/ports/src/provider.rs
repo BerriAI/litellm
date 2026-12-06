@@ -586,6 +586,17 @@ pub trait Provider: Send + Sync {
     fn id(&self) -> ProviderId;
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities;
 
+    /// The client keys outside a protocol type's own fields that this adapter takes in a
+    /// `protocol` request on `d` (user ruling 122): top-level names, and nested ones as dotted
+    /// paths without indices (`messages.cache_control`, `tools.max_uses`). The gateway refuses
+    /// every other such key before dispatch, for a protocol the adapter serves natively. By
+    /// default the deployment's parameter matrix lists the top-level names and no nested key is
+    /// taken; an adapter whose matrix does not describe every protocol it serves, or that takes
+    /// nested keys, lists them itself.
+    fn accepted_extra(&self, _protocol: Protocol, d: &DeploymentView<'_>) -> BTreeSet<String> {
+        self.capabilities(d).params.supported
+    }
+
     /// `key` as this adapter sends a plain API key; `None` when the adapter takes no such key or
     /// the key is malformed.
     fn credentials_for(&self, _key: &SecretValue) -> Option<ResolvedCredentials> {
@@ -1753,6 +1764,18 @@ impl JoinedProvider {
                 | FrozenBody::Responses(_)
         )
     }
+
+    /// The protocols of the bodies [`JoinedProvider::base_serves`] sends to the base adapter.
+    fn base_serves_protocol(protocol: Protocol) -> bool {
+        matches!(
+            protocol,
+            Protocol::Chat
+                | Protocol::Messages
+                | Protocol::TextCompletion
+                | Protocol::Embeddings
+                | Protocol::Responses
+        )
+    }
 }
 
 impl Provider for JoinedProvider {
@@ -1790,6 +1813,15 @@ impl Provider for JoinedProvider {
             caps.usage_source.entry(protocol).or_insert(source);
         }
         caps
+    }
+
+    /// The keys of a protocol are the ones the adapter that serves it takes.
+    fn accepted_extra(&self, protocol: Protocol, d: &DeploymentView<'_>) -> BTreeSet<String> {
+        if Self::base_serves_protocol(protocol) {
+            self.base.accepted_extra(protocol, d)
+        } else {
+            self.families.accepted_extra(protocol, d)
+        }
     }
 
     fn proven_zero_statuses(&self, d: &DeploymentView<'_>) -> BTreeSet<u16> {

@@ -1010,7 +1010,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         } else {
             resume.map_or_else(|| f.req.clone(), |resume| resume.req.clone())
         };
+        // The client's own unknown keys, read before the gateway places markers of its own.
+        let unknown = E::unknown_keys(&request);
         let mut request = E::bind_resources(&request, &f.resources, deployment.id)?;
+        self.screen_unknown(&row, &base, target, &unknown, &mut request)?;
         let model = upstream_model_of(&row, target.captured.as_deref());
         if let Some(dialect) = breakpoint_dialect(&row, &base, &model)
             && let Some(policy) = group_cache_policy(&f.snapshot, &f.principal, target.group)
@@ -1042,6 +1045,50 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             family,
             bridge,
         })
+    }
+
+    /// The gate of user ruling 122 for an attempt on `row`: when its adapter serves the endpoint's
+    /// protocol natively, every client key in `unknown` the adapter does not take for it is
+    /// refused, or under the `drop` policy left out of `request` when it is a top-level one. A
+    /// bridged attempt is screened by its bridge, which refuses every key it does not name.
+    fn screen_unknown(
+        &self,
+        row: &DeploymentRow,
+        base: &url::Url,
+        target: &ResolvedModel,
+        unknown: &[String],
+        request: &mut E::Req,
+    ) -> Result<(), AppError> {
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        let Some(ports) = self.svc.providers.get(&ProviderId(row.provider.clone())) else {
+            return Ok(());
+        };
+        let view = DeploymentView {
+            row,
+            captured_model: target.captured.as_deref(),
+            base_url: base,
+            provider_params: &row.params.provider,
+            flags: None,
+        };
+        let provider = ports.provider();
+        if !provider.capabilities(&view).native.contains(E::PROTOCOL) {
+            return Ok(());
+        }
+        let accepted = provider.accepted_extra(E::PROTOCOL, &view);
+        let dropped = super::extra_gate::screen(unknown, &accepted, row.params.unsupported_params)?;
+        let Some(first) = dropped.first() else {
+            return Ok(());
+        };
+        let Some(extra) = E::top_extra(request) else {
+            return Err(super::extra_gate::refusal(first));
+        };
+        for key in &dropped {
+            extra.remove(key);
+        }
+        tracing::debug!(?dropped, "unknown_request_fields_dropped");
+        Ok(())
     }
 
     /// The chat request of one part of a divided call (§7.5, §8.7): the part's own request

@@ -32,6 +32,14 @@ impl CallEndpoint for MessagesEndpoint {
     const PROTOCOL: Protocol = Protocol::Messages;
     const DONE: Option<&'static [u8]> = None;
 
+    fn unknown_keys(req: &messages::Request) -> Vec<String> {
+        super::extra_gate::messages_keys(req)
+    }
+
+    fn top_extra(req: &mut messages::Request) -> Option<&mut Extra> {
+        Some(&mut req.extra)
+    }
+
     fn model(req: &messages::Request) -> &str {
         &req.model
     }

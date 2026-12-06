@@ -14,7 +14,8 @@ use litellm_domain::admission::models::Resolution;
 use litellm_domain::controls::RequestControls;
 use litellm_domain::ratelimit::InputTokens;
 use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
-use litellm_ports::provider::{Call, DeploymentView, ProviderId, upstream_model_of};
+use litellm_domain::router::policy::UnsupportedPolicy;
+use litellm_ports::provider::{Call, DeploymentView, Protocol, ProviderId, upstream_model_of};
 use litellm_ports::telemetry::{
     RequestLabels, RequestOutcome, StatusClass, Surface, TokenDirections,
 };
@@ -451,13 +452,14 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
         let svc = &*self.svc;
         let base =
             deployment_url(row).ok_or(AppError::Internal("the deployment has no usable url"))?;
-        let port = svc
+        let ports = svc
             .providers
             .get(&ProviderId(row.provider.clone()))
-            .and_then(|ports| ports.count_tokens.as_ref())
             .ok_or(AppError::Internal("the deployment cannot count tokens"))?;
-        let credentials = svc.credentials.resolve(row, None).await?;
-        let policy = call_policy(settings, &RequestControls::default());
+        let port = ports
+            .count_tokens
+            .as_ref()
+            .ok_or(AppError::Internal("the deployment cannot count tokens"))?;
         let view = DeploymentView {
             row,
             captured_model: captured,
@@ -465,6 +467,16 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
             provider_params: &row.params.provider,
             flags: None,
         };
+        // The count goes to the upstream as a Messages body: it takes the keys a Messages call
+        // takes there and no other (user ruling 122).
+        let accepted = ports.provider().accepted_extra(Protocol::Messages, &view);
+        super::extra_gate::screen(
+            &super::extra_gate::count_tokens_keys(&request),
+            &accepted,
+            UnsupportedPolicy::Reject,
+        )?;
+        let credentials = svc.credentials.resolve(row, None).await?;
+        let policy = call_policy(settings, &RequestControls::default());
         let span =
             tracing::info_span!("provider.count_tokens", model = %upstream_model_of(row, captured));
         port.count_tokens(Call {

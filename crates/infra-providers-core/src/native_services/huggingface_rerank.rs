@@ -44,6 +44,10 @@ impl ServiceImpl for HuggingfaceRerank {
         SpecService::Rerank
     }
 
+    fn accepted_extra(&self) -> &'static [&'static str] {
+        &[TRUNCATE, TRUNCATION_DIRECTION]
+    }
+
     fn bounded_by_request(&self) -> bool {
         true
     }

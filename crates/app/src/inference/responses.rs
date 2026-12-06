@@ -772,6 +772,14 @@ impl CallEndpoint for ResponsesEndpoint {
     const PROTOCOL: Protocol = Protocol::Responses;
     const DONE: Option<&'static [u8]> = None;
 
+    fn unknown_keys(req: &Request) -> Vec<String> {
+        super::extra_gate::responses_keys(req)
+    }
+
+    fn top_extra(req: &mut Request) -> Option<&mut litellm_protocol::Extra> {
+        Some(&mut req.extra)
+    }
+
     fn model(req: &Request) -> &str {
         &req.model
     }

@@ -80,6 +80,12 @@ impl CallEndpoint for InteractionsEndpoint {
     const DONE: Option<&'static [u8]> = None;
     const STRICT_BODY: bool = true;
 
+    /// None: `check` refuses every key the request, its tools and its generation config do not
+    /// name (`reject_foreign_pointers`).
+    fn unknown_keys(_: &CreateRequest) -> Vec<String> {
+        Vec::new()
+    }
+
     fn model(req: &CreateRequest) -> &str {
         req.model.as_deref().unwrap_or_default()
     }
