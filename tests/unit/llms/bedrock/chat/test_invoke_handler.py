@@ -2492,3 +2492,103 @@ async def test_aws_event_stream_decoder_aiter_bytes_closes_its_source_on_aclose(
     await anext(stream)
     await aclose_if_supported(stream)
     assert source_closed.is_set()
+
+
+_TOOL_NAME_ROUTES: Final = (
+    pytest.param("bedrock/converse/us.anthropic.claude-sonnet-5-5", id="converse"),
+    pytest.param("bedrock/invoke/us.amazon.nova-2-lite-v1:0", id="nova-invoke"),
+)
+_GET_WEATHER_CALL_EVENTS: Final = (
+    ("messageStart", {"role": "assistant"}),
+    (
+        "contentBlockStart",
+        {"contentBlockIndex": 0, "start": {"toolUse": {"toolUseId": "tooluse_1", "name": "get_weather"}}},
+    ),
+    ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"toolUse": {"input": '{"city": "Paris"}'}}}),
+    ("contentBlockStop", {"contentBlockIndex": 0}),
+    ("messageStop", {"stopReason": "tool_use"}),
+    ("metadata", {"usage": {"inputTokens": 5, "outputTokens": 5, "totalTokens": 10}, "metrics": {"latencyMs": 1}}),
+)
+
+
+def _bedrock_model_streaming_a_get_weather_call(request: httpx.Request) -> httpx.Response:
+    frames: Final = (
+        (_bedrock_event_stream_frame({event_type: body}) for event_type, body in _GET_WEATHER_CALL_EVENTS)
+        if request.url.path.endswith("/invoke-with-response-stream")
+        else (_converse_event_frame(event_type, body) for event_type, body in _GET_WEATHER_CALL_EVENTS)
+    )
+    return httpx.Response(200, content=b"".join(frames), headers=_event_stream_headers())
+
+
+async def _opened_weather_stream(model: str, tool_name: str, async_mode: bool) -> CustomStreamWrapper:
+    request: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": tool_name,
+                    "description": "Weather for a city",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ],
+        "stream": True,
+    }
+    transport: Final = httpx.MockTransport(_bedrock_model_streaming_a_get_weather_call)
+    stream: Final = (
+        await litellm.acompletion(**request, client=AsyncHTTPHandler(transport=transport))
+        if async_mode
+        else litellm.completion(**request, client=HTTPHandler(client=httpx.Client(transport=transport)))
+    )
+    assert isinstance(stream, CustomStreamWrapper)
+    return stream
+
+
+async def _streamed_tool_names(stream: CustomStreamWrapper, async_mode: bool) -> tuple[str, ...]:
+    chunks: Final = tuple([chunk async for chunk in stream]) if async_mode else tuple(stream)
+    tool_calls: Final = itertools.chain.from_iterable(chunk.choices[0].delta.tool_calls or () for chunk in chunks)
+    return tuple(tool_call.function.name for tool_call in tool_calls if tool_call.function.name)
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("model", _TOOL_NAME_ROUTES)
+@pytest.mark.asyncio
+async def test_a_streamed_renamed_tool_comes_back_under_its_name_only_for_the_request_that_declared_it(
+    _aws_test_credentials: None, model: str, async_mode: bool
+) -> None:
+    renamed: Final = await _streamed_tool_names(
+        await _opened_weather_stream(model, "get.weather", async_mode), async_mode
+    )
+    declared_as_sent: Final = await _streamed_tool_names(
+        await _opened_weather_stream(model, "get_weather", async_mode), async_mode
+    )
+
+    assert (renamed, declared_as_sent) == (("get.weather",), ("get_weather",))
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("model", _TOOL_NAME_ROUTES)
+@pytest.mark.asyncio
+async def test_streams_read_out_of_order_each_get_back_their_own_tool_names(
+    _aws_test_credentials: None, model: str, async_mode: bool
+) -> None:
+    first: Final = await _opened_weather_stream(model, "get.weather", async_mode)
+    second: Final = await _streamed_tool_names(
+        await _opened_weather_stream(model, "get:weather", async_mode), async_mode
+    )
+
+    assert (await _streamed_tool_names(first, async_mode), second) == (("get.weather",), ("get:weather",))
+
+
+@pytest.mark.asyncio
+async def test_a_stream_gets_back_its_tool_name_however_many_requests_run_before_it_is_read(
+    _aws_test_credentials: None,
+) -> None:
+    model: Final = "bedrock/converse/us.anthropic.claude-sonnet-5-5"
+    held: Final = await _opened_weather_stream(model, "get.weather", async_mode=False)
+    for index in range(100):
+        await _streamed_tool_names(await _opened_weather_stream(model, f"tool.{index}", async_mode=False), False)
+
+    assert await _streamed_tool_names(held, async_mode=False) == ("get.weather",)
