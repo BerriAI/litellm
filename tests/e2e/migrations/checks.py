@@ -80,7 +80,7 @@ def blocked_through_two_retries(database: Database, replicas: tuple[Replica, ...
         replicas,
         lambda: any(_relocked_after_two_retries(replica) for replica in replicas),
     )
-    with database.lock(PRISMA_LOCK):
+    with database.lock(PRISMA_LOCK, wait_seconds=120):
         waiting(replicas, 20)
 
 

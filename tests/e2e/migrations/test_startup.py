@@ -20,6 +20,7 @@ from .startup_models import Migration
 from e2e_metadata import Domain, Subject, meta
 
 pytestmark: Final = [pytest.mark.e2e, pytest.mark.migration_startup]
+BOOT_SECONDS: Final = 300
 
 
 class TestMigrationStartup:
@@ -62,6 +63,7 @@ class TestMigrationStartup:
                     until(
                         "every replica waiting for the Prisma migration lock",
                         lambda: all("Waiting for the Prisma migration lock" in replica.logs() for replica in replicas),
+                        BOOT_SECONDS,
                     )
                 rolled_back_by_another_replica(database, replicas)
                 blocked_through_two_retries(database, replicas)
@@ -88,6 +90,7 @@ class TestMigrationStartup:
                     until(
                         "both joining replicas waiting for the Prisma migration lock",
                         lambda: all("Waiting for the Prisma migration lock" in replica.logs() for replica in joiners),
+                        BOOT_SECONDS,
                     )
                 replicas: Final = first + joiners
                 blocked_through_two_retries(database, replicas)

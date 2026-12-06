@@ -90,9 +90,9 @@ class Database:
 
     @step("Hold an advisory lock on the test database")
     @contextmanager
-    def lock(self, key: int = GATE_KEY) -> Generator[None]:
+    def lock(self, key: int = GATE_KEY, wait_seconds: int = 15) -> Generator[None]:
         with self.connection() as connection:
-            connection.execute("SET statement_timeout = '120s'")
+            connection.execute("SELECT set_config('statement_timeout', %s, false)", (f"{wait_seconds}s",))
             connection.execute("SELECT pg_advisory_lock(%s)", (key,))
             try:
                 yield
