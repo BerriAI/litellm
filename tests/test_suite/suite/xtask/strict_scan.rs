@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use ::xtask::strict_scan::{ENV_ALLOWLIST, ScanRule, scan};
+use ::xtask::strict_scan::{ENV_ALLOWLIST, REFUSAL_REASON_ALLOWLIST, ScanRule, scan};
 use litellm_test_suite::{dist_dir, workspace_root};
 
 const IGNORE: &str = concat!("#[", "ignore");
@@ -217,7 +217,7 @@ fn star_projections_in_sqlx_macro_text_are_rejected_and_other_stars_are_not() {
 }
 
 #[test]
-fn crates_are_scanned_only_for_star_projections() {
+fn crates_are_scanned_only_for_star_projections_and_refusal_reasons() {
     let root = fixture(
         "strict_scan_select_star_only",
         &[(
@@ -226,6 +226,50 @@ fn crates_are_scanned_only_for_star_projections() {
         )],
     );
     assert!(rules(&root).is_empty());
+}
+
+#[test]
+fn a_refusal_reason_literal_in_crates_outside_the_allowlist_is_rejected() {
+    let crate_body = concat!(
+        "// a \"price_missing\" refusal\n",
+        "fn a() -> Unboundable { Unboundable { unit: \"cost\", reason: \"price_missing\" } }\n",
+        "fn b() { fail(\"cost\", \"price_required\"); }\n",
+        "fn c() { fail(\"window\", \"bound_required\"); }\n",
+        "const RESERVED: &str = \"price_missing_reserved\";\n",
+        "fn d() { fail(\"cost\", PRICE_MISSING); }\n",
+    );
+    let (allowed, _) = REFUSAL_REASON_ALLOWLIST[0];
+    let root = fixture(
+        "strict_scan_refusal_reason",
+        &[
+            ("crates/x/src/a.rs", crate_body.to_owned()),
+            (
+                allowed,
+                "pub const PRICE_MISSING: &str = \"price_missing\";\n".to_owned(),
+            ),
+            (
+                "tests/test_suite/suite/a.rs",
+                "fn t() { assert_eq!(reason, \"price_missing\"); }\n".to_owned(),
+            ),
+        ],
+    );
+    let retyped = |line| {
+        (
+            "crates/x/src/a.rs".to_owned(),
+            line,
+            ScanRule::RetypedRefusalReason,
+        )
+    };
+    assert_eq!(rules(&root), [retyped(2), retyped(3), retyped(4)]);
+}
+
+#[test]
+fn every_refusal_reason_allowlist_entry_names_a_reason() {
+    assert!(
+        REFUSAL_REASON_ALLOWLIST
+            .iter()
+            .all(|(path, reason)| path.starts_with("crates/") && !reason.trim().is_empty())
+    );
 }
 
 #[test]
