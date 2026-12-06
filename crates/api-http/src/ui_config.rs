@@ -1,7 +1,7 @@
 //! `GET /ui/v1/config` (design §8.25.1; plan P10 Task 33): what the login page needs before
-//! anyone is signed in, the console's navigation settings, and nothing else. The key set is
-//! fixed; no internal configuration, no secret and no organization's private provider is ever in
-//! it.
+//! anyone is signed in, and nothing else. The key set is fixed; no internal configuration, no
+//! secret and no organization's private provider is ever in it. The console's page lists are not
+//! here: they reach only a signed-in caller, in `GET /admin/v1/me` (user ruling 83).
 
 use std::sync::Arc;
 
@@ -31,11 +31,6 @@ pub struct UiConfigView {
     pub banner: Option<String>,
     pub has_logo: bool,
     pub has_favicon: bool,
-    /// The pages the navigation lists to a caller who cannot edit the UI settings; empty: no limit.
-    pub nav_visibility: Vec<String>,
-    /// The pages such a caller may open in the console; empty: no limit. A display rule only: the
-    /// server authorizes every request by permission whatever the console shows (§8.25.1).
-    pub page_access: Vec<String>,
     pub default_language: String,
     pub providers: Vec<LoginProviderView>,
     pub bootstrap_initialized: bool,
@@ -80,10 +75,6 @@ async fn config<U: UiConfigSource>(State(source): State<Arc<U>>) -> Response {
             "banner": view.banner,
             "logo_url": view.has_logo.then_some("/ui/v1/logo"),
             "favicon_url": view.has_favicon.then_some("/ui/v1/favicon"),
-        },
-        "navigation": {
-            "nav_visibility": view.nav_visibility,
-            "page_access": view.page_access,
         },
         "default_language": view.default_language,
         "login": {

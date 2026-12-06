@@ -8,19 +8,11 @@ export interface UiBrand {
   favicon_url: string | null;
 }
 
-/** The pages the console lists (`nav_visibility`) and opens (`page_access`) for a caller who cannot
- * edit the UI settings; an empty list sets no limit. */
-export interface UiNavigation {
-  nav_visibility: string[];
-  page_access: string[];
-}
-
-/** What `GET /ui/v1/config` publishes without a session: the branding, the navigation settings,
- * which sign-in methods exist, whether the gateway has an administrator yet, and the console
- * feature flags. */
+/** What `GET /ui/v1/config` publishes without a session: the branding, which sign-in methods exist,
+ * whether the gateway has an administrator yet, and the console feature flags. The page lists are
+ * not here: they come with the signed-in caller (`Me.navigation`, user ruling 83). */
 export interface FullUiConfig {
   brand: UiBrand;
-  navigation: UiNavigation;
   features: Record<string, boolean>;
   login: { local?: boolean; providers?: { id: string; name: string; kind: string }[] };
   bootstrap: { initialized?: boolean };
@@ -33,37 +25,6 @@ export const getFullUiConfig = () => request<FullUiConfig>('GET', '/ui/v1/config
 
 /** The UI config as the signed-in frame holds it: not read yet, read, or unreadable. */
 export type UiConfigState = FullUiConfig | 'failed' | undefined;
-
-export const navigationOf = (config: UiConfigState): UiNavigation | undefined =>
-  typeof config === 'object' ? config.navigation : undefined;
-
-/** The permission that edits the UI settings. Its holder sees and opens every page its other
- * permissions allow, so the navigation settings can never lock it out of the page that changes them. */
-const UI_SETTINGS_WRITE = 'ui_settings:write';
-
-const allows = (list: readonly string[], id: string) => list.length === 0 || list.includes(id);
-
-/** Whether the navigation lists page `id`. Until the settings are known a caller they bind sees no
- * listed page. */
-export function listedInNav(
-  navigation: UiNavigation | undefined,
-  can: (permission: string) => boolean,
-  id: string,
-): boolean {
-  if (can(UI_SETTINGS_WRITE)) return true;
-  return navigation !== undefined && allows(navigation.nav_visibility, id);
-}
-
-/** Whether the console opens page `id`. A display rule only: the server authorizes every call the
- * page makes by permission (design §8.25.1), so a closed page is never what stops a request. */
-export function pageOpens(
-  navigation: UiNavigation | undefined,
-  can: (permission: string) => boolean,
-  id: string,
-): boolean {
-  if (can(UI_SETTINGS_WRITE)) return true;
-  return navigation !== undefined && allows(navigation.page_access, id);
-}
 
 /** Applies the theme and the favicon to the document: the theme as `data-theme` on the root (and
  * as its `color-scheme` when it names one), the favicon link only when one is uploaded. */

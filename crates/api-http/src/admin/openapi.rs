@@ -180,10 +180,6 @@ pub struct JoinReply {
 pub struct UiConfigReply {
     #[schema(value_type = Object)]
     pub brand: serde_json::Value,
-    /// `nav_visibility` and `page_access`: the pages the console lists and opens for a caller
-    /// without `ui_settings:write`; an empty list sets no limit.
-    #[schema(value_type = Object)]
-    pub navigation: serde_json::Value,
     pub default_language: String,
     #[schema(value_type = Object)]
     pub login: serde_json::Value,
@@ -207,6 +203,12 @@ pub struct MeReply {
     pub teams: Vec<String>,
     #[schema(value_type = Vec<Object>)]
     pub roles: Vec<serde_json::Value>,
+    /// The `ui-settings` page lists that bind this caller: `nav_visibility` (pages the navigation
+    /// lists) and `page_access` (pages the console opens); an empty list sets no limit, both are
+    /// empty for a holder of `ui_settings:write`; null when they could not be read (the console
+    /// then opens no page).
+    #[schema(value_type = Option<Object>)]
+    pub navigation: Option<serde_json::Value>,
 }
 
 /// `{"id"}`: the row that a create made.

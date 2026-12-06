@@ -355,16 +355,10 @@ async fn ui_config_is_public_minimal_no_cache_and_has_a_fixed_key_set() {
             "default_language",
             "features",
             "login",
-            "navigation",
             "public_catalog"
         ])
     );
     assert_eq!(body["bootstrap"]["initialized"], false);
-    assert_eq!(
-        body["navigation"],
-        json!({"nav_visibility": [], "page_access": []}),
-        "nothing stored: no page is hidden or closed"
-    );
     assert_eq!(body["brand"]["logo_url"], serde_json::Value::Null);
     assert_eq!(
         body["features"],
@@ -391,10 +385,9 @@ async fn ui_config_is_public_minimal_no_cache_and_has_a_fixed_key_set() {
     assert_eq!(after["brand"]["logo_url"], "/ui/v1/logo");
     assert_eq!(after["brand"]["theme"], "dark");
     assert_eq!(after["brand"]["banner"], "maintenance tonight");
-    assert_eq!(
-        after["navigation"],
-        json!({"nav_visibility": ["api-keys", "usage"], "page_access": ["usage"]}),
-        "the stored navigation settings reach the console"
+    assert!(
+        after.get("navigation").is_none() && !after.to_string().contains("page_access"),
+        "the page lists never reach an anonymous caller: {after}"
     );
     let text = after.to_string();
     for forbidden in ["secret", "password", "client_secret", "master", "token"] {
@@ -406,6 +399,46 @@ async fn ui_config_is_public_minimal_no_cache_and_has_a_fixed_key_set() {
     // Only GET: the route accepts no write.
     let put = Req::new(Method::PUT, "/ui/v1/config").send(&rig.app).await;
     assert_eq!(put.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn me_carries_the_page_lists_that_bind_the_caller_and_none_bind_a_ui_settings_writer() {
+    let rig = AdminRig::new("settings_me_navigation").await;
+    rig.bootstrap().await;
+    rig.base.grant(&["ui_customization"]).await;
+    let admin = rig.admin_browser().await;
+    let plain = rig.browser_with("plain@example.test", None, false).await;
+    let navigation_of = |me: serde_json::Value| me["navigation"].clone();
+    let unbound = json!({"nav_visibility": [], "page_access": []});
+    // Nothing stored: no list binds anyone.
+    let me = body_json(plain.get("/admin/v1/me").send(&rig.app).await).await;
+    assert_eq!(navigation_of(me), unbound);
+    let stored = admin
+        .write(Method::PUT, "/admin/v1/ui-settings")
+        .json(&json!({"theme": null, "nav_visibility": ["api-keys", "usage"], "page_access": ["usage"], "banner": null, "default_language": "en"}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(stored.status(), StatusCode::OK);
+    let me = body_json(plain.get("/admin/v1/me").send(&rig.app).await).await;
+    assert_eq!(
+        navigation_of(me),
+        json!({"nav_visibility": ["api-keys", "usage"], "page_access": ["usage"]}),
+        "a caller without ui_settings:write is bound by the stored lists"
+    );
+    let me = body_json(admin.get("/admin/v1/me").send(&rig.app).await).await;
+    assert!(
+        me["permissions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("ui_settings:write"))
+    );
+    assert_eq!(
+        navigation_of(me),
+        unbound,
+        "the lists never lock out the holder of ui_settings:write"
+    );
+    let anonymous = Req::get("/admin/v1/me").send(&rig.app).await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 }
 
 fn policy(mode: &str, days: u32, bytes: u32, rate: f64) -> serde_json::Value {

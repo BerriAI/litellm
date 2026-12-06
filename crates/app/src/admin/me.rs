@@ -7,6 +7,7 @@ use litellm_domain::ids::TeamId;
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
 use litellm_ports::idempotency::IdempotencyRepo;
 use litellm_ports::license::LicenseRepo;
+use litellm_ports::settings::SettingsRepo;
 use litellm_ports::tenancy::{Actor, TenancyRepo};
 
 pub use litellm_ports::keys::KeyError;
@@ -63,9 +64,23 @@ where
     }
 }
 
+/// The `ui-settings` page lists that bind a caller in the console (design §8.25.1, user rulings 82
+/// and 83): `nav_visibility` names the pages the navigation lists, `page_access` the pages the
+/// console opens; an empty list sets no limit. Display rules only: the server authorizes every
+/// request by permission.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConsoleNavigation {
+    pub nav_visibility: Vec<String>,
+    pub page_access: Vec<String>,
+}
+
+/// The permission that edits the UI settings: the page lists never bind its holder, so they can
+/// never lock it out of the page that changes them.
+const UI_SETTINGS_WRITE: &str = "ui_settings:write";
+
 /// What `GET /admin/v1/me` reports besides the caller and its grants (design §8.25.1; plan P10
-/// Task 14): the permission names the console may show, the licensed features and where the
-/// caller holds roles.
+/// Task 14): the permission names the console may show, the licensed features, where the
+/// caller holds roles, and the page lists that bind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeProfile {
     pub permissions: std::collections::BTreeSet<&'static str>,
@@ -73,6 +88,9 @@ pub struct MeProfile {
     pub orgs: Vec<litellm_domain::ids::OrgId>,
     pub teams: Vec<TeamId>,
     pub roles: Vec<litellm_domain::authz::RoleGrant>,
+    /// `None` when the stored lists could not be read: the console then opens no page (fail
+    /// closed).
+    pub navigation: Option<ConsoleNavigation>,
 }
 
 /// What the HTTP layer needs to describe the caller to itself.
@@ -81,22 +99,60 @@ pub trait MeFlows: Send + Sync + 'static {
 }
 
 /// The profile of a caller built from its grants and the rows they point at.
-pub struct MeService<T, L> {
+pub struct MeService<T, L, S> {
     tenancy: T,
     license: std::sync::Arc<L>,
+    settings: S,
 }
 
-impl<T, L> MeService<T, L> {
-    pub fn new(tenancy: T, license: std::sync::Arc<L>) -> MeService<T, L> {
-        MeService { tenancy, license }
+impl<T, L, S> MeService<T, L, S> {
+    pub fn new(tenancy: T, license: std::sync::Arc<L>, settings: S) -> MeService<T, L, S> {
+        MeService {
+            tenancy,
+            license,
+            settings,
+        }
     }
 }
 
-impl<T, L> MeService<T, L>
+impl<T, L, S> MeService<T, L, S>
 where
     T: TenancyRepo,
     L: crate::license::LicenseAdminFlows,
+    S: SettingsRepo,
 {
+    /// The page lists that bind a caller holding `permissions`: none for a holder of
+    /// `ui_settings:write`, none while nothing is stored, else the stored global lists. A read
+    /// failure or an unreadable row gives `None`, never "no limit".
+    async fn navigation(
+        &self,
+        permissions: &std::collections::BTreeSet<&'static str>,
+    ) -> Option<ConsoleNavigation> {
+        if permissions.contains(UI_SETTINGS_WRITE) {
+            return Some(ConsoleNavigation::default());
+        }
+        let row = match self.settings.get("ui-settings", None, None).await {
+            Ok(row) => row,
+            Err(error) => {
+                tracing::warn!(%error, "the ui settings could not be read; the console opens no page");
+                return None;
+            }
+        };
+        let Some(row) = row else {
+            return Some(ConsoleNavigation::default());
+        };
+        match serde_json::from_value::<litellm_domain::admin::settings::UiSettings>(row.value) {
+            Ok(ui) => Some(ConsoleNavigation {
+                nav_visibility: ui.nav_visibility,
+                page_access: ui.page_access,
+            }),
+            Err(error) => {
+                tracing::warn!(%error, "the stored ui settings are unreadable; the console opens no page");
+                None
+            }
+        }
+    }
+
     /// The target each grant reaches, read from the database: a grant whose target cannot be
     /// loaded (deleted, or the read failed) contributes nothing, so a failure never widens what
     /// the console shows. `owner_user` is the caller, so a member's own-object permissions show.
@@ -136,10 +192,11 @@ where
     }
 }
 
-impl<T, L> MeFlows for MeService<T, L>
+impl<T, L, S> MeFlows for MeService<T, L, S>
 where
     T: TenancyRepo + 'static,
     L: crate::license::LicenseAdminFlows,
+    S: SettingsRepo + 'static,
 {
     async fn profile(&self, actor: &Actor) -> MeProfile {
         use litellm_domain::authz::{Caller, RoleScope};
@@ -176,12 +233,14 @@ where
             tracing::warn!(%error, "the entitlements could not be read; no feature is reported");
             std::collections::BTreeMap::new()
         });
+        let navigation = self.navigation(&permissions).await;
         MeProfile {
             permissions,
             features,
             orgs,
             teams,
             roles: actor.subject.grants.clone(),
+            navigation,
         }
     }
 }

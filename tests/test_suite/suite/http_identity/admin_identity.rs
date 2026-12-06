@@ -526,14 +526,6 @@ impl AdminRig {
                                 .map_err(|_| ())?
                                 .is_some(),
                             has_favicon: false,
-                            nav_visibility: ui
-                                .as_ref()
-                                .map(|u| u.nav_visibility.clone())
-                                .unwrap_or_default(),
-                            page_access: ui
-                                .as_ref()
-                                .map(|u| u.page_access.clone())
-                                .unwrap_or_default(),
                             default_language: "en".to_owned(),
                             providers: sso
                                 .login_providers()
@@ -676,6 +668,7 @@ impl AdminRig {
             Arc::new(litellm_app::admin::me::MeService::new(
                 PgTenancyRepo::new(&base.pools),
                 Arc::clone(&license_flows),
+                litellm_infra_postgres::settings::PgSettingsRepo::new(&base.pools),
             )),
             public_edge.clone(),
         );

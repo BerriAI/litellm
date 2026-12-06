@@ -8,12 +8,16 @@ use super::gateway_seed::seed;
 use crate::server::Fixture;
 use crate::server::p6_wiring::with_master_key;
 
-const CASES: [&str; 18] = [
+const CASES: [&str; 22] = [
     "nav_hides_items_without_permission_but_the_server_still_returns_403",
     "brand_logo_and_banner_from_the_ui_config_render_as_an_image_url_and_as_text",
     "brand_theme_and_favicon_apply_to_the_document_and_clear_when_unset",
     "nav_visibility_lists_only_the_named_pages_to_a_caller_without_ui_settings_write",
     "page_access_closes_unlisted_pages_in_the_console_but_the_server_still_decides_each_call",
+    "page_lists_come_with_the_signed_in_caller_and_never_with_the_public_ui_config",
+    "unreadable_page_lists_open_no_page_and_list_nothing",
+    "landing_goes_to_the_first_page_page_access_opens_when_the_preferred_one_is_closed",
+    "landing_shows_the_closed_notice_only_when_page_access_opens_no_page_the_caller_may_use",
     "license_required_403_shows_the_banner_and_only_narrowing_actions",
     "tenant_text_renders_as_text_not_markup",
     "csrf_header_is_sent_on_unsafe_requests_and_never_on_get",

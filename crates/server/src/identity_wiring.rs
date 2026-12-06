@@ -442,6 +442,7 @@ pub(crate) async fn build(
         Arc::new(MeService::new(
             PgTenancyRepo::new(parts.pools),
             Arc::clone(&license_api),
+            PgSettingsRepo::new(parts.pools),
         )),
         edge.clone(),
     );
@@ -690,14 +691,6 @@ pub(crate) async fn build(
                         .await
                         .map_err(|_| ())?
                         .is_some(),
-                    nav_visibility: ui
-                        .as_ref()
-                        .map(|u| u.nav_visibility.clone())
-                        .unwrap_or_default(),
-                    page_access: ui
-                        .as_ref()
-                        .map(|u| u.page_access.clone())
-                        .unwrap_or_default(),
                     default_language: ui.map_or_else(|| "en".to_owned(), |u| u.default_language),
                     providers: sso
                         .login_providers()

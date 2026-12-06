@@ -108,7 +108,7 @@ export function Login() {
       return;
     }
     const held = (permission: string) => me.permissions?.includes(permission) ?? false;
-    navigate(safeReturnTo(params.get('return_to'), window.location.origin) ?? landingPath(held), {
+    navigate(safeReturnTo(params.get('return_to'), window.location.origin) ?? landingPath(held, me.navigation), {
       replace: true,
     });
   }

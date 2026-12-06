@@ -16,9 +16,9 @@ function PageStub({ id }: { id: string }) {
 }
 
 function Landing() {
-  const { can } = useMe();
+  const { can, me } = useMe();
   const [params] = useSearchParams();
-  return <Navigate to={legacyPageRedirect(params) ?? landingPath(can)} replace />;
+  return <Navigate to={legacyPageRedirect(params) ?? landingPath(can, me?.navigation)} replace />;
 }
 
 function Protected() {

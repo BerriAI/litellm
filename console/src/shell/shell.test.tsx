@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { issuePlaygroundKey } from '../api/client';
+import type { Me, Navigation } from '../api/client';
 import { ApiError } from '../api/errors';
 import { ifMatchOf } from '../api/etag';
 import { dataPlaneRequest, request, runtime } from '../api/request';
@@ -45,13 +46,31 @@ function spyOnFetch() {
 
 /** Makes `GET /ui/v1/config` answer what the live gateway answers with `patch` laid over it: the
  * gateway under test stores no branding (its license lacks `ui_customization`). */
-function withUiConfig(patch: Partial<Pick<FullUiConfig, 'brand' | 'navigation'>>) {
+function withUiConfig(patch: Partial<Pick<FullUiConfig, 'brand'>>) {
   const live = runtime.fetch;
   runtime.fetch = async (input, init) => {
     const resp = await live(input, init);
     if (String(input).endsWith('/ui/v1/config') && resp.ok) {
       const config = (await resp.json()) as FullUiConfig;
       return new Response(JSON.stringify({ ...config, ...patch }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return resp;
+  };
+}
+
+/** Makes `GET /admin/v1/me` answer the live caller with `navigation` in place of its own lists: the
+ * gateway under test stores none (its license lacks `ui_customization`); which lists bind which
+ * caller is the server's rule, covered by `http_identity::admin_settings`. */
+function withNavigation(navigation: Navigation | null) {
+  const live = runtime.fetch;
+  runtime.fetch = async (input, init) => {
+    const resp = await live(input, init);
+    if (String(input).endsWith('/admin/v1/me') && resp.ok) {
+      const me = (await resp.json()) as Me;
+      return new Response(JSON.stringify({ ...me, navigation }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });
@@ -101,27 +120,60 @@ describe('shell', () => {
   });
 
   it('nav_visibility_lists_only_the_named_pages_to_a_caller_without_ui_settings_write', async () => {
-    const navigation = { nav_visibility: ['change-password'], page_access: [] };
-    let gateway = connectGateway();
-    withUiConfig({ navigation });
+    const gateway = connectGateway();
+    withNavigation({ nav_visibility: ['change-password'], page_access: [] });
     await signIn(gateway.member);
     renderApp('/change-password');
-    let nav = await screen.findByRole('navigation');
+    const nav = await screen.findByRole('navigation');
     await waitFor(() => expect(within(nav).queryAllByRole('link').length).toBeGreaterThan(0));
     expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['Change password']);
-    cleanup();
-    // The holder of `ui_settings:write` is never bound: it must reach the page that changes them.
-    gateway = connectGateway();
-    withUiConfig({ navigation });
-    await signIn(gateway.admin);
+  });
+
+  it('page_lists_come_with_the_signed_in_caller_and_never_with_the_public_ui_config', async () => {
+    const gateway = connectGateway();
+    const anonymous = (await request<Record<string, unknown>>('GET', '/ui/v1/config')).data;
+    expect(anonymous).not.toHaveProperty('navigation');
+    expect(JSON.stringify(anonymous)).not.toContain('page_access');
+    await signIn(gateway.member);
+    const me = (await request<Me>('GET', '/admin/v1/me')).data;
+    expect(me.navigation).toEqual({ nav_visibility: [], page_access: [] });
+  });
+
+  it('unreadable_page_lists_open_no_page_and_list_nothing', async () => {
+    const gateway = connectGateway();
+    withNavigation(null);
+    await signIn(gateway.member);
     renderApp('/change-password');
-    nav = await screen.findByRole('navigation');
-    await within(nav).findByRole('link', { name: 'Home' });
+    const nav = await screen.findByRole('navigation');
+    expect(await screen.findByText('The console could not reach the gateway.')).toHaveAttribute('role', 'alert');
+    expect(screen.queryByRole('heading', { level: 1, name: 'Change password' })).toBeNull();
+    expect(within(nav).queryAllByRole('link')).toEqual([]);
+  });
+
+  it('landing_goes_to_the_first_page_page_access_opens_when_the_preferred_one_is_closed', async () => {
+    const gateway = connectGateway();
+    withNavigation({ nav_visibility: [], page_access: ['change-password'] });
+    await signIn(gateway.member);
+    renderApp('/');
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/change-password$/));
+    await screen.findByRole('heading', { level: 1, name: 'Change password' });
+  });
+
+  it('landing_shows_the_closed_notice_only_when_page_access_opens_no_page_the_caller_may_use', async () => {
+    const gateway = connectGateway();
+    withNavigation({ nav_visibility: [], page_access: ['users'] });
+    await signIn(gateway.member);
+    renderApp('/');
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/chat$/));
+    expect(await screen.findByText('An administrator has closed this page of the console to you.')).toHaveAttribute(
+      'role',
+      'alert',
+    );
   });
 
   it('page_access_closes_unlisted_pages_in_the_console_but_the_server_still_decides_each_call', async () => {
     const gateway = connectGateway();
-    withUiConfig({ navigation: { nav_visibility: [], page_access: ['change-password'] } });
+    withNavigation({ nav_visibility: [], page_access: ['change-password'] });
     await signIn(gateway.member);
     renderApp('/playground');
     expect(await screen.findByText('An administrator has closed this page of the console to you.')).toHaveAttribute(
