@@ -10707,3 +10707,316 @@ tests = [
 kind = "local"
 fresh = "hours72"
 note = "ruling 92 (2026-12-06): the token source is faked at the AWS boundary over the real PG rig; real RDS is the live case infra_postgres::pools::rds_iam_pools_connect_to_real_rds_with_a_signed_token"
+
+[[evidence]]
+id = "g02-g11-builtin-unnamed-providers"
+rows = [
+  "A2-g02:POST /cursor/chat/completions",
+  "A2-g02:GET /cursor/models",
+  "A2-g02:GET /cursor/v1/models",
+  "A2-g11:POST /comprehendmedical",
+  "A2-g11:POST /transcribe",
+]
+tests = [
+  "api_http::passthrough_routes::builtin_provider_routes_without_a_readable_model_are_refused_before_any_upstream_call",
+]
+kind = "local"
+fresh = "hours72"
+note = "the test requests each row route with its method (cursor chat and both model lists, POST /comprehendmedical and /transcribe bare and with a path): 401 without a key, 400 with one, nothing reaches the upstream; real vendor bytes are live debt"
+
+[[evidence]]
+id = "g02-responses-compact"
+rows = [
+  "A2-g02:POST /openai/v1/responses/compact",
+  "A2-g02:POST [/v1]/responses/compact",
+]
+tests = [
+  "api_http::responses_routes::compact_is_served_under_every_prefix_by_the_declaring_deployment_as_one_billed_call",
+  "api_http::responses_routes::compact_without_a_declaring_deployment_is_400",
+]
+kind = "local"
+fresh = "hours72"
+note = "both tests post /responses/compact under /v1, the bare and the /openai/v1 prefix"
+
+[[evidence]]
+id = "g06-fine-tuning-jobs"
+rows = [
+  "A2-g06:GET [/v1]/fine_tuning/jobs",
+  "A2-g06:POST [/v1]/fine_tuning/jobs",
+  "A2-g06:GET [/v1]/fine_tuning/jobs/{fine_tuning_job_id:path}",
+  "A2-g06:POST [/v1]/fine_tuning/jobs/{fine_tuning_job_id:path}/cancel",
+]
+tests = [
+  "server::p4_wiring::job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_alike",
+  "server::p4_wiring::fine_tuning_routes_are_core_and_an_unlicensed_server_never_answers_license_required",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise rows kept in the core (design 8.17.2): the license test runs list, create, read and cancel on a server with no license and requires that none answers a license refusal; the licensed behaviour is the job route test"
+
+[[evidence]]
+id = "g06-provider-prefixed-batches"
+rows = [
+  "A2-g06:GET /{provider}/v1/batches",
+  "A2-g06:POST /{provider}/v1/batches",
+  "A2-g06:GET /{provider}/v1/batches/{batch_id:path}",
+  "A2-g06:POST /{provider}/v1/batches/{batch_id:path}/cancel",
+]
+tests = [
+  "server::p4_wiring::a_provider_prefixed_batch_route_serves_the_callers_managed_batch_and_hides_it_from_another_organization",
+  "server::p4_wiring::a_provider_prefixed_batch_list_is_refused_and_create_get_and_cancel_answer_as_unprefixed",
+]
+kind = "local"
+fresh = "hours72"
+note = "/openai/v1 and /azure/v1 batch create, read and cancel; the provider-prefixed list is refused with 400 (design 8.18.6.4)"
+
+[[evidence]]
+id = "g07-rag-ingest"
+rows = [
+  "A2-g07:POST [/v1]/rag/ingest",
+]
+tests = [
+  "app::resources::vector_stores::rag_ingest::http::an_inline_text_document_is_stored_and_attached_to_the_callers_store_on_both_paths",
+  "app::resources::vector_stores::rag_ingest::http::an_ingest_without_a_key_is_401_on_both_paths_and_stores_nothing",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g08-resource-creates"
+rows = [
+  "A2-g08:POST [/v1]/assistants",
+  "A2-g08:POST [/v1]/containers",
+  "A2-g08:POST /v1/evals",
+  "A2-g08:POST [/v1]/threads",
+]
+tests = [
+  "server::p4_wiring::resource_creates_on_every_prefix_belong_to_the_caller_and_never_show_a_provider_id",
+  "api_http::resources_routes::collection_routes_authenticate_first_list_what_the_caller_owns_and_refuse_a_malformed_body",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g08-eval-cancel"
+rows = [
+  "A2-g08:POST /v1/evals/{eval_id}/cancel",
+]
+tests = [
+  "server::p4_wiring::eval_and_thread_runs_start_with_provider_ids_and_cancel_only_for_their_owner",
+  "app::resources::misc::an_eval_cancel_reaches_its_deployment_with_the_provider_id_and_answers_the_gateway_id",
+  "app::resources::misc::every_entry_point_enforces_ownership_with_one_404",
+  "infra_providers::p4_native::an_eval_cancel_posts_an_empty_body_to_the_cancel_path_and_reads_the_eval",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g08-eval-and-thread-runs"
+rows = [
+  "A2-g08:POST /v1/evals/{eval_id}/runs/{run_id}",
+  "A2-g08:POST [/v1]/threads/{thread_id}/runs",
+]
+tests = [
+  "server::p4_wiring::eval_and_thread_runs_start_with_provider_ids_and_cancel_only_for_their_owner",
+  "server::p4_wiring::interaction_and_run_routes_authenticate_refuse_bad_bodies_and_hide_unknown_ids",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-byok-metadata-under-root-path"
+rows = [
+  "A2-g14:GET /.well-known/oauth-authorization-server/{root_path:path}/v1/mcp/oauth",
+]
+tests = [
+  "http_mcp::oauth::byok_metadata_under_the_public_base_root_path_names_the_rooted_issuer_and_another_root_is_404",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g21-policy-test"
+rows = [
+  "A2-g21:POST /policy/test",
+]
+tests = [
+  "http_identity::admin_policies::resolve_preview_shows_what_a_request_would_get_and_fails_closed",
+]
+kind = "local"
+fresh = "hours72"
+note = "new path POST /admin/v1/policies/resolve"
+
+[[evidence]]
+id = "g31-router-availability"
+rows = [
+  "A2-g31:POST /auto_router/availability",
+]
+tests = [
+  "http_identity::admin_routing_subscriptions::availability_lists_the_gated_capabilities_and_needs_a_writer",
+  "http_identity::admin_routing_subscriptions::licensed_router_capabilities_need_auto_router_and_defaults_and_narrowing_pass",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise row: the availability test reads the unlicensed allowances (one per gated capability); the license test covers the auto_router feature those allowances report, unlicensed, licensed and lapsed"
+
+[[evidence]]
+id = "g31-classifier-default-prompt"
+rows = [
+  "A2-g31:GET /auto_router/classifier/default_prompt",
+  "A2-g31:POST /auto_router/classifier/default_prompt",
+]
+tests = [
+  "http_identity::admin_routing_subscriptions::classifier_default_prompt_follows_the_labels_preset_and_window_of_the_router",
+  "http_identity::admin_routing_subscriptions::classifier_prompt_of_an_edited_tier_set_carries_the_operators_sections",
+]
+kind = "local"
+fresh = "hours72"
+note = "new path /admin/v1/router-profiles/classifier-prompt (GET and POST)"
+
+[[evidence]]
+id = "g31-shadow-eval"
+rows = [
+  "A2-g31:GET /auto_router/shadow_eval",
+  "A2-g31:POST /auto_router/shadow_eval/start",
+  "A2-g31:GET /auto_router/shadow_eval/{job_id}",
+  "A2-g31:POST /auto_router/shadow_eval/{job_id}/stop",
+]
+tests = [
+  "http_identity::admin_routing_subscriptions::shadow_eval_access_follows_the_router_owner_and_the_visible_scope",
+  "http_identity::admin_routing_subscriptions::shadow_eval_start_holds_the_target_until_stop_and_creates_the_budget_account",
+  "http_identity::admin_routing_subscriptions::shadow_eval_start_refuses_invalid_requests_without_writing",
+  "http_identity::admin_routing_subscriptions::shadow_eval_read_summarizes_the_judged_attempts_and_the_list_does_not",
+]
+kind = "local"
+fresh = "hours72"
+note = "new paths /admin/v1/shadow-evals, /{id} and /{id}/stop; the summaries test is the one that reads a job by id with 200"
+
+[[evidence]]
+id = "g31-test-routing"
+rows = [
+  "A2-g31:POST /auto_router/test_routing",
+]
+tests = [
+  "http_identity::admin_routing_subscriptions::routing_test_is_refused_for_callers_that_may_not_act_in_the_team",
+  "http_identity::admin_routing_subscriptions::routing_test_reaches_the_seat_for_the_administrators_of_the_team",
+  "http_identity::admin_routing_subscriptions::routing_test_refuses_a_malformed_request",
+]
+kind = "local"
+fresh = "hours72"
+note = "new path POST /admin/v1/router-profiles/test-routing"
+
+[[evidence]]
+id = "g37-subscription-account-writes"
+rows = [
+  "A2-g37:POST /subscription_accounts/delete",
+  "A2-g37:POST /subscription_accounts/update",
+]
+tests = [
+  "http_identity::admin_routing_subscriptions::an_org_admin_account_is_org_private_and_a_global_account_is_platform_only",
+  "http_identity::admin_routing_subscriptions::an_account_names_a_subscription_provider_and_is_unique_per_owner",
+]
+kind = "local"
+fresh = "hours72"
+note = "new paths DELETE and PATCH /admin/v1/subscription-accounts/{id}"
+
+[[evidence]]
+id = "g41-email-event-settings-reset"
+rows = [
+  "A2-g41:POST /email/event_settings/reset",
+]
+tests = [
+  "api_http::alerting::event_email_settings_reset_restores_defaults",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise row: the reset is called while the license decision is Block and still restores the defaults (204), so the reset is not license gated; the branded template write in the same test is refused with license_required"
+
+[[evidence]]
+id = "g43-public-agent-fields"
+rows = [
+  "A2-g43:GET /public/agents/fields",
+]
+tests = [
+  "http_identity::public_catalog::every_reference_route_is_off_until_the_hub_settings_switch_the_catalog_on",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g43-public-skill-hub"
+rows = [
+  "A2-g43:GET /public/skill_hub",
+]
+tests = [
+  "server::p9_wiring::the_skill_hub_is_off_until_the_hub_settings_publish_it_and_lists_global_plugins_only",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g46-plugin-auth-token"
+rows = [
+  "A2-g46:GET /api/plugins/auth-token",
+]
+tests = [
+  "http_identity::admin_ui_plugins::a_write_through_the_cookie_needs_the_csrf_header_or_a_claim_for_that_plugin",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-11-health-history-latest-warnings"
+rows = [
+  "A3.11:健康历史、最新健康状态、部署告警",
+]
+tests = [
+  "http_identity::admin_health::latest_lists_one_row_per_deployment_and_an_org_admin_sees_only_own_org",
+  "http_identity::admin_health::history_pages_newest_first_filters_by_source_and_refuses_bad_parameters",
+  "http_identity::admin_ops::warnings_can_be_acknowledged_and_org_admins_reach_nothing",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-13-5-include-guardrail-response"
+rows = [
+  "A3.13.5:include_guardrail_response",
+]
+tests = [
+  "domain::controls::include_guardrail_response_is_an_open_boolean_control_and_its_root_form_names_it",
+  "app::guardrails::plugin::the_guardrail_report_names_each_guardrail_that_ran_with_its_verdict_only",
+  "app::guardrails::plugin::a_refusing_check_reports_block_and_a_failed_open_one_reports_pass",
+  "app::guardrails::binder::a_request_asking_for_the_guardrail_response_gets_names_and_verdicts_only",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-13-5-prompt-reference"
+rows = [
+  "A3.13.5:prompt_id、prompt_variables、prompt_version、prompt_label、prompt_environment",
+]
+tests = [
+  "app::inference::prompt::a_request_with_only_a_prompt_id_is_completed_by_the_template",
+  "app::inference::prompt::the_request_picks_the_environment_and_version_it_names",
+  "app::inference::prompt::a_prompt_outside_the_allowlist_or_the_organization_is_not_found",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-13-8-disable-callbacks-refused"
+rows = [
+  "A3.13.8:x-litellm-disable-callbacks",
+]
+tests = [
+  "app::inference::request_control_rows::a_disable_callbacks_header_is_refused_naming_its_successor_before_any_upstream_call",
+  "domain::controls::headers_carry_scalars_and_comma_lists",
+  "app::inference::request_control_effects::headers_other_components_own_are_not_controls_and_legacy_headers_name_their_successor",
+]
+kind = "local"
+fresh = "hours72"
