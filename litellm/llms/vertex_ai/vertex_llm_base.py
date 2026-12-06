@@ -168,13 +168,13 @@ class VertexBase:
         self._unkeyable_credentials_refresh_lock: Final = threading.RLock()
 
     @staticmethod
-    def get_vertex_region(vertex_region: str | None, model: str) -> str:
+    def get_vertex_region(vertex_region: str | None, model: str | None) -> str:
         import litellm
 
         # Try to get supported_regions directly from model_cost
         # Check both with and without vertex_ai/ prefix
-        model_key: Final = f"vertex_ai/{model}" if not model.startswith("vertex_ai/") else model
-        model_info: Final = litellm.model_cost.get(model_key, {})
+        model_key: Final = model if model is None or model.startswith("vertex_ai/") else f"vertex_ai/{model}"
+        model_info: Final = {} if model_key is None else litellm.model_cost.get(model_key, {})
         supported_regions: Final = model_info.get("supported_regions")
 
         if supported_regions and len(supported_regions) > 0:
@@ -1435,3 +1435,7 @@ class VertexBase:
             or get_secret_str("VERTEXAI_LOCATION")
             or get_secret_str("VERTEX_LOCATION")
         )
+
+    @staticmethod
+    def batch_vertex_ai_location(configured_location: str | None) -> str | None:
+        return configured_location or litellm.vertex_location or get_secret_str("VERTEXAI_LOCATION")

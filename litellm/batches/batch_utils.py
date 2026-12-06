@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -43,6 +44,7 @@ class BatchCostUsageResult:
 
 
 _DECODED_BATCH_LINE: Final = TypeAdapter(object)
+_USAGE_FIELDS: Final = TypeAdapter(dict[str, JsonValue])
 batch_cost_is_final: Final = core_batch_utils.batch_cost_is_final
 
 
@@ -153,23 +155,8 @@ async def handle_completed_batch(
         batch, custom_llm_provider=custom_llm_provider, litellm_params=litellm_params
     )
 
-    output_file_result: Final = (
-        calculate_vertex_ai_batch_cost_and_usage(
-            _iter_batch_output_entries(file_content),
-            model_name,
-            model_info=model_info,
-            vertex_location=vertex_location,
-        )
-        if _uses_native_vertex_output(
-            custom_llm_provider, model_name, next(_iter_batch_output_entries(file_content), None)
-        )
-        else _aggregate_batch_cost_usage_models(
-            entries=_iter_batch_output_entries(file_content),
-            custom_llm_provider=custom_llm_provider,
-            model_name=model_name,
-            model_info=model_info,
-            vertex_location=vertex_location,
-        )
+    output_file_result: Final = await asyncio.to_thread(
+        _price_batch_output, file_content, custom_llm_provider, model_name, model_info, vertex_location
     )
 
     if not error_file_failed_requests:
@@ -180,6 +167,31 @@ async def handle_completed_batch(
 
 
 _handle_completed_batch = handle_completed_batch
+
+
+def _price_batch_output(
+    file_content: bytes,
+    custom_llm_provider: Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic", "mistral"],
+    model_name: str | None,
+    model_info: ModelInfo | None,
+    vertex_location: str | None,
+) -> BatchCostUsageResult:
+    if _uses_native_vertex_output(
+        custom_llm_provider, model_name, next(_iter_batch_output_entries(file_content), None)
+    ):
+        return calculate_vertex_ai_batch_cost_and_usage(
+            _iter_batch_output_entries(file_content),
+            model_name,
+            model_info=model_info,
+            vertex_location=vertex_location,
+        )
+    return _aggregate_batch_cost_usage_models(
+        entries=_iter_batch_output_entries(file_content),
+        custom_llm_provider=custom_llm_provider,
+        model_name=model_name,
+        model_info=model_info,
+        vertex_location=vertex_location,
+    )
 
 
 class _LineOutcome(Enum):
@@ -347,7 +359,7 @@ def _combined_reported_batch_usage(usages: tuple[Usage | None, ...]) -> Mapping[
     reported: Final = [usage for usage in usages if usage is not None]
     if not reported:
         return None
-    fields: Final = tuple(TypeAdapter(dict[str, JsonValue]).validate_python(usage.model_dump()) for usage in reported)
+    fields: Final = tuple(_USAGE_FIELDS.validate_python(usage.model_dump()) for usage in reported)
     quantities: Final = {
         key: sum(value for usage in fields if isinstance(value := usage.get(key), (int, float)))
         for key in OCRUsageInfo.model_fields
