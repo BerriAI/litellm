@@ -1,5 +1,7 @@
 import asyncio
+import functools
 import html as _html
+import itertools
 import json
 import secrets
 import time
@@ -330,7 +332,7 @@ class _ManagedAuthorizationCode(LiteLLMBaseModel):
     upstream_code: str = Field(min_length=1)
     mcp_server_id: str = Field(min_length=1)
     issuer: str | None = None
-    requested_scope: str
+    requested_scope: str | None
     scope_user_id: str | None = None
 
 
@@ -530,6 +532,7 @@ def _redirect_to_litellm_login(request: Request) -> RedirectResponse:
 _OAUTH_STATE_COOKIE_PREFIX: Final = "mcp_oauth_state_"
 _OAUTH_STATE_COOKIE_TTL_SECONDS: Final = 600
 _OAUTH_STATE_HANDLE_BYTES: Final = 32
+_BROWSER_COOKIE_BYTES: Final = 4096
 
 
 def _oauth_state_cookie_name(relay_state: str) -> str:
@@ -557,6 +560,51 @@ def _set_oauth_state_cookie(
         httponly=True,
         samesite="lax",
     )
+
+
+def _widest_scope_whose_state_fits_a_cookie(
+    request: Request, relay_state: str, scope_choices: tuple[str | None, ...], seal_state: Callable[[str | None], str]
+) -> tuple[str | None, str]:
+    sealed: Final = tuple((choice, seal_state(choice)) for choice in scope_choices)
+    return next(
+        itertools.chain(
+            (candidate for candidate in sealed if _fits_in_browser_cookie(request, relay_state, candidate[1])),
+            (candidate for candidate in sealed if not _browser_drops_cookie(request, relay_state, candidate[1])),
+        ),
+        sealed[0],
+    )
+
+
+def _oauth_state_set_cookie_header(request: Request, relay_state: str, encoded_state: str) -> str:
+    probe: Final = Response()
+    _set_oauth_state_cookie(probe, request, relay_state, encoded_state)
+    return probe.headers["set-cookie"]
+
+
+def _fits_in_browser_cookie(request: Request, relay_state: str, encoded_state: str) -> bool:
+    return len(_oauth_state_set_cookie_header(request, relay_state, encoded_state)) <= _BROWSER_COOKIE_BYTES
+
+
+def _refuse_a_cookie_the_browser_drops(request: Request, relay_state: str, encoded_state: str, server_id: str) -> None:
+    if _browser_drops_cookie(request, relay_state, encoded_state):
+        verbose_logger.warning(
+            "mcp oauth: refusing to authorize server %s, since its sealed state passes the browser's %d-byte "
+            "cookie limit even at the narrowest scope",
+            server_id,
+            _BROWSER_COOKIE_BYTES,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=f"The OAuth sign-in state for this server is larger than the {_BROWSER_COOKIE_BYTES}-byte cookie "
+            "browsers accept, so this sign-in cannot complete",
+        )
+
+
+def _browser_drops_cookie(request: Request, relay_state: str, encoded_state: str) -> bool:
+    name, _, value = (
+        _oauth_state_set_cookie_header(request, relay_state, encoded_state).partition(";")[0].partition("=")
+    )
+    return len(name) + len(value) > _BROWSER_COOKIE_BYTES
 
 
 def _resolve_encoded_oauth_state(request: Request, state: str) -> str:
@@ -1068,8 +1116,8 @@ async def _resolve_oauth_authorization_user(
 
 async def _managed_authorization_scope(
     request: Request, server: MCPServer, scope: str | None, authorized_user_id: str | None
-) -> tuple[str | None, str | None]:
-    from litellm.proxy.mcp_server.db import get_user_oauth_credential
+) -> tuple[tuple[str | None, ...], str | None]:
+    from litellm.proxy.mcp_server.db import get_user_oauth_credential, oauth_grant_state
     from litellm.proxy.proxy_server import prisma_client
 
     gateway_credential: Final = authorized_user_id is None and await oauth_authorization_uses_gateway_credential(
@@ -1104,12 +1152,30 @@ async def _managed_authorization_scope(
     )
     refused_scope: Final = " ".join(prior_grant.get("needs_scopes") or ()) if prior_grant is not None else None
     merged_scope: Final = union_scopes(union_scopes(kept_scope, refused_scope), scope)
+    grant_still_works: Final = oauth_grant_state(prior_grant) != "absent"
+    narrower_scopes: Final = (
+        () if grant_still_works else (union_scopes(refused_scope, scope), union_scopes(kept_scope, scope), scope)
+    )
+    return (
+        tuple(
+            dict.fromkeys(
+                (
+                    _selected_managed_scope(server, metadata, merged_scope),
+                    *(_selected_managed_scope(server, metadata, narrower) or "" for narrower in narrower_scopes),
+                )
+            )
+        ),
+        scope_user_id,
+    )
+
+
+def _selected_managed_scope(server: MCPServer, metadata: OAuthMetadata | None, scope: str | None) -> str | None:
     selected_scope: Final = (
-        get_client_metadata_scopes(merged_scope, None, metadata, ["authorization_code", "refresh_token"])
-        if merged_scope is not None
+        get_client_metadata_scopes(scope, None, metadata, ["authorization_code", "refresh_token"])
+        if scope is not None
         else None
     )
-    return _with_server_refresh_scope(selected_scope, server.scopes), scope_user_id
+    return _with_server_refresh_scope(selected_scope, server.scopes)
 
 
 def _with_server_refresh_scope(selected_scope: str | None, server_scopes: Sequence[str] | None) -> str | None:
@@ -1144,7 +1210,7 @@ async def authorize_with_server(
     response_type: str | None = None,
     scope: str | None = None,
     ephemeral_dcr_client: "EphemeralDcrClient | None" = None,
-):
+) -> RedirectResponse:
     raise_if_not_oauth2(mcp_server)
     resolved_server: Final = await _server_with_oauth_endpoints(mcp_server, _register_flow_needed_endpoint)
     if not oauth_client_registration_matches(
@@ -1215,14 +1281,15 @@ async def authorize_with_server(
         "openid" if enforce_binding else None,
         scope or (" ".join(resolved_server.scopes) if resolved_server.scopes else None),
     )
-    selected_scope, scope_user_id = (
+    scope_choices, scope_user_id = (
         await _managed_authorization_scope(request, resolved_server, initial_scope, litellm_user_id)
         if managed_per_user
-        else (initial_scope, None)
+        else ((initial_scope,), None)
     )
 
     oauth_nonce: Final = secrets.token_urlsafe(32) if enforce_binding else None
-    encoded_state: Final = encode_state_with_base_url(
+    seal_state: Final = functools.partial(
+        encode_state_with_base_url,
         base_url=base_url,
         original_state=state,
         oauth_nonce=oauth_nonce,
@@ -1233,7 +1300,6 @@ async def authorize_with_server(
         mcp_server_id=resolved_server.server_id
         if (litellm_user_id or ephemeral_dcr_client or managed_per_user)
         else None,
-        managed_scope=selected_scope if managed_per_user else None,
         scope_user_id=scope_user_id,
         dcr_client_id=ephemeral_dcr_client.client_id if ephemeral_dcr_client else None,
         dcr_client_secret=ephemeral_dcr_client.client_secret if ephemeral_dcr_client else None,
@@ -1244,6 +1310,20 @@ async def authorize_with_server(
         authorization_response_iss_parameter_supported=resolved_server.authorization_response_iss_parameter_supported,
     )
     relay_state: Final = secrets.token_urlsafe(_OAUTH_STATE_HANDLE_BYTES)
+    selected_scope, encoded_state = _widest_scope_whose_state_fits_a_cookie(
+        request,
+        relay_state,
+        scope_choices,
+        lambda choice: seal_state(managed_scope=choice if managed_per_user else None),
+    )
+    if selected_scope != scope_choices[0]:
+        verbose_logger.warning(
+            "mcp oauth: re-authorizing server %s with a narrower scope than the user's prior grant, since sealing "
+            "the full scope would push the state cookie past the browser's %d-byte limit",
+            resolved_server.server_id,
+            _BROWSER_COOKIE_BYTES,
+        )
+    _refuse_a_cookie_the_browser_drops(request, relay_state, encoded_state, resolved_server.server_id)
 
     params: Final = {
         "client_id": resolved_server.client_id or cimd_client_id or client_id,
@@ -2940,7 +3020,7 @@ async def callback(
                 upstream_code=forwarded_code,
                 mcp_server_id=mcp_server_id,
                 issuer=expected_issuer,
-                requested_scope=managed_scope,
+                requested_scope=managed_scope or None,
                 scope_user_id=scope_owner,
             )
             if isinstance(managed_scope, str) and isinstance(mcp_server_id, str) and not litellm_user_id
