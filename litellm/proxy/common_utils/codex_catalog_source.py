@@ -16,7 +16,7 @@ import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Hashable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from functools import cache
 from http import HTTPStatus
@@ -78,7 +78,9 @@ class CodexStock:
 
     models: Mapping[str, CodexStockModel]
     instructions: str
-    models_by_id: Mapping[str, Mapping[str, CodexStockModel]] = MappingProxyType({})
+    models_by_id: Mapping[str, Mapping[str, CodexStockModel]] = field(
+        default_factory=lambda: MappingProxyType[str, Mapping[str, CodexStockModel]]({})
+    )
 
 
 class _Miss(Enum):

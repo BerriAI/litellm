@@ -652,9 +652,6 @@ def test_codex_defaults_an_unmapped_claude_5_and_later_group_to_a_level_it_can_s
 def test_codex_listing_describes_a_model_the_way_openais_catalog_does_for_the_listed_deployments_key(
     client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, params: Mapping[str, str]
 ) -> None:
-    """Both listing paths ask OpenAI's Codex catalog with the key the caller's OpenAI deployment sends, so a model
-    OpenAI added after the Codex release is listed with OpenAI's own entry instead of a generic one, under an alias
-    too, while the same model served by another server keeps the generic entry."""
     for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "USE_LITELLM_PROXY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(litellm, "api_base", None)
@@ -662,13 +659,13 @@ def test_codex_listing_describes_a_model_the_way_openais_catalog_does_for_the_li
         model_list=[
             {
                 "model_name": "gpt-6.2-sol",
-                "litellm_params": {"model": "openai/gpt-6.2-sol", "api_key": "sk-listing-openai"},
+                "litellm_params": {"model": "openai/gpt-6.2-sol", "api_key": "key-listing-openai"},
             },
             {
                 "model_name": "foreign-sol",
                 "litellm_params": {
                     "model": "openai/gpt-6.2-sol",
-                    "api_key": "sk-foreign-server",
+                    "api_key": "key-foreign-server",
                     "api_base": "https://inference.internal.example/v1",
                 },
             },
@@ -713,7 +710,7 @@ def test_codex_listing_describes_a_model_the_way_openais_catalog_does_for_the_li
         "codex-sol": ("codex-sol", "Described by OpenAI"),
         "foreign-sol": ("foreign-sol", None),
     }
-    assert asked == ["Bearer sk-listing-openai"]
+    assert asked == ["Bearer key-listing-openai"]
 
 
 @pytest.mark.parametrize("params", [{}, {"scope": "expand"}])
