@@ -1436,6 +1436,22 @@ CREATE TABLE managed_resource_bindings (
   PRIMARY KEY (resource_id, deployment_id)
 );
 CREATE INDEX managed_resource_bindings_deployment ON managed_resource_bindings (deployment_id);
+-- [用户裁定 2026-12-06：ruling 80] 丢失的 provider 副本（§8.18.10）：FileCopier 的副本删除（discard）失败时记下的墓碑，
+-- 由补偿任务按退避重试删除；provider 对象 id 以资源所属 team 的 DEK 加密（AAD `<resource>:<deployment>:lost-copy`），
+-- owner_org 是凭证所有者（deployment 的组织，全局 deployment 为 NULL）；pending 的行阻止该 team 的 DEK shred 与该组织的凭证 shred
+CREATE TABLE lost_provider_copies (
+  id uuid PRIMARY KEY, resource_id text NOT NULL REFERENCES managed_resources (id), kind text NOT NULL CHECK (kind <> ''),
+  team_id uuid NOT NULL REFERENCES teams (id), owner_org uuid REFERENCES organizations (id),
+  deployment_id uuid NOT NULL REFERENCES deployments (id), provider text NOT NULL CHECK (provider <> ''),
+  provider_object_enc bytea NOT NULL,
+  state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','deleted','exhausted')),
+  attempts integer NOT NULL DEFAULT 1 CHECK (attempts >= 0), next_attempt_at timestamptz NOT NULL, last_error text,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX lost_provider_copies_due ON lost_provider_copies (next_attempt_at) WHERE state = 'pending';
+CREATE INDEX lost_provider_copies_team ON lost_provider_copies (team_id) WHERE state = 'pending';
+CREATE INDEX lost_provider_copies_org ON lost_provider_copies (owner_org) WHERE state = 'pending';
+CREATE INDEX lost_provider_copies_deployment ON lost_provider_copies (deployment_id) WHERE state = 'pending';
 
 -- 异步作业（§8.18.6.1）：job_id 同时是托管资源 id；internal_id 与该资源一致，是 billing_operations.async_job_id 的逻辑引用（不建外键，同 parent_operation_id）
 CREATE TABLE async_jobs (

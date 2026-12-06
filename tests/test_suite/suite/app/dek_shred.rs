@@ -1292,3 +1292,146 @@ async fn bindings_that_ended_or_belong_to_other_orgs_do_not_block_an_org_deletio
     })
     .await;
 }
+
+impl Env {
+    /// A `pending` lost provider copy of `resource` (owned by `team`) on `deployment`, reached with
+    /// the credentials of `credential_owner`.
+    async fn lost_copy(
+        &self,
+        resource: &str,
+        team: TeamId,
+        credential_owner: Option<OrgId>,
+        deployment: sqlx::types::Uuid,
+    ) -> sqlx::types::Uuid {
+        let id = to_uuid(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO lost_provider_copies
+               (id, resource_id, kind, team_id, owner_org, deployment_id, provider,
+                provider_object_enc, next_attempt_at)
+             VALUES ($1, $2, 'file', $3, $4, $5, 'openai', '\\x01', now())",
+            id,
+            resource,
+            to_uuid(team.ulid()),
+            credential_owner.map(|org| to_uuid(org.ulid())),
+            deployment
+        )
+        .execute(&self.h.pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn end_lost_copy(&self, id: sqlx::types::Uuid) {
+        sqlx::query!(
+            "UPDATE lost_provider_copies SET state = 'deleted' WHERE id = $1",
+            id
+        )
+        .execute(&self.h.pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn a_pending_lost_copy_holds_the_team_key_shred_until_it_ends() {
+    bounded(async {
+        let e = env("dek_shred_lost_copy_team").await;
+        let (org, team, sealed) = e.sealed_team().await;
+        let resource = e.resource(org, team, "deleted").await;
+        let deployment = e.private_deployment(org).await;
+        let lost = e.lost_copy(&resource, team, Some(org), deployment).await;
+        e.delete(team).await;
+        let job = job(&e.h.pools, 10);
+        let repo = PgDekShredRepo::new(&e.h.pools);
+
+        e.run(&job).await.unwrap();
+        assert_eq!(e.dek_rows(team).await, 1);
+        assert_eq!(
+            repo.shred(&e.lease(&job).await, team).await.unwrap(),
+            ShredOutcome::Blocked(ShredBlock::LostCopiesPending(1))
+        );
+        assert_eq!(
+            e.sealer()
+                .await
+                .open(team, AAD, &sealed)
+                .await
+                .unwrap()
+                .as_slice(),
+            PLAIN,
+            "the lost copy's provider id stays readable for its retry"
+        );
+
+        e.end_lost_copy(lost).await;
+        e.run(&job).await.unwrap();
+        assert_eq!(e.dek_rows(team).await, 0);
+        assert_eq!(e.effect(team).await, Some(true));
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn a_pending_lost_copy_on_the_org_credentials_holds_the_org_credential_shred() {
+    bounded(async {
+        let e = env("dek_shred_lost_copy_org").await;
+        let doomed = e.h.org(&format!("doomed-{}", Ulid::new())).await;
+        let credential = e.org_credential(doomed, "c").await;
+        let deployment = e.private_deployment(doomed).await;
+        e.delete_org(doomed).await;
+        // A copy made with the deleted organization's credentials by a team of another
+        // organization: its team's own shred does not hold the organization's.
+        let (other_org, other_team) = e.team().await;
+        let resource = e.resource(other_org, other_team, "deleted").await;
+        let lost = e
+            .lost_copy(&resource, other_team, Some(doomed), deployment)
+            .await;
+        let job = job(&e.h.pools, 10);
+        let repo = PgDekShredRepo::new(&e.h.pools);
+
+        e.run(&job).await.unwrap();
+        assert_eq!(e.org_effect(doomed).await, Some(false));
+        assert_eq!(
+            repo.shred_org_credentials(&e.lease(&job).await, doomed)
+                .await
+                .unwrap(),
+            ShredOutcome::Blocked(ShredBlock::LostCopiesPending(1))
+        );
+        e.assert_credential_readable(credential).await;
+
+        e.end_lost_copy(lost).await;
+        e.run(&job).await.unwrap();
+        assert_eq!(e.org_effect(doomed).await, Some(true));
+        e.assert_credential_shredded(credential).await;
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial(pg_heavy)]
+async fn a_pending_lost_copy_on_a_private_deployment_refuses_the_org_deletion() {
+    bounded(async {
+        let e = env("org_delete_lost_copy").await;
+        let (org, team) = e.team().await;
+        let resource = e.resource(org, team, "deleted").await;
+        e.delete(team).await;
+        let deployment = e.private_deployment(org).await;
+        let lost = e.lost_copy(&resource, team, Some(org), deployment).await;
+
+        assert_eq!(
+            e.h.tenancy.delete_org(&e.h.root, org).await,
+            Err(TenancyError::ResourceBindings {
+                count: 1,
+                kinds: vec!["file".to_owned()],
+            })
+        );
+        assert!(e.org_live(org).await);
+        e.end_lost_copy(lost).await;
+        e.delete_org(org).await;
+        assert!(!e.org_live(org).await);
+        e.close().await;
+    })
+    .await;
+}

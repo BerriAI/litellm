@@ -1610,8 +1610,9 @@ async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), 
 
 /// Refuses an organization's deletion while provider copies of managed resources sit on the
 /// deployments it would soft-delete (user ruling 79): bindings that are `creating`, `active` or
-/// `deleting` on a resource that is not `deleted`. Once the deployments are gone the compensation
-/// could no longer reach those copies. The deployments are locked `FOR UPDATE` first (after the
+/// `deleting` on a resource that is not `deleted`, and `pending` lost copies (ruling 80, counted
+/// under the same rule). Once the deployments are gone the compensation could no longer reach
+/// those copies. The deployments are locked `FOR UPDATE` first (after the
 /// model groups, the global lock order): a binding write holds `KEY SHARE` on its deployment, so
 /// one in flight is committed (and counted) before the count, and a later one waits for this
 /// transaction.
@@ -1629,15 +1630,24 @@ async fn refuse_bound_deployments(conn: &mut PgConnection, org: Uuid) -> Result<
     .map_err(persistence)?;
     let bound = sqlx::query!(
         r#"SELECT count(*) AS "count!",
-                  coalesce(array_agg(DISTINCT r.kind ORDER BY r.kind), '{}') AS "kinds!"
-             FROM managed_resource_bindings b
-             JOIN managed_resources r ON r.id = b.resource_id
-             JOIN deployments d ON d.id = b.deployment_id
-            WHERE d.deleted_at IS NULL
-              AND (d.owner_org = $1
-                   OR d.model_group_id IN (SELECT id FROM model_groups WHERE owner_org = $1))
-              AND b.state IN ('creating','active','deleting')
-              AND r.state <> 'deleted'"#,
+                  coalesce(array_agg(DISTINCT copies.kind ORDER BY copies.kind), '{}') AS "kinds!"
+             FROM (SELECT r.kind
+                     FROM managed_resource_bindings b
+                     JOIN managed_resources r ON r.id = b.resource_id
+                     JOIN deployments d ON d.id = b.deployment_id
+                    WHERE d.deleted_at IS NULL
+                      AND (d.owner_org = $1
+                           OR d.model_group_id IN (SELECT id FROM model_groups WHERE owner_org = $1))
+                      AND b.state IN ('creating','active','deleting')
+                      AND r.state <> 'deleted'
+                   UNION ALL
+                   SELECT c.kind
+                     FROM lost_provider_copies c
+                     JOIN deployments d ON d.id = c.deployment_id
+                    WHERE d.deleted_at IS NULL
+                      AND (d.owner_org = $1
+                           OR d.model_group_id IN (SELECT id FROM model_groups WHERE owner_org = $1))
+                      AND c.state = 'pending') copies"#,
         org
     )
     .fetch_one(&mut *conn)

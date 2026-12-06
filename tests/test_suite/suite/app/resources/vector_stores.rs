@@ -18,7 +18,7 @@ use litellm_app::resources::storage_meter::{
 };
 use litellm_app::resources::vector_store_admin::VectorStoreAdmin;
 use litellm_app::resources::vector_stores::{
-    FileCopier, FileCopy, VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores,
+    CopyFailed, FileCopier, FileCopy, VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores,
     VectorStoresEndpoint,
 };
 use litellm_app::resources::{BindingTarget, Deleters, ManagedResourceService, ResourcesConfig};
@@ -339,7 +339,7 @@ impl FileCopier for StubCopier {
     fn copy<'a>(
         &'a self,
         job: FileCopy<'a>,
-    ) -> BoxFuture<'a, Result<ProviderResourceRef, UpstreamError>> {
+    ) -> BoxFuture<'a, Result<ProviderResourceRef, CopyFailed>> {
         Box::pin(async move {
             locked(&self.copies).push((
                 job.source.deployment.id,
@@ -353,7 +353,8 @@ impl FileCopier for StubCopier {
                     provider_code: None,
                     retry_after: None,
                     sent: false,
-                });
+                }
+                .into());
             }
             Ok(ProviderResourceRef::new(format!(
                 "copy-{}",
@@ -1539,7 +1540,7 @@ impl FileCopier for Racing {
     fn copy<'a>(
         &'a self,
         job: FileCopy<'a>,
-    ) -> BoxFuture<'a, Result<ProviderResourceRef, UpstreamError>> {
+    ) -> BoxFuture<'a, Result<ProviderResourceRef, CopyFailed>> {
         Box::pin(async move {
             let copy = self.inner.copy(FileCopy { ..job }).await?;
             let aad = format!("{}:{}", job.row.id, job.onto.deployment.id);
@@ -2099,7 +2100,7 @@ async fn the_copier_refuses_a_deployment_of_another_organization() {
                 })
                 .await;
             assert!(
-                matches!(&refused, Err(e) if e.class == UpstreamErrorClass::BadRequest),
+                matches!(&refused, Err(e) if e.error.class == UpstreamErrorClass::BadRequest),
                 "{what}: {refused:?}"
             );
         }

@@ -673,6 +673,10 @@ pub enum ShredBlock {
     /// Teams of the organization whose own data key shred is still pending: their open billing
     /// operations or managed resources may still need the credentials.
     TeamShredsPending(u64),
+    /// `pending` lost provider copies (user ruling 80) whose provider id is sealed under the
+    /// team's data key, or that are reached with the organization's credentials: their retry
+    /// still needs both.
+    LostCopiesPending(u64),
     /// `reserved`, `dispatched`, `async_pending` or `uncertain` billing operations of the team.
     OpenOperations(u64),
     /// Managed resources of the team that are neither `deleted` nor `orphaned`.
@@ -702,8 +706,9 @@ pub trait DekShredRepo: Send + Sync {
     ) -> impl Future<Output = Result<Vec<TeamId>, DekRepoError>> + Send;
 
     /// Destroys the data key of `team` and completes its effect in one transaction, when the
-    /// team is deleted, has no open billing operation and every managed resource of it is
-    /// `deleted` or `orphaned`. All of it is checked under the team row's `FOR UPDATE` lock, so
+    /// team is deleted, has no open billing operation, every managed resource of it is
+    /// `deleted` or `orphaned` and no lost provider copy of it is `pending`. All of it is checked
+    /// under the team row's `FOR UPDATE` lock, so
     /// a concurrent writer of the team either committed before the check (and blocks the shred)
     /// or waits for the shred and finds the team deleted. Irreversible. Fenced.
     fn shred(
@@ -726,8 +731,9 @@ pub trait DekShredRepo: Send + Sync {
     /// with an audit row and the organization's configuration revision bumped, when the
     /// organization is deleted and the data key shred of every team of it has completed. The
     /// latter proves those teams hold no open billing operation and no managed resource that a
-    /// recovery or a compensation could still need the credentials for. Checked under the
-    /// organization row's `FOR UPDATE` lock. Irreversible. Fenced.
+    /// recovery or a compensation could still need the credentials for, and when no lost provider
+    /// copy of the organization is `pending`. Checked under the organization row's `FOR UPDATE`
+    /// lock. Irreversible. Fenced.
     fn shred_org_credentials(
         &self,
         lease: &LeaderLease,

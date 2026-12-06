@@ -217,6 +217,17 @@ impl DekShredRepo for PgDekShredRepo {
                 resources,
             )?)));
         }
+        let lost = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM lost_provider_copies
+                WHERE team_id = $1 AND state = 'pending'"#,
+            id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(shred_db)?;
+        if lost > 0 {
+            return Ok(ShredOutcome::Blocked(ShredBlock::LostCopiesPending(count(lost)?)));
+        }
         sqlx::query!("DELETE FROM team_deks WHERE team_id = $1", id)
             .execute(&mut *tx)
             .await
@@ -312,6 +323,18 @@ impl DekShredRepo for PgDekShredRepo {
         .map_err(shred_db)?;
         if teams > 0 {
             return Ok(ShredOutcome::Blocked(ShredBlock::TeamShredsPending(count(teams)?)));
+        }
+        let lost = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM lost_provider_copies
+                WHERE state = 'pending'
+                  AND (owner_org = $1 OR team_id IN (SELECT id FROM teams WHERE org_id = $1))"#,
+            id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(shred_db)?;
+        if lost > 0 {
+            return Ok(ShredOutcome::Blocked(ShredBlock::LostCopiesPending(count(lost)?)));
         }
         let shredded = sqlx::query!(
             "UPDATE credentials
