@@ -1010,8 +1010,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         } else {
             resume.map_or_else(|| f.req.clone(), |resume| resume.req.clone())
         };
-        // The client's own unknown keys, read before the gateway places markers of its own.
-        let unknown = E::unknown_keys(&request);
+        // The client's own unknown keys, read from the frozen request: not from a continuation's
+        // request, whose prefill marker is the gateway's, nor after the gateway places cache
+        // markers of its own.
+        let unknown = E::unknown_keys(&f.req);
         let mut request = E::bind_resources(&request, &f.resources, deployment.id)?;
         self.screen_unknown(&row, &base, target, &unknown, &mut request)?;
         let model = upstream_model_of(&row, target.captured.as_deref());
