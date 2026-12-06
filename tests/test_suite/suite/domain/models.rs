@@ -195,6 +195,38 @@ fn wildcard_deny_excludes() {
     assert_eq!(resolve("openai/gpt-3.5", &[], &allow), Resolution::NotFound);
 }
 
+/// Design A.3.13.1 row "`model` 逗号分隔（批量多模型）": refused. A comma-separated name is
+/// never one group, not through the exact tiers and not through a wildcard whose `*` would
+/// otherwise capture the comma and send "gpt-4o,openai/o3" upstream as one model.
+#[test]
+fn a_comma_separated_model_resolves_to_no_group_even_under_a_matching_wildcard() {
+    let me = Some(org(CALLER));
+    let exacts = [exact(10, me, "a", false), exact(11, None, "b", true)];
+    let wildcards = [
+        wild(20, me, "openai/*", false),
+        wild(21, None, "*", true),
+    ];
+    for requested in [
+        "a,b",
+        "a, b",
+        "openai/gpt-4o,openai/o3",
+        "openai/gpt-4o,",
+        ",openai/gpt-4o",
+    ] {
+        assert_eq!(
+            resolve(requested, &exacts, &wildcards),
+            Resolution::NotFound,
+            "{requested}"
+        );
+    }
+    // each name alone still resolves, so the refusal is the comma's
+    assert_eq!(resolve("a", &exacts, &wildcards), hit(10, None));
+    assert_eq!(
+        resolve("openai/gpt-4o", &exacts, &wildcards),
+        hit(20, Some("gpt-4o"))
+    );
+}
+
 #[test]
 fn pattern_validation_single_trailing_star() {
     for ok in ["openai/*", "claude-*", "*", "accounts/fireworks/models/*"] {
