@@ -329,6 +329,34 @@ fn entitled_requires_available_state_feature_and_dependency() {
     assert_eq!(entitled(&both, FeatureId::JwtAuth), Entitlement::Entitled);
 }
 
+/// The four [ENT] rows of appendix A.3.2 and A.3.3 that the design puts in the core list (§8.17.2,
+/// §8.20.11: `blocked_user_list` is the core end-user block, `aporia_ai` is merged into the core
+/// `aporia` driver, managed files and vector stores are core managed resources): no license feature
+/// names them, and the drivers that carry them need no feature.
+#[test]
+fn blocked_users_aporia_and_managed_resources_are_core_and_name_no_license_feature() {
+    for id in FeatureId::ALL.iter().map(|f| f.id()) {
+        for core in [
+            "blocked_user",
+            "blocked_end_user",
+            "aporia",
+            "managed_files",
+            "managed_vector_stores",
+        ] {
+            assert!(!id.contains(core), "`{id}` would gate the core `{core}`");
+        }
+    }
+    for legacy in ["aporia", "aporia_prompt_injection"] {
+        let kind = litellm_domain::guardrails::driver_kind::DriverKind::from_name(legacy)
+            .unwrap_or_else(|| panic!("`{legacy}` names the core aporia driver"));
+        assert_eq!(
+            kind.license_feature(),
+            None,
+            "`{legacy}` runs without a license"
+        );
+    }
+}
+
 #[test]
 fn community_evaluation_entitles_nothing() {
     let community = LicenseEvaluation::community(t0());
