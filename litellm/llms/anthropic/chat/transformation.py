@@ -26,7 +26,12 @@ from litellm.constants import (
     RESPONSE_FORMAT_TOOL_NAME,
 )
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, map_finish_reason
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    coerce_token_limit,
+    drops_unsupported_params,
+    map_finish_reason,
+)
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     defs_unpacked,
@@ -117,6 +122,7 @@ from litellm.utils import (
     Usage,
     add_dummy_tool,
     any_assistant_message_has_thinking_blocks,
+    declares_foreign_provider,
     get_max_tokens,
     has_tool_call_blocks,
     last_assistant_with_tool_calls_has_no_thinking_blocks,
@@ -304,7 +310,7 @@ def _replays_thinking(messages: Sequence[object]) -> bool:
 
 
 def _thinking_param_lacks_replayed_blocks(thinking: object, messages: Sequence[AllMessageValues]) -> bool:
-    if not litellm.modify_params or thinking is None:
+    if not litellm.modify_params or thinking in (None, {"type": "between_tools"}, {"type": "disabled"}):
         return False
     turns: Final = list(messages)
     return last_assistant_with_tool_calls_has_no_thinking_blocks(
@@ -734,12 +740,22 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         )
 
     @classmethod
-    def get_config(cls, *, model: str | None = None, custom_llm_provider: str | None = None):
+    def get_config(
+        cls,
+        *,
+        model: str | None = None,
+        configured_max_output_tokens: int | None = None,
+        custom_llm_provider: str | None = None,
+    ):
         config: Final = super().get_config()
 
         # anthropic requires a default value for max_tokens
         if config.get("max_tokens") is None:
-            config["max_tokens"] = cls.get_max_tokens_for_model(model, custom_llm_provider)
+            config["max_tokens"] = (
+                configured_max_output_tokens
+                if configured_max_output_tokens is not None
+                else cls.get_max_tokens_for_model(model, custom_llm_provider)
+            )
 
         return config
 
@@ -1822,9 +1838,18 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model: str,
         custom_llm_provider: str,
         llm_provider: str = "anthropic",
+        drop_params: bool = False,
     ) -> AnthropicThinkingParam | None:
         """Capability probes read the cost map under ``custom_llm_provider``; ``llm_provider`` only tags raised exceptions."""
-        if reasoning_effort is None or reasoning_effort == "none":
+        if reasoning_effort is None:
+            return None
+        if reasoning_effort == "none":
+            if AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider):
+                return AnthropicModelInfo.always_on_thinking_off_param(
+                    model, custom_llm_provider, "reasoning_effort=none", drop_params, llm_provider
+                )
+            if AnthropicModelInfo.thinks_by_default(model, custom_llm_provider):
+                return AnthropicThinkingParam(type="disabled")
             return None
         if AnthropicConfig._is_adaptive_thinking_model(model, custom_llm_provider):
             # without display, Anthropic defaults adaptive thinking to
@@ -1884,8 +1909,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model: str,
         custom_llm_provider: str,
         llm_provider: str = "anthropic",
+        drop_params: bool = False,
     ) -> AnthropicThinkingParam | None:
-        return cls._map_reasoning_effort(reasoning_effort, model, custom_llm_provider, llm_provider)
+        return cls._map_reasoning_effort(reasoning_effort, model, custom_llm_provider, llm_provider, drop_params)
 
     @staticmethod
     def cap_thinking_budget_to_max_tokens(
@@ -2210,13 +2236,17 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     model=model,
                     custom_llm_provider=self._resolved_provider,
                     llm_provider=self._resolved_provider,
+                    drop_params=drop_params,
                 )
-                if mapped_thinking is None:
+                if mapped_thinking is None or mapped_thinking.get("type") in ("disabled", "between_tools"):
                     optional_params.pop("thinking", None)
                     optional_params.pop("output_config", None)
-                else:
+                if mapped_thinking is not None:
                     optional_params["thinking"] = mapped_thinking
-                    if AnthropicConfig._is_adaptive_thinking_model(model, self._resolved_provider):
+                    if mapped_thinking.get("type") not in (
+                        "disabled",
+                        "between_tools",
+                    ) and AnthropicConfig._is_adaptive_thinking_model(model, self._resolved_provider):
                         mapped_effort = REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT.get(effort_value)
                         if mapped_effort is None:
                             AnthropicConfig._raise_invalid_reasoning_effort(
@@ -2559,7 +2589,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             custom_llm_provider=self.custom_llm_provider,
         )
 
-        AnthropicModelInfo.maybe_drop_disabled_thinking(
+        AnthropicModelInfo.map_disabled_thinking(
             model=model,
             optional_params=optional_params,
             custom_llm_provider=self._resolved_provider,
@@ -2667,7 +2697,25 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             optional_params["tools"] = tools
 
         ## Load Config
-        config: Final = litellm.AnthropicConfig.get_config(model=model, custom_llm_provider=self._resolved_provider)
+        model_info: Final[object] = cast(  # cast-ok: request parameters are a Mapping
+            Mapping[str, object], litellm_params
+        ).get("model_info")
+        deployment_info: Final[Mapping[str, object]] = (
+            cast(Mapping[str, object], model_info)  # cast-ok: runtime Mapping check
+            if isinstance(model_info, Mapping)
+            else MappingProxyType({})
+        )
+        configured_max_output_tokens: Final = (
+            coerce_token_limit(deployment_info.get("max_output_tokens"))
+            if self._resolved_provider == "anthropic"
+            and declares_foreign_provider(deployment_info, model, self._resolved_provider)
+            else None
+        )
+        config: Final = litellm.AnthropicConfig.get_config(
+            model=model,
+            configured_max_output_tokens=configured_max_output_tokens,
+            custom_llm_provider=self._resolved_provider,
+        )
         for k, v in config.items():
             if (
                 k not in optional_params

@@ -2805,7 +2805,10 @@ def _is_authenticated_caller_secret(value: str, user_api_key_dict: UserAPIKeyAut
     from litellm.proxy.proxy_server import general_settings, master_key, user_custom_auth
 
     normalized: Final = _normalize_credential_value(value)
-    if master_key is not None and hmac.compare_digest(normalized.encode(), master_key.encode()):
+    if master_key is not None and (
+        hmac.compare_digest(value.encode(), master_key.encode())
+        or hmac.compare_digest(normalized.encode(), master_key.encode())
+    ):
         return True
     jwt_claims: Final = user_api_key_dict.jwt_claims
     if jwt_claims and _is_authenticated_caller_jwt(normalized, jwt_claims):
