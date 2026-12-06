@@ -4099,7 +4099,9 @@ async def test_refused_chat_stream_bills_only_its_failure_when_the_client_discon
     monkeypatch: pytest.MonkeyPatch,
 ):
     class RefusingHook(CustomLogger):
-        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
             async for chunk in response:
                 yield chunk
             raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
@@ -4108,7 +4110,9 @@ async def test_refused_chat_stream_bills_only_its_failure_when_the_client_discon
     masking_released: Final = asyncio.Event()
 
     class SlowLogMasking(CustomGuardrail):
-        async def async_logging_hook(self, kwargs, result, call_type):
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
             masking_started.set()
             await masking_released.wait()
             return kwargs, result
@@ -4135,9 +4139,13 @@ async def test_refused_chat_stream_bills_only_its_failure_when_the_client_discon
 
 
 @pytest.mark.asyncio
-async def test_chat_stream_blocked_partway_still_answers_its_block_when_billing_what_it_sent_fails(monkeypatch: pytest.MonkeyPatch):
+async def test_chat_stream_blocked_partway_still_answers_its_block_when_billing_what_it_sent_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     class BlockingHook(CustomLogger):
-        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
             async for chunk in response:
                 yield chunk
                 raise HTTPException(status_code=400, detail={"error": "Violated content safety policy"})
@@ -4163,7 +4171,9 @@ async def test_chat_stream_blocked_partway_logs_only_its_failure_when_the_client
     monkeypatch: pytest.MonkeyPatch,
 ):
     class BlockingHook(CustomLogger):
-        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
             async for chunk in response:
                 yield chunk
                 raise HTTPException(status_code=400, detail={"error": "Violated content safety policy"})
@@ -4172,7 +4182,9 @@ async def test_chat_stream_blocked_partway_logs_only_its_failure_when_the_client
     failure_released: Final = asyncio.Event()
 
     class SlowSpendRows(_SpendRows):
-        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        async def async_log_failure_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
             failure_started.set()
             await failure_released.wait()
             await super().async_log_failure_event(kwargs, response_obj, start_time, end_time)
@@ -4213,11 +4225,15 @@ class _PricedChatProvider(litellm.CustomLLM):
 
 
 @pytest.mark.asyncio
-async def test_chat_stream_a_callback_blocks_after_its_last_chunk_is_billed_once(monkeypatch: pytest.MonkeyPatch):
+async def test_chat_stream_a_callback_blocks_after_its_last_chunk_is_billed_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from litellm.proxy import proxy_server
 
     class BlockingAtTheEnd(CustomLogger):
-        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
             async for chunk in response:
                 yield chunk
             raise HTTPException(status_code=400, detail={"error": "Violated content safety policy"})
@@ -4263,12 +4279,16 @@ async def test_chat_stream_a_guardrail_blocks_after_its_last_chunk_keeps_its_suc
     success_log_released: Final = asyncio.Event()
 
     class PiiBlockAtTheEnd(CustomGuardrail):
-        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
             async for chunk in response:
                 yield chunk
             raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
 
-        async def async_logging_hook(self, kwargs, result, call_type):
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
             if not success_log_masking.is_set():
                 success_log_masking.set()
                 await success_log_released.wait()
@@ -4324,7 +4344,9 @@ async def test_refused_chat_stream_bills_its_failure_once_when_the_client_discon
     refusal_raised: Final = asyncio.Event()
 
     class WithholdingRefusal(CustomLogger):
-        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
             async for _ in response:
                 pass
             refusal_raised.set()
