@@ -3801,6 +3801,55 @@ async def test_retrieve__a_batch_charged_under_any_of_its_ids_is_logged_at_no_co
     assert _batch_read_accounting(forwarded_metadata(retrieve_harness)) == (already_charged, None)
 
 
+_BEDROCK_WILDCARD_DEPLOYMENTS: Final = (
+    {
+        "model_name": "bedrock/*",
+        "litellm_params": {"model": "bedrock/*"},
+        "model_info": {"id": "bedrock-wildcard-deployment"},
+    },
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployments", "model_from_id", "charged_under_model_encoded_id"),
+    (
+        (_BEDROCK_BATCH_DEPLOYMENTS, "bedrock-batch", True),
+        (_BEDROCK_WILDCARD_DEPLOYMENTS, "bedrock/us.anthropic.claude-sonnet-4-6", False),
+    ),
+    ids=("model_group", "wildcard_match"),
+)
+async def test_retrieve__a_raw_read_sees_the_charge_a_model_encoded_read_logged(
+    retrieve_harness: RetrieveHarness,
+    deployments: tuple[Mapping[str, object], ...],
+    model_from_id: str,
+    charged_under_model_encoded_id: bool,
+):
+    model_encoded_id: Final = encode_file_id_with_model(_BEDROCK_JOB_ARN, model_from_id, id_type="batch")
+    retrieve_harness.router.registry.return_value.all.return_value = list(deployments)
+    retrieve_harness.creds_resolver.side_effect = lambda id, **_: dict(CREDS["bedrock-batch"])
+    logged_batch: Final = make_batch(id=_BEDROCK_JOB_ARN, status="completed", output_file_id="s3://bucket/out")
+    retrieve_harness.litellm_aretrieve.return_value = logged_batch
+    with (
+        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
+        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(proxy_server, "prisma_client", _batch_accounting_db()),
+    ):
+        client_batch: Final = await call_retrieve(retrieve_harness, model_encoded_id)
+    with (
+        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
+        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(
+            proxy_server, "prisma_client", _batch_accounting_db(spend_rows=(_batch_cost_row(logged_batch.id, 0.42),))
+        ),
+    ):
+        await call_retrieve(retrieve_harness, _BEDROCK_JOB_ARN, provider="bedrock")
+
+    assert client_batch.id == model_encoded_id
+    assert logged_batch.id == (model_encoded_id if charged_under_model_encoded_id else _BEDROCK_JOB_ARN)
+    assert _batch_read_accounting(_provider_call_metadata(retrieve_harness)) == (True, None)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "spend_row",
