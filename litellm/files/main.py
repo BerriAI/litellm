@@ -30,11 +30,12 @@ FileCreateProvider = Literal[
     "anthropic",
     "mistral",
     "xai",
+    "openrouter",
 ]
 FileDeleteProvider = Literal[
-    "openai", "azure", "gemini", "bedrock", "litellm_proxy", "manus", "anthropic", "mistral", "xai"
+    "openai", "azure", "gemini", "bedrock", "litellm_proxy", "manus", "anthropic", "mistral", "xai", "openrouter"
 ]
-FileListProvider = Literal["openai", "azure", "litellm_proxy", "manus", "anthropic", "mistral", "xai"]
+FileListProvider = Literal["openai", "azure", "litellm_proxy", "manus", "anthropic", "mistral", "xai", "openrouter"]
 import litellm
 from litellm.files.streaming import FileContentStreamingResponse
 from litellm.files.types import FileContentProvider, FileContentStreamingResult, FileRetrieveProvider
@@ -264,6 +265,7 @@ def create_file(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 organization=optional_params.organization,
+                custom_llm_provider=custom_llm_provider,
             )
             response = openai_files_instance.create_file(
                 _is_async=_is_async,
@@ -403,6 +405,7 @@ def file_retrieve(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 organization=optional_params.organization,
+                custom_llm_provider=custom_llm_provider,
             )
             response = openai_files_instance.retrieve_file(
                 file_id=file_id,
@@ -579,6 +582,7 @@ def file_delete(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 organization=optional_params.organization,
+                custom_llm_provider=custom_llm_provider,
             )
             response = openai_files_instance.delete_file(
                 file_id=file_id,
@@ -784,6 +788,7 @@ def file_list(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 organization=optional_params.organization,
+                custom_llm_provider=custom_llm_provider,
             )
             response = openai_files_instance.list_files(
                 purpose=purpose,
@@ -980,6 +985,7 @@ def file_content(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 organization=optional_params.organization,
+                custom_llm_provider=custom_llm_provider,
             )
             response = openai_files_instance.file_content(
                 _is_async=_is_async,
@@ -1079,6 +1085,7 @@ def file_content_streaming(
             api_base=optional_params.api_base,
             api_key=optional_params.api_key,
             organization=optional_params.organization,
+            custom_llm_provider=custom_llm_provider,
         )
         response = openai_files_instance.file_content_streaming(
             _is_async=_is_async,
