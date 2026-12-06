@@ -13,12 +13,12 @@ const KEY: &str = "sk-statusline-key-555";
 const SUMMARY: &str =
     r#"{"session_id":"s1","requests":3,"cost_display":"$0.0123","last_served_model":"model-a"}"#;
 
-fn home_with_key(case: &str) -> Home {
+fn home_with_key(case: &str, agent: &str) -> Home {
     let home = Home::new(case);
     FileStore::new(&home.config_dir())
         .save_key(
             "default",
-            &integration_key_name("claude"),
+            &integration_key_name(agent),
             &SavedKey {
                 secret: SecretValue::new(KEY),
                 expires_at: None,
@@ -39,7 +39,7 @@ fn session_ids_are_plain_identifiers() {
 #[tokio::test]
 async fn cache_holds_only_the_gateway_answer_and_one_request_per_ttl() {
     let script = Script::start(|_| Reply::json(200, SUMMARY)).await;
-    let home = home_with_key("cli_statusline_cache");
+    let home = home_with_key("cli_statusline_cache", "claude");
     let input = r#"{"session_id":"s1","unrelated":"ignored"}"#;
     let args = ["statusline", "--claude"];
     let first = run_cli(&home, script.url().as_str(), &[], Some(input), &args).await;
@@ -71,7 +71,7 @@ async fn cache_holds_only_the_gateway_answer_and_one_request_per_ttl() {
 
 #[tokio::test]
 async fn gateway_down_prints_degraded_text_and_exits_0() {
-    let home = home_with_key("cli_statusline_down");
+    let home = home_with_key("cli_statusline_down", "claude");
     let output = run_cli(
         &home,
         "http://127.0.0.1:1",
@@ -87,7 +87,7 @@ async fn gateway_down_prints_degraded_text_and_exits_0() {
 
 #[tokio::test]
 async fn malformed_stdin_does_not_panic() {
-    let home = home_with_key("cli_statusline_bad_input");
+    let home = home_with_key("cli_statusline_bad_input", "claude");
     for input in [
         "",
         "not json",
@@ -110,7 +110,7 @@ async fn malformed_stdin_does_not_panic() {
 #[tokio::test]
 async fn cold_start_prints_within_300ms_with_a_warm_cache() {
     let script = Script::start(|_| Reply::json(200, SUMMARY)).await;
-    let home = home_with_key("cli_statusline_cold");
+    let home = home_with_key("cli_statusline_cold", "claude");
     let args = ["statusline"];
     let warm = run_cli(
         &home,
@@ -138,18 +138,54 @@ async fn cold_start_prints_within_300ms_with_a_warm_cache() {
     );
 }
 
-// The Codex Stop hook input is assumed to carry `session_id` like Claude Code's does. That shape
-// is not in the design and was not verified against Codex (live debt).
+/// The input of a Codex Stop hook: `hook_event_name`, `session_id` and `transcript_path`. Source:
+/// the Python reference (`git show a713ed6bab:tests/unit/proxy/client/cli/test_statusline_script.py`,
+/// `TestCodexMode::test_the_stop_hook_prints_a_system_message_from_the_proxys_record`, and the
+/// module doc of `litellm/proxy/client/cli/commands/statusline_script.py`: "Codex pipes its Stop
+/// event instead (hook_event_name, session_id)"), checked 2026-12-06. Not verified against a real
+/// Codex (live debt, design §8.27.1 "Codex Stop hook").
+const CODEX_STOP_INPUT: &str =
+    r#"{"hook_event_name":"Stop","session_id":"s1","transcript_path":"/nope"}"#;
+
+#[tokio::test]
+async fn codex_hook_mode_reads_the_stop_hook_json_and_prints_the_summary() {
+    let script = Script::start(|_| Reply::json(200, SUMMARY)).await;
+    let home = home_with_key("cli_statusline_codex_summary", "codex");
+    let output = run_cli(
+        &home,
+        script.url().as_str(),
+        &[],
+        Some(CODEX_STOP_INPUT),
+        &["statusline", "--codex-hook"],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("model-a | 3 req | $0.0123"),
+        "{}",
+        stdout(&output)
+    );
+    let seen = script.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].target, "/v1/sessions/s1/summary");
+    assert_eq!(
+        seen[0].headers["authorization"],
+        format!("Bearer {KEY}"),
+        "the hook uses the key saved for the Codex integration"
+    );
+}
+
 #[tokio::test]
 async fn codex_hook_mode_never_fails_the_hook_when_the_gateway_is_down() {
-    let home = home_with_key("cli_statusline_codex_hook");
+    let home = home_with_key("cli_statusline_codex_hook", "codex");
     let output = run_cli(
         &home,
         "http://127.0.0.1:1",
         &[],
-        Some(r#"{"session_id":"s1"}"#),
+        Some(CODEX_STOP_INPUT),
         &["statusline", "--codex-hook"],
     )
     .await;
     assert_eq!(output.status.code(), Some(0));
+    assert!(!stdout(&output).contains(KEY) && !stderr(&output).contains(KEY));
 }
