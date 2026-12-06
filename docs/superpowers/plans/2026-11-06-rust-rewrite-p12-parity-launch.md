@@ -1275,3 +1275,19 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - [不匹配] A.2 g04 interactions 格写"`InteractionsProvider` 尚无实现者" ↔ `infra-providers-google` 已实现：处理：创建行改"已验收"，读取、删除、取消三行改正理由并保持"实现中"（没有网关级用例）。
 
 结论：双向无未处理项；状态仍为"实现中"的行见 progress.md 本 lane 一节。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 125 与 reaudit 2026-12-06c 机械检查，lane caps-refuse）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。本表登记 Task 7 `strict_scan` 的四条新规则（来源 reaudit-2026-12-06c 附录 A 的 `ClampedClientValue` 提议、模式 4 的 actor 助手禁令、模式 6 的 `_actor` 与矩阵覆盖检查）。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §8.21.14 上限拒绝不截断：`ClampedClientValue` | `crates/` 中写有客户端上限字样的行调用 `.min(`/`.clamp(` 即违规，`CLAMP_ALLOWLIST`（文件、行内文本、理由）放行附录 A 的 OK 行；`session/realtime.rs` 一行标"fixed by lane realtime-frames"，合并后由协调方删除 | Task 7 补丁：`xtask/src/strict_scan.rs`；用例 `xtask::strict_scan::a_clamp_of_a_client_limit_in_crates_outside_the_allowlist_is_rejected` |
+| §8.21.14 handler 不做授权判断：`UnusedActorInFlows` | `impl ... *Flows for ...`（含 `flows!` 形式）中的 `_actor` 参数即违规；`admin/system.rs` 的 `egress_ips` 标"fixed by lane visible-scope-sweep (I76)" | Task 7 补丁；用例 `xtask::strict_scan::an_unused_actor_in_an_admin_flows_impl_is_rejected_and_elsewhere_is_not` |
+| §8.21.14 可见范围 SSOT：`ActorScopeHelperCopy` | `fn actor_orgs`/`fn actor_teams` 只能定义在 `ACTOR_SCOPE_HELPER_ALLOWLIST` 的五个文件；`platform/mod.rs` 为常设，其余四个标"fixed by lane visible-scope-sweep" | Task 7 补丁；用例 `xtask::strict_scan::a_new_copy_of_the_actor_scope_helpers_is_rejected_outside_the_allowlist` |
+| §8.21.14 矩阵覆盖：`AdminResourceWithoutMatrixRow` | `AdminResource` 每个变体在 `authz_matrix.toml` 至少一行；当前 42 个变体无行，逐个列入 `MATRIX_ROW_PENDING`（`McpToolPrices`、`System` 标"fixed by lane visible-scope-sweep"） | Task 7 补丁；用例 `xtask::strict_scan::an_admin_resource_without_a_matrix_row_is_rejected_unless_it_is_pending`、`xtask::strict_scan::every_pending_matrix_resource_is_a_variant_of_admin_resource` |
+| §8.21.14 清单理由 | 新清单每项在 `crates/` 下且写明理由；真实仓库零违规 | 用例 `xtask::strict_scan::every_new_allowlist_entry_is_under_crates_and_names_a_reason`、`xtask::strict_scan::the_real_repository_has_zero_violations`；`crates_are_scanned_only_for_star_projections_env_reads_and_refusal_reasons` 改名 `crates_are_not_scanned_for_the_test_only_rules` |
+
+**双向审查结论**：核对范围为设计 §8.21.14 骨架约定段的两处回写（ruling 125 机械检查、模式 4/6 机械检查）与提交 `feat(xtask): strict scan refuses ...`。正向，四条规则与清单理由各有一行；反向，该提交只改 `xtask/src/strict_scan.rs` 与其 suite 文件，全部追溯到上表。不匹配项：审计称"只有 `McpToolPrices` 无矩阵行"，实际 42 个变体无行，处理为逐个列入 `MATRIX_ROW_PENDING`（新变体不得无行），补写矩阵行不在本 lane 范围。

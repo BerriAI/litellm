@@ -127,6 +127,30 @@ impl From<NoModelInCommon> for SessionError {
     }
 }
 
+/// The session lifetime when `harness.session_ttl` is unset; profile writes are checked against
+/// the same value.
+pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
+
+/// The lifetime a session is reserved, run and expired for: the client's `timeout_s` narrows the
+/// profile's `max_session_seconds`; zero or above it is refused, never fitted (ruling 134).
+fn session_lifetime(asked: Option<u32>, profile: &SandboxProfile) -> Result<u32, SessionError> {
+    match asked {
+        None => Ok(profile.max_session_seconds),
+        Some(0) => Err(PrecheckError::TimeoutNotPositive.into()),
+        Some(asked) if asked > profile.max_session_seconds => Err(SessionError::Invalid(format!(
+            "timeout_s {asked} is above the profile's max_session_seconds {}",
+            profile.max_session_seconds
+        ))),
+        Some(asked) => Ok(asked),
+    }
+}
+
+/// The longest turn of a session: the profile's turn cap, held within the session's own
+/// lifetime (a turn cannot outlive its session).
+fn session_turn_seconds(profile: &SandboxProfile, lifetime_secs: u32) -> u32 {
+    profile.max_turn_seconds.min(lifetime_secs)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfig {
     pub heartbeat_timeout: Duration,
@@ -140,7 +164,7 @@ impl SessionConfig {
     pub fn new(callback_base_url: Url) -> SessionConfig {
         SessionConfig {
             heartbeat_timeout: Duration::from_secs(30),
-            max_ttl: Duration::from_secs(24 * 3600),
+            max_ttl: DEFAULT_SESSION_TTL,
             settle_page: 1000,
             callback_base_url,
             default_resources: WireResources {
@@ -344,9 +368,17 @@ where
             .or(models.first())
             .cloned()
             .ok_or_else(|| SessionError::Invalid("a session names the model it runs".to_owned()))?;
+        if let Err(reason) = profile.profile.within_session_ttl(self.cfg.max_ttl) {
+            tracing::error!(
+                event = "harness_profile_above_session_ttl",
+                profile = %request.profile,
+                %reason
+            );
+            return Err(SessionError::Invalid(reason.to_string()));
+        }
+        let lifetime_secs = session_lifetime(request.request.timeout_seconds, &profile.profile)?;
         let now = self.clock.now();
-        let lifetime = Duration::from_secs(u64::from(profile.profile.max_session_seconds))
-            .min(self.cfg.max_ttl);
+        let lifetime = Duration::from_secs(u64::from(lifetime_secs));
         let expires_at = now
             .checked_add(jiff::SignedDuration::try_from(lifetime).map_err(|_| unavailable())?)
             .map_err(|_| unavailable())?;
@@ -357,7 +389,7 @@ where
         let id = HarnessSessionId::new(self.ids.ulid());
         let terms = SandboxTerms {
             profile: request.profile,
-            max_session_seconds: profile.profile.max_session_seconds,
+            max_session_seconds: lifetime_secs,
         };
         let scope = BillingScope::of(principal, request.profile).map_err(billing_error)?;
         let billing = self
@@ -365,11 +397,16 @@ where
             .reserve(&scope, &terms, id)
             .await
             .map_err(billing_error)?;
+        let narrowed = SandboxProfile {
+            max_session_seconds: lifetime_secs,
+            max_turn_seconds: session_turn_seconds(&profile.profile, lifetime_secs),
+            ..profile.profile.clone()
+        };
         let create = self.harness_create(
             id,
             principal,
             &request.request,
-            &profile.profile,
+            &narrowed,
             model,
             secret,
         );
@@ -415,6 +452,7 @@ where
             model_group: request.model_group,
             runner_id: ensured.session_id,
             expires_at,
+            max_session_seconds: lifetime_secs,
             billing,
         };
         let audit = self.audit_of(principal);
@@ -637,20 +675,27 @@ where
         Ok(session)
     }
 
-    async fn terms_of(&self, session: &StoredHarnessSession) -> Result<SandboxTerms, SessionError> {
-        let profile = self
-            .profiles
+    async fn profile_of(
+        &self,
+        session: &StoredHarnessSession,
+    ) -> Result<litellm_ports::platform::StoredSandboxProfile, SessionError> {
+        self.profiles
             .get(session.profile)
             .await
             .map_err(|error| {
                 tracing::error!(event = "harness_profile_lookup_failed", %error);
                 SessionError::Unavailable
             })?
-            .ok_or(SessionError::Unavailable)?;
-        Ok(SandboxTerms {
+            .ok_or(SessionError::Unavailable)
+    }
+
+    /// The terms the session was reserved under: its own lifetime, not the profile's current one
+    /// (ruling 134).
+    fn terms_of(session: &StoredHarnessSession) -> SandboxTerms {
+        SandboxTerms {
             profile: session.profile,
-            max_session_seconds: profile.profile.max_session_seconds,
-        })
+            max_session_seconds: session.max_session_seconds,
+        }
     }
 
     async fn settle_ended(
@@ -661,7 +706,7 @@ where
         if session.billing.is_none() {
             return Ok(());
         }
-        let terms = self.terms_of(session).await?;
+        let terms = Self::terms_of(session);
         self.billing
             .settle_end(&terms, session, end)
             .await
@@ -706,6 +751,7 @@ where
         &self,
         principal: &SessionCaller,
         id: HarnessSessionId,
+        timeout_secs: Option<u32>,
     ) -> Result<StoredHarnessSession, SessionError> {
         let session = self.visible_session(principal, id).await?;
         if session.owner_principal != principal.identity {
@@ -713,6 +759,15 @@ where
         }
         if session.billing.is_none() {
             return Err(SessionError::NoTurnBudget);
+        }
+        if let Some(asked) = timeout_secs {
+            let profile = self.profile_of(&session).await?;
+            let cap = session_turn_seconds(&profile.profile, session.max_session_seconds);
+            if asked > cap {
+                return Err(SessionError::Invalid(format!(
+                    "timeout_s {asked} is above the session's max turn seconds {cap}"
+                )));
+            }
         }
         match self
             .sessions
@@ -774,7 +829,7 @@ where
         if session.owner_principal != principal.identity {
             return Err(SessionError::Forbidden);
         }
-        let terms = self.terms_of(&session).await?;
+        let terms = Self::terms_of(&session);
         let scope = BillingScope::of(principal, session.profile).map_err(billing_error)?;
         let report = self.bounded_by_turn_time(&session, report);
         let report = &report;

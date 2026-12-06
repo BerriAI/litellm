@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use litellm_app::sandbox::{HarnessFlows, HarnessTurns, SessionCaller, SessionError, TurnInput};
 use litellm_domain::ids::HarnessSessionId;
 use litellm_domain::sandbox::harness::Harness;
-use litellm_domain::sandbox::harness_wire::{HarnessEventWire, StopReason};
+use litellm_domain::sandbox::harness_wire::{HarnessEventWire, StopReason, TURN_LIMITS_REFUSED};
 use litellm_domain::sandbox::session::HarnessSessionState;
 use litellm_test_suite::tenant::TenantFixture;
 use std::sync::Arc;
@@ -181,6 +181,106 @@ async fn a_runner_that_cannot_start_the_turn_fails_it_unbilled_and_leaves_the_se
             .collect()
             .await;
         assert_eq!(again, vec![done(10)]);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn harness_turn_timeout_above_max_turn_seconds_is_refused_before_the_runner_is_called() {
+    bounded(async {
+        let env = env("harness_turn_timeout_cap", session_config()).await;
+        let flows = turns(&env);
+        let session = flows
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        script(&env, vec![done(10)], false);
+
+        let refused = flows
+            .turn(
+                &env.caller,
+                session.id,
+                TurnInput {
+                    timeout_secs: Some(601),
+                    ..input()
+                },
+            )
+            .await
+            .err()
+            .unwrap();
+
+        assert_eq!(
+            refused,
+            SessionError::Invalid(
+                "timeout_s 601 is above the session's max turn seconds 600".to_owned()
+            )
+        );
+        assert!(
+            env.runner.script.lock().unwrap().is_some(),
+            "the runner was asked to run a turn the gateway refuses"
+        );
+        assert_eq!(status(&env, session.id).await, HarnessSessionState::Ready);
+        assert!(reports(&env).is_empty());
+        let at_cap: Vec<_> = flows
+            .turn(
+                &env.caller,
+                session.id,
+                TurnInput {
+                    timeout_secs: Some(600),
+                    ..input()
+                },
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(at_cap, vec![done(10)]);
+        settled(&env, session.id).await;
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn harness_turn_max_turns_above_the_session_cap_refused_by_the_runner_is_invalid_and_unbilled()
+{
+    bounded(async {
+        let env = env("harness_turn_max_turns_cap", session_config()).await;
+        let flows = turns(&env);
+        let session = flows
+            .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
+            .await
+            .unwrap();
+        *env.runner.turn_refusal.lock().unwrap() = Some(TURN_LIMITS_REFUSED.to_owned());
+
+        let refused = flows
+            .turn(
+                &env.caller,
+                session.id,
+                TurnInput {
+                    max_turns: Some(50),
+                    ..input()
+                },
+            )
+            .await
+            .err()
+            .unwrap();
+
+        assert!(
+            matches!(refused, SessionError::Invalid(_)),
+            "a turn the runner refuses for its limits is the client's error, not an outage: {refused:?}"
+        );
+        assert_eq!(status(&env, session.id).await, HarnessSessionState::Idle);
+        let reported = reports(&env);
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].seconds, 0);
+        *env.runner.turn_refusal.lock().unwrap() = Some("body_invalid".to_owned());
+        assert_eq!(
+            flows.turn(&env.caller, session.id, input()).await.err(),
+            Some(SessionError::SandboxUnavailable),
+            "any other runner refusal stays an unavailable sandbox"
+        );
         env.close().await;
     })
     .await;

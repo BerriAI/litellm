@@ -1322,6 +1322,7 @@ async fn start(
             |serving| Arc::clone(&serving.services.smart),
         ),
         test_routing_timeout: cfg.smart_routing.test_routing_timeout,
+        harness_session_ttl: p9_wiring::harness_session_ttl(cfg),
         beta_headers: p9_wiring::BetaHeadersParts {
             source: boot.beta_headers_source.clone(),
             limits: BetaHeaderLimits {

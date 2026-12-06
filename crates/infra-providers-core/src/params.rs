@@ -265,7 +265,25 @@ impl ParamShape {
     pub(crate) fn integral(&self, name: &str) -> bool {
         !(self.accepts)(name, &toml::Value::Float(0.5))
     }
+
+    /// A count or size the client sets as a limit: an output cap field or one of
+    /// `LIMIT_PARAMS`. A spec may not clamp one, because a cap refuses, never clamps
+    /// (ruling 125); a provider bound on it is an `allowed_values` refusal instead.
+    pub(crate) fn is_limit(&self, name: &str) -> bool {
+        self.cap.contains(&name) || LIMIT_PARAMS.contains(&name)
+    }
 }
+
+/// The numeric limit parameters outside the output cap fields: how many choices, log
+/// probabilities, tool calls, candidates or dimensions the client asks for.
+const LIMIT_PARAMS: &[&str] = &[
+    "n",
+    "top_logprobs",
+    "max_tool_calls",
+    "best_of",
+    "logprobs",
+    "dimensions",
+];
 
 /// Applies the spec's matrix for `model` to `req`. The supported set is the spec's (support
 /// table, rename sources and model rules) intersected with `matrix`, less the deployment's

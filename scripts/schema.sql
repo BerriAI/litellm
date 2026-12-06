@@ -346,6 +346,7 @@ CREATE TABLE harness_sessions (
   native_session_id text, runner_id text, workspace_ref text,
   created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, last_turn_at timestamptz,
   heartbeat_at timestamptz, turn_started_at timestamptz,
+  max_session_seconds integer NOT NULL CHECK (max_session_seconds > 0),
   billed_turns integer NOT NULL DEFAULT 0 CHECK (billed_turns >= 0), billed_seconds bigint NOT NULL DEFAULT 0 CHECK (billed_seconds >= 0),
   billing_op uuid, billing_event_at timestamptz, billing_catalog uuid, billing_overrides bigint CHECK (billing_overrides >= 0),
   billing_attempted_at timestamptz,

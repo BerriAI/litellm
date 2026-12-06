@@ -79,6 +79,14 @@ pub enum BridgeError {
     OutputCapRequired,
     #[error("field `{field}` could not be read")]
     Malformed { field: String },
+    /// A thinking budget the client states is never lowered to fit under the output cap
+    /// (ruling 125); the target refuses a budget that is not below `max_tokens`.
+    #[error("`{field}` ({budget}) must be below max_tokens ({max_tokens})")]
+    ThinkingBudgetNotBelowOutputCap {
+        field: String,
+        budget: u64,
+        max_tokens: u64,
+    },
 }
 
 /// The name as reported in headers, metrics and errors: short ASCII or a fixed placeholder.

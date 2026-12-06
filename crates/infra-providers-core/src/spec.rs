@@ -1619,6 +1619,11 @@ pub enum SpecError {
         protocol: SpecProtocol,
         name: String,
     },
+    #[error("{protocol} clamp on `{name}`, a limit the client sets; a cap refuses, never clamps")]
+    ClampOnLimit {
+        protocol: SpecProtocol,
+        name: String,
+    },
     #[error("{protocol} clamp on `{name}` has no valid bounds")]
     InvalidClamp {
         protocol: SpecProtocol,

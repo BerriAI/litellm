@@ -10,7 +10,7 @@ use std::time::Instant;
 use futures_util::{Stream, StreamExt};
 use litellm_domain::ids::HarnessSessionId;
 use litellm_domain::sandbox::harness::Harness;
-use litellm_domain::sandbox::harness_wire::{HarnessEventWire, StopReason};
+use litellm_domain::sandbox::harness_wire::{HarnessEventWire, StopReason, TURN_LIMITS_REFUSED};
 use litellm_domain::sandbox::session::HarnessSessionState;
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
 use litellm_ports::platform::{HarnessSessionRepo, SandboxProfileRepo, StoredHarnessSession};
@@ -119,6 +119,17 @@ fn workspace_path_valid(path: &str) -> bool {
 fn lookup_error(error: RunnerError) -> SessionError {
     match error {
         RunnerError::Rejected(_) => SessionError::NotFound,
+        other => runner_error(other),
+    }
+}
+
+/// The runner refuses a turn whose `max_turns` is above the cap the session was created with, a
+/// cap only the runner holds (ruling 125); that refusal is the client's to fix, not an outage.
+fn turn_error(error: RunnerError) -> SessionError {
+    match error {
+        RunnerError::Rejected(code) if code == TURN_LIMITS_REFUSED => SessionError::Invalid(
+            "max_turns and timeout_s must be at least 1 and within the session's caps".to_owned(),
+        ),
         other => runner_error(other),
     }
 }
@@ -292,7 +303,10 @@ where
         id: HarnessSessionId,
         input: TurnInput,
     ) -> Result<TurnEvents, SessionError> {
-        let session = self.service.begin_turn(caller, id).await?;
+        let session = self
+            .service
+            .begin_turn(caller, id, input.timeout_secs)
+            .await?;
         let run = Run {
             id,
             org: session.org,
@@ -311,7 +325,7 @@ where
             Ok(events) => events,
             Err(error) => {
                 Self::settle(&self.service, caller, &run, 0, false).await;
-                return Err(runner_error(error));
+                return Err(turn_error(error));
             }
         };
         let (tx, mut rx) = mpsc::channel(EVENT_BUFFER);

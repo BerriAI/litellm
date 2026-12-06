@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use ::xtask::strict_scan::{
-    CRATE_ENV_READS, ENV_ALLOWLIST, REFUSAL_REASON_ALLOWLIST, ScanRule, scan,
+    ACTOR_SCOPE_HELPER_ALLOWLIST, CLAMP_ALLOWLIST, CRATE_ENV_READS, ENV_ALLOWLIST,
+    MATRIX_ROW_PENDING, REFUSAL_REASON_ALLOWLIST, ScanRule, UNUSED_ACTOR_ALLOWLIST, scan,
 };
 use litellm_test_suite::{dist_dir, workspace_root};
 
@@ -221,7 +222,7 @@ fn star_projections_in_sqlx_macro_text_are_rejected_and_other_stars_are_not() {
 }
 
 #[test]
-fn crates_are_scanned_only_for_star_projections_env_reads_and_refusal_reasons() {
+fn crates_are_not_scanned_for_the_test_only_rules() {
     let root = fixture(
         "strict_scan_select_star_only",
         &[(
@@ -325,6 +326,159 @@ fn every_refusal_reason_allowlist_entry_names_a_reason() {
             .iter()
             .all(|(path, reason)| path.starts_with("crates/") && !reason.trim().is_empty())
     );
+}
+
+#[test]
+fn a_clamp_of_a_client_limit_in_crates_outside_the_allowlist_is_rejected() {
+    let (listed, text, _) = CLAMP_ALLOWLIST[0];
+    let crate_body = concat!(
+        "fn a() { let n = body.max_tokens.min(cap); }\n",
+        "// asked.min(cap) in a comment\n",
+        "fn b() { let t = deadline.min(other); }\n",
+        "fn c() { let k = asked.clamp(1, 10); }\n",
+        "fn d() { let s = input.timeout_secs.unwrap_or(9); }\n",
+    );
+    let root = fixture(
+        "strict_scan_clamp",
+        &[
+            ("crates/x/src/a.rs", crate_body.to_owned()),
+            (
+                listed,
+                format!("fn e() {{ let x = {text}; }}\nfn f() {{ let y = asked.min(cap); }}\n"),
+            ),
+            (
+                "tests/test_suite/suite/a.rs",
+                "fn t() { let n = body.max_tokens.min(cap); }\n".to_owned(),
+            ),
+        ],
+    );
+    let clamped = |rel: &str, line| (rel.to_owned(), line, ScanRule::ClampedClientValue);
+    assert!(listed < "crates/x/src/a.rs", "files are scanned in path order");
+    assert_eq!(
+        rules(&root),
+        [
+            clamped(listed, 2),
+            clamped("crates/x/src/a.rs", 1),
+            clamped("crates/x/src/a.rs", 4),
+        ]
+    );
+}
+
+#[test]
+fn an_unused_actor_in_an_admin_flows_impl_is_rejected_and_elsewhere_is_not() {
+    let crate_body = concat!(
+        "impl<R> FooFlows for Foo<R> {\n",
+        "    fn a(&self, _actor: &Actor) -> u8 { 0 }\n",
+        "    fn b(&self, actor: &Actor) -> u8 { check(actor) }\n",
+        "}\n",
+        "impl Assist for Plain {\n",
+        "    fn c(&self, _actor: &Actor) -> u8 { 0 }\n",
+        "}\n",
+        "flows! {\n",
+        "    BarFlows for Bar<R>,\n",
+        "    impl [R: Repo] where [] {\n",
+        "        fn d(&self, _actor: &Actor) -> u8;\n",
+        "    }\n",
+        "}\n",
+    );
+    let (listed, text, _) = UNUSED_ACTOR_ALLOWLIST[0];
+    let root = fixture(
+        "strict_scan_unused_actor",
+        &[
+            ("crates/x/src/a.rs", crate_body.to_owned()),
+            (
+                listed,
+                format!("impl SystemFlows for S {{\n    {text}&self, _actor: &Actor) {{}}\n}}\n"),
+            ),
+        ],
+    );
+    let unused = |line| {
+        (
+            "crates/x/src/a.rs".to_owned(),
+            line,
+            ScanRule::UnusedActorInFlows,
+        )
+    };
+    assert_eq!(rules(&root), [unused(2), unused(11)]);
+}
+
+#[test]
+fn a_new_copy_of_the_actor_scope_helpers_is_rejected_outside_the_allowlist() {
+    let (listed, _) = ACTOR_SCOPE_HELPER_ALLOWLIST[0];
+    let helpers = concat!(
+        "fn actor_orgs(actor: &Actor) -> Vec<OrgId> { Vec::new() }\n",
+        "// fn actor_orgs(actor: &Actor) in prose\n",
+        "pub(crate) fn actor_teams(actor: &Actor) -> Vec<TeamId> { Vec::new() }\n",
+        "fn f() { let _ = actor_orgs(actor); }\n",
+    );
+    let root = fixture(
+        "strict_scan_actor_helpers",
+        &[
+            ("crates/x/src/a.rs", helpers.to_owned()),
+            (listed, helpers.to_owned()),
+        ],
+    );
+    let copy = |line| {
+        (
+            "crates/x/src/a.rs".to_owned(),
+            line,
+            ScanRule::ActorScopeHelperCopy,
+        )
+    };
+    assert_eq!(rules(&root), [copy(1), copy(3)]);
+}
+
+#[test]
+fn an_admin_resource_without_a_matrix_row_is_rejected_unless_it_is_pending() {
+    let (pending, _) = MATRIX_ROW_PENDING[0];
+    let source = format!(
+        "#[derive(Debug)]\npub enum AdminResource {{\n    /// The teams, with a {{ brace.\n    Teams,\n    Keys,\n    {pending},\n}}\n\npub enum Action {{\n    Read,\n}}\n"
+    );
+    let matrix = "rows = [\n  [\"org_admin\", \"own_org\", \"Teams\", \"write\", \"allow\"],\n]\n";
+    let root = fixture(
+        "strict_scan_matrix_rows",
+        &[
+            ("crates/domain/src/authz.rs", source),
+            (
+                "tests/test_suite/fixtures/admin/authz_matrix.toml",
+                matrix.to_owned(),
+            ),
+        ],
+    );
+    assert_eq!(
+        rules(&root),
+        [(
+            "crates/domain/src/authz.rs".to_owned(),
+            5,
+            ScanRule::AdminResourceWithoutMatrixRow
+        )]
+    );
+}
+
+#[test]
+fn every_new_allowlist_entry_is_under_crates_and_names_a_reason() {
+    let three = CLAMP_ALLOWLIST.iter().chain(UNUSED_ACTOR_ALLOWLIST.iter());
+    for (path, text, reason) in three {
+        assert!(path.starts_with("crates/") && !text.is_empty() && !reason.trim().is_empty());
+    }
+    assert!(
+        ACTOR_SCOPE_HELPER_ALLOWLIST
+            .iter()
+            .all(|(path, reason)| path.starts_with("crates/") && !reason.trim().is_empty())
+    );
+}
+
+#[test]
+fn every_pending_matrix_resource_is_a_variant_of_admin_resource() {
+    let source =
+        std::fs::read_to_string(workspace_root().join("crates/domain/src/authz.rs")).unwrap();
+    for (name, reason) in MATRIX_ROW_PENDING {
+        assert!(
+            source.contains(&format!("\n    {name},\n")),
+            "{name} is not an AdminResource variant"
+        );
+        assert!(!reason.trim().is_empty());
+    }
 }
 
 #[test]

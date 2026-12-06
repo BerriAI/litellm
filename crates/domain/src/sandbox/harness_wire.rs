@@ -15,6 +15,9 @@ pub const PURPOSE_CODE_EXEC: &str = "code_exec";
 pub const CALLBACK_TOKEN_ENTRY: &str = "callback_token";
 pub const SESSION_PATH_PREFIX: &str = "/v1/harness/sessions";
 pub const CODE_EXEC_PATH: &str = "/v1/code-exec/executions";
+/// The runner's refusal code for a turn whose `max_turns` or `timeout_secs` is zero or above the
+/// session's cap (ruling 125: a cap refuses, never clamps). The gateway answers it with a 400.
+pub const TURN_LIMITS_REFUSED: &str = "turn_limits";
 
 /// The instance key a request token pins for one harness session or one code execution.
 pub fn session_instance_key(id: Ulid) -> InstanceKey {

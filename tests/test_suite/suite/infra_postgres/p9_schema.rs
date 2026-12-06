@@ -756,8 +756,8 @@ async fn harness_session_status_accepts_lost_and_rejects_unknown() {
         .map(|state| state.name())
     {
         sqlx::query!(
-            "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at)
-             VALUES ($1, $2, $3, 'principal', 'claude_code', $4, $5, now() + interval '1 hour')",
+            "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at, max_session_seconds)
+             VALUES ($1, $2, $3, 'principal', 'claude_code', $4, $5, now() + interval '1 hour', 3600)",
             new_id(),
             to_uuid(ids.org),
             to_uuid(ids.team),
@@ -769,8 +769,8 @@ async fn harness_session_status_accepts_lost_and_rejects_unknown() {
         .unwrap();
     }
     let err = sqlx::query!(
-        "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at)
-         VALUES ($1, $2, $3, 'principal', 'claude_code', $4, 'zombie', now() + interval '1 hour')",
+        "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at, max_session_seconds)
+         VALUES ($1, $2, $3, 'principal', 'claude_code', $4, 'zombie', now() + interval '1 hour', 3600)",
         new_id(),
         to_uuid(ids.org),
         to_uuid(ids.team),

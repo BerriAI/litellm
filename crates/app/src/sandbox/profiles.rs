@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::time::Duration;
 
 use litellm_domain::authz::{Action, AdminResource};
 use litellm_domain::ids::{EventId, GrantId, OrgId, SandboxProfileId, SandboxToolId};
@@ -108,6 +109,8 @@ pub struct CreateTool {
 pub struct SandboxProfileService<R, G> {
     repo: R,
     ids: G,
+    /// The deployment's `harness.session_ttl`: no profile may promise a longer session.
+    session_ttl: Duration,
 }
 
 fn org_scope(org: OrgId) -> AgentScope {
@@ -119,8 +122,21 @@ fn org_scope(org: OrgId) -> AgentScope {
 }
 
 impl<R: SandboxProfileRepo, G: IdGen> SandboxProfileService<R, G> {
-    pub fn new(repo: R, ids: G) -> SandboxProfileService<R, G> {
-        SandboxProfileService { repo, ids }
+    pub fn new(repo: R, ids: G, session_ttl: Duration) -> SandboxProfileService<R, G> {
+        SandboxProfileService {
+            repo,
+            ids,
+            session_ttl,
+        }
+    }
+
+    /// The settings checks every profile write runs: the profile's own rules, then the session
+    /// lifetime the deployment allows (ruling 125).
+    fn checked(&self, profile: &SandboxProfile) -> Result<(), SandboxError> {
+        profile
+            .validate()
+            .and_then(|()| profile.within_session_ttl(self.session_ttl))
+            .map_err(SandboxError::InvalidProfile)
     }
 
     fn audit(&self, actor: &Actor) -> AuditEntry {
@@ -202,10 +218,7 @@ impl<R: SandboxProfileRepo, G: IdGen> SandboxProfileService<R, G> {
         if !valid_name(&request.name) {
             return Err(SandboxError::InvalidName);
         }
-        request
-            .profile
-            .validate()
-            .map_err(SandboxError::InvalidProfile)?;
+        self.checked(&request.profile)?;
         let new = NewSandboxProfile {
             id: SandboxProfileId::new(self.ids.ulid()),
             owner_org: request.owner_org,
@@ -235,6 +248,7 @@ impl<R: SandboxProfileRepo, G: IdGen> SandboxProfileService<R, G> {
             .find(|visible| visible.id == request.parent)
             .ok_or(SandboxError::NotFound)?;
         let profile = derive(&parent.profile, &request.request).map_err(derive_error)?;
+        self.checked(&profile)?;
         let new = NewSandboxProfile {
             id: SandboxProfileId::new(self.ids.ulid()),
             owner_org: Some(request.owner_org),
@@ -282,7 +296,7 @@ impl<R: SandboxProfileRepo, G: IdGen> SandboxProfileService<R, G> {
         profile: SandboxProfile,
     ) -> Result<u64, SandboxError> {
         let current = self.load_for_write(actor, id).await?;
-        profile.validate().map_err(SandboxError::InvalidProfile)?;
+        self.checked(&profile)?;
         let introduces =
             profile.image != current.profile.image || profile.backend != current.profile.backend;
         if introduces && !Self::is_platform_admin(actor) {
