@@ -13,7 +13,8 @@
 # sole owner) and a reason (the missing environment). Added 2026-12-05 from the final audit: the written
 # P5, P7 and P8 live cases that skip without their environment (register section "Live debts added
 # 2026-12-05", groups G20 to G26). Total 86, plus the 3 P4 Task 28 SDK cases at the end (register section 25): 89. Plus 119 added 2026-12-06
-# from the full live-skip scan (block at the end, register section "Live debts added 2026-12-06"): 208. Live acceptance that has no written test id is not a debt
+# from the full live-skip scan (block at the end, register section "Live debts added 2026-12-06"): 208; reconciled 2026-12-06 with the parallel
+# lanes (+7, -1): 214. Live acceptance that has no written test id is not a debt
 # here: the 208 P5 provider-ledger live exceptions are replay cells of the replay gate (adr_010, plan P5
 # Task 45), and the unwritten P7 Docker and Kubernetes backend cases, the P9 agent bridges, harness and
 # Entra managed identity cases are listed in that register section until a case is written. The id of
@@ -444,35 +445,35 @@ waived_by = ""
 test = "e2e::p5_token_live::sap"
 group = "G20"
 owner = "aidenpan"
-reason = "needs SAP AI Core client credentials and token URL (LITELLM_TEST_SAP_*)"
+reason = "needs SAP AI Core client credentials, token URL, deployment URL, resource group and model (LITELLM_TEST_SAP_TOKEN_URL, _CLIENT_ID, _CLIENT_SECRET, _DEPLOYMENT_URL, _RESOURCE_GROUP, _MODEL)"
 waived_by = ""
 
 [[debt]]
 test = "e2e::p5_token_live::gigachat"
 group = "G20"
 owner = "aidenpan"
-reason = "needs GigaChat client credentials (LITELLM_TEST_GIGACHAT_*)"
+reason = "needs GigaChat client credentials and the GigaChat CA bundle (LITELLM_TEST_GIGACHAT_CLIENT_ID, _CLIENT_SECRET, _CA_PEM_FILE)"
 waived_by = ""
 
 [[debt]]
 test = "e2e::p5_token_live::databricks_m2m"
 group = "G20"
 owner = "aidenpan"
-reason = "needs a Databricks workspace and an M2M service principal (LITELLM_TEST_DATABRICKS_*)"
+reason = "needs a Databricks workspace, an M2M service principal and a serving endpoint (LITELLM_TEST_DATABRICKS_HOST, _CLIENT_ID, _CLIENT_SECRET, _ENDPOINT)"
 waived_by = ""
 
 [[debt]]
 test = "e2e::p5_token_live::ibm_iam"
 group = "G20"
 owner = "aidenpan"
-reason = "needs an IBM Cloud IAM API key (LITELLM_TEST_IBM_IAM_API_KEY)"
+reason = "needs an IBM Cloud IAM API key and a watsonx project and model (LITELLM_TEST_IBM_IAM_API_KEY, LITELLM_TEST_WATSONX_URL, _PROJECT_ID, _MODEL)"
 waived_by = ""
 
 [[debt]]
 test = "e2e::p5_oci_live::chat_roundtrip"
 group = "G20"
 owner = "aidenpan"
-reason = "needs an OCI tenancy, user, signing key and compartment (LITELLM_TEST_OCI_*)"
+reason = "needs an OCI tenancy, user, signing key, compartment, region and model (LITELLM_TEST_OCI_TENANCY_OCID, _USER_OCID, _FINGERPRINT, _PRIVATE_KEY_PEM, _COMPARTMENT_ID, _REGION, _MODEL)"
 waived_by = ""
 
 [[debt]]
@@ -676,13 +677,6 @@ test = "client::terraform::acceptance_against_a_real_gateway"
 group = "P11-G5"
 owner = "aidenpan"
 reason = "needs go, terraform and outbound network (LITELLM_TEST_NETWORK=1) against a running gateway"
-waived_by = ""
-
-[[debt]]
-test = "client::terraform::acceptance_against_a_containerized_gateway"
-group = "P11-G4"
-owner = "aidenpan"
-reason = "needs go, terraform, docker and outbound network (LITELLM_TEST_NETWORK=1) with the gateway image"
 waived_by = ""
 
 [[debt]]
@@ -1242,7 +1236,7 @@ waived_by = ""
 test = "e2e::p5_device_live::github_copilot"
 group = "G20"
 owner = "aidenpan"
-reason = "needs the GitHub Copilot device client id and a person to confirm the user code (LITELLM_TEST_GITHUB_COPILOT_CLIENT_ID)"
+reason = "needs the GitHub Copilot device client id, a model and a person to confirm the user code (LITELLM_TEST_GITHUB_COPILOT_CLIENT_ID, LITELLM_TEST_GITHUB_COPILOT_MODEL)"
 waived_by = ""
 
 [[debt]]
@@ -1481,4 +1475,60 @@ test = "xtask::gates::host_probe::rss_sampler_reads_vmrss_of_a_real_child_proces
 group = "G25"
 owner = "aidenpan"
 reason = "needs a Linux host (/proc/<pid>/status) run of the suite"
+waived_by = ""
+
+# Reconciled 2026-12-06 at the coordinator's request with the lanes running beside this one (ids from those
+# branches; the tests land when they merge). Lane credential-live-bodies: the two workload identity cases, and
+# the reasons of the P5 token, OCI and device debts above name the variables those cases require. Lane
+# test-debt (ruling 95): the Docker and Kubernetes sandbox backend cases are waived by the A.3 sandbox waiver
+# row that lane adds (row id reconciled at merge); the Linux resource-limit case is not waived.
+# `client::terraform::acceptance_against_a_containerized_gateway` was deleted by lane test-debt; its row is gone.
+
+[[debt]]
+test = "e2e::p5_token_live::workload_identity_anthropic"
+group = "G20"
+owner = "aidenpan"
+reason = "needs an Anthropic workload identity federation setup (LITELLM_TEST_ANTHROPIC_WIF_TOKEN_FILE, _FEDERATION_RULE_ID, _ORGANIZATION_ID, _SERVICE_ACCOUNT_ID, _MODEL)"
+waived_by = ""
+
+[[debt]]
+test = "e2e::p5_token_live::workload_identity_openai"
+group = "G20"
+owner = "aidenpan"
+reason = "needs an OpenAI workload identity federation setup (LITELLM_TEST_OPENAI_WIF_TOKEN_FILE, _IDENTITY_PROVIDER_ID, _SERVICE_ACCOUNT_ID, _MODEL)"
+waived_by = ""
+
+[[debt]]
+test = "sandbox_runner::backends::docker_container_has_limits_readonly_rootfs_no_caps_and_no_new_privileges"
+group = "G18"
+owner = "aidenpan"
+reason = "needs a Docker daemon for the sandbox-runner docker backend, which ruling 95 waives for this release"
+waived_by = "A3.x:sandbox docker 与 kubernetes 后端"
+
+[[debt]]
+test = "sandbox_runner::backends::docker_egress_default_denies_and_allowlist_connect_works_and_metadata_is_blocked"
+group = "G18"
+owner = "aidenpan"
+reason = "needs a Docker daemon for the sandbox-runner docker backend, which ruling 95 waives for this release"
+waived_by = "A3.x:sandbox docker 与 kubernetes 后端"
+
+[[debt]]
+test = "sandbox_runner::backends::kubernetes_pod_security_context_and_network_policy_are_applied"
+group = "G19"
+owner = "aidenpan"
+reason = "needs a disposable Kubernetes namespace for the sandbox-runner kubernetes backend, which ruling 95 waives for this release"
+waived_by = "A3.x:sandbox docker 与 kubernetes 后端"
+
+[[debt]]
+test = "sandbox_runner::backends::kubernetes_egress_blocks_metadata_and_cluster_services_even_if_listed"
+group = "G19"
+owner = "aidenpan"
+reason = "needs a disposable Kubernetes namespace for the sandbox-runner kubernetes backend, which ruling 95 waives for this release"
+waived_by = "A3.x:sandbox docker 与 kubernetes 后端"
+
+[[debt]]
+test = "sandbox_runner::backends::resource_limits_are_enforced_on_linux"
+group = "G25"
+owner = "aidenpan"
+reason = "needs a Linux host run of the suite (the resource limits of the local backend are enforced only on Linux)"
 waived_by = ""

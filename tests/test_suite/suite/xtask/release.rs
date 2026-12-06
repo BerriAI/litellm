@@ -951,7 +951,7 @@ fn live_debt_without_an_owner_or_a_reason_is_refused() {
 fn committed_live_debts_are_transcribed_from_the_register() {
     let root = workspace_root();
     let debts = load_live_debts(&root).unwrap();
-    assert_eq!(debts.len(), 208);
+    assert_eq!(debts.len(), 214);
     let register =
         std::fs::read_to_string(root.join("docs/superpowers/live-acceptance-register.md")).unwrap();
     let missing: Vec<&str> = debts
@@ -965,7 +965,19 @@ fn committed_live_debts_are_transcribed_from_the_register() {
         .map(|debt| debt.test.as_str())
         .collect();
     assert!(missing.is_empty(), "not in the register: {missing:?}");
-    assert!(debts.iter().all(|debt| debt.waived_by.is_empty()));
+    let waivers = std::fs::read_to_string(root.join("docs/parity/waivers.toml")).unwrap();
+    let unknown_waivers: Vec<&str> = debts
+        .iter()
+        .filter(|debt| {
+            !debt.waived_by.is_empty()
+                && !waivers.contains(&format!("row = \"{}\"", debt.waived_by))
+        })
+        .map(|debt| debt.test.as_str())
+        .collect();
+    assert!(
+        unknown_waivers.is_empty(),
+        "waived by a row that is not in waivers.toml: {unknown_waivers:?}"
+    );
     for debt in &debts {
         assert_names_a_test_of_the_suite(&root, &debt.test);
     }
