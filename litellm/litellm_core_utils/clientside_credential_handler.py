@@ -92,6 +92,10 @@ def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
     return any(key in request_kwargs for key in clientside_credential_keys)
 
 
+def picks_own_upstream(request_kwargs: Mapping[str, object]) -> bool:
+    return "api_base" in request_kwargs or "base_url" in request_kwargs
+
+
 def _uses_provider_oauth(params: Mapping[str, object]) -> bool:
     if "oauth_client_credentials" in params:
         return params["oauth_client_credentials"] is True
@@ -139,7 +143,7 @@ def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str
     # field name (with any value, including an empty string) to keep the
     # admin's value in ``litellm_params`` and have it forwarded to the
     # redirected upstream.
-    if "api_base" in request_kwargs or "base_url" in request_kwargs:
+    if picks_own_upstream(request_kwargs):
         from litellm.llms.github_copilot.per_user_auth import github_copilot_auth_mode
 
         if sends_api_key_secret_reference(litellm_params):  # pyright: ignore[reportUnknownArgumentType]  # litellm_params is the untyped request dict
