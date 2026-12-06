@@ -11827,3 +11827,17 @@ tests = [
 ]
 kind = "local"
 fresh = "hours72"
+
+[[evidence]]
+id = "a41-release-check-and-blog-feed"
+rows = [
+  "A4:版本更新检查、博客 feed",
+]
+tests = [
+  "http_identity::public_catalog::blog_posts_are_fetched_once_per_window_and_a_failure_falls_back_to_the_bundled_posts",
+  "http_identity::admin_release_check::latest_release_is_unauthorized_without_a_credential_and_null_while_the_check_is_off",
+  "http_identity::admin_release_check::latest_release_counts_the_whole_minor_line_once_the_check_is_on",
+  "http_identity::admin_settings_legacy_equivalents::release_check_setting_is_off_by_default_and_refuses_a_url_field",
+]
+kind = "local"
+fresh = "hours72"
