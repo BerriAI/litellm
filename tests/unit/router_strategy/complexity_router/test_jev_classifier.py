@@ -272,6 +272,161 @@ async def test_jev_accounts_once_with_parent_identity_even_when_the_verdict_fail
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("classifier", [{"provider": "jev"}, {"provider": "laya", "model": "english"}])
+@pytest.mark.parametrize(
+    ("mode", "user_agent", "forwards_system"),
+    [
+        ("auto", "opencode/1.18.20", True),
+        ("auto", "claude-cli/2.1.233", False),
+        ("omit", "opencode/1.18.20", False),
+        ("include", "claude-cli/2.1.233", True),
+    ],
+)
+async def test_oss_classifier_honors_classifier_caller_system_prompt(
+    classifier: dict[str, str], mode: str, user_agent: str, forwards_system: bool
+) -> None:
+    upstream: Final = respx.Router(assert_all_called=True)
+    route: Final = upstream.post("https://typesafe.test/v1/systemone").respond(
+        200, json={"answers": {"tier": _answer().model_dump()}}
+    )
+    handler: Final = AsyncHTTPHandler()
+    handler.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream.async_handler))
+    router: Final = ComplexityRouter(
+        "oss-system-prompt",
+        RoutingContext(litellm.Router(model_list=[])),
+        {
+            "classifier_type": "oss_classifier",
+            "opensource_classifier_config": classifier,
+            "classifier_caller_system_prompt": mode,
+            "tiers": {"SIMPLE": "cheap"},
+            "session_affinity": False,
+            "deployment_affinity": False,
+        },
+        jev_client=HttpJevClassifierClient("test", "https://typesafe.test", handler),
+        derive_savings_baseline=False,
+    )
+    messages: Final = [
+        {"role": "system", "content": "HARNESS_SYSTEM_PROMPT"},
+        {"role": "user", "content": "ok, go ahead"},
+    ]
+
+    result: Final = await router.async_pre_routing_hook(
+        model="oss-system-prompt",
+        messages=messages,
+        request_kwargs={"metadata": {"user_agent": user_agent}},
+    )
+    await GLOBAL_LOGGING_WORKER.flush()
+    await handler.client.aclose()
+
+    assert result is not None and result.routing_decision is not None
+    assert result.routing_decision["cause"] == "jev_classifier"
+    assert route.call_count == 1
+    state: Final = str(json.loads(route.calls.last.request.content)["state"])
+    assert "ok, go ahead" in state
+    assert ("HARNESS_SYSTEM_PROMPT" in state) is forwards_system
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("classifier", [{"provider": "jev"}, {"provider": "laya", "model": "english"}])
+@pytest.mark.parametrize(("mode", "forwards_system"), [("auto", False), ("omit", False), ("include", True)])
+@pytest.mark.parametrize("user_agent", ["claude-cli/2.1.233", "anthropic-sdk-python/0.80.0"])
+@pytest.mark.parametrize("system_location", ["request_kwargs", "proxy_body"])
+async def test_oss_classifier_quotes_messages_api_top_level_system_only_under_include(
+    classifier: dict[str, str], mode: str, forwards_system: bool, user_agent: str, system_location: str
+) -> None:
+    upstream: Final = respx.Router(assert_all_called=True)
+    route: Final = upstream.post("https://typesafe.test/v1/systemone").respond(
+        200, json={"answers": {"tier": _answer().model_dump()}}
+    )
+    handler: Final = AsyncHTTPHandler()
+    handler.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream.async_handler))
+    router: Final = ComplexityRouter(
+        "oss-top-level-system",
+        RoutingContext(litellm.Router(model_list=[])),
+        {
+            "classifier_type": "oss_classifier",
+            "opensource_classifier_config": classifier,
+            "classifier_caller_system_prompt": mode,
+            "tiers": {"SIMPLE": "cheap"},
+            "session_affinity": False,
+            "deployment_affinity": False,
+        },
+        jev_client=HttpJevClassifierClient("test", "https://typesafe.test", handler),
+        derive_savings_baseline=False,
+    )
+    top_level_system: Final = [{"type": "text", "text": "MESSAGES_API_SYSTEM_PROMPT"}]
+    request_kwargs: Final = {
+        "metadata": {"user_agent": user_agent},
+        **(
+            {"system": top_level_system}
+            if system_location == "request_kwargs"
+            else {"proxy_server_request": {"body": {"system": top_level_system}}}
+        ),
+    }
+
+    result: Final = await router.async_pre_routing_hook(
+        model="oss-top-level-system",
+        messages=[{"role": "user", "content": "ok, go ahead"}],
+        request_kwargs=request_kwargs,
+    )
+    await GLOBAL_LOGGING_WORKER.flush()
+    await handler.client.aclose()
+
+    assert result is not None and result.routing_decision is not None
+    assert result.routing_decision["cause"] == "jev_classifier"
+    state: Final = str(json.loads(route.calls.last.request.content)["state"])
+    assert "ok, go ahead" in state
+    assert ("MESSAGES_API_SYSTEM_PROMPT" in state) is forwards_system
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("system_shape", ["blocks", "string"])
+async def test_oss_classifier_include_drops_claude_code_billing_header_from_top_level_system(
+    system_shape: str,
+) -> None:
+    upstream: Final = respx.Router(assert_all_called=True)
+    route: Final = upstream.post("https://typesafe.test/v1/systemone").respond(
+        200, json={"answers": {"tier": _answer().model_dump()}}
+    )
+    handler: Final = AsyncHTTPHandler()
+    handler.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream.async_handler))
+    router: Final = ComplexityRouter(
+        "oss-billing-header",
+        RoutingContext(litellm.Router(model_list=[])),
+        {
+            "classifier_type": "oss_classifier",
+            "opensource_classifier_config": {"provider": "jev"},
+            "classifier_caller_system_prompt": "include",
+            "tiers": {"SIMPLE": "cheap"},
+            "session_affinity": False,
+            "deployment_affinity": False,
+        },
+        jev_client=HttpJevClassifierClient("test", "https://typesafe.test", handler),
+        derive_savings_baseline=False,
+    )
+    billing_header: Final = "x-anthropic-billing-header: cc_version=2.1.305.abc; cc_entrypoint=cli; cch=0a1b2;"
+    top_level_system: Final = (
+        [{"type": "text", "text": billing_header}, {"type": "text", "text": "MESSAGES_API_SYSTEM_PROMPT"}]
+        if system_shape == "blocks"
+        else f"{billing_header}\nMESSAGES_API_SYSTEM_PROMPT"
+    )
+
+    result: Final = await router.async_pre_routing_hook(
+        model="oss-billing-header",
+        messages=[{"role": "user", "content": "ok, go ahead"}],
+        request_kwargs={"metadata": {"user_agent": "claude-cli/2.1.305"}, "system": top_level_system},
+    )
+    await GLOBAL_LOGGING_WORKER.flush()
+    await handler.client.aclose()
+
+    assert result is not None and result.routing_decision is not None
+    state: Final = str(json.loads(route.calls.last.request.content)["state"])
+    assert "MESSAGES_API_SYSTEM_PROMPT" in state
+    assert "x-anthropic-billing-header" not in state
+    assert "cc_version" not in state
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("include_assistant", [False, True])
 async def test_jev_uses_bounded_history_and_separates_operator_instructions(include_assistant: bool) -> None:
     captured: list[Mapping[str, object]] = []
@@ -1203,6 +1358,58 @@ async def test_jev_budget_uses_effective_headers_and_every_deployment(
     if explicit_cap is not None:
         assert telemetry["classifier_input_budget_tokens"] < explicit_cap
     assert (ask in sent.state) is (expected_status == "within_budget")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "user_agent", "sends_system"),
+    [
+        ("omit", "opencode/1.18.20", False),
+        ("include", "claude-cli/2.1.233", True),
+        ("auto", "claude-cli/2.1.233", False),
+        ("auto", "opencode/1.18.20", True),
+    ],
+)
+async def test_jev_budget_measures_only_the_system_prompt_the_mode_sends(
+    mode: str, user_agent: str, sends_system: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(litellm.model_cost, "typesafe/jev-latest", deepcopy(litellm.model_cost["typesafe/jev-latest"]))
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "budget-model",
+                "litellm_params": {"model": "typesafe/jev-latest", "api_key": "test", "api_base": "https://budget.test"},
+                "model_info": {"max_input_tokens": 1024},
+            }
+        ],
+        num_retries=0,
+    )
+    classifier: Final = ComplexityRouter(
+        "bounded-classifier",
+        router,
+        {
+            "classifier_type": "oss_classifier",
+            "opensource_classifier_config": {"deployment_name": "budget-model"},
+            "classifier_caller_system_prompt": mode,
+            "tiers": {"SIMPLE": "cheap"},
+        },
+        derive_savings_baseline=False,
+    )
+    harness_system_prompt: Final = "HARNESS_SYSTEM_PROMPT " + "word001 word002 word003 " * 2000
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.route(method="POST").respond(json={"answers": {"tier": _answer().model_dump()}})
+        outcome: Final = await classifier.aclassify(
+            "ok, go ahead", harness_system_prompt, request_kwargs={"metadata": {"user_agent": user_agent}}
+        )
+    assert outcome.cause == "jev_classifier"
+    telemetry: Final = outcome.classifier_input_telemetry
+    assert telemetry is not None
+    assert telemetry["classifier_input_truncated"] is sends_system
+    assert telemetry["classifier_input_budget_status"] == ("truncated" if sends_system else "within_budget")
+    sent: Final = JevSystemOneRequest.model_validate_json(route.calls[0].request.content)
+    assert "ok, go ahead" in sent.state
+    assert ("word001" in sent.state) is sends_system
 
 
 @pytest.mark.asyncio

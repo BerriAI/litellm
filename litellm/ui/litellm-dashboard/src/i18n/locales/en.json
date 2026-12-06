@@ -18882,6 +18882,16 @@
         "tooltip": "Off by default. Enabling it changes tier decisions, and therefore spend, for an existing router, and sends assistant text to the classifier model, which may be a different provider than the routed model.",
         "help": "Let the classifier read the assistant's replies, so difficulty the model stated rather than the user stays visible: a plan the assistant calls complex, approved with \"yes\", is classified on the work being approved. Context Window Size then counts the last N turns across both roles rather than the last N user turns."
       },
+      "callerSystemPrompt": {
+        "label": "Caller System Prompt",
+        "tooltip": "Controls only what the classifier reads. The routed model always gets the caller's full system prompt.",
+        "auto": "Automatic",
+        "autoHint": "Leaves out Claude Code's system prompt and quotes system messages from other clients",
+        "omit": "Never send",
+        "omitHint": "Best for coding agents whose system prompt is the same on every request",
+        "include": "Always send",
+        "includeHint": "Also quotes Claude Code's system prompt and the top-level system of /v1/messages requests. The classifier model may be a different provider than the routed model"
+      },
       "technicalKeywords": {
         "title": "Custom Technical Keywords",
         "tooltip": "Domain-specific terms appended to the built-in technical keyword list. Prompts containing these terms score higher on the technical dimension and route to more capable models.",

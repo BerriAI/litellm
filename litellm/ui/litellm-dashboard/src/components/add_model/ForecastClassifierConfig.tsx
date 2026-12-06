@@ -27,6 +27,7 @@ import {
 import ClassifierReasoningEffortSelect from "./ClassifierReasoningEffortSelect";
 import ClassifierCircuitBreakerConfig from "./ClassifierCircuitBreakerConfig";
 import ClassifierVisionConfig from "./ClassifierVisionConfig";
+import CallerSystemPromptSetting from "./CallerSystemPromptSetting";
 import TierModelEffortRows from "./TierModelEffortRows";
 import { activeTierRows } from "./tier_rows";
 import { setTierModels } from "./tier_set_actions";
@@ -317,6 +318,12 @@ const ForecastClassifierConfig = ({ value, onChange, modelOptions, effortOptions
               value={llm}
               onChange={(classifier_llm_config) => onChange({ ...value, classifier_llm_config })}
             />
+            {!isCapability && (
+              <CallerSystemPromptSetting
+                value={value.classifier_caller_system_prompt}
+                onChange={(classifier_caller_system_prompt) => onChange({ ...value, classifier_caller_system_prompt })}
+              />
+            )}
             {isCapability && (
               <NumberField
                 label={t("addModel.forecastClassifierConfig.options.boundaryStep")}

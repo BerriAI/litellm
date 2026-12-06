@@ -68,7 +68,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     request_contains_image_content,
 )
 from litellm.litellm_core_utils.sensitive_data_masker import mask_credentials_in_payload
-from litellm.llms.anthropic.common_utils import is_claude_code_user_agent
+from litellm.llms.anthropic.common_utils import is_claude_code_user_agent, system_without_claude_code_billing_header
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.redis.stores.router_session_pins import TierModelPin, TierSessionPin
@@ -575,6 +575,31 @@ def _conversation_text_lengths(content: object) -> Iterator[int]:
 
 def _estimated_conversation_tokens(messages: Sequence[Mapping[str, object]] | None) -> int:
     return sum(sum(_conversation_text_lengths(message.get("content"))) // 4 for message in messages or ())
+
+
+class _MessagesApiSystemBody(BaseModel, frozen=True):
+    system: object = None
+
+
+class _MessagesApiProxyRequest(BaseModel, frozen=True):
+    body: _MessagesApiSystemBody | None = None
+
+
+class _MessagesApiSystemCarrier(BaseModel, frozen=True):
+    system: object = None
+    proxy_server_request: _MessagesApiProxyRequest | None = None
+
+
+def _top_level_system_prompt(request_kwargs: Mapping[str, object] | None) -> str | None:
+    if request_kwargs is None:
+        return None
+    try:
+        carrier: Final = _MessagesApiSystemCarrier.model_validate(request_kwargs)
+    except ValidationError:
+        return None
+    body: Final = carrier.proxy_server_request.body if carrier.proxy_server_request else None
+    system: Final = carrier.system or (body.system if body else None)
+    return _message_text(system_without_claude_code_billing_header(system)) or None
 
 
 def _inline_image_part(part: Mapping[str, object]) -> ChatCompletionImageObject | None:
@@ -2408,7 +2433,11 @@ class ComplexityRouter(CustomLogger):
             )
 
         budgeted: Final = await offload_token_count(fit_jev_request)(
-            build_request, prompt, system_prompt, jev_input_targets(self.ctx, config), _truncate
+            build_request,
+            prompt,
+            self._classifier_caller_constraints(system_prompt, request_kwargs),
+            jev_input_targets(self.ctx, config),
+            _truncate,
         )
         request: Final = budgeted.request
         if request is None:
@@ -2662,21 +2691,26 @@ class ComplexityRouter(CustomLogger):
     def _classifier_caller_constraints(
         self, system_prompt: str | None, request_kwargs: Mapping[str, object] | None
     ) -> str | None:
-        """Exclude Claude Code's environment and skill catalogs from task forecasts."""
-        return (
-            None
-            if any(
-                is_claude_code_user_agent(user_agent)
-                for metadata in (self._iter_metadata_dicts(request_kwargs) if request_kwargs is not None else ())
-                if isinstance(user_agent := metadata.get("user_agent"), str)
-            )
-            else system_prompt
-        )
+        match self.config.classifier_caller_system_prompt:
+            case "include":
+                return (
+                    "\n\n".join(text for text in (_top_level_system_prompt(request_kwargs), system_prompt) if text)
+                    or None
+                )
+            case "omit":
+                return None
+            case "auto":
+                return (
+                    None
+                    if request_kwargs is not None
+                    and self._request_user_agent_matches(request_kwargs, is_claude_code_user_agent)
+                    else system_prompt
+                )
 
     def _classifier_context_payload(
         self,
         prompt: str,
-        system_prompt: str | None,
+        caller_constraints: str | None,
         request_kwargs: Mapping[str, object] | None,
         messages: Sequence[Mapping[str, object]] | None,
         *,
@@ -2706,7 +2740,7 @@ class ComplexityRouter(CustomLogger):
         )
         return self._build_classifier_user_payload(
             prompt="The delegated task in the following agent_message." if encrypted_task else prompt,
-            system_prompt=self._classifier_caller_constraints(system_prompt, request_kwargs),
+            system_prompt=caller_constraints,
             prior_turns=prior_turns,
             messages=messages,
             has_prior_conversation=has_prior_conversation,
@@ -2729,7 +2763,7 @@ class ComplexityRouter(CustomLogger):
 
         Args:
             prompt: The current user ask text (already extracted as the real human ask, not tool results)
-            system_prompt: Caller task constraints, omitted from classification for Claude Code requests
+            system_prompt: Caller task constraints, filtered by classifier_caller_system_prompt
             request_kwargs: Request metadata for spend attribution
             messages: Full message history for extracting prior turns and the trajectory signal
         """
@@ -2742,7 +2776,11 @@ class ComplexityRouter(CustomLogger):
         marker_pairs: Final = self._reminder_markers_for_request(request_kwargs or {})
         encrypted_task: Final = _encrypted_classifier_task(request_kwargs, marker_pairs)
         user_payload: Final = self._classifier_context_payload(
-            prompt, system_prompt, request_kwargs, messages, encrypted_task=encrypted_task is not None
+            prompt,
+            self._classifier_caller_constraints(system_prompt, request_kwargs),
+            request_kwargs,
+            messages,
+            encrypted_task=encrypted_task is not None,
         )
 
         image_parts: Final = self._classifier_image_parts(messages)
