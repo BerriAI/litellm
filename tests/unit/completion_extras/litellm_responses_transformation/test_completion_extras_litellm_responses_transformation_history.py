@@ -15,7 +15,8 @@ import litellm
 from litellm.completion_extras.litellm_responses_transformation import history
 from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import convert_to_streaming_response
-from litellm.types.utils import ModelResponseStream
+from litellm.types.llms.openai import ChatCompletionToolMessage
+from litellm.types.utils import ChatCompletionMessageToolCall, ModelResponseStream
 
 OPENAI_RESPONSES_URL: Final = "https://api.openai.com/v1/responses"
 AZURE_API_BASE: Final = "https://litellm-history-test.openai.azure.com"
@@ -276,7 +277,8 @@ def test_next_turn_replays_every_item_phase_and_boundary_once_in_order(stream: b
 
     sent: Final = _next_turn_input(assistant, model=model)
 
-    assert assistant["content"] == "Checking the weather.Paris: light rain."
+    assert assistant["content"] == "Paris: light rain."
+    assert _replayed_fields(assistant)["commentary"] == "Checking the weather."
     assert _replayed_fields(assistant)["phase"] == "final_answer"
     assert sent[1:-1] == list(REPLAYED)
     assert sent[-1]["type"] == "function_call_output"
@@ -285,6 +287,41 @@ def test_next_turn_replays_every_item_phase_and_boundary_once_in_order(stream: b
 
 def _edit_content(message: Mapping[str, object]) -> Mapping[str, object]:
     return {**message, "content": "Checking the weather. Paris: heavy rain."}
+
+
+def test_tool_loop_saves_commentary_and_replays_the_original_item_order() -> None:
+    def execute_weather(call: ChatCompletionMessageToolCall) -> ChatCompletionToolMessage:
+        assert call.function.name == "get_weather"
+        assert call.function.arguments == '{"city":"Paris"}'
+        return ChatCompletionToolMessage(role="tool", tool_call_id=call.id or "", content="light rain")
+
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith=OPENAI_RESPONSES_URL).mock(
+            side_effect=(httpx.Response(200, json=_response(OUTPUT)), httpx.Response(200, json=_response((FOLLOW_UP,))))
+        )
+        answer: Final = litellm.run_tool_loop(
+            model=f"openai/responses/{MODEL}",
+            messages=[USER],
+            tools=TOOLS,
+            execute_tool=execute_weather,
+            api_key="sk-test",
+        )
+
+    sent: Final = json.loads(upstream.calls[1].request.content)["input"]
+    assert answer == "Done."
+    assert sent[1:-1] == list(REPLAYED)
+    assert sent[-1] == {
+        "type": "function_call_output",
+        "call_id": "call_weather_paris",
+        "output": "light rain",
+    }
+
+
+def _mask_commentary(message: Mapping[str, object]) -> Mapping[str, object]:
+    fields: Final = _replayed_fields(message)
+    note: Final = fields["commentary"]
+    assert isinstance(note, str)
+    return {**message, "provider_specific_fields": {**fields, "commentary": "*" * len(note)}}
 
 
 def _edit_phase(message: Mapping[str, object]) -> Mapping[str, object]:
@@ -302,10 +339,11 @@ def _edit_arguments(message: Mapping[str, object]) -> Mapping[str, object]:
     ("edit", "expected_text", "expected_phase", "expected_arguments"),
     [
         (_edit_content, "Checking the weather. Paris: heavy rain.", "final_answer", '{"city":"Paris"}'),
-        (_edit_phase, "Checking the weather.Paris: light rain.", "commentary", '{"city":"Paris"}'),
-        (_edit_arguments, "Checking the weather.Paris: light rain.", "final_answer", '{"city":"Lyon"}'),
+        (_mask_commentary, "Paris: light rain.", "final_answer", '{"city":"Paris"}'),
+        (_edit_phase, "Paris: light rain.", "commentary", '{"city":"Paris"}'),
+        (_edit_arguments, "Paris: light rain.", "final_answer", '{"city":"Lyon"}'),
     ],
-    ids=["content", "phase", "arguments"],
+    ids=["content", "masked-commentary", "phase", "arguments"],
 )
 def test_an_edited_chat_field_wins_over_the_recorded_items(
     edit: Callable[[Mapping[str, object]], Mapping[str, object]],
@@ -354,7 +392,7 @@ def test_missing_or_corrupt_replay_metadata_falls_back_to_the_chat_fields(
     sent: Final = _next_turn_input({**assistant, "provider_specific_fields": corrupt(_replayed_fields(assistant))})
 
     assert _types(sent[1:-1]) == ["reasoning", "reasoning", "message", "function_call"]
-    assert sent[3]["content"] == [{"type": "output_text", "text": "Checking the weather.Paris: light rain."}]
+    assert sent[3]["content"] == [{"type": "output_text", "text": "Paris: light rain."}]
     assert sent[3]["phase"] == "final_answer"
 
 
@@ -370,8 +408,56 @@ def test_an_unphased_answer_after_commentary_is_never_labeled_commentary(stream:
     assert "phase" not in sent[1]
 
 
+@pytest.mark.parametrize("separate", [False, True])
+def test_replay_preserves_empty_and_multipart_message_boundaries(separate: bool) -> None:
+    commentary: Final = {
+        "type": "message",
+        "role": "assistant",
+        "phase": "commentary",
+        "content": [{"type": "output_text", "text": ""}, {"type": "output_text", "text": "note"}],
+    }
+    empty: Final = {**commentary, "content": []}
+    answer: Final = {
+        "type": "message",
+        "role": "assistant",
+        "phase": "final_answer",
+        "content": [{"type": "output_text", "text": "Paris"}, {"type": "output_text", "text": "!"}],
+    }
+    items: Final = (
+        (empty, commentary, answer, empty, commentary) if separate else (empty, commentary, empty, commentary)
+    )
+    provider_fields: Final = {"commentary": "\n\nnote\n\n\n\nnote"} if separate else {}
+    message: Final = {
+        "role": "assistant",
+        "content": "Paris!" if separate else "\n\nnote\n\n\n\nnote",
+        "provider_specific_fields": provider_fields,
+    }
+    fields: Final = history.replay_fields(items, message, completed=True, first_message_only=False)
+    replayed: Final = history.replay_items(
+        {**message, "provider_specific_fields": {**provider_fields, **fields}},
+        replay_tool_search=True,
+    )
+    assert replayed is not None
+    assert replayed.items == items
+
+
 def _with_text(item: Mapping[str, object], text: str) -> Mapping[str, object]:
     return {**item, "content": [{"type": "output_text", "text": text, "annotations": []}]}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+def test_two_commentary_notes_before_a_tool_call_assemble_with_a_separator(stream: bool) -> None:
+    second_note: Final = {**_with_text(COMMENTARY, "Looking up the weather now."), "id": "msg_second_note"}
+    assistant: Final = _assistant_turn((COMMENTARY, second_note, WEATHER_CALL), stream=stream)
+
+    assert assistant["content"] == "Checking the weather.\n\nLooking up the weather now."
+    assert "commentary" not in _replayed_fields(assistant)
+    sent: Final = _next_turn_input(assistant)
+    assert sent[1:-1] == [
+        REPLAYED[0],
+        {**REPLAYED[0], "content": [{"type": "output_text", "text": "Looking up the weather now."}]},
+        REPLAYED[3],
+    ]
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
@@ -432,7 +518,7 @@ def test_a_phase_openai_does_not_define_is_rejected_without_drop_params(model: s
     assert not upstream.called
 
 
-def _phase_runs(chunks: Sequence[ModelResponseStream]) -> list[tuple[object, str]]:
+def _phase_runs(chunks: Sequence[object]) -> list[tuple[object, str]]:
     return [
         (phase, "".join(str(text) for text, _ in run))
         for phase, run in groupby(_text_chunk_phases(chunks), key=itemgetter(1))
@@ -460,9 +546,32 @@ def test_a_cached_turn_replayed_as_a_stream_labels_each_text_chunk_with_its_mess
 ) -> None:
     chunks: Final = _cached_chunks(model, reasoning)
 
-    assert _phase_runs(chunks) == [("commentary", "Checking the weather."), ("final_answer", "Paris: light rain.")]
+    assert _phase_runs(chunks) == [("final_answer", "Paris: light rain.")]
     rebuilt: Final = litellm.stream_chunk_builder(list(chunks)).choices[0].message
-    assert rebuilt.provider_specific_fields == _assistant_turn(OUTPUT, stream=False, model=model)["provider_specific_fields"]
+    assert (
+        rebuilt.provider_specific_fields
+        == _assistant_turn(OUTPUT, stream=False, model=model)["provider_specific_fields"]
+    )
+
+
+@pytest.mark.parametrize("cached_stream", [False, True], ids=["live", "cache-hit"])
+def test_commentary_only_turn_retains_separators_and_phase_on_streamed_content(cached_stream: bool) -> None:
+    second: Final = {**_with_text(COMMENTARY, "Looking up the weather."), "id": "msg_second_note"}
+    output: Final = (COMMENTARY, second, WEATHER_CALL)
+    assistant: Final = _assistant_turn(output, stream=False)
+    cached: Final = {
+        "id": "chatcmpl-cached",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": MODEL,
+        "choices": [{"index": 0, "message": assistant, "finish_reason": "tool_calls"}],
+    }
+
+    chunks: Final = (
+        tuple(convert_to_streaming_response(cached)) if cached_stream else _streamed_chunks(OPENAI_MODEL, output=output)
+    )
+
+    assert _phase_runs(chunks) == [("commentary", "Checking the weather.\n\nLooking up the weather.")]
 
 
 @pytest.mark.parametrize("fields", [None, ["not", "a", "mapping"]], ids=["no-fields", "malformed-fields"])
@@ -549,10 +658,12 @@ def _chunks_before_error(stream: Iterator[object]) -> Iterator[object]:
         return
 
 
-def _streamed_chunks(model: str, terminal_event: str | None = "response.completed") -> tuple[object, ...]:
+def _streamed_chunks(
+    model: str, terminal_event: str | None = "response.completed", *, output: Sequence[Mapping[str, object]] = OUTPUT
+) -> tuple[object, ...]:
     upstream_url, route_params = _route(model)
     with respx.mock(assert_all_called=True) as router:
-        router.post(url__startswith=upstream_url).mock(return_value=_sse(OUTPUT, terminal_event))
+        router.post(url__startswith=upstream_url).mock(return_value=_sse(output, terminal_event))
         stream: Final = litellm.completion(
             model=model, messages=[USER], tools=list(TOOLS), api_key="sk-test", stream=True, **route_params
         )
@@ -573,7 +684,7 @@ def test_an_interrupted_stream_records_no_replay() -> None:
     received: Final = _streamed_chunks(OPENAI_MODEL, terminal_event=None)
     assistant: Final = litellm.stream_chunk_builder(list(received), messages=[USER]).choices[0].message.model_dump()
 
-    assert assistant["content"] == "Checking the weather.Paris: light rain."
+    assert assistant["content"] == "Paris: light rain."
     assert _replayed_fields(assistant) == {}
 
 
@@ -583,23 +694,22 @@ def _text_chunk_phases(chunks: Sequence[object]) -> list[tuple[object, object]]:
 
 
 @pytest.mark.parametrize(
-    ("model", "commentary_phase", "answer_phase"),
+    ("model", "answer_phase"),
     [
-        (OPENAI_MODEL, "commentary", "final_answer"),
-        (AZURE_MODEL, "commentary", "final_answer"),
-        (XAI_MODEL, None, None),
+        (OPENAI_MODEL, "final_answer"),
+        (AZURE_MODEL, "final_answer"),
+        (XAI_MODEL, None),
     ],
     ids=["openai", "azure", "xai"],
 )
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 async def test_each_streamed_text_chunk_carries_the_phase_of_its_message(
-    model: str, commentary_phase: str | None, answer_phase: str | None, use_async: bool, monkeypatch: pytest.MonkeyPatch
+    model: str, answer_phase: str | None, use_async: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     chunks: Final = await _async_streamed_chunks(model) if use_async else _streamed_chunks(model)
 
     assert _text_chunk_phases(chunks) == [
-        ("Checking the weather.", commentary_phase),
         ("Paris: ", answer_phase),
         ("light rain.", answer_phase),
     ]
@@ -633,7 +743,7 @@ def test_a_stream_assembled_by_the_openai_sdk_keeps_one_phase_and_replays_the_ne
 def test_a_route_without_replay_records_no_phase_or_replay(stream: bool) -> None:
     assistant: Final = _assistant_turn(OUTPUT, stream=stream, model=XAI_MODEL)
 
-    assert _replayed_fields(assistant) == {}
+    assert _replayed_fields(assistant) == {"commentary": "Checking the weather."}
 
 
 def test_a_route_without_replay_ignores_a_recorded_replay() -> None:
@@ -690,6 +800,31 @@ def _resealed(message: Mapping[str, object], items: Sequence[Mapping[str, object
     return {**message, "provider_specific_fields": _with_replay(_replayed_fields(message), replay)}
 
 
+def test_saved_turn_from_before_commentary_was_separated_replays_both_notes() -> None:
+    first: Final = "Checking. "
+    second: Final = "Still looking."
+    message: Final = {
+        "role": "assistant",
+        "content": first + second,
+        "provider_specific_fields": {"phase": "commentary"},
+    }
+    entries: Final = tuple({"type": "message", "parts": [len(text)], "phase": "commentary"} for text in (first, second))
+    saved: Final = _resealed(message, entries)
+
+    result: Final = history.replay_items(saved, replay_tool_search=False)
+
+    assert result is not None
+    assert result.items == tuple(
+        {
+            "type": "message",
+            "role": "assistant",
+            "phase": "commentary",
+            "content": [{"type": "output_text", "text": text}],
+        }
+        for text in (first, second)
+    )
+
+
 @pytest.mark.parametrize(
     "items",
     [
@@ -712,7 +847,7 @@ def test_a_resealed_record_that_does_not_fit_the_chat_fields_falls_back(items: S
     sent: Final = _next_turn_input(_resealed(assistant, items))
 
     assert _types(sent[1:-1]) == ["message", "function_call"]
-    assert sent[1]["content"] == [{"type": "output_text", "text": "Checking the weather.Paris: light rain."}]
+    assert sent[1]["content"] == [{"type": "output_text", "text": "Paris: light rain."}]
 
 
 PATCH_CALL: Final = {

@@ -265,6 +265,18 @@ def choice_payload(choice: object) -> object | None:
     return delta if delta is not None else stream_item_field(choice, "message")
 
 
+def message_commentary(message: object) -> str | None:
+    fields: Final = stream_item_field(message, "provider_specific_fields")
+    commentary: Final = stream_item_field(fields, "commentary")
+    return commentary if isinstance(commentary, str) and commentary else None
+
+
+def write_message_commentary(message: object, text: str) -> None:
+    fields: Final = stream_item_field(message, "provider_specific_fields")
+    if message_commentary(message) != text and isinstance(fields, dict):
+        fields["commentary"] = text
+
+
 def choice_refusal(choice: object) -> str | None:
     refusal: Final = stream_item_field(choice_payload(choice), "refusal")
     return refusal if isinstance(refusal, str) and refusal else None

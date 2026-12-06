@@ -30,6 +30,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.completion_extras.litellm_responses_transformation.transformation import (
     replayed_tool_search_tool_names,
 )
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -55,6 +56,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     list_field,
     merge_guardrailed_scoped_messages,
     merge_returned_tools_into_request_tools,
+    message_commentary,
     message_speech_styles,
     openai_tool_name,
     role_out_of_guardrail_scope,
@@ -65,6 +67,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     tool_calls_in_guardrail_scope,
     unappliable_request_rewrite,
     with_speech_style,
+    write_message_commentary,
 )
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -96,6 +99,7 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
+_COMMENTARY_CONTENT_POSITION: Final = -2
 _REFUSAL_CONTENT_POSITION: Final = -1
 _REFUSAL_FIELD: Final = "refusal"
 
@@ -129,16 +133,21 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
     async def process_input_messages(
         self,
-        data: dict,
+        data: dict[str, object],
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> dict[str, object]:
         """
         Process input messages by applying guardrails to text content.
         """
-        messages: Final = data.get("messages")
+        messages: Final = self.get_structured_messages(data)
         if messages is None:
             return data
+
+        if any(
+            stream_item_field(message, "role") == "assistant" and message_commentary(message) for message in messages
+        ):
+            return await self._guard_replayed_commentary(data, messages, guardrail_to_apply, litellm_logging_obj)
 
         skip_system: Final = effective_skip_system_message_for_guardrail(guardrail_to_apply)
         skip_tool: Final = effective_skip_tool_message_for_guardrail(guardrail_to_apply)
@@ -167,7 +176,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 include_tool_calls=include_tool_calls,
             )
 
-        structured_messages: Final = self.get_structured_messages(data)
+        structured_messages: Final = messages
         server_tool_call_tasks: Final = tuple(
             _input_server_tool_call_tasks(
                 structured_messages or [],
@@ -208,7 +217,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 inputs["tools"] = tools
             # Include model information if available
             model: Final = data.get("model")
-            if model:
+            if isinstance(model, str) and model:
                 inputs["model"] = model
 
             original_structured_messages: Final = inputs.get("structured_messages")
@@ -226,7 +235,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             if guardrailed_tools is not None:
                 data["tools"] = (
                     merge_returned_tools_into_request_tools(
-                        request_tools=tools,
+                        request_tools=as_object_list(data.get("tools")),
                         returned_tools=guardrailed_tools,
                         tool_name=openai_tool_name,
                     )
@@ -304,6 +313,39 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             data.get("messages"),
         )
 
+        return data
+
+    async def _guard_replayed_commentary(
+        self,
+        data: dict[str, object],  # mutable-ok: guardrail hooks update the caller's request in place
+        messages: Sequence[Mapping[str, object]],
+        guardrail: "CustomGuardrail",
+        logging_obj: "LiteLLMLoggingObj | None",
+    ) -> dict[str, object]:
+        # Give structured and text-only guardrails the same assistant text, then restore the wire shape.
+        rows: Final = tuple(chain.from_iterable(_guardrail_rows(message) for message in messages))
+        projected: Final = {**data, "messages": [row for row, _ in rows]}
+        guarded: Final = await self.process_input_messages(projected, guardrail, logging_obj)
+        returned: Final = as_object_list(guarded.get("messages"))
+        if returned is None or len(returned) != len(rows):
+            raise unappliable_request_rewrite(guardrail.guardrail_name)
+
+        def restore(index: int) -> Mapping[str, object]:
+            row: Final = as_str_mapping(returned[index])
+            if row is None:
+                raise unappliable_request_rewrite(guardrail.guardrail_name)
+            if not index or not rows[index - 1][1]:
+                return row
+            note: Final = as_str_mapping(returned[index - 1])
+            if note is None or note.get("role") != "assistant" or row.get("role") != "assistant":
+                raise unappliable_request_rewrite(guardrail.guardrail_name)
+            commentary: Final = note.get("content")
+            if not isinstance(commentary, str):
+                raise unappliable_request_rewrite(guardrail.guardrail_name)
+            fields: Final = as_str_mapping(row.get("provider_specific_fields")) or {}
+            return {**row, "provider_specific_fields": {**fields, "commentary": commentary}}
+
+        data.update({**guarded, "messages": [restore(i) for i, (_, is_note) in enumerate(rows) if not is_note]})
         return data
 
     def _not_run_reason(
@@ -413,7 +455,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
     async def _apply_guardrail_responses_to_input_texts(
         self,
-        messages: list[dict[str, object]],
+        messages: Sequence[Mapping[str, object]],
         responses: list[str],
         task_mappings: list[MessageTextSlot],
     ) -> None:
@@ -434,7 +476,9 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
             if isinstance(content, str) and content_idx_optional is None:
                 # Replace string content with guardrail response
-                messages[msg_idx]["content"] = guardrail_response
+                message = messages[msg_idx]
+                if isinstance(message, dict):
+                    message["content"] = guardrail_response
 
             elif isinstance(content, list) and len(mapping) == 3:
                 content[mapping[1]]["speech_metadata"] = with_speech_style(
@@ -843,32 +887,6 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         _, error_obj = sse_error_payload(exc)
         return (f'data: {{"error": {json.dumps(error_obj)}}}\n\n'.encode(),)
 
-    @staticmethod
-    def _accumulate_string_content_by_choice_index(
-        responses_so_far: list["ModelResponseStream"],
-    ) -> dict[int, str]:
-        """Accumulate raw string ``delta.content`` per choice, keyed by
-        ``StreamingChoices.index`` (not enumerate position, which collapses to 0
-        when each chunk carries a single non-zero-indexed choice for ``n > 1``).
-
-        Only string content participates; list-of-blocks content is out of scope
-        for the incremental transform path. Reads ``responses_so_far`` without
-        mutating it so it stays a correct raw accumulator across rounds.
-        """
-        accumulated: Final[dict[int, str]] = {}
-        for response in responses_so_far:
-            for choice in response.choices:
-                if isinstance(choice, litellm.StreamingChoices):
-                    content = choice.delta.content
-                elif isinstance(choice, litellm.Choices):
-                    content = choice.message.content
-                else:
-                    continue
-                if isinstance(content, str) and content:
-                    idx = getattr(choice, "index", 0) or 0
-                    accumulated[idx] = accumulated.get(idx, "") + content
-        return accumulated
-
     async def _process_streaming_transform(
         self,
         *,
@@ -886,8 +904,12 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         re-derives the raw accumulated text every round (so a rewrite guardrail
         always sees consistent input) and hands the result back out of band.
         """
-        raw_by_index: Final = self._accumulate_string_content_by_choice_index(responses_so_far)
-        if not raw_by_index:
+        combined: Final = self._combine_streaming_texts(responses_so_far)
+        raw_by_index: Final = {idx: text for (idx, position), text in combined.items() if position is None and text}
+        commentary: Final = {
+            idx: text for (idx, position), text in combined.items() if position == _COMMENTARY_CONTENT_POSITION
+        }
+        if not raw_by_index and not commentary:
             sink.mutated_text_per_choice = {}
             sink.holdback_per_choice = {}
             return
@@ -899,7 +921,8 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         # wrong choice indices when we rebuild the sink dicts by
         # ``enumerate(indices)``.
         indices: Final = sorted(raw_by_index.keys())
-        texts_to_check: Final = [raw_by_index[i] for i in indices]
+        commentary_indices: Final = sorted(commentary)
+        texts_to_check: Final = [*(raw_by_index[i] for i in indices), *(commentary[i] for i in commentary_indices)]
 
         if request_data is None:
             request_data = {"responses": responses_so_far}
@@ -936,6 +959,9 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         sink.mutated_text_per_choice = {
             idx: returned_texts[i] for i, idx in enumerate(indices) if i < len(returned_texts)
         }
+        sink.commentary_per_choice = dict(  # rebind-ok: the streaming hook reads rewrites from this output parameter
+            zip(commentary_indices, returned_texts[len(indices) :])
+        )
         sink.holdback_per_choice = {
             indices[i]: coerce_stream_holdback_value(holdback[i]) for i in range(len(indices)) if i < len(holdback)
         }
@@ -1003,6 +1029,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                     content = choice.message.content
                 else:
                     continue
+
+                if (commentary := message_commentary(choice_payload(choice))) is not None:
+                    commentary_key = (choice.index, _COMMENTARY_CONTENT_POSITION)
+                    combined_texts[commentary_key] = combined_texts.get(commentary_key, "") + commentary
 
                 if (refusal := choice_refusal(choice)) is not None:
                     refusal_key: tuple[int, int | None] = (choice.index, _REFUSAL_CONTENT_POSITION)
@@ -1105,6 +1135,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             texts_to_check.append(refusal)
             text_task_mappings.append((choice_idx, _REFUSAL_CONTENT_POSITION))
 
+        if (commentary := message_commentary(choice_payload(choice))) is not None:
+            texts_to_check.append(commentary)
+            text_task_mappings.append((choice_idx, _COMMENTARY_CONTENT_POSITION))
+
         # Process tool calls if they exist
         if tool_calls is not None and isinstance(tool_calls, list):
             for tool_call_idx, tool_call in enumerate(tool_calls):
@@ -1153,6 +1187,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             content_idx_optional = cast(int | None, mapping[1])
 
             choice = cast(Choices, response.choices[choice_idx])
+
+            if content_idx_optional == _COMMENTARY_CONTENT_POSITION:
+                write_message_commentary(choice.message, guardrail_response)
+                continue
 
             if content_idx_optional == _REFUSAL_CONTENT_POSITION:
                 _write_choice_refusal(choice, guardrail_response)
@@ -1392,6 +1430,14 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 else:
                     continue
 
+                commentary_key = (choice.index, _COMMENTARY_CONTENT_POSITION)
+                payload = choice_payload(choice)
+                if commentary_key in guardrail_map and message_commentary(payload) is not None:
+                    write_message_commentary(
+                        payload, "" if commentary_key in already_set else guardrail_map[commentary_key]
+                    )
+                    already_set[commentary_key] = True
+
                 refusal_key: tuple[int, int | None] = (choice.index, _REFUSAL_CONTENT_POSITION)
                 if refusal_key in guardrail_map and choice_refusal(choice) is not None:
                     _write_choice_refusal(choice, "" if refusal_key in already_set else guardrail_map[refusal_key])
@@ -1537,10 +1583,21 @@ def _chat_sse_chunk(payload: _BlockedChunk) -> bytes:
     return f"data: {json.dumps(payload)}\n\n".encode()
 
 
+def _guardrail_rows(message: Mapping[str, object]) -> Iterator[tuple[Mapping[str, object], bool]]:
+    commentary: Final = message_commentary(message) if message.get("role") == "assistant" else None
+    if commentary is None:
+        yield message, False
+        return
+    fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
+    yield {"role": "assistant", "content": commentary}, True
+    yield {**message, "provider_specific_fields": {k: v for k, v in fields.items() if k != "commentary"}}, False
+
+
 def _choice_has_content_to_scan(choice: Choices | StreamingChoices) -> bool:
     body: Final = choice.message if isinstance(choice, Choices) else choice.delta
     return (
-        choice_refusal(choice) is not None
+        message_commentary(body) is not None
+        or choice_refusal(choice) is not None
         or (isinstance(body.content, str) and bool(body.content))
         or (isinstance(body.tool_calls, list) and len(body.tool_calls) > 0)
         or bool(anthropic_server_tool_call_params(body))
@@ -1555,6 +1612,8 @@ def _choice_rewritable_texts(choice: Choices | StreamingChoices) -> Iterator[tup
     content: Final = stream_item_field(choice_payload(choice), "content")
     if isinstance(content, str):
         yield (choice.index, None), content
+    if (commentary := message_commentary(choice_payload(choice))) is not None:
+        yield (choice.index, _COMMENTARY_CONTENT_POSITION), commentary
     refusal: Final = stream_item_field(choice_payload(choice), _REFUSAL_FIELD)
     if isinstance(refusal, str):
         yield (choice.index, _REFUSAL_CONTENT_POSITION), refusal

@@ -8,7 +8,7 @@ import copy
 import json
 import os
 import re
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Final, Literal
@@ -689,15 +689,14 @@ async def test_logging_only_does_not_mask_pre_call_request(mock_user_api_key, mo
     presidio_guardrail.check_pii = mock_check_pii
 
     original_text = "My phone is 555-123-4567"
-    test_data = {
-        "messages": [{"role": "user", "content": original_text}],
-        "model": "gpt-4",
-    }
 
     result = await presidio_guardrail.async_pre_call_hook(
         user_api_key_dict=mock_user_api_key,
         cache=mock_cache,
-        data=test_data,
+        data={
+            "messages": [{"role": "user", "content": original_text}],
+            "model": "gpt-4",
+        },
         call_type="completion",
     )
 
@@ -1735,12 +1734,6 @@ async def test_pii_tokens_stored_in_metadata_not_top_level(presidio_guardrail):
     mock_user_api_key = UserAPIKeyAuth(api_key="test-key")
     mock_cache = DualCache()
 
-    test_data = {
-        "messages": [{"role": "user", "content": "My name is John and my phone is 555-123-4567"}],
-        "model": "claude-haiku-4-5-20251001",
-        "metadata": {},
-    }
-
     async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
         # Simulate PII masking with token storage (mimics real anonymize_text behavior)
         if request_data is not None and output_parse_pii:
@@ -1760,7 +1753,11 @@ async def test_pii_tokens_stored_in_metadata_not_top_level(presidio_guardrail):
     result = await guardrail.async_pre_call_hook(
         user_api_key_dict=mock_user_api_key,
         cache=mock_cache,
-        data=test_data,
+        data={
+            "messages": [{"role": "user", "content": "My name is John and my phone is 555-123-4567"}],
+            "model": "claude-haiku-4-5-20251001",
+            "metadata": {},
+        },
         call_type="completion",
     )
 
@@ -6902,7 +6899,8 @@ class _InMemoryPresidioTransport(asyncio.Transport):
             self._analyzed.put_nowait(analyze_request)
             return _card_and_email_spans(analyze_request.get("text") or "")
         assert path == "/anonymize", path
-        return _PresidioAnonymizeReply(text=_ANONYMIZE_REQUEST.validate_json(body)["text"], items=())
+        request: Final = _ANONYMIZE_REQUEST.validate_json(body)
+        return _PresidioAnonymizeReply(text=request["text"].replace(_EMAIL, "<EMAIL_ADDRESS>"), items=())
 
     def writelines(self, list_of_data: Iterable[bytes | bytearray | memoryview]) -> None:
         self.write(b"".join(bytes(chunk) for chunk in list_of_data))
@@ -6951,28 +6949,28 @@ def _drain(analyzed: asyncio.Queue[PresidioAnalyzeRequest]) -> tuple[PresidioAna
     return tuple(analyzed.get_nowait() for _ in range(analyzed.qsize()))
 
 
-def _guardrail_with_in_memory_presidio(
-    analyzed: asyncio.Queue[PresidioAnalyzeRequest],
-) -> OPTIONAL_PresidioPIIMasking:
+@asynccontextmanager
+async def _guardrail_with_in_memory_presidio(
+    analyzed: asyncio.Queue[PresidioAnalyzeRequest], *, apply_to_output: bool = False
+) -> AsyncGenerator[OPTIONAL_PresidioPIIMasking]:
     guardrail: Final = OPTIONAL_PresidioPIIMasking(
         pii_entities_config=_BLOCK_CARD_MASK_EMAIL,
+        apply_to_output=apply_to_output,
         presidio_analyzer_api_base="http://presidio-analyzer.test/",
         presidio_anonymizer_api_base="http://presidio-anonymizer.test/",
     )
-    guardrail._http_session = aiohttp.ClientSession(connector=_InMemoryPresidioConnector(analyzed))
-    return guardrail
+    async with aiohttp.ClientSession(connector=_InMemoryPresidioConnector(analyzed)) as session:
+        guardrail._http_session = session
+        yield guardrail
 
 
 @pytest.mark.asyncio
 async def test_check_pii_raises_blocked_entity_for_card() -> None:
     text: Final = f"My credit card number is {_CARD_NUMBER} and my email is {_EMAIL}"
     analyzed: Final[asyncio.Queue[PresidioAnalyzeRequest]] = asyncio.Queue()
-    guardrail: Final = _guardrail_with_in_memory_presidio(analyzed)
-    try:
+    async with _guardrail_with_in_memory_presidio(analyzed) as guardrail:
         with pytest.raises(BlockedPiiEntityError) as excinfo:
             await guardrail.check_pii(text=text, output_parse_pii=True, presidio_config=None, request_data={})
-    finally:
-        await guardrail._close_http_session()
 
     analyze_requests: Final = _drain(analyzed)
     assert len(analyze_requests) == 1
@@ -6988,8 +6986,7 @@ async def test_pre_call_hook_raises_blocked_entity_for_card_message(
 ) -> None:
     user_text: Final = f"My credit card is {_CARD_NUMBER} and my email is {_EMAIL}."
     analyzed: Final[asyncio.Queue[PresidioAnalyzeRequest]] = asyncio.Queue()
-    guardrail: Final = _guardrail_with_in_memory_presidio(analyzed)
-    try:
+    async with _guardrail_with_in_memory_presidio(analyzed) as guardrail:
         with pytest.raises(BlockedPiiEntityError) as excinfo:
             await guardrail.async_pre_call_hook(
                 user_api_key_dict=mock_user_api_key,
@@ -7003,14 +7000,71 @@ async def test_pre_call_hook_raises_blocked_entity_for_card_message(
                 },
                 call_type="completion",
             )
-    finally:
-        await guardrail._close_http_session()
 
     analyze_requests: Final = _drain(analyzed)
     assert user_text in [payload.get("text") for payload in analyze_requests]
     assert all(set(payload.get("entities") or ()) == set(_BLOCK_CARD_MASK_EMAIL) for payload in analyze_requests)
     assert excinfo.value.entity_type == PiiEntityType.CREDIT_CARD
     assert excinfo.value.guardrail_name == guardrail.guardrail_name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("logging_only", [False, True])
+async def test_presidio_masks_assistant_commentary_in_chat_history(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache, logging_only: bool
+) -> None:
+    message: Final = {
+        "role": "assistant",
+        "content": '{"ok":true}',
+        "provider_specific_fields": {"commentary": f"Checking {_EMAIL}", "other": "preserved"},
+    }
+    data: Final = dict[str, object](messages=[message])
+    async with _guardrail_with_in_memory_presidio(asyncio.Queue()) as guardrail:
+        if logging_only:
+            await guardrail.async_logging_hook(data, None, "acompletion")
+        else:
+            await guardrail.async_pre_call_hook(mock_user_api_key, mock_cache, data, "acompletion")
+
+    assert message == {
+        "role": "assistant",
+        "content": '{"ok":true}',
+        "provider_specific_fields": {"commentary": "Checking <EMAIL_ADDRESS>", "other": "preserved"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_presidio_masks_chat_reply_commentary_and_preserves_the_json_answer(
+    mock_user_api_key: UserAPIKeyAuth, stream: bool
+) -> None:
+    from litellm.llms.base_llm.base_model_iterator import convert_model_response_to_streaming
+
+    reply: Final = ModelResponse(
+        choices=[
+            Choices(
+                message=Message(
+                    role="assistant",
+                    content='{"ok":true}',
+                    provider_specific_fields={"commentary": f"Checking {_EMAIL}", "other": "preserved"},
+                )
+            )
+        ]
+    )
+
+    async def filtered_message(guardrail: OPTIONAL_PresidioPIIMasking) -> Delta | Message:
+        if stream:
+            (chunk,) = await _drain_output_masking(guardrail, (convert_model_response_to_streaming(reply),))
+            assert isinstance(chunk, ModelResponseStream)
+            return chunk.choices[0].delta
+        masked: Final = await guardrail.async_post_call_success_hook({}, mock_user_api_key, reply)
+        assert isinstance(masked, ModelResponse)
+        return masked.choices[0].message
+
+    async with _guardrail_with_in_memory_presidio(asyncio.Queue(), apply_to_output=True) as guardrail:
+        message: Final = await filtered_message(guardrail)
+
+    assert message.content == '{"ok":true}'
+    assert message.provider_specific_fields == {"commentary": "Checking <EMAIL_ADDRESS>", "other": "preserved"}
 
 
 @pytest.mark.asyncio

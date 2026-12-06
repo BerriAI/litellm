@@ -7,6 +7,7 @@ import io
 import json
 import logging
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
+from itertools import chain
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -1876,18 +1877,26 @@ class TestStreamingTransform:
             assert received[0] == received[0].lower()
         assert guardrail.received_texts[-1] == ["aa bb cc"]
 
-    def test_accumulate_keys_by_choice_index_not_position(self):
-        """Single-choice chunks carrying a non-zero .index (n>1 streaming) must be
-        keyed by index, not enumerate position (which would collapse to 0)."""
-        handler = OpenAIChatCompletionsHandler()
-        chunks = [
-            _stream_chunk("hello", index=1),
-            _stream_chunk(" world", index=1),
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("parts", [("hello", " world"), (None, None)])
+    async def test_incremental_stream_keeps_commentary_on_its_original_choice(
+        self, parts: tuple[str | None, str | None]
+    ) -> None:
+        chunks: Final = [
+            _stream_chunk(parts[0], index=1),
+            _stream_chunk(parts[1], index=1, finish_reason="stop"),
         ]
-
-        accumulated = handler._accumulate_string_content_by_choice_index(chunks)
-
-        assert accumulated == {1: "hello world"}
+        chunks[-1].choices[0].delta.provider_specific_fields = {"commentary": "private note"}
+        delivered: Final = await _drive_stream(UnifiedLLMGuardrails(), _StreamingTextGuardrail(), chunks)
+        choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in delivered))
+        assert {choice.index for choice in choices} == {1}
+        assert (
+            "".join(choice.delta.content or "" for choice in choices) == "".join(part or "" for part in parts).upper()
+        )
+        assert [
+            choice.delta.provider_specific_fields for choice in choices if choice.delta.provider_specific_fields
+        ] == [{"commentary": "PRIVATE NOTE"}]
+        assert choices[-1].finish_reason == "stop"
 
     @pytest.mark.asyncio
     async def test_terminal_chunk_not_guardrailed_twice(self):

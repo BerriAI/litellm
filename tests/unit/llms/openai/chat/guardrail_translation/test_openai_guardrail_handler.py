@@ -2061,6 +2061,53 @@ class StructuredRedactionGuardrail(CustomGuardrail):
         return inputs
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("structured", [True, False])
+async def test_replayed_commentary_masked_without_changing_answer_or_other_fields(structured: bool) -> None:
+    guardrail: Final = (
+        StructuredRedactionGuardrail()
+        if structured
+        else TestOpenAIChatCompletionsHandlerStreamingOutput._world_masking_guardrail()
+    )
+    marker, masked = ("POISON", "[BLOCKED]") if structured else ("world", "[MASKED]")
+    message: Final = {
+        "role": "assistant",
+        "content": '{"ok":true}',
+        "provider_specific_fields": {"commentary": f"Checking {marker}", "phase": "final_answer"},
+    }
+    result: Final = await OpenAIChatCompletionsHandler().process_input_messages({"messages": [message]}, guardrail)
+    assert result["messages"] == [
+        {**message, "provider_specific_fields": {"commentary": f"Checking {masked}", "phase": "final_answer"}}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_returned_commentary_masked_without_changing_final_answer(streaming: bool) -> None:
+    fields: Final = {"commentary": "Checking world", "phase": "final_answer"}
+    answer: Final = '{"ok":true}'
+    handler: Final = OpenAIChatCompletionsHandler()
+    guardrail: Final = TestOpenAIChatCompletionsHandlerStreamingOutput._world_masking_guardrail()
+    if streaming:
+        chunks: Final = [
+            ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(content=answer))]),
+            ModelResponseStream(
+                choices=[StreamingChoices(index=1, delta=Delta(provider_specific_fields=fields), finish_reason="stop")]
+            ),
+        ]
+        await handler.process_output_streaming_response(chunks, guardrail, deliver_ended_stream_rewrites=True)
+        assert chunks[0].choices[0].delta.content == answer
+        returned_fields = chunks[1].choices[0].delta.provider_specific_fields
+    else:
+        response: Final = ModelResponse(
+            choices=[Choices(message=Message(content=answer, provider_specific_fields=fields))]
+        )
+        guarded: Final = await handler.process_output_response(response, guardrail)
+        assert guarded.choices[0].message.content == answer
+        returned_fields = guarded.choices[0].message.provider_specific_fields
+    assert returned_fields == {"commentary": "Checking [MASKED]", "phase": "final_answer"}
+
+
 class ToolSynthesizingGuardrail(CustomGuardrail):
     """Appends its own function tool to whatever tools it was given, like a
     retrieval/recovery guardrail that injects a tool the model can later call."""

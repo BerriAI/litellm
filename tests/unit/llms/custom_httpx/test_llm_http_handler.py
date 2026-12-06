@@ -8696,7 +8696,8 @@ def _replayed_assistant_turn(function_id: str, custom_id: str) -> dict[str, obje
 
     assistant: Final = {
         "role": "assistant",
-        "content": "Checking.Done.",
+        "content": "Done.",
+        "provider_specific_fields": {"commentary": "Checking."},
         "tool_calls": [
             {"id": function_id, "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
             {"id": custom_id, "type": "function", "function": {"name": "apply_patch", "arguments": "*** Begin Patch"}},
@@ -8720,9 +8721,10 @@ def _replayed_assistant_turn(function_id: str, custom_id: str) -> dict[str, obje
     )
     return {
         **assistant,
-        "provider_specific_fields": dict(
-            history.replay_fields(output_items, assistant, completed=True, first_message_only=False)
-        ),
+        "provider_specific_fields": {
+            "commentary": "Checking.",
+            **history.replay_fields(output_items, assistant, completed=True, first_message_only=False),
+        },
     }
 
 
