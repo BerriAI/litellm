@@ -15,8 +15,9 @@ use litellm_app::mcp::credentials::{
 };
 use litellm_app::mcp::server_credentials::{
     CredentialServerSecrets, SecretFailure, ServerCredentialResolver, ServerSecret, ServerSecrets,
-    published_signing_keys, server_signing_keys, signing_server,
+    SignerJwks, published_signing_keys, server_signing_keys, signing_server,
 };
+use litellm_app::oauth::UpstreamSigningKeys;
 use litellm_app::secrets::{CredentialService, PlaintextCache};
 use litellm_domain::authz::AuthMethod;
 use litellm_domain::credential::{CredentialKind, credential_aad};
@@ -43,10 +44,11 @@ use litellm_ports::credentials::{
 use litellm_ports::mcp::{
     AwsIdentity, BuiltHeaders, ClientKey, CredentialSource, CredentialUser, CredentialUsers,
     HeaderBuildFailure, HeaderRequest, InboundHeaders, OAuthClientSecret, OutboundHeaders,
-    SigningKeyRow, SigningKeyState, SubjectToken, UpstreamHeaders, UpstreamSecret,
-    UpstreamTokenError, UpstreamTokens, UserCredentialError,
+    ServerRepoError, SigningKeyRepo, SigningKeyRow, SigningKeyState, SubjectToken,
+    UpstreamHeaders, UpstreamSecret, UpstreamTokenError, UpstreamTokens, UserCredentialError,
 };
 use litellm_ports::secrets::{Envelope, KekId, SealedRecord, SecretError, SecretResolver};
+use litellm_ports::tenancy::AuditEntry;
 use litellm_util::secret::SecretValue;
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -2250,4 +2252,110 @@ async fn an_unreadable_current_key_leaves_the_server_set_with_its_other_keys_and
     assert_eq!(kids(&keys), ["next"]);
     let text = logs.text();
     assert!(text.contains("mcp_jwt_signer_key_unpublishable"), "{text}");
+}
+
+/// The key store a `SignerJwks` reads: the rotated rows it holds, and every list of servers it
+/// was asked about.
+#[derive(Clone, Default)]
+struct RotatedKeys {
+    rows: Arc<Mutex<Vec<SigningKeyRow>>>,
+    asked: Arc<Mutex<Vec<Vec<McpServerId>>>>,
+}
+
+impl SigningKeyRepo for RotatedKeys {
+    async fn signing_keys(
+        &self,
+        server: McpServerId,
+    ) -> Result<Vec<SigningKeyRow>, ServerRepoError> {
+        let rows = self.rows.lock().unwrap();
+        Ok(rows.iter().filter(|row| row.server == server).cloned().collect())
+    }
+
+    async fn published_signing_keys(
+        &self,
+        servers: &[McpServerId],
+    ) -> Result<Vec<SigningKeyRow>, ServerRepoError> {
+        self.asked.lock().unwrap().push(servers.to_vec());
+        let rows = self.rows.lock().unwrap();
+        Ok(rows
+            .iter()
+            .filter(|row| servers.contains(&row.server))
+            .cloned()
+            .collect())
+    }
+
+    async fn add_next_signing_key(
+        &self,
+        _: &AuditEntry,
+        _: McpServerId,
+        _: CredentialId,
+        _: UserId,
+    ) -> Result<SigningKeyRow, ServerRepoError> {
+        Err(ServerRepoError::Db("the JWKS source never writes".to_owned()))
+    }
+
+    async fn promote_signing_key(
+        &self,
+        _: &AuditEntry,
+        _: McpServerId,
+        _: CredentialId,
+        _: UserId,
+        _: Duration,
+    ) -> Result<McpServerRow, ServerRepoError> {
+        Err(ServerRepoError::Db("the JWKS source never writes".to_owned()))
+    }
+}
+
+/// Ruling 51: `SignerJwks::server_keys` finds an active signer among the platform's and every
+/// organization's servers and publishes its current, next and open retired keys. Every other id
+/// (a static server, a disabled signer, an unknown id) gets `None` without the key store being
+/// asked, and the shared set keeps holding the platform signer's keys only.
+#[tokio::test]
+async fn server_keys_publish_active_signers_of_any_owner_and_never_ask_the_store_for_another_id() {
+    let secrets = Secrets::default();
+    let mut world = World::new();
+    let platform = server(None, jwt_signer_auth());
+    secrets.give(&platform, Ok(pem_key(&rsa_pem(), Some("platform-current"))));
+    let organization = server(Some(world.org), jwt_signer_auth());
+    secrets.give(&organization, Ok(pem_key(&rsa_pem(), Some("org-current"))));
+    let org_next = CredentialId::new(Ulid::new());
+    secrets.give_credential(org_next, Ok(pem_key(&rsa_pem(), Some("org-next"))));
+    let static_server = server(None, static_key());
+    let mut disabled = server(Some(world.org), jwt_signer_auth());
+    disabled.def.approval_status = ApprovalStatus::Disabled;
+    secrets.give(&disabled, Ok(pem_key(&rsa_pem(), Some("disabled-current"))));
+    let store = RotatedKeys::default();
+    store
+        .rows
+        .lock()
+        .unwrap()
+        .push(rotated(&organization, org_next, SigningKeyState::Next));
+    world.mcp_global.servers = vec![platform.clone(), static_server.clone()];
+    world.mcp_org.servers = vec![organization.clone(), disabled.clone()];
+    let jwks = SignerJwks::new(secrets.clone(), store.clone(), world.publish().await);
+
+    let org_keys = jwks
+        .server_keys(organization.id)
+        .await
+        .expect("an active organization signer");
+    assert_eq!(kids(&org_keys), ["org-current", "org-next"]);
+    let platform_keys = jwks
+        .server_keys(platform.id)
+        .await
+        .expect("an active platform signer");
+    assert_eq!(kids(&platform_keys), ["platform-current"]);
+    assert_eq!(
+        *store.asked.lock().unwrap(),
+        vec![vec![organization.id], vec![platform.id]]
+    );
+    for refused in [static_server.id, disabled.id, McpServerId::new(Ulid::new())] {
+        assert!(jwks.server_keys(refused).await.is_none(), "{refused}");
+    }
+    assert_eq!(
+        store.asked.lock().unwrap().len(),
+        2,
+        "a refused id never reaches the key store"
+    );
+    let shared = jwks.keys().await;
+    assert_eq!(kids(&shared), ["platform-current"]);
 }
