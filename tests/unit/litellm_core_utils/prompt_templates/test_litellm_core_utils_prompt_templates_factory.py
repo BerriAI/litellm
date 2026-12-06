@@ -6967,6 +6967,44 @@ def test_thought_signatures_are_kept_for_a_gemini_target(model, custom_llm_provi
     )
 
 
+@pytest.mark.parametrize(
+    ("model", "base_model", "api_base"),
+    [
+        ("vertex_ai/1234567890", "vertex_ai/gemini-3.8-flash", None),
+        ("vertex_ai/1234567890", None, "https://10.96.32.8"),
+        ("vertex_ai/1234567890", None, None),
+        ("litellm_proxy/g38flash", None, None),
+    ],
+)
+def test_thought_signatures_are_kept_for_a_target_that_routes_to_gemini_without_gemini_in_its_name(
+    model, base_model, api_base
+):
+    assert (
+        messages_without_foreign_thought_signatures(
+            "acompletion", model, _signed_tool_turn("call_1"), None, base_model=base_model, api_base=api_base
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model", "api_base"),
+    [
+        ("vertex_ai/claude-sonnet-4-5", None, "https://10.96.32.8"),
+        ("openai/1234567890", "gemini/gemini-3.8-flash", "https://10.96.32.8"),
+    ],
+)
+def test_thought_signatures_are_cut_for_a_non_gemini_target_whatever_its_base_model_or_api_base(
+    model, base_model, api_base
+):
+    stripped = messages_without_foreign_thought_signatures(
+        "acompletion", model, _signed_tool_turn("call_1"), None, base_model=base_model, api_base=api_base
+    )
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+
+
 def test_messages_without_signed_tool_call_ids_are_left_alone_for_a_non_gemini_target():
     messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi there!"}]
 

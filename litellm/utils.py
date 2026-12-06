@@ -901,8 +901,24 @@ def _target_provider(model: str, declared: object) -> str | None:
         return None
 
 
+def _keeps_thought_signatures(model: str, provider: str | None, base_model: object, api_base: object) -> bool:
+    if provider == "litellm_proxy" or _is_gemini_model(model, provider):
+        return True
+    if provider not in ("vertex_ai", "vertex_ai_beta"):
+        return False
+    from litellm.llms.vertex_ai.common_utils import uses_vertex_gemini_api
+
+    return uses_vertex_gemini_api(model.removeprefix(f"{provider}/"), {"base_model": base_model, "api_base": api_base})
+
+
 def messages_without_foreign_thought_signatures(
-    call_type: str, model: object, messages: object, custom_llm_provider: object
+    call_type: str,
+    model: object,
+    messages: object,
+    custom_llm_provider: object,
+    *,
+    base_model: object = None,
+    api_base: object = None,
 ) -> Sequence[object] | None:
     """Messages with Gemini thought signatures cut from tool call ids, or None when the call's target keeps them.
 
@@ -919,7 +935,9 @@ def messages_without_foreign_thought_signatures(
         tool_call_id is not None and THOUGHT_SIGNATURE_SEPARATOR in tool_call_id
         for tool_call_id in itertools.chain.from_iterable(map(_tool_call_ids, message_list))
     )
-    if not signed or _is_gemini_model(model, _target_provider(model, custom_llm_provider)):
+    if not signed or _keeps_thought_signatures(
+        model, _target_provider(model, custom_llm_provider), base_model, api_base
+    ):
         return None
     verbose_logger.debug("Removing thought signatures from tool call IDs for non-Gemini model %s", model)
     return [_unsigned_message(message, THOUGHT_SIGNATURE_SEPARATOR) for message in message_list]
@@ -1866,6 +1884,8 @@ def client(original_function):
                 _OPAQUE_VALUE.validate_python(model),
                 _OPAQUE_VALUE.validate_python(kwargs.get("messages")),
                 _OPAQUE_VALUE.validate_python(kwargs.get("custom_llm_provider")),
+                base_model=_OPAQUE_VALUE.validate_python(kwargs.get("base_model")),
+                api_base=_OPAQUE_VALUE.validate_python(kwargs.get("api_base")),
             )
             if signature_free_messages is not None:
                 kwargs["messages"] = signature_free_messages
@@ -2150,6 +2170,8 @@ def client(original_function):
                 _OPAQUE_VALUE.validate_python(model),
                 _OPAQUE_VALUE.validate_python(kwargs.get("messages")),
                 _OPAQUE_VALUE.validate_python(kwargs.get("custom_llm_provider")),
+                base_model=_OPAQUE_VALUE.validate_python(kwargs.get("base_model")),
+                api_base=_OPAQUE_VALUE.validate_python(kwargs.get("api_base")),
             )
             if signature_free_messages is not None:
                 kwargs["messages"] = signature_free_messages
