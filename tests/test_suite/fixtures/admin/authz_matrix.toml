@@ -1141,18 +1141,29 @@ rows = [
   ["viewer", "own_team", "JobRuns", "read", "deny"],
   ["billing_admin", "platform", "JobRuns", "read", "deny"],
 
-  # oauth clients (design 8.11.1 oauth_clients:read/write P;M own grants): no use case checks this
-  # resource yet; the rule gives platform_admin alone, platform_viewer is excluded like the other
-  # credential-bearing resources, and a member's own grants are not reachable through it
+  # oauth clients (design 8.11.1 oauth_clients:read/write P;M own grants, ruling 137;
+  # app::oauth::grants::OAuthClientAdmin): a grant family's Target is its owner user and no
+  # organization. platform_admin reads and revokes any user's; every caller its own (self-service,
+  # whatever its role); platform_viewer is excluded from other users' grants like the other
+  # credential-bearing resources; no organization or team role reaches another user's
   ["platform_admin", "platform", "OauthClients", "read", "allow"],
   ["platform_admin", "platform", "OauthClients", "write", "allow"],
+  ["platform_admin", "other_object", "OauthClients", "write", "allow"],
   ["platform_viewer", "platform", "OauthClients", "read", "deny"],
+  ["platform_viewer", "other_object", "OauthClients", "read", "deny"],
+  ["platform_viewer", "own_object", "OauthClients", "read", "allow"],
   ["org_admin", "own_org", "OauthClients", "read", "deny"],
   ["org_admin", "own_org", "OauthClients", "write", "deny"],
+  ["org_admin", "own_org_owner_org_only", "OauthClients", "read", "deny"],
+  ["org_admin", "own_org_owner_org_only", "OauthClients", "write", "deny"],
   ["team_admin", "own_team", "OauthClients", "read", "deny"],
-  ["member", "own_object", "OauthClients", "read", "deny"],
-  ["member", "own_object", "OauthClients", "write", "deny"],
+  ["team_admin", "other_object", "OauthClients", "write", "deny"],
+  ["member", "own_object", "OauthClients", "read", "allow"],
+  ["member", "own_object", "OauthClients", "write", "allow"],
+  ["member", "other_object", "OauthClients", "read", "deny"],
+  ["member", "other_object", "OauthClients", "write", "deny"],
   ["viewer", "own_team", "OauthClients", "read", "deny"],
+  ["viewer", "own_object", "OauthClients", "write", "allow"],
   ["billing_admin", "platform", "OauthClients", "read", "deny"],
 
   # end users, access groups, grants and tenant defaults (design 8.11.2: end_users P;O, access_groups

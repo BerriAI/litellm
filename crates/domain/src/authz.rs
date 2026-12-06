@@ -490,6 +490,11 @@ fn self_service_allows(
             own && matches!(caller, Caller::Session { .. })
         }
         Action::ManageOwnMcpCredential => own,
+        // Design §8.11.1 `oauth-clients` scope M: every user lists and revokes the grants it gave
+        // the gateway's authorization server itself (ruling 137).
+        Action::Read(AdminResource::OauthClients) | Action::Write(AdminResource::OauthClients) => {
+            own
+        }
         Action::Inference
         | Action::Mcp
         | Action::Read(_)

@@ -19,7 +19,7 @@ use futures_util::StreamExt;
 use http::header::RETRY_AFTER;
 use http::{HeaderValue, Method, Request, StatusCode};
 use ipnet::IpNet;
-use litellm_api_http::admin::{mcp_me, mcp_server_ops, mcp_servers, mcp_stdio};
+use litellm_api_http::admin::{mcp_me, mcp_server_ops, mcp_servers, mcp_stdio, oauth_clients};
 use litellm_api_http::inference::AuthHeaderNames;
 use litellm_api_http::mcp::legacy::LegacySessions;
 use litellm_api_http::mcp::public::{self as mcp_public, IpLimiter, PublicRateLimit};
@@ -74,7 +74,7 @@ use litellm_app::mcp::settings::SettingsService;
 use litellm_app::mcp::stdio_inputs::ServerStdioInputs;
 use litellm_app::mcp::stdio_specs::StdioSpecService;
 use litellm_app::oauth::authorize::SnapshotResources;
-use litellm_app::oauth::grants::GatewayAdmission;
+use litellm_app::oauth::grants::{GatewayAdmission, OAuthClientAdmin};
 use litellm_app::secrets::{CredentialService, OrgSealer};
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::ids::{InstanceId, UserId};
@@ -1221,6 +1221,14 @@ pub(crate) async fn admin(
             edge(),
         ))
         .merge(oauth)
+        .merge(oauth_clients::router(
+            auth(),
+            Arc::new(OAuthClientAdmin::new(
+                PgGrants::new(pools),
+                Arc::new(UlidGen),
+            )),
+            edge(),
+        ))
         .merge(mcp_stdio::specs_router(
             auth(),
             Arc::new(StdioSpecService::new(

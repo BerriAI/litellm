@@ -1325,6 +1325,37 @@ fn every_authenticated_user_manages_their_own_mcp_credentials() {
     assert_eq!(authorize(&master, &a, &mine), NOT_PERMITTED);
 }
 
+#[test]
+fn every_user_lists_and_revokes_its_own_oauth_grants_and_only_a_platform_admin_anothers() {
+    let mine = Target {
+        owner_user: Some(user(ME)),
+        ..Target::default()
+    };
+    let theirs = Target {
+        owner_user: Some(user(OTHER)),
+        ..Target::default()
+    };
+    for a in [Action::Read(R::OauthClients), Action::Write(R::OauthClients)] {
+        assert_eq!(authorize(&session(vec![]), &a, &mine), ALLOW, "{a:?}");
+        assert_eq!(
+            authorize(&session(vec![]), &a, &theirs),
+            NOT_PERMITTED,
+            "{a:?}"
+        );
+        let theirs_allowed: Vec<Who> = EVERYONE
+            .into_iter()
+            .filter(|who| authorize(&as_role(*who), &a, &theirs) == ALLOW)
+            .collect();
+        assert_eq!(theirs_allowed, vec![Who::PlatformAdmin], "{a:?}");
+        let key = api_key(&[KeyScope::AdminRead], Some(user(ME)), vec![]);
+        let expected = match a {
+            Action::Read(_) => ALLOW,
+            _ => missing(KeyScope::AdminWrite),
+        };
+        assert_eq!(authorize(&key, &a, &mine), expected, "{a:?}");
+    }
+}
+
 fn gateway_token(scopes: &BTreeSet<OAuthScope>) -> Subject {
     Subject {
         caller: Caller::External {
