@@ -7,6 +7,7 @@ their budget, and the hidden params the returned stream carries.
 Scripted streams are async iterators of raw SSE byte frames (``streaming_helpers.anthropic_stream``).
 """
 
+import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Final
 
@@ -799,7 +800,9 @@ async def test_an_unrecognized_frame_before_content_is_held_and_leaves_the_retry
     assert host.deployments_called() == ["a", "a"]
 
 
-async def test_a_split_error_frame_after_a_live_message_start_is_retried(make_core: MakeCore, host: ScriptedHost) -> None:
+async def test_a_split_error_frame_after_a_live_message_start_is_retried(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
     frame = error_frame()
     host.answer("openai/a", anthropic_stream(MESSAGE_START, frame[:30], frame[30:]), answered_ok())
     core = make_core(model_list=[deployment("a", "a")], num_retries=2)
@@ -1296,3 +1299,44 @@ async def test_a_fallback_groups_retried_stream_with_a_split_error_frame_carries
     assert host.deployments_called().count("b") == 2
     assert event_names(frames) == [b"message_start", b"error"]
     assert frame_error_message(frames[1]).startswith(f"{PRIMARY_RATE_LIMITED}{OUTCOME}")
+
+
+# --- streams that end without a terminal event ---------------------------------------------------
+
+
+async def settle_recordings() -> None:
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+async def test_a_stream_that_ends_without_a_terminal_event_is_counted_against_its_deployment(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, text_delta("partial")))
+    core = make_core(model_list=GROUPS_AB, num_retries=0, allowed_fails=5, cooldown_time=60)
+    frames = await collect_bytes(await open_stream(core))
+    await settle_recordings()
+    assert event_names(frames) == [b"message_start", b"content_block_delta"]
+    assert core.health().failures_this_minute("a") == 1
+
+
+async def test_a_stream_that_ends_with_message_stop_is_not_counted_against_its_deployment(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, text_delta("done"), MESSAGE_STOP))
+    core = make_core(model_list=GROUPS_AB, num_retries=0, allowed_fails=0, cooldown_time=60)
+    await collect_bytes(await open_stream(core))
+    await settle_recordings()
+    assert core.health().failures_this_minute("a") == 0
+
+
+async def test_an_error_frame_forwarded_after_content_is_counted_against_its_deployment(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, text_delta("partial"), error_frame()))
+    core = make_core(model_list=GROUPS_AB, num_retries=2, allowed_fails=5, cooldown_time=60)
+    frames = await collect_bytes(await open_stream(core))
+    await settle_recordings()
+    assert frames == [MESSAGE_START, text_delta("partial"), error_frame()]
+    assert host.deployments_called() == ["a"]
+    assert core.health().failures_this_minute("a") == 1
