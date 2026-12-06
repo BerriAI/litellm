@@ -833,6 +833,73 @@ async fn job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_a
     }
 }
 
+/// The license gate of the four fine-tuning rows (design A.2 g06 `ENT`, §8.17.2 "推理全部端点，
+/// 包括 fine-tuning", §8.18.3 D): the reference gates them on a premium license
+/// (`P/fine_tuning_endpoints/endpoints.py:113,265,419,540`); here fine-tuning is core, so a server
+/// that holds no license (state `community`) takes every one of them past authentication to its
+/// handler, and none answers `license_required`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn fine_tuning_routes_are_core_and_an_unlicensed_server_never_answers_license_required() {
+    let live = Live::open("server_fine_tuning_unlicensed", Setup::default()).await;
+    let licenses = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM licenses"#)
+        .fetch_one(live.pool())
+        .await
+        .unwrap();
+    assert_eq!(licenses, 0, "the server holds no license");
+    let state = sqlx::query_scalar!("SELECT state FROM license_state")
+        .fetch_one(live.pool())
+        .await
+        .unwrap();
+    assert_eq!(state, "community");
+
+    let port = live.server.port();
+    let key = live.gateway.key().to_owned();
+    let unlicensed = |reply: &super::p3_wiring::Reply, what: &str| {
+        assert_ne!(reply.status, 403, "{what}: {}", reply.body);
+        assert!(
+            !reply.body.contains("license"),
+            "{what} answered a license refusal: {}",
+            reply.body
+        );
+    };
+    let managed = |prefix: &str| {
+        litellm_domain::managed::ManagedId::generate(prefix, ulid::Ulid::new())
+            .unwrap()
+            .to_string()
+    };
+    for base in ["/v1/fine_tuning/jobs", "/fine_tuning/jobs"] {
+        let listed = send(port, &call_request("GET", base, Some(&key), "")).await;
+        unlicensed(&listed, &format!("GET {base}"));
+        assert_eq!(listed.status, 200, "GET {base}: {}", listed.body);
+        assert!(listed.json()["data"].is_array(), "GET {base}");
+
+        let body = serde_json::json!({"model": "chat-main", "training_file": managed("file")});
+        let created = send(
+            port,
+            &call_request("POST", base, Some(&key), &body.to_string()),
+        )
+        .await;
+        unlicensed(&created, &format!("POST {base}"));
+        assert!(
+            [400, 404].contains(&created.status),
+            "POST {base}: the handler judged the body: {} {}",
+            created.status,
+            created.body
+        );
+
+        let job = managed("ftjob");
+        for (method, path) in [
+            ("GET", format!("{base}/{job}")),
+            ("POST", format!("{base}/{job}/cancel")),
+        ] {
+            let reply = send(port, &call_request(method, &path, Some(&key), "")).await;
+            unlicensed(&reply, &format!("{method} {path}"));
+            assert_eq!(reply.status, 404, "{method} {path}: {}", reply.body);
+        }
+    }
+}
+
 /// The `/{provider}/v1/batches` aliases over the real server (design §8.18.6.4, after the
 /// reference's managed batches): a batch the gateway manages is named by its input file or its
 /// id, so create, get and cancel answer exactly what the unprefixed route answers, and a list
