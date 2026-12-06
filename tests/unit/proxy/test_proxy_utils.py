@@ -4188,7 +4188,7 @@ async def _bridged_stream_refused_after(
 @pytest.mark.asyncio
 async def test_refused_messages_stream_still_bills_its_failure_when_the_client_disconnects_while_it_is_logged(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     from litellm.caching.caching import DualCache
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
     from litellm.proxy.utils import ProxyLogging
@@ -4354,7 +4354,7 @@ async def _eventually(condition: Callable[[], bool]) -> None:
 @pytest.mark.asyncio
 async def test_refused_chat_stream_bills_only_its_failure_when_the_client_disconnects_while_it_is_logged(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     class RefusingHook(CustomLogger):
         async def async_post_call_streaming_iterator_hook(
             self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
@@ -4425,7 +4425,7 @@ async def test_chat_stream_blocked_partway_still_answers_its_block_when_billing_
 @pytest.mark.asyncio
 async def test_chat_stream_blocked_partway_logs_only_its_failure_when_the_client_disconnects_while_it_is_logged(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     class BlockingHook(CustomLogger):
         async def async_post_call_streaming_iterator_hook(
             self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
@@ -4555,7 +4555,7 @@ async def test_chat_stream_a_callback_blocks_after_its_last_chunk_is_billed_once
 @pytest.mark.asyncio
 async def test_chat_stream_a_guardrail_blocks_after_its_last_chunk_keeps_its_success_row_billed_while_it_is_logged(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     success_log_masking: Final = asyncio.Event()
     success_log_released: Final = asyncio.Event()
 
@@ -4595,7 +4595,7 @@ async def test_chat_stream_a_guardrail_blocks_after_its_last_chunk_keeps_its_suc
 @pytest.mark.asyncio
 async def test_drained_chat_stream_blocked_partway_logs_only_its_failure_when_the_client_disconnects_while_it_is_logged(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     class BlockingHook(CustomLogger):
         async def async_post_call_streaming_iterator_hook(
             self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
@@ -4637,7 +4637,7 @@ async def test_drained_chat_stream_blocked_partway_logs_only_its_failure_when_th
 @pytest.mark.asyncio
 async def test_refused_chat_stream_bills_its_failure_once_when_the_client_disconnects_before_the_refusal_is_logged(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     import threading
 
     from litellm.constants import TOKEN_COUNTER_MAX_CONCURRENT_COUNTS
@@ -4659,8 +4659,12 @@ async def test_refused_chat_stream_bills_its_failure_once_when_the_client_discon
 
     class FailureHookRecorder(CustomLogger):
         async def async_post_call_failure_hook(
-            self, request_data, original_exception, user_api_key_dict, traceback_str=None
-        ):
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
             reservation_settled_before_the_failure_report.append(
                 user_api_key_dict.budget_reservation.get("finalized") is True
             )
@@ -4808,8 +4812,10 @@ async def test_refused_rust_bridged_messages_stream_still_bills_its_failure_when
     "provider_close_seconds", [pytest.param(0.0, id="quick-close"), pytest.param(0.5, id="close-outlasts-worker-timeout")]
 )
 async def test_refused_messages_stream_still_bills_its_failure_when_the_client_disconnects_during_the_close(
-    monkeypatch, served_as, provider_close_seconds
-):
+    monkeypatch: pytest.MonkeyPatch,
+    served_as: str,
+    provider_close_seconds: float,
+) -> None:
     from litellm.caching.caching import DualCache
     from litellm.litellm_core_utils import logging_worker
     from litellm.llms.anthropic.messages.native.streaming_iterator import AnthropicMessagesStreamingResponse
@@ -4834,8 +4840,12 @@ async def test_refused_messages_stream_still_bills_its_failure_when_the_client_d
 
     class FailureHookRecorder(CustomLogger):
         async def async_post_call_failure_hook(
-            self, request_data, original_exception, user_api_key_dict, traceback_str=None
-        ):
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
             failure_hooks.append(type(original_exception).__name__)
 
     monkeypatch.setattr(litellm, "callbacks", [RefusingHook(), FailureHookRecorder()])
@@ -4894,8 +4904,9 @@ async def test_refused_messages_stream_still_bills_its_failure_when_the_client_d
     [pytest.param((), id="provider-quiet"), pytest.param((ConnectionResetError("reset"),), id="provider-fails")],
 )
 async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_hangs_up(
-    monkeypatch, provider_failures_after_the_hangup
-):
+    monkeypatch: pytest.MonkeyPatch,
+    provider_failures_after_the_hangup: tuple[Exception, ...],
+) -> None:
     from litellm.caching.caching import DualCache
     from litellm.litellm_core_utils import logging_worker
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -4921,8 +4932,12 @@ async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_han
 
     class FailureHookRecorder(CustomLogger):
         async def async_post_call_failure_hook(
-            self, request_data, original_exception, user_api_key_dict, traceback_str=None
-        ):
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
             failure_hooks.append(type(original_exception).__name__)
             reservation_settled_before_the_failure_report.append(
                 user_api_key_dict.budget_reservation.get("finalized") is True
