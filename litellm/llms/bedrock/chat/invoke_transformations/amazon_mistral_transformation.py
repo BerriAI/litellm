@@ -101,12 +101,14 @@ class AmazonMistralConfig(AmazonInvokeConfig, BaseConfig):
             A string with the response of the LLM
 
         """
-        if "choices" in completion_response:
+        if completion_response.get("choices"):
             outputText = completion_response["choices"][0]["message"]["content"]
-            model_response.choices[0].finish_reason = completion_response["choices"][0]["finish_reason"]
-        elif "outputs" in completion_response:
+            if model_response.choices:
+                model_response.choices[0].finish_reason = completion_response["choices"][0]["finish_reason"]
+        elif completion_response.get("outputs"):
             outputText = completion_response["outputs"][0]["text"]
-            model_response.choices[0].finish_reason = completion_response["outputs"][0]["stop_reason"]
+            if model_response.choices:
+                model_response.choices[0].finish_reason = completion_response["outputs"][0]["stop_reason"]
         else:
             raise BedrockError(message="Unexpected mistral completion response", status_code=400)
 
