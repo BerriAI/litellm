@@ -131,9 +131,20 @@ pyo3::create_exception!(
     "A native database operation failed. The kind attribute is litellm-db's ErrorKind, and unavailable and requeue_safe are the error's is_unavailable and is_requeue_safe."
 );
 
+const TRAILING_DOT_GUIDANCE: &str = "The server certificate names the host with a trailing dot, which hostname verification never matches. Verify the certificate authority only, with sslmode=verify-ca&sslrootcert=<CA file> in the database URL";
+
+fn failure_message(error: &litellm_db::Error) -> String {
+    let report = litellm_error::Report::new(error);
+    if error.certificate_names_host_with_trailing_dot() {
+        format!("{report}. {TRAILING_DOT_GUIDANCE}")
+    } else {
+        report.to_string()
+    }
+}
+
 pub(crate) fn map_error(error: litellm_db::Error) -> PyErr {
     let kind: &'static str = error.kind().into();
-    let failure = RustDatabaseFailure::new_err(litellm_error::Report::new(&error).to_string());
+    let failure = RustDatabaseFailure::new_err(failure_message(&error));
     let decided = Python::attach(|py| {
         let value = failure.value(py);
         value.setattr("kind", kind)?;
@@ -237,5 +248,44 @@ impl RustDatabase {
             },
             |error: PyErr| error,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use rstest::rstest;
+    use rustls::{CertificateError, pki_types::ServerName};
+
+    use super::{TRAILING_DOT_GUIDANCE, failure_message};
+
+    fn name_mismatch(dialed: &str, presented: &str) -> litellm_db::Error {
+        let expected = ServerName::try_from(dialed).expect("a DNS name").to_owned();
+        litellm_db::Error::from(sqlx::Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(CertificateError::NotValidForNameContext {
+                expected,
+                presented: vec![format!("DnsName({presented:?})")],
+            }),
+        )))
+    }
+
+    #[rstest]
+    #[case::trailing_dot(name_mismatch("db.example.com.", "db.example.com."), true)]
+    #[case::another_host(name_mismatch("db.example.com", "other.example.com"), false)]
+    #[case::pool_timeout(litellm_db::Error::from(sqlx::Error::PoolTimedOut), false)]
+    fn names_the_verify_ca_workaround_only_for_a_trailing_dot_certificate(
+        #[case] error: litellm_db::Error,
+        #[case] names_workaround: bool,
+    ) {
+        let message = failure_message(&error);
+
+        assert!(message.starts_with("database query failed"), "{message}");
+        assert_eq!(
+            message.ends_with(TRAILING_DOT_GUIDANCE),
+            names_workaround,
+            "{message}"
+        );
     }
 }
