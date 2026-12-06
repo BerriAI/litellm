@@ -33,6 +33,18 @@ impl KeySpace {
         self.scoped("cache", "team", team, &[digest_hex])
     }
 
+    /// `{prefix}cache_fence:{team:<team>}`: set by a flush of the team's namespace, it refuses the
+    /// buffered cache writes of that team for its lifetime. Outside the namespace's flush glob.
+    pub fn cache_team_fence(&self, team: &str) -> String {
+        self.scoped("cache_fence", "team", team, &[])
+    }
+
+    /// `{prefix}cache_fence:{team:<team>}:<digest_hex>`: set by a delete of one cache key, it
+    /// refuses the buffered writes of that key for its lifetime.
+    pub fn cache_key_fence(&self, team: &str, digest_hex: &str) -> String {
+        self.scoped("cache_fence", "team", team, &[digest_hex])
+    }
+
     /// `{prefix}sess_sum:{team:<team>}:<digest_hex>`; the session summaries of one team share a slot.
     pub fn session_summary(&self, team: &str, digest_hex: &str) -> String {
         self.scoped("sess_sum", "team", team, &[digest_hex])

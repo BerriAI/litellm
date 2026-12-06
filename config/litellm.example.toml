@@ -363,6 +363,13 @@ estimate_margin_permille = 100
 l1_capacity_bytes = 268435456
 # A cache lookup that takes longer is a miss.
 lookup_timeout = "200ms"
+# Buffered writes of the Redis L2 (absent: every entry is written at once). The buffer is written by
+# pipeline when it holds flush_size entries, every flush_interval, and at shutdown. Every instance
+# must carry the same section. flush_size 1 to 10000, flush_interval at most 60s; out of range is
+# refused. Not valid with [cache.object].
+# [cache.redis_batch]
+# flush_size = 100
+# flush_interval = "1s"
 
 [retention]
 # Days request logs are kept for an organization that sets no retention. 0 keeps nothing.

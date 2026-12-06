@@ -1557,3 +1557,36 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 追加任务：Redis L2 写缓冲（2026-12-06，用户裁定 ruling 70）
+
+### Task 57: redis batch 写缓冲（附录 A.3.4 `redis batch（L2 写缓冲）`，§8.5）
+
+**Files:**
+- Modify: `crates/infra-redis/src/cache.rs`（`WriteBatch`、缓冲、按 team 的 pipeline 写出、间隔与停机写出、fence 检查的读、删除先设 fence）
+- Create: `crates/infra-redis/src/lua/cache_put_fenced.lua`、`crates/infra-redis/src/lua/cache_fenced.lua`（现有 lua 目录内的两个脚本）
+- Modify: `crates/infra-redis/src/cache_admin.rs`（`with_write_fence`：清空与删除先设 fence）、`crates/infra-redis/src/client.rs`（`eval_pipeline`、`response_timeout`）、`crates/infra-redis/src/script.rs`（保留源码供 pipeline 的 `EVAL`）、`crates/infra-redis/src/keys.rs`（fence 键）、`crates/infra-redis/src/lib.rs`
+- Modify: `crates/server/src/config.rs`（`[cache.redis_batch]` 与校验）、`crates/server/src/p9_wiring.rs`（L2 装配、`TeamFlush`/`KeyDelete` 丢弃本地缓冲、`write_flusher`）、`crates/server/src/startup.rs`（写出任务挂在后台停止令牌上）、`crates/server/src/ops_wiring.rs`（缓存管理带 fence）、`config/litellm.example.toml`
+- Test: `tests/test_suite/suite/infra_cache/redis.rs`、`tests/test_suite/suite/server/config.rs`
+
+- [x] **Step 1: 测试**：`infra_cache::redis::a_batched_cache_honours_the_store_contract`、`a_full_buffer_is_written_at_once_and_a_partial_one_waits`、`the_interval_and_the_shutdown_write_the_buffer_and_later_writes_go_straight_through`、`a_get_sees_the_buffered_write_over_an_older_stored_entry`、`a_spent_buffered_write_is_neither_returned_nor_written`、`a_namespace_flush_keeps_every_instances_buffered_writes_of_the_team_out`、`a_deleted_key_is_not_brought_back_by_another_instances_buffered_write`、`a_fence_outlives_the_longest_wait_of_a_buffered_write`；`server::config::redis_batch_section_is_refused_out_of_range_and_beside_an_object_l2`（真实 Redis rig 与 check-config）。
+- [x] **Step 2: 实现**（见 Files）。
+- [ ] **Step 3: 编译与运行**：由协调者在编译槽内执行 `cargo test --release --test test_suite -- infra_cache::redis server::config::redis_batch_section`。
+- [x] **Step 4: 回写**：设计附录 A.3.4 拆行（`共 12 项`），状态段后追加 [用户裁定 2026-12-06：ruling 70]，§8.5 追加一条。
+
+### 设计 ↔ 计划对照表（ruling 70 补行）
+
+| 设计条目 | 本计划中的对应 | 归属与说明 |
+|---|---|---|
+| 附录 A.3.4 `redis batch（L2 写缓冲）` 行 | Task 57 | P9，ruling 70 |
+| 附录 A.3.4 ruling 70 段：按条数、间隔、停机以 pipeline 写出 | Task 57 | P9，ruling 70 |
+| 附录 A.3.4 ruling 70 段：引导配置 `[cache.redis_batch]`，越界拒绝不夹取 | Task 57 | P9，ruling 70 |
+| 附录 A.3.4 ruling 70 段：读正确性（缓冲条目经 fence 检查后返回） | Task 57 | P9，ruling 70 |
+| §8.5 清空与删除的失效语义不减弱（fence 先于删除，本地缓冲丢弃） | Task 57 | P9，ruling 70 |
+| 附录 A.3.4 `redis（含 cluster、节点隔离）` 行 | 不在计划内：cluster 与节点隔离不在 ruling 70 范围 | 维持原状态 |
+
+### 双向审查结论（ruling 70）
+
+**核对范围**：设计附录 A.3.4 两行与 ruling 70 段、§8.5 的 ruling 70 条目；本节 Task 57。
+
+**正向**：ruling 70 的每条要求（三种写出触发、配置与校验、读正确性、清空与删除丢弃缓冲且失效语义不减弱、缓冲非计费状态、真实 Redis 用例、拆行）在 Task 57 都有实现与用例。**反向**：Task 57 的每个改动文件都追溯到上表各行，无超范围项。**不匹配清单**：无。

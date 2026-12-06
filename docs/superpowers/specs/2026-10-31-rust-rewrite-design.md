@@ -1960,6 +1960,7 @@ Responses 查缓存之前先验证 `previous_response_id` 的存在、有效期�
 
 - **对象存储缓存**为 L2 `CacheStore` 的另一种实现，由 `[cache.object]` 选择并替代 Redis：对象键 `cache/<team>/<digest_hex>`，元数据携带 `stored_at_ms` 与 `ttl_s`，读取时的剩余 TTL 为权威，过期即 miss 并尽力删除，单对象不超过出口 1 MiB 上限，bucket、主机与凭证只来自引导配置。
 - **清空 team 命名空间（P10 Task 23）必须清空所有层**：`LayeredCacheAdmin` 在 Redis 的 `retire_namespace` 之外，对对象存储 L2（按 `cache/<team>/` 分页列出并限并发删除，页数有上界，到界未完成则报错、整体重试）与语义向量（redis：该 team 的全部命名空间键共用 team hash tag，qdrant：按 `team` payload 过滤删除）逐层调用 `flush_team`，返回的条数为各层之和；任一层失败则整体失败并释放幂等记录。L1 为进程内存，不在跨实例清空范围内。
+- **Redis L2 写缓冲 [用户裁定 2026-12-06：ruling 70]**：配置 `[cache.redis_batch]` 时 L2 写入先进本实例缓冲，按条数、间隔与停机以 pipeline 写出；清空与删除先设 fence 再删，fence 存在时任何实例的缓冲写出都被拒绝，本实例的读在 fence 检查通过时才返回缓冲条目。缓冲只是缓存，不是计费状态。详见附录 A.3.4。
 - **L1 不跨实例清空**：网关没有响应缓存 L1 的跨实例失效通道（MCP 凭证通道只载 MCP 凭证对，配置修订号推进只重建快照而不清缓存条目，P3 Task 14 未设计 L1 失效发布订阅）。清空 team 命名空间只清 Redis、对象存储与语义向量，各实例 L1 中该 team 的条目由其 TTL 自然过期：条目 TTL 在写入时取 `min(缓存 TTL, 组织请求日志保留期, team body_retention_days)`（§8.5 数据保留规则），即 L1 的陈旧窗口不超过该值（group 缓存 TTL 缺省 600 秒），且每次命中仍按当前 principal 与配置快照逐次授权，故被清空后残留的 L1 条目只会返回给仍被授权者，不会越权。需要立即清空时，等价手段是撤销授权或停用 group 的缓存。
 - **语义缓存容量规则**：设计未给出语义条目大小上限，也未规定 Qdrant 向量维度；二者按实现裁定：条目上限与候选数是 `[cache.semantic]` 的校验配置（qdrant 后端要求候选数乘 base64 后的上限不超过出口 1 MiB 应答上限），Qdrant collection 的维度取首个写入向量的维度，维度不符的写入或检索是后端错误，对请求表现为 miss。
 
@@ -9928,12 +9929,13 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 
 #### A.3.4 缓存后端（8）
 
-共 11 项（8 个后端，另有 DualCache、affinity cache、prompt caching cache），Rust 归属 `infra-cache-*`（§8.5）。
+共 12 项（8 个后端，另有 DualCache、affinity cache、prompt caching cache；redis 的 batch 变体按 [用户裁定 2026-12-06：ruling 70] 单列一行），Rust 归属 `infra-cache-*`（§8.5）。
 
 | 项 | 状态 |
 |---|---|
 | local | 已验收（P3 验收，`infra-cache-memory` L1，用例 `infra_cache::*`） |
-| redis（含 cluster、节点隔离、batch） | 实现中（P3 验收基础 redis L2 后端；cluster、节点隔离与 batch 变体不在 P3） |
+| redis（含 cluster、节点隔离） | 实现中（P3 验收基础 redis L2 后端；cluster 与节点隔离变体不在 P3） |
+| redis batch（L2 写缓冲） | 实现中（[用户裁定 2026-12-06：ruling 70]，见下方裁定段；用例 `infra_cache::redis::a_batched_cache_honours_the_store_contract`、`infra_cache::redis::a_full_buffer_is_written_at_once_and_a_partial_one_waits`、`infra_cache::redis::the_interval_and_the_shutdown_write_the_buffer_and_later_writes_go_straight_through`、`infra_cache::redis::a_get_sees_the_buffered_write_over_an_older_stored_entry`、`infra_cache::redis::a_spent_buffered_write_is_neither_returned_nor_written`、`infra_cache::redis::a_namespace_flush_keeps_every_instances_buffered_writes_of_the_team_out`、`infra_cache::redis::a_deleted_key_is_not_brought_back_by_another_instances_buffered_write`、`infra_cache::redis::a_fence_outlives_the_longest_wait_of_a_buffered_write`、`server::config::redis_batch_section_is_refused_out_of_range_and_beside_an_object_l2`，用例已写未运行） |
 | redis-semantic | 实现中（用例 `infra_cache_semantic::redis::redis_namespaces_never_meet`；P9 Task 36，`infra-cache-semantic` 已合入，用例 `infra_cache_semantic::redis::redis_namespaces_never_meet`、`infra_cache_semantic::qdrant::qdrant_namespaces_and_teams_never_meet`；未经检查点运行；live 登记） |
 | valkey-semantic | 已验收（用例 `infra_cache_semantic::redis::redis_namespaces_never_meet`；同 redis-semantic，同一实现） |
 | qdrant-semantic | 实现中（用例 `infra_cache_semantic::qdrant::qdrant_namespaces_and_teams_never_meet`；P9 Task 36，`infra-cache-semantic` 已合入，用例 `infra_cache_semantic::redis::redis_namespaces_never_meet`、`infra_cache_semantic::qdrant::qdrant_namespaces_and_teams_never_meet`；未经检查点运行；live 登记） |
@@ -9945,6 +9947,8 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | prompt caching cache | 已验收（用例 `app::router::prefix_affinity::a_shared_prompt_prefix_returns_to_the_deployment_that_served_it_and_another_prefix_is_drawn_afresh`；由 `prompt_prefix` 亲和承担） |
 
 **状态（实现期回写，P3，计划 D16、D41、Task 14、19）**：P3 验收 local（`infra-cache-memory`，L1，moka 字节加权，LRU 淘汰）与 redis（`infra-redis` 的 L2，值为 team 级 DEK 加密的密文，`cache_get.lua` 返回剩余 TTL）两个后端，用例 `infra_cache::*`（Task 14）与 `app::cache::*`（Task 19，含逐次授权、缓存键与 L2 到 L1 提升）；缓存的授权与键规则见 §8.5 的 P3 回写。redis 的 cluster、节点隔离与 batch 变体、语义缓存（redis、valkey、qdrant）与对象存储缓存（s3、gcs、azure-blob）不在 P3。DualCache 在 P3 以 L1 加 L2 的组合实现，affinity cache 由 `HealthStore` 的亲和映射承担（A.3.6），prompt caching cache 由 `prompt_prefix` 亲和承担。
+
+**[用户裁定 2026-12-06：ruling 70] redis batch = 参考源响应缓存的写缓冲**（`litellm/caching/redis_cache.py` 的 `redis_batch_writing_buffer`、`redis_flush_size` 缺省 100、`async_set_cache_pipeline`，参考源只按条数写出）：Redis L2（`crates/infra-redis/src/cache.rs` 的 `RedisCache`）在配置了引导配置 `[cache.redis_batch]` 时把 `put` 留在本实例内存（同 key 后写覆盖先写），缓冲达到 `flush_size` 条、每隔 `flush_interval`、以及停机时（后台任务停止令牌触发，在推理调用排空之后）按 team 分组、每组一个 pipeline（一个 hash tag，一个 cluster slot）写出；写出时用剩余寿命作 `PX`，已过期的条目丢弃；停机写出后不再缓冲，之后的写直接写 Redis（仍受 fence 约束）。写出失败的条目丢弃（只是之后的 miss），**缓冲条目只是缓存，从不是计费状态**。配置无环境变量，`flush_size` 取 1 至 10000、`flush_interval` 非零且不超过 60s，越界拒绝而不夹取，与 `[cache.object]` 同设拒绝；各实例必须使用同一节。**读正确性**：`get` 遇到本实例缓冲中的 key 时返回该缓冲条目（剩余寿命按缓冲时刻计），前提是 fence 检查通过；过期或已被 fence 的缓冲条目丢弃并改读 Redis。**失效语义不减弱（§8.5）**：team 命名空间清空（`retire_namespace`）与单 key 删除（`delete_key`、`CacheStore::delete`）先设置 fence（`cache_fence:{team:<id>}` 与 `cache_fence:{team:<id>}:<digest>`，与条目同 hash tag、在清空的 SCAN 范围之外），再删除；缓冲写出的脚本 `cache_put_fenced.lua` 在 team 或 key 的 fence 存在时拒绝写入，所以任何实例的缓冲都不能在清空或删除之后把条目写回；fence 寿命 = `flush_interval` + 2 × Redis 应答超时 + 1s（超过缓冲条目可能等待与落地的最长时间），fence 存在期间该 team 或 key 的新缓冲写也被拒绝（只造成 miss）。执行清空或删除的实例另外直接丢弃本地缓冲（`L2Store` 的 `TeamFlush`、`KeyDelete`）。每次命中仍按 §8.5 逐次授权，缓冲不改变授权路径。cluster 与节点隔离不在本裁定范围。
 
 #### A.3.5 Secret / 密钥管理（9）
 

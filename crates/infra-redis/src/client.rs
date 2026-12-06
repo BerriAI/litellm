@@ -330,6 +330,11 @@ impl RedisClient {
             .boxed())
     }
 
+    /// The longest the client waits for a reply before it reports a timeout.
+    pub fn response_timeout(&self) -> Duration {
+        self.inner.shared.config.response_timeout
+    }
+
     /// Id of the connection that serves the next command (`CLIENT ID`).
     pub async fn connection_id(&self) -> Result<i64, RedisError> {
         let (mut connection, generation) = self.connection()?;
@@ -354,6 +359,31 @@ impl RedisClient {
             .invocation(keys, args)
             .invoke_async(&mut connection)
             .await;
+        reply.map_err(|error| self.fail(&error, generation))
+    }
+
+    /// Runs `script` once per `(keys, args)` call in one pipeline, one round trip, and returns the
+    /// replies in call order. The pipeline sends `EVAL` with the source, so no call can fail with
+    /// `NOSCRIPT` halfway. Every key of every call must share one hash tag, so the whole pipeline
+    /// goes to one cluster slot; otherwise nothing is sent.
+    pub async fn eval_pipeline(
+        &self,
+        script: &Script,
+        calls: &[(Vec<String>, Vec<Vec<u8>>)],
+    ) -> Result<Vec<Value>, RedisError> {
+        let keys: Vec<String> = calls.iter().flat_map(|(keys, _)| keys.clone()).collect();
+        ensure_one_slot(&keys)?;
+        let mut pipeline = redis::pipe();
+        for (keys, args) in calls {
+            pipeline
+                .cmd("EVAL")
+                .arg(script.source())
+                .arg(keys.len())
+                .arg(keys.as_slice())
+                .arg(args.as_slice());
+        }
+        let (mut connection, generation) = self.connection()?;
+        let reply: RedisResult<Vec<Value>> = pipeline.query_async(&mut connection).await;
         reply.map_err(|error| self.fail(&error, generation))
     }
 

@@ -1124,6 +1124,13 @@ async fn start(
         keys: &keys,
     })
     .await?;
+    if let Some(flusher) = cache_backends.write_flusher(cfg) {
+        let tasks = life.tasks();
+        let stop = tasks.stop.clone();
+        tasks
+            .set
+            .spawn(async move { flusher.flush_periodically(stop.cancelled()).await });
+    }
     let cache_layers = cache_backends.flush_layers();
     let cache_l2 = Arc::clone(&cache_backends.l2) as Arc<dyn litellm_ports::cache_admin::KeyDelete>;
 

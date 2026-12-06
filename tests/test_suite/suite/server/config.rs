@@ -849,6 +849,77 @@ async fn object_cache_section_validates_bucket_region_and_credentials() {
     }
 }
 
+/// `[cache.redis_batch]` (appendix A.3.4 redis batch, ruling 70): the defaults load, and a flush
+/// size or interval out of range, or the section beside an object store L2, is refused rather
+/// than clamped.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn redis_batch_section_is_refused_out_of_range_and_beside_an_object_l2() {
+    let (code, stderr) = cache_config("server_cache_redis_batch_defaults", |c| {
+        set(
+            c,
+            "cache.redis_batch",
+            toml::Value::Table(toml::Table::new()),
+        );
+    });
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stderr) = cache_config("server_cache_redis_batch_bounds", |c| {
+        set(c, "cache.redis_batch.flush_size", toml::Value::Integer(1));
+        set_text(c, "cache.redis_batch.flush_interval", "60s");
+    });
+    assert_eq!(code, Some(0), "{stderr}");
+
+    type RefusedConfig = (&'static str, Box<dyn Fn(&mut toml::Table)>, &'static str);
+    let refused: Vec<RefusedConfig> = vec![
+        (
+            "size_zero",
+            Box::new(|c| set(c, "cache.redis_batch.flush_size", toml::Value::Integer(0))),
+            "cache.redis_batch.flush_size",
+        ),
+        (
+            "size_over_the_cap",
+            Box::new(|c| {
+                set(
+                    c,
+                    "cache.redis_batch.flush_size",
+                    toml::Value::Integer(10_001),
+                )
+            }),
+            "cache.redis_batch.flush_size",
+        ),
+        (
+            "interval_zero",
+            Box::new(|c| set_text(c, "cache.redis_batch.flush_interval", "0s")),
+            "cache.redis_batch.flush_interval",
+        ),
+        (
+            "interval_over_the_cap",
+            Box::new(|c| set_text(c, "cache.redis_batch.flush_interval", "61s")),
+            "cache.redis_batch.flush_interval",
+        ),
+        (
+            "beside_an_object_l2",
+            Box::new(|c| {
+                set_text(c, "cache.object.backend", "s3");
+                set_text(
+                    c,
+                    "cache.object.endpoint",
+                    "https://s3.eu-west-1.amazonaws.com/",
+                );
+                set_text(c, "cache.object.bucket", "litellm-cache");
+                set_text(c, "cache.object.region", "eu-west-1");
+                set(c, "cache.redis_batch.flush_size", toml::Value::Integer(10));
+            }),
+            "cache.redis_batch",
+        ),
+    ];
+    for (name, edit, key) in refused {
+        let (code, stderr) = cache_config(&format!("server_cache_redis_batch_{name}"), edit);
+        assert_eq!(code, Some(2), "{name}: {stderr}");
+        assert!(stderr.contains(key), "{name}: {stderr}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn semantic_payload_cap_and_flush_bounds_are_validated() {

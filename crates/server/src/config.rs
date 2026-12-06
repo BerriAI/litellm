@@ -3334,6 +3334,8 @@ pub(crate) struct CacheSection {
     pub(crate) semantic: Option<CacheSemanticSection>,
     /// Absent: Redis is the L2.
     pub(crate) object: Option<CacheObjectSection>,
+    /// Absent: every write goes to the Redis L2 at once.
+    pub(crate) redis_batch: Option<CacheRedisBatchSection>,
 }
 
 impl Default for CacheSection {
@@ -3343,17 +3345,85 @@ impl Default for CacheSection {
             lookup_timeout: Duration::from_millis(200),
             semantic: None,
             object: None,
+            redis_batch: None,
         }
     }
 }
 
 impl CacheSection {
     fn check(&self) -> Result<(), ConfigError> {
+        if let Some(batch) = &self.redis_batch {
+            batch.check(self.object.is_some())?;
+        }
         if let Some(semantic) = &self.semantic {
             semantic.check()?;
         }
         if let Some(object) = &self.object {
             object.check()?;
+        }
+        Ok(())
+    }
+
+    /// The write buffer of the Redis L2, when `[cache.redis_batch]` is set (checked at load).
+    pub(crate) fn write_batch(&self) -> Option<litellm_infra_redis::WriteBatch> {
+        let batch = self.redis_batch.as_ref()?;
+        Some(litellm_infra_redis::WriteBatch {
+            flush_size: NonZeroUsize::new(batch.flush_size)?,
+            flush_interval: batch.flush_interval,
+        })
+    }
+}
+
+/// The most entries one write of the buffer may carry.
+const MAX_REDIS_BATCH_FLUSH_SIZE: usize = 10_000;
+/// The longest a buffered write may wait.
+const MAX_REDIS_BATCH_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// `[cache.redis_batch]` (appendix A.3.4 redis batch, ruling 70; the reference's
+/// `redis_batch_writing_buffer` and `redis_flush_size`): the Redis L2 buffers its writes in memory
+/// and writes them by pipeline when `flush_size` are held, every `flush_interval`, and at shutdown.
+/// Every instance must carry the same section: a flush or a delete fences buffered writes for a
+/// lifetime derived from `flush_interval`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CacheRedisBatchSection {
+    #[serde(default = "default_redis_batch_flush_size")]
+    pub(crate) flush_size: usize,
+    #[serde(
+        default = "default_redis_batch_flush_interval",
+        deserialize_with = "de_duration"
+    )]
+    pub(crate) flush_interval: Duration,
+}
+
+fn default_redis_batch_flush_size() -> usize {
+    100
+}
+
+fn default_redis_batch_flush_interval() -> Duration {
+    Duration::from_secs(1)
+}
+
+impl CacheRedisBatchSection {
+    /// A value out of range is refused, never clamped.
+    fn check(&self, object_l2: bool) -> Result<(), ConfigError> {
+        if object_l2 {
+            return Err(invalid(
+                "cache.redis_batch",
+                "is only valid when Redis is the L2 (no [cache.object])",
+            ));
+        }
+        if !(1..=MAX_REDIS_BATCH_FLUSH_SIZE).contains(&self.flush_size) {
+            return Err(invalid(
+                "cache.redis_batch.flush_size",
+                format!("must be from 1 to {MAX_REDIS_BATCH_FLUSH_SIZE}"),
+            ));
+        }
+        if self.flush_interval > MAX_REDIS_BATCH_FLUSH_INTERVAL {
+            return Err(invalid(
+                "cache.redis_batch.flush_interval",
+                "must be at most 60s",
+            ));
         }
         Ok(())
     }
