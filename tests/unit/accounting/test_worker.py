@@ -337,8 +337,10 @@ class _TeamLedger:
         lost_team: str | None = None,
         retried: int = 0,
         locked_key: str | None = None,
+        also_held: str | None = None,
     ) -> None:
-        self.held_team = held_team
+        self.held_teams = frozenset(team for team in (held_team, also_held) if team)
+        self.lock_wait_seconds = 0.0
         self.failure = failure
         self.lost_team = lost_team
         self.locked_key = locked_key
@@ -399,7 +401,8 @@ class _TeamLedger:
     async def execute(self, query: str, *args: object) -> int:
         if "pg_advisory_xact_lock" in query:
             self.team_lock_waits += 1
-        if "pg_advisory_xact_lock" in query and args[0] == self.held_team:
+        if "pg_advisory_xact_lock" in query and args[0] in self.held_teams:
+            self.lock_wait_seconds += SPEND_ROLLUP_LOCK_TIMEOUT_MS / 1000
             raise self.failure
         if "SET state = 'applied'" in query:
             self.pending = self.pending - frozenset(_ids(args[0]))
@@ -515,17 +518,22 @@ async def test_a_split_that_runs_out_of_time_leaves_the_untried_teams_due_at_the
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retried", [0, 8], ids=["new", "retried"])
-async def test_a_held_team_tried_first_does_not_use_up_the_split_time_of_the_teams_after_it(retried: int) -> None:
-    ledger: Final = _TeamLedger("held", _lock_timeout(), "held-1", "free-1", retried=retried)
-    ticks: Final = chain((0.0, 0.0), repeat(SPEND_ROLLUP_LOCK_TIMEOUT_MS / 1000))
-    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: next(ticks))
+async def test_a_split_under_two_held_teams_bills_the_free_team_within_two_lock_waits_so_shutdown_stays_on_time(
+    retried: int,
+) -> None:
+    ledger: Final = _TeamLedger(
+        "held", _lock_timeout(), "held-1", "free-1", "other-1", retried=retried, also_held="other"
+    )
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: ledger.lock_wait_seconds)
 
-    result: Final = await repository.apply_pending(_lock_teams, retry_batch_size=2, lock_group=_team_of)
+    result: Final = await repository.apply_pending(
+        _lock_teams, batch_size=3, retry_batch_size=3, lock_group=_team_of
+    )
 
-    assert (result.applied, result.deferred, result.failed) == (1, 1, 0)
-    assert ledger.pending == {"held-1"}
-    assert ledger.deferred == {"held-1"}
+    assert (result.applied, result.deferred, result.failed) == (1, 2, 0)
+    assert ledger.pending == {"held-1", "other-1"}
     assert ledger.attempts == {}
+    assert ledger.lock_wait_seconds == 2 * SPEND_ROLLUP_LOCK_TIMEOUT_MS / 1000
 
 
 @pytest.mark.asyncio

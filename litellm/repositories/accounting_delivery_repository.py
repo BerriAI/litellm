@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import Never, TypeAliasType
 
-from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
 from litellm.repositories.prisma_protocols import TableActions
 
 if TYPE_CHECKING:
@@ -161,7 +160,6 @@ WHERE delivery_id = $1 AND attempts = $2::integer AND state = 'pending'
 FOR UPDATE SKIP LOCKED"""
 _CONTENDED_GROUP_LIMIT: Final = 2
 _SPLIT_SECONDS: Final = 5.0
-_HELD_LOCK_SECONDS: Final = max(_SPLIT_SECONDS, SPEND_ROLLUP_LOCK_TIMEOUT_MS / 1000)
 _SPLIT_LIMIT_REACHED: Final = "SplitLimitReached"
 _CLAIM_LOST: Final = "ClaimLost"
 _LOCK_TIMEOUT: Final = "LockTimeout"
@@ -180,6 +178,10 @@ LockGroup = TypeAliasType("LockGroup", Callable[[DeliveryProjection], tuple[str,
 
 class GroupLockTimeout(Exception):
     """A lock timeout on a lock group's own lock, which Postgres reports with the same code as one on a row."""
+
+    def __init__(self, group: str) -> None:
+        super().__init__(group)
+        self.group: Final = group
 
 
 def _decoded(delivery: _ClaimedDelivery) -> DeliveryProjection | None:
@@ -229,11 +231,14 @@ def _one_lock_group(delivery: DeliveryProjection) -> tuple[str, ...]:
     return ()
 
 
-def _lock_groups(claimed: tuple[_Claim, ...], lock_group: LockGroup) -> tuple[tuple[_Claim, ...], ...]:
+def _lock_groups(
+    claimed: tuple[_Claim, ...], lock_group: LockGroup, error: Exception
+) -> tuple[tuple[_Claim, ...], ...]:
+    """The group whose lock just timed out goes last, so waiting on it again cannot use up the others' split time."""
+    held: Final = error.group if isinstance(error, GroupLockTimeout) else None
     keyed: Final = tuple((lock_group(projection), (row, projection)) for row, projection in claimed)
-    return tuple(
-        tuple(claim for key, claim in keyed if key == group) for group in dict.fromkeys(key for key, _ in keyed)
-    )
+    keys: Final = sorted(dict.fromkeys(key for key, _ in keyed), key=lambda key: held in key)
+    return tuple(tuple(claim for key, claim in keyed if key == group) for group in keys)
 
 
 def _claim_lost(result: DeliveryBatchResult[object]) -> bool:
@@ -333,7 +338,7 @@ class AccountingDeliveryRepository:
                 raise
             retries: Final = len(claimed) > 1 and all(row.attempts for row, _ in claimed)
             splits: Final = _is_lock_timeout(error) if retries else _is_contention(error)
-            groups: Final = _lock_groups(claimed, lock_group) if splits else ()
+            groups: Final = _lock_groups(claimed, lock_group, error) if splits else ()
             if len(groups) > 1:
                 split: Final = self._apply_groups(groups, apply, max_attempts, lock_group)
                 return _combined(tuple([result async for result in split]))
@@ -346,18 +351,14 @@ class AccountingDeliveryRepository:
     async def _apply_groups(
         self, groups: tuple[tuple[_Claim, ...], ...], apply: _Apply[_Applied], max_attempts: int, lock_group: LockGroup
     ) -> AsyncIterator[DeliveryBatchResult[_Applied]]:
-        started: Final = self._clock()
+        deadline: Final = self._clock() + _SPLIT_SECONDS
         contended = 0  # rebind-ok: a lock wider than one group would cost every remaining group another lock wait
-        waited = 0.0  # rebind-ok: a held team's lock wait must not use up the free teams' time
         for group in groups:
-            now = self._clock()
-            if contended >= _CONTENDED_GROUP_LIMIT or now - started - waited >= _SPLIT_SECONDS:
+            if contended >= _CONTENDED_GROUP_LIMIT or self._clock() >= deadline:
                 yield DeliveryBatchResult(deferred=len(group), error=_SPLIT_LIMIT_REACHED)
                 continue
             result = await self._apply_group(group, apply, max_attempts, lock_group)
-            if result.deferred:
-                contended += 1
-                waited += min(self._clock() - now, _HELD_LOCK_SECONDS)
+            contended += int(result.deferred > 0)
             yield result
 
     async def _apply_group(
