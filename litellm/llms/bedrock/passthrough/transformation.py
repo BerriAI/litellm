@@ -325,6 +325,8 @@ class _TranslatedEvent:
 
 
 def _with_choice_finish_reason(chunk: ModelResponseStream, finish_reason: str) -> ModelResponseStream:
+    if not chunk.choices:
+        return chunk
     return chunk.model_copy(update={"choices": [chunk.choices[0].model_copy(update={"finish_reason": finish_reason})]})
 
 
