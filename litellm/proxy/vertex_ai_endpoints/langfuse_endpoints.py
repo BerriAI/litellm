@@ -177,7 +177,7 @@ async def langfuse_proxy_route(
 
     decoded_bytes: Final = base64.b64decode(api_key)
     decoded_str: Final = decoded_bytes.decode("utf-8")
-    api_key = decoded_str.split(":")[1]  # assume api key is passed in as secret key
+    api_key = decoded_str.split(":", 1)[1] if ":" in decoded_str else decoded_str  # assume api key is passed in as secret key
 
     user_api_key_dict: Final = await user_api_key_auth(request=request, api_key=f"Bearer {api_key}")
 
