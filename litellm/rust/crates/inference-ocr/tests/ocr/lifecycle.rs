@@ -225,8 +225,8 @@ impl CallerTokenHost {
             caller_token: true,
         })
     }
-    pub fn runtime(&self) -> litellm_host_native::in_process::Host<'_, Self, Self, ()> {
-        litellm_host_native::in_process::Host {
+    pub fn runtime(&self) -> litellm_host_rust::in_process::Host<'_, Self, Self, ()> {
+        litellm_host_rust::in_process::Host {
             services: self,
             interceptors: self,
             stream: &(),
@@ -234,7 +234,7 @@ impl CallerTokenHost {
         }
     }
 }
-impl litellm_host_native::services::HostCallHandler<Ocr> for CallerTokenHost {
+impl litellm_host_rust::services::HostCallHandler<Ocr> for CallerTokenHost {
     async fn handle_host_call(&self, op: OcrOp) -> Result<(), Error> {
         match op {
             OcrOp::AcquireAzureAdToken(reply) => {
@@ -307,7 +307,7 @@ async fn the_callers_azure_token_is_acquired_before_before_send_which_can_still_
         trace: Mutex::new(Vec::new()),
     };
 
-    litellm_host_native::in_process::run_hosted(
+    litellm_host_rust::in_process::run_hosted(
         ocr_route().machine(host.request().unwrap(), None),
         host.runtime(),
     )

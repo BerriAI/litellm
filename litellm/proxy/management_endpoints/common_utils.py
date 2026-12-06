@@ -1,6 +1,6 @@
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Optional, Union
 
@@ -62,6 +62,7 @@ from litellm.proxy._types import (  # re-exported
     UserAPIKeyAuth,
     user_api_key_has_admin_view,
 )
+from litellm.proxy.auth.route_checks import is_proxy_credential_pass_through_route
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management.teams.authz import is_team_admin
@@ -222,6 +223,7 @@ def require_caller_user_id_for_non_admin(
 
 
 _ROUTE_LIST: Final[TypeAdapter[list[str] | None]] = TypeAdapter(list[str] | None)
+_METADATA_VALUE: Final[TypeAdapter[object]] = TypeAdapter(object)
 
 
 def _passthrough_routes_permission_error(field: str, entity: str) -> HTTPException:
@@ -591,6 +593,36 @@ async def admin_can_invite_user(
         return False
 
 
+def _proxy_credential_route(route: str) -> str | None:
+    normalized: Final = route.rstrip("/")
+    return normalized if is_proxy_credential_pass_through_route(normalized) else None
+
+
+def _passthrough_route_grants(value: object) -> Sequence[str] | None:
+    try:
+        return _ROUTE_LIST.validate_python(value, strict=True)
+    except ValidationError:
+        return None
+
+
+def _requires_premium_user(field_name: str, value: object) -> bool:
+    if field_name not in LiteLLM_ManagementEndpoint_MetadataFields_Premium or not value:
+        return False
+    if field_name != "allowed_passthrough_routes":
+        return True
+    routes: Final = _passthrough_route_grants(value)
+    return routes is None or not all(_proxy_credential_route(route) for route in routes)
+
+
+def _stored_metadata_value(field_name: str, value: object) -> object:
+    if field_name != "allowed_passthrough_routes":
+        return value
+    routes: Final = _passthrough_route_grants(value)
+    if routes is None:
+        return value
+    return [_proxy_credential_route(route) or route for route in routes]
+
+
 def set_object_metadata_field(
     object_data: Union[
         LiteLLM_TeamTable,
@@ -611,11 +643,11 @@ def set_object_metadata_field(
         field_name: Name of the metadata field to set
         value: Value to set for the field
     """
-    if field_name in LiteLLM_ManagementEndpoint_MetadataFields_Premium and value:
+    if _requires_premium_user(field_name, value):
         premium_user_check(field_name)
 
     object_data.metadata = object_data.metadata or {}
-    object_data.metadata[field_name] = value
+    object_data.metadata[field_name] = _stored_metadata_value(field_name, value)
 
 
 _set_object_metadata_field: Final = set_object_metadata_field
@@ -878,17 +910,17 @@ def _update_metadata_field(updated_kv: dict, field_name: str) -> None:
         updated_kv: The key-value dict being used for the update
         field_name: Name of the metadata field being updated
     """
-    if field_name in LiteLLM_ManagementEndpoint_MetadataFields_Premium:
-        # The UI sends falsy defaults (False, [], {}) even when the user has not
-        # enabled any enterprise feature (see #20304, #30285); require a license
-        # only for a truthy value. The falsy value is still persisted below so a
-        # previously-set field can be cleared.
-        if updated_kv.get(field_name):
-            premium_user_check()
+    # The UI sends falsy defaults (False, [], {}) even when the user has not
+    # enabled any enterprise feature (see #20304, #30285); require a license
+    # only for a truthy value. The falsy value is still persisted below so a
+    # previously-set field can be cleared.
+    value: Final = _METADATA_VALUE.validate_python(updated_kv.get(field_name))
+    if _requires_premium_user(field_name, value):
+        premium_user_check()
 
-    if field_name in updated_kv and updated_kv[field_name] is not None:
-        # remove field from updated_kv
-        _value: Final = updated_kv.pop(field_name)
+    if value is not None:
+        _ = updated_kv.pop(field_name)
+        _value: Final = _stored_metadata_value(field_name, value)
         if "metadata" in updated_kv and updated_kv["metadata"] is not None:
             updated_kv["metadata"][field_name] = _value
         else:

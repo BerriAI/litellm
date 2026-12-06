@@ -2,7 +2,6 @@ use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use axum::extract::FromRef;
 use futures_util::StreamExt;
-use litellm_auth_store::KeyDatabase;
 use litellm_config::{Config, Environment, GeneralSettings};
 use litellm_db::Pools;
 use litellm_env::{Lookup, ProcessEnvironment};
@@ -17,29 +16,39 @@ use litellm_redis_store::{
     spend_counters::SpendCounters,
     system_clock,
 };
-use litellm_repositories::{
-    Database, GatewayRequestRepository, KeyRepository, ObjectPermissionRepository,
-};
+use litellm_repositories::{Database, GatewayRequestRepository};
 use tokio::runtime::Handle;
 
 use crate::{
-    Error, Gateway, Inference, KeyLimiter, RedisClients, Resources, SpendLog,
+    Error, FlushSupervisor, Gateway, Inference, KeyLimiter, McpServers, Metrics, RedisClients,
+    Resources, SpendLog,
     callbacks::parallel_request_limiter,
     db,
     gateway_requests::GatewayRequests,
-    host::{self, NativeRows, auth::AuthStore},
+    host::{
+        self, RustRows,
+        auth::{AuthStore, JwtIo},
+    },
     license::build_license,
     periodic::{self, PeriodicJob},
 };
+
+/// How long shutdown gives the calls still logging and the batching callbacks, together.
+const CALLBACK_DRAIN_DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct AppState {
     pub inference: Arc<Gateway>,
     pub redis: RedisClients,
     pub database: Option<Pools>,
+    /// True when the config names a database the gateway cannot sign in to (token auth), so the
+    /// proxy holds rows the gateway cannot read.
+    pub database_unread: bool,
     /// Where a virtual key is read from: the auth cache in front of the proxy's database. `None`
     /// without a database.
-    pub keys: Option<Arc<AuthStore>>,
+    pub auth_store: Option<Arc<AuthStore>>,
+    /// HTTP client and document cache for Rust JWT verification (JWKS, OIDC discovery).
+    pub jwt_io: Arc<JwtIo>,
     pub entitlements: Arc<Entitlements>,
     /// The proxy's `parallel_request_limiter_v3`, which the inference routes' callback stage runs
     /// and the limit check before the body asks.
@@ -58,8 +67,16 @@ pub struct AppState {
     /// The gateway request counts the request volume middleware records. `None` without a
     /// database.
     pub gateway_requests: Option<Arc<GatewayRequests>>,
+    /// The Prometheus logger's metrics, kept for the life of the process so a reload keeps every
+    /// series.
+    pub metrics: Arc<Metrics>,
     /// The job that writes `gateway_requests` every `PROXY_BATCH_WRITE_AT` seconds.
     pub gateway_requests_flush: Option<Arc<PeriodicJob>>,
+    /// The last flushes of the callbacks of each config this state's lineage replaced.
+    pub flushes: FlushSupervisor,
+    /// Whether a stored MCP server forwards a caller's header upstream, read again for the life of
+    /// the process.
+    pub mcp_servers: McpServers,
 }
 
 impl AppState {
@@ -79,9 +96,32 @@ impl AppState {
         let routing = crate::redis::routing(&redis, environment);
         let counters = parallel_request_limiter::counters(redis.coordination.clone());
         let connected = db::connect(config, &resources.secrets).await?;
-        let spend_logs = connected
-            .as_ref()
-            .map(|(_, repositories)| Arc::new(SpendLog::start(repositories, &redis, &variables)));
+        let database_unread = matches!(connected, db::Connected::Unread);
+        let connected = connected.pools();
+        let auth_cache = Arc::new(auth_cache(config, &redis, system_clock()));
+        let batch_write_at = periodic::batch_write_at(&config.general_settings, environment);
+        let spend_logs = connected.as_ref().map(|(_, repositories)| {
+            Arc::new(SpendLog::start(
+                repositories,
+                &redis,
+                &variables,
+                batch_write_at,
+                auth_cache.clone(),
+            ))
+        });
+        let flushes = FlushSupervisor::default();
+        let metrics = Metrics::new(&*resources.environment, &variables, config)?;
+        let mcp_servers = match &connected {
+            Some((_, repositories)) => {
+                Box::pin(McpServers::read(
+                    repositories.clone(),
+                    crate::reload_every(config),
+                ))
+                .await
+            }
+            None if database_unread => McpServers::unread(),
+            None => McpServers::default(),
+        };
         let Inference {
             gateway: inference,
             key_limiter,
@@ -93,28 +133,40 @@ impl AppState {
             &redis,
             counters.clone(),
             spend_logs.as_deref(),
+            &flushes,
+            Some(&metrics),
         )
         .await?;
         let (database, connected) = connected
-            .map(|(pools, repositories)| {
+            .zip(spend_logs.as_ref())
+            .map(|((pools, repositories), spend_logs)| {
                 let requests = Arc::new(GatewayRequests::new());
                 let flush = gateway_requests_flush(
                     requests.clone(),
                     GatewayRequestRepository::new(repositories.clone()),
-                    environment,
+                    batch_write_at,
                 );
-                let keys = Arc::new(keys(config, &redis, repositories));
-                (pools, (keys, (requests, Arc::new(flush))))
+                let spend_counters = spend_logs.spend_counters().clone();
+                let auth_store =
+                    Arc::new(auth_store(auth_cache, &redis, repositories, spend_counters));
+                (pools, (auth_store, (requests, Arc::new(flush))))
             })
             .unzip();
-        let (keys, gateway_requests) = connected.unzip();
+        let (auth_store, gateway_requests) = connected.unzip();
         let (gateway_requests, gateway_requests_flush) = gateway_requests.unzip();
         let entitlements = Arc::new(build_license(config, environment, resources).await);
+        let jwt_client = resources.core.pool.client(
+            &host::auth::jwt_client_config(&resources.http),
+            litellm_http::ClientVariant::NoRedirect,
+        )?;
+        let jwt_io = Arc::new(JwtIo::new(jwt_client));
         Ok(Self {
             inference,
             redis,
             database,
-            keys,
+            database_unread,
+            auth_store,
+            jwt_io,
             entitlements,
             key_limiter,
             spend_logs,
@@ -123,6 +175,9 @@ impl AppState {
             variables,
             gateway_requests,
             gateway_requests_flush,
+            flushes,
+            mcp_servers,
+            metrics,
         })
     }
 
@@ -150,10 +205,12 @@ impl AppState {
             &self.redis,
             self.counters.clone(),
             self.spend_logs.as_deref(),
+            &self.flushes,
+            Some(&self.metrics),
         )
         .await?;
-        if let Some(keys) = &self.keys {
-            keys.resize(auth_cache_settings(&config.general_settings).memory_entries);
+        if let Some(auth_store) = &self.auth_store {
+            auth_store.resize(auth_cache_settings(&config.general_settings).memory_entries);
         }
         inference.install((*self.inference.cost_map()).clone());
         Ok(Self {
@@ -165,21 +222,35 @@ impl AppState {
         })
     }
 
-    /// Who the inference routes and `admit` authenticate, which the core decides over the native
-    /// host: the master key of `config`, and with a database a virtual key it holds.
-    pub(crate) fn auth(&self, config: &Config) -> Auth<NativeRows> {
-        host::auth::auth(config, self.keys.clone())
+    /// Who the inference routes and `admit` authenticate, which the core decides over the Rust
+    /// host: the master key of `config`, and with a database a virtual key it holds. A key's own
+    /// budget is checked only with the spend logs, whose counters the budget checks read.
+    pub(crate) fn auth(&self, config: &Config) -> Auth<RustRows> {
+        host::auth::auth_over(
+            config,
+            self.auth_store.clone(),
+            self.spend_logs.is_some(),
+            Some(self.jwt_io.clone()),
+            self.entitlements.is_enterprise(),
+            &*self.environment,
+            Some(self.inference.router.clone()),
+        )
     }
 
-    /// Drains the spend logs still queued, writes the gateway request counts still in memory,
-    /// then closes the database pools.
+    /// Waits for the calls still logging and drains the batching callbacks, of this config and of
+    /// the ones it replaced, for up to [`CALLBACK_DRAIN_DEADLINE`] in all, drains the spend logs still queued, writes the gateway request counts
+    /// still in memory, then closes the database pools.
     pub async fn close(&self) {
+        self.flushes
+            .close(tokio::time::Instant::now() + CALLBACK_DRAIN_DEADLINE)
+            .await;
         if let Some(spend_logs) = &self.spend_logs {
             spend_logs.drain().await;
         }
         if let Some(flush) = &self.gateway_requests_flush {
             flush.close().await;
         }
+        self.mcp_servers.close().await;
         if let Some(database) = &self.database {
             database.close().await;
         }
@@ -191,35 +262,41 @@ impl AppState {
 fn gateway_requests_flush(
     requests: Arc<GatewayRequests>,
     repository: GatewayRequestRepository,
-    environment: &Environment,
+    batch_write_at: Duration,
 ) -> PeriodicJob {
     let repository = Arc::new(repository);
-    PeriodicJob::start(periodic::batch_write_interval(environment), move || {
+    PeriodicJob::start(periodic::batch_write_interval(batch_write_at), move || {
         let (requests, repository) = (requests.clone(), repository.clone());
         async move { requests.flush(&repository).await }
     })
 }
 
-/// Where the gateway reads a virtual key: through the auth cache Python's `UserApiKeyCache` is,
-/// this process's memory in front of the database, with the coordination Redis between them when
-/// `enable_redis_auth_cache` attaches it. Every pod's evictions reach the memory whenever a
-/// coordination Redis carries them, as Python subscribes with the flag on or off.
-pub(crate) fn keys(config: &Config, redis: &RedisClients, database: Database) -> AuthStore {
-    let database = KeyDatabase::new(
-        Arc::new(KeyRepository::new(database.clone())),
-        Arc::new(ObjectPermissionRepository::new(database)),
-    );
-    let cache = Arc::new(auth_cache(config, redis, system_clock()));
+/// Where the gateway reads a virtual key: through `cache`, the auth cache Python's
+/// `UserApiKeyCache` is, which the spend log reads a cached tag's spend from too. Every pod's
+/// evictions reach its memory whenever a coordination Redis carries them, as Python subscribes
+/// with `enable_redis_auth_cache` on or off, and so do its spend resets, to `spend_counters`, the
+/// counters the spend log charges.
+pub(crate) fn auth_store(
+    cache: Arc<AuthCache>,
+    redis: &RedisClients,
+    database: Database,
+    spend_counters: Arc<SpendCounters>,
+) -> AuthStore {
     if let Some(client) = &redis.coordination {
-        hear_evictions(&cache, client);
+        hear_evictions(&cache, spend_counters, client);
     }
     AuthStore::new(cache, database)
 }
 
-/// Drops from this process's memory every key a pod evicts, Python or native, for as long as
+/// Drops from this process's memory every key a pod evicts, Python or Rust, for as long as
 /// `cache` lives. The store keeps a copy of each key it reads there, and without this a blocked
-/// key would keep answering from it until the copy expired.
-fn hear_evictions(cache: &Arc<AuthCache>, client: &RedisClient) {
+/// key would keep answering from it until the copy expired. A spend reset's counter and floor
+/// reach `spend_counters`, so a spend read never answers the spend from before the reset.
+fn hear_evictions(
+    cache: &Arc<AuthCache>,
+    spend_counters: Arc<SpendCounters>,
+    client: &RedisClient,
+) {
     let channel = CacheInvalidation::new(
         client.clone(),
         client.namespace().as_str(),
@@ -227,7 +304,6 @@ fn hear_evictions(cache: &Arc<AuthCache>, client: &RedisClient) {
     );
     let mut evictions = channel.subscribe();
     let cache = Arc::downgrade(cache);
-    let spend_counters = SpendCounters::new(None);
     litellm_call_scope::spawn_detached(async move {
         while let Some(invalidation) = evictions.next().await {
             let Some(cache) = cache.upgrade() else {
@@ -286,8 +362,13 @@ impl FromRef<AppState> for Option<Pools> {
 #[cfg(test)]
 mod tests {
     use litellm_gateway_auth_core::Token;
+    use litellm_redis_store::{
+        Number, cache_invalidation::Invalidation, spend_counters::SpendCounter,
+    };
+    use litellm_redis_testing::{RedisServer, eventually};
     use rstest::rstest;
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
     use crate::host::auth::keys::Held;
@@ -310,6 +391,84 @@ mod tests {
             .unwrap();
 
         assert_eq!(state.key_limiter.window_size(), window_size);
+        state.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_jwks_url_that_redirects_is_not_followed() {
+        let app = axum::Router::new()
+            .route(
+                "/jwks.json",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "/moved.json")],
+                    )
+                }),
+            )
+            .route(
+                "/moved.json",
+                axum::routing::get(|| async { axum::Json(json!({"keys": []})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/jwks.json", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let config = Config::from_yaml("model_list: []\n").unwrap();
+        let state = AppState::build(&config, &Environment::default())
+            .await
+            .unwrap();
+
+        let fetched = state.jwt_io.fetch_json(&url).await;
+
+        assert!(fetched.is_err(), "{fetched:?}");
+        state.close().await;
+    }
+
+    /// Serves an empty JWKS over TLS with a certificate no root signed, and answers its URL.
+    async fn self_signed_jwks() -> String {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::try_from(signing_key.serialize_der()).unwrap();
+        let tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/jwks.json", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let _ = stream.read(&mut [0; 1024]).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 12\r\nconnection: close\r\n\r\n{\"keys\": []}",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn turning_certificate_verification_off_never_reaches_the_signing_keys() {
+        crate::install_crypto_provider();
+        let url = self_signed_jwks().await;
+        let config =
+            Config::from_yaml("model_list: []\nlitellm_settings:\n  ssl_verify: false\n").unwrap();
+        let state = AppState::build(&config, &Environment::default())
+            .await
+            .unwrap();
+
+        let fetched = state.jwt_io.fetch_json(&url).await;
+
+        assert_eq!(
+            fetched.ok(),
+            Some(litellm_gateway_auth_core::JsonFetch::TransportFailed)
+        );
         state.close().await;
     }
 
@@ -340,7 +499,7 @@ mod tests {
         let state = AppState::build(&config(booted), &Environment::default())
             .await
             .unwrap();
-        let keys = state.keys.clone().unwrap();
+        let keys = state.auth_store.clone().unwrap();
         assert!(keys.loaded(&hash("sk-first")).await.unwrap().is_some());
 
         let next = state.next(&config(reloaded)).await.unwrap();
@@ -348,11 +507,100 @@ mod tests {
 
         assert_eq!(
             (
-                keys.cached(&hash("sk-first")).await.is_some(),
-                keys.cached(&hash("sk-second")).await.is_some()
+                keys.find_cached_key(&hash("sk-first")).await.is_some(),
+                keys.find_cached_key(&hash("sk-second")).await.is_some()
             ),
             (first_kept, true)
         );
         next.close().await;
+    }
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_spend_reset_another_pod_announces_reaches_the_counters_the_spend_log_charges() {
+        let held = Held::start().await;
+        let redis = RedisServer::start().await.unwrap();
+        let config = Config::from_yaml(&format!(
+            "general_settings:\n  database_url: {}\n  coordination_redis:\n    host: 127.0.0.1\n    port: {}\n",
+            held.url(),
+            redis.port()
+        ))
+        .unwrap();
+        let state = AppState::build(&config, &Environment::default())
+            .await
+            .unwrap();
+        let counters = state.spend_logs.as_ref().unwrap().spend_counters().clone();
+        let channel = CacheInvalidation::new(
+            state.redis.coordination.clone().unwrap(),
+            None,
+            Handle::current(),
+        );
+        let team = SpendCounter::Team {
+            team_id: "t".to_owned(),
+            window: None,
+        };
+        let reset = |cache_key: String| Invalidation::Set {
+            cache_key,
+            value: Number::Float(0.0),
+            ttl: Some(Number::Int(60)),
+        };
+        counters.set_local(&team, Number::Float(7.0), None).unwrap();
+
+        eventually(async || {
+            channel.publish(&reset(team.key()));
+            channel.publish(&reset(team.floor_key()));
+            let held = (
+                counters.get_local(&team).unwrap(),
+                counters.floor(&team).unwrap(),
+            );
+            (held == (Some(Number::Float(0.0)), Some(Number::Float(0.0)))).then_some(())
+        })
+        .await;
+        state.close().await;
+    }
+
+    #[rstest]
+    #[case::default("", 90)]
+    #[case::configured("  proxy_batch_write_at: 60\n", 190)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_committed_spend_counter_outlives_the_batch_write_that_holds_its_charges(
+        #[case] batch_write_at: &str,
+        #[case] ttl_seconds: u64,
+    ) {
+        let held = Held::start().await;
+        let redis = RedisServer::start().await.unwrap();
+        let config = Config::from_yaml(&format!(
+            "general_settings:\n  database_url: {}\n{batch_write_at}  coordination_redis:\n    host: 127.0.0.1\n    port: {}\n",
+            held.url(),
+            redis.port()
+        ))
+        .unwrap();
+        let state = AppState::build(&config, &Environment::default())
+            .await
+            .unwrap();
+        let counters = state.spend_logs.as_ref().unwrap().spend_counters().clone();
+        let committed = SpendCounter::Team {
+            team_id: "t".to_owned(),
+            window: None,
+        }
+        .committed_twin()
+        .unwrap();
+
+        counters
+            .increment(&committed, Number::Float(1.0))
+            .await
+            .unwrap();
+
+        let remaining: u64 = redis
+            .cli(&["TTL", &committed.key()])
+            .await
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            (ttl_seconds - 5..=ttl_seconds).contains(&remaining),
+            "{remaining}s left"
+        );
+        state.close().await;
     }
 }

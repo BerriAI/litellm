@@ -17,7 +17,7 @@ from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.repositories import rust_database
 from litellm.repositories.accounting_delivery_repository import LedgerDatabase, LedgerTransaction
 from litellm.repositories.table_repositories import PrismaTableRepository
-from litellm.rust_bridge._native import RustSpendLogRepository
+from litellm.rust_bridge._rust import RustSpendLogRepository
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models  # noqa: F401  # used by quoted base-class subscripts

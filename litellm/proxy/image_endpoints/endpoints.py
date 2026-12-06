@@ -49,7 +49,9 @@ from litellm.proxy.common_utils.openai_error_payload import (
     failed_call_headers,
     openai_error_param,
     openai_error_type,
+    relayable_raised_headers,
     relayed_provider_specific_fields,
+    under_caller_headers,
 )
 from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
 from litellm.proxy.route_llm_request import route_request
@@ -357,7 +359,7 @@ async def image_generation(
                 message=getattr(e, "message", str(e)),
                 type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
-                headers=failure_headers,
+                headers=under_caller_headers(relayable_raised_headers(e), failure_headers),
                 code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
             )
         else:

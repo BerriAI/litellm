@@ -176,7 +176,15 @@ pub enum KeyError {
     Malformed { reason: String },
     #[error("{algorithm} keys cannot be verified by the gateway")]
     Unverifiable { algorithm: &'static str },
+    #[error("RSA key is {bits} bits, and FIPS mode accepts only an even number of bits")]
+    OddRsaKeySize { bits: usize },
 }
+
+/// Why `install_crypto_provider` failed: a JWT crypto provider other than the FIPS module's was installed first, so
+/// JWT signatures would be verified outside the module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("another JWT crypto provider was installed before the FIPS module's")]
+pub struct OtherJwtCryptoProvider;
 
 /// The URLs a kid was looked up in, as `NoMatchingJWTPublicKeyError` names them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -350,6 +358,36 @@ pub enum TeamDenial {
     NoMemberTeamHasModel { model: String },
     #[error("User is not a member of any team. Add the user to a team via the LiteLLM UI or API.")]
     NotTeamMember,
+}
+
+impl JwtDenial {
+    /// A token that fails verification, `custom_validate` or its key mapping never authenticated, and
+    /// neither did a user deactivated via SCIM. The rest refuse a caller whose token did.
+    pub(crate) fn failed_authentication(&self) -> bool {
+        match self {
+            Self::Verify(_)
+            | Self::CustomValidate
+            | Self::CustomValidateUnavailable
+            | Self::ManagedIssuerUntrusted
+            | Self::UserDeactivated { .. }
+            | Self::ManagedAgentNeedsDirectJwt
+            | Self::MappingClaimMissing { .. }
+            | Self::NoMapping { .. }
+            | Self::MappingNeedsDb { .. }
+            | Self::NoEligibleKey
+            | Self::MappingRaceVanished { .. } => true,
+            Self::Claim(_)
+            | Self::Rbac(_)
+            | Self::Team(_)
+            | Self::ManagedRouteNotAllowed
+            | Self::AgentIdentity(_)
+            | Self::UnregisteredAgent { .. }
+            | Self::GrantingTeamRouteNotAllowed
+            | Self::EmailDomainNotAllowed { .. }
+            | Self::UserNotFound { .. }
+            | Self::NoObjectId => false,
+        }
+    }
 }
 
 fn or_unset(value: Option<&str>) -> &str {

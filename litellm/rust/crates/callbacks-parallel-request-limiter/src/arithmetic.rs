@@ -1,6 +1,7 @@
-use litellm_python_compat::truthy::json_truthy;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+
+use crate::python::{python_str, truthy};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ArithmeticError {
@@ -44,26 +45,6 @@ pub struct AuthDescriptors {
     pub organization: Vec<Value>,
 }
 
-fn truthy(value: &Value) -> bool {
-    if let Some(found) = crate::python::stringified(value) {
-        return found.truthy;
-    }
-    json_truthy(value)
-}
-
-fn python_str(value: &Value) -> String {
-    if let Some(found) = crate::python::stringified(value) {
-        return found.text.to_owned();
-    }
-    match value {
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
-}
-
 pub fn throttled_limit(limit: &Value, pct: Option<f64>) -> Result<Value, ArithmeticError> {
     let Some(pct) = pct else {
         return Ok(limit.clone());
@@ -85,7 +66,7 @@ fn enforces(limit_type: Option<&str>, model_has_failures: bool) -> bool {
     limit_type != Some("dynamic") || model_has_failures
 }
 
-fn enforced(limit: Value, limit_type: Option<&str>, model_has_failures: bool) -> Value {
+fn enforced_limit(limit: Value, limit_type: Option<&str>, model_has_failures: bool) -> Value {
     if limit.is_null() || enforces(limit_type, model_has_failures) {
         limit
     } else {
@@ -115,12 +96,12 @@ pub fn auth_descriptors(facts: &AuthFacts) -> Result<AuthDescriptors, Arithmetic
         && (either_set(&facts.rpm_limit, &facts.tpm_limit)
             || !facts.max_parallel_requests.is_null())
     {
-        let requests = enforced(
+        let requests = enforced_limit(
             throttled_limit(&facts.rpm_limit, facts.budget_throttle_pct)?,
             facts.rpm_limit_type.as_deref(),
             facts.model_has_failures,
         );
-        let tokens = enforced(
+        let tokens = enforced_limit(
             throttled_limit(&facts.tpm_limit, facts.budget_throttle_pct)?,
             facts.tpm_limit_type.as_deref(),
             facts.model_has_failures,
