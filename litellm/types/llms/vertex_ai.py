@@ -765,6 +765,11 @@ class VertexAIBatchPredictionJob(TypedDict):
     labels: NotRequired[ReadOnly[Mapping[str, str]]]
 
 
+class VertexRpcStatus(TypedDict, total=False):
+    code: ReadOnly[int]
+    message: ReadOnly[str]
+
+
 class VertexBatchPredictionResponse(TypedDict, total=False):
     name: str
     displayName: str
@@ -776,6 +781,7 @@ class VertexBatchPredictionResponse(TypedDict, total=False):
     createTime: str
     updateTime: str
     modelVersionId: str
+    error: ReadOnly[VertexRpcStatus]
 
 
 class VertexVideoImage(TypedDict, total=False):
