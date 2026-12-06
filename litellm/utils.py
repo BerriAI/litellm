@@ -99,6 +99,7 @@ from litellm.litellm_core_utils.fallback_generalizations import (
 )
 from litellm.litellm_core_utils.get_model_cost_map import AliasedCostEntry, GetModelCostMap
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
+from litellm.litellm_core_utils.scheduled_pricing import ScheduleCheckedCache, ScheduledPrices
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
 from litellm.litellm_core_utils.tool_fields import (
@@ -6262,10 +6263,18 @@ _model_cost_lowercase_map: dict[str, str] | None = None
 # value in their cache key so they invalidate even when key add+remove or
 # in-place value replacement leaves len/id unchanged.
 _model_cost_mutation_generation: int = 0
+_scheduled_prices: Final = ScheduledPrices(time.time)
 
 
 def get_model_cost_mutation_generation() -> int:
+    refresh_scheduled_pricing()
     return _model_cost_mutation_generation
+
+
+def refresh_scheduled_pricing() -> int:
+    return _scheduled_prices.refresh(
+        _builtin_cost_map(), _model_cost_mutation_generation, _invalidate_model_cost_lowercase_map
+    )
 
 
 def _invalidate_model_cost_lowercase_map() -> None:
@@ -6629,7 +6638,8 @@ def _get_max_position_embeddings(model_name: str) -> int | None:
 
 
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
-def cached_get_model_info_helper(
+def _cached_get_model_info_helper(
+    schedule_version: int,
     model: str,
     custom_llm_provider: str | None,
     api_base: str | None = None,
@@ -6649,7 +6659,12 @@ def cached_get_model_info_helper(
     )
 
 
-_cached_get_model_info_helper = cached_get_model_info_helper
+cached_get_model_info_helper: Final = ScheduleCheckedCache(
+    _cached_get_model_info_helper,
+    _cached_get_model_info_helper.cache_clear,
+    _cached_get_model_info_helper.cache_info,
+    refresh_scheduled_pricing,
+)
 
 
 def get_provider_info(model: str, custom_llm_provider: str | None) -> ProviderSpecificModelInfo | None:
@@ -6706,6 +6721,7 @@ def get_model_info_helper(
     """
     Helper for 'get_model_info'. Separated out to avoid infinite loop caused by returning 'supported_openai_param's
     """
+    refresh_scheduled_pricing()
     from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 
     try:
@@ -7178,6 +7194,7 @@ def _build_model_info(
 
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
 def _cached_get_model_info(
+    schedule_version: int,
     model: str,
     custom_llm_provider: str | None = None,
     api_base: str | None = None,
@@ -7264,11 +7281,12 @@ def get_model_info(
             "supported_openai_params": ["temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty"]
         }
     """
+    schedule_version: Final = refresh_scheduled_pricing()
     # api_key is a per-caller credential, not part of the model identity, so it is
     # kept out of the cache key; explicit keys are resolved without the cache.
     if api_key is not None:
         return _build_model_info(model, custom_llm_provider, api_base, api_key)
-    return _cached_get_model_info(model, custom_llm_provider, api_base)
+    return _cached_get_model_info(schedule_version, model, custom_llm_provider, api_base)
 
 
 get_model_info.cache_clear = _cached_get_model_info.cache_clear

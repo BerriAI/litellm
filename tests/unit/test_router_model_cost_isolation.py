@@ -16,6 +16,8 @@ import queue
 import re
 import sys
 import threading
+from datetime import datetime, timezone
+from functools import partial
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import Mock, patch
@@ -27,8 +29,10 @@ import litellm
 from litellm import Router
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+from litellm.cost_calculator import default_image_cost_calculator, default_video_cost_calculator
 from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
+from litellm.litellm_core_utils.scheduled_pricing import ScheduledPrices
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.types.router import (
@@ -42,6 +46,127 @@ from litellm.utils import (
     _invalidate_model_cost_lowercase_map,
     reapply_runtime_model_cost_registrations,
 )
+
+
+_SCHEDULE_HOUR: Final = datetime(2028, 1, 1, tzinfo=timezone.utc).timestamp()
+_SCHEDULE_MODEL: Final = "lit-scheduled-backend"
+
+
+@pytest.fixture
+def schedule_epoch(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    epoch_seconds: Final = Mock(return_value=_SCHEDULE_HOUR)
+    monkeypatch.setattr(litellm.utils, "_scheduled_prices", ScheduledPrices(epoch_seconds))
+    return epoch_seconds
+
+
+@pytest.fixture
+def scheduled_backend(monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            _SCHEDULE_MODEL: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 2.0,
+                "cache_read_input_token_cost": 0.5,
+                "scheduled_pricing": [
+                    {"effective_at": "2027-12-31T16:00:15-08:00", "input_cost_per_token": 4.0},
+                    {"effective_at": "2027-12-01T00:00:00Z", "output_cost_per_token": 3.0},
+                    {"effective_at": "2027-11-01T00:00:00Z", "output_cost_per_token": 2.5},
+                    {"effective_at": "2028-01-01", "output_cost_per_token": 9.0},
+                    {"effective_at": "2028-01-01T00:00:15Z", "cache_read_input_token_cost": None},
+                ],
+            },
+        },
+    )
+    return _SCHEDULE_MODEL
+
+
+def test_scheduled_rates_update_warm_sdk_prices_at_the_next_utc_hour(scheduled_backend: str, schedule_epoch: Mock) -> None:
+    before: Final = litellm.cost_per_token(scheduled_backend, 1, 1, custom_llm_provider="openai")
+    assert litellm.get_model_info(scheduled_backend, "openai")["cache_read_input_token_cost"] == 0.5
+
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 15
+    assert litellm.cost_per_token(scheduled_backend, 1, 1, custom_llm_provider="openai") == before
+
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+    after: Final = litellm.cost_per_token(scheduled_backend, 1, 1, custom_llm_provider="openai")
+    assert litellm.get_model_info(scheduled_backend, "openai").get("cache_read_input_token_cost") is None
+
+    assert (before, after) == ((1.0, 3.0), (4.0, 3.0))
+
+
+def test_customer_registered_prices_keep_precedence_when_catalog_prices_move(
+    scheduled_backend: str, schedule_epoch: Mock
+) -> None:
+    litellm.register_model({scheduled_backend: {"input_cost_per_token": 7.0}})
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+    assert litellm.cost_per_token(scheduled_backend, 1, 1, custom_llm_provider="openai") == (7.0, 3.0)
+    assert "cache_read_input_token_cost" not in litellm.model_cost[scheduled_backend]
+
+
+@pytest.mark.usefixtures("schedule_epoch")
+def test_customer_schedule_registered_after_the_hour_check_applies_on_the_next_read(scheduled_backend: str) -> None:
+    assert litellm.cost_per_token(scheduled_backend, 1, 1, custom_llm_provider="openai") == (1.0, 3.0)
+    litellm.register_model(
+        {
+            scheduled_backend: {
+                "input_cost_per_token": 7.0,
+                "scheduled_pricing": [{"effective_at": "2028-01-01T00:00:00Z", "input_cost_per_token": 8.0}],
+            }
+        }
+    )
+    assert litellm.cost_per_token(scheduled_backend, 1, 1, custom_llm_provider="openai") == (8.0, 3.0)
+
+
+@pytest.mark.parametrize("media", ["image", "video"])
+def test_media_calculators_read_due_prices_without_first_pricing_chat(
+    monkeypatch: pytest.MonkeyPatch, schedule_epoch: Mock, media: str
+) -> None:
+    model: Final = f"scheduled-{media}"
+    field: Final = "output_cost_per_image" if media == "image" else "output_cost_per_video_per_second"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {model: {field: 1.0, "scheduled_pricing": [{"effective_at": "2028-01-01T01:00:00Z", field: 4.0}]}},
+    )
+    calculate: Final = (
+        default_image_cost_calculator if media == "image" else partial(default_video_cost_calculator, duration_seconds=1)
+    )
+
+    assert calculate(model) == 1.0
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+    assert calculate(model) == 4.0
+
+
+@pytest.mark.parametrize("read_group_first", [False, True])
+def test_scheduled_prices_refresh_warm_router_deployment_and_group_caches(
+    scheduled_backend: str, read_group_first: bool, schedule_epoch: Mock
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "scheduled-group",
+                "litellm_params": {"model": f"openai/{scheduled_backend}"},
+                "model_info": {"id": "schedule-deployment", "base_model": f"openai/{scheduled_backend}"},
+            }
+        ]
+    )
+    before_deployment = router.cached_deployment_model_info("schedule-deployment", f"openai/{scheduled_backend}")
+    before_group = router.cached_model_group_info("scheduled-group")
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+    if read_group_first:
+        assert router.cached_model_group_info("scheduled-group") is not before_group
+    after_deployment = router.cached_deployment_model_info("schedule-deployment", f"openai/{scheduled_backend}")
+    after_group = router.cached_model_group_info("scheduled-group")
+    assert before_deployment is not None and before_group is not None
+    assert after_deployment is not None and after_group is not None
+    assert (before_deployment["input_cost_per_token"], before_group.input_cost_per_token) == (1.0, 1.0)
+    assert (after_deployment["input_cost_per_token"], after_group.input_cost_per_token) == (4.0, 4.0)
+    router.refresh_scheduled_price_caches()
+    assert router.cached_model_group_info("scheduled-group") is after_group
 
 
 def _simulate_price_data_reload(fetched_catalog):

@@ -1,0 +1,109 @@
+import threading
+from collections.abc import Callable, Mapping
+from datetime import date, datetime, timezone
+from itertools import chain
+from typing import Concatenate, Final, Generic, ParamSpec, TypeVar, cast
+
+from litellm.litellm_core_utils.get_model_cost_map import AliasedCostEntry
+
+_SCHEDULED_PRICING: Final = "scheduled_pricing"
+_METADATA: Final = frozenset({"effective_at", "source", _SCHEDULED_PRICING})
+
+P = ParamSpec("P")
+R = TypeVar("R")
+CacheInfo = TypeVar("CacheInfo")
+
+
+def _is_bare_date(value: str) -> bool:
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _effective_at(value: object) -> datetime | None:
+    if not isinstance(value, str) or _is_bare_date(value):
+        return None
+    try:
+        moment: Final = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
+
+
+def _due_price_changes(row: Mapping[str, object], now: datetime) -> Mapping[str, object]:
+    raw_schedule: Final = row.get(_SCHEDULED_PRICING)
+    if not isinstance(raw_schedule, list):
+        return {}
+    schedule: Final = cast(list[object], raw_schedule)
+    registered: Final = row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset[str]()
+    protected: Final = _METADATA if _SCHEDULED_PRICING in registered else _METADATA | registered
+    entries: Final = (cast(Mapping[object, object], entry) for entry in schedule if isinstance(entry, Mapping))
+    dated: Final = tuple((_effective_at(entry.get("effective_at")), entry) for entry in entries)
+    due: Final = sorted(
+        ((moment, entry) for moment, entry in dated if moment is not None and moment <= now),
+        key=lambda pair: pair[0],
+    )
+    prices: Final = dict(chain.from_iterable(entry.items() for _, entry in due))
+    return {
+        key: value
+        for key, value in prices.items()
+        if isinstance(key, str) and key not in protected and (key in row if value is None else row.get(key) != value)
+    }
+
+
+class ScheduledPrices:
+    def __init__(self, epoch_seconds: Callable[[], float]) -> None:
+        self._epoch_seconds: Final = epoch_seconds
+        self._checked: tuple[int, int, int, int] | None = None
+        self._version: int = 0
+        self._lock: Final = threading.Lock()
+
+    def refresh(
+        self,
+        table: Mapping[str, Mapping[str, object]],
+        writes: int,
+        invalidate: Callable[[], None],
+    ) -> int:
+        now_seconds: Final = self._epoch_seconds()
+        stamp: Final = (int(now_seconds // 3600), id(table), len(table), writes)
+        if self._checked == stamp:
+            return self._version
+        with self._lock:
+            checked_seconds: Final = self._epoch_seconds()
+            checked_stamp: Final = (int(checked_seconds // 3600), id(table), len(table), writes)
+            if self._checked == checked_stamp:
+                return self._version
+            now: Final = datetime.fromtimestamp(checked_seconds, timezone.utc)
+            rows: Final = {
+                id(row): row for row in tuple(table.values()) if isinstance(row, dict) and _SCHEDULED_PRICING in row
+            }
+            changed: Final = tuple((row, prices) for row in rows.values() if (prices := _due_price_changes(row, now)))
+            for row, prices in changed:
+                row.update({key: value for key, value in prices.items() if value is not None})
+                for key in (key for key, value in prices.items() if value is None):
+                    row.pop(key, None)
+            if changed:
+                invalidate()
+                self._version += 1
+            # A concurrent table write must leave a different stamp for the next reader.
+            self._checked = (*checked_stamp[:3], writes + bool(changed))
+            return self._version
+
+
+class ScheduleCheckedCache(Generic[P, R, CacheInfo]):
+    def __init__(
+        self,
+        cached: Callable[Concatenate[int, P], R],
+        cache_clear: Callable[[], None],
+        cache_info: Callable[[], CacheInfo],
+        refresh: Callable[[], int],
+    ) -> None:
+        self._cached: Final = cached
+        self.cache_clear: Final = cache_clear
+        self.cache_info: Final = cache_info
+        self._refresh: Final = refresh
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged
+        return self._cached(self._refresh(), *args, **kwargs)

@@ -130,6 +130,9 @@ def _flat_cost_per_image(
 
 
 def _entry(key: str) -> Mapping[str, object] | None:
+    from litellm.utils import refresh_scheduled_pricing
+
+    refresh_scheduled_pricing()
     raw_entry: Final[object] = litellm.model_cost.get(key)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # global catalog is untyped
     if not isinstance(raw_entry, Mapping):
         return None

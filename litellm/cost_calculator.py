@@ -168,6 +168,7 @@ from litellm.utils import (
     declared_pricing_fields,
     lookup_catalog_model_info,
     pricing_with_overrides,
+    refresh_scheduled_pricing,
     runtime_model_cost_registrations,
     token_counter,
     unmapped_model_generalization,
@@ -566,6 +567,7 @@ def cost_per_token(
     if model is None:
         raise Exception("Invalid arg. Model cannot be none.")
 
+    refresh_scheduled_pricing()
     ## RECONSTRUCT USAGE BLOCK ##
     if usage_object is not None:
         usage_block = usage_object
@@ -1145,6 +1147,7 @@ def select_model_name_for_cost_calc(
     4. Check if model is passed in return that
     """
 
+    refresh_scheduled_pricing()
     return_model: str | None = None
     custom_llm_provider = _get_provider_for_cost_calc(model=model, custom_llm_provider=custom_llm_provider)
 
@@ -2682,6 +2685,7 @@ def _priced_candidates_before_unpriced_rules(candidates: tuple[_CostCandidate, .
 
 
 def _raw_cost_map_entry(key: str) -> Mapping[str, object] | None:
+    refresh_scheduled_pricing()
     raw_entry: Final = litellm.model_cost.get(key)
     return raw_entry if isinstance(raw_entry, Mapping) else None
 
@@ -3018,6 +3022,7 @@ def default_image_cost_calculator(
     Raises:
         Exception: If model pricing not found in cost map
     """
+    refresh_scheduled_pricing()
     # Standardize size format to use "-x-"
     size_str: str = size or "1024-x-1024"
     size_str = size_str.replace("x", "-x-") if "x" in size_str and "-x-" not in size_str else size_str
@@ -3109,6 +3114,7 @@ def default_video_cost_calculator(
     Raises:
         Exception: If model pricing not found in cost map
     """
+    refresh_scheduled_pricing()
     # Use custom model_info pricing if provided (deployment-specific pricing)
     cost_info: dict | None = None
     if model_info is not None:
