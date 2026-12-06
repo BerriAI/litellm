@@ -126,6 +126,17 @@ impl RetireMark {
     }
 }
 
+/// Cancels its token when dropped: the refresh task of a pool set ends with the last handle to
+/// it, so a set that is never closed (a one-shot command) leaves no task behind.
+#[derive(Debug)]
+struct StopOnDrop(CancellationToken);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// The isolated pools: auth, admission, admin, jobs, analytics and logging.
 #[derive(Debug, Clone)]
 pub struct PgPools {
@@ -141,8 +152,9 @@ pub struct PgPools {
     credential: PgCredential,
     /// One mark per pool, in [`PoolName::ALL`] order.
     retired: Arc<[RetireMark; 6]>,
-    /// Stops the token refresh of RDS IAM authentication.
-    stop: CancellationToken,
+    /// Stops the token refresh of RDS IAM authentication at `close` or when the last clone of
+    /// these pools is dropped ([协调方按推荐裁定 2026-12-06：ruling 105]).
+    stop: Arc<StopOnDrop>,
 }
 
 impl PgPools {
@@ -221,14 +233,14 @@ impl PgPools {
             analytics_on_replica: cfg.read_replica_url.is_some(),
             credential: credential.clone(),
             retired,
-            stop: CancellationToken::new(),
+            stop: Arc::new(StopOnDrop(CancellationToken::new())),
         };
         if let (PgCredential::RdsIam(iam), Some(first_expiry)) = (&credential, first_expiry) {
             tokio::spawn(refresh_tokens(
                 Arc::clone(iam),
                 opened,
                 first_expiry,
-                pools.stop.clone(),
+                pools.stop.0.clone(),
             ));
         }
         Ok(pools)
@@ -297,7 +309,7 @@ impl PgPools {
     /// to come back (graceful drain, §5.3). A pool that does not drain is logged at WARN and
     /// reported as `PoolError::CloseTimeout`; the other pools are still closed.
     pub async fn close(&self) -> Result<(), PoolError> {
-        self.stop.cancel();
+        self.stop.0.cancel();
         let t = self.close_timeout;
         let results = tokio::join!(
             close_pool("auth", &self.auth, t),

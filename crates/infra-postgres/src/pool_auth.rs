@@ -167,7 +167,8 @@ fn until_refresh(expires_at: SystemTime, refresh_before: Duration) -> Duration {
         .max(MIN_REFRESH_WAIT)
 }
 
-/// Replaces the token of every pool of `refreshed` `refresh_before` its expiry until `stop`.
+/// Replaces the token of every pool of `refreshed` `refresh_before` its expiry until `stop`
+/// (cancelled by `PgPools::close` or when the last `PgPools` handle drops).
 /// Every token is issued before any pool changes, so a failed refresh leaves every pool on its
 /// previous token (which RDS refuses once it expired: no connection is made with a password) and
 /// is tried again after `retry_interval`.
@@ -180,7 +181,10 @@ pub(crate) async fn refresh_tokens(
     let mut wait = until_refresh(first_expiry, iam.cfg.refresh_before);
     loop {
         tokio::select! {
-            () = stop.cancelled() => return,
+            () = stop.cancelled() => {
+                tracing::info!(event = "db_iam_token_refresh_stopped");
+                return;
+            }
             () = tokio::time::sleep(wait) => {}
         }
         wait = match refresh_all(&iam, &refreshed).await {

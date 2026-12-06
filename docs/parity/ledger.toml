@@ -10681,6 +10681,7 @@ tests = [
   "infra_postgres::pools::rds_iam_pools_open_each_connection_with_the_current_token_and_keep_open_ones_across_a_refresh",
   "infra_postgres::pools::a_token_that_cannot_be_issued_refuses_the_connection_and_never_falls_back_to_a_password",
   "infra_postgres::pools::a_failed_refresh_keeps_the_previous_token_and_is_reported_then_retried",
+  "infra_postgres::pools::dropping_every_handle_of_a_pool_set_stops_its_token_refresh",
   "infra_postgres::pools::rds_iam_urls_carry_no_password_and_ask_for_tls",
   "infra_postgres::pools::rebuilding_a_pool_replaces_idle_connections_and_keeps_one_in_use_until_it_returns",
   "infra_postgres::pools::the_watchdog_rebuilds_every_pool_whose_probe_fails_once_per_cooldown",

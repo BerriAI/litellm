@@ -784,6 +784,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - [x] **Step 4: 配置与启动**：`[postgres.rds_iam]`、`[postgres.watchdog]` 校验（退出码 2），解析后的 URL 经 `pools::check_iam_url`（无密码、TLS），`error_kind = postgres_rds_iam_invalid`。
 - [x] **Step 5: 用例**（编译与运行由协调方在 slot 内执行）：过滤 `infra_postgres::pools`、`infra_cloud_auth::rds`、`server::p3_wiring::rds_iam_and_watchdog_rules`；真实 RDS 为 live 用例 `infra_postgres::pools::rds_iam_pools_connect_to_real_rds_with_a_signed_token`（欠账，登记归 live-debt-gate 通道）。
 - [x] **Step 6: 提交** `feat(postgres): RDS IAM token authentication of the pools and a DB health watchdog`。
+- [x] **Step 7（[协调方按推荐裁定 2026-12-06：ruling 105]）**：最后一个 `PgPools` 句柄丢弃时停止刷新任务（`StopOnDrop`），用例 `infra_postgres::pools::dropping_every_handle_of_a_pool_set_stops_its_token_refresh`。
 
 ### Task 38: 观测与告警基线
 

@@ -509,6 +509,44 @@ async fn a_failed_refresh_keeps_the_previous_token_and_is_reported_then_retried(
     .await;
 }
 
+/// [协调方按推荐裁定 2026-12-06：ruling 105] A pool set that is dropped without `close` (a
+/// one-shot command) stops its token refresh with its last handle: no token is issued afterwards.
+#[tokio::test]
+async fn dropping_every_handle_of_a_pool_set_stops_its_token_refresh() {
+    bounded(async {
+        let (logs, _guard) = capture_logs();
+        let db = TestDb::fresh("pools_rds_iam_dropped").unwrap();
+        let source = FakeTokens::new(Duration::from_secs(3));
+        let pools = PgPools::connect_with(&config(&db), iam(&source, Duration::from_secs(2)))
+            .await
+            .unwrap();
+        let clone = pools.clone();
+        wait_for("the first refresh", || {
+            source.issued() >= 2 * PoolName::ALL.len()
+        })
+        .await;
+        drop(pools);
+        assert!(
+            !logs.text().contains("db_iam_token_refresh_stopped"),
+            "a remaining clone keeps the refresh running"
+        );
+        drop(clone);
+        wait_for("the refresh to stop", || {
+            logs.text().contains("db_iam_token_refresh_stopped")
+        })
+        .await;
+        let issued = source.issued();
+        // Without the stop a refresh would run every second (3 s tokens replaced 2 s early).
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            source.issued(),
+            issued,
+            "no token is issued after the last handle dropped"
+        );
+    })
+    .await;
+}
+
 #[test]
 fn rds_iam_urls_carry_no_password_and_ask_for_tls() {
     let check = |url: &str| check_iam_url(&SecretValue::new(url));
