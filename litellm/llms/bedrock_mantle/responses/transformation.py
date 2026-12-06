@@ -23,6 +23,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import with_sanitized_schema_at
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.responses.codex_compat import drop_unsupported_tools, normalize_codex_input_items
@@ -71,6 +72,14 @@ _JSON_ARRAY: Final = TypeAdapter(list[object])
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _BEDROCK_MANTLE_SUPPORTED_SERVICE_TIERS: Final = frozenset({"auto", "default"})
 _BEDROCK_MANTLE_OPENAI_PATH_SUPPORTED_REASONING_SUMMARIES: Final = frozenset({"auto"})
+
+
+def _declared_effort_none(row: object) -> bool | None:
+    match as_str_mapping(row):
+        case {"supports_none_reasoning_effort": bool(declared)}:
+            return declared
+        case _:
+            return None
 
 
 class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPIConfig):
@@ -291,8 +300,17 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
             or self._is_undeclared_daybreak(model)
         )
 
+    def _row_refuses_effort_none(self, model: str) -> bool:
+        rows: Final = as_str_mapping(
+            litellm.model_cost  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped dict
+        )
+        declared: Final = (_declared_effort_none(rows and rows.get(key)) for key in self._model_map_row_keys(model))
+        return next((flag for flag in declared if flag is not None), None) is False
+
     def _allows_effort_none(self, model: str, follows_gpt_5_rule: bool) -> bool:
-        return self._is_undeclared_daybreak(model) or super()._allows_effort_none(model, follows_gpt_5_rule)
+        return not self._row_refuses_effort_none(model) and (
+            self._is_undeclared_daybreak(model) or super()._allows_effort_none(model, follows_gpt_5_rule)
+        )
 
     def map_openai_params(
         self,

@@ -612,6 +612,31 @@ class TestBedrockMantleSamplingParams:
 
     @pytest.mark.parametrize(
         "row_key",
+        [
+            "bedrock_mantle/openai.gpt-daybreak-blue-99-example",
+            "bedrock_mantle/us-east-2/openai.gpt-daybreak-blue-99-example",
+        ],
+        ids=["bare-row", "regional-row"],
+    )
+    def test_daybreak_row_refusing_effort_none_drops_sampling_at_effort_none(
+        self, local_cost_map: None, monkeypatch: pytest.MonkeyPatch, row_key: str
+    ) -> None:
+        monkeypatch.setitem(
+            litellm.model_cost,
+            row_key,
+            {"litellm_provider": "bedrock_mantle", "mode": "responses", "supports_none_reasoning_effort": False},
+        )
+
+        mapped: Final = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"temperature": 0.2, "top_p": 0.5, "reasoning": {"effort": "none"}},
+            model="us-east-2/openai.gpt-daybreak-blue-99-example",
+            drop_params=True,
+        )
+
+        assert mapped == {"reasoning": {"effort": "none"}}, mapped
+
+    @pytest.mark.parametrize(
+        "row_key",
         ["bedrock_mantle/openai.sampling-test-model", "bedrock_mantle/us-east-2/openai.sampling-test-model"],
         ids=["bare-row", "regional-row"],
     )
