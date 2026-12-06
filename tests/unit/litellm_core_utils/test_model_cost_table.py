@@ -258,6 +258,31 @@ def test_catalog_schedule_removes_expired_priority_rates(
     assert after == expected
 
 
+@pytest.mark.parametrize("service_tier", ["priority", "flex"])
+def test_late_flat_registration_replaces_an_active_scheduled_variant(service_tier: str) -> None:
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: {
+                **_row(1.0),
+                "scheduled_pricing": [
+                    {
+                        "effective_at": "2026-12-01T00:00:00Z",
+                        f"input_cost_per_token_{service_tier}": 4.0,
+                        f"output_cost_per_token_{service_tier}": 6.0,
+                    },
+                ],
+            },
+        }
+    )
+    with time_machine.travel(_SWITCH, tick=False):
+        before: Final = cost_per_token(_MODEL, 1, 1, custom_llm_provider="openai", service_tier=service_tier)
+        litellm.register_model({_MODEL: {"input_cost_per_token": 7.0}})
+        after: Final = cost_per_token(_MODEL, 1, 1, custom_llm_provider="openai", service_tier=service_tier)
+
+    assert (before, after) == ((4.0, 6.0), (7.0, 6.0))
+
+
 def test_a_price_the_customer_registered_wins_over_the_schedule_of_the_cost_map() -> None:
     publish(
         {
