@@ -1221,3 +1221,16 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（2026-12-06，lane billing-controls）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。本表登记审计 P2-1（常设规则，失败关闭）。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §8.19.5 请求级控制与附录 A.3.13.8 `x-litellm-disable-callbacks`（[用户裁定 2026-12-06：P2-1 常设规则，失败关闭]） | 旧头不再属于 `FOREIGN_HEADERS`（静默丢弃），改入 `legacy::HEADERS`，以 400 `Unknown` 拒绝并指名 `x-litellm-disable-integrations`；设计两处表述合并为一 | Task 8 补丁：`crates/domain/src/controls/{mod,legacy}.rs` |
+| A.3.13.8 验收 | 旧头拒绝且不触达上游 | `app::inference::request_control_rows::a_disable_callbacks_header_is_refused_naming_its_successor_before_any_upstream_call`、`app::inference::request_control_effects::headers_other_components_own_are_not_controls_and_legacy_headers_name_their_successor`、`domain::controls::headers_carry_scalars_and_comma_lists` |
+
+**双向审查结论**：正向与反向均无未处理项；提交 `fix(controls): refuse x-litellm-disable-callbacks ...` 只改上表所列文件与用例。
