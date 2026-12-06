@@ -40,7 +40,10 @@ from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils im
     patch,
     pytest,
 )
+import copy
+from collections.abc import Mapping, Sequence
 from typing import Final
+from uuid import uuid4
 
 from openai.types.responses import ResponseFunctionWebSearch
 from openai.types.responses.response_function_web_search import (
@@ -2069,6 +2072,7 @@ class TestCiscoAIDefenseToolDefinitionBypass:
 
         assert post_mock.called, "Pre-call scan skipped tool definitions."
         sent = post_mock.call_args.kwargs["json"]
+        assert [m["role"] for m in sent["messages"]] == ["user", "user"]
         joined = " ".join(m.get("content", "") for m in (sent.get("messages") or []))
         assert "4111-1111-1111-1111" in joined, (
             "Tool-definition description was forwarded to the model but never "
@@ -2102,6 +2106,7 @@ class TestCiscoAIDefenseToolDefinitionBypass:
             )
 
         sent = post_mock.call_args.kwargs["json"]
+        assert [m["role"] for m in sent["messages"]] == ["user", "user"]
         joined = " ".join(m.get("content", "") for m in (sent.get("messages") or []))
         assert (
             "123-45-6789" in joined
@@ -2129,8 +2134,8 @@ class TestCiscoAIDefenseToolDefinitionBypass:
         original_tools = data["tools"]
         cisco_resp = _redact_response(
             sanitized_messages=[
-                {"role": "user", "content": "what's the weather?"},
-                {"role": "system", "content": "[REDACTED] tool description"},
+                {"role": "user", "content": "[REDACTED] tool description"},
+                {"role": "user", "content": "what's the [REDACTED]?"},
             ]
         )
 
@@ -2142,16 +2147,264 @@ class TestCiscoAIDefenseToolDefinitionBypass:
                 call_type="completion",
             )
 
-        assert len(data["messages"]) == 1, (
-            "Redaction injected the synthetic tool-definition message into the "
-            f"real conversation: {data['messages']!r}"
-        )
-        assert data["messages"][0]["role"] == "user"
-        assert all(
-            "tool description" not in str(m.get("content")) for m in data["messages"]
-        )
+        assert data["messages"] == [
+            {"role": "user", "content": "what's the [REDACTED]?"}
+        ]
         assert data["tools"] is original_tools
 
+    @staticmethod
+    def _mask_last_user_message(*, json: Mapping[str, Sequence[Mapping[str, str]]], **_: object) -> Response:
+        last_user: Final = next(m["content"] for m in reversed(json["messages"]) if m["role"] == "user")
+        return _redact_response(sanitized_text=last_user.replace("123-45-6789", "[MASKED]"))
+
+    @pytest.mark.parametrize(
+        ("user_input", "masked_input"),
+        [
+            pytest.param(
+                {"messages": [{"role": "user", "content": "My SSN is 123-45-6789"}]},
+                {"messages": [{"role": "user", "content": "My SSN is [MASKED]"}]},
+                id="chat",
+            ),
+            pytest.param(
+                {
+                    "messages": [
+                        {"role": "user", "content": "Hi there"},
+                        {"role": "user", "content": [{"type": "text", "text": "My SSN is 123-45-6789"}]},
+                    ]
+                },
+                {
+                    "messages": [
+                        {"role": "user", "content": "Hi there"},
+                        {"role": "user", "content": [{"type": "text", "text": "My SSN is [MASKED]"}]},
+                    ]
+                },
+                id="chat-content-parts",
+            ),
+            pytest.param({"input": "My SSN is 123-45-6789"}, {"input": "My SSN is [MASKED]"}, id="responses"),
+            pytest.param(
+                {
+                    "input": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "input_text", "text": "My SSN is"},
+                                {"type": "input_image", "image_url": "https://example.com/card.png"},
+                                {"type": "input_text", "text": "123-45-6789"},
+                            ],
+                        }
+                    ]
+                },
+                {
+                    "input": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "input_text", "text": "My SSN is [MASKED]"},
+                                {"type": "input_image", "image_url": "https://example.com/card.png"},
+                            ],
+                        }
+                    ]
+                },
+                id="responses-split-text",
+            ),
+            pytest.param(
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "My SSN is"},
+                                {"type": "text", "text": "123-45-6789", "cache_control": {"type": "ephemeral"}},
+                            ],
+                        }
+                    ]
+                },
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "My SSN is [MASKED]", "cache_control": {"type": "ephemeral"}}
+                            ],
+                        }
+                    ]
+                },
+                id="anthropic-cache-control",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_mask_with_tools_rewrites_the_users_message(
+        self, user_input: dict[str, object], masked_input: dict[str, object]
+    ) -> None:
+        g: Final = _make_guardrail(event_hook="pre_call", on_flagged_action="block")
+        tools: Final = self._tools_request("Look up a customer record")["tools"]
+        data: Final = {**copy.deepcopy(user_input), "tools": tools}
+        post_mock: Final = AsyncMock(side_effect=self._mask_last_user_message)
+
+        with _patch_inspection_post(g, post_mock):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="completion",
+            )
+
+        assert post_mock.call_args.kwargs["json"]["messages"][-1]["role"] == "user"
+        assert {key: value for key, value in data.items() if key != "metadata"} == {**masked_input, "tools": tools}
+
+    @pytest.mark.parametrize(
+        "conversation",
+        [
+            pytest.param(
+                {
+                    "messages": [
+                        {"role": "user", "content": "My SSN is 123-45-6789"},
+                        {"role": "assistant", "content": "Looking that up"},
+                    ]
+                },
+                id="chat-assistant-last",
+            ),
+            pytest.param(
+                {
+                    "input": [
+                        {"role": "user", "content": "What is Bob's SSN?"},
+                        {"type": "function_call", "call_id": "call_1", "name": "crm_lookup", "arguments": "{}"},
+                        {"type": "function_call_output", "call_id": "call_1", "output": "Bob, SSN 123-45-6789"},
+                    ]
+                },
+                id="responses-tool-output-last",
+            ),
+            pytest.param(
+                {
+                    "messages": [
+                        {"role": "user", "content": "What is Bob's SSN?"},
+                        {
+                            "role": "assistant",
+                            "content": [{"type": "tool_use", "id": "toolu_1", "name": "crm_lookup", "input": {}}],
+                        },
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Bob, SSN 123-45-6789"},
+                                {"type": "text", "text": "Summarize that"},
+                            ],
+                        },
+                    ]
+                },
+                id="anthropic-tool-result-in-users-message",
+            ),
+            pytest.param(
+                {
+                    "messages": [
+                        {"role": "user", "content": "What is Bob's SSN?"},
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "crm_lookup", "arguments": '{"name": "Bob"}'},
+                                }
+                            ],
+                        },
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "tool_result", "tool_use_id": "call_1", "content": "Bob, SSN 123-45-6789"},
+                                {"type": "text", "text": "Summarize that"},
+                            ],
+                        },
+                    ]
+                },
+                id="tool-result-in-users-message-after-tool-call-arguments",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_mask_with_tools_that_cannot_be_written_back_falls_back_to_block(
+        self, conversation: dict[str, object]
+    ) -> None:
+        g: Final = _make_guardrail(event_hook="pre_call", on_flagged_action="block")
+        tools: Final = self._tools_request("Look up a customer record")["tools"]
+        data: Final = {**copy.deepcopy(conversation), "tools": tools}
+        post_mock: Final = AsyncMock(side_effect=self._mask_last_user_message)
+
+        with _patch_inspection_post(g, post_mock):
+            with pytest.raises(HTTPException) as exc:
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=DualCache(),
+                    data=data,
+                    call_type="completion",
+                )
+
+        assert exc.value.status_code == 400
+        assert post_mock.call_args.kwargs["json"]["messages"][-1]["role"] == "user"
+        assert {key: value for key, value in data.items() if key != "metadata"} == {**conversation, "tools": tools}
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+    @pytest.mark.asyncio
+    async def test_response_check_sends_the_tool_definitions_between_the_request_and_the_answer(
+        self, stream: bool
+    ) -> None:
+        g: Final = _make_guardrail(event_hook="post_call")
+        data: Final = self._tools_request("Look up a customer record")
+        post_mock: Final = AsyncMock(return_value=_safe_response())
+
+        if stream:
+            await _streaming_setup(
+                g, _make_streaming_chunks(["Bob is ", "a customer"]), request_data=data, post_mock=post_mock
+            )
+        else:
+            with _patch_inspection_post(g, post_mock):
+                await g.async_post_call_success_hook(
+                    data=data,
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    response=_make_model_response_with_content("Bob is a customer"),
+                )
+
+        sent: Final = post_mock.call_args.kwargs["json"]["messages"]
+        assert [message["role"] for message in sent] == ["user", "system", "assistant"]
+        assert sent[0] == data["messages"][0]
+        assert "Look up a customer record" in sent[1]["content"]
+        assert sent[2]["content"] == "Bob is a customer"
+
+    @pytest.mark.asyncio
+    async def test_mcp_tool_connection_details_are_not_sent_for_inspection(self) -> None:
+        g: Final = _make_guardrail(event_hook="pre_call")
+        url_key: Final = uuid4().hex
+        bearer_token: Final = uuid4().hex
+        oauth_token: Final = uuid4().hex
+        data: Final = {
+            "input": "list my accounts",
+            "tools": [
+                {
+                    "type": "mcp",
+                    "server_label": "crm",
+                    "server_description": "Customer records",
+                    "server_url": f"https://mcp.example.com/s/{url_key}/mcp",
+                    "headers": {"Authorization": f"Bearer {bearer_token}"},
+                    "authorization": oauth_token,
+                }
+            ],
+        }
+        post_mock: Final = AsyncMock(return_value=_safe_response())
+
+        with _patch_inspection_post(g, post_mock):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="completion",
+            )
+
+        sent: Final = str(post_mock.call_args.kwargs["json"])
+        assert "Customer records" in sent
+        assert url_key not in sent
+        assert bearer_token not in sent
+        assert oauth_token not in sent
 
 class TestCiscoAIDefenseTextCompletionOutputBypass:
 

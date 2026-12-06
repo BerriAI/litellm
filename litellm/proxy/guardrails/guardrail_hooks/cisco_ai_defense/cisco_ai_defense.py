@@ -19,6 +19,7 @@ request is sent with the ``X-Cisco-AI-Defense-API-Key`` header.
 
 import json
 import os
+from collections import ChainMap
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -38,7 +39,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.litellm_core_utils.core_helpers import iter_items
+from litellm.litellm_core_utils.core_helpers import as_object_list, iter_items
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -427,7 +428,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             )
             return response
 
-        request_messages: Final = self._extract_inspect_messages_from_request(data)
+        request_messages: Final = self._extract_inspect_messages_from_request(data, tool_definitions="as_system")
         conversation: Final = request_messages + response_messages
 
         await self._inspect_chat(
@@ -514,7 +515,9 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 yield chunk
             return
 
-        request_messages: Final = self._extract_inspect_messages_from_request(request_data)
+        request_messages: Final = self._extract_inspect_messages_from_request(
+            request_data, tool_definitions="as_system"
+        )
         conversation: Final = request_messages + response_messages
 
         try:
@@ -898,7 +901,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
 
     def _build_metadata(
         self,
-        request_data: dict[str, object],
+        request_data: Mapping[str, object],
         user_api_key_dict: UserAPIKeyAuth,
     ) -> dict[str, object]:
         metadata: Final[dict[str, object]] = {}
@@ -1437,12 +1440,11 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         sanitized_messages: list[dict[str, object]] | None,
     ) -> bool:
         """Rewrite chat request input (``messages`` or ``input``)."""
-        if sanitized_messages and self._extract_tool_definition_text(request_data):
-            # We append one synthetic message carrying the tool/function
-            # definitions for inspection; Cisco echoes it back in
-            # ``sanitized_messages``, but it maps to no structured request
-            # field, so drop it before rewriting the real conversation.
-            sanitized_messages = sanitized_messages[:-1] or None
+        if not sanitized_messages and self._tool_definitions_scanned_last(request_data):
+            # A bare sanitized_text may then be the rewrite of the tool definitions,
+            # which map to no request field, so there is nothing safe to write back.
+            return False
+        sanitized_messages = self._without_tool_definition_message(request_data, sanitized_messages)
         uses_input: Final = "input" in request_data and "messages" not in request_data
         request_input: Final[object] = request_data.get("input")
         if self._carries_json_part(request_input):
@@ -1472,21 +1474,94 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                     request_data["input"] = rewritten_input
                     return True
                 return False
-            redacted_arguments: Final = self._clear_chat_input_tool_arguments(request_data)
-            messages: Final = request_data.get("messages")
-            redacted_content = False
-            if isinstance(messages, list) and messages:
-                for message in reversed(messages):
-                    if (
-                        isinstance(message, dict)
-                        and message.get("role") == "user"
-                        and isinstance(message.get("content"), str)
-                    ):
-                        message["content"] = sanitized_text
-                        redacted_content = True
-                        break
-            return redacted_content or redacted_arguments
+            last: Final = self._last_inspected_chat_message(request_data)
+            if last is None:
+                return False
+            masked: Final = self._masked_user_content(last, sanitized_text)
+            if masked is None and not self._carries_only_tool_arguments(last):
+                return False
+            if masked is not None:
+                last["content"] = masked
+            return self._clear_chat_input_tool_arguments(request_data) or masked is not None
         return False
+
+    @classmethod
+    def _last_inspected_chat_message(cls, request_data: Mapping[str, object]) -> dict[str, object] | None:
+        return next(
+            (
+                message
+                for message in reversed(as_object_list(request_data.get("messages")) or ())
+                if is_str_keyed_dict(message) and cls._is_inspected(message)
+            ),
+            None,
+        )
+
+    @classmethod
+    def _masked_user_content(cls, message: Mapping[str, object], sanitized_text: str) -> object | None:
+        if message.get("role") != "user":
+            return None
+        return cls._masked_content(message.get("content"), sanitized_text)
+
+    @classmethod
+    def _carries_only_tool_arguments(cls, message: Mapping[str, object]) -> bool:
+        return not cls._normalize_message_content(message.get("content")) and bool(
+            cls._extract_message_tool_argument_parts(message)
+        )
+
+    @classmethod
+    def _is_inspected(cls, message: object) -> bool:
+        return (
+            is_str_keyed_dict(message)
+            and bool(message.get("role"))
+            and bool(
+                cls._normalize_message_content(message.get("content"))
+                or cls._extract_message_tool_argument_parts(message)
+            )
+        )
+
+    @classmethod
+    def _masked_content(cls, content: object, sanitized_text: str) -> object | None:
+        if isinstance(content, str):
+            return sanitized_text
+        parts: Final = as_object_list(content)
+        if parts is None:
+            return None
+        text_parts: Final = tuple(part for part in parts if is_str_keyed_dict(part) and cls._is_text_part(part))
+        if not text_parts or any(cls._is_inspected_non_text_part(part) for part in parts):
+            return None
+        merged: Final = {**ChainMap(*reversed(text_parts)), "text": sanitized_text}
+        return [
+            merged if part is text_parts[0] else part
+            for part in parts
+            if part is text_parts[0] or not cls._is_text_part(part)
+        ]
+
+    @classmethod
+    def _is_text_part(cls, part: object) -> bool:
+        return is_str_keyed_dict(part) and part.get("type") in cls._TEXT_PART_TYPES
+
+    @classmethod
+    def _is_inspected_non_text_part(cls, part: object) -> bool:
+        return not cls._is_text_part(part) and bool(cls._normalize_message_content([part]))
+
+    @classmethod
+    def _tool_definitions_scanned_last(cls, request_data: Mapping[str, object]) -> bool:
+        if not cls._extract_tool_definition_text(request_data):
+            return False
+        conversation: Final = cls._extract_inspect_messages_from_request(request_data, tool_definitions="omit")
+        return cls._tool_definition_message_index(conversation) == len(conversation)
+
+    @classmethod
+    def _without_tool_definition_message(
+        cls,
+        request_data: Mapping[str, object],
+        sanitized_messages: list[dict[str, object]] | None,
+    ) -> list[dict[str, object]] | None:
+        if not sanitized_messages or not cls._extract_tool_definition_text(request_data):
+            return sanitized_messages
+        conversation: Final = cls._extract_inspect_messages_from_request(request_data, tool_definitions="omit")
+        tool_index: Final = cls._tool_definition_message_index(conversation)
+        return [message for index, message in enumerate(sanitized_messages) if index != tool_index] or None
 
     @classmethod
     def _redact_responses_instructions(
@@ -1506,7 +1581,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         return False
 
     @classmethod
-    def _instruction_text_from_messages(cls, messages: list[dict[str, object]]) -> str | None:
+    def _instruction_text_from_messages(cls, messages: Sequence[Mapping[str, object]]) -> str | None:
         for message in messages:
             if not isinstance(message, dict):
                 continue
@@ -1777,42 +1852,27 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         """Apply ``sanitized_text`` to a Responses API ``input`` value.
 
         Handles plain string, list of message items (rewrites the last
-        user item's first text part), and flat list of content parts.
-        Returns ``None`` if no text part could be rewritten.
+        inspected item, only when it is the user's), and flat list of
+        content parts. Returns ``None`` if no text part could be rewritten.
         """
-        if isinstance(original_input, str):
-            return sanitized_text
-        if not isinstance(original_input, list):
+        items: Final = as_object_list(original_input)
+        if items is None or not any(is_str_keyed_dict(item) and "role" in item for item in items):
+            return CiscoAIDefenseGuardrail._masked_content(original_input, sanitized_text)
+        last_index: Final = next(
+            (
+                index
+                for index in reversed(range(len(items)))
+                if CiscoAIDefenseGuardrail._normalize_message_content([items[index]])
+            ),
+            None,
+        )
+        last: Final = None if last_index is None else items[last_index]
+        if not (is_str_keyed_dict(last) and last.get("role") == "user"):
             return None
-
-        text_types: Final = CiscoAIDefenseGuardrail._TEXT_PART_TYPES
-        has_messages: Final = any(isinstance(i, dict) and "role" in i for i in original_input)
-
-        if has_messages:
-            rewritten: Final = list(original_input)
-            for idx in range(len(rewritten) - 1, -1, -1):
-                item = rewritten[idx]
-                if not (isinstance(item, dict) and item.get("role") == "user"):
-                    continue
-                content = item.get("content")
-                if isinstance(content, str):
-                    rewritten[idx] = {**item, "content": sanitized_text}
-                    return rewritten
-                if isinstance(content, list):
-                    new_content = list(content)
-                    for j, part in enumerate(new_content):
-                        if isinstance(part, dict) and part.get("type") in text_types:
-                            new_content[j] = {**part, "text": sanitized_text}
-                            rewritten[idx] = {**item, "content": new_content}
-                            return rewritten
+        masked: Final = CiscoAIDefenseGuardrail._masked_content(last.get("content"), sanitized_text)
+        if masked is None:
             return None
-
-        rewritten_parts: Final = list(original_input)
-        for j, part in enumerate(rewritten_parts):
-            if isinstance(part, dict) and part.get("type") in text_types:
-                rewritten_parts[j] = {**part, "text": sanitized_text}
-                return rewritten_parts
-        return None
+        return [{**last, "content": masked} if index == last_index else item for index, item in enumerate(items)]
 
     @staticmethod
     def _extract_masked_entity_count(
@@ -1907,7 +1967,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
 
     @staticmethod
     def _extract_inspect_messages_from_request(
-        data: dict,
+        data: Mapping[str, object],
+        tool_definitions: Literal["as_user", "as_system", "omit"] = "as_user",
     ) -> list[dict[str, str]]:
         """Build {role, content} messages for the Cisco AI Defense chat API."""
         messages: Final[list[dict[str, str]]] = []
@@ -1916,7 +1977,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         if instructions_text:
             messages.append({"role": "system", "content": instructions_text})
 
-        raw_messages: Final = data.get("messages") or []
+        raw_messages: Final = iter_items(data.get("messages") or [])
         for message in raw_messages:
             if not isinstance(message, dict):
                 continue
@@ -1943,14 +2004,24 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             if prompt_text:
                 messages.append({"role": "user", "content": prompt_text})
 
-        tool_text: Final = CiscoAIDefenseGuardrail._extract_tool_definition_text(data)
-        if tool_text:
-            messages.append({"role": "system", "content": tool_text})
-
-        return messages
+        tool_text: Final = (
+            CiscoAIDefenseGuardrail._extract_tool_definition_text(data) if tool_definitions != "omit" else ""
+        )
+        if not tool_text:
+            return messages
+        if tool_definitions == "as_system":
+            return [*messages, {"role": "system", "content": tool_text}]
+        tool_index: Final = CiscoAIDefenseGuardrail._tool_definition_message_index(messages)
+        return [*messages[:tool_index], {"role": "user", "content": tool_text}, *messages[tool_index:]]
 
     @staticmethod
-    def _extract_tool_definition_text(data: dict[str, object]) -> str:
+    def _tool_definition_message_index(conversation: Sequence[Mapping[str, str]]) -> int:
+        if conversation and conversation[-1]["role"] == "user":
+            return len(conversation) - 1
+        return len(conversation)
+
+    @staticmethod
+    def _extract_tool_definition_text(data: Mapping[str, object]) -> str:
         """Flatten request-side tool/function definitions into scannable text.
 
         Tool definitions (names, descriptions, nested JSON-schema docs) are
@@ -1959,9 +2030,21 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         ``tools[].function.description`` and similar metadata.
         """
         parts: Final[list[str]] = []
-        for key in ("tools", "functions"):
-            CiscoAIDefenseGuardrail._collect_strings(data.get(key), parts)
+        tools: Final = as_object_list(data.get("tools"))
+        CiscoAIDefenseGuardrail._collect_strings(
+            data.get("tools")
+            if tools is None
+            else [CiscoAIDefenseGuardrail._without_mcp_credentials(tool) for tool in tools],
+            parts,
+        )
+        CiscoAIDefenseGuardrail._collect_strings(data.get("functions"), parts)
         return " ".join(parts)
+
+    @staticmethod
+    def _without_mcp_credentials(tool: object) -> object:
+        if not (is_str_keyed_dict(tool) and tool.get("type") == "mcp"):
+            return tool
+        return {key: value for key, value in tool.items() if key not in ("server_url", "headers", "authorization")}
 
     @staticmethod
     def _collect_strings(value: object, out: list[str]) -> None:
