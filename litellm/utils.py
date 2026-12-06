@@ -8619,6 +8619,20 @@ def _annotation_name(param: object) -> str:
     return require_attributes(attribute_or_none(param, "annotation"), _NamedAnnotation, "__name__").__name__
 
 
+def _docstring_enum_values(param_type: str) -> list[object] | None:
+    """The values of a numpydoc set-style type such as ``{'celsius', 'fahrenheit'}``, in the order written."""
+    try:
+        node: Final = ast.parse(param_type.strip(), mode="eval").body
+    except SyntaxError:
+        return None
+    if not isinstance(node, ast.Set):
+        return None
+    try:
+        return [ast.literal_eval(element) for element in node.elts]
+    except (ValueError, TypeError, SyntaxError):
+        return None
+
+
 def function_to_dict(input_function: Callable[..., object]) -> dict:
     """Using type hints and numpy-styled docstring,
     produce a dictionary usable for OpenAI function calling
@@ -8636,7 +8650,6 @@ def function_to_dict(input_function: Callable[..., object]) -> dict:
     # Get function name and docstring
     try:
         import inspect
-        from ast import literal_eval
 
         from numpydoc.docscrape import NumpyDocString
     except Exception as e:
@@ -8671,11 +8684,10 @@ def function_to_dict(input_function: Callable[..., object]) -> dict:
                     elif "{" in param_type:
                         # may represent a set of acceptable values
                         # translating as enum for function calling
-                        try:
-                            param_enum = str(list(iter_items(_OPAQUE_VALUE.validate_python(literal_eval(param_type)))))
+                        enum_values: Final = _docstring_enum_values(param_type)
+                        if enum_values is not None:
+                            param_enum = enum_values
                             param_type = "string"
-                        except Exception:
-                            pass
                     param_type = json_schema_type(param_type)
                 param_description = "\n".join([s.strip() for s in param_data.desc])
 
@@ -8685,7 +8697,7 @@ def function_to_dict(input_function: Callable[..., object]) -> dict:
             "enum": param_enum,
         }
 
-        parameters[param_name] = {k: v for k, v in param_dict.items() if isinstance(v, str)}
+        parameters[param_name] = {k: v for k, v in param_dict.items() if v is not None}
 
         # Check if the parameter has no default value (i.e., it's required)
         if _has_no_default(param):
