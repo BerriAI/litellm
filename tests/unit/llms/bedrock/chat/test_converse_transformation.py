@@ -35,6 +35,7 @@ from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.llms.bedrock.common_utils import BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES, BedrockError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.proxy.spend_tracking.spend_tracking_utils import _truncated_for_db
 from litellm.types.llms.bedrock import ContentBlock, ConverseTokenUsageBlock, RequestObject
 from litellm.types.llms.openai import AllMessageValues
 from tests.unit.conftest import NativeStructuredOutputKey
@@ -1898,6 +1899,9 @@ _UNSIGNED_RSN_REDACTED_CONTENT: Final = base64.b64encode(b"rsn_" + base64.b64enc
 _GROK_REASONING_SIGNATURE: Final = _signed_reasoning_signature("xai")
 _GPT_REASONING_SIGNATURE: Final = _signed_reasoning_signature("oai")
 _UNSIGNED_RSN_REASONING_SIGNATURE: Final = "rsn_" + base64.b64encode(b"no signer").decode()
+_CUT_GROK_REASONING_SIGNATURE: Final = _truncated_for_db(f"{_GROK_REASONING_SIGNATURE}{'A' * 6000}", 4000)
+_GROK_SIGNER_INFO: Final = {"model_info": {"bedrock_converse_reasoning_signer": "xai"}}
+_GPT_SIGNER_INFO: Final = {"model_info": {"bedrock_converse_reasoning_signer": "oai"}}
 _CLAUDE_REASONING_SIGNATURE: Final = "ErUBCkYIBxgCIkB0"
 _CLAUDE_REDACTED_CONTENT: Final = base64.b64encode(
     b"EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIwxtE3rAFBa8cr3qpP"
@@ -2037,6 +2041,9 @@ async def test_transform_request_drops_redacted_reasoning_another_model_family_r
         ("converse/global.xai.grok-4.7", {}, _GROK_REASONING_SIGNATURE, True),
         (_APPLICATION_PROFILE_ARN, {}, _GROK_REASONING_SIGNATURE, True),
         (_APPLICATION_PROFILE_ARN, {}, _CLAUDE_REASONING_SIGNATURE, True),
+        (_APPLICATION_PROFILE_ARN, _GROK_SIGNER_INFO, _GROK_REASONING_SIGNATURE, True),
+        (_APPLICATION_PROFILE_ARN, _GROK_SIGNER_INFO, _CLAUDE_REASONING_SIGNATURE, False),
+        (_APPLICATION_PROFILE_ARN, _GPT_SIGNER_INFO, _CLAUDE_REASONING_SIGNATURE, False),
         (_APPLICATION_PROFILE_ARN, {"base_model": "xai.grok-4.7"}, _GROK_REASONING_SIGNATURE, True),
         (_APPLICATION_PROFILE_ARN, {"base_model": "bedrock/xai.grok-4.6"}, _GPT_REASONING_SIGNATURE, False),
         (_APPLICATION_PROFILE_ARN, {"base_model": "us.anthropic.claude-sonnet-4-6"}, _GROK_REASONING_SIGNATURE, False),
@@ -2052,7 +2059,7 @@ async def test_transform_request_drops_redacted_reasoning_another_model_family_r
     ],
 )
 async def test_transform_request_replays_signed_reasoning_text_only_to_the_family_that_signed_it(
-    use_async: bool, model: str, litellm_params: dict[str, str], signature: str, replays_reasoning: bool
+    use_async: bool, model: str, litellm_params: dict[str, object], signature: str, replays_reasoning: bool
 ):
     """Grok on Converse takes back its own signed reasoningText and loses that reasoning without the signature, while
     GPT, Ergo and Claude 400 on Grok's (us-east-1, 2026-12-04)."""
@@ -2083,6 +2090,7 @@ async def test_transform_request_replays_signed_reasoning_text_only_to_the_famil
     [
         {"redactedContent": _UNSIGNED_RSN_REDACTED_CONTENT},
         {"reasoningText": {"text": "Lima is warmest", "signature": _UNSIGNED_RSN_REASONING_SIGNATURE}},
+        {"reasoningText": {"text": "Lima is warmest", "signature": _CUT_GROK_REASONING_SIGNATURE}},
     ],
 )
 def test_transform_request_warns_when_it_drops_signed_reasoning_it_cannot_read(
@@ -2106,6 +2114,54 @@ def test_transform_request_warns_when_it_drops_signed_reasoning_it_cannot_read(
 
     assert request["messages"][1] == {"role": "assistant", "content": [{"text": "hello"}]}
     assert any("signer could not be read" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize("model", ["us.openai.gpt-6-luna", "us.xai.grok-4.6"])
+def test_transform_request_drops_a_thinking_block_whose_signature_is_not_a_string(model: str, drop_params: bool):
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "hello",
+            "thinking_blocks": [{"type": "thinking", "thinking": "Lima is warmest", "signature": 7}],
+        },
+        {"role": "user", "content": "again"},
+    ]
+
+    request: Final = AmazonConverseConfig()._transform_request(
+        model=model, messages=messages, optional_params={}, litellm_params={"drop_params": drop_params}
+    )
+
+    assert request["messages"][1] == {"role": "assistant", "content": [{"text": "hello"}]}
+
+
+def test_transform_request_ignores_a_deployment_reasoning_signer_it_does_not_know(caplog: pytest.LogCaptureFixture):
+    config: Final = AmazonConverseConfig()
+    returned_reasoning: Final = {"reasoningText": {"text": "Lima is warmest", "signature": _GROK_REASONING_SIGNATURE}}
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "hello",
+            "thinking_blocks": config._transform_thinking_blocks([returned_reasoning]),
+        },
+        {"role": "user", "content": "again"},
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        request: Final = config._transform_request(
+            model=_APPLICATION_PROFILE_ARN,
+            messages=messages,
+            optional_params={},
+            litellm_params={"model_info": {"bedrock_converse_reasoning_signer": "xAI"}},
+        )
+
+    assert request["messages"][1] == {
+        "role": "assistant",
+        "content": [{"reasoningContent": returned_reasoning}, {"text": "hello"}],
+    }
+    assert any("'xAI'" in record.getMessage() for record in caplog.records)
 
 
 def test_transform_request_drops_lookaround_regex_around_pre_formatted_tool_blocks():

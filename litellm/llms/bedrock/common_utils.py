@@ -1645,6 +1645,9 @@ def bedrock_model_name_without_provider(model: str) -> str:
     return name if separator and provider.isalnum() else base
 
 
+_REASONING_SIGNERS: Final = frozenset({"oai", "amazon", "xai"})
+
+
 def bedrock_converse_reasoning_target(
     model: str, base_model: str | None, model_info: Mapping[str, object] | None = None
 ) -> BedrockConverseReasoningTarget:
@@ -1658,7 +1661,8 @@ def bedrock_converse_reasoning_target(
     an inference profile ARN that names its model decides on its own. An ARN that hides its model, like an application
     inference profile, falls back to the deployment's ``base_model`` and is ``"other"`` without one. A bare or
     region-prefixed id without a row of its own, such as ``xai.grok-4.6``, takes its cross-region profiles' signer.
-    The deployment's ``model_info.bedrock_converse_reasoning_signer`` wins over the cost map.
+    The deployment's ``model_info.bedrock_converse_reasoning_signer`` wins over the cost map when it is ``oai``,
+    ``amazon`` or ``xai``.
     """
     cost_map_target: Final = _cost_map_reasoning_target(model, base_model)
     deployment_signer: Final = _deployment_reasoning_signer(model_info)
@@ -1677,8 +1681,18 @@ def _cost_map_reasoning_target(model: str, base_model: str | None) -> BedrockCon
 
 
 def _deployment_reasoning_signer(model_info: Mapping[str, object] | None) -> str | None:
-    signer: Final = (model_info or {}).get("bedrock_converse_reasoning_signer")
-    return signer if isinstance(signer, str) and signer else None
+    match (model_info or {}).get("bedrock_converse_reasoning_signer"):
+        case None:
+            return None
+        case str() as signer if signer in _REASONING_SIGNERS:
+            return signer
+        case signer:
+            verbose_logger.warning(
+                "Ignored model_info.bedrock_converse_reasoning_signer=%r, which is none of %s",
+                signer,
+                ", ".join(sorted(_REASONING_SIGNERS)),
+            )
+            return None
 
 
 def _converse_reasoning_signer(model: str) -> str | None:

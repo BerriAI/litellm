@@ -6189,6 +6189,8 @@ class BedrockConverseMessagesProcessor:
                 return BedrockConverseMessagesProcessor._replays_signature(
                     signature, reasoning_target=reasoning_target, drop_signed=drop_signed
                 )
+            case {"signature": signature} if signature:
+                return not drop_signed
             case _:
                 return True
 
@@ -6199,7 +6201,7 @@ class BedrockConverseMessagesProcessor:
         match reasoning_target:
             case BedrockConverseReasoningSigner(name=signer):
                 signers: Final = converse_reasoning_signature_signers(signature)
-                return not drop_signed if signers is None else signer in signers
+                return signers is not None and signer in signers
             case "claude":
                 return not is_converse_reasoning_signature(signature)
             case _:
