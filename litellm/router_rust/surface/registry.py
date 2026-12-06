@@ -132,6 +132,7 @@ from litellm.types.router import (
     DiscoveredDeploymentModelInfo,
     LiteLLM_Params,
     ModelGroupInfo,
+    ModelInfo,
     RouterModelGroupAliasItem,
     RoutingGroup,
     RoutingPlugin,
@@ -1031,8 +1032,7 @@ class HostRegistry(HostModelInfo):
                 self._core_deployment_latency_map[str(params["model"])] = 0
 
     async def arefresh_model_info(self, client: "AsyncHTTPHandler | None") -> None:
-        """``_core_arefresh_model_info``: token limits the served OpenAI-compatible deployments
-        advertise on their models endpoint, read with a few workers over a snapshot of the list."""
+        """Refresh token limits and selected metadata from the upstream models endpoints."""
         import asyncio
 
         from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_CONCURRENCY
@@ -1081,6 +1081,7 @@ class HostRegistry(HostModelInfo):
             else self._adiscover_openai_compatible_model_info(
                 raw_deployment,
                 params,
+                model_info=deployment.model_info,
                 model=model,  # pyright: ignore[reportAny]  # see above
                 provider=provider,  # pyright: ignore[reportAny]  # see above
                 api_key=params.api_key or dynamic_api_key,  # pyright: ignore[reportAny]  # see above
@@ -1094,7 +1095,7 @@ class HostRegistry(HostModelInfo):
         latest: Final = discovered if discovered is not None else self._last_discovered_model_info(model_id)
         self._discovered_model_info_cache.max_size_in_memory = max(len(self._core_model_list), 1)
         self._discovered_model_info_cache.delete_cache(model_id)
-        if latest is not None and (latest.limits or latest.limits_by_model):
+        if latest is not None and (latest.limits or latest.limits_by_model or latest.metadata):
             self._discovered_model_info_cache.set_cache(model_id, latest)
             self._has_wildcard_catalog = self._has_wildcard_catalog or bool(latest.limits_by_model)
 
@@ -1111,6 +1112,7 @@ class HostRegistry(HostModelInfo):
         raw_deployment: Mapping[str, object],
         params: LiteLLM_Params,
         *,
+        model_info: ModelInfo,
         model: str,
         provider: str,
         api_key: str | None,
@@ -1120,7 +1122,9 @@ class HostRegistry(HostModelInfo):
         from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
         from litellm.llms.openai_like.model_info import (
             MODEL_INFO_DISCOVERY_PROVIDERS,
-            get_openai_compatible_model_info,
+            UPSTREAM_MODEL_INFO_FIELDS,
+            discover_openai_compatible_model_info,
+            upstream_model_info_fields,
         )
         from litellm.utils import aresolve_api_key_secret_reference
 
@@ -1129,16 +1133,18 @@ class HostRegistry(HostModelInfo):
         resolved_key: Final = await aresolve_api_key_secret_reference(
             api_key, model=model, llm_provider=provider, upstream=MappingProxyType({"api_base": params.api_base})
         )
-        limits: Final = await get_openai_compatible_model_info(
+        info: Final = await discover_openai_compatible_model_info(
             model=model,
             api_base=api_base,
             headers=_model_info_request_headers(params, resolved_key),
             client=client or get_async_httpx_client(llm_provider=LlmProviders.OPENAI),
             cache=self._core_cache.in_memory_cache,
+            fields=upstream_model_info_fields((model_info.model_extra or {}).get(UPSTREAM_MODEL_INFO_FIELDS)),
         )
-        if limits is None:
+        if info is None:
             return None
-        return DiscoveredDeploymentModelInfo(deployment=raw_deployment, limits=limits)
+        limits, metadata = info
+        return DiscoveredDeploymentModelInfo(deployment=raw_deployment, limits=limits, metadata=metadata)
 
     async def _adiscover_openrouter_model_info(
         self,
@@ -1181,6 +1187,10 @@ class HostRegistry(HostModelInfo):
         return DiscoveredDeploymentModelInfo(
             deployment=raw_deployment, limits=openrouter_catalog_limits_for_model(catalog, params.model)
         )
+
+    def _core_get_discovered_model_metadata(self, model_id: str | None) -> Mapping[str, object]:
+        cached: Final = self._live_discovered_model_info(model_id) if model_id is not None else None
+        return copy.deepcopy(dict(cached.metadata)) if cached is not None else MappingProxyType({})
 
     def _deployment_tracks_usage(self, deployment_id: str, model_group: str) -> bool:
         """``_deployment_tracks_usage``: a limit on the deployment or in its merged model info, where
