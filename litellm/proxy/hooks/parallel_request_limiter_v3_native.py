@@ -347,10 +347,10 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             case Hook.pre_call:
                 return await self._pre_call(data, reads, view, ctx)
             case Hook.post_call_success:
-                response: Final = _member(view, Field.deprecated_response_obj.value)
-                return await self._call(
-                    hook, reads, view, ctx, {"call_id": _call_id(data), "batch": _batch_response(response)}
-                )
+                batch: Final = _batch_response(_member(view, Field.deprecated_response_obj.value))
+                if batch is None and self._changes_nothing(ctx):
+                    return None
+                return await self._call(hook, reads, view, ctx, {"call_id": _call_id(data), "batch": batch})
             case Hook.post_call_failure:
                 if reporting_nested_tool_call_failure():
                     return None
@@ -366,9 +366,15 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
                     },
                 )
             case Hook.log_prepare:
+                if self._changes_nothing(ctx):
+                    return None
                 return await self._call(hook, reads, view, ctx, {"call_id": _call_id(data)})
             case _:
                 return None
+
+    def _changes_nothing(self, ctx: CallContext[object]) -> bool:
+        handle: Final = self._state(ctx)
+        return handle is None or self.bridge.post_call_changes_nothing(handle)
 
     async def _call(
         self,
@@ -458,20 +464,18 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         lookups, ceiling = await _lookups(limiter, view, data, ctx)
         stash.call_type = call_type
         stash.native_state = state
+        inputs: Final = {
+            **common,
+            "metadata": _auth_metadata(auth),
+            "lookups": lookups,
+            "held_ptu_ceiling": None if stash.ptu_ceiling is None else dataclasses.asdict(stash.ptu_ceiling),
+        }
+        fields: Final = _fields(view, ctx, reads)
+        call: Final = None if ctx.call is None else dataclasses.asdict(ctx.call)
         try:
-            return await self._hosted(
-                reads,
-                view,
-                ctx,
-                {
-                    **common,
-                    "metadata": _auth_metadata(auth),
-                    "lookups": lookups,
-                    "held_ptu_ceiling": None if stash.ptu_ceiling is None else dataclasses.asdict(stash.ptu_ceiling),
-                },
-                state,
-                _PreCallHost(limiter, data, ctx, auth),
-            )
+            if self.bridge.pre_call_without_limits(fields, call, state, inputs):
+                return None
+            return await self._hosted(fields, call, inputs, state, _PreCallHost(limiter, data, ctx, auth))
         finally:
             self._stash_descriptors(stash, state, ceiling)
             stash.socket_turn_owner = _socket_turn_owner(_member(view, Field.limiter_request.value))
@@ -479,17 +483,15 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
 
     async def _hosted(
         self,
-        reads: frozenset[Field],
-        view: object,
-        ctx: CallContext[object],
+        fields: Mapping[str, object],
+        call: Mapping[str, object] | None,
         inputs: Mapping[str, object],
         state: "ParallelRequestLimiterState",
         host: "_PreCallHost",
     ) -> Patch | Abort | None:
-        call: Final = None if ctx.call is None else dataclasses.asdict(ctx.call)
         execution: Final = self.bridge.start(
             Hook.pre_call.value,
-            _fields(view, ctx, reads),
+            fields,
             call,
             state,
             host,

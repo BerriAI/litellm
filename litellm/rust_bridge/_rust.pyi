@@ -3618,6 +3618,15 @@ class ParallelRequestLimiter:
         request: RequestRedis | None = None,
         inputs: Mapping[str, object] | None = None,
     ) -> Future[object]: ...
+    def pre_call_without_limits(
+        self,
+        fields: Mapping[str, object],
+        call: Mapping[str, object] | None,
+        state: ParallelRequestLimiterState,
+        /,
+        inputs: Mapping[str, object] | None = None,
+    ) -> bool: ...
+    def post_call_changes_nothing(self, state: ParallelRequestLimiterState) -> bool: ...
     def start(
         self,
         hook: str,

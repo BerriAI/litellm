@@ -714,32 +714,7 @@ impl ParallelRequestLimiter {
     ) -> Result<Option<Abort>, Unverifiable> {
         let descriptors = &facts.descriptors;
         let settings = self.engine.settings();
-        {
-            let mut stash = state.stash();
-            stash.owned = true;
-            stash.first_pass_admitted = false;
-            stash.ptu_ceiling = facts.ptu_ceiling.clone();
-            if !facts.nested_tool_call {
-                stash.rate_limit_response = facts.prior_response.clone().map(Response::from);
-            }
-            if let Some(call_id) = &facts.call_id {
-                stash.owner_call_id = Some(call_id.clone());
-            }
-            if let Some(identity) = facts.identity.clone().or_else(|| facts.call_id.clone()) {
-                stash.identity = Some(identity);
-            }
-            stash.tpm_limited_tags = descriptors
-                .iter()
-                .filter(|descriptor| {
-                    descriptor.key == "tag"
-                        && descriptor
-                            .rate_limit
-                            .as_ref()
-                            .is_some_and(|limits| limits.tokens_per_unit.is_some())
-                })
-                .map(|descriptor| descriptor.value.clone())
-                .collect();
-        }
+        record_pre_call(state, facts);
         if let Some(batch) = &facts.batch {
             return self.admit_batch(state, batch, facts, ctx).await;
         }
@@ -2085,6 +2060,47 @@ impl ParallelRequestLimiter {
         Ok(Ok(Some(facts)))
     }
 
+    /// Runs a pre-call that checks no limit and says whether it did. The state ends as the
+    /// hosted pre-call leaves it; false leaves the request to that pre-call, which a batch, a
+    /// nested tool call or any limit needs.
+    pub fn pre_call_without_limits(
+        &self,
+        state: &LimiterState,
+        input: &HookInput,
+        inputs: Value,
+    ) -> Result<bool, CallbackError> {
+        let inputs: PreCallInputs = port_inputs(input.hook, inputs)?;
+        if inputs.batch_call
+            || inputs.batch.is_some()
+            || inputs.nested
+            || inputs.phase != Phase::Whole
+        {
+            return Ok(false);
+        }
+        let Ok(Some(facts)) =
+            self.pre_call_facts(state, &LimiterState::default(), input, inputs)?
+        else {
+            return Ok(false);
+        };
+        if !facts.descriptors.is_empty() {
+            return Ok(false);
+        }
+        record_pre_call(state, &facts);
+        Ok(true)
+    }
+
+    /// Whether the request's post-call success and log-prepare hooks would change nothing: it
+    /// holds no parallel slot, no enqueued batch tokens and no rate-limit statuses to report.
+    pub fn post_call_changes_nothing(&self, state: &LimiterState) -> bool {
+        let stash = state.stash();
+        stash.parallel_slot.is_none()
+            && stash.batch_enqueued.is_none()
+            && stash
+                .rate_limit_response
+                .as_ref()
+                .is_none_or(|response| response.statuses.is_empty())
+    }
+
     pub fn plan(&self, state: &LimiterState) -> Plan {
         let stash = state.stash();
         let empty = Vec::new();
@@ -2230,6 +2246,34 @@ pub(crate) fn python_int_error(message: &str) -> Option<(&'static str, &str)> {
     } else {
         None
     }
+}
+
+fn record_pre_call(state: &LimiterState, facts: &PreCallFacts) {
+    let mut stash = state.stash();
+    stash.owned = true;
+    stash.first_pass_admitted = false;
+    stash.ptu_ceiling = facts.ptu_ceiling.clone();
+    if !facts.nested_tool_call {
+        stash.rate_limit_response = facts.prior_response.clone().map(Response::from);
+    }
+    if let Some(call_id) = &facts.call_id {
+        stash.owner_call_id = Some(call_id.clone());
+    }
+    if let Some(identity) = facts.identity.clone().or_else(|| facts.call_id.clone()) {
+        stash.identity = Some(identity);
+    }
+    stash.tpm_limited_tags = facts
+        .descriptors
+        .iter()
+        .filter(|descriptor| {
+            descriptor.key == "tag"
+                && descriptor
+                    .rate_limit
+                    .as_ref()
+                    .is_some_and(|limits| limits.tokens_per_unit.is_some())
+        })
+        .map(|descriptor| descriptor.value.clone())
+        .collect();
 }
 
 fn port_inputs<T: DeserializeOwned>(hook: Hook, inputs: Value) -> Result<T, CallbackError> {
@@ -2528,5 +2572,172 @@ mod app_tests {
                 ("model_per_app".into(), "app:model".into()),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod pre_call_without_limits_tests {
+    use super::*;
+    use crate::engine::Settings;
+    use litellm_callbacks::{CallKind, CallTarget, FieldValues};
+    use litellm_redis_store::rate_limits::RateLimits;
+    use rstest::{fixture, rstest};
+    use serde_json::json;
+
+    #[fixture]
+    fn limiter() -> ParallelRequestLimiter {
+        ParallelRequestLimiter::new(Engine::new(
+            Arc::new(RateLimits::new(None, None)),
+            Settings {
+                window_size: 60,
+                tpm_reservation_enabled: true,
+            },
+            Arc::new(|| 1_700_000_000.5),
+        ))
+    }
+
+    fn pre_call(
+        limiter: &ParallelRequestLimiter,
+        limits: Value,
+        statuses: Option<Value>,
+    ) -> HookInput {
+        let reads = limiter
+            .manifest()
+            .subscription(Hook::PreCall)
+            .unwrap()
+            .reads;
+        let fields = FieldValues::new(reads)
+            .with(
+                Field::KeyIdentity,
+                json!({"api_key": "hashed", "user_id": "user", "team_id": "team"}),
+            )
+            .with(Field::KeyLimits, limits);
+        HookInput {
+            hook: Hook::PreCall,
+            fields: match statuses {
+                Some(statuses) => fields.with(Field::RateLimitStatuses, statuses),
+                None => fields,
+            },
+            call: Some(CallFacts {
+                kind: CallKind {
+                    call_type: "acompletion".into(),
+                    ..CallKind::default()
+                },
+                target: CallTarget {
+                    model: "gpt".into(),
+                    ..CallTarget::default()
+                },
+                ..CallFacts::default()
+            }),
+        }
+    }
+
+    fn inputs(extra: Value) -> Value {
+        let mut inputs = json!({
+            "call_id": "call",
+            "identity": "request",
+            "lookups": {"candidates": ["gpt"], "groups": {"gpt": "gpt"}},
+        });
+        inputs
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        inputs
+    }
+
+    fn prior_statuses() -> Value {
+        json!({
+            "overall_code": "OK",
+            "statuses": [{"code": "OK", "current_limit": 9, "limit_remaining": 8,
+                          "rate_limit_type": "requests", "descriptor_key": "dynamic"}],
+        })
+    }
+
+    #[rstest]
+    #[case::no_limits(None)]
+    #[case::statuses_another_limiter_stored(Some(prior_statuses()))]
+    #[tokio::test]
+    async fn a_request_without_limits_ends_in_the_state_the_hosted_pre_call_leaves(
+        limiter: ParallelRequestLimiter,
+        #[case] statuses: Option<Value>,
+    ) {
+        let input = pre_call(&limiter, json!({}), statuses);
+        let skipped = LimiterState::default();
+        assert!(
+            limiter
+                .pre_call_without_limits(&skipped, &input, inputs(json!({})))
+                .unwrap()
+        );
+        let hosted = LimiterState::default();
+        assert_eq!(
+            limiter
+                .handle_with(&input, Some(&hosted), inputs(json!({})))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            format!("{:?}", skipped.snapshot()),
+            format!("{:?}", hosted.snapshot())
+        );
+    }
+
+    #[rstest]
+    #[case::key_rpm(json!({"rpm_limit": 5}), json!({}))]
+    #[case::parallel_requests(json!({"max_parallel_requests": 1}), json!({}))]
+    #[case::team_tpm(json!({"team_tpm_limit": 100}), json!({}))]
+    #[case::deployment_default(json!({}), json!({"lookups": {"candidates": ["gpt"], "groups": {"gpt": "gpt"}, "deployment_limits": {"gpt": {"rpm": 3}}}}))]
+    #[case::batch(json!({}), json!({"batch_call": true}))]
+    #[case::nested_tool_call(json!({}), json!({"nested": true}))]
+    #[case::first_pass(json!({}), json!({"phase": "first_pass"}))]
+    fn a_limited_batch_or_nested_request_is_left_to_the_hosted_pre_call(
+        limiter: ParallelRequestLimiter,
+        #[case] limits: Value,
+        #[case] extra: Value,
+    ) {
+        let state = LimiterState::default();
+        let input = pre_call(&limiter, limits, None);
+        assert!(
+            !limiter
+                .pre_call_without_limits(&state, &input, inputs(extra))
+                .unwrap()
+        );
+        assert!(!state.snapshot().owned);
+    }
+
+    #[rstest]
+    #[case::nothing_held(None, true)]
+    #[case::statuses_to_report(Some(prior_statuses()), false)]
+    fn the_post_call_changes_nothing_only_when_the_request_holds_nothing(
+        limiter: ParallelRequestLimiter,
+        #[case] statuses: Option<Value>,
+        #[case] changes_nothing: bool,
+    ) {
+        let state = LimiterState::default();
+        let input = pre_call(&limiter, json!({}), statuses);
+        assert!(
+            limiter
+                .pre_call_without_limits(&state, &input, inputs(json!({})))
+                .unwrap()
+        );
+        assert_eq!(limiter.post_call_changes_nothing(&state), changes_nothing);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_held_parallel_slot_is_left_for_the_post_call_to_release(
+        limiter: ParallelRequestLimiter,
+    ) {
+        let state = LimiterState::default();
+        let input = pre_call(&limiter, json!({"max_parallel_requests": 2}), None);
+        assert_eq!(
+            limiter
+                .handle_with(&input, Some(&state), inputs(json!({})))
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(state.snapshot().parallel_slot.is_some());
+        assert!(!limiter.post_call_changes_nothing(&state));
     }
 }
