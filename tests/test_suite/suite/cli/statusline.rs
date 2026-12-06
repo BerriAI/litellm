@@ -160,10 +160,10 @@ async fn codex_hook_mode_reads_the_stop_hook_json_and_prints_the_summary() {
     )
     .await;
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(
-        stdout(&output).contains("model-a | 3 req | $0.0123"),
-        "{}",
-        stdout(&output)
+    assert_eq!(
+        stdout(&output),
+        r#"{"systemMessage":"\nmodel-a | 3 req | $0.0123"}"#,
+        "the hook output is the systemMessage JSON and nothing else"
     );
     let seen = script.seen();
     assert_eq!(seen.len(), 1);
@@ -187,5 +187,10 @@ async fn codex_hook_mode_never_fails_the_hook_when_the_gateway_is_down() {
     )
     .await;
     assert_eq!(output.status.code(), Some(0));
-    assert!(!stdout(&output).contains(KEY) && !stderr(&output).contains(KEY));
+    assert_eq!(
+        stdout(&output),
+        "",
+        "Codex rejects hook output that is not JSON, so a failure prints nothing"
+    );
+    assert!(!stderr(&output).contains(KEY));
 }

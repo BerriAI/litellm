@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::Ctx;
 use super::agents::{Agent, integration_key_name};
@@ -91,44 +91,46 @@ async fn fetch(ctx: &Ctx, session: &str, agent: Agent) -> Option<Cached> {
     })
 }
 
-/// Prints the one line a status bar shows. It never fails: a gateway that is down, a missing
-/// key or a broken input only change the text, and the exit code stays 0. The cache holds the
-/// gateway's answer and nothing else.
+/// The session's summary text, from the cache or else from the gateway (which refills the
+/// cache); `None` when the input names no session or the gateway gives no answer.
+async fn summary_text(ctx: &Ctx, input: &str, agent: Agent) -> Option<String> {
+    let session = session_of(input)?;
+    let path = cache_file(ctx, &session);
+    if let Some(cached) = read_cache(&path, now_seconds()) {
+        return Some(text_of(&cached));
+    }
+    let fresh = fetch(ctx, &session, agent).await?;
+    if let Ok(bytes) = serde_json::to_vec(&fresh)
+        && write_private(&path, &bytes).is_err()
+    {
+        eprintln!("litellm: could not write the status line cache");
+    }
+    Some(text_of(&fresh))
+}
+
+/// Prints what the caller shows. It never fails: a gateway that is down, a missing key or a
+/// broken input only change the output, and the exit code stays 0. Claude Code gets one line
+/// (the degraded text on failure). A Codex Stop hook gets `{"systemMessage":"\n<text>"}`, and
+/// nothing at all on failure, because Codex rejects hook output that is not JSON (as the Python
+/// reference `statusline_script.py` `codex_stop_message` does). The cache holds the gateway's
+/// answer and nothing else.
 pub async fn run(ctx: &Ctx, args: &StatuslineArgs) -> Result<(), crate::exit::CliError> {
     let mut input = String::new();
-    // A bad stdin only means a degraded line.
-    if std::io::stdin()
-        .take(MAX_STDIN)
-        .read_to_string(&mut input)
-        .is_err()
-    {
-        println!("{DEGRADED}");
-        return Ok(());
-    }
     let agent = if args.codex_hook {
         Agent::Codex
     } else {
         Agent::Claude
     };
-    let Some(session) = session_of(&input) else {
-        println!("{DEGRADED}");
-        return Ok(());
+    // A bad stdin only means the fallback output of the mode.
+    let text = match std::io::stdin().take(MAX_STDIN).read_to_string(&mut input) {
+        Ok(_) => summary_text(ctx, &input, agent).await,
+        Err(_) => None,
     };
-    let path = cache_file(ctx, &session);
-    if let Some(cached) = read_cache(&path, now_seconds()) {
-        println!("{}", text_of(&cached));
-        return Ok(());
-    }
-    match fetch(ctx, &session, agent).await {
-        Some(fresh) => {
-            if let Ok(bytes) = serde_json::to_vec(&fresh)
-                && write_private(&path, &bytes).is_err()
-            {
-                eprintln!("litellm: could not write the status line cache");
-            }
-            println!("{}", text_of(&fresh));
-        }
-        None => println!("{DEGRADED}"),
+    match (text, args.codex_hook) {
+        (Some(text), true) => print!("{}", json!({ "systemMessage": format!("\n{text}") })),
+        (None, true) => {}
+        (Some(text), false) => println!("{text}"),
+        (None, false) => println!("{DEGRADED}"),
     }
     Ok(())
 }
