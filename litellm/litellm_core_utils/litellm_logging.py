@@ -435,6 +435,10 @@ _STANDARD_LOGGING_METADATA_KEYS: Final[frozenset[str]] = (
 )
 
 
+def a_provider_was_called(model_call_details: Mapping[str, object]) -> bool:
+    return "api_call_start_time" in model_call_details
+
+
 def _get_provider_request_id(original_exception: Exception) -> str | None:
     try:
         error_response: Final = getattr(original_exception, "response", None)
@@ -3473,7 +3477,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.cost_breakdown = spend.cost_breakdown
 
     def label_failure_a_cache_hit_unless_a_provider_was_called(self) -> None:
-        if "api_call_start_time" not in self.model_call_details:
+        if not a_provider_was_called(self.model_call_details):
             self.model_call_details["cache_hit"] = True
 
     def record_every_round_breakdown(self, cost_breakdown: CostBreakdown | None) -> None:

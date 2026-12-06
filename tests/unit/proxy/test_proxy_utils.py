@@ -4459,6 +4459,7 @@ async def test_chat_stream_blocked_partway_still_answers_its_block_when_billing_
 
     assert "Violated content safety policy" in str(events[-2])
     assert spend_rows.failure_errors == [("400", "HTTPException")]
+    assert [(status, cost) for status, _, _, cost in spend_rows.rows] == [("failure", 0.0)]
 
 
 @pytest.mark.asyncio

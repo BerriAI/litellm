@@ -21,6 +21,7 @@ import logging
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator, Mapping
 from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock
@@ -33,6 +34,8 @@ from aiohttp.test_utils import TestServer
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from openai import APIError as OpenAIAPIError
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind, StatusCode
 from prometheus_client import REGISTRY
 from prometheus_client.registry import Collector
 from pydantic import BaseModel, model_serializer
@@ -45,7 +48,10 @@ from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RETURN_RAW_MODE
 from litellm.exceptions import BlockedPiiEntityError, ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.otel import OpenTelemetryV2Config, Server
+from litellm.integrations.otel.logger import OpenTelemetryV2
 from litellm.integrations.otel.model.metadata import LLMCallEvent
+from litellm.integrations.otel.plumbing import providers
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
@@ -74,6 +80,7 @@ from litellm.proxy.proxy_server import (
 )
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.responses.streaming_iterator import drain_logging_tasks
+from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
 from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
 from litellm.types.integrations.slack_alerting import AlertType, SlackAlertingCacheKeys
 from litellm.types.llms.openai import (
@@ -1407,6 +1414,22 @@ _BRIDGED_DEPLOYMENT: Final = MappingProxyType(
 )
 
 
+def _logged_in_chatgpt_deployment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Mapping[str, object]:
+    auth_file: Final = tmp_path / "chatgpt-auth.json"
+    auth_file.write_text(
+        json.dumps({"access_token": "<ACCESS_TOKEN>", "account_id": "acct-luna", "expires_at": 4102444800})
+    )
+    monkeypatch.setenv("CHATGPT_API_BASE", str(_BRIDGED_DEPLOYMENT["api_base"]))
+    return MappingProxyType(
+        {
+            "model": "chatgpt/gpt-6-luna",
+            "chatgpt_auth_file": str(auth_file),
+            "input_cost_per_token": 0.000001,
+            "output_cost_per_token": 0.000004,
+        }
+    )
+
+
 def _serve_the_full_reply_as_responses_events(respx_mock: respx.MockRouter) -> None:
     completed: Final = {
         "id": "resp_four_trees",
@@ -2012,6 +2035,65 @@ async def test_a_content_filter_block_mid_stream_logs_the_provider_call_it_made_
     assert rows[0]["spend"] > 0
 
 
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_content_filter_block_mid_stream_bills_a_chatgpt_stream_on_one_failure_row(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, tmp_path: Path
+) -> None:
+    _serve_the_full_reply_as_responses_events(respx_mock)
+    logged: Final = _LoggedEvents()
+
+    events, rows = await _stream_through_the_proxy(
+        monkeypatch,
+        _luna_router(_logged_in_chatgpt_deployment(monkeypatch, tmp_path)),
+        [_cedar_filter(), ProxyDBLogger(), logged],
+    )
+
+    assert events[-1]["error"]["message"] == "Content blocked: keyword 'cedar' detected"
+    assert (len(logged.successes), len(logged.failures)) == (0, 1)
+    assert [row["status"] for row in rows] == ["failure"]
+    assert rows[0]["completion_tokens"] == logged.failures[0]["completion_tokens"] > 0
+    assert rows[0]["spend"] == pytest.approx(logged.failures[0]["response_cost"])
+    assert rows[0]["spend"] > 0
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_content_filter_block_mid_stream_frees_its_least_busy_slot_and_traces_the_provider_it_called(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _serve_the_full_reply_as_chat_events(respx_mock)
+    router: Final = Router(
+        model_list=[
+            {"model_name": "luna", "litellm_params": dict(_CHAT_API_DEPLOYMENT), "model_info": {"id": "luna-chat"}}
+        ],
+        routing_strategy="least-busy",
+    )
+    least_busy: Final = next(
+        callback for callback in litellm.callbacks if isinstance(callback, LeastBusyLoggingHandler)
+    )
+    in_flight_key: Final = "luna_request_count:luna-chat"
+    router.health().store.set_cache(key=in_flight_key, value=2)
+    otel_config: Final = OpenTelemetryV2Config(exporter="in_memory")
+    spans: Final = InMemorySpanExporter()
+    otel: Final = OpenTelemetryV2(
+        config=otel_config, tracer_provider=providers.build_tracer_provider(otel_config, exporter=spans)
+    )
+
+    events, rows = await _stream_through_the_proxy(
+        monkeypatch, router, [_cedar_filter(), ProxyDBLogger(), least_busy, otel]
+    )
+
+    assert events[-1]["error"]["message"] == "Content blocked: keyword 'cedar' detected"
+    assert [row["status"] for row in rows] == ["failure"]
+    assert router.health().store.get_cache(key=in_flight_key) == 2
+    assert [
+        (span.status.status_code, (span.attributes or {}).get(Server.ADDRESS))
+        for span in spans.get_finished_spans()
+        if span.kind is SpanKind.CLIENT
+    ] == [(StatusCode.ERROR, "chat.example.com")]
+
+
 def _assert_billed_on_one_failure_row(
     events: tuple[dict[str, object], ...], rows: tuple[SpendLogsPayload, ...], logged: _LoggedEvents
 ) -> None:
@@ -2352,14 +2434,14 @@ def _cut_the_chat_stream_before_its_first_word(respx_mock: respx.MockRouter) -> 
     )
 
 
-def _cut_luna_falling_back_to_bridged_luna() -> Router:
+def _cut_luna_falling_back_to_bridged_luna(fallback: Mapping[str, object] = _BRIDGED_DEPLOYMENT) -> Router:
     return Router(
         model_list=[
             {
                 "model_name": "luna-primary",
                 "litellm_params": {**_CHAT_API_DEPLOYMENT, "api_base": _CUT_LUNA_API_BASE, "max_retries": 0},
             },
-            {"model_name": "luna", "litellm_params": dict(_BRIDGED_DEPLOYMENT)},
+            {"model_name": "luna", "litellm_params": dict(fallback)},
         ],
         fallbacks=[{"luna-primary": ["luna"]}],
         num_retries=0,
@@ -2387,16 +2469,23 @@ class _BlocksTheStreamAfterItsFirstWord(CustomGuardrail):
                 raise HTTPException(status_code=400, detail="cedar is not allowed")
 
 
+@pytest.mark.parametrize("onto_chatgpt", [False, True], ids=["onto-a-bridged-model", "onto-chatgpt"])
 @pytest.mark.parametrize("served_from_the_cache", [True, False], ids=["cached-fallback", "live-fallback"])
 @pytest.mark.respx(assert_all_called=False)
 @pytest.mark.asyncio
 async def test_a_guardrail_cutting_a_stream_after_a_mid_stream_fallback_bills_what_the_fallback_streamed(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, served_from_the_cache: bool
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    tmp_path: Path,
+    served_from_the_cache: bool,
+    onto_chatgpt: bool,
 ) -> None:
     _serve_the_full_reply_as_responses_events(respx_mock)
     _cut_the_chat_stream_before_its_first_word(respx_mock)
     monkeypatch.setattr(litellm, "cache", Cache(type="local", mode="default_off"))
-    router: Final = _cut_luna_falling_back_to_bridged_luna()
+    router: Final = _cut_luna_falling_back_to_bridged_luna(
+        _logged_in_chatgpt_deployment(monkeypatch, tmp_path) if onto_chatgpt else _BRIDGED_DEPLOYMENT
+    )
     cache: Final = _USE_THE_CACHE if served_from_the_cache else {}
     if served_from_the_cache:
         _ = await _stream_through_the_proxy(
@@ -2482,6 +2571,40 @@ async def test_a_stream_refused_after_a_mid_stream_fallback_to_a_cached_reply_is
         ("failure", "False", pytest.approx(primary[0]["response_cost"]))
     ]
     assert rows[0]["completion_tokens"] > 0
+
+
+@pytest.mark.parametrize(
+    "model, called_a_provider",
+    [("luna-primary", True), ("luna", False)],
+    ids=["after-a-mid-stream-fallback-to-a-cached-reply", "cached-reply-alone"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_logger_chunk_hook_crash_after_a_cached_stream_ended_labels_a_cache_hit_only_without_a_provider_call(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, model: str, called_a_provider: bool
+) -> None:
+    _serve_the_full_reply_as_responses_events(respx_mock)
+    _cut_the_chat_stream_before_its_first_word(respx_mock)
+    monkeypatch.setattr(litellm, "cache", Cache(type="local", mode="default_off"))
+    router: Final = _cut_luna_falling_back_to_bridged_luna()
+    _ = await _stream_through_the_proxy(
+        monkeypatch, router, [ProxyDBLogger()], {**_FOUR_TREES_AS_A_RESPONSES_STREAM, **_USE_THE_CACHE}, "aresponses"
+    )
+    logged: Final = _LoggedEvents()
+
+    events, rows = await _stream_through_the_proxy(
+        monkeypatch,
+        router,
+        [_HoldsTheWholeStream(), _CrashesOnCedarAsALogger(), ProxyDBLogger(), logged],
+        {**_FOUR_TREES_STREAM, **_USE_THE_CACHE, "model": model},
+    )
+
+    provider_costs: Final = [failure["response_cost"] for failure in logged.failures]
+    assert "error" in events[-1]
+    assert ("cut.example.com" in [call.request.url.host for call in respx_mock.calls]) is called_a_provider
+    assert [(row["cache_hit"], row["spend"]) for row in rows if row["status"] == "failure"] == [
+        ("False", pytest.approx(provider_costs[0])) if called_a_provider else ("True", 0.0)
+    ]
 
 
 @pytest.mark.parametrize("served_from_the_cache", [True, False], ids=["cache-hit", "provider-call"])

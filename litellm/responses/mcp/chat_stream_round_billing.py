@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -13,9 +14,11 @@ from litellm.responses.mcp.parked_stream_dispatch import (
     DISPATCH_RELEASE,
     HELD_ROUND_SPEND,
     IN_FLIGHT_ROUND,
+    IN_FLIGHT_ROUNDS_FOR_FAILURE,
     PARKED_DISPATCH,
     SERVED_FROM_CACHE,
     DeferredStreamRelease,
+    InFlightRoundBiller,
     parked_success,
 )
 from litellm.responses.mcp.round_billing import billed_for_every_round, merged_chat_usage, summed_cost_breakdown
@@ -167,6 +170,24 @@ class ChatStreamRoundBilling:
     def follow_up_started(self, partial_follow_up: PartialAnswer) -> None:
         self._partial_follow_up = partial_follow_up
         setattr(self._logging_obj, IN_FLIGHT_ROUND, self.bill_in_flight_round)
+        setattr(self._logging_obj, IN_FLIGHT_ROUNDS_FOR_FAILURE, self.take_in_flight_rounds_for_failure)
+
+    def take_in_flight_rounds_for_failure(self) -> InFlightRoundBiller | None:
+        partial_follow_up: Final = self._partial_follow_up
+        first: Final = self._first_round_held_through_the_follow_up()
+        if partial_follow_up is None or first is None:
+            return None
+        self._first = None
+        _close_unassembled_dispatch(self._take_parked())
+        return partial(self._bill_rounds_for_failure, first.priced, partial_follow_up)
+
+    async def _bill_rounds_for_failure(self, first: _PricedRound, partial_follow_up: PartialAnswer) -> None:
+        final_round: Final = _assembled_round((await asyncify(partial_follow_up)(), False))
+        if final_round is None:
+            self._logging_obj.record_billed_rounds_for_failure(first.spend)
+            return
+        billed, cache_hit = self._billed_for_both_rounds(first, self._priced(final_round))
+        self._logging_obj.record_assembled_response_for_failure(billed, cache_hit=True if cache_hit else None)
 
     async def bill_in_flight_round(self) -> None:
         partial_follow_up: Final = self._partial_follow_up

@@ -68,9 +68,7 @@ from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
     get_hidden_params_dict,
-    partial_usage_recorder,
     replace_complexity_router_headers,
-    stream_served_from_cache,
 )
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
@@ -83,6 +81,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.on_end_byte_stream import StreamClosedEarly, StreamCompleted, StreamEnd, StreamFailed
+from litellm.litellm_core_utils.stream_usage_chunks import partial_usage_recorder, stream_served_from_cache
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import chunk_has_reported_usage
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, is_signed_or_visible_thinking_block

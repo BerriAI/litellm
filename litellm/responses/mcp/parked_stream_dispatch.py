@@ -9,6 +9,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 PARKED_DISPATCH: Final = "_deferred_stream_complete_args"
 DISPATCH_RELEASE: Final = "_on_deferred_stream_complete"
 IN_FLIGHT_ROUND: Final = "_bill_in_flight_round_on_disconnect"
+IN_FLIGHT_ROUNDS_FOR_FAILURE: Final = "_take_in_flight_rounds_for_failure"
 HELD_ROUND_SPEND: Final = "_held_round_spend_for_failure"
 SERVED_FROM_CACHE: Final = UncachedPrice(cost=0.0, cost_breakdown=None)
 
@@ -34,6 +35,10 @@ class InFlightRoundBiller(Protocol):
 
 class HeldRoundSpend(Protocol):
     def __call__(self) -> BilledRoundsSpend | None: ...
+
+
+class InFlightRoundsForFailure(Protocol):
+    def __call__(self) -> InFlightRoundBiller | None: ...
 
 
 def success_dispatcher(logger: LiteLLMLoggingObj) -> DispatchesSuccessHandlers:
@@ -66,6 +71,11 @@ async def bill_in_flight_round(logging_obj: object) -> None:
         await biller()
     except Exception as e:  # noqa: BLE001  # billing is best-effort, so the way the stream ended still stands
         verbose_logger.debug("Failed to bill the in-flight round of a stream that ended early: %s", e)
+
+
+def take_in_flight_rounds_for_failure(logging_obj: object) -> InFlightRoundBiller | None:
+    take: Final[InFlightRoundsForFailure | None] = getattr(logging_obj, IN_FLIGHT_ROUNDS_FOR_FAILURE, None)
+    return take() if isinstance(logging_obj, LiteLLMLoggingObj) and callable(take) else None
 
 
 def held_round_spend(logging_obj: object) -> BilledRoundsSpend | None:

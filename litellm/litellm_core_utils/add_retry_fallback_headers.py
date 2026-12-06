@@ -13,7 +13,6 @@ from litellm.litellm_core_utils.hidden_params import (
 from litellm.litellm_core_utils.hidden_params import (
     set_hidden_params,
 )
-from litellm.litellm_core_utils.stream_usage_chunks import RecordsPartialStreamUsage, ReportsStreamCacheHit
 
 
 class FallbackErrorInfo(TypedDict):
@@ -121,6 +120,10 @@ class HiddenParamsAsyncIteratorWrapper:
     def _inner(self, value: object) -> None:
         self.inner = value
 
+    @property
+    def wrapped_stream(self) -> object:
+        return self.inner
+
     def __aiter__(self) -> "HiddenParamsAsyncIteratorWrapper":
         return self
 
@@ -133,15 +136,6 @@ class HiddenParamsAsyncIteratorWrapper:
         aclose: Final = getattr(self.inner, "aclose", None)
         if callable(aclose):
             await aclose()
-
-
-def partial_usage_recorder(stream: object) -> RecordsPartialStreamUsage | None:
-    unwrapped: Final = stream.inner if isinstance(stream, HiddenParamsAsyncIteratorWrapper) else stream
-    return unwrapped if isinstance(unwrapped, RecordsPartialStreamUsage) else None
-
-
-def stream_served_from_cache(stream: object) -> bool:
-    return isinstance(stream, ReportsStreamCacheHit) and stream.streamed_from_cache
 
 
 def prepare_response_for_header_attachment(response: object) -> object | None:

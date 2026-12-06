@@ -107,7 +107,11 @@ from litellm.proxy.common_utils.openai_error_payload import (
 )
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
-from litellm.responses.mcp.parked_stream_dispatch import bill_in_flight_round, held_round_spend
+from litellm.responses.mcp.parked_stream_dispatch import (
+    bill_in_flight_round,
+    held_round_spend,
+    take_in_flight_rounds_for_failure,
+)
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.proxy.model_listing import ModelInfoResponse
@@ -198,7 +202,6 @@ from litellm.integrations.prometheus import PrometheusLogger
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.integrations.SlackAlerting.utils import add_langfuse_trace_id_to_alert
 from litellm.litellm_core_utils import model_cost_table
-from litellm.litellm_core_utils.add_retry_fallback_headers import partial_usage_recorder, stream_served_from_cache
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
@@ -219,6 +222,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsDispatch,
     Logging,
+    a_provider_was_called,
     deployment_pricing_model_info,
     registered_model_info,
 )
@@ -237,6 +241,7 @@ from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
     served_stream_output_texts,
 )
+from litellm.litellm_core_utils.stream_usage_chunks import partial_usage_recorder, stream_served_from_cache
 from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
 from litellm.litellm_core_utils.total_deadline import TotalTimeoutExpired
 from litellm.llms import load_guardrail_translation_mappings
@@ -2332,7 +2337,12 @@ def _failure_fields_to_lift(
         ("combined_usage_object", None if _usage_to_lift is None else _usage_to_lift[0]),
         ("response_cost", None if _usage_to_lift is None else (_usage_to_lift[1] or 0.0)),
         ("standard_logging_object", _model_call_details.get("standard_logging_object")),
-        ("cache_hit", True if _model_call_details.get("cache_hit") is True else None),
+        (
+            "cache_hit",
+            True
+            if _model_call_details.get("cache_hit") is True and not a_provider_was_called(_model_call_details)
+            else None,
+        ),
         ("agent_id", _logging_obj.a2a_agent_id if isinstance(_logging_obj, Logging) else None),
         ("billed_failed_attempts", _earlier_attempts or None),
         ("_accounting_pricing_snapshot", _model_call_details.get("_accounting_pricing_snapshot")),
@@ -5813,8 +5823,9 @@ class ProxyLogging:
             await ProxyLogging._record_served_stream_output(request_data, served_chunks)
             raise
         except Exception as e:
-            await bill_in_flight_round(request_data.get("litellm_logging_obj"))
-            unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(request_data, e, read_tap, upstream)
+            unlogged_billing: Final = await ProxyLogging._unlogged_billing_of_cut_stream(
+                request_data, e, read_tap, upstream
+            )
             if unlogged_billing is None and not ProxyLogging._discard_deferred_stream_logging_for_failure(
                 request_data, e, upstream
             ):
@@ -6166,8 +6177,10 @@ class ProxyLogging:
     ) -> None:
         """Bill a stream a per-chunk hook error ended on its failure row, whatever the error: a parked success moves
         there, and a stream cut mid-flight bills what the provider sent before the cut."""
-        logging_obj: Final = request_data.get("litellm_logging_obj")
-        await bill_in_flight_round(logging_obj)
+        refused_rounds: Final = ProxyLogging._refuse_in_flight_rounds(request_data)
+        if refused_rounds is not None:
+            await ProxyLogging._bill_refused_stream(request_data, refused_rounds, fail_request)
+            return
         if ProxyLogging._bill_parked_stream_on_failure_row(request_data, stream):
             return
         cut_off_billing: Final = ProxyLogging._refuse_cut_off_stream(request_data, stream)
@@ -6211,6 +6224,32 @@ class ProxyLogging:
         logging_obj._on_deferred_stream_complete = None
         logging_obj._deferred_stream_complete_args = None
         return True
+
+    @staticmethod
+    async def _unlogged_billing_of_cut_stream(
+        request_data: Mapping[str, object],
+        error: Exception,
+        read_tap: "_ReadBytesTap[object] | None",
+        provider_stream: object,
+    ) -> "Callable[[], Awaitable[object]] | None":
+        refused_rounds: Final = (
+            ProxyLogging._refuse_in_flight_rounds(request_data) if isinstance(error, _STREAM_REFUSAL_ERRORS) else None
+        )
+        if refused_rounds is not None:
+            return refused_rounds
+        await bill_in_flight_round(request_data.get("litellm_logging_obj"))
+        return ProxyLogging._refuse_unparked_stream(request_data, error, read_tap, provider_stream)
+
+    @staticmethod
+    def _refuse_in_flight_rounds(request_data: Mapping[str, object]) -> "Callable[[], Awaitable[object]] | None":
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        bill_rounds: Final = take_in_flight_rounds_for_failure(logging_obj)
+        if not isinstance(logging_obj, Logging) or bill_rounds is None:
+            return None
+        logging_obj.refuse_stream_success()
+        logging_obj._on_deferred_stream_complete = None  # pyright: ignore[reportAttributeAccessIssue]  # slot parked by the stream iterators
+        logging_obj._deferred_stream_complete_args = None  # pyright: ignore[reportAttributeAccessIssue]  # slot parked by the stream iterators
+        return bill_rounds
 
     @staticmethod
     def _refuse_unparked_stream(

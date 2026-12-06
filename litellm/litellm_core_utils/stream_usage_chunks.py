@@ -47,3 +47,29 @@ class RecordsPartialStreamUsage(Protocol):
 class ReportsStreamCacheHit(Protocol):
     @property
     def streamed_from_cache(self) -> bool: ...
+
+
+@runtime_checkable
+class WrapsAStream(Protocol):
+    @property
+    def wrapped_stream(self) -> object: ...
+
+
+def partial_usage_recorder(stream: object) -> RecordsPartialStreamUsage | None:
+    match stream:
+        case RecordsPartialStreamUsage():
+            return stream
+        case WrapsAStream():
+            return partial_usage_recorder(stream.wrapped_stream)
+        case _:
+            return None
+
+
+def stream_served_from_cache(stream: object) -> bool:
+    match stream:
+        case ReportsStreamCacheHit():
+            return stream.streamed_from_cache
+        case WrapsAStream():
+            return stream_served_from_cache(stream.wrapped_stream)
+        case _:
+            return False

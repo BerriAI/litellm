@@ -75,7 +75,7 @@ from litellm.litellm_core_utils.model_response_utils import (
 )
 from litellm.litellm_core_utils.prompt_templates.factory import chat_completion_tools_for, is_flat_responses_tool
 from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject, drop_token_ids
-from litellm.litellm_core_utils.stream_usage_chunks import ReportsStreamCacheHit
+from litellm.litellm_core_utils.stream_usage_chunks import stream_served_from_cache
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import (
     BaseModelResponseIterator,
@@ -648,7 +648,7 @@ def _iterates_a_cached_stream(completion_stream: object) -> bool:
         if isinstance(completion_stream, BaseModelResponseIterator)
         else None
     )
-    return isinstance(inner, ReportsStreamCacheHit) and inner.streamed_from_cache
+    return stream_served_from_cache(inner)
 
 
 class CustomStreamWrapper:

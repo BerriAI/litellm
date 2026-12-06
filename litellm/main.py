@@ -149,7 +149,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
 from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
 )
-from litellm.litellm_core_utils.stream_usage_chunks import RecordsPartialStreamUsage
+from litellm.litellm_core_utils.stream_usage_chunks import partial_usage_recorder
 from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 from litellm.litellm_core_utils.tool_fields import raise_if_a_forced_hosted_tool_stays
 from litellm.litellm_core_utils.url_utils import ensure_api_route
@@ -8624,7 +8624,7 @@ async def atext_completion(*args: object, **kwargs) -> TextCompletionResponse | 
                 stream_options=kwargs.get("stream_options"),
                 usage_injected_by_proxy="_litellm_strip_stream_usage" in kwargs
                 and kwargs["_litellm_strip_stream_usage"] is True,
-                source_stream=response if isinstance(response, RecordsPartialStreamUsage) else None,
+                source_stream=partial_usage_recorder(response),
             )
         else:
             ## OpenAI / Azure Text Completion Returns here
