@@ -45,6 +45,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
+from litellm.litellm_core_utils.prompt_templates.anthropic_mcp_replay import holds_mcp_blocks
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     defs_unpacked,
     invalid_type_message,
@@ -594,7 +595,7 @@ def _hosted_web_tool_use(block: object) -> tuple[str, str, object] | None:
 
 def _server_tool_use_id(block: object) -> str | None:
     match block:
-        case {"type": "server_tool_use", "id": str() as call_id}:
+        case {"type": "server_tool_use" | "mcp_tool_use", "id": str() as call_id}:
             return call_id
         case _:
             return None
@@ -1007,6 +1008,12 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             function=ChatCompletionToolCallFunctionChunk(
                 name=anthropic_tool_content["name"],
                 arguments=json.dumps(anthropic_tool_content["input"]),
+                **(
+                    {"provider_specific_fields": {"server_name": server_name}}
+                    if anthropic_tool_content.get("type") == "mcp_tool_use"
+                    and isinstance(server_name := anthropic_tool_content.get("server_name"), str)
+                    else {}
+                ),
             ),
             index=index,
         )
@@ -2718,6 +2725,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
         if requires_native_compaction_beta(self._resolved_provider, optional_params, messages):
             self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.COMPACT_2026_09_04.value)
+        if holds_mcp_blocks(messages):
+            self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.MCP_CLIENT_2025_04_04.value)
 
         _tools: Final = optional_params.get("tools", [])
         for raw_tool in iter_items(_tools):
@@ -2936,6 +2945,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     messages=list(self._with_pdf_links_formatted(turns)),
                     llm_provider=self._resolved_provider,
                     drop_params=drop_params,
+                    replays_mcp_calls=self.runs_hosted_mcp(),
                     rewrites_tool_use_ids=rewrites_tool_use_ids,
                 ),
                 conversation,
@@ -3202,7 +3212,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             if content["type"] == "text":
                 text_content += content["text"]
             ## TOOL CALLING
-            elif content["type"] == "tool_use" or content["type"] == "server_tool_use":
+            elif content["type"] in ("tool_use", "server_tool_use", "mcp_tool_use"):
                 tool_call = AnthropicConfig.convert_tool_use_to_openai_format(
                     anthropic_tool_content=content,
                     index=idx,
@@ -3631,6 +3641,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             compaction_blocks,
         ) = self.extract_response_content(completion_response=completion_response)
 
+        server_tool_use_ids: Final = _server_tool_use_ids(_RESPONSE_BODY_ADAPTER.validate_python(completion_response))
         # Reverse-map rewritten tool names back to caller's originals so a
         # downstream OpenAI-style dispatcher can match on the registered name.
         # See build_anthropic_tool_name_maps for why this is keyed on the
@@ -3640,7 +3651,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if tool_name_reverse_map and tool_calls:
             for tc in tool_calls:
                 fn = tc.get("function") if isinstance(tc, dict) else None
-                if fn is None:
+                if fn is None or tc["id"] in server_tool_use_ids:
                     continue
                 _name = fn.get("name")
                 if isinstance(_name, str) and _name in tool_name_reverse_map:
@@ -3653,7 +3664,6 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         ):
             text_content = prefix_prompt + text_content
 
-        server_tool_use_ids: Final = _server_tool_use_ids(_RESPONSE_BODY_ADAPTER.validate_python(completion_response))
         client_tool_calls: Final = [tc for tc in tool_calls if tc["id"] not in server_tool_use_ids]
         provider_specific_fields: Final = self._build_provider_specific_fields(
             completion_response,

@@ -22,7 +22,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Union, cast
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
@@ -34,8 +34,11 @@ from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chun
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
     changed_server_tool_call_arguments,
+    is_raw_server_tool_use_input,
+    raw_server_tool_use_calls,
     write_anthropic_hosted_web_call_arguments,
     write_anthropic_server_tool_calls,
+    write_raw_server_tool_use_inputs,
     write_request_server_tool_calls,
 )
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
@@ -176,6 +179,14 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 scan_only_tool_results=not include_tool_calls,
             )
         )
+        raw_server_tool_use_tasks: Final = tuple(
+            _input_raw_server_tool_use_tasks(
+                structured_messages or [],
+                skip_system_message=skip_system,
+                skip_tool_message=skip_tool,
+                scan_only_tool_results=not include_tool_calls,
+            )
+        )
         legacy_function_call_tasks: Final = (
             _legacy_function_call_tasks(cast("Iterable[object]", messages))  # cast-ok: request messages arrive untyped
             if effective_scan_tool_calls_as_text_for_guardrail(guardrail_to_apply)
@@ -184,6 +195,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         tool_calls_with_server_calls: Final = [
             *tool_calls_to_check,
             *(_server_tool_call_input(call) for _, call in server_tool_call_tasks),
+            *(_server_tool_call_input(call) for _, call in raw_server_tool_use_tasks),
             *(call for _, call in legacy_function_call_tasks),
         ]
 
@@ -221,7 +233,9 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
             returned_tool_calls: Final = guardrailed_inputs.get("tool_calls")
-            guardrailed_tool_calls: Final = returned_tool_calls or []
+            guardrailed_tool_calls: Final = _returned_request_tool_calls(
+                returned_tool_calls, guardrail=guardrail_to_apply
+            )
             guardrailed_tools: Final = guardrailed_inputs.get("tools")
             if guardrailed_tools is not None:
                 data["tools"] = (
@@ -260,11 +274,13 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                     )
 
                 # Step 4: Apply guardrailed tool calls back to messages
-                has_server_or_legacy_calls: Final = bool(server_tool_call_tasks or legacy_function_call_tasks)
+                has_server_or_legacy_calls: Final = bool(
+                    server_tool_call_tasks or raw_server_tool_use_tasks or legacy_function_call_tasks
+                )
                 if (
                     has_server_or_legacy_calls
                     and returned_tool_calls is not None
-                    and len(returned_tool_calls) != len(tool_calls_with_server_calls)
+                    and len(guardrailed_tool_calls) != len(tool_calls_with_server_calls)
                 ):
                     raise unappliable_request_rewrite(guardrail_to_apply.guardrail_name)
                 if guardrailed_tool_calls:
@@ -276,8 +292,20 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 if len(guardrailed_tool_calls) == len(tool_calls_with_server_calls):
                     self._apply_guardrail_responses_to_input_server_tool_calls(
                         messages=structured_messages or [],
-                        guardrailed_tool_calls=guardrailed_tool_calls[len(tool_calls_to_check) :],
-                        task_mappings=tuple(mapping for mapping, _ in server_tool_call_tasks),
+                        guardrailed_tool_calls=guardrailed_tool_calls[
+                            len(tool_calls_to_check) : len(tool_calls_to_check) + len(server_tool_call_tasks)
+                        ],
+                        server_tool_call_tasks=server_tool_call_tasks,
+                        guardrail=guardrail_to_apply,
+                    )
+                    _write_raw_server_tool_use_inputs(
+                        messages=structured_messages or [],
+                        guardrailed_tool_calls=guardrailed_tool_calls[
+                            len(tool_calls_to_check) + len(server_tool_call_tasks) : len(tool_calls_with_server_calls)
+                            - len(legacy_function_call_tasks)
+                        ],
+                        task_mappings=tuple(mapping for mapping, _ in raw_server_tool_use_tasks),
+                        guardrail=guardrail_to_apply,
                     )
                     _write_back_legacy_function_calls(
                         messages=cast("Sequence[object]", messages),  # cast-ok: request messages arrive untyped
@@ -448,7 +476,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
     async def _apply_guardrail_responses_to_input_tool_calls(
         self,
         messages: Sequence[Mapping[str, object]],
-        tool_calls: Sequence[Mapping[str, object]],
+        tool_calls: Sequence[object],
         task_mappings: list[tuple[int, int]],
     ) -> None:
         """
@@ -472,9 +500,16 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
     def _apply_guardrail_responses_to_input_server_tool_calls(
         messages: Sequence[object],
         guardrailed_tool_calls: Sequence[object],
-        task_mappings: Sequence[tuple[int, int]],
+        server_tool_call_tasks: Sequence[tuple[tuple[int, int], ChatCompletionAssistantToolCall]],
+        guardrail: "CustomGuardrail",
     ) -> None:
+        task_mappings: Final = tuple(mapping for mapping, _ in server_tool_call_tasks)
         guardrailed_by_task: Final = MappingProxyType(dict(zip(task_mappings, guardrailed_tool_calls)))
+        if any(
+            _drops_scanned_arguments(guardrailed, scanned)
+            for (_, scanned), guardrailed in zip(server_tool_call_tasks, guardrailed_tool_calls)
+        ):
+            raise unappliable_request_rewrite(guardrail.guardrail_name)
         for msg_idx in sorted(frozenset(msg_idx for msg_idx, _ in task_mappings)):
             write_request_server_tool_calls(
                 messages[msg_idx],
@@ -577,9 +612,11 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
             returned_tool_calls: Final = guardrailed_inputs.get("tool_calls")
             guardrailed_tool_calls: Final[list[dict[str, object]]] = (
-                cast(list[dict[str, object]], returned_tool_calls)
-                if isinstance(returned_tool_calls, list)
-                and len(returned_tool_calls) == len(tool_calls_with_server_calls)
+                cast(list[dict[str, object]], list(returned_tool_calls))
+                if isinstance(returned_tool_calls, (list, tuple))
+                and _fits_scanned_tool_calls(
+                    returned_tool_calls, scanned=tool_calls_with_server_calls, client_count=len(tool_calls_to_check)
+                )
                 else tool_calls_with_server_calls
             )
 
@@ -1596,6 +1633,83 @@ def _input_server_tool_call_tasks(
             yield (msg_idx, server_idx), server_tool_call
 
 
+def _input_raw_server_tool_use_tasks(
+    messages: Sequence[Mapping[str, object]],
+    *,
+    skip_system_message: bool,
+    skip_tool_message: bool,
+    scan_only_tool_results: bool,
+) -> Iterator[tuple[tuple[int, int], ChatCompletionAssistantToolCall]]:
+    for msg_idx, message in enumerate(messages):
+        if role_out_of_guardrail_scope(
+            str(message.get("role") or "").lower(),
+            skip_system_message=skip_system_message,
+            skip_tool_message=skip_tool_message,
+            scan_only_tool_results=scan_only_tool_results,
+        ):
+            continue
+        for block_idx, raw_call in raw_server_tool_use_calls(message):
+            yield (msg_idx, block_idx), raw_call
+
+
+def _write_raw_server_tool_use_inputs(
+    messages: Sequence[object],
+    guardrailed_tool_calls: Sequence[object],
+    task_mappings: Sequence[tuple[int, int]],
+    guardrail: "CustomGuardrail",
+) -> None:
+    raw_inputs: Final = tuple(
+        (task, _guardrailed_tool_call_arguments(guardrailed))
+        for task, guardrailed in zip(task_mappings, guardrailed_tool_calls)
+    )
+    arguments_by_task: Final = MappingProxyType(
+        {
+            task: arguments
+            for task, arguments in raw_inputs
+            if arguments is not None and is_raw_server_tool_use_input(arguments)
+        }
+    )
+    if len(arguments_by_task) != len(raw_inputs):
+        raise unappliable_request_rewrite(guardrail.guardrail_name)
+    for msg_idx in sorted(frozenset(msg_idx for msg_idx, _ in task_mappings)):
+        write_raw_server_tool_use_inputs(
+            messages[msg_idx],
+            _message_block_arguments(arguments_by_task, msg_idx),
+        )
+
+
+def _message_block_arguments(arguments_by_task: Mapping[tuple[int, int], str], msg_idx: int) -> Mapping[int, str]:
+    return MappingProxyType(
+        {
+            block_idx: arguments
+            for (task_msg_idx, block_idx), arguments in arguments_by_task.items()
+            if task_msg_idx == msg_idx
+        }
+    )
+
+
+def _guardrailed_tool_call_arguments(guardrailed: object) -> str | None:
+    function: Final = _guardrailed_function(guardrailed)
+    return None if function is None else function.get("arguments")
+
+
+def _drops_scanned_arguments(guardrailed: object, scanned: ChatCompletionAssistantToolCall) -> bool:
+    return _guardrailed_tool_call_arguments(guardrailed) is None and scanned["function"].get("arguments") is not None
+
+
+def _guardrailed_function(guardrailed: object) -> ChatCompletionToolCallFunctionChunk | None:
+    function: Final = stream_item_field(guardrailed, "function")
+    try:
+        validated: Final = _TOOL_CALL_FUNCTION_ADAPTER.validate_python(
+            function.model_dump(exclude_none=True) if isinstance(function, BaseModel) else function
+        )
+    except ValidationError:
+        return None
+    return _TOOL_CALL_FUNCTION_ADAPTER.validate_python(
+        {field: value for field, value in validated.items() if value is not None}
+    )
+
+
 def _server_tool_call_tasks(
     choices: Sequence[object],
 ) -> Iterator[tuple[tuple[int, int], ChatCompletionAssistantToolCall]]:
@@ -1663,6 +1777,27 @@ def _write_back_legacy_function_calls(
         message["function_call"] = function
 
 
+def _returned_request_tool_calls(
+    returned: Sequence[object] | None, *, guardrail: "CustomGuardrail"
+) -> tuple[object, ...]:
+    if isinstance(returned, (list, tuple)):
+        return tuple(returned)
+    if returned:
+        raise unappliable_request_rewrite(guardrail.guardrail_name)
+    return ()
+
+
+def _fits_scanned_tool_calls(returned: Sequence[object], *, scanned: Sequence[object], client_count: int) -> bool:
+    return len(returned) == len(scanned) or (
+        len(returned) == client_count and _tool_call_ids(scanned[client_count:]).isdisjoint(_tool_call_ids(returned))
+    )
+
+
+def _tool_call_ids(tool_calls: Iterable[object]) -> frozenset[str]:
+    ids: Final = (stream_item_field(tool_call, "id") for tool_call in tool_calls)
+    return frozenset(tool_call_id for tool_call_id in ids if isinstance(tool_call_id, str))
+
+
 def _server_tool_call_input(server_tool_call: ChatCompletionAssistantToolCall) -> dict[str, object]:
     return {
         "id": server_tool_call["id"],
@@ -1677,9 +1812,8 @@ _TOOL_CALL_FUNCTION_ADAPTER: Final = TypeAdapter(ChatCompletionToolCallFunctionC
 def _rewritten_server_tool_call(
     server_tool_call: ChatCompletionAssistantToolCall, guardrailed: object
 ) -> ChatCompletionAssistantToolCall:
-    try:
-        function: Final = _TOOL_CALL_FUNCTION_ADAPTER.validate_python(stream_item_field(guardrailed, "function"))
-    except ValidationError:
+    function: Final = _guardrailed_function(guardrailed)
+    if function is None:
         return server_tool_call
     return ChatCompletionAssistantToolCall(
         id=server_tool_call["id"],
