@@ -486,7 +486,10 @@ def test_bedrock_json_schema_description_is_sent_in_request(respx_mock: respx.Ro
     )
     request_body: Final = json.loads(route.calls[0].request.content)
 
-    assert request_body["toolConfig"]["tools"][0]["toolSpec"]["description"] == description
+    assert (
+        request_body["toolConfig"]["tools"][0]["toolSpec"]["description"]
+        == f"{RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION} {description}"
+    )
 
 
 def test_bedrock_empty_text_block_is_removed_from_converse_request() -> None:
@@ -6195,18 +6198,38 @@ def test_json_tool_is_forced_only_when_the_model_will_not_think(
     )
 
 
-def test_unforced_json_tool_keeps_the_schema_description_on_a_non_claude_model(set_native_structured_output):
-    model: Final = "us.meta.llama3-3-70b-instruct-v1:0"
+@pytest.mark.parametrize(
+    ("model", "request_params", "schema_description", "forced"),
+    [
+        ("us.meta.llama3-3-70b-instruct-v1:0", {}, "The capital of a country", False),
+        ("openai.gpt-oss-120b-1:0", {"reasoning_effort": "low"}, "The capital of a country", False),
+        ("openai.gpt-oss-120b-1:0", {"reasoning_effort": "low"}, None, False),
+        ("qwen.qwen3-32b-v1:0", {"reasoning_effort": "high"}, "The capital of a country", False),
+        ("openai.gpt-oss-120b-1:0", {}, "The capital of a country", True),
+        ("openai.gpt-oss-120b-1:0", {}, None, True),
+        ("amazon.nova-pro-v1:0", {}, "The capital of a country", True),
+    ],
+    ids=[
+        "llama-cannot-force",
+        "gpt-oss-reasoning",
+        "gpt-oss-reasoning-no-schema-description",
+        "qwen-reasoning",
+        "gpt-oss-forced",
+        "gpt-oss-forced-no-schema-description",
+        "nova-forced",
+    ],
+)
+def test_non_claude_json_tool_asks_to_be_called_whether_or_not_it_is_forced(
+    set_native_structured_output, model, request_params, schema_description, forced
+):
     set_native_structured_output(model, None)
     config: Final = AmazonConverseConfig()
+    json_schema: Final = (
+        {**CAPITAL_JSON_SCHEMA, "description": schema_description} if schema_description else CAPITAL_JSON_SCHEMA
+    )
 
     optional_params: Final = config.map_openai_params(
-        non_default_params={
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {**CAPITAL_JSON_SCHEMA, "description": "The capital of a country"},
-            }
-        },
+        non_default_params={"response_format": {"type": "json_schema", "json_schema": json_schema}, **request_params},
         optional_params={},
         model=model,
         drop_params=False,
@@ -6219,8 +6242,10 @@ def test_unforced_json_tool_keeps_the_schema_description_on_a_non_claude_model(s
         headers={},
     )
 
-    assert "toolChoice" not in request["toolConfig"]
-    assert [tool["toolSpec"]["description"] for tool in request["toolConfig"]["tools"]] == ["The capital of a country"]
+    assert (request["toolConfig"].get("toolChoice") == _JSON_TOOL_CHOICE) is forced
+    assert [tool["toolSpec"].get("description") for tool in request["toolConfig"]["tools"]] == [
+        " ".join(filter(None, (RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION, schema_description)))
+    ]
 
 
 @pytest.mark.parametrize(
