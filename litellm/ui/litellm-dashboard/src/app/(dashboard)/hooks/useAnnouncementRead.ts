@@ -15,10 +15,15 @@ function subscribe(callback: () => void) {
   };
 }
 
+function isAnnouncementRead(readKey: string): boolean {
+  const value = getLocalStorageItem(readKey);
+  return value === "true" || (readKey.startsWith("litellm:wrapped:") && value === "seen");
+}
+
 export function useAnnouncementRead(readKey: string): boolean {
   return useSyncExternalStore(
     subscribe,
-    () => getLocalStorageItem(readKey) === "true",
+    () => isAnnouncementRead(readKey),
     () => false,
   );
 }
@@ -31,7 +36,7 @@ export function markAnnouncementRead(readKey: string): void {
 export function useUnreadAnnouncementCount(readKeys: readonly string[]): number {
   return useSyncExternalStore(
     subscribe,
-    () => readKeys.filter((readKey) => getLocalStorageItem(readKey) !== "true").length,
+    () => readKeys.filter((readKey) => !isAnnouncementRead(readKey)).length,
     () => readKeys.length,
   );
 }

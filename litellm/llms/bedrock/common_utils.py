@@ -36,11 +36,14 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import verbose_logger
+from litellm.constants import DROP_UNSUPPORTED_PARAMS_HINT
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     decoded_json_object,
     int_of,
     lax_bool,
+    loads_json_object,
     require_attributes,
     require_get,
 )
@@ -1536,6 +1539,43 @@ def _mantle_api_base_from_env() -> str | None:
     return next((base[: -len(suffix)] for suffix in _MANTLE_OPENAI_BASE_SUFFIXES if base.endswith(suffix)), base)
 
 
+BEDROCK_SERVICE_TIERS: Final = ("default", "flex", "priority", "reserved")
+_BEDROCK_SERVICE_TIER_ALIASES: Final = MappingProxyType({"standard": "default", "standard_only": "default"})
+
+
+def bedrock_service_tier_name(requested_tier: str) -> str:
+    tier: Final = requested_tier.lower()
+    return _BEDROCK_SERVICE_TIER_ALIASES.get(tier, tier)
+
+
+def resolve_bedrock_service_tier(value: object, model: str, drop_params: bool) -> str | None:
+    tier: Final = bedrock_service_tier_name(value) if isinstance(value, str) else None
+    if value is None or tier == "auto":
+        return None
+    if tier is not None and tier in BEDROCK_SERVICE_TIERS:
+        return tier
+    if not (litellm.drop_params or drop_params):
+        raise litellm.utils.UnsupportedParamsError(
+            message=f"{model} does not support service_tier={value!r} on this Bedrock route, which takes "
+            f"auto, standard, or one of {', '.join(BEDROCK_SERVICE_TIERS)}. {DROP_UNSUPPORTED_PARAMS_HINT}",
+            status_code=400,
+        )
+    verbose_logger.warning("Dropping service_tier=%r for %s, since this Bedrock route does not serve it.", value, model)
+    return None
+
+
+def is_bedrock_service_tier_rejection(error: BedrockError, tier: str) -> bool:
+    if error.status_code != 400 or error.status_code_is_synthesized:
+        return False
+    body: Final = loads_json_object(error.message)
+    if body is None:
+        return False
+    if body.get("message") == "The provided service tier is not supported for this model.":
+        return True
+    nested: Final = as_str_mapping(body.get("error"))
+    return nested is not None and nested.get("message") == f"'{tier}' is not supported for 'service_tier' on this model"
+
+
 DROP_DISABLED_REASONING_EFFORT_WARNING: Final = (
     "Dropping %s=%r for Bedrock model=%r (drop_params=True) because the model map marks that level unsupported. "
     "Send a level the model supports."
@@ -2474,6 +2514,48 @@ class BedrockModelInfo(BaseLLMModelInfo):
         return None
 
 
+_PROMPT_BODY_MISTRAL_MODELS: Final = (
+    "mistral.mistral-7b-instruct",
+    "mistral.mixtral-8x7b-instruct",
+    "mistral.mistral-small-2402",
+    "mistral.mistral-large-2402",
+    "mistral.mistral-large-2407",
+    "mistral.pixtral-large-2502",
+)
+
+
+def _bedrock_cost_map_flag(
+    model: str, flag: str, model_cost_entry: Callable[[str], Mapping[str, object] | None]
+) -> bool | None:
+    keys: Final = (f"bedrock/{model}", *_bedrock_model_info_candidates(model))
+    entries: Final = (model_cost_entry(key) for key in keys)
+    values: Final = (entry.get(flag) for entry in entries if entry is not None)
+    return next((value for value in values if isinstance(value, bool)), None)
+
+
+def bedrock_refuses_logit_bias(
+    model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_entry
+) -> bool:
+    return _bedrock_cost_map_flag(model, "supports_logit_bias", model_cost_entry) is False
+
+
+_OWN_INVOKE_BODY_PROVIDERS: Final = ("anthropic.", "amazon.", "cohere.", "ai21.", "twelvelabs.")
+
+
+def invoke_takes_openai_chat_body(
+    model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_entry
+) -> bool:
+    base_model: Final = get_bedrock_base_model(model)
+    if base_model.startswith(_OWN_INVOKE_BODY_PROVIDERS):
+        return False
+    flag: Final = _bedrock_cost_map_flag(model, "bedrock_invoke_takes_openai_chat_body", model_cost_entry)
+    if flag is not None:
+        return flag
+    if base_model.startswith("qwen."):
+        return True
+    return base_model.startswith("mistral.") and not base_model.startswith(_PROMPT_BODY_MISTRAL_MODELS)
+
+
 def get_bedrock_chat_config(model: str):
     """
     Helper function to get the appropriate Bedrock chat config based on model and route.
@@ -2517,6 +2599,13 @@ def get_bedrock_chat_config(model: str):
         )
 
         return AmazonMantleConfig()
+
+    if invoke_takes_openai_chat_body(model):
+        from litellm.llms.bedrock.chat.invoke_transformations.amazon_invoke_openai_chat_transformation import (
+            AmazonInvokeOpenAIChatConfig,
+        )
+
+        return AmazonInvokeOpenAIChatConfig()
 
     # Handle provider-specific configs
     if bedrock_invoke_provider == "amazon":

@@ -2,7 +2,7 @@ import asyncio
 import functools
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType, SimpleNamespace
@@ -153,6 +153,87 @@ async def test_team_member_budget_is_charged_and_enforced_after_success():
         )
 
 
+@pytest.mark.parametrize(
+    ("entity_type", "metadata_key", "refusal"),
+    [
+        (
+            Litellm_EntityType.ORGANIZATION,
+            "user_api_key_organization_model_max_budgets",
+            "LiteLLM Organization: scope-1",
+        ),
+        (Litellm_EntityType.PROJECT, "user_api_key_project_model_max_budgets", "LiteLLM Project: scope-1"),
+        (Litellm_EntityType.TAG, "user_api_key_tag_model_max_budgets", "LiteLLM Tag: scope-1"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_organization_project_and_tag_model_budgets_are_charged_and_enforced_after_success(
+    entity_type: Litellm_EntityType, metadata_key: str, refusal: str
+):
+    budget: Final = {MODEL_GROUP: {"max_budget": 0.0005, "budget_duration": "1d"}}
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    event: Final = _event("acompletion", CHAT_COST)
+    checks: Final = {
+        Litellm_EntityType.ORGANIZATION: lambda entity_id: limiter.is_organization_within_model_budget(
+            organization_id=entity_id, organization_model_max_budget=budget, model=MODEL_GROUP
+        ),
+        Litellm_EntityType.PROJECT: lambda entity_id: limiter.is_project_within_model_budget(
+            project_id=entity_id, project_model_max_budget=budget, model=MODEL_GROUP
+        ),
+        Litellm_EntityType.TAG: lambda entity_id: limiter.is_tag_within_model_budget(
+            tag=entity_id, tag_model_max_budget=budget, model=MODEL_GROUP
+        ),
+    }
+    assert await checks[entity_type]("scope-1") is True
+
+    await _log_success(
+        limiter,
+        {
+            **event,
+            "litellm_params": {
+                "metadata": {
+                    **cast(Mapping[str, Mapping[str, object]], event["litellm_params"])["metadata"],
+                    metadata_key: {"scope-1": budget},
+                }
+            },
+        },
+    )
+
+    spend_key: Final = model_budget_spend_cache_key(
+        entity_type=entity_type, entity_id="scope-1", budget_model=MODEL_GROUP, budget_duration="1d"
+    )
+    assert await _spend(limiter, spend_key) == CHAT_COST
+    with pytest.raises(litellm.BudgetExceededError, match=refusal):
+        await checks[entity_type]("scope-1")
+    assert await checks[entity_type]("scope-2") is True
+
+
+@pytest.mark.parametrize("scope", ("organization", "project", "tag"))
+@pytest.mark.asyncio
+async def test_a_cap_on_a_team_model_access_group_blocks_the_organization_project_or_tag(scope: str):
+    budget: Final = {"team-group": {"max_budget": 0, "budget_duration": "1d"}}
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(
+        dual_cache=DualCache(),
+        model_access_groups=lambda _model, team_id: frozenset({"team-group"}) if team_id == TEAM_ID else frozenset(),
+    )
+
+    def check(team_id: str | None) -> Awaitable[bool]:
+        return {
+            "organization": lambda: limiter.is_organization_within_model_budget(
+                organization_id="scope-1", organization_model_max_budget=budget, model=MODEL_GROUP, team_id=team_id
+            ),
+            "project": lambda: limiter.is_project_within_model_budget(
+                project_id="scope-1", project_model_max_budget=budget, model=MODEL_GROUP, team_id=team_id
+            ),
+            "tag": lambda: limiter.is_tag_within_model_budget(
+                tag="scope-1", tag_model_max_budget=budget, model=MODEL_GROUP, team_id=team_id
+            ),
+        }[scope]()
+
+    with pytest.raises(litellm.BudgetExceededError, match="scope-1, exceeded budget"):
+        await check(TEAM_ID)
+    assert await check("different-team") is True
+
+
 @pytest.mark.asyncio
 async def test_a_failure_the_provider_billed_uses_up_the_key_model_budget():
     limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
@@ -215,7 +296,9 @@ async def test_a_retry_counts_the_follow_up_its_failure_already_billed_once_towa
         custom_llm_provider="openai",
     )
     earlier_attempt: Final = (Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500), 0.5)
-    served: Final = ModelResponse(model="gpt-4o-mini", usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15))
+    served: Final = ModelResponse(
+        model="gpt-4o-mini", usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+    )
     now: Final = datetime.now()
 
     logging_obj.record_served_rounds_for_failure((earlier_attempt,))

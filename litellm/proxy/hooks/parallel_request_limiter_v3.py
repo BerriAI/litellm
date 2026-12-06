@@ -44,7 +44,7 @@ from litellm.constants import (
     NO_MAX_TOKENS_TPM_RESERVATION_FRACTION,
     RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY,
 )
-from litellm.exceptions import ServiceUnavailableError
+from litellm.exceptions import ServiceUnavailableError, is_stream_ttft_expiry
 from litellm.google_genai.adapters.transformation import (
     generate_content_body_to_completion,
     google_genai_config_field,
@@ -509,7 +509,6 @@ PROJECT_ITPM_DESCRIPTOR_KEY: Final = "model_per_project_itpm"
 PROJECT_OTPM_DESCRIPTOR_KEY: Final = "model_per_project_otpm"
 ITPM_DESCRIPTOR_KEYS: Final = frozenset({PROJECT_ITPM_DESCRIPTOR_KEY, "model_per_key_itpm", "model_per_team_itpm"})
 OTPM_DESCRIPTOR_KEYS: Final = frozenset({PROJECT_OTPM_DESCRIPTOR_KEY, "model_per_key_otpm", "model_per_team_otpm"})
-PTU_TEAM_DESCRIPTOR_KEY: Final = "model_per_team_ptu"
 # How long an acquired slot counts toward the in-flight total before it is
 # considered leaked (worker crashed without any release callback firing) and
 # pruned. Also the longest request duration the gauge can track: a request
@@ -988,26 +987,6 @@ def request_stash_for_callback(kwargs: Mapping[str, object]) -> RequestRateLimit
     return get_request_stash() if _is_socket_turn(kwargs) else None
 
 
-_SOCKET_TURN_UNCOUNTED_DESCRIPTOR_KEYS: Final = frozenset(
-    {*ITPM_DESCRIPTOR_KEYS, *OTPM_DESCRIPTOR_KEYS, PTU_TEAM_DESCRIPTOR_KEY}
-)
-
-
-def socket_turn_tpm_windows(descriptors: Sequence[RateLimitDescriptor]) -> tuple[RateLimitDescriptor, ...]:
-    return tuple(
-        RateLimitDescriptor(
-            key=descriptor["key"],
-            value=descriptor["value"],
-            rate_limit=RateLimitDescriptorRateLimitObject(
-                tokens_per_unit=tokens_per_unit, window_size=(descriptor.get("rate_limit") or {}).get("window_size")
-            ),
-        )
-        for descriptor in descriptors
-        if descriptor["key"] not in _SOCKET_TURN_UNCOUNTED_DESCRIPTOR_KEYS
-        and (tokens_per_unit := (descriptor.get("rate_limit") or {}).get("tokens_per_unit")) is not None
-    )
-
-
 def _mcp_scope(user_api_key_dict: UserAPIKeyAuth | None, server: MCPServer) -> Mapping[str, object]:
     """The server an MCP tool call reaches and the per-server RPM limits its key and teams configure."""
     from litellm.proxy.auth.auth_utils import get_team_mcp_rpm_limit
@@ -1474,18 +1453,22 @@ class ParallelRequestLimiterHook(CustomLogger):
         """
         On failure: release max_parallel_requests and refund the upfront TPM reservation, in the native
         limiter, only against the scopes the reservation actually charged. A failed stream whose partial
-        usage was recovered settles the reservation at that usage instead of refunding it.
+        usage was recovered settles the reservation at that usage instead of refunding it. An attempt cut by
+        stream_ttft_timeout keeps both, since the request goes on to its fallback and its own end settles them.
         """
         from litellm.proxy.hooks.parallel_request_limiter_v3_native import post_call_request
 
         try:
             failed_call: Final = _callback_kwargs_mapping(kwargs)
             stash: Final = get_request_stash_for_call(_call_id_from_callback_kwargs(failed_call))
+            exception: Final = failed_call.get("exception")
+            if stash is not None and isinstance(exception, BaseException) and is_stream_ttft_expiry(exception):
+                return
             turn: Final = stash is None and _is_socket_turn(failed_call)
             native_state: Final = _native_state(self, get_request_stash() if turn else stash)
             if native_state is None and not turn:
                 return
-            provider_billed: Final = is_answer_without_an_image(failed_call.get("exception"))
+            provider_billed: Final = is_answer_without_an_image(exception)
             await self.native_companion.log_failure(
                 native_state,
                 failed_call,

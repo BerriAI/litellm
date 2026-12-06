@@ -13,14 +13,17 @@ import contextvars
 import os
 from collections.abc import Coroutine, Mapping
 from functools import partial
+from types import MappingProxyType
 from typing import Final, Literal, Protocol
 
 import httpx
 from openai import OpenAI
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, require_attributes
+from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.llms.azure.fine_tuning.handler import AzureOpenAIFineTuningAPI
 from litellm.llms.openai.fine_tuning.handler import OpenAIFineTuningAPI
 from litellm.llms.vertex_ai.fine_tuning.handler import VertexFineTuningAPI
@@ -34,6 +37,8 @@ from litellm.utils import client, load_credentials_from_list, supports_httpx_tim
 openai_fine_tuning_apis_instance: Final = OpenAIFineTuningAPI()
 azure_fine_tuning_apis_instance: Final = AzureOpenAIFineTuningAPI()
 vertex_fine_tuning_apis_instance: Final = VertexFineTuningAPI()
+_LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
+_CALLER_TIMEOUT_AND_RETRIES: Final = frozenset({"timeout", "max_retries"})
 #################################################
 
 
@@ -296,6 +301,13 @@ def create_fine_tuning_job(
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
                 organization=optional_params.organization,
+                litellm_params=MappingProxyType(
+                    {
+                        key: value
+                        for key, value in _LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs)).items()
+                        if key not in _CALLER_TIMEOUT_AND_RETRIES
+                    }
+                ),
             )
         elif custom_llm_provider == "vertex_ai":
             api_base = optional_params.api_base or ""
@@ -477,6 +489,7 @@ def cancel_fine_tuning_job(
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
                 organization=optional_params.organization,
+                litellm_params=_LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs)),
             )
         else:
             raise litellm.exceptions.BadRequestError(
@@ -635,6 +648,7 @@ def list_fine_tuning_jobs(
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
                 organization=optional_params.organization,
+                litellm_params=_LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs)),
             )
         else:
             raise litellm.exceptions.BadRequestError(
@@ -774,6 +788,7 @@ def retrieve_fine_tuning_job(
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
                 organization=optional_params.organization,
+                litellm_params=_LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs)),
             )
         else:
             raise litellm.exceptions.BadRequestError(
