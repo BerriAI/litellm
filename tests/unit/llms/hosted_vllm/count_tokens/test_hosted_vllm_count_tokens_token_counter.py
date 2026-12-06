@@ -238,3 +238,22 @@ async def test_count_tokens_builds_the_body_off_the_event_loop() -> None:
 
     assert result is not None and result.total_tokens == 7
     assert seen and seen[0] is not loop_thread
+
+
+@pytest.mark.asyncio
+async def test_count_tokens_accepts_the_proxy_count_options() -> None:
+    """The proxy passes count_options (Anthropic-shaped) to every provider counter; it must not reach /tokenize."""
+    client: Final = _client_returning({"count": 7, "max_model_len": 4096})
+    with patch("litellm.llms.hosted_vllm.count_tokens.token_counter.get_async_httpx_client", return_value=client):
+        result: Final = await HostedVLLMTokenCounter().count_tokens(
+            model_to_use="qwen",
+            messages=[{"role": "user", "content": "hi"}],
+            contents=None,
+            deployment=dict(_DEPLOYMENT),
+            request_model="claude-opus-5",
+            count_options={"thinking": {"type": "enabled", "budget_tokens": 1024}},
+        )
+
+    assert result is not None and result.total_tokens == 7
+    sent: Final = client.post.await_args.kwargs["json"]
+    assert "thinking" not in sent
