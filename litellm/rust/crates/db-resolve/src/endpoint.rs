@@ -3,17 +3,12 @@ use std::{iter, path::PathBuf};
 use litellm_db::{ClientIdentity, Endpoint, PoolLimits, SslMode};
 use litellm_python_compat::number;
 
-use crate::{
-    Error, Expected, Ignored,
-    location::Location,
-    params::{Params, SslModeText},
-};
+use crate::{Error, Expected, Ignored, location::Location, params::Params, tls::Tls};
 
 const PRISMA_APPLICATION_NAME: &str = "litellm-prisma";
 const NATIVE_APPLICATION_NAME: &str = "litellm-native";
 const DEFAULT_SCHEMA: &str = "public";
 const DEFAULT_STATEMENT_CACHE_SIZE: usize = 100;
-const STRICT: &str = "strict";
 const ENABLED: &str = "true";
 
 /// How a host's value meets what the url pins.
@@ -54,53 +49,6 @@ macro_rules! pinned {
             text: $params.$field.as_deref(),
         }
     };
-}
-
-struct Tls<'a> {
-    mode: SslModeText,
-    strict: bool,
-    root_cert: Option<&'a str>,
-}
-
-impl<'a> Tls<'a> {
-    fn read(params: &'a Params) -> Self {
-        let mode = params.ssl_mode();
-        let verifies = matches!(mode, SslModeText::VerifyCa | SslModeText::VerifyFull);
-        let libpq = verifies || params.sslrootcert.is_some();
-        Self {
-            mode,
-            strict: params
-                .sslaccept
-                .as_deref()
-                .map_or(libpq, |accept| accept == STRICT),
-            root_cert: params.sslcert.as_deref().or(params.sslrootcert.as_deref()),
-        }
-    }
-
-    fn needs_probe(&self) -> bool {
-        self.mode == SslModeText::Prefer && self.strict
-    }
-
-    fn ssl(&self, tls_offered: bool) -> (SslMode, Option<PathBuf>) {
-        if self.mode == SslModeText::Disable || (self.needs_probe() && !tls_offered) {
-            return (SslMode::Disable, None);
-        }
-        if self.strict {
-            let verified = match self.mode {
-                SslModeText::VerifyCa => SslMode::VerifyCa,
-                _ => SslMode::VerifyFull,
-            };
-            return (verified, self.root_cert.map(PathBuf::from));
-        }
-        match self.mode {
-            SslModeText::Require | SslModeText::VerifyCa | SslModeText::VerifyFull => {
-                (SslMode::Require, None)
-            }
-            SslModeText::Disable | SslModeText::Prefer | SslModeText::Unknown => {
-                (SslMode::Prefer, None)
-            }
-        }
-    }
 }
 
 pub(crate) fn needs_tls_probe(location: &Location) -> bool {

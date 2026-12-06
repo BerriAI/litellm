@@ -4193,6 +4193,7 @@ dependencies = [
  "litellm-secret-value",
  "litellm-secrets",
  "percent-encoding",
+ "proptest",
  "rstest",
  "serde",
  "serde_json",
