@@ -254,6 +254,19 @@ fn agent_fields_append_the_inherited_providers_credential_fields_and_drop_the_ma
     );
 }
 
+/// `A1:pydantic_ai_agents` is not applicable: a Pydantic AI agent registers as a plain A2A agent,
+/// so the catalog offers no agent type whose provider has no adapter.
+#[test]
+fn agent_fields_offer_no_pydantic_ai_type_because_it_registers_as_a_plain_a2a_agent() {
+    let agents = agent_fields().expect("the bundled agent fields parse");
+    let agents = agents.as_array().unwrap();
+    assert!(agents.iter().any(|a| a["agent_type"] == "a2a"));
+    assert!(agents.iter().all(|a| {
+        a["agent_type"] != "pydantic_ai_agents"
+            && a["litellm_params_template"]["custom_llm_provider"] != "pydantic_ai_agents"
+    }));
+}
+
 #[test]
 fn the_endpoint_matrix_lists_each_key_once_with_its_supporting_providers() {
     let matrix = endpoints().expect("the bundled matrix parses");
