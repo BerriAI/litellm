@@ -23,7 +23,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     strip_name_from_message,
 )
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
-from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
+from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, InBodyStreamError, stream_error_frame
 from litellm.llms.base_llm.base_utils import (
     type_to_response_format_param,  # pyright: ignore[reportUnknownVariableType]  # base_utils helper returns an untyped dict
 )
@@ -785,6 +785,16 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         )
 
 
+def _raise_on_error_frame(chunk: Mapping[str, object]) -> None:
+    error_frame: Final = stream_error_frame(chunk)
+    if error_frame is not None:
+        raise DatabricksException(
+            status_code=error_frame.status_code,
+            message=error_frame.message,
+            body=None if error_frame.body is None else dict(error_frame.body),
+        ) from InBodyStreamError(error_frame)
+
+
 class DatabricksChatResponseIterator(BaseModelResponseIterator):
     def __init__(
         self,
@@ -798,6 +808,7 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
         self._last_function_name = None  # Track the last seen function name
 
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
+        _raise_on_error_frame(chunk)
         try:
             translated_choices: Final = []
             for choice in chunk["choices"]:

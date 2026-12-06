@@ -193,6 +193,10 @@ def count_relayed_prompt_tokens(model: str, messages: Sequence[Mapping[str, obje
     )
 
 
+def _without_stream_error(chunk: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: chunk_parser takes a dict
+    return {key: value for key, value in chunk.items() if key != "error"}
+
+
 class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
     """
     OpenAI-specific passthrough logging handler that provides cost tracking for /chat/completions endpoints.
@@ -657,7 +661,9 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
 
                     if stripped_json_chunk:
                         # Parse the chunk using OpenAI's chunk parser
-                        transformed_chunk = openai_iterator.chunk_parser(chunk=stripped_json_chunk)
+                        transformed_chunk = openai_iterator.chunk_parser(
+                            chunk=_without_stream_error(stripped_json_chunk)
+                        )
                         if transformed_chunk is not None:
                             all_openai_chunks.append(transformed_chunk)
 
