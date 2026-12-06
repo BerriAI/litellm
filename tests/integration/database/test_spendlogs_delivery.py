@@ -517,11 +517,11 @@ def _new(connection: psycopg.Connection[tuple[object, ...]], names: Sequence[str
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("seed", "team", "held_elsewhere", "batches", "rows", "spend"),
+    ("seed", "names", "held_elsewhere", "batches", "rows", "spend"),
     [
         (
             _retried,
-            "hot",
+            ("hot-a-1", "hot-b-2", "hot-a-3"),
             _KEY_B_ROW,
             [("hot-a-1", "hot-a-3", "hot-b-2"), ("hot-a-1",), ("hot-a-3",), ("hot-b-2",)],
             [("hot-a-1", "applied", 1, None), ("hot-a-3", "applied", 1, None), ("hot-b-2", "pending", 1, "LockTimeout")],
@@ -529,7 +529,7 @@ def _new(connection: psycopg.Connection[tuple[object, ...]], names: Sequence[str
         ),
         (
             _retried,
-            "solo",
+            ("solo-a-1", "solo-b-2", "solo-a-3"),
             _KEY_B_ROW,
             [("solo-a-1", "solo-a-3", "solo-b-2"), ("solo-a-1",), ("solo-a-3",), ("solo-b-2",)],
             [
@@ -541,7 +541,7 @@ def _new(connection: psycopg.Connection[tuple[object, ...]], names: Sequence[str
         ),
         (
             _retried,
-            "hot",
+            ("hot-a-1", "hot-b-2", "hot-a-3"),
             "SELECT pg_advisory_xact_lock(hashtext('hot'))",
             [("hot-a-1", "hot-a-3", "hot-b-2")],
             [
@@ -553,7 +553,7 @@ def _new(connection: psycopg.Connection[tuple[object, ...]], names: Sequence[str
         ),
         (
             _new,
-            "hot",
+            ("hot-a-1", "hot-b-2", "hot-a-3"),
             _KEY_B_ROW,
             [("hot-a-1", "hot-a-3", "hot-b-2")],
             [
@@ -563,14 +563,38 @@ def _new(connection: psycopg.Connection[tuple[object, ...]], names: Sequence[str
             ],
             [("a", 0.0), ("b", 0.0)],
         ),
+        (
+            _retried,
+            ("cold-a-1", "hot-b-2", "hot-a-3"),
+            _KEY_B_ROW,
+            [
+                ("cold-a-1", "hot-a-3", "hot-b-2"),
+                ("cold-a-1",),
+                ("hot-a-3", "hot-b-2"),
+                ("hot-a-3",),
+                ("hot-b-2",),
+            ],
+            [
+                ("cold-a-1", "applied", 1, None),
+                ("hot-a-3", "applied", 1, None),
+                ("hot-b-2", "pending", 1, "LockTimeout"),
+            ],
+            [("a", 1.0), ("b", 0.0)],
+        ),
     ],
-    ids=["one-key-row-on-a-team", "one-key-row-without-a-team", "the-teams-lock", "one-key-row-on-new-rows"],
+    ids=[
+        "one-key-row-on-a-team",
+        "one-key-row-without-a-team",
+        "the-teams-lock",
+        "one-key-row-on-new-rows",
+        "one-key-row-across-two-teams",
+    ],
 )
 async def test_a_lock_timeout_holds_back_a_whole_batch_unless_it_holds_retries_and_only_a_row_was_locked(
     delivery_database: psycopg.Connection[tuple[object, ...]],
     delivery_client: Prisma,
     seed: Callable[[psycopg.Connection[tuple[object, ...]], Sequence[str]], None],
-    team: str,
+    names: tuple[str, ...],
     held_elsewhere: str,
     batches: list[tuple[str, ...]],
     rows: list[tuple[object, ...]],
@@ -578,7 +602,7 @@ async def test_a_lock_timeout_holds_back_a_whole_batch_unless_it_holds_retries_a
 ) -> None:
     delivery_database.execute("CREATE TABLE key_totals (key text PRIMARY KEY, spend float8 NOT NULL DEFAULT 0)")
     delivery_database.execute("INSERT INTO key_totals (key) VALUES ('a'), ('b')")
-    seed(delivery_database, tuple(f"{team}-{suffix}" for suffix in ("a-1", "b-2", "a-3")))
+    seed(delivery_database, names)
     url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
     repository: Final = AccountingDeliveryRepository(delivery_client, clock=lambda: 0.0)
     applied: Final[asyncio.Queue[tuple[str, ...]]] = asyncio.Queue()
