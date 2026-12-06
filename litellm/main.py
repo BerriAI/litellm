@@ -4367,7 +4367,9 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     timeout: Final = ctx.timeout
 
     custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
-    configured_endpoint: Final = ctx.optional_params.get("aws_bedrock_runtime_endpoint")
+    configured_endpoint: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(optional_params).get(
+        "aws_bedrock_runtime_endpoint"
+    )
     served_region: Final = get_aws_region_from_host(
         api_base
         or (configured_endpoint if isinstance(configured_endpoint, str) else None)
