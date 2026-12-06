@@ -549,6 +549,7 @@ from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401, RUF100  # lega
     user_api_key_auth_websocket,
 )
 from litellm.proxy.batches_endpoints.endpoints import router as batches_router
+from litellm.proxy.batches_endpoints.litellm_executed_batches import drain_litellm_executed_batches
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 
 ## Import All Misc routes here ##
@@ -1510,7 +1511,9 @@ async def _flush_spend_around_logging_drain_on_shutdown(
     clock: Callable[[], float] = time.monotonic,
     drain_tasks: Callable[[float], Awaitable[None]] = drain_logging_tasks,
     drain_deferred_rows: Callable[[float], Awaitable[None]] = openai_agents_turn_biller.drain,
+    drain_batches: Callable[[], Awaitable[None]] = drain_litellm_executed_batches,
 ) -> None:
+    await drain_batches()
     await flush_spend()
     remaining: Final = GracefulShutdownManager.remaining(clock=clock)
     callback_timeout: Final = max(0.0, remaining - GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS)

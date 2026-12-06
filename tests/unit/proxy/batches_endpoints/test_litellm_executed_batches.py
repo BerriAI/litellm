@@ -13,6 +13,7 @@ import pytest
 from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
 from openai.types.batch_request_counts import BatchRequestCounts
 
+import litellm
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.batches_endpoints import litellm_executed_batches
@@ -38,6 +39,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.router import Router
+from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
 from litellm.types.utils import EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums
 
@@ -93,10 +95,10 @@ def managed_input_file(storage_backend: str | None = STORAGE_BACKEND) -> LiteLLM
     )
 
 
-def batch_request(endpoint: str) -> LiteLLMBatchCreateRequest:
+def batch_request(endpoint: str, extra: Mapping[str, object] = MappingProxyType({})) -> LiteLLMBatchCreateRequest:
     return cast(
         "LiteLLMBatchCreateRequest",
-        {"endpoint": endpoint, "input_file_id": INPUT_FILE_ID, "completion_window": "24h"},
+        {"endpoint": endpoint, "input_file_id": INPUT_FILE_ID, "completion_window": "24h", **extra},
     )
 
 
@@ -239,7 +241,19 @@ class FakePrismaClient:
 
 
 class FakeRouter:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        default_litellm_params: Mapping[str, object] = MappingProxyType({}),
+        deployment_drop_params: bool | str | None = None,
+        deployment_params: Mapping[str, object] = MappingProxyType({}),
+        other_deployments: Sequence[tuple[str | None, Mapping[str, object]]] = (),
+        route: Literal["name", "wildcard", "id"] = "name",
+    ) -> None:
+        self.default_litellm_params = default_litellm_params
+        self.deployment_drop_params = deployment_drop_params
+        self.deployment_params = deployment_params
+        self.other_deployments = other_deployments
+        self.route = route
         self.acompletion = AsyncMock(return_value=chat_response("default"))
         self.atext_completion = AsyncMock(return_value=chat_response("default"))
         self.aembedding = AsyncMock(
@@ -250,16 +264,35 @@ class FakeRouter:
         self.aresponses = AsyncMock(return_value=chat_response("default"))
 
     def registry(self) -> "FakeRegistry":
-        return FakeRegistry()
+        return FakeRegistry(self)
+
+    def sent_chat_requests(self) -> list[dict[str, object]]:
+        return [
+            {key: value for key, value in {**self.deployment_params, **call.kwargs}.items() if value is not None}
+            for call in self.acompletion.await_args_list
+        ]
 
     def settings(self) -> "FakeSettings":
-        return FakeSettings()
+        return FakeSettings(self.default_litellm_params)
 
     def get_model_group_info(self, model_group: str) -> None:
         return None
 
 
 class FakeRegistry:
+    def __init__(self, router: FakeRouter) -> None:
+        self.router = router
+
+    def credentials(self, id: str, *, form: Literal["deployment"], team_id: str | None = None) -> Deployment:
+        return Deployment(
+            model_name=BATCH_MODEL,
+            litellm_params=LiteLLM_Params(
+                model="fireworks_ai/batch-model",
+                drop_params=self.router.deployment_drop_params,
+                **self.router.deployment_params,
+            ),
+        )
+
     def routing_group(self, name: str) -> None:
         return None
 
@@ -277,12 +310,33 @@ class FakeRegistry:
         return None
 
     def deployments(
-        self, model_name: str | None = None, *, source: str = "group", team_id: str | None = None
+        self,
+        model_name: str | None = None,
+        *,
+        source: str = "group",
+        team_id: str | None = None,
+        request: Mapping[str, Mapping[str, object]] | None = None,
     ) -> list[object]:
-        return []
+        serves: Final = {"for_request": "name", "wildcard": "wildcard"}.get(source)
+        if serves != self.router.route or model_name != BATCH_MODEL:
+            return []
+        caller_team: Final = team_id if source == "wildcard" else (request or {}).get("metadata", {}).get(
+            "user_api_key_team_id"
+        )
+        usable: Final = (
+            params for owner, params in self.router.other_deployments if owner is None or owner == caller_team
+        )
+        primary: Final = {"drop_params": self.router.deployment_drop_params, **self.router.deployment_params}
+        return [
+            {"model_name": BATCH_MODEL, "litellm_params": {"model": "fireworks_ai/batch-model", **params}}
+            for params in (primary, *usable)
+        ]
 
 
 class FakeSettings:
+    def __init__(self, default_litellm_params: Mapping[str, object]) -> None:
+        self.default_litellm_params = default_litellm_params
+
     def is_set(self, name: str) -> bool:
         return False
 
@@ -377,12 +431,17 @@ class Harness:
     prisma: FakePrismaClient
     user: UserAPIKeyAuth
 
-    async def create(self, endpoint: str = CHAT_ENDPOINT) -> LiteLLMBatch:
+    async def create(
+        self,
+        endpoint: str = CHAT_ENDPOINT,
+        extra: Mapping[str, object] = MappingProxyType({}),
+        provider: str = "hosted_vllm",
+    ) -> LiteLLMBatch:
         return await self.runner.create(
-            create_request=batch_request(endpoint),
+            create_request=batch_request(endpoint, extra),
             unified_input_file_id=INPUT_FILE_ID,
             model=BATCH_MODEL,
-            provider="hosted_vllm",
+            provider=provider,
             user_api_key_dict=self.user,
             request_tags=["tag-a"],
         )
@@ -411,9 +470,10 @@ def make_runner(
     heartbeat_seconds: float = 30.0,
     completion_window_seconds: float = 24 * 60 * 60,
     user: UserAPIKeyAuth | None = None,
+    router: FakeRouter | None = None,
 ) -> Harness:
     store = store_factory({INPUT_FILE_ID: managed_input_file()} if files is None else files)
-    router = FakeRouter()
+    router = router or FakeRouter()
     uploads = FakeResultFileUploader(upload_error)
     storage = FakeStorageBackend({STORAGE_URL: content})
     storage_factory = FakeStorageBackendFactory(storage, storage_error)
@@ -540,10 +600,11 @@ def test_executed_batch_runner_lost_only_for_a_stale_non_terminal_batch(
     [
         ({"custom_llm_provider": "hosted_vllm", "model": "openai/gpt-4o"}, "hosted_vllm"),
         ({"model": "hosted_vllm/qwen"}, "hosted_vllm"),
+        ({"model": "fireworks_ai/accounts/fireworks/models/gpt-oss-120b"}, "fireworks_ai"),
         ({"custom_llm_provider": "openai", "model": "gpt-4o"}, None),
         ({"model": "gpt-4o"}, None),
     ],
-    ids=["explicit hosted_vllm", "model prefix", "explicit openai", "openai model"],
+    ids=["explicit hosted_vllm", "model prefix", "fireworks model", "explicit openai", "openai model"],
 )
 def test_litellm_executed_provider_of(credentials: Mapping[str, object], expected: str | None) -> None:
     assert litellm_executed_provider_of(credentials) == expected
@@ -624,6 +685,17 @@ async def test_litellm_executed_provider_for_leaves_a_server_with_its_own_files_
     probe = FakeFilesApiProbe(lacks_files_api, [])
     assert await litellm_executed_provider_for(VLLM_CREDENTIALS, probe) == expected
     assert probe.upstreams == [("http://vllm.test/v1/", "vllm-key")]
+
+
+@pytest.mark.parametrize("lacks_files_api", [True, False], ids=["probe says no files api", "probe says files api"])
+async def test_litellm_executed_provider_for_runs_fireworks_whatever_its_files_route_answers(
+    lacks_files_api: bool,
+) -> None:
+    probe: Final = FakeFilesApiProbe(lacks_files_api, [])
+    credentials: Final = {"model": "fireworks_ai/accounts/fireworks/models/gpt-oss-120b", "api_key": "fw-key"}
+
+    assert await litellm_executed_provider_for(credentials, probe) == "fireworks_ai"
+    assert probe.upstreams == []
 
 
 @pytest.mark.parametrize(
@@ -858,6 +930,370 @@ async def test_create_rejects_an_unsupported_endpoint() -> None:
     assert "/v1/moderations" in raised.value.message
     assert harness.store.calls == []
     assert harness.storage_factory.calls == []
+
+
+def dispatched_geos(router: FakeRouter) -> dict[str, object]:
+    return {
+        call.kwargs["messages"][0]["content"]: call.kwargs.get("inference_geo")
+        for call in router.acompletion.await_args_list
+    }
+
+
+async def run_fireworks_batch(harness: Harness, extra: Mapping[str, object]) -> LiteLLMBatch:
+    created = await harness.create(extra=extra, provider="fireworks_ai")
+    await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
+    return harness.store.batch(created.id)
+
+
+async def test_vllm_batch_runs_and_ignores_region_fields_as_before() -> None:
+    harness = make_runner()
+
+    created = await harness.create(extra={"placement": {"region": "US_VIRGINIA_1"}, "inference_geo": "us"})
+    await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
+
+    assert harness.store.batch(created.id).status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": None, "hi 2": None}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"inference_geo": "us"},
+        {"placement": {"multiRegion": "US"}},
+        {"placement": {"multiRegion": "US"}, "inference_geo": "us"},
+        {"inference_geo": "us", "drop_params": True},
+    ],
+    ids=["inference_geo", "US placement", "both agreeing", "inference_geo under drop_params"],
+)
+async def test_fireworks_batch_runs_every_line_in_the_requested_region(extra: Mapping[str, object]) -> None:
+    harness = make_runner()
+
+    finished = await run_fireworks_batch(harness, extra)
+
+    assert finished.status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": "us"}
+
+
+@pytest.mark.parametrize("route", ["name", "wildcard", "id"], ids=["model name", "wildcard route", "deployment id"])
+@pytest.mark.parametrize(
+    ("configured", "request_fields"),
+    [
+        ({"placement": {"multiRegion": "US"}}, {}),
+        ({"inference_geo": "us"}, {}),
+        ({"placement": {"multiRegion": "US"}}, {"inference_geo": None, "placement": None}),
+    ],
+    ids=["US placement", "inference_geo", "null region fields in the create body"],
+)
+async def test_fireworks_batch_runs_every_line_in_the_region_from_the_model_config(
+    configured: Mapping[str, object], request_fields: Mapping[str, object], route: Literal["name", "wildcard", "id"]
+) -> None:
+    harness = make_runner(router=FakeRouter(deployment_params=configured, route=route))
+
+    finished = await run_fireworks_batch(harness, request_fields)
+
+    assert finished.status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": "us"}
+
+
+@pytest.mark.parametrize(
+    ("configured", "drop_params"),
+    [({"multiRegion": "US"}, None), ({"region": "US_VIRGINIA_1"}, True)],
+    ids=["applied placement", "dropped placement"],
+)
+async def test_fireworks_batch_never_sends_the_model_config_placement_to_fireworks(
+    configured: Mapping[str, str], drop_params: bool | None
+) -> None:
+    harness = make_runner(
+        router=FakeRouter(deployment_drop_params=drop_params, deployment_params={"placement": configured})
+    )
+
+    finished = await run_fireworks_batch(harness, {})
+
+    assert finished.status == "completed"
+    assert [request.get("placement") for request in harness.router.sent_chat_requests()] == [None, None]
+
+
+@pytest.mark.parametrize(
+    ("configured", "other_deployments"),
+    [
+        ({"placement": {"multiRegion": "US"}}, ((None, {}),)),
+        ({}, ((None, {"inference_geo": "us"}),)),
+        ({}, (("team-1", {"placement": {"multiRegion": "US"}}),)),
+    ],
+    ids=["second deployment has no region", "first deployment has no region", "team deployment in another region"],
+)
+@pytest.mark.parametrize("route", ["name", "wildcard"], ids=["model name", "wildcard route"])
+async def test_fireworks_batch_rejects_a_model_whose_deployments_run_in_different_regions(
+    configured: Mapping[str, object],
+    other_deployments: Sequence[tuple[str | None, Mapping[str, object]]],
+    route: Literal["name", "wildcard"],
+) -> None:
+    harness = make_runner(
+        router=FakeRouter(deployment_params=configured, other_deployments=other_deployments, route=route)
+    )
+    with pytest.raises(ProxyException) as raised:
+        await harness.create(provider="fireworks_ai")
+    assert raised.value.code == "400"
+    assert f'The deployments of model "{BATCH_MODEL}" run in different regions' in raised.value.message
+    assert harness.store.calls == []
+    assert harness.router.acompletion.await_count == 0
+
+
+@pytest.mark.parametrize(
+    ("configured", "other_deployments", "geo"),
+    [
+        ({"placement": {"multiRegion": "US"}}, ((None, {"inference_geo": "us"}),), "us"),
+        ({}, (("another-team", {"inference_geo": "us"}),), None),
+    ],
+    ids=["same region set two ways", "another team's deployment in another region"],
+)
+@pytest.mark.parametrize("route", ["name", "wildcard"], ids=["model name", "wildcard route"])
+async def test_fireworks_batch_runs_a_model_whose_usable_deployments_share_a_region(
+    configured: Mapping[str, object],
+    other_deployments: Sequence[tuple[str | None, Mapping[str, object]]],
+    geo: object,
+    route: Literal["name", "wildcard"],
+) -> None:
+    harness = make_runner(
+        router=FakeRouter(deployment_params=configured, other_deployments=other_deployments, route=route)
+    )
+
+    finished = await run_fireworks_batch(harness, {})
+
+    assert finished.status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": geo, "hi 2": geo}
+
+
+async def test_fireworks_batch_region_from_the_create_body_runs_a_model_whose_deployments_disagree() -> None:
+    harness = make_runner(
+        router=FakeRouter(deployment_params={"placement": {"multiRegion": "US"}}, other_deployments=((None, {}),))
+    )
+
+    finished = await run_fireworks_batch(harness, {"inference_geo": "us"})
+
+    assert finished.status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": "us"}
+
+
+@pytest.mark.parametrize(
+    ("deployment_drop_params", "request_drop_params"),
+    [(True, None), (None, True)],
+    ids=["deployment drop_params", "request drop_params"],
+)
+async def test_fireworks_batch_keeps_the_model_config_region_when_it_drops_the_create_placement(
+    deployment_drop_params: bool | None, request_drop_params: bool | None
+) -> None:
+    harness = make_runner(
+        router=FakeRouter(
+            deployment_drop_params=deployment_drop_params, deployment_params={"placement": {"multiRegion": "US"}}
+        )
+    )
+    request_fields: Final = {
+        "placement": {"region": "US_VIRGINIA_1"},
+        **({} if request_drop_params is None else {"drop_params": request_drop_params}),
+    }
+
+    finished = await run_fireworks_batch(harness, request_fields)
+
+    assert finished.status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": "us"}
+
+
+async def test_fireworks_batch_drops_a_config_placement_by_its_own_deployments_drop_params() -> None:
+    harness = make_runner(
+        router=FakeRouter(
+            other_deployments=((None, {"placement": {"region": "US_VIRGINIA_1"}, "drop_params": True}),)
+        )
+    )
+
+    finished = await run_fireworks_batch(harness, {})
+
+    assert finished.status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": None, "hi 2": None}
+
+
+async def test_fireworks_batch_rejects_a_config_placement_whose_own_deployment_keeps_params() -> None:
+    harness = make_runner(
+        router=FakeRouter(
+            deployment_drop_params=True, other_deployments=((None, {"placement": {"region": "US_VIRGINIA_1"}}),)
+        )
+    )
+    with pytest.raises(ProxyException) as raised:
+        await harness.create(provider="fireworks_ai")
+    assert raised.value.code == "400"
+    assert 'asks for placement {"region": "US_VIRGINIA_1"}' in raised.value.message
+    assert harness.router.acompletion.await_count == 0
+
+
+async def test_fireworks_batch_rejects_a_create_placement_that_only_some_deployments_drop() -> None:
+    harness = make_runner(router=FakeRouter(deployment_drop_params=True, other_deployments=((None, {}),)))
+    with pytest.raises(ProxyException) as raised:
+        await harness.create(extra={"placement": {"region": "US_VIRGINIA_1"}}, provider="fireworks_ai")
+    assert raised.value.code == "400"
+    assert harness.router.acompletion.await_count == 0
+
+
+async def test_fireworks_batch_region_from_the_create_body_wins_over_the_model_config() -> None:
+    harness = make_runner(router=FakeRouter(deployment_params={"placement": {"region": "US_VIRGINIA_1"}}))
+
+    finished = await run_fireworks_batch(harness, {"inference_geo": "eu"})
+
+    assert finished.status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": "eu", "hi 2": "eu"}
+
+
+async def test_fireworks_batch_rejects_a_model_config_placement_it_cannot_apply() -> None:
+    harness = make_runner(router=FakeRouter(deployment_params={"placement": {"region": "US_VIRGINIA_1"}}))
+    with pytest.raises(ProxyException) as raised:
+        await harness.create(provider="fireworks_ai")
+    assert raised.value.code == "400"
+    assert 'asks for placement {"region": "US_VIRGINIA_1"}' in raised.value.message
+    assert harness.store.calls == []
+
+
+async def test_fireworks_batch_ignores_a_model_config_placement_it_cannot_apply_under_drop_params() -> None:
+    harness = make_runner(
+        router=FakeRouter(deployment_drop_params=True, deployment_params={"placement": {"region": "US_VIRGINIA_1"}})
+    )
+
+    finished = await run_fireworks_batch(harness, {})
+
+    assert finished.status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": None, "hi 2": None}
+
+
+@pytest.mark.parametrize(
+    ("line_fields", "line_geo"),
+    [
+        ({"inference_geo": "eu"}, "eu"),
+        ({"inference_geo": None}, None),
+        ({"extra_body": {"inference_geo": "eu"}}, "eu"),
+    ],
+    ids=["another region", "null", "another region in extra_body"],
+)
+async def test_fireworks_batch_rejects_a_line_that_overrides_the_batch_region(
+    line_fields: Mapping[str, object], line_geo: object
+) -> None:
+    harness = make_runner(content=jsonl(chat_row("row-1", "hi 1"), chat_row("row-2", "hi 2", **line_fields)))
+    with pytest.raises(ProxyException) as raised:
+        await harness.create(extra={"placement": {"multiRegion": "US"}}, provider="fireworks_ai")
+    assert raised.value.code == "400"
+    assert f'"row-2" sets inference_geo {json.dumps(line_geo)}' in raised.value.message
+    assert harness.store.calls == []
+    assert harness.router.acompletion.await_count == 0
+
+
+async def test_fireworks_batch_runs_a_line_that_repeats_the_batch_region() -> None:
+    harness = make_runner(content=jsonl(chat_row("row-1", "hi 1", inference_geo="us"), chat_row("row-2", "hi 2")))
+
+    finished = await run_fireworks_batch(harness, {"inference_geo": "us"})
+
+    assert finished.status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": "us"}
+
+
+async def test_fireworks_responses_batch_sends_the_region_inside_extra_body() -> None:
+    row = {
+        "custom_id": "a",
+        "method": "POST",
+        "url": "/v1/responses",
+        "body": {"model": "row-model", "input": "hi", "extra_body": {"top_k": 5}},
+    }
+    harness = make_runner(content=jsonl(row))
+
+    await harness.create(endpoint="/v1/responses", extra={"inference_geo": "us"}, provider="fireworks_ai")
+    await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
+
+    assert harness.router.aresponses.await_args.kwargs["extra_body"] == {"top_k": 5, "inference_geo": "us"}
+
+
+async def test_fireworks_batch_without_a_region_keeps_a_line_s_own_inference_geo() -> None:
+    harness = make_runner(content=jsonl(chat_row("row-1", "hi 1", inference_geo="us"), chat_row("row-2", "hi 2")))
+
+    await run_fireworks_batch(harness, {})
+
+    assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": None}
+
+
+async def test_fireworks_batch_without_a_region_sends_none() -> None:
+    harness = make_runner()
+
+    await run_fireworks_batch(harness, {})
+
+    assert dispatched_geos(harness.router) == {"hi 1": None, "hi 2": None}
+
+
+@pytest.mark.parametrize(
+    ("extra", "message_fragment"),
+    [
+        ({"placement": {"region": "US_VIRGINIA_1"}}, 'only apply placement {"multiRegion": "US"}'),
+        ({"placement": {"multiRegion": "EUROPE"}}, 'only apply placement {"multiRegion": "US"}'),
+        ({"placement": {"multiRegion": "US"}, "inference_geo": "eu"}, "ask for different regions"),
+        ({"placement": {"multiRegion": "US"}, "inference_geo": "eu", "drop_params": True}, "ask for different regions"),
+    ],
+    ids=["single region", "non-US multi-region", "disagreeing fields", "disagreeing fields under drop_params"],
+)
+async def test_fireworks_batch_rejects_a_region_it_cannot_apply(
+    extra: Mapping[str, object], message_fragment: str
+) -> None:
+    harness = make_runner()
+    with pytest.raises(ProxyException) as raised:
+        await harness.create(extra=extra, provider="fireworks_ai")
+    assert raised.value.code == "400"
+    assert message_fragment in raised.value.message
+    assert harness.store.calls == []
+    assert harness.router.acompletion.await_count == 0
+
+
+@pytest.mark.parametrize(
+    ("drop_globally", "request_drop_params"),
+    [(True, None), (False, True), (False, "true")],
+    ids=["litellm.drop_params", "request drop_params", "request drop_params as a string"],
+)
+async def test_fireworks_batch_ignores_an_unsupported_placement_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, drop_globally: bool, request_drop_params: bool | str | None
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", drop_globally)
+    harness = make_runner()
+    request_fields: Final = {
+        "placement": {"region": "US_VIRGINIA_1"},
+        **({} if request_drop_params is None else {"drop_params": request_drop_params}),
+    }
+
+    finished = await run_fireworks_batch(harness, request_fields)
+
+    assert finished.status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": None, "hi 2": None}
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        {"deployment_drop_params": True},
+        {"default_litellm_params": {"drop_params": True}},
+        {"default_litellm_params": {"drop_params": "true"}},
+    ],
+    ids=["deployment drop_params", "router default drop_params", "router default drop_params as a string"],
+)
+async def test_fireworks_batch_ignores_an_unsupported_placement_when_config_drops_params(
+    configured: Mapping[str, object],
+) -> None:
+    harness = make_runner(router=FakeRouter(**configured))
+
+    finished = await run_fireworks_batch(harness, {"placement": {"region": "US_VIRGINIA_1"}})
+
+    assert finished.status == "completed"
+    assert harness.router.acompletion.await_count == 2
+
+
+async def test_fireworks_batch_rejects_a_placement_when_the_request_turns_off_configured_drop_params() -> None:
+    harness = make_runner(router=FakeRouter(deployment_drop_params=True))
+    with pytest.raises(ProxyException) as raised:
+        await harness.create(
+            extra={"placement": {"region": "US_VIRGINIA_1"}, "drop_params": False}, provider="fireworks_ai"
+        )
+    assert raised.value.code == "400"
+    assert harness.router.acompletion.await_count == 0
 
 
 @pytest.mark.parametrize(
@@ -1168,6 +1604,70 @@ async def test_batch_expires_at_the_completion_window_and_keeps_what_finished() 
         error = line["error"]
         assert isinstance(error, dict)
         assert error["code"] == "batch_expired"
+
+
+async def test_shutdown_ends_a_running_batch_with_the_lines_it_finished() -> None:
+    rows = jsonl(chat_row("row-1", "hi 1"), chat_row("row-2", "hi 2"), chat_row("row-3", "hi 3"))
+    harness = make_runner(content=rows, concurrency=1)
+    second_line_started = asyncio.Event()
+
+    async def dispatch(messages: Sequence[Mapping[str, str]], **_: object) -> ModelResponse:
+        if messages[0]["content"] == "hi 1":
+            return chat_response("hi 1")
+        second_line_started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("a line still running at shutdown must be cut off")
+
+    harness.router.acompletion.side_effect = dispatch
+    created = await harness.create()
+    await second_line_started.wait()
+
+    await litellm_executed_batches.drain_litellm_executed_batches(timeout_seconds=1.0, line_grace_seconds=0.01)
+
+    finished = harness.store.batch(created.id)
+    assert finished.status == "expired"
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=2, total=3)
+    assert harness.router.acompletion.await_count == 2
+    assert set(harness.uploads.calls[0].lines()) == {"row-1"}
+    error_lines = harness.uploads.calls[1].lines()
+    assert set(error_lines) == {"row-2", "row-3"}
+    for line in error_lines.values():
+        error = line["error"]
+        assert isinstance(error, dict)
+        assert error["code"] == "proxy_shutdown"
+
+
+async def test_shutdown_keeps_a_line_that_finishes_within_the_grace_period() -> None:
+    rows = jsonl(chat_row("row-1", "hi 1"), chat_row("row-2", "hi 2"), chat_row("row-3", "hi 3"))
+    harness = make_runner(content=rows, concurrency=1)
+    second_line_started = asyncio.Event()
+    release_second_line = asyncio.Event()
+
+    async def dispatch(messages: Sequence[Mapping[str, str]], **_: object) -> ModelResponse:
+        if messages[0]["content"] == "hi 2":
+            second_line_started.set()
+            await release_second_line.wait()
+        return chat_response(messages[0]["content"])
+
+    harness.router.acompletion.side_effect = dispatch
+    created = await harness.create()
+    await second_line_started.wait()
+
+    drain = asyncio.create_task(litellm_executed_batches.drain_litellm_executed_batches())
+    await asyncio.sleep(0.05)
+    release_second_line.set()
+    await drain
+
+    finished = harness.store.batch(created.id)
+    assert finished.status == "expired"
+    assert finished.request_counts == BatchRequestCounts(completed=2, failed=1, total=3)
+    assert harness.router.acompletion.await_count == 2
+    assert set(harness.uploads.calls[0].lines()) == {"row-1", "row-2"}
+    error_lines = harness.uploads.calls[1].lines()
+    assert set(error_lines) == {"row-3"}
+    error = error_lines["row-3"]["error"]
+    assert isinstance(error, dict)
+    assert error["code"] == "proxy_shutdown"
 
 
 async def test_a_provider_timeout_fails_its_row_without_expiring_the_batch() -> None:

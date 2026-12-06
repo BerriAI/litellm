@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import pairwise
@@ -20,6 +20,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid as uuid_module
 from litellm.constants import LITELLM_EXECUTED_BATCH_CONCURRENCY
 from litellm.integrations.prometheus import PrometheusLogger
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
@@ -28,13 +29,22 @@ from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
-from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
+from litellm.proxy.openai_files_endpoints.common_utils import (
+    LITELLM_EXECUTED_BATCH_ID_PREFIX,
+    router_default_drop_params,
+)
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
-from litellm.types.utils import LITELLM_EXECUTED_BATCH_PROVIDERS, ExtractedFileData, LiteLLMBatch, LlmProviders
+from litellm.types.utils import (
+    LITELLM_EXECUTED_BATCH_PROVIDERS,
+    OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS,
+    ExtractedFileData,
+    LiteLLMBatch,
+    LlmProviders,
+)
 from litellm.utils import aresolve_api_key_secret_reference
 
 if TYPE_CHECKING:
@@ -49,6 +59,7 @@ BatchStatus: TypeAlias = Literal[
 TERMINAL_BATCH_STATUSES: Final[frozenset[str]] = frozenset({"completed", "failed", "cancelled", "expired"})
 _STOP_STATUSES: Final[frozenset[str]] = TERMINAL_BATCH_STATUSES | frozenset({"cancelling"})
 _BATCH_ENDPOINT_ADAPTER: Final[TypeAdapter[BatchEndpoint]] = TypeAdapter(BatchEndpoint)
+_BODY_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _CANCEL_POLL_SECONDS: Final = 1.0
 _HEARTBEAT_SECONDS: Final = 30.0
 _STALE_AFTER_SECONDS: Final = 180.0
@@ -56,6 +67,15 @@ _FILES_API_PROBE_TIMEOUT_SECONDS: Final = 5.0
 _COMPLETION_WINDOW_SECONDS: Final = 24 * 60 * 60
 _RUNNER_LOST_MESSAGE: Final = "the proxy replica running this batch stopped before it finished; resubmit the batch"
 _EXPIRED_MESSAGE: Final = "This request could not be executed before the completion window expired."
+_SHUTDOWN_MESSAGE: Final = "The proxy shut down before this request finished. Send it again in a new batch."
+_UNFINISHED_MESSAGES: Final[Mapping[str, str]] = MappingProxyType(
+    {"batch_expired": _EXPIRED_MESSAGE, "proxy_shutdown": _SHUTDOWN_MESSAGE}
+)
+_SHUTDOWN_DRAIN_SECONDS: Final = 10.0
+_SHUTDOWN_LINE_GRACE_SECONDS: Final = 7.0
+_REGION_FIELDS: Final = ("inference_geo", "placement")
+_US_PLACEMENT: Final[Mapping[str, str]] = MappingProxyType({"multiRegion": "US"})
+_FIREWORKS_WITHHELD_CONFIG: Final[Mapping[str, object]] = MappingProxyType({"placement": None})
 _ROUTER_METHODS: Final[Mapping[BatchEndpoint, str]] = MappingProxyType(
     {
         "/v1/chat/completions": "acompletion",
@@ -71,7 +91,7 @@ LITELLM_EXECUTED_BATCH_UPLOAD_GUIDANCE: Final = (
     "upload it through POST /v1/files with purpose=batch and either the x-litellm-model header or the "
     "target_model_names form field naming the model, so LiteLLM keeps the file and runs the batch itself"
 )
-_RUNNING_BATCHES: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: strong references keep running batch tasks alive
+_RUNNING_BATCHES: Final[dict[asyncio.Task[None], "_BatchRun"]] = {}  # mutable-ok: holds running batches for shutdown
 _NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 _NO_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
 
@@ -132,8 +152,9 @@ class RowOutcome:
 
 
 @dataclass(frozen=True, slots=True)
-class ExpiredRow:
+class UnfinishedRow:
     custom_id: str
+    code: Literal["batch_expired", "proxy_shutdown"] = "batch_expired"
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +167,10 @@ class _BatchRun:
     user_api_key_dict: UserAPIKeyAuth
     request_tags: tuple[str, ...]
     deadline: float
+    line_params: Mapping[str, object]
+    withheld_config: Mapping[str, object]
+    draining: asyncio.Event
+    interrupt: asyncio.Event
 
 
 @runtime_checkable
@@ -190,6 +215,10 @@ class _ResultFileUploader(Protocol):
 @runtime_checkable
 class _RouterCall(Protocol):
     def __call__(self, **params: object) -> Awaitable[object]: ...  # kwargs-ok: the request body is passed as keywords
+
+
+def has_no_native_files_api(provider: str) -> bool:
+    return provider in LITELLM_EXECUTED_BATCH_PROVIDERS and provider not in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS
 
 
 def litellm_executed_provider_of(credentials: Mapping[str, object]) -> str | None:
@@ -255,6 +284,8 @@ async def litellm_executed_provider_for(
     provider: Final = litellm_executed_provider_of(credentials)
     if provider is None:
         return None
+    if has_no_native_files_api(provider):
+        return provider
     upstream: Final = await _upstream_of(credentials, provider)
     if upstream is None:
         return None
@@ -331,6 +362,134 @@ def batch_error(status_code: int, message: str) -> ProxyException:
     return ProxyException(message=message, type=error_type, param=None, code=status_code)
 
 
+def _drops_params(create_request: Mapping[str, object], configured: object) -> bool:
+    requested: Final = create_request.get("drop_params")
+    return drops_unsupported_params(configured if requested is None else requested)
+
+
+def _region_fields(source: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({field: source[field] for field in _REGION_FIELDS if source.get(field) is not None})
+
+
+def _candidate_litellm_params(llm_router: "Router", model: str, team_id: str | None) -> Sequence[Mapping[str, object]]:
+    registry: Final = llm_router.registry()
+    named: Final = registry.deployments(
+        model, source="for_request", request={"metadata": {"user_api_key_team_id": team_id}}
+    )
+    if named:
+        return tuple(deployment["litellm_params"] for deployment in named)
+    wildcard: Final = registry.deployments(model, source="wildcard", team_id=team_id)
+    if wildcard:
+        return tuple(_BODY_ADAPTER.validate_python(deployment.get("litellm_params") or {}) for deployment in wildcard)
+    fallback: Final = registry.credentials(model, form="deployment", team_id=team_id)
+    if fallback is None:
+        return ()
+    return (
+        MappingProxyType(
+            {**(fallback.litellm_params.model_extra or _NO_FIELDS), "drop_params": fallback.litellm_params.drop_params}
+        ),
+    )
+
+
+def _configured_region(model: str, candidates: Sequence[tuple[Mapping[str, object], bool]]) -> Mapping[str, object]:
+    regions: Final = tuple(_fireworks_region_params(_region_fields(params), drops) for params, drops in candidates)
+    if any(region != regions[0] for region in regions[1:]):
+        raise batch_error(
+            400,
+            f"The deployments of model {json.dumps(model)} run in different regions, and a batch runs every line in "
+            "one region. Send placement or inference_geo in the batch create, or give every deployment the same "
+            "placement or inference_geo in the model's config",
+        )
+    return regions[0] if regions else _NO_FIELDS
+
+
+def _fireworks_line_params(
+    llm_router: "Router", create_request: LiteLLMBatchCreateRequest, model: str, team_id: str | None
+) -> Mapping[str, object]:
+    router_default: Final = router_default_drop_params(llm_router, create_request).get("drop_params")
+    candidates: Final = tuple(
+        (params, _drops_params(create_request, params.get("drop_params") if router_default is None else router_default))
+        for params in _candidate_litellm_params(llm_router, model, team_id)
+    )
+    every_deployment_drops: Final = (
+        all(drops for _, drops in candidates) if candidates else _drops_params(create_request, router_default)
+    )
+    requested: Final = _fireworks_region_params(_region_fields(create_request), every_deployment_drops)
+    return requested or _configured_region(model, candidates)
+
+
+def _fireworks_region_params(region: Mapping[str, object], drops_params: bool) -> Mapping[str, object]:
+    requested_geo: Final = region.get("inference_geo")
+    placement: Final = region.get("placement")
+    placement_geo: Final = "us" if placement == _US_PLACEMENT else None
+    if placement is not None and placement_geo is None and not drops_params:
+        raise batch_error(
+            400,
+            'A Fireworks batch can only apply placement {"multiRegion": "US"}, which runs every line with '
+            f'inference_geo "us", and this batch asks for placement {json.dumps(placement)}. Send inference_geo '
+            "in the batch create, change the placement in the model's config, or set drop_params: true to ignore it",
+        )
+    if requested_geo is not None and placement_geo is not None and requested_geo != placement_geo:
+        raise batch_error(400, "placement and inference_geo ask for different regions. Send only one of them")
+    geo: Final = requested_geo if requested_geo is not None else placement_geo
+    return MappingProxyType({} if geo is None else {"inference_geo": geo})
+
+
+def _extra_body_of(body: Mapping[str, object]) -> Mapping[str, object]:
+    extra_body: Final = body.get("extra_body")
+    return _BODY_ADAPTER.validate_python(extra_body) if isinstance(extra_body, Mapping) else _NO_FIELDS
+
+
+def _line_regions(body: Mapping[str, object]) -> tuple[object, ...]:
+    return tuple(place["inference_geo"] for place in (body, _extra_body_of(body)) if "inference_geo" in place)
+
+
+def _foreign_regions(lines: Sequence[BatchInputLine], batch_geo: object) -> Iterator[tuple[str, object]]:
+    for line in lines:
+        yield from ((line.custom_id, geo) for geo in _line_regions(line.body) if geo != batch_geo)
+
+
+def _line_region_conflict(lines: Sequence[BatchInputLine], line_params: Mapping[str, object]) -> str | None:
+    batch_geo: Final = line_params.get("inference_geo")
+    if batch_geo is None:
+        return None
+    conflict: Final = next(_foreign_regions(lines, batch_geo), None)
+    if conflict is None:
+        return None
+    custom_id, line_geo = conflict
+    return (
+        f"Line {json.dumps(custom_id)} sets inference_geo {json.dumps(line_geo)}, but the batch runs every line "
+        f"with inference_geo {json.dumps(batch_geo)}. Remove it from the line or send the same region"
+    )
+
+
+def _with_region(
+    endpoint: BatchEndpoint, body: Mapping[str, object], region: Mapping[str, object]
+) -> Mapping[str, object]:
+    if endpoint != "/v1/responses" or not region:
+        return {**region, **body}
+    return {**body, "extra_body": {**_extra_body_of(body), **region}}
+
+
+def _forget_batch(task: asyncio.Task[None]) -> None:
+    _RUNNING_BATCHES.pop(task, None)
+
+
+async def drain_litellm_executed_batches(
+    timeout_seconds: float = _SHUTDOWN_DRAIN_SECONDS, line_grace_seconds: float = _SHUTDOWN_LINE_GRACE_SECONDS
+) -> None:
+    running: Final = tuple(_RUNNING_BATCHES.items())
+    if not running:
+        return
+    for _, run in running:
+        run.draining.set()
+    tasks: Final = tuple(task for task, _ in running)
+    await asyncio.wait(tasks, timeout=line_grace_seconds)
+    for _, run in running:
+        run.interrupt.set()
+    await asyncio.wait(tasks, timeout=timeout_seconds - line_grace_seconds)
+
+
 def _validate_endpoint(endpoint: object) -> BatchEndpoint:
     try:
         return _BATCH_ENDPOINT_ADAPTER.validate_python(endpoint)
@@ -350,8 +509,8 @@ def _error_body(error: Exception) -> _ErrorBody:
     return body
 
 
-def _line_response(outcome: RowOutcome | ExpiredRow) -> _ResultResponse | None:
-    if isinstance(outcome, ExpiredRow):
+def _line_response(outcome: RowOutcome | UnfinishedRow) -> _ResultResponse | None:
+    if isinstance(outcome, UnfinishedRow):
         return None
     response: Final[_ResultResponse] = {
         "status_code": outcome.status_code,
@@ -361,14 +520,14 @@ def _line_response(outcome: RowOutcome | ExpiredRow) -> _ResultResponse | None:
     return response
 
 
-def _line_error(outcome: RowOutcome | ExpiredRow) -> _LineError | None:
+def _line_error(outcome: RowOutcome | UnfinishedRow) -> _LineError | None:
     if isinstance(outcome, RowOutcome):
         return None
-    error: Final[_LineError] = {"code": "batch_expired", "message": _EXPIRED_MESSAGE}
+    error: Final[_LineError] = {"code": outcome.code, "message": _UNFINISHED_MESSAGES[outcome.code]}
     return error
 
 
-def _result_line(outcome: RowOutcome | ExpiredRow) -> _ResultLine:
+def _result_line(outcome: RowOutcome | UnfinishedRow) -> _ResultLine:
     line: Final[_ResultLine] = {
         "id": f"batch_req_{uuid_module.uuid4().hex[:24]}",
         "custom_id": outcome.custom_id,
@@ -450,11 +609,20 @@ class LiteLLMExecutedBatchRunner:
         user_api_key_dict: UserAPIKeyAuth,
         request_tags: Sequence[str] | None,
     ) -> LiteLLMBatch:
+        runs_on_fireworks: Final = provider == LlmProviders.FIREWORKS_AI.value
+        line_params: Final[Mapping[str, object]] = (
+            _fireworks_line_params(self.llm_router, create_request, model, user_api_key_dict.team_id)
+            if runs_on_fireworks
+            else MappingProxyType({})
+        )
         endpoint: Final = _validate_endpoint(create_request.get("endpoint"))
         content: Final = await self._download_input(unified_input_file_id, user_api_key_dict)
         parsed: Final = parse_batch_input(content, endpoint, self._body_rejection(model, user_api_key_dict.team_id))
         if isinstance(parsed, InvalidBatchInput):
             raise batch_error(400, f"Invalid batch input file: {parsed.describe()}")
+        region_conflict: Final = _line_region_conflict(parsed, line_params)
+        if region_conflict is not None:
+            raise batch_error(400, region_conflict)
         llm_batch_id: Final = f"{LITELLM_EXECUTED_BATCH_ID_PREFIX}{uuid_module.uuid4().hex}"
         model_id: Final = next(iter(self.llm_router.registry().names(model, kind="ids")), model)
         unified_batch_id: Final = self.managed_files.get_unified_batch_id(batch_id=llm_batch_id, model_id=model_id)
@@ -494,10 +662,14 @@ class LiteLLMExecutedBatchRunner:
             user_api_key_dict=user_api_key_dict,
             request_tags=tuple(request_tags or ()),
             deadline=now + self.completion_window_seconds,
+            line_params=line_params,
+            withheld_config=_FIREWORKS_WITHHELD_CONFIG if runs_on_fireworks else _NO_FIELDS,
+            draining=asyncio.Event(),
+            interrupt=asyncio.Event(),
         )
         task: Final = asyncio.create_task(self._run(run))
-        _RUNNING_BATCHES.add(task)
-        task.add_done_callback(_RUNNING_BATCHES.discard)
+        _RUNNING_BATCHES[task] = run
+        task.add_done_callback(_forget_batch)
         return batch
 
     async def cancel(self, unified_batch_id: str, user_api_key_dict: UserAPIKeyAuth) -> LiteLLMBatch:
@@ -605,13 +777,13 @@ class LiteLLMExecutedBatchRunner:
             outcome for outcome in outcomes if isinstance(outcome, RowOutcome) and outcome.succeeded
         )
         failed: Final = tuple(
-            outcome for outcome in outcomes if isinstance(outcome, ExpiredRow) or not outcome.succeeded
+            outcome for outcome in outcomes if isinstance(outcome, UnfinishedRow) or not outcome.succeeded
         )
         output_file_id: Final = await self._upload_results(run, "output", succeeded)
         error_file_id: Final = await self._upload_results(run, "error", failed)
         request_counts: Final = BatchRequestCounts(completed=len(succeeded), failed=len(failed), total=len(run.lines))
         final_status: Final[BatchStatus] = (
-            "expired" if any(isinstance(outcome, ExpiredRow) for outcome in outcomes) else "completed"
+            "expired" if any(isinstance(outcome, UnfinishedRow) for outcome in outcomes) else "completed"
         )
         await self._advance(
             run,
@@ -623,17 +795,29 @@ class LiteLLMExecutedBatchRunner:
 
     async def _run_row(
         self, run: _BatchRun, line: BatchInputLine, watch: _StopWatch, semaphore: asyncio.Semaphore
-    ) -> RowOutcome | ExpiredRow | None:
+    ) -> RowOutcome | UnfinishedRow | None:
         async with semaphore:
             if await watch.stopped():
                 return None
+            if run.draining.is_set():
+                return UnfinishedRow(custom_id=line.custom_id, code="proxy_shutdown")
             remaining: Final = run.deadline - time.time()
             if remaining <= 0:
-                return ExpiredRow(custom_id=line.custom_id)
+                return UnfinishedRow(custom_id=line.custom_id)
             try:
-                return await asyncio.wait_for(self._row_outcome(run, line), timeout=remaining)
+                return await asyncio.wait_for(self._row_outcome_until_interrupted(run, line), timeout=remaining)
             except asyncio.TimeoutError:
-                return ExpiredRow(custom_id=line.custom_id)
+                return UnfinishedRow(custom_id=line.custom_id)
+
+    async def _row_outcome_until_interrupted(self, run: _BatchRun, line: BatchInputLine) -> RowOutcome | UnfinishedRow:
+        outcome: Final = asyncio.ensure_future(self._row_outcome(run, line))
+        interrupted: Final = asyncio.ensure_future(run.interrupt.wait())
+        try:
+            done, _ = await asyncio.wait((outcome, interrupted), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            outcome.cancel()
+            interrupted.cancel()
+        return outcome.result() if outcome in done else UnfinishedRow(custom_id=line.custom_id, code="proxy_shutdown")
 
     async def _row_outcome(self, run: _BatchRun, line: BatchInputLine) -> RowOutcome:
         try:
@@ -646,7 +830,13 @@ class LiteLLMExecutedBatchRunner:
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
         params: Final = MappingProxyType(
-            {**line.body, "model": run.model, "metadata": self._row_metadata(run), "disable_fallbacks": True}
+            {
+                **run.withheld_config,
+                **_with_region(run.endpoint, line.body, run.line_params),
+                "model": run.model,
+                "metadata": self._row_metadata(run),
+                "disable_fallbacks": True,
+            }
         )
         return _dump(await self._router_call(run.endpoint)(**params))
 
@@ -668,7 +858,7 @@ class LiteLLMExecutedBatchRunner:
         }
 
     async def _upload_results(
-        self, run: _BatchRun, kind: Literal["output", "error"], outcomes: Sequence[RowOutcome | ExpiredRow]
+        self, run: _BatchRun, kind: Literal["output", "error"], outcomes: Sequence[RowOutcome | UnfinishedRow]
     ) -> str | None:
         if not outcomes:
             return None
