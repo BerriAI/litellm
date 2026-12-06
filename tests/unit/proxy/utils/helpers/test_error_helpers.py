@@ -295,14 +295,14 @@ def test_handle_exception_on_proxy_labels_a_failure_the_way_route_catch_alls_do(
     "message, expected",
     [
         (f"{RouterErrors.no_deployments_with_provider_budget_routing.value}, try later", ("429", "rate_limit_error")),
-        (f"{RouterErrors.no_deployments_with_tag_routing.value}=['paid']", ("401", "auth_error")),
+        (f"{RouterErrors.no_deployments_with_tag_routing.value}=['paid']", ("403", "auth_error")),
     ],
     ids=["no_deployment_left", "no_deployment_for_tags"],
 )
 def test_handle_exception_on_proxy_names_a_router_failure_by_the_status_it_answers(
     message: str, expected: tuple[str, str]
 ):
-    """A router failure that carries no status answers the 429 or 401 its message maps to, and a 429 labelled
+    """A router failure that carries no status answers the 429 or 403 its message maps to, and a 429 labelled
     internal_server_error reads as an outage to a client that branches on the type."""
     result: Final = handle_exception_on_proxy(ValueError(message))
 

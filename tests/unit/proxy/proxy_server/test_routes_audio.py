@@ -403,7 +403,7 @@ def test_audio_speech_tag_routing_denial_is_typed_as_a_proxy_auth_error(
     monkeypatch.setattr(proxy_server, "route_request", _deny)
     with auth_as():
         response = client.post("/v1/audio/speech", json={"model": "tts-1", "input": "Hi", "voice": "alloy"})
-    assert response.status_code == 401
+    assert response.status_code == 403
     error = response.json()["error"]
     assert (error["type"], error["param"]) == ("auth_error", None)
 
@@ -411,7 +411,7 @@ def test_audio_speech_tag_routing_denial_is_typed_as_a_proxy_auth_error(
 @pytest.mark.parametrize(
     ("failure", "expected_status", "expected_type"),
     [
-        pytest.param(ValueError(_TAG_ROUTING_DENIAL), 401, "auth_error", id="tag_routing_denial"),
+        pytest.param(ValueError(_TAG_ROUTING_DENIAL), 403, "auth_error", id="tag_routing_denial"),
         pytest.param(
             HTTPException(status_code=403, detail="Blocked by the content policy"),
             403,

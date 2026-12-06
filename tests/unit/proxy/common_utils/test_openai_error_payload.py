@@ -578,7 +578,10 @@ def test_an_upstream_failure_answers_with_its_own_status_not_the_routes_default(
 @pytest.mark.parametrize(
     "router_rejection, expected",
     [
-        (f"{RouterErrors.no_deployments_with_tag_routing.value}. Passed model=gpt-5.4-mini", ("401", "auth_error")),
+        (
+            f"{RouterErrors.no_deployments_with_tag_routing.value}. Passed model=gpt-5.4-mini and tags=['free']",
+            ("403", "auth_error"),
+        ),
         (f"{RouterErrors.no_deployments_available.value}. Passed model=gpt-5.4-mini", ("429", "rate_limit_error")),
     ],
 )
@@ -588,6 +591,28 @@ def test_a_router_rejection_is_labelled_by_the_status_it_answers_with(
     wrapped: Final = proxy_exception_for(ValueError(router_rejection), default_status_code=400)
 
     assert (wrapped.code, wrapped.type) == expected
+
+
+async def test_a_tag_routing_denial_raised_by_the_router_answers_403() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.4-mini",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "tags": ["paid"]},
+            }
+        ],
+        enable_tag_filtering=True,
+    )
+
+    with pytest.raises(ValueError, match=RouterErrors.no_deployments_with_tag_routing.value) as denied:
+        await router.acompletion(
+            model="gpt-5.4-mini",
+            messages=[{"role": "user", "content": "hi"}],
+            metadata={"tags": ["free"]},
+            mock_response="hi",
+        )
+
+    assert proxy_exception_for(denied.value, default_status_code=500).code == "403"
 
 
 @pytest.mark.parametrize(

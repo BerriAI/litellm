@@ -154,7 +154,7 @@ def test_an_azure_text_stream_cut_answers_the_client_with_the_error_line_alone(c
         pytest.param(HTTPException(status_code=401, detail="key expired"), 401, "authentication_error", id="hook_401"),
         pytest.param(
             ValueError(f"{RouterErrors.no_deployments_with_tag_routing.value}. Passed model=gpt-4o and tags=['x']"),
-            401,
+            403,
             "auth_error",
             id="tag_routing_denial",
         ),
