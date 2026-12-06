@@ -32,6 +32,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::realtime::helper_body_refusal;
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp};
 use crate::auth::{Credentials, Principal, RequestContext, resolve_requested_model};
 use crate::billing::{Pricing, settle_item_for_end};
@@ -117,7 +118,8 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
 
     /// The model the request names and the body to forward. A JSON body is judged and forwarded
     /// as one document: a repeated key is refused, so that the model the gateway authorizes is
-    /// the one the upstream reads.
+    /// the one the upstream reads, and a field outside the helper's allowlist is refused (user
+    /// ruling 2026-12-06, ruling 123).
     fn named(&self, inbound: &HelperInbound) -> Result<(String, Bytes), AppError> {
         if inbound.body.len() > MAX_HELPER_BODY_BYTES {
             return Err(AppError::PayloadTooLarge {
@@ -149,6 +151,9 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
         };
         if !document.is_object() {
             return Err(invalid("the body must be a JSON object"));
+        }
+        if let Some(reason) = helper_body_refusal(inbound.helper, &document) {
+            return Err(AppError::InvalidRequest { reason });
         }
         let mut names =
             models_in(&document).ok_or_else(|| invalid("a model field is not a string"))?;
@@ -217,8 +222,8 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
     }
 
     /// One exchange with the upstream of the routed deployment. The model the client named is
-    /// replaced by the deployment's own model before the body leaves; nothing else of the
-    /// client's request is forwarded.
+    /// replaced by the deployment's own model before the body leaves; nothing but the allowlisted
+    /// body is forwarded.
     async fn exchange(
         &self,
         principal: &Principal,

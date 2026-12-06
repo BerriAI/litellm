@@ -7,7 +7,7 @@ use litellm_domain::ids::{ModelGroupId, RequestId};
 use litellm_domain::usage::detail::EndpointFamily;
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
 use litellm_ports::config::DeploymentRow;
-use litellm_ports::session::UpstreamEvent;
+use litellm_ports::session::{RealtimeHelper, UpstreamEvent};
 use litellm_protocol::realtime::{self, ServerEvent};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -347,7 +347,7 @@ fn realtime_refusal(
 /// bodies reach the upstream under the deployment's credential, so every key is allowlisted; a key
 /// outside the list is refused, never forwarded.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum Shape {
+enum Shape {
     /// Data the upstream reads as the client's own: a number, a flag, a schema, an audio format.
     Any,
     /// A string.
@@ -364,7 +364,7 @@ pub(super) enum Shape {
 
 /// The path below `value` of its first field that `shape` does not allow (empty for `value`
 /// itself), or `None` when every field is allowed. A null means "unset" and is allowed anywhere.
-pub(super) fn refused_field(value: &Value, shape: Shape) -> Option<String> {
+fn refused_field(value: &Value, shape: Shape) -> Option<String> {
     match (shape, value) {
         (_, Value::Null) | (Shape::Any, _) | (Shape::Text, Value::String(_)) => None,
         (Shape::OneOf(allowed), Value::String(text)) if allowed.contains(&text.as_str()) => None,
@@ -387,7 +387,7 @@ pub(super) fn refused_field(value: &Value, shape: Shape) -> Option<String> {
 }
 
 /// The message that names the refused field at `path` below `root`.
-pub(super) fn field_not_accepted(root: &str, path: &str) -> String {
+fn field_not_accepted(root: &str, path: &str) -> String {
     let field = format!("{root}{path}");
     format!("the field {} is not accepted", field.trim_start_matches('.'))
 }
@@ -595,6 +595,44 @@ const REALTIME_EVENTS: [(&str, Shape); 12] = [
         Shape::Keys(&[("type", TEXT), ("event_id", TEXT), ("response_id", TEXT)]),
     ),
 ];
+
+const EXPIRY: Shape = Shape::Keys(&[("anchor", Shape::OneOf(&["created_at"])), ("seconds", ANY)]);
+
+/// `POST /v1/realtime/client_secrets`: the key's expiry and its session; a top-level `model` names
+/// the group when the session does not.
+const CLIENT_SECRET_BODY: Shape = Shape::Keys(&[
+    ("model", TEXT),
+    ("expires_after", EXPIRY),
+    ("session", SESSION),
+]);
+
+const TRANSCRIPTION_KEY: Shape = Shape::Keys(&[("expires_at", EXPIRY)]);
+
+/// `POST /v1/realtime/transcription_sessions` (the beta transcription session); a top-level
+/// `model` names the group.
+const TRANSCRIPTION_SESSION_BODY: Shape = Shape::Keys(&[
+    ("model", TEXT),
+    ("client_secret", TRANSCRIPTION_KEY),
+    ("include", TEXTS),
+    ("input_audio_format", ANY),
+    ("input_audio_transcription", TRANSCRIPTION),
+    ("input_audio_noise_reduction", NOISE_REDUCTION),
+    ("turn_detection", TURN_DETECTION),
+    ("modalities", TEXTS),
+]);
+
+/// Why a realtime helper body is not forwarded (user ruling 2026-12-06, ruling 123): a field
+/// outside the allowlist of `client_secrets` or `transcription_sessions`, so the document that
+/// goes upstream under the deployment's credential holds allowlisted fields only. An SDP offer
+/// (`calls`) is not a JSON body.
+pub(super) fn helper_body_refusal(helper: RealtimeHelper, body: &Value) -> Option<String> {
+    let shape = match helper {
+        RealtimeHelper::ClientSecret => CLIENT_SECRET_BODY,
+        RealtimeHelper::TranscriptionSession => TRANSCRIPTION_SESSION_BODY,
+        RealtimeHelper::Call => return None,
+    };
+    refused_field(body, shape).map(|path| field_not_accepted("", &path))
+}
 
 const BLOB: Shape = Shape::Keys(&[("mimeType", TEXT), ("data", TEXT)]);
 
