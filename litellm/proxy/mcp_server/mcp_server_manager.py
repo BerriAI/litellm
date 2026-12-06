@@ -81,6 +81,7 @@ from litellm.mcp_client.client import (
     MCPClient,
     PersistentMCPSession,
     UpstreamSessionClosedError,
+    lost_upstream_session,
     strip_auth_scheme,
     to_basic_credentials,
 )
@@ -6995,12 +6996,16 @@ class MCPServerManager:
             if is_url_elicitation_required(exc):
                 raise
             auth_failure: Final = _extract_upstream_auth_failure(exc)
-            if auth_failure is None and not isinstance(exc, UpstreamSessionClosedError):
+            lost_session: Final = lost_upstream_session(exc)
+            if auth_failure is None and not isinstance(exc, UpstreamSessionClosedError) and not lost_session:
                 return MCPClient.error_tool_result(exc)
-            if auth_failure is not None:
-                spec: Final = to_server_spec(mcp_server)
-                if spec is not None:
-                    await self._cred_provider.invalidate_credentials(to_subject(user_api_key_auth, subject_token), spec)
+            if auth_failure is not None or lost_session:
+                if auth_failure is not None:
+                    spec: Final = to_server_spec(mcp_server)
+                    if spec is not None:
+                        await self._cred_provider.invalidate_credentials(
+                            to_subject(user_api_key_auth, subject_token), spec
+                        )
                 self._drop_upstream_session(persistent_session)
             retry_client: Final = await self.create_mcp_client(
                 server=mcp_server,
@@ -7013,13 +7018,18 @@ class MCPServerManager:
                 client_ip=client_ip,
             )
             retry_persistent_session: Final = await self._upstream_session_for(retry_client, mcp_server, raw_headers)
-            async with self._outbound_limit(mcp_server, retry_persistent_session):
-                return await retry_client.call_tool(
-                    call_tool_params,
-                    host_progress_callback=host_progress_callback,
-                    allow_input_required=allow_input_required,
-                    persistent_session=retry_persistent_session,
-                )
+            try:
+                async with self._outbound_limit(mcp_server, retry_persistent_session):
+                    return await retry_client.call_tool(
+                        call_tool_params,
+                        host_progress_callback=host_progress_callback,
+                        allow_input_required=allow_input_required,
+                        persistent_session=retry_persistent_session,
+                    )
+            except Exception as retry_error:
+                if lost_upstream_session(retry_error):
+                    return MCPClient.error_tool_result(retry_error)
+                raise
 
     async def _call_regular_mcp_tool(
         self,
@@ -7208,7 +7218,11 @@ class MCPServerManager:
             managed_per_user: Final = mcp_server.is_gateway_managed_oauth2 and mcp_server.needs_user_oauth_token
             server_label: Final = mcp_server.name or mcp_server.server_name or mcp_server.alias or ""
 
-            async def _call_tool_via_client(client: MCPClient, params: MCPCallToolRequestParams):
+            async def _call_tool_via_client(
+                client: MCPClient,
+                params: MCPCallToolRequestParams,
+                persistent_session: PersistentMCPSession | None,
+            ):
                 async with self._outbound_limit(mcp_server, persistent_session):
                     if not relays_upstream_auth and not managed_per_user:
                         return await client.call_tool(
@@ -7235,7 +7249,7 @@ class MCPServerManager:
                             persistent_session=persistent_session,
                         )
                     except Exception as e:
-                        if is_url_elicitation_required(e):
+                        if lost_upstream_session(e) or is_url_elicitation_required(e):
                             raise
                         required_scope: Final = upstream_insufficient_scope(e) if managed_per_user else None
                         if required_scope is not None:
@@ -7282,7 +7296,32 @@ class MCPServerManager:
                             server_name=server_label,
                         ) from e
 
-            tool_call_coro = _call_tool_via_client(client, call_tool_params)
+            async def _call_rebuilding_lost_upstream_session() -> CallToolResult | InputRequiredResult:
+                try:
+                    return await _call_tool_via_client(client, call_tool_params, persistent_session)
+                except Exception as exc:
+                    if not lost_upstream_session(exc):
+                        raise
+                    self._drop_upstream_session(persistent_session)
+                    rebuilt_client: Final = await self.create_mcp_client(
+                        server=mcp_server,
+                        mcp_auth_header=server_auth_header,
+                        extra_headers=extra_headers,
+                        stdio_env=stdio_env,
+                        subject_token=subject_token,
+                        user_api_key_auth=user_api_key_auth,
+                        raw_headers=raw_headers,
+                        client_ip=client_ip,
+                    )
+                    rebuilt_session: Final = await self._upstream_session_for(rebuilt_client, mcp_server, raw_headers)
+                    try:
+                        return await _call_tool_via_client(rebuilt_client, call_tool_params, rebuilt_session)
+                    except Exception as retry_error:
+                        if lost_upstream_session(retry_error):
+                            return MCPClient.error_tool_result(retry_error)
+                        raise
+
+            tool_call_coro = _call_rebuilding_lost_upstream_session()
 
         tasks.append(asyncio.create_task(tool_call_coro))
 

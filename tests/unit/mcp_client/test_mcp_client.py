@@ -1507,11 +1507,7 @@ def test_mcp_extra_matches_proxy_extra_and_supports_streamable_http():
 
     sdk2_names: Final = frozenset(("mcp", "httpx2", "pydantic"))
     mcp_extra: Final = {Requirement(req).name: req for req in extras["mcp"]}
-    assert mcp_extra == {
-        name: req
-        for req in extras["proxy"]
-        if (name := Requirement(req).name) in sdk2_names
-    }
+    assert mcp_extra == {name: req for req in extras["proxy"] if (name := Requirement(req).name) in sdk2_names}
 
     specifier: Final = Requirement(mcp_extra["mcp"]).specifier
     assert not specifier.contains("2.2.0")
@@ -2015,12 +2011,18 @@ async def test_sse_catalog_limit_reports_the_failure_and_allows_smaller_pages(pa
         if isinstance(payload, JSONRPCNotification):
             return httpx2.Response(202)
         if payload.method == "initialize":
-            return httpx2.Response(200, json={
-                "jsonrpc": "2.0", "id": payload.id, "result": {
-                    "protocolVersion": LATEST_HANDSHAKE_VERSION,
-                    "capabilities": {"tools": {}}, "serverInfo": {"name": "catalog", "version": "1"},
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload.id,
+                    "result": {
+                        "protocolVersion": LATEST_HANDSHAKE_VERSION,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "catalog", "version": "1"},
+                    },
                 },
-            })
+            )
         assert payload.method == "tools/list"
         cursor: Final = (payload.params or {}).get("cursor")
         page: Final = catalog[1:] if cursor == "next-page" else catalog[:1] if paginated else catalog
@@ -2036,7 +2038,9 @@ async def test_sse_catalog_limit_reports_the_failure_and_allows_smaller_pages(pa
         return streamable_http_client(url, http_client=http_client, max_sse_event_size=limit)
 
     client: Final = _MockTransportClient(
-        respond, server_url="https://upstream.example/mcp", transport_context=transport_context,
+        respond,
+        server_url="https://upstream.example/mcp",
+        transport_context=transport_context,
     )
     if paginated:
         assert await client.list_tools(raise_on_error=True) == list(tools)
@@ -3812,6 +3816,110 @@ async def test_persistent_tool_call_preserves_upstream_http_status_error() -> No
         await asyncio.wait_for(session.wait_closed(), 5)
 
 
+def _session_bearing_responder(
+    *,
+    status_code: int,
+    error: dict[str, object] | None,
+) -> tuple[Callable[[httpx2.Request], httpx2.Response], list[tuple[str, str | None]]]:
+    seen: list[tuple[str, str | None]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return httpx2.Response(405)
+        payload: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        if not isinstance(payload, JSONRPCRequest):
+            return httpx2.Response(202)
+        seen.append((payload.method, request.headers.get("mcp-session-id")))
+        if payload.method == "initialize":
+            return httpx2.Response(
+                200,
+                headers={"mcp-session-id": "upstream-session"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload.id,
+                    "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "expiry", "version": "1"},
+                    },
+                },
+            )
+        if payload.method == "tools/call":
+            if error is None:
+                return httpx2.Response(status_code)
+            return httpx2.Response(status_code, json={"jsonrpc": "2.0", "id": payload.id, "error": error})
+        return httpx2.Response(202)
+
+    return respond, seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "error", "expected"),
+    [
+        (404, None, "Session terminated"),
+        (404, {"code": -32001, "message": "Session not found"}, "Session not found"),
+        (200, {"code": -32001, "message": "Session not found"}, "Session not found"),
+        (404, {"code": -32600, "message": "Session not found"}, "Session not found"),
+        (404, {"code": -32601, "message": "Tool catalog unavailable"}, "Tool catalog unavailable"),
+    ],
+)
+async def test_persistent_call_ends_the_session_when_upstream_no_longer_knows_it(
+    status_code: int,
+    error: dict[str, object] | None,
+    expected: str,
+) -> None:
+    respond, seen = _session_bearing_responder(status_code=status_code, error=error)
+    client: Final = _MockTransportClient(
+        respond,
+        server_url="https://example.com/mcp",
+        transport_type=MCPTransport.http,
+        protocol_version="2025-11-25",
+        timeout=3,
+    )
+    session: Final = client.open_persistent_session()
+    try:
+        with pytest.raises(Exception) as caught:
+            await client.call_tool(
+                CallToolRequestParams(name="pull_request_read", arguments={}),
+                persistent_session=session,
+            )
+        assert expected in str(caught.value)
+        assert not session.reusable
+        assert ("tools/call", "upstream-session") in seen
+    finally:
+        if not session.closed:
+            session.close()
+        await asyncio.wait_for(session.wait_closed(), 5)
+
+
+@pytest.mark.asyncio
+async def test_persistent_call_keeps_the_session_after_an_ordinary_jsonrpc_error() -> None:
+    respond, _seen = _session_bearing_responder(
+        status_code=200,
+        error={"code": -32602, "message": "bad arguments"},
+    )
+    client: Final = _MockTransportClient(
+        respond,
+        server_url="https://example.com/mcp",
+        transport_type=MCPTransport.http,
+        protocol_version="2025-11-25",
+        timeout=3,
+    )
+    session: Final = client.open_persistent_session()
+    try:
+        result: Final = await client.call_tool(
+            CallToolRequestParams(name="pull_request_read", arguments={}),
+            persistent_session=session,
+        )
+        assert result.is_error is True
+        assert "bad arguments" in result.content[0].text
+        assert session.reusable
+    finally:
+        session.close()
+        await asyncio.wait_for(session.wait_closed(), 5)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status_code", [429, 503])
 async def test_persistent_tool_call_classifies_initialized_notification_status(status_code: int) -> None:
@@ -3970,7 +4078,10 @@ async def test_subscription_fingerprint_preserves_context_across_managed_renewal
     assert fingerprint != await client("renewed", tenant="bob").subscription_auth_fingerprint()
     assert await original.discovery_auth_fingerprint() != await client("renewed").discovery_auth_fingerprint()
     assert fingerprint != await client("renewed", scopes=None).subscription_auth_fingerprint()
-    assert await client("original", scopes=None).subscription_auth_fingerprint() != await client("renewed", scopes=None).subscription_auth_fingerprint()
+    assert (
+        await client("original", scopes=None).subscription_auth_fingerprint()
+        != await client("renewed", scopes=None).subscription_auth_fingerprint()
+    )
     assert (await original.prepare_request_auth()).headers[header_name] == "Bearer original"
 
 

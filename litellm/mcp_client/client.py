@@ -307,10 +307,17 @@ def _operation_trace_scope(transport: MCPTransport, *, queued: bool) -> Abstract
     return mcp_operation_trace_scope(queued=queued)
 
 
+def _post_carried_session_id(request: httpx2.Request, response: httpx2.Response) -> bool:
+    if request.method != "POST" or response.status_code != 404:
+        return False
+    return bool(request.headers.get("mcp-session-id"))
+
+
 class _MCPHTTPClient(httpx2.AsyncClient):
     cleanup_scope: anyio.CancelScope | None = None
     cleanup_errors: tuple[Exception, ...] = ()
     post_failure: asyncio.Future[Exception] | None = None
+    notice_expired_session: Callable[[], None] | None = None
 
     def _record_cleanup_error(self, error: Exception) -> None:
         if self.cleanup_scope is not None and self.cleanup_scope.shield:
@@ -342,6 +349,8 @@ class _MCPHTTPClient(httpx2.AsyncClient):
             return await _run_bounded_cleanup(terminate, self.cleanup_scope.deadline)
         try:
             response: Final = await super().send(request, stream=stream, auth=auth, follow_redirects=follow_redirects)
+            if _post_carried_session_id(request, response) and self.notice_expired_session is not None:
+                self.notice_expired_session()
             if request.method == "POST" and response.is_error and response.status_code != 404:
                 await response.aclose()
                 try:
@@ -595,9 +604,19 @@ class MCPClient:
         self._logging_callback: LoggingFnT | None = logging_callback
         self._upstream_transport: httpx2.AsyncBaseTransport | None = upstream_transport
         self._session_callbacks_override: _SessionCallbackMap | None = None
+        self._upstream_session_expired: bool = False
         # handle the basic auth value if provided
         if auth_value:
             self.update_auth_value(auth_value)
+
+    def _notice_expired_upstream_session(self) -> None:
+        self._upstream_session_expired = True
+
+    def _clear_expired_upstream_session(self) -> None:
+        self._upstream_session_expired = False
+
+    def upstream_session_expired(self) -> bool:
+        return self._upstream_session_expired
 
     def session_callbacks(self) -> _SessionCallbackMap:
         return {
@@ -1068,7 +1087,7 @@ class MCPClient:
             fallback_auth: Final = self._resolved_auth if self._resolved_auth is not None else self._aws_auth
             effective_auth: Final = auth if auth is not None else fallback_auth
             guard: Final = credential_redirect_hook(self.server_url, self._credential_slot)
-            return _MCPHTTPClient(
+            http_client: Final = _MCPHTTPClient(
                 transport=transport,
                 headers=headers,
                 timeout=timeout,
@@ -1086,6 +1105,8 @@ class MCPClient:
                     }
                 ),
             )
+            http_client.notice_expired_session = self._notice_expired_upstream_session  # rebind-ok: session 404 signal
+            return http_client
 
         return factory
 
@@ -1327,7 +1348,8 @@ class MCPClient:
             # error), so log at debug here to avoid an error-level line that would trip error-rate
             # alerts on that expected signal. The swallow path (raise_on_error=False) still logs at
             # error because nothing downstream will surface the failure.
-            _log: Final = verbose_logger.debug if raise_on_error else verbose_logger.error
+            lost_session: Final = lost_upstream_session(e)
+            _log: Final = verbose_logger.debug if raise_on_error or lost_session else verbose_logger.error
             _log(
                 f"MCP client call_tool failed - "
                 f"Error Type: {error_type}, "
@@ -1342,7 +1364,7 @@ class MCPClient:
                     "MCP client detected broken connection/stream - "
                     "the MCP server may have crashed, disconnected, or timed out."
                 )
-            if raise_on_error:
+            if raise_on_error or lost_session:
                 raise
             # Return a default error result instead of raising
             return self.error_tool_result(e)
@@ -1722,7 +1744,21 @@ _PendingOperation: TypeAlias = tuple[
 _MAX_PENDING_OPERATIONS: Final = 64
 
 
+_SESSION_NOT_FOUND_CODE: Final = -32001
+_LOST_SESSION_MESSAGES: Final = frozenset(("Session not found", "Session terminated"))
+
+
+def _mcp_error_reports_lost_session(exc: BaseException) -> bool:
+    if not isinstance(exc, MCPError):
+        return False
+    if exc.error.code == _SESSION_NOT_FOUND_CODE:
+        return True
+    return exc.error.message in _LOST_SESSION_MESSAGES
+
+
 def _ends_session(outcome: BaseException) -> bool:
+    if isinstance(outcome, UpstreamSessionNotFoundError):
+        return True
     if isinstance(
         outcome,
         (httpx2.HTTPError, OSError, anyio.BrokenResourceError, anyio.ClosedResourceError, anyio.EndOfStream),
@@ -1775,6 +1811,31 @@ async def _await_persistent_operation(operation: Awaitable[object], result: asyn
 class UpstreamSessionClosedError(RuntimeError):
     def __init__(self) -> None:
         super().__init__("upstream MCP session closed")
+
+
+class UpstreamSessionNotFoundError(UpstreamSessionClosedError):
+    def __init__(self, cause: BaseException) -> None:
+        super().__init__()
+        self.cause: Final = cause
+
+    def __str__(self) -> str:
+        return str(self.cause)
+
+
+def lost_upstream_session(exc: BaseException) -> bool:
+    if isinstance(exc, UpstreamSessionNotFoundError):
+        return True
+    return _mcp_error_reports_lost_session(exc)
+
+
+def _reported_persistent_outcome(outcome: object, http_session_missing: bool) -> object:
+    if isinstance(outcome, UpstreamSessionNotFoundError):
+        return outcome
+    if not isinstance(outcome, Exception):
+        return outcome
+    if http_session_missing or _mcp_error_reports_lost_session(outcome):
+        return UpstreamSessionNotFoundError(outcome)
+    return outcome
 
 
 class PersistentMCPSession:
@@ -1884,6 +1945,20 @@ class PersistentMCPSession:
     def _record_stream_error(self, stream_error: asyncio.Future[Exception]) -> None:
         self._stream_error = stream_error
 
+    def _deliver_operation_outcome(
+        self,
+        future: asyncio.Future[object],
+        outcome: object,
+        http_session_missing: bool,
+    ) -> bool:
+        reported: Final = _reported_persistent_outcome(outcome, http_session_missing)
+        lost: Final = isinstance(reported, UpstreamSessionNotFoundError)
+        if lost:
+            self._ended = True
+        if future.done():
+            return lost
+        return _deliver_persistent_outcome(future, reported, self._stream_error) or lost
+
     def _mark_ended(self) -> None:
         self._ended = True
 
@@ -1900,10 +1975,11 @@ class PersistentMCPSession:
                     if callbacks is not None:
                         self._current_callbacks = callbacks
                     async with self._admission() if self._admission is not None else nullcontext():
-                        if not future.done() and _deliver_persistent_outcome(
+                        self._client._clear_expired_upstream_session()
+                        if self._deliver_operation_outcome(
                             future,
                             await _await_persistent_operation(operation(session), future),
-                            self._stream_error,
+                            self._client.upstream_session_expired(),
                         ):
                             self._active = None
                             self._ended = True
