@@ -953,9 +953,11 @@ def messages_without_foreign_thought_signatures(
     return [_unsigned_message(message, THOUGHT_SIGNATURE_SEPARATOR) for message in message_list]
 
 
-def _deployment_model_group(litellm_metadata: object, metadata: object) -> object:
-    return (_fields(litellm_metadata) or {}).get("deployment_model_name") or (_fields(metadata) or {}).get(
-        "deployment_model_name"
+def _deployment_model_group(model_info: object, litellm_metadata: object, metadata: object) -> object:
+    return (
+        (_fields(model_info) or {}).get("team_public_model_name")
+        or (_fields(litellm_metadata) or {}).get("deployment_model_name")
+        or (_fields(metadata) or {}).get("deployment_model_name")
     )
 
 
@@ -969,7 +971,9 @@ def _signature_free_call_messages(call_type: str, model: object, call_kwargs: ob
         call_settings.get("messages"),
         call_settings.get("custom_llm_provider"),
         base_model=_deployment_base_model(call_settings.get("base_model"), call_settings.get("model_info")),
-        model_group=_deployment_model_group(call_settings.get("litellm_metadata"), call_settings.get("metadata")),
+        model_group=_deployment_model_group(
+            call_settings.get("model_info"), call_settings.get("litellm_metadata"), call_settings.get("metadata")
+        ),
     )
 
 
