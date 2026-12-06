@@ -7814,6 +7814,14 @@ def build_custom_logger_compatible_class(
         newrelic_logger: Final = NewRelicLogger()
         _in_memory_loggers.append(newrelic_logger)
         return newrelic_logger
+    elif logging_integration == "ecologits":
+        from litellm.integrations.ecologits import EcoLogitsLogger
+        for callback in _in_memory_loggers:
+            if isinstance(callback, EcoLogitsLogger):
+                return callback
+        ecologits_logger = EcoLogitsLogger()
+        _in_memory_loggers.append(ecologits_logger)
+        return ecologits_logger
     return None
 
 
@@ -8242,6 +8250,12 @@ def get_custom_logger_compatible_class(
 
             for callback in _in_memory_loggers:
                 if isinstance(callback, OpenTelemetryV2) and callback.callback_name == "mixpanel":
+                    return callback
+        elif logging_integration == "ecologits":
+            from litellm.integrations.ecologits import EcoLogitsLogger
+                    
+            for callback in _in_memory_loggers:
+                if isinstance(callback, EcoLogitsLogger) and callback.callback_name == "ecologits":
                     return callback
         return None
 

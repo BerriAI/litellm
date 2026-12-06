@@ -170,6 +170,7 @@ _custom_logger_compatible_callbacks_literal = Literal[
     "newrelic",
     "signoz",
     "mixpanel",
+    "ecologits"
 ]
 cold_storage_custom_logger: Optional[_custom_logger_compatible_callbacks_literal] = None
 logged_real_time_event_types: Optional[Union[List[str], Literal["*"]]] = None
