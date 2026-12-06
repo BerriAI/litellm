@@ -9906,7 +9906,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | D-T2 | `d_t2` | 已验收 |
 | D-T3 | `d_t3` | 已验收（输出上界链为 domain `cost::bound::output_cap`，结果收紧到上下文容量；准入编排经 `AdmissionService::max_output` 消费，`app::admission::e2e::output_cap_follows_the_d_t3_chain`；发往上游的 `max_tokens` 取值由 P3 parity 用例决定，E-T21-5） |
 | D-T4 | `d_t4` | 已验收 |
-| D-T5 | `chat_max_tokens_above_capacity_is_tightened` | 已验收（P3：`app::inference::pipeline::chat_max_tokens_above_capacity_is_tightened` 记录与旧系统（原值透传）的差异；编号沿用 D-T 系列的下一个，计划原文写作"增 D-T4 行"，与已有的 D-T4（流式中途断开）重名） |
+| D-T5 | `chat_max_tokens_above_capacity_is_refused_with_the_limit_named` **[用户裁定 2026-12-06：ruling 77，原用例 `chat_max_tokens_above_capacity_is_tightened` 改写为断言拒绝，待重新验收]** | 已验收（P3：`app::inference::pipeline::chat_max_tokens_above_capacity_is_tightened` 记录与旧系统（原值透传）的差异；编号沿用 D-T 系列的下一个，计划原文写作"增 D-T4 行"，与已有的 D-T4（流式中途断开）重名） |
 | D-C1 | `d_c1` | 已验收 |
 | D-C2 | `d_c2` | 已验收 |
 | D-C3 | `d_c3` | 已验收 |
