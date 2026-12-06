@@ -490,12 +490,8 @@ GOOGLE_GENAI_NATIVE_CALL_TYPES: Final = (
     CallTypes.agenerate_content_stream.value,
 )
 RESPONSES_API_MIN_OUTPUT_TOKENS: Final = 16
-# litellm.token_counter has no per-type handling for "input_audio" content
-# blocks (unlike images, which use use_default_image_token_count) -- it
-# silently contributes 0 tokens for them. When the block carries a base64
-# payload, the estimate is derived from the decoded byte count; when the
-# block is a reference without a payload (or the payload is missing), this
-# flat per-block floor is used instead.
+# The reservation for an "input_audio" block without a base64 payload. A block
+# with one is reserved by its decoded byte count instead.
 DEFAULT_AUDIO_TOKEN_ESTIMATE: Final = 300
 # Conservative bytes-per-token assumption for size-based audio estimation:
 # equivalent to 8 kHz mono PCM-16 (16 000 bytes/s) at 10 tokens/s. Choosing
@@ -2161,12 +2157,8 @@ def _estimate_audio_content_tokens(messages: object) -> int:
 
 def _strip_audio_content_blocks(messages: object) -> object:
     """
-    Drop ``input_audio`` content blocks before passing ``messages`` to
-    ``token_counter``, which raises ``ValueError`` on them (no per-type
-    handling, unlike images). The audio contribution is added back
-    separately via ``DEFAULT_AUDIO_TOKEN_ESTIMATE`` so the rest of the
-    message (text/images/tools) still gets counted accurately instead of
-    the whole call falling back to the cheap char-count estimate.
+    Drop ``input_audio`` content blocks before ``token_counter`` counts the rest, since the reservation prices
+    audio by its decoded size through ``_estimate_audio_content_tokens`` instead of the counter's duration estimate.
     """
     if not isinstance(messages, list):
         return messages

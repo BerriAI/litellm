@@ -995,6 +995,161 @@ def test_invoke_stream_collector_keeps_usage_without_retaining_the_stream():
     )
 
 
+PIXTRAL_MODEL: Final = "us.mistral.pixtral-large-2502-v1:0"
+
+
+def _pixtral_chunk(content: str, stop_reason: str | None = None, usage: dict[str, int] | None = None) -> bytes:
+    return _invoke_chunk(
+        {
+            "object": "chat.completion.chunk",
+            "model": "pixtral-large-2502",
+            "choices": [{"index": 0, "message": {"role": None, "content": content}, "stop_reason": stop_reason}],
+            "usage": usage,
+        }
+    )
+
+
+def test_mistral_chat_invoke_stream_collector_logs_text_and_bedrock_usage():
+    endpoint: Final = f"/model/{PIXTRAL_MODEL}/invoke-with-response-stream"
+    collector: Final = BedrockPassthroughConfig().create_stream_collector(
+        model=PIXTRAL_MODEL, custom_llm_provider="bedrock", endpoint=endpoint
+    )
+    _feed(
+        collector,
+        _pixtral_chunk("Bon")
+        + _pixtral_chunk("jour")
+        + _pixtral_chunk(" !", "length", {"prompt_tokens": 17, "total_tokens": 81, "completion_tokens": 64}),
+    )
+
+    response: Final = collector.build_logged_response(_stream_logging_obj(endpoint, model=PIXTRAL_MODEL))
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "Bonjour !"
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (17, 64)
+
+
+def test_mistral_chat_invoke_stream_collector_logs_parallel_tool_calls_and_bedrock_usage():
+    endpoint: Final = f"/model/{PIXTRAL_MODEL}/invoke-with-response-stream"
+    collector: Final = BedrockPassthroughConfig().create_stream_collector(
+        model=PIXTRAL_MODEL, custom_llm_provider="bedrock", endpoint=endpoint
+    )
+    _feed(
+        collector,
+        _invoke_chunk(
+            {
+                "object": "chat.completion.chunk",
+                "model": "pixtral-large-2502",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": None,
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "xBjUQc3ph",
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                                    "index": 0,
+                                },
+                                {
+                                    "id": "BITywjIc9",
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": '{"city": "Tokyo"}'},
+                                    "index": 1,
+                                },
+                            ],
+                        },
+                        "stop_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 79, "total_tokens": 123, "completion_tokens": 44},
+            }
+        ),
+    )
+
+    response: Final = collector.build_logged_response(_stream_logging_obj(endpoint, model=PIXTRAL_MODEL))
+
+    assert isinstance(response, ModelResponse)
+    assert [
+        (call.id, call.function.name, json.loads(call.function.arguments))
+        for call in response.choices[0].message.tool_calls or ()
+    ] == [("xBjUQc3ph", "get_weather", {"city": "Paris"}), ("BITywjIc9", "get_weather", {"city": "Tokyo"})]
+    assert response.choices[0].finish_reason == "tool_calls"
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (79, 44)
+
+
+_COST_MAP_ONLY_MISTRAL_MODEL: Final = "mistral.mistral-from-the-cost-map-v1:0"
+
+
+def _mistral_delta_chunk(delta: dict[str, object], finish_reason: str | None = None, **extra: object) -> bytes:
+    return _invoke_chunk(
+        {
+            "object": "chat.completion.chunk",
+            "id": "chatcmpl-e01cf9f1",
+            "model": _COST_MAP_ONLY_MISTRAL_MODEL,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+            **extra,
+        }
+    )
+
+
+def test_mistral_delta_invoke_stream_collector_logs_tool_calls_and_invocation_metrics_usage(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    model: Final = _COST_MAP_ONLY_MISTRAL_MODEL
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {"litellm_provider": "bedrock", "mode": "chat", "bedrock_invoke_takes_openai_chat_body": False},
+    )
+    endpoint: Final = f"/model/{model}/invoke-with-response-stream"
+    collector: Final = BedrockPassthroughConfig().create_stream_collector(
+        model=model, custom_llm_provider="bedrock", endpoint=endpoint
+    )
+    _feed(
+        collector,
+        _mistral_delta_chunk({"role": "assistant", "content": ""})
+        + _mistral_delta_chunk({})
+        + _mistral_delta_chunk(
+            {
+                "tool_calls": [
+                    {
+                        "id": "iNM5gzMlb",
+                        "index": 0,
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                    }
+                ]
+            }
+        )
+        + _mistral_delta_chunk(
+            {
+                "tool_calls": [
+                    {
+                        "id": "srmxWy2tj",
+                        "index": 1,
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city": "Tokyo"}'},
+                    }
+                ]
+            },
+            "tool_calls",
+            **{"amazon-bedrock-invocationMetrics": {"inputTokenCount": 79, "outputTokenCount": 23}},
+        ),
+    )
+
+    response: Final = collector.build_logged_response(_stream_logging_obj(endpoint, model=model))
+
+    assert isinstance(response, ModelResponse)
+    assert [
+        (call.id, call.function.name, json.loads(call.function.arguments))
+        for call in response.choices[0].message.tool_calls or ()
+    ] == [("iNM5gzMlb", "get_weather", {"city": "Paris"}), ("srmxWy2tj", "get_weather", {"city": "Tokyo"})]
+    assert response.choices[0].finish_reason == "tool_calls"
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (79, 23)
+
+
 def test_stream_collector_logs_nothing_for_an_unrecognized_endpoint():
     collector = BedrockPassthroughConfig().create_stream_collector(
         model=CONVERSE_MODEL, custom_llm_provider="bedrock", endpoint=f"/model/{CONVERSE_MODEL}/rerank"
