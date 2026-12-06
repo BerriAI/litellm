@@ -136,7 +136,7 @@ pub struct OffPeak {
     rates: OffPeakRates,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct OffPeakRates {
     pub input: Option<UnitPrice>,
     pub output: Option<UnitPrice>,
@@ -144,6 +144,7 @@ pub struct OffPeakRates {
     pub explicit_cache_read: Option<UnitPrice>,
     pub cache_write: Option<UnitPrice>,
     pub reasoning: Option<UnitPrice>,
+    pub reasoning_by_tier: BTreeMap<ServiceTier, UnitPrice>,
 }
 
 /// Multipliers applied on top of a priced call, never prices themselves

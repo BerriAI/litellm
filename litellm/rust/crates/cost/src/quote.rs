@@ -121,7 +121,13 @@ impl Quote<'_> {
     /// A tier that prices output but not reasoning bills reasoning as output, ahead of the
     /// standard reasoning price
     fn reasoning(&self) -> Option<Rate> {
-        if let Some(rate) = self.off_peak(|rates| rates.reasoning) {
+        if let Some(rate) = self.off_peak.and_then(|rates| {
+            rates
+                .reasoning_by_tier
+                .get(&self.tier)
+                .copied()
+                .or(rates.reasoning)
+        }) {
             return Some(Rate::own(rate));
         }
         let tier_prices_output = self.tier != ServiceTier::Standard

@@ -4450,6 +4450,7 @@ def _without_synthesized_costs(
 
 
 _REASONING_RATE: Final = "output_cost_per_reasoning_token"
+_SERVICE_REASONING_TIERS: Final = ("priority", "flex", "ultrafast", "balanced")
 _DIRECTION_RATE_FIELDS: Final = MappingProxyType(
     {
         "input_cost_per_token": ("input_cost_per_token",),
@@ -4478,7 +4479,7 @@ def _rate_table_with_flat_prices(
     flat_prices: Mapping[str, object],
     *,
     preserve_scheduled_precedence: bool,
-    registered_reasoning: object,
+    registered_prices: Mapping[str, object],
 ) -> object:
     try:
         if name == "tiered_pricing":
@@ -4501,11 +4502,22 @@ def _rate_table_with_flat_prices(
             # Only a billable window rate takes precedence over the underlying rate.
             overrides: Final = dict(flat_prices)
             if "output_cost_per_token" in flat_prices:
+                registered_reasoning: Final = registered_prices.get(_REASONING_RATE)
                 overrides[_REASONING_RATE] = (
                     registered_reasoning
                     if RustPrices.is_unit_price(registered_reasoning)
                     else flat_prices["output_cost_per_token"]
                 )
+            # Only exact customer reasoning rates take precedence over the masked window rate.
+            service_reasoning: Final = (
+                {
+                    tier: rate
+                    for tier in _SERVICE_REASONING_TIERS
+                    if RustPrices.is_unit_price(rate := registered_prices.get(f"{_REASONING_RATE}_{tier}"))
+                }
+                if _REASONING_RATE in overrides and RustPrices.is_unit_price(rates.get(_REASONING_RATE))
+                else {}
+            )
             return {
                 **kept,
                 **{
@@ -4513,6 +4525,7 @@ def _rate_table_with_flat_prices(
                     for rate_field, original in rates.items()
                     if rate_field in overrides
                 },
+                **({"_registered_reasoning_by_tier": service_reasoning} if service_reasoning else {}),
             }
     except ValidationError:
         return table
@@ -4538,7 +4551,6 @@ def without_overridden_price_variants(
     )
     if not overridden_fields:
         return entry
-    registered_reasoning: Final = value.get(_REASONING_RATE)
     return MappingProxyType(
         {
             name: _rate_table_with_flat_prices(
@@ -4547,7 +4559,7 @@ def without_overridden_price_variants(
                 overridden_fields,
                 flat_prices,
                 preserve_scheduled_precedence=preserve_scheduled_precedence,
-                registered_reasoning=registered_reasoning,
+                registered_prices=value,
             )
             for name, field_value in entry.items()
             if not _is_overridden_rate(name, overridden_fields)

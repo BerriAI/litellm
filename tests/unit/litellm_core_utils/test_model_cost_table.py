@@ -465,10 +465,93 @@ def test_scheduled_rates_preserve_registered_reasoning(
     with time_machine.travel(_SWITCH, tick=False):
         billed: Final = generic_cost_per_token(_MODEL, usage, "openai", service_tier=service_tier, current_time=_SWITCH)
 
-    expected_reasoning: Final = (
-        5.0 if service_tier == "priority" and "tiered_pricing" in scheduled_rates else reasoning_rate
-    )
+    expected_reasoning: Final = 5.0 if service_tier == "priority" else reasoning_rate
     assert billed == (1.0, 8.0 + expected_reasoning)
+
+
+@pytest.mark.parametrize("service_tier", ["priority", "flex"])
+@pytest.mark.parametrize("register_exact_rate", [False, True])
+def test_window_reasoning_uses_only_registered_service_tier_rates(service_tier: str, register_exact_rate: bool) -> None:
+    exact_reasoning: Final = f"output_cost_per_reasoning_token_{service_tier}"
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: {
+                **_scheduled_row(
+                    {
+                        "effective_at": "2026-12-01T00:00:00Z",
+                        "off_peak_pricing": {"hours_utc": "00:00-01:00", "output_cost_per_reasoning_token": 4.0},
+                    }
+                ),
+                exact_reasoning: 6.0,
+            },
+        }
+    )
+    litellm.register_model(
+        {
+            _MODEL: {
+                "output_cost_per_token": 8.0,
+                "output_cost_per_reasoning_token": 2.0,
+                **({exact_reasoning: 4.0} if register_exact_rate else {}),
+            }
+        }
+    )
+    usage: Final = Usage(
+        prompt_tokens=1,
+        completion_tokens=2,
+        completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=1),
+    )
+
+    with time_machine.travel(_SWITCH, tick=False):
+        in_window: Final = generic_cost_per_token(
+            _MODEL, usage, "openai", service_tier=service_tier, current_time=_SWITCH
+        )
+    after: Final = _SWITCH + timedelta(hours=1)
+    with time_machine.travel(after, tick=False):
+        outside_window: Final = generic_cost_per_token(
+            _MODEL, usage, "openai", service_tier=service_tier, current_time=after
+        )
+
+    assert in_window == (1.0, 12.0 if register_exact_rate else 10.0)
+    assert outside_window == (1.0, 12.0 if register_exact_rate else 14.0)
+
+
+@pytest.mark.parametrize(
+    ("first_input", "second_input", "expected_first", "expected_next"),
+    [(0.0, False, 0.0, 1.0), (False, 0.0, 1.0, 0.0)],
+)
+def test_scheduled_token_tier_refreshes_when_input_billability_changes(
+    first_input: float | bool, second_input: float | bool, expected_first: float, expected_next: float
+) -> None:
+    next_hour: Final = _SWITCH + timedelta(hours=1)
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: _scheduled_row(
+                {
+                    "effective_at": _SWITCH.isoformat(),
+                    "tiered_pricing": [
+                        {"range": [0, 100], "input_cost_per_token": first_input, "output_cost_per_token": 3.0}
+                    ],
+                },
+                {
+                    "effective_at": next_hour.isoformat(),
+                    "tiered_pricing": [
+                        {"range": [0, 100], "input_cost_per_token": second_input, "output_cost_per_token": 4.0}
+                    ],
+                },
+            ),
+        }
+    )
+    litellm.register_model({_MODEL: {"output_cost_per_token": 8.0}})
+    usage: Final = Usage(prompt_tokens=1, completion_tokens=1)
+    with time_machine.travel(_SWITCH, tick=False):
+        first: Final = generic_cost_per_token(_MODEL, usage, "openai", current_time=_SWITCH)
+    with time_machine.travel(next_hour, tick=False):
+        next_cost: Final = generic_cost_per_token(_MODEL, usage, "openai", current_time=next_hour)
+
+    assert first == (expected_first, 8.0)
+    assert next_cost == (expected_next, 8.0)
 
 
 @pytest.mark.parametrize(("flat_rate", "rejected_rate"), [(0.0, False), (1.0, True)])

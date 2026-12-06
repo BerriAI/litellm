@@ -166,7 +166,7 @@ fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, 
     let off_peak = wire
         .off_peak
         .as_ref()
-        .and_then(|block| off_peak(block, &mut problems));
+        .and_then(|block| off_peak(block, tiers != Tiers::Priced, &mut problems));
     let billing = billing(wire, &rates);
     (Prices::new(rates, off_peak, billing), problems)
 }
@@ -572,8 +572,18 @@ fn guardrail_prices(wire: &EntryWire) -> impl Iterator<Item = Sourced> + '_ {
     })
 }
 
-fn off_peak(block: &OffPeakBlock, problems: &mut Vec<Error>) -> Option<OffPeak> {
-    let rates = off_peak_rates(&block.prices, problems);
+fn off_peak(block: &OffPeakBlock, runtime: bool, problems: &mut Vec<Error>) -> Option<OffPeak> {
+    let mut rates = off_peak_rates(&block.prices, problems);
+    if let Some(registered) = &block.registered_reasoning_by_tier {
+        if !runtime {
+            problems.push(Error::from_key(
+                "off_peak_pricing._registered_reasoning_by_tier",
+                Repr::NotAnOffPeakRate,
+            ));
+        } else if rates.reasoning.is_some() {
+            rates.reasoning_by_tier.clone_from(registered);
+        }
+    }
     let schedule = schedule(block, problems)?;
     let off_peak = OffPeak::new(schedule, rates);
     if off_peak.is_none() {
@@ -1209,6 +1219,33 @@ mod tests {
             }
         );
         assert_eq!(prices.iter().count(), 0);
+    }
+
+    #[rstest]
+    #[case::billable_window(json!(2), UnitPrice::new(4.0))]
+    #[case::invalid_window(json!(false), None)]
+    fn registered_reasoning_only_applies_to_billable_windows(
+        #[case] scheduled_rate: Value,
+        #[case] priority_rate: Option<UnitPrice>,
+    ) {
+        let wire = wire(json!({
+            "off_peak_pricing": {
+                "hours_utc": "01:00-02:00",
+                "input_cost_per_token": 1,
+                "output_cost_per_reasoning_token": scheduled_rate,
+                "_registered_reasoning_by_tier": {"priority": 4}
+            }
+        }));
+        assert!(Prices::try_from(&wire).is_err());
+        let billed = billed_prices(&wire);
+        let rates = billed.for_prompt(1).off_peak().unwrap().rates();
+        assert_eq!(
+            rates
+                .reasoning_by_tier
+                .get(&litellm_cost::price::ServiceTier::Priority)
+                .copied(),
+            priority_rate
+        );
     }
 
     #[rstest]

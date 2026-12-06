@@ -67,7 +67,8 @@ SCHEDULED_PRICING: Final = "scheduled_pricing"
 _SCHEDULE_CHECK_SECONDS: Final = 3600
 _NOT_A_PRICE: Final = frozenset({"effective_at", "source"})
 _SCHEDULE: Final = TypeAdapter(tuple[Mapping[str, object], ...])
-_WINDOW_RATES: Final = TypeAdapter(Mapping[object, object])
+_RATE_BLOCK: Final = TypeAdapter(Mapping[object, object])
+_TIER_ROWS: Final = TypeAdapter(list[object])
 
 
 class _ScheduleCheck:
@@ -145,11 +146,20 @@ def _differs(row: Mapping[str, object], name: str, value: object) -> bool:
     current: Final = row.get(name)
     if current != value:
         return True
-    if name != "off_peak_pricing" or not isinstance(current, Mapping) or not isinstance(value, Mapping):
+    if name == "tiered_pricing" and isinstance(current, list) and isinstance(value, list):
+        return any(
+            _rate_block_changes_billability(old, new)
+            for old, new in zip(_TIER_ROWS.validate_python(current), _TIER_ROWS.validate_python(value))
+        )
+    return name == "off_peak_pricing" and _rate_block_changes_billability(current, value)
+
+
+def _rate_block_changes_billability(current: object, value: object) -> bool:
+    if not isinstance(current, Mapping) or not isinstance(value, Mapping):
         return False
     # Python equates False and True with 0 and 1, but billing rejects boolean rates.
-    old_rates: Final = _WINDOW_RATES.validate_python(current)
-    new_rates: Final = _WINDOW_RATES.validate_python(value)
+    old_rates: Final = _RATE_BLOCK.validate_python(current)
+    new_rates: Final = _RATE_BLOCK.validate_python(value)
     return any(isinstance(rate, bool) != isinstance(new_rates.get(key), bool) for key, rate in old_rates.items())
 
 

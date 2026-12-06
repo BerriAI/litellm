@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use litellm_cost::money::UnitPrice;
+use litellm_cost::price::ServiceTier;
 use litellm_cost::schedule::{UtcWindow, Weekday};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -34,6 +35,7 @@ pub struct OffPeakBlock {
     pub windows: Option<Vec<OffPeakWindow>>,
     pub weekday_timezone: Option<String>,
     pub prices: Vec<FlatPrice>,
+    pub(crate) registered_reasoning_by_tier: Option<BTreeMap<ServiceTier, UnitPrice>>,
 }
 
 /// One UTC window or a list of them.
@@ -222,6 +224,9 @@ impl Reader<'_> {
                 "hours_utc" => block.hours_utc = self.utc_hours(child_path, value),
                 "windows" => block.windows = self.off_peak_windows(child_path, value),
                 "weekday_timezone" => block.weekday_timezone = self.value(child_path, value),
+                "_registered_reasoning_by_tier" => {
+                    block.registered_reasoning_by_tier = self.value(child_path, value);
+                }
                 _ => block
                     .prices
                     .extend(self.block_price(name, key, child_path, value)),
