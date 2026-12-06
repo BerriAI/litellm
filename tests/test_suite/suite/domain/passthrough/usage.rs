@@ -1848,11 +1848,3 @@ fn usage_parser_watsonx_extracts_tokens_or_units() {
         Unparsed::UsageAbsent
     );
 }
-
-#[test]
-fn jsonpath_reads_cost_only_when_the_cost_field_is_configured() {
-    let spec = |value| JsonUsageSpec::from_value(&value).unwrap();
-    assert!(spec(json!({"cost": "$.cost"})).reads_cost());
-    assert!(spec(json!({"cost": "$.cost", "input_tokens": "$.in"})).reads_cost());
-    assert!(!spec(json!({"input_tokens": "$.in", "model": "$.model"})).reads_cost());
-}

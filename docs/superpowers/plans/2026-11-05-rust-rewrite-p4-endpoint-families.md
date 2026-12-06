@@ -1156,3 +1156,16 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 ### 双向审查结论（ruling 100 补行）
 
 **核对范围**：本节一行与设计 §8.2 E-T21-5 段 ruling 100 回写的 ①。**正向**：有一行；上节 ruling 97 补行中"`session.update` 收紧未改"的不匹配项由本行关闭。**反向**：只追加该实现，可追溯。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 106，passthrough-pricing lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.9 配置定义的 passthrough ruling 106 写入校验：任一用量解析器要求 `max_cost_per_request > 0`，缺失或为 0 时 422（字段 `max_cost_per_request`） | `passthrough::config::validate` 的 `ConfigError::UsageParserUncapped`（取代 ruling 78 的 `ReportedCostUncapped`，删除 `JsonUsageSpec::reads_cost`），`admin::passthrough::config_failure` 映射；测试 `http_identity::admin_passthrough::usage_parser_without_positive_max_cost_is_refused_on_create_and_patch` | 已实现，待编译验证 |
+| §8.18.9 ruling 106 存量行：路由表重载时丢弃并记 WARN `passthrough_endpoint_uncapped` | `PassthroughConfigService::reload`；测试 `app::passthrough::config::usage_parser_without_positive_max_cost_is_refused_at_write_and_dropped_at_reload` | 已实现，待编译验证 |
+| §8.18.9 ruling 106 结算：无价或未知模型按上限 `declared`，从不为 0；有价解析不超过上限 | 无代码改动（上限 > 0 后 `Rater` 的 `bound` 与 `max` 即该上限）；测试 `app::passthrough::usage::unpriced_or_unknown_model_parse_settles_declared_at_the_max_cost_never_zero`，既有 `parser_mismatch_does_not_charge_more_than_declared_max_cost` | 已实现，待编译验证 |
+| §6.4 OD-15 ruling 78 段"只读 token 计数的解析器不受此限" | 回写为 ruling 106 作废该句；`app::passthrough::core::unresolvable_cost_under_hard_budget_is_unboundable_402` 改为内置 provider 形态的 Unboundable | 已回写 |
+
+### 双向审查结论（ruling 106 补行）
+
+**核对范围**：本节四行与设计 §8.18.9 ruling 106 条、§6.4 OD-15 条 ruling 106 注。**正向**：写入校验、重载丢弃、结算三项各有一行与用例。**反向**：改动文件（`app/passthrough/config.rs`、`app/admin/passthrough.rs`、`domain/passthrough/usage/jsonpath.rs` 删除 `reads_cost`）都追溯到上表。**不匹配清单**：内置 provider 路由在请求推导不出上界时仍以 `max_cost_per_request_missing` 只在硬预算下拒绝，不在 ruling 106 范围内，见 lane 报告 DESIGN-GAP。

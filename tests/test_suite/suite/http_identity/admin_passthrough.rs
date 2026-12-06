@@ -1126,11 +1126,11 @@ fn cloud_provider_passthrough_rows_are_served_or_waived_with_a_reason() {
     super::admin_parity::check(&["g11-provider-passthrough"]);
 }
 
-/// A usage parser that settles on the upstream's reported cost is the administrator's exception to
-/// ruling 23 and is always capped (user ruling 78): without `max_cost_per_request` it is refused on
-/// create and on patch, with one it is accepted, and a parser that reads only tokens needs none.
+/// Every usage parser is capped at a positive `max_cost_per_request`: one that reads the reported
+/// cost (user ruling 78) and one that reads only tokens (ruling 106). Without a cap, or with a cap
+/// of 0, it is refused on create and on patch; with one it is accepted.
 #[tokio::test]
-async fn cost_usage_parser_without_max_cost_is_refused() {
+async fn usage_parser_without_positive_max_cost_is_refused_on_create_and_patch() {
     let rig = AdminRig::new("pt_cost_uncapped").await;
     let admin = platform(&rig).await;
     let uri = "/admin/v1/passthrough-endpoints";
@@ -1158,6 +1158,27 @@ async fn cost_usage_parser_without_max_cost_is_refused() {
 
     let mut tokens = endpoint(None, "/vendor/tokens", UPSTREAM);
     tokens["usage_parser"] = json!({"input_tokens": "$.usage.in"});
-    let (status, _) = post(&rig, &admin, uri, "c3", &tokens).await;
+    let (status, refused) = post(&rig, &admin, uri, "c3", &tokens).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_path(&refused), "max_cost_per_request");
+    let mut zero_cap = tokens.clone();
+    zero_cap["max_cost_per_request"] = json!("0");
+    let (status, refused) = post(&rig, &admin, uri, "c4", &zero_cap).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_path(&refused), "max_cost_per_request");
+    let mut capped_tokens = tokens.clone();
+    capped_tokens["max_cost_per_request"] = json!("0.5");
+    let (status, made) = post(&rig, &admin, uri, "c5", &capped_tokens).await;
     assert_eq!(status, StatusCode::CREATED);
+    let tokens_uri = format!("{uri}/{}", made["id"].as_str().unwrap());
+    let (status, body) = patch(
+        &rig,
+        &admin,
+        &tokens_uri,
+        Some("\"1\""),
+        &json!({"max_cost_per_request": "0"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_path(&body), "max_cost_per_request");
 }

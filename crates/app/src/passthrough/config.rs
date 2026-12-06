@@ -36,10 +36,11 @@ pub enum ConfigError {
     CredentialNotOwned,
     #[error("the cost settings are not acceptable: {0}")]
     Cost(&'static str),
-    /// A usage parser that settles on the upstream's reported cost is the administrator's
-    /// exception to ruling 23 and is always capped (user ruling 78).
-    #[error("a usage parser that reads the cost needs max_cost_per_request")]
-    ReportedCostUncapped,
+    /// An endpoint with a usage parser settles on what the response says, so it is always capped
+    /// at a positive `max_cost_per_request`: a reported cost (ruling 78) or a priced parse never
+    /// settles above it, and an unpriced or unknown model settles at it, never at 0 (ruling 106).
+    #[error("an endpoint with a usage parser needs a max_cost_per_request above 0")]
+    UsageParserUncapped,
     #[error("a header name is not valid")]
     HeaderName,
     #[error("the usage parser is not acceptable: {0}")]
@@ -112,11 +113,14 @@ pub fn validate(draft: &EndpointDraft) -> Result<Url, ConfigError> {
     PassthroughRoute::configured(&draft.path, &draft.methods, draft.include_subpath)?;
     let url = check_target(&draft.target)?;
     check_headers(&draft.allowed_headers)?;
-    if let Some(spec) = &draft.usage_parser
-        && JsonUsageSpec::from_value(spec)?.reads_cost()
-        && draft.max_cost_per_request.is_none()
-    {
-        return Err(ConfigError::ReportedCostUncapped);
+    if let Some(spec) = &draft.usage_parser {
+        JsonUsageSpec::from_value(spec)?;
+        if !draft
+            .max_cost_per_request
+            .is_some_and(|max| max > Decimal::ZERO)
+        {
+            return Err(ConfigError::UsageParserUncapped);
+        }
     }
     if draft.cost_per_request.is_sign_negative() && !draft.cost_per_request.is_zero() {
         return Err(ConfigError::Cost("negative cost_per_request"));
@@ -282,6 +286,11 @@ impl PassthroughConfigService {
             .iter()
             .filter_map(|row| match PassthroughTarget::from_row(row, self.default_body_limit) {
                 Ok(target) => Some(Arc::new(target)),
+                // A row stored before ruling 106 required the cap: not served until it is capped.
+                Err(error @ ConfigError::UsageParserUncapped) => {
+                    tracing::warn!(event = "passthrough_endpoint_uncapped", endpoint = %row.id, %error);
+                    None
+                }
                 Err(error) => {
                     tracing::error!(event = "passthrough_endpoint_invalid", endpoint = %row.id, %error);
                     None
