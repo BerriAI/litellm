@@ -1,7 +1,9 @@
 //! Hardened container manifests, the egress proxy and the gateway client (plan P7 Tasks 33, 35,
-//! 36). Container creation itself needs Docker or a cluster and is live debt (G18, G19).
+//! 36), the start refusal of the Docker and Kubernetes backends, and the live cases of container
+//! creation (G18, G19) and of the Linux rlimits of the `exec-limited` helper (plan OD-3).
 
 use std::net::IpAddr;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,8 +20,10 @@ use litellm_sandbox_runner::backend::docker::{DockerPolicy, check_image, contain
 use litellm_sandbox_runner::backend::kubernetes::{
     KubernetesPolicy, network_policy_manifest, pod_manifest, secret_manifest,
 };
+use litellm_sandbox_runner::backend::limits_helper::{LimitArgs, SUBCOMMAND, limit_flags};
 use litellm_sandbox_runner::egress::serve_proxy;
 use litellm_sandbox_runner::token::{JtiCache, RequestToken, TokenError};
+use litellm_test_suite::live;
 use litellm_test_suite::runner_harness::{
     RigOptions, RunnerRig, fixture_spec, image_spec, instance_key,
 };
@@ -32,6 +36,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
+
+use super::binary::binary;
 
 const DIGEST: &str = "registry.example.com/team/server@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -198,6 +204,171 @@ fn kubernetes_network_policy_is_default_deny_and_drops_metadata_and_cluster_addr
         none["spec"]["egress"],
         json!([]),
         "no targets means deny all"
+    );
+}
+
+/// [用户裁定 2026-12-06：ruling 95] The Docker and Kubernetes backends are waived for this launch:
+/// a runner configured with either one refuses to start (fail closed), never runs a nominal one.
+#[tokio::test(flavor = "multi_thread")]
+async fn docker_and_kubernetes_backends_are_refused_at_start() {
+    for (case, backend) in [
+        ("sbx_refused_docker", "docker"),
+        ("sbx_refused_kubernetes", "kubernetes"),
+    ] {
+        let options = RigOptions {
+            backend,
+            ..RigOptions::default()
+        };
+        match RunnerRig::start(case, options).await {
+            Ok(rig) => {
+                rig.stop().await;
+                panic!("the runner started with the `{backend}` backend");
+            }
+            Err(error) => {
+                let refusal = format!("the backend `{backend}` is not available in this build");
+                assert!(error.to_string().contains(&refusal), "{backend}: {error}");
+            }
+        }
+    }
+}
+
+/// The live cases of the waived backends (register G18 Docker, G19 Kubernetes; ruling 95). They
+/// skip without their environment (`local`) and fail without it in `release`. With it they fail on
+/// the waiver: the runner refuses the backend at start, and the container assertions are written
+/// together with the backend (follow-up task D8 of the 2026-12-06 audit), never before it.
+fn waived_backend_case(test: &str, variable: &str, backend: &str) {
+    if live::require(test, &[variable]).unwrap().is_none() {
+        return;
+    }
+    panic!(
+        "{test}: the {backend} sandbox backend is waived for launch (ruling 95) and refused at \
+         start; follow-up task D8 builds it together with this case's assertions"
+    );
+}
+
+#[test]
+fn docker_container_has_limits_readonly_rootfs_no_caps_and_no_new_privileges() {
+    waived_backend_case(
+        "sandbox_runner::backends::docker_container_has_limits_readonly_rootfs_no_caps_and_no_new_privileges",
+        "LITELLM_TEST_DOCKER",
+        "docker",
+    );
+}
+
+#[test]
+fn docker_egress_default_denies_and_allowlist_connect_works_and_metadata_is_blocked() {
+    waived_backend_case(
+        "sandbox_runner::backends::docker_egress_default_denies_and_allowlist_connect_works_and_metadata_is_blocked",
+        "LITELLM_TEST_DOCKER",
+        "docker",
+    );
+}
+
+#[test]
+fn kubernetes_pod_security_context_and_network_policy_are_applied() {
+    waived_backend_case(
+        "sandbox_runner::backends::kubernetes_pod_security_context_and_network_policy_are_applied",
+        "LITELLM_TEST_K8S_KUBECONFIG",
+        "kubernetes",
+    );
+}
+
+#[test]
+fn kubernetes_egress_blocks_metadata_and_cluster_services_even_if_listed() {
+    waived_backend_case(
+        "sandbox_runner::backends::kubernetes_egress_blocks_metadata_and_cluster_services_even_if_listed",
+        "LITELLM_TEST_K8S_KUBECONFIG",
+        "kubernetes",
+    );
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// The soft and hard value of the `/proc/self/limits` row that starts with `row`.
+fn proc_limit(limits: &str, row: &str) -> (String, String) {
+    let rest = limits
+        .lines()
+        .find_map(|line| line.strip_prefix(row))
+        .unwrap_or_else(|| panic!("no `{row}` row in:\n{limits}"));
+    let mut fields = rest.split_whitespace();
+    let soft = fields.next().unwrap_or_default().to_owned();
+    let hard = fields.next().unwrap_or_default().to_owned();
+    (soft, hard)
+}
+
+/// Plan OD-3: the `exec-limited` helper sets `RLIMIT_AS` and `RLIMIT_NPROC` on Linux only, so on
+/// any other host the case records a skip in `local` mode and fails in `release`, never counting
+/// as passed. On Linux the program the helper replaces itself with carries every limit in the
+/// kernel's own table, and an address space below what a program maps keeps it from running.
+#[test]
+fn resource_limits_are_enforced_on_linux() {
+    let test = "sandbox_runner::backends::resource_limits_are_enforced_on_linux";
+    let missing: &[&str] = if cfg!(target_os = "linux") {
+        &[]
+    } else {
+        &["a Linux host"]
+    };
+    if !live::evaluate(
+        live::mode().unwrap(),
+        test,
+        missing,
+        live::skip_log().unwrap(),
+    )
+    .unwrap()
+    {
+        return;
+    }
+    let runner = binary();
+    assert!(
+        runner.exists(),
+        "build the runner first: cargo build --release -p litellm-sandbox-runner --bin sandbox-runner ({})",
+        runner.display()
+    );
+    // A process limit above what the test account already runs: execve refuses an account that is
+    // over its RLIMIT_NPROC.
+    let limits = LimitArgs {
+        cpu_secs: 7,
+        address_space_bytes: 512 * MIB,
+        nproc: 4096,
+        nofile: 96,
+        fsize_bytes: 2 * MIB,
+    };
+    let run = |limits: &LimitArgs| {
+        Command::new(&runner)
+            .arg(SUBCOMMAND)
+            .args(limit_flags(limits))
+            .args(["--", "/bin/cat", "/proc/self/limits"])
+            .output()
+            .unwrap()
+    };
+    let read = run(&limits);
+    assert!(
+        read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    let table = String::from_utf8_lossy(&read.stdout);
+    for (row, value) in [
+        ("Max cpu time", 7),
+        ("Max file size", 2 * MIB),
+        ("Max processes", 4096),
+        ("Max open files", 96),
+        ("Max address space", 512 * MIB),
+    ] {
+        let expected = value.to_string();
+        assert_eq!(
+            proc_limit(&table, row),
+            (expected.clone(), expected),
+            "{row}"
+        );
+    }
+    let starved = run(&LimitArgs {
+        address_space_bytes: MIB,
+        ..limits
+    });
+    assert!(
+        !starved.status.success(),
+        "a 1 MiB address space must keep /bin/cat from running"
     );
 }
 

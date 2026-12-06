@@ -19,7 +19,7 @@ use ulid::Ulid;
 
 use super::backends::client_for;
 
-fn binary() -> std::path::PathBuf {
+pub(super) fn binary() -> std::path::PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
     exe.parent()
         .and_then(std::path::Path::parent)
