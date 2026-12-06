@@ -637,16 +637,22 @@ where
         Ok(session)
     }
 
-    async fn terms_of(&self, session: &StoredHarnessSession) -> Result<SandboxTerms, SessionError> {
-        let profile = self
-            .profiles
+    async fn profile_of(
+        &self,
+        session: &StoredHarnessSession,
+    ) -> Result<litellm_ports::platform::StoredSandboxProfile, SessionError> {
+        self.profiles
             .get(session.profile)
             .await
             .map_err(|error| {
                 tracing::error!(event = "harness_profile_lookup_failed", %error);
                 SessionError::Unavailable
             })?
-            .ok_or(SessionError::Unavailable)?;
+            .ok_or(SessionError::Unavailable)
+    }
+
+    async fn terms_of(&self, session: &StoredHarnessSession) -> Result<SandboxTerms, SessionError> {
+        let profile = self.profile_of(session).await?;
         Ok(SandboxTerms {
             profile: session.profile,
             max_session_seconds: profile.profile.max_session_seconds,
@@ -706,6 +712,7 @@ where
         &self,
         principal: &SessionCaller,
         id: HarnessSessionId,
+        timeout_secs: Option<u32>,
     ) -> Result<StoredHarnessSession, SessionError> {
         let session = self.visible_session(principal, id).await?;
         if session.owner_principal != principal.identity {
@@ -713,6 +720,14 @@ where
         }
         if session.billing.is_none() {
             return Err(SessionError::NoTurnBudget);
+        }
+        if let Some(asked) = timeout_secs {
+            let cap = self.profile_of(&session).await?.profile.max_turn_seconds;
+            if asked > cap {
+                return Err(SessionError::Invalid(format!(
+                    "timeout_s {asked} is above the profile's max_turn_seconds {cap}"
+                )));
+            }
         }
         match self
             .sessions

@@ -10,7 +10,7 @@ use litellm_domain::ids::OrgId;
 use litellm_domain::mcp::stdio::Resources;
 use litellm_domain::sandbox::harness_wire::{
     FileChangeKind, HarnessCreateBody, HarnessEventWire, HarnessSessionReply, HarnessTurnBody,
-    StopReason,
+    StopReason, TURN_LIMITS_REFUSED,
 };
 use litellm_domain::sandbox::wire::WireResources;
 use litellm_sandbox_runner::harness::events::Decision;
@@ -804,13 +804,74 @@ async fn max_turn_seconds_is_enforced() {
         .create(&body, SecretValue::new(TOKEN))
         .await
         .unwrap();
-    let done = finished(&rig.run_with(id, "go", Some(3600), None).await);
+    let done = finished(&rig.run_with(id, "go", None, None).await);
     assert_eq!(done.stop, StopReason::Timeout);
     assert!(
         done.elapsed_ms >= 1000 && done.elapsed_ms < 10_000,
         "{}",
         done.elapsed_ms
     );
+}
+
+fn turn_body(timeout_secs: Option<u32>, max_turns: Option<u32>) -> HarnessTurnBody {
+    HarnessTurnBody {
+        prompt: "go".to_owned(),
+        max_turns,
+        timeout_secs,
+    }
+}
+
+#[tokio::test]
+async fn harness_turn_timeout_above_max_turn_seconds_is_refused_and_starts_no_turn() {
+    let rig = Rig::start("harness_turn_timeout_cap", &["claude"]);
+    let id = Ulid::new();
+    rig.create(id, "claude_code", "full").await.unwrap();
+
+    let refused = rig
+        .sessions
+        .start_turn(rig.org, id, &turn_body(Some(31), None))
+        .await
+        .err();
+
+    assert_eq!(refused, Some(HarnessError::Invalid(TURN_LIMITS_REFUSED)));
+    let reply = rig.sessions.get(rig.org, id).unwrap();
+    assert_eq!((reply.state.as_str(), reply.turns), ("ready", 0));
+    script(
+        &rig.bin,
+        "claude",
+        &json!({"turns": [claude_turn(&rig.rec_pattern("claude"), "at the cap")]}),
+    );
+    let done = finished(&rig.run_with(id, "go", Some(30), None).await);
+    assert_eq!(done.stop, StopReason::Done);
+}
+
+#[tokio::test]
+async fn harness_turn_max_turns_above_the_session_cap_is_refused_and_starts_no_turn() {
+    let rig = Rig::start("harness_turn_max_turns_cap", &["claude"]);
+    let mut body = rig.body(Ulid::new(), "claude_code", "full");
+    body.max_turns = Some(3);
+    let id: Ulid = body.session_id.parse().unwrap();
+    rig.sessions
+        .create(&body, SecretValue::new(TOKEN))
+        .await
+        .unwrap();
+
+    let refused = rig
+        .sessions
+        .start_turn(rig.org, id, &turn_body(None, Some(4)))
+        .await
+        .err();
+
+    assert_eq!(refused, Some(HarnessError::Invalid(TURN_LIMITS_REFUSED)));
+    let reply = rig.sessions.get(rig.org, id).unwrap();
+    assert_eq!((reply.state.as_str(), reply.turns), ("ready", 0));
+    script(
+        &rig.bin,
+        "claude",
+        &json!({"turns": [claude_turn(&rig.rec_pattern("claude"), "at the cap")]}),
+    );
+    let done = finished(&rig.run_with(id, "go", None, Some(3)).await);
+    assert_eq!(done.stop, StopReason::Done);
 }
 
 #[tokio::test]

@@ -14,7 +14,7 @@ use litellm_domain::mcp::stdio::{EgressTarget, Resources};
 use litellm_domain::sandbox::egress::EgressPolicy;
 use litellm_domain::sandbox::harness::{Harness, Permission};
 use litellm_domain::sandbox::harness_wire::{
-    HarnessCreateBody, HarnessEventWire, HarnessSessionReply, HarnessTurnBody,
+    HarnessCreateBody, HarnessEventWire, HarnessSessionReply, HarnessTurnBody, TURN_LIMITS_REFUSED,
 };
 use litellm_domain::sandbox::session::{HarnessSessionState, SessionEvent, transition};
 use litellm_util::secret::SecretValue;
@@ -523,16 +523,17 @@ impl HarnessSessions {
         if body.prompt.is_empty() || body.prompt.len() > MAX_PROMPT_BYTES {
             return Err(HarnessError::Invalid("prompt"));
         }
-        if body.max_turns == Some(0) || body.timeout_secs == Some(0) {
-            return Err(HarnessError::Invalid("turn limits"));
-        }
-        let max_turns = match (session.max_turns, body.max_turns) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let timeout_secs = body
+        let above_cap = matches!(
+            (body.max_turns, session.max_turns),
+            (Some(asked), Some(cap)) if asked > cap
+        ) || body
             .timeout_secs
-            .map_or(session.max_turn_secs, |t| t.min(session.max_turn_secs));
+            .is_some_and(|asked| asked > session.max_turn_secs);
+        if body.max_turns == Some(0) || body.timeout_secs == Some(0) || above_cap {
+            return Err(HarnessError::Invalid(TURN_LIMITS_REFUSED));
+        }
+        let max_turns = body.max_turns.or(session.max_turns);
+        let timeout_secs = body.timeout_secs.unwrap_or(session.max_turn_secs);
         let cancel = CancellationToken::new();
         let native = {
             let mut inner = session.lock();

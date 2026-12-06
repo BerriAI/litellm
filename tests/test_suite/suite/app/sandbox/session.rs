@@ -66,6 +66,7 @@ pub(super) struct FakeRunner {
     pub(super) alive_state: Mutex<Option<String>>,
     pub(super) approvals: Mutex<Vec<(String, bool)>>,
     pub(super) files: Mutex<Vec<String>>,
+    pub(super) turn_refusal: Mutex<Option<String>>,
 }
 
 /// What the next turn on the runner does: the events it emits, then it ends or stays silent.
@@ -139,6 +140,15 @@ impl HarnessRunner for Runner {
         &self,
         _request: &HarnessTurnRequest,
     ) -> Result<HarnessEventStream, RunnerError> {
+        if let Some(code) = self
+            .0
+            .turn_refusal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            return Err(RunnerError::Rejected(code));
+        }
         let script = self
             .0
             .script
@@ -958,12 +968,12 @@ async fn second_turn_while_one_is_running_is_refused() {
             .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
             .await
             .unwrap();
-        let running = env.svc.begin_turn(&env.caller, session.id).await.unwrap();
+        let running = env.svc.begin_turn(&env.caller, session.id, None).await.unwrap();
         assert_eq!(running.status, HarnessSessionState::Running);
         assert!(running.turn_started_at.is_some());
         let second = env
             .svc
-            .begin_turn(&env.caller, session.id)
+            .begin_turn(&env.caller, session.id, None)
             .await
             .unwrap_err();
         assert_eq!(second, SessionError::TurnInProgress);
@@ -981,7 +991,7 @@ async fn a_settled_turn_moves_the_billing_cursor_and_returns_the_session_to_idle
             .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
             .await
             .unwrap();
-        env.svc.begin_turn(&env.caller, session.id).await.unwrap();
+        env.svc.begin_turn(&env.caller, session.id, None).await.unwrap();
         let next = armed();
         *env.billing.turn.lock().unwrap() = Some(TurnSettlement::Settled {
             charged_seconds: 7,
@@ -1011,7 +1021,7 @@ async fn a_turn_after_which_nothing_is_reserved_ends_the_session_and_revokes_its
             .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
             .await
             .unwrap();
-        env.svc.begin_turn(&env.caller, session.id).await.unwrap();
+        env.svc.begin_turn(&env.caller, session.id, None).await.unwrap();
         *env.billing.turn.lock().unwrap() = Some(TurnSettlement::Settled {
             charged_seconds: 3600,
             clamped: false,
@@ -1030,7 +1040,7 @@ async fn a_turn_after_which_nothing_is_reserved_ends_the_session_and_revokes_its
         );
         let refused = env
             .svc
-            .begin_turn(&env.caller, session.id)
+            .begin_turn(&env.caller, session.id, None)
             .await
             .unwrap_err();
         assert_eq!(refused, SessionError::NoTurnBudget);
@@ -1135,7 +1145,7 @@ async fn turn_seconds_are_held_to_the_time_the_turn_has_been_open() {
             .create(&env.caller, env.request(Harness::ClaudeCode, &[]))
             .await
             .unwrap();
-        env.svc.begin_turn(&env.caller, session.id).await.unwrap();
+        env.svc.begin_turn(&env.caller, session.id, None).await.unwrap();
         env.svc
             .end_turn(&env.caller, session.id, &report(0, 100_000))
             .await
