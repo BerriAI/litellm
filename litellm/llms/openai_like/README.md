@@ -76,7 +76,10 @@ That's it! The provider will be automatically loaded and available.
     // background: true request with a queued run instead of the reply, so chat
     // completions bridged to it refuse background unless the call streams
     "special_handling": {
-      "convert_content_list_to_string": true
+      "convert_content_list_to_string": true,
+      // fail when the provider's own key is missing instead of
+      // falling back to OPENAI_API_KEY / litellm.api_key
+      "require_api_key": true
     },
 
     // Optional: Capabilities every model of this provider has, used when a
