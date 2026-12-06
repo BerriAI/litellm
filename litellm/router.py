@@ -534,6 +534,7 @@ _DeploymentT = TypeVar("_DeploymentT", bound=Mapping[str, object])
 
 _ALIAS_PARAMS_NEVER_FORWARDED: Final = frozenset({"model", "api_base", "api_key", "api_version"})
 _ALIAS_MARKER_FORWARDED_PARAMS_KWARG: Final = "_alias_marker_forwarded_params"
+_EFFORT_NONE_TIER_PIN_KWARG: Final = "_effort_none_tier_pin"
 _CLAUDE_CODE_SESSION_ID_RE: Final = re.compile(r"^[a-zA-Z0-9_\-]{8,}$")
 _CLAUDE_CODE_SESSION_ROUTER_TTL_SECONDS: Final = 3600
 CLAUDE_CODE_SESSION_ROUTER_BINDING_TARGET: Final = "claude_code_session_router_binding"
@@ -4670,6 +4671,11 @@ class Router:
             deployment=deployment, forwarded_keys=kwargs.pop(_ALIAS_MARKER_FORWARDED_PARAMS_KWARG, ())
         ):
             kwargs.pop(key, None)
+        if kwargs.pop(_EFFORT_NONE_TIER_PIN_KWARG, False):
+            Router._drop_clear_thinking_edits_the_deployment_cannot_keep(
+                cast(DeploymentTypedDict, deployment),  # cast-ok: selection returns a router deployment
+                cast(MutableMapping[str, object], kwargs),  # cast-ok: kwargs keys are param names
+            )
         self._merge_tools_from_deployment(deployment=deployment, kwargs=kwargs, defaults=self.default_litellm_params)
 
         model_info = deployment.get("model_info", {}).copy()
@@ -14793,7 +14799,7 @@ class Router:
         self,
         model: str,
         tier_litellm_params: Mapping[str, object] | None,
-        request_kwargs: dict,
+        request_kwargs: dict[str, object],
         responses_call: bool,
     ) -> bool:
         """Apply a routing strategy's per-tier litellm_params on top of the request and report
@@ -14807,6 +14813,8 @@ class Router:
         )
         self._drop_client_carriers_a_tier_pin_supersedes(request_kwargs, surface_tier_params)
         request_kwargs.update(surface_tier_params)
+        if surface_tier_params.get("reasoning_effort") == "none":
+            request_kwargs.update(((_EFFORT_NONE_TIER_PIN_KWARG, True),))
         return not OUTPUT_TOKEN_CEILING_PARAMS.isdisjoint(surface_tier_params)
 
     @staticmethod
@@ -14837,6 +14845,31 @@ class Router:
         for carrier in OUTPUT_TOKEN_CEILING_PARAMS:
             request_kwargs.pop(carrier, None)
         request_kwargs.update(callers_ceiling)
+
+    @staticmethod
+    def _drop_clear_thinking_edits_the_deployment_cannot_keep(
+        deployment: DeploymentTypedDict,
+        kwargs: MutableMapping[str, object],  # mutable-ok: removes the edit from the attempt's request in place
+    ) -> None:
+        from litellm.llms.anthropic.common_utils import (
+            drop_clear_thinking_edits,
+            effort_none_pin_drops_clear_thinking_edits,
+        )
+
+        try:
+            model, custom_llm_provider = Router._capability_model_and_provider(
+                deployment["litellm_params"], deployment["model_name"]
+            )
+        except Exception:  # noqa: BLE001  # best-effort lookup: an unresolvable provider has no edit rules to apply
+            return
+        if effort_none_pin_drops_clear_thinking_edits(
+            model, custom_llm_provider, kwargs, kwargs.get("max_tokens")
+        ) and drop_clear_thinking_edits(kwargs):
+            verbose_router_logger.warning(
+                "litellm.router.py: removed the clear_thinking context-management edit for model=%s because its "
+                "tier pins reasoning_effort=none and this deployment does not think under that pin",
+                model,
+            )
 
     @staticmethod
     def _drop_client_carriers_a_tier_pin_supersedes(
