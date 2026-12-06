@@ -2800,6 +2800,9 @@ class CustomStreamWrapper:
     def __next__(self) -> "ModelResponseStream":
         if self._closed:
             raise StopIteration
+        if self.sent_stream_usage:
+            self.close()
+            raise StopIteration
         cache_hit = False
         if self.custom_llm_provider is not None and self.custom_llm_provider == "cached_response":
             cache_hit = True
@@ -2896,7 +2899,6 @@ class CustomStreamWrapper:
             if self.sent_last_chunk is True:
                 complete_streaming_response: Final = self._build_complete_streaming_response()
                 response = self._new_usage_chunk()
-                logs_stream_end: Final = not self.sent_stream_usage
                 if complete_streaming_response is not None:
                     self._propagate_usage_cost_to_hidden_params(
                         complete_streaming_response, self.custom_llm_provider, self.chunks
@@ -2921,13 +2923,12 @@ class CustomStreamWrapper:
                         processed_chunk=_cache_copy,
                         cache_hit=cache_hit,
                     )
-                    if logs_stream_end:
-                        executor.submit(
-                            _with_agent_context(self.logging_obj.stream_end_success_handler),
-                            _log_copy,
-                            cache_hit,
-                        )
-                elif logs_stream_end:
+                    executor.submit(
+                        _with_agent_context(self.logging_obj.stream_end_success_handler),
+                        _log_copy,
+                        cache_hit,
+                    )
+                else:
                     executor.submit(
                         _with_agent_context(self.logging_obj.stream_end_success_handler), response, cache_hit
                     )
@@ -2947,7 +2948,7 @@ class CustomStreamWrapper:
                     if final_usage is not None:
                         self._last_returned_hidden_params["usage"] = final_usage
 
-                if self.sent_stream_usage is False and self.send_stream_usage is True:
+                if self.send_stream_usage:
                     self.sent_stream_usage = True
                     return response
                 self.close()
