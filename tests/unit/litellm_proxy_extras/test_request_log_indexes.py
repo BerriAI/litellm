@@ -25,6 +25,16 @@ INERT_MIGRATIONS: Final = (
 CALL_ID_INDEX: Final = RequestLogIndex(
     "LiteLLM_SpendLogs", "LiteLLM_SpendLogs_litellm_call_id_idx", '("litellm_call_id")'
 )
+NEW_PARTIAL_INDEX_DEFINITIONS: Final = (
+    (
+        "LiteLLM_ManagedObjectTable_unprocessed_created_id_idx",
+        ("created_at", "id"),
+        "(batch_processed = false)",
+    ),
+    ("LiteLLM_VerificationToken_key_alias_idx", ("key_alias",), "(key_alias IS NOT NULL)"),
+    ("LiteLLM_VerificationToken_auto_rotate_idx", ("key_rotation_at",), "(auto_rotate = true)"),
+    ("LiteLLM_TeamMembership_budget_id_idx", ("budget_id",), "(budget_id IS NOT NULL)"),
+)
 
 
 def _prisma_indexes_of(schema: str, model: str) -> frozenset[str]:
@@ -40,6 +50,10 @@ def _prisma_indexes_of(schema: str, model: str) -> frozenset[str]:
 
 
 class TestTheIndexList:
+    @pytest.mark.parametrize("index", REQUEST_LOG_INDEXES, ids=lambda index: index.name)
+    def test_index_names_fit_the_postgres_identifier_byte_limit(self, index: RequestLogIndex) -> None:
+        assert len(index.name.encode()) <= 63
+
     def test_every_migration_job_index_is_declared_in_the_prisma_schema_under_the_same_name(self):
         schema: Final = SCHEMA.read_text()
         for index in REQUEST_LOG_INDEXES:
@@ -115,6 +129,14 @@ class TestPartitionIndexName:
 
 
 class TestColumns:
+    @pytest.mark.parametrize("name, columns, predicate", NEW_PARTIAL_INDEX_DEFINITIONS)
+    def test_partial_indexes_keep_their_key_columns_and_exact_predicate(
+        self, name: str, columns: tuple[str, ...], predicate: str
+    ) -> None:
+        index: Final = next(index for index in REQUEST_LOG_INDEXES if index.name == name)
+        assert index.columns == columns
+        assert index.predicate == predicate
+
     def test_predicate_columns_are_not_index_keys(self):
         index: Final = RequestLogIndex(
             "users", "restricted", '("user_id") WHERE ("blocked" OR "budget_id" IS NOT NULL)'
@@ -142,6 +164,16 @@ DRIFT_WITH_BOTH_INDEXES: Final = (
 
 
 class TestFilterRequestLogIndexDiff:
+    @pytest.mark.parametrize("name", tuple(definition[0] for definition in NEW_PARTIAL_INDEX_DEFINITIONS))
+    @pytest.mark.parametrize("prefix", ("DROP INDEX ", "DROP INDEX IF EXISTS ", 'DROP INDEX CONCURRENTLY "public".'))
+    def test_new_partial_index_drops_preserve_nonpartial_drops_and_other_ddl(self, name: str, prefix: str) -> None:
+        retained: Final = """\
+DROP INDEX "LiteLLM_SpendLogs_litellm_call_id_idx";
+ALTER TABLE "LiteLLM_EndUserTable" ADD COLUMN alias TEXT;
+CREATE INDEX "unrelated_idx" ON "LiteLLM_TeamMembership"("user_id");
+"""
+        assert filter_request_log_index_diff(f'{prefix}"{name}";' + retained) == retained
+
     @pytest.mark.parametrize("prefix", ("DROP INDEX ", "DROP INDEX IF EXISTS ", 'DROP INDEX CONCURRENTLY "public".'))
     def test_partial_index_drops_are_removed_but_other_drift_survives(self, prefix: str):
         other: Final = 'ALTER TABLE "LiteLLM_EndUserTable" ADD COLUMN alias TEXT;'

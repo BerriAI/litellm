@@ -541,6 +541,7 @@ model LiteLLM_UserTable {
     invitations_updated LiteLLM_InvitationLink[] @relation("UpdatedBy")
     invitations_user    LiteLLM_InvitationLink[] @relation("UserId")
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
+    @@index([teams], type: Gin)
 }
 
 model LiteLLM_ObjectPermissionTable {
@@ -1044,6 +1045,7 @@ model LiteLLM_TeamMembership {
   budget_id String?
   litellm_budget_table LiteLLM_BudgetTable?   @relation(fields: [budget_id], references: [budget_id])
   @@id([user_id, team_id])
+  @@index([team_id])
 }
 
 model LiteLLM_OrganizationMembership {
