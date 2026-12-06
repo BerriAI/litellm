@@ -150,7 +150,7 @@ from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
 )
 from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
-from litellm.litellm_core_utils.tool_fields import raise_if_a_forced_hosted_tool_stays
+from litellm.litellm_core_utils.tool_fields import drop_policy, raise_if_a_forced_hosted_tool_stays
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm import BaseConfig, BaseImageGenerationConfig
 from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers, provider_oauth_token
@@ -5883,7 +5883,6 @@ def _bridge_params_without_unretrievable_background_run(
         unretrievable_background_run,
         without_background,
     )
-    from litellm.litellm_core_utils.tool_fields import drop_policy
     from litellm.responses.main import native_responses_dispatch
 
     if not requests_background_run(optional_params):
@@ -5929,6 +5928,7 @@ def _responses_bridge_optional_params(
         and chat_choice.get("type") == "function"
         and isinstance(chat_name, str)
         and bool(chat_name)
+        and "tool_choice" not in drop_policy(routing_kwargs).additional_drop_params
     )
     optional_params: Final = _bridge_params_without_unretrievable_background_run(
         {**mapped_params, "tool_choice": {"type": "function", "function": {"name": chat_name}}}

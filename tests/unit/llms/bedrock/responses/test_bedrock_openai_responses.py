@@ -18,6 +18,7 @@ from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
 
 import litellm
+from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.llms.bedrock.common_utils import bedrock_supports_openai_responses
 from litellm.llms.bedrock.responses.transformation import (
     BedrockOpenAIResponsesConfig,
@@ -747,14 +748,9 @@ class TestStoredResponseLifecycle:
         assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")
 
 
-@pytest.mark.parametrize(
-    ("drop", "extra_choice_fields"),
-    [(None, {}), (None, {"name": "lookup_size"}), ("tool_choice", {}), ("tool_choice.tool.name", {})],
-)
-def test_chat_named_tool_choice_selects_a_declared_responses_function(
-    respx_mock: respx.MockRouter, drop: str | None, extra_choice_fields: dict[str, str]
-) -> None:
-    route: Final = respx_mock.post("https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses").respond(
+@pytest.fixture
+def bedrock_responses_route(respx_mock: respx.MockRouter) -> respx.Route:
+    return respx_mock.post("https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses").respond(
         json={
             "id": "resp_test",
             "object": "response",
@@ -763,6 +759,15 @@ def test_chat_named_tool_choice_selects_a_declared_responses_function(
             "output": [{"type": "function_call", "name": "lookup_color", "call_id": "call_test", "arguments": "{}"}],
         }
     )
+
+
+@pytest.mark.parametrize(
+    ("drop", "extra_choice_fields"),
+    [(None, {}), (None, {"name": "lookup_size"}), ("tool_choice", {}), ("tool_choice.tool.name", {})],
+)
+def test_chat_named_tool_choice_selects_a_declared_responses_function(
+    bedrock_responses_route: respx.Route, drop: str | None, extra_choice_fields: dict[str, str]
+) -> None:
     name: Final = "lookup_color"
     litellm.completion(
         model=f"bedrock/{MODEL}",
@@ -774,7 +779,7 @@ def test_chat_named_tool_choice_selects_a_declared_responses_function(
         tool_choice={"type": "function", "function": {"name": name}, **extra_choice_fields},
         additional_drop_params=[drop] if drop else [],
     )
-    request: Final = json.loads(route.calls.last.request.content)
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
     assert name in [tool["name"] for tool in request["tools"]]
     if drop is None:
         assert request["tool_choice"] == {"type": "function", "name": name}
@@ -782,3 +787,21 @@ def test_chat_named_tool_choice_selects_a_declared_responses_function(
         assert "tool_choice" not in request
     else:
         assert name not in json.dumps(request.get("tool_choice"))
+
+
+@pytest.mark.parametrize("name", ["lookup_color", RESPONSE_FORMAT_TOOL_NAME])
+def test_dropped_choice_leaves_schema_tool_selection_intact(bedrock_responses_route: respx.Route, name: str) -> None:
+    for choice in (None, {"type": "function", "function": {"name": name}}):
+        litellm.completion(
+            model=f"bedrock/{MODEL}",
+            model_info={"mode": "responses"},
+            aws_region_name="us-east-1",
+            api_key="synthetic-bedrock-token",
+            messages=[{"role": "user", "content": "Return a color."}],
+            tools=[{"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}],
+            tool_choice=choice,
+            additional_drop_params=["tool_choice"],
+            response_format={"type": "json_schema", "json_schema": {"name": "shade", "schema": {"type": "object"}}},
+        )
+    omitted, explicitly_dropped = (json.loads(call.request.content) for call in bedrock_responses_route.calls)
+    assert explicitly_dropped["tool_choice"] == omitted["tool_choice"]
