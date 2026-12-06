@@ -31,6 +31,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     LiteLLMResponsesTransformationHandler,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.cost.shared.tool_call_cost_tracking import StandardBuiltInToolCostTracking
 from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT, ResponsesAPIResponse
@@ -392,6 +393,121 @@ async def test_bridged_chat_stream_is_logged_as_the_chat_completion_it_streamed(
     assert logged.payload["response_cost"] == litellm.completion_cost(
         completion_response=ResponsesAPIResponse.model_validate(response_body), model=model
     )
+
+
+def _responses_body_with_searches(model: str, searches: int) -> Mapping[str, object]:
+    search_calls: Final = tuple(
+        {
+            "type": "web_search_call",
+            "id": f"ws_logged_call_type_{index}",
+            "status": "completed",
+            "action": {"type": "search", "query": f"weather {index}"},
+        }
+        for index in range(searches)
+    )
+    return {**_searched_responses_body(model), "output": [*search_calls, _PONG_MESSAGE]}
+
+
+async def _served_reply(caller: str, request: Mapping[str, object]) -> object:
+    served: Final = await litellm.acompletion(**request) if caller == "acompletion" else litellm.completion(**request)
+    if not request["stream"]:
+        return served
+    assert isinstance(served, CustomStreamWrapper)
+    chunks: Final = [chunk async for chunk in served] if caller == "acompletion" else list(served)
+    return litellm.stream_chunk_builder(chunks)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+@pytest.mark.parametrize("caller", ["completion", "acompletion"])
+@_BRIDGED_PROVIDERS
+@pytest.mark.asyncio
+async def test_bridged_chat_reply_bills_every_web_search_that_ran(
+    monkeypatch: pytest.MonkeyPatch,
+    caller: str,
+    stream: bool,
+    model: str,
+    url: str,
+    provider_kwargs: Mapping[str, object],
+) -> None:
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _LoggedCallTypes()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    response_body: Final = _responses_body_with_searches(model, searches=3)
+    upstream_reply: Final = (
+        httpx.Response(200, text=_responses_sse(response_body), headers={"content-type": "text/event-stream"})
+        if stream
+        else httpx.Response(200, json=response_body)
+    )
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(url__startswith=url).mock(return_value=upstream_reply)
+        served: Final = await _served_reply(caller, _bridged_request(model, provider_kwargs, stream=stream))
+        logged: Final = await asyncio.to_thread(recorder.seen_by_caller[caller].get, timeout=10)
+
+    native_cost: Final = litellm.completion_cost(
+        completion_response=ResponsesAPIResponse.model_validate(response_body), model=model
+    )
+    unsearched_cost: Final = litellm.completion_cost(
+        completion_response=ResponsesAPIResponse.model_validate(_responses_body_with_searches(model, searches=0)),
+        model=model,
+    )
+    per_search_price: Final = StandardBuiltInToolCostTracking.get_default_cost_for_web_search(
+        litellm.get_model_info(model=model)
+    )
+    assert per_search_price > 0
+    assert native_cost - unsearched_cost == pytest.approx(3 * per_search_price)
+    assert isinstance(served, ModelResponse)
+    assert litellm.completion_cost(completion_response=served, model=model) == pytest.approx(native_cost)
+    assert logged.payload["response_cost"] == pytest.approx(native_cost)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+@pytest.mark.parametrize(
+    ("search_request", "sent_tool"),
+    [
+        ({"tools": [{"type": "web_search"}]}, "web_search"),
+        ({"web_search_options": {}}, "web_search"),
+        ({"tools": [{"type": "web_search_preview"}]}, "web_search_preview"),
+        ({"tools": [{"type": "web_search_preview_2025_03_11"}]}, "web_search_preview_2025_03_11"),
+    ],
+    ids=["web_search", "web_search_options", "web_search_preview", "web_search_preview_dated"],
+)
+@pytest.mark.asyncio
+async def test_bridged_chat_reply_bills_the_search_tool_it_sent(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, search_request: Mapping[str, object], sent_tool: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    row: Final = litellm.model_cost["gpt-4.1"]
+    assert row["web_search_tool_cost_per_query"] != row["search_context_cost_per_query"]
+    response_body: Final = {**_searched_responses_body("gpt-4.1"), "tools": [{"type": sent_tool}]}
+    upstream_reply: Final = (
+        httpx.Response(200, text=_responses_sse(response_body), headers={"content-type": "text/event-stream"})
+        if stream
+        else httpx.Response(200, json=response_body)
+    )
+    request: Final = {
+        "model": "openai/responses/gpt-4.1",
+        "messages": [{"role": "user", "content": "ping"}],
+        "api_key": "test-key",
+        "cache": {"no-cache": True},
+        "stream": stream,
+        **search_request,
+    }
+
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith="https://api.openai.com/v1/responses").mock(
+            return_value=upstream_reply
+        )
+        served: Final = await _served_reply("completion", request)
+
+    native_cost: Final = litellm.completion_cost(
+        completion_response=ResponsesAPIResponse.model_validate(response_body), model="openai/gpt-4.1"
+    )
+    sent_tools: Final = json.loads(upstream.calls.last.request.content)["tools"]
+    assert [tool["type"] for tool in sent_tools] == [sent_tool]
+    assert isinstance(served, ModelResponse)
+    assert litellm.completion_cost(completion_response=served) == pytest.approx(native_cost)
 
 
 @pytest.mark.parametrize(

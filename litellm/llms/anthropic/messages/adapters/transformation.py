@@ -1,5 +1,5 @@
 import json
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from types import MappingProxyType
@@ -8,8 +8,10 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, Type
 from pydantic import JsonValue, TypeAdapter
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
     as_object_list,
     as_str_mapping,
     attribute_items,
@@ -223,6 +225,7 @@ from litellm.types.llms.anthropic import (
     ServerToolUsage,
     StreamingContentBlockDeltaType,
     UsageDelta,
+    UsageDeltaOutputTokensDetails,
     UsageIteration,
 )
 from litellm.types.llms.anthropic_messages.anthropic_response import (
@@ -383,6 +386,7 @@ class AnthropicAdapter:
         result, _ = self.translate_completion_input_params_with_tool_mapping(
             kwargs,
             drop_params=litellm.drop_params is True or normalize_drop_params(kwargs.get("drop_params")) is True,
+            allowed_openai_params=allowed_openai_param_names(kwargs.get("allowed_openai_params")),
         )
         if result is None:
             return None
@@ -409,6 +413,7 @@ class AnthropicAdapter:
         deployment_model_info: Mapping[str, object] | None = None,
         reasoning_summary: object | None = None,
         drop_params: bool = True,
+        allowed_openai_params: Collection[str] = (),
         translate_bare_output_effort: bool = False,
         default_effort: str | None = None,
     ) -> tuple[ChatCompletionRequest | None, dict[str, str]]:
@@ -448,6 +453,7 @@ class AnthropicAdapter:
             deployment_model_info=deployment_model_info,
             reasoning_summary=reasoning_summary,
             drop_params=drop_params,
+            allowed_openai_params=allowed_openai_params,
             report_reasoning_drops=True,
             translate_bare_output_effort=translate_bare_output_effort,
             default_effort=default_effort,
@@ -1164,12 +1170,9 @@ class LiteLLMAnthropicMessagesAdapter:
         unknown backend, because that provider declares this param and forwards it to a proxy
         that resolves the real target itself, where a derived cache key has no such guarantee.
         """
-        if not model or not custom_llm_provider:
-            return False
-        supported_params: Final = litellm.get_supported_openai_params(
-            model=model, custom_llm_provider=custom_llm_provider, base_model=base_model
+        return LiteLLMAnthropicMessagesAdapter._target_declares(
+            "reasoning_effort", model, custom_llm_provider, base_model=base_model
         )
-        return "reasoning_effort" in (supported_params or ())
 
     def _translate_metadata_to_openai(
         self,
@@ -1198,6 +1201,9 @@ class LiteLLMAnthropicMessagesAdapter:
         self,
         anthropic_message_request: AnthropicMessagesRequest,
         new_kwargs: ChatCompletionRequest,
+        custom_llm_provider: str | None = None,
+        drop_params: bool = True,
+        allowed_openai_params: Collection[str] = (),
     ) -> None:
         """Translate Anthropic tool_choice to OpenAI format."""
         if "tool_choice" not in anthropic_message_request:
@@ -1205,9 +1211,58 @@ class LiteLLMAnthropicMessagesAdapter:
         tool_choice: Final = anthropic_message_request["tool_choice"]
         if not tool_choice:
             return
-        new_kwargs["tool_choice"] = self.translate_anthropic_tool_choice_to_openai(
-            tool_choice=cast(AnthropicMessagesToolChoice, tool_choice)
+        anthropic_tool_choice: Final = cast(AnthropicMessagesToolChoice, tool_choice)
+        new_kwargs["tool_choice"] = self.translate_anthropic_tool_choice_to_openai(tool_choice=anthropic_tool_choice)
+        model: Final = anthropic_message_request["model"]
+        if anthropic_tool_choice.get("disable_parallel_tool_use") is not True or not model or not custom_llm_provider:
+            return
+        if "parallel_tool_calls" in allowed_openai_params or not self._target_ignores_disabled_parallel_tool_calls(
+            model, custom_llm_provider
+        ):
+            new_kwargs["parallel_tool_calls"] = False  # rebind-ok: out-param store like tool_choice above
+            return
+        if not drop_params:
+            raise litellm.UnsupportedParamsError(
+                message=(
+                    f"{model} on {custom_llm_provider} cannot turn off parallel tool calls, so LiteLLM cannot honor "
+                    "`tool_choice.disable_parallel_tool_use`. To send `parallel_tool_calls: false` anyway, pass "
+                    "`allowed_openai_params=['parallel_tool_calls']`. To drop it instead, set `litellm.drop_params=True` "
+                    "or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+                ),
+                model=model,
+                llm_provider=custom_llm_provider,
+            )
+        verbose_logger.warning(
+            "Dropping tool_choice.disable_parallel_tool_use for model=%s on %s (drop_params=True) because the target "
+            "cannot turn off parallel tool calls.",
+            model,
+            custom_llm_provider,
         )
+
+    @staticmethod
+    def _target_ignores_disabled_parallel_tool_calls(model: str, custom_llm_provider: str) -> bool:
+        from litellm.utils import ProviderConfigManager
+
+        if not LiteLLMAnthropicMessagesAdapter._target_declares("parallel_tool_calls", model, custom_llm_provider):
+            return True
+        try:
+            chat_config: Final = ProviderConfigManager.get_provider_chat_config(
+                model=model, provider=LlmProviders(custom_llm_provider)
+            )
+        except ValueError:
+            return False
+        return chat_config is not None and chat_config.ignores_disabled_parallel_tool_calls(model)
+
+    @staticmethod
+    def _target_declares(
+        param: str, model: str | None, custom_llm_provider: str | None, *, base_model: str | None = None
+    ) -> bool:
+        if not model or not custom_llm_provider:
+            return False
+        supported_params: Final = litellm.get_supported_openai_params(
+            model=model, custom_llm_provider=custom_llm_provider, base_model=base_model
+        )
+        return param in (supported_params or ())
 
     def _translate_stop_sequences_to_openai(
         self,
@@ -1576,6 +1631,7 @@ class LiteLLMAnthropicMessagesAdapter:
         reasoning_summary: object | None = None,
         preserve_midturn_system: bool = False,
         drop_params: bool = True,
+        allowed_openai_params: Collection[str] = (),
         report_reasoning_drops: bool = False,
         translate_bare_output_effort: bool = False,
         default_effort: str | None = None,
@@ -1610,6 +1666,9 @@ class LiteLLMAnthropicMessagesAdapter:
         self._translate_tool_choice_to_openai(
             anthropic_message_request=anthropic_message_request,
             new_kwargs=new_kwargs,
+            custom_llm_provider=custom_llm_provider,
+            drop_params=drop_params,
+            allowed_openai_params=allowed_openai_params,
         )
         ## CONVERT TOOLS
         tool_name_mapping = self._translate_tools_to_openai(
@@ -1901,6 +1960,13 @@ class LiteLLMAnthropicMessagesAdapter:
             return from_server_tool_use
         return cls._first_positive_prompt_tokens_detail_value(usage, ("web_search_requests",))
 
+    @staticmethod
+    def _get_reasoning_tokens(usage: Usage) -> int:
+        details: Final = usage.completion_tokens_details
+        if details is None or details.reasoning_tokens is None:
+            return 0
+        return details.reasoning_tokens
+
     @classmethod
     def translate_openai_usage_to_anthropic_usage_delta(cls, usage: Usage) -> UsageDelta:
         cache_read_input_tokens: Final = cls._get_cache_read_input_tokens(usage)
@@ -1919,12 +1985,15 @@ class LiteLLMAnthropicMessagesAdapter:
             usage_delta["cache_creation_input_tokens"] = cache_creation_input_tokens
         if cache_read_input_tokens > 0:
             usage_delta["cache_read_input_tokens"] = cache_read_input_tokens
+        usage_with_thinking: Final = usage_delta | UsageDelta(
+            output_tokens_details=UsageDeltaOutputTokensDetails(thinking_tokens=cls._get_reasoning_tokens(usage))
+        )
         if web_search_requests > 0:
             return UsageDelta(
-                **usage_delta,
+                **usage_with_thinking,
                 server_tool_use=ServerToolUsage(web_search_requests=web_search_requests),
             )
-        return usage_delta
+        return usage_with_thinking
 
     _translate_openai_usage_to_anthropic_usage_delta = translate_openai_usage_to_anthropic_usage_delta
 

@@ -696,6 +696,7 @@ def _bridges_to_chat_completions(
 
 
 _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED: Final = frozenset({"client_metadata"})
+_RESPONSES_FIELDS_THE_BRIDGE_TRANSLATES: Final = frozenset({"top_logprobs"})
 
 
 def follows_a_bridged_model_router_turn(
@@ -760,12 +761,20 @@ def _bridge_kwargs(
 ) -> Mapping[str, object] | _UntranslatableResponsesFields:
     forwarded_keys: Final = _chat_completion_request_fields(allowed_openai_params)
     if responses_api_provider_config is not None:
-        return MappingProxyType({key: value for key, value in kwargs.items() if key in forwarded_keys})
+        return MappingProxyType(
+            {
+                key: value
+                for key, value in kwargs.items()
+                if key in forwarded_keys and key not in _RESPONSES_FIELDS_THE_BRIDGE_TRANSLATES
+            }
+        )
     candidate_keys: Final = _RESPONSES_REQUEST_FIELDS.difference(forwarded_keys, _explicitly_dropped_fields(kwargs))
     untranslatable: Final = tuple(sorted(key for key in candidate_keys if kwargs.get(key) is not None))
     if untranslatable and not drops_unsupported_params(kwargs.get("drop_params")):
         return _UntranslatableResponsesFields(untranslatable)
-    dropped_keys: Final = _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED.union(untranslatable)
+    dropped_keys: Final = _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED.union(
+        untranslatable, _RESPONSES_FIELDS_THE_BRIDGE_TRANSLATES
+    )
     return MappingProxyType({key: value for key, value in kwargs.items() if key not in dropped_keys})
 
 

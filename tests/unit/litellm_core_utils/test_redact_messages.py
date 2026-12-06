@@ -194,6 +194,40 @@ def test_an_opted_out_callback_gets_a_text_completion_with_its_answer_redacted()
     assert response.choices[0].text == SECRET, "the caller's own response is not redacted"
 
 
+def _chat_logprobs() -> dict[str, object]:
+    top: Final = {"token": SECRET, "logprob": -0.2, "bytes": list(SECRET.encode())}
+    return {"content": [{"token": SECRET, "logprob": -0.1, "bytes": list(SECRET.encode()), "top_logprobs": [top]}]}
+
+
+def _chat_choice_with_logprobs() -> dict[str, object]:
+    return {"index": 0, "message": {"role": "assistant", "content": "answer"}, "logprobs": _chat_logprobs()}
+
+
+def _delta_choice_with_logprobs() -> dict[str, object]:
+    return {"index": 0, "delta": {"content": "answer"}, "logprobs": _chat_logprobs()}
+
+
+@pytest.mark.parametrize(
+    ("details", "result"),
+    [
+        pytest.param({}, ModelResponse(choices=[_chat_choice_with_logprobs()]), id="message_object"),
+        pytest.param({}, ModelResponse(choices=[_chat_choice_with_logprobs()]).model_dump(), id="message_dict"),
+        pytest.param({}, {"choices": [_delta_choice_with_logprobs()]}, id="delta_dict"),
+        pytest.param(
+            {"stream": True, "complete_streaming_response": ModelResponseStream(choices=[_delta_choice_with_logprobs()])},
+            None,
+            id="streamed",
+        ),
+    ],
+)
+def test_redaction_hides_the_answer_tokens_in_chat_logprobs(details: dict[str, object], result: object) -> None:
+    assert SECRET in str(details) + str(result)
+
+    redacted: Final = perform_redaction(details, result)
+
+    assert SECRET not in str(redacted) and SECRET not in str(details), (redacted, details)
+
+
 def test_an_opted_out_callback_gets_neither_the_prompt_nor_the_answer_of_a_stream_chunk() -> None:
     prompt_fields: Final = {"prompt_token_ids": [151644, 872], "prompt_text": f"<|im_start|>user\n{SECRET}"}
     chunk: Final = ModelResponseStream(
@@ -523,6 +557,35 @@ def test_redaction_hides_a_compaction_summary_in_responses_api_output(shape: str
                 "type": "compaction",
                 "id": "cmp_1",
                 "encrypted_content": json.dumps({"type": "compaction", "content": SECRET}),
+            }
+        ],
+    )
+    result: Final = response if shape == "object" else response.model_dump()
+
+    redacted: Final = perform_redaction({}, result)
+
+    assert SECRET not in str(redacted), redacted
+    assert SECRET in str(result)
+
+
+@pytest.mark.parametrize("token_bytes", [list(SECRET.encode()), None], ids=["utf8_bytes", "null_bytes"])
+@pytest.mark.parametrize("shape", ["object", "dict"])
+def test_redaction_hides_the_answer_tokens_in_responses_api_logprobs(shape: str, token_bytes: list[int] | None) -> None:
+    top: Final = {"token": SECRET, "bytes": token_bytes, "logprob": -0.2}
+    logprob: Final = {"token": SECRET, "bytes": token_bytes, "logprob": -0.1, "top_logprobs": [top]}
+    response: Final = ResponsesAPIResponse(
+        id="resp_1",
+        created_at=1,
+        model="gpt-5.6-sol",
+        object="response",
+        status="completed",
+        output=[
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": SECRET, "annotations": [], "logprobs": [logprob]}],
             }
         ],
     )

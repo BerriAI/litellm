@@ -489,6 +489,7 @@ class TestResponseCompletedUsage:
             "output_tokens": 5,
             "cache_creation_input_tokens": 10,
             "cache_read_input_tokens": 4004,
+            "output_tokens_details": {"thinking_tokens": 0},
         }
 
 

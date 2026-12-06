@@ -1,19 +1,26 @@
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import reduce
 from typing import Final, cast  # noqa: TID251  # moved unchanged from litellm/main.py
 from urllib.parse import urlsplit
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value, is_nested_path
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     get_llm_provider,
     resolve_model_and_provider_for_metadata,
 )
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
+from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_whitespace_user_message
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
-from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    DeploymentReasoningEffort,
+    deployment_reasoning_effort_levels,
+    reasoning_effort_needs_allowing,
+)
 from litellm.llms.azure_ai.chat.transformation import AzureAIGPT5Config, AzureAIStudioConfig
 from litellm.llms.azure_ai.common_utils import (
     azure_ai_supports_native_responses,
@@ -32,7 +39,9 @@ from litellm.utils import ProviderConfigManager, get_model_info_helper, model_co
 _OPENAI_DEFAULT_API_BASE: Final = "https://api.openai.com/v1"
 _REASONING_OBJECT_KEYS: Final = ("reasoning_effort", "reasoning")
 _SDK_MERGED_REASONING_KEYS: Final = ("reasoning",)
+_EXTRA_BODY_FOLDED_KEYS: Final = (*_SDK_MERGED_REASONING_KEYS, "reasoningSummary", "reasoning_summary")
 RESPONSES_ONLY_PROVIDERS: Final = frozenset({"chatgpt", "github_copilot"})
+RESPONSES_WEB_SEARCH_PROVIDERS: Final = frozenset({"openai", "azure"})
 ROUTABLE_MODES: Final = frozenset({"chat", "responses"})
 
 
@@ -114,6 +123,69 @@ def str_keyed_mapping(value: object) -> Mapping[str, object] | None:
     return cast(  # cast-ok: isinstance only narrows to Mapping[Unknown, Unknown]; request JSON keys are str
         Mapping[str, object], value
     )
+
+
+def _folded_into_dropped_extra_body(key: str, dropped: frozenset[str]) -> bool:
+    return key in _EXTRA_BODY_FOLDED_KEYS and ("extra_body" in dropped or f"extra_body.{key}" in dropped)
+
+
+def bridge_check_request_params(request_params: Mapping[str, object]) -> Mapping[str, object]:
+    raw_dropped: Final = request_params.get("additional_drop_params")
+    dropped_params: Final = (
+        cast(Sequence[object], raw_dropped)  # cast-ok: isinstance only narrows to Sequence[Unknown]
+        if isinstance(raw_dropped, Sequence) and not isinstance(raw_dropped, str)
+        else ()
+    )
+    dropped: Final = frozenset(param for param in dropped_params if isinstance(param, str))
+    kept: Final = {
+        key: value
+        for key, value in request_params.items()
+        if key not in dropped and not _folded_into_dropped_extra_body(key, dropped)
+    }
+    extra_body: Final = str_keyed_mapping(kept.get("extra_body"))
+    if extra_body is None:
+        return kept
+    kept_extra_body: Final = {key: value for key, value in extra_body.items() if key not in dropped}
+    nested_paths: Final = tuple(path for path in dropped if is_nested_path(path))
+    return {**kept, **reduce(delete_nested_value, nested_paths, {"extra_body": kept_extra_body})}
+
+
+def _bridge_added_params(
+    *,
+    bridges_to_responses_api: bool,
+    chat_reasoning_effort: DeploymentReasoningEffort,
+    model: str,
+    custom_llm_provider: str,
+    base_model: str | None,
+) -> tuple[str, ...]:
+    if bridges_to_responses_api and custom_llm_provider in RESPONSES_WEB_SEARCH_PROVIDERS:
+        return ("reasoning_effort", "web_search_options")
+    if bridges_to_responses_api or reasoning_effort_needs_allowing(
+        chat_reasoning_effort, model=model, custom_llm_provider=custom_llm_provider, base_model=base_model
+    ):
+        return ("reasoning_effort",)
+    return ()
+
+
+def bridge_allowed_params(
+    requested: object,
+    *,
+    bridges_to_responses_api: bool,
+    chat_reasoning_effort: DeploymentReasoningEffort,
+    model: str,
+    custom_llm_provider: str,
+    base_model: str | None,
+) -> tuple[str, ...] | None:
+    added: Final = _bridge_added_params(
+        bridges_to_responses_api=bridges_to_responses_api,
+        chat_reasoning_effort=chat_reasoning_effort,
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        base_model=base_model,
+    )
+    if not added and requested is None:
+        return None
+    return (*allowed_openai_param_names(requested), *added)
 
 
 def _extra_body_reasoning_effort(
@@ -406,6 +478,48 @@ def _chat_gate_refuses_reasoning_effort_none(model: str, custom_llm_provider: st
 
 def serves_only_responses(model: str, custom_llm_provider: str) -> bool:
     return custom_llm_provider == LlmProviders.VERTEX_AI.value and is_vertex_muse_model(model)
+
+
+def _extra_body_as_sent(route_params: Mapping[str, object]) -> Mapping[str, object] | None:
+    extra_body: Final = str_keyed_mapping(route_params.get("extra_body"))
+    sdk_merged: Final = {
+        key: value for key in _SDK_MERGED_REASONING_KEYS if (value := route_params.get(key)) is not None
+    }
+    if not sdk_merged:
+        return extra_body
+    return {**(extra_body or {}), **sdk_merged}
+
+
+def request_responses_api_bridge_check(
+    request_params: Mapping[str, object],
+    *,
+    model: str,
+    custom_llm_provider: str,
+    web_search_options: OpenAIWebSearchOptions | None,
+    tools: Sequence[Mapping[str, object]] | None,
+    reasoning_effort: str | Mapping[str, object] | None,
+    reached_api_base: str | None,
+    api_base: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+    base_model: str | None,
+) -> tuple[Mapping[str, object], str]:
+    route_params: Final = bridge_check_request_params(request_params)
+    return responses_api_bridge_check(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        web_search_options=web_search_options,
+        tools=tools,
+        reasoning_effort=bridge_reasoning_effort(
+            reasoning_effort,
+            _extra_body_as_sent(route_params),
+            custom_llm_provider=custom_llm_provider,
+            api_base=reached_api_base,
+        ),
+        reasoning_summary=peek_reasoning_summary_aliases(route_params),
+        api_base=api_base,
+        deployment_model_info=deployment_model_info,
+        base_model=base_model,
+    )
 
 
 def responses_api_bridge_check(
