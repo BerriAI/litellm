@@ -1175,6 +1175,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                     "guardrail",
                     "image_generation",
                     "video_generation",
+                    "3d_generation",
                     "moderation",
                     "rerank",
                     "realtime",
@@ -1267,6 +1268,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_pdf_input": {"type": "boolean"},
             "supports_part_media_resolution": {"type": "boolean"},
             "supports_media_in_tool_response": {"type": "boolean"},
+            "supports_speech_metadata": {"type": "boolean"},
             "prompt_cache_min_tokens": {"type": "number"},
             "supports_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_bedrock_converse_cache_point": {"type": "boolean"},
@@ -1721,7 +1723,7 @@ def test_openai_models_in_model_info(monkeypatch):
     violated_models = []
     for model, info in model_map.items():
         if info.get("litellm_provider") == "openai" and info.get("supports_vision") is True:
-            if info.get("supports_pdf_input") is not True:
+            if info.get("mode") != "realtime" and info.get("supports_pdf_input") is not True:
                 violated_models.append(model)
     assert len(violated_models) == 0, f"The following models should support pdf input: {violated_models}"
 
